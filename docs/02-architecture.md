@@ -1,5 +1,19 @@
 # Aurora GPU — Architecture
 
+> **Implementation status (revision `216d6bc`).** This document describes the
+> target architecture. The current RTL contains the SIMT cores, L1I/L1D,
+> shared memory, one shared L2, the simplified launch register file, and the
+> Verilator harness. The command processor, ring, DMA, MMU/TLB/page walker,
+> DrawEngine, primitive assembly, rasterizer, ROP, texture unit, MMA unit, and
+> host bridges do not exist yet. Concretely, the RTL L2 is one direct-mapped
+> 256 KiB cache (not two slices), transfers are one 64-byte line (not
+> 32-byte beats), stores are write-through (not write-back), and there is no
+> `Coalescer` module. See `docs/03-memory-model.md` and
+> `docs/07-roadmap.md` for the per-block split. The current MMIO map is in
+> `docs/04-driver-api.md §3`; the ring map in §6 below is the target.
+> `AuroraConfig.fbWidth/fbHeight` are not wired into `AuroraTop`; its
+> framebuffer registers default to 256×256.
+
 ## 1. System overview
 
 ```
@@ -56,20 +70,22 @@ Warps are scheduled round-robin among *ready* warps. A warp is not ready while:
 - all lanes have exited.
 
 The scheduler holds one instruction in flight per warp. Memory latency is hidden
-by switching to other warps. This is deliberately simple; an scoreboarded,
-out-of-order memory pipeline is a roadmap item (see `docs/ROADMAP.md`).
+by switching to other warps. This is deliberately simple; a scoreboarded,
+out-of-order memory pipeline is a roadmap item (see `docs/07-roadmap.md`).
 
 ### 2.2 Memory path
 
 Per-lane virtual addresses (64-bit) are translated by the CU TLB, then sent to
-L1D. v0.1 serializes lane accesses (one lane per L1 transaction); the
-coalescer that merges contiguous lanes into 128-byte lines is implemented in a
-later milestone and is isolated behind the `Coalescer` module boundary.
+L1D. v0.1 serializes lane accesses (one lane per L1 transaction); the target
+coalescer that merges contiguous lanes into 64-byte transactions is a later
+milestone and will be isolated behind a `Coalescer` module boundary (no such
+module exists today).
 
 L1D is direct-mapped, 64-byte lines, write-through with no write-allocate.
-L2 is shared, two slices interleaved on address bit 6, 64-byte lines,
-write-back. The memory port carries 32-byte beats and accepts up to two beats
-per request (a full line fill).
+The target L2 is shared, two slices interleaved on address bit 6, 64-byte
+lines, and write-through in v1 (write-back is a later optimization). The
+target memory port carries a full 64-byte line per request; the current RTL
+uses one 512-bit line transfer, not 32-byte beats.
 
 ## 3. Graphics pipeline
 

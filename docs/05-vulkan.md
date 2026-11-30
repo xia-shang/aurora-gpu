@@ -1,0 +1,169 @@
+# Aurora GPU — Vulkan 1.3 Subset
+Status: **no Vulkan implementation exists today** — no ICD, no SPIR-V
+compiler, no render pass, no graphics RTL. This is the M4 target. Unsupported
+work must fail at creation time; silent fallbacks are bugs.
+
+## 1. Status
+| Area | Current | Target |
+|---|---|---|
+| Loader / ICD | None | `libvulkan_aurora.so` + `aurora_icd.json` |
+| Instance / device / queue | None | Vulkan 1.3, one device, one queue |
+| Memory, buffers, images | None | BO-backed; linear/2D images, no tiling |
+| Command buffers, pipelines, descriptors | None | Subset below, lowered to AISA + ACB |
+| Render pass / compute | None | Compute first; graphics after M3 |
+| Fences, semaphores, queries | None | Ring fence sequences + IRQ; timestamps |
+| CTS | Not started | No conformance claim |
+
+## 2. Exposed subset
+Vulkan 1.3 core, one physical device, one queue family
+(`GRAPHICS | COMPUTE | TRANSFER`), one queue. No surface/swapchain initially:
+rendering targets an application image, read back through a host-visible BO. No
+sparse resources, multiview, tessellation, geometry, ray tracing, video, or
+display engine.
+
+| Limit | v1 target | Basis |
+|---|---|---|
+| `maxComputeWorkGroupInvocations` | 128 | AISA CTA is 1–128 threads |
+| `maxComputeWorkGroupSize` | `128,1,1` | 1-D blocks in v1 |
+| `maxComputeWorkGroupCount` | `65535,65535,65535` | 16-bit grid register |
+| `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
+| `maxImageDimension2D` | 4096 | linear images, no tiling |
+| `maxFramebufferWidth/Height` | 4096 | rasterizer target |
+| `maxMemoryAllocationCount` | 4096 | driver limit |
+| `maxStorageBufferRange` | 256 MiB | device window |
+
+True: `robustBufferAccess`, `fullDrawIndexUint32`, `depthBiasClamp`,
+`fillModeNonSolid`, `wideLines` (1.0), `largePoints`. False: `geometryShader`,
+`tessellationShader`, `sparseBinding`, `shaderFloat64`, `shaderInt64`,
+`shaderInt16`, `imageCubeArray`, `sampleRateShading`, `dualSrcBlend`, `logicOp`,
+`depthClamp`, `samplerAnisotropy`, `occlusionQueryPrecise`, and
+vertex/fragment stage atomics/stores until M3+.
+
+Formats: `R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`, `R8_UNORM`,
+`R32_SFLOAT`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT`,
+`D32_SFLOAT` (after ROP). `vkGetPhysicalDeviceFormatProperties` reports only
+implemented bits. An unsupported format/image returns
+`VK_ERROR_FORMAT_NOT_SUPPORTED`; an unsupported feature returns
+`VK_ERROR_FEATURE_NOT_PRESENT`; an unknown extension returns
+`VK_ERROR_EXTENSION_NOT_PRESENT`. There is no "nearest supported" substitution.
+
+## 3. Loader / ICD discovery
+`libvulkan_aurora.so` exports:
+
+```c
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
+vk_icdGetInstanceProcAddr(VkInstance instance, const char *pName);
+VKAPI_ATTR VkResult VKAPI_CALL
+vk_icdNegotiateLoaderICDInterfaceVersion(uint32_t *pVersion); /* 5 */
+```
+
+Install `aurora_icd.json` under `/usr/share/vulkan/icd.d/`:
+
+```json
+{ "file_format_version": "1.0.0",
+  "ICD": { "library_path": "libvulkan_aurora.so", "api_version": "1.3.0" } }
+```
+
+Tests use `VK_ICD_FILENAMES=/path/to/aurora_icd.json`; the Khronos loader is
+external and not vendored. `vkEnumerateInstanceVersion` returns 1.3.x,
+`apiVersion = 1.3.0`, `deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER`.
+
+## 4. SPIR-V → AISA lowering plan
+Input is SPIR-V 1.6 validated with an external `spirv-val`. The target compiler
+(`aurora_spirv`) lowers compute first, then vertex and fragment.
+
+1. Parse `OpEntryPoint`, `OpExecutionMode LocalSize`, capabilities, decorations.
+2. Reject capabilities outside the subset at pipeline creation.
+3. Lower types/constants: `Private` → registers/local memory; `Workgroup` →
+   shared; `Uniform`/`StorageBuffer` → constant bank + device pointers;
+   `PushConstant` → constant-bank block; `Input`/`Output` → stage payloads.
+4. Lower the CFG. AISA v1 has no divergence/reconvergence, so structured
+   `if`/`loop` is accepted only when warp-uniform; otherwise pipeline creation
+   fails with `VK_ERROR_FEATURE_NOT_PRESENT`. Straight-line selects lower to
+   predication (`SETP` plus a predicated `MOV`).
+5. Map builtins: `GlobalInvocationId` from `CTAID/TID`, `LocalInvocationId`
+   from `TID`, `WorkgroupId` from `CTAID`, `NumWorkgroups` from `NCTAID`;
+   fragment `FragCoord`/`FrontFacing` and vertex `VertexIndex`/`InstanceIndex`
+   from special registers (`docs/01-isa.md §2.4`).
+6. Emit AISA plus a 64-byte dispatch descriptor; barriers lower to `BAR.SYNC`
+   and `MEMBAR.GPU`.
+
+## 5. Descriptors and pipeline layout
+Descriptor sets flatten into a device-resident table; each binding is
+`{ uint64_t addr; uint32_t size; uint16_t type; uint16_t flags; }` (16 bytes).
+Push constants start at constant-bank offset `0x100`; descriptor-table base
+pointers follow. Uniform buffers lower to `LDC`; storage buffers to 64-bit
+addresses in the constant bank plus `LDG`/`STG`; combined image samplers to
+`TEX` only after the texture unit exists, otherwise that binding type fails at
+`vkCreateDescriptorSetLayout`. The constant bank is capped at 64 KiB
+(`docs/01-isa.md §12`).
+
+## 6. Render-pass mapping
+| Vulkan | Aurora |
+|---|---|
+| Attachment image | linear/2D image BO |
+| `loadOp = CLEAR` | CP `FILL` before the draw |
+| `loadOp = LOAD` | preserve image contents |
+| `storeOp = STORE` | ROP writes color/depth |
+| Subpass | `DRAW` command range |
+| Subpass dependency | `FENCE` / `MEMBAR.GPU` |
+| Cull/front-face/depth/blend state | `aurora_draw_desc` fields |
+| Vertex / fragment stage | VS dispatch / FS dispatch |
+
+The stages are exactly `docs/02-architecture.md §3`: VS, primitive assembly,
+rasterization (top-left rule, 2×2 quads, early depth), FS, ROP. MSAA is later;
+v1 render passes use `sampleCount = 1`.
+
+## 7. Synchronization mapping
+| Vulkan | Aurora |
+|---|---|
+| `VkFence` | CP `FENCE` + `FENCE_ACK` / IRQ |
+| `VkSemaphore` (binary) | ordered `FENCE`/`WAIT` pair; one queue |
+| Timeline semaphore | 64-bit fence sequence |
+| `vkCmdPipelineBarrier` | `MEMBAR.GPU` (+ `CCTL` for aliasing) |
+| `VkQueryPool` timestamp | CP `TIMESTAMP` writes 64-bit ns |
+| `vkDeviceWaitIdle` | wait for all outstanding sequences |
+
+## 8. Code sketches
+Headless triangle:
+
+```c
+VkApplicationInfo app = { .sType=VK_STRUCTURE_TYPE_APPLICATION_INFO,
+                          .apiVersion=VK_API_VERSION_1_3 };
+VkInstanceCreateInfo ici = { .sType=VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
+                             .pApplicationInfo=&app };
+vkCreateInstance(&ici, NULL, &inst);
+vkEnumeratePhysicalDevices(inst, &n, &phys);       /* exactly one */
+vkCreateDevice(phys, &dci, NULL, &dev);             /* one graphics+compute queue */
+vkCmdBeginRenderPass(cmd, &rp_begin, VK_SUBPASS_CONTENTS_INLINE);
+vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+vkCmdDraw(cmd, 3, 1, 0, 0);
+vkCmdEndRenderPass(cmd);
+vkQueueSubmit(q, 1, &submit, fence);
+vkWaitForFences(dev, 1, &fence, VK_TRUE, UINT64_MAX);
+/* read back the color image's host-visible BO */
+```
+
+Compute dispatch:
+
+```c
+vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, comp);
+vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE,
+                        layout, 0, 1, &set, 0, NULL);
+vkCmdDispatch(cmd, 64, 1, 1);                       /* 64 groups of 32 */
+vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                     VK_PIPELINE_STAGE_HOST_BIT, 0, 0, NULL, 0, NULL, 0, NULL);
+```
+
+## 9. Conformance roadmap
+0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.
+1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
+2. Descriptors, storage/uniform buffers, push constants, timestamps.
+3. Headless triangle: VS + raster + FS + ROP; pixel-exact vs the emulator.
+4. Synchronization, timeline semaphores, queries, negative paths.
+5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
+   `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
+   deliverable**; results will be published per subset.
+
+See [`docs/04-driver-api.md`](04-driver-api.md) and
+[`docs/07-roadmap.md`](07-roadmap.md).

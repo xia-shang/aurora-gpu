@@ -19,6 +19,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val sresp = Flipped(Decoupled(new SmemResp))
 
     val clockCount = Input(UInt(64.W))
+    val dbg = Output(new Bundle {
+      val pc = UInt(32.W)
+      val state = UInt(3.W)
+      val inst = UInt(64.W)
+      val active = UInt(32.W)
+      val flags = UInt(8.W)
+    })
   })
 
   val W = c.warpsPerCU
@@ -504,6 +511,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
       memLane := lane + 1.U
     }
   }
+
+  io.dbg.pc := pc(0)
+  io.dbg.state := state
+  io.dbg.inst := instReg
+  io.dbg.active := active(0)
+  io.dbg.flags := Cat(started, doneReg, faultReg, io.launch.ready, barWait(0), 0.U(3.W))
 
   // Barrier release ----------------------------------------------------------
   val allArrived = VecInit((0 until W).map(wb =>

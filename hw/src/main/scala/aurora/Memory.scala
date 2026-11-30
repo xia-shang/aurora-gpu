@@ -65,12 +65,13 @@ class L2(c: AuroraConfig) extends Module {
   val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
   val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
   val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val raddr = Reg(UInt(idxBits.W))
-  val rdata = data.read(raddr)
-
   val sIdle :: sReadHit :: sFill :: sWrite :: sWriteResp :: sResp :: Nil = Enum(6)
   val state = RegInit(sIdle)
   val reqReg = Reg(new AuroraMemReq(c))
+  val readIdx = Mux(state === sIdle,
+    io.in.req.bits.addr(log2Ceil(lineBytes) + idxBits - 1, log2Ceil(lineBytes)),
+    reqReg.addr(log2Ceil(lineBytes) + idxBits - 1, log2Ceil(lineBytes)))
+  val rdata = data.read(readIdx)
   val respData = Reg(UInt(c.dataBits.W))
   val hitReg = Reg(Bool())
   val wordIdx = reqReg.addr(log2Ceil(lineBytes) - 1, 2)
@@ -105,7 +106,6 @@ class L2(c: AuroraConfig) extends Module {
           state := sWrite
         }.otherwise {
           when(isHit) {
-            raddr := idx
             state := sReadHit
           }.otherwise {
             state := sFill
@@ -154,12 +154,13 @@ class L1D(c: AuroraConfig) extends Module {
   val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
   val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
   val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val raddr = Reg(UInt(idxBits.W))
-  val rdata = data.read(raddr)
-
   val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sResp :: Nil = Enum(6)
   val state = RegInit(sIdle)
   val reqReg = Reg(new L1Req(c))
+  val readIdx = Mux(state === sIdle,
+    io.req.bits.addr(offBits + idxBits - 1, offBits),
+    reqReg.addr(offBits + idxBits - 1, offBits))
+  val rdata = data.read(readIdx)
   val respData = Reg(UInt(32.W))
 
   val wordIdx = reqReg.addr(offBits - 1, 2)
@@ -197,7 +198,6 @@ class L1D(c: AuroraConfig) extends Module {
           }
         }.otherwise {
           when(isHit) {
-            raddr := idx
             state := sHitRead
           }.otherwise {
             state := sMissFill
@@ -250,12 +250,13 @@ class L1I(c: AuroraConfig) extends Module {
   val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
   val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
   val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val raddr = Reg(UInt(idxBits.W))
-  val rdata = data.read(raddr)
-
   val sIdle :: sHit :: sMiss :: sResp :: Nil = Enum(4)
   val state = RegInit(sIdle)
   val reqReg = Reg(new ICacheReq(c))
+  val readIdx = Mux(state === sIdle,
+    io.req.bits.pc(offBits + idxBits - 1, offBits),
+    reqReg.pc(offBits + idxBits - 1, offBits))
+  val rdata = data.read(readIdx)
   val instReg = Reg(UInt(64.W))
   val lineIdx = reqReg.pc(offBits + idxBits - 1, offBits)
   val pairIdx = reqReg.pc(offBits - 1, 3)
@@ -281,7 +282,6 @@ class L1I(c: AuroraConfig) extends Module {
       when(io.req.valid) {
         reqReg := io.req.bits
         when(valid(lineIdx) && tags(lineIdx) === tag) {
-          raddr := lineIdx
           state := sHit
         }.otherwise {
           state := sMiss

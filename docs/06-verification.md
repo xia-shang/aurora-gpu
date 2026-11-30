@@ -1,0 +1,106 @@
+# Aurora GPU — Verification
+Status: the Python assembler/emulator suite is green (57 tests). The Verilator
+harness builds and runs kernels, but RTL system completion is still being
+debugged. There are no Chisel module testbenches, no coverage collection, and
+no CI configuration in the tree.
+
+## 1. Status
+| Layer | Current | Target |
+|---|---|---|
+| Python unit/ISA tests | 57, all passing | Grow with every instruction |
+| ISA differential | Emulator vs independent Python model | Emulator vs RTL |
+| Module testbenches | `hw/src/test/scala/aurora/` empty | ALU/FPU/LSU/cache/raster benches |
+| System tests | Verilator TB + `tests/make_smoke.py` | vecadd/SAXPY/GEMM/triangle in RTL |
+| Driver tests | None | `libaurora` + Vulkan ICD |
+| Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
+
+## 2. Test pyramid
+1. **Python unit tests** (`tests/test_asm_sim.py`): encoding round-trip,
+   directives/expressions, error paths, emulator semantics, sample programs,
+   randomized ALU differential (emulator vs a Python model, not RTL).
+2. **ISA differential** (target): assemble each instruction, run emulator and
+   RTL on the same flat image, compare registers, memory, and fault codes.
+   Random streams come from `isa.py` with constrained operands.
+3. **Module testbenches** (target): Chisel `assert`s plus Verilator benches for
+   `ALU`, `FPU` (`FP32Add`/`FP32Mul`/`FP32ToInt`/`IntToFP32`), `L1D`, `L2`,
+   `SharedMem`, `MemArbiter`, later rasterizer/ROP.
+4. **System tests** (in progress): `sim/main.cpp` loads a flat 256 MiB image,
+   drives `HostBus`, services the 512-bit port with 4-cycle latency, dumps
+   memory or a PPM.
+5. **Driver tests** (target): `libaurora` ioctls and ICD tests against the
+   emulator and Verilator backends.
+
+## 3. Exact commands (repository root)
+```sh
+source scripts/env.sh
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 57 tests
+
+PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
+    -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
+PYTHONPATH=sw python3 -m aurora_asm.emu build/vecadd.bin \
+    --block 32,1,1 --load build/vecadd.img --dump 0x2000:0x80
+
+scripts/sbt.sh hw compile
+scripts/sbt.sh hw "runMain aurora.Generator build/rtl"       # hw/build/rtl
+scripts/build_sim.sh                                          # build/obj_dir/aurora_sim
+
+python3 tests/make_smoke.py build/smoke.img
+./build/obj_dir/aurora_sim --image build/smoke.img --grid 1 --block 32 \
+    --dump build/smoke.out --dump-addr 0x1200 --dump-size 128
+./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
+    --dump build/vecadd.out --dump-addr 0x2000 --dump-size 128
+```
+
+`scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
+P6 PPM. Current RTL snapshot (commit `216d6bc`): `vecadd` writes 31 of the 32
+expected values; the value for lane 1 lands at index 17 while index 1 stays 0.
+`STATUS.done` (bit 1) also did not assert within 2,000 cycles, so the system
+test exits 2. Completion and lane-to-store placement are active debug items;
+do not treat RTL system tests as passing until fixed.
+
+## 4. Waveforms, traces, coverage
+`aurora_sim --trace` is parsed but a no-op; the Verilator build does not enable
+tracing. The target is `--trace --trace-fst` with `Verilated::traceEverOn(true)`
+and an FST kept only on failure. Coverage is disabled (`VM_COVERAGE=0`);
+enabling `--coverage` and line/toggle reports is a CI task. The emulator
+exposes `Result.cycles`, `instructions`, `lane_instructions`, `exit_codes`;
+the RTL has no instruction trace buffer yet.
+
+## 5. Rasterizer coverage rules (target, M3)
+- Edge functions in fixed point (1/256 subpixel) at pixel centers, inside the
+  bounding box, in 2×2 quads.
+- Top-left fill rule: a sample on an edge is inside iff it is top or left. For
+  edge `(dx,dy)`, top-left iff `dy > 0 || (dy == 0 && dx < 0)`
+  (sign-adjusted for winding).
+- Shared edges are owned by exactly one triangle: rasterize two adjacent
+  triangles and assert `coverage(T1) + coverage(T2)` equals the union once,
+  with no double shading.
+- Degenerate, zero-area, and off-screen triangles produce zero fragments and
+  no faults; compare pixel-exact against a scalar reference rasterizer for a
+  random corpus including near-edge samples.
+
+## 6. FP corner cases
+Vectors for every FP op: `+0`, `-0`, `1.0`, `-1.0`, smallest/largest normal,
+smallest/largest subnormal, `±Inf`, quiet/signaling NaN payloads. Required:
+`-0 == +0`; NaN propagates as `0x7fc00000`; `FMIN/FMAX` return the non-NaN
+operand; `F2I` saturates and maps NaN to 0; denormals are supported end to end.
+`FFMA` must be fused in the target; current RTL computes `FMUL` then `FADD`.
+`FDIV`, `FSQRT`, `FRCP`, `FRSQ`, F16/BF16 conversions, and `FLO` currently
+fault in RTL (the emulator implements them).
+
+## 7. Validation layers and faults
+The Khronos validation layer is external; tests run with
+`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` and treat validation errors as
+failures. Fault injection covers illegal instruction, misaligned access, page
+fault, divergent branch, barrier deadlock, trap, watchdog (ISA codes 1–7), and
+AXI/DMA errors once the host bridge exists.
+
+## 8. CI plan
+No CI file is checked in. Target jobs: Python (`unittest`, assembler
+round-trip); RTL (JDK 21 + sbt cache + Verilator build + smoke/vecadd logs);
+driver/Vulkan once they exist. `.tools/` (2.9 GiB) is cached by key; RTL/sim
+artifacts upload only on failure. Every command above must run unmodified in
+CI.
+
+See [`docs/07-roadmap.md`](07-roadmap.md) and
+[`docs/08-build.md`](08-build.md).

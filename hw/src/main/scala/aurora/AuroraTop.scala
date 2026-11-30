@@ -75,7 +75,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       (HostRegs.SCRATCH0 + 16).U(16.W) -> scratch(4),
       (HostRegs.SCRATCH0 + 20).U(16.W) -> scratch(5),
       (HostRegs.SCRATCH0 + 24).U(16.W) -> scratch(6),
-      (HostRegs.SCRATCH0 + 28).U(16.W) -> scratch(7)
+      (HostRegs.SCRATCH0 + 28).U(16.W) -> scratch(7),
+      HostRegs.DBG_PC.U(16.W) -> cus(0).io.dbg.pc,
+      HostRegs.DBG_STATE.U(16.W) -> cus(0).io.dbg.state,
+      HostRegs.DBG_INST_LO.U(16.W) -> cus(0).io.dbg.inst(31, 0),
+      HostRegs.DBG_INST_HI.U(16.W) -> cus(0).io.dbg.inst(63, 32),
+      HostRegs.DBG_ACTIVE.U(16.W) -> cus(0).io.dbg.active,
+      HostRegs.DBG_FLAGS.U(16.W) -> cus(0).io.dbg.flags,
+      HostRegs.DBG_SCHED0.U(16.W) -> Cat(nextWg(15, 0), doneCnt(15, 0)),
+      HostRegs.DBG_SCHED1.U(16.W) -> Cat(launchGrid(15, 0), cuBusy(0), cus(0).io.done.valid, cus(0).io.done.fire, running, doneReg, faultReg, 0.U(1.W))
     )
   )
   io.host.ready := true.B
@@ -155,7 +163,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val doneNow = PopCount(doneFires)
   when(doneNow =/= 0.U) { doneCnt := doneCnt + doneNow }
 
-  when(running && (nextWg >= launchGrid) && (doneCnt + doneNow === launchGrid) && !idle.asUInt.orR) {
+  when(running && (nextWg >= launchGrid) && (doneCnt + doneNow === launchGrid)) {
     running := false.B
     doneReg := true.B
     fenceAck := fenceSeq

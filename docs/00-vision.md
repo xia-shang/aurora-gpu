@@ -43,4 +43,4 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 | M5 AI | INT8/FP16 matrix unit, tiled GEMM kernel, numerics tests |
 | M6 Host | XiangShan/RISC-V PCIe endpoint model, Linux driver skeleton |
 
-This repository tracks the milestones with tags `m0`…`m6`.
+Milestones will be tagged `m0`…`m6`; no such tags exist in this revision yet.

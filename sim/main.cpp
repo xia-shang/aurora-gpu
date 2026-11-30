@@ -112,14 +112,6 @@ static void service_memory() {
     r.due = cycle_count + MEM_LATENCY;
     memset(r.data, 0, sizeof(r.data));
     if (write) {
-      static int wlog = 0;
-      if (wlog < 40) {
-        fprintf(stderr, "[w] cyc=%llu addr=0x%llx strb=0x%llx d0=0x%08x\n",
-                (unsigned long long)cycle_count, (unsigned long long)addr,
-                (unsigned long long)dut->io_mem_req_bits_strb,
-                dut->io_mem_req_bits_data[0]);
-        wlog++;
-      }
       uint64_t strb = dut->io_mem_req_bits_strb;
       for (int i = 0; i < 64; i++) {
         if (strb & (1ull << i)) mem[(addr + i) % MEM_BYTES] = dut->io_mem_req_bits_data[i / 4] >> (8 * (i % 4)) & 0xff;
@@ -256,6 +248,10 @@ int main(int argc, char **argv) {
             << " irq=0x" << irq << " fence_ack=" << std::dec << fence << "\n";
   if (!(status & 0x2)) {
     std::cerr << "*** kernel did not complete (status=0x" << std::hex << status << ")\n";
+    std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)
+              << " inst=0x" << host_read(0x6c) << host_read(0x68)
+              << " active=0x" << host_read(0x70) << " flags=0x" << host_read(0x74)
+              << " sched0=0x" << host_read(0xa0) << " sched1=0x" << host_read(0xa4) << std::dec << "\n";
   }
 
   if (!opt.dump.empty() && opt.dump_size) dump_region(opt.dump, opt.dump_addr, opt.dump_size);

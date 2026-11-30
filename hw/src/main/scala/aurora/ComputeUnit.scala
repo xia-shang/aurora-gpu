@@ -10,6 +10,13 @@ class ComputeUnit(c: AuroraConfig) extends Module {
     val done = Decoupled(new WgDone)
     val mem = new AuroraMemPort(c)
     val clockCount = Input(UInt(64.W))
+    val dbg = Output(new Bundle {
+      val pc = UInt(32.W)
+      val state = UInt(3.W)
+      val inst = UInt(64.W)
+      val active = UInt(32.W)
+      val flags = UInt(8.W)
+    })
   })
 
   val core = Module(new SIMTCore(c))
@@ -20,6 +27,7 @@ class ComputeUnit(c: AuroraConfig) extends Module {
 
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount
+  io.dbg <> core.io.dbg
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
   core.io.ireq <> l1i.io.req

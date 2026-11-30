@@ -341,7 +341,7 @@ Stores place the value in `rb` and the address base pair in `ra`.
 
 ## 12. Kernel ABI
 
-The command processor loads a **kernel descriptor** (32 bytes):
+The command processor loads a **kernel descriptor** (40 bytes):
 
 ```
 u64 code_addr      // byte address of first instruction
