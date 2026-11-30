@@ -1,0 +1,12 @@
+target/
+project/target/
+project/project/
+.tools/
+build/
+obj_dir/
+*.vcd
+*.fst
+out/
+__pycache__/
+*.pyc
+.venv/
