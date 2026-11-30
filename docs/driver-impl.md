@@ -1,0 +1,361 @@
+# libaurora — user-space driver implementation
+
+Status: **implemented and tested against the current Verilator simulator**.
+The library, mock backend, simulator backend, CLI and tests live under
+`sw/libaurora/` and `tests/driver/`.  The ring/command-processor ABI in
+[`04-driver-api.md`](04-driver-api.md) remains the target for the PCIe/ioctl
+backend; this document describes what exists today and how it maps forward.
+
+## 1. What is implemented
+
+| Piece | Path | Purpose |
+|---|---|---|
+| Public C API | `sw/libaurora/include/aurora.h` | Device/BO/launch/raster/script API |
+| Core | `sw/libaurora/src/aurora.c` | Device lifecycle, 256 MiB memory, BO allocator, bounds checks, launch/raster script construction, script validation, errors |
+| Simulator backend | `sw/libaurora/src/backend_sim.c` | Runs `aurora_sim --image … --script … --save …` once per submission and reloads `device.bin` |
+| Mock backend | `sw/libaurora/src/backend_mock.c` | Pure C in-memory model for unit tests (no simulator) |
+| CLI | `sw/libaurora/src/aurora_run.c` | `info`, `vecadd`, `triangle`, raw image+script mode, dumps |
+| Embedded kernel | `sw/libaurora/src/embedded_kernels.h` | Pre-assembled `vecadd` from `tests/programs/vecadd.s` |
+| Build | `sw/libaurora/Makefile` | `make`, `make test`, `make test-unit`, `make test-integration` |
+| Unit tests | `tests/driver/test_libaurora.c` | 212 checks over the mock API |
+| Integration test | `tests/driver/test_vecadd.c` | Runs vecadd on the simulator; exits 77 when unavailable |
+
+ABI version: `AURORA_ABI_VERSION == 1`.  The device-memory size is
+`AURORA_DEVICE_MEMORY_BYTES == 256 MiB`, matching `sim/main.cpp` and the RTL
+bring-up memory.
+
+## 2. Layering
+
+```
+application / future Vulkan ICD
+        │  aurora.h (C11, no dependencies)
+        ▼
+aurora_device  ──  flat 256 MiB device memory + BO allocator + script builder
+        │
+        ▼  struct aurora_backend_ops { open, close, run_script }
+   ┌────┴───────────────────────────────┐
+   ▼                                    ▼
+verilator-sim backend               mock backend
+one aurora_sim process per          pure C, no subprocess,
+submission; image.bin ↔              same memory model and
+device.bin state sharing             script grammar
+```
+
+Every public call clears the thread-local error, validates all arguments and
+lengths, and returns `0` or a negative `enum aurora_error`.  Out-parameters are
+only written on success.  There is no silent truncation: any address/length
+that leaves the 256 MiB window, a BO, or the 16-bit MMIO window is rejected.
+
+### Memory layout used by the library
+
+| Range | Use |
+|---|---|
+| `0x0000_0000` | code (assembler default text base) |
+| `0x0000_1000` | data (assembler default data base) |
+| `0x0000_2000` | sample result area |
+| `0x0200_0000` | default framebuffer (`aurora_run triangle`) |
+| `0x0400_0000–0x0FFF_FFFF` | BO heap (`AURORA_HEAP_BASE`, first-fit free list, 4 KiB aligned) |
+
+BOs are page-rounded internally but `aurora_bo_size()` reports the requested
+size, and `aurora_bo_read/write` bounds-check against the requested size.  A
+freed BO's page-rounded range is returned to the free list and coalesced with
+adjacent free ranges.  Device-only BOs are mappable in the simulation backends
+(the whole memory image is host-shared); the future PCIe backend will reject
+`aurora_bo_map()` for them per `04-driver-api.md`.
+
+## 3. Simulator backend protocol
+
+### 3.1 Hand-off files
+
+Each `aurora_device` owns a working directory (created with `mkdtemp` when the
+caller passes `NULL`).  One submission is one simulator process:
+
+| File | Written by | Meaning |
+|---|---|---|
+| `<workdir>/image.bin` | driver | flat little-endian device image, byte 0 at device address 0; length is the current flush extent |
+| `<workdir>/script.sim` | driver | script for this submission |
+| `<workdir>/device.bin` | simulator (`--save`) | **full 256 MiB** updated device memory image |
+| `<workdir>/sim.log` | driver (redirected stdout/stderr) | simulator diagnostics; queried by the driver for errors/version |
+
+Invocation (paths are passed as separate argv entries, never through a shell):
+
+```
+aurora_sim --image <workdir>/image.bin \
+           --script <workdir>/script.sim \
+           --save   <workdir>/device.bin \
+           [--max-cycles <n>]          # only if AURORA_SIM_MAX_CYCLES is set
+```
+
+The driver writes `image.bin` from its in-memory 256 MiB image up to
+`max(host_written_extent, highest_nonzero_after_last_load)`.  After a successful
+run it requires `stat(device.bin).st_size == 268435456`; a short or missing save
+is `AURORA_ERR_PROTO`.  It then reads the full file into the driver image and
+rescans backwards for the highest non-zero byte to trim the next flush extent.
+This is what makes successive `aurora_launch()` calls share device memory.
+
+### 3.2 Script grammar
+
+One command per line; blank lines are ignored; `#` starts a comment (the
+simulator strips from the first `#`; the driver strips `#` only at start of
+line or after whitespace, and rejects `#` inside `D`/`P` paths to avoid silent
+truncation).  Numbers are parsed with base 0 and the driver always emits a `0x`
+prefix, so both base-16 and base-0 parsers agree.
+
+```
+W  <mmio addr> <u32 data>                        host MMIO write (16-bit window)
+S  <addr> <u32 data>                             device memory poke, little-endian u32
+L  <code> <grid> <block> <const> <entry>         launch kernel and wait for completion
+LF <code> <block> <const> <entry> <count_mmio>   grid=ceil(count/32), launch and wait
+R  <vbase> <tris> <fbase> <countaddr> <w> <h>    raster start and wait
+D  <addr> <size> <path>                          dump device memory
+P  <addr> <width> <height> <path>                dump PPM
+C  <cycles>                                      idle
+G                                                print backend debug registers
+```
+
+The driver's validator enforces the field counts, numeric ranges, alignment
+(code 8 B, const 4 B, entry 8 B, MMIO/count register 4 B), `block` in
+`1..1024`, grid >= 1, and that all memory spans stay inside the device.  It
+also enforces the current single-outstanding-submission model: a raw script may
+contain several commands, but `aurora_launch()` emits exactly one `L`,
+`aurora_raster_start()` exactly one `R`, and `aurora_launch_count()` exactly one
+`LF`.
+
+Examples generated by the library:
+
+```
+L 0x0 0x1 0x20 0x0 0x0
+LF 0x0 0x20 0x0 0x0 0x40
+R 0x1000 0x1 0x2000000 0x3000 0x100 0x100
+```
+
+### 3.3 Exit codes and failure mapping
+
+| Simulator result | Driver result |
+|---|---|
+| exit 0, full 256 MiB `device.bin` | success, image reloaded |
+| exit 0, missing/short `device.bin` | `AURORA_ERR_PROTO` |
+| exit 3 (script fault/timeout) | `AURORA_ERR_IO` with the log tail in `aurora_last_error_string()` |
+| exit 2, **no** `L`/`LF`/`R` executed (or every LF skipped with count=0), no FAULT/TIMEOUT in the log | success (a no-op script never sets `STATUS.done`, so the simulator exits 2 for it) |
+| exit 2 with a launch/raster or a FAULT/TIMEOUT | `AURORA_ERR_IO` |
+| exit 127 (exec failed) | `AURORA_ERR_NOENT`/`AURORA_ERR_IO` |
+| log contains `unknown arg` | `AURORA_ERR_NOSYS` (simulator predates `--script`/`--save`) |
+| log contains `unknown command` | `AURORA_ERR_PROTO` (script grammar mismatch) |
+| child killed by signal, or wall-clock timeout | `AURORA_ERR_IO` / `AURORA_ERR_TIMEDOUT` |
+
+The child's stdout/stderr go to `sim.log`; the last 64 KiB is read after the
+run and the last ~640 characters are included in the error string on failure.
+
+### 3.4 State-sharing caveat: MMIO is not persistent
+
+Only device memory is saved to `device.bin`.  Host MMIO register state
+(SCRATCH, GRID, BLOCK, FENCE_ACK, …) is re-initialised in each simulator
+process.  Therefore:
+
+* `S` pokes and kernel writes persist across submissions; `W` writes do not.
+* `LF` reads `<count_mmio>` in the **same** simulator process.  To use it from
+  the host, submit a script that sets the register first, e.g.
+  `W 0x40 0x21\nLF 0x0 0x20 0x0 0x0 0x40\n`, or let hardware (rasterizer/CP)
+  write the register in the same run.  A standalone `aurora_launch_count()`
+  after a previous run is only meaningful when the count register is written
+  by hardware during that run.
+
+### 3.5 Environment variables
+
+| Variable | Effect |
+|---|---|
+| `AURORA_BACKEND=mock` | Force the mock backend even when a simulator path is given |
+| `AURORA_SIM_TIMEOUT_MS` | Wall-clock timeout for one simulator process (default 300000) |
+| `AURORA_SIM_MAX_CYCLES` | Pass `--max-cycles N` to the simulator (useful to bound `R` probes) |
+| `AURORA_SIM_VERBOSE=1` | Echo the simulator log to stderr after each run |
+| `AURORA_TEST_WORKDIR` | Integration test: use this workdir instead of a temp dir |
+| `AURORA_TEST_RASTER=1` | Integration test: probe the `R` command (default: skipped) |
+| `AURORA_ENABLE_RASTER=1` | `aurora_run triangle`: allow `R` (also `--raster`) |
+
+## 4. Launch / raster flows
+
+`aurora_launch(dev, code, grid, block, const, entry)`:
+
+1. Validate `grid >= 1`, `1 <= block <= 1024`, code/const inside the 256 MiB
+   image, code 8-byte aligned, entry 8-byte aligned, const 4-byte aligned.
+2. Emit `L` and run the backend synchronously (the simulator polls `STATUS.done`
+   itself).
+3. Record the parameters; `aurora_get_last_launch()` exposes them.
+
+`aurora_launch_count(dev, code, block, const, entry, count_mmio)` emits `LF`;
+the simulator reads the count register itself and derives
+`grid = ceil(count / 32)`.  The host does **not** write that register (per the
+backend contract).  `aurora_get_last_launch().grid` is `0` for an `LF` launch
+because the grid is derived on-device.
+
+`aurora_raster_start(dev, vbase, tris, fbase, count_addr, w, h)` validates the
+framebuffer span (`w*h*4 <= 256 MiB - fbase`), the 4-byte-aligned count address,
+and the vertex base, then emits `R`.  `aurora_get_frag_count()` reads a
+little-endian u32 from the device-memory address passed as `count_addr`.  (The
+current RTL has no rasterizer; see §7.)
+
+`aurora_fence()` and `aurora_wait()` are satisfied immediately because every
+current backend submission is synchronous.  The fence sequence is maintained
+host-side for the future timeline/IRQ backend.
+
+## 5. Threading model
+
+* `aurora_device` is **not internally locked**.  Use one device per thread, and
+  serialize calls on a device and on each BO.  The simulator backend also owns
+  a fixed set of hand-off filenames, so two devices must not share a workdir.
+* `aurora_last_error()` and `aurora_last_error_string()` are `_Thread_local`;
+  an error in one thread cannot overwrite another thread's error.
+* BO `map`/`unmap` are caller-serialized; each map must be paired with exactly
+  one unmap, and a mapped BO cannot be freed (`AURORA_ERR_BUSY`).
+* The future ioctl backend can relax this to per-object locks, but the C API
+  makes no promise beyond the above.
+
+## 6. Error codes
+
+All errors are negative errno-style enum values in `aurora.h`:
+
+| Value | Name | Typical cause |
+|---|---|---|
+| 0 | `AURORA_OK` | success |
+| -1 | `AURORA_ERR_PERM` | permission |
+| -2 | `AURORA_ERR_NOENT` | simulator/image/script not found |
+| -5 | `AURORA_ERR_IO` | simulator fault/timeout, file I/O |
+| -12 | `AURORA_ERR_NOMEM` | device heap or host allocation exhausted |
+| -14 | `AURORA_ERR_FAULT` | address/length outside device or BO |
+| -16 | `AURORA_ERR_BUSY` | BO still mapped |
+| -19 | `AURORA_ERR_NODEV` | backend unavailable |
+| -22 | `AURORA_ERR_INVAL` | bad argument, malformed script, bad alignment |
+| -34 | `AURORA_ERR_RANGE` | value outside the representable/device range |
+| -38 | `AURORA_ERR_NOSYS` | backend does not implement the operation |
+| -71 | `AURORA_ERR_PROTO` | missing/short `device.bin`, script grammar mismatch |
+| -110 | `AURORA_ERR_TIMEDOUT` | wait or simulator process timeout |
+
+## 7. Contract clarifications and known deviations
+
+These are the places where this implementation pins down or works around the
+written contract:
+
+1. **`LF` does not write the count register.**  Per the lead's correction, the
+   driver never emits `W <count_mmio> <count>`; the simulator reads the
+   register itself.  The host cannot know the count.  Because MMIO does not
+   persist across simulator processes, LF is only useful in a script that sets
+   the register earlier in the same run (or when hardware writes it).
+2. **`--save` must be a full 256 MiB image.**  The backend rejects a short file
+   with `AURORA_ERR_PROTO` rather than guessing a partial-dump format.
+3. **No-op scripts exit 2 from the simulator.**  A script containing only
+   `W/S/D/P/C/G` never sets `STATUS.done`, so `sim/main.cpp` exits 2.  The
+   backend treats that as success when no launch/raster ran and the log has no
+   FAULT/TIMEOUT.  Scripts with a launch/raster still require `STATUS.done`.
+4. **Grid/block are 1-D scalars** (`L code grid block const entry`), matching
+   the current MMIO launch registers.  `docs/04-driver-api.md` describes 3-D
+   `grid[3]`/`block[3]` for the future dispatch descriptor; the driver API can
+   grow a 3-D entry point without changing the backend grammar.
+5. **`R`'s `<countaddr>`** is used as a device-memory address by
+   `aurora_get_frag_count()`.  The simulator's script contract has no generic
+   MMIO-read command; if the rasterizer only exposes the fragment count in an
+   MMIO register, a read-back path must be added.  This is an open contract
+   question (see the lead checkpoint).
+6. **The current RTL has no rasterizer.**  `aurora_run triangle` therefore
+   requires `--raster` / `AURORA_ENABLE_RASTER=1`; without it the command exits
+   77 with a clear message instead of polling `0x9c` for 20 M cycles.  The
+   integration test's raster probe is similarly opt-in (`AURORA_TEST_RASTER=1`)
+   and sets `AURORA_SIM_MAX_CYCLES=50000`.
+7. **RTL second-indexed-load deviation (not a driver bug).**  With the canonical
+   `vecadd.s` and `A[i]=100+i`, `B[i]=200+i`, the emulator produces
+   `C[i]=300+2i` but the current RTL produces `C[i]=300+i` (the second `LDG`
+   appears to read element 0 for every lane).  A single-load kernel from
+   `0x1080` stores only lane 31's value, and constant-A + indexed-B gives a
+   constant result, so dependent-address forwarding after `IADD` is suspect.
+   This is reported to the lead for the RTL owners; the integration test prints
+   a non-fatal `NOTE:` and validates driver state-sharing with a constant B.
+8. **`#` in `D`/`P` paths is rejected.**  The simulator truncates a line at the
+   first `#`, so allowing it in a path would silently change the target file.
+9. **`aurora_submit()` is a debug/raw escape hatch.**  It executes arbitrary
+   `D`/`P` file writes and MMIO writes with the caller's privileges; it is not
+   intended for untrusted input.
+
+## 8. Future PCIe / ioctl backend mapping
+
+The public API is deliberately backend-agnostic.  A `linux` backend replaces
+`backend_sim.c` with an ioctl-based implementation behind the same
+`struct aurora_backend_ops` (or a richer vtable with asynchronous submit):
+
+| Current simulation mechanism | Target PCIe/ioctl mechanism |
+|---|---|
+| `aurora_device_open(path, workdir)` | `open("/dev/aurora")`; `AURORA_IOCTL_VERSION`/`AURORA_IOCTL_INFO`; workdir unused |
+| `calloc` 256 MiB image | mmap BAR/aperature or DMA-backed BOs; `aurora_mem_*` becomes copy ioctls or host mappings |
+| BO bump/free-list in one image | GEM-like handles: `AURORA_IOCTL_BO_ALLOC/FREE/MMAP`; GPU addresses from the device MMU |
+| `aurora_kernel_load` memcpy | `AURORA_IOCTL_BO_WRITE` / DMA upload into a code BO |
+| `aurora_launch` writes script `L` | build `AuroraCmd{DISPATCH}` + `aurora_dispatch_desc` in a BO, write `RING_TAIL`, wait for `FENCE_ACK`/MSI |
+| `aurora_raster_start` writes `R` | `AuroraCmd{DRAW}` + draw descriptor |
+| `aurora_fence`/`aurora_wait` | timeline fence object; `WAIT`/IRQ; timeout in ms converted to ns |
+| `aurora_submit` raw script | debug-only ioctl (`AURORA_IOCTL_SUBMIT_SCRIPT`), compiled out in production |
+| simulator exit code → error | ioctl errno + `IRQ_STATUS`/fault-code mapping to `-EIO`/`-EFAULT`/… |
+
+The script grammar is a bring-up transport only.  The C API calls
+(`aurora_bo_*`, `aurora_kernel_load`, `aurora_launch`, `aurora_raster_*`,
+`aurora_fence`, `aurora_wait`) are the stable surface that the Vulkan ICD will
+use; none of them exposes a script.
+
+## 9. Build, test and run
+
+From `sw/libaurora/`:
+
+```sh
+make                       # libaurora.a + aurora_run
+make test-unit             # mock-only unit tests (no simulator)
+make test-integration SIM=/path/to/aurora_sim
+                           # vecadd against the simulator; exit 77 if absent
+make test SIM=/path/to/aurora_sim
+                           # both; reports a skip when the simulator is absent
+```
+
+The compiler flags are `-std=c11 -Wall -Wextra -Werror -pedantic` (plus
+`-O2 -g`).  `make` in a checkout without `build/obj_dir/aurora_sim` still builds
+everything; `make test` prints the integration skip and succeeds.
+
+Current results (this worktree):
+
+```
+$ make test-unit
+test_libaurora: PASS (212 checks)
+
+$ make test SIM=/home/aq/ws/gpu/build/obj_dir/aurora_sim
+test_libaurora: PASS (212 checks)
+test_vecadd: first launch PASS (C[0..7] = 0 1 2 3 4 5 6 7)
+test_vecadd: second launch PASS (state persisted)
+test_vecadd: raw script S/pass-through PASS
+test_vecadd: LF (count-driven launch) PASS
+test_vecadd: NOTE: RTL second indexed load deviation: C[0]=300, C[1]=301;
+              emulator expects 300, 302 (driver hand-off is correct; RTL follow-up)
+test_vecadd: raster subtest SKIP: current RTL has no rasterizer
+test_vecadd: PASS (109 checks)
+```
+
+Without the simulator (`build/obj_dir/aurora_sim` absent in this worktree):
+
+```
+test_libaurora: PASS (212 checks)
+test_vecadd: SKIP: simulator not found at '.../build/obj_dir/aurora_sim'
+integration test skipped (simulator missing or backend contract not implemented yet)
+```
+
+### CLI examples
+
+```sh
+# Device/backend information (falls back to the mock if no simulator is found)
+./build/aurora_run info
+
+# Self-contained vecadd (embedded kernel, two launches prove state sharing)
+./build/aurora_run --sim /path/to/aurora_sim vecadd --repeat 2
+
+# Raw simulator script against an image; dump 32 bytes of results
+./build/aurora_run --sim /path/to/aurora_sim \
+    --image build/vecadd.img --script my.sim --dump 0x2000:0x20:out.bin
+
+# Rasterizer plumbing (requires a rasterizer; otherwise exits 77)
+./build/aurora_run --sim /path/to/aurora_sim --raster triangle
+```
+
+`aurora_run` returns 0 on success, 1 on a driver/backend error, 2 on a usage
+error, and 77 when the simulator or requested hardware feature is unavailable.
