@@ -1,0 +1,337 @@
+package aurora
+
+import chisel3._
+import chisel3.util._
+
+/** Round-robin arbiter for N single-outstanding memory masters. */
+class MemArbiter(c: AuroraConfig, n: Int) extends Module {
+  val io = IO(new Bundle {
+    val in = Vec(n, Flipped(new AuroraMemPort(c)))
+    val out = new AuroraMemPort(c)
+  })
+
+  val busy = RegInit(false.B)
+  val respValid = RegInit(false.B)
+  val owner = RegInit(0.U(log2Ceil(n).W))
+  val respReg = Reg(new AuroraMemResp(c))
+  val rr = RegInit(0.U(log2Ceil(n).W))
+
+  // Rotated priority selection.
+  val reqs = VecInit(io.in.map(_.req.valid))
+  val sel = Wire(UInt(log2Ceil(n).W))
+  sel := rr
+  for (i <- 0 until n) {
+    val idx = (rr + i.U) % n.U
+    when(reqs(idx)) { sel := idx }
+  }
+
+  io.out.req.valid := !busy && !respValid && io.in(sel).req.valid
+  io.out.req.bits := io.in(sel).req.bits
+  for (i <- 0 until n) {
+    io.in(i).req.ready := (!busy && !respValid && sel === i.U) && io.out.req.ready
+    io.in(i).resp.valid := respValid && owner === i.U
+    io.in(i).resp.bits := respReg
+  }
+  io.out.resp.ready := !respValid || !io.in(owner).resp.ready
+
+  when(io.out.req.fire) {
+    busy := true.B
+    owner := sel
+    rr := Mux(sel === (n - 1).U, 0.U, sel + 1.U)
+  }
+  when(io.out.resp.fire) {
+    busy := false.B
+    respValid := true.B
+    respReg := io.out.resp.bits
+  }
+  when(respValid && io.in(owner).resp.ready) {
+    respValid := false.B
+  }
+}
+
+/** Shared L2: direct-mapped, write-back on fill, write-through on stores. */
+class L2(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val in = Flipped(new AuroraMemPort(c))
+    val mem = new AuroraMemPort(c)
+  })
+
+  val lineBytes = c.dataBits / 8
+  val words = lineBytes / 4
+  val lines = c.l2Bytes / lineBytes
+  val idxBits = log2Ceil(lines)
+  val tagBits = c.addrBits - log2Ceil(lineBytes) - idxBits
+
+  val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
+  val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
+  val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
+  val raddr = Reg(UInt(idxBits.W))
+  val rdata = data.read(raddr)
+
+  val sIdle :: sReadHit :: sFill :: sWrite :: sWriteResp :: sResp :: Nil = Enum(6)
+  val state = RegInit(sIdle)
+  val reqReg = Reg(new AuroraMemReq(c))
+  val respData = Reg(UInt(c.dataBits.W))
+  val hitReg = Reg(Bool())
+  val wordIdx = reqReg.addr(log2Ceil(lineBytes) - 1, 2)
+  val lineIdx = reqReg.addr(log2Ceil(lineBytes) + idxBits - 1, log2Ceil(lineBytes))
+  val tag = reqReg.addr(c.addrBits - 1, log2Ceil(lineBytes) + idxBits)
+  val aligned = Cat(reqReg.addr(c.addrBits - 1, log2Ceil(lineBytes)), 0.U(log2Ceil(lineBytes).W))
+
+  io.in.req.ready := state === sIdle
+  io.mem.req.valid := (state === sFill || state === sWrite)
+  io.mem.req.bits.write := state === sWrite
+  io.mem.req.bits.addr := Mux(state === sFill, aligned, reqReg.addr)
+  io.mem.req.bits.data := reqReg.data
+  io.mem.req.bits.strb := reqReg.strb
+  io.mem.req.bits.id := reqReg.id
+  io.in.resp.valid := state === sResp
+  io.in.resp.bits.data := respData
+  io.in.resp.bits.id := reqReg.id
+  io.mem.resp.ready := state === sFill || state === sWrite
+
+  val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+
+  switch(state) {
+    is(sIdle) {
+      when(io.in.req.valid) {
+        reqReg := io.in.req.bits
+        val idx = io.in.req.bits.addr(log2Ceil(lineBytes) + idxBits - 1, log2Ceil(lineBytes))
+        val tg = io.in.req.bits.addr(c.addrBits - 1, log2Ceil(lineBytes) + idxBits)
+        val isHit = valid(idx) && tags(idx) === tg
+        hitReg := isHit
+        when(io.in.req.bits.write) {
+          when(isHit) { valid(idx) := false.B }
+          state := sWrite
+        }.otherwise {
+          when(isHit) {
+            raddr := idx
+            state := sReadHit
+          }.otherwise {
+            state := sFill
+          }
+        }
+      }
+    }
+    is(sReadHit) {
+      respData := rdata.asUInt
+      state := sResp
+    }
+    is(sFill) {
+      when(io.mem.resp.valid) {
+        data.write(lineIdx, fillWords)
+        tags(lineIdx) := tag
+        valid(lineIdx) := true.B
+        respData := io.mem.resp.bits.data
+        state := sResp
+      }
+    }
+    is(sWrite) {
+      when(io.mem.resp.valid) { state := sResp }
+    }
+    is(sResp) {
+      when(io.in.resp.ready) { state := sIdle }
+    }
+  }
+
+}
+
+/** Per-CU L1 data cache: direct-mapped, 64-byte lines, write-through. */
+class L1D(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val req = Flipped(Decoupled(new L1Req(c)))
+    val resp = Decoupled(new L1Resp(c))
+    val mem = new AuroraMemPort(c)
+  })
+
+  val lineBytes = c.dataBits / 8
+  val words = lineBytes / 4
+  val lines = c.l1Bytes / lineBytes
+  val idxBits = log2Ceil(lines)
+  val offBits = log2Ceil(lineBytes)
+  val tagBits = c.addrBits - offBits - idxBits
+
+  val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
+  val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
+  val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
+  val raddr = Reg(UInt(idxBits.W))
+  val rdata = data.read(raddr)
+
+  val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sResp :: Nil = Enum(6)
+  val state = RegInit(sIdle)
+  val reqReg = Reg(new L1Req(c))
+  val respData = Reg(UInt(32.W))
+
+  val wordIdx = reqReg.addr(offBits - 1, 2)
+  val lineIdx = reqReg.addr(offBits + idxBits - 1, offBits)
+  val tag = reqReg.addr(c.addrBits - 1, offBits + idxBits)
+
+  io.req.ready := state === sIdle
+  io.resp.valid := state === sResp
+  io.resp.bits.data := respData
+
+  io.mem.req.valid := state === sMissFill || state === sWriteMem
+  io.mem.req.bits.write := state === sWriteMem
+  io.mem.req.bits.addr := Mux(state === sMissFill, Cat(reqReg.addr(c.addrBits - 1, offBits), 0.U(offBits.W)), reqReg.addr)
+  io.mem.req.bits.data := reqReg.data
+  io.mem.req.bits.strb := reqReg.strb
+  io.mem.req.bits.id := 0.U
+  io.mem.resp.ready := state === sMissFill || state === sWriteMem
+
+  val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+
+  val idx = io.req.bits.addr(offBits + idxBits - 1, offBits)
+  val tg = io.req.bits.addr(c.addrBits - 1, offBits + idxBits)
+  val isHit = valid(idx) && tags(idx) === tg
+
+  switch(state) {
+    is(sIdle) {
+      when(io.req.valid) {
+        reqReg := io.req.bits
+        when(io.req.bits.write) {
+          when(isHit) {
+            when(valid(idx)) { valid(idx) := false.B }
+            state := sWriteHit
+          }.otherwise {
+            state := sWriteMem
+          }
+        }.otherwise {
+          when(isHit) {
+            raddr := idx
+            state := sHitRead
+          }.otherwise {
+            state := sMissFill
+          }
+        }
+      }
+    }
+    is(sHitRead) {
+      respData := rdata(wordIdx)
+      state := sResp
+    }
+    is(sMissFill) {
+      when(io.mem.resp.valid) {
+        data.write(lineIdx, fillWords)
+        tags(lineIdx) := tag
+        valid(lineIdx) := true.B
+        respData := fillWords(wordIdx)
+        state := sResp
+      }
+    }
+    is(sWriteHit) {
+      // Invalidate rather than patch: write-through keeps memory authoritative.
+      state := sWriteMem
+    }
+    is(sWriteMem) {
+      when(io.mem.resp.valid) { state := sResp }
+    }
+    is(sResp) {
+      when(io.resp.ready) { state := sIdle }
+    }
+  }
+
+}
+
+/** Per-CU instruction cache, 8 KiB, 64-byte lines, two instructions per fetch. */
+class L1I(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val req = Flipped(Decoupled(new ICacheReq(c)))
+    val resp = Decoupled(new ICacheResp)
+    val mem = new AuroraMemPort(c)
+  })
+
+  val lineBytes = 64
+  val words = lineBytes / 4
+  val lines = 128
+  val idxBits = log2Ceil(lines)
+  val offBits = 6
+  val tagBits = c.addrBits - offBits - idxBits
+
+  val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
+  val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
+  val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
+  val raddr = Reg(UInt(idxBits.W))
+  val rdata = data.read(raddr)
+
+  val sIdle :: sHit :: sMiss :: sResp :: Nil = Enum(4)
+  val state = RegInit(sIdle)
+  val reqReg = Reg(new ICacheReq(c))
+  val instReg = Reg(UInt(64.W))
+  val lineIdx = reqReg.pc(offBits + idxBits - 1, offBits)
+  val pairIdx = reqReg.pc(offBits - 1, 3)
+  val tag = Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits + idxBits))
+
+  io.req.ready := state === sIdle
+  io.resp.valid := state === sResp
+  io.resp.bits.inst := instReg
+  io.resp.bits.fault := false.B
+
+  io.mem.req.valid := state === sMiss
+  io.mem.req.bits.write := false.B
+  io.mem.req.bits.addr := Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits), 0.U(offBits.W))
+  io.mem.req.bits.data := 0.U
+  io.mem.req.bits.strb := 0.U
+  io.mem.req.bits.id := 0.U
+  io.mem.resp.ready := state === sMiss
+
+  val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+
+  switch(state) {
+    is(sIdle) {
+      when(io.req.valid) {
+        reqReg := io.req.bits
+        when(valid(lineIdx) && tags(lineIdx) === tag) {
+          raddr := lineIdx
+          state := sHit
+        }.otherwise {
+          state := sMiss
+        }
+      }
+    }
+    is(sHit) {
+      instReg := Cat(rdata((pairIdx << 1) | 1.U), rdata(pairIdx << 1))
+      state := sResp
+    }
+    is(sMiss) {
+      when(io.mem.resp.valid) {
+        data.write(lineIdx, fillWords)
+        tags(lineIdx) := tag
+        valid(lineIdx) := true.B
+        instReg := Cat(fillWords((pairIdx << 1) | 1.U), fillWords(pairIdx << 1))
+        state := sResp
+      }
+    }
+    is(sResp) {
+      when(io.resp.ready) { state := sIdle }
+    }
+  }
+
+}
+
+/** 32 KiB banked shared memory. Accesses are single-cycle, one per cycle. */
+class SharedMem(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val req = Flipped(Decoupled(new SmemReq(c)))
+    val resp = Decoupled(new SmemResp)
+  })
+
+  val words = c.smemBytes / 4
+  val mem = SyncReadMem(words, UInt(32.W))
+  val pend = RegInit(false.B)
+  val rdata = Reg(UInt(32.W))
+
+  io.req.ready := !pend
+  io.resp.valid := pend
+  io.resp.bits.data := rdata
+
+  when(io.req.fire) {
+    pend := true.B
+    when(io.req.bits.write) {
+      mem.write(io.req.bits.addr >> 2, io.req.bits.data)
+      rdata := 0.U
+    }.otherwise {
+      rdata := mem.read(io.req.bits.addr >> 2)
+    }
+  }
+  when(pend && io.resp.ready) { pend := false.B }
+}

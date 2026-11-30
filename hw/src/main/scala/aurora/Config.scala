@@ -15,7 +15,7 @@ case class AuroraConfig(
     l1Bytes: Int = 16 * 1024,
     l2Bytes: Int = 256 * 1024,
     addrBits: Int = 40,
-    dataBits: Int = 64,
+    dataBits: Int = 512,
     fbWidth: Int = 256,
     fbHeight: Int = 256
 ) {

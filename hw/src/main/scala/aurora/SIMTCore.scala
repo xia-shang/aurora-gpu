@@ -1,0 +1,515 @@
+package aurora
+
+import chisel3._
+import chisel3.util._
+
+/** A 32-lane SIMT core: round-robin warp scheduling, in-order per-warp execution. */
+class SIMTCore(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val launch = Flipped(Decoupled(new KernelLaunch(c)))
+    val done = Output(Bool())
+    val fault = Output(Bool())
+    val faultCode = Output(UInt(8.W))
+
+    val ireq = Decoupled(new ICacheReq(c))
+    val iresp = Flipped(Decoupled(new ICacheResp))
+    val dreq = Decoupled(new L1Req(c))
+    val dresp = Flipped(Decoupled(new L1Resp(c)))
+    val sreq = Decoupled(new SmemReq(c))
+    val sresp = Flipped(Decoupled(new SmemResp))
+
+    val clockCount = Input(UInt(64.W))
+  })
+
+  val W = c.warpsPerCU
+  val L = c.lanes
+  val allOnes = ((BigInt(1) << L) - 1).U(L.W)
+
+  // Architectural state ------------------------------------------------------
+  val regs = RegInit(VecInit(Seq.fill(W)(
+    VecInit(Seq.fill(L)(VecInit(Seq.fill(32)(0.U(32.W)))))
+  )))
+  val uregs = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(16)(0.U(32.W))))))
+  val preds = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(allOnes)))))
+  val pc = RegInit(VecInit(Seq.fill(W)(0.U(32.W))))
+  val active = RegInit(VecInit(Seq.fill(W)(0.U(L.W))))
+  val barWait = RegInit(VecInit(Seq.fill(W)(false.B)))
+
+  val launchReg = Reg(new KernelLaunch(c))
+  val started = RegInit(false.B)
+  val doneReg = RegInit(false.B)
+  val faultReg = RegInit(false.B)
+  val faultCodeReg = RegInit(0.U(8.W))
+
+  val instReg = Reg(UInt(64.W))
+  val curWarp = Reg(UInt(log2Ceil(W).W))
+  val rr = RegInit(0.U(log2Ceil(W).W))
+
+  val sIdle :: sFetch :: sExec :: sMem :: Nil = Enum(4)
+  val state = RegInit(sIdle)
+
+  // Launch -------------------------------------------------------------------
+  io.launch.ready := !started || (state === sIdle && doneReg)
+  when(io.launch.fire) {
+    launchReg := io.launch.bits
+    started := true.B
+    doneReg := false.B
+    faultReg := false.B
+    faultCodeReg := 0.U
+    state := sIdle
+    for (w <- 0 until W) {
+      pc(w) := io.launch.bits.codeAddr + io.launch.bits.entryPc
+      barWait(w) := false.B
+      val base = w * L
+      val mask = VecInit((0 until L).map(l => (base + l).U < io.launch.bits.blockDim)).asUInt
+      active(w) := mask
+      for (p <- 0 until 8) { preds(w)(p) := allOnes }
+      for (l <- 0 until L) {
+        for (r <- 0 until 32) { regs(w)(l)(r) := 0.U }
+      }
+      for (u <- 0 until 16) { uregs(w)(u) := 0.U }
+    }
+  }
+
+  val allZero = VecInit((0 until W).map(w => active(w) === 0.U)).asUInt.andR
+  when(started && !doneReg && allZero && !io.launch.fire) { doneReg := true.B }
+  io.done := doneReg
+  io.fault := faultReg
+  io.faultCode := faultCodeReg
+
+  // Warp selection -----------------------------------------------------------
+  val ready = VecInit((0 until W).map { w =>
+    state === sIdle && started && !doneReg && active(w) =/= 0.U && !barWait(w)
+  })
+  val rrVec = VecInit((0 until W).map(i => ready((rr + i.U) % W.U))).asUInt
+  val chosen = (rr + PriorityEncoder(rrVec)) % W.U
+  val anyReady = rrVec.orR
+
+  io.ireq.valid := state === sIdle && anyReady
+  io.ireq.bits.pc := pc(chosen)
+
+  when(state === sIdle && anyReady && io.ireq.ready) {
+    curWarp := chosen
+    rr := Mux(chosen === (W - 1).U, 0.U, chosen + 1.U)
+    state := sFetch
+  }
+
+  // Fetch --------------------------------------------------------------------
+  io.iresp.ready := state === sFetch
+  when(state === sFetch && io.iresp.valid) {
+    instReg := io.iresp.bits.inst
+    state := sExec
+  }
+
+  // Decode -------------------------------------------------------------------
+  val d = Wire(new DecodedInst)
+  d.decode(instReg)
+  val w = curWarp
+  val activeMask = active(w)
+  val predMask = preds(w)(d.pred)
+  val predVal = Mux(d.predInv, ~predMask, predMask)
+  val execMask = Mux(d.predEn, predVal, allOnes) & activeMask
+  val imm32 = d.imm.pad(32).asUInt
+
+  def srcVal(addr: UInt, uni: Bool, lane: Int): UInt =
+    Mux(uni, uregs(w)(addr(3, 0)), Mux(addr === 0.U, 0.U(32.W), regs(w)(lane.U)(addr)))
+
+  val aVal = Wire(Vec(L, UInt(32.W)))
+  val bVal = Wire(Vec(L, UInt(32.W)))
+  val cVal = Wire(Vec(L, UInt(32.W)))
+  for (l <- 0 until L) {
+    aVal(l) := srcVal(d.ra, d.raUni, l)
+    bVal(l) := Mux(d.immForm, imm32, srcVal(d.rb, d.rbUni, l))
+    cVal(l) := srcVal(d.rc, false.B, l)
+  }
+
+  // Execution units ----------------------------------------------------------
+  val alu = Seq.fill(L)(Module(new ALU))
+  val fpu = Seq.fill(L)(Module(new FPU))
+  val aluY = Wire(Vec(L, UInt(32.W)))
+  val aluCmp = Wire(Vec(L, Bool()))
+  val fpY = Wire(Vec(L, UInt(32.W)))
+  val fpCmp = Wire(Vec(L, Bool()))
+  val fpUnsupported = Wire(Vec(L, Bool()))
+  for (l <- 0 until L) {
+    alu(l).io.op := d.opBase
+    alu(l).io.typ := d.typ
+    alu(l).io.a := aVal(l)
+    alu(l).io.b := bVal(l)
+    alu(l).io.c := cVal(l)
+    alu(l).io.lut := d.imm.asUInt(7, 0)
+    aluY(l) := alu(l).io.y
+    aluCmp(l) := alu(l).io.cmp
+
+    fpu(l).io.op := d.opBase
+    fpu(l).io.typ := d.typ
+    fpu(l).io.a := aVal(l)
+    fpu(l).io.b := bVal(l)
+    fpu(l).io.c := cVal(l)
+    fpu(l).io.pred := predMask(l)
+    fpu(l).io.absA := d.absA
+    fpu(l).io.absB := d.absB
+    fpu(l).io.negA := d.negA
+    fpu(l).io.negB := d.negB
+    fpu(l).io.sat := d.sat
+    fpY(l) := fpu(l).io.y
+    fpCmp(l) := fpu(l).io.cmp
+    fpUnsupported(l) := fpu(l).io.unsupported
+  }
+
+  // Warp ops -----------------------------------------------------------------
+  val ballot = activeMask & predMask
+  val voteAll = ((activeMask & ~predMask) === 0.U)
+  val voteAny = (activeMask & predMask).orR
+
+  val shflVal = Wire(Vec(L, UInt(32.W)))
+  for (l <- 0 until L) {
+    val delta = bVal(l)(4, 0)
+    val src = Wire(UInt(5.W))
+    src := l.U
+    switch(d.opBase) {
+      is(ISA.Misc.SHFL_IDX.U) { src := delta }
+      is(ISA.Misc.SHFL_UP.U) { src := Mux(l.U < delta, l.U, l.U - delta) }
+      is(ISA.Misc.SHFL_DOWN.U) { src := Mux((l.U + delta) > 31.U, l.U, l.U + delta) }
+      is(ISA.Misc.SHFL_XOR.U) { src := l.U ^ delta }
+    }
+    shflVal(l) := Mux(d.raUni, uregs(w)(d.ra(3, 0)), regs(w)(src)(d.ra))
+  }
+
+  val prmtVal = Wire(Vec(L, UInt(32.W)))
+  for (l <- 0 until L) {
+    val bytes = Cat(aVal(l), bVal(l))
+    val n = cVal(l)
+    val out = Wire(Vec(4, UInt(8.W)))
+    for (i <- 0 until 4) {
+      val sel = n(4 * i + 3, 4 * i)
+      out(i) := MuxLookup(sel, 0.U(8.W))((0 until 8).map(j => j.U(3.W) -> bytes(8 * j + 7, 8 * j)))
+    }
+    prmtVal(l) := out.asUInt
+  }
+
+  // Special registers --------------------------------------------------------
+  def sreg(id: UInt, l: Int): UInt = MuxLookup(id, 0.U(32.W))(
+    Seq(
+      ISA.SR.LANEID.U(32.W) -> l.U(32.W),
+      ISA.SR.WARPGID.U(32.W) -> w.pad(32),
+      ISA.SR.TID_X.U(32.W) -> (w * L.U + l.U).pad(32),
+      ISA.SR.CTAID_X.U(32.W) -> launchReg.wgId,
+      ISA.SR.NTID_X.U(32.W) -> launchReg.blockDim.pad(32),
+      ISA.SR.NCTAID_X.U(32.W) -> launchReg.gridDim.pad(32),
+      ISA.SR.CLOCK_LO.U(32.W) -> io.clockCount(31, 0),
+      ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
+      ISA.SR.GRIDID.U(32.W) -> launchReg.wgId,
+      ISA.SR.LANEMASK.U(32.W) -> activeMask,
+      ISA.SR.EXITCODE.U(32.W) -> 0.U(32.W)
+    )
+  )
+
+  // Execute ------------------------------------------------------------------
+  val wrData = Wire(Vec(L, UInt(32.W)))
+  val wrEn = Wire(Bool())
+  val wrAddr = d.rd
+  val wrUniform = d.rdUni
+  for (l <- 0 until L) { wrData(l) := 0.U }
+  wrEn := false.B
+  val faultThis = Wire(Bool())
+  val faultCodeThis = Wire(UInt(8.W))
+  faultThis := false.B
+  faultCodeThis := 0.U
+  val nextPc = pc(w) + 8.U
+  val immOff = (d.imm.pad(32).asUInt << 3)
+
+  // Memory operation registers.
+  val memExec = RegInit(VecInit(Seq.fill(L)(false.B)))
+  val memOp = RegInit(ISA.Mem.LDG.U(5.W))
+  val memRd = RegInit(0.U(5.W))
+  val memRdUni = RegInit(false.B)
+  val memTyp = RegInit(0.U(3.W))
+  val memAddr = RegInit(VecInit(Seq.fill(L)(0.U(c.addrBits.W))))
+  val memStore = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
+  val memLd = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
+  val memLane = RegInit(0.U(6.W))
+  val memBusy = RegInit(false.B)
+  val memIsShared = RegInit(false.B)
+  val memIsConst = RegInit(false.B)
+
+  io.dreq.valid := false.B
+  io.dreq.bits.write := false.B
+  io.dreq.bits.addr := 0.U
+  io.dreq.bits.data := 0.U
+  io.dreq.bits.strb := 0.U
+  io.dresp.ready := false.B
+  io.sreq.valid := false.B
+  io.sreq.bits.write := false.B
+  io.sreq.bits.addr := 0.U
+  io.sreq.bits.data := 0.U
+  io.sreq.bits.strb := 0.U
+  io.sresp.ready := false.B
+
+  def isMemOp(op: UInt): Bool =
+    (op === ISA.Mem.LDG.U) || (op === ISA.Mem.STG.U) || (op === ISA.Mem.LD.U) ||
+      (op === ISA.Mem.ST.U) || (op === ISA.Mem.LDS.U) || (op === ISA.Mem.STS.U) ||
+      (op === ISA.Mem.LDC.U)
+
+  def writePred(pd: UInt, bitVal: Seq[Bool]): Unit = {
+    val bits = VecInit((0 until L).map(l => Mux(execMask(l), bitVal(l), preds(w)(pd)(l))))
+    preds(w)(pd) := bits.asUInt
+  }
+
+  when(state === sExec) {
+    switch(d.cls) {
+      is(ISA.CLS_ALU.U) {
+        when(d.opBase === ISA.Alu.IMAD_WIDE.U || d.opBase === ISA.Alu.IADD64.U ||
+          d.opBase === ISA.Alu.ISUB64.U || d.opBase === ISA.Alu.SETP_EQ64.U) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(d.opBase >= ISA.Alu.SETP_EQ.U && d.opBase <= ISA.Alu.SETP_GE.U) {
+          writePred(d.rd, (0 until L).map(l => aluCmp(l)))
+        }.otherwise {
+          wrData := aluY
+          wrEn := true.B
+        }
+      }
+      is(ISA.CLS_FP.U) {
+        when(fpUnsupported.asUInt.orR) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(d.opBase >= ISA.Fp.FSETP_LT.U && d.opBase <= ISA.Fp.FSETP_GE.U) {
+          writePred(d.rd, (0 until L).map(l => fpCmp(l)))
+        }.otherwise {
+          wrData := fpY
+          wrEn := true.B
+        }
+      }
+      is(ISA.CLS_CTRL.U) {
+        switch(d.opBase) {
+          is(ISA.Ctrl.BRA.U) { pc(w) := nextPc + immOff; state := sIdle }
+          is(ISA.Ctrl.BRA_P.U) {
+            val t = (activeMask & ~predMask) === 0.U
+            val f = (activeMask & predMask) === 0.U
+            when(!t && !f) {
+              faultThis := true.B
+              faultCodeThis := 4.U
+            }.elsewhen(t) { pc(w) := nextPc + immOff }
+          }
+          is(ISA.Ctrl.JMP.U) { pc(w) := immOff }
+          is(ISA.Ctrl.JMP_IND.U) { pc(w) := aVal(0) }
+          is(ISA.Ctrl.EXIT.U) { active(w) := active(w) & ~execMask }
+          is(ISA.Ctrl.KILL.U) { active(w) := 0.U }
+          is(ISA.Ctrl.BAR_SYNC.U) { barWait(w) := true.B }
+          is(ISA.Ctrl.BAR_ARRIVE.U) {}
+          is(ISA.Ctrl.TRAP.U) { faultThis := true.B; faultCodeThis := 6.U }
+          is(ISA.Ctrl.BREAK.U) { faultThis := true.B; faultCodeThis := 6.U }
+          is(ISA.Ctrl.NOP.U) {}
+          is(ISA.Ctrl.MEMBAR.U) {}
+          is(ISA.Ctrl.YIELD.U) {}
+          is(ISA.Ctrl.BSSY.U) {}
+          is(ISA.Ctrl.BSYNC.U) {}
+          is(ISA.Ctrl.CALL.U) { faultThis := true.B; faultCodeThis := 1.U }
+        }
+        when(!faultThis) {
+          when(d.opBase =/= ISA.Ctrl.BRA.U && d.opBase =/= ISA.Ctrl.BRA_P.U &&
+            d.opBase =/= ISA.Ctrl.JMP.U && d.opBase =/= ISA.Ctrl.JMP_IND.U &&
+            d.opBase =/= ISA.Ctrl.EXIT.U && d.opBase =/= ISA.Ctrl.KILL.U) {
+            pc(w) := nextPc
+          }
+          state := sIdle
+        }
+      }
+      is(ISA.CLS_MISC.U) {
+        val op = d.opBase
+        when(op === ISA.Misc.MOV.U || op === ISA.Misc.MOV_U.U) {
+          for (l <- 0 until L) { wrData(l) := Mux(d.immForm, imm32, aVal(l)) }
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.S2R.U) {
+          for (l <- 0 until L) { wrData(l) := sreg(d.imm.asUInt(7, 0), l) }
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.S2UR.U) {
+          uregs(w)(d.rd(3, 0)) := sreg(d.imm.asUInt(7, 0), 0)
+        }.elsewhen(op === ISA.Misc.VOTE_ALL.U) {
+          writePred(d.rd, (0 until L).map(_ => voteAll))
+        }.elsewhen(op === ISA.Misc.VOTE_ANY.U) {
+          writePred(d.rd, (0 until L).map(_ => voteAny))
+        }.elsewhen(op === ISA.Misc.VOTE_BALLOT.U) {
+          for (l <- 0 until L) { wrData(l) := ballot }
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.SHFL_IDX.U || op === ISA.Misc.SHFL_UP.U ||
+          op === ISA.Misc.SHFL_DOWN.U || op === ISA.Misc.SHFL_XOR.U) {
+          wrData := shflVal
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.PRMT.U) {
+          wrData := prmtVal
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.R2P.U) {
+          writePred(d.rd, (0 until L).map(l => aVal(l)(0)))
+        }.elsewhen(op === ISA.Misc.P2R.U) {
+          for (l <- 0 until L) { wrData(l) := predMask(l) }
+          wrEn := true.B
+        }.elsewhen(op === ISA.Misc.CS2R.U) {
+          for (l <- 0 until L) { wrData(l) := Mux(d.imm.asUInt === 0.U, 0.U, io.clockCount(31, 0)) }
+          wrEn := true.B
+        }.otherwise {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }
+      }
+      is(ISA.CLS_MEM.U) {
+        when(d.opBase === ISA.Mem.PREFETCH.U || d.opBase === ISA.Mem.CCTL.U) {
+          pc(w) := nextPc
+          state := sIdle
+        }.elsewhen(isMemOp(d.opBase)) {
+          when(d.typ === ISA.TYP_U64.U || d.typ === ISA.TYP_128.U) {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }.otherwise {
+            val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
+              d.opBase === ISA.Mem.STS.U
+            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.STS.U
+            val isConst = d.opBase === ISA.Mem.LDC.U
+            for (l <- 0 until L) {
+              val lo = srcVal(d.ra, d.raUni, l)
+              val hi = srcVal(d.ra + 1.U, d.raUni, l)
+              val addr64 = Cat(hi, lo) + d.imm.pad(64).asUInt
+              memAddr(l) := Mux(isConst, launchReg.constAddr + imm32,
+                Mux(isShared, lo + imm32, addr64(c.addrBits - 1, 0)))
+              memStore(l) := srcVal(d.rb, d.rbUni, l)
+            }
+            for (l <- 0 until L) { memExec(l) := execMask(l) }
+            memOp := d.opBase
+            memRd := d.rd
+            memRdUni := d.rdUni
+            memTyp := d.typ
+            memIsShared := isShared
+            memIsConst := isConst
+            memLane := 0.U
+            memBusy := false.B
+            state := sMem
+          }
+        }.otherwise {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }
+      }
+      is(ISA.CLS_TEX.U) { faultThis := true.B; faultCodeThis := 1.U }
+      is(ISA.CLS_MMA.U) { faultThis := true.B; faultCodeThis := 1.U }
+      is(ISA.CLS_SYS.U) { faultThis := true.B; faultCodeThis := 1.U }
+    }
+
+    when(faultThis) {
+      faultReg := true.B
+      faultCodeReg := faultCodeThis
+      active(w) := 0.U
+      state := sIdle
+    }
+
+    when(wrEn && !faultThis) {
+      for (l <- 0 until L) {
+        when(execMask(l)) {
+          when(wrUniform) { uregs(w)(wrAddr(3, 0)) := wrData(l) }
+            .otherwise { when(wrAddr =/= 0.U) { regs(w)(l.U)(wrAddr) := wrData(l) } }
+        }
+      }
+      when(d.cls =/= ISA.CLS_MEM.U) {
+        pc(w) := nextPc
+        state := sIdle
+      }
+    }
+
+    // PC advance for non-control, non-memory, non-branching instructions.
+    when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U && !wrEn) {
+      pc(w) := nextPc
+      state := sIdle
+    }
+  }
+
+  // Memory state machine -----------------------------------------------------
+  when(state === sMem) {
+    val lane = memLane
+    val laneIdx = lane(log2Ceil(L) - 1, 0)
+    val validLane = lane < L.U
+    val addr = memAddr(laneIdx)
+    val byteOff = addr(1, 0)
+    val size = MuxLookup(memTyp, 4.U)(
+      Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U, 6.U -> 4.U)
+    )
+    val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
+    val byteShift = byteOff * 8.U
+    val maskBits = Mux(size === 1.U, "h1".U(4.W),
+      Mux(size === 2.U, "h3".U(4.W), "hf".U(4.W)))
+    val strb = (maskBits << byteOff)(3, 0)
+    val storeData = (memStore(laneIdx) << byteShift)(31, 0)
+
+    io.dresp.ready := memBusy
+    io.sresp.ready := memBusy
+
+    when(memBusy) {
+      when(memIsShared) {
+        when(io.sresp.valid) {
+          memBusy := false.B
+          memLd(laneIdx) := io.sresp.bits.data
+          memLane := Mux(memIsConst, L.U, lane + 1.U)
+        }
+      }.otherwise {
+        when(io.dresp.valid) {
+          memBusy := false.B
+          memLd(laneIdx) := io.dresp.bits.data
+          memLane := Mux(memIsConst, L.U, lane + 1.U)
+        }
+      }
+    }.elsewhen(!validLane) {
+      when(!isStore) {
+        for (l <- 0 until L) {
+          when(memExec(l) && memRd =/= 0.U) {
+            val laddr = memAddr(l)
+            val off = laddr(1, 0)
+            val sh = off * 8.U
+            val lsize = MuxLookup(memTyp, 4.U)(
+              Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U, 6.U -> 4.U)
+            )
+            val raw = Mux(memIsConst, memLd(0), memLd(l)) >> sh
+            val ext = Mux(lsize === 1.U,
+              Mux(memTyp === ISA.TYP_S8.U, raw(7, 0).asSInt.pad(32).asUInt, raw(7, 0).pad(32)),
+              Mux(lsize === 2.U,
+                Mux(memTyp === ISA.TYP_S16.U, raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
+                raw))
+            when(memRdUni) { uregs(w)(memRd(3, 0)) := ext }
+              .otherwise { regs(w)(l.U)(memRd) := ext }
+          }
+        }
+      }
+      pc(w) := pc(w) + 8.U
+      state := sIdle
+    }.elsewhen(memIsConst) {
+      io.dreq.valid := true.B
+      io.dreq.bits.write := false.B
+      io.dreq.bits.addr := addr
+      memBusy := true.B
+    }.elsewhen(memExec(laneIdx)) {
+      when(memIsShared) {
+        io.sreq.valid := true.B
+        io.sreq.bits.write := isStore
+        io.sreq.bits.addr := addr(14, 0)
+        io.sreq.bits.data := storeData
+        io.sreq.bits.strb := strb
+        when(io.sreq.ready) { memBusy := true.B }
+      }.otherwise {
+        io.dreq.valid := true.B
+        io.dreq.bits.write := isStore
+        io.dreq.bits.addr := addr
+        io.dreq.bits.data := storeData
+        io.dreq.bits.strb := strb
+        when(io.dreq.ready) { memBusy := true.B }
+      }
+    }.otherwise {
+      memLane := lane + 1.U
+    }
+  }
+
+  // Barrier release ----------------------------------------------------------
+  val allArrived = VecInit((0 until W).map(wb =>
+    (active(wb) === 0.U) || barWait(wb)
+  )).asUInt.andR
+  when(allArrived && barWait.asUInt.orR) {
+    for (wb <- 0 until W) { barWait(wb) := false.B }
+  }
+}

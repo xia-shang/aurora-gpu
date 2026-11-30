@@ -1,0 +1,1599 @@
+"""AISA v1 reference SIMT simulator (golden model).
+
+The simulator is deliberately simple and single-threaded: for each workgroup it
+round-robins one instruction at a time over the workgroup's warps.  This keeps
+barriers, shared memory and atomics deterministic while still modelling the
+per-lane SIMT semantics of AISA (32 lanes/warp, per-lane GPRs, predicates and
+active masks).
+
+Public API::
+
+    from aurora_asm.emu import run
+    result = run(program_words, grid=(1,1,1), block=(32,1,1),
+                 args=None, memory=bytearray(...), max_steps=1_000_000)
+    if not result.ok:
+        print(result.fault)
+
+CLI::
+
+    PYTHONPATH=sw python3 -m aurora_asm.emu program.bin \
+        --grid 2,1,1 --block 32,1,1 --dump 0x1000:0x40 --out mem.bin
+
+Rounding notes for FP32 operations are documented in ``README.md``.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import struct
+import sys
+from dataclasses import dataclass
+from enum import IntEnum
+from pathlib import Path
+from typing import Any, Iterable, Sequence
+
+from . import isa
+
+__all__ = [
+    "Fault", "FaultCode", "Result", "run", "load_program_words", "main",
+    "DEFAULT_MEMORY_BYTES", "DEFAULT_SMEM_BYTES", "DEFAULT_CONST_BYTES",
+]
+
+MASK32 = (1 << 32) - 1
+MASK64 = (1 << 64) - 1
+
+DEFAULT_MEMORY_BYTES = 256 * 1024 * 1024
+DEFAULT_SMEM_BYTES = 32 * 1024
+DEFAULT_CONST_BYTES = 64 * 1024
+DEFAULT_MAX_STEPS = 10_000_000
+DEFAULT_ARGS_ADDR = 0x10000
+
+
+# ---------------------------------------------------------------------------
+# Faults / results
+# ---------------------------------------------------------------------------
+
+
+class FaultCode(IntEnum):
+    NONE = 0
+    ILLEGAL_INSTRUCTION = 1
+    MISALIGNED_ACCESS = 2
+    PAGE_FAULT = 3
+    DIVERGENT_BRANCH = 4
+    BARRIER_DEADLOCK = 5
+    TRAP = 6
+    WATCHDOG_TIMEOUT = 7
+
+
+FAULT_NAMES = {
+    FaultCode.NONE: "NONE",
+    FaultCode.ILLEGAL_INSTRUCTION: "ILLEGAL_INSTRUCTION",
+    FaultCode.MISALIGNED_ACCESS: "MISALIGNED_ACCESS",
+    FaultCode.PAGE_FAULT: "PAGE_FAULT",
+    FaultCode.DIVERGENT_BRANCH: "DIVERGENT_BRANCH",
+    FaultCode.BARRIER_DEADLOCK: "BARRIER_DEADLOCK",
+    FaultCode.TRAP: "TRAP",
+    FaultCode.WATCHDOG_TIMEOUT: "WATCHDOG_TIMEOUT",
+}
+
+
+@dataclass(frozen=True)
+class Fault:
+    code: int
+    name: str
+    message: str
+    workgroup: int | None = None
+    warp: int | None = None
+    lane: int | None = None
+    pc: int | None = None
+    word: int | None = None
+
+    def __str__(self) -> str:
+        loc = []
+        if self.workgroup is not None:
+            loc.append(f"wg={self.workgroup}")
+        if self.warp is not None:
+            loc.append(f"warp={self.warp}")
+        if self.lane is not None:
+            loc.append(f"lane={self.lane}")
+        if self.pc is not None:
+            loc.append(f"pc=0x{self.pc:x}")
+        where = (" [" + " ".join(loc) + "]") if loc else ""
+        return f"{self.name}: {self.message}{where}"
+
+
+@dataclass
+class Result:
+    """Outcome of one kernel launch."""
+
+    exit_code: int
+    exit_codes: dict[tuple[int, int, int], int]
+    cycles: int
+    instructions: int
+    lane_instructions: int
+    memory: bytearray
+    fault: Fault | None
+    workgroups: int
+    threads: int
+
+    @property
+    def ok(self) -> bool:
+        return self.fault is None
+
+    def __str__(self) -> str:
+        status = "ok" if self.ok else f"fault {self.fault}"
+        return (f"{status}: {self.workgroups} workgroup(s), {self.threads} "
+                f"thread(s), {self.instructions} warp instruction(s), "
+                f"{self.lane_instructions} lane instruction(s), "
+                f"{self.cycles} cycle(s), exit={self.exit_code}")
+
+
+class _Fault(Exception):
+    def __init__(self, code: FaultCode | int, message: str,
+                 lane: int | None = None):
+        self.code = FaultCode(code)
+        self.message = message
+        self.lane = lane
+        super().__init__(message)
+
+
+# ---------------------------------------------------------------------------
+# Program loading
+# ---------------------------------------------------------------------------
+
+
+def _load_hex_text(text: str) -> list[int]:
+    """Parse ``$readmemh``-style text (one or more hex words per line)."""
+    words: list[int] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        for marker in (";", "//", "#"):
+            pos = line.find(marker)
+            if pos >= 0:
+                line = line[:pos].strip()
+        if not line:
+            continue
+        if line.startswith("@"):
+            addr_text = line[1:].split()[0]
+            addr = int(addr_text, 16)
+            if addr % 8:
+                raise ValueError(f"misaligned @address 0x{addr:x} in hex file")
+            target = addr // 8
+            if target > len(words):
+                words.extend([0] * (target - len(words)))
+            continue
+        for token in line.split():
+            token = token.rstrip(",")
+            if not token:
+                continue
+            token = token.lower()
+            if token.startswith("0x"):
+                token = token[2:]
+            if not all(c in "0123456789abcdef" for c in token):
+                raise ValueError(f"invalid hex word {token!r}")
+            if len(token) > 16:
+                raise ValueError(f"hex word too wide: {token!r}")
+            words.append(int(token, 16))
+    return words
+
+
+def load_program_words(program: Any) -> tuple[list[int], Any | None]:
+    """Load a program from words, bytes, a path, or an AssembledProgram.
+
+    Returns ``(words, image)`` where ``image`` is the original object when it
+    exposes a ``write_image`` method (the assembled program), else ``None``.
+    """
+    if program is None:
+        raise ValueError("run() requires a program")
+    if hasattr(program, "text_words") and hasattr(program, "write_image"):
+        return [int(w) for w in program.text_words], program
+    if isinstance(program, (bytes, bytearray, memoryview)):
+        data = bytes(program)
+        if len(data) % 8:
+            raise ValueError("binary program length must be a multiple of 8 bytes")
+        return [int.from_bytes(data[i:i + 8], "little")
+                for i in range(0, len(data), 8)], None
+    if isinstance(program, (list, tuple)):
+        words: list[int] = []
+        for word in program:
+            value = int(word)
+            if not 0 <= value <= MASK64:
+                raise ValueError(f"instruction word 0x{value:x} does not fit in 64 bits")
+            words.append(value)
+        return words, None
+    if isinstance(program, (str, Path)):
+        path = Path(program)
+        suffix = path.suffix.lower()
+        if suffix == ".json":
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            raw_words = payload.get("text_words") or payload.get("words")
+            if raw_words is None:
+                raise ValueError(f"{path}: JSON has no text_words/words")
+            words = []
+            for entry in raw_words:
+                if isinstance(entry, str):
+                    words.append(int(entry, 0))
+                else:
+                    words.append(int(entry))
+            return words, None
+        if suffix in (".bin",):
+            return load_program_words(path.read_bytes())
+        return _load_hex_text(path.read_text(encoding="utf-8")), None
+    if isinstance(program, Iterable):
+        return load_program_words(list(program))
+    raise TypeError(f"unsupported program type {type(program).__name__}")
+
+
+def _coerce_args(args: Any) -> bytes:
+    if isinstance(args, (bytes, bytearray, memoryview)):
+        return bytes(args)
+    if isinstance(args, str):
+        return args.encode("utf-8")
+    if isinstance(args, (list, tuple)):
+        out = bytearray()
+        for value in args:
+            out += (int(value) & MASK32).to_bytes(4, "little")
+        return bytes(out)
+    raise TypeError("args must be bytes-like, str, or a sequence of ints")
+
+
+# ---------------------------------------------------------------------------
+# FP helpers (binary32 / binary16 / bfloat16)
+# ---------------------------------------------------------------------------
+
+
+def _f32(bits: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", bits & MASK32))[0]
+
+
+def _f32_bits(value: float) -> int:
+    try:
+        return struct.unpack("<I", struct.pack("<f", value))[0]
+    except OverflowError:
+        return 0x7F800000 if value > 0 else 0xFF800000
+
+
+def _f16(bits: int) -> float:
+    return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
+
+
+def _f16_bits(value: float) -> int:
+    try:
+        return struct.unpack("<H", struct.pack("<e", value))[0]
+    except OverflowError:
+        return 0x7C00 if value > 0 else 0xFC00
+
+
+def _bf16_bits(f32_bits: int) -> int:
+    """Round a binary32 bit pattern to bfloat16, round-to-nearest-even."""
+    lsb = (f32_bits >> 16) & 1
+    rounded = (f32_bits + 0x7FFF + lsb) & MASK32
+    return (rounded >> 16) & 0xFFFF
+
+
+def _fdiv(a: float, b: float) -> float:
+    if math.isnan(a) or math.isnan(b):
+        return math.nan
+    if b == 0.0:
+        if a == 0.0:
+            return math.nan
+        sign = math.copysign(1.0, a) * math.copysign(1.0, b)
+        return math.inf if sign > 0 else -math.inf
+    if math.isinf(a) and math.isinf(b):
+        return math.nan
+    return a / b
+
+
+def _fsqrt(a: float) -> float:
+    if math.isnan(a):
+        return math.nan
+    if a < 0.0:
+        return math.nan
+    return math.sqrt(a)
+
+
+def _f2int(value: float, signed: bool, bits: int) -> int:
+    """Round-to-zero float -> integer with saturation."""
+    if math.isnan(value):
+        return 0
+    if signed:
+        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    else:
+        lo, hi = 0, (1 << bits) - 1
+    if math.isinf(value):
+        return lo if value < 0 else hi
+    truncated = math.trunc(value)
+    if truncated < lo:
+        return lo
+    if truncated > hi:
+        return hi
+    return truncated
+
+
+def _sat_f32_bits(bits: int) -> int:
+    value = _f32(bits)
+    if math.isnan(value):
+        value = 0.0
+    value = min(1.0, max(0.0, value))
+    return _f32_bits(value)
+
+
+def _fmin_bits(a_bits: int, b_bits: int) -> int:
+    a, b = _f32(a_bits), _f32(b_bits)
+    if math.isnan(a):
+        return b_bits
+    if math.isnan(b):
+        return a_bits
+    if a == 0.0 and b == 0.0:
+        return a_bits if (a_bits >> 31) else b_bits
+    return a_bits if a < b else b_bits
+
+
+def _fmax_bits(a_bits: int, b_bits: int) -> int:
+    a, b = _f32(a_bits), _f32(b_bits)
+    if math.isnan(a):
+        return b_bits
+    if math.isnan(b):
+        return a_bits
+    if a == 0.0 and b == 0.0:
+        return a_bits if not (a_bits >> 31) else b_bits
+    return a_bits if a > b else b_bits
+
+
+def _flo(value: int) -> int:
+    """Best-effort ``FLO``: index of the highest set bit, 0xFFFFFFFF for zero."""
+    value &= MASK32
+    if value == 0:
+        return MASK32
+    return value.bit_length() - 1
+
+
+# ---------------------------------------------------------------------------
+# Simulator internals
+# ---------------------------------------------------------------------------
+
+
+class _Warp:
+    __slots__ = ("wg", "warp_id", "lane_base", "nlanes", "gpr", "pred", "ur",
+                 "mask", "pc", "done", "waiting", "vmcnt")
+
+    def __init__(self, wg: int, warp_id: int, lane_base: int, nlanes: int):
+        self.wg = wg
+        self.warp_id = warp_id
+        self.lane_base = lane_base
+        self.nlanes = nlanes
+        self.gpr = [[0] * 32 for _ in range(32)]
+        self.pred = [0xFF] * 32  # all predicates start true
+        self.ur = [0] * 16
+        self.mask = (1 << nlanes) - 1
+        self.pc = 0
+        self.done = False
+        self.waiting = False
+        self.vmcnt = 0
+
+
+class _Sim:
+    def __init__(self, words: Sequence[int], *, grid: tuple[int, int, int],
+                 block: tuple[int, int, int], memory: bytearray,
+                 const_bank: bytearray, smem_bytes: int, max_steps: int,
+                 special: dict[int, int] | None, entry: int):
+        self.words = list(words)
+        self.code_bytes = len(self.words) * 8
+        self.grid = grid
+        self.block = block
+        self.memory = memory
+        self.const_bank = const_bank
+        self.smem_bytes = smem_bytes
+        self.max_steps = max_steps
+        self.special = dict(special or {})
+        self.entry = entry
+
+        self.cycles = 0
+        self.instructions = 0
+        self.lane_instructions = 0
+        self.exit_codes: dict[tuple[int, int, int], int] = {}
+        self.exit_code = 0
+        self.fault: Fault | None = None
+
+        self.current_wg = 0
+        self.current_warp = 0
+        self.current_pc = 0
+        self.current_word = 0
+
+        self.shared = bytearray()
+        self.warps: list[_Warp] = []
+        self._arrived: set[int] = set()
+        self._waiting: dict[int, int] = {}
+        self.threads_per_wg = block[0] * block[1] * block[2]
+
+    # -- top level --------------------------------------------------------
+    def execute(self) -> Result:
+        gx, gy, gz = self.grid
+        total_wg = gx * gy * gz
+        for wg in range(total_wg):
+            self.current_wg = wg
+            self._run_workgroup(wg)
+            if self.fault is not None:
+                break
+        return Result(
+            exit_code=self.exit_code,
+            exit_codes=dict(self.exit_codes),
+            cycles=self.cycles,
+            instructions=self.instructions,
+            lane_instructions=self.lane_instructions,
+            memory=self.memory,
+            fault=self.fault,
+            workgroups=total_wg,
+            threads=total_wg * self.threads_per_wg,
+        )
+
+    def _run_workgroup(self, wg: int) -> None:
+        nthreads = self.threads_per_wg
+        nwarps = (nthreads + 31) // 32
+        self.warps = []
+        for warp_id in range(nwarps):
+            lane_base = warp_id * 32
+            nlanes = min(32, nthreads - lane_base)
+            warp = _Warp(wg, warp_id, lane_base, nlanes)
+            warp.pc = self.entry
+            self.warps.append(warp)
+        self.shared = bytearray(self.smem_bytes)
+        self._arrived = set()
+        self._waiting = {}
+
+        while True:
+            progressed = False
+            for warp in self.warps:
+                if warp.done or warp.waiting:
+                    continue
+                self.current_warp = warp.warp_id
+                self.current_pc = warp.pc
+                if self.cycles >= self.max_steps:
+                    self._raise_fault(
+                        FaultCode.WATCHDOG_TIMEOUT,
+                        f"max_steps={self.max_steps} exceeded", warp)
+                    return
+                try:
+                    self._step(warp)
+                except _Fault as exc:
+                    self._raise_fault(exc.code, exc.message, warp, exc.lane)
+                    return
+                self.cycles += 1
+                self.instructions += 1
+                progressed = True
+                self._release_barrier()
+            if all(warp.done for warp in self.warps):
+                return
+            if not progressed:
+                # Every live warp is waiting at a barrier that can never
+                # complete (or a malformed BAR.ARRIVE schedule).
+                self._raise_fault(FaultCode.BARRIER_DEADLOCK,
+                                  "all warps are blocked at a barrier",
+                                  self.warps[0])
+                return
+
+    def _raise_fault(self, code: FaultCode, message: str, warp: _Warp,
+                     lane: int | None = None) -> None:
+        self.fault = Fault(
+            code=int(code), name=FAULT_NAMES[FaultCode(code)],
+            message=message, workgroup=self.current_wg,
+            warp=warp.warp_id, lane=lane, pc=self.current_pc,
+            word=self.current_word or None,
+        )
+
+    # -- barriers ---------------------------------------------------------
+    def _release_barrier(self) -> None:
+        if not self._waiting:
+            return
+        live = {w.warp_id for w in self.warps if not w.done}
+        if live and live <= self._arrived:
+            for warp_id, resume_pc in self._waiting.items():
+                self.warps[warp_id].pc = resume_pc
+                self.warps[warp_id].waiting = False
+            self._waiting.clear()
+            self._arrived.clear()
+
+    # -- instruction fetch ------------------------------------------------
+    def _fetch(self, warp: _Warp) -> isa.Instruction:
+        pc = warp.pc
+        if pc < 0 or pc + 8 > self.code_bytes:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"PC 0x{pc:x} is outside the program")
+        if pc & 7:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"misaligned PC 0x{pc:x}")
+        word = self.words[pc // 8]
+        self.current_word = word
+        return isa.decode(word)
+
+    def _step(self, warp: _Warp) -> None:
+        inst = self._fetch(warp)
+        pred_writer = self._is_predicate_writer(inst)
+        mask = self._exec_mask(warp, inst, pred_writer)
+        warp.vmcnt += 1
+        self.current_pc = warp.pc
+        warp.pc += 8
+        exec_lanes = _popcount(mask)
+        self.lane_instructions += exec_lanes
+
+        cls, op = inst.cls, inst.op_base
+        if cls == isa.CLS_ALU:
+            self._exec_alu(warp, inst, mask)
+        elif cls == isa.CLS_FP:
+            self._exec_fp(warp, inst, mask, pred_writer)
+        elif cls == isa.CLS_MEM:
+            self._exec_mem(warp, inst, mask)
+        elif cls == isa.CLS_CTRL:
+            self._exec_ctrl(warp, inst, mask)
+        elif cls == isa.CLS_MISC:
+            self._exec_misc(warp, inst, mask, pred_writer)
+        else:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"class {cls} is not supported in AISA v1.0")
+
+    @staticmethod
+    def _is_predicate_writer(inst: isa.Instruction) -> bool:
+        op = inst.op_base
+        if inst.cls == isa.CLS_ALU:
+            return op in (10, 11, 12, 13, 14, 15, 28)
+        if inst.cls == isa.CLS_FP:
+            return op in (14, 15, 16, 17, 18, 19, 28)
+        if inst.cls == isa.CLS_MISC:
+            return op in (3, 4, 5, 11)  # VOTE.ALL/ANY/BALLOT, R2P
+        return False
+
+    def _exec_mask(self, warp: _Warp, inst: isa.Instruction,
+                   pred_writer: bool) -> int:
+        if not inst.pe or pred_writer:
+            return warp.mask
+        bit = 1 << inst.pred
+        mask = 0
+        active = warp.mask
+        while active:
+            lsb = active & -active
+            lane = lsb.bit_length() - 1
+            active ^= lsb
+            if bool(warp.pred[lane] & bit) ^ inst.pi:
+                mask |= lsb
+        return mask
+
+    # -- register access --------------------------------------------------
+    def _read_reg(self, warp: _Warp, lane: int, index: int,
+                  uniform: bool) -> int:
+        if uniform:
+            if index > 15:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"uniform register UR{index} does not exist", lane)
+            return warp.ur[index]
+        if index == 0:
+            return 0
+        return warp.gpr[lane][index]
+
+    def _write_reg(self, warp: _Warp, lane: int, index: int, value: int,
+                   uniform: bool = False) -> None:
+        value &= MASK32
+        if uniform:
+            if index > 15:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"uniform register UR{index} does not exist", lane)
+            if index != 0:
+                warp.ur[index] = value
+            return
+        if index == 0:
+            return
+        warp.gpr[lane][index] = value
+
+    def _read_pair(self, warp: _Warp, lane: int, index: int,
+                   uniform: bool) -> int:
+        if index & 1:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"register pair base R{index} is not even", lane)
+        if index + 1 > 31:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"register pair R{index}:R{index + 1} is out of range",
+                         lane)
+        lo = self._read_reg(warp, lane, index, uniform)
+        hi = self._read_reg(warp, lane, index + 1, uniform)
+        return (hi << 32) | lo
+
+    def _write_pair(self, warp: _Warp, lane: int, index: int, value: int,
+                    uniform: bool = False) -> None:
+        if index & 1 or index + 1 > 31:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"invalid register pair base R{index}", lane)
+        value &= MASK64
+        self._write_reg(warp, lane, index, value & MASK32, uniform)
+        self._write_reg(warp, lane, index + 1, value >> 32, uniform)
+
+    def _get_pred(self, warp: _Warp, lane: int, pred: int) -> bool:
+        return bool(warp.pred[lane] & (1 << pred))
+
+    def _set_pred(self, warp: _Warp, lane: int, pred: int, value: bool) -> None:
+        if value:
+            warp.pred[lane] |= 1 << pred
+        else:
+            warp.pred[lane] &= ~(1 << pred)
+
+    # -- ALU --------------------------------------------------------------
+    def _exec_alu(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
+        op = inst.op_base
+        imm = inst.imm_form
+        if op == 31:  # NOP.ALU
+            return
+        if op in (10, 11, 12, 13, 14, 15, 28):
+            for lane in _lanes(mask):
+                a = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                if op == 28:
+                    a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                    b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                    result = a == b
+                else:
+                    b = (inst.simm18 & MASK32 if imm
+                         else self._read_reg(warp, lane, inst.rb, inst.rb_uni))
+                    result = _alu_compare(op, a, b, inst.typ)
+                self._set_pred(warp, lane, inst.rd, result)
+            return
+
+        for lane in _lanes(mask):
+            a = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+            b = (inst.simm18 & MASK32 if imm
+                 else self._read_reg(warp, lane, inst.rb, inst.rb_uni))
+            c = self._read_reg(warp, lane, inst.rc, False)
+            if op == 25:  # IMAD.WIDE
+                rc_pair = self._read_pair(warp, lane, inst.rc, False)
+                product = (isa.sign_extend(a, 32) *
+                           isa.sign_extend(b, 32) + rc_pair) & MASK64
+                self._write_pair(warp, lane, inst.rd, product)
+                continue
+            if op in (26, 27):  # IADD64 / ISUB64
+                ra_pair = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                rb_pair = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                value = (ra_pair + rb_pair) if op == 26 else (ra_pair - rb_pair)
+                self._write_pair(warp, lane, inst.rd, value)
+                continue
+            value = _alu_binary(op, a, b, c, inst.typ, inst.imm18)
+            self._write_reg(warp, lane, inst.rd, value)
+
+    # -- FP ---------------------------------------------------------------
+    def _fp_source(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                   role: str) -> int:
+        uniform = bool(getattr(inst, role + "_uni", False))
+        bits = self._read_reg(warp, lane, getattr(inst, role), uniform)
+        if role == "ra":
+            if inst.abs_a:
+                bits &= 0x7FFFFFFF
+            if inst.neg_a:
+                bits ^= 0x80000000
+        elif role == "rb":
+            if inst.abs_b:
+                bits &= 0x7FFFFFFF
+            if inst.neg_b:
+                bits ^= 0x80000000
+        return bits
+
+    def _exec_fp(self, warp: _Warp, inst: isa.Instruction, mask: int,
+                 pred_writer: bool) -> None:
+        op = inst.op_base
+        if op in (14, 15, 16, 17, 18, 19):  # FSETP ordered (NE unordered)
+            for lane in _lanes(mask):
+                a = _f32(self._fp_source(warp, lane, inst, "ra"))
+                b = _f32(self._fp_source(warp, lane, inst, "rb"))
+                self._set_pred(warp, lane, inst.rd, _fsetp(op, a, b))
+            return
+        if op == 28:  # FCHK -> P7
+            for lane in _lanes(mask):
+                a = _f32(self._fp_source(warp, lane, inst, "ra"))
+                self._set_pred(warp, lane, 7,
+                               not (math.isnan(a) or math.isinf(a)))
+            return
+        if op == 22:  # FSEL uses the pred field as selector
+            for lane in _lanes(mask):
+                sel = self._get_pred(warp, lane, inst.pred)
+                value = (self._fp_source(warp, lane, inst, "ra") if sel
+                         else self._fp_source(warp, lane, inst, "rb"))
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+
+        for lane in _lanes(mask):
+            a_bits = self._fp_source(warp, lane, inst, "ra")
+            b_bits = self._fp_source(warp, lane, inst, "rb")
+            c_bits = self._read_reg(warp, lane, inst.rc, False)
+            a, b, c = _f32(a_bits), _f32(b_bits), _f32(c_bits)
+            result_bits: int | None = None
+            pair_result: int | None = None
+
+            if op == 0:
+                result_bits = _f32_bits(a + b)
+            elif op == 1:
+                result_bits = _f32_bits(a - b)
+            elif op == 2:
+                result_bits = _f32_bits(a * b)
+            elif op == 3:
+                try:
+                    fused = math.fma(a, b, c)  # Python 3.13+
+                except (AttributeError, ValueError):
+                    fused = a * b + c
+                result_bits = _f32_bits(fused)
+            elif op == 4:
+                result_bits = _fmin_bits(a_bits, b_bits)
+            elif op == 5:
+                result_bits = _fmax_bits(a_bits, b_bits)
+            elif op == 6:
+                result_bits = _f32_bits(_fdiv(a, b))
+            elif op == 7:
+                result_bits = _f32_bits(_fsqrt(a))
+            elif op == 8:
+                result_bits = _f2int(a, True, 32) & MASK32
+            elif op == 9:
+                result_bits = _f2int(a, False, 32) & MASK32
+            elif op == 10:
+                result_bits = _f32_bits(float(isa.sign_extend(a_bits, 32)))
+            elif op == 11:
+                result_bits = _f32_bits(float(a_bits))
+            elif op == 12:
+                result_bits = _f16_bits(a) & 0xFFFF
+            elif op == 13:
+                result_bits = _f32_bits(_f16(a_bits & 0xFFFF))
+            elif op == 20:
+                result_bits = _f32_bits(_fdiv(1.0, a))
+            elif op == 21:
+                result_bits = _f32_bits(_fdiv(1.0, _fsqrt(a)))
+            elif op == 23:
+                result_bits = a_bits & 0x7FFFFFFF
+            elif op == 24:
+                result_bits = (a_bits ^ 0x80000000) & MASK32
+            elif op == 25:
+                result_bits = _bf16_bits(a_bits) & 0xFFFF
+            elif op == 26:
+                pair_result = _f2int(a, True, 64) & MASK64
+            elif op == 27:
+                pair_result = _f32_bits(
+                    float(isa.sign_extend(self._read_pair(
+                        warp, lane, inst.ra, inst.ra_uni), 64)))
+            elif op == 29:
+                result_bits = _flo(a_bits)
+            elif op == 30 or op == 31:
+                ha = _f16(a_bits & 0xFFFF)
+                hb = _f16(b_bits & 0xFFFF)
+                if inst.abs_a:
+                    ha = abs(ha)
+                if inst.neg_a:
+                    ha = -ha
+                if inst.abs_b:
+                    hb = abs(hb)
+                if inst.neg_b:
+                    hb = -hb
+                half = ha + hb if op == 30 else ha * hb
+                result_bits = _f16_bits(half) & 0xFFFF
+            else:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"FP opcode {op} is reserved", lane)
+
+            if pair_result is not None:
+                self._write_pair(warp, lane, inst.rd, pair_result)
+                continue
+            assert result_bits is not None
+            if inst.sat and op in (0, 1, 2, 3, 4, 5, 6, 7, 10, 11, 13, 20,
+                                   21, 23, 24, 27, 29):
+                result_bits = _sat_f32_bits(result_bits)
+            self._write_reg(warp, lane, inst.rd, result_bits)
+
+    # -- memory -----------------------------------------------------------
+    def _global_address(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                        use_offset: bool = True) -> int:
+        if inst.ra & 1 or inst.ra > 30:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"global base R{inst.ra} is not an aligned pair", lane)
+        base = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+        offset = inst.simm18 if use_offset else 0
+        return (base + offset) & MASK64
+
+    def _check_bounds(self, addr: int, size: int, limit: int,
+                      what: str, lane: int) -> None:
+        if addr % size:
+            raise _Fault(FaultCode.MISALIGNED_ACCESS,
+                         f"{what} of {size} bytes at 0x{addr:x} is misaligned",
+                         lane)
+        if addr < 0 or addr + size > limit:
+            raise _Fault(FaultCode.PAGE_FAULT,
+                         f"{what} at 0x{addr:x} is outside memory "
+                         f"(limit 0x{limit:x})", lane)
+
+    def _load_bytes(self, target: bytearray | memoryview, addr: int, size: int,
+                    signed: bool) -> int:
+        raw = int.from_bytes(bytes(target[addr:addr + size]), "little")
+        if signed and size < 8:
+            return isa.sign_extend(raw, size * 8) & MASK32
+        if size < 8:
+            return raw & MASK32
+        return raw & MASK64
+
+    def _store_bytes(self, target: bytearray, addr: int, size: int,
+                     value: int) -> None:
+        target[addr:addr + size] = (value & ((1 << (size * 8)) - 1)).to_bytes(
+            size, "little")
+
+    @staticmethod
+    def _mem_type(typ: int) -> tuple[int, bool]:
+        table = {
+            isa.TYP_U8: (1, False), isa.TYP_S8: (1, True),
+            isa.TYP_U16: (2, False), isa.TYP_S16: (2, True),
+            isa.TYP_U32: (4, False), isa.TYP_S32: (4, True),
+            isa.TYP_U64: (8, False), isa.TYP_128: (16, False),
+        }
+        return table[typ]
+
+    def _exec_mem(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
+        op = inst.op_base
+        size, signed = self._mem_type(inst.typ)
+
+        if op in (0, 2):  # global loads
+            for lane in _lanes(mask):
+                addr = self._global_address(warp, lane, inst)
+                self._check_bounds(addr, size, len(self.memory), "load", lane)
+                self._load_to_regs(warp, lane, inst, self.memory, addr, size,
+                                   signed)
+            return
+        if op in (1, 3):  # global stores
+            for lane in _lanes(mask):
+                addr = self._global_address(warp, lane, inst)
+                self._check_bounds(addr, size, len(self.memory), "store", lane)
+                self._store_from_regs(warp, lane, inst, self.memory, addr, size)
+            return
+        if op in (4, 18):  # LDS / LDS.64
+            for lane in _lanes(mask):
+                addr = self._shared_address(warp, lane, inst)
+                self._check_bounds(addr, size, len(self.shared), "shared load",
+                                   lane)
+                self._load_to_regs(warp, lane, inst, self.shared, addr, size,
+                                   signed)
+            return
+        if op in (5, 19):  # STS / STS.64
+            for lane in _lanes(mask):
+                addr = self._shared_address(warp, lane, inst)
+                self._check_bounds(addr, size, len(self.shared), "shared store",
+                                   lane)
+                self._store_from_regs(warp, lane, inst, self.shared, addr, size)
+            return
+        if op == 6:  # LDC
+            for lane in _lanes(mask):
+                addr = inst.imm18
+                self._check_bounds(addr, size, len(self.const_bank),
+                                   "constant load", lane)
+                self._load_to_regs(warp, lane, inst, self.const_bank, addr, size,
+                                   signed)
+            return
+        if op == 8:  # PREFETCH
+            return
+        if op == 9:  # CCTL
+            return
+        if op in (10, 11):  # RED / ATOM (device scope)
+            selector = inst.imm18 & 7
+            if inst.imm18 >> 3:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "ATOM/RED immediate byte offset must be zero")
+            for lane in _lanes(mask):
+                addr = self._global_address(warp, lane, inst, use_offset=False)
+                self._check_bounds(addr, size, len(self.memory), "atomic", lane)
+                old = self._atomic(warp, lane, inst, self.memory, addr, size,
+                                   selector)
+                if op == 11:
+                    self._write_atomic_result(warp, lane, inst, old, size)
+            return
+        if op == 12:  # ATOMS (shared)
+            selector = inst.imm18 & 7
+            if inst.imm18 >> 3:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "ATOMS immediate byte offset must be zero")
+            for lane in _lanes(mask):
+                addr = self._shared_address(warp, lane, inst, use_offset=False)
+                self._check_bounds(addr, size, len(self.shared), "shared atomic",
+                                   lane)
+                old = self._atomic(warp, lane, inst, self.shared, addr, size,
+                                   selector)
+                self._write_atomic_result(warp, lane, inst, old, size)
+            return
+
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"MEM opcode {op} is not supported by this simulator")
+
+    def _shared_address(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                        use_offset: bool = True) -> int:
+        base = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+        offset = inst.simm18 if use_offset else 0
+        return (base + offset) & MASK32
+
+    def _load_to_regs(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                      target: bytearray, addr: int, size: int,
+                      signed: bool) -> None:
+        if size == 16:
+            if inst.rd + 3 > 31:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "128-bit load destination is out of range", lane)
+            raw = int.from_bytes(bytes(target[addr:addr + 16]), "little")
+            for i in range(4):
+                self._write_reg(warp, lane, inst.rd + i,
+                                (raw >> (32 * i)) & MASK32)
+            return
+        if size == 8:
+            raw = self._load_bytes(target, addr, 8, signed=False)
+            self._write_pair(warp, lane, inst.rd, raw)
+            return
+        raw = self._load_bytes(target, addr, size, signed)
+        self._write_reg(warp, lane, inst.rd, raw)
+
+    def _store_from_regs(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                         target: bytearray, addr: int, size: int) -> None:
+        if size == 16:
+            if inst.rb + 3 > 31:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "128-bit store source is out of range", lane)
+            raw = 0
+            for i in range(4):
+                raw |= self._read_reg(warp, lane, inst.rb + i, False) << (32 * i)
+        elif size == 8:
+            raw = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+        else:
+            raw = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
+        self._store_bytes(target, addr, size, raw)
+
+    def _atomic(self, warp: _Warp, lane: int, inst: isa.Instruction,
+                target: bytearray, addr: int, size: int,
+                selector: int) -> int:
+        mask = (1 << (size * 8)) - 1
+        old = int.from_bytes(bytes(target[addr:addr + size]), "little")
+        if size == 8:
+            operand = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+            compare = self._read_pair(warp, lane, inst.rc, False)
+        else:
+            operand = self._read_reg(warp, lane, inst.rb, inst.rb_uni) & mask
+            compare = self._read_reg(warp, lane, inst.rc, False) & mask
+
+        if selector == 0:  # ADD
+            new = (old + operand) & mask
+        elif selector in (1, 2):  # MIN / MAX
+            signed = inst.typ in (isa.TYP_S8, isa.TYP_S16, isa.TYP_S32)
+            a = isa.sign_extend(old, size * 8) if signed else old
+            b = isa.sign_extend(operand, size * 8) if signed else operand
+            chosen = min(a, b) if selector == 1 else max(a, b)
+            new = chosen & mask
+        elif selector == 3:
+            new = old & operand
+        elif selector == 4:
+            new = old | operand
+        elif selector == 5:
+            new = old ^ operand
+        elif selector == 6:  # EXCH
+            new = operand
+        elif selector == 7:  # CAS
+            new = operand if old == compare else old
+        else:  # pragma: no cover - selector is 3 bits
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"unknown atomic selector {selector}", lane)
+        self._store_bytes(target, addr, size, new)
+        return old
+
+    def _write_atomic_result(self, warp: _Warp, lane: int,
+                             inst: isa.Instruction, old: int,
+                             size: int) -> None:
+        if size == 8:
+            self._write_pair(warp, lane, inst.rd, old)
+        else:
+            self._write_reg(warp, lane, inst.rd, old & MASK32)
+
+    # -- control ----------------------------------------------------------
+    def _exec_ctrl(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
+        op = inst.op_base
+        if op in (0, 1, 2):  # BRA / BRA.P / JMP
+            if mask not in (0, warp.mask):
+                raise _Fault(FaultCode.DIVERGENT_BRANCH,
+                             "branch predicate is not warp-uniform")
+            if mask == 0:
+                return
+            if op == 2:
+                target = inst.imm18 * 8
+            else:
+                target = self.current_pc + 8 + inst.simm18 * 8
+            self._jump_to(warp, target)
+            return
+        if op == 3:  # EXIT
+            for lane in _lanes(mask):
+                code = self._read_reg(warp, lane, inst.rd, False)
+                if code:
+                    self.exit_codes[(self.current_wg, warp.warp_id, lane)] = code
+                    if self.exit_code == 0:
+                        self.exit_code = code
+            warp.mask &= ~mask
+            if warp.mask == 0:
+                warp.done = True
+            return
+        if op == 4:  # BAR.SYNC
+            self._arrived.add(warp.warp_id)
+            self._waiting[warp.warp_id] = warp.pc
+            warp.waiting = True
+            return
+        if op == 5:  # BAR.ARRIVE
+            self._arrived.add(warp.warp_id)
+            return
+        if op == 6:  # MEMBAR
+            return
+        if op == 7:  # TRAP
+            raise _Fault(FaultCode.TRAP, "TRAP instruction executed")
+        if op == 8:  # YIELD
+            return
+        if op == 9:  # KILL
+            warp.mask &= ~mask
+            if warp.mask == 0:
+                warp.done = True
+            return
+        if op == 12:  # BREAK (breakpoint trap)
+            raise _Fault(FaultCode.TRAP, "BREAK instruction executed")
+        if op == 13:  # NOP
+            return
+        if op == 14:  # JMP.IND
+            if mask not in (0, warp.mask):
+                raise _Fault(FaultCode.DIVERGENT_BRANCH,
+                             "JMP.IND predicate is not warp-uniform")
+            if mask == 0:
+                return
+            targets = {self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                       for lane in _lanes(mask)}
+            if len(targets) != 1:
+                raise _Fault(FaultCode.DIVERGENT_BRANCH,
+                             "JMP.IND target is not warp-uniform")
+            self._jump_to(warp, targets.pop())
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"CTRL opcode {op} is not supported by this simulator")
+
+    def _jump_to(self, warp: _Warp, target: int) -> None:
+        if target < 0 or target + 8 > self.code_bytes:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"branch target 0x{target:x} is outside the program")
+        if target & 7:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"branch target 0x{target:x} is not 8-byte aligned")
+        warp.pc = target
+
+    # -- misc -------------------------------------------------------------
+    def _exec_misc(self, warp: _Warp, inst: isa.Instruction, mask: int,
+                   pred_writer: bool) -> None:
+        op = inst.op_base
+        if op == 0:  # MOV
+            if inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "MOV with a uniform destination is illegal; use MOV.U")
+            for lane in _lanes(mask):
+                value = (inst.imm18 if inst.imm_form
+                         else self._read_reg(warp, lane, inst.ra, inst.ra_uni))
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 1:  # S2R
+            for lane in _lanes(mask):
+                value = self._special(warp, lane, inst.imm18)
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 2:  # S2UR
+            value = self._special(warp, 0, inst.imm18)
+            self._write_reg(warp, 0, inst.rd, value, uniform=True)
+            return
+        if op in (3, 4, 5):  # VOTE.ALL / ANY / BALLOT
+            values = 0
+            for lane in _lanes(warp.mask):
+                if self._get_pred(warp, lane, inst.pred):
+                    values |= 1 << lane
+            if op == 3:
+                result = values == warp.mask
+                for lane in _lanes(warp.mask):
+                    self._set_pred(warp, lane, inst.rd, result)
+            elif op == 4:
+                result = values != 0
+                for lane in _lanes(warp.mask):
+                    self._set_pred(warp, lane, inst.rd, result)
+            else:
+                for lane in _lanes(warp.mask):
+                    self._write_reg(warp, lane, inst.rd, values)
+            return
+        if op in (6, 7, 8, 9):  # SHFL.IDX/UP/DOWN/XOR
+            for lane in _lanes(mask):
+                own = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                amount = (inst.simm18 & 31 if inst.imm_form
+                          else self._read_reg(warp, lane, inst.rb, inst.rb_uni) & 31)
+                if op == 6:
+                    src = amount
+                elif op == 7:
+                    src = lane - amount
+                elif op == 8:
+                    src = lane + amount
+                else:
+                    src = lane ^ amount
+                if 0 <= src < 32 and ((warp.mask >> src) & 1):
+                    value = self._read_reg(warp, src, inst.ra, inst.ra_uni)
+                else:
+                    value = own
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 10:  # PRMT
+            for lane in _lanes(mask):
+                a = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                b = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
+                c = self._read_reg(warp, lane, inst.rc, False)
+                source = bytes([a & 0xFF, (a >> 8) & 0xFF, (a >> 16) & 0xFF,
+                                (a >> 24) & 0xFF, b & 0xFF, (b >> 8) & 0xFF,
+                                (b >> 16) & 0xFF, (b >> 24) & 0xFF])
+                out = 0
+                for i in range(4):
+                    selector = (c >> (4 * i)) & 0xF
+                    byte = source[selector & 7]
+                    if selector & 8:
+                        byte = 0xFF if byte & 0x80 else 0x00
+                    out |= byte << (8 * i)
+                self._write_reg(warp, lane, inst.rd, out)
+            return
+        if op == 11:  # R2P
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni) & 1
+                self._set_pred(warp, lane, inst.rd, bool(value))
+            return
+        if op == 12:  # P2R
+            for lane in _lanes(mask):
+                value = 1 if self._get_pred(warp, lane, inst.pred) else 0
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 13:  # CS2R
+            if inst.imm18 == 0:
+                value = 0
+            elif inst.imm18 == 1:
+                value = self.cycles & MASK32
+            else:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"CS2R selector {inst.imm18} is reserved")
+            for lane in _lanes(mask):
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 14:  # MOV.U
+            value = inst.imm18 if inst.imm_form else self._read_reg(
+                warp, 0, inst.ra, inst.ra_uni)
+            self._write_reg(warp, 0, inst.rd, value, uniform=True)
+            return
+        if op == 15:  # S2R.64
+            if inst.rd & 1:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "S2R.64 destination must be an even register pair")
+            for lane in _lanes(mask):
+                if inst.imm18 in (14, 15):
+                    value = self._clock64()
+                else:
+                    value = (self._special(warp, lane, inst.imm18) |
+                             (self._special(warp, lane, inst.imm18 + 1) << 32))
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+        if op == 17:  # FLO (MISC alias)
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd, _flo(value))
+            return
+        if op in (16, 18, 19, 20, 21):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"MISC opcode {op} is reserved/unsupported")
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"MISC opcode {op} is not implemented")
+
+    # -- special registers ------------------------------------------------
+    def _clock64(self) -> int:
+        return self.cycles & MASK64
+
+    def _special(self, warp: _Warp, lane: int, sr: int) -> int:
+        bx, by, bz = self.block
+        gx, gy, gz = self.grid
+        tid = warp.lane_base + lane
+        if sr == 0:
+            return tid & 31
+        if sr == 1:
+            return warp.warp_id
+        if sr == 2:
+            return tid % bx
+        if sr == 3:
+            return (tid // bx) % by
+        if sr == 4:
+            return tid // (bx * by)
+        if sr == 5:
+            return self.current_wg % gx
+        if sr == 6:
+            return (self.current_wg // gx) % gy
+        if sr == 7:
+            return self.current_wg // (gx * gy)
+        if sr == 8:
+            return bx
+        if sr == 9:
+            return by
+        if sr == 10:
+            return bz
+        if sr == 11:
+            return gx
+        if sr == 12:
+            return gy
+        if sr == 13:
+            return gz
+        if sr == 14:
+            return self._clock64() & MASK32
+        if sr == 15:
+            return (self._clock64() >> 32) & MASK32
+        if sr == 16:
+            return self.current_wg
+        if sr in self.special:
+            return self.special[sr] & MASK32
+        if sr == 23:  # EXITCODE while running
+            return 0
+        if sr == 24:
+            return warp.mask
+        if sr == 25:
+            return warp.vmcnt & MASK32
+        if 17 <= sr <= 22:
+            return 0
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"special register {sr} does not exist", lane)
+
+
+def _lanes(mask: int) -> Iterable[int]:
+    while mask:
+        lsb = mask & -mask
+        yield lsb.bit_length() - 1
+        mask ^= lsb
+
+
+def _popcount(mask: int) -> int:
+    return bin(mask & MASK32).count("1")
+
+
+# ---------------------------------------------------------------------------
+# ALU semantics
+# ---------------------------------------------------------------------------
+
+_SETP_SIGNED = {11, 12, 13, 15}  # LT, LE, GT, GE
+
+
+def _alu_compare(op: int, a: int, b: int, typ: int) -> bool:
+    if op == 10:
+        return a == b
+    if op == 14:
+        return a != b
+    unsigned = bool(typ & 1)
+    if unsigned:
+        sa, sb = a & MASK32, b & MASK32
+    else:
+        sa, sb = isa.sign_extend(a, 32), isa.sign_extend(b, 32)
+    if op == 11:
+        return sa < sb
+    if op == 12:
+        return sa <= sb
+    if op == 13:
+        return sa > sb
+    if op == 15:
+        return sa >= sb
+    return False
+
+
+def _alu_binary(op: int, a: int, b: int, c: int, typ: int,
+                imm18: int = 0) -> int:
+    a &= MASK32
+    b &= MASK32
+    c &= MASK32
+    shift = b & 31
+    if op == 0:
+        return (a + b) & MASK32
+    if op == 1:
+        return (a - b) & MASK32
+    if op == 2:
+        return (a * b) & MASK32
+    if op == 3:
+        return (a * b + c) & MASK32
+    if op == 4:
+        return a & b
+    if op == 5:
+        return a | b
+    if op == 6:
+        return a ^ b
+    if op == 7:
+        return (a << shift) & MASK32
+    if op == 8:
+        return (a & MASK32) >> shift
+    if op == 9:
+        return (isa.sign_extend(a, 32) >> shift) & MASK32
+    if op in (16, 17):
+        unsigned = bool(typ & 1)
+        sa = a if unsigned else isa.sign_extend(a, 32)
+        sb = b if unsigned else isa.sign_extend(b, 32)
+        chosen = (min if op == 16 else max)(sa, sb)
+        return chosen & MASK32
+    if op == 18:  # IABS, saturating at +INT_MAX
+        if a & 0x80000000:
+            return 0x7FFFFFFF if a == 0x80000000 else (-a) & MASK32
+        return a
+    if op == 19:
+        return bin(a).count("1")
+    if op == 20:
+        return 32 if a == 0 else 32 - a.bit_length()
+    if op == 21:
+        return int(f"{a:032b}"[::-1], 2)
+    if op == 22:  # SEXT: typ 0/1/2/3 = U8/S8/U16/S16; 4+ = 32-bit identity
+        if typ == 0:
+            return a & 0xFF
+        if typ == 1:
+            return isa.sign_extend(a, 8) & MASK32
+        if typ == 2:
+            return a & 0xFFFF
+        if typ == 3:
+            return isa.sign_extend(a, 16) & MASK32
+        return a
+    if op == 23:  # SHF funnel shift concat(ra, rb) >> (rc & 31)
+        return (((a << 32) | b) >> (c & 31)) & MASK32
+    if op == 24:  # LOP3, LUT = imm18[7:0]
+        lut = imm18 & 0xFF
+        out = 0
+        for i in range(32):
+            index = (((a >> i) & 1) << 2) | (((b >> i) & 1) << 1) | ((c >> i) & 1)
+            out |= ((lut >> index) & 1) << i
+        return out
+    if op == 29:
+        return (~a) & MASK32
+    if op == 30:  # BMSK uses ra (the ISA defines it as a unary op)
+        count = a & 31
+        return ((1 << count) - 1) & MASK32
+    if op == 31:
+        return 0
+    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION, f"ALU opcode {op} is reserved")
+
+
+def _fsetp(op: int, a: float, b: float) -> bool:
+    if op == 18:  # FSETP.NE is unordered
+        return math.isnan(a) or math.isnan(b) or a != b
+    if math.isnan(a) or math.isnan(b):
+        return False
+    if op == 14:
+        return a < b
+    if op == 15:
+        return a <= b
+    if op == 16:
+        return a > b
+    if op == 17:
+        return a == b
+    if op == 19:
+        return a >= b
+    return False
+
+
+# ---------------------------------------------------------------------------
+# Public run API
+# ---------------------------------------------------------------------------
+
+
+def _normalise_dim(value: Sequence[int] | int, name: str) -> tuple[int, int, int]:
+    if isinstance(value, int):
+        return (value, 1, 1)
+    dims = tuple(int(v) for v in value)
+    if len(dims) == 1:
+        dims = (dims[0], 1, 1)
+    elif len(dims) == 2:
+        dims = (dims[0], dims[1], 1)
+    if len(dims) != 3:
+        raise ValueError(f"{name} must have 1-3 dimensions")
+    if any(v < 1 for v in dims):
+        raise ValueError(f"{name} dimensions must be positive")
+    return dims  # type: ignore[return-value]
+
+
+def run(program_words: Any = None, grid: Sequence[int] | int = (1, 1, 1),
+        block: Sequence[int] | int = (32, 1, 1), *, args: Any = None,
+        memory: bytearray | None = None,
+        const: bytes | bytearray | None = None,
+        max_steps: int = DEFAULT_MAX_STEPS,
+        special: dict[int, int] | None = None,
+        smem_bytes: int = DEFAULT_SMEM_BYTES,
+        entry: int | None = None,
+        load_image: bool = True) -> Result:
+    """Run one AISA kernel.
+
+    Parameters
+    ----------
+    program_words:
+        A list/tuple of 64-bit words, raw bytes (8-byte LE words), a path to
+        ``.bin``/``.hex``/``.json``, or an
+        :class:`aurora_asm.assembler.AssembledProgram`.  When an assembled
+        program is passed its code and data image are loaded into ``memory``
+        (unless ``load_image=False``).
+    grid, block:
+        3-D launch dimensions; ``block`` must be 1..128 threads.
+    args:
+        Optional kernel argument bytes, copied into device memory at
+        ``0x10000``; the pointer is written to constant offset 0x18.
+    memory:
+        Flat little-endian device memory.  Defaults to a fresh 256 MiB
+        ``bytearray``.
+    const:
+        Optional bytes overlaid on the constant bank (after the auto-generated
+        grid/block header).  64 KiB bank.
+    max_steps:
+        Watchdog limit on scheduler steps (cycles).
+    special:
+        Optional mapping of special-register id -> value (vertexid, etc.).
+    """
+    words, image = load_program_words(program_words)
+    grid = _normalise_dim(grid, "grid")
+    block = _normalise_dim(block, "block")
+    nthreads = block[0] * block[1] * block[2]
+    if nthreads > 128:
+        raise ValueError(f"block has {nthreads} threads; AISA v1 supports <= 128")
+    if max_steps <= 0:
+        raise ValueError("max_steps must be positive")
+
+    if memory is None:
+        memory = bytearray(DEFAULT_MEMORY_BYTES)
+    elif not isinstance(memory, bytearray):
+        memory = bytearray(memory)
+
+    if image is not None and load_image:
+        image.write_image(memory)
+
+    const_bank = bytearray(DEFAULT_CONST_BYTES)
+    struct.pack_into("<III", const_bank, 0x00, *grid)
+    struct.pack_into("<III", const_bank, 0x0C, *block)
+    struct.pack_into("<I", const_bank, 0x20, smem_bytes)
+    if const is not None:
+        raw_const = bytes(const)
+        if len(raw_const) > len(const_bank):
+            raise ValueError("constant bank is limited to 64 KiB")
+        const_bank[:len(raw_const)] = raw_const
+    if args is not None:
+        raw_args = _coerce_args(args)
+        args_addr = DEFAULT_ARGS_ADDR
+        if args_addr + len(raw_args) > len(memory):
+            raise ValueError("memory is too small for the kernel argument block")
+        memory[args_addr:args_addr + len(raw_args)] = raw_args
+        struct.pack_into("<Q", const_bank, 0x18, args_addr)
+
+    if entry is None:
+        entry = int(getattr(image, "entry", 0)) if image is not None else 0
+    if entry < 0 or entry & 7:
+        raise ValueError("entry must be a non-negative 8-byte aligned offset")
+
+    sim = _Sim(words, grid=grid, block=block, memory=memory,
+               const_bank=const_bank, smem_bytes=smem_bytes,
+               max_steps=max_steps, special=special, entry=entry)
+    return sim.execute()
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+def _parse_dump(text: str) -> tuple[int, int]:
+    if ":" in text:
+        start_text, length_text = text.split(":", 1)
+        start = int(start_text, 0)
+        length = int(length_text, 0)
+    else:
+        start = int(text, 0)
+        length = 0x40
+    if start < 0 or length < 0:
+        raise argparse.ArgumentTypeError("dump range must be non-negative")
+    return start, length
+
+
+def _dump_hex(memory: bytearray, start: int, length: int) -> str:
+    end = min(len(memory), start + length)
+    lines = []
+    for addr in range(start, end, 16):
+        chunk = memory[addr:min(end, addr + 16)]
+        hexpart = " ".join(f"{b:02x}" for b in chunk)
+        text = "".join(chr(b) if 32 <= b < 127 else "." for b in chunk)
+        lines.append(f"0x{addr:08x}: {hexpart:<47}  |{text}|")
+    return "\n".join(lines)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="aurora_emu", description="AISA v1 reference SIMT simulator")
+    parser.add_argument("program", help="program .bin/.hex/.json (or words file)")
+    parser.add_argument("--grid", default="1,1,1",
+                        help="grid dimensions, e.g. 2,1,1")
+    parser.add_argument("--block", default="32,1,1",
+                        help="block dimensions, e.g. 32,1,1 (<=128 threads)")
+    parser.add_argument("--dump", action="append", type=_parse_dump,
+                        default=None, help="hex dump START:LENGTH (repeatable)")
+    parser.add_argument("--out", help="write full device memory to this file")
+    parser.add_argument("--max-steps", type=_parse_int, default=DEFAULT_MAX_STEPS,
+                        help="watchdog limit (scheduler steps)")
+    parser.add_argument("--memory-size", type=_parse_int, default=None,
+                        help="device memory size in bytes (default 256 MiB)")
+    parser.add_argument("--load", default=None,
+                        help="preload a flat little-endian memory image (e.g. "
+                             "the assembler's --image output) at address 0")
+    parser.add_argument("--args-hex", default=None,
+                        help="kernel argument bytes as a hex string")
+    parser.add_argument("--const-hex", default=None,
+                        help="constant-bank bytes as a hex string")
+    parser.add_argument("--entry", type=_parse_int, default=None,
+                        help="entry PC byte offset (default: program entry)")
+    parser.add_argument("--json", action="store_true",
+                        help="print the result as JSON")
+    parser.add_argument("--quiet", action="store_true",
+                        help="suppress the summary line")
+    args = parser.parse_args(argv)
+
+    def _dims(text: str) -> tuple[int, int, int]:
+        parts = [int(p, 0) for p in text.split(",") if p.strip()]
+        return _normalise_dim(parts, "dimension")
+
+    try:
+        grid = _dims(args.grid)
+        block = _dims(args.block)
+        if args.memory_size is None and args.load is None:
+            memory = None
+        else:
+            memory = bytearray(args.memory_size or DEFAULT_MEMORY_BYTES)
+            if args.load is not None:
+                image_bytes = Path(args.load).read_bytes()
+                if len(image_bytes) > len(memory):
+                    raise ValueError(
+                        f"memory image is {len(image_bytes)} bytes but "
+                        f"memory is only {len(memory)} bytes")
+                memory[:len(image_bytes)] = image_bytes
+        result = run(
+            args.program, grid=grid, block=block, memory=memory,
+            args=(bytes.fromhex(args.args_hex) if args.args_hex else None),
+            const=(bytes.fromhex(args.const_hex) if args.const_hex else None),
+            max_steps=args.max_steps, entry=args.entry,
+        )
+    except (OSError, ValueError, TypeError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.dump:
+        for start, length in args.dump:
+            print(_dump_hex(result.memory, start, length))
+    if args.out:
+        try:
+            Path(args.out).write_bytes(bytes(result.memory))
+        except OSError as exc:
+            print(f"error: cannot write {args.out}: {exc}", file=sys.stderr)
+            return 2
+
+    if args.json:
+        print(json.dumps({
+            "ok": result.ok,
+            "exit_code": result.exit_code,
+            "cycles": result.cycles,
+            "instructions": result.instructions,
+            "lane_instructions": result.lane_instructions,
+            "workgroups": result.workgroups,
+            "threads": result.threads,
+            "fault": None if result.fault is None else {
+                "code": result.fault.code,
+                "name": result.fault.name,
+                "message": result.fault.message,
+                "workgroup": result.fault.workgroup,
+                "warp": result.fault.warp,
+                "lane": result.fault.lane,
+                "pc": result.fault.pc,
+            },
+        }, indent=2))
+    else:
+        if not args.quiet:
+            print(result)
+        if result.fault is not None:
+            print(f"fault: {result.fault}", file=sys.stderr)
+    return 0 if result.ok else 1
+
+
+def _parse_int(text: str) -> int:
+    return int(text, 0)
+
+
+if __name__ == "__main__":  # pragma: no cover
+    raise SystemExit(main())
