@@ -347,7 +347,7 @@ Assembler extensions: `.dword`/`.ascii`, `.T<n>` type override,
 
 ## Example programs
 
-`tests/programs/` contains five self-contained AISA kernels, each with a header
+`tests/programs/` contains ten self-contained AISA kernels, each with a header
 comment describing its inputs, launch geometry and expected memory result:
 
 | Program | Launch | Expected result |
@@ -357,6 +357,16 @@ comment describing its inputs, launch geometry and expected memory result:
 | `shared_reduce.s` | grid (1,1,1), block (32,1,1) | `memory[0x2000] = 496` (sum 0..31 via shared memory + barrier) |
 | `branch_loop.s` | grid (1,1,1), block (1,1,1) | `memory[0x1000] = 5050` (100+...+1) |
 | `triangle_vs.s` | grid (1,1,1), block (3,1,1) | three 32-byte clip-space/colour records at 0x2000 |
+| `matmul_i8.s` | grid (1,1,1), block (128,1,1) | `C = A(16×16 int8) · B(16×16 int8)`, INT32 at 0x2000; `checksum = 452` at 0x1200 |
+| `matmul_f32.s` | grid (1,1,1), block (128,1,1) | `C = A(16×16 f32) · B(16×16 f32)` at 0x2000 (shared-memory tile, FFMA only) |
+| `relu.s` | grid (1,1,1), block (16,1,1) | `Y[i] = max(X[i], 0)` at 0x2000 (4 int32/thread, `LDG.128`/`STG.128`) |
+| `softmax_approx.s` | grid (1,1,1), block (64,1,1) | 64-element approximate softmax at 0x2000 (exp2 bit trick, shared-memory trees) |
+| `saxpy_f32.s` | grid (1,1,1), block (32,1,1) | `y = 1.5·x + y` in place at 0x1100 (64 elements, FFMA) |
+
+The AI/compute kernels are covered by `tests/test_ai_kernels.py`; see
+`docs/ai-kernels.md` for their ABIs, tiling, tolerances and the MMA/Vulkan
+mapping plan. `sw/aurora_asm/examples/matmul_gen.py` emits `.s` data sections
+or patched flat images for arbitrary matrices.
 
 `isa.disasm(word, pc=0)` renders branch targets as absolute addresses using
 `pc` as the instruction's address; pass the real address when round-tripping a
