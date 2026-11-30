@@ -1,0 +1,367 @@
+package aurora
+
+import chisel3._
+import chisel3.util._
+import scala.collection.immutable.SeqMap
+
+/** IO bundle for the rasterizer.
+  *
+  * This is a `Record` rather than a `Bundle` on purpose: Chisel's
+  * `Data.width` accessor makes a Bundle field literally named `width`
+  * impossible to declare, so the Scala accessors for the two dimension inputs
+  * are `widthIn`/`heightIn`. The *hardware* port names are still exactly
+  * `width` and `height` because `elements` below maps those names explicitly.
+  */
+class RasterizerIO(c: AuroraConfig) extends Record {
+  val start      = Input(Bool())
+  val vertexBase = Input(UInt(c.addrBits.W))
+  val triCount   = Input(UInt(32.W))
+  val fragBase   = Input(UInt(c.addrBits.W))
+  val countAddr  = Input(UInt(c.addrBits.W))
+  val widthIn    = Input(UInt(16.W))
+  val heightIn   = Input(UInt(16.W))
+  val busy       = Output(Bool())
+  val done       = Output(Bool())      // one-cycle pulse
+  val fragCount  = Output(UInt(32.W))
+  val fault      = Output(UInt(8.W))   // 0 none, 1 overflow/cap, 2 bad config
+  val mem        = new AuroraMemPort(c)
+
+  val elements: SeqMap[String, Data] = SeqMap(
+    "start"      -> start,
+    "vertexBase" -> vertexBase,
+    "triCount"   -> triCount,
+    "fragBase"   -> fragBase,
+    "countAddr"  -> countAddr,
+    "width"      -> widthIn,
+    "height"     -> heightIn,
+    "busy"       -> busy,
+    "done"       -> done,
+    "fragCount"  -> fragCount,
+    "fault"      -> fault,
+    "mem"        -> mem
+  )
+}
+
+/** Fixed-function rasterizer for the Aurora graphics pipeline.
+  *
+  * Per triangle the rasterizer reads 128 bytes of packed vertex data (three
+  * 32-byte records at byte offsets 0/32/64, 16.16 signed positions in words
+  * 0/1). It walks the clamped bounding box, evaluates the three 16.16 edge
+  * functions at each pixel center `(x<<16)+0x8000`, and writes one 64-byte
+  * fragment record per covered pixel:
+  *
+  * {{{
+  *   word 0  x                   word 4  color (v0 RGBA8)
+  *   word 1  y                   word 5  invw  (v0 16.16)
+  *   word 2  depth (v0)          words 6..15 = 0
+  *   word 3  triangle index
+  * }}}
+  *
+  * v1 scope (deliberate simplifications, documented for the pipeline):
+  *  - no top-left fill rule: an edge passing exactly through a pixel center
+  *    counts as covered, and both windings are accepted (``all edges >= 0`` or
+  *    ``all edges <= 0``),
+  *  - no depth test: depth is only forwarded to the ROP,
+  *  - no back-face culling,
+  *  - no perspective-correct interpolation in hardware: color/invw/depth are
+  *    copied from v0 and the fragment shader re-derives its interpolants.
+  *
+  * Flow control: one request is outstanding at a time. Vertex reads are
+  * 64-byte aligned, fragment writes are full 64-byte lines (strb all ones),
+  * and the trailing fragment-count write uses strb `0xF` so it can be an
+  * unaligned u32. The vertex base must be 64-byte aligned so that v0/v1 arrive
+  * in the first line and v2 in the second; this is the packed layout contract.
+  *
+  * Faults: 0 = none, 1 = fragment cap (`2^20`) exceeded, 2 = bad width/height
+  * (zero or greater than 4096). On a fault the count write is skipped, `fault`
+  * is held until the next `start`, and `done` pulses once.
+  *
+  * The edge functions are `SInt(64)` with two's-complement wrap semantics.
+  * 16.16 positions that stay near the viewport (the normal case) are evaluated
+  * exactly; extreme +/-32768-pixel vertices can saturate the 64-bit datapath,
+  * matching the RTL reference model in tests/test_rasterizer_model.py.
+  */
+class Rasterizer(c: AuroraConfig) extends Module {
+  require(c.dataBits == 512, "Rasterizer expects a 512-bit (64-byte line) memory port")
+
+  val io = IO(new RasterizerIO(c))
+
+  val MaxFrags = 1 << 20
+  val MaxDim = 4096
+
+  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: Nil = Enum(12)
+
+  // --------------------------------------------------------------- registers
+  val state = RegInit(sIdle)
+  val busy = RegInit(false.B)
+  val done = RegInit(false.B)
+  val fault = RegInit(0.U(8.W))
+  val fragCount = RegInit(0.U(32.W))
+
+  val vertexBase = RegInit(0.U(c.addrBits.W))
+  val triCount = RegInit(0.U(32.W))
+  val fragBase = RegInit(0.U(c.addrBits.W))
+  val countAddr = RegInit(0.U(c.addrBits.W))
+  val width = RegInit(0.U(16.W))
+  val height = RegInit(0.U(16.W))
+  val tri = RegInit(0.U(32.W))
+
+  val line0 = RegInit(0.U(c.dataBits.W))
+  val line1 = RegInit(0.U(c.dataBits.W))
+
+  val minX = RegInit(0.U(16.W))
+  val maxX = RegInit(0.U(16.W))
+  val minY = RegInit(0.U(16.W))
+  val maxY = RegInit(0.U(16.W))
+  val curX = RegInit(0.U(16.W))
+  val curY = RegInit(0.U(16.W))
+
+  io.busy := busy
+  io.done := done
+  io.fragCount := fragCount
+  io.fault := fault
+
+  // ------------------------------------------------------------- memory port
+  io.mem.req.valid := false.B
+  io.mem.req.bits.write := false.B
+  io.mem.req.bits.addr := 0.U
+  io.mem.req.bits.data := 0.U
+  io.mem.req.bits.strb := 0.U
+  io.mem.req.bits.id := 0.U
+  io.mem.resp.ready := false.B
+
+  done := false.B
+
+  // ------------------------------------------------------------- addressing
+  def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
+
+  val triBase = vertexBase + (tri << 7)
+  val vtxLine0 = alignDown64(triBase)
+  val vtxLine1 = alignDown64(triBase + 64.U)
+
+  val fragOff: UInt = (fragCount << 6).pad(c.addrBits)
+  val fragAddr = fragBase + fragOff
+
+  // -------------------------------------------------------- vertex records
+  def wordOf(bits: UInt, i: Int): UInt = bits(32 * i + 31, 32 * i)
+  def sWord(bits: UInt, i: Int): SInt = wordOf(bits, i).asSInt.pad(64)
+
+  // v0/v1 from the first 64-byte line, v2 from the second (64-byte aligned
+  // vertex base, 128-byte triangle stride).
+  val v0x = sWord(line0, 0)
+  val v0y = sWord(line0, 1)
+  val v1x = sWord(line0, 8)
+  val v1y = sWord(line0, 9)
+  val v2x = sWord(line1, 0)
+  val v2y = sWord(line1, 1)
+
+  // ------------------------------------------------------- bounding box
+  def minS(a: SInt, b: SInt): SInt = Mux(a < b, a, b)
+  def maxS(a: SInt, b: SInt): SInt = Mux(a > b, a, b)
+  def clampS(v: SInt, hi: SInt): SInt =
+    Mux(v < 0.S(64.W), 0.S(64.W), Mux(v > hi, hi, v))
+
+  val hiX: SInt = width.pad(64).asSInt - 1.S(64.W)
+  val hiY: SInt = height.pad(64).asSInt - 1.S(64.W)
+
+  val rawMinX = minS(minS(v0x >> 16, v1x >> 16), v2x >> 16)
+  val rawMaxX = maxS(maxS(v0x >> 16, v1x >> 16), v2x >> 16)
+  val rawMinY = minS(minS(v0y >> 16, v1y >> 16), v2y >> 16)
+  val rawMaxY = maxS(maxS(v0y >> 16, v1y >> 16), v2y >> 16)
+
+  val boxMinX = clampS(rawMinX, hiX)
+  val boxMaxX = clampS(rawMaxX, hiX)
+  val boxMinY = clampS(rawMinY, hiY)
+  val boxMaxY = clampS(rawMaxY, hiY)
+
+  val emptyBox = (boxMinX > boxMaxX) || (boxMinY > boxMaxY)
+
+  // ------------------------------------------------------- edge functions
+  val px: SInt = ((curX << 16) + 0x8000.U).asSInt.pad(64)
+  val py: SInt = ((curY << 16) + 0x8000.U).asSInt.pad(64)
+
+  def mul64(a: SInt, b: SInt): SInt = (a * b)(63, 0).asSInt
+
+  def edgeValue(ax: SInt, ay: SInt, bx: SInt, by: SInt): SInt = {
+    val t0 = mul64(bx - ax, py - ay)
+    val t1 = mul64(by - ay, px - ax)
+    (t0 - t1)(63, 0).asSInt
+  }
+
+  val e0 = edgeValue(v0x, v0y, v1x, v1y)
+  val e1 = edgeValue(v1x, v1y, v2x, v2y)
+  val e2 = edgeValue(v2x, v2y, v0x, v0y)
+
+  val allNonNeg = (e0 >= 0.S(64.W)) && (e1 >= 0.S(64.W)) && (e2 >= 0.S(64.W))
+  val allNonPos = (e0 <= 0.S(64.W)) && (e1 <= 0.S(64.W)) && (e2 <= 0.S(64.W))
+  val covered = allNonNeg || allNonPos
+
+  // ------------------------------------------------------- fragment record
+  // Little-endian 512-bit write payload; word 0 is in bits 31:0.
+  val fragWords = VecInit(Seq(
+    curX.pad(32),
+    curY.pad(32),
+    wordOf(line0, 2),      // depth24 from v0
+    tri,                   // triangle index
+    wordOf(line0, 4),      // RGBA8 from v0
+    wordOf(line0, 3),      // invw16.16 from v0
+    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W),
+    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W),
+    0.U(32.W), 0.U(32.W)
+  ))
+  val fragData = fragWords.asUInt
+
+  val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
+                  (io.heightIn === 0.U) || (io.heightIn > MaxDim.U)
+
+  /** Move to the next pixel; after the last pixel advance the triangle or
+    * finish the draw. Used by the scan and fragment-response states.
+    */
+  def advance(): Unit = {
+    when(curX < maxX) {
+      curX := curX + 1.U
+    }.otherwise {
+      curX := minX
+      when(curY < maxY) {
+        curY := curY + 1.U
+      }.otherwise {
+        tri := tri + 1.U
+        when(tri + 1.U === triCount) {
+          state := sCount
+        }.otherwise {
+          state := sFetch0
+        }
+      }
+    }
+  }
+
+  // ---------------------------------------------------------------- control
+  switch(state) {
+    is(sIdle) {
+      when(io.start && !busy) {
+        vertexBase := io.vertexBase
+        triCount := io.triCount
+        fragBase := io.fragBase
+        countAddr := io.countAddr
+        width := io.widthIn
+        height := io.heightIn
+        fault := 0.U
+        fragCount := 0.U
+        tri := 0.U
+        busy := true.B
+        when(badConfig) {
+          fault := 2.U
+          state := sAbort
+        }.elsewhen(io.triCount === 0.U) {
+          state := sCount
+        }.otherwise {
+          state := sFetch0
+        }
+      }
+    }
+
+    is(sFetch0) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLine0
+      when(io.mem.req.ready) { state := sWait0 }
+    }
+
+    is(sWait0) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        line0 := io.mem.resp.bits.data
+        state := sFetch1
+      }
+    }
+
+    is(sFetch1) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLine1
+      when(io.mem.req.ready) { state := sWait1 }
+    }
+
+    is(sWait1) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        line1 := io.mem.resp.bits.data
+        state := sSetup
+      }
+    }
+
+    is(sSetup) {
+      minX := boxMinX(15, 0)
+      maxX := boxMaxX(15, 0)
+      minY := boxMinY(15, 0)
+      maxY := boxMaxY(15, 0)
+      curX := boxMinX(15, 0)
+      curY := boxMinY(15, 0)
+      when(emptyBox) {
+        tri := tri + 1.U
+        when(tri + 1.U === triCount) {
+          state := sCount
+        }.otherwise {
+          state := sFetch0
+        }
+      }.otherwise {
+        state := sScan
+      }
+    }
+
+    is(sScan) {
+      when(covered) {
+        when(fragCount >= MaxFrags.U) {
+          fault := 1.U
+          state := sAbort
+        }.otherwise {
+          state := sFrag
+        }
+      }.otherwise {
+        advance()
+      }
+    }
+
+    is(sFrag) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := fragAddr
+      io.mem.req.bits.data := fragData
+      io.mem.req.bits.strb := Fill(64, 1.U)
+      when(io.mem.req.ready) { state := sFragResp }
+    }
+
+    is(sFragResp) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        fragCount := fragCount + 1.U
+        // Resume scanning; advance() overrides this when the triangle ends
+        // and the next triangle must be fetched or the draw finished.
+        state := sScan
+        advance()
+      }
+    }
+
+    is(sCount) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := countAddr
+      io.mem.req.bits.data := fragCount.pad(c.dataBits)
+      io.mem.req.bits.strb := 0xF.U
+      when(io.mem.req.ready) { state := sCountResp }
+    }
+
+    is(sCountResp) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        busy := false.B
+        done := true.B
+        state := sIdle
+      }
+    }
+
+    is(sAbort) {
+      busy := false.B
+      done := true.B
+      state := sIdle
+    }
+  }
+}
