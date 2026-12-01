@@ -11,6 +11,7 @@ import os
 import struct
 import subprocess
 import sys
+import zlib
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 sys.path.insert(0, os.path.join(ROOT, "sw"))
@@ -20,6 +21,21 @@ def assemble(src, out_hex, out_img):
     subprocess.check_call([sys.executable, "-m", "aurora_asm.assembler", src,
                            "-o", out_hex, "--image", out_img],
                           cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
+
+
+def ppm_to_png(ppm_path, png_path):
+    data = open(ppm_path, "rb").read()
+    header, rest = data.split(b"\n", 1)
+    dims, rest = rest.split(b"\n", 1)
+    maxv, pixels = rest.split(b"\n", 1)
+    w, h = map(int, dims.split())
+    raw = b"".join(b"\x00" + pixels[y * w * 3:(y + 1) * w * 3] for y in range(h))
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
+    png = (b"\x89PNG\r\n\x1a\n"
+           + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+           + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
+    open(png_path, "wb").write(png)
 
 
 def main():
@@ -77,6 +93,11 @@ P 0x200000 128 128 {args.out}
         print(f"simulator exited {rc}")
         return rc
     print(f"framebuffer: {args.out}")
+    try:
+        ppm_to_png(args.out, os.path.splitext(args.out)[0] + ".png")
+        print(f"png: {os.path.splitext(args.out)[0] + '.png'}")
+    except Exception as e:
+        print(f"(png conversion skipped: {e})")
     count = struct.unpack("<I", open(os.path.join(build, "triangle_count.bin"), "rb").read())[0]
     print(f"fragments: {count}")
     return 0
