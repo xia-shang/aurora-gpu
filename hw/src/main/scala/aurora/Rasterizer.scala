@@ -24,6 +24,12 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
   val fault      = Output(UInt(8.W))   // 0 none, 1 overflow/cap, 2 bad config
+  val dbgState   = Output(UInt(4.W))
+  val dbgCurX    = Output(UInt(16.W))
+  val dbgCurY    = Output(UInt(16.W))
+  val dbgMaxX    = Output(UInt(16.W))
+  val dbgMaxY    = Output(UInt(16.W))
+  val dbgPending = Output(Bool())
   val mem        = new AuroraMemPort(c)
 
   val elements: SeqMap[String, Data] = SeqMap(
@@ -38,6 +44,12 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "done"       -> done,
     "fragCount"  -> fragCount,
     "fault"      -> fault,
+    "dbgState"   -> dbgState,
+    "dbgCurX"    -> dbgCurX,
+    "dbgCurY"    -> dbgCurY,
+    "dbgMaxX"    -> dbgMaxX,
+    "dbgMaxY"    -> dbgMaxY,
+    "dbgPending" -> dbgPending,
     "mem"        -> mem
   )
 }
@@ -118,6 +130,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   io.busy := busy
   io.done := done
+  io.dbgState := state
+  io.dbgCurX := curX
+  io.dbgCurY := curY
+  io.dbgMaxX := maxX
+  io.dbgMaxY := maxY
+  io.dbgPending := false.B
+  io.mem.resp.ready := false.B
   io.fragCount := fragCount
   io.fault := fault
 
@@ -128,7 +147,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
   io.mem.req.bits.id := 0.U
-  io.mem.resp.ready := false.B
+  io.mem.resp.ready := true.B
 
   done := false.B
 
@@ -333,8 +352,6 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         fragCount := fragCount + 1.U
-        // Resume scanning; advance() overrides this when the triangle ends
-        // and the next triangle must be fetched or the draw finished.
         state := sScan
         advance()
       }

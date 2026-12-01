@@ -32,7 +32,8 @@
     IMUL R17, R11, 128
     IADD R17, R17, R10
     SHL R17, R17, 2
-    MOV R18, 0x200000
+    MOV R18, 0x20
+    SHL R18, R18, 16
     MOV R19, 0
     IADD R18, R18, R17
     @P0 STG [R18+0], R13

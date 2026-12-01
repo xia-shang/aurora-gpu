@@ -35,6 +35,7 @@ struct Options {
   uint32_t fb_base = 0;
   uint32_t fb_w = 256, fb_h = 256;
   bool trace = false;
+  bool verbose = false;
   bool quiet = false;
 };
 
@@ -43,13 +44,12 @@ static std::vector<uint8_t> mem(MEM_BYTES, 0);
 static VAuroraTop *dut;
 static uint64_t cycle_count = 0;
 
-struct PendingResp {
-  bool write;
-  uint64_t due;
-  uint32_t data[16];
-};
-
-static std::deque<PendingResp> responses;
+static uint32_t get_word(uint64_t addr);
+static void put_word(uint64_t addr, uint32_t v);
+static void host_write(uint16_t addr, uint32_t data);
+static uint32_t host_read(uint16_t addr);
+static void tick();
+static void step();
 
 static void tick() {
   dut->clock = 0;
@@ -64,10 +64,10 @@ static void host_write(uint16_t addr, uint32_t data) {
   dut->io_host_write = 1;
   dut->io_host_addr = addr;
   dut->io_host_wdata = data;
-  tick();
+  step();
   dut->io_host_valid = 0;
   dut->io_host_write = 0;
-  tick();
+  step();
 }
 
 static uint32_t host_read(uint16_t addr) {
@@ -76,7 +76,7 @@ static uint32_t host_read(uint16_t addr) {
   dut->io_host_addr = addr;
   dut->eval();
   uint32_t v = dut->io_host_rdata;
-  tick();
+  step();
   dut->io_host_valid = 0;
   return v;
 }
@@ -91,49 +91,79 @@ static void put_word(uint64_t addr, uint32_t v) {
   for (int i = 0; i < 4; i++) mem[(addr + i) % MEM_BYTES] = (v >> (8 * i)) & 0xff;
 }
 
-static void service_memory() {
-  // Complete responses that are due.
-  if (!responses.empty() && responses.front().due <= cycle_count &&
-      dut->io_mem_resp_ready) {
-    auto &r = responses.front();
-    for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = r.data[i];
-    dut->io_mem_resp_valid = 1;
-    dut->io_mem_resp_bits_id = 0;
-    dut->eval();
-    // The response is consumed on the next rising edge.
-    tick();
-    dut->io_mem_resp_valid = 0;
-    responses.pop_front();
-  }
+struct MemEvent { uint64_t cyc; char kind; uint64_t addr; int ready; };
+static MemEvent evbuf[32];
+static int evn = 0;
+static void evlog(char k, uint64_t a, int r) {
+  evbuf[evn % 32] = {cycle_count, k, a, r};
+  evn++;
+}
 
-  // Accept at most one request per cycle (the DUT holds it until ready).
-  if (dut->io_mem_req_valid && dut->io_mem_req_ready && responses.size() < 8) {
-    uint64_t addr = dut->io_mem_req_bits_addr & (MEM_BYTES - 1);
-    bool write = dut->io_mem_req_bits_write;
-    PendingResp r;
-    r.write = write;
-    r.due = cycle_count + MEM_LATENCY;
-    memset(r.data, 0, sizeof(r.data));
-    if (write) {
-      static int wlog = 0;
-      if (wlog < 40) {
-        fprintf(stderr, "[w] cyc=%llu addr=0x%llx strb=0x%llx d0=0x%08x\n",
-                (unsigned long long)cycle_count, (unsigned long long)addr,
-                (unsigned long long)dut->io_mem_req_bits_strb,
-                dut->io_mem_req_bits_data[0]);
-        wlog++;
-      }
-      uint64_t strb = dut->io_mem_req_bits_strb;
-      for (int i = 0; i < 64; i++) {
-        if (strb & (1ull << i)) mem[(addr + i) % MEM_BYTES] = dut->io_mem_req_bits_data[i / 4] >> (8 * (i % 4)) & 0xff;
-      }
-    } else {
-      for (int i = 0; i < 16; i++) r.data[i] = get_word(addr + 4 * i);
-    }
-    responses.push_back(r);
-    // req.ready is driven high below on the next eval
+struct Slave {
+  bool valid = false;
+  uint32_t data[16] = {0};
+};
+
+static Slave s1, s2;
+
+static void step() {
+  dut->io_mem_req_ready = s1.valid ? 0 : 1;
+  dut->io_mem2_req_ready = s2.valid ? 0 : 1;
+  dut->io_mem_resp_valid = s1.valid ? 1 : 0;
+  dut->io_mem2_resp_valid = s2.valid ? 1 : 0;
+  if (s1.valid) {
+    for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = s1.data[i];
+    dut->io_mem_resp_bits_id = 0;
   }
-  dut->io_mem_req_ready = (responses.size() < 8) ? 1 : 0;
+  if (s2.valid) {
+    for (int i = 0; i < 16; i++) dut->io_mem2_resp_bits_data[i] = s2.data[i];
+    dut->io_mem2_resp_bits_id = 0;
+  }
+  dut->eval();
+
+  const bool rf1 = dut->io_mem_req_valid && dut->io_mem_req_ready;
+  const bool rf2 = dut->io_mem2_req_valid && dut->io_mem2_req_ready;
+  const bool pf1 = s1.valid && dut->io_mem_resp_ready;
+  const bool pf2 = s2.valid && dut->io_mem2_resp_ready;
+  const uint64_t a1 = dut->io_mem_req_bits_addr & (MEM_BYTES - 1);
+  const uint64_t a2 = dut->io_mem2_req_bits_addr & (MEM_BYTES - 1);
+  const bool w1 = dut->io_mem_req_bits_write, w2 = dut->io_mem2_req_bits_write;
+  const uint64_t st1 = dut->io_mem_req_bits_strb, st2 = dut->io_mem2_req_bits_strb;
+  uint32_t d1[16], d2[16];
+  for (int i = 0; i < 16; i++) { d1[i] = dut->io_mem_req_bits_data[i]; d2[i] = dut->io_mem2_req_bits_data[i]; }
+
+  if (opt.verbose) {
+    if (rf1) fprintf(stderr, "[mem] %llu Q 0x%llx w=%d\n", (unsigned long long)cycle_count, (unsigned long long)a1, (int)w1);
+    if (rf2) fprintf(stderr, "[mem] %llu S 0x%llx w=%d\n", (unsigned long long)cycle_count, (unsigned long long)a2, (int)w2);
+  }
+  if (rf1) evlog('Q', a1, (int)w1);
+  if (rf2) evlog('S', a2, (int)w2);
+  if (pf1) evlog('P', 0, 1);
+  if (pf2) evlog('T', 0, 1);
+
+  dut->clock = 0; dut->eval();
+  dut->clock = 1; dut->eval();
+  cycle_count++;
+
+  auto do_req = [&](bool fire, bool write, uint64_t addr, uint64_t strb, uint32_t *data, Slave &sl) {
+    if (!fire) return;
+    memset(sl.data, 0, sizeof(sl.data));
+    if (write) {
+      for (int i = 0; i < 64; i++)
+        if (strb & (1ull << i))
+          mem[(addr + i) % MEM_BYTES] = (data[i / 4] >> (8 * (i % 4))) & 0xff;
+    } else {
+      for (int i = 0; i < 16; i++) sl.data[i] = get_word(addr + 4 * i);
+    }
+    sl.valid = true;
+  };
+  do_req(rf1, w1, a1, st1, d1, s1);
+  do_req(rf2, w2, a2, st2, d2, s2);
+  if (pf1) s1.valid = false;
+  if (pf2) s2.valid = false;
+
+  dut->io_mem_resp_valid = s1.valid ? 1 : 0;
+  dut->io_mem2_resp_valid = s2.valid ? 1 : 0;
   dut->eval();
 }
 
@@ -188,9 +218,11 @@ struct ScriptCtx {
 static bool wait_status(uint16_t status_addr, uint32_t done_mask, uint32_t fault_mask,
                         uint64_t start_cycle, uint64_t max_cycles, const char *what) {
   while (cycle_count - start_cycle < max_cycles) {
-    service_memory();
-    tick();
+    step();
     if ((cycle_count & 0x3ff) == 0) {
+      if (opt.verbose && (cycle_count - start_cycle) % 50000 == 0 && cycle_count != start_cycle)
+        fprintf(stderr, "script: %s progress %llu cycles frags=%u\n", what,
+                (unsigned long long)(cycle_count - start_cycle), host_read(0xa8));
       uint32_t st = host_read(status_addr);
       if (st & fault_mask) {
         fprintf(stderr, "script: %s FAULT status=0x%x\n", what, st);
@@ -199,8 +231,23 @@ static bool wait_status(uint16_t status_addr, uint32_t done_mask, uint32_t fault
       if (st & done_mask) return true;
     }
   }
-  fprintf(stderr, "script: %s TIMEOUT after %llu cycles\n", what,
-          (unsigned long long)(cycle_count - start_cycle));
+  if (opt.verbose) fprintf(stderr, "events:\n");
+  for (int i = opt.verbose ? (evn > 16 ? evn - 16 : 0) : evn; i < evn; i++)
+    fprintf(stderr, "  %llu %c addr=0x%llx r=%d\n", (unsigned long long)evbuf[i % 32].cyc,
+            evbuf[i % 32].kind, (unsigned long long)evbuf[i % 32].addr, evbuf[i % 32].ready);
+  fprintf(stderr, "mem: reqv=%d reqr=%d respv=%d respr=%d\n",
+          (int)dut->io_mem_req_valid, (int)dut->io_mem_req_ready,
+          (int)dut->io_mem_resp_valid, (int)dut->io_mem_resp_ready);
+  fprintf(stderr, "script: %s TIMEOUT after %llu cycles (w=%u h=%u busy=%u done=%u fault=%u frags=%u)\n", what,
+          (unsigned long long)(cycle_count - start_cycle), host_read(0x90), host_read(0x94),
+          host_read(0x9c) & 1, (host_read(0x9c) >> 1) & 1, (host_read(0x9c) >> 2) & 1, host_read(0xa8));
+  {
+    uint32_t fc = host_read(0xa8), fb = host_read(0x88);
+    if (fc) fprintf(stderr, "  last frag @0x%x: x=%u y=%u\n", fb + (fc - 1) * 64,
+                    get_word(fb + (fc - 1) * 64), get_word(fb + (fc - 1) * 64 + 4));
+    fprintf(stderr, "  rdbg0=0x%x rdbg1=0x%x rdbg2=0x%x rdbg3=0x%x arbd=0x%x\n",
+            host_read(0x1c0), host_read(0x1c4), host_read(0x1c8), host_read(0x1cc), host_read(0x1d0));
+  }
   return false;
 }
 
@@ -279,7 +326,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
     } else if (cmd == "C") {
       std::string n; if (!(ss >> n)) { fprintf(stderr, "script %d: bad C\n", lineno); return false; }
       uint64_t ncyc = std::strtoull(n.c_str(), nullptr, 0);
-      for (uint64_t i = 0; i < ncyc; i++) { service_memory(); tick(); }
+      for (uint64_t i = 0; i < ncyc; i++) step();
     } else if (cmd == "G") {
       fprintf(stderr, "dbg: pc=0x%x state=0x%x active=0x%x flags=0x%x sched0=0x%x sched1=0x%x"
               " r1=%u r2=%u r8=0x%x r10=0x%x retired=%u\n",
@@ -327,6 +374,7 @@ int main(int argc, char **argv) {
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--max-cycles") opt.max_cycles = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--trace") opt.trace = true;
+    else if (a == "--verbose") opt.verbose = true;
     else if (a == "--quiet") opt.quiet = true;
     else { std::cerr << "unknown arg " << a << "\n"; return 1; }
   }
@@ -344,6 +392,9 @@ int main(int argc, char **argv) {
   dut->io_mem_req_ready = 1;
   dut->io_mem_resp_valid = 0;
   dut->io_mem_resp_bits_id = 0;
+  dut->io_mem2_req_ready = 1;
+  dut->io_mem2_resp_valid = 0;
+  dut->io_mem2_resp_bits_id = 0;
   for (int i = 0; i < 5; i++) tick();
   dut->reset = 0;
   tick();
@@ -380,8 +431,7 @@ int main(int argc, char **argv) {
     host_write(0x0c, 0x3);          // start
 
     while (cycle_count - start < opt.max_cycles) {
-      service_memory();
-      tick();
+      step();
       if ((cycle_count & 0x3ff) == 0) {
         status = host_read(0x08);
         if (status & 0x6) break;

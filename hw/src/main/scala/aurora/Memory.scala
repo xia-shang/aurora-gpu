@@ -8,15 +8,17 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   val io = IO(new Bundle {
     val in = Vec(n, Flipped(new AuroraMemPort(c)))
     val out = new AuroraMemPort(c)
+    val dbgBusy = Output(Bool())
+    val dbgOwner = Output(UInt(log2Ceil(n).W))
+    val dbgRespValid = Output(UInt(n.W))
   })
 
   val busy = RegInit(false.B)
   val respValid = RegInit(false.B)
   val owner = RegInit(0.U(log2Ceil(n).W))
-  val respReg = Reg(new AuroraMemResp(c))
   val rr = RegInit(0.U(log2Ceil(n).W))
+  val respReg = Reg(new AuroraMemResp(c))
 
-  // Rotated priority selection.
   val reqs = VecInit(io.in.map(_.req.valid))
   val sel = Wire(UInt(log2Ceil(n).W))
   sel := rr
@@ -25,14 +27,14 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
     when(reqs(idx)) { sel := idx }
   }
 
-  io.out.req.valid := !busy && !respValid && io.in(sel).req.valid
+  io.out.req.valid := !busy && !respValid && reqs(sel)
   io.out.req.bits := io.in(sel).req.bits
   for (i <- 0 until n) {
-    io.in(i).req.ready := (!busy && !respValid && sel === i.U) && io.out.req.ready
-    io.in(i).resp.valid := respValid && owner === i.U
+    io.in(i).req.ready := (!busy && !respValid && (sel === i.U)) && io.out.req.ready
+    io.in(i).resp.valid := respValid && (owner === i.U)
     io.in(i).resp.bits := respReg
   }
-  io.out.resp.ready := !respValid || !io.in(owner).resp.ready
+  io.out.resp.ready := busy
 
   when(io.out.req.fire) {
     busy := true.B
@@ -47,6 +49,10 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   when(respValid && io.in(owner).resp.ready) {
     respValid := false.B
   }
+
+  io.dbgBusy := busy
+  io.dbgOwner := owner
+  io.dbgRespValid := Cat(respValid, 0.U((n - 1).W))
 }
 
 /** Shared L2: direct-mapped, write-back on fill, write-through on stores. */

@@ -58,6 +58,11 @@ object HostRegs {
   val DBG_STORE_INST_HI = 0x00d0
   val DBG_PC_HIST = 0x00e0
   val DBG_INST_HIST = 0x0100
+  val RASTER_DBG0 = 0x01c0
+  val RASTER_DBG1 = 0x01c4
+  val RASTER_DBG2 = 0x01c8
+  val RASTER_DBG3 = 0x01cc
+  val ARB_DBG = 0x01d0
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
 }

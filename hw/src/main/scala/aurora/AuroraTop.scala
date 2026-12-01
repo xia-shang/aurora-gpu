@@ -8,18 +8,28 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val io = IO(new Bundle {
     val host = Flipped(new HostBus)
     val mem = new AuroraMemPort(c)
+    val mem2 = new AuroraMemPort(c)
     val irq = Output(Bool())
   })
 
   val cus = Seq.fill(c.numCU)(Module(new ComputeUnit(c)))
   val raster = Module(new Rasterizer(c))
-  val arb = Module(new MemArbiter(c, c.numCU + 1))
+  val arb = Module(new MemArbiter(c, c.numCU))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     cus(i).io.done.ready := true.B
   }
-  arb.io.in(c.numCU) <> raster.io.mem
   io.mem <> arb.io.out
+  // The fixed-function rasterizer has its own memory master port. In silicon
+  // this joins the L2 crossbar; in the Verilator harness it is a second port.
+  // Connect fields explicitly: both sides are masters, so <> would fight over
+  // the response-channel directions.
+  io.mem2.req.valid := raster.io.mem.req.valid
+  io.mem2.req.bits := raster.io.mem.req.bits
+  raster.io.mem.req.ready := io.mem2.req.ready
+  io.mem2.resp.ready := raster.io.mem.resp.ready
+  raster.io.mem.resp.valid := io.mem2.resp.valid
+  raster.io.mem.resp.bits := io.mem2.resp.bits
 
   val cycle = RegInit(0.U(64.W))
   cycle := cycle + 1.U
@@ -88,6 +98,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.RASTER_HEIGHT.U(16.W) -> rHeight,
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
       HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
+      HostRegs.RASTER_DBG0.U(16.W) -> Cat(0.U(10.W), raster.io.dbgPending, raster.io.dbgState, 0.U(1.W)),
+      HostRegs.RASTER_DBG1.U(16.W) -> Cat(raster.io.dbgCurY, raster.io.dbgCurX),
+      HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
+      HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
+      HostRegs.ARB_DBG.U(16.W) -> Cat(0.U(8.W), arb.io.dbgRespValid, arb.io.dbgOwner, arb.io.dbgBusy),
       HostRegs.SCRATCH0.U(16.W) -> scratch(0),
       (HostRegs.SCRATCH0 + 4).U(16.W) -> scratch(1),
       (HostRegs.SCRATCH0 + 8).U(16.W) -> scratch(2),
