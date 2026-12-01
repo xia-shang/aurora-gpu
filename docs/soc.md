@@ -1,17 +1,17 @@
 # Aurora GPU — RV32I SoC
 
-Status: **implemented; vecadd passes in Verilator**. `AuroraSoC` integrates the
-Aurora GPU with a compact RV32I host CPU, 4 MiB of shared on-chip SRAM, an
-AXI4-Lite MMIO path into the GPU BAR0 CSR file, and AXI4 memory bridges for
-the GPU's two memory masters. The bare-metal firmware boots, copies the AISA
-vecadd kernel, fills the input buffers, launches the GPU, polls completion and
-checks all 32 results; `tests/soc/run_soc.sh` prints `soc_tb: PASS`.
+Status: **implemented; vecadd and the 32×32 triangle pass in Verilator**.
+`AuroraSoC` integrates the Aurora GPU with a compact RV32I host CPU, 4 MiB of
+shared on-chip SRAM, an AXI4-Lite MMIO path into the GPU BAR0 CSR file, and
+AXI4 memory bridges for the GPU's two memory masters. The bare-metal firmware
+boots, copies AISA kernels, fills buffers, launches the GPU and polls
+completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd, and
+`tests/soc/run_soc.sh --triangle32` passes the full VS → rasterizer → FS →
+framebuffer path in ~75k SoC cycles.
 
-The triangle firmware (VS → 128×128 rasterizer → FS) is implemented and the
-vertex-shader stage completes in the SoC, but the full raster/FS run is too
-slow in the `-O0` bring-up Verilator model to finish inside the local test
-window; no SoC triangle PNG has been produced yet. The vecadd SoC test is the
-acceptance test for this milestone.
+The 128×128 triangle variant is implemented and reaches the fragment-shader
+stage, but is too slow in the `-O0` bring-up Verilator model for the automated
+test; the 32×32 variant is the testable graphics case for this milestone.
 
 This replaces the earlier PCIe/BAR/MSI/DRM plan for M6. AXI4-Lite and AXI4
 bridge RTL written for that plan is reused here; the PCIe endpoint, host-side
@@ -113,6 +113,7 @@ Not implemented (deliberate, documented gaps):
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
 | `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
 | `kernels/triangle_fs.s` | AISA fragment shader for the SoC address map |
+| `kernels/triangle_fs32.s` | 32×32 fragment shader (32-pixel row stride) |
 | `gen_kernel_blob.py` | Converts the assembled AISA `.bin` into a C word array |
 | `Makefile` | Kernel assembly + firmware build |
 
@@ -183,9 +184,16 @@ scripts/build_soc.sh
 build/soc_obj/aurora_soc_sim --firmware build/soc/soc_firmware.bin
 ```
 
-The triangle firmware is built by the same `make` and can be run with
-`tests/soc/run_soc.sh --triangle` (it writes `build/soc/triangle.ppm`/`.png`
-when the run completes; see the status note above).
+The triangle firmware is built by the same `make`. The 32×32 variant
+(recommended, ~75k cycles) runs with:
+
+```sh
+tests/soc/run_soc.sh --triangle32
+```
+
+and writes `build/soc/triangle32.ppm`/`.png`. The 128×128 variant is
+`tests/soc/run_soc.sh --triangle`; it is functional but too slow for the
+default local test window.
 
 `tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
 and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
@@ -212,9 +220,20 @@ address space.
   soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=11481)
   ```
 - The triangle firmware reaches `VS done`; the rasterizer/FS stages are
-  implemented but the current `-O0` model runs at only a few hundred SoC
-  cycles/second, so the full 128×128 run is not part of the automated pass
-  result yet. A faster (optimized) Verilator build is the next step for it.
+  implemented, and the 32×32 variant passes end-to-end:
+  ```
+  raster fragments=0x00000188
+  FS done
+  TRIANGLE OK
+  soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000
+                fragments=392 pixels=392 center=0xffff2020 cycles=76691)
+  ```
+
+  ![SoC 32×32 triangle](images/soc-triangle32.png)
+
+  The 128×128 variant reaches FS but runs at only a few hundred SoC
+  cycles/second in the `-O0` model, so it is not part of the automated pass
+  result yet; an optimized Verilator build is the next step for it.
 
 ## 9. Real-hardware gaps
 

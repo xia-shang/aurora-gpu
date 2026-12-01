@@ -14,9 +14,11 @@ set +e
 rc=$?
 set -e
 
-if [[ " $* " == *" --triangle "* ]] && [ -f "$ROOT/build/soc/triangle.ppm" ]; then
-  python3 "$ROOT/tests/soc/ppm_to_png.py" \
-    "$ROOT/build/soc/triangle.ppm" "$ROOT/build/soc/triangle.png" || true
-fi
+for base in triangle triangle32; do
+  if [ -f "$ROOT/build/soc/$base.ppm" ]; then
+    python3 "$ROOT/tests/soc/ppm_to_png.py" \
+      "$ROOT/build/soc/$base.ppm" "$ROOT/build/soc/$base.png" || true
+  fi
+done
 
 exit "$rc"

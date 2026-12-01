@@ -23,8 +23,8 @@ static constexpr uint32_t GPU_C = 0x00011000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
 static constexpr uint32_t TRI_COUNT = 0x00012000u;
 static constexpr uint32_t TRI_FB = 0x00200000u;
-static constexpr uint32_t TRI_W = 128u;
-static constexpr uint32_t TRI_H = 128u;
+static uint32_t tri_w = 128u;
+static uint32_t tri_h = 128u;
 
 static VAuroraSoC *dut;
 static uint64_t cycles = 0;
@@ -121,6 +121,7 @@ int main(int argc, char **argv) {
   std::string firmware = "build/soc/soc_firmware.bin";
   bool firmware_set = false;
   bool triangle = false;
+  bool triangle32 = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -130,10 +131,19 @@ int main(int argc, char **argv) {
       max_cycles = std::strtoull(argv[++i], nullptr, 0);
     } else if (a == "--triangle") {
       triangle = true;
+      triangle32 = false;
+    } else if (a == "--triangle32") {
+      triangle = true;
+      triangle32 = true;
     }
   }
+  if (triangle32) {
+    tri_w = 32u;
+    tri_h = 32u;
+  }
   if (triangle && !firmware_set) {
-    firmware = "build/soc/soc_triangle.bin";
+    firmware = triangle32 ? "build/soc/soc_triangle32.bin"
+                          : "build/soc/soc_triangle.bin";
   }
 
   std::vector<uint8_t> image;
@@ -250,22 +260,23 @@ int main(int argc, char **argv) {
 
   if (triangle) {
     uint32_t count = uint32_t(dbg_read_value(TRI_COUNT) & 0xffffffffu);
-    std::vector<uint32_t> fb(size_t(TRI_W) * TRI_H);
-    for (uint32_t i = 0; i < TRI_W * TRI_H; i += 2) {
+    std::vector<uint32_t> fb(size_t(tri_w) * tri_h);
+    for (uint32_t i = 0; i < tri_w * tri_h; i += 2) {
       uint64_t pair = dbg_read_value(TRI_FB + i * 4);
       fb[i] = uint32_t(pair & 0xffffffffu);
       fb[i + 1] = uint32_t(pair >> 32);
     }
     uint32_t nonzero = 0;
-    for (uint32_t i = 0; i < TRI_W * TRI_H; ++i) {
+    for (uint32_t i = 0; i < tri_w * tri_h; ++i) {
       if (fb[i] != 0u) ++nonzero;
     }
-    uint32_t center = fb[(TRI_H / 2) * TRI_W + TRI_W / 2];
-    const char *ppm_path = "build/soc/triangle.ppm";
+    uint32_t center = fb[(tri_h / 2) * tri_w + tri_w / 2];
+    const char *ppm_path =
+        triangle32 ? "build/soc/triangle32.ppm" : "build/soc/triangle.ppm";
     FILE *ppm = std::fopen(ppm_path, "wb");
     if (ppm) {
-      std::fprintf(ppm, "P6\n%u %u\n255\n", TRI_W, TRI_H);
-      for (uint32_t i = 0; i < TRI_W * TRI_H; ++i) {
+      std::fprintf(ppm, "P6\n%u %u\n255\n", tri_w, tri_h);
+      for (uint32_t i = 0; i < tri_w * tri_h; ++i) {
         uint8_t px[3] = {uint8_t(fb[i] & 0xff), uint8_t((fb[i] >> 8) & 0xff),
                          uint8_t((fb[i] >> 16) & 0xff)};
         std::fwrite(px, 1, 3, ppm);
@@ -276,11 +287,13 @@ int main(int argc, char **argv) {
       std::fprintf(stderr, "soc_tb: cannot write %s\n", ppm_path);
     }
     bool ok = got_exit && exit_code == 0x7A110000u &&
-              ((status >> 16) == 0x7A11u) && count != 0 && nonzero >= 1000u &&
+              ((status >> 16) == 0x7A11u) && count != 0 &&
+              nonzero >= (tri_w * tri_h) / 16u &&
               center != 0u;
-    std::printf("soc_tb: %s (triangle exit=0x%08x status=0x%08x fragments=%u "
-                "pixels=%u center=0x%08x cycles=%llu)\n",
-                ok ? "PASS" : "FAIL", exit_code, status, count, nonzero, center,
+    std::printf("soc_tb: %s (triangle%ux%u exit=0x%08x status=0x%08x "
+                "fragments=%u pixels=%u center=0x%08x cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", tri_w, tri_h, exit_code, status, count,
+                nonzero, center,
                 (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;

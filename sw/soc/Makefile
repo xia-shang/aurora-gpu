@@ -19,14 +19,19 @@ KERNEL_BIN := $(BUILD)/vecadd.bin
 KERNEL_HDR := $(BUILD)/vecadd_kernel.h
 VS_SRC := kernels/triangle_vs.s
 FS_SRC := kernels/triangle_fs.s
+FS32_SRC := kernels/triangle_fs32.s
 VS_BIN := $(BUILD)/triangle_vs.bin
 FS_BIN := $(BUILD)/triangle_fs.bin
+FS32_BIN := $(BUILD)/triangle_fs32.bin
 VS_HDR := $(BUILD)/triangle_vs_kernel.h
 FS_HDR := $(BUILD)/triangle_fs_kernel.h
+FS32_HDR := $(BUILD)/triangle_fs32_kernel.h
 ELF := $(BUILD)/soc_firmware.elf
 BIN := $(BUILD)/soc_firmware.bin
 TRI_ELF := $(BUILD)/soc_triangle.elf
 TRI_BIN := $(BUILD)/soc_triangle.bin
+TRI32_ELF := $(BUILD)/soc_triangle32.elf
+TRI32_BIN := $(BUILD)/soc_triangle32.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -35,7 +40,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 
 .PHONY: all clean check-toolchain
 
-all: $(BIN) $(TRI_BIN)
+all: $(BIN) $(TRI_BIN) $(TRI32_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -60,17 +65,26 @@ $(VS_BIN): $(VS_SRC) | $(BUILD)
 $(FS_BIN): $(FS_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
 
+$(FS32_BIN): $(FS32_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
 $(VS_HDR): $(VS_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< triangle_vs_kernel > $@
 
 $(FS_HDR): $(FS_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< triangle_fs_kernel > $@
 
+$(FS32_HDR): $(FS32_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< triangle_fs32_kernel > $@
+
 $(ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -T link.ld -o $@ start.S main.c
 
 $(TRI_ELF): start.S main.c link.ld $(VS_HDR) $(FS_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_TRIANGLE -T link.ld -o $@ start.S main.c
+
+$(TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_TRIANGLE -DSOC_TRIANGLE_SMALL -T link.ld -o $@ start.S main.c
 
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
@@ -80,6 +94,11 @@ $(BIN): $(ELF)
 $(TRI_BIN): $(TRI_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_triangle.lst
+	@ls -l $@
+
+$(TRI32_BIN): $(TRI32_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_triangle32.lst
 	@ls -l $@
 
 clean:
