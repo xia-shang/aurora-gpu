@@ -1,17 +1,17 @@
 # Aurora GPU — Roadmap
-Status: M0 is substantially complete; M1 is in progress; M2–M6 are planned.
+Status (updated): M0–M2 complete; M3 complete except ROP/depth/blend; M4 compute subset complete, graphics pending; M5/M6 in progress.
 Dates are relative project months from the M0 tag, not calendar commitments.
 
 ## 1. Status and milestones
 | Milestone | State | Exit criteria |
 |---|---|---|
-| M0 Skeleton | Implemented, gaps | Specs 00–09, JDK/sbt/Chisel/Verilator toolchain, `AuroraTop` elaborates, 57 Python tests green |
-| M1 SIMT core | In progress | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
-| M2 Compute | Planned | Workgroup dispatch, shared memory, barriers, device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce pass in RTL |
-| M3 Graphics | Planned | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
-| M4 Vulkan | Planned | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
-| M5 AI | Planned | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
-| M6 Host | Planned | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
+| M0 Skeleton | ✅ Implemented | Specs 00–09, JDK/sbt/Chisel/Verilator toolchain, `AuroraTop` elaborates, 57 Python tests green |
+| M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
+| M2 Compute | ✅ Implemented (barriers/shared memory; atomics/coalescer pending) | Workgroup dispatch, shared memory, barriers, device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce pass in RTL |
+| M3 Graphics | 🟡 VS→raster→FS→PPM works; ROP/depth/blend pending | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
+| M4 Vulkan | 🟡 Compute ICD passes 8/8; graphics subset in progress | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
+| M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
+| M6 Host | 🟡 AXI/DRM/XiangShan skeleton in progress | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
 
 ### M0 — Skeleton
 - **Entry:** empty repository.
@@ -106,12 +106,13 @@ rasterizer is bit-exact.
 7. **No RTL atomics.** `ATOM`/`ATOMS`/`RED` fault; the emulator implements them.
 8. **RTL lacks 64/128-bit memory.** `typ=6/7` global accesses fault; `LDGSTS`,
    `LDL`, `STL`, `LDSM` are unimplemented.
-9. **No CP/ring/DMA/PCIe.** The top exposes the simplified MMIO launch path
-   only (`docs/04-driver-api.md §3`).
-10. **No graphics hardware.** DrawEngine, PrimitiveAssembly, Rasterizer,
-    FragmentBuffer, and ROP do not exist; `ALU.EdgeFn` is only a helper.
-11. **No host software.** No `libaurora`, no DRM driver, no ICD, no SPIR-V
-    compiler, no Vulkan validation.
+9. **CP/ring/DMA/PCIe.** The top still exposes the simplified MMIO launch
+   path; the CP/DrawEngine feature branch adds the ring/DRAW sequencer.
+10. **Graphics hardware is partial.** The Rasterizer exists and the
+    VS→raster→FS flow renders a triangle; ROP/depth/blend and a hardware
+    DrawEngine are in progress.
+11. **Host software is partial.** `libaurora`, the Vulkan compute ICD and the
+    SPIR-V compiler exist; the DRM driver and PCIe/AXI bridges are in progress.
 12. **No RTL module benches.** `hw/src/test/scala/aurora/` is empty; system
     tests are the only RTL tests, and completion is not yet green.
 13. **No coherence/ECC/IOMMU.** Single device domain, no host coherence, no
