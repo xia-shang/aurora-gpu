@@ -54,6 +54,7 @@ struct Options {
   uint32_t entry = 0;
   uint32_t fb_base = 0;
   uint32_t fb_w = 256, fb_h = 256;
+  uint32_t coalesce = 1;
   bool trace = false;
   bool verbose = false;
   bool quiet = false;
@@ -63,6 +64,11 @@ static Options opt;
 static std::vector<uint8_t> mem(MEM_BYTES, 0);
 static VAuroraTop *dut;
 static uint64_t cycle_count = 0;
+// External memory transactions, counted at the two top-level AuroraMemPorts.
+// Together with the CU coalescer counters this is the before/after evidence
+// for the LSU coalescer.
+static uint64_t mem_req_count = 0;
+static uint64_t mem_write_count = 0;
 
 static uint32_t get_word(uint64_t addr);
 static void put_word(uint64_t addr, uint32_t v);
@@ -172,6 +178,8 @@ static void step() {
   if (rf2) evlog('S', a2, (int)w2);
   if (pf1) evlog('P', 0, 1);
   if (pf2) evlog('T', 0, 1);
+  if (rf1) { mem_req_count++; if (w1) mem_write_count++; }
+  if (rf2) { mem_req_count++; if (w2) mem_write_count++; }
 
   dut->clock = 0; dut->eval();
   dut->clock = 1; dut->eval();
@@ -471,13 +479,17 @@ int main(int argc, char **argv) {
     else if (a == "--fb-base") opt.fb_base = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--fb-width") opt.fb_w = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
+    else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--max-cycles") opt.max_cycles = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--trace") opt.trace = true;
     else if (a == "--verbose") opt.verbose = true;
     else if (a == "--quiet") opt.quiet = true;
     else { std::cerr << "unknown arg " << a << "\n"; return 1; }
   }
-  if (opt.image.empty()) { std::cerr << "usage: aurora_sim --image img.bin [--grid N] [--block N]\n"; return 1; }
+  if (opt.image.empty()) {
+    std::cerr << "usage: aurora_sim --image img.bin [--grid N] [--block N] [--coalesce 0|1]\n";
+    return 1;
+  }
 
   load_image(opt.image);
 
@@ -504,6 +516,9 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::cerr << "Aurora GPU online, version 0x" << std::hex << host_read(0x04) << std::dec << "\n";
+  // COALESCE_CTL: 1 keeps the lane coalescer enabled (RTL default), 0 restores
+  // the serialised one-lane-per-L1-request path.
+  host_write(0x00d4, opt.coalesce ? 1u : 0u);
 
   if (opt.fb_base) {
     host_write(0x30, opt.fb_base);
@@ -542,6 +557,11 @@ int main(int argc, char **argv) {
   uint32_t fence = host_read(0x28);
   std::cerr << "cycles=" << (cycle_count - start + 2) << " status=0x" << std::hex << status
             << " irq=0x" << irq << " fence_ack=" << std::dec << fence << "\n";
+  fprintf(stderr, "coalesce: enable=%u l1_req=%u l1_line=%u l1_mem=%u "
+                  "mem_req=%llu mem_write=%llu\n",
+          host_read(0x00d4) & 1u, host_read(0x00d8), host_read(0x00dc),
+          host_read(0x01d4), (unsigned long long)mem_req_count,
+          (unsigned long long)mem_write_count);
   if (!(status & 0x2)) {
     std::cerr << "*** kernel did not complete (status=0x" << std::hex << status << ")\n";
     std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)
