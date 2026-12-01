@@ -174,17 +174,22 @@ enum SpvDecoration : uint32_t {
     DecBufferBlock = 3,
     DecArrayStride = 6,
     DecBuiltIn = 11,
+    DecLocation = 30,
     DecBinding = 33,
     DecDescriptorSet = 34,
     DecOffset = 35,
 };
 
 enum SpvBuiltIn : uint32_t {
+    BuiltInPosition = 0,
+    BuiltInPointSize = 1,
+    BuiltInFragCoord = 15,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupId = 26,
     BuiltInLocalInvocationId = 27,
     BuiltInGlobalInvocationId = 28,
     BuiltInSubgroupSize = 36,
+    BuiltInVertexIndex = 42,
 };
 
 enum SpvStorage : uint32_t {
@@ -254,10 +259,12 @@ struct Decoration {
     uint32_t descriptor_set = 0xFFFFFFFF;
     uint32_t binding = 0xFFFFFFFF;
     uint32_t builtin = 0xFFFFFFFF;
+    uint32_t location = 0xFFFFFFFF;
     bool block = false;
     bool has_array_stride = false;
     uint32_t array_stride = 0;
     std::map<uint32_t, uint32_t> member_offsets;
+    std::map<uint32_t, uint32_t> member_builtins;
 };
 
 struct VarInfo {
@@ -452,6 +459,9 @@ bool parse_module(const uint8_t* data, size_t size, Module* m,
                             d.array_stride = ins.args[2];
                         }
                         break;
+                    case DecLocation:
+                        if (ins.args.size() >= 3) d.location = ins.args[2];
+                        break;
                     case DecBinding:
                         if (ins.args.size() >= 3) d.binding = ins.args[2];
                         break;
@@ -472,6 +482,8 @@ bool parse_module(const uint8_t* data, size_t size, Module* m,
                 Decoration& d = m->decorations[ins.args[0]];
                 if (ins.args[2] == DecOffset)
                     d.member_offsets[ins.args[1]] = ins.args[3];
+                if (ins.args[2] == DecBuiltIn)
+                    d.member_builtins[ins.args[1]] = ins.args[3];
                 break;
             }
             case OpTypeVoid: {
@@ -828,6 +840,12 @@ private:
             Function,
             Private,
             InputBuiltin,
+            // Graphics stages read/write canonical staging records through the
+            // graphics constant-bank ABI (see aurora/backend.hpp).
+            VertexInput,
+            VertexOutput,
+            FragmentInput,
+            FragmentOutput,
         } space = None;
         uint32_t var_id = 0;
         uint32_t pointee = 0;
@@ -845,6 +863,8 @@ private:
     bool access_chain(const Insn& ins, Ptr* out);
     bool apply_index(Ptr* p, uint32_t current_type, uint32_t index_id,
                      uint32_t* next_type);
+    bool graphics_address(const Ptr& p, uint32_t base_offset,
+                          uint32_t stride, const char* what);
     bool load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
                   const Insn& ins);
     bool compute_offset(const Ptr& p, int* offset_reg);
@@ -876,6 +896,7 @@ private:
     bool initialize_private_vars();
     bool preallocate_phis();
     bool emit_entry_prologue();
+    bool prepare_graphics_stage();
     void mark_cross_block_values();
     void prepare_block_liveness(const Block& block);
     void apply_frees(size_t index);
@@ -898,6 +919,17 @@ private:
     int scratch_ = CONST_SCRATCH;
     int smem_bytes_ = 0;
     uint32_t currently_lowered_block_ = 0xFFFFFFFF;
+    // Graphics stage state.
+    bool graphics_ = false;
+    uint32_t stage_ = 0;  // SPIR-V ExecutionModel: 0 = Vertex, 4 = Fragment
+    bool has_position_ = false;
+    uint32_t graphics_in_stride_ = 0;
+    uint32_t graphics_out_stride_ = 0;
+    uint32_t max_in_location_ = 0;
+    uint32_t max_out_location_ = 0;
+    std::set<uint32_t> input_locations_;
+    std::set<uint32_t> output_locations_;
+    int graphics_index_reg_ = 29;  // reserved R29: 1-D global invocation id
     bool emitted_exit_ = false;
     // Block-local liveness (see prepare_block_liveness).
     std::set<uint32_t> block_results_;
@@ -1087,6 +1119,13 @@ bool Compiler::emit_mov(int dst, const Val& src, int component, int pred,
 bool Compiler::lower_builtin(const Ptr& p, uint32_t result_type_id, Val* out) {
     const Type* result_type = type_of(result_type_id);
     if (!result_type) return fail("builtin load result type unknown");
+    if (p.builtin == BuiltInVertexIndex) {
+        Val v;
+        if (!alloc_val(result_type, result_type_id, false, &v)) return false;
+        b_.emit(aisa::make_mov(v.reg[0], graphics_index_reg_));
+        *out = v;
+        return true;
+    }
     if (p.builtin == BuiltInSubgroupSize) {
         Val v;
         if (!alloc_val(result_type, result_type_id, true, &v)) return false;
@@ -1168,6 +1207,21 @@ bool Compiler::apply_index(Ptr* p, uint32_t current_type, uint32_t index_id,
             return fail("struct member index must be a constant");
         if (idx >= t->members.size())
             return fail("struct member index out of range");
+        if (p->space == Ptr::VertexOutput) {
+            auto dit = m_.decorations.find(current_type);
+            const bool is_position =
+                dit != m_.decorations.end() &&
+                dit->second.member_builtins.count(idx) != 0 &&
+                dit->second.member_builtins.at(idx) == BuiltInPosition;
+            if (!is_position)
+                return fail("vertex output struct member " +
+                            std::to_string(idx) +
+                            " is not gl_Position; only BuiltIn Position is "
+                            "writable in the Aurora graphics subset");
+            p->const_offset = 0;
+            *next_type = t->members[idx];
+            return true;
+        }
         p->const_offset += member_offset(current_type, idx);
         *next_type = t->members[idx];
         return true;
@@ -1263,11 +1317,49 @@ bool Compiler::access_chain(const Insn& ins, Ptr* out) {
         }
         case StorageInput: {
             auto dit = m_.decorations.find(base_id);
-            if (dit == m_.decorations.end() ||
-                dit->second.builtin == 0xFFFFFFFF)
+            const bool has_dec = dit != m_.decorations.end();
+            if (has_dec && dit->second.builtin != 0xFFFFFFFF) {
+                p.space = Ptr::InputBuiltin;
+                p.builtin = dit->second.builtin;
+                break;
+            }
+            if (!graphics_ || !has_dec ||
+                dit->second.location == 0xFFFFFFFF)
                 return fail("only builtin compute inputs are supported");
-            p.space = Ptr::InputBuiltin;
-            p.builtin = dit->second.builtin;
+            p.space = stage_ == 0 ? Ptr::VertexInput : Ptr::FragmentInput;
+            p.const_offset = stage_ == 0
+                                 ? 16 * static_cast<int64_t>(
+                                           dit->second.location)
+                                 : 16 + 16 * static_cast<int64_t>(
+                                              dit->second.location);
+            p.uniform = false;
+            break;
+        }
+        case StorageOutput: {
+            if (!graphics_)
+                return fail("output variables are not supported in compute "
+                            "shaders");
+            auto dit = m_.decorations.find(base_id);
+            if (var_type->elem != 0) {
+                const Type* pointee = type_of(var_type->elem);
+                if (pointee && pointee->kind == Type::Struct) {
+                    p.space = Ptr::VertexOutput;
+                    p.const_offset = 0;
+                    break;
+                }
+            }
+            if (dit == m_.decorations.end() ||
+                dit->second.location == 0xFFFFFFFF)
+                return fail("graphics output is missing a Location "
+                            "decoration");
+            if (stage_ == 0) {
+                p.space = Ptr::VertexOutput;
+                p.const_offset = 16 + 16 * static_cast<int64_t>(
+                                              dit->second.location);
+            } else {
+                p.space = Ptr::FragmentOutput;
+                p.const_offset = 0;
+            }
             break;
         }
         default:
@@ -1312,6 +1404,25 @@ bool Compiler::compute_offset(const Ptr& p, int* offset_reg) {
     return true;
 }
 
+// Materialises the staging-record address for graphics stages:
+//   ADDR_PAIR = base_offset + invocation * stride
+// `graphics_index_reg_` (R29) holds the 1-D global invocation id, emitted once
+// in the entry prologue.
+bool Compiler::graphics_address(const Ptr& p, uint32_t base_offset,
+                                uint32_t stride, const char* what) {
+    if (!p.dyn.empty())
+        return fail(std::string(what) +
+                    " does not support dynamic indexing in the Aurora graphics "
+                    "subset");
+    b_.emit(aisa::make_ldc(ADDR_PAIR, static_cast<int32_t>(base_offset)));
+    b_.emit(aisa::make_ldc(ADDR_PAIR + 1,
+                           static_cast<int32_t>(base_offset + 4)));
+    emit_const_into(CONST_SCRATCH, stride);
+    b_.emit(aisa::make_imad_wide(ADDR_PAIR, graphics_index_reg_, CONST_SCRATCH,
+                                 ADDR_PAIR));
+    return true;
+}
+
 bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
                         const Insn& ins) {
     const Type* result_type = type_of(result_type_id);
@@ -1321,6 +1432,34 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     const uint32_t n = value_components(result_type);
     if (n == 0 || n > 4)
         return fail("aggregate loads are not supported by the AISA subset");
+
+    if (p.space == Ptr::VertexInput || p.space == Ptr::FragmentInput) {
+        Val v;
+        if (!alloc_val(result_type, result_type_id, false, &v)) return false;
+        if (!graphics_address(p, abi::GRAPHICS_IN_BASE, graphics_in_stride_,
+                              "graphics input"))
+            return false;
+        const int64_t off = p.const_offset;
+        const uint32_t bytes = value_bytes(result_type);
+        if (bytes == 4) {
+            b_.emit(aisa::make_ldg(v.reg[0], ADDR_PAIR,
+                                   static_cast<int32_t>(off), aisa::TYP_U32));
+        } else if (bytes == 8) {
+            b_.emit(aisa::make_ldg(v.reg[0], ADDR_PAIR,
+                                   static_cast<int32_t>(off), aisa::TYP_U64));
+        } else if (bytes == 16) {
+            b_.emit(aisa::make_ldg(v.reg[0], ADDR_PAIR,
+                                   static_cast<int32_t>(off), aisa::TYP_128));
+        } else {
+            for (uint32_t c = 0; c < n; ++c)
+                b_.emit(aisa::make_ldg(v.reg[c], ADDR_PAIR,
+                                       static_cast<int32_t>(off + 4 * c),
+                                       aisa::TYP_U32));
+        }
+        *out = v;
+        return true;
+    }
+
     const Type* pointee = type_of(p.pointee);
     if (!pointee || value_components(pointee) == 0)
         return fail("load of aggregate memory is not supported (load scalars "
@@ -1431,6 +1570,30 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
     }
     if (p.space == Ptr::PushConstant || p.space == Ptr::InputBuiltin)
         return fail("store to a read-only storage class");
+
+    if (p.space == Ptr::VertexOutput || p.space == Ptr::FragmentOutput) {
+        const uint32_t bytes = value_bytes(type_of(value.type));
+        if (!graphics_address(p, abi::GRAPHICS_OUT_BASE, graphics_out_stride_,
+                              "graphics output"))
+            return false;
+        const int64_t off = p.const_offset;
+        if (bytes == 4) {
+            b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[0],
+                                   static_cast<int32_t>(off), aisa::TYP_U32));
+        } else if (bytes == 8) {
+            b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[0],
+                                   static_cast<int32_t>(off), aisa::TYP_U64));
+        } else if (bytes == 16) {
+            b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[0],
+                                   static_cast<int32_t>(off), aisa::TYP_128));
+        } else {
+            for (uint32_t c = 0; c < n; ++c)
+                b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[c],
+                                       static_cast<int32_t>(off + 4 * c),
+                                       aisa::TYP_U32));
+        }
+        return true;
+    }
 
     const uint32_t bytes = value_bytes(type_of(value.type));
     int offset_reg = -1;
@@ -2197,19 +2360,30 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
 // ---------------------------------------------------------------------------
 
 bool Compiler::validate_module() {
-    if (m_.entry.id == 0) return fail("module has no GLCompute entry point");
-    if (m_.entry.model != 5)
-        return fail("only GLCompute entry points are supported");
-    if (!m_.entry.has_local_size)
-        return fail("entry point is missing OpExecutionMode LocalSize");
-    const uint64_t total = static_cast<uint64_t>(m_.entry.local_size[0]) *
-                           m_.entry.local_size[1] * m_.entry.local_size[2];
-    if (total == 0 || total > 128)
-        return fail("local workgroup size " + std::to_string(total) +
-                    " is outside the AISA v1 limit of 1..128 invocations");
-    if (m_.entry.local_size[0] > 128 || m_.entry.local_size[1] > 128 ||
-        m_.entry.local_size[2] > 128)
-        return fail("local workgroup dimension exceeds 128");
+    if (m_.entry.id == 0) return fail("module has no entry point");
+    if (m_.entry.model == 5) {  // GLCompute
+        if (!m_.entry.has_local_size)
+            return fail("entry point is missing OpExecutionMode LocalSize");
+        const uint64_t total = static_cast<uint64_t>(m_.entry.local_size[0]) *
+                               m_.entry.local_size[1] *
+                               m_.entry.local_size[2];
+        if (total == 0 || total > 128)
+            return fail("local workgroup size " + std::to_string(total) +
+                        " is outside the AISA v1 limit of 1..128 invocations");
+        if (m_.entry.local_size[0] > 128 || m_.entry.local_size[1] > 128 ||
+            m_.entry.local_size[2] > 128)
+            return fail("local workgroup dimension exceeds 128");
+    } else if (m_.entry.model == 0 || m_.entry.model == 4) {  // Vertex/Fragment
+        graphics_ = true;
+        stage_ = m_.entry.model;
+        if (opts_.graphics_block == 0 || opts_.graphics_block > 128)
+            return fail("graphics stage launch size " +
+                        std::to_string(opts_.graphics_block) +
+                        " is outside the AISA v1 limit of 1..128 invocations");
+    } else {
+        return fail("only GLCompute (5), Vertex (0) and Fragment (4) entry "
+                    "points are supported");
+    }
     if (!m_.functions.count(m_.entry.id))
         return fail("entry point function not found");
     if (m_.functions.at(m_.entry.id).blocks.empty())
@@ -2334,6 +2508,129 @@ bool Compiler::allocate_shared_memory() {
     return true;
 }
 
+bool Compiler::prepare_graphics_stage() {
+    auto scalar_ok = [&](const Type* t) {
+        if (!t) return false;
+        if (t->kind == Type::Vector) t = type_of(t->elem);
+        return t && is_32bit_scalar(t) && t->kind != Type::Bool;
+    };
+    auto components_ok = [&](const Type* t) {
+        const uint32_t n = value_components(t);
+        return n >= 1 && n <= 4 && scalar_ok(t);
+    };
+    for (const auto& kv : m_.variables) {
+        const VarInfo& var = kv.second;
+        const Type* vt = type_of(var.type);
+        if (!vt || vt->kind != Type::Pointer)
+            return fail("graphics variable has a non-pointer type");
+        const Type* pt = type_of(vt->elem);
+        if (!pt) return fail("graphics variable has an unknown pointee type");
+        auto dit = m_.decorations.find(kv.first);
+        const Decoration* dec = dit == m_.decorations.end() ? nullptr : &dit->second;
+        if (var.storage == StorageInput) {
+            if (dec && dec->builtin != 0xFFFFFFFF) {
+                if (dec->builtin == BuiltInVertexIndex) {
+                    if (stage_ != 0)
+                        return fail("VertexIndex is a vertex-stage builtin");
+                } else {
+                    return fail("unsupported graphics input builtin " +
+                                std::to_string(dec->builtin) +
+                                " (only VertexIndex is supported; FragCoord "
+                                "requires depth, which the Aurora graphics "
+                                "subset does not implement)");
+                }
+                continue;
+            }
+            if (!dec || dec->location == 0xFFFFFFFF)
+                return fail("graphics input is missing a Location decoration");
+            if (!components_ok(pt))
+                return fail("graphics input location " +
+                            std::to_string(dec->location) +
+                            " must be a 32-bit float vector (1-4 components)");
+            if (dec->location >= 16)
+                return fail("graphics input location " +
+                            std::to_string(dec->location) +
+                            " is outside the 0..15 attribute subset");
+            input_locations_.insert(dec->location);
+            max_in_location_ = std::max(max_in_location_, dec->location);
+            continue;
+        }
+        if (var.storage == StorageOutput) {
+            if (pt->kind == Type::Struct) {
+                if (stage_ != 0)
+                    return fail("fragment outputs must be location-decorated "
+                                "vectors, not structs");
+                auto st = m_.decorations.find(vt->elem);
+                const bool has_position_member =
+                    st != m_.decorations.end() &&
+                    st->second.member_builtins.count(0) != 0 &&
+                    st->second.member_builtins.at(0) == BuiltInPosition;
+                if (!has_position_member)
+                    return fail("vertex output structs must carry gl_Position "
+                                "(BuiltIn Position) at member 0");
+                if (has_position_)
+                    return fail("vertex shader declares multiple gl_Position "
+                                "outputs");
+                if (pt->members.empty()) return fail("empty vertex output struct");
+                const Type* pos = type_of(pt->members[0]);
+                if (!pos || pos->kind != Type::Vector || pos->components != 4)
+                    return fail("gl_Position must be a vec4");
+                has_position_ = true;
+                continue;
+            }
+            if (!dec || dec->location == 0xFFFFFFFF)
+                return fail("graphics output is missing a Location decoration");
+            if (!components_ok(pt))
+                return fail("graphics output location " +
+                            std::to_string(dec->location) +
+                            " must be a 32-bit float vector (1-4 components)");
+            if (stage_ == 4) {
+                if (dec->location != 0)
+                    return fail("fragment shaders support only output location "
+                                "0 in the Aurora graphics subset");
+                if (value_components(pt) != 4)
+                    return fail("fragment output location 0 must be vec4");
+            }
+            if (dec->location >= 16)
+                return fail("graphics output location " +
+                            std::to_string(dec->location) +
+                            " is outside the 0..15 varying subset");
+            output_locations_.insert(dec->location);
+            max_out_location_ = std::max(max_out_location_, dec->location);
+            continue;
+        }
+        if (graphics_ && var.storage != StoragePrivate &&
+            var.storage != StorageFunction) {
+            return fail("graphics shaders cannot use storage class " +
+                        std::to_string(var.storage) +
+                        "; only Input, Output and Private/Function variables "
+                        "are supported");
+        }
+    }
+    if (stage_ == 0) {
+        if (!has_position_)
+            return fail("vertex shader must write gl_Position");
+        graphics_in_stride_ =
+            input_locations_.empty() ? 0 : 16 * (max_in_location_ + 1);
+        graphics_out_stride_ =
+            16 + 16 * (output_locations_.empty() ? 0 : max_out_location_ + 1);
+    } else {
+        graphics_in_stride_ =
+            16 + 16 * (input_locations_.empty() ? 0 : max_in_location_ + 1);
+        graphics_out_stride_ = 16;  // one vec4 colour at location 0
+    }
+    result_.graphics.stage = stage_ == 0 ? GraphicsInfo::Vertex
+                                         : GraphicsInfo::Fragment;
+    result_.graphics.input_stride = graphics_in_stride_;
+    result_.graphics.output_stride = graphics_out_stride_;
+    result_.graphics.input_locations.assign(input_locations_.begin(),
+                                            input_locations_.end());
+    result_.graphics.output_locations.assign(output_locations_.begin(),
+                                             output_locations_.end());
+    result_.graphics.has_position = has_position_;
+    return true;
+}
+
 bool Compiler::initialize_variable_pointers() {
     for (const auto& v : m_.variables) {
         const Type* vt = type_of(v.second.type);
@@ -2358,11 +2655,50 @@ bool Compiler::initialize_variable_pointers() {
                 break;
             case StorageInput: {
                 auto dit = m_.decorations.find(v.first);
+                const bool has_dec = dit != m_.decorations.end();
+                if (has_dec && dit->second.builtin != 0xFFFFFFFF) {
+                    p.space = Ptr::InputBuiltin;
+                    p.builtin = dit->second.builtin;
+                    p.uniform = false;
+                    break;
+                }
+                if (!graphics_ || !has_dec ||
+                    dit->second.location == 0xFFFFFFFF)
+                    return fail("non-builtin inputs are not supported");
+                p.space = stage_ == 0 ? Ptr::VertexInput : Ptr::FragmentInput;
+                p.const_offset = stage_ == 0
+                                     ? 16 * static_cast<int64_t>(
+                                               dit->second.location)
+                                     : 16 + 16 * static_cast<int64_t>(
+                                                  dit->second.location);
+                p.uniform = false;
+                break;
+            }
+            case StorageOutput: {
+                if (!graphics_)
+                    return fail("output variables are not supported in compute "
+                                "shaders");
+                auto dit = m_.decorations.find(v.first);
+                const Type* pointee = type_of(vt->elem);
+                if (pointee && pointee->kind == Type::Struct) {
+                    p.space = Ptr::VertexOutput;
+                    p.const_offset = 0;  // gl_Position member 0
+                    p.uniform = false;
+                    break;
+                }
                 if (dit == m_.decorations.end() ||
-                    dit->second.builtin == 0xFFFFFFFF)
-                    return fail("non-builtin compute inputs are not supported");
-                p.space = Ptr::InputBuiltin;
-                p.builtin = dit->second.builtin;
+                    dit->second.location == 0xFFFFFFFF)
+                    return fail("graphics output is missing a Location "
+                                "decoration");
+                if (stage_ == 0) {
+                    p.space = Ptr::VertexOutput;
+                    p.const_offset = 16 + 16 * static_cast<int64_t>(
+                                                  dit->second.location);
+                } else {
+                    p.space = Ptr::FragmentOutput;
+                    p.const_offset = 0;  // colour at location 0
+                }
+                p.uniform = false;
                 break;
             }
             case StoragePrivate:
@@ -2426,6 +2762,17 @@ bool Compiler::preallocate_phis() {
 }
 
 bool Compiler::emit_entry_prologue() {
+    if (graphics_) {
+        // 1-D global invocation id for this vertex/fragment: cta*ntid + tid.
+        b_.emit(aisa::make_s2r(graphics_index_reg_, aisa::SR_TID_X));
+        b_.emit(aisa::make_s2r(IMM_TMP, aisa::SR_NTID_X));
+        b_.emit(aisa::make_s2r(CONST_SCRATCH, aisa::SR_CTAID_X));
+        aisa::Instr imad =
+            aisa::make_alu(aisa::alu::IMAD, graphics_index_reg_,
+                           CONST_SCRATCH, IMM_TMP);
+        imad.rc = static_cast<uint8_t>(graphics_index_reg_);
+        b_.emit(imad);
+    }
     const Function& fn = m_.functions.at(m_.entry.id);
     for (const Block& block : fn.blocks) {
         for (const Insn& ins : block.insns) {
@@ -2586,6 +2933,12 @@ CompileResult Compiler::run() {
     result_.local_size[1] = m_.entry.local_size[1];
     result_.local_size[2] = m_.entry.local_size[2];
     if (!validate_module()) return finish_failure();
+    if (graphics_) {
+        result_.local_size[0] = opts_.graphics_block;
+        result_.local_size[1] = 1;
+        result_.local_size[2] = 1;
+        if (!prepare_graphics_stage()) return finish_failure();
+    }
     if (opts_.binding_offsets.empty()) {
         if (!auto_assign_bindings()) return finish_failure();
     }

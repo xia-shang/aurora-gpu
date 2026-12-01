@@ -1,8 +1,9 @@
-# `sw/vulkan` — Aurora Vulkan 1.3 compute ICD
+# `sw/vulkan` — Aurora Vulkan 1.3 compute + graphics subset ICD
 
 A from-scratch, loader-visible Vulkan ICD for Aurora that lowers a defined
-SPIR-V compute subset to AISA v1 and executes it on the host reference
-backend.
+SPIR-V compute and graphics subset to AISA v1 and executes it on the host
+reference backend.  The graphics path adds a software rasterizer for the
+fixed-function stages.
 
 ```
 Vulkan app
@@ -11,12 +12,14 @@ Vulkan app
 libvulkan_aurora.so        ← this directory: ICD interface + object model
    │  SPIR-V → AISA (src/compiler/spirv2aisa.cpp)
    │  AISA → workgroups/lanes (src/backend/ref_backend.cpp)
+   │  triangles → fragments (src/backend/rasterizer.cpp, graphics only)
    ▼
 AISA RefBackend            ← host interpreter for the emitted subset
 ```
 
-**Status: a real, working compute subset — not a conformant Vulkan driver.**
-The demo and tests run through `/usr/bin`'s Vulkan loader with
+**Status: a real, working compute subset plus a headless graphics subset —
+not a conformant Vulkan driver.**  The demos and tests run through
+`/usr/bin`'s Vulkan loader with
 `VK_ICD_FILENAMES`.  Everything outside the documented subset fails loudly
 (`VK_ERROR_FEATURE_NOT_PRESENT` / `VK_ERROR_INITIALIZATION_FAILED` + a log
 line); nothing is silently ignored.  There is no Vulkan conformance claim.
@@ -33,7 +36,12 @@ line); nothing is silently ignored.  There is no Vulkan conformance claim.
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; binaries/timeline semaphores host-side; events |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
-| Demo | `vecadd` (SSBO + push constants) and `saxpy` (4-iteration loop) compiled from GLSL with `glslangValidator -V`, executed through the loader, results compared on the CPU |
+| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM`, color-attachment/transfer-src/transfer-dst usage, memory binding, views, `vkCmdClearColorImage`, validated no-op layout transitions |
+| Render passes | one color attachment (clear/load, store/dont-care, single subpass), framebuffers, begin/end, clear at pass start |
+| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, replace-blend color write mask |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation) |
+| Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
+| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop) and `triangle` (256×256 RGBA8, per-vertex colors, PNG output) compiled from GLSL with `glslangValidator -V`, executed through the loader |
 
 ## Build (no root required)
 
@@ -63,17 +71,19 @@ make -C sw/vulkan test     # ctest
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (8 tests):
+Expected (10 tests):
 
 ```
-1/8 Test #1: aisa_encoding .................... Passed
-2/8 Test #2: spirv_compiler ................... Passed
-3/8 Test #3: spirv2aisa_cli ................... Passed
-4/8 Test #4: spirv2aisa_rejects_unsupported ... Passed
-5/8 Test #5: icd_lifetime ..................... Passed
-6/8 Test #6: loader_enumeration ............... Passed
-7/8 Test #7: demo_vecadd ...................... Passed
-8/8 Test #8: demo_saxpy ....................... Passed
+ 1/10 Test #1: aisa_encoding .................... Passed
+ 2/10 Test #2: spirv_compiler ................... Passed
+ 3/10 Test #3: spirv2aisa_cli ................... Passed
+ 4/10 Test #4: spirv2aisa_rejects_unsupported ... Passed
+ 5/10 Test #5: icd_lifetime ..................... Passed
+ 6/10 Test #6: loader_enumeration ............... Passed
+ 7/10 Test #7: graphics_pipeline ................ Passed
+ 8/10 Test #8: demo_vecadd ...................... Passed
+ 9/10 Test #9: demo_saxpy ....................... Passed
+10/10 Test #10: demo_triangle ................... Passed
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -88,6 +98,15 @@ Expected (8 tests):
   the documented errors.
 - `loader_enumeration`, `demo_vecadd`, `demo_saxpy` — run through the
   **system Vulkan loader** with `VK_ICD_FILENAMES=build/vulkan/aurora_icd.x86_64.json`.
+- `graphics_pipeline` — links the ICD directly: linear RGBA8 image creation /
+  binding / view, `vkCmdClearColorImage`, render-pass clear, a full graphics
+  pipeline + rasterizer + `vkCmdDraw` + `vkCmdCopyImageToBuffer` readback with
+  per-vertex color checks, validated no-op image barriers, loud rejection of
+  unsupported graphics features (optimal tiling, multisampling, extra
+  attachments, geometry stage), and no leaked ICD objects.
+- `demo_triangle` — runs `aurora_vk_triangle` through the loader; it draws a
+  256×256 per-vertex-colored triangle, checks coverage/vertex colors and writes
+  `build/vulkan/triangle.png`.
 
 The generated manifest is `build/vulkan/aurora_icd.x86_64.json`; it contains
 the absolute path of the built `libvulkan_aurora.so`.
@@ -100,6 +119,9 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_demo build/vulkan/shaders/saxpy.spv saxpy
+
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_triangle build/vulkan/triangle.png
 ```
 
 or `sw/vulkan/run.sh` (builds if needed, runs both).  Demo output:
@@ -113,7 +135,20 @@ phase 2 fill/update/copy: PASS (1024 elements)
 demo: PASS
 ```
 
-The demo does not link the ICD: it uses the normal loader entry points, and
+The triangle demo writes a real PNG (no external image library):
+
+```
+physical device: Aurora GPU (AISA RefBackend)
+apiVersion: 1.3.0
+triangle: 20808 non-black pixels
+vertex 0 (41,36): 228,13,14,255 -> red
+vertex 1 (215,36): 12,230,14,255 -> green
+vertex 2 (128,210): 12,13,230,255 -> blue
+wrote build/vulkan/triangle.png
+triangle: PASS
+```
+
+The demos do not link the ICD: they use the normal loader entry points, and
 the loader discovers the ICD through the manifest.
 
 ## Compiler CLI
@@ -178,6 +213,36 @@ is used, `pName` is recorded but not matched); no specialization constants;
 live SSA registers must fit in R1–R23 (clear diagnostic otherwise); dynamic
 push-constant indexing is rejected.
 
+### Graphics stages (vertex / fragment)
+
+The same compiler accepts `OpEntryPoint Vertex` and `OpEntryPoint Fragment`
+modules.  Graphics shaders are straight-line (or uniformly branched) SPIR-V
+from `glslangValidator`; the compute builtins are replaced by a canonical
+staging ABI:
+
+```
+vertex input record    vec4 attribute at 16 * location
+vertex output record   gl_Position at 0, vec4 at 16 + 16 * location
+fragment input record  x/y at 0/4, vec4 varying at 16 + 16 * location
+fragment output record vec4 colour at 0
+```
+
+| Graphics feature | Supported | Rejected (with diagnostic) |
+|---|---|---|
+| Vertex inputs | `Location`-decorated float vectors 1–4, locations 0–15, `VertexIndex` builtin | integer/normalized attributes, `FragCoord`, other builtins |
+| Vertex outputs | `gl_Position` (vec4), `Location`-decorated float vectors 1–4, locations 0–15 | clip/cull distance, point size, multiple position outputs |
+| Fragment inputs | `Location`-decorated float vectors 1–4 (perspective-correct interpolation), locations 0–15 | integer/flat varyings, other builtins |
+| Fragment outputs | one `vec4` at location 0 | multiple outputs, non-vec4 outputs |
+| Storage | `Input`, `Output`, `Private`, `Function` | descriptors, push constants, shared memory, images/samplers |
+
+The ICD launches each stage as a 1-D block of 64 invocations.  The software
+rasterizer performs near-plane clipping (other clip planes are handled by the
+scissor/bounding-box clamp), perspective divide, viewport transform, backface
+culling, edge-function coverage and perspective-correct varying interpolation.
+There is no depth buffer, blending, multisample or top-left rule: triangles use
+replace semantics, so shared edges may be shaded twice (identical writes for
+the single supported color attachment).
+
 ## RefBackend
 
 `src/backend/ref_backend.cpp` is a compact AISA interpreter for the instructions
@@ -202,14 +267,21 @@ Implemented Vulkan 1.3 core commands: instance/device creation and queries,
 Vulkan 1.1+ `*Properties2`/`*Features2` queries, memory/buffer objects,
 descriptor set layouts/pools/sets and updates, pipeline layouts, compute
 pipelines, pipeline cache (empty), command pools/buffers and the compute
-command path, fences, semaphores, events, `vkDeviceWaitIdle`.
+command path, fences, semaphores, events, `vkDeviceWaitIdle`, plus the graphics
+subset: 2D linear RGBA8 images/image views, single-attachment render passes and
+framebuffers, graphics pipelines (vertex + fragment SPIR-V, static
+viewport/scissor, triangle list), `vkCmdClearColorImage`,
+`vkCmdBindVertexBuffers`, `vkCmdDraw`, `vkCmdCopyImageToBuffer`,
+`vkCmdCopyBufferToImage` and validated no-op image layout transitions.
 
-Deliberately unsupported (returns an error + log): images, image views,
-samplers, buffer views, render passes/framebuffers, graphics pipelines,
-`vkCmdDispatchIndirect`, sparse binding, specialization constants, descriptor
-arrays, dynamic descriptor offsets, uniform/storage texel buffers, query
-pools/timestamps, dynamic rendering, 1.3 sync2 commands, and device/instance
-extensions (the ICD advertises none).
+Deliberately unsupported (returns an error + log): samplers, buffer views,
+optimal/mutable/cube/multisample images, formats other than R8G8B8A8_UNORM,
+multiple render-pass attachments/subpasses, depth/stencil, blending, dynamic
+state, instancing, indexed draws, geometry/tessellation stages, image sampling,
+storage images, `vkCmdDispatchIndirect`, sparse binding, specialization
+constants, descriptor arrays, dynamic descriptor offsets, uniform/storage texel
+buffers, query pools/timestamps, dynamic rendering, 1.3 sync2 commands, and
+device/instance extensions (the ICD advertises none).
 
 Other gaps:
 
@@ -223,6 +295,12 @@ Other gaps:
 - No external-synchronisation, timeline-wait blocking, or queue-family
   transfer semantics beyond the single compute+transfer family.
 - No performance work: every dispatch is interpreted workgroup by workgroup.
+- Graphics has no depth buffer, blending, multisampling, top-left fill rule,
+  instancing or indexed draws; every draw synchronously runs vertex fetch,
+  a RefBackend vertex stage, the host rasterizer, a RefBackend fragment stage
+  and a host ROP.
+- Image layout transitions are validated and tracked but are no-ops: all
+  supported layouts address the same linear host-visible memory.
 - The ICD links with `-Wl,-Bsymbolic` so its internal `vk*` table references
   bind to itself rather than the loader's exported entry points.
 
@@ -232,10 +310,12 @@ Other gaps:
 |---|---|
 | `include/aurora/aisa.hpp`, `src/aisa.cpp` | AISA encoder/decoder/branch builder (C++ port of `isa.py`) |
 | `include/aurora/backend.hpp`, `src/backend/ref_backend.cpp` | device memory + backend interface + RefBackend |
+| `include/aurora/rasterizer.hpp`, `src/backend/rasterizer.cpp` | software rasterizer: clip, perspective divide, edge functions, interpolation |
 | `include/aurora/compiler.hpp`, `src/compiler/spirv2aisa.cpp` | SPIR-V subset compiler |
 | `tools/spirv2aisa_main.cpp` | compiler CLI |
 | `src/icd/icd.cpp` | Vulkan ICD entry points and object model |
 | `demos/*.comp`, `demos/host.c` | GLSL compute kernels and C host demo |
+| `demos/triangle/` | triangle vertex/fragment GLSL and C host demo + PNG writer |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
-| `tests/` | C++ tests, shared-memory test kernel, negative-case script |
+| `tests/` | C++ tests (including `test_graphics.cpp`), shared-memory test kernel, negative-case script |
 | `scripts/fetch-vulkan.sh` | pinned toolchain acquisition |

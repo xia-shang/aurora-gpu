@@ -87,17 +87,18 @@ int main() {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
         ii.imageType = VK_IMAGE_TYPE_2D;
-        ii.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
         ii.extent = {8, 8, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
         ii.samples = VK_SAMPLE_COUNT_1_BIT;
         ii.tiling = VK_IMAGE_TILING_OPTIMAL;
-        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(dev, &ii, nullptr, &img) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "vkCreateImage returns VK_ERROR_FEATURE_NOT_PRESENT");
+               "vkCreateImage rejects optimal tiling with "
+               "VK_ERROR_FEATURE_NOT_PRESENT");
     }
 
     // Requesting any optional feature is rejected explicitly.

@@ -94,6 +94,17 @@ constexpr uint32_t DESCRIPTOR_SLOT_BYTES = 16;
 constexpr uint32_t DESCRIPTOR_MAX_SLOTS = 96;     // 0x100..0x700
 constexpr uint32_t PUSH_CONSTANT = 0x800;         // up to 256 bytes
 constexpr uint32_t PUSH_CONSTANT_MAX_BYTES = 256;
+
+// Graphics-stage ABI (vertex/fragment shaders only; no descriptor slots are
+// used by the graphics subset).  The ICD fills these before each stage launch:
+//   IN_BASE   + invocation * IN_STRIDE   staging record read by the shader
+//   OUT_BASE  + invocation * OUT_STRIDE  staging record written by the shader
+// The invocation index is the 1-D global invocation id (block N x 1 x 1).
+constexpr uint32_t GRAPHICS_ABI = 0x700;
+constexpr uint32_t GRAPHICS_IN_BASE = GRAPHICS_ABI + 0x00;    // u64
+constexpr uint32_t GRAPHICS_IN_STRIDE = GRAPHICS_ABI + 0x08;  // u32
+constexpr uint32_t GRAPHICS_OUT_BASE = GRAPHICS_ABI + 0x10;   // u64
+constexpr uint32_t GRAPHICS_OUT_STRIDE = GRAPHICS_ABI + 0x18; // u32
 }  // namespace abi
 
 enum class FaultCode : uint32_t {

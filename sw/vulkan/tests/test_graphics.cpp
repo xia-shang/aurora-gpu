@@ -1,0 +1,780 @@
+// Graphics-subset tests for the Aurora ICD.
+//
+// Links directly against libvulkan_aurora.so (not the loader) so object
+// accounting and the ICD's own entry points can be checked.  Covers:
+//   * linear RGBA8 image creation, memory binding and image views;
+//   * render pass + framebuffer creation and clearing;
+//   * a full graphics pipeline (vertex + fragment SPIR-V -> AISA), the
+//     software rasterizer, vkCmdDraw and image -> buffer readback;
+//   * loud failures for graphics features outside the subset;
+//   * all objects released at teardown.
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <map>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,        \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(_r), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+            return false;                                                   \
+        }                                                                   \
+    } while (0)
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+constexpr uint32_t kW = 64;
+constexpr uint32_t kH = 64;
+
+struct Vertex {
+    float pos[2];
+    float color[3];
+};
+
+// Writes a width*height RGBA8 triangle (per-vertex colours) into `pixels`.
+// Vertex positions are NDC (-0.8,-0.8) / (0.8,-0.8) / (0.0,0.8) with colours
+// red / green / blue.
+constexpr uint32_t kVertexCount = 3;
+
+const Vertex kVertices[kVertexCount] = {
+    {{-0.8f, -0.8f}, {1.0f, 0.0f, 0.0f}},
+    {{0.8f, -0.8f}, {0.0f, 1.0f, 0.0f}},
+    {{0.0f, 0.8f}, {0.0f, 0.0f, 1.0f}},
+};
+
+bool image_pixel_nonblack(const std::vector<uint8_t>& px, uint32_t x,
+                          uint32_t y) {
+    const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+    return px[i] || px[i + 1] || px[i + 2];
+}
+
+struct GfxContext {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+
+    bool init() {
+        EXPECT(aurora_icd_live_objects() == 0,
+               "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 0;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, nullptr));
+        EXPECT(count == 1, "exactly one physical device");
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+
+        VkQueueFamilyProperties qf{};
+        uint32_t qn = 1;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &qn, &qf);
+        EXPECT((qf.queueFlags & VK_QUEUE_GRAPHICS_BIT) != 0,
+               "queue family advertises graphics");
+
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        return true;
+    }
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
+bool create_image(GfxContext& ctx, Image* out, uint32_t w, uint32_t h) {
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+               VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+               VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &out->image));
+
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, ii.format, &fp);
+    EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) !=
+               0,
+           "format properties advertise linear colour attachment");
+
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    EXPECT(req.size == static_cast<VkDeviceSize>(w) * h * 4,
+           "linear image memory requirements are tightly packed");
+    EXPECT(req.alignment == 16 && req.memoryTypeBits == 1,
+           "image memory requirements alignment/type");
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory));
+    VK_CHECK(vkBindImageMemory(ctx.device, out->image, out->memory, 0));
+
+    VkSubresourceLayout layout{};
+    VkImageSubresource sub{};
+    sub.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT;
+    vkGetImageSubresourceLayout(ctx.device, out->image, &sub, &layout);
+    EXPECT(layout.rowPitch == w * 4, "linear row pitch is width*4");
+
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ii.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
+    return true;
+}
+
+bool create_render_pass(GfxContext& ctx, VkRenderPass* out) {
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.srcAccessMask = 0;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 1;
+    rpi.pDependencies = &dep;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, out));
+    return true;
+}
+
+bool create_framebuffer(GfxContext& ctx, VkRenderPass rp, const Image& img,
+                        VkFramebuffer* out) {
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &img.view;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, out));
+    return true;
+}
+
+VkShaderModule make_module(GfxContext& ctx, const std::string& path) {
+    std::vector<uint8_t> blob = read_file(path);
+    EXPECT(!blob.empty(), ("read shader " + path).c_str());
+    if (blob.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule m = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(ctx.device, &si, nullptr, &m);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateShaderModule -> %d\n",
+                     static_cast<int>(r));
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    return m;
+}
+
+bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
+                              VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.frag.spv");
+    if (!vs || !fs) return false;
+
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{0, sizeof(Vertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, color))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateGraphicsPipelines -> %d\n",
+                     static_cast<int>(r));
+        ++g_failures;
+        return false;
+    }
+    return true;
+}
+
+VkBuffer make_buffer(GfxContext& ctx, VkDeviceSize size,
+                     VkBufferUsageFlags usage, VkDeviceMemory* mem) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(ctx.device, &bi, nullptr, &buf) != VK_SUCCESS) {
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, buf, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &ai, nullptr, mem) != VK_SUCCESS ||
+        vkBindBufferMemory(ctx.device, buf, *mem, 0) != VK_SUCCESS) {
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    return buf;
+}
+
+bool run_commands(GfxContext& ctx) {
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    return true;
+}
+
+bool submit(GfxContext& ctx) {
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    return true;
+}
+
+bool test_clear_and_readback(GfxContext& ctx) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    if (!run_commands(ctx)) return false;
+    VkClearColorValue color{};
+    color.float32[0] = 0.1f;
+    color.float32[1] = 0.2f;
+    color.float32[2] = 0.3f;
+    color.float32[3] = 1.0f;
+    VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdClearColorImage(ctx.cb, img.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &color, 1,
+                         &range);
+    if (!submit(ctx)) return false;
+
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    const uint8_t* px = static_cast<const uint8_t*>(mapped);
+    bool ok = true;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        if (px[i * 4 + 0] != 26 || px[i * 4 + 1] != 51 ||
+            px[i * 4 + 2] != 77 || px[i * 4 + 3] != 255) {
+            ok = false;
+            break;
+        }
+    }
+    EXPECT(ok, "vkCmdClearColorImage wrote 0.1/0.2/0.3/1.0 to every pixel");
+    vkUnmapMemory(ctx.device, img.memory);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+bool test_render_pass_clear(GfxContext& ctx, VkRenderPass rp) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    create_framebuffer(ctx, rp, img, &fb);
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[0] = 0.0f;
+    clear.color.float32[1] = 0.5f;
+    clear.color.float32[2] = 0.0f;
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    const uint8_t* px = static_cast<const uint8_t*>(mapped);
+    bool ok = true;
+    for (uint32_t i = 0; i < kW * kH; ++i)
+        if (px[i * 4 + 1] != 128 || px[i * 4 + 3] != 255) ok = false;
+    EXPECT(ok, "render pass loadOp CLEAR cleared the attachment");
+    vkUnmapMemory(ctx.device, img.memory);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+// Samples 15% of the way from a triangle vertex toward the centroid, where the
+// interpolated colour is dominated by that vertex's colour.
+void triangle_sample_point(int vertex, int* px, int* py) {
+    const float vx[3] = {5.6f, 57.6f, 32.0f};
+    const float vy[3] = {5.6f, 5.6f, 57.6f};
+    const float cx = (vx[0] + vx[1] + vx[2]) / 3.0f;
+    const float cy = (vy[0] + vy[1] + vy[2]) / 3.0f;
+    *px = static_cast<int>(std::lround(vx[vertex] + 0.15f * (cx - vx[vertex])));
+    *py = static_cast<int>(std::lround(vy[vertex] + 0.15f * (cy - vy[vertex])));
+}
+
+bool test_draw_and_readback(GfxContext& ctx, VkRenderPass rp) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, img, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_graphics_pipeline(ctx, rp, &pipeline)) return false;
+
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    const VkDeviceSize readback_size = static_cast<VkDeviceSize>(kW) * kH * 4;
+    VkBuffer rb = make_buffer(ctx, readback_size,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kVertices, sizeof(kVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    if (!run_commands(ctx)) return false;
+    // Validated no-op layout transition.
+    VkImageMemoryBarrier ib{};
+    ib.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    ib.srcAccessMask = 0;
+    ib.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    ib.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    ib.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ib.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    ib.image = img.image;
+    ib.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VkMemoryBarrier mb{};
+    mb.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
+    mb.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb, 0, nullptr,
+                         1, &ib);
+
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;  // opaque black background
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                           &region);
+    if (!submit(ctx)) return false;
+
+    void* rb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0, &rb_map));
+    const uint8_t* px = static_cast<const uint8_t*>(rb_map);
+    std::vector<uint8_t> pixels(px, px + readback_size);
+
+    uint32_t nonblack = 0;
+    for (uint32_t y = 0; y < kH; ++y)
+        for (uint32_t x = 0; x < kW; ++x)
+            if (image_pixel_nonblack(pixels, x, y)) ++nonblack;
+    EXPECT(nonblack > 600, "triangle covers a plausible pixel count");
+    std::printf("graphics_pipeline: triangle covers %u pixels\n", nonblack);
+
+    const int expected_channel[3] = {0, 1, 2};
+    const char* names[3] = {"red", "green", "blue"};
+    for (int v = 0; v < 3; ++v) {
+        int x = 0, y = 0;
+        triangle_sample_point(v, &x, &y);
+        const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+        const int c = expected_channel[v];
+        const int other0 = (c + 1) % 3;
+        const int other1 = (c + 2) % 3;
+        const bool dominant = pixels[i + c] > 150 &&
+                              pixels[i + c] > pixels[i + other0] * 2 &&
+                              pixels[i + c] > pixels[i + other1] * 2;
+        EXPECT(dominant, (std::string("vertex colour is ") + names[v] +
+                          " near the vertex")
+                             .c_str());
+        EXPECT(pixels[i + 3] == 255, "covered pixels are opaque");
+        std::printf("graphics_pipeline: vertex %d (%d,%d) = %u,%u,%u,%u\n", v, x,
+                    y, pixels[i + 0], pixels[i + 1], pixels[i + 2],
+                    pixels[i + 3]);
+    }
+    vkUnmapMemory(ctx.device, rb_mem);
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
+    // Optimal tiling.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_OPTIMAL;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "optimal tiling rejected");
+    }
+    // Unsupported format.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R32G32B32A32_SFLOAT;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "unsupported image format rejected");
+    }
+    // Multisampled image.
+    {
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+        ii.extent = {8, 8, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        VkImage img = VK_NULL_HANDLE;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "multisampled image rejected");
+    }
+    // Render pass with two attachments.
+    {
+        VkAttachmentDescription att[2]{};
+        for (auto& a : att) {
+            a.format = VK_FORMAT_R8G8B8A8_UNORM;
+            a.samples = VK_SAMPLE_COUNT_1_BIT;
+            a.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            a.finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        }
+        VkAttachmentReference ref[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+                                        {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+        VkSubpassDescription sub{};
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        sub.colorAttachmentCount = 2;
+        sub.pColorAttachments = ref;
+        VkRenderPassCreateInfo rpi{};
+        rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        rpi.attachmentCount = 2;
+        rpi.pAttachments = att;
+        rpi.subpassCount = 1;
+        rpi.pSubpasses = &sub;
+        VkRenderPass out = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &out) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "two-attachment render pass rejected");
+    }
+    // Geometry shader stage in a graphics pipeline.
+    {
+        VkShaderModule vs =
+            make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
+        VkShaderModule fs =
+            make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.frag.spv");
+        VkPipelineLayoutCreateInfo pli{};
+        pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+        VkPipelineLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+        VkPipelineShaderStageCreateInfo stages[2]{};
+        stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+        stages[0].module = vs;
+        stages[0].pName = "main";
+        stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+        stages[1].stage = VK_SHADER_STAGE_GEOMETRY_BIT;
+        stages[1].module = fs;
+        stages[1].pName = "main";
+        VkGraphicsPipelineCreateInfo ci{};
+        ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+        ci.stageCount = 2;
+        ci.pStages = stages;
+        ci.layout = layout;
+        ci.renderPass = rp;
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                         nullptr, &p) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "geometry stage rejected");
+        vkDestroyShaderModule(ctx.device, vs, nullptr);
+        vkDestroyShaderModule(ctx.device, fs, nullptr);
+        vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    }
+    // Image->buffer copy with a region outside the image.
+    {
+        Image img;
+        if (!create_image(ctx, &img, kW, kH)) return false;
+        VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+        VkBuffer rb = make_buffer(ctx, 64 * 64 * 4,
+                                  VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+        VkCommandBufferBeginInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+        VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {kW + 4, kH, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                               &region);
+        // The ICD logs and drops the invalid region; submit must still succeed
+        // (it is recording-time validation, not a device fault).
+        VK_CHECK(vkEndCommandBuffer(ctx.cb));
+        VkSubmitInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        si.commandBufferCount = 1;
+        si.pCommandBuffers = &ctx.cb;
+        VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+        VK_CHECK(vkQueueWaitIdle(ctx.queue));
+        vkDestroyBuffer(ctx.device, rb, nullptr);
+        vkFreeMemory(ctx.device, rb_mem, nullptr);
+        vkDestroyImageView(ctx.device, img.view, nullptr);
+        vkDestroyImage(ctx.device, img.image, nullptr);
+        vkFreeMemory(ctx.device, img.memory, nullptr);
+    }
+    return true;
+}
+
+}  // namespace
+
+int main() {
+    GfxContext ctx;
+    if (!ctx.init()) {
+        std::fprintf(stderr, "test_graphics: setup failed\n");
+        return 1;
+    }
+    VkRenderPass rp = VK_NULL_HANDLE;
+    bool ok = create_render_pass(ctx, &rp);
+    ok = ok && test_clear_and_readback(ctx);
+    ok = ok && test_render_pass_clear(ctx, rp);
+    ok = ok && test_draw_and_readback(ctx, rp);
+    ok = ok && test_unsupported(ctx, rp);
+
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+    vkDestroyDevice(ctx.device, nullptr);
+    vkDestroyInstance(ctx.instance, nullptr);
+
+    EXPECT(aurora_icd_live_objects() == 0,
+           "all ICD objects released (no leaks)");
+    if (!ok) return 1;
+    if (g_failures) {
+        std::fprintf(stderr, "test_graphics: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_graphics: PASS\n");
+    return 0;
+}

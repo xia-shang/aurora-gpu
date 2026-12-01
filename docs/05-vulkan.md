@@ -1,9 +1,11 @@
 # Aurora GPU — Vulkan 1.3 Subset
-Status: **a working Vulkan 1.3 compute subset exists** in `sw/vulkan/`:
-`libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler, and a
-bit-accurate AISA reference backend. It is tested through the system Vulkan
-loader (8/8 CTest cases, vecadd + saxpy demos). There is **no graphics
-pipeline, image/sampler support, or conformance claim**; those remain M4+.
+Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
+`sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
+a bit-accurate AISA reference backend and a software rasterizer for the
+fixed-function graphics stages. It is tested through the system Vulkan loader
+(10/10 CTest cases, vecadd + saxpy + triangle demos). The graphics subset is a
+single linear RGBA8 colour attachment, triangle list, replace blend, no depth;
+samplers, storage images, blending, multisampling and conformance remain M4+.
 Unsupported work fails at creation time; silent fallbacks are bugs.
 
 ## 1. Status
@@ -11,11 +13,11 @@ Unsupported work fails at creation time; silent fallbacks are bugs.
 |---|---|---|
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
-| Memory, buffers | One host-visible 256 MiB heap, buffers/map | BO-backed, images, tiling |
-| Command buffers, pipelines, descriptors | Compute subset, storage/uniform buffers, push constants | Full subset below |
-| Render pass / graphics | Not implemented (returns FEATURE_NOT_PRESENT) | After M3 ROP/depth |
+| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images | BO-backed, tiling, more formats |
+| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
+| Render pass / graphics | Headless single-colour-attachment triangle path (software rasterizer + RefBackend shaders) | Depth, blending, MSAA, quads/lines |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| SPIR-V | Structured compute subset with OpPhi, loops, barriers | Wider SPIR-V 1.3 |
+| SPIR-V | Structured compute subset with OpPhi, loops, barriers; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -43,13 +45,15 @@ True: `robustBufferAccess`, `fullDrawIndexUint32`, `depthBiasClamp`,
 `depthClamp`, `samplerAnisotropy`, `occlusionQueryPrecise`, and
 vertex/fragment stage atomics/stores until M3+.
 
-Formats: `R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`, `R8_UNORM`,
-`R32_SFLOAT`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT`,
-`D32_SFLOAT` (after ROP). `vkGetPhysicalDeviceFormatProperties` reports only
-implemented bits. An unsupported format/image returns
-`VK_ERROR_FORMAT_NOT_SUPPORTED`; an unsupported feature returns
-`VK_ERROR_FEATURE_NOT_PRESENT`; an unknown extension returns
-`VK_ERROR_EXTENSION_NOT_PRESENT`. There is no "nearest supported" substitution.
+Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D images and
+`R32_SFLOAT`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for
+vertex attributes. The target list (`R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`,
+`R8_UNORM`, `D32_SFLOAT`) remains for the BO-backed implementation.
+`vkGetPhysicalDeviceFormatProperties` reports only implemented bits. An
+unsupported format/image returns `VK_ERROR_FORMAT_NOT_SUPPORTED`; an
+unsupported feature returns `VK_ERROR_FEATURE_NOT_PRESENT`; an unknown
+extension returns `VK_ERROR_EXTENSION_NOT_PRESENT`. There is no "nearest
+supported" substitution.
 
 ## 3. Loader / ICD discovery
 `libvulkan_aurora.so` exports:
@@ -103,6 +107,10 @@ addresses in the constant bank plus `LDG`/`STG`; combined image samplers to
 (`docs/01-isa.md §12`).
 
 ## 6. Render-pass mapping
+Implemented by `sw/vulkan` for a single colour attachment and one subpass (the
+`Aurora` column names the equivalent hardware stage; the reference backend
+executes it in software).
+
 | Vulkan | Aurora |
 |---|---|
 | Attachment image | linear/2D image BO |
@@ -113,6 +121,21 @@ addresses in the constant bank plus `LDG`/`STG`; combined image samplers to
 | Subpass dependency | `FENCE` / `MEMBAR.GPU` |
 | Cull/front-face/depth/blend state | `aurora_draw_desc` fields |
 | Vertex / fragment stage | VS dispatch / FS dispatch |
+
+Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle`):
+
+| Area | Supported | Gaps |
+|---|---|---|
+| Images | 2D, linear, RGBA8 UNORM, 1 mip/layer/sample, `COLOR_ATTACHMENT` / `TRANSFER_SRC` / `TRANSFER_DST`, device-local + host-visible | optimal tiling, sRGB/BGRA/float formats, mips, arrays, cubemaps, MSAA |
+| Render pass | 1 colour attachment, `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | multiple attachments/subpasses, depth/stencil, resolve, multiview |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bias, wide lines |
+| Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
+| Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, mapped image memory | image↔image copies, blits |
+
+The rasterizer does near-plane clipping, perspective divide, viewport transform,
+backface culling and edge-function coverage.  It has no top-left fill rule (a
+shared edge may be shaded twice; writes are identical for the single supported
+attachment) and no depth test.
 
 The stages are exactly `docs/02-architecture.md §3`: VS, primitive assembly,
 rasterization (top-left rule, 2×2 quads, early depth), FS, ROP. MSAA is later;
@@ -163,7 +186,9 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.
 1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
 2. Descriptors, storage/uniform buffers, push constants, timestamps.
-3. Headless triangle: VS + raster + FS + ROP; pixel-exact vs the emulator.
+3. Headless triangle: VS + raster + FS + ROP — **done** for the reference
+   backend (`demo_triangle`, vertex-colour corners, PNG output); pixel-exact
+   comparison against the RTL rasterizer model remains.
 4. Synchronization, timeline semaphores, queries, negative paths.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1

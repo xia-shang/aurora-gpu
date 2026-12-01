@@ -1,5 +1,5 @@
-// Aurora Vulkan ICD -- a Vulkan 1.3 compute-only driver for the AISA
-// RefBackend.
+// Aurora Vulkan ICD -- a Vulkan 1.3 compute + headless graphics driver for
+// the AISA RefBackend.
 //
 // This file is the loader-facing ICD.  It implements the ICD interface
 // (vk_icdGetInstanceProcAddr / vk_icdGetPhysicalDeviceProcAddr /
@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,7 @@
 
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
+#include "aurora/rasterizer.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -65,6 +67,8 @@ enum class ObjType : uint32_t {
     Buffer,
     Image,
     ImageView,
+    RenderPass,
+    Framebuffer,
     Sampler,
     BufferView,
     ShaderModule,
@@ -172,11 +176,40 @@ struct VkBuffer_T {
 struct VkImage_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkImageCreateInfo info{};
+    VkDeviceSize size = 0;
+    VkDeviceSize row_pitch = 0;
+    bool bound = false;
+    VkDeviceMemory_T* memory = nullptr;
+    VkDeviceSize memory_offset = 0;
+    uint64_t device_address = 0;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
 };
 
 struct VkImageView_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkImage_T* image = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+};
+
+struct VkRenderPass_T {
+    ObjHeader h;
+    VkDevice_T* device = nullptr;
+    VkFormat format = VK_FORMAT_UNDEFINED;
+    VkAttachmentLoadOp load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+};
+
+struct VkFramebuffer_T {
+    ObjHeader h;
+    VkDevice_T* device = nullptr;
+    VkRenderPass_T* render_pass = nullptr;
+    VkImageView_T* color_view = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
 };
 
 struct VkSampler_T {
@@ -232,6 +265,19 @@ struct VkDescriptorSet_T {
     std::map<uint32_t, AuroraBufferDesc> buffers;
 };
 
+enum class PipelineKind : uint32_t { Compute = 1, Graphics = 2 };
+
+struct GraphicsPipelineState {
+    std::vector<VkVertexInputBindingDescription> bindings;
+    std::vector<VkVertexInputAttributeDescription> attributes;
+    VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport viewport{};
+    VkRect2D scissor{};
+    VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
+    VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    VkColorComponentFlags color_write_mask = 0xF;
+};
+
 struct VkPipeline_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -239,6 +285,17 @@ struct VkPipeline_T {
     aurora::Kernel kernel;  // code/smem template; constants filled at dispatch
     std::vector<aurora::BindingSlot> used_bindings;
     uint32_t local_size[3] = {1, 1, 1};
+
+    PipelineKind kind = PipelineKind::Compute;
+    // Graphics pipelines (both stages are compiled to AISA kernels at
+    // vkCreateGraphicsPipelines time; vkCmdDraw runs them through RefBackend
+    // with the software rasterizer between them).
+    VkRenderPass_T* render_pass = nullptr;
+    GraphicsPipelineState graphics;
+    aurora::Kernel vertex_kernel;
+    aurora::Kernel fragment_kernel;
+    aurora::GraphicsInfo vertex_info;
+    aurora::GraphicsInfo fragment_info;
 };
 
 struct VkPipelineCache_T {
@@ -261,6 +318,12 @@ struct Cmd {
         FillBuffer,
         UpdateBuffer,
         Barrier,
+        ClearColorImage,
+        CopyImageToBuffer,
+        CopyBufferToImage,
+        BeginRenderPass,
+        EndRenderPass,
+        Draw,
     } kind = Kind::Dispatch;
 
     // Dispatch snapshot (push constants are captured at record time, matching
@@ -279,6 +342,20 @@ struct Cmd {
     uint32_t fill = 0;
     uint64_t update_offset = 0;
     std::vector<uint8_t> update_data;
+
+    // Images.
+    VkImage_T* image = nullptr;
+    VkClearColorValue clear_color{};
+    VkBuffer_T* image_buffer = nullptr;
+    std::vector<VkBufferImageCopy> regions;
+
+    // Render pass / draw.
+    VkRenderPass_T* render_pass = nullptr;
+    VkFramebuffer_T* framebuffer = nullptr;
+    VkClearValue clear_value{};
+    std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
+    uint32_t vertex_count = 0;
+    uint32_t first_vertex = 0;
 };
 
 struct VkCommandBuffer_T {
@@ -290,6 +367,10 @@ struct VkCommandBuffer_T {
     VkPipeline_T* pipeline = nullptr;
     std::vector<std::pair<uint32_t, VkDescriptorSet_T*>> bound_sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
+    std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
+    VkRenderPass_T* active_render_pass = nullptr;
+    VkFramebuffer_T* active_framebuffer = nullptr;
+    VkClearValue active_clear{};
     std::vector<Cmd> cmds;
 };
 
@@ -347,7 +428,7 @@ VkPhysicalDevice_T* physical_device() {
         VkPhysicalDeviceLimits& l = p.limits;
         std::memset(&l, 0, sizeof l);
         l.maxImageDimension1D = 1;
-        l.maxImageDimension2D = 1;
+        l.maxImageDimension2D = 4096;
         l.maxImageDimension3D = 1;
         l.maxImageDimensionCube = 1;
         l.maxImageArrayLayers = 1;
@@ -375,14 +456,14 @@ VkPhysicalDevice_T* physical_device() {
         l.maxDescriptorSetSampledImages = 0;
         l.maxDescriptorSetStorageImages = 0;
         l.maxDescriptorSetInputAttachments = 0;
-        l.maxVertexInputAttributes = 0;
-        l.maxVertexInputBindings = 0;
-        l.maxVertexInputAttributeOffset = 0;
-        l.maxVertexInputBindingStride = 0;
-        l.maxVertexOutputComponents = 0;
-        l.maxFragmentInputComponents = 0;
-        l.maxFragmentOutputAttachments = 0;
-        l.maxFragmentCombinedOutputResources = 0;
+        l.maxVertexInputAttributes = 16;
+        l.maxVertexInputBindings = 4;
+        l.maxVertexInputAttributeOffset = 2047;
+        l.maxVertexInputBindingStride = 2048;
+        l.maxVertexOutputComponents = 16;
+        l.maxFragmentInputComponents = 16;
+        l.maxFragmentOutputAttachments = 1;
+        l.maxFragmentCombinedOutputResources = 1;
         l.maxComputeSharedMemorySize = 32 * 1024;
         l.maxComputeWorkGroupCount[0] = 65535;
         l.maxComputeWorkGroupCount[1] = 65535;
@@ -391,18 +472,18 @@ VkPhysicalDevice_T* physical_device() {
         l.maxComputeWorkGroupSize[0] = 128;
         l.maxComputeWorkGroupSize[1] = 128;
         l.maxComputeWorkGroupSize[2] = 128;
-        l.subPixelPrecisionBits = 0;
+        l.subPixelPrecisionBits = 4;
         l.subTexelPrecisionBits = 0;
         l.mipmapPrecisionBits = 0;
         l.maxDrawIndexedIndexValue = 0;
         l.maxDrawIndirectCount = 0;
         l.maxSamplerLodBias = 0;
         l.maxSamplerAnisotropy = 0;
-        l.maxViewportDimensions[0] = 1;
-        l.maxViewportDimensions[1] = 1;
-        l.viewportBoundsRange[0] = 0;
-        l.viewportBoundsRange[1] = 0;
-        l.viewportSubPixelBits = 0;
+        l.maxViewportDimensions[0] = 4096;
+        l.maxViewportDimensions[1] = 4096;
+        l.viewportBoundsRange[0] = -8192.0f;
+        l.viewportBoundsRange[1] = 8191.0f;
+        l.viewportSubPixelBits = 4;
         l.minMemoryMapAlignment = 4096;
         l.minTexelBufferOffsetAlignment = 4;
         l.minUniformBufferOffsetAlignment = 16;
@@ -414,14 +495,14 @@ VkPhysicalDevice_T* physical_device() {
         l.minInterpolationOffset = 0;
         l.maxInterpolationOffset = 0;
         l.subPixelInterpolationOffsetBits = 0;
-        l.maxFramebufferWidth = 0;
-        l.maxFramebufferHeight = 0;
-        l.maxFramebufferLayers = 0;
-        l.framebufferColorSampleCounts = 0;
+        l.maxFramebufferWidth = 4096;
+        l.maxFramebufferHeight = 4096;
+        l.maxFramebufferLayers = 1;
+        l.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.framebufferDepthSampleCounts = 0;
         l.framebufferStencilSampleCounts = 0;
-        l.framebufferNoAttachmentsSampleCounts = 0;
-        l.maxColorAttachments = 0;
+        l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+        l.maxColorAttachments = 1;
         l.sampledImageColorSampleCounts = 0;
         l.sampledImageIntegerSampleCounts = 0;
         l.sampledImageDepthSampleCounts = 0;
@@ -434,11 +515,11 @@ VkPhysicalDevice_T* physical_device() {
         l.maxCullDistances = 0;
         l.maxCombinedClipAndCullDistances = 0;
         l.discreteQueuePriorities = 1;
-        l.pointSizeRange[0] = 0;
-        l.pointSizeRange[1] = 0;
-        l.lineWidthRange[0] = 0;
-        l.lineWidthRange[1] = 0;
-        l.pointSizeGranularity = 0;
+        l.pointSizeRange[0] = 1.0f;
+        l.pointSizeRange[1] = 1.0f;
+        l.lineWidthRange[0] = 1.0f;
+        l.lineWidthRange[1] = 1.0f;
+        l.pointSizeGranularity = 0.0f;
         l.lineWidthGranularity = 0;
         l.strictLines = VK_FALSE;
         l.standardSampleLocations = VK_TRUE;
@@ -462,7 +543,8 @@ VkPhysicalDevice_T* physical_device() {
 
         VkQueueFamilyProperties& q = g_physical.queue_family;
         std::memset(&q, 0, sizeof q);
-        q.queueFlags = VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT;
+        q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
+                       VK_QUEUE_TRANSFER_BIT;
         q.queueCount = 1;
         q.timestampValidBits = 0;
         q.minImageTransferGranularity = {1, 1, 1};
@@ -480,8 +562,63 @@ bool valid_device(VkDevice device) {
 }
 
 VkResult unsupported(const char* what) {
-    ICD_ERROR("%s is not supported by the Aurora compute-only ICD", what);
+    ICD_ERROR("%s is not supported by the Aurora Vulkan ICD", what);
     return VK_ERROR_FEATURE_NOT_PRESENT;
+}
+
+// ---------------------------------------------------------------------------
+// Graphics subset format / layout helpers
+// ---------------------------------------------------------------------------
+
+bool is_supported_image_format(VkFormat format) {
+    // v1 stores colour attachments as 8-bit RGBA UNORM.  sRGB, BGRA and
+    // non-8-bit formats are rejected rather than silently reinterpreted.
+    return format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+bool is_supported_image_layout(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+        case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_supported_image_usage(VkImageUsageFlags usage) {
+    const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    return usage != 0 && (usage & ~allowed) == 0;
+}
+
+uint32_t vertex_format_components(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R32_SFLOAT:
+            return 1;
+        case VK_FORMAT_R32G32_SFLOAT:
+            return 2;
+        case VK_FORMAT_R32G32B32_SFLOAT:
+            return 3;
+        case VK_FORMAT_R32G32B32A32_SFLOAT:
+            return 4;
+        default:
+            return 0;  // unsupported
+    }
+}
+
+uint64_t image_byte_size(uint32_t width, uint32_t height) {
+    return static_cast<uint64_t>(width) * 4ull * height;
+}
+
+uint8_t unorm8(float value) {
+    if (!(value > 0.0f)) return 0;  // NaN and negative clamp to 0
+    if (value >= 1.0f) return 255;
+    return static_cast<uint8_t>(std::lround(value * 255.0f));
 }
 
 bool device_lost(VkDevice_T* d) {
@@ -767,6 +904,37 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(VkDevice,
                                              const VkDeviceQueueInfo2*,
                                              VkQueue*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
+    VkDevice, const VkRenderPassCreateInfo*, const VkAllocationCallbacks*,
+    VkRenderPass*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(VkDevice, VkRenderPass,
+                                               const VkAllocationCallbacks*);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
+    VkDevice, const VkFramebufferCreateInfo*, const VkAllocationCallbacks*,
+    VkFramebuffer*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(VkDevice, VkFramebuffer,
+                                                const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
+    VkDevice, VkImage, const VkImageSubresource*, VkSubresourceLayout*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
+    VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
+VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
+    VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
+    const VkDeviceSize*);
+VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer, uint32_t, uint32_t,
+                                     uint32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t,
+                                            uint32_t, int32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
+    VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*,
+    uint32_t, const VkImageSubresourceRange*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
+    VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t,
+    const VkBufferImageCopy*);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
+    VkCommandBuffer, VkBuffer, VkImage, VkImageLayout, uint32_t,
+    const VkBufferImageCopy*);
 }  // extern "C"
 
 const FnEntry kGlobalFns[] = {
@@ -828,6 +996,11 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkDestroyImage),
     AURORA_FN(vkCreateImageView),
     AURORA_FN(vkDestroyImageView),
+    AURORA_FN(vkGetImageSubresourceLayout),
+    AURORA_FN(vkCreateRenderPass),
+    AURORA_FN(vkDestroyRenderPass),
+    AURORA_FN(vkCreateFramebuffer),
+    AURORA_FN(vkDestroyFramebuffer),
     AURORA_FN(vkCreateSampler),
     AURORA_FN(vkDestroySampler),
     AURORA_FN(vkCreateBufferView),
@@ -861,9 +1034,17 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkResetCommandBuffer),
     AURORA_FN(vkCmdBindPipeline),
     AURORA_FN(vkCmdBindDescriptorSets),
+    AURORA_FN(vkCmdBindVertexBuffers),
     AURORA_FN(vkCmdPushConstants),
     AURORA_FN(vkCmdDispatch),
     AURORA_FN(vkCmdDispatchIndirect),
+    AURORA_FN(vkCmdDraw),
+    AURORA_FN(vkCmdDrawIndexed),
+    AURORA_FN(vkCmdBeginRenderPass),
+    AURORA_FN(vkCmdEndRenderPass),
+    AURORA_FN(vkCmdClearColorImage),
+    AURORA_FN(vkCmdCopyImageToBuffer),
+    AURORA_FN(vkCmdCopyBufferToImage),
     AURORA_FN(vkCmdCopyBuffer),
     AURORA_FN(vkCmdFillBuffer),
     AURORA_FN(vkCmdUpdateBuffer),
@@ -1069,12 +1250,379 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
     return VK_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// Graphics execution: staging, shader stages, rasterizer and ROP
+// ---------------------------------------------------------------------------
+
+struct ScratchAllocation {
+    aurora::Memory* memory = nullptr;
+    uint64_t base = 0;
+
+    ~ScratchAllocation() {
+        if (base && memory) {
+            std::string err;
+            memory->release(base, &err);
+        }
+    }
+    bool alloc(aurora::Memory* m, size_t bytes, std::string* error) {
+        memory = m;
+        base = m->allocate(bytes, 16, error);
+        return base != 0;
+    }
+};
+
+uint8_t* image_pixels(VkDevice_T* device, VkImage_T* image,
+                      std::string* error) {
+    return static_cast<uint8_t*>(device->memory.host_pointer(
+        image->device_address, static_cast<size_t>(image->size), error));
+}
+
+VkResult execute_clear_color(VkDevice_T* device, VkImage_T* image,
+                             const VkClearColorValue& color,
+                             std::string* error) {
+    std::string err;
+    uint8_t* pixels = image_pixels(device, image, &err);
+    if (!pixels) {
+        *error = "vkCmdClearColorImage: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const uint8_t rgba[4] = {unorm8(color.float32[0]), unorm8(color.float32[1]),
+                             unorm8(color.float32[2]),
+                             unorm8(color.float32[3])};
+    const uint32_t width = image->info.extent.width;
+    const uint32_t height = image->info.extent.height;
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t* row = pixels + static_cast<uint64_t>(y) * image->row_pitch;
+        for (uint32_t x = 0; x < width; ++x) {
+            std::memcpy(row + 4ull * x, rgba, 4);
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
+                                uint32_t invocations, uint64_t in_base,
+                                uint32_t in_stride, uint64_t out_base,
+                                uint32_t out_stride, std::string* error) {
+    if (invocations == 0) return VK_SUCCESS;
+    aurora::Kernel kernel = src;
+    const uint32_t block = kernel.launch.block[0] ? kernel.launch.block[0] : 64;
+    kernel.launch.block[0] = block;
+    kernel.launch.block[1] = 1;
+    kernel.launch.block[2] = 1;
+    kernel.launch.grid[0] = (invocations + block - 1) / block;
+    kernel.launch.grid[1] = 1;
+    kernel.launch.grid[2] = 1;
+    kernel.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    auto put_u32 = [&](uint32_t off, uint32_t v) {
+        std::memcpy(kernel.constants.data() + off, &v, 4);
+    };
+    auto put_u64 = [&](uint32_t off, uint64_t v) {
+        std::memcpy(kernel.constants.data() + off, &v, 8);
+    };
+    put_u64(aurora::abi::GRAPHICS_IN_BASE, in_base);
+    put_u32(aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
+    put_u64(aurora::abi::GRAPHICS_OUT_BASE, out_base);
+    put_u32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
+    aurora::DispatchResult r =
+        device->backend->dispatch(kernel, device->memory);
+    if (!r.ok) {
+        char buf[512];
+        std::snprintf(buf, sizeof buf,
+                      "graphics stage AISA %s at pc=0x%x (workgroup %u, warp "
+                      "%u, lane %u): %s",
+                      aurora::fault_name(r.fault.code), r.fault.pc,
+                      r.fault.workgroup, r.fault.warp, r.fault.lane,
+                      r.fault.message.c_str());
+        *error = buf;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
+                                   VkBuffer_T* buffer,
+                                   const VkBufferImageCopy& r,
+                                   bool image_to_buffer, std::string* error) {
+    std::string err;
+    uint8_t* pixels = image_pixels(device, image, &err);
+    if (!pixels) {
+        *error = "image copy: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const uint32_t width = r.imageExtent.width;
+    const uint32_t height = r.imageExtent.height;
+    const uint64_t row_bytes =
+        (r.bufferRowLength ? r.bufferRowLength : width) * 4ull;
+    const uint64_t image_row_bytes = static_cast<uint64_t>(width) * 4ull;
+    for (uint32_t y = 0; y < height; ++y) {
+        const uint64_t img_off = static_cast<uint64_t>(r.imageOffset.y + y) *
+                                     image->row_pitch +
+                                 static_cast<uint64_t>(r.imageOffset.x) * 4ull;
+        const uint64_t buf_off =
+            r.bufferOffset + static_cast<uint64_t>(y) * row_bytes;
+        if (image_to_buffer) {
+            if (!device->memory.write(buffer->device_address + buf_off,
+                                      pixels + img_off, image_row_bytes, &err)) {
+                *error = "image copy: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        } else {
+            if (!device->memory.read(buffer->device_address + buf_off,
+                                     pixels + img_off, image_row_bytes, &err)) {
+                *error = "image copy: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+    }
+    return VK_SUCCESS;
+}
+
+VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
+    VkPipeline_T* p = cmd.pipeline;
+    if (!p || p->kind != PipelineKind::Graphics) {
+        *error = "vkCmdDraw without a bound graphics pipeline";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkFramebuffer_T* fb = cmd.framebuffer;
+    if (!fb || !is_obj(&fb->h, ObjType::Framebuffer)) {
+        *error = "vkCmdDraw: invalid framebuffer";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkImage_T* image = fb->color_view ? fb->color_view->image : nullptr;
+    if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound) {
+        *error = "vkCmdDraw: framebuffer attachment image is not bound";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cmd.vertex_count == 0) return VK_SUCCESS;
+    const aurora::GraphicsInfo& vi = p->vertex_info;
+    const aurora::GraphicsInfo& fi = p->fragment_info;
+    if (vi.stage != aurora::GraphicsInfo::Vertex ||
+        fi.stage != aurora::GraphicsInfo::Fragment) {
+        *error = "vkCmdDraw: pipeline stage metadata is missing";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string err;
+    const uint32_t vcount = cmd.vertex_count;
+    const uint32_t vblock = p->vertex_kernel.launch.block[0]
+                                ? p->vertex_kernel.launch.block[0]
+                                : 64;
+    const uint32_t vpadded = ((vcount + vblock - 1) / vblock) * vblock;
+    const uint32_t in_stride = vi.input_stride;
+    const uint32_t out_stride = vi.output_stride;
+
+    // ---- fixed-function input assembler: attr[] -> canonical vec4 record ----
+    std::vector<uint8_t> fetched;
+    if (in_stride != 0) {
+        fetched.assign(static_cast<size_t>(vpadded) * in_stride, 0);
+        for (uint32_t i = 0; i < vcount; ++i) {
+            const uint32_t vertex_index = cmd.first_vertex + i;
+            uint8_t* rec = fetched.data() + static_cast<size_t>(i) * in_stride;
+            for (const VkVertexInputAttributeDescription& ad :
+                 p->graphics.attributes) {
+                const VkVertexInputBindingDescription* bd = nullptr;
+                for (const VkVertexInputBindingDescription& cand :
+                     p->graphics.bindings)
+                    if (cand.binding == ad.binding) bd = &cand;
+                if (!bd) {
+                    *error = "vkCmdDraw: attribute refers to an unbound "
+                             "vertex binding";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                auto vit = cmd.vertex_buffers.find(ad.binding);
+                if (vit == cmd.vertex_buffers.end()) {
+                    *error = "vkCmdDraw: vertex binding " +
+                             std::to_string(ad.binding) +
+                             " was not bound with vkCmdBindVertexBuffers";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkBuffer_T* buf = vit->second.first;
+                const VkDeviceSize base_offset = vit->second.second;
+                const uint32_t comps = vertex_format_components(ad.format);
+                if (comps == 0) {
+                    *error = "vkCmdDraw: unsupported vertex attribute format";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint64_t element_offset =
+                    static_cast<uint64_t>(vertex_index) * bd->stride + ad.offset;
+                if (element_offset + comps * 4ull > buf->size) {
+                    *error = "vkCmdDraw: vertex " +
+                             std::to_string(vertex_index) + " attribute " +
+                             std::to_string(ad.location) +
+                             " is outside the bound vertex buffer";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const void* src = device->memory.host_pointer(
+                    buf->device_address + base_offset + element_offset,
+                    comps * 4ull, &err);
+                if (!src) {
+                    *error = "vkCmdDraw: vertex fetch: " + err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
+            }
+        }
+    }
+
+    // ---- vertex stage on RefBackend ----
+    ScratchAllocation vin, vout;
+    if (in_stride != 0) {
+        if (!vin.alloc(&device->memory, fetched.size(), &err)) {
+            *error = "vertex input staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (!device->memory.write(vin.base, fetched.data(), fetched.size(),
+                                  &err)) {
+            *error = "vertex input staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    const size_t vout_bytes = static_cast<size_t>(vpadded) * out_stride;
+    if (!vout.alloc(&device->memory, vout_bytes, &err)) {
+        *error = "vertex output staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkResult vr = launch_graphics_kernel(
+        device, p->vertex_kernel, vpadded, in_stride ? vin.base : 0, in_stride,
+        vout.base, out_stride, error);
+    if (vr != VK_SUCCESS) return vr;
+    std::vector<uint8_t> vdata(vout_bytes);
+    if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
+        *error = "vertex output readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- primitive assembly: gather interpolated inputs per fragment ----
+    const std::vector<uint32_t>& frag_locs = fi.input_locations;
+    std::vector<aurora::RasterVertex> rverts(vcount);
+    for (uint32_t i = 0; i < vcount; ++i) {
+        const uint8_t* rec =
+            vdata.data() + static_cast<size_t>(i) * out_stride;
+        std::memcpy(rverts[i].clip, rec, 16);
+        rverts[i].vary.assign(4ull * frag_locs.size(), 0.0f);
+        for (size_t k = 0; k < frag_locs.size(); ++k) {
+            const uint32_t loc = frag_locs[k];
+            const bool produced =
+                std::find(vi.output_locations.begin(),
+                          vi.output_locations.end(),
+                          loc) != vi.output_locations.end();
+            if (!produced) {
+                *error = "vkCmdDraw: fragment input location " +
+                         std::to_string(loc) +
+                         " is not written by the vertex stage";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::memcpy(rverts[i].vary.data() + 4ull * k,
+                        rec + 16ull + 16ull * loc, 16);
+        }
+    }
+
+    // ---- software rasterizer ----
+    const VkViewport& vp = p->graphics.viewport;
+    const VkRect2D& sc = p->graphics.scissor;
+    aurora::RasterConfig cfg;
+    cfg.target_width = image->info.extent.width;
+    cfg.target_height = image->info.extent.height;
+    int64_t sx0 = std::max<int64_t>(sc.offset.x, 0);
+    int64_t sy0 = std::max<int64_t>(sc.offset.y, 0);
+    int64_t sx1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.x) + sc.extent.width, fb->width);
+    int64_t sy1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.y) + sc.extent.height, fb->height);
+    cfg.scissor_x = static_cast<int32_t>(sx0);
+    cfg.scissor_y = static_cast<int32_t>(sy0);
+    cfg.scissor_width = static_cast<uint32_t>(std::max<int64_t>(0, sx1 - sx0));
+    cfg.scissor_height = static_cast<uint32_t>(std::max<int64_t>(0, sy1 - sy0));
+    cfg.viewport = {vp.x, vp.y, vp.width, vp.height, vp.minDepth, vp.maxDepth};
+    cfg.front_face_ccw = p->graphics.front_face ==
+                         VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    cfg.cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
+    cfg.cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
+    cfg.max_fragments = 1u << 20;
+    std::vector<uint32_t> varying_offsets;
+    varying_offsets.reserve(frag_locs.size());
+    for (uint32_t loc : frag_locs) varying_offsets.push_back(16u + 16u * loc);
+    const uint32_t frag_stride = fi.input_stride;
+    std::vector<uint8_t> fragments;
+    aurora::RasterStats stats;
+    if (!aurora::rasterize_triangle_list(rverts, vcount, varying_offsets, cfg,
+                                         frag_stride, &fragments, &stats,
+                                         &err)) {
+        *error = "rasterizer: " + err;
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+
+    // ---- fragment stage on RefBackend ----
+    if (stats.fragments != 0) {
+        const uint32_t fblock = p->fragment_kernel.launch.block[0]
+                                    ? p->fragment_kernel.launch.block[0]
+                                    : 64;
+        const uint32_t fpad =
+            ((stats.fragments + fblock - 1) / fblock) * fblock;
+        std::vector<uint8_t> fin(static_cast<size_t>(fpad) * frag_stride, 0);
+        std::memcpy(fin.data(), fragments.data(), fragments.size());
+        ScratchAllocation fstaging, color_out;
+        if (!fstaging.alloc(&device->memory, fin.size(), &err)) {
+            *error = "fragment input staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (!device->memory.write(fstaging.base, fin.data(), fin.size(), &err)) {
+            *error = "fragment input staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        const size_t color_bytes = static_cast<size_t>(fpad) * 16;
+        if (!color_out.alloc(&device->memory, color_bytes, &err)) {
+            *error = "fragment output staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        vr = launch_graphics_kernel(device, p->fragment_kernel, fpad,
+                                    fstaging.base, frag_stride, color_out.base,
+                                    16, error);
+        if (vr != VK_SUCCESS) return vr;
+        std::vector<uint8_t> colors(color_bytes);
+        if (!device->memory.read(color_out.base, colors.data(), color_bytes,
+                                 &err)) {
+            *error = "fragment output readback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        // ---- ROP: replace-blend the fragment colours into the attachment ----
+        uint8_t* pixels = image_pixels(device, image, &err);
+        if (!pixels) {
+            *error = "ROP: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        const uint32_t width = image->info.extent.width;
+        const uint32_t height = image->info.extent.height;
+        const VkColorComponentFlags mask = p->graphics.color_write_mask;
+        for (uint32_t i = 0; i < stats.fragments; ++i) {
+            const uint8_t* rec =
+                fragments.data() + static_cast<size_t>(i) * frag_stride;
+            uint32_t x = 0, y = 0;
+            std::memcpy(&x, rec + 0, 4);
+            std::memcpy(&y, rec + 4, 4);
+            if (x >= width || y >= height) continue;
+            float color[4] = {0, 0, 0, 0};
+            std::memcpy(color, colors.data() + static_cast<size_t>(i) * 16, 16);
+            uint8_t* dst =
+                pixels + static_cast<uint64_t>(y) * image->row_pitch + 4ull * x;
+            if (mask & VK_COLOR_COMPONENT_R_BIT) dst[0] = unorm8(color[0]);
+            if (mask & VK_COLOR_COMPONENT_G_BIT) dst[1] = unorm8(color[1]);
+            if (mask & VK_COLOR_COMPONENT_B_BIT) dst[2] = unorm8(color[2]);
+            if (mask & VK_COLOR_COMPONENT_A_BIT) dst[3] = unorm8(color[3]);
+        }
+    }
+    return VK_SUCCESS;
+}
+
 VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 std::string* error) {
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
-                break;  // RefBackend execution is already sequentially consistent
+                // RefBackend execution is sequential, but issue a real host
+                // fence so the barrier has observable memory-barrier semantics.
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                break;
             case Cmd::Kind::Dispatch: {
                 VkResult r = execute_dispatch(device, c, error);
                 if (r != VK_SUCCESS) return r;
@@ -1128,6 +1676,75 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                           c.update_data.size(), &err)) {
                     *error = "vkCmdUpdateBuffer: " + err;
                     return VK_ERROR_DEVICE_LOST;
+                }
+                break;
+            }
+            case Cmd::Kind::ClearColorImage: {
+                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
+                    !c.image->bound) {
+                    *error = "vkCmdClearColorImage: image is not bound";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkResult r = execute_clear_color(device, c.image, c.clear_color,
+                                                 error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::BeginRenderPass: {
+                if (!c.framebuffer ||
+                    !is_obj(&c.framebuffer->h, ObjType::Framebuffer) ||
+                    !c.render_pass ||
+                    !is_obj(&c.render_pass->h, ObjType::RenderPass)) {
+                    *error = "vkCmdBeginRenderPass: invalid render pass or "
+                             "framebuffer";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkImage_T* img = c.framebuffer->color_view
+                                     ? c.framebuffer->color_view->image
+                                     : nullptr;
+                if (!img || !is_obj(&img->h, ObjType::Image) || !img->bound) {
+                    *error = "vkCmdBeginRenderPass: attachment image is not "
+                             "bound";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (c.render_pass->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                    VkResult r = execute_clear_color(
+                        device, img, c.clear_value.color, error);
+                    if (r != VK_SUCCESS) return r;
+                }
+                img->layout = c.render_pass->initial_layout;
+                break;
+            }
+            case Cmd::Kind::EndRenderPass: {
+                if (c.framebuffer && c.framebuffer->color_view &&
+                    c.framebuffer->color_view->image) {
+                    VkImage_T* img = c.framebuffer->color_view->image;
+                    if (is_obj(&img->h, ObjType::Image) && c.render_pass)
+                        img->layout = c.render_pass->final_layout;
+                }
+                break;
+            }
+            case Cmd::Kind::Draw: {
+                VkResult r = execute_draw(device, c, error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::CopyImageToBuffer:
+            case Cmd::Kind::CopyBufferToImage: {
+                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
+                    !c.image->bound || !c.image_buffer ||
+                    !is_obj(&c.image_buffer->h, ObjType::Buffer) ||
+                    !c.image_buffer->bound) {
+                    *error = "image copy: invalid or unbound image/buffer";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const bool to_buffer =
+                    c.kind == Cmd::Kind::CopyImageToBuffer;
+                for (const VkBufferImageCopy& region : c.regions) {
+                    VkResult r = execute_copy_image_region(
+                        device, c.image, c.image_buffer, region, to_buffer,
+                        error);
+                    if (r != VK_SUCCESS) return r;
                 }
                 break;
             }
@@ -1317,8 +1934,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     VkPhysicalDevice physicalDevice, VkFormat format,
     VkFormatProperties* pFormatProperties) {
     (void)physicalDevice;
-    (void)format;
-    if (pFormatProperties) std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
+    if (!pFormatProperties) return;
+    std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
+    if (!is_supported_image_format(format)) return;
+    pFormatProperties->linearTilingFeatures =
+        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    pFormatProperties->optimalTilingFeatures = 0;
+    pFormatProperties->bufferFeatures = 0;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -1327,15 +1951,23 @@ vkGetPhysicalDeviceImageFormatProperties(
     VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags,
     VkImageFormatProperties* pImageFormatProperties) {
     (void)physicalDevice;
-    (void)format;
-    (void)type;
-    (void)tiling;
-    (void)usage;
-    (void)flags;
-    (void)pImageFormatProperties;
-    ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: images are not "
-             "supported by the Aurora compute-only ICD");
-    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
+    std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
+    if (!is_supported_image_format(format) || type != VK_IMAGE_TYPE_2D ||
+        tiling != VK_IMAGE_TILING_LINEAR || !is_supported_image_usage(usage) ||
+        flags != 0) {
+        ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
+                 "tiling %d / usage 0x%x is outside the graphics subset",
+                 static_cast<int>(format), static_cast<int>(tiling),
+                 static_cast<unsigned>(usage));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    pImageFormatProperties->maxExtent = {4096, 4096, 1};
+    pImageFormatProperties->maxMipLevels = 1;
+    pImageFormatProperties->maxArrayLayers = 1;
+    pImageFormatProperties->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    pImageFormatProperties->maxResourceSize = image_byte_size(4096, 4096);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
@@ -1474,9 +2106,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties2(
     VkPhysicalDevice physicalDevice, VkFormat format,
     VkFormatProperties2* pProps) {
     if (!pProps) return;
-    std::memset(&pProps->formatProperties, 0, sizeof pProps->formatProperties);
-    (void)physicalDevice;
-    (void)format;
+    vkGetPhysicalDeviceFormatProperties(physicalDevice, format,
+                                        &pProps->formatProperties);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -1484,11 +2115,12 @@ vkGetPhysicalDeviceImageFormatProperties2(
     VkPhysicalDevice physicalDevice,
     const VkPhysicalDeviceImageFormatInfo2* pImageFormatInfo,
     VkImageFormatProperties2* pImageFormatProperties) {
-    (void)physicalDevice;
-    (void)pImageFormatInfo;
-    (void)pImageFormatProperties;
-    ICD_INFO("vkGetPhysicalDeviceImageFormatProperties2: images unsupported");
-    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (!pImageFormatInfo || !pImageFormatProperties)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    return vkGetPhysicalDeviceImageFormatProperties(
+        physicalDevice, pImageFormatInfo->format, pImageFormatInfo->type,
+        pImageFormatInfo->tiling, pImageFormatInfo->usage,
+        pImageFormatInfo->flags, &pImageFormatProperties->imageFormatProperties);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -1624,7 +2256,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
                 ICD_ERROR("vkCreateDevice: no optional VkPhysicalDeviceFeatures "
-                          "are supported by the Aurora compute-only ICD");
+                          "are supported by the Aurora Vulkan ICD");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -1996,55 +2628,383 @@ vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
               const VkAllocationCallbacks* pAllocator, VkImage* pImage) {
-    (void)device;
-    (void)pCreateInfo;
     (void)pAllocator;
-    (void)pImage;
-    return unsupported("vkCreateImage (images are outside the compute subset)");
+    if (!valid_device(device) || !pCreateInfo || !pImage)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO) {
+        ICD_ERROR("vkCreateImage: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!is_supported_image_format(pCreateInfo->format)) {
+        ICD_ERROR("vkCreateImage: format %d is not supported (only "
+                  "VK_FORMAT_R8G8B8A8_UNORM)",
+                  static_cast<int>(pCreateInfo->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (pCreateInfo->imageType != VK_IMAGE_TYPE_2D) {
+        ICD_ERROR("vkCreateImage: only VK_IMAGE_TYPE_2D is supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->extent.width == 0 || pCreateInfo->extent.height == 0 ||
+        pCreateInfo->extent.width > 4096 || pCreateInfo->extent.height > 4096 ||
+        pCreateInfo->extent.depth != 1) {
+        ICD_ERROR("vkCreateImage: extent %ux%ux%u is outside the 2D 1..4096 "
+                  "subset",
+                  pCreateInfo->extent.width, pCreateInfo->extent.height,
+                  pCreateInfo->extent.depth);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->mipLevels != 1 || pCreateInfo->arrayLayers != 1) {
+        ICD_ERROR("vkCreateImage: mipLevels/arrayLayers must be 1 (got %u/%u)",
+                  pCreateInfo->mipLevels, pCreateInfo->arrayLayers);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT) {
+        ICD_ERROR("vkCreateImage: multisampling is not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->tiling != VK_IMAGE_TILING_LINEAR) {
+        ICD_ERROR("vkCreateImage: only VK_IMAGE_TILING_LINEAR is supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!is_supported_image_usage(pCreateInfo->usage)) {
+        ICD_ERROR("vkCreateImage: usage 0x%x is outside "
+                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST",
+                  static_cast<unsigned>(pCreateInfo->usage));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->flags != 0) {
+        ICD_ERROR("vkCreateImage: image create flags 0x%x are not supported",
+                  static_cast<unsigned>(pCreateInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!is_supported_image_layout(pCreateInfo->initialLayout)) {
+        ICD_ERROR("vkCreateImage: initialLayout %d is not supported",
+                  static_cast<int>(pCreateInfo->initialLayout));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->sharingMode != VK_SHARING_MODE_EXCLUSIVE) {
+        ICD_ERROR("vkCreateImage: only VK_SHARING_MODE_EXCLUSIVE is supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkImage_T* img = new_obj<VkImage_T>();
+    img->h.type = ObjType::Image;
+    img->device = reinterpret_cast<VkDevice_T*>(device);
+    img->info = *pCreateInfo;
+    img->info.pNext = nullptr;  // do not retain caller-owned chain storage
+    img->info.pQueueFamilyIndices = nullptr;
+    img->row_pitch = static_cast<VkDeviceSize>(pCreateInfo->extent.width) * 4;
+    img->size = img->row_pitch * pCreateInfo->extent.height;
+    img->layout = pCreateInfo->initialLayout;
+    *pImage = reinterpret_cast<VkImage>(img);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyImage(VkDevice device, VkImage image,
                const VkAllocationCallbacks* pAllocator) {
-    (void)device;
+    if (!valid_device(device) || !image) return;
     (void)pAllocator;
-    if (image) free_obj(reinterpret_cast<VkImage_T*>(image));
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (is_obj(&img->h, ObjType::Image)) free_obj(img);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageMemoryRequirements(
     VkDevice device, VkImage image, VkMemoryRequirements* pMemoryRequirements) {
-    (void)device;
-    (void)image;
-    if (pMemoryRequirements) std::memset(pMemoryRequirements, 0, sizeof *pMemoryRequirements);
+    if (!valid_device(device) || !pMemoryRequirements) return;
+    std::memset(pMemoryRequirements, 0, sizeof *pMemoryRequirements);
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image)) return;
+    pMemoryRequirements->size = img->size;
+    pMemoryRequirements->alignment = 16;
+    pMemoryRequirements->memoryTypeBits = 1;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkBindImageMemory(VkDevice device, VkImage image, VkDeviceMemory memory,
                   VkDeviceSize memoryOffset) {
-    (void)device;
-    (void)image;
-    (void)memory;
-    (void)memoryOffset;
-    return unsupported("vkBindImageMemory");
+    if (!valid_device(device) || !image || !memory)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    VkDeviceMemory_T* m = reinterpret_cast<VkDeviceMemory_T*>(memory);
+    if (!is_obj(&img->h, ObjType::Image) ||
+        !is_obj(&m->h, ObjType::DeviceMemory))
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (memoryOffset % 16 != 0) {
+        ICD_ERROR("vkBindImageMemory: offset must be 16-byte aligned");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (memoryOffset > m->size || img->size > m->size - memoryOffset) {
+        ICD_ERROR("vkBindImageMemory: image does not fit in the memory");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    img->bound = true;
+    img->memory = m;
+    img->memory_offset = memoryOffset;
+    img->device_address = m->base + memoryOffset;
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
                   const VkAllocationCallbacks* pAllocator,
                   VkImageView* pView) {
-    (void)device;
-    (void)pCreateInfo;
     (void)pAllocator;
-    (void)pView;
-    return unsupported("vkCreateImageView");
+    if (!valid_device(device) || !pCreateInfo || !pView)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(pCreateInfo->image);
+    if (!is_obj(&img->h, ObjType::Image)) {
+        ICD_ERROR("vkCreateImageView: invalid image");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->viewType != VK_IMAGE_VIEW_TYPE_2D) {
+        ICD_ERROR("vkCreateImageView: only VK_IMAGE_VIEW_TYPE_2D is supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->format != img->info.format) {
+        ICD_ERROR("vkCreateImageView: format %d does not match image format %d",
+                  static_cast<int>(pCreateInfo->format),
+                  static_cast<int>(img->info.format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const VkImageSubresourceRange& r = pCreateInfo->subresourceRange;
+    if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+        r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
+        ICD_ERROR("vkCreateImageView: only the full colour subresource is "
+                  "supported (aspect COLOR, mip 0, layer 0)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkComponentMapping& cm = pCreateInfo->components;
+    if (cm.r != VK_COMPONENT_SWIZZLE_IDENTITY ||
+        cm.g != VK_COMPONENT_SWIZZLE_IDENTITY ||
+        cm.b != VK_COMPONENT_SWIZZLE_IDENTITY ||
+        cm.a != VK_COMPONENT_SWIZZLE_IDENTITY) {
+        ICD_ERROR("vkCreateImageView: component swizzles are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkImageView_T* v = new_obj<VkImageView_T>();
+    v->h.type = ObjType::ImageView;
+    v->device = reinterpret_cast<VkDevice_T*>(device);
+    v->image = img;
+    v->format = pCreateInfo->format;
+    *pView = reinterpret_cast<VkImageView>(v);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroyImageView(VkDevice device, VkImageView imageView,
                    const VkAllocationCallbacks* pAllocator) {
-    (void)device;
+    if (!valid_device(device) || !imageView) return;
     (void)pAllocator;
-    if (imageView) free_obj(reinterpret_cast<VkImageView_T*>(imageView));
+    VkImageView_T* v = reinterpret_cast<VkImageView_T*>(imageView);
+    if (is_obj(&v->h, ObjType::ImageView)) free_obj(v);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
+    VkDevice device, VkImage image, const VkImageSubresource* pSubresource,
+    VkSubresourceLayout* pLayout) {
+    if (!valid_device(device) || !pLayout) return;
+    std::memset(pLayout, 0, sizeof *pLayout);
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image) || !pSubresource) return;
+    if (pSubresource->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        pSubresource->mipLevel != 0 || pSubresource->arrayLayer != 0) {
+        ICD_ERROR("vkGetImageSubresourceLayout: only COLOR mip 0 layer 0 is "
+                  "supported");
+        return;
+    }
+    pLayout->offset = 0;
+    pLayout->size = img->size;
+    pLayout->rowPitch = img->row_pitch;
+    pLayout->arrayPitch = img->size;
+    pLayout->depthPitch = img->size;
+}
+
+// ---------------------------------------------------------------------------
+// Render passes / framebuffers
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
+    VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkRenderPass* pRenderPass) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pCreateInfo || !pRenderPass)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO) {
+        ICD_ERROR("vkCreateRenderPass: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->attachmentCount != 1) {
+        ICD_ERROR("vkCreateRenderPass: exactly one colour attachment is "
+                  "supported (got %u)",
+                  pCreateInfo->attachmentCount);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->subpassCount != 1) {
+        ICD_ERROR("vkCreateRenderPass: exactly one subpass is supported (got "
+                  "%u)",
+                  pCreateInfo->subpassCount);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!pCreateInfo->pAttachments || !pCreateInfo->pSubpasses)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    const VkAttachmentDescription& a = pCreateInfo->pAttachments[0];
+    if (!is_supported_image_format(a.format)) {
+        ICD_ERROR("vkCreateRenderPass: attachment format %d is not supported",
+                  static_cast<int>(a.format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (a.samples != VK_SAMPLE_COUNT_1_BIT || a.flags != 0) {
+        ICD_ERROR("vkCreateRenderPass: multisampling and attachment flags are "
+                  "not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (a.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        a.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+        a.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        ICD_ERROR("vkCreateRenderPass: unsupported loadOp %d",
+                  static_cast<int>(a.loadOp));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (a.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+        a.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        ICD_ERROR("vkCreateRenderPass: unsupported storeOp %d",
+                  static_cast<int>(a.storeOp));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+        a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        ICD_ERROR("vkCreateRenderPass: stencil operations are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!is_supported_image_layout(a.initialLayout) ||
+        !is_supported_image_layout(a.finalLayout)) {
+        ICD_ERROR("vkCreateRenderPass: layouts %d -> %d are outside the "
+                  "graphics subset",
+                  static_cast<int>(a.initialLayout),
+                  static_cast<int>(a.finalLayout));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const VkSubpassDescription& sp = pCreateInfo->pSubpasses[0];
+    if (sp.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        ICD_ERROR("vkCreateRenderPass: subpass is not a graphics subpass");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (sp.inputAttachmentCount != 0 || sp.preserveAttachmentCount != 0 ||
+        sp.pDepthStencilAttachment != nullptr) {
+        ICD_ERROR("vkCreateRenderPass: input, preserve and depth/stencil "
+                  "attachments are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (sp.colorAttachmentCount != 1 || !sp.pColorAttachments ||
+        sp.pColorAttachments[0].attachment != 0) {
+        ICD_ERROR("vkCreateRenderPass: exactly one colour attachment "
+                  "reference to attachment 0 is supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (sp.pColorAttachments[0].layout !=
+        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        ICD_ERROR("vkCreateRenderPass: subpass colour layout must be "
+                  "COLOR_ATTACHMENT_OPTIMAL");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (sp.pResolveAttachments != nullptr) {
+        ICD_ERROR("vkCreateRenderPass: resolve attachments are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    for (uint32_t i = 0; i < pCreateInfo->dependencyCount; ++i) {
+        const VkSubpassDependency& d = pCreateInfo->pDependencies[i];
+        const bool src_ok = d.srcSubpass == VK_SUBPASS_EXTERNAL ||
+                            d.srcSubpass == 0;
+        const bool dst_ok = d.dstSubpass == VK_SUBPASS_EXTERNAL ||
+                            d.dstSubpass == 0;
+        if (!src_ok || !dst_ok) {
+            ICD_ERROR("vkCreateRenderPass: subpass dependency refers to a "
+                      "missing subpass");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    VkRenderPass_T* rp = new_obj<VkRenderPass_T>();
+    rp->h.type = ObjType::RenderPass;
+    rp->device = reinterpret_cast<VkDevice_T*>(device);
+    rp->format = a.format;
+    rp->load_op = a.loadOp;
+    rp->store_op = a.storeOp;
+    rp->initial_layout = a.initialLayout;
+    rp->final_layout = a.finalLayout;
+    *pRenderPass = reinterpret_cast<VkRenderPass>(rp);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyRenderPass(
+    VkDevice device, VkRenderPass renderPass,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !renderPass) return;
+    VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(renderPass);
+    if (is_obj(&rp->h, ObjType::RenderPass)) free_obj(rp);
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
+    VkDevice device, const VkFramebufferCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkFramebuffer* pFramebuffer) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pCreateInfo || !pFramebuffer)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkRenderPass_T* rp =
+        reinterpret_cast<VkRenderPass_T*>(pCreateInfo->renderPass);
+    if (!is_obj(&rp->h, ObjType::RenderPass)) {
+        ICD_ERROR("vkCreateFramebuffer: invalid render pass");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->attachmentCount != 1 || !pCreateInfo->pAttachments) {
+        ICD_ERROR("vkCreateFramebuffer: exactly one colour attachment is "
+                  "supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkImageView_T* view =
+        reinterpret_cast<VkImageView_T*>(pCreateInfo->pAttachments[0]);
+    if (!is_obj(&view->h, ObjType::ImageView) || !view->image ||
+        !is_obj(&view->image->h, ObjType::Image)) {
+        ICD_ERROR("vkCreateFramebuffer: invalid attachment image view");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!view->image->bound) {
+        ICD_ERROR("vkCreateFramebuffer: attachment image is not bound to "
+                  "memory");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->layers != 1) {
+        ICD_ERROR("vkCreateFramebuffer: layers must be 1");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->width != view->image->info.extent.width ||
+        pCreateInfo->height != view->image->info.extent.height) {
+        ICD_ERROR("vkCreateFramebuffer: extent %ux%u does not match the "
+                  "attachment %ux%u",
+                  pCreateInfo->width, pCreateInfo->height,
+                  view->image->info.extent.width,
+                  view->image->info.extent.height);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkFramebuffer_T* fb = new_obj<VkFramebuffer_T>();
+    fb->h.type = ObjType::Framebuffer;
+    fb->device = reinterpret_cast<VkDevice_T*>(device);
+    fb->render_pass = rp;
+    fb->color_view = view;
+    fb->width = pCreateInfo->width;
+    fb->height = pCreateInfo->height;
+    *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(
+    VkDevice device, VkFramebuffer framebuffer,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !framebuffer) return;
+    VkFramebuffer_T* fb = reinterpret_cast<VkFramebuffer_T*>(framebuffer);
+    if (is_obj(&fb->h, ObjType::Framebuffer)) free_obj(fb);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -2452,13 +3412,392 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkGraphicsPipelineCreateInfo* pCreateInfos,
     const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
-    (void)device;
     (void)pipelineCache;
-    (void)createInfoCount;
-    (void)pCreateInfos;
     (void)pAllocator;
-    (void)pPipelines;
-    return unsupported("vkCreateGraphicsPipelines");
+    if (!valid_device(device) || !pCreateInfos || !pPipelines)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    VkResult overall = VK_SUCCESS;
+    for (uint32_t i = 0; i < createInfoCount; ++i) {
+        pPipelines[i] = VK_NULL_HANDLE;
+        const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
+        if (ci.sType != VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO) {
+            ICD_ERROR("vkCreateGraphicsPipelines: bad sType");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (ci.subpass != 0) {
+            ICD_ERROR("vkCreateGraphicsPipelines: only subpass 0 exists");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (ci.stageCount != 2 || !ci.pStages) {
+            ICD_ERROR("vkCreateGraphicsPipelines: exactly a vertex and a "
+                      "fragment stage are required (got %u)",
+                      ci.stageCount);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(ci.renderPass);
+        VkPipelineLayout_T* layout =
+            reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
+        if (!is_obj(&rp->h, ObjType::RenderPass) ||
+            !is_obj(&layout->h, ObjType::PipelineLayout)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass or "
+                      "pipeline layout");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (!layout->set_layouts.empty()) {
+            ICD_ERROR("vkCreateGraphicsPipelines: descriptor sets are not "
+                      "supported in graphics pipelines");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineShaderStageCreateInfo* vs = nullptr;
+        const VkPipelineShaderStageCreateInfo* fs = nullptr;
+        bool bad_stage = false;
+        for (uint32_t s = 0; s < ci.stageCount; ++s) {
+            const VkPipelineShaderStageCreateInfo& st = ci.pStages[s];
+            if (st.pSpecializationInfo &&
+                st.pSpecializationInfo->mapEntryCount > 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: specialization constants "
+                          "are not supported");
+                bad_stage = true;
+                break;
+            }
+            if (st.stage == VK_SHADER_STAGE_VERTEX_BIT)
+                vs = &st;
+            else if (st.stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+                fs = &st;
+            else {
+                ICD_ERROR("vkCreateGraphicsPipelines: stage 0x%x is not part "
+                          "of the Aurora graphics subset",
+                          static_cast<unsigned>(st.stage));
+                bad_stage = true;
+                break;
+            }
+        }
+        if (bad_stage) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (!vs || !fs) {
+            ICD_ERROR("vkCreateGraphicsPipelines: a vertex and a fragment "
+                      "stage are required");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        auto module_ok = [&](const VkPipelineShaderStageCreateInfo* st) {
+            VkShaderModule_T* m =
+                reinterpret_cast<VkShaderModule_T*>(st->module);
+            if (!is_obj(&m->h, ObjType::ShaderModule)) return false;
+            if (!st->pName || st->pName[0] == '\0') return false;
+            return true;
+        };
+        if (!module_ok(vs) || !module_ok(fs)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid shader module or "
+                      "missing entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+
+        // Fixed-function state accepted by the software rasterizer.
+        if (!ci.pVertexInputState || !ci.pInputAssemblyState ||
+            !ci.pViewportState || !ci.pRasterizationState ||
+            !ci.pMultisampleState || !ci.pColorBlendState) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex input, input "
+                      "assembly, viewport, rasterization, multisample and "
+                      "colour blend state are required");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (ci.pTessellationState != nullptr) {
+            ICD_ERROR("vkCreateGraphicsPipelines: tessellation is not "
+                      "supported");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (ci.pDynamicState && ci.pDynamicState->dynamicStateCount != 0) {
+            ICD_ERROR("vkCreateGraphicsPipelines: dynamic state is not "
+                      "supported; bake viewport/scissor into the pipeline");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineVertexInputStateCreateInfo& vis =
+            *ci.pVertexInputState;
+        if (vis.vertexBindingDescriptionCount > 4 ||
+            vis.vertexAttributeDescriptionCount > 16 ||
+            (vis.vertexBindingDescriptionCount &&
+             !vis.pVertexBindingDescriptions) ||
+            (vis.vertexAttributeDescriptionCount &&
+             !vis.pVertexAttributeDescriptions)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex input description "
+                      "limits exceeded or null arrays");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        bool vertex_state_ok = true;
+        for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b) {
+            const VkVertexInputBindingDescription& bd =
+                vis.pVertexBindingDescriptions[b];
+            if (bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
+                bd.stride == 0 || bd.stride > 2048) {
+                ICD_ERROR("vkCreateGraphicsPipelines: binding %u must be "
+                          "per-vertex with a stride in 1..2048",
+                          bd.binding);
+                vertex_state_ok = false;
+                break;
+            }
+        }
+        for (uint32_t a = 0; vertex_state_ok &&
+                             a < vis.vertexAttributeDescriptionCount; ++a) {
+            const VkVertexInputAttributeDescription& ad =
+                vis.pVertexAttributeDescriptions[a];
+            if (ad.location >= 16) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u is "
+                          "outside the 0..15 subset",
+                          ad.location);
+                vertex_state_ok = false;
+                break;
+            }
+            for (uint32_t prev = 0; prev < a; ++prev) {
+                if (vis.pVertexAttributeDescriptions[prev].location ==
+                    ad.location) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: duplicate vertex "
+                              "attribute location %u",
+                              ad.location);
+                    vertex_state_ok = false;
+                    break;
+                }
+            }
+            if (!vertex_state_ok) break;
+            uint32_t comps = vertex_format_components(ad.format);
+            const VkVertexInputBindingDescription* bd = nullptr;
+            for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b)
+                if (vis.pVertexBindingDescriptions[b].binding == ad.binding)
+                    bd = &vis.pVertexBindingDescriptions[b];
+            if (!bd) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
+                          "refers to missing binding %u",
+                          ad.location, ad.binding);
+                vertex_state_ok = false;
+                break;
+            }
+            if (comps == 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
+                          "format %d is not supported (float 32-bit formats "
+                          "only)",
+                          ad.location, static_cast<int>(ad.format));
+                vertex_state_ok = false;
+                break;
+            }
+            if (static_cast<uint64_t>(ad.offset) + comps * 4ull > bd->stride) {
+                ICD_ERROR("vkCreateGraphicsPipelines: attribute location %u "
+                          "overruns binding %u stride",
+                          ad.location, ad.binding);
+                vertex_state_ok = false;
+                break;
+            }
+        }
+        if (!vertex_state_ok) {
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineInputAssemblyStateCreateInfo& ias =
+            *ci.pInputAssemblyState;
+        if (ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+            ias.primitiveRestartEnable != VK_FALSE) {
+            ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST without "
+                      "primitive restart is supported");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineViewportStateCreateInfo& vps = *ci.pViewportState;
+        if (vps.viewportCount != 1 || vps.scissorCount != 1 ||
+            !vps.pViewports || !vps.pScissors) {
+            ICD_ERROR("vkCreateGraphicsPipelines: exactly one static viewport "
+                      "and scissor are required");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkViewport& vp = vps.pViewports[0];
+        const VkRect2D& sc = vps.pScissors[0];
+        if (!(vp.width > 0.0f) || !(vp.height > 0.0f) ||
+            !std::isfinite(vp.x) || !std::isfinite(vp.y)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: viewport must have a "
+                      "positive, finite extent");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (sc.offset.x < 0 || sc.offset.y < 0 || sc.extent.width == 0 ||
+            sc.extent.height == 0) {
+            ICD_ERROR("vkCreateGraphicsPipelines: scissor must be a non-empty "
+                      "rectangle inside the framebuffer");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        const VkPipelineRasterizationStateCreateInfo& rs =
+            *ci.pRasterizationState;
+        const VkCullModeFlags cull = rs.cullMode;
+        if (rs.depthClampEnable != VK_FALSE ||
+            rs.rasterizerDiscardEnable != VK_FALSE ||
+            rs.polygonMode != VK_POLYGON_MODE_FILL ||
+            rs.depthBiasEnable != VK_FALSE ||
+            (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0 ||
+            (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
+             rs.frontFace != VK_FRONT_FACE_CLOCKWISE) ||
+            rs.lineWidth != 1.0f) {
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterization state outside "
+                      "the Aurora subset (FILL, no depth bias/clamp/discard, "
+                      "cull NONE/FRONT/BACK, lineWidth 1.0)");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineMultisampleStateCreateInfo& ms = *ci.pMultisampleState;
+        if (ms.rasterizationSamples != VK_SAMPLE_COUNT_1_BIT ||
+            ms.sampleShadingEnable != VK_FALSE ||
+            ms.alphaToCoverageEnable != VK_FALSE ||
+            ms.alphaToOneEnable != VK_FALSE) {
+            ICD_ERROR("vkCreateGraphicsPipelines: multisampling and alpha "
+                      "coverage are not supported");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (ci.pDepthStencilState) {
+            const VkPipelineDepthStencilStateCreateInfo& ds =
+                *ci.pDepthStencilState;
+            if (ds.depthTestEnable != VK_FALSE ||
+                ds.depthWriteEnable != VK_FALSE ||
+                ds.depthBoundsTestEnable != VK_FALSE ||
+                ds.stencilTestEnable != VK_FALSE) {
+                ICD_ERROR("vkCreateGraphicsPipelines: depth/stencil testing is "
+                          "not supported");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
+        const VkPipelineColorBlendStateCreateInfo& cbs = *ci.pColorBlendState;
+        if (cbs.logicOpEnable != VK_FALSE || cbs.attachmentCount != 1 ||
+            !cbs.pAttachments) {
+            ICD_ERROR("vkCreateGraphicsPipelines: one colour blend attachment "
+                      "without logic op is required");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        const VkPipelineColorBlendAttachmentState& cba = cbs.pAttachments[0];
+        if (cba.blendEnable != VK_FALSE) {
+            ICD_ERROR("vkCreateGraphicsPipelines: colour blending is not "
+                      "supported");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+
+        // Compile both stages through the SPIR-V -> AISA compiler.
+        aurora::CompileOptions opts;
+        opts.graphics_block = 64;
+        auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
+                                 aurora::CompileResult* out) -> bool {
+            VkShaderModule_T* m =
+                reinterpret_cast<VkShaderModule_T*>(st->module);
+            *out = aurora::compile_spirv(
+                reinterpret_cast<const uint8_t*>(m->code.data()),
+                m->code.size() * 4, opts);
+            if (!out->ok) {
+                ICD_ERROR("graphics pipeline stage '%s' rejected: %s",
+                          st->pName, out->error.c_str());
+                return false;
+            }
+            return true;
+        };
+        aurora::CompileResult vcr, fcr;
+        if (!compile_stage(vs, &vcr) || !compile_stage(fs, &fcr)) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (vcr.graphics.stage != aurora::GraphicsInfo::Vertex) {
+            ICD_ERROR("vkCreateGraphicsPipelines: vertex stage module is not a "
+                      "Vertex SPIR-V entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        if (fcr.graphics.stage != aurora::GraphicsInfo::Fragment) {
+            ICD_ERROR("vkCreateGraphicsPipelines: fragment stage module is not "
+                      "a Fragment SPIR-V entry point");
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        // Every shader vertex input location must be supplied by an attribute.
+        bool inputs_ok = true;
+        for (uint32_t loc : vcr.graphics.input_locations) {
+            bool found = false;
+            for (uint32_t a = 0; a < vis.vertexAttributeDescriptionCount; ++a)
+                if (vis.pVertexAttributeDescriptions[a].location == loc)
+                    found = true;
+            if (!found) {
+                ICD_ERROR("vkCreateGraphicsPipelines: vertex shader input "
+                          "location %u has no VkVertexInputAttributeDescription",
+                          loc);
+                inputs_ok = false;
+            }
+        }
+        if (!inputs_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        // Every fragment varying must be written by the vertex stage.
+        bool varyings_ok = true;
+        for (uint32_t loc : fcr.graphics.input_locations) {
+            if (std::find(vcr.graphics.output_locations.begin(),
+                          vcr.graphics.output_locations.end(),
+                          loc) == vcr.graphics.output_locations.end()) {
+                ICD_ERROR("vkCreateGraphicsPipelines: fragment input location "
+                          "%u is not written by the vertex stage",
+                          loc);
+                varyings_ok = false;
+            }
+        }
+        if (!varyings_ok) {
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+
+        VkPipeline_T* p = new_obj<VkPipeline_T>();
+        p->h.type = ObjType::Pipeline;
+        p->kind = PipelineKind::Graphics;
+        p->device = d;
+        p->layout = layout;
+        p->render_pass = rp;
+        p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
+                                    vis.pVertexBindingDescriptions +
+                                        vis.vertexBindingDescriptionCount);
+        p->graphics.attributes.assign(vis.pVertexAttributeDescriptions,
+                                      vis.pVertexAttributeDescriptions +
+                                          vis.vertexAttributeDescriptionCount);
+        p->graphics.topology = ias.topology;
+        p->graphics.viewport = vp;
+        p->graphics.scissor = sc;
+        p->graphics.cull_mode = cull;
+        p->graphics.front_face = rs.frontFace;
+        p->graphics.color_write_mask = cba.colorWriteMask;
+        auto fill_kernel = [](aurora::Kernel* k,
+                              const aurora::CompileResult& cr) {
+            k->code = cr.code;
+            k->entry_pc = cr.entry_pc[0];
+            k->smem_bytes = cr.smem_bytes;
+            k->num_gprs = cr.num_gprs;
+            k->launch.block[0] = cr.local_size[0];
+            k->launch.block[1] = cr.local_size[1];
+            k->launch.block[2] = cr.local_size[2];
+            k->max_instructions = 100'000'000;
+        };
+        fill_kernel(&p->vertex_kernel, vcr);
+        fill_kernel(&p->fragment_kernel, fcr);
+        p->vertex_info = vcr.graphics;
+        p->fragment_info = fcr.graphics;
+        pPipelines[i] = reinterpret_cast<VkPipeline>(p);
+    }
+    return overall;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
@@ -2566,6 +3905,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->executable = false;
         cb->pipeline = nullptr;
         cb->bound_sets.clear();
+        cb->vertex_buffers.clear();
+        cb->active_render_pass = nullptr;
+        cb->active_framebuffer = nullptr;
         std::memset(cb->push, 0, sizeof cb->push);
         cb->cmds.clear();
     }
@@ -2624,6 +3966,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->executable = false;
     cb->pipeline = nullptr;
     cb->bound_sets.clear();
+    cb->vertex_buffers.clear();
+    cb->active_render_pass = nullptr;
+    cb->active_framebuffer = nullptr;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -2636,6 +3981,10 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     VkCommandBuffer_T* cb = commandBuffer;
     if (!cb->recording) {
         ICD_ERROR("vkEndCommandBuffer: command buffer is not recording");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cb->active_render_pass) {
+        ICD_ERROR("vkEndCommandBuffer: a render pass is still active");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     cb->recording = false;
@@ -2653,6 +4002,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->executable = false;
     cb->pipeline = nullptr;
     cb->bound_sets.clear();
+    cb->vertex_buffers.clear();
+    cb->active_render_pass = nullptr;
+    cb->active_framebuffer = nullptr;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -2676,14 +4028,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
     VkPipeline pipeline) {
     if (!check_recording(commandBuffer, "vkCmdBindPipeline")) return;
-    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE) {
-        ICD_ERROR("vkCmdBindPipeline: only VK_PIPELINE_BIND_POINT_COMPUTE is "
-                  "supported");
+    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE &&
+        pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        ICD_ERROR("vkCmdBindPipeline: bind point %d is not supported",
+                  static_cast<int>(pipelineBindPoint));
         return;
     }
     VkPipeline_T* p = reinterpret_cast<VkPipeline_T*>(pipeline);
     if (!is_obj(&p->h, ObjType::Pipeline)) {
         ICD_ERROR("vkCmdBindPipeline: invalid pipeline");
+        return;
+    }
+    if ((pipelineBindPoint == VK_PIPELINE_BIND_POINT_GRAPHICS) !=
+        (p->kind == PipelineKind::Graphics)) {
+        ICD_ERROR("vkCmdBindPipeline: pipeline kind does not match the bind "
+                  "point");
         return;
     }
     commandBuffer->pipeline = p;
@@ -2746,6 +4105,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     if (!check_recording(commandBuffer, "vkCmdDispatch")) return;
     if (!commandBuffer->pipeline) {
         ICD_ERROR("vkCmdDispatch: no compute pipeline is bound");
+        return;
+    }
+    if (commandBuffer->pipeline->kind != PipelineKind::Compute) {
+        ICD_ERROR("vkCmdDispatch: the bound pipeline is not a compute "
+                  "pipeline");
         return;
     }
     if (groupCountX == 0 || groupCountY == 0 || groupCountZ == 0) {
@@ -2867,6 +4231,287 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(
     commandBuffer->cmds.push_back(std::move(c));
 }
 
+// ---------------------------------------------------------------------------
+// Graphics command recording
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
+    VkCommandBuffer commandBuffer, const VkRenderPassBeginInfo* pBeginInfo,
+    VkSubpassContents contents) {
+    if (!check_recording(commandBuffer, "vkCmdBeginRenderPass")) return;
+    if (!pBeginInfo ||
+        pBeginInfo->sType != VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO) {
+        ICD_ERROR("vkCmdBeginRenderPass: bad or null pBeginInfo");
+        return;
+    }
+    VkRenderPass_T* rp =
+        reinterpret_cast<VkRenderPass_T*>(pBeginInfo->renderPass);
+    VkFramebuffer_T* fb =
+        reinterpret_cast<VkFramebuffer_T*>(pBeginInfo->framebuffer);
+    if (!is_obj(&rp->h, ObjType::RenderPass) ||
+        !is_obj(&fb->h, ObjType::Framebuffer)) {
+        ICD_ERROR("vkCmdBeginRenderPass: invalid render pass or framebuffer");
+        return;
+    }
+    if (commandBuffer->active_render_pass) {
+        ICD_ERROR("vkCmdBeginRenderPass: a render pass is already active");
+        return;
+    }
+    if (contents != VK_SUBPASS_CONTENTS_INLINE) {
+        ICD_ERROR("vkCmdBeginRenderPass: only SUBPASS_CONTENTS_INLINE is "
+                  "supported");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::BeginRenderPass;
+    c.render_pass = rp;
+    c.framebuffer = fb;
+    if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues)
+        c.clear_value = pBeginInfo->pClearValues[0];
+    else if (rp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+        ICD_ERROR("vkCmdBeginRenderPass: loadOp CLEAR requires a clear value");
+        return;
+    }
+    commandBuffer->active_render_pass = rp;
+    commandBuffer->active_framebuffer = fb;
+    commandBuffer->active_clear = c.clear_value;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
+    if (!check_recording(commandBuffer, "vkCmdEndRenderPass")) return;
+    if (!commandBuffer->active_render_pass) {
+        ICD_ERROR("vkCmdEndRenderPass: no render pass is active");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::EndRenderPass;
+    c.render_pass = commandBuffer->active_render_pass;
+    c.framebuffer = commandBuffer->active_framebuffer;
+    commandBuffer->cmds.push_back(std::move(c));
+    commandBuffer->active_render_pass = nullptr;
+    commandBuffer->active_framebuffer = nullptr;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
+    VkCommandBuffer commandBuffer, uint32_t firstBinding,
+    uint32_t bindingCount, const VkBuffer* pBuffers,
+    const VkDeviceSize* pOffsets) {
+    if (!check_recording(commandBuffer, "vkCmdBindVertexBuffers")) return;
+    if (bindingCount > 0 && (!pBuffers || !pOffsets)) {
+        ICD_ERROR("vkCmdBindVertexBuffers: null buffer or offset array");
+        return;
+    }
+    for (uint32_t i = 0; i < bindingCount; ++i) {
+        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pBuffers[i]);
+        if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+            ICD_ERROR("vkCmdBindVertexBuffers: binding %u is not a bound "
+                      "buffer",
+                      firstBinding + i);
+            return;
+        }
+        commandBuffer->vertex_buffers[firstBinding + i] = {b, pOffsets[i]};
+    }
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
+    VkCommandBuffer commandBuffer, uint32_t vertexCount,
+    uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
+    if (!check_recording(commandBuffer, "vkCmdDraw")) return;
+    if (!commandBuffer->active_render_pass ||
+        !commandBuffer->active_framebuffer) {
+        ICD_ERROR("vkCmdDraw: no render pass is active");
+        return;
+    }
+    if (!commandBuffer->pipeline ||
+        commandBuffer->pipeline->kind != PipelineKind::Graphics) {
+        ICD_ERROR("vkCmdDraw: no graphics pipeline is bound");
+        return;
+    }
+    if (commandBuffer->pipeline->render_pass !=
+        commandBuffer->active_render_pass) {
+        ICD_ERROR("vkCmdDraw: the bound pipeline was not created for the "
+                  "active render pass");
+        return;
+    }
+    if (instanceCount != 1 || firstInstance != 0) {
+        ICD_ERROR("vkCmdDraw: instancing is not supported "
+                  "(instanceCount=%u, firstInstance=%u)",
+                  instanceCount, firstInstance);
+        return;
+    }
+    if (vertexCount == 0) return;
+    Cmd c;
+    c.kind = Cmd::Kind::Draw;
+    c.pipeline = commandBuffer->pipeline;
+    c.render_pass = commandBuffer->active_render_pass;
+    c.framebuffer = commandBuffer->active_framebuffer;
+    c.vertex_buffers = commandBuffer->vertex_buffers;
+    c.vertex_count = vertexCount;
+    c.first_vertex = firstVertex;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
+    VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
+    uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
+    (void)commandBuffer;
+    (void)indexCount;
+    (void)instanceCount;
+    (void)firstIndex;
+    (void)vertexOffset;
+    (void)firstInstance;
+    unsupported("vkCmdDrawIndexed (only non-indexed vkCmdDraw is supported)");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
+    VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout,
+    const VkClearColorValue* pColor, uint32_t rangeCount,
+    const VkImageSubresourceRange* pRanges) {
+    if (!check_recording(commandBuffer, "vkCmdClearColorImage")) return;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
+        ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
+        return;
+    }
+    if (!pColor || rangeCount == 0 || !pRanges) {
+        ICD_ERROR("vkCmdClearColorImage: null colour or ranges");
+        return;
+    }
+    if (imageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        !is_supported_image_layout(imageLayout)) {
+        ICD_ERROR("vkCmdClearColorImage: layout %d is not usable for clears",
+                  static_cast<int>(imageLayout));
+        return;
+    }
+    for (uint32_t i = 0; i < rangeCount; ++i) {
+        const VkImageSubresourceRange& r = pRanges[i];
+        if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+            r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
+            ICD_ERROR("vkCmdClearColorImage: only the full colour subresource "
+                      "is supported");
+            return;
+        }
+        Cmd c;
+        c.kind = Cmd::Kind::ClearColorImage;
+        c.image = img;
+        c.clear_color = *pColor;
+        commandBuffer->cmds.push_back(std::move(c));
+    }
+    img->layout = imageLayout;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
+    VkCommandBuffer commandBuffer, VkImage srcImage, VkImageLayout srcImageLayout,
+    VkBuffer dstBuffer, uint32_t regionCount,
+    const VkBufferImageCopy* pRegions) {
+    if (!check_recording(commandBuffer, "vkCmdCopyImageToBuffer")) return;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(srcImage);
+    VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(dstBuffer);
+    if (!is_obj(&img->h, ObjType::Image) || !img->bound ||
+        !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
+        ICD_ERROR("vkCmdCopyImageToBuffer: invalid or unbound image/buffer");
+        return;
+    }
+    if (srcImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdCopyImageToBuffer: invalid layout or regions");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::CopyImageToBuffer;
+    c.image = img;
+    c.image_buffer = buf;
+    for (uint32_t i = 0; i < regionCount; ++i) {
+        const VkBufferImageCopy& r = pRegions[i];
+        if (r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+            r.imageSubresource.mipLevel != 0 ||
+            r.imageSubresource.baseArrayLayer != 0 ||
+            r.imageSubresource.layerCount != 1 ||
+            r.imageOffset.z != 0 || r.imageExtent.depth != 1) {
+            ICD_ERROR("vkCmdCopyImageToBuffer: only 2D colour subresource "
+                      "regions are supported");
+            return;
+        }
+        if (r.imageExtent.width == 0 || r.imageExtent.height == 0 ||
+            static_cast<uint64_t>(r.imageOffset.x) + r.imageExtent.width >
+                img->info.extent.width ||
+            static_cast<uint64_t>(r.imageOffset.y) + r.imageExtent.height >
+                img->info.extent.height) {
+            ICD_ERROR("vkCmdCopyImageToBuffer: region %u is outside the image",
+                      i);
+            return;
+        }
+        const uint64_t row_bytes =
+            (r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width) * 4ull;
+        const uint64_t rows = r.imageExtent.height;
+        if (r.bufferOffset + row_bytes * rows > buf->size) {
+            ICD_ERROR("vkCmdCopyImageToBuffer: region %u overruns the buffer",
+                      i);
+            return;
+        }
+        c.regions.push_back(r);
+    }
+    commandBuffer->cmds.push_back(std::move(c));
+    img->layout = srcImageLayout;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
+    VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkImage dstImage,
+    VkImageLayout dstImageLayout, uint32_t regionCount,
+    const VkBufferImageCopy* pRegions) {
+    if (!check_recording(commandBuffer, "vkCmdCopyBufferToImage")) return;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(dstImage);
+    VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(srcBuffer);
+    if (!is_obj(&img->h, ObjType::Image) || !img->bound ||
+        !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
+        ICD_ERROR("vkCmdCopyBufferToImage: invalid or unbound image/buffer");
+        return;
+    }
+    if (dstImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
+        regionCount == 0 || !pRegions) {
+        ICD_ERROR("vkCmdCopyBufferToImage: invalid layout or regions");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::CopyBufferToImage;
+    c.image = img;
+    c.image_buffer = buf;
+    for (uint32_t i = 0; i < regionCount; ++i) {
+        const VkBufferImageCopy& r = pRegions[i];
+        if (r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+            r.imageSubresource.mipLevel != 0 ||
+            r.imageSubresource.baseArrayLayer != 0 ||
+            r.imageSubresource.layerCount != 1 || r.imageOffset.z != 0 ||
+            r.imageExtent.depth != 1) {
+            ICD_ERROR("vkCmdCopyBufferToImage: only 2D colour subresource "
+                      "regions are supported");
+            return;
+        }
+        if (r.imageExtent.width == 0 || r.imageExtent.height == 0 ||
+            static_cast<uint64_t>(r.imageOffset.x) + r.imageExtent.width >
+                img->info.extent.width ||
+            static_cast<uint64_t>(r.imageOffset.y) + r.imageExtent.height >
+                img->info.extent.height) {
+            ICD_ERROR("vkCmdCopyBufferToImage: region %u is outside the image",
+                      i);
+            return;
+        }
+        const uint64_t row_bytes =
+            (r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width) * 4ull;
+        const uint64_t rows = r.imageExtent.height;
+        if (r.bufferOffset + row_bytes * rows > buf->size) {
+            ICD_ERROR("vkCmdCopyBufferToImage: region %u overruns the buffer",
+                      i);
+            return;
+        }
+        c.regions.push_back(r);
+    }
+    commandBuffer->cmds.push_back(std::move(c));
+    img->layout = dstImageLayout;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask,
     VkPipelineStageFlags dstStageMask, VkDependencyFlags dependencyFlags,
@@ -2875,17 +4520,82 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount,
     const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
     (void)srcStageMask;
     (void)dstStageMask;
     (void)dependencyFlags;
-    (void)memoryBarrierCount;
-    (void)pMemoryBarriers;
-    (void)bufferMemoryBarrierCount;
-    (void)pBufferMemoryBarriers;
-    if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
-    if (imageMemoryBarrierCount > 0) {
-        unsupported("vkCmdPipelineBarrier with image barriers");
+    // Memory barriers are validated but a no-op to record: RefBackend
+    // execution is synchronous and the submit-time fence orders all device
+    // memory.  A real sequencer fence is still issued when the barrier
+    // executes (see execute_command_buffer).
+    if (memoryBarrierCount > 0 && !pMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier: null memory barrier array");
         return;
+    }
+    if (bufferMemoryBarrierCount > 0 && !pBufferMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier: null buffer barrier array");
+        return;
+    }
+    if (imageMemoryBarrierCount > 0 && !pImageMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier: null image barrier array");
+        return;
+    }
+    for (uint32_t i = 0; i < bufferMemoryBarrierCount; ++i) {
+        const VkBufferMemoryBarrier& b = pBufferMemoryBarriers[i];
+        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(b.buffer);
+        if (!is_obj(&buf->h, ObjType::Buffer)) {
+            ICD_ERROR("vkCmdPipelineBarrier: buffer barrier %u uses an "
+                      "invalid buffer",
+                      i);
+            return;
+        }
+        if (b.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
+            b.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+            ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
+                      "are not supported");
+            return;
+        }
+        if (b.offset > buf->size || b.size > buf->size - b.offset) {
+            ICD_ERROR("vkCmdPipelineBarrier: buffer barrier %u is out of "
+                      "range",
+                      i);
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i) {
+        const VkImageMemoryBarrier& ib = pImageMemoryBarriers[i];
+        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
+        if (!is_obj(&img->h, ObjType::Image)) {
+            ICD_ERROR("vkCmdPipelineBarrier: image barrier %u uses an invalid "
+                      "image",
+                      i);
+            return;
+        }
+        if (ib.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
+            ib.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+            ICD_ERROR("vkCmdPipelineBarrier: queue family ownership transfers "
+                      "are not supported");
+            return;
+        }
+        if (!is_supported_image_layout(ib.oldLayout) ||
+            !is_supported_image_layout(ib.newLayout)) {
+            ICD_ERROR("vkCmdPipelineBarrier: image layout transition %d -> %d "
+                      "is outside the graphics subset",
+                      static_cast<int>(ib.oldLayout),
+                      static_cast<int>(ib.newLayout));
+            return;
+        }
+        const VkImageSubresourceRange& r = ib.subresourceRange;
+        if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+            r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
+            ICD_ERROR("vkCmdPipelineBarrier: only full-colour image barriers "
+                      "are supported");
+            return;
+        }
+        // Layout transitions are validated no-ops: every supported layout
+        // addresses the same linear device memory, and the backend is
+        // synchronous.
+        img->layout = ib.newLayout;
     }
     Cmd c;
     c.kind = Cmd::Kind::Barrier;

@@ -1,0 +1,89 @@
+// Aurora software rasterizer for the Vulkan graphics subset.
+//
+// The fixed-function stages that the AISA compute backend cannot express are
+// implemented here on the host:
+//
+//   primitive assembly -> near-plane clip -> perspective divide ->
+//   viewport transform -> backface cull -> edge-function coverage ->
+//   perspective-correct varying interpolation
+//
+// The result is a list of fragment records consumed by a vertex/fragment
+// shader kernel executed on RefBackend.  No depth buffer, blending, multisample
+// or top-left rule: triangles are filled with replace semantics and shared
+// edges may be covered twice (identical writes for the supported single
+// colour attachment).
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace aurora {
+
+struct RasterViewport {
+    float x = 0.0f;
+    float y = 0.0f;
+    float width = 1.0f;
+    float height = 1.0f;
+    float min_depth = 0.0f;
+    float max_depth = 1.0f;
+};
+
+struct RasterConfig {
+    uint32_t target_width = 0;
+    uint32_t target_height = 0;
+    // Effective scissor (already intersected with the render area).
+    int32_t scissor_x = 0;
+    int32_t scissor_y = 0;
+    uint32_t scissor_width = 0;
+    uint32_t scissor_height = 0;
+    RasterViewport viewport;
+    // Vulkan front-face convention is evaluated in framebuffer coordinates
+    // (y grows downwards).  A triangle whose signed area is positive is
+    // clockwise on screen.
+    bool front_face_ccw = false;
+    bool cull_front = false;
+    bool cull_back = false;
+    float w_epsilon = 1e-6f;
+    uint32_t max_fragments = 1u << 22;
+};
+
+struct RasterVertex {
+    float clip[4] = {0.0f, 0.0f, 0.0f, 1.0f};  // clip-space x, y, z, w
+    // 4 floats per varying slot, in the order the caller passes
+    // `varying_offsets` to rasterize_triangle_list().
+    std::vector<float> vary;
+};
+
+struct RasterStats {
+    uint32_t triangles = 0;
+    uint32_t clipped = 0;
+    uint32_t culled = 0;
+    uint32_t degenerate = 0;
+    uint32_t fragments = 0;
+};
+
+// Rasterizes `vertex_count` vertices as a triangle list.  `vertex_count` need
+// not be a multiple of 3; incomplete trailing vertices are ignored (matching
+// Vulkan primitive assembly).
+//
+// Fragment record layout (written into `*fragments`, `fragment_stride` bytes
+// each, appended):
+//   bytes 0..3   u32 x (framebuffer column)
+//   bytes 4..7   u32 y (framebuffer row)
+//   bytes 8..15  zero padding
+//   varying[i]   interpolated vec4 (4 floats, host byte order) at
+//                `varying_offsets[i]`, which must be >= 16 and 16-aligned,
+//                with varying_offsets[i] + 16 <= fragment_stride.
+//
+// Returns false and sets *error on misconfiguration or fragment-budget
+// overflow.
+bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
+                             uint32_t vertex_count,
+                             const std::vector<uint32_t>& varying_offsets,
+                             const RasterConfig& config,
+                             uint32_t fragment_stride,
+                             std::vector<uint8_t>* fragments,
+                             RasterStats* stats, std::string* error);
+
+}  // namespace aurora
