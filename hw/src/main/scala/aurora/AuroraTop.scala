@@ -14,22 +14,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
 
   val cus = Seq.fill(c.numCU)(Module(new ComputeUnit(c)))
   val raster = Module(new Rasterizer(c))
+  val rop = Module(new ROP(c))
   val arb = Module(new MemArbiter(c, c.numCU))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     cus(i).io.done.ready := true.B
   }
   io.mem <> arb.io.out
-  // The fixed-function rasterizer has its own memory master port. In silicon
-  // this joins the L2 crossbar; in the Verilator harness it is a second port.
+  // The fixed-function rasterizer and the ROP share the graphics memory
+  // master. In silicon this joins the L2 crossbar; in the Verilator harness it
+  // is the second external port. A 2-input round-robin arbiter is enough
+  // because both blocks hold at most one request in flight, and the ROP only
+  // starts after the rasterizer has finished.
+  val gfxArb = Module(new MemArbiter(c, 2))
+  gfxArb.io.in(0) <> raster.io.mem
+  gfxArb.io.in(1) <> rop.io.mem
   // Connect fields explicitly: both sides are masters, so <> would fight over
   // the response-channel directions.
-  io.mem2.req.valid := raster.io.mem.req.valid
-  io.mem2.req.bits := raster.io.mem.req.bits
-  raster.io.mem.req.ready := io.mem2.req.ready
-  io.mem2.resp.ready := raster.io.mem.resp.ready
-  raster.io.mem.resp.valid := io.mem2.resp.valid
-  raster.io.mem.resp.bits := io.mem2.resp.bits
+  io.mem2.req.valid := gfxArb.io.out.req.valid
+  io.mem2.req.bits := gfxArb.io.out.req.bits
+  gfxArb.io.out.req.ready := io.mem2.req.ready
+  io.mem2.resp.ready := gfxArb.io.out.resp.ready
+  gfxArb.io.out.resp.valid := io.mem2.resp.valid
+  gfxArb.io.out.resp.bits := io.mem2.resp.bits
 
   val cycle = RegInit(0.U(64.W))
   cycle := cycle + 1.U
@@ -57,6 +64,24 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
   val rasterFault = RegInit(0.U(8.W))
+
+  // ROP configuration, start pulse and completion.
+  val ropFragBase = RegInit(0.U(32.W))
+  val ropColorBase = RegInit(0.U(32.W))
+  val ropDepthBase = RegInit(0.U(32.W))
+  val ropFragCount = RegInit(0.U(32.W))
+  val ropWidth = RegInit(128.U(32.W))
+  val ropHeight = RegInit(128.U(32.W))
+  val ropDepthEnable = RegInit(false.B)
+  val ropDepthWrite = RegInit(false.B)
+  val ropDepthFunc = RegInit(0.U(2.W))
+  val ropBlendMode = RegInit(0.U(2.W))
+  val ropWriteMask = RegInit(0xF.U(4.W))
+  val ropStart = RegInit(false.B)
+  ropStart := false.B
+  val ropDone = RegInit(false.B)
+  val ropFault = RegInit(0.U(8.W))
+  val ropPassed = RegInit(0.U(32.W))
 
   val running = RegInit(false.B)
   val doneReg = RegInit(false.B)
@@ -103,6 +128,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
       HostRegs.ARB_DBG.U(16.W) -> Cat(0.U(8.W), arb.io.dbgRespValid, arb.io.dbgOwner, arb.io.dbgBusy),
+      HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
+      HostRegs.ROP_PASSED.U(16.W) -> ropPassed,
+      HostRegs.ROP_FAULT.U(16.W) -> Cat(0.U(24.W), ropFault),
       HostRegs.SCRATCH0.U(16.W) -> scratch(0),
       (HostRegs.SCRATCH0 + 4).U(16.W) -> scratch(1),
       (HostRegs.SCRATCH0 + 8).U(16.W) -> scratch(2),
@@ -201,6 +229,24 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
           rasterFault := 0.U
         }
       }
+      is(HostRegs.ROP_FRAG_BASE.U(16.W)) { ropFragBase := io.host.wdata }
+      is(HostRegs.ROP_COLOR_BASE.U(16.W)) { ropColorBase := io.host.wdata }
+      is(HostRegs.ROP_DEPTH_BASE.U(16.W)) { ropDepthBase := io.host.wdata }
+      is(HostRegs.ROP_FRAG_COUNT.U(16.W)) { ropFragCount := io.host.wdata }
+      is(HostRegs.ROP_WIDTH.U(16.W)) { ropWidth := io.host.wdata }
+      is(HostRegs.ROP_HEIGHT.U(16.W)) { ropHeight := io.host.wdata }
+      is(HostRegs.ROP_DEPTH_ENABLE.U(16.W)) { ropDepthEnable := io.host.wdata(0) }
+      is(HostRegs.ROP_DEPTH_WRITE.U(16.W)) { ropDepthWrite := io.host.wdata(0) }
+      is(HostRegs.ROP_DEPTH_FUNC.U(16.W)) { ropDepthFunc := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_BLEND_MODE.U(16.W)) { ropBlendMode := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_WRITE_MASK.U(16.W)) { ropWriteMask := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_START.U(16.W)) {
+        when(io.host.wdata(0)) {
+          ropStart := true.B
+          ropDone := false.B
+          ropFault := 0.U
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -263,5 +309,24 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     when(raster.io.fault =/= 0.U) { rasterFault := raster.io.fault }
   }
 
-  io.irq := irqEnable && (doneReg || faultReg || rasterDone)
+  // ROP control and completion.
+  rop.io.start := ropStart
+  rop.io.cfg.fragBase := Cat(0.U((c.addrBits - 32).W), ropFragBase)
+  rop.io.cfg.colorBase := Cat(0.U((c.addrBits - 32).W), ropColorBase)
+  rop.io.cfg.depthBase := Cat(0.U((c.addrBits - 32).W), ropDepthBase)
+  rop.io.cfg.fragCount := ropFragCount
+  rop.io.cfg.widthIn := ropWidth(15, 0)
+  rop.io.cfg.heightIn := ropHeight(15, 0)
+  rop.io.cfg.depthEnable := ropDepthEnable
+  rop.io.cfg.depthWrite := ropDepthWrite
+  rop.io.cfg.depthFunc := ropDepthFunc
+  rop.io.cfg.blendMode := ropBlendMode
+  rop.io.cfg.writeMask := ropWriteMask
+  when(rop.io.done) {
+    ropDone := true.B
+    ropFault := rop.io.fault
+    ropPassed := rop.io.passed
+  }
+
+  io.irq := irqEnable && (doneReg || faultReg || rasterDone || ropDone)
 }

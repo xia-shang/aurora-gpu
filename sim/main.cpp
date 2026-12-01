@@ -18,6 +18,25 @@
 static constexpr uint64_t MEM_BYTES = 256ull << 20;
 static constexpr int MEM_LATENCY = 4;
 
+// Host register map (keep in sync with hw/src/main/scala/aurora/Host.scala).
+static constexpr uint16_t REG_RASTER_STATUS = 0x009c;
+static constexpr uint16_t REG_RASTER_COUNT = 0x00a8;
+static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
+static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
+static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
+static constexpr uint16_t REG_ROP_FRAG_COUNT = 0x014c;
+static constexpr uint16_t REG_ROP_WIDTH = 0x0150;
+static constexpr uint16_t REG_ROP_HEIGHT = 0x0154;
+static constexpr uint16_t REG_ROP_DEPTH_ENABLE = 0x0158;
+static constexpr uint16_t REG_ROP_DEPTH_WRITE = 0x015c;
+static constexpr uint16_t REG_ROP_DEPTH_FUNC = 0x0160;
+static constexpr uint16_t REG_ROP_BLEND_MODE = 0x0164;
+static constexpr uint16_t REG_ROP_WRITE_MASK = 0x0168;
+static constexpr uint16_t REG_ROP_START = 0x016c;
+static constexpr uint16_t REG_ROP_STATUS = 0x0170;
+static constexpr uint16_t REG_ROP_PASSED = 0x0174;
+static constexpr uint16_t REG_ROP_FAULT = 0x0178;
+
 struct Options {
   std::string image;
   std::string script;
@@ -241,6 +260,10 @@ static bool wait_status(uint16_t status_addr, uint32_t done_mask, uint32_t fault
   fprintf(stderr, "script: %s TIMEOUT after %llu cycles (w=%u h=%u busy=%u done=%u fault=%u frags=%u)\n", what,
           (unsigned long long)(cycle_count - start_cycle), host_read(0x90), host_read(0x94),
           host_read(0x9c) & 1, (host_read(0x9c) >> 1) & 1, (host_read(0x9c) >> 2) & 1, host_read(0xa8));
+  if (status_addr == REG_ROP_STATUS) {
+    fprintf(stderr, "  rop: status=0x%x passed=%u fault=%u\n",
+            host_read(REG_ROP_STATUS), host_read(REG_ROP_PASSED), host_read(REG_ROP_FAULT));
+  }
   {
     uint32_t fc = host_read(0xa8), fb = host_read(0x88);
     if (fc) fprintf(stderr, "  last frag @0x%x: x=%u y=%u\n", fb + (fc - 1) * 64,
@@ -314,6 +337,36 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       if (!wait_status(0x9c, 0x2, 0x4, t0, max_cycles, "raster")) return false;
       fprintf(stderr, "script: raster done in %llu cycles, frags=%u\n",
               (unsigned long long)(cycle_count - t0), host_read(0xa8));
+    } else if (cmd == "O") {
+      // ROP job: <fragBase> <colorBase> <depthBase> <countAddr> <width> <height>
+      //          <depthEnable> <depthWrite> <depthFunc> <blendMode> <writeMask>
+      // The fragment count is read from the rasterizer's count word, exactly
+      // like LF, so the host does not have to duplicate it.
+      std::string fb, cb, db, ca, w, h, de, dw, df, bm, wm;
+      if (!(ss >> fb >> cb >> db >> ca >> w >> h >> de >> dw >> df >> bm >> wm)) {
+        fprintf(stderr, "script %d: bad O\n", lineno); return false;
+      }
+      const uint32_t count = get_word(std::strtoull(ca.c_str(), nullptr, 0));
+      host_write(REG_ROP_FRAG_BASE, (uint32_t)std::strtoul(fb.c_str(), nullptr, 0));
+      host_write(REG_ROP_COLOR_BASE, (uint32_t)std::strtoul(cb.c_str(), nullptr, 0));
+      host_write(REG_ROP_DEPTH_BASE, (uint32_t)std::strtoul(db.c_str(), nullptr, 0));
+      host_write(REG_ROP_FRAG_COUNT, count);
+      host_write(REG_ROP_WIDTH, (uint32_t)std::strtoul(w.c_str(), nullptr, 0));
+      host_write(REG_ROP_HEIGHT, (uint32_t)std::strtoul(h.c_str(), nullptr, 0));
+      host_write(REG_ROP_DEPTH_ENABLE, (uint32_t)std::strtoul(de.c_str(), nullptr, 0) & 1u);
+      host_write(REG_ROP_DEPTH_WRITE, (uint32_t)std::strtoul(dw.c_str(), nullptr, 0) & 1u);
+      host_write(REG_ROP_DEPTH_FUNC, (uint32_t)std::strtoul(df.c_str(), nullptr, 0) & 3u);
+      host_write(REG_ROP_BLEND_MODE, (uint32_t)std::strtoul(bm.c_str(), nullptr, 0) & 3u);
+      host_write(REG_ROP_WRITE_MASK, (uint32_t)std::strtoul(wm.c_str(), nullptr, 0) & 0xFu);
+      host_write(REG_ROP_START, 1);
+      uint64_t t0 = cycle_count;
+      if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
+        fprintf(stderr, "script: rop fault=%u status=0x%x\n",
+                host_read(REG_ROP_FAULT), host_read(REG_ROP_STATUS));
+        return false;
+      }
+      fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u\n",
+              (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count);
     } else if (cmd == "D") {
       std::string a, n, p;
       if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }

@@ -1,11 +1,18 @@
 ; gfx_triangle_vs.s -- Aurora vertex shader for the hardware rasterizer demo.
-; Input: 3 vertex attribute records at 0x1000 (x,y f32, color RGBA8, z f32).
-; Output: 3 packed 32-byte vertex records at 0x2000.
-; Launch: grid(1), block(3). Constants at 0x1400.
+; Input: 3 vertex attribute records (x,y f32, color RGBA8, z f32) at the base
+;        in constant word 6; one record per thread, 16-byte stride.
+; Output: 3 packed 32-byte vertex records at the base in constant word 7.
+; Constants: 0.5, -0.5, viewport scale, 65536.0, 16777215.0, 1.0,
+;            attribute base (integer), packed-output base (integer).
+; Launch: grid(1), block(3). Two triangles are drawn with two launches that
+; pass different base constants, which keeps the packed triangle layout
+; (128-byte stride, three records per triangle) intact.
     .text
     S2R R1, %vertexid
     SHL R2, R1, 4
-    MOV R4, 0x1000
+    LDC R26, [24]          ; attribute-record base
+    LDC R27, [28]          ; packed vertex-record base
+    MOV R4, R26
     MOV R5, 0
     IADD R4, R4, R2
     LDG R10, [R4+0]
@@ -30,7 +37,7 @@
     FMUL R16, R13, R24
     F2I.S32 R16, R16
     MOV R17, 0x10000
-    MOV R4, 0x2000
+    MOV R4, R27
     MOV R5, 0
     SHL R7, R1, 5
     IADD R4, R4, R7

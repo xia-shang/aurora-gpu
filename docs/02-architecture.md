@@ -2,14 +2,16 @@
 
 > **Implementation status.** This document describes the target architecture.
 > The current RTL contains the SIMT cores, L1I/L1D, shared memory, the
-> fixed-function rasterizer, the simplified launch register file, and the
-> Verilator harness. The compute path and the VS→raster→FS triangle flow run in
-> Verilator; the Vulkan compute subset runs against a reference backend.
+> fixed-function rasterizer, the ROP (depth test + blending), the simplified
+> launch register file, and the Verilator harness. The compute path and the
+> VS→raster→FS→ROP triangle flow run in Verilator, including a two-triangle
+> depth/blend test; the Vulkan compute subset runs against a reference backend.
 > The command processor, ring, DMA, MMU/TLB/page walker, DrawEngine, primitive
-> assembly, ROP, texture unit, MMA unit, host bridges, and L2 integration are
+> assembly, texture unit, MMA unit, host bridges, and L2 integration are
 > not implemented yet. Concretely, the top bypasses the L2 and exposes two
-> memory master ports (CUs and rasterizer) to the harness; transfers are one
-> 64-byte line, stores are write-through, and there is no `Coalescer` module.
+> memory master ports (CUs, and the rasterizer+ROP graphics arbiter) to the
+> harness; transfers are one 64-byte line, stores are write-through, and there
+> is no `Coalescer` module.
 > The current MMIO map is in `docs/04-driver-api.md §3`; the ring map in §6
 > below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
 > `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
@@ -112,9 +114,13 @@ Draws are executed as a sequence of hardware stages orchestrated by the
    then dispatched over all pixels; threads with an empty coverage bit exit
    immediately. The shader reads the payload, computes its color, and exports it
    through `STG`/`EXP`.
-5. **ROP.** Depth writes, blending (`SRC_ALPHA`, `ONE_MINUS_SRC_ALPHA`,
-   additive), and the color write mask are applied by the ROP for fragments
-   exported through the `EXP` path.
+5. **ROP.** The fragment shader writes its shaded RGBA8 color to fragment
+   record word 6 (byte offset 24). The ROP then reads each record, performs
+   the depth test/write (`LESS`/`LEQUAL`/`ALWAYS`/`NEVER`) against a 24-bit
+   depth buffer, blends the shaded color with the destination
+   (`none`/`src-alpha`/`additive`), applies the per-channel write mask, and
+   writes the final color buffer. In the current top the host programs the ROP
+   through MMIO and starts it after the fragment-shader kernel completes.
 
 Stages 1 and 4 run on the same SIMT cores as compute kernels; there is no
 separate shader ISA. This is the central design choice: *graphics is compute

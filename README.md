@@ -3,9 +3,9 @@ Aurora is a clean-sheet, fully open-source SIMT GPU: a Chisel-generated RTL core
 simulated with Verilator, the AISA v1 instruction set, a dependency-free Python
 assembler and reference emulator, a user-space driver, and a Vulkan 1.3 compute
 ICD. The compute path, the programmable triangle pipeline (vertex shader →
-hardware rasterizer → fragment shader), and a Vulkan compute subset all run
-today against the simulator; graphics/MMU/MMA/PCIe remain roadmap items and are
-labelled as such.
+hardware rasterizer → fragment shader → ROP with depth test and blending), and
+a Vulkan compute subset all run today against the simulator; MMU/PCIe and the
+full Vulkan graphics path remain roadmap items and are labelled as such.
 
 ## Architecture
 ```
@@ -21,7 +21,7 @@ labelled as such.
  │  HostBus → launch regs → per-CU scheduler → CU0..CU1                 │
  │                                      │  SIMT core + L1I/L1D + smem  │
  │                                      └────────────► shared L2       │
- │  CommandProcessor → DrawEngine → raster → FS → ROP   (planned)      │
+ │  raster → FS → ROP (depth/blend, MMIO driven; CP/DrawEngine pending) │
  └─────────────────────────────────────────────────────────────────────┘
         │
         ▼
@@ -30,21 +30,22 @@ labelled as such.
 
 The current `AuroraTop` implements the host register file, workgroup launch,
 two `ComputeUnit`s with 32-lane SIMT cores, private 8 KiB L1I/16 KiB L1D, 32 KiB
-shared memory, a shared 256 KiB L2, and a 512-bit memory port. The command
-processor, MMU/TLB, rasterizer, ROP, texture unit, MMA unit, PCIe, and driver
-do not exist yet.
+shared memory, a shared 256 KiB L2, the graphics rasterizer, and the ROP
+(depth test + color blending). The rasterizer and ROP share one 512-bit
+graphics memory master through a two-input arbiter. The command processor,
+MMU/TLB, texture unit, MMA unit, PCIe, and driver integration do not exist yet.
 
 ## Repository layout
 | Path | Contents |
 |---|---|
 | `docs/` | Vision, ISA, architecture, memory model, driver API, Vulkan, verification, roadmap, build, host integration |
-| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `ComputeUnit`, `Rasterizer`, `AuroraTop`, `ISA`, `Host` |
+| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `ComputeUnit`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
 | `hw/src/test/scala/aurora/` | Empty; module testbenches are a roadmap item |
 | `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, AI kernels |
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
 | `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
-| `tests/` | 97 Python tests, AISA kernels, driver tests, triangle demo, AI kernels |
+| `tests/` | 154 Python tests, AISA kernels, driver tests, ROP/rasterizer models, triangle demo, AI kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh` |
@@ -54,7 +55,7 @@ do not exist yet.
 ```sh
 source scripts/env.sh
 
-# Python assembler/emulator/AI tests (97 tests)
+# Python assembler/emulator/AI tests (154 tests)
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Assemble and run vecadd in the reference emulator
@@ -72,7 +73,9 @@ scripts/build_sim.sh
 ./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
     --dump build/vecadd.out --dump-addr 0x2000 --dump-size 128
 
-# Render the triangle: VS -> hardware raster -> FS -> PPM/PNG
+# Render both triangle demos: VS -> hardware raster -> FS -> ROP -> PPM/PNG
+# build/triangle.ppm        one gradient triangle (ROP copy)
+# build/triangle_depth.ppm  two triangles, depth LESS + src-alpha blending
 python3 tests/graphics/run_triangle.py --max-cycles 500000
 
 # Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
@@ -89,7 +92,10 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 ![Aurora RTL triangle](docs/images/triangle.png)
 
 The image above is produced by the RTL: vertex shader → hardware rasterizer →
-fragment shader → 128×128 framebuffer, all simulated with Verilator.
+fragment shader (shaded RGBA8 written to fragment word 6) → ROP → 128×128 color
+buffer, all simulated with Verilator. `build/triangle_depth.ppm` exercises the
+same path with two overlapping triangles, a depth buffer and src-alpha
+blending.
 
 The 32×32 image below is rendered by the **RV32I CPU + GPU SoC**: the CPU copies
 the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
@@ -103,7 +109,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction pass in Verilator |
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
-| Graphics (VS + raster + FS) | Working end-to-end (128×128 PPM); ROP/depth/blend RTL implemented but not yet wired into the top |
+| Graphics (VS + raster + FS + ROP) | Working end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly |
 | MMU, TLB, atomics, coalescer | Planned |
 | Command processor / DrawEngine | RTL + unit testbench implemented (`CommandProcessor`, `DrawEngine`); top integration pending |
 | `libaurora` user-space driver | Implemented (simulator backend) |
