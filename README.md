@@ -91,6 +91,11 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 The image above is produced by the RTL: vertex shader → hardware rasterizer →
 fragment shader → 128×128 framebuffer, all simulated with Verilator.
 
+The 32×32 image below is rendered by the **RV32I CPU + GPU SoC**: the CPU copies
+the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
+
+![RV32I SoC triangle](docs/images/soc-triangle32.png)
+
 ## Current status
 | Component | Status |
 |---|---|
