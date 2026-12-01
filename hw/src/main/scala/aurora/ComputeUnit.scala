@@ -27,6 +27,13 @@ class ComputeUnit(c: AuroraConfig) extends Module {
     }) else None
     val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
     val clockCount = Input(UInt(64.W))
+    /** Lane-coalescer enable, broadcast from the host CSR file. */
+    val coalesceEn = Input(Bool())
+    /** Coalescer diagnostics: L1D data requests, of which line requests, and
+      * the L1D -> L2 memory requests they produced (free-running counters). */
+    val l1Req = Output(UInt(32.W))
+    val l1Line = Output(UInt(32.W))
+    val l1Mem = Output(UInt(32.W))
     val dbg = Output(new Bundle {
       val pc = UInt(32.W)
       val state = UInt(3.W)
@@ -54,6 +61,7 @@ class ComputeUnit(c: AuroraConfig) extends Module {
 
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount
+  core.io.coalesceEn := io.coalesceEn
   io.dbg <> core.io.dbg
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
@@ -65,6 +73,20 @@ class ComputeUnit(c: AuroraConfig) extends Module {
   arb.io.in(0) <> l1d.io.mem
   arb.io.in(1) <> l1i.io.mem
   io.mem <> arb.io.out
+
+  // Coalescer counters (docs/03-memory-model.md §3.2): one L1D request per
+  // line or per lane, and one L1D -> L2 request per fill/strobed write.
+  val l1ReqCnt = RegInit(0.U(32.W))
+  val l1LineCnt = RegInit(0.U(32.W))
+  val l1MemCnt = RegInit(0.U(32.W))
+  when(l1d.io.req.fire) {
+    l1ReqCnt := l1ReqCnt + 1.U
+    when(l1d.io.req.bits.line) { l1LineCnt := l1LineCnt + 1.U }
+  }
+  when(l1d.io.mem.req.fire) { l1MemCnt := l1MemCnt + 1.U }
+  io.l1Req := l1ReqCnt
+  io.l1Line := l1LineCnt
+  io.l1Mem := l1MemCnt
 
   if (c.useMmu) {
     val mmu = Module(new MMU(c))

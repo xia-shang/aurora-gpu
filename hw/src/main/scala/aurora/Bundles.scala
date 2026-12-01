@@ -33,12 +33,23 @@ class AuroraMemPort(c: AuroraConfig) extends Bundle {
   val resp = Flipped(Decoupled(new AuroraMemResp(c)))
 }
 
-/** Word-granular L1 access used by the SIMT load/store unit. */
+/** L1D access used by the SIMT load/store unit.
+  *
+  * Word mode (`line=false`, the default) is the original contract: `addr` is
+  * the lane byte address, `data`/`strb` carry one 32-bit store, and
+  * [[L1Resp.data]] returns one word. Line mode (`line=true`) is the coalescer
+  * path: `addr` is a 64-byte line base, `lineData`/`lineStrb` carry a full
+  * strobed line write, and [[L1Resp.lineData]] returns the full 512-bit line
+  * on a load (filling L1D once for the whole group).
+  */
 class L1Req(c: AuroraConfig) extends Bundle {
   val write = Bool()
   val addr = UInt(c.addrBits.W)
   val data = UInt(32.W)
   val strb = UInt(4.W)
+  val line = Bool()
+  val lineData = UInt(c.dataBits.W)
+  val lineStrb = UInt((c.dataBits / 8).W)
   // 32-bit atomic RMW sideband (see [[AuroraMemReq]]).
   val atomic = Bool()
   val atomicOp = UInt(3.W)
@@ -49,6 +60,9 @@ class L1Req(c: AuroraConfig) extends Bundle {
 
 class L1Resp(c: AuroraConfig) extends Bundle {
   val data = UInt(32.W)
+  // Echo of `L1Req.line` and, for a line read, the filled 512-bit line.
+  val line = Bool()
+  val lineData = UInt(c.dataBits.W)
 }
 
 class ICacheReq(c: AuroraConfig) extends Bundle {

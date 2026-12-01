@@ -190,6 +190,8 @@ class L1D(c: AuroraConfig) extends Module {
     reqReg.addr(offBits + idxBits - 1, offBits))
   val rdata = data.read(readIdx)
   val respData = Reg(UInt(32.W))
+  // Full line returned by a coalescer line read (fill or hit).
+  val lineRespData = Reg(UInt(c.dataBits.W))
 
   val wordIdx = reqReg.addr(offBits - 1, 2)
   val lineIdx = reqReg.addr(offBits + idxBits - 1, offBits)
@@ -198,12 +200,16 @@ class L1D(c: AuroraConfig) extends Module {
   io.req.ready := state === sIdle
   io.resp.valid := state === sResp
   io.resp.bits.data := respData
+  io.resp.bits.line := reqReg.line
+  io.resp.bits.lineData := lineRespData
 
   io.mem.req.valid := state === sMissFill || state === sWriteMem || state === sAtomic
   io.mem.req.bits.write := state === sWriteMem
   io.mem.req.bits.addr := Mux(state === sMissFill, Cat(reqReg.addr(c.addrBits - 1, offBits), 0.U(offBits.W)), reqReg.addr)
-  io.mem.req.bits.data := reqReg.data
-  io.mem.req.bits.strb := reqReg.strb
+  // A coalescer line write forwards the full 512-bit data/strb word; the
+  // original per-lane path keeps the 32-bit data / 4-bit strobe contract.
+  io.mem.req.bits.data := Mux(reqReg.line, reqReg.lineData, reqReg.data.pad(c.dataBits))
+  io.mem.req.bits.strb := Mux(reqReg.line, reqReg.lineStrb, reqReg.strb.pad(c.dataBits / 8))
   io.mem.req.bits.id := 0.U
   // Atomic requests are uncached read-modify-writes: forward them to the next
   // level and invalidate the line on a hit so no stale copy survives.
@@ -246,6 +252,7 @@ class L1D(c: AuroraConfig) extends Module {
     }
     is(sHitRead) {
       respData := rdata(wordIdx)
+      lineRespData := rdata.asUInt
       state := sResp
     }
     is(sMissFill) {
@@ -254,6 +261,7 @@ class L1D(c: AuroraConfig) extends Module {
         tags(lineIdx) := tag
         valid(lineIdx) := true.B
         respData := fillWords(wordIdx)
+        lineRespData := io.mem.resp.bits.data
         state := sResp
       }
     }

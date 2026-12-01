@@ -56,6 +56,13 @@ object HostRegs {
   val DBG_STORE_DATA = 0x00c8
   val DBG_STORE_INST_LO = 0x00cc
   val DBG_STORE_INST_HI = 0x00d0
+  // Lane coalescer (docs/03-memory-model.md §3.2). The control register and
+  // its two L1D counters use the free 32-bit slots between DBG_STORE_INST_HI
+  // and the PC history ring; the memory-side counter sits next to ARB_DBG.
+  val COALESCE_CTL = 0x00d4     // RW bit0: 1 = group lanes into line requests
+  val COALESCE_L1_REQ = 0x00d8  // RO: L1D data requests accepted from the SMs
+  val COALESCE_L1_LINE = 0x00dc // RO: of those, full 64-byte line requests
+  val COALESCE_L1_MEM = 0x01d4  // RO: L1D -> L2 requests (fills and stores)
   val DBG_PC_HIST = 0x00e0
   val DBG_INST_HIST = 0x0100
   val RASTER_DBG0 = 0x01c0

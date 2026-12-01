@@ -172,6 +172,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     }
   }
 
+  // Lane coalescer control and diagnostics (docs/03-memory-model.md §3.2),
+  // broadcast to every CU. The counters are free-running since reset; the host
+  // samples them around a kernel to compare the serialised and coalesced
+  // transaction counts.
+  val coalesceEn = RegInit(c.coalesce.B)
+  for (i <- 0 until c.numCU) { cus(i).io.coalesceEn := coalesceEn }
+  val coalesceL1Req = (cus.map(_.io.l1Req).reduce(_ + _))(31, 0)
+  val coalesceL1Line = (cus.map(_.io.l1Line).reduce(_ + _))(31, 0)
+  val coalesceL1Mem = (cus.map(_.io.l1Mem).reduce(_ + _))(31, 0)
+
   val running = RegInit(false.B)
   val doneReg = RegInit(false.B)
   val faultReg = RegInit(false.B)
@@ -268,6 +278,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.DBG_STORE_DATA.U(16.W) -> cus(0).io.dbg.storeData,
       HostRegs.DBG_STORE_INST_LO.U(16.W) -> cus(0).io.dbg.storeInst(31, 0),
       HostRegs.DBG_STORE_INST_HI.U(16.W) -> cus(0).io.dbg.storeInst(63, 32),
+      HostRegs.COALESCE_CTL.U(16.W) -> Cat(0.U(31.W), coalesceEn),
+      HostRegs.COALESCE_L1_REQ.U(16.W) -> coalesceL1Req,
+      HostRegs.COALESCE_L1_LINE.U(16.W) -> coalesceL1Line,
+      HostRegs.COALESCE_L1_MEM.U(16.W) -> coalesceL1Mem,
       (HostRegs.DBG_PC_HIST + 0).U(16.W) -> cus(0).io.dbg.pcHist(0),
       (HostRegs.DBG_PC_HIST + 4).U(16.W) -> cus(0).io.dbg.pcHist(1),
       (HostRegs.DBG_PC_HIST + 8).U(16.W) -> cus(0).io.dbg.pcHist(2),
@@ -325,6 +339,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       is(HostRegs.BLOCK.U(16.W)) { blockReg := io.host.wdata }
       is(HostRegs.ENTRY.U(16.W)) { entryReg := io.host.wdata }
       is(HostRegs.FENCE_SEQ.U(16.W)) { fenceSeq := io.host.wdata }
+      is(HostRegs.COALESCE_CTL.U(16.W)) { coalesceEn := io.host.wdata(0) }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
       is(HostRegs.FB_WIDTH.U(16.W)) { fbWidth := io.host.wdata }
       is(HostRegs.FB_HEIGHT.U(16.W)) { fbHeight := io.host.wdata }

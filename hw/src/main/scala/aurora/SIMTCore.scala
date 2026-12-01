@@ -27,6 +27,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
 
     val clockCount = Input(UInt(64.W))
+    /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
+      * consulted when `c.coalesce` is true. */
+    val coalesceEn = Input(Bool())
     val dbg = Output(new Bundle {
       val pc = UInt(32.W)
       val state = UInt(3.W)
@@ -311,12 +314,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val memAtomic = RegInit(false.B)
   val memAtomicOp = RegInit(0.U(3.W))
   val memAtomicSigned = RegInit(false.B)
+  // Lanes already covered by a line request of the current memory
+  // instruction. Cleared when the instruction enters `sMem`.
+  val memServed = RegInit(VecInit(Seq.fill(L)(false.B)))
 
   io.dreq.valid := false.B
   io.dreq.bits.write := false.B
   io.dreq.bits.addr := 0.U
   io.dreq.bits.data := 0.U
   io.dreq.bits.strb := 0.U
+  io.dreq.bits.line := false.B
+  io.dreq.bits.lineData := 0.U
+  io.dreq.bits.lineStrb := 0.U
   io.dreq.bits.atomic := false.B
   io.dreq.bits.atomicOp := 0.U
   io.dreq.bits.atomicData := 0.U
@@ -512,6 +521,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               memCmp(l) := srcVal(d.rc, false.B, l)
             }
             for (l <- 0 until L) { memExec(l) := execMask(l) }
+            for (l <- 0 until L) { memServed(l) := false.B }
             memOp := d.opBase
             memRd := d.rd
             memRdUni := d.rdUni
@@ -618,8 +628,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val dbgStoreData = RegInit(0.U(32.W))
   val dbgStoreInst = RegInit(0.U(64.W))
   when(io.dreq.valid && io.dreq.ready && io.dreq.bits.write) {
-    dbgStoreAddr := io.dreq.bits.addr
-    dbgStoreData := io.dreq.bits.data
+    // A coalesced line store reports the group leader's lane address/data so
+    // the debug window keeps showing a lane-level store.
+    val dbgLane = memLane(log2Ceil(L) - 1, 0)
+    dbgStoreAddr := Mux(io.dreq.bits.line, memAddr(dbgLane), io.dreq.bits.addr)
+    dbgStoreData := Mux(io.dreq.bits.line, memStore(dbgLane), io.dreq.bits.data)
     dbgStoreInst := instReg
   }
   io.dbg.storeAddr := dbgStoreAddr
@@ -629,6 +642,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.dbg.instHist := instHist
 
   // Memory state machine -----------------------------------------------------
+  //
+  // The conservative coalescer (docs/03-memory-model.md §3.2) walks the active
+  // lanes in order and, for each not-yet-served lane, forms the group of
+  // remaining active lanes that share its 64-byte line. A group of two or more
+  // 4-byte, 4-byte-aligned accesses is issued as one full-line L1D request;
+  // every other case falls back to the original one-lane-per-request path,
+  // which keeps the pre-coalescer RTL behaviour bit-identical.
   when(state === sMem) {
     val lane = memLane
     val laneIdx = lane(log2Ceil(L) - 1, 0)
@@ -647,6 +667,62 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val strb = (maskBits << byteOff)(3, 0)
     val storeData = (memStore(laneIdx) << byteShift)(31, 0)
 
+    // Active lanes of this instruction that no line request has covered yet and
+    // that share the current lane's 64-byte line.
+    val member = Wire(Vec(L, Bool()))
+    if (c.coalesce) {
+      for (l <- 0 until L) {
+        member(l) := memExec(l) && !memServed(l) &&
+          (memAddr(l)(c.addrBits - 1, 6) === addr(c.addrBits - 1, 6))
+      }
+    } else {
+      for (l <- 0 until L) { member(l) := false.B }
+    }
+
+    // Group coalescing eligibility. Size is uniform for the instruction, but
+    // alignment is per lane, so one unaligned member forces the group back to
+    // the serialised path (the RTL has no byte-masked word loads).
+    val lineGroup = if (c.coalesce) {
+      val opOk = io.coalesceEn && !memIsShared && !memIsConst && !memAtomic &&
+        (memTyp === ISA.TYP_U32.U || memTyp === ISA.TYP_S32.U)
+      val aligned4 = (0 until L).map { l =>
+        !member(l) || (memAddr(l)(1, 0) === 0.U)
+      }.reduce(_ && _)
+      // A masked line write cannot express "later lane wins" for two lanes
+      // writing the same word, so v1 serialises such groups lane by lane.
+      // Loads may share a word freely (every member reads the same data).
+      val dupWord = (0 until L).map { l =>
+        member(l) && (0 until l).map { m =>
+          member(m) && (memAddr(m)(5, 2) === memAddr(l)(5, 2))
+        }.reduceOption(_ || _).getOrElse(false.B)
+      }.reduce(_ || _)
+      val uniqueWords = !isStore || !dupWord
+      opOk && (PopCount(member) > 1.U) && aligned4 && uniqueWords
+    } else {
+      false.B
+    }
+
+    // Full 512-bit data and 64-bit byte strobes of a coalesced line write.
+    val (lineData, lineStrb) = if (c.coalesce) {
+      val lineWords = Wire(Vec(c.dataBits / 32, UInt(32.W)))
+      val lineStrbs = Wire(Vec(c.dataBits / 32, UInt(4.W)))
+      for (w <- 0 until c.dataBits / 32) {
+        lineWords(w) := 0.U
+        lineStrbs(w) := 0.U
+      }
+      for (w <- 0 until c.dataBits / 32) {
+        for (l <- 0 until L) {
+          when(member(l) && (memAddr(l)(5, 2) === w.U)) {
+            lineWords(w) := memStore(l)
+            lineStrbs(w) := "hf".U(4.W)
+          }
+        }
+      }
+      (lineWords.asUInt, lineStrbs.asUInt)
+    } else {
+      (0.U(c.dataBits.W), 0.U((c.dataBits / 8).W))
+    }
+
     io.dresp.ready := memBusy
     io.sresp.ready := memBusy
 
@@ -661,7 +737,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }.otherwise {
         when(io.dresp.valid) {
           memBusy := false.B
-          memLd(laneIdx) := io.dresp.bits.data
+          if (c.coalesce) {
+            when(io.dresp.bits.line) {
+              // One line covers every member lane: retire the whole group and
+              // hand each lane the word at its own address offset.
+              val fill = VecInit(Seq.tabulate(c.dataBits / 32) { i =>
+                io.dresp.bits.lineData(32 * i + 31, 32 * i)
+              })
+              for (l <- 0 until L) {
+                when(member(l)) {
+                  memServed(l) := true.B
+                  when(!isStore) { memLd(l) := fill(memAddr(l)(5, 2)) }
+                }
+              }
+            }.otherwise {
+              memLd(laneIdx) := io.dresp.bits.data
+              memServed(laneIdx) := true.B
+            }
+          } else {
+            memLd(laneIdx) := io.dresp.bits.data
+          }
           memLane := Mux(memIsConst, L.U, lane + 1.U)
           xlValid := false.B
         }
@@ -695,7 +790,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       io.dreq.bits.write := false.B
       io.dreq.bits.addr := addr
       memBusy := true.B
-    }.elsewhen(memExec(laneIdx)) {
+    }.elsewhen(memExec(laneIdx) && !memServed(laneIdx)) {
       when(memIsShared) {
         io.sreq.valid := true.B
         io.sreq.bits.write := isStore
@@ -722,10 +817,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
           io.dreq.bits.atomicSigned := memAtomicSigned
           when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
         }
+        def issueGlobalLine(paddr: UInt): Unit = {
+          io.dreq.valid := true.B
+          io.dreq.bits.write := isStore
+          io.dreq.bits.addr := Cat(paddr(c.addrBits - 1, 6), 0.U(6.W))
+          io.dreq.bits.line := true.B
+          io.dreq.bits.lineData := lineData
+          io.dreq.bits.lineStrb := lineStrb
+          io.dreq.bits.atomic := false.B
+          when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
+        }
         if (c.useMmu) {
           when(!xlValid) {
             // Global lane access: translate the virtual address first. The MMU
-            // accepts exactly one request; wait for it in sXlate.
+            // accepts exactly one request; wait for it in sXlate. A whole
+            // 64-byte line lies inside one 4 KiB page, so translating the
+            // group leader covers every member.
             val req = io.mmuReq.get
             req.valid := true.B
             req.bits.vaddr := memVaddr.get(laneIdx)
@@ -734,10 +841,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
             req.bits.exec := false.B
             when(req.ready) { state := sXlate }
           }.otherwise {
-            issueGlobal(xlPaddr)
+            if (c.coalesce) {
+              when(lineGroup) { issueGlobalLine(xlPaddr) }.otherwise { issueGlobal(xlPaddr) }
+            } else {
+              issueGlobal(xlPaddr)
+            }
           }
         } else {
-          issueGlobal(addr)
+          if (c.coalesce) {
+            when(lineGroup) { issueGlobalLine(addr) }.otherwise { issueGlobal(addr) }
+          } else {
+            issueGlobal(addr)
+          }
         }
       }
     }.otherwise {

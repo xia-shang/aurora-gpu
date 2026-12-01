@@ -22,7 +22,12 @@ case class AuroraConfig(
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
       * (no MMU state, no extra memory master, no added latency). */
-    useMmu: Boolean = false
+    useMmu: Boolean = false,
+    /** Instantiate the conservative lane coalescer in the SIMT global LSU
+      * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
+      * serialised one-lane-per-L1-request path and none of the line-mode
+      * logic is elaborated. */
+    coalesce: Boolean = true
 ) {
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)
