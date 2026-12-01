@@ -10,6 +10,15 @@ completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd, and
 → framebuffer path. The fragment shader writes its shaded color to fragment
 record word 6 and the ROP copies/blends it into the framebuffer.
 
+The command processor is integrated into `AuroraTop`, so the same workloads
+can also be submitted through an in-SRAM command ring:
+`tests/soc/run_soc.sh --ring` submits a DISPATCH + TIMESTAMP + FENCE ring for
+vecadd, and `tests/soc/run_soc.sh --ring --triangle32` submits a single DRAW
+command that runs VS → rasterizer → FS → ROP. The CPU programs the CP BAR0
+window (0x0180..0x01bc), rings `CP_RING_TAIL` and polls the fence/IRQ/head
+registers. The legacy MMIO launch path remains the default and still passes
+unchanged.
+
 The 128×128 triangle variant is implemented and reaches the fragment-shader
 stage, but is too slow in the `-O0` bring-up Verilator model for the automated
 test; the 32×32 variant is the testable graphics case for this milestone.
@@ -188,7 +197,7 @@ build/soc_obj/aurora_soc_sim --firmware build/soc/soc_firmware.bin
 ```
 
 The triangle firmware is built by the same `make`. The 32×32 variant
-(recommended, ~75k cycles) runs with:
+(recommended, ~146k SoC cycles including firmware load) runs with:
 
 ```sh
 tests/soc/run_soc.sh --triangle32
@@ -197,6 +206,14 @@ tests/soc/run_soc.sh --triangle32
 and writes `build/soc/triangle32.ppm`/`.png`. The 128×128 variant is
 `tests/soc/run_soc.sh --triangle`; it is functional but too slow for the
 default local test window.
+
+The command-ring variants are built as `soc_ring.bin` (vecadd DISPATCH) and
+`soc_ring_triangle32.bin` (one DRAW command):
+
+```sh
+tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring --triangle32
+```
 
 `tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
 and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
@@ -229,8 +246,36 @@ address space.
   FS done
   TRIANGLE OK
   soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000
-                fragments=392 pixels=392 center=0xffff2020 cycles=76691)
+                fragments=392 pixels=392 center=0xffff2020 cycles=145732)
   ```
+
+- Command-ring integration (`CP_ENABLE=1`): the DISPATCH ring retires through
+  `TIMESTAMP` and `FENCE`, `CP_FENCE_ACK_LO == 0x31`, `CP_IRQ_STATUS == 0x5`
+  (done|fence), and the head writeback equals the tail:
+  ```
+  ring: kernel copied, buffers filled
+  ring: doorbell rung
+  CP ring drained, irq_status=0x00000005
+  VECADD OK (ring)
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12672)
+  ```
+- One ring DRAW command runs the whole 32×32 pipeline. The CP reports 392
+  rasterized fragments and 392 ROP-passed fragments, and the framebuffer is
+  pixel-identical to the MMIO path:
+  ```
+  ring: DRAW doorbell rung
+  CP ring drained, irq_status=0x00000005
+  ring: raster fragments=0x00000188
+  ring: ROP passed=0x00000188
+  TRIANGLE OK (ring)
+  soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000
+                fragments=392 pixels=392 center=0xffff2020 cycles=141403)
+  ```
+
+  The ring DRAW is slightly shorter than the MMIO path (141,403 vs 145,732
+  cycles) because the CPU no longer polls each of the three launch/raster/ROP
+  stages separately; the CP sequences them in hardware. This is a functional
+  bring-up number, not a performance claim.
 
   ![SoC 32×32 triangle](images/soc-triangle32.png)
 

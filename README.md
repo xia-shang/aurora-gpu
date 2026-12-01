@@ -21,7 +21,8 @@ full Vulkan graphics path remain roadmap items and are labelled as such.
  │  HostBus → launch regs → per-CU scheduler → CU0..CU1                 │
  │                                      │  SIMT core + L1I/L1D + smem  │
  │                                      └────────────► shared L2       │
- │  raster → FS → ROP (depth/blend, MMIO driven; CP/DrawEngine pending) │
+ │  CommandProcessor/DrawEngine → scheduler + raster → FS → ROP         │
+ │  (ring DRAW, or legacy MMIO launch/raster/ROP when CP disabled)      │
  └─────────────────────────────────────────────────────────────────────┘
         │
         ▼
@@ -32,8 +33,11 @@ The current `AuroraTop` implements the host register file, workgroup launch,
 two `ComputeUnit`s with 32-lane SIMT cores, private 8 KiB L1I/16 KiB L1D, 32 KiB
 shared memory, a shared 256 KiB L2, the graphics rasterizer, and the ROP
 (depth test + color blending). The rasterizer and ROP share one 512-bit
-graphics memory master through a two-input arbiter. The command processor,
-MMU/TLB, texture unit, MMA unit, PCIe, and driver integration do not exist yet.
+graphics memory master through a two-input arbiter. The command processor and
+DrawEngine are integrated: a DISPATCH or DRAW command in a host-written ring
+runs VS → raster → FS → ROP, with fences and interrupts. The legacy MMIO
+launch path remains available while CP mode is disabled. MMU/TLB, texture
+unit, PCIe, and driver integration do not exist yet.
 
 ## Repository layout
 | Path | Contents |
@@ -81,6 +85,10 @@ python3 tests/graphics/run_triangle.py --max-cycles 500000
 # Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
 tests/soc/run_soc.sh
 
+# Same SoC, but the CPU submits DISPATCH/DRAW through the command ring
+tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring --triangle32
+
 # Vulkan compute ICD (through the real loader)
 sw/vulkan/scripts/fetch-vulkan.sh
 cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8
@@ -111,12 +119,12 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 | Graphics (VS + raster + FS + ROP) | Working end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly |
 | MMU, TLB, atomics, coalescer | Planned |
-| Command processor / DrawEngine | RTL + unit testbench implemented (`CommandProcessor`, `DrawEngine`); top integration pending |
+| Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
 | `libaurora` user-space driver | Implemented (simulator backend) |
 | Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 10/10 tests; software rasterizer backend, no RTL path, no conformance |
 | AI kernels + MMA | INT8/FP32 kernels; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel; MMA is gated out of the Verilator bring-up configs |
-| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd and 32×32 VS→raster→FS→ROP triangle pass in Verilator |
-| Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle; PCIe/DRM intentionally deferred |
+| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd and 32×32 VS→raster→FS→ROP triangle pass in Verilator, both MMIO-driven and command-ring-driven |
+| Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle (legacy MMIO and CP ring); PCIe/DRM intentionally deferred |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL unit TBs; no coverage yet |
 
 ## Documentation

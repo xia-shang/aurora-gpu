@@ -1,20 +1,20 @@
 # Aurora Command Processor ABI
 
-Status: **implemented RTL, unit-tested with Verilator**. This document is
-normative for `CommandProcessor`, `DrawEngine`, the command ring and the
-descriptors. `AuroraTop` does not instantiate the CP yet; the integration
-points are listed in §9.
+Status: **integrated into `AuroraTop` and the RV32I SoC, verified in
+Verilator**. This document is normative for `CommandProcessor`, `DrawEngine`,
+the command ring and the descriptors. `AuroraTop` instantiates the CP and the
+RV32I firmware drives it through BAR0; see §9 for the MMIO map and wiring.
 
 Files:
 
 - `hw/src/main/scala/aurora/CommandProcessor.scala` — ring, command decode,
   descriptors, fences, IRQ, timestamp, watchdog, memory master.
-- `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and VS→raster→FS
-  sequencing.
+- `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
+  VS→raster→FS→ROP sequencing.
 - `hw/src/main/scala/aurora/CommandProcessorGen.scala` — elaboration to
   `CommandProcessor.sv`.
 - `tests/cp/cp_tb.cpp` — Verilator bench with a 64 KiB memory model, a fake
-  launch/CU backend and a fake rasterizer.
+  launch/CU backend, a fake rasterizer and a fake ROP.
 
 The CP assumes **physical device addresses**. There is no MMU/TLB in this
 block; a future IOMMU/page-table front end must translate before the memory
@@ -120,9 +120,32 @@ the rasterizer's own memory port:
 
 The rasterizer keeps its own `AuroraMemPort`; the CP only drives control and
 observes `fragCount`. The CP does **not** read `countAddr` back from memory;
-the fragment count used for the FS grid is the live `fragCount` port value at
-`done`. `fb_base` and `depth_base` are parsed and validated by the DRAW
-descriptor but are not consumed until a ROP/depth block is integrated.
+the fragment count used for the FS grid and the ROP is the live `fragCount`
+port value at `done`.
+
+### 1.5 ROP control
+
+`rop` is a `RopCtl` bundle with the [[ROP]] configuration fields, `start` and
+the status outputs, excluding the ROP's memory port:
+
+| Port | Dir | Width | Meaning |
+|---|---|---|---|
+| `rop.start` | out | 1 | One-cycle start pulse (only when `busy` is low) |
+| `rop.fragBase` | out | 40 | Shaded fragment buffer, 64-byte aligned |
+| `rop.colorBase` | out | 40 | Color target (`fb_base`), 4-byte aligned |
+| `rop.depthBase` | out | 40 | Depth target, 4-byte aligned when depth is enabled |
+| `rop.fragCount` | out | 32 | Fragments produced by the rasterizer for this DRAW |
+| `rop.widthIn` | out | 16 | Viewport width (hardware name `width`) |
+| `rop.heightIn` | out | 16 | Viewport height (hardware name `height`) |
+| `rop.depthEnable` | out | 1 | Depth test enable (DRAW `flags` bit 0) |
+| `rop.depthWrite` | out | 1 | Depth write enable (bit 1) |
+| `rop.depthFunc` | out | 2 | 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER (bits 3:2) |
+| `rop.blendMode` | out | 2 | 0 none, 1 src-alpha, 2 additive (bits 5:4) |
+| `rop.writeMask` | out | 4 | Per-channel write mask (bits 9:6) |
+| `rop.busy` | in | 1 | ROP busy |
+| `rop.done` | in | 1 | One-cycle completion pulse |
+| `rop.fault` | in | 8 | 0 none, 1 bad config, 2 out-of-range fragment |
+| `rop.passed` | in | 32 | Fragments that passed the depth test |
 
 ## 2. Ring format
 
@@ -226,13 +249,13 @@ Validation:
 | `0x2c` | 4 | `tri_count` | Triangles passed to the rasterizer |
 | `0x30` | 8 | `vertex_base` | Vertex buffer, 64-byte aligned |
 | `0x38` | 8 | `frag_base` | Fragment buffer, 64-byte aligned |
-| `0x40` | 8 | `fb_base` | Framebuffer base; validated, reserved for ROP |
-| `0x48` | 8 | `depth_base` | Depth base; validated, reserved for ROP |
+| `0x40` | 8 | `fb_base` | ROP color target, 4-byte aligned |
+| `0x48` | 8 | `depth_base` | ROP depth target, 4-byte aligned when depth is enabled |
 | `0x50` | 8 | `count_addr` | Fragment-count store address, 4-byte aligned |
 | `0x58` | 8 | `fs_code_addr` | FS code address; low 32 bits, upper must be 0 |
 | `0x60` | 8 | `fs_const_addr` | FS constant-bank base |
 | `0x68` | 4 | `fs_entry_pc` | FS entry byte offset |
-| `0x6c` | 4 | `flags` | Reserved; ignored in v1 |
+| `0x6c` | 4 | `flags` | ROP configuration, see below |
 | `0x70` | 4 | `viewport_width` | 1–4096 |
 | `0x74` | 4 | `viewport_height` | 1–4096 |
 | `0x78` | 8 | `reserved` | Must be ignored; future extension |
@@ -244,12 +267,31 @@ Validation:
   `addrBits`;
 - `vertex_base` and `frag_base` are 64-byte aligned; `count_addr` is 4-byte
   aligned;
+- `fb_base` is 4-byte aligned and `depth_base` is 4-byte aligned when
+  `flags.bit0` (depth enable) is set;
 - viewport dimensions are in `1..4096`;
 - descriptor address is 32-byte aligned and the header `size` is exactly 128.
 
 The VS entry PC is fixed at 0; there is no VS entry field. The fragment shader
 workgroup size is fixed at **32** threads, matching the AISA warp size. The FS
 grid size is derived at runtime as `ceil(frag_count / 32)`.
+
+`flags` (offset `0x6c`) configures the ROP started after the fragment stage:
+
+| Bits | Field | Meaning |
+|---|---|---|
+| 0 | `depth_enable` | Compare fragment depth against `depth_base` |
+| 1 | `depth_write` | Write passing fragment depth to `depth_base` |
+| 3:2 | `depth_func` | 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER |
+| 5:4 | `blend_mode` | 0 none, 1 src-alpha, 2 additive, 3 reserved (= none) |
+| 9:6 | `write_mask` | bit0 R, bit1 G, bit2 B, bit3 A |
+| other | reserved | Must be zero; not checked |
+
+With depth disabled the depth target is neither read nor written, but
+`depth_base` must still be 4-byte aligned only when `depth_enable` is set.
+`fb_base` is the ROP color target and the shaded fragment color is fragment
+record word 6. The fragment count passed to the ROP is the rasterizer's live
+`fragCount` (the same value that sizes the FS grid).
 
 ## 6. Execution sequences
 
@@ -274,7 +316,12 @@ grid size is derived at runtime as `ceil(frag_count / 32)`.
    FS workgroups with `blockDim = 32`, the descriptor's FS code/const and
    `fs_entry_pc`; wait for each `WgDone`. If `fragCount == 0`, skip the FS
    launch.
-6. Fence: `fenceAck = max(fenceAck, fenceSeq)`, set `IRQ_STATUS.fence`, then
+6. Start the ROP with `fragBase`, `fb_base` (color), `depth_base`, the
+   rasterizer's `fragCount`, viewport width/height and the `flags`-decoded
+   depth/blend/write-mask configuration; wait for `rop.done`. A non-zero
+   `rop.fault` raises `0x47`. The ROP runs even when `fragCount == 0`, where it
+   completes immediately with `passed = 0`.
+7. Fence: `fenceAck = max(fenceAck, fenceSeq)`, set `IRQ_STATUS.fence`, then
    retire and advance `ringHead`.
 
 The whole sequence is a single command: the host no longer writes separate
@@ -331,6 +378,7 @@ Fault codes:
 | `0x44` | `WAIT` timeout |
 | `0x45` | rasterizer reported a fault |
 | `0x46` | launch fault with no CU fault code |
+| `0x47` | ROP reported a fault (bad config or out-of-range fragment) |
 
 On a fault:
 
@@ -359,21 +407,30 @@ and `WAIT` — is bounded by the `timeoutCycles` constructor parameter
 
 ## 9. Integration notes
 
-### 9.1 Suggested top-level wiring
+### 9.1 Implemented top-level wiring
 
-- Instantiate `CommandProcessor` in `AuroraTop` and arbitrate its `mem` port
-  with the CU and rasterizer masters (the existing `MemArbiter` accepts N
-  single-outstanding masters).
-- Connect `launch`/`wgDone` to the workgroup scheduler. The current
-  `ComputeUnit` has one `launch`/`done` pair; a scheduler can multiplex the
-  CP's single launch stream across CUs. The CP already launches one
-  workgroup at a time, so a simple round-robin dispatcher is sufficient.
-- Connect `raster` to the existing `Rasterizer` control fields
-  (`start/vertexBase/triCount/fragBase/countAddr/widthIn/heightIn` and the
-  status outputs). Leave the rasterizer's `mem` port on its own master.
-- Map the host ports to the BAR0 CSR file. `fenceSeq`/`fenceAck` need two
-  32-bit registers each; `clockCount` can be a free-running cycle counter or a
-  nanosecond counter.
+- `AuroraTop` instantiates `CommandProcessor`, which instantiates its
+  `DrawEngine`, `Rasterizer` and `ROP` are the same blocks the legacy host
+  path uses.
+- The CP memory master is the `(numCU+1)`-th input of the CU `MemArbiter`, so
+  it shares the existing primary GPU memory port. No top-level port was added;
+  the rasterizer and ROP keep sharing the second graphics port as before.
+- The workgroup scheduler takes one launch stream. `CP_ENABLE` selects it:
+  clear = the legacy host path generates `launchGrid` micro-workgroups from
+  the `CODE_ADDR`/`CONST_ADDR`/`GRID`/`BLOCK`/`ENTRY` registers on
+  `CONTROL.start`; set = the CP's `launch` port is forwarded instead and the
+  host path is gated off. `wgDone` is returned to the CP only in CP mode and
+  always counted by the host completion counter, but the host
+  `STATUS.done`/`FENCE_ACK` completion is gated off in CP mode, so a
+  completion is never counted by both paths.
+- `raster` and `rop` control are muxed by `CP_ENABLE` between the CP and the
+  legacy host registers. The host `RASTER_*`/`ROP_*` registers are ignored
+  while CP mode is enabled.
+- `clockCount` is the top's free-running 64-bit cycle counter.
+
+`CP_ENABLE` must only change while the GPU is idle. Toggling it mid-grid
+leaves the scheduler's per-CU busy state tracking the old source; there is no
+live hand-over.
 
 ### 9.2 Caveats
 
@@ -408,10 +465,43 @@ and `WAIT` — is bounded by the `timeoutCycles` constructor parameter
 - **Fence sampling.** `fenceSeq` is sampled when the fence is retired (DRAW
   completion or `fence-after`), so the host should program it before ringing
   `ringTail` if a specific sequence must be acknowledged.
-- **DRAW flags / ROP state.** `fb_base`, `depth_base` and DRAW `flags` are part
-  of the ABI but not consumed until ROP/depth is integrated.
+- **Host-path coexistence.** The legacy MMIO launch/raster/ROP registers still
+  work while `CP_ENABLE` is clear, but they are not usable concurrently with
+  the ring. Use one source at a time (the `CP_ENABLE` bit enforces the mux).
 - **`busy` semantics.** `busy` is high while a command is executing; it drops
   when the CP enters the fault state.
+
+### 9.3 BAR0 register map (RV32I SoC)
+
+The CP window is `0x0180..0x01bc`, above the ROP block and below the
+rasterizer debug registers. All registers are 32-bit little-endian; the RV32I
+SoC reaches them through AXI4-Lite (`0x8000_0180` etc.).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x0180` | `CP_ENABLE` | R/W | bit0: 1 = ring owns launch/raster/ROP |
+| `0x0184` | `CP_RING_BASE` | R/W | ring base, 64-byte aligned (low 32 bits; upper bits zero-extended/read as 0) |
+| `0x0188` | `CP_RING_SIZE` | R/W | ring bytes, power of two, >= 64 |
+| `0x018c` | `CP_RING_TAIL` | R/W | doorbell: 16-byte-aligned producer byte offset |
+| `0x0190` | `CP_RING_HEAD` | RO | consumer byte offset, advanced after each retired command |
+| `0x0194` | `CP_FENCE_SEQ_LO` | R/W | host fence sequence, low 32 bits |
+| `0x0198` | `CP_FENCE_SEQ_HI` | R/W | host fence sequence, high 32 bits |
+| `0x019c` | `CP_FENCE_ACK_LO` | RO | completed fence, low 32 bits |
+| `0x01a0` | `CP_FENCE_ACK_HI` | RO | completed fence, high 32 bits |
+| `0x01a4` | `CP_IRQ_STATUS` | RO | bit0 done, bit1 fault, bit2 fence |
+| `0x01a8` | `CP_IRQ_MASK` | R/W | per-bit interrupt mask |
+| `0x01ac` | `CP_IRQ_CLEAR` | W1P | write bit0=1 to clear the sticky status |
+| `0x01b0` | `CP_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable |
+| `0x01b4` | `CP_FAULT` | RO | 8-bit fault code (§7) |
+| `0x01b8` | `CP_CLEAR_FAULT` | W1P | write bit0=1 to clear the fault and resume |
+| `0x01bc` | `CP_ROP_PASSED` | RO | fragments passed by the last CP-driven ROP job |
+
+`CPU` here means the integrated RV32I SoC; a PCIe BAR0 bridge can expose the
+same layout. `fenceSeq`/`fenceAck` are 64-bit in the CP and split into two
+32-bit registers; write `_HI` before `_LO` only if the low half could
+transiently acknowledge a fence the host has not yet finished preparing (the
+CP samples `fenceSeq` when a fence retires, so programming both halves before
+ringing `RING_TAIL` is sufficient).
 
 ## 10. Build and verification
 
@@ -420,6 +510,11 @@ and `WAIT` — is bounded by the `timeoutCycles` constructor parameter
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
 tests/cp/run.sh
+
+# Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
+scripts/build_soc.sh
+tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring --triangle32
 ```
 
 `tests/cp/run.sh` reuses `hw/build/rtl-cp/CommandProcessor.sv` when
@@ -427,12 +522,23 @@ tests/cp/run.sh
 `build/cp_obj_dir/cp_tb`, and runs the bench. A passing run prints:
 
 ```
-CP unit test: 0 failure(s), ... cycles, ... mem reqs, 8 launches, 1 raster starts
+CP unit test: 0 failure(s), ... cycles, ... mem reqs, 8 launches, 1 raster starts, 1 ROP starts
 PASS
 ```
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with
-`fragCount=70`, 3 FS workgroups), WRITE_REG and TIMESTAMP. It also submits a
-DRAW descriptor with a zero VS grid and checks that the CP faults with
-`0x41`, does not launch or start the rasterizer, and does not advance the head.
+`fragCount=70`, 3 FS workgroups, then the ROP over those 70 fragments with
+`fb_base`/`depth_base`/`flags` decoded from the descriptor), WRITE_REG and
+TIMESTAMP. It checks the ROP programming (bases, count, viewport, depth/blend
+mode and write mask) and that `ropPassed` reaches the CP. It also submits a
+DRAW descriptor with a zero VS grid and checks that the CP faults with `0x41`,
+does not launch work, does not start the rasterizer or ROP, and does not
+advance the head.
+
+The SoC ring firmware builds the ring and descriptors in SRAM, programs the CP
+window, rings `CP_RING_TAIL`, and polls `CP_FENCE_ACK_LO`/`CP_IRQ_STATUS`.
+`--ring` submits a DISPATCH for the vecadd kernel plus TIMESTAMP and FENCE
+commands; `--ring --triangle32` submits a single DRAW that runs the whole
+VS→raster→FS→ROP pipeline. Both verify results in firmware and the testbench
+re-checks them through the debug port.

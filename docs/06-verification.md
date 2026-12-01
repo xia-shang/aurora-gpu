@@ -136,3 +136,37 @@ Command: `python3 tests/graphics/run_triangle.py --max-cycles 1000000`
 SoC (RV32I CPU + GPU): `tests/soc/run_soc.sh` and
 `tests/soc/run_soc.sh --triangle32`; the 32×32 path now runs FS→ROP in
 hardware (392 fragments) and writes `build/soc/triangle32.png`.
+
+## 11. Command processor integration (Verilator)
+
+The CP and `DrawEngine` are instantiated in `AuroraTop` and selected by the
+`CP_ENABLE` BAR0 bit. When it is clear the legacy MMIO launch/raster/ROP
+semantics are unchanged; when set, a ring DISPATCH or DRAW drives launches,
+the rasterizer and the ROP, and the CP reports fences/IRQs/faults.
+
+```sh
+# CP unit bench: ring, descriptor decode, launch/raster/ROP sequencing
+scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
+tests/cp/run.sh
+
+# Full RV32I SoC integration through the ring
+scripts/build_soc.sh
+tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring --triangle32
+```
+
+Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM):
+
+| Test | Result |
+|---|---|
+| CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
+| SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 11,481 cycles |
+| SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, ~12.7k cycles, `CP_IRQ_STATUS=0x5`, head==tail |
+| SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, 145,732 cycles |
+| SoC 32×32 triangle, one ring DRAW (VS→raster→FS→ROP) | PASS, 392 fragments, 392 ROP-passed, pixel-identical, 141,403 cycles |
+
+The MMIO triangle32 cycle count corrects the stale 76,691 figure in earlier
+notes: the current RTL+firmware measures 145,732 cycles both on master and on
+this branch. The ring DRAW is slightly faster because the hardware, not the
+CPU, sequences the three stages. These are functional bring-up numbers, not
+performance claims.
