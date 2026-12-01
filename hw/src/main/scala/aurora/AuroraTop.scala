@@ -12,11 +12,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   })
 
   val cus = Seq.fill(c.numCU)(Module(new ComputeUnit(c)))
-  val arb = Module(new MemArbiter(c, c.numCU))
+  val raster = Module(new Rasterizer(c))
+  val arb = Module(new MemArbiter(c, c.numCU + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     cus(i).io.done.ready := true.B
   }
+  arb.io.in(c.numCU) <> raster.io.mem
   io.mem <> arb.io.out
 
   val cycle = RegInit(0.U(64.W))
@@ -35,6 +37,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val fbWidth = RegInit(256.U(32.W))
   val fbHeight = RegInit(256.U(32.W))
   val scratch = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
+  val rVBase = RegInit(0.U(32.W))
+  val rTris = RegInit(0.U(32.W))
+  val rFBase = RegInit(0.U(32.W))
+  val rCountAddr = RegInit(0.U(32.W))
+  val rWidth = RegInit(128.U(32.W))
+  val rHeight = RegInit(128.U(32.W))
+  val rasterStart = RegInit(false.B)
+  rasterStart := false.B
+  val rasterDone = RegInit(false.B)
+  val rasterFault = RegInit(0.U(8.W))
 
   val running = RegInit(false.B)
   val doneReg = RegInit(false.B)
@@ -68,6 +80,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.FB_BASE.U(16.W) -> fbBase,
       HostRegs.FB_WIDTH.U(16.W) -> fbWidth,
       HostRegs.FB_HEIGHT.U(16.W) -> fbHeight,
+      HostRegs.RASTER_VBASE.U(16.W) -> rVBase,
+      HostRegs.RASTER_TRIS.U(16.W) -> rTris,
+      HostRegs.RASTER_FBASE.U(16.W) -> rFBase,
+      HostRegs.RASTER_COUNTADDR.U(16.W) -> rCountAddr,
+      HostRegs.RASTER_WIDTH.U(16.W) -> rWidth,
+      HostRegs.RASTER_HEIGHT.U(16.W) -> rHeight,
+      HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
+      HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
       HostRegs.SCRATCH0.U(16.W) -> scratch(0),
       (HostRegs.SCRATCH0 + 4).U(16.W) -> scratch(1),
       (HostRegs.SCRATCH0 + 8).U(16.W) -> scratch(2),
@@ -83,7 +103,40 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.DBG_ACTIVE.U(16.W) -> cus(0).io.dbg.active,
       HostRegs.DBG_FLAGS.U(16.W) -> cus(0).io.dbg.flags,
       HostRegs.DBG_SCHED0.U(16.W) -> Cat(nextWg(15, 0), doneCnt(15, 0)),
-      HostRegs.DBG_SCHED1.U(16.W) -> Cat(launchGrid(15, 0), cuBusy(0), cus(0).io.done.valid, cus(0).io.done.fire, running, doneReg, faultReg, 0.U(1.W))
+      HostRegs.DBG_SCHED1.U(16.W) -> Cat(launchGrid(15, 0), cuBusy(0), cus(0).io.done.valid, cus(0).io.done.fire, running, doneReg, faultReg, 0.U(1.W)),
+      HostRegs.DBG_GPR1.U(16.W) -> cus(0).io.dbg.gpr1,
+      HostRegs.DBG_GPR2.U(16.W) -> cus(0).io.dbg.gpr2,
+      HostRegs.DBG_RETIRED.U(16.W) -> cus(0).io.dbg.retired,
+      HostRegs.DBG_GPR8.U(16.W) -> cus(0).io.dbg.gpr8,
+      HostRegs.DBG_GPR10.U(16.W) -> cus(0).io.dbg.gpr10,
+      HostRegs.DBG_STORE_ADDR.U(16.W) -> cus(0).io.dbg.storeAddr(31, 0),
+      HostRegs.DBG_STORE_DATA.U(16.W) -> cus(0).io.dbg.storeData,
+      HostRegs.DBG_STORE_INST_LO.U(16.W) -> cus(0).io.dbg.storeInst(31, 0),
+      HostRegs.DBG_STORE_INST_HI.U(16.W) -> cus(0).io.dbg.storeInst(63, 32),
+      (HostRegs.DBG_PC_HIST + 0).U(16.W) -> cus(0).io.dbg.pcHist(0),
+      (HostRegs.DBG_PC_HIST + 4).U(16.W) -> cus(0).io.dbg.pcHist(1),
+      (HostRegs.DBG_PC_HIST + 8).U(16.W) -> cus(0).io.dbg.pcHist(2),
+      (HostRegs.DBG_PC_HIST + 12).U(16.W) -> cus(0).io.dbg.pcHist(3),
+      (HostRegs.DBG_PC_HIST + 16).U(16.W) -> cus(0).io.dbg.pcHist(4),
+      (HostRegs.DBG_PC_HIST + 20).U(16.W) -> cus(0).io.dbg.pcHist(5),
+      (HostRegs.DBG_PC_HIST + 24).U(16.W) -> cus(0).io.dbg.pcHist(6),
+      (HostRegs.DBG_PC_HIST + 28).U(16.W) -> cus(0).io.dbg.pcHist(7),
+      (HostRegs.DBG_INST_HIST + 0).U(16.W) -> cus(0).io.dbg.instHist(0)(31, 0),
+      (HostRegs.DBG_INST_HIST + 4).U(16.W) -> cus(0).io.dbg.instHist(0)(63, 32),
+      (HostRegs.DBG_INST_HIST + 8).U(16.W) -> cus(0).io.dbg.instHist(1)(31, 0),
+      (HostRegs.DBG_INST_HIST + 12).U(16.W) -> cus(0).io.dbg.instHist(1)(63, 32),
+      (HostRegs.DBG_INST_HIST + 16).U(16.W) -> cus(0).io.dbg.instHist(2)(31, 0),
+      (HostRegs.DBG_INST_HIST + 20).U(16.W) -> cus(0).io.dbg.instHist(2)(63, 32),
+      (HostRegs.DBG_INST_HIST + 24).U(16.W) -> cus(0).io.dbg.instHist(3)(31, 0),
+      (HostRegs.DBG_INST_HIST + 28).U(16.W) -> cus(0).io.dbg.instHist(3)(63, 32),
+      (HostRegs.DBG_INST_HIST + 32).U(16.W) -> cus(0).io.dbg.instHist(4)(31, 0),
+      (HostRegs.DBG_INST_HIST + 36).U(16.W) -> cus(0).io.dbg.instHist(4)(63, 32),
+      (HostRegs.DBG_INST_HIST + 40).U(16.W) -> cus(0).io.dbg.instHist(5)(31, 0),
+      (HostRegs.DBG_INST_HIST + 44).U(16.W) -> cus(0).io.dbg.instHist(5)(63, 32),
+      (HostRegs.DBG_INST_HIST + 48).U(16.W) -> cus(0).io.dbg.instHist(6)(31, 0),
+      (HostRegs.DBG_INST_HIST + 52).U(16.W) -> cus(0).io.dbg.instHist(6)(63, 32),
+      (HostRegs.DBG_INST_HIST + 56).U(16.W) -> cus(0).io.dbg.instHist(7)(31, 0),
+      (HostRegs.DBG_INST_HIST + 60).U(16.W) -> cus(0).io.dbg.instHist(7)(63, 32)
     )
   )
   io.host.ready := true.B
@@ -120,6 +173,19 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
       is(HostRegs.FB_WIDTH.U(16.W)) { fbWidth := io.host.wdata }
       is(HostRegs.FB_HEIGHT.U(16.W)) { fbHeight := io.host.wdata }
+      is(HostRegs.RASTER_VBASE.U(16.W)) { rVBase := io.host.wdata }
+      is(HostRegs.RASTER_TRIS.U(16.W)) { rTris := io.host.wdata }
+      is(HostRegs.RASTER_FBASE.U(16.W)) { rFBase := io.host.wdata }
+      is(HostRegs.RASTER_COUNTADDR.U(16.W)) { rCountAddr := io.host.wdata }
+      is(HostRegs.RASTER_WIDTH.U(16.W)) { rWidth := io.host.wdata }
+      is(HostRegs.RASTER_HEIGHT.U(16.W)) { rHeight := io.host.wdata }
+      is(HostRegs.RASTER_START.U(16.W)) {
+        when(io.host.wdata(0)) {
+          rasterStart := true.B
+          rasterDone := false.B
+          rasterFault := 0.U
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -169,5 +235,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     fenceAck := fenceSeq
   }
 
-  io.irq := irqEnable && (doneReg || faultReg)
+  // Rasterizer control and completion.
+  raster.io.start := rasterStart
+  raster.io.vertexBase := Cat(0.U((c.addrBits - 32).W), rVBase)
+  raster.io.triCount := rTris
+  raster.io.fragBase := Cat(0.U((c.addrBits - 32).W), rFBase)
+  raster.io.countAddr := Cat(0.U((c.addrBits - 32).W), rCountAddr)
+  raster.io.widthIn := rWidth(15, 0)
+  raster.io.heightIn := rHeight(15, 0)
+  when(raster.io.done) {
+    rasterDone := true.B
+    when(raster.io.fault =/= 0.U) { rasterFault := raster.io.fault }
+  }
+
+  io.irq := irqEnable && (doneReg || faultReg || rasterDone)
 }

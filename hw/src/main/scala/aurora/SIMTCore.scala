@@ -25,6 +25,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
       val inst = UInt(64.W)
       val active = UInt(32.W)
       val flags = UInt(8.W)
+      val gpr1 = UInt(32.W)
+      val gpr2 = UInt(32.W)
+      val gpr8 = UInt(32.W)
+      val gpr10 = UInt(32.W)
+      val retired = UInt(32.W)
+      val storeAddr = UInt(40.W)
+      val storeData = UInt(32.W)
+      val storeInst = UInt(64.W)
+      val pcHist = Vec(8, UInt(32.W))
+      val instHist = Vec(8, UInt(64.W))
     })
   })
 
@@ -54,6 +64,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   val sIdle :: sFetch :: sExec :: sMem :: Nil = Enum(4)
   val state = RegInit(sIdle)
+  val retired = RegInit(0.U(32.W))
+  val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
+  val instHist = RegInit(VecInit(Seq.fill(8)(0.U(64.W))))
+  when(state === sExec) {
+    retired := retired + 1.U
+    for (i <- 7 to 1 by -1) {
+      pcHist(i) := pcHist(i - 1)
+      instHist(i) := instHist(i - 1)
+    }
+    pcHist(0) := pc(curWarp)
+    instHist(0) := instReg
+  }
 
   // Launch -------------------------------------------------------------------
   io.launch.ready := !started || (state === sIdle && doneReg)
@@ -207,6 +229,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       ISA.SR.CLOCK_LO.U(32.W) -> io.clockCount(31, 0),
       ISA.SR.CLOCK_HI.U(32.W) -> io.clockCount(63, 32),
       ISA.SR.GRIDID.U(32.W) -> launchReg.wgId,
+      ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
       ISA.SR.LANEMASK.U(32.W) -> activeMask,
       ISA.SR.EXITCODE.U(32.W) -> 0.U(32.W)
     )
@@ -290,7 +313,18 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       is(ISA.CLS_CTRL.U) {
         switch(d.opBase) {
-          is(ISA.Ctrl.BRA.U) { pc(w) := nextPc + immOff; state := sIdle }
+          is(ISA.Ctrl.BRA.U) {
+            when(d.predEn) {
+              val t = (activeMask & ~predMask) === 0.U
+              val f = (activeMask & predMask) === 0.U
+              when(!t && !f) {
+                faultThis := true.B
+                faultCodeThis := 4.U
+              }.elsewhen(t) { pc(w) := nextPc + immOff }
+              .otherwise { pc(w) := nextPc }
+            }.otherwise { pc(w) := nextPc + immOff }
+            state := sIdle
+          }
           is(ISA.Ctrl.BRA_P.U) {
             val t = (activeMask & ~predMask) === 0.U
             val f = (activeMask & predMask) === 0.U
@@ -298,6 +332,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               faultThis := true.B
               faultCodeThis := 4.U
             }.elsewhen(t) { pc(w) := nextPc + immOff }
+            .otherwise { pc(w) := nextPc }
           }
           is(ISA.Ctrl.JMP.U) { pc(w) := immOff }
           is(ISA.Ctrl.JMP_IND.U) { pc(w) := aVal(0) }
@@ -429,6 +464,20 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
   }
 
+  val dbgStoreAddr = RegInit(0.U(c.addrBits.W))
+  val dbgStoreData = RegInit(0.U(32.W))
+  val dbgStoreInst = RegInit(0.U(64.W))
+  when(io.dreq.valid && io.dreq.ready && io.dreq.bits.write) {
+    dbgStoreAddr := io.dreq.bits.addr
+    dbgStoreData := io.dreq.bits.data
+    dbgStoreInst := instReg
+  }
+  io.dbg.storeAddr := dbgStoreAddr
+  io.dbg.storeData := dbgStoreData
+  io.dbg.storeInst := dbgStoreInst
+  io.dbg.pcHist := pcHist
+  io.dbg.instHist := instHist
+
   // Memory state machine -----------------------------------------------------
   when(state === sMem) {
     val lane = memLane
@@ -517,6 +566,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.dbg.inst := instReg
   io.dbg.active := active(0)
   io.dbg.flags := Cat(started, doneReg, faultReg, io.launch.ready, barWait(0), 0.U(3.W))
+  io.dbg.gpr1 := regs(0)(0)(1)
+  io.dbg.gpr2 := regs(0)(0)(2)
+  io.dbg.gpr8 := regs(0)(0)(8)
+  io.dbg.gpr10 := regs(0)(0)(10)
+  io.dbg.retired := retired
 
   // Barrier release ----------------------------------------------------------
   val allArrived = VecInit((0 until W).map(wb =>

@@ -11,6 +11,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,8 @@ static constexpr int MEM_LATENCY = 4;
 
 struct Options {
   std::string image;
+  std::string script;
+  std::string save;
   std::string dump;
   uint64_t dump_addr = 0;
   uint64_t dump_size = 0;
@@ -112,6 +115,14 @@ static void service_memory() {
     r.due = cycle_count + MEM_LATENCY;
     memset(r.data, 0, sizeof(r.data));
     if (write) {
+      static int wlog = 0;
+      if (wlog < 40) {
+        fprintf(stderr, "[w] cyc=%llu addr=0x%llx strb=0x%llx d0=0x%08x\n",
+                (unsigned long long)cycle_count, (unsigned long long)addr,
+                (unsigned long long)dut->io_mem_req_bits_strb,
+                dut->io_mem_req_bits_data[0]);
+        wlog++;
+      }
       uint64_t strb = dut->io_mem_req_bits_strb;
       for (int i = 0; i < 64; i++) {
         if (strb & (1ull << i)) mem[(addr + i) % MEM_BYTES] = dut->io_mem_req_bits_data[i / 4] >> (8 * (i % 4)) & 0xff;
@@ -169,12 +180,139 @@ static void dump_ppm(const std::string &path, uint32_t base, uint32_t w, uint32_
   std::cerr << "wrote PPM " << path << " (" << w << "x" << h << ")\n";
 }
 
+
+struct ScriptCtx {
+  uint64_t max_cycles;
+};
+
+static bool wait_status(uint16_t status_addr, uint32_t done_mask, uint32_t fault_mask,
+                        uint64_t start_cycle, uint64_t max_cycles, const char *what) {
+  while (cycle_count - start_cycle < max_cycles) {
+    service_memory();
+    tick();
+    if ((cycle_count & 0x3ff) == 0) {
+      uint32_t st = host_read(status_addr);
+      if (st & fault_mask) {
+        fprintf(stderr, "script: %s FAULT status=0x%x\n", what, st);
+        return false;
+      }
+      if (st & done_mask) return true;
+    }
+  }
+  fprintf(stderr, "script: %s TIMEOUT after %llu cycles\n", what,
+          (unsigned long long)(cycle_count - start_cycle));
+  return false;
+}
+
+static void launch_kernel(uint32_t code, uint32_t grid, uint32_t block,
+                          uint32_t cconst, uint32_t entry) {
+  host_write(0x10, code);
+  host_write(0x14, cconst);
+  host_write(0x18, grid);
+  host_write(0x1c, block);
+  host_write(0x20, entry);
+  host_write(0x0c, 0x3);
+}
+
+static bool run_script(const std::string &path, uint64_t max_cycles) {
+  std::ifstream f(path);
+  if (!f) { fprintf(stderr, "cannot open script %s\n", path.c_str()); return false; }
+  std::string line;
+  int lineno = 0;
+  while (std::getline(f, line)) {
+    lineno++;
+    auto hash = line.find('#');
+    if (hash != std::string::npos) line = line.substr(0, hash);
+    std::istringstream ss(line);
+    std::string cmd;
+    if (!(ss >> cmd)) continue;
+    if (cmd == "W") {
+      std::string a, v; if (!(ss >> a >> v)) { fprintf(stderr, "script %d: bad W\n", lineno); return false; }
+      host_write((uint16_t)std::strtoull(a.c_str(), nullptr, 0), (uint32_t)std::strtoull(v.c_str(), nullptr, 0));
+    } else if (cmd == "S") {
+      std::string a, v; if (!(ss >> a >> v)) { fprintf(stderr, "script %d: bad S\n", lineno); return false; }
+      put_word(std::strtoull(a.c_str(), nullptr, 0), (uint32_t)std::strtoull(v.c_str(), nullptr, 0));
+    } else if (cmd == "L") {
+      std::string c, g, b, k, e;
+      if (!(ss >> c >> g >> b >> k >> e)) { fprintf(stderr, "script %d: bad L\n", lineno); return false; }
+      launch_kernel(std::strtoul(c.c_str(), nullptr, 0), std::strtoul(g.c_str(), nullptr, 0),
+                    std::strtoul(b.c_str(), nullptr, 0), std::strtoul(k.c_str(), nullptr, 0),
+                    std::strtoul(e.c_str(), nullptr, 0));
+      uint64_t t0 = cycle_count;
+      if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "kernel")) return false;
+      fprintf(stderr, "script: kernel done in %llu cycles\n", (unsigned long long)(cycle_count - t0));
+    } else if (cmd == "LF") {
+      std::string c, b, k, e, cm;
+      if (!(ss >> c >> b >> k >> e >> cm)) { fprintf(stderr, "script %d: bad LF\n", lineno); return false; }
+      uint32_t count = host_read((uint16_t)std::strtoul(cm.c_str(), nullptr, 0));
+      uint32_t grid = (count + 31) / 32;
+      if (grid == 0) { fprintf(stderr, "script: LF count=0, skipped\n"); continue; }
+      launch_kernel(std::strtoul(c.c_str(), nullptr, 0), grid, std::strtoul(b.c_str(), nullptr, 0),
+                    std::strtoul(k.c_str(), nullptr, 0), std::strtoul(e.c_str(), nullptr, 0));
+      uint64_t t0 = cycle_count;
+      if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "fragment kernel")) return false;
+      fprintf(stderr, "script: fragment kernel done in %llu cycles (grid=%u)\n",
+              (unsigned long long)(cycle_count - t0), grid);
+    } else if (cmd == "R") {
+      std::string vb, tc, fb, ca, w, h;
+      if (!(ss >> vb >> tc >> fb >> ca >> w >> h)) { fprintf(stderr, "script %d: bad R\n", lineno); return false; }
+      host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
+      host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));
+      host_write(0x88, std::strtoul(fb.c_str(), nullptr, 0));
+      host_write(0x8c, std::strtoul(ca.c_str(), nullptr, 0));
+      host_write(0x90, std::strtoul(w.c_str(), nullptr, 0));
+      host_write(0x94, std::strtoul(h.c_str(), nullptr, 0));
+      host_write(0x98, 1);
+      uint64_t t0 = cycle_count;
+      if (!wait_status(0x9c, 0x2, 0x4, t0, max_cycles, "raster")) return false;
+      fprintf(stderr, "script: raster done in %llu cycles, frags=%u\n",
+              (unsigned long long)(cycle_count - t0), host_read(0xa8));
+    } else if (cmd == "D") {
+      std::string a, n, p;
+      if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }
+      dump_region(p, std::strtoull(a.c_str(), nullptr, 0), std::strtoull(n.c_str(), nullptr, 0));
+    } else if (cmd == "P") {
+      std::string a, w, h, p;
+      if (!(ss >> a >> w >> h >> p)) { fprintf(stderr, "script %d: bad P\n", lineno); return false; }
+      dump_ppm(p, std::strtoul(a.c_str(), nullptr, 0), std::strtoul(w.c_str(), nullptr, 0),
+               std::strtoul(h.c_str(), nullptr, 0));
+    } else if (cmd == "C") {
+      std::string n; if (!(ss >> n)) { fprintf(stderr, "script %d: bad C\n", lineno); return false; }
+      uint64_t ncyc = std::strtoull(n.c_str(), nullptr, 0);
+      for (uint64_t i = 0; i < ncyc; i++) { service_memory(); tick(); }
+    } else if (cmd == "G") {
+      fprintf(stderr, "dbg: pc=0x%x state=0x%x active=0x%x flags=0x%x sched0=0x%x sched1=0x%x"
+              " r1=%u r2=%u r8=0x%x r10=0x%x retired=%u\n",
+              host_read(0x60), host_read(0x64), host_read(0x70), host_read(0x74),
+              host_read(0xa0), host_read(0xa4), host_read(0xb0), host_read(0xb4),
+              host_read(0xbc), host_read(0xc0), host_read(0xb8));
+      fprintf(stderr, "dbgstore: addr=0x%x data=0x%x inst=0x%08x%08x\n",
+              host_read(0xc4), host_read(0xc8), host_read(0xd0), host_read(0xcc));
+      fprintf(stderr, "pc-hist (newest first):");
+      for (int i = 0; i < 8; i++) fprintf(stderr, " 0x%x", host_read(0xe0 + 4 * i));
+      fprintf(stderr, "\n");
+    } else {
+      fprintf(stderr, "script %d: unknown command '%s'\n", lineno, cmd.c_str());
+      return false;
+    }
+  }
+  return true;
+}
+
+static void save_image(const std::string &path) {
+  std::ofstream f(path, std::ios::binary);
+  f.write((const char *)mem.data(), (std::streamsize)mem.size());
+  std::cerr << "saved " << mem.size() << " byte device image -> " << path << "\n";
+}
+
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
     if (a == "--image") opt.image = next();
+    else if (a == "--script") opt.script = next();
+    else if (a == "--save") opt.save = next();
     else if (a == "--dump") opt.dump = next();
     else if (a == "--dump-addr") opt.dump_addr = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--dump-size") opt.dump_size = std::strtoull(next().c_str(), nullptr, 0);
@@ -222,26 +360,35 @@ int main(int argc, char **argv) {
     host_write(0x34, opt.fb_w);
     host_write(0x38, opt.fb_h);
   }
-  host_write(0x10, opt.code);
-  host_write(0x14, opt.cconst);
-  host_write(0x18, opt.grid);
-  host_write(0x1c, opt.block);
-  host_write(0x20, opt.entry);
-  host_write(0x24, 1);            // fence sequence
-  host_write(0x0c, 0x2);          // irq enable
-  host_write(0x0c, 0x3);          // start
-
-  uint64_t start = cycle_count;
   uint32_t status = 0;
-  while (cycle_count - start < opt.max_cycles) {
-    service_memory();
-    tick();
-    if ((cycle_count & 0x3ff) == 0) {
-      status = host_read(0x08);
-      if (status & 0x6) break;
+  uint64_t start = cycle_count;
+  if (!opt.script.empty()) {
+    bool ok = run_script(opt.script, opt.max_cycles);
+    status = host_read(0x08);
+    if (!ok) {
+      if (!opt.save.empty()) save_image(opt.save);
+      return 3;
     }
+  } else {
+    host_write(0x10, opt.code);
+    host_write(0x14, opt.cconst);
+    host_write(0x18, opt.grid);
+    host_write(0x1c, opt.block);
+    host_write(0x20, opt.entry);
+    host_write(0x24, 1);            // fence sequence
+    host_write(0x0c, 0x2);          // irq enable
+    host_write(0x0c, 0x3);          // start
+
+    while (cycle_count - start < opt.max_cycles) {
+      service_memory();
+      tick();
+      if ((cycle_count & 0x3ff) == 0) {
+        status = host_read(0x08);
+        if (status & 0x6) break;
+      }
+    }
+    status = host_read(0x08);
   }
-  status = host_read(0x08);
   uint32_t irq = host_read(0x2c);
   uint32_t fence = host_read(0x28);
   std::cerr << "cycles=" << (cycle_count - start + 2) << " status=0x" << std::hex << status
@@ -251,9 +398,21 @@ int main(int argc, char **argv) {
     std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)
               << " inst=0x" << host_read(0x6c) << host_read(0x68)
               << " active=0x" << host_read(0x70) << " flags=0x" << host_read(0x74)
-              << " sched0=0x" << host_read(0xa0) << " sched1=0x" << host_read(0xa4) << std::dec << "\n";
+              << " sched0=0x" << host_read(0xa0) << " sched1=0x" << host_read(0xa4)
+              << " r1=" << host_read(0xb0) << " r2=" << host_read(0xb4)
+              << " retired=" << host_read(0xb8) << " r8=0x" << host_read(0xbc)
+              << " r10=0x" << host_read(0xc0) << " stAddr=0x" << host_read(0xc4)
+              << " stData=0x" << host_read(0xc8) << " stInst=0x" << host_read(0xd0) << host_read(0xcc)
+              << std::dec << "\n";
+    std::cerr << "    pc-hist:";
+    for (int i = 0; i < 8; i++) std::cerr << " 0x" << std::hex << host_read(0xe0 + 4 * i);
+    std::cerr << std::dec << "\n    inst-hist:";
+    for (int i = 0; i < 8; i++)
+      std::cerr << " 0x" << std::hex << host_read(0x100 + 8 * i + 4) << host_read(0x100 + 8 * i);
+    std::cerr << std::dec << "\n";
   }
 
+  if (!opt.save.empty()) save_image(opt.save);
   if (!opt.dump.empty() && opt.dump_size) dump_region(opt.dump, opt.dump_addr, opt.dump_size);
   if (!opt.dump_fb.empty()) dump_ppm(opt.dump_fb, opt.fb_base, opt.fb_w, opt.fb_h);
 

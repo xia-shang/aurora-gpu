@@ -280,8 +280,10 @@ class L1I(c: AuroraConfig) extends Module {
   switch(state) {
     is(sIdle) {
       when(io.req.valid) {
+        val reqLine = io.req.bits.pc(offBits + idxBits - 1, offBits)
+        val reqTag = Cat(0.U((c.addrBits - 32).W), io.req.bits.pc(31, offBits + idxBits))
         reqReg := io.req.bits
-        when(valid(lineIdx) && tags(lineIdx) === tag) {
+        when(valid(reqLine) && tags(reqLine) === reqTag) {
           state := sHit
         }.otherwise {
           state := sMiss
@@ -318,7 +320,9 @@ class SharedMem(c: AuroraConfig) extends Module {
   val words = c.smemBytes / 4
   val mem = SyncReadMem(words, UInt(32.W))
   val pend = RegInit(false.B)
-  val rdata = Reg(UInt(32.W))
+  val raddr = Reg(UInt(log2Ceil(words).W))
+  val readIdx = Mux(pend, raddr, io.req.bits.addr >> 2)
+  val rdata = mem.read(readIdx)
 
   io.req.ready := !pend
   io.resp.valid := pend
@@ -326,11 +330,9 @@ class SharedMem(c: AuroraConfig) extends Module {
 
   when(io.req.fire) {
     pend := true.B
+    raddr := io.req.bits.addr >> 2
     when(io.req.bits.write) {
       mem.write(io.req.bits.addr >> 2, io.req.bits.data)
-      rdata := 0.U
-    }.otherwise {
-      rdata := mem.read(io.req.bits.addr >> 2)
     }
   }
   when(pend && io.resp.ready) { pend := false.B }

@@ -60,7 +60,8 @@ class FP32Add extends Module {
 
   val mag = sumRaw(28, 0)
   val isZeroRes = mag === 0.U
-  val msb = Mux(isZeroRes, 0.U, PriorityEncoder(Reverse(mag)))
+  val msbEnc = Mux(isZeroRes, 0.U, PriorityEncoder(Reverse(mag)))
+  val msb = 28.U - msbEnc
   val right0 = Mux(msb > 26.U, msb - 26.U, 0.U)
   val left0 = Mux(msb < 26.U, 26.U - msb, 0.U)
 
