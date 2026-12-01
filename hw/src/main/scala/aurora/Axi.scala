@@ -154,7 +154,13 @@ class Axi4LiteSlave extends Module {
   // Write-only start condition. Both channels have to be held in their
   // registers; new AW/W are accepted while a previous response is pending.
   when(wstate === wIdle && awValid && wValid) {
-    wstate := Mux(wStrb === "b1111".U, wWrite, wRead)
+    when(wStrb === "b1111".U) {
+      // Full-word write: no read-modify-write, use the write data directly.
+      merged := wData
+      wstate := wWrite
+    }.otherwise {
+      wstate := wRead
+    }
   }
 
   val wNeedsHost = wstate === wRead || wstate === wWrite
@@ -227,6 +233,9 @@ class Axi4Master(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
     val mem = Flipped(new AuroraMemPort(c))
     val axi = new Axi4MasterPort
+    val dbgState = Output(UInt(3.W))
+    val dbgAwDone = Output(Bool())
+    val dbgBeat = Output(UInt(3.W))
   })
 
   private val lineBytes = c.dataBits / 8
@@ -258,6 +267,10 @@ class Axi4Master(c: AuroraConfig) extends Module {
   // Read path: reassembled 512-bit line.
   val rBeats = Reg(Vec(beats, UInt(64.W)))
   val respData = Reg(UInt(c.dataBits.W))
+
+  io.dbgState := state
+  io.dbgAwDone := awDone
+  io.dbgBeat := beatIdx
 
   io.mem.req.ready := state === sIdle
 

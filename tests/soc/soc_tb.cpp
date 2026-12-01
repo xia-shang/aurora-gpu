@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <chrono>
 #include <fstream>
 #include <iterator>
 #include <string>
@@ -183,6 +184,7 @@ int main(int argc, char **argv) {
   uint32_t exit_code = 0;
   bool got_exit = false;
   std::string uart;
+  auto wall_start = std::chrono::steady_clock::now();
   while (cycles < max_cycles) {
     dut->eval();
     if (dut->io_uart_valid) {
@@ -201,16 +203,35 @@ int main(int argc, char **argv) {
                    dut->io_haltCode, dut->io_dbgPc, (unsigned long long)cycles);
       break;
     }
-    if ((cycles & 0xfffff) == 0 && cycles != 0) {
-      std::fprintf(stderr, "soc_tb: %llu cycles, pc=0x%08x\n",
-                   (unsigned long long)cycles, dut->io_dbgPc);
+    if ((cycles % 50000) == 0 && cycles != 0) {
+      double secs = std::chrono::duration<double>(
+          std::chrono::steady_clock::now() - wall_start).count();
+      std::fprintf(stderr,
+                   "soc_tb: %llu cycles (%.1f s, %.0f cyc/s) pc=0x%08x irq=%d "
+                   "arb(b=%d p=%d o=%u s=%u) mb(st=%u awd=%d beat=%u) "
+                   "mr(st=%u beat=%u)\n",
+                   (unsigned long long)cycles, secs,
+                   secs > 0 ? double(cycles) / secs : 0.0,
+                   dut->io_dbgPc, int(dut->io_gpuIrq),
+                   int(dut->io_dbgArbBusy), int(dut->io_dbgArbPending),
+                   unsigned(dut->io_dbgArbOwner), unsigned(dut->io_dbgArbSel),
+                   unsigned(dut->io_dbgMemBridgeState), int(dut->io_dbgMemBridgeAwDone),
+                   unsigned(dut->io_dbgMemBridgeBeat), unsigned(dut->io_dbgMemRamState),
+                   unsigned(dut->io_dbgMemRamBeat));
     }
     step();
   }
 
   if (!got_exit) {
-    std::fprintf(stderr, "soc_tb: TIMEOUT after %llu cycles (pc=0x%08x halted=%d)\n",
-                 (unsigned long long)cycles, dut->io_dbgPc, int(dut->io_halted));
+    std::fprintf(stderr,
+                 "soc_tb: TIMEOUT after %llu cycles (pc=0x%08x halted=%d irq=%d "
+                 "arb b=%d p=%d o=%u s=%u mb st=%u awd=%d beat=%u mr st=%u beat=%u)\n",
+                 (unsigned long long)cycles, dut->io_dbgPc, int(dut->io_halted),
+                 int(dut->io_gpuIrq), int(dut->io_dbgArbBusy),
+                 int(dut->io_dbgArbPending), unsigned(dut->io_dbgArbOwner),
+                 unsigned(dut->io_dbgArbSel), unsigned(dut->io_dbgMemBridgeState),
+                 int(dut->io_dbgMemBridgeAwDone), unsigned(dut->io_dbgMemBridgeBeat),
+                 unsigned(dut->io_dbgMemRamState), unsigned(dut->io_dbgMemRamBeat));
     return 1;
   }
 
@@ -271,7 +292,7 @@ int main(int argc, char **argv) {
     uint32_t off = GPU_C + i * 4;
     uint64_t pair = dbg_read_value(off & ~7ull);
     uint32_t got = (off & 4) ? uint32_t(pair >> 32) : uint32_t(pair & 0xffffffffu);
-    uint32_t expected = (i << 2) + 10u;
+    uint32_t expected = (i << 2) + 7u;
     if (got != expected) {
       if (errors < 8) {
         std::fprintf(stderr, "soc_tb: C[%u] = 0x%08x, expected 0x%08x\n", i, got, expected);

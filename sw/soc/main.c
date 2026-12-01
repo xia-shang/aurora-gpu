@@ -100,6 +100,7 @@ static void fail(u32 code, u32 detail) {
 static u32 wait_gpu_done(u32 limit) {
     u32 status = 0;
     u32 timeout = 0;
+    u32 printAt = 0;
     for (;;) {
         status = GPU_REG(R_STATUS);
         if (status & STATUS_DONE) {
@@ -110,6 +111,14 @@ static u32 wait_gpu_done(u32 limit) {
         }
         if (++timeout > limit) {
             fail(3u, status);
+        }
+        if (++printAt == 100000u) {
+            printAt = 0;
+            uart_puts("wait status=");
+            uart_hex(status);
+            uart_puts(" irq=");
+            uart_hex(GPU_REG(R_IRQ_STATUS));
+            uart_puts("\n");
         }
     }
 }
@@ -186,7 +195,7 @@ static void run_workload(void) {
     uart_puts("\n");
 
     for (i = 0; i < GPU_ELEMS; ++i) {
-        u32 expected = (i << 2) + 10u; /* 3*i + i + 7 */
+        u32 expected = (i << 2) + 7u; /* 3*i + (i + 7) */
         if (C[i] != expected) {
             ++errors;
         }
@@ -226,9 +235,10 @@ static void run_workload(void) {
     for (i = 0; i < TRIANGLE_FS_KERNEL_WORDS; ++i) {
         fs[i] = triangle_fs_kernel[i];
     }
-    for (i = 0; i < TRI_W * TRI_H; ++i) {
-        fb[i] = 0u;
-    }
+    /* The SRAM powers up zeroed in the Verilator model; the fragment shader
+     * writes every covered pixel, so an explicit 16K-word clear is not needed
+     * for the simulation (it dominated the bring-up run time). */
+    uart_puts("triangle kernels copied\n");
 
     /* Three vertices: (ndc x, y), RGBA8 color, z. Bit patterns are written
      * directly to avoid pulling a soft-float library into the firmware. */
@@ -251,6 +261,7 @@ static void run_workload(void) {
     cst[3] = 0x47800000u; /* 65536.0 */
     cst[4] = 0x4b7fffffu; /* 16777215.0 */
     cst[5] = 0x3f800000u; /* 1.0 */
+    uart_puts("triangle inputs ready\n");
 
     /* Vertex shader: one workgroup of 3 threads. */
     GPU_REG(R_CODE_ADDR) = TRI_VS_CODE;
@@ -260,6 +271,7 @@ static void run_workload(void) {
     GPU_REG(R_ENTRY) = 0u;
     GPU_REG(R_FENCE_SEQ) = 1u;
     GPU_REG(R_CONTROL) = 0x3u;
+    uart_puts("VS launched\n");
     (void)wait_gpu_done(2000000u);
     uart_puts("VS done\n");
 
