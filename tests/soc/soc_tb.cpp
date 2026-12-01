@@ -122,6 +122,7 @@ int main(int argc, char **argv) {
   bool firmware_set = false;
   bool triangle = false;
   bool triangle32 = false;
+  bool ring = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -135,15 +136,23 @@ int main(int argc, char **argv) {
     } else if (a == "--triangle32") {
       triangle = true;
       triangle32 = true;
+    } else if (a == "--ring") {
+      ring = true;
     }
   }
   if (triangle32) {
     tri_w = 32u;
     tri_h = 32u;
   }
-  if (triangle && !firmware_set) {
-    firmware = triangle32 ? "build/soc/soc_triangle32.bin"
-                          : "build/soc/soc_triangle.bin";
+  if (!firmware_set) {
+    if (triangle) {
+      firmware = triangle32
+          ? (ring ? "build/soc/soc_ring_triangle32.bin"
+                  : "build/soc/soc_triangle32.bin")
+          : "build/soc/soc_triangle.bin";
+    } else if (ring) {
+      firmware = "build/soc/soc_ring.bin";
+    }
   }
 
   std::vector<uint8_t> image;

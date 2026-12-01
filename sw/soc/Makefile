@@ -32,6 +32,10 @@ TRI_ELF := $(BUILD)/soc_triangle.elf
 TRI_BIN := $(BUILD)/soc_triangle.bin
 TRI32_ELF := $(BUILD)/soc_triangle32.elf
 TRI32_BIN := $(BUILD)/soc_triangle32.bin
+RING_ELF := $(BUILD)/soc_ring.elf
+RING_BIN := $(BUILD)/soc_ring.bin
+RING_TRI32_ELF := $(BUILD)/soc_ring_triangle32.elf
+RING_TRI32_BIN := $(BUILD)/soc_ring_triangle32.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -40,7 +44,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 
 .PHONY: all clean check-toolchain
 
-all: $(BIN) $(TRI_BIN) $(TRI32_BIN)
+all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_TRI32_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -86,6 +90,13 @@ $(TRI_ELF): start.S main.c link.ld $(VS_HDR) $(FS_HDR) check-toolchain | $(BUILD
 $(TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_TRIANGLE -DSOC_TRIANGLE_SMALL -T link.ld -o $@ start.S main.c
 
+$(RING_ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_CP_RING -T link.ld -o $@ start.S main.c
+
+$(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_TRIANGLE -DSOC_TRIANGLE_SMALL -DSOC_CP_RING \
+	    -T link.ld -o $@ start.S main.c
+
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_firmware.lst
@@ -99,6 +110,16 @@ $(TRI_BIN): $(TRI_ELF)
 $(TRI32_BIN): $(TRI32_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_triangle32.lst
+	@ls -l $@
+
+$(RING_BIN): $(RING_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_ring.lst
+	@ls -l $@
+
+$(RING_TRI32_BIN): $(RING_TRI32_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_ring_triangle32.lst
 	@ls -l $@
 
 clean:

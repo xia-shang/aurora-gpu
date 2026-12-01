@@ -80,6 +80,24 @@ typedef volatile u32 vu32;
 #define R_ROP_PASSED 0x0174u
 #define R_ROP_FAULT 0x0178u
 
+/* Command-processor window (docs/cp-abi.md 9.3). */
+#define R_CP_ENABLE 0x0180u
+#define R_CP_RING_BASE 0x0184u
+#define R_CP_RING_SIZE 0x0188u
+#define R_CP_RING_TAIL 0x018cu
+#define R_CP_RING_HEAD 0x0190u
+#define R_CP_FENCE_SEQ_LO 0x0194u
+#define R_CP_FENCE_SEQ_HI 0x0198u
+#define R_CP_FENCE_ACK_LO 0x019cu
+#define R_CP_FENCE_ACK_HI 0x01a0u
+#define R_CP_IRQ_STATUS 0x01a4u
+#define R_CP_IRQ_MASK 0x01a8u
+#define R_CP_IRQ_CLEAR 0x01acu
+#define R_CP_STATUS 0x01b0u
+#define R_CP_FAULT 0x01b4u
+#define R_CP_CLEAR_FAULT 0x01b8u
+#define R_CP_ROP_PASSED 0x01bcu
+
 #define STATUS_DONE (1u << 1)
 #define STATUS_FAULT (1u << 2)
 
@@ -124,7 +142,76 @@ static void fail(u32 code, u32 detail) {
     sim_exit(0xBAD00000u | ((code & 0xfffu) << 8) | (detail & 0xffu));
 }
 
-#ifdef SOC_TRIANGLE
+#ifdef SOC_CP_RING
+/* ---------------------------------------------------------- command ring */
+#define CP_RING_BASE 0x00030000u
+#define CP_RING_SIZE 0x100u
+#define CP_DESC 0x00030100u
+#define CP_FENCE 0x31u
+
+/* Write one 16-byte ring header. `off` is the byte offset within the ring. */
+static void cp_ring_cmd(u32 off, u32 opcode, u32 flags, u32 size, u32 lo,
+                        u32 hi) {
+    vu32 *p = (vu32 *)(CP_RING_BASE + off);
+    p[0] = opcode;
+    p[1] = flags | (size << 16);
+    p[2] = lo;
+    p[3] = hi;
+}
+
+/* Program the CP and leave it enabled with the ring empty (head == tail). */
+static void cp_start(u32 seq) {
+    GPU_REG(R_CP_ENABLE) = 0u;
+    GPU_REG(R_CP_RING_BASE) = CP_RING_BASE;
+    GPU_REG(R_CP_RING_SIZE) = CP_RING_SIZE;
+    GPU_REG(R_CP_FENCE_SEQ_LO) = seq;
+    GPU_REG(R_CP_FENCE_SEQ_HI) = 0u;
+    GPU_REG(R_CP_IRQ_MASK) = 7u;
+    GPU_REG(R_CP_IRQ_CLEAR) = 1u;
+    GPU_REG(R_CP_CLEAR_FAULT) = 1u;
+    GPU_REG(R_CP_ENABLE) = 1u;
+}
+
+/* Wait for the DRAW/DISPATCH fence, then check the IRQ and head writeback. */
+static void cp_wait_fence(u32 seq, u32 tail, u32 limit) {
+    u32 i;
+    u32 st = 0u;
+
+    for (i = 0;; ++i) {
+        if (GPU_REG(R_CP_FAULT) != 0u) {
+            fail(0x20u, GPU_REG(R_CP_FAULT));
+        }
+        st = GPU_REG(R_CP_IRQ_STATUS);
+        if ((st & 0x2u) != 0u) {
+            fail(0x21u, st);
+        }
+        /* Wait for both the fence and the head writeback: DISPATCH with
+         * fence-after acknowledges the fence one command early, so the fence
+         * alone does not prove later ring entries have retired. */
+        if (GPU_REG(R_CP_FENCE_ACK_LO) >= seq &&
+            GPU_REG(R_CP_RING_HEAD) == tail) {
+            break;
+        }
+        if (i > limit) {
+            fail(0x22u, GPU_REG(R_CP_STATUS));
+        }
+    }
+    /* Re-read: the break above can happen a few cycles after the fence IRQ is
+     * raised, so the status sampled at the top of that iteration may be stale. */
+    st = GPU_REG(R_CP_IRQ_STATUS);
+    if ((st & 0x4u) == 0u) {
+        fail(0x23u, st);
+    }
+    if (GPU_REG(R_CP_RING_HEAD) != tail) {
+        fail(0x24u, GPU_REG(R_CP_RING_HEAD));
+    }
+    uart_puts("CP ring drained, irq_status=");
+    uart_hex(st);
+    uart_puts("\n");
+}
+#endif /* SOC_CP_RING */
+
+#if defined(SOC_TRIANGLE) && !defined(SOC_CP_RING)
 static u32 wait_gpu_done(u32 limit) {
     u32 status = 0;
     u32 timeout = 0;
@@ -159,7 +246,82 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_C 0x00011000u
 #define GPU_ELEMS 32u
 
+#ifdef SOC_CP_RING
+#define CP_TS 0x00030140u
+
+static void cp_dispatch_desc(u32 addr, u32 code, u32 cst, u32 grid,
+                             u32 block) {
+    vu32 *d = (vu32 *)addr;
+    d[0] = code;
+    d[1] = 0u; /* code_addr high */
+    d[2] = 0x100u; /* code_size (informational) */
+    d[3] = 0u; /* entry_pc */
+    d[4] = cst;
+    d[5] = 0u; /* const_addr high */
+    d[6] = 0u; /* const_size */
+    d[7] = 0u; /* smem_bytes */
+    d[8] = grid;
+    d[9] = 1u;
+    d[10] = 1u;
+    d[11] = block;
+    d[12] = 1u;
+    d[13] = 1u;
+    d[14] = 32u; /* num_gprs */
+    d[15] = 0u; /* flags */
+}
+
+/* Same vecadd workload as the MMIO path, submitted through the command ring:
+ * DISPATCH (fence+IRQ) -> TIMESTAMP -> FENCE. */
+static void run_vecadd_ring(void) {
+    vu32 *A = (vu32 *)GPU_A;
+    vu32 *B = (vu32 *)GPU_B;
+    vu32 *C = (vu32 *)GPU_C;
+    vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+    u32 errors = 0;
+    u32 i;
+
+    for (i = 0; i < VECADD_KERNEL_WORDS; ++i) {
+        code[i] = vecadd_kernel[i];
+    }
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        A[i] = (i << 1) + i; /* 3*i */
+        B[i] = i + 7u;
+        C[i] = 0xdeadbeefu;
+    }
+    *(vu32 *)CP_TS = 0u;
+    *((vu32 *)CP_TS + 1) = 0u;
+    uart_puts("ring: kernel copied, buffers filled\n");
+
+    cp_dispatch_desc(CP_DESC, GPU_KERNEL_CODE, 0u, 1u, 32u);
+    cp_ring_cmd(0x00u, 1u, 3u, 64u, CP_DESC, 0u); /* DISPATCH, fence+irq */
+    cp_ring_cmd(0x10u, 7u, 0u, 0u, CP_TS, 0u);    /* TIMESTAMP */
+    cp_ring_cmd(0x20u, 5u, 0u, 0u, CP_FENCE, 0u); /* FENCE */
+
+    cp_start(CP_FENCE);
+    GPU_REG(R_CP_RING_TAIL) = 0x30u;
+    uart_puts("ring: doorbell rung\n");
+    cp_wait_fence(CP_FENCE, 0x30u, 4000000u);
+
+    if (*(vu32 *)CP_TS == 0u && *((vu32 *)CP_TS + 1) == 0u) {
+        fail(0x25u, 0u);
+    }
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        u32 expected = (i << 2) + 7u; /* 3*i + (i + 7) */
+        if (C[i] != expected) {
+            ++errors;
+        }
+    }
+    if (errors != 0u) {
+        fail(4u, errors);
+    }
+    uart_puts("VECADD OK (ring)\n");
+}
+#endif /* SOC_CP_RING */
+
 static void run_workload(void) {
+#ifdef SOC_CP_RING
+    run_vecadd_ring();
+#else
     vu32 *A = (vu32 *)GPU_A;
     vu32 *B = (vu32 *)GPU_B;
     vu32 *C = (vu32 *)GPU_C;
@@ -232,6 +394,7 @@ static void run_workload(void) {
         fail(4u, errors);
     }
     uart_puts("VECADD OK\n");
+#endif
 }
 #else
 /* ---------------------------------------------------------------- triangle */
@@ -244,7 +407,120 @@ static void run_workload(void) {
 #define TRI_VS_CODE 0x00040000u
 #define TRI_FS_CODE 0x00040800u
 
+#ifdef SOC_CP_RING
+/* The whole VS -> raster -> FS -> ROP pipeline as one DRAW command. The ROP
+ * configuration is carried in the DRAW descriptor `flags` word (offset
+ * 0x6c): bit0 depth_enable, bit1 depth_write, bits3:2 depth_func,
+ * bits5:4 blend_mode, bits9:6 write_mask. This demo is opaque with depth
+ * disabled, so only write_mask = 0xF is set. fb_base/depth_base are the
+ * color/depth targets. */
+static void run_triangle_ring(void) {
+    vu32 *vin = (vu32 *)TRI_VERTEX_IN;
+    vu32 *cst = (vu32 *)TRI_CONST;
+    vu32 *fb = (vu32 *)TRI_FB;
+    vu32 *vs = (vu32 *)TRI_VS_CODE;
+    vu32 *fs = (vu32 *)TRI_FS_CODE;
+    vu32 *d = (vu32 *)CP_DESC;
+    u32 i;
+    u32 count;
+    u32 passed;
+
+    for (i = 0; i < TRIANGLE_VS_KERNEL_WORDS; ++i) {
+        vs[i] = triangle_vs_kernel[i];
+    }
+    for (i = 0; i < TRI_FS_KERNEL_WORDS; ++i) {
+        fs[i] = TRI_FS_KERNEL[i];
+    }
+
+    vin[0] = 0xbf59999au; /* -0.85 */
+    vin[1] = 0xbf59999au;
+    vin[2] = 0x000000ffu; /* blue */
+    vin[3] = 0x00000000u;
+    vin[4] = 0x3f59999au; /* 0.85 */
+    vin[5] = 0xbf59999au;
+    vin[6] = 0x0000ff00u; /* green */
+    vin[7] = 0x00000000u;
+    vin[8] = 0x00000000u;
+    vin[9] = 0x3f59999au;
+    vin[10] = 0x00ff0000u; /* red */
+    vin[11] = 0x00000000u;
+
+    cst[0] = 0x3f000000u; /* 0.5 */
+    cst[1] = 0xbf000000u; /* -0.5 */
+#ifdef SOC_TRIANGLE_SMALL
+    cst[2] = 0x42000000u; /* 32.0 viewport scale */
+#else
+    cst[2] = 0x43000000u; /* 128.0 */
+#endif
+    cst[3] = 0x47800000u; /* 65536.0 */
+    cst[4] = 0x4b7fffffu; /* 16777215.0 */
+    cst[5] = 0x3f800000u; /* 1.0 */
+
+    /* DRAW descriptor (128 bytes). */
+    d[0] = TRI_VS_CODE;
+    d[1] = 0u; /* vs_code_addr high */
+    d[2] = TRI_CONST;
+    d[3] = 0u; /* vs_const_addr high */
+    d[4] = 1u; /* vs_grid x */
+    d[5] = 1u;
+    d[6] = 1u;
+    d[7] = 3u; /* vs_block x: three vertices */
+    d[8] = 1u;
+    d[9] = 1u;
+    d[10] = 3u; /* vertex_count */
+    d[11] = 1u; /* tri_count */
+    d[12] = TRI_VERTEX_OUT;
+    d[13] = 0u;
+    d[14] = TRI_FRAG;
+    d[15] = 0u;
+    d[16] = TRI_FB; /* fb_base -> ROP colorBase */
+    d[17] = 0u;
+    d[18] = 0u; /* depth_base (unused, depth disabled) */
+    d[19] = 0u;
+    d[20] = TRI_COUNT;
+    d[21] = 0u;
+    d[22] = TRI_FS_CODE;
+    d[23] = 0u;
+    d[24] = 0u; /* fs_const_addr */
+    d[25] = 0u;
+    d[26] = 0u;                   /* fs_entry_pc */
+    d[27] = 0xFu << 6;            /* ROP: write mask 0xF, no depth/blend */
+    d[28] = TRI_W;                /* viewport width */
+    d[29] = TRI_H;                /* viewport height */
+    d[30] = 0u;                   /* reserved */
+    d[31] = 0u;
+
+    cp_ring_cmd(0x00u, 2u, 3u, 128u, CP_DESC, 0u); /* DRAW */
+    cp_start(CP_FENCE);
+    GPU_REG(R_CP_RING_TAIL) = 0x10u;
+    uart_puts("ring: DRAW doorbell rung\n");
+    cp_wait_fence(CP_FENCE, 0x10u, 20000000u);
+
+    count = *(vu32 *)TRI_COUNT;
+    uart_puts("ring: raster fragments=");
+    uart_hex(count);
+    uart_puts("\n");
+    if (count == 0u) {
+        fail(0x30u, 0u);
+    }
+    passed = GPU_REG(R_CP_ROP_PASSED);
+    uart_puts("ring: ROP passed=");
+    uart_hex(passed);
+    uart_puts("\n");
+    if (passed != count) {
+        fail(0x31u, passed);
+    }
+    if (fb[(TRI_H / 2u) * TRI_W + TRI_W / 2u] == 0u) {
+        fail(0x32u, 0u);
+    }
+    uart_puts("TRIANGLE OK (ring)\n");
+}
+#endif /* SOC_CP_RING */
+
 static void run_workload(void) {
+#ifdef SOC_CP_RING
+    run_triangle_ring();
+#else
     vu32 *vin = (vu32 *)TRI_VERTEX_IN;
     vu32 *cst = (vu32 *)TRI_CONST;
     vu32 *fb = (vu32 *)TRI_FB;
@@ -389,6 +665,7 @@ static void run_workload(void) {
         fail(9u, 0u);
     }
     uart_puts("TRIANGLE OK\n");
+#endif
 }
 #endif
 

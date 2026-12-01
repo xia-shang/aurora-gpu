@@ -3,6 +3,9 @@
 #
 #   tests/soc/run_soc.sh             # vecadd firmware
 #   tests/soc/run_soc.sh --triangle  # triangle firmware + PNG
+#   tests/soc/run_soc.sh --triangle32
+#   tests/soc/run_soc.sh --ring      # vecadd submitted through the command ring
+#   tests/soc/run_soc.sh --ring --triangle32  # DRAW through the command ring
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
