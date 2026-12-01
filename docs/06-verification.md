@@ -1,10 +1,11 @@
 # Aurora GPU — Verification
 Status: the Python suite is green (97 tests); the Verilator harness runs
 compute kernels and the full triangle pipeline; the Vulkan compute ICD passes
-8/8 CTest cases through the system loader; `libaurora` passes 212 mock checks
-plus a simulator vecadd integration. RTL module-level testbenches are still
-thin (the rasterizer has a reference-model test suite and a scratch Verilator
-bench), and there is no coverage or CI configuration yet.
+13/13 CTest cases through the system loader, including `vecadd`/`saxpy` compute
+dispatches on the Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora`
+passes 212 mock checks plus a simulator vecadd integration. RTL module-level
+testbenches are still thin (the rasterizer has a reference-model test suite and
+a scratch Verilator bench), and there is no coverage or CI configuration yet.
 
 ## 1. Status
 | Layer | Current | Target |
@@ -14,7 +15,7 @@ bench), and there is no coverage or CI configuration yet.
 | Module testbenches | Rasterizer reference model + scratch Verilator bench | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + PCIe backend |
-| Vulkan tests | 8/8 CTest (compiler, ICD lifetime, loader, vecadd, saxpy) | CTS subset |
+| Vulkan tests | 13/13 CTest (compiler, ICD lifetime, loader, graphics, vecadd/saxpy on RefBackend and RTL) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -116,7 +117,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | saxpy loop (32 iterations) | `aurora_sim --image build/saxpy.img --grid 1 --block 1` | 6142 cycles, y=3.0..80.5 |
 | shared reduction + barrier | `aurora_sim --image build/shared_reduce.img --grid 1 --block 32` | 496 at 0x2000 |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
-| Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 8/8 pass through `libvulkan.so.1` |
+| Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 13/13 pass through `libvulkan.so.1`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and skip without `aurora_sim` |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,

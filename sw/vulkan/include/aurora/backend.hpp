@@ -2,8 +2,8 @@
 //
 // The Vulkan ICD owns a `Memory` (the device address space) and one
 // `AuroraBackend`.  `RefBackend` interprets AISA instructions on the host;
-// a future `SimBackend` can shell out to the Verilator model without changing
-// the ICD.
+// `SimBackend` maps the same device memory into the Verilator RTL model's
+// flat 256 MiB image and shells out to `aurora_sim` for each dispatch.
 #pragma once
 
 #include <cstddef>
@@ -42,6 +42,16 @@ public:
     size_t allocation_size(uint64_t base) const;
     size_t live_allocations() const { return regions_.size(); }
     size_t live_bytes() const { return live_bytes_; }
+
+    // Snapshot of the live allocations, sorted by device address.  Used by
+    // backends that must mirror device memory into another address space (the
+    // simulator image).  The host bytes behind a region are reachable with
+    // host_pointer(base, size, ...).
+    struct RegionInfo {
+        uint64_t base = 0;
+        size_t size = 0;
+    };
+    std::vector<RegionInfo> regions() const;
 
 private:
     struct Region {
@@ -134,7 +144,8 @@ struct Fault {
 
 struct DispatchResult {
     bool ok = true;
-    uint64_t instructions = 0;
+    uint64_t instructions = 0;  // RefBackend: instructions retired
+    uint64_t cycles = 0;        // SimBackend: RTL cycles for the GridLaunch
     uint32_t workgroups = 0;
     Fault fault;
 
@@ -145,6 +156,12 @@ struct DispatchResult {
 struct AuroraBackend {
     virtual ~AuroraBackend() = default;
     virtual const char* name() const = 0;
+    // True when the backend executes on the Verilator/RTL model, whose AISA
+    // subset has no 64-bit ALU ops: the compiler must then emit 32-bit
+    // address arithmetic (all simulator image addresses fit in 32 bits).
+    virtual bool requires_narrow_addresses() const { return false; }
+    // The RTL build has no rasterizer/ROP, so only compute is dispatchable.
+    virtual bool supports_graphics() const { return true; }
     // Executes all workgroups synchronously.  On failure the fault describes
     // the first illegal access/instruction; partial memory mutations are not
     // rolled back (matching a real device).
@@ -152,5 +169,9 @@ struct AuroraBackend {
 };
 
 std::unique_ptr<AuroraBackend> make_ref_backend();
+// Resolves `AURORA_SIM`, then `${PWD}/build/obj_dir/aurora_sim`, then the
+// configure-time default, and returns a simulator backend.  On failure returns
+// nullptr and sets *error to a message that names every path that was tried.
+std::unique_ptr<AuroraBackend> make_sim_backend(std::string* error);
 
 }  // namespace aurora

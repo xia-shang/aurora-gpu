@@ -1530,9 +1530,17 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     b_.emit(aisa::make_ldc(ADDR_PAIR, static_cast<int32_t>(slot)));
     b_.emit(aisa::make_ldc(ADDR_PAIR + 1, static_cast<int32_t>(slot + 4)));
     if (offset_reg >= 0) {
-        emit_const_into(CONST_SCRATCH, 1);
-        b_.emit(aisa::make_imad_wide(ADDR_PAIR, offset_reg, CONST_SCRATCH,
-                                     ADDR_PAIR));
+        if (opts_.narrow_addresses) {
+            // RTL backend: the simulator maps every allocation below 2^32, so
+            // a 32-bit add into the address low word cannot carry.  The RTL
+            // AISA subset has no IMAD.WIDE.
+            b_.emit(aisa::make_alu(aisa::alu::IADD, ADDR_PAIR, offset_reg,
+                                   ADDR_PAIR));
+        } else {
+            emit_const_into(CONST_SCRATCH, 1);
+            b_.emit(aisa::make_imad_wide(ADDR_PAIR, offset_reg, CONST_SCRATCH,
+                                         ADDR_PAIR));
+        }
     }
     const int64_t off = offset_reg >= 0 ? 0 : p.const_offset;
     if (off > ((1 << 17) - 1) || off < -(1 << 17))
@@ -1631,9 +1639,17 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
     b_.emit(aisa::make_ldc(ADDR_PAIR, static_cast<int32_t>(slot)));
     b_.emit(aisa::make_ldc(ADDR_PAIR + 1, static_cast<int32_t>(slot + 4)));
     if (offset_reg >= 0) {
-        emit_const_into(CONST_SCRATCH, 1);
-        b_.emit(aisa::make_imad_wide(ADDR_PAIR, offset_reg, CONST_SCRATCH,
-                                     ADDR_PAIR));
+        if (opts_.narrow_addresses) {
+            // RTL backend: the simulator maps every allocation below 2^32, so
+            // a 32-bit add into the address low word cannot carry.  The RTL
+            // AISA subset has no IMAD.WIDE.
+            b_.emit(aisa::make_alu(aisa::alu::IADD, ADDR_PAIR, offset_reg,
+                                   ADDR_PAIR));
+        } else {
+            emit_const_into(CONST_SCRATCH, 1);
+            b_.emit(aisa::make_imad_wide(ADDR_PAIR, offset_reg, CONST_SCRATCH,
+                                         ADDR_PAIR));
+        }
     }
     if (bytes == 4) {
         b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[0],

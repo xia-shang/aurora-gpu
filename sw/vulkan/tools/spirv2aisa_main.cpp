@@ -4,7 +4,7 @@
 //   spirv2aisa shader.spv -o shader.aisa [--listing shader.lst]
 //               [--meta shader.json] [--const shader.const]
 //               [--binding SET:BINDING:OFFSET ...]
-//               [--reject-divergent-branches]
+//               [--reject-divergent-branches] [--narrow-addresses]
 //
 // The binary output is AISA words, little-endian, 8 bytes each.  The constant
 // bank image is a zero-filled 64 KiB block; it is only useful for offline
@@ -35,6 +35,8 @@ void usage() {
         "                          slot offset (repeatable)\n"
         "  --reject-divergent-branches  fail if a branch condition is derived\n"
         "                          from per-thread values\n"
+        "  --narrow-addresses      emit 32-bit (IADD) address arithmetic for\n"
+        "                          the RTL simulator backend (no IMAD.WIDE)\n"
         "  --quiet                 suppress warnings\n");
 }
 
@@ -123,6 +125,8 @@ int main(int argc, char** argv) {
             opts.binding_offsets[{s, b}] = off;
         } else if (a == "--reject-divergent-branches") {
             opts.reject_non_uniform_branches = true;
+        } else if (a == "--narrow-addresses") {
+            opts.narrow_addresses = true;
         } else if (a == "--quiet") {
             quiet = true;
         } else if (a == "-h" || a == "--help") {

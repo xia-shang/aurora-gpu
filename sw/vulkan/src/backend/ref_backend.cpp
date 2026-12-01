@@ -256,6 +256,14 @@ size_t Memory::allocation_size(uint64_t base) const {
     return it == regions_.end() ? 0 : it->second.size;
 }
 
+std::vector<Memory::RegionInfo> Memory::regions() const {
+    // regions_ is keyed by base address, so iteration is already sorted.
+    std::vector<RegionInfo> out;
+    out.reserve(regions_.size());
+    for (const auto& kv : regions_) out.push_back({kv.first, kv.second.size});
+    return out;
+}
+
 // ---------------------------------------------------------------------------
 // Dispatch plumbing
 // ---------------------------------------------------------------------------

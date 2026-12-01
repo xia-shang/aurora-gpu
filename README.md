@@ -121,7 +121,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | MMU, TLB, atomics, coalescer | Planned |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
 | `libaurora` user-space driver | Implemented (simulator backend) |
-| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 10/10 tests; software rasterizer backend, no RTL path, no conformance |
+| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 13/13 tests; compute runs on the Verilator RTL model too, graphics host rasterizer only, no conformance |
 | AI kernels + MMA | INT8/FP32 kernels; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel; MMA is gated out of the Verilator bring-up configs |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd and 32×32 VS→raster→FS→ROP triangle pass in Verilator, both MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle (legacy MMIO and CP ring); PCIe/DRM intentionally deferred |
@@ -134,6 +134,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Memory model](docs/03-memory-model.md)
 - [Driver API](docs/04-driver-api.md)
 - [Vulkan 1.3 subset](docs/05-vulkan.md)
+- [Vulkan on the RTL simulator](docs/vulkan-rtl-backend.md)
 - [Verification](docs/06-verification.md)
 - [Roadmap](docs/07-roadmap.md)
 - [Build and run](docs/08-build.md)

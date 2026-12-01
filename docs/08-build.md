@@ -89,7 +89,26 @@ The emulator prints `ok: ...` plus a hex/ASCII dump; `--out` writes the full
 and `FENCE_ACK`, returns 0 only when `STATUS.done` is set, and writes a PPM
 with `--dump-fb file.ppm --fb-base ... --fb-width ... --fb-height ...`.
 
-## 4. Clean and troubleshoot
+## 4. Vulkan compute on the RTL
+The ICD can run its compute dispatches on the simulator built above:
+
+```sh
+sw/vulkan/scripts/fetch-vulkan.sh                  # Vulkan headers + glslang
+cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
+cmake --build build/vulkan -j"$(nproc)"
+ctest --test-dir build/vulkan --output-on-failure  # 13 tests; the 3 *_sim
+                                                   # tests skip without aurora_sim
+
+AURORA_VK_BACKEND=sim AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
+```
+
+`aurora-sim: kernel 'main': … cycles=N` reports the RTL cycle count.  The
+memory mapping, RTL limits and performance figures are in
+[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
+
+## 5. Clean and troubleshoot
 ```sh
 rm -rf build hw/build hw/target hw/project/target
 source scripts/env.sh

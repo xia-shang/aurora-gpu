@@ -37,6 +37,11 @@ struct CompileOptions {
     // stages have no OpExecutionMode LocalSize; the ICD launches them as
     // 1-D blocks of this many invocations.
     uint32_t graphics_block = 64;
+    // Emit 32-bit (IADD) instead of 64-bit (IMAD.WIDE) storage-buffer address
+    // arithmetic.  Required by the Verilator/RTL simulator backend, whose AISA
+    // subset has no 64-bit ALU ops; the simulator relocates all device memory
+    // below 2^32 so the narrow add cannot carry.
+    bool narrow_addresses = false;
 };
 
 // Graphics-stage metadata.  The staging layout is canonical:

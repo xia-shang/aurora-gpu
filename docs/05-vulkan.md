@@ -3,10 +3,17 @@ Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend and a software rasterizer for the
 fixed-function graphics stages. It is tested through the system Vulkan loader
-(10/10 CTest cases, vecadd + saxpy + triangle demos). The graphics subset is a
+(13/13 CTest cases, vecadd + saxpy + triangle demos, plus compute on the
+Verilator RTL model when `aurora_sim` is available). The graphics subset is a
 single linear RGBA8 colour attachment, triangle list, replace blend, no depth;
 samplers, storage images, blending, multisampling and conformance remain M4+.
 Unsupported work fails at creation time; silent fallbacks are bugs.
+
+`AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
+(`build/obj_dir/aurora_sim`) through the same ICD instead of the host
+`RefBackend`; graphics remains host-only.  The memory mapping, RTL instruction
+limits and measured cycle counts are in
+[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
 
 ## 1. Status
 | Area | Current | Target |

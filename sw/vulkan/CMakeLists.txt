@@ -84,10 +84,31 @@ add_library(aurora_compiler STATIC src/compiler/spirv2aisa.cpp)
 target_link_libraries(aurora_compiler PUBLIC aurora_aisa)
 target_include_directories(aurora_compiler PUBLIC include)
 
+option(AURORA_VK_SIM_BACKEND
+  "Build the Verilator/RTL simulator backend (AURORA_VK_BACKEND=sim)" ON)
+
 add_library(aurora_backend STATIC src/backend/ref_backend.cpp
-  src/backend/rasterizer.cpp)
+  src/backend/rasterizer.cpp src/backend/sim_backend.cpp)
 target_link_libraries(aurora_backend PUBLIC aurora_aisa)
 target_include_directories(aurora_backend PUBLIC include)
+if(AURORA_VK_SIM_BACKEND)
+  target_compile_definitions(aurora_backend PRIVATE AURORA_VK_SIM_BACKEND=1)
+  # Fallback location when AURORA_SIM is unset and the process cwd has no
+  # build/obj_dir; the primary runtime lookup is documented in
+  # docs/vulkan-rtl-backend.md.
+  target_compile_definitions(aurora_backend PRIVATE
+    AURORA_SIM_DEFAULT_PATH="${AURORA_ROOT}/build/obj_dir/aurora_sim")
+else()
+  target_compile_definitions(aurora_backend PRIVATE AURORA_VK_SIM_BACKEND=0)
+endif()
+
+# Convenience target: build the Verilator model in the repository root.  It is
+# never part of `all`; it needs sbt/verilator from .tools (scripts/env.sh).
+add_custom_target(aurora_sim_rtl
+  COMMAND "${AURORA_ROOT}/scripts/build_sim.sh"
+  WORKING_DIRECTORY "${AURORA_ROOT}"
+  COMMENT "Building the Aurora Verilator simulator (sbt + verilator)"
+  USES_TERMINAL)
 
 # ----- ICD shared library ---------------------------------------------------
 add_library(vulkan_aurora SHARED src/icd/icd.cpp)
@@ -248,3 +269,41 @@ add_test(NAME demo_triangle COMMAND aurora_vk_triangle
          "${CMAKE_CURRENT_BINARY_DIR}/triangle.png")
 set_tests_properties(demo_triangle PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+# ----- RTL simulator (Verilator) compute tests ------------------------------
+# These run the same demos through the loader with AURORA_VK_BACKEND=sim.  They
+# are skipped (CTest SKIP_RETURN_CODE 77) when no aurora_sim is available; set
+# AURORA_SIM=<path> at configure or ctest time to point at a build.  See
+# docs/vulkan-rtl-backend.md.
+set(AURORA_SIM "" CACHE FILEPATH
+    "Path to the built aurora_sim (optional; the tests also honour $AURORA_SIM)")
+add_test(NAME demo_vecadd_sim
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
+          "$<TARGET_FILE:aurora_vk_demo>"
+          "${DEMO_SPV_DIR}/vecadd.spv"
+          "${CMAKE_CURRENT_BINARY_DIR}"
+          "${AURORA_ROOT}" vecadd)
+add_test(NAME demo_saxpy_sim
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
+          "$<TARGET_FILE:aurora_vk_demo>"
+          "${DEMO_SPV_DIR}/saxpy.spv"
+          "${CMAKE_CURRENT_BINARY_DIR}"
+          "${AURORA_ROOT}" saxpy)
+set(AURORA_SIM_TEST_ENV
+  "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+if(AURORA_SIM)
+  list(APPEND AURORA_SIM_TEST_ENV "AURORA_SIM=${AURORA_SIM}")
+endif()
+set_tests_properties(demo_vecadd_sim demo_saxpy_sim PROPERTIES
+  SKIP_RETURN_CODE 77
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+add_executable(test_sim_backend tests/test_sim_backend.cpp)
+target_link_libraries(test_sim_backend PRIVATE aurora_compiler aurora_backend)
+target_compile_definitions(test_sim_backend PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_sim_backend shader_vecadd)
+add_test(NAME sim_backend_unit COMMAND test_sim_backend)
+set_tests_properties(sim_backend_unit PROPERTIES
+  SKIP_RETURN_CODE 77
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

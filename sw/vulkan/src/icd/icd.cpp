@@ -57,6 +57,16 @@ constexpr uint32_t kMaxPushConstantBytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 
+// AURORA_VK_BACKEND selects how dispatches execute: unset or "ref" uses the
+// host AISA interpreter, "sim" uses the Verilator RTL model through
+// `aurora_sim`.  Any other value fails device creation loudly.
+const char* backend_env() { return std::getenv("AURORA_VK_BACKEND"); }
+
+bool sim_backend_requested() {
+    const char* env = backend_env();
+    return env && std::strcmp(env, "sim") == 0;
+}
+
 enum class ObjType : uint32_t {
     Instance = 1,
     PhysicalDevice,
@@ -421,7 +431,9 @@ VkPhysicalDevice_T* physical_device() {
         p.deviceID = 0x0001;
         p.deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER;
         std::snprintf(p.deviceName, sizeof p.deviceName,
-                      "Aurora GPU (AISA RefBackend)");
+                      sim_backend_requested()
+                          ? "Aurora GPU (AISA SimBackend)"
+                          : "Aurora GPU (AISA RefBackend)");
         p.pipelineCacheUUID[0] = 0xA0;
         p.pipelineCacheUUID[1] = 0x52;
 
@@ -2283,7 +2295,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->instance = nullptr;
     dev->phys = physical_device();
     dev->props = g_physical.props;
-    dev->backend = aurora::make_ref_backend();
+    const char* backend = backend_env();
+    if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
+        dev->backend = aurora::make_ref_backend();
+    } else if (std::strcmp(backend, "sim") == 0) {
+        std::string error;
+        dev->backend = aurora::make_sim_backend(&error);
+        if (!dev->backend) {
+            ICD_ERROR("vkCreateDevice: AURORA_VK_BACKEND=sim: %s",
+                      error.c_str());
+            free_obj(dev);
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        ICD_INFO("using the Verilator RTL simulator backend");
+    } else {
+        ICD_ERROR("vkCreateDevice: unknown AURORA_VK_BACKEND '%s' (expected "
+                  "'ref' or 'sim')",
+                  backend);
+        free_obj(dev);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     set_loader_magic_value(&dev->queue);
     dev->queue.h.magic = kMagic;
     dev->queue.h.type = ObjType::Queue;
@@ -3378,6 +3409,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         aurora::CompileOptions opts;
         opts.binding_offsets = layout->slot_offsets;
+        // The RTL AISA subset has no 64-bit ALU ops; compile storage-buffer
+        // addressing with 32-bit adds when that backend is active.
+        opts.narrow_addresses = d->backend->requires_narrow_addresses();
         aurora::CompileResult cr = aurora::compile_spirv(
             reinterpret_cast<const uint8_t*>(module->code.data()),
             module->code.size() * 4, opts);
@@ -3417,6 +3451,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
     if (!valid_device(device) || !pCreateInfos || !pPipelines)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (!d->backend->supports_graphics()) {
+        ICD_ERROR("vkCreateGraphicsPipelines: the %s backend has no "
+                  "rasterizer; the RTL simulator only supports compute",
+                  d->backend->name());
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     VkResult overall = VK_SUCCESS;
     for (uint32_t i = 0; i < createInfoCount; ++i) {
         pPipelines[i] = VK_NULL_HANDLE;

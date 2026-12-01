@@ -9,7 +9,7 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 | M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
 | M2 Compute | ✅ Implemented (barriers/shared memory; atomics/coalescer pending) | Workgroup dispatch, shared memory, barriers, device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce pass in RTL |
 | M3 Graphics | ✅ VS→raster→FS→ROP→PPM works, including depth/blend | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
-| M4 Vulkan | 🟡 Compute ICD passes 8/8; graphics subset in progress | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
+| M4 Vulkan | 🟡 Compute ICD passes 13/13 CTest (incl. vecadd/saxpy on the RTL); graphics subset in progress | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
 | M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
 | M6 Host | 🟡 AXI/DRM/XiangShan skeleton in progress | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
 
@@ -56,6 +56,11 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 - **Exit:** CP consumes `AuroraCmd`, fences/IRQ/MSI work, `libaurora` exposes
   the API in `docs/04-driver-api.md`, the ICD enumerates, and headless Vulkan
   compute then a triangle run end-to-end.
+- **RTL compute backend (done):** `AURORA_VK_BACKEND=sim` runs the existing
+  `vecadd`/`saxpy` Vulkan pipelines through the system loader on
+  `build/obj_dir/aurora_sim`; see
+  [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).  Graphics remains on the
+  host `RefBackend` until the RTL rasterizer is integrated.
 - **Dependencies:** M3; `aurora_spirv`; loader; CP/ring RTL.
 - **Risks:** SPIR-V divergence, descriptor lowering, synchronization bugs,
   ICD loader versioning, and scope creep beyond the documented subset.

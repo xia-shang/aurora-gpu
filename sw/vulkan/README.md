@@ -13,8 +13,10 @@ libvulkan_aurora.so        ← this directory: ICD interface + object model
    │  SPIR-V → AISA (src/compiler/spirv2aisa.cpp)
    │  AISA → workgroups/lanes (src/backend/ref_backend.cpp)
    │  triangles → fragments (src/backend/rasterizer.cpp, graphics only)
+   │  AISA → RTL (src/backend/sim_backend.cpp, compute only, opt-in)
    ▼
-AISA RefBackend            ← host interpreter for the emitted subset
+AISA RefBackend            ← host interpreter for the emitted subset (default)
+AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
 ```
 
 **Status: a real, working compute subset plus a headless graphics subset —
@@ -42,6 +44,7 @@ line); nothing is silently ignored.  There is no Vulkan conformance claim.
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop) and `triangle` (256×256 RGBA8, per-vertex colors, PNG output) compiled from GLSL with `glslangValidator -V`, executed through the loader |
+| RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines on `build/obj_dir/aurora_sim` (compute only; see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
 
 ## Build (no root required)
 
@@ -63,7 +66,21 @@ A CMake wrapper is available too:
 ```sh
 make -C sw/vulkan          # configure + build
 make -C sw/vulkan test     # ctest
+make -C sw/vulkan sim      # build + run the RTL simulator tests (SIM=<path>)
 ```
+
+The Verilator/RTL backend is compiled in by default
+(`-DAURORA_VK_SIM_BACKEND=ON`); it is only *used* when
+`AURORA_VK_BACKEND=sim`.  The RTL model itself is built separately:
+
+```sh
+make sim                                    # scripts/build_sim.sh → build/obj_dir/aurora_sim
+cmake --build build/vulkan --target aurora_sim_rtl   # equivalent CMake target
+```
+
+The `aurora_sim_rtl` target shells out to `scripts/build_sim.sh` and needs the
+`.tools` sbt/verilator toolchain.  A clean Vulkan build without the RTL still
+works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 
 ## Test
 
@@ -71,19 +88,22 @@ make -C sw/vulkan test     # ctest
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (10 tests):
+Expected (13 tests):
 
 ```
- 1/10 Test #1: aisa_encoding .................... Passed
- 2/10 Test #2: spirv_compiler ................... Passed
- 3/10 Test #3: spirv2aisa_cli ................... Passed
- 4/10 Test #4: spirv2aisa_rejects_unsupported ... Passed
- 5/10 Test #5: icd_lifetime ..................... Passed
- 6/10 Test #6: loader_enumeration ............... Passed
- 7/10 Test #7: graphics_pipeline ................ Passed
- 8/10 Test #8: demo_vecadd ...................... Passed
- 9/10 Test #9: demo_saxpy ....................... Passed
-10/10 Test #10: demo_triangle ................... Passed
+ 1/13 Test #1: aisa_encoding .................... Passed
+ 2/13 Test #2: spirv_compiler ................... Passed
+ 3/13 Test #3: spirv2aisa_cli ................... Passed
+ 4/13 Test #4: spirv2aisa_rejects_unsupported ... Passed
+ 5/13 Test #5: icd_lifetime ..................... Passed
+ 6/13 Test #6: loader_enumeration ............... Passed
+ 7/13 Test #7: graphics_pipeline ................ Passed
+ 8/13 Test #8: demo_vecadd ...................... Passed
+ 9/13 Test #9: demo_saxpy ....................... Passed
+10/13 Test #10: demo_triangle ................... Passed
+11/13 Test #11: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
+12/13 Test #12: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
+13/13 Test #13: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -107,6 +127,14 @@ Expected (10 tests):
 - `demo_triangle` — runs `aurora_vk_triangle` through the loader; it draws a
   256×256 per-vertex-colored triangle, checks coverage/vertex colors and writes
   `build/vulkan/triangle.png`.
+- `demo_vecadd_sim`, `demo_saxpy_sim` — run the same demos through the loader
+  with `AURORA_VK_BACKEND=sim` on the Verilator RTL model, verify 1024/1024
+  elements and report the RTL cycle count.  Skipped when `AURORA_SIM`/the
+  default `build/obj_dir/aurora_sim` is absent.
+- `sim_backend_unit` — links the backend directly, compiles `vecadd.spv`,
+  dispatches twice through `SimBackend` (host-visible updates and new push
+  constants), verifies 1024/1024 results and the rejection of oversized
+  blocks / 2-D grids.  Also skipped without a simulator.
 
 The generated manifest is `build/vulkan/aurora_icd.x86_64.json`; it contains
 the absolute path of the built `libvulkan_aurora.so`.
@@ -151,12 +179,33 @@ triangle: PASS
 The demos do not link the ICD: they use the normal loader entry points, and
 the loader discovers the ICD through the manifest.
 
+The same demos run on the Verilator RTL model (compute only):
+
+```sh
+AURORA_VK_BACKEND=sim \
+AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
+```
+
+```
+aurora-icd: info: using the Verilator RTL simulator backend
+aurora-sim: kernel 'main': 16 workgroup(s) x 64 thread(s), cycles=19437, image=2109440 bytes
+physical device: Aurora GPU (AISA SimBackend)
+phase 1 vecadd: PASS (1024 elements, C = 2*A + B)
+demo: PASS
+```
+
+See [`docs/vulkan-rtl-backend.md`](../../docs/vulkan-rtl-backend.md) for the
+memory mapping, exact RTL limits and performance expectations.
+
 ## Compiler CLI
 
 ```sh
 build/vulkan/spirv2aisa shader.spv -o shader.aisa \
   --listing shader.lst --meta shader.json [--const shader.const] \
-  [--binding SET:BINDING:OFFSET ...] [--reject-divergent-branches]
+  [--binding SET:BINDING:OFFSET ...] [--reject-divergent-branches] \
+  [--narrow-addresses]
 ```
 
 The binary output is raw little-endian AISA words (8 bytes each, entry at 0).
@@ -258,8 +307,36 @@ the compiler emits:
 - not a cycle model: no caches, coalescing, latency, atomics, or MMIO.  The
   Python emulator (`sw/aurora_asm/emu.py`) remains the ISA golden model.
 
-A future `SimBackend` can shell out to the Verilator `aurora_sim` behind the
-same `aurora::AuroraBackend` interface; it is **not** implemented here.
+## SimBackend (Verilator RTL)
+
+`src/backend/sim_backend.cpp` executes the same AISA kernels on the RTL model.
+It is selected with `AURORA_VK_BACKEND=sim` (the default remains `RefBackend`)
+and shells out to `aurora_sim` once per dispatch:
+
+```
+device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──▶ device.bin ──▶ device memory
+                             (+ code + constant bank)       (full 256 MiB)
+```
+
+- Allocations are copied into the image at 2 MiB and up (sorted, 16-byte
+  aligned); the kernel is placed at 1 MiB and the 64 KiB constant bank at
+  1.5 MiB.  Descriptor-table entries are rewritten to image addresses, push
+  constants are copied verbatim.
+- The RTL AISA subset has no 64-bit ALU ops, so kernels compiled for this
+  backend set `CompileOptions::narrow_addresses`: dynamically indexed storage
+  accesses use a 32-bit `IADD` instead of `IMAD.WIDE`.  All simulator addresses
+  fit in 32 bits, so this is exact for the image.
+- Compute only.  `vkCreateGraphicsPipelines` returns
+  `VK_ERROR_FEATURE_NOT_PRESENT` because the RTL build has no rasterizer/ROP.
+- 1-D dispatch only (`grid = gx × 1 × 1`, `block = n × 1 × 1`), n ≤ 128
+  threads, ≤65535 workgroups, ≤32 KiB shared memory, no 64/128-bit memory
+  accesses and no per-access bounds checking.
+- Slow by design: ≈10^4 RTL cycles/s plus a 256 MiB image round trip per
+  dispatch (vecadd ≈19.4k cycles / ≈2 s, saxpy ≈46k cycles / ≈4 s).
+
+Exact mapping, environment variables, build targets, cycle measurements and
+failure diagnostics are in
+[`docs/vulkan-rtl-backend.md`](../../docs/vulkan-rtl-backend.md).
 
 ## ICD coverage and known gaps
 
@@ -310,6 +387,7 @@ Other gaps:
 |---|---|
 | `include/aurora/aisa.hpp`, `src/aisa.cpp` | AISA encoder/decoder/branch builder (C++ port of `isa.py`) |
 | `include/aurora/backend.hpp`, `src/backend/ref_backend.cpp` | device memory + backend interface + RefBackend |
+| `src/backend/sim_backend.cpp` | Verilator/RTL SimBackend: image relocation, script generation, `aurora_sim` process, copy-back |
 | `include/aurora/rasterizer.hpp`, `src/backend/rasterizer.cpp` | software rasterizer: clip, perspective divide, edge functions, interpolation |
 | `include/aurora/compiler.hpp`, `src/compiler/spirv2aisa.cpp` | SPIR-V subset compiler |
 | `tools/spirv2aisa_main.cpp` | compiler CLI |
@@ -317,5 +395,6 @@ Other gaps:
 | `demos/*.comp`, `demos/host.c` | GLSL compute kernels and C host demo |
 | `demos/triangle/` | triangle vertex/fragment GLSL and C host demo + PNG writer |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
-| `tests/` | C++ tests (including `test_graphics.cpp`), shared-memory test kernel, negative-case script |
+| `tests/` | C++ tests (including `test_graphics.cpp`, `test_sim_backend.cpp`), shared-memory test kernel, negative-case script, `run_sim.sh` RTL driver |
 | `scripts/fetch-vulkan.sh` | pinned toolchain acquisition |
+| `../../docs/vulkan-rtl-backend.md` | RTL backend mapping, limits, performance and tests |

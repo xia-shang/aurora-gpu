@@ -153,6 +153,10 @@ preloads/dumps the flat 256 MiB store; there is no host-visible result path.
 The target equivalent is a mapped BO containing `AuroraCmd{DISPATCH}`, a
 `RING_TAIL` write, then a poll or MSI wait and `FENCE_ACK` read.
 
+The Vulkan `SimBackend` drives exactly this sequence today through the
+testbench script (`L code grid block const entry`) and `--save` image
+reloading; see [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
+
 ## 7. Errors, thread safety, versioning
 Errors: `0`; `-EINVAL`; `-ENOMEM`; `-EFAULT`; `-EBUSY`; `-ETIMEDOUT`; `-EIO`
 (ISA fault codes 1–7); `-ENODEV`; `-ENOSYS`; `-EPROTO` (ABI mismatch).
