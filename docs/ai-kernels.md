@@ -7,15 +7,18 @@ unit and onto Vulkan compute.
 
 > **Status.** Everything here runs on the **reference emulator**
 > (`sw/aurora_asm/emu.py`), not on RTL or silicon. The kernels are valid AISA v1
-> (ALU/FP/MEM/CTRL/MISC only); the emulator rejects TEX and MMA class
-> instructions, and the current RTL raises an illegal-instruction fault for the
-> MMA class. No hardware FLOPS or cycle-accurate numbers are claimed — the
-> benchmark below reports emulator instruction counts only.
+> (ALU/FP/MEM/CTRL/MISC only). The warp MMA path (`MMA.M16N8K16` INT8 and
+> `.F16`) is now implemented by the assembler, emulator and — for INT8 — the
+> RTL; see [`docs/mma.md`](mma.md) and `tests/test_mma_model.py`. TEX and the
+> other class-6 ops are still rejected. No hardware FLOPS or cycle-accurate
+> numbers are claimed — the benchmark below reports emulator instruction
+> counts only.
 
 | Artifact | Purpose |
 |---|---|
 | `tests/programs/matmul_i8.s` | INT8 16×16×16 GEMM, INT32 accumulators, shared-memory tile |
 | `tests/programs/matmul_f32.s` | FP32 16×16×16 GEMM, FFMA accumulation, shared-memory tile |
+| `tests/programs/gemm_mma.s` | INT8 16×16×16 GEMM through two warp MMA instructions (tiled staging, same data as `matmul_i8.s`) |
 | `tests/programs/relu.s` | elementwise INT32 ReLU, 4 elements/thread (128-bit loads/stores) |
 | `tests/programs/softmax_approx.s` | 64-element numerically-stable approximate softmax, shared-memory tree reductions |
 | `tests/programs/saxpy_f32.s` | FP32 `y = a*x + y` over 64 elements, 2 elements/thread |
@@ -377,9 +380,12 @@ AISA v1 already reserves class 6:
 | 5 | `WMMA.STORE` | store accumulator fragments |
 
 Fragment layout per lane: A = 8 regs, B = 4 regs, C/D = 4 regs (FP32) or 2
-(INT32 packed). None of these are implemented by the assembler, emulator or
-RTL today — the RTL `SIMTCore` faults on class 6 — so the plan below is a
-design, not a tested path.
+(INT32 packed). The K=16 INT8 form and the FP16 form are implemented by the
+assembler and emulator; the RTL implements the INT8 form. The actual
+implemented ABI is **lane-linear**, not the row/col layout sketched here:
+`ra`/`rb` hold consecutive row-major words per lane and D is 4 × INT32 (no
+packed 2-register output). See [`docs/mma.md`](mma.md) §3 for the authoritative
+layout and §9 for the limitations.
 
 **Same tiling, new inner loop.** Keep the global→shared copy, the tile layout
 and the epilogue; replace the per-thread scalar k-loop with warp-level MMA:
@@ -394,7 +400,7 @@ and the epilogue; replace the per-thread scalar k-loop with warp-level MMA:
    load touches 32 distinct banks. The current row-major byte layout is fine
    for the emulator but will conflict once a real MMA operand loader is used.
 3. **Accumulate.** For INT8: `MMA.M16N8K16` with A/B packed four INT8 per
-   32-bit register, C INT32 packed two per register. For FP16: the same shape
+   32-bit register, C/D four INT32 per lane. For FP16: the same shape
    with `.F16`, C FP32 (four regs/lane). For K > 16, loop over K-tiles with
    `MMA.SYNC` and double-buffered `WMMA.LOAD`; for M,N > 16, loop over tiles
    in the same workgroup.
@@ -405,10 +411,10 @@ and the epilogue; replace the per-thread scalar k-loop with warp-level MMA:
    32-bit register and INT32 accumulators two per register. Keeping A/B in
    shared as packed `int32` words (after the global `LDG.128` of 16 bytes)
    avoids byte-granular LDS in the MMA path.
-6. **Validation plan.** Integer results must match exactly; FP16 accumulates
-   into FP32 and is compared with a tolerance (e.g. `rel = 1e-3` for K=16–64)
-   once the emulator supports the ops. Until then the scalar kernels here are
-   the golden reference the MMA implementation must reproduce (INT8 exactly).
+6. **Validation.** Integer results match exactly (the MMA GEMM produces the
+   same bits as `matmul_i8.s`); FP16 accumulates into FP32 and is checked
+   bit-exactly against `aurora_asm.mma.reference_f16`. See
+   `tests/test_mma_model.py` and `docs/mma.md` §10.
 
 **Expected benefit, stated carefully.** On the scalar core an inner iteration
 is 8 instructions per MAC (2 LDS + IMAD + 3 pointer/counter + `SETP` +

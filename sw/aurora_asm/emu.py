@@ -34,7 +34,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import isa
+from . import isa, mma
 
 __all__ = [
     "Fault", "FaultCode", "Result", "run", "load_program_words", "main",
@@ -531,6 +531,8 @@ class _Sim:
             self._exec_ctrl(warp, inst, mask)
         elif cls == isa.CLS_MISC:
             self._exec_misc(warp, inst, mask, pred_writer)
+        elif cls == isa.CLS_MMA:
+            self._exec_mma(warp, inst, mask)
         else:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"class {cls} is not supported in AISA v1.0")
@@ -1182,6 +1184,57 @@ class _Sim:
                          f"MISC opcode {op} is reserved/unsupported")
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                      f"MISC opcode {op} is not implemented")
+
+    # -- warp MMA ---------------------------------------------------------
+    def _exec_mma(self, warp: _Warp, inst: isa.Instruction,
+                  mask: int) -> None:
+        """Warp-level MMA: D = C + A @ B using the lane-linear fragments.
+
+        The fragment is warp-wide and must come from a full 32-lane warp; the
+        predicate mask only controls which lanes update their D registers.
+        """
+        op = inst.op_base
+        if op == isa.MMA_OPS_INT8:
+            a_regs = mma.INT8_A_REGS
+            b_regs = mma.INT8_B_REGS
+        elif op == isa.MMA_OPS_F16:
+            a_regs = mma.F16_A_REGS
+            b_regs = mma.F16_B_REGS
+        else:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"MMA opcode {op} is not supported "
+                         "(only MMA.M16N8K16 and .F16)")
+        if warp.nlanes != 32:
+            raise _Fault(
+                FaultCode.ILLEGAL_INSTRUCTION,
+                "MMA needs a full 32-lane warp "
+                f"(this warp has {warp.nlanes} lanes)")
+        if inst.ra_uni or inst.rb_uni or inst.rd_uni:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "MMA fragment bases must be per-lane GPRs")
+        if (inst.ra + mma.A_BLOCK > 32 or inst.rb + mma.B_BLOCK > 32 or
+                inst.rc + mma.D_BLOCK > 32 or inst.rd + mma.D_BLOCK > 32):
+            raise _Fault(
+                FaultCode.ILLEGAL_INSTRUCTION,
+                "MMA register block out of range "
+                f"(A R{inst.ra}..R{inst.ra + mma.A_BLOCK - 1}, "
+                f"B R{inst.rb}..R{inst.rb + mma.B_BLOCK - 1}, "
+                f"C R{inst.rc}..R{inst.rc + mma.D_BLOCK - 1}, "
+                f"D R{inst.rd}..R{inst.rd + mma.D_BLOCK - 1})")
+
+        a_frag = [[warp.gpr[lane][inst.ra + w] for w in range(a_regs)]
+                  for lane in range(32)]
+        b_frag = [[warp.gpr[lane][inst.rb + w] for w in range(b_regs)]
+                  for lane in range(32)]
+        c_frag = [[warp.gpr[lane][inst.rc + w] for w in range(mma.D_BLOCK)]
+                  for lane in range(32)]
+        if op == isa.MMA_OPS_INT8:
+            d_frag = mma.int8_mma(a_frag, b_frag, c_frag)
+        else:
+            d_frag = mma.f16_mma(a_frag, b_frag, c_frag)
+        for lane in _lanes(mask):
+            for w in range(mma.D_BLOCK):
+                self._write_reg(warp, lane, inst.rd + w, d_frag[lane][w])
 
     # -- special registers ------------------------------------------------
     def _clock64(self) -> int:

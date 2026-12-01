@@ -56,6 +56,10 @@ __all__ = [
     "Operand", "OpInfo", "ALL_OP_INFOS", "MNEMONICS", "OPINFO_BY_KEY",
     "lookup_mnemonic", "opinfo_for_instruction", "disasm",
     "TEX_OPS", "MMA_OPS", "ATOM_SELECTOR_NAMES",
+    # class-6 MMA fragment geometry (see docs/mma.md and aurora_asm.mma)
+    "MMA_M", "MMA_N", "MMA_K", "MMA_A_BLOCK", "MMA_B_BLOCK", "MMA_D_BLOCK",
+    "MMA_INT8_A_REGS", "MMA_INT8_B_REGS", "MMA_F16_A_REGS", "MMA_F16_B_REGS",
+    "MMA_OPS_INT8", "MMA_OPS_F16",
 ]
 
 # ---------------------------------------------------------------------------
@@ -779,9 +783,8 @@ _MISC_INFOS: list[OpInfo] = [
     OpInfo("I2IP", CLS_MISC, 21),
 ]
 
-#: Opcode tables for the classes that are not modelled in detail here.  The
-#: assembler/emulator do not implement TEX or MMA yet; these maps keep the
-#: numbering from docs/01-isa.md discoverable.
+#: Opcode tables for the instruction classes.  TEX is still decode-only; the
+#: class-6 MMA ops below are implemented by the emulator and (INT8) by the RTL.
 TEX_OPS: dict[int, str] = {
     0: "TEX", 1: "TXL", 2: "TXB", 3: "TLD", 4: "TXQ", 5: "TEX.1D",
     6: "TEX.GRAD", 7: "SUQ", 8: "TXG", 9: "TEX.CUBE",
@@ -792,8 +795,41 @@ MMA_OPS: dict[int, str] = {
     3: "MMA.SYNC", 4: "WMMA.LOAD", 5: "WMMA.STORE",
 }
 
+MMA_OPS_INT8 = 0
+MMA_OPS_F16 = 1
+
+# Warp MMA fragment geometry (mirrors hw/src/main/scala/aurora/MMA.scala and
+# sw/aurora_asm/mma.py).  A = 16x16, B = 16x8, C/D = 16x8.
+MMA_M = 16
+MMA_N = 8
+MMA_K = 16
+
+#: Per-lane register blocks reserved by the fragment ABI.
+MMA_A_BLOCK = 8
+MMA_B_BLOCK = 4
+MMA_D_BLOCK = 4
+
+#: Registers consumed by the K=16 shapes.
+MMA_INT8_A_REGS = 2
+MMA_INT8_B_REGS = 1
+MMA_F16_A_REGS = 4
+MMA_F16_B_REGS = 2
+
+_MMA_INFOS: list[OpInfo] = [
+    OpInfo(
+        "MMA.M16N8K16", CLS_MMA, 0, (RD, RA, RB, RC),
+        notes="warp MMA: A 16x16 int8, B 16x8 int8, C/D 16x8 int32; "
+              "ra=A base (2 regs), rb=B base (1), rc=C base (4), rd=D base (4)"),
+    OpInfo(
+        "MMA.M16N8K16.F16", CLS_MMA, 1, (RD, RA, RB, RC),
+        default_typ=TYP_F16,
+        notes="warp MMA: A 16x16 f16, B 16x8 f16, C/D 16x8 f32; "
+              "ra=A base (4 regs), rb=B base (2), rc=C base (4), rd=D base (4)"),
+]
+
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(
-    _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS
+    _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS +
+    _MMA_INFOS
 )
 
 MNEMONICS: dict[str, OpInfo] = {}
