@@ -250,13 +250,13 @@ Useful environment knobs:
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
-| Shared memory | ≤32 KiB; barriers work (warp-synchronous release), but there are no atomics and no MMA (`useMMA` is configurable in `hw/`). |
+| Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them; no MMA (`useMMA` is configurable in `hw/`). |
 | Memory ops | 32-bit and smaller loads/stores only.  64/128-bit (`vec2`/`vec4` at 8/16 bytes per thread) memory operations fault in the RTL; 64-bit ALU ops are avoided by the narrow-address compile mode. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
-| Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule). |
+| Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 9. Files
 

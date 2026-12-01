@@ -241,6 +241,20 @@ Atomics (`ATOM`): `imm18[2:0]` selects `0=ADD, 1=MIN, 2=MAX, 3=AND, 4=OR,
 5=XOR, 6=EXCH, 7=CAS`. `rb` holds the operand (CAS: `rc` = compare value).
 Width from `typ`. Atomics are sequentially consistent at device scope.
 
+**Implementation status (RTL).** The standalone Verilator system implements
+32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all eight selectors.
+`ATOM`/`ATOMS` return the pre-update value in `rd`; `RED` does not write a
+destination. MIN/MAX are signed for `typ=S32` and unsigned for `typ=U32`; the
+other selectors are bitwise. Only `typ=U32/S32` is implemented: other atomic
+widths raise fault 1 (illegal instruction), as does a non-zero byte offset in
+`imm18[17:3]`. The reference emulator implements the wider 8/16/64-bit
+semantics for kernels that are not run on the RTL.
+
+The standalone Verilator memory model performs the global RMW atomically.
+The RV32I SoC's AXI bridge performs a best-effort read-modify-write in the
+bridge (see [`docs/soc.md`](soc.md)); device-scope atomicity across AXI
+masters is **phase 2**, and the SoC firmware does not yet use atomics.
+
 ## 7. Control class (3)
 
 | Op | Mnemonic | Semantics |

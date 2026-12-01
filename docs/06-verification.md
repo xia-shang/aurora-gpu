@@ -1,5 +1,5 @@
 # Aurora GPU — Verification
-Status: the Python suite is green (97 tests); the Verilator harness runs
+Status: the Python suite is green (193 tests, 3 skipped); the Verilator harness runs
 compute kernels and the full triangle pipeline; the Vulkan compute ICD passes
 13/13 CTest cases through the system loader, including `vecadd`/`saxpy` compute
 dispatches on the Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora`
@@ -10,10 +10,10 @@ a scratch Verilator bench), and there is no coverage or CI configuration yet.
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 97, all passing | Grow with every instruction |
+| Python unit/ISA tests | 193, all passing (3 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | Rasterizer reference model + scratch Verilator bench | ALU/FPU/LSU/cache benches |
-| System tests | vecadd, saxpy, shared reduction, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
+| Module testbenches | Rasterizer reference model + scratch Verilator bench; `SharedMem` atomic TB (`tests/atomics/`) | ALU/FPU/LSU/cache benches |
+| System tests | vecadd, saxpy, shared reduction, atomics, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + PCIe backend |
 | Vulkan tests | 13/13 CTest (compiler, ICD lifetime, loader, graphics, vecadd/saxpy on RefBackend and RTL) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
@@ -37,7 +37,7 @@ a scratch Verilator bench), and there is no coverage or CI configuration yet.
 ## 3. Exact commands (repository root)
 ```sh
 source scripts/env.sh
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 97 tests
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 193 tests (3 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -53,14 +53,16 @@ python3 tests/make_smoke.py build/smoke.img
     --dump build/smoke.out --dump-addr 0x1200 --dump-size 128
 ./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
     --dump build/vecadd.out --dump-addr 0x2000 --dump-size 128
+
+# Atomics: SharedMem module TB + full RTL system test (emulator differential)
+python3 tests/atomics/run_smem.py
+python3 tests/run_atomics_sim.py
 ```
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
-P6 PPM. Current RTL snapshot (commit `216d6bc`): `vecadd` writes 31 of the 32
-expected values; the value for lane 1 lands at index 17 while index 1 stays 0.
-`STATUS.done` (bit 1) also did not assert within 2,000 cycles, so the system
-test exits 2. Completion and lane-to-store placement are active debug items;
-do not treat RTL system tests as passing until fixed.
+P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values
+(1,022 cycles) and `atomic_sum` matches the emulator word-for-word
+(3,070 cycles), both with `STATUS.done` asserted.
 
 ## 4. Waveforms, traces, coverage
 `aurora_sim --trace` is parsed but a no-op; the Verilator build does not enable
@@ -116,6 +118,8 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | vecadd (32 lanes) | `aurora_sim --image build/vecadd.img --grid 1 --block 32` | 1006 cycles, C[0..31]=0..31 |
 | saxpy loop (32 iterations) | `aurora_sim --image build/saxpy.img --grid 1 --block 1` | 6142 cycles, y=3.0..80.5 |
 | shared reduction + barrier | `aurora_sim --image build/shared_reduce.img --grid 1 --block 32` | 496 at 0x2000 |
+| atomics (`ATOM`/`ATOMS`/`RED`/CAS) | `python3 tests/run_atomics_sim.py` | 3,070 RTL cycles; 1,344/1,344 words match the emulator; ATOM.ADD old values 0..31, CAS success/failure, RED counter 37, shared ATOMS old values 0..31 |
+| `SharedMem` atomic unit TB | `python3 tests/atomics/run_smem.py` | 120/120 requests match the Python model (all eight selectors, 32-lane ADD, signed MIN/MAX, CAS) |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
 | Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 13/13 pass through `libvulkan.so.1`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and skip without `aurora_sim` |
 

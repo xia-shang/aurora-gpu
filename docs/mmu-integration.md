@@ -301,9 +301,10 @@ every translation.
 - `A`/`D` are checked but not updated in hardware; the firmware pre-sets them.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
   LSU, so they are not translated.
-- Atomics/`LDGSTS`/`LDL`/`STL` do not exist in the CU yet; when they do they
-  need their own MMU access types (`write` for atomics/RED, plus alignment
-  checks).
+- Global `ATOM`/`RED` now issue the MMU request with `write=1` (an RMW needs
+  write permission, even when a CAS fails) and use the translated physical
+  address for the atomic request. Shared `ATOMS` is not translated.
+  `LDGSTS`/`LDL`/`STL` do not exist in the CU yet.
 - The page-walk cache is per-MMU (per CU), not shared across CUs.
 - `satp`/`enable` are global CSRs, not per-dispatch descriptor fields; a
   context switch between kernels is only safe while quiescent.

@@ -328,6 +328,11 @@ address space.
   privilege modes. Firmware must stay freestanding.
 - The AXI4 master assumes 64-byte-aligned reads and a memory that implements
   8-byte beats; unaligned writes are split into at most two line bursts.
+- GPU atomics on the SoC AXI path are a bridge-side read-modify-write (read
+  line, patch one word, write line) and are not atomic across the two GPU
+  masters or the CPU. Device-scope SoC atomics need a memory-side atomic unit
+  or AXI5 atomics (phase 2); the standalone Verilator memory model is the
+  supported atomic platform today.
 - No PCIe, host BAR, MSI/MSI-X, IOMMU, DMA descriptor ring or Linux driver.
   Those remain future work; see `docs/09-host-integration.md` for the earlier
   target description.

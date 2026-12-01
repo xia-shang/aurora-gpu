@@ -387,6 +387,11 @@ listing.
   fault (simulation breakpoint).
 * AISA v1 has no divergence/reconvergence support; divergent branches fault.
 * Atomic immediate offsets must be zero (selector shares `imm18[2:0]`).
+* The RTL implements 32-bit `ATOM`/`ATOMS`/`RED` only (all eight selectors,
+  `U32`/`S32`); 8/16/64-bit atomic widths and non-zero atomic offsets fault
+  with illegal instruction. SoC/AXI atomics are a bridge-side best-effort RMW
+  and are not device-atomic (phase 2); the standalone Verilator memory model
+  is the supported atomic platform. See `docs/03-memory-model.md` §3.1.
 * The simulator has no caches, MMU/page tables, latency, coalescing or
   out-of-order behaviour. `cycles` equals scheduler steps (one warp instruction
   per step); memory is a flat byte array.

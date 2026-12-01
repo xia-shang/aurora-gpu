@@ -37,7 +37,7 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 |---|---|
 | M0 Skeleton | Toolchain bootstrap, specs, Chisel elaboration, Verilator harness |
 | M1 SIMT core | ✅ AISA core executes ALU/FP/load-store/branch programs in Verilator |
-| M2 Compute | ✅ Workgroup dispatch, shared memory, barriers; vector-add and SAXPY pass (atomics pending) |
+| M2 Compute | ✅ Workgroup dispatch, shared memory, barriers, 32-bit atomics; vector-add, SAXPY and atomic_sum pass |
 | M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator (flat shading) |
 | M4 Vulkan | 🟡 Compute subset runs through the real Vulkan loader; graphics pipeline pending |
 | M5 AI | INT8/FP16 matrix unit, tiled GEMM kernel, numerics tests |

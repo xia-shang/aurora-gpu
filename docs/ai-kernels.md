@@ -447,7 +447,9 @@ yet, so this is an integration plan.
 * **Atomics.** `atomicAdd` lowers to `ATOM.ADD` (device scope). AISA v1
   requires the atomic byte offset to be zero, so the compiler must add the
   offset into the base register; `matmul_i8` already follows this rule for its
-  checksum.
+  checksum. The standalone RTL implements 32-bit `ATOM`/`RED`/`ATOMS` with all
+  eight selectors (`docs/03-memory-model.md` §3.1); the Vulkan compiler subset
+  does not emit them yet.
 * **Subgroups.** `subgroupAdd`/`subgroupBallot` map to `SHFL`/`VOTE`; the
   softmax reductions are written as shared-memory trees rather than shuffles
   so they work for any workgroup size and are deterministic.

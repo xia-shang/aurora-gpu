@@ -21,7 +21,7 @@ model. The target does not exist today.
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | One shared direct-mapped 256 KiB cache, 64 B lines, write-through stores | Sliced/banked L2, ECC, write-through, device-scope coherence |
 | Coalescing | None; one lane per L1 transaction | 32-lane coalescer |
-| Atomics / fences | Atomics fault; `MEMBAR` is a no-op | Device-scope SC atomics; real fences |
+| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
 
 ## 2. Address spaces
@@ -76,6 +76,64 @@ shared cache (not the two slices in `docs/02-architecture.md`), also
 write-through on stores and allocate-on-read. No dirty writeback, ECC, MESI,
 snooping, or host coherence.
 
+### 3.1 Atomics (current RTL)
+
+The RTL implements 32-bit atomics on two paths:
+
+| Path | Instruction | Where the RMW happens |
+|---|---|---|
+| Global | `ATOM`, `RED` | backing memory behind L1D/L2 (Verilator `sim/main.cpp`) |
+| Shared | `ATOMS` | `SharedMem`'s single-outstanding port |
+
+**Sideband encoding.** `AuroraMemReq` and `L1Req` carry
+`atomic`, `atomicOp[2:0]`, `atomicSize[1:0]` (0=1B, 1=2B, 2=4B),
+`atomicData[31:0]` (`rb`), `atomicCmp[31:0]` (CAS `rc`) and `atomicSigned`.
+`SmemReq` carries the same fields. On an atomic request the memory port's
+`write` is 0 and the backing store returns the *old* 32-bit word in
+`resp.data[31:0]` (the rest of the 512-bit line is zero). When `useMmu=true`
+the LSU sends `write=1` to the MMU for `ATOM`/`RED` because an RMW needs write
+permission, even when a CAS ultimately fails.
+
+**Cache behaviour.** L1D and L2 treat atomics as uncached read-modify-writes:
+the request bypasses the arrays, the matching line (if present) is invalidated,
+and the response is forwarded to the LSU. This prevents a later load from
+observing a stale line. The L1D/L2 request path remains single-outstanding,
+so atomics naturally serialise with all other traffic in this design.
+
+**Ordering.** The standalone Verilator memory model executes each lane's RMW
+in order at the memory port, so 32 lanes issuing `ATOM.ADD` to one address see
+old values 0..31 in lane order. `ATOMS` is serialised by the shared-memory
+port. `MEMBAR` remains a no-op (the model is sequentially consistent).
+
+**Limitations.** The SoC `Axi4Master` has no AXI5 atomic channel; it emulates
+the RMW with an AXI read burst followed by a one-word-strobed write burst.
+That is correct for a single master but is **not** atomic across the two GPU
+bridges or the CPU, so `ATOMS`/`ATOM` are officially standalone-system scope
+until a memory-side atomic unit (or AXI5 atomics) lands (phase 2). The AXI
+bridge also assumes 4-byte atomics.
+
+### 3.2 Coalescer (phase 2 design)
+
+The current LSU serialises active lanes, one word per L1D request. A
+conservative coalescer can be added without changing the cache:
+
+1. In `sExec`, compute `line(l) = memAddr(l) >> 6` for every active lane and
+   group lanes by line id with a priority encoder (leader = lowest active
+   lane per group).
+2. Loads: issue one 64-byte `L1Req` per group (new `line` flag), let L1D fill
+   the line once, then extract each lane's word from the returned line and
+   apply the existing 1/2-byte zero/sign-extension before write-back.
+3. Stores: build a 64-byte data/strb word from the group's lanes (byte strobes
+   already exist in `AuroraMemReq`) and issue one strobed write per line.
+4. Keep the current per-lane path as the fallback for a group with one lane,
+   for atomics (RMW ordering), for constant/shared accesses, and for lanes
+   whose addresses are not in the same 4 KiB page when translation is enabled.
+5. Expose an L1-request counter in the debug window; the test asserts fewer
+   L1 requests and bit-identical results versus the serialised path.
+
+This was not implemented in this revision: the atomics path is the priority
+and a partial coalescer risks the verified serialised ordering.
+
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
 
@@ -109,10 +167,10 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
   `LDG.128`, `STG.64`, `STG.128`.
 
 ## 6. Current RTL gaps
-No MMU/TLB/walker/`MEMBAR`; no atomics, `LDGSTS`, `LDL`/`STL`; no coalescer
-(32-lane load = 32 serialized L1 transactions); one outstanding request per
-master (`MemArbiter`), single-outstanding L1/L2; no misalignment or permission
-checks.
+`MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
+phase 2; no `LDGSTS`, `LDL`/`STL`; no coalescer (32-lane load = 32 serialized
+L1 transactions); one outstanding request per master (`MemArbiter`),
+single-outstanding L1/L2; no misalignment checks.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.
