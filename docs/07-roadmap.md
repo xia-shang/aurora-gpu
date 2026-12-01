@@ -7,7 +7,7 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 |---|---|---|
 | M0 Skeleton | ✅ Implemented | Specs 00–09, JDK/sbt/Chisel/Verilator toolchain, `AuroraTop` elaborates, 57 Python tests green |
 | M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
-| M2 Compute | ✅ Implemented (barriers/shared memory/32-bit standalone atomics; coalescer pending) | Workgroup dispatch, shared memory, barriers, 32-bit device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce/atomic_sum pass in RTL |
+| M2 Compute | ✅ Implemented (barriers/shared memory/32-bit standalone atomics/conservative coalescer) | Workgroup dispatch, shared memory, barriers, 32-bit device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce/atomic_sum pass in RTL |
 | M3 Graphics | ✅ VS→raster→FS→ROP→PPM works, including depth/blend | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
 | M4 Vulkan | 🟡 Compute ICD passes 13/13 CTest (incl. vecadd/saxpy on the RTL); graphics subset in progress | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
 | M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
@@ -87,7 +87,7 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 |---|---|---|
 | 0–1 | M0: toolchain, docs, elaboration, CI | M0 tag |
 | 1–3 | M1: fix RTL completion, ALU/FP/MEM parity, module benches | M1 tag |
-| 3–5 | M2: atomics (done), coalescer, barriers, 3-D dispatch | M2 tag |
+| 3–5 | M2: atomics (done), coalescer (done), barriers, 3-D dispatch | M2 tag |
 | 5–7 | M3: rasterizer, FS dispatch, ROP, PPM test | M3 tag |
 | 7–8 | CP/ring, fences, IRQ, `libaurora` | command ABI frozen |
 | 8–10 | M4: SPIR-V compute, ICD, headless triangle | M4 tag |
@@ -104,7 +104,10 @@ rasterizer is bit-exact.
    disagree; `BSSY`/`BSYNC` are reserved and do nothing.
 2. **No MMU/TLB/page walker in RTL.** All RTL addresses are physical; the
    48-bit VA / Sv39 design exists only on paper.
-3. **No coalescer.** `SIMTCore` serializes lanes, one L1 transaction per lane.
+3. **Coalescer is conservative.** `SIMTCore` groups only 4-byte-aligned global
+   32-bit loads/stores by 64-byte line; same-word store groups, >4-byte
+   accesses, unaligned lanes, atomics and shared/constant accesses still use
+   the serialised one-lane-per-request path.
 4. **No texture unit.** `TEX`/`TXL`/`TLD` fault with illegal instruction.
 5. **No MMA.** `MMA.*`/`WMMA.*` fault with illegal instruction.
 6. **FFMA is not fused in RTL.** `FPU.scala` computes `FP32Mul` then `FP32Add`.

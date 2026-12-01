@@ -20,7 +20,7 @@ model. The target does not exist today.
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | One shared direct-mapped 256 KiB cache, 64 B lines, write-through stores | Sliced/banked L2, ECC, write-through, device-scope coherence |
-| Coalescing | None; one lane per L1 transaction | 32-lane coalescer |
+| Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
 
@@ -76,6 +76,11 @@ shared cache (not the two slices in `docs/02-architecture.md`), also
 write-through on stores and allocate-on-read. No dirty writeback, ECC, MESI,
 snooping, or host coherence.
 
+The LSU coalescer (§3.2) also sends *full-line* requests over this path: one
+line read fills L1D once for a group of lanes, and one strobed 512-bit line
+write replaces a group of word stores. The cache behaviour is unchanged:
+write-through, no write-allocate, line fills still transfer one 64-byte line.
+
 ### 3.1 Atomics (current RTL)
 
 The RTL implements 32-bit atomics on two paths:
@@ -112,27 +117,79 @@ bridges or the CPU, so `ATOMS`/`ATOM` are officially standalone-system scope
 until a memory-side atomic unit (or AXI5 atomics) lands (phase 2). The AXI
 bridge also assumes 4-byte atomics.
 
-### 3.2 Coalescer (phase 2 design)
+### 3.2 Lane coalescer (implemented)
 
-The current LSU serialises active lanes, one word per L1D request. A
-conservative coalescer can be added without changing the cache:
+The SIMT LSU has a conservative coalescer for **global 32-bit loads and
+stores** (`AuroraConfig.coalesce`, default `true`). It is inline in the `sMem`
+state machine (`SIMTCore.scala`) rather than a separate module: the machine
+still walks the lanes in order, but for each lane not yet covered by a line
+request it forms the set of remaining active lanes whose 4-byte addresses fall
+in the same 64-byte line and issues one line request for that whole set.
 
-1. In `sExec`, compute `line(l) = memAddr(l) >> 6` for every active lane and
-   group lanes by line id with a priority encoder (leader = lowest active
-   lane per group).
-2. Loads: issue one 64-byte `L1Req` per group (new `line` flag), let L1D fill
-   the line once, then extract each lane's word from the returned line and
-   apply the existing 1/2-byte zero/sign-extension before write-back.
-3. Stores: build a 64-byte data/strb word from the group's lanes (byte strobes
-   already exist in `AuroraMemReq`) and issue one strobed write per line.
-4. Keep the current per-lane path as the fallback for a group with one lane,
-   for atomics (RMW ordering), for constant/shared accesses, and for lanes
-   whose addresses are not in the same 4 KiB page when translation is enabled.
-5. Expose an L1-request counter in the debug window; the test asserts fewer
-   L1 requests and bit-identical results versus the serialised path.
+**Grouping.** `memServed[l]` records the lanes a line request already covered
+and is cleared when a memory instruction enters `sMem`. The member mask for
+the current lane `c` is
+`memExec(l) && !memServed(l) && addr(l)[39:6] == addr(c)[39:6]`, so the scan
+visits only group leaders (the lowest remaining lane of each line) and no
+group straddles two lines. A group uses line mode only when *all* of the
+following hold:
 
-This was not implemented in this revision: the atomics path is the priority
-and a partial coalescer risks the verified serialised ordering.
+- the instruction is a global load/store (not shared, constant or atomic), and
+  `AuroraConfig.coalesce` is set and `COALESCE_CTL[0]` is 1;
+- the access size is 4 bytes (`typ` = `U32`/`S32`, which also covers `F32`
+  loads/stores);
+- the group has at least two lanes (one lane keeps the original per-lane
+  request: one-line requests would not reduce the count);
+- every member address is 4-byte aligned (a single unaligned lane sends the
+  whole group back to the serialised path; the RTL has no byte-masked word
+  loads);
+- for stores, no two members write the same word: a masked line write cannot
+  express "later lane wins", so same-word store groups are serialised lane by
+  lane (v1 limitation, see §6).
+
+Everything else (atomics, shared/constant accesses, 1/2/8/16-byte accesses,
+unaligned lanes, single-lane groups, same-word store groups) falls back to
+exactly the pre-coalescer one-lane-per-request path.
+
+**L1D line mode.** `L1Req` gains `line`, `lineData[511:0]` and `lineStrb[63:0]`;
+`L1Resp` gains `line` and `lineData[511:0]`. A line read uses the 64-byte base
+as its address, fills L1D once on a miss and returns the whole line; the LSU
+hands every member lane the word at `addr[5:2]` and then applies the existing
+zero/sign extension. A line store sends the full 512-bit data word plus 64-bit
+byte strobes (one 4-byte strobe per member) in a single request; L1D
+invalidates a matching line and forwards it to L2, which writes the strobed
+line through to memory. Word mode is unchanged: 32-bit data with a 4-bit
+strobe at the lane address.
+
+**MMU.** A 64-byte line always lies inside one 4 KiB page, so a translated
+group translates only its leader and reuses the leader's physical line base
+for the whole group. Coalescing is therefore compatible with `useMmu` (the
+`AuroraSoC` build), and no extra TLB lookups are needed per member.
+
+**Diagnostics.** `COALESCE_CTL` (0x00d4) bit 0 enables the coalescer at
+runtime; its reset value is `AuroraConfig.coalesce`, and `aurora_sim
+--coalesce 0` drives it low to measure the serialised path on the same build.
+`COALESCE_L1_REQ` (0x00d8) counts L1D data requests, `COALESCE_L1_LINE`
+(0x00dc) counts the line-mode subset, and `COALESCE_L1_MEM` (0x01d4) counts the
+L1D → L2 requests they produced. All are free-running since reset and summed
+over the CUs. The testbench additionally counts external memory-port requests
+(`mem_req`/`mem_write` on its `coalesce:` summary line).
+
+**Measured effect** (`python3 tests/run_coalesce_sim.py`, Verilator): for the
+32-lane contiguous kernel (one 4-byte load and one 4-byte store per lane), L1D
+data requests drop from 64 to 4 (2 line loads + 2 line stores) and data-path
+memory transactions from 34 to 4; including instruction fetch the external
+count drops 36 → 6. `vecadd` (two 32-lane loads plus one 32-lane store) drops
+from 96 to 6 L1D requests and 38 → 8 external requests. The strided and
+1/2-byte kernels report *identical* counts in both modes, so the fallback is
+transaction-identical to the serialised path, and all seven kernels produce
+byte-identical data.
+
+**Limitations (v1).** Same-word store groups are serialised; only 4-byte
+aligned accesses coalesce (`LDG.64`/`LDG.128` are not implemented); the LSU is
+still single-outstanding, so a group costs a full L1 round trip; group masks
+are evaluated combinationally per lane; and requests are never merged across
+instructions or warps.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
@@ -168,9 +225,14 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 
 ## 6. Current RTL gaps
 `MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
-phase 2; no `LDGSTS`, `LDL`/`STL`; no coalescer (32-lane load = 32 serialized
-L1 transactions); one outstanding request per master (`MemArbiter`),
-single-outstanding L1/L2; no misalignment checks.
+phase 2; no `LDGSTS`, `LDL`/`STL`. The coalescer (§3.2) only groups 4-byte,
+4-byte-aligned global accesses and serialises same-word store groups; there is
+still one outstanding request per master (`MemArbiter`) with single-outstanding
+L1/L2, so a coalesced group is not pipelined. There are no misalignment
+checks: a misaligned 4-byte load truncates to the containing word, and the
+per-lane byte/halfword store path double-applies the sub-word byte offset (it
+writes at `addr + addr[1:0]`); both are pre-existing RTL behaviour that the
+coalescer deliberately leaves untouched in its fallback.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.

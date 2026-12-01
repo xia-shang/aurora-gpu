@@ -10,8 +10,9 @@
 > assembly, texture unit, MMA unit, host bridges, and L2 integration are
 > not implemented yet. Concretely, the top bypasses the L2 and exposes two
 > memory master ports (CUs, and the rasterizer+ROP graphics arbiter) to the
-> harness; transfers are one 64-byte line, stores are write-through, and there
-> is no `Coalescer` module.
+> harness; transfers are one 64-byte line and stores are write-through. A
+> conservative lane coalescer lives inline in the SIMT LSU (no standalone
+> `Coalescer` module); see `docs/03-memory-model.md` §3.2.
 > The current MMIO map is in `docs/04-driver-api.md §3`; the ring map in §6
 > below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
 > `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
@@ -86,10 +87,12 @@ out-of-order memory pipeline is a roadmap item (see `docs/07-roadmap.md`).
 ### 2.2 Memory path
 
 Per-lane virtual addresses (64-bit) are translated by the CU TLB, then sent to
-L1D. v0.1 serializes lane accesses (one lane per L1 transaction); the target
-coalescer that merges contiguous lanes into 64-byte transactions is a later
-milestone and will be isolated behind a `Coalescer` module boundary (no such
-module exists today).
+L1D. The conservative coalescer in the SIMT LSU merges 4-byte-aligned lanes
+that share a 64-byte line into one line-mode L1D request (one line read per
+group, or one strobed 512-bit line write), and falls back to one lane per L1
+transaction for everything else. It is implemented inline in `SIMTCore`
+(`AuroraConfig.coalesce`) rather than behind a separate `Coalescer` module
+boundary.
 
 L1D is direct-mapped, 64-byte lines, write-through with no write-allocate.
 The target L2 is shared, two slices interleaved on address bit 6, 64-byte

@@ -82,6 +82,10 @@ scripts/build_sim.sh
 ./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
     --dump build/vecadd.out --dump-addr 0x2000 --dump-size 128
 
+# Lane coalescer: same image with and without coalescing (L1/memory counters)
+./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 --coalesce 0
+python3 tests/run_coalesce_sim.py
+
 # Render both triangle demos: VS -> hardware raster -> FS -> ROP -> PPM/PNG
 # build/triangle.ppm        one gradient triangle (ROP copy)
 # build/triangle_depth.ppm  two triangles, depth LESS + src-alpha blending
@@ -126,7 +130,8 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 | Graphics (VS + raster + FS + ROP) | Working end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly |
-| MMU / TLB / page walker | Sv39 per-CU MMU integrated on the global LSU path (`useMmu`), 32-entry TLB + 8-entry walker cache, walker master on the existing top port; MMIO `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT`; SoC vecadd runs mapped pages and faults with ISA code 3. I-fetch translation, ASIDs and the coalescer are planned |
+| MMU / TLB / page walker | Sv39 per-CU MMU integrated on the global LSU path (`useMmu`), 32-entry TLB + 8-entry walker cache, walker master on the existing top port; MMIO `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT`; SoC vecadd runs mapped pages and faults with ISA code 3. I-fetch translation and ASIDs are planned |
+| Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. Same-word store ordering and >4-byte widths remain phase 2 |
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
 | `libaurora` user-space driver | Implemented (simulator backend) |
