@@ -17,7 +17,8 @@ case class AuroraConfig(
     addrBits: Int = 40,
     dataBits: Int = 512,
     fbWidth: Int = 256,
-    fbHeight: Int = 256
+    fbHeight: Int = 256,
+    useMMA: Boolean = true
 ) {
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)

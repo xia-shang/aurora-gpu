@@ -8,7 +8,7 @@ if [[ "${SKIP_RTL:-0}" != "1" ]]; then
   "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator build/rtl"
 fi
 mkdir -p build
-verilator --cc --exe --build -O1 -j 8 \
+verilator --cc --exe --build -O1 -j "${JOBS:-4}" \
   --top-module AuroraTop \
   -Mdir build/obj_dir \
   -o aurora_sim \

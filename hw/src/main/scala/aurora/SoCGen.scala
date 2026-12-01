@@ -14,6 +14,6 @@ object SoCGen extends App {
   println(s"[aurora] elaborating AuroraSoC -> $out")
   // The SoC bring-up build uses one small CU to keep the Verilator model
   // manageable; the standalone GPU keeps the default 2x4 topology.
-  val socConfig = AuroraConfig.default.copy(numCU = 1, warpsPerCU = 2)
+  val socConfig = AuroraConfig.default.copy(numCU = 1, warpsPerCU = 2, useMMA = false)
   ChiselStage.emitSystemVerilogFile(new AuroraSoC(socConfig), Array("--target-dir", out))
 }
