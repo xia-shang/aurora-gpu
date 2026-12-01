@@ -74,7 +74,7 @@ class L2(c: AuroraConfig) extends Module {
   val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
   val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
   val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val sIdle :: sReadHit :: sFill :: sWrite :: sWriteResp :: sResp :: Nil = Enum(6)
+  val sIdle :: sReadHit :: sFill :: sWrite :: sWriteResp :: sAtomic :: sResp :: Nil = Enum(7)
   val state = RegInit(sIdle)
   val reqReg = Reg(new AuroraMemReq(c))
   val readIdx = Mux(state === sIdle,
@@ -89,16 +89,24 @@ class L2(c: AuroraConfig) extends Module {
   val aligned = Cat(reqReg.addr(c.addrBits - 1, log2Ceil(lineBytes)), 0.U(log2Ceil(lineBytes).W))
 
   io.in.req.ready := state === sIdle
-  io.mem.req.valid := (state === sFill || state === sWrite)
+  io.mem.req.valid := (state === sFill || state === sWrite || state === sAtomic)
   io.mem.req.bits.write := state === sWrite
   io.mem.req.bits.addr := Mux(state === sFill, aligned, reqReg.addr)
   io.mem.req.bits.data := reqReg.data
   io.mem.req.bits.strb := reqReg.strb
   io.mem.req.bits.id := reqReg.id
+  // Atomics bypass the cache (the RMW happens in the backing memory) and must
+  // not leave a stale line behind, so the hit line is invalidated below.
+  io.mem.req.bits.atomic := state === sAtomic
+  io.mem.req.bits.atomicOp := reqReg.atomicOp
+  io.mem.req.bits.atomicSize := reqReg.atomicSize
+  io.mem.req.bits.atomicData := reqReg.atomicData
+  io.mem.req.bits.atomicCmp := reqReg.atomicCmp
+  io.mem.req.bits.atomicSigned := reqReg.atomicSigned
   io.in.resp.valid := state === sResp
   io.in.resp.bits.data := respData
   io.in.resp.bits.id := reqReg.id
-  io.mem.resp.ready := state === sFill || state === sWrite
+  io.mem.resp.ready := state === sFill || state === sWrite || state === sAtomic
 
   val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
 
@@ -110,7 +118,10 @@ class L2(c: AuroraConfig) extends Module {
         val tg = io.in.req.bits.addr(c.addrBits - 1, log2Ceil(lineBytes) + idxBits)
         val isHit = valid(idx) && tags(idx) === tg
         hitReg := isHit
-        when(io.in.req.bits.write) {
+        when(io.in.req.bits.atomic) {
+          when(isHit) { valid(idx) := false.B }
+          state := sAtomic
+        }.elsewhen(io.in.req.bits.write) {
           when(isHit) { valid(idx) := false.B }
           state := sWrite
         }.otherwise {
@@ -138,6 +149,14 @@ class L2(c: AuroraConfig) extends Module {
     is(sWrite) {
       when(io.mem.resp.valid) { state := sResp }
     }
+    is(sAtomic) {
+      // The backing memory returns the old 32-bit word in resp.data(31,0)
+      // (the rest of the line is cleared); forward it unchanged.
+      when(io.mem.resp.valid) {
+        respData := io.mem.resp.bits.data
+        state := sResp
+      }
+    }
     is(sResp) {
       when(io.in.resp.ready) { state := sIdle }
     }
@@ -163,7 +182,7 @@ class L1D(c: AuroraConfig) extends Module {
   val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
   val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
   val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sResp :: Nil = Enum(6)
+  val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sAtomic :: sResp :: Nil = Enum(7)
   val state = RegInit(sIdle)
   val reqReg = Reg(new L1Req(c))
   val readIdx = Mux(state === sIdle,
@@ -180,13 +199,21 @@ class L1D(c: AuroraConfig) extends Module {
   io.resp.valid := state === sResp
   io.resp.bits.data := respData
 
-  io.mem.req.valid := state === sMissFill || state === sWriteMem
+  io.mem.req.valid := state === sMissFill || state === sWriteMem || state === sAtomic
   io.mem.req.bits.write := state === sWriteMem
   io.mem.req.bits.addr := Mux(state === sMissFill, Cat(reqReg.addr(c.addrBits - 1, offBits), 0.U(offBits.W)), reqReg.addr)
   io.mem.req.bits.data := reqReg.data
   io.mem.req.bits.strb := reqReg.strb
   io.mem.req.bits.id := 0.U
-  io.mem.resp.ready := state === sMissFill || state === sWriteMem
+  // Atomic requests are uncached read-modify-writes: forward them to the next
+  // level and invalidate the line on a hit so no stale copy survives.
+  io.mem.req.bits.atomic := state === sAtomic
+  io.mem.req.bits.atomicOp := reqReg.atomicOp
+  io.mem.req.bits.atomicSize := 2.U
+  io.mem.req.bits.atomicData := reqReg.atomicData
+  io.mem.req.bits.atomicCmp := reqReg.atomicCmp
+  io.mem.req.bits.atomicSigned := reqReg.atomicSigned
+  io.mem.resp.ready := state === sMissFill || state === sWriteMem || state === sAtomic
 
   val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
 
@@ -198,7 +225,10 @@ class L1D(c: AuroraConfig) extends Module {
     is(sIdle) {
       when(io.req.valid) {
         reqReg := io.req.bits
-        when(io.req.bits.write) {
+        when(io.req.bits.atomic) {
+          when(isHit) { valid(idx) := false.B }
+          state := sAtomic
+        }.elsewhen(io.req.bits.write) {
           when(isHit) {
             when(valid(idx)) { valid(idx) := false.B }
             state := sWriteHit
@@ -233,6 +263,13 @@ class L1D(c: AuroraConfig) extends Module {
     }
     is(sWriteMem) {
       when(io.mem.resp.valid) { state := sResp }
+    }
+    is(sAtomic) {
+      when(io.mem.resp.valid) {
+        // The backing store returns the old word in the low lane.
+        respData := io.mem.resp.bits.data(31, 0)
+        state := sResp
+      }
     }
     is(sResp) {
       when(io.resp.ready) { state := sIdle }
@@ -282,6 +319,12 @@ class L1I(c: AuroraConfig) extends Module {
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
   io.mem.req.bits.id := 0.U
+  io.mem.req.bits.atomic := false.B
+  io.mem.req.bits.atomicOp := 0.U
+  io.mem.req.bits.atomicSize := 0.U
+  io.mem.req.bits.atomicData := 0.U
+  io.mem.req.bits.atomicCmp := 0.U
+  io.mem.req.bits.atomicSigned := false.B
   io.mem.resp.ready := state === sMiss
 
   val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
@@ -333,6 +376,17 @@ class SharedMem(c: AuroraConfig) extends Module {
   val readIdx = Mux(pend, raddr, io.req.bits.addr >> 2)
   val rdata = mem.read(readIdx)
 
+  // Atomic RMW state. The line/word is read first; the write-back happens one
+  // cycle later when `rdata` holds the old word, and the old value is returned
+  // on `resp` in the same cycle (the shared-memory port is single-outstanding,
+  // so no other access can interleave).
+  val pendAtomic = RegInit(false.B)
+  val pendAtomicOp = RegInit(0.U(3.W))
+  val pendAtomicData = RegInit(0.U(32.W))
+  val pendAtomicCmp = RegInit(0.U(32.W))
+  val pendAtomicSigned = RegInit(false.B)
+  val atomicWrote = RegInit(false.B)
+
   io.req.ready := !pend
   io.resp.valid := pend
   io.resp.bits.data := rdata
@@ -340,9 +394,21 @@ class SharedMem(c: AuroraConfig) extends Module {
   when(io.req.fire) {
     pend := true.B
     raddr := io.req.bits.addr >> 2
-    when(io.req.bits.write) {
+    pendAtomic := io.req.bits.atomic
+    pendAtomicOp := io.req.bits.atomicOp
+    pendAtomicData := io.req.bits.atomicData
+    pendAtomicCmp := io.req.bits.atomicCmp
+    pendAtomicSigned := io.req.bits.atomicSigned
+    atomicWrote := false.B
+    when(io.req.bits.write && !io.req.bits.atomic) {
       mem.write(io.req.bits.addr >> 2, io.req.bits.data)
     }
+  }
+  when(pend && pendAtomic && !atomicWrote) {
+    mem.write(raddr,
+      AtomicALU(pendAtomicOp, rdata, pendAtomicData, pendAtomicCmp,
+        pendAtomicSigned))
+    atomicWrote := true.B
   }
   when(pend && io.resp.ready) { pend := false.B }
 }

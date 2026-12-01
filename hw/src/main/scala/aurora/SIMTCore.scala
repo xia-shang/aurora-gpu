@@ -302,23 +302,37 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val memTyp = RegInit(0.U(3.W))
   val memAddr = RegInit(VecInit(Seq.fill(L)(0.U(c.addrBits.W))))
   val memStore = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
+  val memCmp = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
   val memLd = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
   val memLane = RegInit(0.U(6.W))
   val memBusy = RegInit(false.B)
   val memIsShared = RegInit(false.B)
   val memIsConst = RegInit(false.B)
+  val memAtomic = RegInit(false.B)
+  val memAtomicOp = RegInit(0.U(3.W))
+  val memAtomicSigned = RegInit(false.B)
 
   io.dreq.valid := false.B
   io.dreq.bits.write := false.B
   io.dreq.bits.addr := 0.U
   io.dreq.bits.data := 0.U
   io.dreq.bits.strb := 0.U
+  io.dreq.bits.atomic := false.B
+  io.dreq.bits.atomicOp := 0.U
+  io.dreq.bits.atomicData := 0.U
+  io.dreq.bits.atomicCmp := 0.U
+  io.dreq.bits.atomicSigned := false.B
   io.dresp.ready := false.B
   io.sreq.valid := false.B
   io.sreq.bits.write := false.B
   io.sreq.bits.addr := 0.U
   io.sreq.bits.data := 0.U
   io.sreq.bits.strb := 0.U
+  io.sreq.bits.atomic := false.B
+  io.sreq.bits.atomicOp := 0.U
+  io.sreq.bits.atomicData := 0.U
+  io.sreq.bits.atomicCmp := 0.U
+  io.sreq.bits.atomicSigned := false.B
   io.sresp.ready := false.B
 
   // MMU request/response defaults; both are driven only from sMem/sXlate.
@@ -339,7 +353,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   def isMemOp(op: UInt): Bool =
     (op === ISA.Mem.LDG.U) || (op === ISA.Mem.STG.U) || (op === ISA.Mem.LD.U) ||
       (op === ISA.Mem.ST.U) || (op === ISA.Mem.LDS.U) || (op === ISA.Mem.STS.U) ||
-      (op === ISA.Mem.LDC.U)
+      (op === ISA.Mem.LDC.U) || (op === ISA.Mem.RED.U) ||
+      (op === ISA.Mem.ATOM.U) || (op === ISA.Mem.ATOMS.U)
 
   def writePred(pd: UInt, bitVal: Seq[Bool]): Unit = {
     val bits = VecInit((0 until L).map(l => Mux(execMask(l), bitVal(l), preds(w)(pd)(l))))
@@ -460,20 +475,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
           pc(w) := nextPc
           state := sIdle
         }.elsewhen(isMemOp(d.opBase)) {
+          val isAtomic = d.opBase === ISA.Mem.ATOM.U ||
+            d.opBase === ISA.Mem.RED.U || d.opBase === ISA.Mem.ATOMS.U
+          // RTL atomics are 32-bit only; the atomic selector shares imm18[2:0]
+          // with the byte offset, so bits 17:3 must be zero (docs/01-isa.md §6).
+          val badAtomic = isAtomic &&
+            (d.typ =/= ISA.TYP_U32.U) && (d.typ =/= ISA.TYP_S32.U)
+          val badAtomicOffset = isAtomic && d.imm.asUInt(17, 3) =/= 0.U
           when(d.typ === ISA.TYP_U64.U || d.typ === ISA.TYP_128.U) {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }.elsewhen(badAtomic || badAtomicOffset) {
             faultThis := true.B
             faultCodeThis := 1.U
           }.otherwise {
             val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
               d.opBase === ISA.Mem.STS.U
-            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.STS.U
+            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.STS.U ||
+              d.opBase === ISA.Mem.ATOMS.U
             val isConst = d.opBase === ISA.Mem.LDC.U
+            val off32 = Mux(isAtomic, 0.U(32.W), imm32)
+            val off64 = Mux(isAtomic, 0.U(64.W), d.imm.pad(64).asUInt)
             for (l <- 0 until L) {
               val lo = srcVal(d.ra, d.raUni, l)
               val hi = srcVal(d.ra + 1.U, d.raUni, l)
-              val addr64 = Cat(hi, lo) + d.imm.pad(64).asUInt
+              val addr64 = Cat(hi, lo) + off64
               memAddr(l) := Mux(isConst, launchReg.constAddr + imm32,
-                Mux(isShared, lo + imm32, addr64(c.addrBits - 1, 0)))
+                Mux(isShared, lo + off32, addr64(c.addrBits - 1, 0)))
               if (c.useMmu) {
                 // Keep the full 64-bit virtual address for translation. Shared
                 // and constant accesses never reach the MMU, so their value
@@ -481,6 +509,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 memVaddr.get(l) := addr64
               }
               memStore(l) := srcVal(d.rb, d.rbUni, l)
+              memCmp(l) := srcVal(d.rc, false.B, l)
             }
             for (l <- 0 until L) { memExec(l) := execMask(l) }
             memOp := d.opBase
@@ -489,6 +518,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
             memTyp := d.typ
             memIsShared := isShared
             memIsConst := isConst
+            memAtomic := isAtomic
+            memAtomicOp := d.imm.asUInt(2, 0)
+            memAtomicSigned := d.typ(0)
             memLane := 0.U
             memBusy := false.B
             xlValid := false.B
@@ -607,6 +639,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
       Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U, 6.U -> 4.U)
     )
     val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
+    val isAtomic = memAtomic
+    val noReturn = memOp === ISA.Mem.RED.U
     val byteShift = byteOff * 8.U
     val maskBits = Mux(size === 1.U, "h1".U(4.W),
       Mux(size === 2.U, "h3".U(4.W), "hf".U(4.W)))
@@ -633,7 +667,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
     }.elsewhen(!validLane) {
-      when(!isStore) {
+      // RED has no destination; ATOM/ATOMS return the old word in memLd.
+      when(!isStore && !noReturn) {
         for (l <- 0 until L) {
           when(memExec(l) && memRd =/= 0.U) {
             val laddr = memAddr(l)
@@ -667,6 +702,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
         io.sreq.bits.addr := addr(14, 0)
         io.sreq.bits.data := storeData
         io.sreq.bits.strb := strb
+        io.sreq.bits.atomic := isAtomic
+        io.sreq.bits.atomicOp := memAtomicOp
+        io.sreq.bits.atomicData := memStore(laneIdx)
+        io.sreq.bits.atomicCmp := memCmp(laneIdx)
+        io.sreq.bits.atomicSigned := memAtomicSigned
         when(io.sreq.ready) { memBusy := true.B; xlValid := false.B }
       }.otherwise {
         def issueGlobal(paddr: UInt): Unit = {
@@ -675,6 +715,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           io.dreq.bits.addr := paddr
           io.dreq.bits.data := storeData
           io.dreq.bits.strb := strb
+          io.dreq.bits.atomic := isAtomic
+          io.dreq.bits.atomicOp := memAtomicOp
+          io.dreq.bits.atomicData := memStore(laneIdx)
+          io.dreq.bits.atomicCmp := memCmp(laneIdx)
+          io.dreq.bits.atomicSigned := memAtomicSigned
           when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
         }
         if (c.useMmu) {
@@ -684,7 +729,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
             val req = io.mmuReq.get
             req.valid := true.B
             req.bits.vaddr := memVaddr.get(laneIdx)
-            req.bits.write := isStore
+            // Atomic RMW accesses need write permission even for a failed CAS.
+            req.bits.write := isStore || isAtomic
             req.bits.exec := false.B
             when(req.ready) { state := sXlate }
           }.otherwise {
@@ -706,7 +752,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   if (c.useMmu) {
     when(state === sXlate) {
       val laneIdx = memLane(log2Ceil(L) - 1, 0)
-      val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
+      val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
+        memOp === ISA.Mem.STS.U || memOp === ISA.Mem.ATOM.U ||
+        memOp === ISA.Mem.RED.U
       val resp = io.mmuResp.get
       resp.ready := true.B
       when(resp.valid) {

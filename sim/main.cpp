@@ -4,6 +4,7 @@
 #include "VAuroraTop.h"
 #include "verilated.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -148,12 +149,24 @@ static void step() {
   const uint64_t a2 = dut->io_mem2_req_bits_addr & (MEM_BYTES - 1);
   const bool w1 = dut->io_mem_req_bits_write, w2 = dut->io_mem2_req_bits_write;
   const uint64_t st1 = dut->io_mem_req_bits_strb, st2 = dut->io_mem2_req_bits_strb;
+  const bool at1 = dut->io_mem_req_bits_atomic;
+  const bool at2 = dut->io_mem2_req_bits_atomic;
+  const uint32_t atop1 = dut->io_mem_req_bits_atomicOp;
+  const uint32_t atop2 = dut->io_mem2_req_bits_atomicOp;
+  const uint32_t asz1 = dut->io_mem_req_bits_atomicSize;
+  const uint32_t asz2 = dut->io_mem2_req_bits_atomicSize;
+  const uint32_t aop1 = dut->io_mem_req_bits_atomicData;
+  const uint32_t aop2 = dut->io_mem2_req_bits_atomicData;
+  const uint32_t acmp1 = dut->io_mem_req_bits_atomicCmp;
+  const uint32_t acmp2 = dut->io_mem2_req_bits_atomicCmp;
+  const bool asgn1 = dut->io_mem_req_bits_atomicSigned;
+  const bool asgn2 = dut->io_mem2_req_bits_atomicSigned;
   uint32_t d1[16], d2[16];
   for (int i = 0; i < 16; i++) { d1[i] = dut->io_mem_req_bits_data[i]; d2[i] = dut->io_mem2_req_bits_data[i]; }
 
   if (opt.verbose) {
-    if (rf1) fprintf(stderr, "[mem] %llu Q 0x%llx w=%d\n", (unsigned long long)cycle_count, (unsigned long long)a1, (int)w1);
-    if (rf2) fprintf(stderr, "[mem] %llu S 0x%llx w=%d\n", (unsigned long long)cycle_count, (unsigned long long)a2, (int)w2);
+    if (rf1) fprintf(stderr, "[mem] %llu Q 0x%llx w=%d a=%d/%u\n", (unsigned long long)cycle_count, (unsigned long long)a1, (int)w1, (int)at1, atop1);
+    if (rf2) fprintf(stderr, "[mem] %llu S 0x%llx w=%d a=%d/%u\n", (unsigned long long)cycle_count, (unsigned long long)a2, (int)w2, (int)at2, atop2);
   }
   if (rf1) evlog('Q', a1, (int)w1);
   if (rf2) evlog('S', a2, (int)w2);
@@ -164,10 +177,43 @@ static void step() {
   dut->clock = 1; dut->eval();
   cycle_count++;
 
-  auto do_req = [&](bool fire, bool write, uint64_t addr, uint64_t strb, uint32_t *data, Slave &sl) {
+  auto atomic_rmw = [&](uint32_t op, uint32_t oldv, uint32_t operand,
+                        uint32_t cmp, bool sgn) -> uint32_t {
+    switch (op) {
+      case 0: return oldv + operand;                                  // ADD
+      case 1: return sgn ? (uint32_t)std::min((int32_t)oldv, (int32_t)operand)
+                         : std::min(oldv, operand);                   // MIN
+      case 2: return sgn ? (uint32_t)std::max((int32_t)oldv, (int32_t)operand)
+                         : std::max(oldv, operand);                   // MAX
+      case 3: return oldv & operand;                                  // AND
+      case 4: return oldv | operand;                                  // OR
+      case 5: return oldv ^ operand;                                  // XOR
+      case 6: return operand;                                         // EXCH
+      case 7: return oldv == cmp ? operand : oldv;                    // CAS
+      default: return oldv;
+    }
+  };
+  auto do_req = [&](bool fire, bool write, uint64_t addr, uint64_t strb,
+                    uint32_t *data, Slave &sl, bool atomic, uint32_t atop,
+                    uint32_t asz, uint32_t aoperand, uint32_t acmp,
+                    bool asgn) {
     if (!fire) return;
     memset(sl.data, 0, sizeof(sl.data));
-    if (write) {
+    if (atomic) {
+      // 32-bit RMW in the backing store; only size 4B is produced by the RTL.
+      // The old word is returned in the low lane of the 512-bit response.
+      if (asz != 2) {
+        fprintf(stderr, "[mem] unsupported atomic size %u @0x%llx (old value 0 returned)\n",
+                asz, (unsigned long long)addr);
+        sl.valid = true;
+        return;
+      }
+      uint32_t oldv = get_word(addr);
+      uint32_t newv = atomic_rmw(atop, oldv, aoperand, acmp, asgn);
+      put_word(addr, newv);
+      sl.data[0] = oldv;
+      sl.valid = true;
+    } else if (write) {
       for (int i = 0; i < 64; i++)
         if (strb & (1ull << i))
           mem[(addr + i) % MEM_BYTES] = (data[i / 4] >> (8 * (i % 4))) & 0xff;
@@ -176,8 +222,8 @@ static void step() {
     }
     sl.valid = true;
   };
-  do_req(rf1, w1, a1, st1, d1, s1);
-  do_req(rf2, w2, a2, st2, d2, s2);
+  do_req(rf1, w1, a1, st1, d1, s1, at1, atop1, asz1, aop1, acmp1, asgn1);
+  do_req(rf2, w2, a2, st2, d2, s2, at2, atop2, asz2, aop2, acmp2, asgn2);
   if (pf1) s1.valid = false;
   if (pf2) s2.valid = false;
 

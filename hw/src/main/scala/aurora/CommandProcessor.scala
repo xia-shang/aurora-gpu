@@ -225,6 +225,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.mem.req.bits.data := memReqData
   io.mem.req.bits.strb := memReqStrb
   io.mem.req.bits.id := 0.U
+  io.mem.req.bits.atomic := false.B
+  io.mem.req.bits.atomicOp := 0.U
+  io.mem.req.bits.atomicSize := 0.U
+  io.mem.req.bits.atomicData := 0.U
+  io.mem.req.bits.atomicCmp := 0.U
+  io.mem.req.bits.atomicSigned := false.B
   io.mem.resp.ready := true.B
 
   // Ring addressing. The ring is a power-of-two byte ring; head/tail are

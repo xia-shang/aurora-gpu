@@ -10,6 +10,16 @@ class AuroraMemReq(c: AuroraConfig) extends Bundle {
   val data = UInt(c.dataBits.W)
   val strb = UInt((c.dataBits / 8).W)
   val id = UInt(4.W)
+  // Atomic sideband. `atomic` marks a read-modify-write; the backing memory
+  // performs the RMW in one indivisible step and returns the old 32-bit word
+  // in `resp.data(31,0)`. `write` is false on atomic requests. Only 4-byte
+  // atomics are implemented in the RTL (`atomicSize=2`, 0=1B/1=2B/2=4B).
+  val atomic = Bool()
+  val atomicOp = UInt(3.W)
+  val atomicSize = UInt(2.W)
+  val atomicData = UInt(32.W)
+  val atomicCmp = UInt(32.W)
+  val atomicSigned = Bool()
 }
 
 class AuroraMemResp(c: AuroraConfig) extends Bundle {
@@ -29,6 +39,12 @@ class L1Req(c: AuroraConfig) extends Bundle {
   val addr = UInt(c.addrBits.W)
   val data = UInt(32.W)
   val strb = UInt(4.W)
+  // 32-bit atomic RMW sideband (see [[AuroraMemReq]]).
+  val atomic = Bool()
+  val atomicOp = UInt(3.W)
+  val atomicData = UInt(32.W)
+  val atomicCmp = UInt(32.W)
+  val atomicSigned = Bool()
 }
 
 class L1Resp(c: AuroraConfig) extends Bundle {
@@ -49,6 +65,12 @@ class SmemReq(c: AuroraConfig) extends Bundle {
   val addr = UInt(log2Ceil(c.smemBytes).W)
   val data = UInt(32.W)
   val strb = UInt(4.W)
+  // 32-bit atomic RMW sideband (ATOMS).
+  val atomic = Bool()
+  val atomicOp = UInt(3.W)
+  val atomicData = UInt(32.W)
+  val atomicCmp = UInt(32.W)
+  val atomicSigned = Bool()
 }
 
 class SmemResp extends Bundle {

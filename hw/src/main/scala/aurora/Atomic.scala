@@ -1,0 +1,48 @@
+package aurora
+
+import chisel3._
+import chisel3.util._
+
+/** Atomic read-modify-write opcodes.
+  *
+  * The three-bit selector lives in `imm18[2:0]` of `ATOM`/`ATOMS`/`RED`
+  * (`docs/01-isa.md` §6) and is shared by the assembler, the reference
+  * emulator (`sw/aurora_asm/isa.py`) and the RTL.
+  */
+object AtomOp {
+  val ADD = 0
+  val MIN = 1
+  val MAX = 2
+  val AND = 3
+  val OR = 4
+  val XOR = 5
+  val EXCH = 6
+  val CAS = 7
+}
+
+/** 32-bit atomic ALU shared by [[SharedMem]], [[L1D]], [[L2]] and the AXI
+  * bridge. `old` is the value currently in memory, `operand` is `rb`
+  * (`ATOM.*`) and `cmp` is `rc` (CAS only). `signed` selects signed MIN/MAX
+  * (`typ=S32`); all other operations are bitwise.
+  */
+object AtomicALU {
+  def apply(op: UInt, old: UInt, operand: UInt, cmp: UInt,
+            signed: Bool): UInt = {
+    val signedLt = old.asSInt < operand.asSInt
+    val less = Mux(signed, signedLt, old < operand)
+    val min = Mux(less, old, operand)
+    val max = Mux(less, operand, old)
+    MuxLookup(op, old)(
+      Seq(
+        AtomOp.ADD.U -> (old + operand),
+        AtomOp.MIN.U -> min,
+        AtomOp.MAX.U -> max,
+        AtomOp.AND.U -> (old & operand),
+        AtomOp.OR.U -> (old | operand),
+        AtomOp.XOR.U -> (old ^ operand),
+        AtomOp.EXCH.U -> operand,
+        AtomOp.CAS.U -> Mux(old === cmp, operand, old)
+      )
+    )
+  }
+}

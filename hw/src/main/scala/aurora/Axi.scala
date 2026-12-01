@@ -264,6 +264,17 @@ class Axi4Master(c: AuroraConfig) extends Module {
   val awDone = RegInit(false.B)
   val beatIdx = RegInit(0.U(3.W))
 
+  // Atomic RMW state: an atomic request performs a line read, patches one
+  // 32-bit word, writes the line back with a one-word strobe and returns the
+  // old word. This is atomic at this bridge only; a true device-scope atomic
+  // needs AXI5 atomics or a memory-side RMW (phase 2, see docs/soc.md).
+  val atomicReg = RegInit(false.B)
+  val atomicOp = Reg(UInt(3.W))
+  val atomicData = Reg(UInt(32.W))
+  val atomicCmp = Reg(UInt(32.W))
+  val atomicSigned = Reg(Bool())
+  val atomicWord = Reg(UInt(log2Ceil(lineBytes / 4).W))
+
   // Read path: reassembled 512-bit line.
   val rBeats = Reg(Vec(beats, UInt(64.W)))
   val respData = Reg(UInt(c.dataBits.W))
@@ -290,6 +301,12 @@ class Axi4Master(c: AuroraConfig) extends Module {
     writeReg := req.write
     addrReg := lineBase0
     respData := 0.U
+    atomicReg := req.atomic
+    atomicOp := req.atomicOp
+    atomicData := req.atomicData
+    atomicCmp := req.atomicCmp
+    atomicSigned := req.atomicSigned
+    atomicWord := req.addr(log2Ceil(lineBytes) - 1, 2)
     when(req.write) {
       lineCount := Mux(hasL1, 2.U, 1.U)
       lineIdx := 0.U
@@ -301,6 +318,11 @@ class Axi4Master(c: AuroraConfig) extends Module {
       awDone := false.B
       beatIdx := 0.U
       state := sWrite
+    }.elsewhen(req.atomic) {
+      // Read the containing line first; the last-beat handler patches it and
+      // enters the write path.
+      beatIdx := 0.U
+      state := sAr
     }.otherwise {
       state := sAr
     }
@@ -326,8 +348,26 @@ class Axi4Master(c: AuroraConfig) extends Module {
   when(io.axi.r.fire) {
     for (i <- 0 until beats) { rBeats(i) := rNxt(i) }
     when(io.axi.r.bits.last) {
-      respData := Cat(rNxt.reverse)
-      state := sResp
+      val line = Cat(rNxt.reverse)
+      when(atomicReg) {
+        val oldWord = (line >> (atomicWord << 5))(31, 0)
+        val newWord = AtomicALU(atomicOp, oldWord, atomicData, atomicCmp,
+          atomicSigned)
+        val patched = VecInit(Seq.tabulate(beats * 2)(i =>
+          Mux(atomicWord === i.U, newWord, line(32 * i + 31, 32 * i)))).asUInt
+        lineCount := 1.U
+        lineIdx := 0.U
+        lineBase := addrReg
+        lineData := patched
+        lineStrb := (0xf.U(64.W) << (atomicWord << 2))(lineBytes - 1, 0)
+        awDone := false.B
+        beatIdx := 0.U
+        respData := oldWord
+        state := sWrite
+      }.otherwise {
+        respData := line
+        state := sResp
+      }
     }.otherwise {
       beatIdx := beatIdx + 1.U
     }

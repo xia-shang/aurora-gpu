@@ -147,6 +147,12 @@ class Rasterizer(c: AuroraConfig) extends Module {
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
   io.mem.req.bits.id := 0.U
+  io.mem.req.bits.atomic := false.B
+  io.mem.req.bits.atomicOp := 0.U
+  io.mem.req.bits.atomicSize := 0.U
+  io.mem.req.bits.atomicData := 0.U
+  io.mem.req.bits.atomicCmp := 0.U
+  io.mem.req.bits.atomicSigned := false.B
   io.mem.resp.ready := true.B
 
   done := false.B
