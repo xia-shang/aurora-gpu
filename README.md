@@ -1,12 +1,11 @@
 # Aurora GPU
 Aurora is a clean-sheet, fully open-source SIMT GPU: a Chisel-generated RTL core
 simulated with Verilator, the AISA v1 instruction set, a dependency-free Python
-assembler and reference emulator, and a documented path from raw command
-buffers to a Vulkan 1.3 ICD. It is deliberately built layer by layer so that
-the ISA, memory model, driver ABI, and verification claims can all be read and
-reproduced end to end; the compute path is the current bring-up focus, graphics
-and Vulkan are specified targets rather than working features, and every
-interface that does not exist yet is labelled as such.
+assembler and reference emulator, a user-space driver, and a Vulkan 1.3 compute
+ICD. The compute path, the programmable triangle pipeline (vertex shader →
+hardware rasterizer → fragment shader), and a Vulkan compute subset all run
+today against the simulator; graphics/MMU/MMA/PCIe remain roadmap items and are
+labelled as such.
 
 ## Architecture
 ```
@@ -39,10 +38,12 @@ do not exist yet.
 | Path | Contents |
 |---|---|
 | `docs/` | Vision, ISA, architecture, memory model, driver API, Vulkan, verification, roadmap, build, host integration |
-| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `ComputeUnit`, `AuroraTop`, `ISA`, `Host`, config/bundles |
+| `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `ComputeUnit`, `Rasterizer`, `AuroraTop`, `ISA`, `Host` |
 | `hw/src/test/scala/aurora/` | Empty; module testbenches are a roadmap item |
-| `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, CLI |
-| `tests/` | 57 Python tests, five sample AISA programs, smoke-image generator |
+| `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, AI kernels |
+| `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
+| `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
+| `tests/` | 97 Python tests, AISA kernels, driver tests, triangle demo, AI kernels |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh` |
 | `build/`, `hw/build/`, `.tools/` | Generated artifacts and the self-contained toolchain cache (git-ignored) |
@@ -51,7 +52,7 @@ do not exist yet.
 ```sh
 source scripts/env.sh
 
-# Python assembler/emulator tests (57 tests)
+# Python assembler/emulator/AI tests (97 tests)
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Assemble and run vecadd in the reference emulator
@@ -65,27 +66,41 @@ scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
 scripts/build_sim.sh
 
-# Run the smoke image (writes to 0x1200; completion is still under debug)
-python3 tests/make_smoke.py build/smoke.img
-./build/obj_dir/aurora_sim --image build/smoke.img --grid 1 --block 32 \
-    --dump build/smoke.out --dump-addr 0x1200 --dump-size 128
+# Run a compute kernel in RTL (vecadd, 32 threads)
+./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
+    --dump build/vecadd.out --dump-addr 0x2000 --dump-size 128
+
+# Render the triangle: VS -> hardware raster -> FS -> PPM/PNG
+python3 tests/graphics/run_triangle.py --max-cycles 500000
+
+# Vulkan compute ICD (through the real loader)
+sw/vulkan/scripts/fetch-vulkan.sh
+cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8
+ctest --test-dir build/vulkan --output-on-failure
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+    build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 ```
+
+![Aurora RTL triangle](docs/images/triangle.png)
+
+The image above is produced by the RTL: vertex shader → hardware rasterizer →
+fragment shader → 128×128 framebuffer, all simulated with Verilator.
 
 ## Current status
 | Component | Status |
 |---|---|
-| AISA v1 spec, assembler, reference emulator | Implemented; 57 tests pass |
-| Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | In progress; RTL completion/placement under debug |
-| L1I/L1D/L2/shared memory | Implemented, direct-mapped, 64 B lines, no MMU/coalescer |
-| Workgroup launch and barriers | Implemented / in progress |
+| AISA v1 spec, assembler, reference emulator | Implemented; 97 Python tests pass |
+| Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction pass in Verilator |
+| L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
+| Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
+| Graphics (VS + raster + FS) | Working end-to-end; flat shading, no ROP/blend/depth-test yet |
 | MMU, TLB, atomics, coalescer | Planned |
-| Graphics (VS/PA/raster/FS/ROP) | Planned |
 | Command processor, ring, DMA, PCIe | Planned; simplified MMIO launch exists |
-| `libaurora`, Linux driver | Planned |
-| Vulkan 1.3 ICD and SPIR-V lowering | Planned; no conformance claim |
-| MMA / AI matrix unit | Planned |
-| Host integration (XiangShan, IOMMU, MSI) | Planned |
-| CI, module testbenches, coverage | Planned |
+| `libaurora` user-space driver | Implemented (simulator backend) |
+| Vulkan 1.3 compute ICD + SPIR-V lowering | Implemented subset, 8/8 tests; no graphics/images/conformance |
+| AI kernels (INT8/FP32 matmul, ReLU, softmax) | Implemented on the reference emulator; MMA unit planned |
+| Host integration (XiangShan, IOMMU, MSI) | Design only |
+| CI, module testbenches, coverage | Partial: Python + CTest; RTL unit TBs planned |
 
 ## Documentation
 - [Vision and scope](docs/00-vision.md)

@@ -1,18 +1,18 @@
 # Aurora GPU — Architecture
 
-> **Implementation status (revision `216d6bc`).** This document describes the
-> target architecture. The current RTL contains the SIMT cores, L1I/L1D,
-> shared memory, one shared L2, the simplified launch register file, and the
-> Verilator harness. The command processor, ring, DMA, MMU/TLB/page walker,
-> DrawEngine, primitive assembly, rasterizer, ROP, texture unit, MMA unit, and
-> host bridges do not exist yet. Concretely, the RTL L2 is one direct-mapped
-> 256 KiB cache (not two slices), transfers are one 64-byte line (not
-> 32-byte beats), stores are write-through (not write-back), and there is no
-> `Coalescer` module. See `docs/03-memory-model.md` and
-> `docs/07-roadmap.md` for the per-block split. The current MMIO map is in
-> `docs/04-driver-api.md §3`; the ring map in §6 below is the target.
-> `AuroraConfig.fbWidth/fbHeight` are not wired into `AuroraTop`; its
-> framebuffer registers default to 256×256.
+> **Implementation status.** This document describes the target architecture.
+> The current RTL contains the SIMT cores, L1I/L1D, shared memory, the
+> fixed-function rasterizer, the simplified launch register file, and the
+> Verilator harness. The compute path and the VS→raster→FS triangle flow run in
+> Verilator; the Vulkan compute subset runs against a reference backend.
+> The command processor, ring, DMA, MMU/TLB/page walker, DrawEngine, primitive
+> assembly, ROP, texture unit, MMA unit, host bridges, and L2 integration are
+> not implemented yet. Concretely, the top bypasses the L2 and exposes two
+> memory master ports (CUs and rasterizer) to the harness; transfers are one
+> 64-byte line, stores are write-through, and there is no `Coalescer` module.
+> The current MMIO map is in `docs/04-driver-api.md §3`; the ring map in §6
+> below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
+> `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
 
 ## 1. System overview
 

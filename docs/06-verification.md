@@ -1,17 +1,20 @@
 # Aurora GPU — Verification
-Status: the Python assembler/emulator suite is green (57 tests). The Verilator
-harness builds and runs kernels, but RTL system completion is still being
-debugged. There are no Chisel module testbenches, no coverage collection, and
-no CI configuration in the tree.
+Status: the Python suite is green (97 tests); the Verilator harness runs
+compute kernels and the full triangle pipeline; the Vulkan compute ICD passes
+8/8 CTest cases through the system loader; `libaurora` passes 212 mock checks
+plus a simulator vecadd integration. RTL module-level testbenches are still
+thin (the rasterizer has a reference-model test suite and a scratch Verilator
+bench), and there is no coverage or CI configuration yet.
 
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 57, all passing | Grow with every instruction |
+| Python unit/ISA tests | 97, all passing | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `hw/src/test/scala/aurora/` empty | ALU/FPU/LSU/cache/raster benches |
-| System tests | Verilator TB + `tests/make_smoke.py` | vecadd/SAXPY/GEMM/triangle in RTL |
-| Driver tests | None | `libaurora` + Vulkan ICD |
+| Module testbenches | Rasterizer reference model + scratch Verilator bench | ALU/FPU/LSU/cache benches |
+| System tests | vecadd, saxpy, shared reduction, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
+| Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + PCIe backend |
+| Vulkan tests | 8/8 CTest (compiler, ICD lifetime, loader, vecadd, saxpy) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -33,7 +36,7 @@ no CI configuration in the tree.
 ## 3. Exact commands (repository root)
 ```sh
 source scripts/env.sh
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 57 tests
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 97 tests
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -104,3 +107,17 @@ CI.
 
 See [`docs/07-roadmap.md`](07-roadmap.md) and
 [`docs/08-build.md`](08-build.md).
+
+## 9. Measured bring-up results (simulator)
+
+| Test | Command | Result |
+|---|---|---|
+| vecadd (32 lanes) | `aurora_sim --image build/vecadd.img --grid 1 --block 32` | 1006 cycles, C[0..31]=0..31 |
+| saxpy loop (32 iterations) | `aurora_sim --image build/saxpy.img --grid 1 --block 1` | 6142 cycles, y=3.0..80.5 |
+| shared reduction + barrier | `aurora_sim --image build/shared_reduce.img --grid 1 --block 32` | 496 at 0x2000 |
+| triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
+| Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 8/8 pass through `libvulkan.so.1` |
+
+The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
+a convenience conversion. These numbers are functional bring-up measurements,
+not performance claims.

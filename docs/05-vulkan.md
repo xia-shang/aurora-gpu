@@ -1,17 +1,21 @@
 # Aurora GPU — Vulkan 1.3 Subset
-Status: **no Vulkan implementation exists today** — no ICD, no SPIR-V
-compiler, no render pass, no graphics RTL. This is the M4 target. Unsupported
-work must fail at creation time; silent fallbacks are bugs.
+Status: **a working Vulkan 1.3 compute subset exists** in `sw/vulkan/`:
+`libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler, and a
+bit-accurate AISA reference backend. It is tested through the system Vulkan
+loader (8/8 CTest cases, vecadd + saxpy demos). There is **no graphics
+pipeline, image/sampler support, or conformance claim**; those remain M4+.
+Unsupported work fails at creation time; silent fallbacks are bugs.
 
 ## 1. Status
 | Area | Current | Target |
 |---|---|---|
-| Loader / ICD | None | `libvulkan_aurora.so` + `aurora_icd.json` |
-| Instance / device / queue | None | Vulkan 1.3, one device, one queue |
-| Memory, buffers, images | None | BO-backed; linear/2D images, no tiling |
-| Command buffers, pipelines, descriptors | None | Subset below, lowered to AISA + ACB |
-| Render pass / compute | None | Compute first; graphics after M3 |
-| Fences, semaphores, queries | None | Ring fence sequences + IRQ; timestamps |
+| Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
+| Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
+| Memory, buffers | One host-visible 256 MiB heap, buffers/map | BO-backed, images, tiling |
+| Command buffers, pipelines, descriptors | Compute subset, storage/uniform buffers, push constants | Full subset below |
+| Render pass / graphics | Not implemented (returns FEATURE_NOT_PRESENT) | After M3 ROP/depth |
+| Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
+| SPIR-V | Structured compute subset with OpPhi, loops, barriers | Wider SPIR-V 1.3 |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset

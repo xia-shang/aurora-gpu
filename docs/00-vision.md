@@ -36,10 +36,10 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 | Milestone | Definition of done |
 |---|---|
 | M0 Skeleton | Toolchain bootstrap, specs, Chisel elaboration, Verilator harness |
-| M1 SIMT core | AISA core executes ALU/FP/load-store/branch programs in Verilator |
-| M2 Compute | Workgroup dispatch, shared memory, barriers, atomics; vector-add and SAXPY pass |
-| M3 Graphics | Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator |
-| M4 Vulkan | ICD loads, hello-triangle and compute demos run through Vulkan API |
+| M1 SIMT core | ✅ AISA core executes ALU/FP/load-store/branch programs in Verilator |
+| M2 Compute | ✅ Workgroup dispatch, shared memory, barriers; vector-add and SAXPY pass (atomics pending) |
+| M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator (flat shading) |
+| M4 Vulkan | 🟡 Compute subset runs through the real Vulkan loader; graphics pipeline pending |
 | M5 AI | INT8/FP16 matrix unit, tiled GEMM kernel, numerics tests |
 | M6 Host | XiangShan/RISC-V PCIe endpoint model, Linux driver skeleton |
 
