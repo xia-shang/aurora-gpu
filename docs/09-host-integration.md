@@ -4,6 +4,11 @@ Linux driver, device tree, ACPI table, or XiangShan integration in the tree.
 This document defines the M6 target and the contracts the RTL and driver must
 meet; the current top is exercised only through the Verilator `HostBus`.
 
+> **M6 direction change.** The current milestone instead builds a local
+> RV32I + GPU SoC (`AuroraSoC`) with AXI4-Lite MMIO and AXI4 memory bridges;
+> see [`docs/soc.md`](soc.md). This document is retained as the target for a
+> future PCIe/XiangShan endpoint and is not part of the current deliverable.
+
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|

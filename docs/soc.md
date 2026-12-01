@@ -1,0 +1,213 @@
+# Aurora GPU — RV32I SoC
+
+Status: **work in progress**. `AuroraSoC` integrates the Aurora GPU with a
+compact RV32I host CPU, 4 MiB of shared on-chip SRAM, an AXI4-Lite MMIO path
+into the GPU BAR0 CSR file, and AXI4 memory bridges for the GPU's two memory
+masters. The bare-metal firmware boots, copies the AISA vecadd kernel, fills
+the input buffers and launches the GPU; GPU completion/result checking is
+still being debugged (the CPU is observed to park after the launch, which
+points at a GPU memory/AXI bridge deadlock rather than a CPU or MMIO fault).
+The Verilator testbench loads the firmware, runs the SoC and checks the result
+once the GPU path is fixed.
+
+This replaces the earlier PCIe/BAR/MSI/DRM plan for M6. AXI4-Lite and AXI4
+bridge RTL written for that plan is reused here; the PCIe endpoint, host-side
+BAR model, MSI and Linux DRM work are **not** part of this deliverable.
+
+## 1. Block diagram
+
+```
++----------------------------------------------------------------------+
+| AuroraSoC                                                            |
+|                                                                      |
+|  +-------------+   AXI4-Lite   +----------------+                    |
+|  |  Rv32iCore  |<-------------->| AXI4-Lite slave |--> AuroraTop.host |
+|  |  RV32I      |   MMIO 0x8000  | (BAR0 CSRs)     |                   |
+|  |  (Chisel)   |                +----------------+                   |
+|  |             |                                                      |
+|  |             |   direct      +----------------+                    |
+|  |             |<------------->| SramArbiter    | 4 MiB SRAM         |
+|  +-------------+   64-bit      | round-robin    | (64-bit words)     |
+|                               +----^----^------+                    |
+|  +----------------+  AXI4     +----+    |                            |
+|  | Axi4Master x2  |<--------->| Axi4Ram x2  (GPU mem / raster mem)   |
+|  | (AuroraMemPort)|           +-------------+                         |
+|  +----------------+                                                     |
+|  UART / EXIT / cycle counter at 0xF000_0000                            |
++----------------------------------------------------------------------+
+```
+
+## 2. Memory map
+
+| Address | Size | Device |
+|---|---|---|
+| `0x0000_0000`–`0x003f_ffff` | 4 MiB | Shared 64-bit-word SRAM (CPU, GPU, debug) |
+| `0x8000_0000`–`0x8000_ffff` | 64 KiB | Aurora BAR0 CSR window (via AXI4-Lite) |
+| `0xf000_0000` + `0x0` | 4 B | UART transmit (write byte 0..255) |
+| `0xf000_0000` + `0x4` | 4 B | Simulation exit status (write; TB stops) |
+| `0xf000_0000` + `0x8` | 4 B | Cycle counter low 32 bits (read) |
+| `0xf000_0000` + `0xc` | 4 B | Cycle counter high 32 bits (read) |
+
+BAR0 offsets are the existing Aurora register file (`docs/04-driver-api.md`):
+`MAGIC=0x00`, `VERSION=0x04`, `STATUS=0x08`, `CONTROL=0x0c`, `CODE_ADDR=0x10`,
+`CONST_ADDR=0x14`, `GRID=0x18`, `BLOCK=0x1c`, `ENTRY=0x20`, `FENCE_SEQ=0x24`,
+`FENCE_ACK=0x28`, `IRQ_STATUS=0x2c`, rasterizer registers at `0x80`–`0xa8`.
+The AXI4-Lite slave supports independent AW/W and AR channels, byte strobes
+(via a HostBus read-modify-write for partial words) and one outstanding read
+and write.
+
+## 3. CPU
+
+`hw/src/main/scala/aurora/Cpu.scala` implements a compact, multi-cycle RV32I
+core in Chisel. It is original code under the repository's Apache-2.0 license;
+no PicoRV32 or other third-party core is vendored.
+
+Implemented:
+- RV32I base integer instructions: LUI, AUIPC, JAL, JALR, all six branches,
+  LB/LH/LW/LBU/LHU, SB/SH/SW, all OP-IMM and OP ALU operations.
+- `FENCE`/`FENCE.I` are no-ops (single-core, no caches).
+- ECALL/EBREAK and illegal instructions halt the core and set `haltCode`
+  (1 = ECALL/EBREAK, 2 = illegal instruction) so a testbench cannot hang
+  silently.
+- One in-order shared memory port for fetch and data; a request completes
+  before the next starts. Every request, including stores, receives a
+  response.
+- Reset vector `0x0000_0000`; byte/half/word stores produce byte strobes.
+
+Not implemented (deliberate, documented gaps):
+- Compressed (RVC) instructions, M/A/F/D extensions, CSR instructions,
+  interrupts/PLIC/CLINT, traps, MMU, caches, fetch pipelining, multiple
+  outstanding accesses. Firmware is compiled with `-march=rv32i -mabi=ilp32
+  -mno-relax`.
+
+## 4. Interconnect and memory
+
+- `SramArbiter` owns the only SRAM port. Four requesters (CPU, GPU mem, GPU
+  raster mem, debug) are served round-robin. A transaction takes three cycles
+  end to end: request, SRAM read/write, response. This is enough for the
+  bring-up SoC and keeps the arbitration deterministic.
+- The SRAM is 64-bit wide with 8-bit write strobes. The CPU's 32-bit word is
+  placed in the low/high half according to address bit 2; the debug port and
+  AXI beats use full 64-bit words.
+- `Axi4Master` converts each `AuroraMemPort` 512-bit line request into eight
+  8-byte INCR beats and reassembles read responses. Non-line-aligned writes
+  (the L1D write-through store path) are rotated into up to two line-aligned
+  strobed bursts. Reads are assumed line-aligned, which holds for all current
+  producers (L1I/L1D fills, rasterizer).
+- `Axi4Ram` is the matching AXI4 slave: one 8-byte word per beat, byte
+  strobes, INCR bursts, B/R responses, and backpressure from the shared SRAM.
+- The GPU is unchanged: `AuroraTop` exposes `HostBus` and two
+  `AuroraMemPort`s exactly as before. The SoC wraps them; no RTL edits to the
+  GPU were needed.
+
+## 5. Firmware (`sw/soc/`)
+
+| File | Purpose |
+|---|---|
+| `start.S` | Reset entry, stack pointer, BSS clear, `call main` |
+| `main.c` | GPU probe, kernel copy, buffer fill, launch, poll, result check, UART/EXIT |
+| `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
+| `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
+| `gen_kernel_blob.py` | Converts the assembled AISA `.bin` into a C word array |
+| `Makefile` | Kernel assembly + firmware build |
+
+Layout used by the test:
+
+| Address | Contents |
+|---|---|
+| `0x0000_0000` | firmware `.text`/`.rodata`/`.data`/`.bss` (< 60 KiB) |
+| `0x0000_3000` | status word written by firmware (`0x600D_0000` on success) |
+| `0x0000_f000` | initial stack pointer |
+| `0x0001_0000` | A[0..31] (int32) |
+| `0x0001_0080` | B[0..31] (int32) |
+| `0x0001_1000` | C[0..31] (int32) |
+| `0x0004_0000` | GPU kernel code (copied from the embedded blob) |
+| `0x0020_0000` | free for the optional triangle framebuffer |
+
+Firmware sequence:
+1. Read `MAGIC`/`VERSION`, fail on `MAGIC != 0x4155524F`.
+2. Copy `VECADD_KERNEL_WORDS` 32-bit words from the embedded blob to `0x40000`.
+3. Fill `A[i] = 3*i`, `B[i] = i+7`, poison `C`.
+4. Write `CODE_ADDR=0x40000`, `CONST_ADDR=0`, `GRID=1`, `BLOCK=32`,
+   `ENTRY=0`, `FENCE_SEQ=1`, then `CONTROL=0x3` (start + IRQ enable).
+5. Poll `STATUS` until `done` or `fault`, with a 2,000,000-iteration timeout.
+6. Check `C[i] == 4*i+10`; on failure write `0xBAD0_XXXX`; on success write
+   `0x600D_0000` to the status word and the exit register, and print
+   `VECADD OK` on the UART.
+
+## 6. Toolchain
+
+The tree's `scripts/bootstrap-toolchain.sh` gives JDK + sbt + Verilator. The
+RISC-V cross compiler is installed rootless from Ubuntu packages:
+
+```sh
+mkdir -p .tools/riscv/debs
+cd .tools/riscv/debs
+apt-get download gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf
+for d in *.deb; do dpkg-deb -x "$d" ..; done
+```
+
+This installs `.tools/riscv/usr/bin/riscv64-unknown-elf-gcc` (14.2.0) and
+binutils. The firmware is freestanding (`-nostdlib -nostartfiles`) and needs
+neither newlib nor libgcc for the current code (no multiply/divide or memcpy
+calls are emitted). If a system cross-GCC is available, pass
+`RISCV=/path/to/bin` to `make -C sw/soc`.
+
+License note: GCC and binutils are GPLv3 build tools; they are downloaded into
+the ignored `.tools/` directory and are not part of the repository. The RV32I
+core and all SoC RTL are original Apache-2.0 code in this repository. No
+third-party CPU core is vendored.
+
+## 7. Build and test
+
+```sh
+# Build firmware + RTL + Verilator model, then run the vecadd test:
+tests/soc/run_soc.sh
+
+# Or separately:
+sw/soc/Makefile: make -C sw/soc
+scripts/sbt.sh hw compile
+scripts/sbt.sh hw "runMain aurora.SoCGen build/rtl-soc"
+scripts/build_soc.sh
+build/soc_obj/aurora_soc_sim --firmware build/soc/soc_firmware.bin
+```
+
+`tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
+and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
+(default 60,000,000 cycles).
+
+The testbench uses the debug port to write the firmware image into SRAM while
+reset is held (64-bit words at byte offsets), then releases reset. After the
+exit register write it re-asserts reset and reads back `C[]` and the status
+word through the same port. The debug port is only a test aid; it is not
+mapped into the CPU address space.
+
+## 8. Verification status
+
+- `hw compile` and `AuroraSoC` elaboration pass.
+- Verilator simulation loads the firmware through the debug port and runs the
+  CPU. The CPU prints `Aurora SoC boot`, reads `GPU magic=0x4155524f
+  version=0x00010000` through AXI4-Lite, copies the kernel and fills A/B/C.
+- The current failure: after `GPU launched` the CPU stops making progress
+  before its first `STATUS` poll print, indicating an SRAM/AXI bridge
+  transaction that never completes. The vecadd result is **not yet passing**.
+- The optional triangle demo (rasterizer + vertex/fragment shaders and a
+  128×128 framebuffer dump) is implemented in firmware but is also blocked on
+  the same GPU memory-path issue; the SRAM is sized (4 MiB) to hold the 2 MiB
+  framebuffer used by the standalone triangle test.
+
+## 9. Real-hardware gaps
+
+- No DDR controller, external memory or cache-coherent interconnect; everything
+  is on-chip SRAM.
+- No interrupt controller: the CPU polls GPU `STATUS`, and `IRQ` is only an
+  output for test/debug.
+- No UART receiver, timer or boot ROM; the firmware image is loaded by the
+  testbench.
+- CPU is RV32I only; no compressed instructions, atomics, FPU, MMU or
+  privilege modes. Firmware must stay freestanding.
+- The AXI4 master assumes 64-byte-aligned reads and a memory that implements
+  8-byte beats; unaligned writes are split into at most two line bursts.
+- No PCIe, host BAR, MSI/MSI-X, IOMMU, DMA descriptor ring or Linux driver.
+  Those remain future work; see `docs/09-host-integration.md` for the earlier
+  target description.

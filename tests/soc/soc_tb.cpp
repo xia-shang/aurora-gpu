@@ -1,0 +1,300 @@
+// Aurora SoC Verilator testbench.
+//
+// Loads a bare-metal firmware image into the shared SRAM through the debug
+// port while reset is asserted, releases the CPU, runs the CPU and GPU
+// together, prints UART output, stops on the simulation-exit register, then
+// reads back the result buffers through the debug port and checks them.
+#include "VAuroraSoC.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+
+static constexpr uint32_t STATUS_WORD_ADDR = 0x00003000u;
+static constexpr uint32_t GPU_A = 0x00010000u;
+static constexpr uint32_t GPU_C = 0x00011000u;
+static constexpr uint32_t GPU_ELEMS = 32u;
+static constexpr uint32_t TRI_COUNT = 0x00012000u;
+static constexpr uint32_t TRI_FB = 0x00200000u;
+static constexpr uint32_t TRI_W = 128u;
+static constexpr uint32_t TRI_H = 128u;
+
+static VAuroraSoC *dut;
+static uint64_t cycles = 0;
+static uint64_t max_cycles = 60000000ull;
+
+static void step() {
+  dut->clock = 1;
+  dut->eval();
+  dut->clock = 0;
+  dut->eval();
+  ++cycles;
+}
+
+static void die(const char *msg) {
+  std::fprintf(stderr, "soc_tb: %s\n", msg);
+  std::exit(1);
+}
+
+static void dbg_req(bool write, uint32_t addr, uint64_t wdata, uint8_t wstrb) {
+  dut->io_dbg_req_valid = 1;
+  dut->io_dbg_req_bits_write = write;
+  dut->io_dbg_req_bits_addr = addr;
+  dut->io_dbg_req_bits_wdata = wdata;
+  dut->io_dbg_req_bits_wstrb = wstrb;
+  dut->io_dbg_resp_ready = 0;
+  dut->eval();
+  int guard = 0;
+  while (!dut->io_dbg_req_ready) {
+    if (++guard > 10000) die("debug request never became ready");
+    step();
+    dut->eval();
+  }
+  step(); // accept request on this rising edge
+  dut->io_dbg_req_valid = 0;
+  dut->eval();
+  guard = 0;
+  while (!dut->io_dbg_resp_valid) {
+    if (++guard > 10000) die("debug response never arrived");
+    step();
+    dut->eval();
+  }
+  dut->io_dbg_resp_ready = 1;
+  step();
+  dut->io_dbg_resp_ready = 0;
+  dut->eval();
+}
+
+static void dbg_write(uint32_t addr, uint64_t data) {
+  dbg_req(true, addr, data, 0xff);
+}
+
+// Capture-on-handshake variant.
+static uint64_t dbg_read_value(uint32_t addr) {
+  dut->io_dbg_req_valid = 1;
+  dut->io_dbg_req_bits_write = 0;
+  dut->io_dbg_req_bits_addr = addr;
+  dut->io_dbg_req_bits_wdata = 0;
+  dut->io_dbg_req_bits_wstrb = 0;
+  dut->io_dbg_resp_ready = 0;
+  dut->eval();
+  int guard = 0;
+  while (!dut->io_dbg_req_ready) {
+    if (++guard > 10000) die("debug read request never became ready");
+    step();
+    dut->eval();
+  }
+  step();
+  dut->io_dbg_req_valid = 0;
+  dut->eval();
+  guard = 0;
+  while (!dut->io_dbg_resp_valid) {
+    if (++guard > 10000) die("debug read response never arrived");
+    step();
+    dut->eval();
+  }
+  uint64_t value = dut->io_dbg_resp_bits_rdata;
+  dut->io_dbg_resp_ready = 1;
+  step();
+  dut->io_dbg_resp_ready = 0;
+  dut->eval();
+  return value;
+}
+
+static bool load_file(const std::string &path, std::vector<uint8_t> &out) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) return false;
+  out.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  return true;
+}
+
+int main(int argc, char **argv) {
+  Verilated::commandArgs(argc, argv);
+
+  std::string firmware = "build/soc/soc_firmware.bin";
+  bool firmware_set = false;
+  bool triangle = false;
+  for (int i = 1; i < argc; ++i) {
+    std::string a = argv[i];
+    if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
+      firmware = argv[++i];
+      firmware_set = true;
+    } else if (a == "--max-cycles" && i + 1 < argc) {
+      max_cycles = std::strtoull(argv[++i], nullptr, 0);
+    } else if (a == "--triangle") {
+      triangle = true;
+    }
+  }
+  if (triangle && !firmware_set) {
+    firmware = "build/soc/soc_triangle.bin";
+  }
+
+  std::vector<uint8_t> image;
+  if (!load_file(firmware, image)) {
+    std::fprintf(stderr, "soc_tb: cannot open firmware %s\n", firmware.c_str());
+    return 1;
+  }
+  if (image.size() > 0xF000) {
+    std::fprintf(stderr, "soc_tb: firmware is %zu bytes, larger than the 60 KiB window\n",
+                 image.size());
+    return 1;
+  }
+  image.resize((image.size() + 7) & ~size_t(7), 0);
+
+  dut = new VAuroraSoC;
+  dut->clock = 0;
+  dut->reset = 1;
+  dut->io_run = 0;
+  dut->io_dbg_req_valid = 0;
+  dut->io_dbg_req_bits_write = 0;
+  dut->io_dbg_req_bits_addr = 0;
+  dut->io_dbg_req_bits_wdata = 0;
+  dut->io_dbg_req_bits_wstrb = 0;
+  dut->io_dbg_resp_ready = 0;
+  dut->eval();
+
+  // Pulse reset, then keep the CPU parked (run=0) while loading firmware
+  // through the debug port. Debug transactions need the SoC out of reset so
+  // the SRAM arbiter's response state can advance.
+  for (int i = 0; i < 3; ++i) step();
+  dut->reset = 0;
+  dut->eval();
+
+  // Load the firmware image through the debug port with the CPU parked.
+  for (size_t off = 0; off < image.size(); off += 8) {
+    uint64_t word = 0;
+    for (size_t b = 0; b < 8 && off + b < image.size(); ++b) {
+      word |= uint64_t(image[off + b]) << (8 * b);
+    }
+    dbg_write(uint32_t(off), word);
+  }
+  std::fprintf(stderr, "soc_tb: loaded %zu bytes of firmware at 0x0 (%llu cycles)\n",
+               image.size(), (unsigned long long)cycles);
+
+  dut->io_run = 1;
+  dut->eval();
+
+  uint32_t exit_code = 0;
+  bool got_exit = false;
+  std::string uart;
+  while (cycles < max_cycles) {
+    dut->eval();
+    if (dut->io_uart_valid) {
+      char c = char(dut->io_uart_bits & 0xff);
+      std::fputc(c, stdout);
+      std::fflush(stdout);
+      uart.push_back(c);
+    }
+    if (dut->io_exit_valid) {
+      exit_code = dut->io_exit_bits;
+      got_exit = true;
+      break;
+    }
+    if (dut->io_halted) {
+      std::fprintf(stderr, "soc_tb: CPU halted (code %u) at PC 0x%08x after %llu cycles\n",
+                   dut->io_haltCode, dut->io_dbgPc, (unsigned long long)cycles);
+      break;
+    }
+    if ((cycles & 0xfffff) == 0 && cycles != 0) {
+      std::fprintf(stderr, "soc_tb: %llu cycles, pc=0x%08x\n",
+                   (unsigned long long)cycles, dut->io_dbgPc);
+    }
+    step();
+  }
+
+  if (!got_exit) {
+    std::fprintf(stderr, "soc_tb: TIMEOUT after %llu cycles (pc=0x%08x halted=%d)\n",
+                 (unsigned long long)cycles, dut->io_dbgPc, int(dut->io_halted));
+    return 1;
+  }
+
+  std::fprintf(stderr, "soc_tb: firmware exited with 0x%08x after %llu cycles\n",
+               exit_code, (unsigned long long)cycles);
+
+  // Park the CPU so debug reads are not competing with an infinite exit loop.
+  // Do not assert reset: the SRAM arbiter would be held in reset and debug
+  // reads could not complete.
+  dut->io_run = 0;
+  dut->eval();
+  step();
+
+  uint32_t status = uint32_t(dbg_read_value(STATUS_WORD_ADDR) & 0xffffffffu);
+  std::fprintf(stderr, "soc_tb: status word = 0x%08x\n", status);
+
+  if (triangle) {
+    uint32_t count = uint32_t(dbg_read_value(TRI_COUNT) & 0xffffffffu);
+    std::vector<uint32_t> fb(size_t(TRI_W) * TRI_H);
+    for (uint32_t i = 0; i < TRI_W * TRI_H; i += 2) {
+      uint64_t pair = dbg_read_value(TRI_FB + i * 4);
+      fb[i] = uint32_t(pair & 0xffffffffu);
+      fb[i + 1] = uint32_t(pair >> 32);
+    }
+    uint32_t nonzero = 0;
+    for (uint32_t i = 0; i < TRI_W * TRI_H; ++i) {
+      if (fb[i] != 0u) ++nonzero;
+    }
+    uint32_t center = fb[(TRI_H / 2) * TRI_W + TRI_W / 2];
+    const char *ppm_path = "build/soc/triangle.ppm";
+    FILE *ppm = std::fopen(ppm_path, "wb");
+    if (ppm) {
+      std::fprintf(ppm, "P6\n%u %u\n255\n", TRI_W, TRI_H);
+      for (uint32_t i = 0; i < TRI_W * TRI_H; ++i) {
+        uint8_t px[3] = {uint8_t(fb[i] & 0xff), uint8_t((fb[i] >> 8) & 0xff),
+                         uint8_t((fb[i] >> 16) & 0xff)};
+        std::fwrite(px, 1, 3, ppm);
+      }
+      std::fclose(ppm);
+      std::printf("soc_tb: wrote %s\n", ppm_path);
+    } else {
+      std::fprintf(stderr, "soc_tb: cannot write %s\n", ppm_path);
+    }
+    bool ok = got_exit && exit_code == 0x7A110000u &&
+              ((status >> 16) == 0x7A11u) && count != 0 && nonzero >= 1000u &&
+              center != 0u;
+    std::printf("soc_tb: %s (triangle exit=0x%08x status=0x%08x fragments=%u "
+                "pixels=%u center=0x%08x cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, count, nonzero, center,
+                (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  unsigned errors = 0;
+  for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+    uint32_t off = GPU_C + i * 4;
+    uint64_t pair = dbg_read_value(off & ~7ull);
+    uint32_t got = (off & 4) ? uint32_t(pair >> 32) : uint32_t(pair & 0xffffffffu);
+    uint32_t expected = (i << 2) + 10u;
+    if (got != expected) {
+      if (errors < 8) {
+        std::fprintf(stderr, "soc_tb: C[%u] = 0x%08x, expected 0x%08x\n", i, got, expected);
+      }
+      ++errors;
+    }
+  }
+
+  // A/B sanity check (firmware pattern).
+  unsigned ab_errors = 0;
+  for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
+    uint32_t aoff = GPU_A + i * 4;
+    uint64_t apair = dbg_read_value(aoff & ~7ull);
+    uint32_t a = (aoff & 4) ? uint32_t(apair >> 32) : uint32_t(apair & 0xffffffffu);
+    if (a != (i * 3)) ++ab_errors;
+  }
+
+  bool ok = got_exit && (exit_code == 0x600D0000u) &&
+            ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0;
+  std::printf("soc_tb: %s (exit=0x%08x status=0x%08x errors=%u ab_errors=%u cycles=%llu)\n",
+              ok ? "PASS" : "FAIL", exit_code, status, errors, ab_errors,
+              (unsigned long long)cycles);
+  std::printf("soc_tb: uart=%s\n", uart.c_str());
+  delete dut;
+  return ok ? 0 : 1;
+}

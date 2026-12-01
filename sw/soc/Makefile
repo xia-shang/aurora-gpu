@@ -1,0 +1,86 @@
+# Aurora SoC firmware build.
+#
+#   make            build build/soc/soc_firmware.bin (and .elf/.lst)
+#   make clean
+#
+# Requires the rootless RISC-V toolchain under .tools/riscv (see
+# docs/soc.md). Override RISCV=/path/to/bin if a system cross-GCC is used.
+
+ROOT := ../..
+BUILD := $(ROOT)/build/soc
+RISCV ?= $(ROOT)/.tools/riscv/usr/bin
+CC := $(RISCV)/riscv64-unknown-elf-gcc
+OBJCOPY := $(RISCV)/riscv64-unknown-elf-objcopy
+OBJDUMP := $(RISCV)/riscv64-unknown-elf-objdump
+PYTHON ?= python3
+
+KERNEL_SRC := kernels/vecadd.s
+KERNEL_BIN := $(BUILD)/vecadd.bin
+KERNEL_HDR := $(BUILD)/vecadd_kernel.h
+VS_SRC := kernels/triangle_vs.s
+FS_SRC := kernels/triangle_fs.s
+VS_BIN := $(BUILD)/triangle_vs.bin
+FS_BIN := $(BUILD)/triangle_fs.bin
+VS_HDR := $(BUILD)/triangle_vs_kernel.h
+FS_HDR := $(BUILD)/triangle_fs_kernel.h
+ELF := $(BUILD)/soc_firmware.elf
+BIN := $(BUILD)/soc_firmware.bin
+TRI_ELF := $(BUILD)/soc_triangle.elf
+TRI_BIN := $(BUILD)/soc_triangle.bin
+
+ARCH := -march=rv32i -mabi=ilp32 -mno-relax
+CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
+          -Wall -Wextra -Werror -I$(BUILD)
+LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
+
+.PHONY: all clean check-toolchain
+
+all: $(BIN) $(TRI_BIN)
+
+check-toolchain:
+	@if [ ! -x "$(CC)" ]; then \
+	    echo "error: $(CC) not found."; \
+	    echo "Install the rootless toolchain described in docs/soc.md, or run"; \
+	    echo "  make RISCV=/path/to/riscv64-unknown-elf/bin"; \
+	    exit 1; \
+	fi
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(KERNEL_BIN): $(KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(KERNEL_HDR): $(KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< vecadd_kernel > $@
+
+$(VS_BIN): $(VS_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(FS_BIN): $(FS_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(VS_HDR): $(VS_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< triangle_vs_kernel > $@
+
+$(FS_HDR): $(FS_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< triangle_fs_kernel > $@
+
+$(ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -T link.ld -o $@ start.S main.c
+
+$(TRI_ELF): start.S main.c link.ld $(VS_HDR) $(FS_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_TRIANGLE -T link.ld -o $@ start.S main.c
+
+$(BIN): $(ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_firmware.lst
+	@ls -l $@
+
+$(TRI_BIN): $(TRI_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_triangle.lst
+	@ls -l $@
+
+clean:
+	rm -rf $(BUILD)
