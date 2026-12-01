@@ -3,18 +3,21 @@ Status: this document separates **current RTL** (what the Chisel in
 `hw/src/main/scala/aurora/` actually does) from the **target** v1 memory
 model. The target does not exist today.
 
-> Note: a standalone Sv39-compatible MMU/TLB/page walker now exists in
-> `hw/src/main/scala/aurora/MMU.scala` and is verified by `tests/mmu/`
-> (Verilator + a Python reference model). It is **not** instantiated in the
-> CU/L1 path yet; see `docs/mmu-integration.md` for the page-table ABI and
-> the integration plan.
+> Note: an Sv39-compatible MMU/TLB/page walker lives in
+> `hw/src/main/scala/aurora/MMU.scala`, is verified by `tests/mmu/` (Verilator
+> + a Python reference model), and is now integrated on the SIMT global data
+> path whenever `AuroraConfig.useMmu=true` (the RV32I SoC build). Global
+> `LDG`/`STG` are translated before the L1D request; shared (`LDS`/`STS`) and
+> constant (`LDC`) accesses and instruction fetch stay physical. See
+> `docs/mmu-integration.md` for the page-table ABI, the CSR window and the
+> remaining phase-2 items.
 
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
-| Translation | None; all addresses physical | 48-bit VA container, 40-bit PA |
-| MMU / TLB | Absent; no walker port | Per-CU TLB + shared page-walk cache + walker |
-| MMU bypass | The only mode: `PA = VA[39:0]` | `MMU_ENABLE=0` plus per-dispatch bypass |
+| Translation | Sv39 on global LSU accesses when `useMmu=true`; I-fetch/shared/constant physical | 48-bit VA container, 40-bit PA |
+| MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
+| MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | One shared direct-mapped 256 KiB cache, 64 B lines, write-through stores | Sliced/banked L2, ECC, write-through, device-scope coherence |
 | Coalescing | None; one lane per L1 transaction | 32-lane coalescer |

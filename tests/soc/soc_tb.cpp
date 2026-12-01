@@ -23,6 +23,10 @@ static constexpr uint32_t GPU_C = 0x00011000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
 static constexpr uint32_t TRI_COUNT = 0x00012000u;
 static constexpr uint32_t TRI_FB = 0x00200000u;
+// Sv39 tables built by the SOC_MMU firmware (sw/soc/main.c).
+static constexpr uint32_t MMU_ROOT = 0x00050000u;
+static constexpr uint32_t MMU_L1 = 0x00051000u;
+static constexpr uint32_t MMU_L0 = 0x00052000u;
 static uint32_t tri_w = 128u;
 static uint32_t tri_h = 128u;
 
@@ -108,6 +112,12 @@ static uint64_t dbg_read_value(uint32_t addr) {
   return value;
 }
 
+// Read one 32-bit word through the 64-bit debug port.
+static uint32_t dbg_read_u32(uint32_t addr) {
+  uint64_t pair = dbg_read_value(addr & ~7u);
+  return (addr & 4u) ? uint32_t(pair >> 32) : uint32_t(pair & 0xffffffffu);
+}
+
 static bool load_file(const std::string &path, std::vector<uint8_t> &out) {
   std::ifstream f(path, std::ios::binary);
   if (!f) return false;
@@ -123,6 +133,7 @@ int main(int argc, char **argv) {
   bool triangle = false;
   bool triangle32 = false;
   bool ring = false;
+  bool mmu = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -138,6 +149,8 @@ int main(int argc, char **argv) {
       triangle32 = true;
     } else if (a == "--ring") {
       ring = true;
+    } else if (a == "--mmu") {
+      mmu = true;
     }
   }
   if (triangle32) {
@@ -152,6 +165,8 @@ int main(int argc, char **argv) {
           : "build/soc/soc_triangle.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
+    } else if (mmu) {
+      firmware = "build/soc/soc_mmu.bin";
     }
   }
 
@@ -312,8 +327,7 @@ int main(int argc, char **argv) {
   unsigned errors = 0;
   for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
     uint32_t off = GPU_C + i * 4;
-    uint64_t pair = dbg_read_value(off & ~7ull);
-    uint32_t got = (off & 4) ? uint32_t(pair >> 32) : uint32_t(pair & 0xffffffffu);
+    uint32_t got = dbg_read_u32(off);
     uint32_t expected = (i << 2) + 7u;
     if (got != expected) {
       if (errors < 8) {
@@ -327,16 +341,44 @@ int main(int argc, char **argv) {
   unsigned ab_errors = 0;
   for (uint32_t i = 0; i < GPU_ELEMS; ++i) {
     uint32_t aoff = GPU_A + i * 4;
-    uint64_t apair = dbg_read_value(aoff & ~7ull);
-    uint32_t a = (aoff & 4) ? uint32_t(apair >> 32) : uint32_t(apair & 0xffffffffu);
+    uint32_t a = dbg_read_u32(aoff);
     if (a != (i * 3)) ++ab_errors;
   }
 
+  // In MMU mode also check the page-table layout the firmware built: one 1 GiB
+  // identity leaf plus the two remapped 4 KiB vecadd pages.
+  bool ptes_ok = true;
+  if (mmu) {
+    const uint32_t expected_root0 = 0x000000CFu;                   // 1 GiB identity leaf
+    const uint32_t expected_root1 = ((MMU_L1 >> 12) << 10) | 1u;   // -> level-1 table
+    const uint32_t expected_l1_0 = ((MMU_L0 >> 12) << 10) | 1u;    // -> level-0 table
+    const uint32_t expected_l0_0 = ((GPU_A >> 12) << 10) | 0xC7u;  // VA -> PA A, R/W/A/D
+    const uint32_t expected_l0_1 = ((GPU_C >> 12) << 10) | 0xC7u;  // VA -> PA C, R/W/A/D
+    // PTEs are 8 bytes; these values fit in the low 32-bit word.
+    uint32_t root0 = dbg_read_u32(MMU_ROOT + 0);
+    uint32_t root1 = dbg_read_u32(MMU_ROOT + 8);
+    uint32_t l1_0 = dbg_read_u32(MMU_L1 + 0);
+    uint32_t l0_0 = dbg_read_u32(MMU_L0 + 0);
+    uint32_t l0_1 = dbg_read_u32(MMU_L0 + 8);
+    uint32_t hi_zero = dbg_read_u32(MMU_ROOT + 4) | dbg_read_u32(MMU_ROOT + 12) |
+                       dbg_read_u32(MMU_L1 + 4) | dbg_read_u32(MMU_L0 + 4) |
+                       dbg_read_u32(MMU_L0 + 12);
+    ptes_ok = root0 == expected_root0 && root1 == expected_root1 &&
+              l1_0 == expected_l1_0 && l0_0 == expected_l0_0 &&
+              l0_1 == expected_l0_1 && hi_zero == 0;
+    std::fprintf(stderr,
+                 "soc_tb: page tables root[0]=0x%08x root[1]=0x%08x "
+                 "l1[0]=0x%08x l0[0]=0x%08x l0[1]=0x%08x\n",
+                 root0, root1, l1_0, l0_0, l0_1);
+  }
+
   bool ok = got_exit && (exit_code == 0x600D0000u) &&
-            ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0;
-  std::printf("soc_tb: %s (exit=0x%08x status=0x%08x errors=%u ab_errors=%u cycles=%llu)\n",
-              ok ? "PASS" : "FAIL", exit_code, status, errors, ab_errors,
-              (unsigned long long)cycles);
+            ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0 &&
+            ptes_ok;
+  std::printf("soc_tb: %s (mode=%s exit=0x%08x status=0x%08x errors=%u "
+              "ab_errors=%u ptes_ok=%d cycles=%llu)\n",
+              ok ? "PASS" : "FAIL", mmu ? "mmu" : "vecadd", exit_code, status,
+              errors, ab_errors, int(ptes_ok), (unsigned long long)cycles);
   std::printf("soc_tb: uart=%s\n", uart.c_str());
   delete dut;
   return ok ? 0 : 1;

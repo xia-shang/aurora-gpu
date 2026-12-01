@@ -33,11 +33,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val cp = Module(new CommandProcessor(c))
   // The CP memory master joins the CU request stream on the primary GPU port.
   // Keeping it on the existing port avoids changing the top-level interface.
-  val arb = Module(new MemArbiter(c, c.numCU + 1))
+  // Each CU contributes up to two masters: its L1 data/instruction port and,
+  // when `useMmu`, its page-table walk port. Both join this arbiter, so the
+  // walker traffic stays on the existing `io.mem` interface.
+  val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
+  val arb = Module(new MemArbiter(c, cuMasters + 1))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
+    if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
   }
-  arb.io.in(c.numCU) <> cp.io.mem
+  arb.io.in(cuMasters) <> cp.io.mem
   io.mem <> arb.io.out
   // The fixed-function rasterizer and the ROP share the graphics memory
   // master. In silicon this joins the L2 crossbar; in the Verilator harness it
@@ -123,6 +128,50 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   cp.io.clearFault := cpClearFault
   cp.io.clockCount := cycle
 
+  // MMU configuration (MMIO window 0x01e0..0x01f8), broadcast to every CU's
+  // MMU and fault record. The host must only write these while the GPU is
+  // quiescent; MMU_FLUSH is a one-cycle pulse and does not abort an in-flight
+  // page walk (docs/mmu-integration.md §2.6).
+  val mmuEnable = RegInit(false.B)
+  val mmuSatpLo = RegInit(0.U(32.W))
+  val mmuSatpHi = RegInit(0.U(32.W))
+  val mmuFlush = RegInit(false.B)
+  mmuFlush := false.B
+  val mmuSatp = Cat(mmuSatpHi, mmuSatpLo)
+
+  // Sticky first page fault (cleared by MMU_FLUSH).
+  val mmuFaultValid = RegInit(false.B)
+  val mmuFaultCode = RegInit(0.U(8.W))
+  val mmuFaultAddr = RegInit(0.U(64.W))
+  val mmuFaultWrite = RegInit(false.B)
+
+  val cuMmuFaultValid = VecInit(
+    if (c.useMmu) cus.map(_.io.mmuFault.get.valid) else Seq.fill(c.numCU)(false.B))
+  val cuMmuFaultCode = VecInit(
+    if (c.useMmu) cus.map(_.io.mmuFault.get.code) else Seq.fill(c.numCU)(0.U(8.W)))
+  val cuMmuFaultAddr = VecInit(
+    if (c.useMmu) cus.map(_.io.mmuFault.get.addr) else Seq.fill(c.numCU)(0.U(64.W)))
+  val cuMmuFaultWrite = VecInit(
+    if (c.useMmu) cus.map(_.io.mmuFault.get.write) else Seq.fill(c.numCU)(false.B))
+  val anyCuMmuFault = cuMmuFaultValid.asUInt.orR
+  val cuMmuFaultSel = PriorityEncoder(cuMmuFaultValid.asUInt)
+  when(!mmuFaultValid && anyCuMmuFault) {
+    mmuFaultValid := true.B
+    mmuFaultCode := cuMmuFaultCode(cuMmuFaultSel)
+    mmuFaultAddr := cuMmuFaultAddr(cuMmuFaultSel)
+    mmuFaultWrite := cuMmuFaultWrite(cuMmuFaultSel)
+  }
+  when(mmuFlush) { mmuFaultValid := false.B }
+
+  for (i <- 0 until c.numCU) {
+    if (c.useMmu) {
+      val cfg = cus(i).io.mmuCfg.get
+      cfg.enable := mmuEnable
+      cfg.satp := mmuSatp
+      cfg.flush := mmuFlush
+    }
+  }
+
   val running = RegInit(false.B)
   val doneReg = RegInit(false.B)
   val faultReg = RegInit(false.B)
@@ -186,6 +235,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.CP_STATUS.U(16.W) -> Cat(0.U(29.W), cpEnable, cp.io.fault, cp.io.busy),
       HostRegs.CP_FAULT.U(16.W) -> Cat(0.U(24.W), cp.io.faultCode),
       HostRegs.CP_ROP_PASSED.U(16.W) -> cp.io.ropPassed,
+      HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
+      HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,
+      HostRegs.MMU_SATP_HI.U(16.W) -> mmuSatpHi,
+      HostRegs.MMU_FLUSH.U(16.W) -> 0.U(32.W),
+      HostRegs.MMU_FAULT.U(16.W) ->
+        Cat(faultCode, 0.U(7.W), mmuFaultWrite, mmuFaultCode, 0.U(7.W), mmuFaultValid),
+      HostRegs.MMU_FAULT_ADDR_LO.U(16.W) -> mmuFaultAddr(31, 0),
+      HostRegs.MMU_FAULT_ADDR_HI.U(16.W) -> mmuFaultAddr(63, 32),
       HostRegs.SCRATCH0.U(16.W) -> scratch(0),
       (HostRegs.SCRATCH0 + 4).U(16.W) -> scratch(1),
       (HostRegs.SCRATCH0 + 8).U(16.W) -> scratch(2),
@@ -320,6 +377,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       }
       is(HostRegs.CP_CLEAR_FAULT.U(16.W)) {
         when(io.host.wdata(0)) { cpClearFault := true.B }
+      }
+      is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
+      is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }
+      is(HostRegs.MMU_SATP_HI.U(16.W)) { mmuSatpHi := io.host.wdata }
+      is(HostRegs.MMU_FLUSH.U(16.W)) {
+        // One-cycle flush pulse, delivered to every CU's TLB/page-walk cache.
+        when(io.host.wdata(0)) { mmuFlush := true.B }
       }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }

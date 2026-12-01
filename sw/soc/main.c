@@ -38,6 +38,11 @@ typedef volatile u32 vu32;
 #include "vecadd_kernel.h"
 #endif
 
+#ifdef SOC_MMU
+#include "vecadd_mmu_kernel.h"
+#include "mmu_fault_kernel.h"
+#endif
+
 #define GPU_BASE 0x80000000u
 #define GPU_REG(off) (*(vu32 *)(GPU_BASE + (off)))
 
@@ -98,10 +103,20 @@ typedef volatile u32 vu32;
 #define R_CP_CLEAR_FAULT 0x01b8u
 #define R_CP_ROP_PASSED 0x01bcu
 
+/* Sv39 MMU control/status window (docs/mmu-integration.md 3.5). */
+#define R_MMU_ENABLE 0x01e0u
+#define R_MMU_SATP_LO 0x01e4u
+#define R_MMU_SATP_HI 0x01e8u
+#define R_MMU_FLUSH 0x01ecu
+#define R_MMU_FAULT 0x01f0u
+#define R_MMU_FAULT_ADDR_LO 0x01f4u
+#define R_MMU_FAULT_ADDR_HI 0x01f8u
+
 #define STATUS_DONE (1u << 1)
 #define STATUS_FAULT (1u << 2)
 
 #define GPU_KERNEL_CODE 0x00040000u
+#define GPU_FAULT_CODE 0x00041000u
 #define STATUS_WORD_ADDR 0x00003000u
 
 #define UART_TX (*(vu32 *)0xF0000000u)
@@ -246,6 +261,218 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_C 0x00011000u
 #define GPU_ELEMS 32u
 
+#ifdef SOC_MMU
+/* ------------------------------------------------------- Sv39 page tables */
+/* Three 4 KiB tables live above the firmware image and GPU buffers. The 1 GiB
+ * identity leaf also covers them, so they are reachable after translation is
+ * on if the CU ever needed to read them (it does not; the walker is physical). */
+#define MMU_ROOT 0x00050000u
+#define MMU_L1 0x00051000u
+#define MMU_L0 0x00052000u
+
+#define PTE_V 0x001u
+#define PTE_R 0x002u
+#define PTE_W 0x004u
+#define PTE_X 0x008u
+#define PTE_A 0x040u
+#define PTE_D 0x080u
+
+static void mmu_zero_page(vu32 *p) {
+    u32 i;
+    /* 512 8-byte PTEs = 4096 bytes = 1024 32-bit words. */
+    for (i = 0; i < 1024u; ++i) {
+        p[i] = 0u;
+    }
+}
+
+/* PTEs are 8 bytes little-endian; only the low word is non-zero here. */
+static void mmu_set_pte(vu32 *table, u32 index, u32 pte) {
+    table[index * 2u] = pte;
+    table[index * 2u + 1u] = 0u;
+}
+
+/* Build the exact table the TB and tests/soc/test_mmu_layout.py expect:
+ *   root[0]  1 GiB identity leaf, VA [0, 1 GiB) -> PA [0, 1 GiB)
+ *   root[1]  pointer to the level-1 table for VA [1 GiB, 2 GiB)
+ *   l1[0]    pointer to the level-0 table for VA [1 GiB, 1 GiB+2 MiB)
+ *   l0[0]    4 KiB leaf VA 0x4000_0000 -> PA 0x0001_0000 (A, read)
+ *   l0[1]    4 KiB leaf VA 0x4000_1000 -> PA 0x0001_1000 (C, written)
+ * A/D are preset because the RTL checks but does not update them. */
+static void mmu_build_tables(void) {
+    vu32 *root = (vu32 *)MMU_ROOT;
+    vu32 *l1 = (vu32 *)MMU_L1;
+    vu32 *l0 = (vu32 *)MMU_L0;
+    u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+
+    mmu_zero_page(root);
+    mmu_zero_page(l1);
+    mmu_zero_page(l0);
+
+    mmu_set_pte(root, 0u, (0u << 10) | (rw | PTE_X));
+    mmu_set_pte(root, 1u, ((MMU_L1 >> 12) << 10) | PTE_V);
+    mmu_set_pte(l1, 0u, ((MMU_L0 >> 12) << 10) | PTE_V);
+    mmu_set_pte(l0, 0u, ((GPU_A >> 12) << 10) | rw);
+    mmu_set_pte(l0, 1u, ((GPU_C >> 12) << 10) | rw);
+}
+
+/* Program satp = (MODE=8) << 60 | root PPN, enable translation, then flush the
+ * per-CU TLB/page-walk cache. All writes happen while the GPU is quiescent. */
+static void mmu_enable(void) {
+    GPU_REG(R_MMU_SATP_HI) = 8u << 28; /* satp[63:32], MODE in [31:28] */
+    GPU_REG(R_MMU_SATP_LO) = MMU_ROOT >> 12;
+    GPU_REG(R_MMU_ENABLE) = 1u;
+    GPU_REG(R_MMU_FLUSH) = 1u;
+}
+
+static void run_vecadd_mmu(void) {
+    vu32 *A = (vu32 *)GPU_A;
+    vu32 *B = (vu32 *)GPU_B;
+    vu32 *C = (vu32 *)GPU_C;
+    vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+    u32 errors = 0;
+    u32 status = 0;
+    u32 fault = 0;
+    u32 i;
+    u32 printAt = 0;
+
+    for (i = 0; i < VECADD_MMU_KERNEL_WORDS; ++i) {
+        code[i] = vecadd_mmu_kernel[i];
+    }
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        A[i] = (i << 1) + i; /* 3*i, physical */
+        B[i] = i + 7u;
+        C[i] = 0xdeadbeefu;
+    }
+
+    mmu_build_tables();
+    mmu_enable();
+    uart_puts("mmu: satp hi=");
+    uart_hex(GPU_REG(R_MMU_SATP_HI));
+    uart_puts(" lo=");
+    uart_hex(GPU_REG(R_MMU_SATP_LO));
+    uart_puts(" enabled\n");
+
+    GPU_REG(R_CODE_ADDR) = GPU_KERNEL_CODE;
+    GPU_REG(R_CONST_ADDR) = 0u;
+    GPU_REG(R_GRID) = 1u;
+    GPU_REG(R_BLOCK) = 32u;
+    GPU_REG(R_ENTRY) = 0u;
+    GPU_REG(R_FENCE_SEQ) = 1u;
+    GPU_REG(R_CONTROL) = 0x3u;
+    uart_puts("mmu: GPU launched with virtual A/C\n");
+
+    for (i = 0;; ++i) {
+        status = GPU_REG(R_STATUS);
+        if (status & STATUS_DONE) {
+            break;
+        }
+        if (status & STATUS_FAULT) {
+            fault = GPU_REG(R_MMU_FAULT);
+            uart_puts("mmu: fault status=");
+            uart_hex(fault);
+            uart_puts(" va=");
+            uart_hex(GPU_REG(R_MMU_FAULT_ADDR_HI));
+            uart_puts(":");
+            uart_hex(GPU_REG(R_MMU_FAULT_ADDR_LO));
+            uart_puts("\n");
+            fail(0x40u, fault);
+        }
+        if (i > 200000u) {
+            uart_puts("mmu: poll timeout status=");
+            uart_hex(status);
+            uart_puts("\n");
+            fail(0x41u, status);
+        }
+        if (++printAt == 5000u) {
+            printAt = 0;
+            uart_puts("mmu: waiting status=");
+            uart_hex(status);
+            uart_puts("\n");
+        }
+    }
+    fault = GPU_REG(R_MMU_FAULT);
+    uart_puts("mmu: done, fault=");
+    uart_hex(fault);
+    uart_puts("\n");
+    if (fault != 0u) {
+        uart_puts("mmu: fault va=");
+        uart_hex(GPU_REG(R_MMU_FAULT_ADDR_HI));
+        uart_puts(":");
+        uart_hex(GPU_REG(R_MMU_FAULT_ADDR_LO));
+        uart_puts("\n");
+        fail(0x42u, fault);
+    }
+
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        u32 expected = (i << 2) + 7u; /* 3*i + (i + 7) */
+        if (C[i] != expected) {
+            ++errors;
+        }
+    }
+    if (errors != 0u) {
+        fail(0x43u, errors);
+    }
+    uart_puts("VECADD OK (mmu)\n");
+
+    /* Deliberate unmapped access: the CU must report ISA fault 3, the MMU
+     * detail (invalid PTE = 2) and the faulting VA, then clear on MMU_FLUSH. */
+    {
+        u32 fstatus;
+        u32 fmmu;
+        u32 fva;
+        u32 j;
+
+        for (j = 0; j < MMU_FAULT_KERNEL_WORDS; ++j) {
+            ((vu32 *)GPU_FAULT_CODE)[j] = mmu_fault_kernel[j];
+        }
+        GPU_REG(R_CODE_ADDR) = GPU_FAULT_CODE;
+        GPU_REG(R_CONST_ADDR) = 0u;
+        GPU_REG(R_GRID) = 1u;
+        GPU_REG(R_BLOCK) = 1u;
+        GPU_REG(R_ENTRY) = 0u;
+        GPU_REG(R_FENCE_SEQ) = 2u;
+        GPU_REG(R_CONTROL) = 0x3u;
+
+        for (j = 0;; ++j) {
+            fstatus = GPU_REG(R_STATUS);
+            if ((fstatus & (STATUS_DONE | STATUS_FAULT)) != 0u) {
+                break;
+            }
+            if (j > 200000u) {
+                fail(0x44u, fstatus);
+            }
+        }
+        fmmu = GPU_REG(R_MMU_FAULT);
+        fva = GPU_REG(R_MMU_FAULT_ADDR_LO);
+        uart_puts("mmu: fault status=");
+        uart_hex(fstatus);
+        uart_puts(" fault=");
+        uart_hex(fmmu);
+        uart_puts(" va=");
+        uart_hex(GPU_REG(R_MMU_FAULT_ADDR_HI));
+        uart_puts(":");
+        uart_hex(fva);
+        uart_puts("\n");
+        if ((fstatus & STATUS_FAULT) == 0u) {
+            fail(0x45u, fstatus);
+        }
+        /* bit31:24 ISA code 3, bit16 write=0, bits15:8 MMU code 2, bit0 valid */
+        if (fmmu != 0x03000201u) {
+            fail(0x46u, fmmu);
+        }
+        if (fva != 0x40002000u) {
+            fail(0x47u, fva);
+        }
+        GPU_REG(R_MMU_FLUSH) = 1u;
+        /* MMU_FLUSH clears VALID; the latched detail/address stay readable. */
+        if ((GPU_REG(R_MMU_FAULT) & 1u) != 0u) {
+            fail(0x48u, GPU_REG(R_MMU_FAULT));
+        }
+        uart_puts("MMU FAULT OK\n");
+    }
+}
+#endif /* SOC_MMU */
+
 #ifdef SOC_CP_RING
 #define CP_TS 0x00030140u
 
@@ -319,7 +546,9 @@ static void run_vecadd_ring(void) {
 #endif /* SOC_CP_RING */
 
 static void run_workload(void) {
-#ifdef SOC_CP_RING
+#ifdef SOC_MMU
+    run_vecadd_mmu();
+#elif defined(SOC_CP_RING)
     run_vecadd_ring();
 #else
     vu32 *A = (vu32 *)GPU_A;

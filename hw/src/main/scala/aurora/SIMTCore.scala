@@ -18,6 +18,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val sreq = Decoupled(new SmemReq(c))
     val sresp = Flipped(Decoupled(new SmemResp))
 
+    // MMU request/response (present only with `c.useMmu`). The LSU issues one
+    // translation per global lane access after the virtual address is formed
+    // and before the L1D request. Shared and constant accesses stay untranslated.
+    val mmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
+    val mmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+    val mmuFlush = if (c.useMmu) Some(Input(Bool())) else None
+    val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
+
     val clockCount = Input(UInt(64.W))
     val dbg = Output(new Bundle {
       val pc = UInt(32.W)
@@ -62,7 +70,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val curWarp = Reg(UInt(log2Ceil(W).W))
   val rr = RegInit(0.U(log2Ceil(W).W))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: Nil = Enum(5)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: Nil = Enum(6)
+  // NOTE: `sXlate` is appended so the encoding of the original states (and this
+  // 3-bit register) is unchanged when `useMmu=false`. The new state is only
+  // reachable when the config enables translation.
   val state = RegInit(sIdle)
   val retired = RegInit(0.U(32.W))
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
@@ -77,6 +88,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
     instHist(0) := instReg
   }
 
+  // MMU state (only elaborated with translation enabled): one translation is in
+  // flight at a time, matching the per-lane serialised LSU.
+  val xlValid = RegInit(false.B)
+  val xlPaddr = RegInit(0.U(c.addrBits.W))
+  val memVaddr = if (c.useMmu) Some(RegInit(VecInit(Seq.fill(L)(0.U(64.W))))) else None
+  val mmuFaultValid = RegInit(false.B)
+  val mmuFaultCode = RegInit(0.U(8.W))
+  val mmuFaultAddr = RegInit(0.U(64.W))
+  val mmuFaultWrite = RegInit(false.B)
+
   // Launch -------------------------------------------------------------------
   io.launch.ready := !started || (state === sIdle && doneReg)
   when(io.launch.fire) {
@@ -85,6 +106,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     doneReg := false.B
     faultReg := false.B
     faultCodeReg := 0.U
+    xlValid := false.B
+    mmuFaultValid := false.B
     state := sIdle
     for (w <- 0 until W) {
       pc(w) := io.launch.bits.codeAddr + io.launch.bits.entryPc
@@ -298,6 +321,21 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.sreq.bits.strb := 0.U
   io.sresp.ready := false.B
 
+  // MMU request/response defaults; both are driven only from sMem/sXlate.
+  if (c.useMmu) {
+    io.mmuReq.get.valid := false.B
+    io.mmuReq.get.bits.vaddr := 0.U
+    io.mmuReq.get.bits.write := false.B
+    io.mmuReq.get.bits.exec := false.B
+    io.mmuResp.get.ready := false.B
+  }
+  io.mmuFault.foreach { f =>
+    f.valid := mmuFaultValid
+    f.code := mmuFaultCode
+    f.addr := mmuFaultAddr
+    f.write := mmuFaultWrite
+  }
+
   def isMemOp(op: UInt): Bool =
     (op === ISA.Mem.LDG.U) || (op === ISA.Mem.STG.U) || (op === ISA.Mem.LD.U) ||
       (op === ISA.Mem.ST.U) || (op === ISA.Mem.LDS.U) || (op === ISA.Mem.STS.U) ||
@@ -436,6 +474,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
               val addr64 = Cat(hi, lo) + d.imm.pad(64).asUInt
               memAddr(l) := Mux(isConst, launchReg.constAddr + imm32,
                 Mux(isShared, lo + imm32, addr64(c.addrBits - 1, 0)))
+              if (c.useMmu) {
+                // Keep the full 64-bit virtual address for translation. Shared
+                // and constant accesses never reach the MMU, so their value
+                // here is irrelevant (but defined to avoid a latch).
+                memVaddr.get(l) := addr64
+              }
               memStore(l) := srcVal(d.rb, d.rbUni, l)
             }
             for (l <- 0 until L) { memExec(l) := execMask(l) }
@@ -447,6 +491,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             memIsConst := isConst
             memLane := 0.U
             memBusy := false.B
+            xlValid := false.B
             state := sMem
           }
         }.otherwise {
@@ -577,12 +622,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
           memBusy := false.B
           memLd(laneIdx) := io.sresp.bits.data
           memLane := Mux(memIsConst, L.U, lane + 1.U)
+          xlValid := false.B
         }
       }.otherwise {
         when(io.dresp.valid) {
           memBusy := false.B
           memLd(laneIdx) := io.dresp.bits.data
           memLane := Mux(memIsConst, L.U, lane + 1.U)
+          xlValid := false.B
         }
       }
     }.elsewhen(!validLane) {
@@ -620,17 +667,70 @@ class SIMTCore(c: AuroraConfig) extends Module {
         io.sreq.bits.addr := addr(14, 0)
         io.sreq.bits.data := storeData
         io.sreq.bits.strb := strb
-        when(io.sreq.ready) { memBusy := true.B }
+        when(io.sreq.ready) { memBusy := true.B; xlValid := false.B }
       }.otherwise {
-        io.dreq.valid := true.B
-        io.dreq.bits.write := isStore
-        io.dreq.bits.addr := addr
-        io.dreq.bits.data := storeData
-        io.dreq.bits.strb := strb
-        when(io.dreq.ready) { memBusy := true.B }
+        def issueGlobal(paddr: UInt): Unit = {
+          io.dreq.valid := true.B
+          io.dreq.bits.write := isStore
+          io.dreq.bits.addr := paddr
+          io.dreq.bits.data := storeData
+          io.dreq.bits.strb := strb
+          when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
+        }
+        if (c.useMmu) {
+          when(!xlValid) {
+            // Global lane access: translate the virtual address first. The MMU
+            // accepts exactly one request; wait for it in sXlate.
+            val req = io.mmuReq.get
+            req.valid := true.B
+            req.bits.vaddr := memVaddr.get(laneIdx)
+            req.bits.write := isStore
+            req.bits.exec := false.B
+            when(req.ready) { state := sXlate }
+          }.otherwise {
+            issueGlobal(xlPaddr)
+          }
+        } else {
+          issueGlobal(addr)
+        }
       }
     }.otherwise {
       memLane := lane + 1.U
+    }
+  }
+
+  // Translation state --------------------------------------------------------
+  // One MMU response per global lane access. A fault maps to the ISA page fault
+  // (code 3), retires every lane of the issuing warp and records the address and
+  // access type for the per-CU `MMU_FAULT*` window.
+  if (c.useMmu) {
+    when(state === sXlate) {
+      val laneIdx = memLane(log2Ceil(L) - 1, 0)
+      val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
+      val resp = io.mmuResp.get
+      resp.ready := true.B
+      when(resp.valid) {
+        when(resp.bits.fault) {
+          faultReg := true.B
+          faultCodeReg := 3.U
+          mmuFaultValid := true.B
+          mmuFaultCode := resp.bits.faultCode
+          mmuFaultAddr := memVaddr.get(laneIdx)
+          mmuFaultWrite := isStore
+          active(w) := 0.U
+          xlValid := false.B
+          state := sIdle
+        }.otherwise {
+          xlPaddr := resp.bits.paddr
+          xlValid := true.B
+          state := sMem
+        }
+      }
+    }
+    // MMU_FLUSH clears the sticky fault record (the MMU itself clears its TLB
+    // and page-walk cache from the same signal).
+    when(io.mmuFlush.get) {
+      mmuFaultValid := false.B
     }
   }
 

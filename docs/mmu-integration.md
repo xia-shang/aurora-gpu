@@ -1,20 +1,30 @@
 # Aurora GPU — MMU Integration
 
-Status: the MMU/TLB/page walker is implemented and unit-tested standalone in
-[`hw/src/main/scala/aurora/MMU.scala`](../hw/src/main/scala/aurora/MMU.scala),
-but it is **not instantiated in the CU/L1 path** in this branch. This document
-defines the page-table ABI and the exact insertion points for enabling
-translation in the SIMT cores. `SIMTCore.scala`, `ComputeUnit.scala` and
-`AuroraTop.scala` are unchanged.
+Status: the Sv39-compatible MMU/TLB/page walker is implemented, unit-tested
+standalone, and **integrated on the SIMT global data path**. Every
+`ComputeUnit` instantiates one `MMU` in its own clock domain when
+`AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
+virtual addresses before the L1D request, and the page walker reaches memory
+through a dedicated per-CU master that joins `AuroraTop`'s existing `io.mem`
+port (no new top-level port). The RV32I SoC build enables the MMU and its
+`SOC_MMU` firmware runs vecadd through real page tables, including a deliberate
+fault path.
+
+The default config keeps `useMmu=false`, so the standalone GPU simulator keeps
+the original physical-address path (no MMU state, no walker master, no added
+load/store latency).
 
 Verification status (this branch):
 
 | Check | Command | Result |
 |---|---|---|
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
-| RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
-| Reference model tests | `python3 -m unittest tests.test_mmu_model` | 23 tests pass |
-| Verilator differential | `python3 tests/mmu/run_mmu.py` | 286/286 requests pass |
+| MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
+| Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 286/286 requests pass |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 185 tests, 3 skipped, OK |
+| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` |
+| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 72,638 SoC cycles |
+| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS (unchanged behaviour through the bypass) |
 
 ## 1. Module and interface
 
@@ -64,7 +74,8 @@ holds eight PTEs).
   `PA = PPN << 12 | offset`. `pte[53:38]` must be zero; a non-zero field is a
   reserved-PTE fault. This is the Sv39 PTE layout extended by one physical
   bit (Sv39's `PPN[2]` is `pte[36:28]`; `pte[37]` is otherwise reserved).
-- All PTEs and page tables are little-endian.
+- All PTEs and page tables are little-endian: each PTE is **8 bytes**, so
+  512 entries occupy a full 4 KiB page and entry `i` is at `base + 8*i`.
 
 ### 2.2 `satp`
 
@@ -77,8 +88,8 @@ satp[43:0]  root PPN  root PA = PPN << 12
 The implemented physical width is 40 bits, so only root PPN bits `[27:0]` are
 used and `satp[43:28]` must be zero; otherwise every request faults. The root
 table must be 4 KiB aligned (it is, by construction). Bare mode
-(`MODE=0`) and `io.enable=0` return `PA = VA[39:0]` (the current bring-up
-bypass); no canonical check is made in bypass.
+(`MODE=0`) and `io.enable=0` return `PA = VA[39:0]`; no canonical check is made
+in bypass.
 
 ### 2.3 PTE format
 
@@ -126,7 +137,8 @@ MMU follows the implementation task's 1G requirement.
 
 `MmuResp.faultCode` is a detailed code. The CU integration maps any non-zero
 code to the ISA page fault (`docs/01-isa.md` §13, code 3), so a kernel does not
-observe the distinction; the codes are for verification and debug.
+observe the distinction on `WgDone`; the detailed code is exported for
+verification/debug on `MMU_FAULT`.
 
 | Code | Name | Cause |
 |---|---|---|
@@ -154,195 +166,149 @@ as `L1D`/`L2` already do. A walk needs 1–3 line reads. The page-walk cache
 `io.flush` clears both arrays in one cycle. It is intended to be asserted
 when the MMU is quiescent (no accepted request in flight); an in-flight walk
 completes and may refill the TLB. Asserting `flush` blocks `req.ready` for
-that cycle, so no lookup races the clear. The CU must flush after changing
-`satp` or after a page-table update (`CCTL` TLB-invalidate / shootdown
-sequence).
+that cycle, so no lookup races the clear. The CU integration pulses `flush`
+from `MMU_FLUSH` and requires the firmware to write it only while the GPU is
+idle (after a fence).
 
-## 3. Integration into the CU/L1 path
+## 3. Integration into the CU/L1 path (implemented)
 
-### 3.1 Current wiring
+### 3.1 `AuroraConfig.useMmu`
 
-`ComputeUnit.scala` contains the core, its L1s, shared memory, and a
-2-master `MemArbiter`:
+`useMmu: Boolean = false`. `false` leaves the original physical path in the
+standalone GPU build: `SIMTCore` forms the same 40-bit address, `ComputeUnit`
+has a two-input memory arbiter, and no MMU registers or walker master are
+elaborated. `SoCGen` sets `useMmu=true` for the RV32I SoC so the `SOC_MMU`
+firmware mode can exercise translation; the other SoC firmware modes still
+run with `MMU_ENABLE=0` (bypass `PA = VA[39:0]`).
 
-```scala
-val core = Module(new SIMTCore(c))
-val l1d  = Module(new L1D(c))
-val l1i  = Module(new L1I(c))
-val arb  = Module(new MemArbiter(c, 2))
+### 3.2 Data path (`SIMTCore`)
 
-core.io.dreq <> l1d.io.req      // line 41: 40-bit physical address today
-core.io.dresp <> l1d.io.resp
-arb.io.in(0) <> l1d.io.mem      // line 48
-arb.io.in(1) <> l1i.io.mem      // line 49
-io.mem <> arb.io.out            // line 50
-```
-
-`SIMTCore` hands complete physical addresses to `L1D`; the global path
-truncates the 64-bit pointer at `SIMTCore.scala:433-435`:
-
-```scala
-val addr64 = Cat(hi, lo) + d.imm.pad(64).asUInt
-memAddr(l) := Mux(isConst, launchReg.constAddr + imm32,
-  Mux(isShared, lo + imm32, addr64(c.addrBits - 1, 0)))
-```
-
-That truncation is where the virtual address is currently lost.
-
-### 3.2 Data path: translate before L1D
-
-The clean insertion point is the per-lane issue step in the `sMem` state
-machine (`SIMTCore.scala:544-624`), immediately before the `io.dreq.valid`
-assignment at lines 601-619. Keep `L1D`, `L2`, the `AuroraMemPort` widths, and
-the cache tags physical; only the LSU's request address becomes virtual.
-
-Suggested shape (not applied in this branch):
-
-```scala
-// Per-CU, instantiated in SIMTCore (or in ComputeUnit, wired into the core).
-val mmu = Module(new MMU(c))
-mmu.io.satp   := satpReg        // latched from launch/MMIO
-mmu.io.enable := mmuEnableReg
-mmu.io.flush  := tlbFlush       // CCTL invalidate / satp write, quiescent
-
-// Store the full 64-bit VA for global accesses; do not truncate at line 433:
-memVaddr(l) := Mux(isConst, launchReg.constAddr + imm32,
-  Mux(isShared, lo + imm32, addr64))     // Vec(L, UInt(64.W))
-
-// New state between sIdle/sMem issue and the L1 request:
-is(sTranslate) {
-  mmu.io.req.valid      := laneActive
-  mmu.io.req.bits.vaddr := memVaddr(laneIdx)
-  mmu.io.req.bits.write := isStore
-  mmu.io.req.bits.exec  := false.B
-  when(mmu.io.resp.fire) {
-    when(mmu.io.resp.bits.fault) {
-      faultReg      := true.B
-      faultCodeReg  := 3.U            // ISA page fault
-      active(w)     := 0.U            // or kill only the offending warp
-      state         := sIdle
-    }.otherwise {
-      memPaddr := mmu.io.resp.bits.paddr
-      state    := sMem               // L1D sees the physical address
-    }
-  }
-}
-```
-
-Concretely, the changes are:
-
-1. **Widen the LSU address storage** to 64 bits for the global path and keep
-   the existing 40-bit physical `memAddr` for the translated address (or reuse
-   `memAddr` for the paddr and add a parallel `memVaddr`). Shared (`LDS/STS`)
-   and constant (`LDC`) accesses bypass translation in v1: shared memory is
-   per-CU SRAM indexed by a 15-bit offset, and the constant bank is already a
-   device-physical base from the launch descriptor.
-2. **Add a translation state** (or fold it into `sMem` before the first
-   `dreq`). Because v0.1 already serializes one lane per access, one
-   translation per lane is sufficient; there is no need for a request queue.
-   `exec=false` for all LSU traffic; instruction fetch is separate (§3.4).
-3. **Drive `io.dreq` with `mmu.io.resp.bits.paddr`** instead of the truncated
-   `addr`. Everything downstream (L1D tag/index, write-through store to L2,
-   `AuroraMemPort`) is unchanged.
-4. **Handle faults locally**: do not issue `io.dreq`; latch `faultReg` and
-   `faultCodeReg := 3` (ISA page fault), and retire the warp (set
-   `active(w) := 0`), matching the existing fault path at
-   `SIMTCore.scala:477-482`. The workgroup's `WgDone.fault/faultCode`
-   already propagates the CU fault to the command processor.
-5. **TLB miss stalls only this warp** because `SIMTCore` is in-order per warp
-   and the scheduler only issues warps in `sIdle`; other warps continue. The
-   walker's 1-3 line reads add latency to the first access to each page; the
-   PWC makes later walks 1 line (or 0 for a TLB hit).
+- The LSU latches the full 64-bit virtual address of every global memory
+  instruction in `memVaddr(l)` (line 8 of the memory class in
+  `docs/01-isa.md`: `LDG`, `STG`, `LD`, `ST`). `LDS`/`STS` (shared memory) and
+  `LDC` (constant bank) never reach the MMU.
+- Per-lane state machine: `sMem` issues one translation (`MmuReq`) when the
+  lane is a global access and `xlValid=0`; `sXlate` waits for `MmuResp` and
+  latches `xlPaddr`, then returns to `sMem`, which issues the `L1D` request
+  with the physical address. `xlValid` is cleared after each lane so a page
+  mapping change between accesses is re-walked once the TLB is flushed.
+- On `fault=1` the core sets the ISA page fault (`faultReg=1`,
+  `faultCodeReg=3`), retires the issuing warp (`active(w) := 0`) and records
+  the detailed code, the faulting virtual address and the access type
+  (`write`) in a per-launch sticky `MmuFault` bundle. `WgDone.fault/faultCode`
+  carries ISA code 3 to the command processor/host.
+- Translation is per lane and serialised, matching the existing one-lane-per-
+  transaction LSU; other warps keep running through their own `sIdle` slots.
+  A TLB miss stalls only the issuing warp.
+- `LDG.64` (`typ=6`) is **not** translated/enabled: the current core steps one
+  32-bit word per lane and already faults on `typ=6`/`typ=7`. Supporting 64-bit
+  global loads is a follow-up in the LSU, not an MMU change.
 
 ### 3.3 Memory arbitration
 
-The MMU's `io.mem` is one more single-outstanding master. In `ComputeUnit`,
-grow the existing arbiter from 2 to 3 masters:
+`ComputeUnit` exports the walker as a second memory master:
 
 ```scala
-val arb = Module(new MemArbiter(c, 3))
-arb.io.in(0) <> l1d.io.mem
-arb.io.in(1) <> l1i.io.mem
-arb.io.in(2) <> mmu.io.mem
+val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None  // walk lines
+// inside the CU: mmu.io.mem <-> io.mmuMem (field-by-field; both are masters)
 ```
 
-`MemArbiter` already enforces one outstanding request per master, which is
-exactly the walker's contract. `AuroraTop.scala:17-22` needs no change: the CU
-still exports one `io.mem`, and the walker traffic shares it with the L1s.
-The cost is that a walk can delay an L1 refill; the round-robin arbiter and
-the PWC keep this bounded. If a dedicated walker port is preferred, expose a
-second `AuroraMemPort` from the CU and add it to the top-level arbiter
-instead (`AuroraTop.scala:17-22`).
-
-### 3.4 Instruction fetch
-
-`L1I` currently tags/indexes by the 32-bit PC as if it were physical
-(`SIMTCore.scala:117-118`, `L1I` in `Memory.scala:242-317`). Enabling
-translation for instructions requires translating the fetch PC **before** the
-tag lookup, otherwise two virtual aliases of the same physical line would
-miss or, worse, a stale tag would hit:
+`AuroraTop` sizes its primary arbiter as
 
 ```scala
-mmu.io.req.valid      := fetchTranslateReq
-mmu.io.req.bits.vaddr := Cat(0.U(32.W), pc(chosen))  // zero-extend
-mmu.io.req.bits.exec  := true.B
-// then index/tag L1I with the returned 40-bit paddr
-// on fault: set ICacheResp.fault (currently hardwired false at
-// Memory.scala:274) and retire/kill the warp with ISA fault 3.
+val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
+val arb = Module(new MemArbiter(c, cuMasters + 1))
+arb.io.in(i)            <> cus(i).io.mem
+arb.io.in(numCU + i)    <> cus(i).io.mmuMem.get   // when useMmu
+arb.io.in(cuMasters)    <> cp.io.mem
 ```
 
-Because the MMU has one request port and no ASID, sharing it between L1I and
-L1D needs a small arbitration point (a 2-input `MemArbiter`-style arbiter, or
-two MMU instances with separate TLBs). A pragmatic v1 bring-up is to enable
-data translation first and leave instruction fetch physical until the fetch
-translation path is wired; that is a documented intermediate state, not a
-correct Sv39 configuration (a kernel whose code is not identity-mapped would
-not run).
+so the walker traffic shares the existing `io.mem` interface: **no new
+top-level port**. `MemArbiter` enforces one outstanding request per master,
+which is exactly the walker's contract, and its round-robin width bug for
+`n=3` was fixed as part of this integration (the old `(rr + i.U) % n` wrapped
+in the `rr` width and could omit a requester, deadlocking the walker).
 
-### 3.5 Programming `satp`, `enable`, `flush`
+### 3.4 What is and is not translated
 
-No launch-descriptor or MMIO field exists yet. The recommended ABI:
+| Access | Translated? | Notes |
+|---|---|---|
+| `LDG`/`STG`/`LD`/`ST` | yes | per lane, before the L1D request; L1D tags/indexes stay physical |
+| `LDS`/`STS` | no | per-CU shared SRAM, 15-bit offset |
+| `LDC` | no | constant bank base comes from the launch descriptor |
+| instruction fetch | no (phase 2) | L1I still tags/indexes by the 32-bit PC as physical |
 
-- Add `MMU_ENABLE`, `MMU_ROOT` (root PA or root PPN) and `MMU_MODE` to the
-  control register file / kernel descriptor, or a per-dispatch
-  `satp`/`enable` pair in `KernelLaunch`. The CU latches them at
-  `io.launch.fire` and drives `mmu.io.satp`/`mmu.io.enable`.
-- On `satp`/`enable` change, pulse `mmu.io.flush` for one cycle **before** the
-  next request. The current `io.req.ready` gating makes a flush cycle safe.
-- Map `CCTL` TLB-invalidate (`docs/01-isa.md` §9, imm18 selector) to
-  `io.flush` when the MMU is quiescent (after the fence sequence in
-  `docs/03-memory-model.md` §2.1).
-- v1 is ASID-less: any address-space switch must flush. A future ASID field
-  can remove the flush from context switches.
+Instruction-fetch translation is deliberately phase 2. Because the ROM/SRAM
+code window is identity-mapped by the SoC firmware, the current system is
+correct, but a kernel whose code is **not** identity-mapped cannot run yet.
+Phase 2 needs a fetch-translation port shared with the LSU (or a second MMU),
+L1I tag/indexing by the translated PA, and `ICacheResp.fault` propagation to
+ISA fault 3.
 
-## 4. Deliberate v1 limitations
+### 3.5 MMU CSR window (`AuroraTop`)
 
+Broadcast to all CUs, 32-bit little-endian registers at 0x01e0..0x01f8:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| 0x01e0 | `MMU_ENABLE` | RW | bit0: 1 = translation active; `SATP.MODE` selects Sv39/bare |
+| 0x01e4 | `SATP_LO` | RW | `satp[31:0]` (root PPN in `[27:0]`) |
+| 0x01e8 | `SATP_HI` | RW | `satp[63:32]`; MODE is bits `[31:28]` (8 = Sv39) |
+| 0x01ec | `MMU_FLUSH` | W1P | one-cycle flush to every CU's TLB/PWC; also clears `MMU_FAULT.VALID` and the per-CU fault record |
+| 0x01f0 | `MMU_FAULT` | RO | bit0 VALID; bits `[15:8]` detailed MMU code; bit16 access was a write; bits `[31:24]` ISA fault code reported on `WgDone` (3 for a page fault) |
+| 0x01f4 | `MMU_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+| 0x01f8 | `MMU_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+
+The first page fault after a flush is latched; `MMU_FLUSH` clears `VALID` (the
+code/address registers keep the last fault for post-mortem inspection). The
+host must program `SATP`/`MMU_ENABLE` and pulse `MMU_FLUSH` while the CUs are
+quiescent; changing `satp` while a kernel is running is not supported in v1.
+
+## 4. SoC firmware test (`SOC_MMU`)
+
+`sw/soc/main.c` built with `-DSOC_MMU` (produced by `make -C sw/soc` as
+`build/soc/soc_mmu.bin`):
+
+1. Builds three 4 KiB tables at PA `0x0005_0000` (root), `0x0005_1000`
+   (level 1), `0x0005_2000` (level 0):
+   `root[0]` is a **1 GiB identity leaf** for VA `[0, 1 GiB)` → PA
+   `[0, 1 GiB)` (covers firmware, GPU code, data buffers and the tables
+   themselves); `root[1]` → L1; `l1[0]` → L0; `l0[0]` is a 4 KiB leaf
+   `VA 0x4000_0000 → PA 0x0001_0000` (A) and `l0[1]` is a 4 KiB leaf
+   `VA 0x4000_1000 → PA 0x0001_1000` (C). `A`/`D` are pre-set.
+2. Sets `SATP_HI = 8 << 28`, `SATP_LO = 0x50`, `MMU_ENABLE = 1`, `MMU_FLUSH = 1`.
+3. Copies `vecadd_mmu.s` to `0x4_0000` and launches it with the usual launch
+   registers. The kernel reads A through the remapped VA, reads B through the
+   identity leaf, and writes C through the remapped VA.
+4. Verifies `C[i] == 4*i + 7` physically and that `MMU_FAULT.VALID == 0`.
+5. Runs `mmu_fault.s`, which loads from the unmapped VA `0x4000_2000`, and
+   checks `STATUS.FAULT`, `MMU_FAULT = 0x0300_0201`
+   (ISA 3, invalid PTE 2, read, valid), the faulting address
+   `0x4000_2000`, and that `MMU_FLUSH` clears `MMU_FAULT.VALID`.
+
+`tests/soc/soc_tb.cpp --mmu` additionally reads the root/L1/L0 PTE words back
+through the debug port and checks them, and `tests/test_soc_mmu_layout.py`
+rebuilds the same image with the independent Python reference model and checks
+every translation.
+
+## 5. Deliberate v1 limitations
+
+- Instruction fetch is not translated (phase 2); kernels must execute from an
+  identity-mapped region.
 - `U` and `G` are parsed but not enforced: `MmuReq` has no privilege bit and
-  the TLB has no ASID. Every request is treated as supervisor-level. Adding a
-  `user` bit to `MmuReq` and an ASID tag to the TLB are the follow-ups.
-- `A`/`D` are checked but not updated in hardware; the OS/driver page-table
-  manager must set them, or handle fault code 7.
-- A 1 GiB leaf is supported (contrary to the reserved entry in
-  `docs/03-memory-model.md`, and required by the MMU task).
-- The page-walk cache is per-MMU (per planned CU), not shared across CUs as
-  the target table says. Making it shared would wrap N MMUs around one PWC
-  and is deferred.
+  the TLB has no ASID. Every request is treated as supervisor-level. Any
+  address-space switch must flush.
+- `A`/`D` are checked but not updated in hardware; the firmware pre-sets them.
+- 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
+  LSU, so they are not translated.
 - Atomics/`LDGSTS`/`LDL`/`STL` do not exist in the CU yet; when they do they
   need their own MMU access types (`write` for atomics/RED, plus alignment
   checks).
-- The MMU is not instantiated anywhere yet, so `docs/02-architecture.md` and
-  `docs/03-memory-model.md` still describe the *current* RTL as having no
-  MMU/TLB. The standalone module is verified by `tests/mmu/`.
-
-## 5. Suggested follow-up commits
-
-1. `MmuLsu` wrapper (L1Req -> MMU -> L1D) plus a unit test, without touching
-   `SIMTCore`; this gives a reviewable translation block.
-2. Wire `MmuLsu` into `SIMTCore`'s `sMem` (data path), add `satp`/`enable`/
-   `flush` launch fields, keep `AuroraConfig.useMmu=false` by default so the
-   existing system tests are unchanged; add a translation-on kernel test.
-3. Instruction-fetch translation and `ICacheResp.fault` propagation.
-4. ASID + `user` support, shared PWC, and hardware A/D updates.
+- The page-walk cache is per-MMU (per CU), not shared across CUs.
+- `satp`/`enable` are global CSRs, not per-dispatch descriptor fields; a
+  context switch between kernels is only safe while quiescent.
+- The SoC SRAM is 4 MiB, so the 1 GiB identity leaf effectively wraps above
+  the implemented memory; the test only uses the first 4 MiB.
 
 ## 6. Verification commands
 
@@ -351,17 +317,22 @@ From the repository root:
 ```bash
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"
-python3 -m unittest tests.test_mmu_model
 python3 tests/mmu/run_mmu.py            # builds the Verilator TB if needed
 python3 tests/mmu/run_mmu.py --rebuild  # force RTL + Verilator rebuild
+PYTHONPATH=sw python3 -m unittest discover -s tests
+scripts/build_soc.sh
+tests/soc/run_soc.sh --mmu              # Sv39 vecadd + fault test
+tests/soc/run_soc.sh                    # legacy physical/MMU-bypass vecadd
+tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring --triangle32
 ```
 
-`tests/mmu/run_mmu.py` covers: identity mapping, 4 KiB/2 MiB/1 GiB leaves,
-read-only/write-only/exec-only permission faults, invalid and reserved PTEs,
-non-leaf at level 2 (normal three-level walk) and at level 0 (reserved),
-superpage alignment, `A`/`D` faults, non-canonical VAs, bypass/`MODE 0`/bad
-MODE, TLB hit/miss/flush at all three page sizes, page-walk-cache hits,
-round-robin TLB replacement pressure, and 200 seeded random differential
-requests against `tests/test_mmu_model.py` (canonical/negative/non-canonical
-VAs, all page sizes, mixed permissions). The TB also enforces the invariant
-that a request performs at most three page-table line reads.
+Measured SoC cycles (including firmware load and CPU polling):
+
+| Mode | Cycles | Result |
+|---|---|---|
+| `--mmu` (Sv39 vecadd + fault test) | 72,638 | `VECADD OK (mmu)`, `MMU FAULT OK` |
+| default vecadd (bypass) | 11,783 | `VECADD OK` |
+| `--ring` vecadd (bypass) | 12,875 | `VECADD OK (ring)` |
+| `--triangle32` (bypass) | 150,191 | `TRIANGLE OK` |
+| `--ring --triangle32` (bypass) | 145,873 | `TRIANGLE OK (ring)` |

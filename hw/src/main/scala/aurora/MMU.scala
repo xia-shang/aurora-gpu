@@ -87,6 +87,16 @@ class MmuResp extends Bundle {
   val faultCode = UInt(8.W)
 }
 
+/** First page fault observed by a CU since the last launch. The CU maps it to
+  * ISA fault code 3 (`docs/01-isa.md` §13) and exports the virtual address and
+  * access type for the `MMU_FAULT*` CSR window. */
+class MmuFault extends Bundle {
+  val valid = Bool()
+  val code = UInt(8.W)
+  val addr = UInt(64.W)
+  val write = Bool()
+}
+
 class MMU(c: AuroraConfig) extends Module {
   import MMU._
 

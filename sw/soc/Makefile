@@ -17,6 +17,12 @@ PYTHON ?= python3
 KERNEL_SRC := kernels/vecadd.s
 KERNEL_BIN := $(BUILD)/vecadd.bin
 KERNEL_HDR := $(BUILD)/vecadd_kernel.h
+MMU_KERNEL_SRC := kernels/vecadd_mmu.s
+MMU_KERNEL_BIN := $(BUILD)/vecadd_mmu.bin
+MMU_KERNEL_HDR := $(BUILD)/vecadd_mmu_kernel.h
+FAULT_KERNEL_SRC := kernels/mmu_fault.s
+FAULT_KERNEL_BIN := $(BUILD)/mmu_fault.bin
+FAULT_KERNEL_HDR := $(BUILD)/mmu_fault_kernel.h
 VS_SRC := kernels/triangle_vs.s
 FS_SRC := kernels/triangle_fs.s
 FS32_SRC := kernels/triangle_fs32.s
@@ -36,6 +42,8 @@ RING_ELF := $(BUILD)/soc_ring.elf
 RING_BIN := $(BUILD)/soc_ring.bin
 RING_TRI32_ELF := $(BUILD)/soc_ring_triangle32.elf
 RING_TRI32_BIN := $(BUILD)/soc_ring_triangle32.bin
+MMU_ELF := $(BUILD)/soc_mmu.elf
+MMU_BIN := $(BUILD)/soc_mmu.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -44,7 +52,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 
 .PHONY: all clean check-toolchain
 
-all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_TRI32_BIN)
+all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_TRI32_BIN) $(MMU_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -62,6 +70,18 @@ $(KERNEL_BIN): $(KERNEL_SRC) | $(BUILD)
 
 $(KERNEL_HDR): $(KERNEL_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< vecadd_kernel > $@
+
+$(MMU_KERNEL_BIN): $(MMU_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(MMU_KERNEL_HDR): $(MMU_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< vecadd_mmu_kernel > $@
+
+$(FAULT_KERNEL_BIN): $(FAULT_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(FAULT_KERNEL_HDR): $(FAULT_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< mmu_fault_kernel > $@
 
 $(VS_BIN): $(VS_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
@@ -97,6 +117,9 @@ $(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain 
 	$(CC) $(CFLAGS) -DSOC_TRIANGLE -DSOC_TRIANGLE_SMALL -DSOC_CP_RING \
 	    -T link.ld -o $@ start.S main.c
 
+$(MMU_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) $(FAULT_KERNEL_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_MMU -T link.ld -o $@ start.S main.c
+
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_firmware.lst
@@ -120,6 +143,11 @@ $(RING_BIN): $(RING_ELF)
 $(RING_TRI32_BIN): $(RING_TRI32_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_ring_triangle32.lst
+	@ls -l $@
+
+$(MMU_BIN): $(MMU_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_mmu.lst
 	@ls -l $@
 
 clean:

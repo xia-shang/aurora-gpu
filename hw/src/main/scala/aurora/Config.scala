@@ -18,7 +18,11 @@ case class AuroraConfig(
     dataBits: Int = 512,
     fbWidth: Int = 256,
     fbHeight: Int = 256,
-    useMMA: Boolean = true
+    useMMA: Boolean = true,
+    /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
+      * accesses. When false the RTL keeps the original physical-address path
+      * (no MMU state, no extra memory master, no added latency). */
+    useMmu: Boolean = false
 ) {
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)

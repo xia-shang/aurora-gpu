@@ -197,7 +197,7 @@ build/soc_obj/aurora_soc_sim --firmware build/soc/soc_firmware.bin
 ```
 
 The triangle firmware is built by the same `make`. The 32×32 variant
-(recommended, ~146k SoC cycles including firmware load) runs with:
+(recommended, ~150k SoC cycles including firmware load) runs with:
 
 ```sh
 tests/soc/run_soc.sh --triangle32
@@ -214,6 +214,27 @@ The command-ring variants are built as `soc_ring.bin` (vecadd DISPATCH) and
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32
 ```
+
+The Sv39 MMU variant is built as `soc_mmu.bin` (`-DSOC_MMU`) from
+`sw/soc/kernels/vecadd_mmu.s` plus the deliberate-fault kernel
+`sw/soc/kernels/mmu_fault.s`. `SoCGen` elaborates the SoC with
+`AuroraConfig.useMmu = true`:
+
+```sh
+tests/soc/run_soc.sh --mmu
+```
+
+The firmware builds a 1 GiB identity leaf plus two remapped 4 KiB vecadd pages
+at PA `0x50000`/`0x51000`/`0x52000`, programs `SATP` (`MODE=8`, root PPN
+`0x50`), sets `MMU_ENABLE`, pulses `MMU_FLUSH`, and launches `vecadd_mmu.s`
+with virtual A (`0x4000_0000 -> 0x1_0000`) and C (`0x4000_1000 -> 0x1_1000`)
+addresses while B stays identity-mapped. It then runs `mmu_fault.s` against
+the unmapped VA `0x4000_2000` and checks ISA fault 3, MMU detail 2 (invalid
+PTE), the faulting VA, and that `MMU_FLUSH` clears `MMU_FAULT.VALID`. The
+testbench also reads the three page tables back through the debug port. See
+[`docs/mmu-integration.md`](mmu-integration.md) for the CSR map and page-table
+ABI. I-fetch translation is a documented phase-2 item: the SoC code window is
+identity-mapped.
 
 `tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
 and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
@@ -257,7 +278,19 @@ address space.
   ring: doorbell rung
   CP ring drained, irq_status=0x00000005
   VECADD OK (ring)
-  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12672)
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12875)
+  ```
+- The Sv39 MMU mode passes end to end (translation active, remapped pages,
+  and a deliberate fault mapped to ISA code 3):
+  ```
+  mmu: satp hi=0x80000000 lo=0x00000050 enabled
+  mmu: GPU launched with virtual A/C
+  mmu: done, fault=0x00000000
+  VECADD OK (mmu)
+  mmu: fault status=0x00000006 fault=0x03000201 va=0x00000000:0x40002000
+  MMU FAULT OK
+  soc_tb: PASS (mode=mmu exit=0x600d0000 status=0x600d0000 errors=0
+                ab_errors=0 ptes_ok=1 cycles=72638)
   ```
 - One ring DRAW command runs the whole 32×32 pipeline. The CP reports 392
   rasterized fragments and 392 ROP-passed fragments, and the framebuffer is
@@ -269,10 +302,10 @@ address space.
   ring: ROP passed=0x00000188
   TRIANGLE OK (ring)
   soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000
-                fragments=392 pixels=392 center=0xffff2020 cycles=141403)
+                fragments=392 pixels=392 center=0xffff2020 cycles=145873)
   ```
 
-  The ring DRAW is slightly shorter than the MMIO path (141,403 vs 145,732
+  The ring DRAW is slightly shorter than the MMIO path (145,873 vs 150,191
   cycles) because the CPU no longer polls each of the three launch/raster/ROP
   stages separately; the CP sequences them in hardware. This is a functional
   bring-up number, not a performance claim.

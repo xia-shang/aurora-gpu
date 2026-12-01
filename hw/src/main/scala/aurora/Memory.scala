@@ -23,7 +23,10 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   val sel = Wire(UInt(log2Ceil(n).W))
   sel := rr
   for (i <- 0 until n) {
-    val idx = (rr + i.U) % n.U
+    // Widen the add before the modulo: with a 2-bit `rr` and n=3 the
+    // fixed-width `rr + i` wraps before `% n`, which drops one requester from
+    // the rotation (and deadlocks when `rr` lands on that slot).
+    val idx = ((rr +& i.U) % n.U)(log2Ceil(n) - 1, 0)
     when(reqs(idx)) { sel := idx }
   }
 

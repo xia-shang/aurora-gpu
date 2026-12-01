@@ -104,6 +104,17 @@ object HostRegs {
   val CP_FAULT = 0x01b4        // RO: 8-bit fault code (see docs/cp-abi.md §7)
   val CP_CLEAR_FAULT = 0x01b8  // write bit0=1 to clear the fault and resume
   val CP_ROP_PASSED = 0x01bc   // RO: fragments passed by the last CP ROP job
+
+  // MMU control and fault window (0x01e0..0x01f8). The MMU is instantiated in
+  // every CU when the build sets `useMmu`; these registers are broadcast to all
+  // CUs. See docs/mmu-integration.md §3.5.
+  val MMU_ENABLE = 0x01e0       // RW bit0: 1 = translation active (SATP MODE selects Sv39/bare)
+  val MMU_SATP_LO = 0x01e4      // RW satp[31:0] (root PPN)
+  val MMU_SATP_HI = 0x01e8      // RW satp[63:32] (MODE in [31:28])
+  val MMU_FLUSH = 0x01ec        // W1P: pulses a TLB/PWC flush to all CUs; also clears MMU_FAULT
+  val MMU_FAULT = 0x01f0        // RO bit0 valid, bit16 write, [15:8] MMU detail, [31:24] ISA fault code
+  val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
+  val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
 }

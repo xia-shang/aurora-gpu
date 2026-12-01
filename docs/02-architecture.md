@@ -16,9 +16,13 @@
 > below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
 > `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
 >
-> A standalone MMU/TLB/page walker (`MMU.scala`, `tests/mmu/`) is implemented
-> and verified against a Python reference model, but it is not yet wired into
-> the CU/L1 path; see `docs/mmu-integration.md`.
+> An Sv39-compatible MMU/TLB/page walker (`MMU.scala`, `tests/mmu/`) is
+> implemented, verified against a Python reference model, and integrated on the
+> SIMT global data path (`AuroraConfig.useMmu`): per-CU TLB + page-walk cache,
+> a dedicated walker memory master joined into the primary memory port, and an
+> `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR window. Instruction fetch
+> translation, ASIDs and privilege checks remain phase 2; see
+> `docs/mmu-integration.md`.
 
 ## 1. System overview
 
