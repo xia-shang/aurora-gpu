@@ -43,9 +43,11 @@ do not exist yet.
 | `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, AI kernels |
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
 | `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
+| `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
 | `tests/` | 97 Python tests, AISA kernels, driver tests, triangle demo, AI kernels |
+| `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
-| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh` |
+| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh` |
 | `build/`, `hw/build/`, `.tools/` | Generated artifacts and the self-contained toolchain cache (git-ignored) |
 
 ## Quick start
@@ -73,6 +75,9 @@ scripts/build_sim.sh
 # Render the triangle: VS -> hardware raster -> FS -> PPM/PNG
 python3 tests/graphics/run_triangle.py --max-cycles 500000
 
+# Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
+tests/soc/run_soc.sh
+
 # Vulkan compute ICD (through the real loader)
 sw/vulkan/scripts/fetch-vulkan.sh
 cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8
@@ -99,6 +104,7 @@ fragment shader → 128×128 framebuffer, all simulated with Verilator.
 | `libaurora` user-space driver | Implemented (simulator backend) |
 | Vulkan 1.3 compute ICD + SPIR-V lowering | Implemented subset, 8/8 tests; no graphics/images/conformance |
 | AI kernels (INT8/FP32 matmul, ReLU, softmax) | Implemented on the reference emulator; MMA unit planned |
+| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB shared SRAM, AXI4-Lite MMIO, AXI4 GPU memory bridges; vecadd firmware passes in Verilator |
 | Host integration (XiangShan, IOMMU, MSI) | Design only |
 | CI, module testbenches, coverage | Partial: Python + CTest; RTL unit TBs planned |
 
@@ -113,6 +119,7 @@ fragment shader → 128×128 framebuffer, all simulated with Verilator.
 - [Roadmap](docs/07-roadmap.md)
 - [Build and run](docs/08-build.md)
 - [Host integration](docs/09-host-integration.md)
+- [RV32I SoC](docs/soc.md)
 
 ## License and contributing
 Aurora is licensed under the **Apache License 2.0**; see `LICENSE`.
