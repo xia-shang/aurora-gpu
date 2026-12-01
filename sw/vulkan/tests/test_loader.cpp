@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -19,6 +20,14 @@ int g_failures = 0;
 }  // namespace
 
 int main() {
+    // This test only makes sense with the Aurora manifest selected; running it
+    // against the host's system drivers would be meaningless.
+    if (!std::getenv("VK_ICD_FILENAMES") && !std::getenv("VK_DRIVER_FILES")) {
+        std::printf(
+            "test_loader: SKIP (set VK_ICD_FILENAMES to the Aurora ICD "
+            "manifest; ctest does this automatically)\n");
+        return 77;
+    }
     VkApplicationInfo app{};
     app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
     app.pApplicationName = "aurora-loader-test";

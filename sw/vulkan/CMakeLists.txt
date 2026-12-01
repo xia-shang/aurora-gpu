@@ -1,0 +1,212 @@
+# Build the Aurora Vulkan compute stack.
+#
+# Toolchain acquisition (no root required):
+#   sw/vulkan/scripts/fetch-vulkan.sh
+# then:
+#   cmake -S sw/vulkan -B build/vulkan
+#   cmake --build build/vulkan -j
+#   ctest --test-dir build/vulkan --output-on-failure
+cmake_minimum_required(VERSION 3.16)
+project(aurora_vulkan LANGUAGES C CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+if(NOT CMAKE_BUILD_TYPE)
+  set(CMAKE_BUILD_TYPE RelWithDebInfo)
+endif()
+
+set(AURORA_ROOT "${CMAKE_CURRENT_SOURCE_DIR}/../..")
+set(AURORA_TOOLS "${AURORA_ROOT}/.tools")
+
+# ----- Vulkan headers -------------------------------------------------------
+set(AURORA_VULKAN_INCLUDE "${AURORA_TOOLS}/vulkan/include" CACHE PATH
+    "Directory containing vulkan/vulkan_core.h and vulkan/vk_icd.h")
+find_path(VULKAN_INCLUDE_DIR
+  NAMES vulkan/vulkan_core.h vulkan/vk_icd.h
+  HINTS "${AURORA_VULKAN_INCLUDE}" /usr/include
+  NO_DEFAULT_PATH)
+if(NOT VULKAN_INCLUDE_DIR)
+  find_path(VULKAN_INCLUDE_DIR NAMES vulkan/vulkan_core.h)
+endif()
+if(NOT VULKAN_INCLUDE_DIR)
+  message(FATAL_ERROR
+    "Vulkan headers not found. Run sw/vulkan/scripts/fetch-vulkan.sh or pass "
+    "-DAURORA_VULKAN_INCLUDE=<prefix>/include")
+endif()
+message(STATUS "Vulkan headers: ${VULKAN_INCLUDE_DIR}")
+
+# ----- glslang --------------------------------------------------------------
+if(NOT AURORA_GLSLANG)
+  if(EXISTS "${AURORA_TOOLS}/glslang/bin/glslangValidator")
+    set(AURORA_GLSLANG "${AURORA_TOOLS}/glslang/bin/glslangValidator")
+  else()
+    find_program(AURORA_GLSLANG glslangValidator)
+  endif()
+endif()
+if(NOT AURORA_GLSLANG)
+  message(FATAL_ERROR
+    "glslangValidator not found. Run sw/vulkan/scripts/fetch-vulkan.sh or pass "
+    "-DAURORA_GLSLANG=/path/to/glslangValidator")
+endif()
+message(STATUS "glslang: ${AURORA_GLSLANG}")
+
+# ----- Vulkan loader (for the demo and loader-level tests) -------------------
+find_library(VULKAN_LOADER_LIBRARY
+  NAMES vulkan
+  HINTS "${AURORA_TOOLS}/vulkan/usr/lib/x86_64-linux-gnu"
+        "${AURORA_TOOLS}/vulkan/lib" /usr/lib /usr/lib/x86_64-linux-gnu
+  NO_DEFAULT_PATH)
+if(NOT VULKAN_LOADER_LIBRARY)
+  find_library(VULKAN_LOADER_LIBRARY NAMES vulkan)
+endif()
+if(NOT VULKAN_LOADER_LIBRARY)
+  # Runtime-only loader installs (no -dev package) still provide libvulkan.so.1.
+  find_file(VULKAN_LOADER_LIBRARY NAMES libvulkan.so.1
+    HINTS /usr/lib/x86_64-linux-gnu /usr/lib /lib/x86_64-linux-gnu
+    NO_DEFAULT_PATH)
+endif()
+if(NOT VULKAN_LOADER_LIBRARY)
+  message(FATAL_ERROR "Vulkan loader library (libvulkan.so / libvulkan.so.1) "
+                      "not found")
+endif()
+message(STATUS "Vulkan loader: ${VULKAN_LOADER_LIBRARY}")
+
+# ----- warnings -------------------------------------------------------------
+add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
+
+# ----- core libraries -------------------------------------------------------
+add_library(aurora_aisa STATIC src/aisa.cpp)
+target_include_directories(aurora_aisa PUBLIC include)
+
+add_library(aurora_compiler STATIC src/compiler/spirv2aisa.cpp)
+target_link_libraries(aurora_compiler PUBLIC aurora_aisa)
+target_include_directories(aurora_compiler PUBLIC include)
+
+add_library(aurora_backend STATIC src/backend/ref_backend.cpp)
+target_link_libraries(aurora_backend PUBLIC aurora_aisa)
+target_include_directories(aurora_backend PUBLIC include)
+
+# ----- ICD shared library ---------------------------------------------------
+add_library(vulkan_aurora SHARED src/icd/icd.cpp)
+target_include_directories(vulkan_aurora PRIVATE
+  "${VULKAN_INCLUDE_DIR}" include)
+target_link_libraries(vulkan_aurora PRIVATE aurora_compiler aurora_backend
+  aurora_aisa)
+# VKAPI_ATTR is empty on Linux, so hidden visibility would hide the loader
+# entry points too.  -Bsymbolic (below) gives us the important property: the
+# ICD binds its internal vk* references to itself instead of the loader.
+set_target_properties(vulkan_aurora PROPERTIES
+  OUTPUT_NAME vulkan_aurora)
+if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+  # -Bsymbolic prevents the loader's exported vk* entry points from
+  # interposing on the ICD's internal function-table references.
+  target_link_options(vulkan_aurora PRIVATE -Wl,--no-undefined
+    -Wl,-Bsymbolic)
+endif()
+
+# ----- compiler CLI ---------------------------------------------------------
+add_executable(spirv2aisa tools/spirv2aisa_main.cpp)
+target_link_libraries(spirv2aisa PRIVATE aurora_compiler)
+
+# ----- ICD manifest ---------------------------------------------------------
+set(AURORA_ICD_OUTPUT_NAME "libvulkan_aurora.so")
+configure_file(demos/aurora_icd.x86_64.json.in
+  "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json" @ONLY)
+
+# ----- demo shaders ---------------------------------------------------------
+set(DEMO_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
+file(MAKE_DIRECTORY "${DEMO_SPV_DIR}")
+set(DEMO_SHADERS vecadd saxpy)
+foreach(shader IN LISTS DEMO_SHADERS)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/demos/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+# Additional compiler/back-end test kernels (not part of the demo).
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/shared_rotate.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/shared_rotate.comp"
+          -o "${DEMO_SPV_DIR}/shared_rotate.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/shared_rotate.comp"
+  COMMENT "glslangValidator shared_rotate.comp"
+  VERBATIM)
+add_custom_target(shader_shared_rotate ALL
+  DEPENDS "${DEMO_SPV_DIR}/shared_rotate.spv")
+
+# ----- demo host program ----------------------------------------------------
+add_executable(aurora_vk_demo demos/host.c)
+target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_demo PRIVATE "${VULKAN_LOADER_LIBRARY}")
+target_compile_definitions(aurora_vk_demo PRIVATE
+  AURORA_DEMO_SHADER_DIR="${DEMO_SPV_DIR}")
+
+# ----- tests ----------------------------------------------------------------
+enable_testing()
+
+add_executable(test_aisa tests/test_aisa.cpp)
+target_link_libraries(test_aisa PRIVATE aurora_aisa)
+add_test(NAME aisa_encoding COMMAND test_aisa)
+
+find_program(SPIRV_OPT NAMES spirv-opt
+  HINTS "${AURORA_TOOLS}/spirv-tools/usr/bin")
+if(SPIRV_OPT)
+  message(STATUS "spirv-opt: ${SPIRV_OPT} (OpPhi round-trip test enabled)")
+endif()
+
+add_executable(test_compiler tests/test_compiler.cpp)
+target_link_libraries(test_compiler PRIVATE aurora_compiler aurora_backend)
+target_compile_definitions(test_compiler PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}"
+  AURORA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+if(SPIRV_OPT)
+  target_compile_definitions(test_compiler PRIVATE
+    AURORA_SPIRV_OPT="${SPIRV_OPT}")
+endif()
+add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate)
+add_test(NAME spirv_compiler COMMAND test_compiler)
+add_test(NAME spirv2aisa_cli
+  COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
+          --listing "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.lst"
+          --meta "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.json" --quiet)
+add_test(NAME spirv2aisa_rejects_unsupported
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/reject_unsupported.sh"
+          "$<TARGET_FILE:spirv2aisa>" "${DEMO_SPV_DIR}/vecadd.spv"
+          "${CMAKE_CURRENT_BINARY_DIR}/unsupported")
+set_tests_properties(spirv2aisa_rejects_unsupported PROPERTIES
+  ENVIRONMENT "AURORA_GLSLANG=${AURORA_GLSLANG}")
+
+add_executable(test_icd_lifetime tests/test_icd_lifetime.cpp)
+target_include_directories(test_icd_lifetime PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_icd_lifetime PRIVATE vulkan_aurora)
+target_compile_definitions(test_icd_lifetime PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_icd_lifetime shader_vecadd)
+add_test(NAME icd_lifetime COMMAND test_icd_lifetime)
+
+add_executable(test_loader tests/test_loader.cpp)
+target_include_directories(test_loader PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_loader PRIVATE "${VULKAN_LOADER_LIBRARY}")
+add_test(NAME loader_enumeration COMMAND test_loader)
+set_tests_properties(loader_enumeration PROPERTIES
+  SKIP_RETURN_CODE 77
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+add_test(NAME demo_vecadd COMMAND aurora_vk_demo "${DEMO_SPV_DIR}/vecadd.spv")
+set_tests_properties(demo_vecadd PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+add_test(NAME demo_saxpy COMMAND aurora_vk_demo
+         "${DEMO_SPV_DIR}/saxpy.spv" saxpy)
+set_tests_properties(demo_saxpy PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
