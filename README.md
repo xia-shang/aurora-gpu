@@ -94,19 +94,19 @@ fragment shader → 128×128 framebuffer, all simulated with Verilator.
 ## Current status
 | Component | Status |
 |---|---|
-| AISA v1 spec, assembler, reference emulator | Implemented; 97 Python tests pass |
+| AISA v1 spec, assembler, reference emulator | Implemented; 154 Python tests pass |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction pass in Verilator |
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
-| Graphics (VS + raster + FS) | Working end-to-end; flat shading, no ROP/blend/depth-test yet |
+| Graphics (VS + raster + FS) | Working end-to-end (128×128 PPM); ROP/depth/blend RTL implemented but not yet wired into the top |
 | MMU, TLB, atomics, coalescer | Planned |
-| Command processor, ring, DMA, PCIe | Planned; simplified MMIO launch exists |
+| Command processor / DrawEngine | RTL + unit testbench implemented (`CommandProcessor`, `DrawEngine`); top integration pending |
 | `libaurora` user-space driver | Implemented (simulator backend) |
-| Vulkan 1.3 compute ICD + SPIR-V lowering | Implemented subset, 8/8 tests; no graphics/images/conformance |
-| AI kernels (INT8/FP32 matmul, ReLU, softmax) | Implemented on the reference emulator; MMA unit planned |
+| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 10/10 tests; software rasterizer backend, no RTL path, no conformance |
+| AI kernels + MMA | INT8/FP32 kernels on the reference emulator; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB shared SRAM, AXI4-Lite MMIO, AXI4 GPU memory bridges; vecadd and 32×32 triangle firmware pass in Verilator |
-| Host integration (XiangShan, IOMMU, MSI) | Design only |
-| CI, module testbenches, coverage | Partial: Python + CTest; RTL unit TBs planned |
+| Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle; PCIe/DRM intentionally deferred |
+| CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL unit TBs; no coverage yet |
 
 ## Documentation
 - [Vision and scope](docs/00-vision.md)
