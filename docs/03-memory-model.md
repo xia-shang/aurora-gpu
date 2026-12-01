@@ -3,6 +3,12 @@ Status: this document separates **current RTL** (what the Chisel in
 `hw/src/main/scala/aurora/` actually does) from the **target** v1 memory
 model. The target does not exist today.
 
+> Note: a standalone Sv39-compatible MMU/TLB/page walker now exists in
+> `hw/src/main/scala/aurora/MMU.scala` and is verified by `tests/mmu/`
+> (Verilator + a Python reference model). It is **not** instantiated in the
+> CU/L1 path yet; see `docs/mmu-integration.md` for the page-table ABI and
+> the integration plan.
+
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|

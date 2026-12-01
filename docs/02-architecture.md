@@ -13,6 +13,10 @@
 > The current MMIO map is in `docs/04-driver-api.md §3`; the ring map in §6
 > below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
 > `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
+>
+> A standalone MMU/TLB/page walker (`MMU.scala`, `tests/mmu/`) is implemented
+> and verified against a Python reference model, but it is not yet wired into
+> the CU/L1 path; see `docs/mmu-integration.md`.
 
 ## 1. System overview
 
