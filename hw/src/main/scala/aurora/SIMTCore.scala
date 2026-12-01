@@ -62,7 +62,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val curWarp = Reg(UInt(log2Ceil(W).W))
   val rr = RegInit(0.U(log2Ceil(W).W))
 
-  val sIdle :: sFetch :: sExec :: sMem :: Nil = Enum(4)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: Nil = Enum(5)
   val state = RegInit(sIdle)
   val retired = RegInit(0.U(32.W))
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
@@ -155,6 +155,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // Execution units ----------------------------------------------------------
   val alu = Seq.fill(L)(Module(new ALU))
   val fpu = Seq.fill(L)(Module(new FPU))
+  val mma = Module(new MMAUnit(L))
   val aluY = Wire(Vec(L, UInt(32.W)))
   val aluCmp = Wire(Vec(L, Bool()))
   val fpY = Wire(Vec(L, UInt(32.W)))
@@ -185,6 +186,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
     fpCmp(l) := fpu(l).io.cmp
     fpUnsupported(l) := fpu(l).io.unsupported
   }
+
+  // MMA operand wiring.  The fragment bases come from the decoded instruction;
+  // all 8 A / 4 B / 4 D registers are forwarded so the unit matches the
+  // documented fragment ABI (K=16 reads ra..ra+1 or ra..ra+3 and rb/rb+1).
+  for (l <- 0 until L) {
+    for (k <- 0 until MMA.A_BLOCK) {
+      mma.io.a(l)(k) := regs(w)(l)((d.ra +& k.U)(4, 0))
+    }
+    for (k <- 0 until MMA.B_BLOCK) {
+      mma.io.b(l)(k) := regs(w)(l)((d.rb +& k.U)(4, 0))
+    }
+    for (k <- 0 until MMA.D_BLOCK) {
+      mma.io.c(l)(k) := regs(w)(l)((d.rc +& k.U)(4, 0))
+    }
+  }
+  mma.io.op := d.opBase(1, 0)
+  mma.io.start := false.B
+  val mmaStarted = RegInit(false.B)
 
   // Warp ops -----------------------------------------------------------------
   val ballot = activeMask & predMask
@@ -433,7 +452,25 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       is(ISA.CLS_TEX.U) { faultThis := true.B; faultCodeThis := 1.U }
-      is(ISA.CLS_MMA.U) { faultThis := true.B; faultCodeThis := 1.U }
+      is(ISA.CLS_MMA.U) {
+        // Register blocks: A ra..ra+7, B rb..rb+3, C rc..rc+3, D rd..rd+3.
+        // Uniform operand bits are not defined for the warp fragment ABI.
+        val blocksOk = d.ra <= (31 - MMA.A_BLOCK + 1).U &&
+          d.rb <= (31 - MMA.B_BLOCK + 1).U &&
+          d.rc <= (31 - MMA.D_BLOCK + 1).U &&
+          d.rd <= (31 - MMA.D_BLOCK + 1).U &&
+          !d.raUni && !d.rbUni && !d.rdUni
+        when(d.opBase =/= ISA.Mma.M16N8K16.U) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(!blocksOk) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.otherwise {
+          mmaStarted := false.B
+          state := sMma
+        }
+      }
       is(ISA.CLS_SYS.U) { faultThis := true.B; faultCodeThis := 1.U }
     }
 
@@ -458,8 +495,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
 
     // PC advance for non-control, non-memory, non-branching instructions.
-    when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U && !wrEn) {
+    when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U &&
+      d.cls =/= ISA.CLS_MMA.U && !wrEn) {
       pc(w) := nextPc
+      state := sIdle
+    }
+  }
+
+  // MMA execution state ------------------------------------------------------
+  // Two cycles: the first pulses start (the unit registers the fragments), the
+  // second sees done and writes the 4-register D block back for every active
+  // lane.  The whole warp advances PC together; there is no per-lane control.
+  when(state === sMma) {
+    when(!mmaStarted) {
+      mma.io.start := true.B
+      mmaStarted := true.B
+    }.elsewhen(mma.io.done) {
+      for (l <- 0 until L) {
+        when(execMask(l)) {
+          for (k <- 0 until MMA.D_BLOCK) {
+            when((d.rd +& k.U)(4, 0) =/= 0.U) {
+              regs(w)(l)((d.rd +& k.U)(4, 0)) := mma.io.d(l)(k)
+            }
+          }
+        }
+      }
+      pc(w) := pc(w) + 8.U
+      mmaStarted := false.B
       state := sIdle
     }
   }

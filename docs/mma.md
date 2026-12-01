@@ -1,0 +1,315 @@
+# Aurora warp MMA (`MMA.M16N8K16`)
+
+Status: **implemented and tested end to end** for the INT8 → INT32 form:
+assembler, disassembler, reference emulator, and a synthesizable RTL `MMAUnit`
+integrated into `SIMTCore`.  The FP16 form is implemented by the assembler and
+emulator and documented below; the RTL decodes it and raises a clean
+illegal-instruction fault (see §9).
+
+| Layer | INT8 `MMA.M16N8K16` | FP16 `MMA.M16N8K16.F16` |
+|---|---|---|
+| Assembler / disassembler | yes | yes |
+| Reference emulator | yes (exact integer) | yes (binary32 accumulator) |
+| RTL `MMAUnit` | yes (2-stage, combinational dot tree) | decodes, faults |
+| `SIMTCore` integration | yes (`ra/rb/rc/rd` bases) | clean fault |
+| Kernel test | `tests/programs/gemm_mma.s` | emulator-level fragments |
+| RTL test | standalone Verilator bench + random vectors | unsupported-op check |
+
+The opcodes are AISA class 6 (`CLS_MMA`), op 0 and op 1, as reserved in
+`docs/01-isa.md` §10.  The single source of truth for the layout is
+[`sw/aurora_asm/mma.py`](../sw/aurora_asm/mma.py); the RTL mirrors it in
+[`hw/src/main/scala/aurora/MMA.scala`](../hw/src/main/scala/aurora/MMA.scala).
+
+---
+
+## 1. Instruction form
+
+```
+MMA.M16N8K16       rd, ra, rb, rc     ; D = C + A * B, INT8  -> INT32
+MMA.M16N8K16.F16   rd, ra, rb, rc     ; D = C + A * B, FP16  -> FP32
+```
+
+All four operands are per-lane GPR **base** registers; the warp-wide fragments
+live in the lane register blocks that start at each base:
+
+| Operand | Fragment | Base | Reserved window | K=16 INT8 registers read | K=16 FP16 registers read |
+|---|---|---|---|---|---|
+| `ra` | A (M×K) | register number | 8 regs (`ra..ra+7`) | `ra`, `ra+1` | `ra..ra+3` |
+| `rb` | B (K×N) | register number | 4 regs (`rb..rb+3`) | `rb` | `rb`, `rb+1` |
+| `rc` | C accumulator | register number | 4 regs (`rc..rc+3`) | `rc..rc+3` | `rc..rc+3` |
+| `rd` | D result | register number | 4 regs (`rd..rd+3`) | `rd..rd+3` | `rd..rd+3` |
+
+Windows must fit in the register file, i.e. `ra + 8 <= 32`, `rb + 4 <= 32`,
+`rc + 4 <= 32`, `rd + 4 <= 32`; otherwise the instruction faults
+(`ILLEGAL_INSTRUCTION`).  The uniform-register bits are not defined for MMA
+fragments and also fault.  `rd` may equal `rc` (accumulate in place); `rd = 0`
+follows the usual rule that writes to `R0` are discarded.
+
+The 8-register A window and 4-register B window come from the ISA text.  The
+K=16 shapes only *read* the subset listed above; the remaining window
+registers are ordinary registers the instruction ignores.  They are reserved so
+a future larger-K encoding (`M16N8K32/K64` INT8, `K32` FP16) can reuse the
+same bases without changing the ABI.
+
+---
+
+## 2. Matrix geometry
+
+```
+             K = 16                        N = 8
+        +----------------+          +--------------+
+   M=16 |       A        |   K=16   |      B       |      C, D: M x N
+        |    16 x 16     |          |   16 x 8     |      16 x 8
+        +----------------+          +--------------+
+```
+
+* A is row-major `A[r][k]`, r ∈ [0,16), k ∈ [0,16).
+* B is row-major `B[k][j]`, k ∈ [0,16), j ∈ [0,8).
+* C and D are row-major `D[r][j]`, r ∈ [0,16), j ∈ [0,8).
+* `D[r][j] = C[r][j] + Σ_k A[r][k] · B[k][j]`.
+
+The interpreter treats A and B as signed (`INT8`) and C/D as signed 32-bit
+integers (`INT32`).  FP16 values are IEEE-754 binary16 bit patterns and C/D are
+binary32 bit patterns.
+
+---
+
+## 3. Fragment layout (lane-linear)
+
+The layout is deliberately simple: each operand's row-major byte stream is
+chopped into 32 equal pieces, one per lane, and each piece is packed into
+consecutive 32-bit registers (four INT8 bytes, or two FP16 values per
+register, little-endian).  Lane `l` owns row `l/2` of every matrix, and the
+low/high half of the row as selected by `l % 2`.
+
+```
+A (16 x 16 INT8, 64 words)                B (16 x 8 INT8, 32 words)
+lane 0: A[0][0..7]   -> ra+0, ra+1        lane 0: B[0][0..3]   -> rb
+lane 1: A[0][8..15]  -> ra+0, ra+1        lane 1: B[0][4..7]   -> rb
+lane 2: A[1][0..7]   -> ra+0, ra+1        lane 2: B[1][0..3]   -> rb
+lane 3: A[1][8..15]  -> ra+0, ra+1        lane 3: B[1][4..7]   -> rb
+...                                       ...
+lane 30: A[15][0..7]                      lane 30: B[15][0..3]
+lane 31: A[15][8..15]                     lane 31: B[15][4..7]
+
+C/D (16 x 8 INT32, 128 words)
+lane 0: D[0][0..3]  -> rc+0..rc+3 / rd+0..rd+3
+lane 1: D[0][4..7]
+lane 2: D[1][0..3]
+lane 3: D[1][4..7]
+...
+lane 31: D[15][4..7]
+```
+
+Element-level formulas (`l` = lane id, words are 32-bit little-endian):
+
+| Element | Located in lane | Register offset | Byte / half |
+|---|---|---|---|
+| `A[r][k]` | `l = 2r + ⌊k/8⌋` | `⌊(k mod 8)/4⌋` | byte `k mod 4` |
+| `B[k][j]` | `l = 2k + ⌊j/4⌋` | `0` | byte `j mod 4` |
+| `D[r][j]` | `l = 2r + ⌊j/4⌋` | `j mod 4` | — (whole word) |
+
+FP16 is the same stream with two half values per word:
+
+| Element | Located in lane | Register offset | Half |
+|---|---|---|---|
+| `A[r][k]` | `l = 2r + ⌊k/8⌋` | `⌊(k mod 8)/2⌋` | `k mod 2` |
+| `B[k][j]` | `l = 2k + ⌊j/4⌋` | `⌊(j mod 4)/2⌋` | `j mod 2` |
+| `C/D[r][j]` | `l = 2r + ⌊j/4⌋` | `j mod 4` | binary32 word |
+
+Why this layout: a fragment load/store is a plain `LDS`/`LDG` of consecutive
+words at a lane-computed address, with no byte permutes, no transposes and no
+shared-memory bank swizzle.  The cost is that each lane only sees part of the
+matrix; the MMA unit reads the whole warp's register file through its operand
+ports, which is a wire-level crossbar, not a runtime cost.
+
+---
+
+## 4. Software staging recipe
+
+For the common tiled kernel (A and B staged in row-major shared memory):
+
+```asm
+S2R R1, %laneid          ; t
+SHL R2, R1, 3            ; A word offset = 8*t bytes
+LDS R4, [R2+0]           ; A fragment lo word
+LDS R5, [R2+4]           ; A fragment hi word
+
+AND R3, R1, 1
+SHL R3, R3, 2            ; 4*(t%2)
+ISUB R11, R2, R3         ; 8*t - 4*(t%2)
+IADD R11, R11, 256       ; + B_s base
+LDS R12, [R11+0]         ; B fragment for N tile 0
+MMA.M16N8K16 R20, R4, R12, R20
+```
+
+`tests/programs/gemm_mma.s` is the full example: one 32-thread warp stages the
+whole 16×16 A and B tiles to shared memory, issues **two** MMA instructions
+(one per 8-wide N tile) into two accumulator blocks, and writes C with four
+32-bit stores per lane.  It is 53 warp instructions for 16×16×16 (the scalar
+`matmul_i8.s` needs 1236) and produces bit-identical INT32 results.
+
+Note that `rc`/`rd` blocks for different N tiles must be distinct: reusing one
+accumulator block across tiles overwrites the earlier tile's result before the
+epilogue runs.
+
+---
+
+## 5. INT8 semantics
+
+* A and B bytes are two's-complement signed 8-bit integers.
+* The dot product is exact (no saturation, no rounding):
+  `Σ_{k=0..15} A[r][k]·B[k][j]` is at most `16 · 128 · 128 = 262144` in
+  magnitude, well inside the 32-bit accumulator.
+* `D = (C + dot) mod 2^32`; the result is written as the raw two's-complement
+  bit pattern.  The reference emulator and the RTL produce identical bits.
+* There is no packed INT8 output form: D is always four INT32 registers per
+  lane.  (The ISA text's "2 packed" output variant is not implemented.)
+
+---
+
+## 6. FP16 semantics (reference emulator)
+
+`MMA.M16N8K16.F16` converts each half to binary32, multiplies, and accumulates
+in binary32:
+
+```
+acc = f32(C[r][j])
+for k in 0..15:
+    acc = f32(acc + f16(A[r][k]) * f16(B[k][j]))   # product exact in f64
+D[r][j] = bits(acc)
+```
+
+* The product of two FP16 values is exact in binary64 (11×11-bit significand),
+  so the only rounding is the binary32 accumulation, in `k` order.
+* This is **not** an FMA chain and does not use a wider tensor-core
+  accumulator: the value differs from an exact-sum-then-round implementation
+  in the last bit for some inputs.  `aurora_asm.mma.reference_f16` is the
+  golden model; any future RTL FP16 path must reproduce it.
+* NaN/Inf propagate through the binary32 helpers (`_f32_bits`).
+* FP16 is emulator/assembler-only today; the RTL faults (§9).
+
+---
+
+## 7. RTL implementation
+
+`hw/src/main/scala/aurora/MMA.scala`:
+
+* `MMAUnit(lanes = 32)` — two-stage, warp-wide.
+  * Inputs: `a` (`32 × 8` words), `b` (`32 × 4`), `c` (`32 × 4`), `op`, `start`.
+  * Outputs: `d` (`32 × 4`), `done`, `supported`.
+  * `start` is a one-cycle pulse.  The unit samples `op` and the fragments on
+    that edge (`busy <= 1`), and asserts `done` for one cycle afterwards with
+    the registered result on `d`.  Consecutive MMAs are not pipelined: the
+    next `start` must wait for `done`.  Latency: start edge → next cycle done.
+* Datapath: per output element `(r,j)` a parameterised dot-product tree
+  (`MMADot.int8Dot`) of 16 signed 8×8 multipliers and a balanced 4-level
+  `+&` adder tree, plus the C accumulator.  128 output elements per warp =
+  2048 multipliers.  All operand extraction indices are compile-time
+  constants, so the fragment layout costs no runtime muxing beyond the
+  register-file read ports.
+* `supported` is high only for op 0.  Op 1 (FP16) and the reserved class-6
+  ops are rejected by `SIMTCore` before `start`.
+
+`SIMTCore` integration (`hw/src/main/scala/aurora/SIMTCore.scala`):
+
+* New scheduler state `sMma` (the state machine is now
+  `sIdle → sFetch → sExec → {sMem, sMma} → sIdle`).
+* In `sExec`, class 6 checks the opcode, the four register windows and the
+  uniform bits, then enters `sMma`.  It does not retire the PC in `sExec`.
+* In `sMma`, cycle 1 pulses `start`; cycle 2 sees `done`, writes
+  `rd..rd+3` for every lane in the execution mask, advances the PC by 8 and
+  returns to `sIdle`.  The warp stalls the whole core for those cycles; there
+  is no per-warp overlap.
+* Faults: unsupported MMA opcode, out-of-range register window, uniform base
+  register, or a warp with fewer than 32 lanes all raise
+  `ILLEGAL_INSTRUCTION` (`faultCode = 1`) and deactivate the warp cleanly.
+
+The emulator executes one MMA in one scheduler step (it is a functional
+model), so `Result.instructions` counts it like any other instruction.
+
+---
+
+## 8. Building and testing
+
+Python model + emulator + assembler (always available):
+
+```sh
+source scripts/env.sh
+PYTHONPATH=sw python3 -m unittest tests.test_mma_model
+PYTHONPATH=sw python3 -m unittest discover -s tests        # whole suite
+```
+
+Standalone RTL bench (Verilator, no full-GPU simulation):
+
+```sh
+source scripts/env.sh
+scripts/sbt.sh hw "runMain aurora.MMAUnitGen build/rtl-mma"   # hw/build/rtl-mma
+verilator --cc --exe --build -O2 -j 8 --top-module MMAUnit \
+    -Mdir build/mma_obj -o mma_sim -Wno-fatal -Wno-WIDTH \
+    -Wno-UNOPTFLAT -Wno-UNUSEDSIGNAL \
+    hw/build/rtl-mma/MMAUnit.sv sim/mma_main.cpp
+PYTHONPATH=sw python3 -m unittest tests.test_mma_model.TestRtlStandalone
+```
+
+`sim/mma_main.cpp` reads vectors on stdin (op, then the 32×8 A, 32×4 B and
+32×4 C words in hex) and prints `supported done` plus 32×4 D words per vector.
+`tests/test_mma_model.py` generates directed and random vectors with
+`aurora_asm.mma`, drives the binary, and compares bit-exactly.  If the binary
+is absent (or `AURORA_MMA_SIM` points elsewhere) those tests skip.
+
+Full-system RTL elaboration (checks that the unit integrates into the GPU):
+
+```sh
+scripts/sbt.sh hw compile
+scripts/sbt.sh hw "runMain aurora.Generator build/rtl"    # hw/build/rtl
+```
+
+Full-system Verilator execution of `gemm_mma.s` is possible with
+`scripts/build_sim.sh` and the normal `aurora_sim` harness, but is not part of
+the default suite (the RTL system harness still has unrelated completion/debug
+issues, see `docs/06-verification.md`).
+
+---
+
+## 9. Limitations and non-goals
+
+* **No RTL FP16.**  `MMA.M16N8K16.F16` is decoded, `supported=0`, and
+  `SIMTCore` faults with `ILLEGAL_INSTRUCTION`.  A real FP16 datapath would
+  need 128 sequential binary32 accumulator chains (to match §6) or a
+  redesign of the documented rounding; that is left for a follow-up.
+* **No `MMA.M16N8K8.TF32`, `MMA.SYNC`, `WMMA.LOAD`, `WMMA.STORE`.**  They
+  decode to the reserved class-6 opcodes and fault.
+* **No packed INT8 destination.**  D is 4 × INT32 per lane.
+* **No sparse/packed operand compression, no shared-memory swizzle or
+  `ldmatrix`.**  Staging is explicit `LDS`/`LDG`.
+* **Warp-wide only.**  A partial warp (< 32 lanes) faults; predication only
+  gates the D writeback, the fragments are read from all 32 lanes.
+* **No multi-warp cooperation.**  `MMA.SYNC`/`WMMA.*` would provide the
+  double-buffered tile pipeline; kernels must stage tiles themselves.
+* **Combinational area.**  The INT8 dot tree is fully parallel (2048
+  multipliers) and not pipelined; it is sized for correctness and simulation,
+  not for a clock/area target.  There are no timing or FLOPS claims.
+* The 8/4-register A/B windows are only partially read by the K=16 shapes;
+  software that wants to survive a future larger-K encoding should keep the
+  whole window free.
+
+---
+
+## 10. Verification matrix
+
+| Check | Where | Result |
+|---|---|---|
+| Layout pack/unpack round-trip, directed lane ownership | `TestFragmentLayout` | pass |
+| INT8 model vs matrix reference, directed + 50 random, sign extremes, nonzero C | `TestArithmeticModel` | pass |
+| FP16 model vs matrix reference, directed + 25 random | `TestArithmeticModel` | pass |
+| Encode/decode/disasm of both mnemonics, opcode metadata | `TestMmaEncoding` | pass |
+| Emulator single-MMA fragments, INT8 + FP16, random | `TestEmulatorSingleMma` | pass |
+| Emulator faults: TF32 op, register window, partial warp, predication | `TestEmulatorSingleMma` | pass |
+| `gemm_mma.s` default image + 8 random + sign extremes vs Python | `TestGemmMmaKernel` | pass |
+| Standalone RTL `MMAUnit` directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
+| RTL op 1 reports unsupported | `TestRtlStandalone` | pass |
+
+The kernel default image is the same A/B data as `matmul_i8.s`, so the MMA
+result can be cross-checked against the scalar kernel's documented values:
+`C[0][0] = -43`, `C[0][1] = 91`, `C[15][15] = -16`, `sum(C) = 452`.

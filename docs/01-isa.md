@@ -328,6 +328,14 @@ descriptor address (32-bit shared offset in v1); `rd..rd+3` = RGBA F32.
 Fragments use the standard 16×8×16 layout: A = 8 regs/lane, B = 4 regs/lane,
 C/D = 4 regs/lane (FP32) or 2 (INT32 packed).
 
+**Implementation note.** Op 0 (INT8) is implemented by the assembler,
+reference emulator and RTL; op 1 (FP16) by the assembler and emulator only
+(the RTL raises an illegal-instruction fault). The implemented K=16 fragment
+ABI is lane-linear rather than the row/column layout used by NVIDIA tensor
+cores, and the INT8 result is always four INT32 registers per lane. See
+[`docs/mma.md`](mma.md) for the authoritative layout, semantics and timing;
+ops 2–5 remain reserved.
+
 ## 11. Memory consistency
 
 - Default: weak ordering, per-lane program order, same-address dependencies

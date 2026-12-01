@@ -8,6 +8,7 @@ Dependency-free Python 3.12+ tools for the Aurora GPU ISA (`docs/01-isa.md`):
 | `assembler.py` | Two-pass assembler, listing/JSON/binary/image outputs, CLI. |
 | `asm.py` | CLI alias: `python3 -m aurora_asm.asm`. |
 | `emu.py` | Reference SIMT simulator (golden model) and its CLI. |
+| `mma.py` | Warp-MMA fragment layout (`MMA.M16N8K16`, `.F16`) and reference arithmetic model used by the assembler, emulator and tests. |
 | `__init__.py` | Lazy public API (`assemble`, `run`, `Result`, `Fault`, `isa`, …). |
 
 The encoder is defined only in `isa.py`; the assembler and simulator both import
@@ -359,6 +360,7 @@ comment describing its inputs, launch geometry and expected memory result:
 | `triangle_vs.s` | grid (1,1,1), block (3,1,1) | three 32-byte clip-space/colour records at 0x2000 |
 | `matmul_i8.s` | grid (1,1,1), block (128,1,1) | `C = A(16×16 int8) · B(16×16 int8)`, INT32 at 0x2000; `checksum = 452` at 0x1200 |
 | `matmul_f32.s` | grid (1,1,1), block (128,1,1) | `C = A(16×16 f32) · B(16×16 f32)` at 0x2000 (shared-memory tile, FFMA only) |
+| `gemm_mma.s` | grid (1,1,1), block (32,1,1) | same 16×16×16 INT8 GEMM via two `MMA.M16N8K16` ops (tiled staging, same data as `matmul_i8.s`) |
 | `relu.s` | grid (1,1,1), block (16,1,1) | `Y[i] = max(X[i], 0)` at 0x2000 (4 int32/thread, `LDG.128`/`STG.128`) |
 | `softmax_approx.s` | grid (1,1,1), block (64,1,1) | 64-element approximate softmax at 0x2000 (exp2 bit trick, shared-memory trees) |
 | `saxpy_f32.s` | grid (1,1,1), block (32,1,1) | `y = 1.5·x + y` in place at 0x1100 (64 elements, FFMA) |
@@ -374,8 +376,11 @@ listing.
 
 ## Known limitations / deviations
 
-* Only ALU/FP/MEM/CTRL/MISC are implemented. TEX/MMA/SYS opcode tables are
-  present in `isa.py` for reference but are neither assembled nor simulated.
+* ALU/FP/MEM/CTRL/MISC and the two K=16 MMA ops (`MMA.M16N8K16`,
+  `MMA.M16N8K16.F16`) are implemented in the assembler and simulator; see
+  `docs/mma.md` for the fragment ABI. The TEX/SYS tables and the other class-6
+  opcodes (`TF32`, `MMA.SYNC`, `WMMA.*`) are present in `isa.py` for reference
+  but are not assembled; executing them raises `ILLEGAL_INSTRUCTION`.
 * Not simulated (assembling them works, executing raises
   `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `BSSY`, `BSYNC`,
   `CALL`, `BALLOT.SYNC`, `MATCH.ANY`, `SWITCH`, `I2IP`. `BREAK` raises a trap
