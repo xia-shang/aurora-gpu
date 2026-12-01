@@ -1,9 +1,11 @@
-// SPIR-V 1.x compute subset -> AISA v1 compiler.
+// SPIR-V 1.x compute + vertex/fragment subset -> AISA v1 compiler.
 //
 // The compiler lowers a defined subset of SPIR-V compute shaders to AISA
-// assembly.  Unsupported constructs fail with an explicit diagnostic; the
-// caller (spirv2aisa CLI or the ICD) must surface that as
-// VK_ERROR_INITIALIZATION_FAILED.  See sw/vulkan/README.md for the matrix.
+// assembly, plus the straight-line vertex/fragment subset used by the
+// headless graphics pipeline (see GraphicsInfo).  Unsupported constructs fail
+// with an explicit diagnostic; the caller (spirv2aisa CLI or the ICD) must
+// surface that as VK_ERROR_INITIALIZATION_FAILED.  See sw/vulkan/README.md for
+// the matrix.
 #pragma once
 
 #include <cstddef>
@@ -31,6 +33,25 @@ struct CompileOptions {
     // error instead of a warning.  The backend still faults on a divergent
     // branch at run time.
     bool reject_non_uniform_branches = false;
+    // Local workgroup size used for vertex/fragment stage launches.  Graphics
+    // stages have no OpExecutionMode LocalSize; the ICD launches them as
+    // 1-D blocks of this many invocations.
+    uint32_t graphics_block = 64;
+};
+
+// Graphics-stage metadata.  The staging layout is canonical:
+//   vertex input record:   vec4 attribute at 16 * location
+//   vertex output record:  gl_Position at 0, vec4 at 16 + 16 * location
+//   fragment input record: frag coord x/y at 0/4, vec4 at 16 + 16 * location
+//   fragment output record: vec4 colour at 0
+struct GraphicsInfo {
+    enum Stage { None = 0, Vertex = 1, Fragment = 2 };
+    Stage stage = None;
+    uint32_t input_stride = 0;
+    uint32_t output_stride = 0;
+    std::vector<uint32_t> input_locations;
+    std::vector<uint32_t> output_locations;
+    bool has_position = false;
 };
 
 struct CompileResult {
@@ -43,6 +64,7 @@ struct CompileResult {
     uint32_t num_gprs = 0;        // highest register index used + 1
     uint32_t local_size[3] = {1, 1, 1};
     std::vector<BindingSlot> bindings;
+    GraphicsInfo graphics;
     std::string listing;          // address / word / disassembly
 };
 

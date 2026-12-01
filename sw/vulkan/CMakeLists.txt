@@ -84,7 +84,8 @@ add_library(aurora_compiler STATIC src/compiler/spirv2aisa.cpp)
 target_link_libraries(aurora_compiler PUBLIC aurora_aisa)
 target_include_directories(aurora_compiler PUBLIC include)
 
-add_library(aurora_backend STATIC src/backend/ref_backend.cpp)
+add_library(aurora_backend STATIC src/backend/ref_backend.cpp
+  src/backend/rasterizer.cpp)
 target_link_libraries(aurora_backend PUBLIC aurora_aisa)
 target_include_directories(aurora_backend PUBLIC include)
 
@@ -144,12 +145,37 @@ add_custom_command(
 add_custom_target(shader_shared_rotate ALL
   DEPENDS "${DEMO_SPV_DIR}/shared_rotate.spv")
 
+# ----- graphics (triangle) shaders ------------------------------------------
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/triangle.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/triangle/triangle.${ext}"
+            -o "${DEMO_SPV_DIR}/triangle.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/demos/triangle/triangle.${ext}"
+    COMMENT "glslangValidator triangle.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_triangle_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(aurora_vk_demo PRIVATE "${VULKAN_LOADER_LIBRARY}")
 target_compile_definitions(aurora_vk_demo PRIVATE
   AURORA_DEMO_SHADER_DIR="${DEMO_SPV_DIR}")
+
+add_executable(aurora_vk_triangle demos/triangle/triangle.c)
+target_include_directories(aurora_vk_triangle PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_triangle PRIVATE "${VULKAN_LOADER_LIBRARY}")
+target_compile_definitions(aurora_vk_triangle PRIVATE
+  AURORA_SHADER_DIR="${DEMO_SPV_DIR}")
+add_dependencies(aurora_vk_triangle shader_triangle_vert
+  shader_triangle_frag)
 
 # ----- tests ----------------------------------------------------------------
 enable_testing()
@@ -201,6 +227,14 @@ add_test(NAME loader_enumeration COMMAND test_loader)
 set_tests_properties(loader_enumeration PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
+add_executable(test_graphics tests/test_graphics.cpp)
+target_include_directories(test_graphics PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_graphics PRIVATE vulkan_aurora)
+target_compile_definitions(test_graphics PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag)
+add_test(NAME graphics_pipeline COMMAND test_graphics)
+
 add_test(NAME demo_vecadd COMMAND aurora_vk_demo "${DEMO_SPV_DIR}/vecadd.spv")
 set_tests_properties(demo_vecadd PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
@@ -208,4 +242,9 @@ set_tests_properties(demo_vecadd PROPERTIES
 add_test(NAME demo_saxpy COMMAND aurora_vk_demo
          "${DEMO_SPV_DIR}/saxpy.spv" saxpy)
 set_tests_properties(demo_saxpy PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+add_test(NAME demo_triangle COMMAND aurora_vk_triangle
+         "${CMAKE_CURRENT_BINARY_DIR}/triangle.png")
+set_tests_properties(demo_triangle PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
