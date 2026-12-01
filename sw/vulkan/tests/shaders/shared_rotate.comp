@@ -1,0 +1,21 @@
+// Test kernel: uses workgroup shared memory, a barrier, dynamic shared
+// addressing and gl_WorkGroupID.  Each workgroup of 64 threads rotates its 64
+// input values by one lane: out[i] = in[wg*64 + (lid + 1) % 64].
+//
+// The branch-free formulation is required by AISA v1 (uniform control flow).
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer In { float data[]; };
+layout(std430, binding = 1) buffer Out { float result[]; };
+
+shared float tile[64];
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    tile[lid] = data[gid];
+    barrier();
+    result[gid] = tile[(lid + 1u) & 63u];
+}
