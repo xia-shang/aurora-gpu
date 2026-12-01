@@ -114,8 +114,8 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Command processor / DrawEngine | RTL + unit testbench implemented (`CommandProcessor`, `DrawEngine`); top integration pending |
 | `libaurora` user-space driver | Implemented (simulator backend) |
 | Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 10/10 tests; software rasterizer backend, no RTL path, no conformance |
-| AI kernels + MMA | INT8/FP32 kernels on the reference emulator; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel |
-| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB shared SRAM, AXI4-Lite MMIO, AXI4 GPU memory bridges; vecadd and 32×32 triangle firmware pass in Verilator |
+| AI kernels + MMA | INT8/FP32 kernels; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel; MMA is gated out of the Verilator bring-up configs |
+| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd and 32×32 VS→raster→FS→ROP triangle pass in Verilator |
 | Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle; PCIe/DRM intentionally deferred |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL unit TBs; no coverage yet |
 

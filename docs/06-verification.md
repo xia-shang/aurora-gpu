@@ -121,3 +121,18 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,
 not performance claims.
+
+## 10. ROP depth/blend bring-up (Verilator)
+
+Command: `python3 tests/graphics/run_triangle.py --max-cycles 1000000`
+
+- Single triangle: VS 1005 · raster 24,563 · FS 75,762 (5,832 fragments) · ROP pass.
+- Two-triangle depth/blend demo: 6,382 rasterized fragments, 5,832 pass depth
+  (550 rejected), all 16,384 RGB pixels and depth words match the ROP model.
+- Near opaque blue triangle wins the overlap; the far alpha-128 red triangle
+  is visible only outside it and blends to (128,0,0) over black.
+- Outputs: `build/triangle.ppm/png`, `build/triangle_depth.ppm/png`.
+
+SoC (RV32I CPU + GPU): `tests/soc/run_soc.sh` and
+`tests/soc/run_soc.sh --triangle32`; the 32×32 path now runs FS→ROP in
+hardware (392 fragments) and writes `build/soc/triangle32.png`.
