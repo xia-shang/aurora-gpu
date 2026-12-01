@@ -1,0 +1,523 @@
+// AISA v1 encode/decode/builder implementation.  See include/aurora/aisa.hpp.
+#include "aurora/aisa.hpp"
+
+#include <cstdio>
+#include <cstring>
+#include <stdexcept>
+
+namespace aurora {
+namespace aisa {
+
+namespace {
+constexpr int SHIFT_CLASS = 60;
+constexpr int SHIFT_OP = 54;
+constexpr int SHIFT_PE = 53;
+constexpr int SHIFT_PI = 52;
+constexpr int SHIFT_PRED = 49;
+constexpr int SHIFT_RD_UNI = 48;
+constexpr int SHIFT_RD = 43;
+constexpr int SHIFT_RA_UNI = 42;
+constexpr int SHIFT_RA = 37;
+constexpr int SHIFT_RB_UNI = 36;
+constexpr int SHIFT_RB = 31;
+constexpr int SHIFT_RC = 26;
+constexpr int SHIFT_IMM18 = 8;
+constexpr int SHIFT_TYP = 5;
+constexpr int SHIFT_SAT = 4;
+constexpr int SHIFT_ABS_A = 3;
+constexpr int SHIFT_NEG_A = 2;
+constexpr int SHIFT_ABS_B = 1;
+constexpr int SHIFT_NEG_B = 0;
+}  // namespace
+
+int32_t Instr::sign_extend(uint32_t value, int bits) {
+    const uint32_t m = 1u << (bits - 1);
+    value &= (1u << bits) - 1;
+    return static_cast<int32_t>((value ^ m) - m);
+}
+
+uint64_t Instr::encode() const {
+    uint64_t w = 0;
+    w |= static_cast<uint64_t>(cls & 0xF) << SHIFT_CLASS;
+    w |= static_cast<uint64_t>(op & 0x3F) << SHIFT_OP;
+    if (pe) w |= 1ull << SHIFT_PE;
+    if (pi) w |= 1ull << SHIFT_PI;
+    w |= static_cast<uint64_t>(pred & 0x7) << SHIFT_PRED;
+    if (rd_uni) w |= 1ull << SHIFT_RD_UNI;
+    w |= static_cast<uint64_t>(rd & 0x1F) << SHIFT_RD;
+    if (ra_uni) w |= 1ull << SHIFT_RA_UNI;
+    w |= static_cast<uint64_t>(ra & 0x1F) << SHIFT_RA;
+    if (rb_uni) w |= 1ull << SHIFT_RB_UNI;
+    w |= static_cast<uint64_t>(rb & 0x1F) << SHIFT_RB;
+    w |= static_cast<uint64_t>(rc & 0x1F) << SHIFT_RC;
+    w |= static_cast<uint64_t>(imm18 & 0x3FFFF) << SHIFT_IMM18;
+    w |= static_cast<uint64_t>(typ & 0x7) << SHIFT_TYP;
+    if (sat) w |= 1ull << SHIFT_SAT;
+    if (abs_a) w |= 1ull << SHIFT_ABS_A;
+    if (neg_a) w |= 1ull << SHIFT_NEG_A;
+    if (abs_b) w |= 1ull << SHIFT_ABS_B;
+    if (neg_b) w |= 1ull << SHIFT_NEG_B;
+    return w;
+}
+
+Instr Instr::decode(uint64_t w) {
+    Instr i;
+    i.cls = static_cast<uint8_t>((w >> SHIFT_CLASS) & 0xF);
+    i.op = static_cast<uint8_t>((w >> SHIFT_OP) & 0x3F);
+    i.pe = (w >> SHIFT_PE) & 1;
+    i.pi = (w >> SHIFT_PI) & 1;
+    i.pred = static_cast<uint8_t>((w >> SHIFT_PRED) & 0x7);
+    i.rd_uni = (w >> SHIFT_RD_UNI) & 1;
+    i.rd = static_cast<uint8_t>((w >> SHIFT_RD) & 0x1F);
+    i.ra_uni = (w >> SHIFT_RA_UNI) & 1;
+    i.ra = static_cast<uint8_t>((w >> SHIFT_RA) & 0x1F);
+    i.rb_uni = (w >> SHIFT_RB_UNI) & 1;
+    i.rb = static_cast<uint8_t>((w >> SHIFT_RB) & 0x1F);
+    i.rc = static_cast<uint8_t>((w >> SHIFT_RC) & 0x1F);
+    i.imm18 = static_cast<uint32_t>((w >> SHIFT_IMM18) & 0x3FFFF);
+    i.typ = static_cast<uint8_t>((w >> SHIFT_TYP) & 0x7);
+    i.sat = (w >> SHIFT_SAT) & 1;
+    i.abs_a = (w >> SHIFT_ABS_A) & 1;
+    i.neg_a = (w >> SHIFT_NEG_A) & 1;
+    i.abs_b = (w >> SHIFT_ABS_B) & 1;
+    i.neg_b = (w >> SHIFT_NEG_B) & 1;
+    return i;
+}
+
+// ---------------------------------------------------------------------------
+// Disassembly (diagnostics + tests; covers the emitted subset, falls back to
+// .dword for the rest).
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char* alu_name(uint8_t op) {
+    static const char* n[] = {"IADD", "ISUB", "IMUL", "IMAD", "AND", "OR",
+                              "XOR",  "SHL",  "SHR",  "SAR",  "SETP.EQ",
+                              "SETP.LT", "SETP.LE", "SETP.GT", "SETP.NE",
+                              "SETP.GE", "MIN", "MAX", "IABS", "POPC", "CLZ",
+                              "BREV", "SEXT", "SHF", "LOP3", "IMAD.WIDE",
+                              "IADD64", "ISUB64", "SETP.EQ64", "NOT", "BMSK",
+                              "NOP"};
+    return op < 32 ? n[op] : "?";
+}
+
+const char* fp_name(uint8_t op) {
+    static const char* n[] = {"FADD", "FSUB", "FMUL", "FFMA", "FMIN", "FMAX",
+                              "FDIV", "FSQRT", "F2I.S32", "F2I.U32", "I2F.S32",
+                              "I2F.U32", "F2F.F16", "F2F.F32", "FSETP.LT",
+                              "FSETP.LE", "FSETP.GT", "FSETP.EQ", "FSETP.NE",
+                              "FSETP.GE", "FRCP", "FRSQ", "FSEL", "FABS",
+                              "FNEG", "F2F.BF16", "F2I64", "I2F64", "FCHK",
+                              "FLO", "FADD.F16", "FMUL.F16"};
+    return op < 32 ? n[op] : "?";
+}
+
+const char* mem_name(uint8_t op) {
+    static const char* n[] = {"LDG", "STG", "LD", "ST", "LDS", "STS", "LDC",
+                              "LDGSTS", "PREFETCH", "CCTL", "RED", "ATOM",
+                              "ATOMS", "LDG.128", "LDSM", "STG.128", "LDL",
+                              "STL", "LDS.64", "STS.64"};
+    return op < 20 ? n[op] : "?";
+}
+
+const char* typ_suffix_mem(uint8_t typ) {
+    static const char* n[] = {".U8", ".S8", ".U16", ".S16", ".U32", ".S32",
+                              ".U64", ".128"};
+    return n[typ & 7];
+}
+
+}  // namespace
+
+std::string Instr::disasm(uint64_t pc) const {
+    char buf[256];
+    std::string out;
+    const uint8_t base = op_base();
+
+    switch (cls) {
+        case CLS_ALU: {
+            if (base == alu::IMAD_WIDE) {
+                std::snprintf(buf, sizeof buf, "IMAD.WIDE R%u, R%u, R%u, R%u",
+                              rd, ra, rb, rc);
+                out = buf;
+                break;
+            }
+            if (base == alu::IADD64 || base == alu::ISUB64) {
+                std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u",
+                              alu_name(base), rd, ra, rb);
+                out = buf;
+                break;
+            }
+            if (base == alu::SETP_EQ64) {
+                std::snprintf(buf, sizeof buf, "SETP.EQ64 P%u, R%u, R%u", rd,
+                              ra, rb);
+                out = buf;
+                break;
+            }
+            out = alu_name(base);
+            if (base >= alu::SETP_EQ && base <= alu::SETP_GE) {
+                std::snprintf(buf, sizeof buf, " P%u, R%u, ", rd, ra);
+                out += buf;
+            } else if (base == alu::IMAD) {
+                std::snprintf(buf, sizeof buf, " R%u, R%u, ", rd, ra);
+                out += buf;
+            } else if (base == alu::NOP) {
+                break;
+            } else {
+                std::snprintf(buf, sizeof buf, " R%u, R%u, ", rd, ra);
+                out += buf;
+            }
+            if (imm_form()) {
+                std::snprintf(buf, sizeof buf, "%d", simm18());
+                out += buf;
+            } else {
+                std::snprintf(buf, sizeof buf, "R%u", rb);
+                out += buf;
+            }
+            if (base == alu::IMAD) {
+                std::snprintf(buf, sizeof buf, ", R%u", rc);
+                out += buf;
+            }
+            break;
+        }
+        case CLS_FP: {
+            out = fp_name(base);
+            if (base >= fp::FSETP_LT && base <= fp::FSETP_GE) {
+                std::snprintf(buf, sizeof buf, " P%u, R%u, R%u", rd, ra, rb);
+                out += buf;
+            } else {
+                std::snprintf(buf, sizeof buf, " R%u, R%u, R%u", rd, ra, rb);
+                out += buf;
+            }
+            break;
+        }
+        case CLS_MEM: {
+            out = mem_name(base);
+            if (base == mem::LDC) {
+                std::snprintf(buf, sizeof buf, " R%u, [%d]", rd, simm18());
+                out += buf;
+            } else if (base == mem::LDG || base == mem::LD || base == mem::LDS ||
+                       base == mem::LDL) {
+                out += typ_suffix_mem(typ);
+                std::snprintf(buf, sizeof buf, " R%u, [R%u%+d]", rd, ra,
+                              simm18());
+                out += buf;
+            } else if (base == mem::STG || base == mem::ST ||
+                       base == mem::STS || base == mem::STL) {
+                out += typ_suffix_mem(typ);
+                std::snprintf(buf, sizeof buf, " [R%u%+d], R%u", ra, simm18(),
+                              rb);
+                out += buf;
+            } else {
+                std::snprintf(buf, sizeof buf, " R%u, [R%u+%d]", rd, ra,
+                              simm18());
+                out += buf;
+            }
+            break;
+        }
+        case CLS_CTRL: {
+            switch (base) {
+                case ctrl::BRA:
+                    std::snprintf(buf, sizeof buf, "BRA 0x%llx",
+                                  static_cast<unsigned long long>(
+                                      pc + 8 + 8ll * simm18()));
+                    out = buf;
+                    break;
+                case ctrl::BRA_P:
+                    std::snprintf(buf, sizeof buf, "BRA.P %sP%u, 0x%llx",
+                                  pi ? "!" : "", pred,
+                                  static_cast<unsigned long long>(
+                                      pc + 8 + 8ll * simm18()));
+                    out = buf;
+                    break;
+                case ctrl::EXIT:
+                    out = "EXIT";
+                    break;
+                case ctrl::BAR_SYNC:
+                    out = "BAR.SYNC";
+                    break;
+                case ctrl::MEMBAR:
+                    out = "MEMBAR";
+                    break;
+                case ctrl::NOP:
+                    out = "NOP";
+                    break;
+                default:
+                    out = "CTRL." + std::to_string(base);
+                    break;
+            }
+            break;
+        }
+        case CLS_MISC: {
+            switch (base) {
+                case misc::MOV:
+                    if (imm_form()) {
+                        std::snprintf(buf, sizeof buf, "MOV R%u, %d", rd,
+                                      simm18());
+                    } else {
+                        std::snprintf(buf, sizeof buf, "MOV R%u, R%u", rd, ra);
+                    }
+                    out = buf;
+                    break;
+                case misc::S2R:
+                    std::snprintf(buf, sizeof buf, "S2R R%u, SR%u", rd, imm18);
+                    out = buf;
+                    break;
+                case misc::S2R64:
+                    std::snprintf(buf, sizeof buf, "S2R.64 R%u, SR%u", rd,
+                                  imm18);
+                    out = buf;
+                    break;
+                default:
+                    out = "MISC." + std::to_string(base);
+                    break;
+            }
+            break;
+        }
+        default:
+            out = "UNKNOWN";
+            break;
+    }
+
+    if (pe) {
+        std::string p = "@" + std::string(pi ? "!" : "") + "P" +
+                        std::to_string(pred) + " ";
+        out = p + out;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Builders
+// ---------------------------------------------------------------------------
+
+Instr make_alu(uint8_t op, int rd, int ra, int rb, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_ALU;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.typ = typ;
+    return i;
+}
+
+Instr make_alu_imm(uint8_t op, int rd, int ra, int32_t imm, uint8_t typ) {
+    Instr i = make_alu(op, rd, ra, 0, typ);
+    i.op = static_cast<uint8_t>(op | OP_IMM_FORM);
+    i.imm18 = static_cast<uint32_t>(imm) & 0x3FFFF;
+    return i;
+}
+
+Instr make_alu3(uint8_t op, int rd, int ra, int rb, int rc, uint8_t typ) {
+    Instr i = make_alu(op, rd, ra, rb, typ);
+    i.rc = static_cast<uint8_t>(rc);
+    return i;
+}
+
+Instr make_fp(uint8_t op, int rd, int ra, int rb) {
+    Instr i;
+    i.cls = CLS_FP;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.typ = TYP_F32;
+    return i;
+}
+
+Instr make_fp1(uint8_t op, int rd, int ra) {
+    return make_fp(op, rd, ra, 0);
+}
+
+Instr make_ldg(int rd, int ra, int32_t offset, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::LDG;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_stg(int ra, int rb, int32_t offset, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::STG;
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_lds(int rd, int ra, int32_t offset, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::LDS;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_sts(int ra, int rb, int32_t offset, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::STS;
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_ldc(int rd, int32_t offset, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::LDC;
+    i.rd = static_cast<uint8_t>(rd);
+    i.imm18 = static_cast<uint32_t>(offset) & 0x3FFFF;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_mov(int rd, int ra) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::MOV;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    return i;
+}
+
+Instr make_mov_imm(int rd, int32_t imm) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = static_cast<uint8_t>(misc::MOV | OP_IMM_FORM);
+    i.rd = static_cast<uint8_t>(rd);
+    i.imm18 = static_cast<uint32_t>(imm) & 0x3FFFF;
+    return i;
+}
+
+Instr make_s2r(int rd, uint32_t sr) {
+    Instr i;
+    i.cls = CLS_MISC;
+    i.op = misc::S2R;
+    i.rd = static_cast<uint8_t>(rd);
+    i.imm18 = sr & 0x3FFFF;
+    return i;
+}
+
+Instr make_branch(int delta_words) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::BRA;
+    i.imm18 = static_cast<uint32_t>(delta_words) & 0x3FFFF;
+    return i;
+}
+
+Instr make_branch_pred(int pred, bool invert, int delta_words) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::BRA_P;
+    i.pred = static_cast<uint8_t>(pred);
+    i.pi = invert;
+    i.imm18 = static_cast<uint32_t>(delta_words) & 0x3FFFF;
+    return i;
+}
+
+Instr make_exit() {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::EXIT;
+    return i;
+}
+
+Instr make_exit(int rd) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::EXIT;
+    i.rd = static_cast<uint8_t>(rd);
+    return i;
+}
+
+Instr make_bar_sync() {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::BAR_SYNC;
+    return i;
+}
+
+Instr make_membar(uint32_t scope) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::MEMBAR;
+    i.imm18 = scope & 0x3FFFF;
+    return i;
+}
+
+Instr make_imad_wide(int rd, int ra, int rb, int rc) {
+    Instr i = make_alu(alu::IMAD_WIDE, rd, ra, rb, TYP_U32);
+    i.rc = static_cast<uint8_t>(rc);
+    return i;
+}
+
+Instr make_fsetp(uint8_t op, int pred, int ra, int rb) {
+    Instr i = make_fp(op, 0, ra, rb);
+    i.rd = static_cast<uint8_t>(pred);
+    return i;
+}
+
+// ---------------------------------------------------------------------------
+// Builder
+// ---------------------------------------------------------------------------
+
+int Builder::label() {
+    labels_.push_back(-1);
+    return static_cast<int>(labels_.size()) - 1;
+}
+
+void Builder::bind(int label_id) {
+    if (label_id < 0 || label_id >= static_cast<int>(labels_.size()))
+        throw std::out_of_range("Builder::bind: bad label id");
+    labels_[label_id] = static_cast<int>(words_.size());
+}
+
+void Builder::emit(const Instr& instr) { words_.push_back(instr.encode()); }
+
+void Builder::bra(int label_id) {
+    patches_.push_back({words_.size(), label_id});
+    emit(make_branch(0));
+}
+
+void Builder::bra_pred(int pred, bool invert, int label_id) {
+    patches_.push_back({words_.size(), label_id});
+    emit(make_branch_pred(pred, invert, 0));
+}
+
+bool Builder::finish(std::string* error) {
+    for (const auto& p : patches_) {
+        if (p.label_id < 0 || p.label_id >= static_cast<int>(labels_.size()) ||
+            labels_[p.label_id] < 0) {
+            if (error) *error = "unbound label " + std::to_string(p.label_id);
+            return false;
+        }
+        const long long target = labels_[p.label_id];
+        const long long delta = target - (static_cast<long long>(p.index) + 1);
+        if (delta < -(1 << 17) || delta > ((1 << 17) - 1)) {
+            if (error) *error = "branch out of range";
+            return false;
+        }
+        Instr i = Instr::decode(words_[p.index]);
+        i.imm18 = static_cast<uint32_t>(delta) & 0x3FFFF;
+        words_[p.index] = i.encode();
+    }
+    patches_.clear();
+    return true;
+}
+
+}  // namespace aisa
+}  // namespace aurora
