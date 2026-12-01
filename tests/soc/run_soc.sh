@@ -4,7 +4,7 @@
 #   tests/soc/run_soc.sh             # vecadd firmware
 #   tests/soc/run_soc.sh --triangle  # triangle firmware + PNG
 set -euo pipefail
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 "$ROOT/scripts/build_soc.sh"
 

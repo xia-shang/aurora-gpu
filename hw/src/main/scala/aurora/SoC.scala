@@ -49,6 +49,10 @@ class SramArbiter extends Module {
   val io = IO(new Bundle {
     val reqs = Vec(4, Flipped(Decoupled(new SramReq)))
     val resps = Vec(4, Decoupled(new SramResp))
+    val dbgBusy = Output(Bool())
+    val dbgPending = Output(Bool())
+    val dbgOwner = Output(UInt(2.W))
+    val dbgSel = Output(UInt(2.W))
   })
 
   // Byte-lane representation so SyncReadMem's masked write can implement the
@@ -67,6 +71,11 @@ class SramArbiter extends Module {
   val selOff = PriorityEncoder(order)
   val sel = (rr + selOff)(1, 0)
   val canAccept = !busy && !pending
+
+  io.dbgBusy := busy
+  io.dbgPending := pending
+  io.dbgOwner := owner
+  io.dbgSel := sel
 
   for (i <- 0 until 4) {
     io.reqs(i).ready := canAccept && anyValid && sel === i.U
@@ -166,6 +175,8 @@ class Axi4Ram extends Module {
   val io = IO(new Bundle {
     val axi = Flipped(new Axi4MasterPort)
     val mem = new SramPort
+    val dbgState = Output(UInt(4.W))
+    val dbgBeat = Output(UInt(8.W))
   })
 
   val sIdle :: sAr :: sRMem :: sRWait :: sRData :: sWBeat :: sWMem :: sWWait :: sB :: Nil =
@@ -181,6 +192,9 @@ class Axi4Ram extends Module {
   val beatLast = Reg(Bool())
   val beatLastReg = Reg(Bool())
   val rdataReg = Reg(UInt(64.W))
+
+  io.dbgState := state
+  io.dbgBeat := beat
 
   def wordOf(addr: UInt, beatIdx: UInt): UInt =
     (addr + (beatIdx << 3))(SoCParams.byteBits - 1, 3)
@@ -358,6 +372,15 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
     val dbgPc = Output(UInt(32.W))
     val gpuIrq = Output(Bool())
     val dbg = new DbgPort
+    val dbgArbBusy = Output(Bool())
+    val dbgArbPending = Output(Bool())
+    val dbgArbOwner = Output(UInt(2.W))
+    val dbgArbSel = Output(UInt(2.W))
+    val dbgMemBridgeState = Output(UInt(3.W))
+    val dbgMemBridgeAwDone = Output(Bool())
+    val dbgMemBridgeBeat = Output(UInt(3.W))
+    val dbgMemRamState = Output(UInt(4.W))
+    val dbgMemRamBeat = Output(UInt(8.W))
   })
 
   val cpu = Module(new Rv32iCore)
@@ -370,6 +393,16 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
   val mmioMaster = Module(new Axi4LiteMaster)
   val mmioSlave = Module(new Axi4LiteSlave)
   val simple = Module(new SimpleMmio)
+
+  io.dbgArbBusy := arb.io.dbgBusy
+  io.dbgArbPending := arb.io.dbgPending
+  io.dbgArbOwner := arb.io.dbgOwner
+  io.dbgArbSel := arb.io.dbgSel
+  io.dbgMemBridgeState := memBridge.io.dbgState
+  io.dbgMemBridgeAwDone := memBridge.io.dbgAwDone
+  io.dbgMemBridgeBeat := memBridge.io.dbgBeat
+  io.dbgMemRamState := memRam.io.dbgState
+  io.dbgMemRamBeat := memRam.io.dbgBeat
 
   val cycles = RegInit(0.U(64.W))
   cycles := cycles + 1.U

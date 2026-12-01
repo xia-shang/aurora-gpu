@@ -1,14 +1,17 @@
 # Aurora GPU — RV32I SoC
 
-Status: **work in progress**. `AuroraSoC` integrates the Aurora GPU with a
-compact RV32I host CPU, 4 MiB of shared on-chip SRAM, an AXI4-Lite MMIO path
-into the GPU BAR0 CSR file, and AXI4 memory bridges for the GPU's two memory
-masters. The bare-metal firmware boots, copies the AISA vecadd kernel, fills
-the input buffers and launches the GPU; GPU completion/result checking is
-still being debugged (the CPU is observed to park after the launch, which
-points at a GPU memory/AXI bridge deadlock rather than a CPU or MMIO fault).
-The Verilator testbench loads the firmware, runs the SoC and checks the result
-once the GPU path is fixed.
+Status: **implemented; vecadd passes in Verilator**. `AuroraSoC` integrates the
+Aurora GPU with a compact RV32I host CPU, 4 MiB of shared on-chip SRAM, an
+AXI4-Lite MMIO path into the GPU BAR0 CSR file, and AXI4 memory bridges for
+the GPU's two memory masters. The bare-metal firmware boots, copies the AISA
+vecadd kernel, fills the input buffers, launches the GPU, polls completion and
+checks all 32 results; `tests/soc/run_soc.sh` prints `soc_tb: PASS`.
+
+The triangle firmware (VS → 128×128 rasterizer → FS) is implemented and the
+vertex-shader stage completes in the SoC, but the full raster/FS run is too
+slow in the `-O0` bring-up Verilator model to finish inside the local test
+window; no SoC triangle PNG has been produced yet. The vecadd SoC test is the
+acceptance test for this milestone.
 
 This replaces the earlier PCIe/BAR/MSI/DRM plan for M6. AXI4-Lite and AXI4
 bridge RTL written for that plan is reused here; the PCIe endpoint, host-side
@@ -108,6 +111,8 @@ Not implemented (deliberate, documented gaps):
 | `main.c` | GPU probe, kernel copy, buffer fill, launch, poll, result check, UART/EXIT |
 | `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
+| `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
+| `kernels/triangle_fs.s` | AISA fragment shader for the SoC address map |
 | `gen_kernel_blob.py` | Converts the assembled AISA `.bin` into a C word array |
 | `Makefile` | Kernel assembly + firmware build |
 
@@ -122,7 +127,13 @@ Layout used by the test:
 | `0x0001_0080` | B[0..31] (int32) |
 | `0x0001_1000` | C[0..31] (int32) |
 | `0x0004_0000` | GPU kernel code (copied from the embedded blob) |
-| `0x0020_0000` | free for the optional triangle framebuffer |
+| `0x0004_0800` | triangle fragment-shader code |
+| `0x0001_0000` | triangle vertex input (3 × 16 B) |
+| `0x0001_0100` | triangle constants (6 floats) |
+| `0x0001_1000` | triangle VS output (3 × 32 B) |
+| `0x0001_2000` | rasterizer fragment count |
+| `0x0002_0000` | triangle fragment buffer (64 B/fragment) |
+| `0x0020_0000` | triangle 128×128 BGRA framebuffer |
 
 Firmware sequence:
 1. Read `MAGIC`/`VERSION`, fail on `MAGIC != 0x4155524F`.
@@ -130,8 +141,8 @@ Firmware sequence:
 3. Fill `A[i] = 3*i`, `B[i] = i+7`, poison `C`.
 4. Write `CODE_ADDR=0x40000`, `CONST_ADDR=0`, `GRID=1`, `BLOCK=32`,
    `ENTRY=0`, `FENCE_SEQ=1`, then `CONTROL=0x3` (start + IRQ enable).
-5. Poll `STATUS` until `done` or `fault`, with a 2,000,000-iteration timeout.
-6. Check `C[i] == 4*i+10`; on failure write `0xBAD0_XXXX`; on success write
+5. Poll `STATUS` until `done` or `fault`, with a bounded poll count.
+6. Check `C[i] == 4*i+7`; on failure write `0xBAD0_XXXX`; on success write
    `0x600D_0000` to the status word and the exit register, and print
    `VECADD OK` on the UART.
 
@@ -165,36 +176,45 @@ third-party CPU core is vendored.
 tests/soc/run_soc.sh
 
 # Or separately:
-sw/soc/Makefile: make -C sw/soc
+make -C sw/soc
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.SoCGen build/rtl-soc"
 scripts/build_soc.sh
 build/soc_obj/aurora_soc_sim --firmware build/soc/soc_firmware.bin
 ```
 
+The triangle firmware is built by the same `make` and can be run with
+`tests/soc/run_soc.sh --triangle` (it writes `build/soc/triangle.ppm`/`.png`
+when the run completes; see the status note above).
+
 `tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
 and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
 (default 60,000,000 cycles).
 
-The testbench uses the debug port to write the firmware image into SRAM while
-reset is held (64-bit words at byte offsets), then releases reset. After the
-exit register write it re-asserts reset and reads back `C[]` and the status
-word through the same port. The debug port is only a test aid; it is not
-mapped into the CPU address space.
+The testbench pulses reset, keeps the CPU parked with the SoC `run` input low,
+writes the firmware image through the debug port (64-bit words at byte
+offsets), then raises `run` to start the CPU. After the exit register write it
+parks the CPU again and reads back `C[]` and the status word through the same
+port. The debug port and `run` are test aids; they are not mapped into the CPU
+address space.
 
 ## 8. Verification status
 
 - `hw compile` and `AuroraSoC` elaboration pass.
-- Verilator simulation loads the firmware through the debug port and runs the
-  CPU. The CPU prints `Aurora SoC boot`, reads `GPU magic=0x4155524f
-  version=0x00010000` through AXI4-Lite, copies the kernel and fills A/B/C.
-- The current failure: after `GPU launched` the CPU stops making progress
-  before its first `STATUS` poll print, indicating an SRAM/AXI bridge
-  transaction that never completes. The vecadd result is **not yet passing**.
-- The optional triangle demo (rasterizer + vertex/fragment shaders and a
-  128×128 framebuffer dump) is implemented in firmware but is also blocked on
-  the same GPU memory-path issue; the SRAM is sized (4 MiB) to hold the 2 MiB
-  framebuffer used by the standalone triangle test.
+- `tests/soc/run_soc.sh` passes:
+  ```
+  Aurora SoC boot: RV32I + GPU
+  GPU magic=0x4155524f version=0x00010000
+  kernel copied, buffers filled
+  GPU launched
+  GPU done, fence_ack=0x00000001
+  VECADD OK
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=11481)
+  ```
+- The triangle firmware reaches `VS done`; the rasterizer/FS stages are
+  implemented but the current `-O0` model runs at only a few hundred SoC
+  cycles/second, so the full 128×128 run is not part of the automated pass
+  result yet. A faster (optimized) Verilator build is the next step for it.
 
 ## 9. Real-hardware gaps
 
