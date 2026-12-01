@@ -120,6 +120,8 @@ struct aurora_fill_desc {           /* 24 B */
 framebuffer/depth bases, dimensions, cull/blend/write-mask state, and primitive
 count; its layout is owned by M3. The CP fetches descriptors through L2,
 validates `size`, and writes `RING_HEAD` only after retirement.
+The implemented command-processor and descriptor ABI is in
+[`docs/cp-abi.md`](cp-abi.md).
 The CP derives the AISA kernel-descriptor fields (`docs/01-isa.md §12`) and the
 launch state from this dispatch descriptor; the 64-byte size here is the CP
 ABI, not the ISA descriptor.
