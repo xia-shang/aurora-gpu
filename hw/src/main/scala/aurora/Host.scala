@@ -82,6 +82,28 @@ object HostRegs {
   val ROP_STATUS = 0x0170      // bit0 busy, bit1 done, bit2 fault
   val ROP_PASSED = 0x0174      // fragments that passed the depth test
   val ROP_FAULT = 0x0178       // 0 none, 1 bad cfg, 2 out-of-range fragment
+
+  // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
+  // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
+  // hardware but this 32-bit CSR file exposes only the low 32 bits, which is
+  // enough for the RV32I SoC; upper bits read as zero and cannot be written.
+  // See docs/cp-abi.md §9.3 for the register semantics.
+  val CP_ENABLE = 0x0180       // bit0: 1 = command ring owns launches/raster/ROP
+  val CP_RING_BASE = 0x0184    // ring base, 64-byte aligned (low 32 bits)
+  val CP_RING_SIZE = 0x0188    // ring bytes, power of two, >= 64
+  val CP_RING_TAIL = 0x018c    // doorbell: producer byte offset, 16-byte aligned
+  val CP_RING_HEAD = 0x0190    // RO: consumer byte offset (CP writeback)
+  val CP_FENCE_SEQ_LO = 0x0194 // host fence sequence, low 32 bits
+  val CP_FENCE_SEQ_HI = 0x0198 // host fence sequence, high 32 bits
+  val CP_FENCE_ACK_LO = 0x019c // RO: completed fence, low 32 bits
+  val CP_FENCE_ACK_HI = 0x01a0 // RO: completed fence, high 32 bits
+  val CP_IRQ_STATUS = 0x01a4   // RO: bit0 done, bit1 fault, bit2 fence
+  val CP_IRQ_MASK = 0x01a8     // per-bit interrupt mask
+  val CP_IRQ_CLEAR = 0x01ac    // write bit0=1 to clear the sticky status
+  val CP_STATUS = 0x01b0       // bit0 busy, bit1 fault, bit2 enable
+  val CP_FAULT = 0x01b4        // RO: 8-bit fault code (see docs/cp-abi.md §7)
+  val CP_CLEAR_FAULT = 0x01b8  // write bit0=1 to clear the fault and resume
+  val CP_ROP_PASSED = 0x01bc   // RO: fragments passed by the last CP ROP job
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
 }
