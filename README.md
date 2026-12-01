@@ -104,7 +104,7 @@ fragment shader → 128×128 framebuffer, all simulated with Verilator.
 | `libaurora` user-space driver | Implemented (simulator backend) |
 | Vulkan 1.3 compute ICD + SPIR-V lowering | Implemented subset, 8/8 tests; no graphics/images/conformance |
 | AI kernels (INT8/FP32 matmul, ReLU, softmax) | Implemented on the reference emulator; MMA unit planned |
-| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB shared SRAM, AXI4-Lite MMIO, AXI4 GPU memory bridges; vecadd firmware passes in Verilator |
+| RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB shared SRAM, AXI4-Lite MMIO, AXI4 GPU memory bridges; vecadd and 32×32 triangle firmware pass in Verilator |
 | Host integration (XiangShan, IOMMU, MSI) | Design only |
 | CI, module testbenches, coverage | Partial: Python + CTest; RTL unit TBs planned |
 
