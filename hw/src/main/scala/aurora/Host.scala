@@ -63,6 +63,25 @@ object HostRegs {
   val RASTER_DBG2 = 0x01c8
   val RASTER_DBG3 = 0x01cc
   val ARB_DBG = 0x01d0
+  // ROP block (0x0140..0x0178). The debug register window is dense below
+  // 0x0140 (DBG_INST_HIST occupies 0x0100..0x013c), so the suggested
+  // 0x0120..0x0140 range was not free; this window is the next free run.
+  // All registers are 32-bit, little-endian; config bits live in bit 0.
+  val ROP_FRAG_BASE = 0x0140   // 64-byte aligned fragment-record buffer
+  val ROP_COLOR_BASE = 0x0144  // u32/pixel, A<<24|B<<16|G<<8|R
+  val ROP_DEPTH_BASE = 0x0148  // u32/pixel, depth in bits 23:0
+  val ROP_FRAG_COUNT = 0x014c  // fragments in this job
+  val ROP_WIDTH = 0x0150
+  val ROP_HEIGHT = 0x0154
+  val ROP_DEPTH_ENABLE = 0x0158
+  val ROP_DEPTH_WRITE = 0x015c
+  val ROP_DEPTH_FUNC = 0x0160  // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER
+  val ROP_BLEND_MODE = 0x0164  // 0 none, 1 src-alpha, 2 additive
+  val ROP_WRITE_MASK = 0x0168  // bit0 R, bit1 G, bit2 B, bit3 A
+  val ROP_START = 0x016c       // write bit0=1 to start
+  val ROP_STATUS = 0x0170      // bit0 busy, bit1 done, bit2 fault
+  val ROP_PASSED = 0x0174      // fragments that passed the depth test
+  val ROP_FAULT = 0x0178       // 0 none, 1 bad cfg, 2 out-of-range fragment
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
 }

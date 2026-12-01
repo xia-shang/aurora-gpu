@@ -1,6 +1,8 @@
 ; triangle_fs.s -- SoC fragment shader for the hardware rasterizer demo.
-; Fragment records at 0x20000, count at 0x12000, framebuffer at 0x200000
-; (128x128 BGRA8). Each thread handles one 64-byte fragment record.
+; Fragment records at 0x20000, count at 0x12000. Each thread handles one
+; 64-byte fragment record and writes the shaded RGBA8 color to record word 6
+; (byte offset 24). The ROP applies the depth test/blend and writes the final
+; 128x128 color buffer; the shader never touches the framebuffer.
     .text
     .kernel triangle_fs
 
@@ -32,12 +34,5 @@
     MOV R16, 255
     SHL R16, R16, 24
     OR R13, R13, R16
-    IMUL R17, R11, 128
-    IADD R17, R17, R10
-    SHL R17, R17, 2
-    MOV R18, 0x20
-    SHL R18, R18, 16
-    MOV R19, 0
-    IADD R18, R18, R17
-    @P0 STG [R18+0], R13
+    @P0 STG [R8+24], R13   ; fragment record word 6 = shaded color
     EXIT

@@ -1,6 +1,7 @@
 ; triangle_fs32.s -- small 32x32 fragment shader for the SoC triangle test.
-; Fragment records at 0x20000, count at 0x12000, framebuffer at 0x200000
-; (32x32 BGRA8). The only difference from triangle_fs.s is the row stride.
+; Fragment records at 0x20000, count at 0x12000. The shaded RGBA8 color goes
+; to fragment record word 6 (byte offset 24); the ROP writes the 32x32 color
+; buffer, so this shader is now identical to triangle_fs.s.
     .text
     .kernel triangle_fs32
 
@@ -32,12 +33,5 @@
     MOV R16, 255
     SHL R16, R16, 24
     OR R13, R13, R16
-    IMUL R17, R11, 32      ; 32-pixel row stride
-    IADD R17, R17, R10
-    SHL R17, R17, 2
-    MOV R18, 0x20
-    SHL R18, R18, 16
-    MOV R19, 0
-    IADD R18, R18, R17
-    @P0 STG [R18+0], R13
+    @P0 STG [R8+24], R13   ; fragment record word 6 = shaded color
     EXIT

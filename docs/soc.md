@@ -6,8 +6,9 @@ shared on-chip SRAM, an AXI4-Lite MMIO path into the GPU BAR0 CSR file, and
 AXI4 memory bridges for the GPU's two memory masters. The bare-metal firmware
 boots, copies AISA kernels, fills buffers, launches the GPU and polls
 completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd, and
-`tests/soc/run_soc.sh --triangle32` passes the full VS → rasterizer → FS →
-framebuffer path in ~75k SoC cycles.
+`tests/soc/run_soc.sh --triangle32` passes the full VS → rasterizer → FS → ROP
+→ framebuffer path. The fragment shader writes its shaded color to fragment
+record word 6 and the ROP copies/blends it into the framebuffer.
 
 The 128×128 triangle variant is implemented and reaches the fragment-shader
 stage, but is too slow in the `-O0` bring-up Verilator model for the automated
@@ -54,7 +55,9 @@ BAR model, MSI and Linux DRM work are **not** part of this deliverable.
 BAR0 offsets are the existing Aurora register file (`docs/04-driver-api.md`):
 `MAGIC=0x00`, `VERSION=0x04`, `STATUS=0x08`, `CONTROL=0x0c`, `CODE_ADDR=0x10`,
 `CONST_ADDR=0x14`, `GRID=0x18`, `BLOCK=0x1c`, `ENTRY=0x20`, `FENCE_SEQ=0x24`,
-`FENCE_ACK=0x28`, `IRQ_STATUS=0x2c`, rasterizer registers at `0x80`–`0xa8`.
+`FENCE_ACK=0x28`, `IRQ_STATUS=0x2c`, rasterizer registers at `0x80`–`0xa8`,
+ROP registers at `0x140`–`0x178` (`FRAG_BASE`…`WRITE_MASK`, `START`, `STATUS`,
+`PASSED`, `FAULT`).
 The AXI4-Lite slave supports independent AW/W and AR channels, byte strobes
 (via a HostBus read-modify-write for partial words) and one outstanding read
 and write.
@@ -112,8 +115,8 @@ Not implemented (deliberate, documented gaps):
 | `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
 | `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
-| `kernels/triangle_fs.s` | AISA fragment shader for the SoC address map |
-| `kernels/triangle_fs32.s` | 32×32 fragment shader (32-pixel row stride) |
+| `kernels/triangle_fs.s` | AISA fragment shader; writes shaded RGBA8 to fragment word 6 |
+| `kernels/triangle_fs32.s` | 32×32 variant (now identical apart from the count/buffer addresses) |
 | `gen_kernel_blob.py` | Converts the assembled AISA `.bin` into a C word array |
 | `Makefile` | Kernel assembly + firmware build |
 

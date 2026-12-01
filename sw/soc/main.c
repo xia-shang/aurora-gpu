@@ -3,8 +3,8 @@
  *
  * Two build flavours share this file:
  *   - default:        vecadd compute kernel
- *   - -DSOC_TRIANGLE: vertex shader -> hardware rasterizer -> fragment shader,
- *                     with a 128x128 framebuffer at 0x200000
+ *   - -DSOC_TRIANGLE: vertex shader -> hardware rasterizer -> fragment shader
+ *                     -> ROP, with a 128x128 framebuffer at 0x200000
  *
  * Runs on the RV32I core, copies the embedded AISA kernel(s) into SRAM, fills
  * the inputs, programs the Aurora MMIO registers, polls for completion, checks
@@ -63,6 +63,22 @@ typedef volatile u32 vu32;
 #define R_RASTER_START 0x0098u
 #define R_RASTER_STATUS 0x009cu
 #define R_RASTER_COUNT 0x00a8u
+
+#define R_ROP_FRAG_BASE 0x0140u
+#define R_ROP_COLOR_BASE 0x0144u
+#define R_ROP_DEPTH_BASE 0x0148u
+#define R_ROP_FRAG_COUNT 0x014cu
+#define R_ROP_WIDTH 0x0150u
+#define R_ROP_HEIGHT 0x0154u
+#define R_ROP_DEPTH_ENABLE 0x0158u
+#define R_ROP_DEPTH_WRITE 0x015cu
+#define R_ROP_DEPTH_FUNC 0x0160u
+#define R_ROP_BLEND_MODE 0x0164u
+#define R_ROP_WRITE_MASK 0x0168u
+#define R_ROP_START 0x016cu
+#define R_ROP_STATUS 0x0170u
+#define R_ROP_PASSED 0x0174u
+#define R_ROP_FAULT 0x0178u
 
 #define STATUS_DONE (1u << 1)
 #define STATUS_FAULT (1u << 2)
@@ -328,7 +344,44 @@ static void run_workload(void) {
     GPU_REG(R_FENCE_SEQ) = 2u;
     GPU_REG(R_CONTROL) = 0x3u;
     (void)wait_gpu_done(4000000u);
-    uart_puts("FS done\n");
+    uart_puts("FS done, shaded colors in fragment word 6\n");
+
+    /* Fixed-function ROP: copy the shaded fragments into the framebuffer.
+     * The single demo triangle is opaque, so depth and blending are disabled
+     * (the 128x128 depth buffer is not cleared by this firmware). */
+    GPU_REG(R_ROP_FRAG_BASE) = TRI_FRAG;
+    GPU_REG(R_ROP_COLOR_BASE) = TRI_FB;
+    GPU_REG(R_ROP_DEPTH_BASE) = 0u;
+    GPU_REG(R_ROP_FRAG_COUNT) = count;
+    GPU_REG(R_ROP_WIDTH) = TRI_W;
+    GPU_REG(R_ROP_HEIGHT) = TRI_H;
+    GPU_REG(R_ROP_DEPTH_ENABLE) = 0u;
+    GPU_REG(R_ROP_DEPTH_WRITE) = 0u;
+    GPU_REG(R_ROP_DEPTH_FUNC) = 0u;
+    GPU_REG(R_ROP_BLEND_MODE) = 0u;
+    GPU_REG(R_ROP_WRITE_MASK) = 0xFu;
+    GPU_REG(R_ROP_START) = 1u;
+    for (i = 0;; ++i) {
+        u32 st = GPU_REG(R_ROP_STATUS);
+        if (st & STATUS_DONE) {
+            break;
+        }
+        if (st & STATUS_FAULT) {
+            fail(8u, st);
+        }
+        if (i > 4000000u) {
+            fail(8u, st);
+        }
+    }
+    if (GPU_REG(R_ROP_FAULT) != 0u) {
+        fail(8u, GPU_REG(R_ROP_FAULT));
+    }
+    if (GPU_REG(R_ROP_PASSED) != count) {
+        fail(8u, GPU_REG(R_ROP_PASSED));
+    }
+    uart_puts("ROP done, passed=");
+    uart_hex(GPU_REG(R_ROP_PASSED));
+    uart_puts("\n");
 
     /* The testbench verifies the full framebuffer through the debug port;
      * the firmware just checks that the triangle reached the centre pixel. */

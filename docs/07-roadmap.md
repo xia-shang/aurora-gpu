@@ -1,5 +1,5 @@
 # Aurora GPU — Roadmap
-Status (updated): M0–M2 complete; M3 complete except ROP/depth/blend; M4 compute subset complete, graphics pending; M5/M6 in progress.
+Status (updated): M0–M3 complete (VS→raster→FS→ROP with depth/blend); M4 compute subset complete, graphics pending; M5/M6 in progress.
 Dates are relative project months from the M0 tag, not calendar commitments.
 
 ## 1. Status and milestones
@@ -8,7 +8,7 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 | M0 Skeleton | ✅ Implemented | Specs 00–09, JDK/sbt/Chisel/Verilator toolchain, `AuroraTop` elaborates, 57 Python tests green |
 | M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
 | M2 Compute | ✅ Implemented (barriers/shared memory; atomics/coalescer pending) | Workgroup dispatch, shared memory, barriers, device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce pass in RTL |
-| M3 Graphics | 🟡 VS→raster→FS→PPM works; ROP/depth/blend pending | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
+| M3 Graphics | ✅ VS→raster→FS→ROP→PPM works, including depth/blend | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
 | M4 Vulkan | 🟡 Compute ICD passes 8/8; graphics subset in progress | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
 | M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
 | M6 Host | 🟡 AXI/DRM/XiangShan skeleton in progress | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
