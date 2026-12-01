@@ -5,6 +5,8 @@
 //   * a fake workgroup scheduler/CU that completes each KernelLaunch after a
 //     few cycles,
 //   * a fake rasterizer that reports 70 fragments,
+//   * a fake ROP that completes each started job and reports every fragment
+//     as passed,
 // and submits a ring containing NOP, DISPATCH, FENCE, DRAW, FENCE, WRITE_REG
 // and TIMESTAMP. It checks the exact launch sequence, rasterizer programming,
 // fence acknowledgement history, IRQ status, scratch write and timestamp store.
@@ -33,6 +35,7 @@ static constexpr uint32_t RASTER_FRAGS = 70;
 static constexpr int MEM_LATENCY = 2;
 static constexpr int LAUNCH_LATENCY = 2;
 static constexpr int RASTER_LATENCY = 6;
+static constexpr int ROP_LATENCY = 5;
 
 static VCommandProcessor *dut;
 static uint64_t cycles = 0;
@@ -68,6 +71,26 @@ static std::vector<RasterRec> rasterStarts;
 static bool rasterBusy = false;
 static bool rasterDone = false;
 static int rasterTimer = 0;
+
+// Fake ROP backend.
+struct RopRec {
+  uint32_t fragBase;
+  uint32_t colorBase;
+  uint32_t depthBase;
+  uint32_t fragCount;
+  uint32_t width;
+  uint32_t height;
+  uint32_t depthEnable;
+  uint32_t depthWrite;
+  uint32_t depthFunc;
+  uint32_t blendMode;
+  uint32_t writeMask;
+};
+static std::vector<RopRec> ropStarts;
+static bool ropBusy = false;
+static bool ropDone = false;
+static int ropTimer = 0;
+static uint32_t ropPassed = 0;
 
 // Memory model.
 static bool memBusy = false;
@@ -166,7 +189,9 @@ static void buildImage() {
   put64(0x2100 + 0x58, 0xD000);             // fs_code_addr
   put64(0x2100 + 0x60, 0xE000);             // fs_const_addr
   put32(0x2100 + 0x68, 0x8);                // fs_entry_pc
-  put32(0x2100 + 0x6c, 0);                  // flags
+  // flags: ROP config. bit0 depth_enable, bit1 depth_write, bits3:2 depth_func,
+  // bits5:4 blend_mode, bits9:6 write_mask. Here: write mask 0xF only.
+  put32(0x2100 + 0x6c, 0xF << 6);
   put32(0x2100 + 0x70, 64);                 // viewport width
   put32(0x2100 + 0x74, 48);                 // viewport height
   put64(0x2100 + 0x78, 0);                  // reserved
@@ -201,6 +226,11 @@ static void driveInputs() {
   dut->io_raster_done = rasterDone ? 1 : 0;
   dut->io_raster_fragCount = RASTER_FRAGS;
   dut->io_raster_fault = 0;
+
+  dut->io_rop_busy = ropBusy ? 1 : 0;
+  dut->io_rop_done = ropDone ? 1 : 0;
+  dut->io_rop_fault = 0;
+  dut->io_rop_passed = ropPassed;
 }
 
 static void recordAck() {
@@ -268,6 +298,7 @@ static void step() {
   const bool launchFire = dut->io_launch_valid && dut->io_launch_ready;
   const bool wgFire = dut->io_wgDone_valid && dut->io_wgDone_ready;
   const bool rasterStart = dut->io_raster_start && !rasterBusy;
+  const bool ropStart = dut->io_rop_start && !ropBusy;
 
   if (memFire) onMemoryRequest();
   if (launchFire) onLaunch();
@@ -286,6 +317,23 @@ static void step() {
     rasterStarts.push_back(r);
     rasterBusy = true;
     rasterTimer = RASTER_LATENCY;
+  }
+  if (ropStart) {
+    RopRec r;
+    r.fragBase = dut->io_rop_fragBase;
+    r.colorBase = dut->io_rop_colorBase;
+    r.depthBase = dut->io_rop_depthBase;
+    r.fragCount = dut->io_rop_fragCount;
+    r.width = dut->io_rop_widthIn;
+    r.height = dut->io_rop_heightIn;
+    r.depthEnable = dut->io_rop_depthEnable;
+    r.depthWrite = dut->io_rop_depthWrite;
+    r.depthFunc = dut->io_rop_depthFunc;
+    r.blendMode = dut->io_rop_blendMode;
+    r.writeMask = dut->io_rop_writeMask;
+    ropStarts.push_back(r);
+    ropBusy = true;
+    ropTimer = ROP_LATENCY;
   }
 
   dut->clock = 1;
@@ -316,6 +364,17 @@ static void step() {
     if (rasterTimer == 0) {
       rasterBusy = false;
       rasterDone = true;
+    }
+  }
+
+  if (ropDone) {
+    ropDone = false;
+  } else if (ropBusy) {
+    if (ropTimer > 0) ropTimer--;
+    if (ropTimer == 0) {
+      ropBusy = false;
+      ropDone = true;
+      ropPassed = RASTER_FRAGS;
     }
   }
 
@@ -406,6 +465,24 @@ int main(int argc, char **argv) {
     check(rasterStarts[0].height == 48, "raster height");
   }
 
+  check(ropStarts.size() == 1,
+        "expected exactly one ROP start, got " + std::to_string(ropStarts.size()));
+  if (ropStarts.size() == 1) {
+    check(ropStarts[0].fragBase == 0x9000, "ROP fragBase");
+    check(ropStarts[0].colorBase == 0xA000, "ROP colorBase (fb_base)");
+    check(ropStarts[0].depthBase == 0xB000, "ROP depthBase");
+    check(ropStarts[0].fragCount == RASTER_FRAGS, "ROP fragCount = raster count");
+    check(ropStarts[0].width == 64, "ROP width");
+    check(ropStarts[0].height == 48, "ROP height");
+    check(ropStarts[0].depthEnable == 0, "ROP depthEnable from flags bit0");
+    check(ropStarts[0].depthWrite == 0, "ROP depthWrite from flags bit1");
+    check(ropStarts[0].depthFunc == 0, "ROP depthFunc from flags bits3:2");
+    check(ropStarts[0].blendMode == 0, "ROP blendMode from flags bits5:4");
+    check(ropStarts[0].writeMask == 0xF, "ROP writeMask from flags bits9:6");
+  }
+  check(ropPassed == RASTER_FRAGS, "ROP passed count reported by the fake ROP");
+  check(dut->io_ropPassed == RASTER_FRAGS, "CP exposes ropPassed");
+
   // Fence acknowledgements: FENCE 0x11, DRAW (host fence 0x77), FENCE 0x88.
   check(ackHistory.size() == 3,
         "expected 3 fence acknowledgements, got " + std::to_string(ackHistory.size()));
@@ -436,10 +513,12 @@ int main(int argc, char **argv) {
   check(dut->io_ringHead == 0x70, "faulted command did not advance the head");
   check(launches.size() == 8, "bad descriptor did not launch work");
   check(rasterStarts.size() == 1, "bad descriptor did not start the rasterizer");
+  check(ropStarts.size() == 1, "bad descriptor did not start the ROP");
 
-  std::printf("CP unit test: %d failure(s), %llu cycles, %d mem reqs, %d launches, %d raster starts\n",
+  std::printf("CP unit test: %d failure(s), %llu cycles, %d mem reqs, %d launches, "
+              "%d raster starts, %d ROP starts\n",
               failures, (unsigned long long)cycles, memRequests,
-              int(launches.size()), int(rasterStarts.size()));
+              int(launches.size()), int(rasterStarts.size()), int(ropStarts.size()));
   if (failures == 0) std::printf("PASS\n");
 
   delete dut;

@@ -40,7 +40,16 @@ class DrawRequest(c: AuroraConfig) extends Bundle {
   val fsCodeAddr = UInt(32.W)
   val fsConstAddr = UInt(c.addrBits.W)
   val fsEntryPc = UInt(32.W)
-  val flags = UInt(32.W)
+  val flags = UInt(32.W) // raw DRAW descriptor flags (for diagnostics)
+
+  // ROP / depth configuration, decoded from DRAW descriptor `flags` word 27.
+  val colorBase = UInt(c.addrBits.W)
+  val depthBase = UInt(c.addrBits.W)
+  val ropDepthEnable = Bool()
+  val ropDepthWrite = Bool()
+  val ropDepthFunc = UInt(2.W)
+  val ropBlendMode = UInt(2.W)
+  val ropWriteMask = UInt(4.W)
 }
 
 /** Rasterizer control port from the controller's point of view.
@@ -64,6 +73,31 @@ class RasterCtl(c: AuroraConfig) extends Bundle {
   val fault = Input(UInt(8.W))
 }
 
+/** ROP control port from the controller's point of view.
+  *
+  * Mirrors `RopConfig`, the `start` pulse and the status outputs of [[ROP]].
+  * The ROP's memory port stays a separate top-level graphics master.
+  */
+class RopCtl(c: AuroraConfig) extends Bundle {
+  val start = Output(Bool())
+  val fragBase = Output(UInt(c.addrBits.W))
+  val colorBase = Output(UInt(c.addrBits.W))
+  val depthBase = Output(UInt(c.addrBits.W))
+  val fragCount = Output(UInt(32.W))
+  val widthIn = Output(UInt(16.W))
+  val heightIn = Output(UInt(16.W))
+  val depthEnable = Output(Bool())
+  val depthWrite = Output(Bool())
+  val depthFunc = Output(UInt(2.W))
+  val blendMode = Output(UInt(2.W))
+  val writeMask = Output(UInt(4.W))
+
+  val busy = Input(Bool())
+  val done = Input(Bool())
+  val fault = Input(UInt(8.W))
+  val passed = Input(UInt(32.W))
+}
+
 /** Sequences the fixed-function graphics stages for one DRAW command.
   *
   * The engine is a deterministic state machine:
@@ -72,8 +106,9 @@ class RasterCtl(c: AuroraConfig) extends Bundle {
   *    `WgDone`.
   *  - `Draw`: launch the VS grid, wait, start the rasterizer, wait, then
   *    launch `ceil(fragCount / 32)` fragment-shader workgroups (32 threads per
-  *    workgroup), waiting for each. Fence/IRQ bookkeeping is done by the
-  *    command processor after `done`.
+  *    workgroup), waiting for each, then run the ROP over the shaded fragment
+  *    buffer. Fence/IRQ bookkeeping is done by the command processor after
+  *    `done`.
   *
   * Exactly one workgroup is in flight at a time, and the engine holds the
   * launch channel until it is accepted. The command processor owns the overall
@@ -95,9 +130,11 @@ class DrawEngine(c: AuroraConfig) extends Module {
     val launch = Decoupled(new KernelLaunch(c))
     val wgDone = Flipped(Decoupled(new WgDone))
     val raster = new RasterCtl(c)
+    val rop = new RopCtl(c)
   })
 
-  val sIdle :: sLaunch :: sWait :: sRasterStart :: sRasterWait :: Nil = Enum(5)
+  val sIdle :: sLaunch :: sWait :: sRasterStart :: sRasterWait :: sRopStart :: sRopWait :: Nil =
+    Enum(7)
   val pDispatch :: pVs :: pFs :: Nil = Enum(3)
 
   val state = RegInit(sIdle)
@@ -138,6 +175,20 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.raster.countAddr := reqReg.countAddr
   io.raster.widthIn := reqReg.widthIn
   io.raster.heightIn := reqReg.heightIn
+
+  // ---------------------------------------------------------------- ROP port
+  io.rop.start := (state === sRopStart) && !io.rop.busy
+  io.rop.fragBase := reqReg.fragBase
+  io.rop.colorBase := reqReg.colorBase
+  io.rop.depthBase := reqReg.depthBase
+  io.rop.fragCount := fragCountReg
+  io.rop.widthIn := reqReg.widthIn
+  io.rop.heightIn := reqReg.heightIn
+  io.rop.depthEnable := reqReg.ropDepthEnable
+  io.rop.depthWrite := reqReg.ropDepthWrite
+  io.rop.depthFunc := reqReg.ropDepthFunc
+  io.rop.blendMode := reqReg.ropBlendMode
+  io.rop.writeMask := reqReg.ropWriteMask
 
   // ------------------------------------------------------------------- FSM
   doneReg := false.B
@@ -184,8 +235,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
           }.elsewhen(phase === pVs) {
             state := sRasterStart
           }.otherwise {
-            doneReg := true.B
-            state := sIdle
+            // Fragment stage complete: run the fixed-function ROP.
+            state := sRopStart
           }
         }.otherwise {
           state := sLaunch
@@ -207,14 +258,14 @@ class DrawEngine(c: AuroraConfig) extends Module {
         }.otherwise {
           val n = (io.raster.fragCount + 31.U) >> 5
           fragCountReg := io.raster.fragCount
-          when(n === 0.U) {
-            doneReg := true.B
-            state := sIdle
-          }.elsewhen(n > 65535.U) {
+          when(n > 65535.U) {
             faultReg := true.B
             faultCodeReg := CpFault.BadDescriptor.U(8.W)
             doneReg := true.B
             state := sIdle
+          }.elsewhen(n === 0.U) {
+            // Nothing to shade; the ROP completes immediately on fragCount 0.
+            state := sRopStart
           }.otherwise {
             fsCount := n
             launchCount := n
@@ -223,6 +274,21 @@ class DrawEngine(c: AuroraConfig) extends Module {
             state := sLaunch
           }
         }
+      }
+    }
+
+    is(sRopStart) {
+      when(!io.rop.busy) { state := sRopWait }
+    }
+
+    is(sRopWait) {
+      when(io.rop.done) {
+        when(io.rop.fault =/= 0.U) {
+          faultReg := true.B
+          faultCodeReg := CpFault.Rop.U(8.W)
+        }
+        doneReg := true.B
+        state := sIdle
       }
     }
   }

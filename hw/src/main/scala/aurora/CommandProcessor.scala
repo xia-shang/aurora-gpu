@@ -30,6 +30,7 @@ object CpFault {
   val WaitTimeout = 0x44
   val Raster = 0x45
   val Launch = 0x46
+  val Rop = 0x47
 }
 
 /** IRQ_STATUS bits. */
@@ -83,6 +84,10 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
 
   // Fixed-function rasterizer control (its memory port stays separate).
   val raster = new RasterCtl(c)
+
+  // Fixed-function ROP control (its memory port stays separate).
+  val rop = new RopCtl(c)
+  val ropPassed = Output(UInt(32.W))
 }
 
 /** Hardware command processor for the Aurora command ring.
@@ -127,6 +132,24 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   engine.io.raster.done := io.raster.done
   engine.io.raster.fragCount := io.raster.fragCount
   engine.io.raster.fault := io.raster.fault
+
+  io.rop.start := engine.io.rop.start
+  io.rop.fragBase := engine.io.rop.fragBase
+  io.rop.colorBase := engine.io.rop.colorBase
+  io.rop.depthBase := engine.io.rop.depthBase
+  io.rop.fragCount := engine.io.rop.fragCount
+  io.rop.widthIn := engine.io.rop.widthIn
+  io.rop.heightIn := engine.io.rop.heightIn
+  io.rop.depthEnable := engine.io.rop.depthEnable
+  io.rop.depthWrite := engine.io.rop.depthWrite
+  io.rop.depthFunc := engine.io.rop.depthFunc
+  io.rop.blendMode := engine.io.rop.blendMode
+  io.rop.writeMask := engine.io.rop.writeMask
+  engine.io.rop.busy := io.rop.busy
+  engine.io.rop.done := io.rop.done
+  engine.io.rop.fault := io.rop.fault
+  engine.io.rop.passed := io.rop.passed
+  io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
   val states = Enum(15)
@@ -349,6 +372,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.fsConstAddr := 0.U
           reqReg.fsEntryPc := 0.U
           reqReg.flags := 0.U
+          reqReg.colorBase := 0.U
+          reqReg.depthBase := 0.U
+          reqReg.ropDepthEnable := false.B
+          reqReg.ropDepthWrite := false.B
+          reqReg.ropDepthFunc := 0.U
+          reqReg.ropBlendMode := 0.U
+          reqReg.ropWriteMask := 0.U
           stateNextRaw := sExecReq
         }
       }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
@@ -367,6 +397,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         val drawFlags = word(27)
         val width = word(28)
         val height = word(29)
+        val depthEnable = drawFlags(0)
+        val depthWrite = drawFlags(1)
+        val depthFunc = drawFlags(3, 2)
+        val blendMode = drawFlags(5, 4)
+        val writeMask = drawFlags(9, 6)
         val ok = fitsCode(vsCode64) && fitsAddr(vsConst64) &&
                  fitsCode(fsCode64) && fitsAddr(fsConst64) &&
                  fitsAddr(vertexBase64) && fitsAddr(fragBase64) &&
@@ -374,6 +409,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
                  fitsAddr(countAddr64) &&
                  vertexBase64(5, 0) === 0.U && fragBase64(5, 0) === 0.U &&
                  countAddr64(3, 0) === 0.U &&
+                 fbBase64(1, 0) === 0.U &&
+                 (!depthEnable || depthBase64(1, 0) === 0.U) &&
                  vsGridTotal > 0.U && vsGridTotal <= 65535.U &&
                  vsBlockTotal > 0.U && vsBlockTotal <= 128.U &&
                  width >= 1.U && width <= 4096.U &&
@@ -398,6 +435,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.fsConstAddr := fsConst64(c.addrBits - 1, 0)
           reqReg.fsEntryPc := fsEntry
           reqReg.flags := drawFlags
+          reqReg.colorBase := fbBase64(c.addrBits - 1, 0)
+          reqReg.depthBase := depthBase64(c.addrBits - 1, 0)
+          reqReg.ropDepthEnable := depthEnable
+          reqReg.ropDepthWrite := depthWrite
+          reqReg.ropDepthFunc := depthFunc
+          reqReg.ropBlendMode := blendMode
+          reqReg.ropWriteMask := writeMask
           stateNextRaw := sExecReq
         }
       }.otherwise {
