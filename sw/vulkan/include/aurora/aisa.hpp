@@ -1,0 +1,306 @@
+// AISA v1 encoding/decoding for the Aurora Vulkan software stack.
+//
+// This is a C++17 port of the field layout and opcode numbering defined by
+// `sw/aurora_asm/isa.py` (the single source of truth).  It deliberately
+// implements only the instruction classes the Vulkan compute path emits and
+// executes (ALU, FP, MEM, CTRL, MISC); TEX/MMA/SYS remain unimplemented.
+//
+// The encoder is used by the SPIR-V compiler; the decoder is used by the
+// reference backend.  `tests/test_aisa_encoding.cpp` cross-checks words
+// against the Python assembler so the two cannot drift silently.
+#pragma once
+
+#include <cstdint>
+#include <string>
+#include <vector>
+
+namespace aurora {
+namespace aisa {
+
+constexpr int NUM_LANES = 32;
+constexpr int NUM_GPRS = 32;
+constexpr int NUM_UNIFORM_REGS = 16;
+constexpr int NUM_PREDICATES = 8;
+
+// Instruction classes (`cls`, bits 63:60).
+enum Class : uint8_t {
+    CLS_ALU = 0,
+    CLS_FP = 1,
+    CLS_MEM = 2,
+    CLS_CTRL = 3,
+    CLS_MISC = 4,
+    CLS_TEX = 5,
+    CLS_MMA = 6,
+    CLS_SYS = 7,
+};
+
+// `typ` field encodings.
+enum Typ : uint8_t {
+    TYP_U8 = 0,
+    TYP_S8 = 1,
+    TYP_U16 = 2,
+    TYP_S16 = 3,
+    TYP_U32 = 4,
+    TYP_S32 = 5,
+    TYP_U64 = 6,
+    TYP_128 = 7,
+    TYP_F32 = 0,
+    TYP_F16 = 1,
+};
+
+// Opcodes.  Names match `sw/aurora_asm/isa.py`.
+namespace alu {
+enum : uint8_t {
+    IADD = 0,
+    ISUB = 1,
+    IMUL = 2,
+    IMAD = 3,
+    AND = 4,
+    OR = 5,
+    XOR = 6,
+    SHL = 7,
+    SHR = 8,
+    SAR = 9,
+    SETP_EQ = 10,
+    SETP_LT = 11,
+    SETP_LE = 12,
+    SETP_GT = 13,
+    SETP_NE = 14,
+    SETP_GE = 15,
+    MIN = 16,
+    MAX = 17,
+    IABS = 18,
+    POPC = 19,
+    CLZ = 20,
+    BREV = 21,
+    SEXT = 22,
+    SHF = 23,
+    LOP3 = 24,
+    IMAD_WIDE = 25,
+    IADD64 = 26,
+    ISUB64 = 27,
+    SETP_EQ64 = 28,
+    NOT = 29,
+    BMSK = 30,
+    NOP = 31,
+};
+}  // namespace alu
+
+namespace fp {
+enum : uint8_t {
+    FADD = 0,
+    FSUB = 1,
+    FMUL = 2,
+    FFMA = 3,
+    FMIN = 4,
+    FMAX = 5,
+    FDIV = 6,
+    FSQRT = 7,
+    F2I_S32 = 8,
+    F2I_U32 = 9,
+    I2F_S32 = 10,
+    I2F_U32 = 11,
+    F2F_F16 = 12,
+    F2F_F32 = 13,
+    FSETP_LT = 14,
+    FSETP_LE = 15,
+    FSETP_GT = 16,
+    FSETP_EQ = 17,
+    FSETP_NE = 18,
+    FSETP_GE = 19,
+    FRCP = 20,
+    FRSQ = 21,
+    FSEL = 22,
+    FABS = 23,
+    FNEG = 24,
+    F2F_BF16 = 25,
+    F2I64 = 26,
+    I2F64 = 27,
+    FCHK = 28,
+    FLO = 29,
+    FADD_F16 = 30,
+    FMUL_F16 = 31,
+};
+}  // namespace fp
+
+namespace mem {
+enum : uint8_t {
+    LDG = 0,
+    STG = 1,
+    LD = 2,
+    ST = 3,
+    LDS = 4,
+    STS = 5,
+    LDC = 6,
+    LDGSTS = 7,
+    PREFETCH = 8,
+    CCTL = 9,
+    RED = 10,
+    ATOM = 11,
+    ATOMS = 12,
+    LDG_128 = 13,
+    LDSM = 14,
+    STG_128 = 15,
+    LDL = 16,
+    STL = 17,
+    LDS64 = 18,
+    STS64 = 19,
+};
+}  // namespace mem
+
+namespace ctrl {
+enum : uint8_t {
+    BRA = 0,
+    BRA_P = 1,
+    JMP = 2,
+    EXIT = 3,
+    BAR_SYNC = 4,
+    BAR_ARRIVE = 5,
+    MEMBAR = 6,
+    TRAP = 7,
+    YIELD = 8,
+    KILL = 9,
+    BSSY = 10,
+    BSYNC = 11,
+    BREAK = 12,
+    NOP = 13,
+    JMP_IND = 14,
+    CALL = 15,
+};
+}  // namespace ctrl
+
+namespace misc {
+enum : uint8_t {
+    MOV = 0,
+    S2R = 1,
+    S2UR = 2,
+    VOTE_ALL = 3,
+    VOTE_ANY = 4,
+    VOTE_BALLOT = 5,
+    SHFL_IDX = 6,
+    SHFL_UP = 7,
+    SHFL_DOWN = 8,
+    SHFL_XOR = 9,
+    PRMT = 10,
+    R2P = 11,
+    P2R = 12,
+    CS2R = 13,
+    MOV_U = 14,
+    S2R64 = 15,
+};
+}  // namespace misc
+
+// Special register numbers (`S2R` immediate).
+enum SpecialReg : uint32_t {
+    SR_LANEID = 0,
+    SR_WARPGID = 1,
+    SR_TID_X = 2,
+    SR_TID_Y = 3,
+    SR_TID_Z = 4,
+    SR_CTAID_X = 5,
+    SR_CTAID_Y = 6,
+    SR_CTAID_Z = 7,
+    SR_NTID_X = 8,
+    SR_NTID_Y = 9,
+    SR_NTID_Z = 10,
+    SR_NCTAID_X = 11,
+    SR_NCTAID_Y = 12,
+    SR_NCTAID_Z = 13,
+    SR_CLOCK_LO = 14,
+    SR_CLOCK_HI = 15,
+    SR_GRIDID = 16,
+    SR_LANEMASK = 24,
+    SR_VMCNT = 25,
+};
+
+constexpr uint32_t OP_IMM_FORM = 0x20;
+
+struct Instr {
+    uint8_t cls = 0;
+    uint8_t op = 0;  // includes the immediate-form bit where applicable
+    bool pe = false;
+    bool pi = false;
+    uint8_t pred = 0;
+    bool rd_uni = false;
+    uint8_t rd = 0;
+    bool ra_uni = false;
+    uint8_t ra = 0;
+    bool rb_uni = false;
+    uint8_t rb = 0;
+    uint8_t rc = 0;
+    uint32_t imm18 = 0;  // raw 18-bit payload
+    uint8_t typ = 0;
+    bool sat = false;
+    bool abs_a = false;
+    bool neg_a = false;
+    bool abs_b = false;
+    bool neg_b = false;
+
+    uint64_t encode() const;
+    static Instr decode(uint64_t word);
+
+    bool imm_form() const { return (op & OP_IMM_FORM) != 0; }
+    int32_t simm18() const { return sign_extend(imm18, 18); }
+    uint8_t op_base() const { return op & 0x1F; }
+
+    static int32_t sign_extend(uint32_t value, int bits);
+    std::string disasm(uint64_t pc = 0) const;
+};
+
+// Convenience builders shared by the compiler and tests.  They set exactly the
+// documented fields and nothing else (default typ is documented per helper).
+Instr make_alu(uint8_t op, int rd, int ra, int rb, uint8_t typ = TYP_U32);
+Instr make_alu_imm(uint8_t op, int rd, int ra, int32_t imm, uint8_t typ = TYP_U32);
+Instr make_alu3(uint8_t op, int rd, int ra, int rb, int rc, uint8_t typ = TYP_U32);
+Instr make_fp(uint8_t op, int rd, int ra, int rb);
+Instr make_fp_uni(uint8_t op, int rd, int ra, int rb);
+Instr make_fp1(uint8_t op, int rd, int ra);
+Instr make_ldg(int rd, int ra, int32_t offset, uint8_t typ = TYP_U32);
+Instr make_stg(int ra, int rb, int32_t offset, uint8_t typ = TYP_U32);
+Instr make_lds(int rd, int ra, int32_t offset, uint8_t typ = TYP_U32);
+Instr make_sts(int ra, int rb, int32_t offset, uint8_t typ = TYP_U32);
+Instr make_ldc(int rd, int32_t offset, uint8_t typ = TYP_U32);
+Instr make_mov(int rd, int ra);
+Instr make_mov_imm(int rd, int32_t imm);
+Instr make_s2r(int rd, uint32_t sr);
+Instr make_branch(int delta_words);
+Instr make_branch_pred(int pred, bool invert, int delta_words);
+Instr make_exit();
+Instr make_exit(int rd);
+Instr make_bar_sync();
+Instr make_membar(uint32_t scope);
+Instr make_imad_wide(int rd, int ra, int rb, int rc);
+Instr make_fsetp(uint8_t op, int pred, int ra, int rb);
+
+// A tiny assembly emitter with labels and BRA patching, used by the SPIR-V
+// compiler.  Instructions are 8 bytes so every instruction index is a legal
+// branch target.
+class Builder {
+public:
+    int label();
+    void bind(int label_id);
+    void emit(const Instr& instr);
+
+    // Branch helpers resolve label ids at finish() time.
+    void bra(int label_id);
+    void bra_pred(int pred, bool invert, int label_id);
+
+    const std::vector<uint64_t>& words() const { return words_; }
+    // Resolves all pending label branches; returns false and sets error for
+    // out-of-range branches or unbound labels.
+    bool finish(std::string* error);
+    int num_instructions() const { return static_cast<int>(words_.size()); }
+    int label_pc(int label_id) const { return labels_.at(label_id); }
+
+private:
+    struct Patch {
+        size_t index;
+        int label_id;
+    };
+    std::vector<uint64_t> words_;
+    std::vector<int> labels_;  // -1 until bound
+    std::vector<Patch> patches_;
+};
+
+}  // namespace aisa
+}  // namespace aurora

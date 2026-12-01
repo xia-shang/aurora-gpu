@@ -1,0 +1,1153 @@
+// RefBackend: a compact AISA v1 interpreter for the Vulkan compute subset.
+//
+// Scope (documented in sw/vulkan/README.md): ALU/FP/MEM/CTRL/MISC instructions
+// emitted by the spirv2aisa subset, warp-synchronous execution, per-workgroup
+// shared memory and barriers.  It is *not* a cycle model: no caches, no
+// coalescing, no latency, no divergence (divergent branches fault exactly like
+// AISA v1 hardware).  The Python emulator (sw/aurora_asm/emu.py) remains the
+// golden model; this interpreter is the ICD's executable backend.
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <stdexcept>
+
+#include "aurora/aisa.hpp"
+#include "aurora/backend.hpp"
+
+namespace aurora {
+
+inline std::string to_hex(uint64_t v) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, "0x%llx",
+                  static_cast<unsigned long long>(v));
+    return buf;
+}
+
+inline float as_float(uint32_t bits) {
+    float f;
+    std::memcpy(&f, &bits, sizeof f);
+    return f;
+}
+inline uint32_t as_bits(float f) {
+    uint32_t b;
+    std::memcpy(&b, &f, sizeof b);
+    return b;
+}
+
+inline uint32_t apply_fp_mods(uint32_t bits, bool abs, bool neg) {
+    if (abs) bits &= 0x7FFFFFFFu;
+    if (neg) bits ^= 0x80000000u;
+    return bits;
+}
+
+int32_t sat_s32(double v) {
+    if (std::isnan(v)) return 0;
+    if (v <= static_cast<double>(std::numeric_limits<int32_t>::lowest()))
+        return std::numeric_limits<int32_t>::lowest();
+    if (v >= static_cast<double>(std::numeric_limits<int32_t>::max()))
+        return std::numeric_limits<int32_t>::max();
+    return static_cast<int32_t>(std::trunc(v));
+}
+
+uint32_t sat_u32(double v) {
+    if (std::isnan(v) || v <= 0.0) return 0;
+    if (v >= 4294967295.0) return 0xFFFFFFFFu;
+    return static_cast<uint32_t>(std::trunc(v));
+}
+
+size_t mem_width(uint8_t typ) {
+    switch (typ) {
+        case 0:
+        case 1:
+            return 1;
+        case 2:
+        case 3:
+            return 2;
+        case 4:
+        case 5:
+            return 4;
+        case 6:
+            return 8;
+        case 7:
+            return 16;
+        default:
+            return 0;
+    }
+}
+
+bool mem_signed(uint8_t typ) {
+    return typ == 1 || typ == 3 || typ == 5;
+}
+
+struct Warp {
+    uint32_t r[aisa::NUM_GPRS][aisa::NUM_LANES];
+    uint32_t ur[aisa::NUM_UNIFORM_REGS];
+    uint32_t p[aisa::NUM_PREDICATES];
+    uint32_t active = 0;
+    int pc = 0;
+    uint32_t warp_index = 0;
+    bool at_barrier = false;
+    uint32_t exit_code = 0;
+
+    Warp() { std::memset(r, 0, sizeof r); }
+};
+
+class RefBackendImpl : public AuroraBackend {
+public:
+    const char* name() const override { return "AISA RefBackend"; }
+    DispatchResult dispatch(const Kernel& kernel, Memory& memory) override;
+
+private:
+    struct Ctx {
+        const Kernel* kernel = nullptr;
+        Memory* memory = nullptr;
+        std::vector<uint8_t> smem;
+        uint32_t grid[3] = {1, 1, 1};
+        uint32_t block[3] = {1, 1, 1};
+        uint32_t total_threads = 0;
+        uint32_t workgroup = 0;
+        uint32_t num_warps = 0;
+        uint64_t instructions = 0;
+        Fault fault;
+    };
+
+    bool run_workgroup(Ctx& ctx, uint32_t wg_index);
+    bool execute(Ctx& ctx, Warp& w);
+    bool step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                  uint32_t pc);
+    bool step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                 uint32_t pc);
+    bool step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                  uint32_t pc);
+    bool step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                   uint32_t pc);
+    bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                   uint32_t pc);
+    uint32_t special_reg(const Ctx& ctx, const Warp& w, uint32_t sr,
+                         uint32_t lane) const;
+    bool fault(Ctx& ctx, const Warp& w, uint32_t pc, FaultCode code,
+               uint32_t lane, const std::string& message);
+    bool read_mem(Ctx& ctx, const Warp& w, uint32_t pc, const aisa::Instr& i,
+                  uint32_t lane, uint64_t addr, size_t width, uint32_t* out);
+    bool write_mem(Ctx& ctx, const Warp& w, uint32_t pc, const aisa::Instr& i,
+                   uint32_t lane, uint64_t addr, size_t width,
+                   const uint32_t* value);
+};
+
+// ---------------------------------------------------------------------------
+// Memory
+// ---------------------------------------------------------------------------
+
+Memory::~Memory() {
+    for (auto& b : blocks_) std::free(b.second.ptr);
+}
+
+uint64_t Memory::allocate(size_t bytes, size_t alignment, std::string* error) {
+    if (bytes == 0) {
+        if (error) *error = "zero-sized device allocation";
+        return 0;
+    }
+    size_t align = alignment < 16 ? 16 : alignment;
+    if (align & (align - 1)) {
+        if (error) *error = "alignment is not a power of two";
+        return 0;
+    }
+    void* ptr = nullptr;
+    if (posix_memalign(&ptr, align, bytes) != 0 || !ptr) {
+        if (error) *error = "out of host memory for " + std::to_string(bytes) +
+                            " device bytes";
+        return 0;
+    }
+    std::memset(ptr, 0, bytes);
+    const uint64_t base = reinterpret_cast<uint64_t>(ptr);
+    // A fresh mapping can in principle overlap a tracked range after
+    // free/realloc; tracked regions are erased on release, so only live ranges
+    // exist.  Reject accidental overlap to keep resolution unambiguous.
+    auto next = regions_.lower_bound(base);
+    if (next != regions_.end() && base + bytes > next->first) {
+        std::free(ptr);
+        if (error) *error = "device address collision";
+        return 0;
+    }
+    if (next != regions_.begin()) {
+        auto prev = std::prev(next);
+        if (prev->first + prev->second.size > base) {
+            std::free(ptr);
+            if (error) *error = "device address collision";
+            return 0;
+        }
+    }
+    regions_[base] = Region{bytes, 0};
+    blocks_[base] = Block{ptr, bytes};
+    live_bytes_ += bytes;
+    return base;
+}
+
+bool Memory::release(uint64_t base, std::string* error) {
+    auto it = blocks_.find(base);
+    if (it == blocks_.end()) {
+        if (error) *error = "release of unknown device address";
+        return false;
+    }
+    regions_.erase(base);
+    live_bytes_ -= it->second.size;
+    std::free(it->second.ptr);
+    blocks_.erase(it);
+    return true;
+}
+
+bool Memory::locate(uint64_t addr, size_t bytes, uint8_t** out,
+                    std::string* error) const {
+    if (bytes == 0 || addr + bytes < addr) {
+        if (error) *error = "invalid device access range";
+        return false;
+    }
+    auto it = regions_.upper_bound(addr);
+    if (it == regions_.begin()) {
+        if (error) *error = "unmapped device address " + to_hex(addr);
+        return false;
+    }
+    --it;
+    const uint64_t base = it->first;
+    const size_t size = it->second.size;
+    if (addr - base > size || bytes > size - (addr - base)) {
+        if (error)
+            *error = "device access " + to_hex(addr) + "+" +
+                     std::to_string(bytes) + " outside allocation [" +
+                     to_hex(base) + ", +" + std::to_string(size) + ")";
+        return false;
+    }
+    *out = static_cast<uint8_t*>(blocks_.at(base).ptr) + (addr - base);
+    return true;
+}
+
+bool Memory::contains(uint64_t addr, size_t bytes) const {
+    uint8_t* p = nullptr;
+    std::string err;
+    return locate(addr, bytes, &p, &err);
+}
+
+bool Memory::read(uint64_t addr, void* dst, size_t bytes, std::string* error) {
+    uint8_t* p = nullptr;
+    if (!locate(addr, bytes, &p, error)) return false;
+    std::memcpy(dst, p, bytes);
+    return true;
+}
+
+bool Memory::write(uint64_t addr, const void* src, size_t bytes,
+                   std::string* error) {
+    uint8_t* p = nullptr;
+    if (!locate(addr, bytes, &p, error)) return false;
+    std::memcpy(p, src, bytes);
+    return true;
+}
+
+void* Memory::host_pointer(uint64_t addr, size_t bytes, std::string* error) {
+    uint8_t* p = nullptr;
+    if (!locate(addr, bytes, &p, error)) return nullptr;
+    return p;
+}
+
+size_t Memory::allocation_size(uint64_t base) const {
+    auto it = regions_.find(base);
+    return it == regions_.end() ? 0 : it->second.size;
+}
+
+// ---------------------------------------------------------------------------
+// Dispatch plumbing
+// ---------------------------------------------------------------------------
+
+DispatchResult DispatchResult::success(uint64_t instructions,
+                                       uint32_t workgroups) {
+    DispatchResult r;
+    r.ok = true;
+    r.instructions = instructions;
+    r.workgroups = workgroups;
+    return r;
+}
+
+DispatchResult DispatchResult::failure(const Fault& f) {
+    DispatchResult r;
+    r.ok = false;
+    r.fault = f;
+    return r;
+}
+
+const char* fault_name(FaultCode code) {
+    switch (code) {
+        case FaultCode::None:
+            return "NONE";
+        case FaultCode::IllegalInstruction:
+            return "ILLEGAL_INSTRUCTION";
+        case FaultCode::MisalignedAccess:
+            return "MISALIGNED_ACCESS";
+        case FaultCode::PageFault:
+            return "PAGE_FAULT";
+        case FaultCode::DivergentBranch:
+            return "DIVERGENT_BRANCH";
+        case FaultCode::BarrierDeadlock:
+            return "BARRIER_DEADLOCK";
+        case FaultCode::Trap:
+            return "TRAP";
+        case FaultCode::WatchdogTimeout:
+            return "WATCHDOG_TIMEOUT";
+    }
+    return "UNKNOWN";
+}
+
+bool RefBackendImpl::fault(Ctx& ctx, const Warp& w, uint32_t pc,
+                           FaultCode code, uint32_t lane,
+                           const std::string& message) {
+    if (ctx.fault.code != FaultCode::None) return false;
+    ctx.fault.code = code;
+    ctx.fault.pc = pc;
+    ctx.fault.workgroup = ctx.workgroup;
+    ctx.fault.warp = w.warp_index;
+    ctx.fault.lane = lane;
+    ctx.fault.instruction = pc / 8;
+    ctx.fault.message = message;
+    return false;
+}
+
+uint32_t RefBackendImpl::special_reg(const Ctx& ctx, const Warp& w,
+                                     uint32_t sr, uint32_t lane) const {
+    const uint32_t tid = w.warp_index * 32 + lane;
+    const uint32_t bx = ctx.block[0] ? ctx.block[0] : 1;
+    const uint32_t by = ctx.block[1] ? ctx.block[1] : 1;
+    switch (sr) {
+        case aisa::SR_LANEID:
+            return lane;
+        case aisa::SR_WARPGID:
+            return w.warp_index;
+        case aisa::SR_TID_X:
+            return tid % bx;
+        case aisa::SR_TID_Y:
+            return (tid / bx) % by;
+        case aisa::SR_TID_Z:
+            return tid / (bx * by);
+        case aisa::SR_CTAID_X:
+            return ctx.workgroup % ctx.grid[0];
+        case aisa::SR_CTAID_Y:
+            return (ctx.workgroup / ctx.grid[0]) % ctx.grid[1];
+        case aisa::SR_CTAID_Z:
+            return ctx.workgroup / (ctx.grid[0] * ctx.grid[1]);
+        case aisa::SR_NTID_X:
+            return ctx.block[0];
+        case aisa::SR_NTID_Y:
+            return ctx.block[1];
+        case aisa::SR_NTID_Z:
+            return ctx.block[2];
+        case aisa::SR_NCTAID_X:
+            return ctx.grid[0];
+        case aisa::SR_NCTAID_Y:
+            return ctx.grid[1];
+        case aisa::SR_NCTAID_Z:
+            return ctx.grid[2];
+        case aisa::SR_GRIDID:
+            return ctx.workgroup;
+        case aisa::SR_CLOCK_LO:
+            return static_cast<uint32_t>(ctx.instructions);
+        case aisa::SR_CLOCK_HI:
+            return static_cast<uint32_t>(ctx.instructions >> 32);
+        case aisa::SR_LANEMASK:
+            return w.active;
+        case aisa::SR_VMCNT:
+            return static_cast<uint32_t>(ctx.instructions);
+        default:
+            return 0;  // unset special registers read 0 (documented)
+    }
+}
+
+bool RefBackendImpl::read_mem(Ctx& ctx, const Warp& w, uint32_t pc,
+                              const aisa::Instr& i, uint32_t lane,
+                              uint64_t addr, size_t width, uint32_t* out) {
+    if (width != 0 && addr % width != 0) {
+        return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                     "misaligned load at " + to_hex(addr) + " width " +
+                         std::to_string(width));
+    }
+    uint8_t buf[16] = {0};
+    std::string err;
+    if (!ctx.memory->read(addr, buf, width, &err)) {
+        return fault(ctx, w, pc, FaultCode::PageFault, lane, err);
+    }
+    if (width == 1) {
+        out[0] = mem_signed(i.typ)
+                     ? static_cast<uint32_t>(static_cast<int32_t>(
+                           static_cast<int8_t>(buf[0])))
+                     : buf[0];
+    } else if (width == 2) {
+        uint16_t v = 0;
+        std::memcpy(&v, buf, 2);
+        out[0] = mem_signed(i.typ)
+                     ? static_cast<uint32_t>(
+                           static_cast<int32_t>(static_cast<int16_t>(v)))
+                     : v;
+    } else if (width == 4) {
+        uint32_t v = 0;
+        std::memcpy(&v, buf, 4);
+        out[0] = v;
+    } else if (width == 8) {
+        std::memcpy(out, buf, 8);
+    } else {
+        std::memcpy(out, buf, 16);
+    }
+    return true;
+}
+
+bool RefBackendImpl::write_mem(Ctx& ctx, const Warp& w, uint32_t pc,
+                               const aisa::Instr& i, uint32_t lane,
+                               uint64_t addr, size_t width,
+                               const uint32_t* value) {
+    if (width != 0 && addr % width != 0) {
+        return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                     "misaligned store at " + to_hex(addr) + " width " +
+                         std::to_string(width));
+    }
+    uint8_t buf[16] = {0};
+    const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+    for (size_t n = 0; n < nwords; ++n) std::memcpy(buf + 4 * n, &value[n], 4);
+    std::string err;
+    if (!ctx.memory->write(addr, buf, width, &err)) {
+        return fault(ctx, w, pc, FaultCode::PageFault, lane, err);
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Workgroup execution
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::run_workgroup(Ctx& ctx, uint32_t wg_index) {
+    ctx.workgroup = wg_index;
+    ctx.num_warps = (ctx.total_threads + 31) / 32;
+    ctx.smem.assign(ctx.kernel->smem_bytes ? ctx.kernel->smem_bytes : 32768, 0);
+
+    std::vector<Warp> warps(ctx.num_warps);
+    uint32_t live = 0;
+    for (uint32_t wi = 0; wi < ctx.num_warps; ++wi) {
+        Warp& w = warps[wi];
+        w.warp_index = wi;
+        w.pc = static_cast<int>(ctx.kernel->entry_pc / 8);
+        for (uint32_t p = 0; p < aisa::NUM_PREDICATES; ++p)
+            w.p[p] = 0xFFFFFFFFu;  // all predicates start true
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            const uint32_t tid = wi * 32 + lane;
+            if (tid < ctx.total_threads) w.active |= (1u << lane);
+        }
+        if (w.active) ++live;
+    }
+
+    uint32_t barrier_arrived = 0;
+    uint32_t rr = 0;
+    const size_t code_size = ctx.kernel->code.size();
+
+    while (live > 0) {
+        if (live > 0 && barrier_arrived == live) {
+            for (auto& w : warps)
+                if (w.active) w.at_barrier = false;
+            barrier_arrived = 0;
+        }
+        bool progressed = false;
+        for (uint32_t n = 0; n < ctx.num_warps; ++n) {
+            const uint32_t wi = (rr + n) % ctx.num_warps;
+            Warp& w = warps[wi];
+            if (w.active == 0 || w.at_barrier) continue;
+            if (w.pc < 0 || static_cast<size_t>(w.pc) >= code_size) {
+                return fault(ctx, w, static_cast<uint32_t>(w.pc * 8),
+                             FaultCode::IllegalInstruction, 0,
+                             "PC out of range");
+            }
+            const uint32_t pc = static_cast<uint32_t>(w.pc * 8);
+            ++ctx.instructions;
+            if (ctx.instructions > ctx.kernel->max_instructions)
+                return fault(ctx, w, pc, FaultCode::WatchdogTimeout, 0,
+                             "instruction budget exceeded");
+            if (!execute(ctx, w)) return false;
+            progressed = true;
+            rr = (wi + 1) % ctx.num_warps;
+            if (w.active == 0) {
+                --live;
+                if (w.at_barrier) {
+                    w.at_barrier = false;
+                    --barrier_arrived;
+                }
+            } else if (w.at_barrier) {
+                ++barrier_arrived;
+            }
+            break;
+        }
+        if (!progressed) {
+            if (live == 0) break;
+            if (barrier_arrived == live) continue;  // released at loop top
+            return fault(ctx, warps[0], 0, FaultCode::BarrierDeadlock, 0,
+                         "workgroup deadlocked: no warp can make progress");
+        }
+    }
+    return true;
+}
+
+bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
+    const uint32_t index = static_cast<uint32_t>(w.pc);
+    const uint32_t pc = index * 8;
+    const aisa::Instr instr = aisa::Instr::decode(ctx.kernel->code[index]);
+    uint32_t mask = w.active;
+    if (instr.pe) {
+        const uint32_t pm = w.p[instr.pred] ^ (instr.pi ? 0xFFFFFFFFu : 0u);
+        mask &= pm;
+    }
+    w.pc += 1;
+
+    switch (instr.cls) {
+        case aisa::CLS_ALU:
+            return step_alu(ctx, w, instr, mask, pc);
+        case aisa::CLS_FP:
+            return step_fp(ctx, w, instr, mask, pc);
+        case aisa::CLS_MEM:
+            return step_mem(ctx, w, instr, mask, pc);
+        case aisa::CLS_CTRL:
+            return step_ctrl(ctx, w, instr, mask, pc);
+        case aisa::CLS_MISC:
+            return step_misc(ctx, w, instr, mask, pc);
+        default:
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "unsupported instruction class " +
+                             std::to_string(instr.cls) + ": " +
+                             instr.disasm(pc));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ALU
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_alu(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                              uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    const bool imm = i.imm_form();
+    const bool uns = (i.typ & 1) != 0;
+    auto src_b = [&](uint32_t lane) -> uint32_t {
+        return imm ? static_cast<uint32_t>(i.simm18()) : w.r[i.rb][lane];
+    };
+    auto src_a = [&](uint32_t lane) -> uint32_t { return w.r[i.ra][lane]; };
+
+    if (op >= aisa::alu::SETP_EQ && op <= aisa::alu::SETP_GE) {
+        uint32_t result = 0;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(w.active & (1u << lane))) continue;
+            const uint32_t a = src_a(lane), b = src_b(lane);
+            bool c = false;
+            switch (op) {
+                case aisa::alu::SETP_EQ:
+                    c = a == b;
+                    break;
+                case aisa::alu::SETP_NE:
+                    c = a != b;
+                    break;
+                case aisa::alu::SETP_LT:
+                    c = uns ? (a < b)
+                            : (static_cast<int32_t>(a) <
+                               static_cast<int32_t>(b));
+                    break;
+                case aisa::alu::SETP_LE:
+                    c = uns ? (a <= b)
+                            : (static_cast<int32_t>(a) <=
+                               static_cast<int32_t>(b));
+                    break;
+                case aisa::alu::SETP_GT:
+                    c = uns ? (a > b)
+                            : (static_cast<int32_t>(a) >
+                               static_cast<int32_t>(b));
+                    break;
+                case aisa::alu::SETP_GE:
+                    c = uns ? (a >= b)
+                            : (static_cast<int32_t>(a) >=
+                               static_cast<int32_t>(b));
+                    break;
+            }
+            if (c) result |= (1u << lane);
+        }
+        const uint32_t keep = w.p[i.rd] & ~w.active;
+        w.p[i.rd] = keep | (result & w.active);
+        return true;
+    }
+
+    if (op == aisa::alu::IMAD_WIDE) {
+        if ((i.rd & 1) || (i.rc & 1))
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "IMAD.WIDE requires even register pairs");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const int64_t a = static_cast<int32_t>(src_a(lane));
+            const int64_t b = static_cast<int32_t>(src_b(lane));
+            const uint64_t c =
+                (static_cast<uint64_t>(w.r[i.rc + 1][lane]) << 32) |
+                w.r[i.rc][lane];
+            const uint64_t res = static_cast<uint64_t>(a * b) + c;
+            w.r[i.rd][lane] = static_cast<uint32_t>(res);
+            w.r[i.rd + 1][lane] = static_cast<uint32_t>(res >> 32);
+        }
+        return true;
+    }
+
+    if (op == aisa::alu::IADD64 || op == aisa::alu::ISUB64) {
+        if ((i.rd & 1) || (i.ra & 1) || (i.rb & 1))
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "64-bit ALU requires even register pairs");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t a =
+                (static_cast<uint64_t>(w.r[i.ra + 1][lane]) << 32) |
+                w.r[i.ra][lane];
+            const uint64_t b =
+                (static_cast<uint64_t>(w.r[i.rb + 1][lane]) << 32) |
+                w.r[i.rb][lane];
+            const uint64_t res = op == aisa::alu::IADD64 ? a + b : a - b;
+            w.r[i.rd][lane] = static_cast<uint32_t>(res);
+            w.r[i.rd + 1][lane] = static_cast<uint32_t>(res >> 32);
+        }
+        return true;
+    }
+
+    if (op == aisa::alu::SETP_EQ64) {
+        if ((i.ra & 1) || (i.rb & 1))
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "SETP.EQ64 requires even register pairs");
+        uint32_t result = 0;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(w.active & (1u << lane))) continue;
+            const bool eq = w.r[i.ra][lane] == w.r[i.rb][lane] &&
+                            w.r[i.ra + 1][lane] == w.r[i.rb + 1][lane];
+            if (eq) result |= (1u << lane);
+        }
+        w.p[i.rd] = (w.p[i.rd] & ~w.active) | (result & w.active);
+        return true;
+    }
+
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(mask & (1u << lane))) continue;
+        const uint32_t a = src_a(lane), b = src_b(lane);
+        uint32_t res = 0;
+        switch (op) {
+            case aisa::alu::IADD:
+                res = a + b;
+                break;
+            case aisa::alu::ISUB:
+                res = a - b;
+                break;
+            case aisa::alu::IMUL:
+                res = a * b;
+                break;
+            case aisa::alu::IMAD:
+                res = a * b + w.r[i.rc][lane];
+                break;
+            case aisa::alu::AND:
+                res = a & b;
+                break;
+            case aisa::alu::OR:
+                res = a | b;
+                break;
+            case aisa::alu::XOR:
+                res = a ^ b;
+                break;
+            case aisa::alu::SHL:
+                res = a << (b & 31);
+                break;
+            case aisa::alu::SHR:
+                res = a >> (b & 31);
+                break;
+            case aisa::alu::SAR:
+                res = static_cast<uint32_t>(static_cast<int32_t>(a) >>
+                                            (b & 31));
+                break;
+            case aisa::alu::MIN:
+                res = uns ? std::min(a, b)
+                          : static_cast<uint32_t>(
+                                std::min(static_cast<int32_t>(a),
+                                         static_cast<int32_t>(b)));
+                break;
+            case aisa::alu::MAX:
+                res = uns ? std::max(a, b)
+                          : static_cast<uint32_t>(
+                                std::max(static_cast<int32_t>(a),
+                                         static_cast<int32_t>(b)));
+                break;
+            case aisa::alu::IABS: {
+                const int32_t v = static_cast<int32_t>(a);
+                res = v == std::numeric_limits<int32_t>::lowest()
+                          ? static_cast<uint32_t>(v)
+                          : static_cast<uint32_t>(v < 0 ? -v : v);
+                break;
+            }
+            case aisa::alu::POPC:
+                res = static_cast<uint32_t>(__builtin_popcount(a));
+                break;
+            case aisa::alu::CLZ:
+                res = a == 0 ? 32u
+                             : static_cast<uint32_t>(__builtin_clz(a));
+                break;
+            case aisa::alu::BREV: {
+                res = 0;
+                for (int bbit = 0; bbit < 32; ++bbit)
+                    if (a & (1u << bbit)) res |= 1u << (31 - bbit);
+                break;
+            }
+            case aisa::alu::NOT:
+                res = ~a;
+                break;
+            case aisa::alu::BMSK:
+                res = (a & 31) == 0 ? 0 : ((1u << (a & 31)) - 1);
+                break;
+            case aisa::alu::NOP:
+                return true;
+            default:
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                             "unsupported ALU opcode " + std::to_string(op) +
+                                 ": " + i.disasm(pc));
+        }
+        w.r[i.rd][lane] = res;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// FP
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                             uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    const bool predicate_writer =
+        op >= aisa::fp::FSETP_LT && op <= aisa::fp::FSETP_GE;
+    const bool sel = op == aisa::fp::FSEL;
+
+    auto a_bits = [&](uint32_t lane) {
+        return apply_fp_mods(w.r[i.ra][lane], i.abs_a, i.neg_a);
+    };
+    auto b_bits = [&](uint32_t lane) {
+        return apply_fp_mods(w.r[i.rb][lane], i.abs_b, i.neg_b);
+    };
+
+    if (predicate_writer) {
+        uint32_t result = 0;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(w.active & (1u << lane))) continue;
+            const float a = as_float(a_bits(lane));
+            const float b = as_float(b_bits(lane));
+            bool c = false;
+            switch (op) {
+                case aisa::fp::FSETP_LT:
+                    c = a < b;
+                    break;
+                case aisa::fp::FSETP_LE:
+                    c = a <= b;
+                    break;
+                case aisa::fp::FSETP_GT:
+                    c = a > b;
+                    break;
+                case aisa::fp::FSETP_EQ:
+                    c = a == b;
+                    break;
+                case aisa::fp::FSETP_NE:
+                    c = !(a == b);
+                    break;
+                case aisa::fp::FSETP_GE:
+                    c = a >= b;
+                    break;
+            }
+            if (c) result |= (1u << lane);
+        }
+        w.p[i.rd] = (w.p[i.rd] & ~w.active) | (result & w.active);
+        return true;
+    }
+
+    if (sel) {
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const bool take_a = ((w.p[i.pred] >> lane) & 1) != 0;
+            w.r[i.rd][lane] = take_a ? w.r[i.ra][lane] : w.r[i.rb][lane];
+        }
+        return true;
+    }
+
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(mask & (1u << lane))) continue;
+        const float a = as_float(a_bits(lane));
+        const float b = as_float(b_bits(lane));
+        uint32_t res = 0;
+        switch (op) {
+            case aisa::fp::FADD:
+                res = as_bits(a + b);
+                break;
+            case aisa::fp::FSUB:
+                res = as_bits(a - b);
+                break;
+            case aisa::fp::FMUL:
+                res = as_bits(a * b);
+                break;
+            case aisa::fp::FFMA:
+                res = as_bits(std::fma(a, b, as_float(w.r[i.rc][lane])));
+                break;
+            case aisa::fp::FMIN:
+                if (std::isnan(a))
+                    res = as_bits(b);
+                else if (std::isnan(b))
+                    res = as_bits(a);
+                else if (a == b)
+                    res = as_bits(std::signbit(a) ? a : b);
+                else
+                    res = as_bits(std::min(a, b));
+                break;
+            case aisa::fp::FMAX:
+                if (std::isnan(a))
+                    res = as_bits(b);
+                else if (std::isnan(b))
+                    res = as_bits(a);
+                else if (a == b)
+                    res = as_bits(std::signbit(a) ? b : a);
+                else
+                    res = as_bits(std::max(a, b));
+                break;
+            case aisa::fp::FDIV:
+                res = as_bits(a / b);
+                break;
+            case aisa::fp::FSQRT:
+                res = as_bits(std::sqrt(a));
+                break;
+            case aisa::fp::FRCP:
+                res = as_bits(1.0f / a);
+                break;
+            case aisa::fp::FRSQ:
+                res = as_bits(1.0f / std::sqrt(a));
+                break;
+            case aisa::fp::FABS:
+                res = as_bits(a) & 0x7FFFFFFFu;
+                break;
+            case aisa::fp::FNEG:
+                res = as_bits(a) ^ 0x80000000u;
+                break;
+            case aisa::fp::F2I_S32:
+                res = static_cast<uint32_t>(sat_s32(a));
+                break;
+            case aisa::fp::F2I_U32:
+                res = sat_u32(a);
+                break;
+            case aisa::fp::I2F_S32:
+                res = as_bits(static_cast<float>(
+                    static_cast<int32_t>(w.r[i.ra][lane])));
+                break;
+            case aisa::fp::I2F_U32:
+                res = as_bits(static_cast<float>(w.r[i.ra][lane]));
+                break;
+            default:
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                             "unsupported FP opcode " + std::to_string(op) +
+                                 ": " + i.disasm(pc));
+        }
+        w.r[i.rd][lane] = res;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// MEM
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                              uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    const size_t width = mem_width(i.typ);
+    if (width == 0)
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "bad memory width: " + i.disasm(pc));
+
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(mask & (1u << lane))) continue;
+        switch (op) {
+            case aisa::mem::LDG:
+            case aisa::mem::LD: {
+                if ((i.ra & 1) != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "global address pair must be even");
+                const uint64_t base =
+                    (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane]) << 32) |
+                    w.r[i.ra][lane];
+                const uint64_t addr = base + static_cast<uint64_t>(i.simm18());
+                uint32_t value[4] = {0, 0, 0, 0};
+                if (!read_mem(ctx, w, pc, i, lane, addr, width, value))
+                    return false;
+                const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                for (size_t n = 0; n < nwords; ++n)
+                    w.r[(i.rd + n) & 31][lane] = value[n];
+                break;
+            }
+            case aisa::mem::STG:
+            case aisa::mem::ST: {
+                if ((i.ra & 1) != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane, "global address pair must be even");
+                const uint64_t base =
+                    (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane]) << 32) |
+                    w.r[i.ra][lane];
+                const uint64_t addr = base + static_cast<uint64_t>(i.simm18());
+                uint32_t value[4] = {0, 0, 0, 0};
+                const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                for (size_t n = 0; n < nwords; ++n)
+                    value[n] = w.r[(i.rb + n) & 31][lane];
+                if (!write_mem(ctx, w, pc, i, lane, addr, width, value))
+                    return false;
+                break;
+            }
+            case aisa::mem::LDS: {
+                const uint64_t addr = static_cast<uint64_t>(w.r[i.ra][lane]) +
+                                      static_cast<uint64_t>(i.simm18());
+                if (addr + width > ctx.smem.size())
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "shared load out of range");
+                if (addr % width != 0)
+                    return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                                 "misaligned shared load");
+                uint32_t value[4] = {0, 0, 0, 0};
+                std::memcpy(value, ctx.smem.data() + addr, width);
+                const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                for (size_t n = 0; n < nwords; ++n)
+                    w.r[(i.rd + n) & 31][lane] = value[n];
+                break;
+            }
+            case aisa::mem::STS: {
+                const uint64_t addr = static_cast<uint64_t>(w.r[i.ra][lane]) +
+                                      static_cast<uint64_t>(i.simm18());
+                if (addr + width > ctx.smem.size())
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "shared store out of range");
+                if (addr % width != 0)
+                    return fault(ctx, w, pc, FaultCode::MisalignedAccess, lane,
+                                 "misaligned shared store");
+                uint32_t value[4] = {0, 0, 0, 0};
+                const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                for (size_t n = 0; n < nwords; ++n)
+                    value[n] = w.r[(i.rb + n) & 31][lane];
+                std::memcpy(ctx.smem.data() + addr, value, width);
+                break;
+            }
+            case aisa::mem::LDC: {
+                const int64_t off = i.simm18();
+                if (off < 0 || static_cast<uint64_t>(off) + width >
+                                   ctx.kernel->constants.size())
+                    return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                 "constant bank load out of range at " +
+                                     std::to_string(off));
+                uint32_t value[4] = {0, 0, 0, 0};
+                std::memcpy(value, ctx.kernel->constants.data() + off, width);
+                const size_t nwords = width <= 4 ? 1 : (width == 8 ? 2 : 4);
+                for (size_t n = 0; n < nwords; ++n)
+                    w.r[(i.rd + n) & 31][lane] = value[n];
+                break;
+            }
+            default:
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                             "unsupported MEM opcode " + std::to_string(op) +
+                                 ": " + i.disasm(pc));
+        }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// CTRL
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                               uint32_t mask, uint32_t pc) {
+    (void)mask;
+    const uint8_t op = i.op_base();
+    switch (op) {
+        case aisa::ctrl::BRA: {
+            const int32_t target = w.pc + i.simm18();
+            if (target < 0 ||
+                static_cast<size_t>(target) >= ctx.kernel->code.size())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "branch target out of range");
+            w.pc = target;
+            return true;
+        }
+        case aisa::ctrl::BRA_P: {
+            const uint32_t take =
+                (w.p[i.pred] ^ (i.pi ? 0xFFFFFFFFu : 0u)) & w.active;
+            if (take == w.active) {
+                const int32_t target = w.pc + i.simm18();
+                if (target < 0 ||
+                    static_cast<size_t>(target) >= ctx.kernel->code.size())
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "branch target out of range");
+                w.pc = target;
+                return true;
+            }
+            if (take == 0) return true;  // fall through
+            uint32_t lane = 0;
+            for (; lane < 32; ++lane)
+                if (w.active & (1u << lane)) break;
+            return fault(ctx, w, pc, FaultCode::DivergentBranch, lane,
+                         "warp-divergent conditional branch (AISA v1 requires "
+                         "uniform control flow); restructure the shader or "
+                         "avoid per-thread early exits");
+        }
+        case aisa::ctrl::EXIT: {
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(w.active & (1u << lane))) continue;
+                const uint32_t code = i.rd ? w.r[i.rd][lane] : 0;
+                if (w.exit_code == 0) w.exit_code = code;
+            }
+            w.active = 0;
+            return true;
+        }
+        case aisa::ctrl::BAR_SYNC:
+            w.at_barrier = true;
+            return true;
+        case aisa::ctrl::BAR_ARRIVE:
+            return true;
+        case aisa::ctrl::MEMBAR:
+            return true;  // single-threaded interpreter: always consistent
+        case aisa::ctrl::NOP:
+        case aisa::ctrl::YIELD:
+            return true;
+        case aisa::ctrl::TRAP:
+            return fault(ctx, w, pc, FaultCode::Trap, 0, "TRAP instruction");
+        default:
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "unsupported CTRL opcode " + std::to_string(op) +
+                             ": " + i.disasm(pc));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// MISC
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                               uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    switch (op) {
+        case aisa::misc::MOV: {
+            if (i.imm_form()) {
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    if (!(mask & (1u << lane))) continue;
+                    w.r[i.rd][lane] = static_cast<uint32_t>(i.simm18());
+                }
+            } else {
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    if (!(mask & (1u << lane))) continue;
+                    w.r[i.rd][lane] =
+                        i.ra_uni ? w.ur[i.ra] : w.r[i.ra][lane];
+                }
+            }
+            return true;
+        }
+        case aisa::misc::MOV_U:
+            w.ur[i.rd] = i.imm_form() ? static_cast<uint32_t>(i.simm18())
+                                      : w.ur[i.ra];
+            return true;
+        case aisa::misc::S2UR:
+            w.ur[i.rd] = special_reg(ctx, w, i.imm18, 0);
+            return true;
+        case aisa::misc::S2R:
+        case aisa::misc::S2R64: {
+            const uint32_t sr = i.imm18;
+            if (op == aisa::misc::S2R64) {
+                if ((i.rd & 1) != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                                 "S2R.64 destination must be an even pair");
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    if (!(mask & (1u << lane))) continue;
+                    const uint64_t v = sr == aisa::SR_CLOCK_LO
+                                           ? ctx.instructions
+                                           : special_reg(ctx, w, sr, lane);
+                    w.r[i.rd][lane] = static_cast<uint32_t>(v);
+                    w.r[i.rd + 1][lane] = static_cast<uint32_t>(v >> 32);
+                }
+                return true;
+            }
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                w.r[i.rd][lane] = special_reg(ctx, w, sr, lane);
+            }
+            return true;
+        }
+        default:
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                         "unsupported MISC opcode " + std::to_string(op) +
+                             ": " + i.disasm(pc));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
+    if (kernel.code.empty()) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "kernel has no code";
+        return DispatchResult::failure(f);
+    }
+    if (kernel.entry_pc % 8 != 0) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "kernel entry_pc is not 8-byte aligned";
+        return DispatchResult::failure(f);
+    }
+    if (kernel.constants.empty()) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "kernel constant bank is empty";
+        return DispatchResult::failure(f);
+    }
+    Kernel k = kernel;
+    if (k.num_gprs == 0 || k.num_gprs > aisa::NUM_GPRS)
+        k.num_gprs = aisa::NUM_GPRS;
+    if (k.smem_bytes > 32u * 1024u) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message = "shared memory request exceeds the 32 KiB AISA v1 limit";
+        return DispatchResult::failure(f);
+    }
+
+    Ctx ctx;
+    ctx.kernel = &k;
+    ctx.memory = &memory;
+    for (int n = 0; n < 3; ++n) {
+        ctx.grid[n] = k.launch.grid[n] ? k.launch.grid[n] : 1;
+        ctx.block[n] = k.launch.block[n] ? k.launch.block[n] : 1;
+    }
+    const uint64_t total =
+        static_cast<uint64_t>(ctx.block[0]) * ctx.block[1] * ctx.block[2];
+    if (total == 0 || total > 128) {
+        Fault f;
+        f.code = FaultCode::IllegalInstruction;
+        f.message =
+            "workgroup size " + std::to_string(total) +
+            " outside the AISA v1 range 1..128";
+        return DispatchResult::failure(f);
+    }
+    ctx.total_threads = static_cast<uint32_t>(total);
+
+    const uint64_t workgroups =
+        static_cast<uint64_t>(ctx.grid[0]) * ctx.grid[1] * ctx.grid[2];
+    for (uint64_t wg = 0; wg < workgroups; ++wg) {
+        if (!run_workgroup(ctx, static_cast<uint32_t>(wg)))
+            return DispatchResult::failure(ctx.fault);
+    }
+    if (!ctx.fault.ok()) return DispatchResult::failure(ctx.fault);
+    return DispatchResult::success(ctx.instructions,
+                                   static_cast<uint32_t>(workgroups));
+}
+
+std::unique_ptr<AuroraBackend> make_ref_backend() {
+    return std::unique_ptr<AuroraBackend>(new RefBackendImpl());
+}
+
+}  // namespace aurora
