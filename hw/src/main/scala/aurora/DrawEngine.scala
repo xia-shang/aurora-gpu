@@ -1,0 +1,237 @@
+package aurora
+
+import chisel3._
+import chisel3.util._
+
+/** Kind of work handed to the [[DrawEngine]].
+  *
+  * `Dispatch` is a plain compute grid; `Draw` is the VS -> raster -> FS
+  * sequence described in `docs/cp-abi.md`.
+  */
+object DrawKind {
+  val Dispatch = 0.U(1.W)
+  val Draw = 1.U(1.W)
+}
+
+/** A fully decomposed launch request produced by the command processor.
+  *
+  * The byte-level descriptor layout lives in `docs/cp-abi.md`; this bundle is
+  * the internal, already-validated form. For a `Dispatch` only the first six
+  * fields and `wgCount` are meaningful. For a `Draw` the code/const/grid/block
+  * fields describe the vertex stage and the remaining fields describe the
+  * rasterizer and the fragment stage.
+  */
+class DrawRequest(c: AuroraConfig) extends Bundle {
+  val kind = UInt(1.W)
+  val codeAddr = UInt(32.W)
+  val constAddr = UInt(c.addrBits.W)
+  val entryPc = UInt(32.W)
+  val gridDim = UInt(16.W)
+  val blockDim = UInt(10.W)
+  val wgCount = UInt(32.W)
+
+  val vertexBase = UInt(c.addrBits.W)
+  val triCount = UInt(32.W)
+  val fragBase = UInt(c.addrBits.W)
+  val countAddr = UInt(c.addrBits.W)
+  val widthIn = UInt(16.W)
+  val heightIn = UInt(16.W)
+
+  val fsCodeAddr = UInt(32.W)
+  val fsConstAddr = UInt(c.addrBits.W)
+  val fsEntryPc = UInt(32.W)
+  val flags = UInt(32.W)
+}
+
+/** Rasterizer control port from the controller's point of view.
+  *
+  * The field set mirrors `RasterizerIO`: outputs drive the rasterizer, inputs
+  * report its status. It deliberately does not contain the rasterizer's memory
+  * port, which remains a separate top-level master.
+  */
+class RasterCtl(c: AuroraConfig) extends Bundle {
+  val start = Output(Bool())
+  val vertexBase = Output(UInt(c.addrBits.W))
+  val triCount = Output(UInt(32.W))
+  val fragBase = Output(UInt(c.addrBits.W))
+  val countAddr = Output(UInt(c.addrBits.W))
+  val widthIn = Output(UInt(16.W))
+  val heightIn = Output(UInt(16.W))
+
+  val busy = Input(Bool())
+  val done = Input(Bool())
+  val fragCount = Input(UInt(32.W))
+  val fault = Input(UInt(8.W))
+}
+
+/** Sequences the fixed-function graphics stages for one DRAW command.
+  *
+  * The engine is a deterministic state machine:
+  *
+  *  - `Dispatch`: launch `wgCount` workgroups one at a time, waiting for each
+  *    `WgDone`.
+  *  - `Draw`: launch the VS grid, wait, start the rasterizer, wait, then
+  *    launch `ceil(fragCount / 32)` fragment-shader workgroups (32 threads per
+  *    workgroup), waiting for each. Fence/IRQ bookkeeping is done by the
+  *    command processor after `done`.
+  *
+  * Exactly one workgroup is in flight at a time, and the engine holds the
+  * launch channel until it is accepted. The command processor owns the overall
+  * watchdog; `abort` drops the engine back to idle when that watchdog (or a
+  * descriptor fault) stops the command stream.
+  */
+class DrawEngine(c: AuroraConfig) extends Module {
+  require(c.addrBits >= 32 && c.addrBits < 64, "address width must fit a 32-bit code address")
+
+  val io = IO(new Bundle {
+    val req = Flipped(Decoupled(new DrawRequest(c)))
+    val abort = Input(Bool())
+    val busy = Output(Bool())
+    val done = Output(Bool())
+    val fault = Output(Bool())
+    val faultCode = Output(UInt(8.W))
+    val fragCount = Output(UInt(32.W))
+
+    val launch = Decoupled(new KernelLaunch(c))
+    val wgDone = Flipped(Decoupled(new WgDone))
+    val raster = new RasterCtl(c)
+  })
+
+  val sIdle :: sLaunch :: sWait :: sRasterStart :: sRasterWait :: Nil = Enum(5)
+  val pDispatch :: pVs :: pFs :: Nil = Enum(3)
+
+  val state = RegInit(sIdle)
+  val reqReg = Reg(new DrawRequest(c))
+  val phase = RegInit(pDispatch)
+  val launchIdx = RegInit(0.U(32.W))
+  val launchCount = RegInit(0.U(32.W))
+  val fsCount = RegInit(0.U(32.W))
+  val fragCountReg = RegInit(0.U(32.W))
+  val faultReg = RegInit(false.B)
+  val faultCodeReg = RegInit(0.U(8.W))
+  val doneReg = RegInit(false.B)
+
+  io.busy := state =/= sIdle
+  io.done := doneReg
+  io.fault := faultReg
+  io.faultCode := faultCodeReg
+  io.fragCount := fragCountReg
+
+  io.req.ready := state === sIdle && !io.abort
+
+  // ------------------------------------------------------------- launch port
+  io.launch.valid := state === sLaunch
+  io.launch.bits.codeAddr := Mux(phase === pFs, reqReg.fsCodeAddr, reqReg.codeAddr)
+  io.launch.bits.constAddr := Mux(phase === pFs, reqReg.fsConstAddr, reqReg.constAddr)
+  io.launch.bits.wgId := launchIdx
+  io.launch.bits.gridDim := Mux(phase === pFs, fsCount(15, 0), reqReg.gridDim)
+  io.launch.bits.blockDim := Mux(phase === pFs, 32.U(10.W), reqReg.blockDim)
+  io.launch.bits.entryPc := Mux(phase === pFs, reqReg.fsEntryPc, reqReg.entryPc)
+
+  io.wgDone.ready := state === sWait
+
+  // ------------------------------------------------------------ raster port
+  io.raster.start := (state === sRasterStart) && !io.raster.busy
+  io.raster.vertexBase := reqReg.vertexBase
+  io.raster.triCount := reqReg.triCount
+  io.raster.fragBase := reqReg.fragBase
+  io.raster.countAddr := reqReg.countAddr
+  io.raster.widthIn := reqReg.widthIn
+  io.raster.heightIn := reqReg.heightIn
+
+  // ------------------------------------------------------------------- FSM
+  doneReg := false.B
+
+  switch(state) {
+    is(sIdle) {
+      when(io.req.fire) {
+        reqReg := io.req.bits
+        launchIdx := 0.U
+        fragCountReg := 0.U
+        faultReg := false.B
+        faultCodeReg := 0.U
+        phase := Mux(io.req.bits.kind === DrawKind.Draw, pVs, pDispatch)
+        launchCount := io.req.bits.wgCount
+        when(io.req.bits.wgCount === 0.U) {
+          doneReg := true.B
+        }.otherwise {
+          state := sLaunch
+        }
+      }
+    }
+
+    is(sLaunch) {
+      when(io.launch.fire) {
+        launchIdx := launchIdx + 1.U
+        state := sWait
+      }
+    }
+
+    is(sWait) {
+      // A completion must identify the workgroup this engine launched. A
+      // stray WgDone is ignored rather than corrupting the sequence.
+      when(io.wgDone.valid && io.wgDone.bits.wgId === (launchIdx - 1.U)) {
+        when(io.wgDone.bits.fault) {
+          faultReg := true.B
+          faultCodeReg := Mux(io.wgDone.bits.faultCode === 0.U,
+                              CpFault.Launch.U(8.W), io.wgDone.bits.faultCode)
+          doneReg := true.B
+          state := sIdle
+        }.elsewhen(launchIdx === launchCount) {
+          when(phase === pDispatch) {
+            doneReg := true.B
+            state := sIdle
+          }.elsewhen(phase === pVs) {
+            state := sRasterStart
+          }.otherwise {
+            doneReg := true.B
+            state := sIdle
+          }
+        }.otherwise {
+          state := sLaunch
+        }
+      }
+    }
+
+    is(sRasterStart) {
+      when(!io.raster.busy) { state := sRasterWait }
+    }
+
+    is(sRasterWait) {
+      when(io.raster.done) {
+        when(io.raster.fault =/= 0.U) {
+          faultReg := true.B
+          faultCodeReg := CpFault.Raster.U(8.W)
+          doneReg := true.B
+          state := sIdle
+        }.otherwise {
+          val n = (io.raster.fragCount + 31.U) >> 5
+          fragCountReg := io.raster.fragCount
+          when(n === 0.U) {
+            doneReg := true.B
+            state := sIdle
+          }.elsewhen(n > 65535.U) {
+            faultReg := true.B
+            faultCodeReg := CpFault.BadDescriptor.U(8.W)
+            doneReg := true.B
+            state := sIdle
+          }.otherwise {
+            fsCount := n
+            launchCount := n
+            launchIdx := 0.U
+            phase := pFs
+            state := sLaunch
+          }
+        }
+      }
+    }
+  }
+
+  when(io.abort) {
+    state := sIdle
+    doneReg := false.B
+    faultReg := false.B
+    faultCodeReg := 0.U
+    launchIdx := 0.U
+  }
+}
