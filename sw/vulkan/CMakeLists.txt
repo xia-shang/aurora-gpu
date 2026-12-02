@@ -195,6 +195,20 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
 endforeach()
 
+# ----- LLM GEMV shaders -----------------------------------------------------
+foreach(shader gemv_int8 gemv_fp16)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/llm/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/demos/llm/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -209,6 +223,13 @@ target_compile_definitions(aurora_vk_triangle PRIVATE
   AURORA_SHADER_DIR="${DEMO_SPV_DIR}")
 add_dependencies(aurora_vk_triangle shader_triangle_vert
   shader_triangle_frag)
+
+add_executable(aurora_vk_llm demos/llm/llm_demo.cpp)
+target_include_directories(aurora_vk_llm PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_llm PRIVATE "${VULKAN_LOADER_LIBRARY}")
+target_compile_definitions(aurora_vk_llm PRIVATE
+  AURORA_LLM_SHADER_DIR="${DEMO_SPV_DIR}")
+add_dependencies(aurora_vk_llm shader_gemv_int8 shader_gemv_fp16)
 
 # ----- tests ----------------------------------------------------------------
 enable_testing()
@@ -281,6 +302,11 @@ set_tests_properties(demo_vecadd PROPERTIES
 add_test(NAME demo_saxpy COMMAND aurora_vk_demo
          "${DEMO_SPV_DIR}/saxpy.spv" saxpy)
 set_tests_properties(demo_saxpy PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+add_test(NAME demo_llm COMMAND aurora_vk_llm
+         "${DEMO_SPV_DIR}/gemv_int8.spv" "${DEMO_SPV_DIR}/gemv_fp16.spv")
+set_tests_properties(demo_llm PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
 add_test(NAME demo_triangle COMMAND aurora_vk_triangle

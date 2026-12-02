@@ -1,0 +1,20 @@
+// FP16 GEMV for LLM decode (M = 1): half-precision weights and activations,
+// FP32 accumulation (the usual mixed-precision inference pattern).
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC { uint k; } pc;
+
+layout(set = 0, binding = 0) buffer Weights { float16_t w[]; };
+layout(set = 0, binding = 1) buffer Input { float16_t x[]; };
+layout(set = 0, binding = 2) buffer Output { float y[]; };
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    float acc = 0.0;
+    for (uint i = 0u; i < pc.k; ++i)
+        acc += float(w[row * pc.k + i]) * float(x[i]);
+    y[row] = acc;
+}

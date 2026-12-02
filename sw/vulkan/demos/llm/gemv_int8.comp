@@ -1,0 +1,28 @@
+// Quantized INT8 GEMV for LLM decode (M = 1).
+//
+// Weights are packed four int8 lanes per 32-bit word, row-major:
+//   w[row * k4 + k] holds weights[row][4k .. 4k+3]
+// The activation vector is packed the same way.  One invocation computes one
+// output row with a signed 4x8-bit dot product per word, then dequantizes with
+// the per-row weight scale and the per-tensor input scale.
+#version 450
+#extension GL_EXT_integer_dot_product : require
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform PC {
+    uint k4;          // K / 4
+    float input_scale;
+} pc;
+
+layout(set = 0, binding = 0) buffer Weights { int w[]; };
+layout(set = 0, binding = 1) buffer Input { int x[]; };
+layout(set = 0, binding = 2) buffer Output { float y[]; };
+layout(set = 0, binding = 3) buffer Scales { float scale[]; };
+
+void main() {
+    const uint row = gl_GlobalInvocationID.x;
+    int acc = 0;
+    for (uint k = 0u; k < pc.k4; ++k)
+        acc += dotPacked4x8EXT(w[row * pc.k4 + k], x[k]);
+    y[row] = float(acc) * scale[row] * pc.input_scale;
+}
