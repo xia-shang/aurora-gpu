@@ -3,7 +3,7 @@
 #
 # Point gem5's build at this directory:
 #
-#   scons build/RISCV/gem5.opt EXTRAS=/path/to/aurora/gem5/src
+#   scons build/RISCV/gem5.opt EXTRAS=/path/to/repo/thirdparty/aurora-gem5/src
 #
 # The layout below the extras root mirrors gem5's own `src/` layout so that
 # generated params land in the usual places.

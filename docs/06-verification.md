@@ -25,8 +25,9 @@ are still absent.
    randomized ALU differential (emulator vs a Python model, not RTL).
 2. **Architecture gate:** every new instruction or architecture change runs
    emulator golden vectors, then the native gem5 model (RISC-V CPU +
-   `AuroraGPU` SimObject) via `gem5/tests/run_arch_gate.sh`, and only then the
-   RTL/SoC tests. A change without gate evidence is not accepted. See
+   `AuroraGPU` SimObject) via
+   `thirdparty/aurora-gem5/tests/run_arch_gate.sh`, and only then the RTL/SoC
+   tests. A change without gate evidence is not accepted. See
    `docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5
    workstream); no passing gate result is claimed here.
 3. **ISA differential** (target): assemble each instruction, run emulator and

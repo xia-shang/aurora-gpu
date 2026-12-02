@@ -1,26 +1,38 @@
 # Aurora GPU gem5 integration
 
-Status: **implemented and runnable in this tree** (gem5 v26.0.0.0, RISC-V
-full-system bare-metal platform).  The Aurora model is a native gem5
-`SimObject`; it is *not* a wrapper around `aurora_sim`.  It executes AISA
-kernels inside gem5 and accesses the same system memory (UMA) as the
-RISC-V CPU.  There is no PCIe endpoint and no separate VRAM: the existing
-Aurora BAR0 register ABI is reused as a plain SoC MMIO aperture.
+Status: **implemented and runnable from the pinned gem5 submodule** (gem5
+`v26.0.0.0`, RISC-V full-system bare-metal platform).  The Aurora model is a
+native gem5 `SimObject`; it is *not* a wrapper around `aurora_sim`.  It
+executes AISA kernels inside gem5 and accesses the same system memory (UMA)
+as the RISC-V CPU.  There is no PCIe endpoint and no separate VRAM: the
+existing Aurora BAR0 register ABI is reused as a plain SoC MMIO aperture.
+
+gem5 is **not vendored**: it is a git submodule at `thirdparty/gem5`, pinned
+to commit `fed0e07e930fecf1e73dce94dd44e69a5bf70c46` (tag `v26.0.0.0`,
+official upstream <https://github.com/gem5/gem5.git>); see
+[`GEM5_VERSION`](GEM5_VERSION) and the repository `.gitmodules`.  This
+directory is the Aurora **EXTRAS overlay**: it lives beside the submodule and
+is compiled in without modifying any upstream file.
 
 Files:
 
 ```
-gem5/
-  src/SConscript                  # EXTRAS build hook
-  src/dev/aurora/AuroraGPU.py     # SimObject parameters
-  src/dev/aurora/aurora_gpu.hh/cc # device: MMIO, CP ring, DMA, timing
-  src/dev/aurora/aurora_isa.hh/cc # native AISA functional interpreter
-  configs/aurora_fs.py            # RISC-V FS/UMA platform + device
-  firmware/                       # RV64 bare-metal driver + test programs
-  tests/run_gem5.sh               # smoke test (vecadd/saxpy/ring)
-  tests/run_arch_gate.sh          # mandatory ISA/architecture gate
-  tests/gen_gate_vectors.py       # serialises sw/aurora_asm/golden.py
-  tests/programs/*.s              # instruction-level gate vectors
+thirdparty/
+  gem5/                           # git submodule: upstream gem5 v26.0.0.0
+  aurora-gem5/
+    GEM5_VERSION                  # pinned release + commit
+    README.md                     # this file
+    src/SConscript                # EXTRAS build hook
+    src/dev/aurora/AuroraGPU.py   # SimObject parameters
+    src/dev/aurora/aurora_gpu.hh/cc # device: MMIO, CP ring, DMA, timing
+    src/dev/aurora/aurora_isa.hh/cc # native AISA functional interpreter
+    configs/aurora_fs.py          # RISC-V FS/UMA platform + device
+    firmware/                     # RV64 bare-metal driver + test programs
+    tests/run_gem5.sh             # smoke test (vecadd/saxpy/ring)
+    tests/run_arch_gate.sh        # mandatory ISA/architecture gate
+    tests/build_gem5.sh           # submodule scons wrapper
+    tests/gen_gate_vectors.py     # serialises sw/aurora_asm/golden.py
+    tests/programs/*.s            # instruction-level gate vectors
 ```
 
 ## Supported gem5
@@ -29,6 +41,8 @@ gem5/
 |---|---|
 | gem5 release | `v26.0.0.0` |
 | gem5 commit | `fed0e07e930fecf1e73dce94dd44e69a5bf70c46` |
+| Upstream | <https://github.com/gem5/gem5.git> |
+| Checkout | `thirdparty/gem5` (git submodule) |
 | ISA / CPU | RISC-V, `RiscvTimingSimpleCPU` (default; `--cpu atomic` available) |
 | OS | none; the firmware is a bare-metal RV64 ELF loaded by `RiscvBareMetal` |
 | Host compiler | GCC 15.2 / C++20 (gem5's requirement); GCC 11..16 supported |
@@ -36,34 +50,38 @@ gem5/
 
 ## Build
 
-System prerequisites (Debian/Ubuntu names): `build-essential scons m4
-zlib1g-dev python3-dev`.  Clone gem5 **outside** the tracked tree and build
-with `gem5/src` as the EXTRAS root:
+First initialize the submodule (a shallow clone is enough):
 
 ```sh
-cd /path/to/aurora
-git clone --depth 1 --branch v26.0.0.0 https://github.com/gem5/gem5 .tools/gem5
-cd .tools/gem5
+git submodule update --init --depth 1 thirdparty/gem5
+```
+
+System prerequisites (Debian/Ubuntu names): `build-essential scons m4
+zlib1g-dev python3-dev`.  Build the **submodule** with this directory as the
+EXTRAS root:
+
+```sh
+cd thirdparty/gem5
 scons build/RISCV/gem5.opt -j"$(nproc)" \
-      EXTRAS=/path/to/aurora/gem5/src \
+      EXTRAS="$PWD/../aurora-gem5/src" \
       PYTHON_CONFIG=python3-config
+```
+
+or, from the repository root:
+
+```sh
+thirdparty/aurora-gem5/tests/build_gem5.sh
 ```
 
 The `EXTRAS` mechanism compiles `aurora_isa.cc` / `aurora_gpu.cc`, generates
 `params/AuroraGPU.hh`, and makes `m5.objects.AuroraGPU` importable.  Re-run
 the same command after editing the device sources; only the Aurora objects and
-the link are rebuilt.
+the link are rebuilt.  Build products stay in `thirdparty/gem5/build/`, which
+is git-ignored and never committed; the submodule source tree itself is not
+part of Aurora's git history.
 
-Build evidence for this tree: the base gem5 binary was built with
-
-```sh
-scons build/RISCV/gem5.opt -j28
-```
-
-and the Aurora files were then synced into the checkout with
-`gem5/tests/sync_into_gem5.sh` and rebuilt with the same scons command
-(`BUILD_EXIT=0`).  The EXTRAS command above is the canonical path for a clean
-tree; the sync helper exists because that base build was already in flight.
+`tests/sync_into_gem5.sh` is only for a **separate** pre-built gem5 checkout
+(`GEM5_SRC=/path/to/other/gem5`); it refuses to modify the pinned submodule.
 
 ### Rootless build used for the evidence below
 
@@ -76,14 +94,14 @@ UV_CACHE_DIR=$PWD/.tools/uv-cache uv venv --python 3.13 .tools/venv
 uv pip install --python .tools/venv/bin/python 'scons>=4.8'
 # zlib headers/libs and m4 extracted from Ubuntu debs into .tools/sysroot;
 # .tools/bin/g++ and .tools/bin/gcc are wrappers adding -I/-L for zlib.
-cd .tools/gem5
+cd thirdparty/gem5
 PATH=/path/to/aurora/.tools/bin:$PATH \
 LD_LIBRARY_PATH=/path/to/aurora/.tools/uv-python/cpython-3.13*/lib \
 PYTHON_CONFIG=/path/to/aurora/.tools/uv-python/cpython-3.13*/bin/python3.13-config \
-scons build/RISCV/gem5.opt -j28 EXTRAS=/path/to/aurora/gem5/src
+scons build/RISCV/gem5.opt -j28 EXTRAS="$PWD/../aurora-gem5/src"
 ```
 
-The build products live in `.tools/`, which is gitignored.
+The build products live in `thirdparty/gem5/build/`, which is gitignored.
 
 ## Run the smoke test
 
@@ -92,11 +110,11 @@ through the command-processor ring, and exits with `m5_exit(0)` only if all
 three tests pass:
 
 ```sh
-gem5/tests/run_gem5.sh
+thirdparty/aurora-gem5/tests/run_gem5.sh
 # or directly:
-gem5/firmware$ make smoke
-$GEM5/build/RISCV/gem5.opt --outdir=build/gem5/smoke \
-    gem5/configs/aurora_fs.py \
+make -C thirdparty/aurora-gem5/firmware smoke
+thirdparty/gem5/build/RISCV/gem5.opt --outdir=build/gem5/smoke \
+    thirdparty/aurora-gem5/configs/aurora_fs.py \
     --firmware build/gem5/aurora_firmware.elf --stats
 ```
 
@@ -112,9 +130,9 @@ emulator and to the golden vector list, then pass the gem5 gate:
 # 1. edit sw/aurora_asm/emu.py / isa.py / assembler.py
 # 2. add the workload or instruction vector:
 #      sw/aurora_asm/golden.py     (vector metadata + expected window)
-#      gem5/tests/programs/*.s     (if a new instruction-level vector)
+#      thirdparty/aurora-gem5/tests/programs/*.s  (new instruction-level vector)
 # 3. run the gate
-gem5/tests/run_arch_gate.sh
+thirdparty/aurora-gem5/tests/run_arch_gate.sh
 ```
 
 The gate runs `vecadd`, `saxpy_f32`, `relu`, `shared_reduce`, `atomic_sum`
@@ -172,14 +190,24 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
 
 ## Verification shortcuts
 
-* `gem5/tests/run_isa_test.sh` compiles the interpreter without gem5 and
-  checks it against all golden vectors (fast; useful before a gem5 rebuild).
-* `gem5/tests/run_gem5.sh` is the full-system smoke test.
-* `gem5/tests/run_arch_gate.sh` is the mandatory ISA/architecture gate.
+* `thirdparty/aurora-gem5/tests/run_isa_test.sh` compiles the interpreter
+  without gem5 and checks it against all golden vectors (fast; useful before a
+  gem5 rebuild).
+* `thirdparty/aurora-gem5/tests/run_gem5.sh` is the full-system smoke test.
+* `thirdparty/aurora-gem5/tests/run_arch_gate.sh` is the mandatory
+  ISA/architecture gate.
+
+## License
+
+gem5 is distributed under the **BSD 3-Clause license** (see the submodule's
+`LICENSE` and `COPYING`; bundled `ext/` components carry their own permissive
+licenses).  The Aurora overlay in this directory is Apache-2.0, like the rest
+of the Aurora repository.  The submodule is not copied into Aurora's git
+history; `.gitmodules` only records the upstream URL and the pinned commit.
 
 ## Measured evidence
 
-Smoke run (`gem5/tests/run_gem5.sh`):
+Smoke run (`thirdparty/aurora-gem5/tests/run_gem5.sh`):
 
 ```
 PASS vecadd-legacy
@@ -191,9 +219,10 @@ simTicks=343652000 simInsts=22370
 system.aurora.auroraGPU.modeledCycles=378
 ```
 
-Architecture gate (`gem5/tests/run_arch_gate.sh`): all 8 vectors pass
-(`vecadd`, `saxpy_f32`, `relu`, `shared_reduce`, `atomic_sum`, `isa_alu`,
-`isa_fp`, `isa_misc`) with `simTicks=1466006000` and 630 modeled GPU warp
-instructions.  The full logs/stats are in `build/gem5/smoke/` and
-`build/gem5/gate-run/`; see [`docs/10-gem5.md`](../docs/10-gem5.md) §10 for
-per-vector numbers and caveats.
+Architecture gate (`thirdparty/aurora-gem5/tests/run_arch_gate.sh`): all 8
+vectors pass (`vecadd`, `saxpy_f32`, `relu`, `shared_reduce`, `atomic_sum`,
+`isa_alu`, `isa_fp`, `isa_misc`) with `simTicks=1466006000` and 630 modeled
+GPU warp instructions.  The full logs/stats are in `build/gem5/smoke/` and
+`build/gem5/gate-run/`; see
+[`docs/10-gem5.md`](../../docs/10-gem5.md) §10 for per-vector numbers and
+caveats.

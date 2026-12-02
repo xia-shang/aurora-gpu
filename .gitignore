@@ -16,3 +16,9 @@ __pycache__/
 # Bazel output symlinks and the local Bazelisk/Bazel cache.
 bazel-*
 .tools/bazel*
+
+# Pinned gem5 submodule: ignore its build products (source is the submodule).
+thirdparty/gem5/build/
+thirdparty/gem5/.sconsign.dblite
+thirdparty/gem5/**/__pycache__/
+thirdparty/gem5/**/*.pyc

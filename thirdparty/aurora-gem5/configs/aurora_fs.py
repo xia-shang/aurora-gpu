@@ -10,7 +10,7 @@ system bus.
 Example::
 
     build/RISCV/gem5.opt --outdir=build/gem5/out \\
-        gem5/configs/aurora_fs.py \\
+        thirdparty/aurora-gem5/configs/aurora_fs.py \\
         --firmware build/gem5/aurora_firmware.elf
 
 The firmware drives BAR0 and exits through the gem5 m5_exit pseudo
@@ -62,7 +62,7 @@ except ImportError:
         "error: m5.objects.AuroraGPU is missing.  Build gem5 with the Aurora\n"
         "       extras directory, e.g.:\n"
         "         scons build/RISCV/gem5.opt \\\n"
-        "             EXTRAS=$(pwd)/gem5/src -j$(nproc)\n"
+        "             EXTRAS=$(pwd)/thirdparty/aurora-gem5/src -j$(nproc)\n"
     )
     raise
 

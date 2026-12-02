@@ -16,7 +16,9 @@ and PCIe/DRM are not near-term items. New ISA or architecture changes (including
 SoC/UMA memory-map changes) must first pass the native-gem5 architecture gate
 ([roadmap §4](docs/07-roadmap.md), [gem5 model](docs/10-gem5.md)). The native
 gem5 model and its smoke/architecture-gate tests are implemented and passing in
-this tree.
+this tree; gem5 is a git submodule pinned under `thirdparty/gem5/`, with the
+Aurora SimObject, config, firmware and gate as an EXTRAS overlay in
+[`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
 
 ## Architecture
 ```
@@ -176,7 +178,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 RTL unit + GEMM kernel; INT8 MMA is gated out of the Verilator bring-up configs; FP16 MMA is assembler/emulator-only |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
-| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
+| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
 | Bazel host build path | Optional and additive (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core libraries/tests, gem5 `manual` wrappers; sbt/Verilator/CMake/SCons unchanged — see [docs/bazel.md](docs/bazel.md) |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
 
@@ -197,7 +199,12 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [gem5 architecture gate](docs/10-gem5.md)
 
 ## License and contributing
-Aurora is licensed under the **Apache License 2.0**; see `LICENSE`.
+Aurora is licensed under the **Apache License 2.0**; see `LICENSE`. Vendored
+third-party source keeps its upstream license: `thirdparty/gem5/` is gem5
+under the **BSD 3-Clause license** (see `thirdparty/gem5/LICENSE` and
+`thirdparty/gem5/COPYING`; bundled `ext/` components carry their own
+permissive licenses), and the Aurora overlay in `thirdparty/aurora-gem5/` is
+Apache-2.0.
 
 Contributions are welcome. Start with `docs/00-vision.md`,
 `docs/01-isa.md`, and `docs/08-build.md`, run the Python tests before and after

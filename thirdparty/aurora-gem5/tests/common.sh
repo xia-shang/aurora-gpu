@@ -1,15 +1,21 @@
 #!/usr/bin/env bash
 # Shared environment for the Aurora gem5 test harness.
 #
+# Layout: thirdparty/gem5 is the pinned gem5 git submodule; the Aurora
+# integration is the EXTRAS overlay in thirdparty/aurora-gem5.
+#
 # The gem5 binary links against the Python used at build time.  When the tree
-# was built with the rootless uv Python (see gem5/README.md), libpython lives
-# in .tools/uv-python/*/lib and is not on the default loader path.
+# was built with the rootless uv Python (see thirdparty/aurora-gem5/README.md),
+# libpython lives in .tools/uv-python/*/lib and is not on the default loader
+# path.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"    # .../aurora-gem5/tests
+ROOT="$(cd "$HERE/../../.." && pwd)"                    # repository root
+AURORA="${AURORA:-$ROOT/thirdparty/aurora-gem5}"        # Aurora EXTRAS overlay
+GEM5_SRC="${GEM5_SRC:-$ROOT/thirdparty/gem5}"           # gem5 submodule
 
-GEM5_OPT="${GEM5_OPT:-$ROOT/.tools/gem5/build/RISCV/gem5.opt}"
-GEM5_SRC="${GEM5_SRC:-$ROOT/.tools/gem5}"
+GEM5_OPT="${GEM5_OPT:-$GEM5_SRC/build/RISCV/gem5.opt}"
 RISCV="${RISCV:-$ROOT/.tools/riscv/usr/bin}"
 OUTDIR="${OUTDIR:-$ROOT/build/gem5}"
 
@@ -44,7 +50,7 @@ skip_or_fail() {
 
 require_gem5() {
     if [[ ! -x "$GEM5_OPT" ]]; then
-        skip_or_fail "gem5 not built at $GEM5_OPT (build it as documented in gem5/README.md)" || exit 1
+        skip_or_fail "gem5 not built at $GEM5_OPT (build it as documented in thirdparty/aurora-gem5/README.md)" || exit 1
         exit 0
     fi
 }

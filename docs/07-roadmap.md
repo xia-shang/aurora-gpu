@@ -82,10 +82,13 @@ authoritative document is [`10-gem5.md`](10-gem5.md).
    assembler/emulator (`sw/aurora_asm/`) and the emulator golden vectors first.
    The emulator is the functional reference.
 2. **Pass the gem5 architecture gate.** Run
-   `gem5/tests/run_arch_gate.sh` against the native gem5 model: the same AISA
-   kernels must execute correctly on the gem5 GPU SimObject and its memory
-   system. Verified vectors: vecadd, saxpy_f32, relu, shared_reduce,
-   atomic_sum, isa_alu, isa_fp, isa_misc. See [`10-gem5.md`](10-gem5.md) §8.
+   `thirdparty/aurora-gem5/tests/run_arch_gate.sh` against the native gem5
+   model: the same AISA kernels must execute correctly on the gem5 GPU
+   SimObject and its memory system. Verified vectors: vecadd, saxpy_f32,
+   relu, shared_reduce, atomic_sum, isa_alu, isa_fp, isa_misc. See
+   [`10-gem5.md`](10-gem5.md) §8. gem5 is a git submodule pinned at
+   `thirdparty/gem5/` (commit `fed0e07`), so the gate builds from
+   `thirdparty/aurora-gem5/`.
 3. **Then change and test the RTL/SoC.** Only after step 2 is green: RTL
    implementation, Verilator system tests, standalone module benches where they
    exist, and an SoC run if the change crosses the host interface.
@@ -101,7 +104,7 @@ need the existing test commands but not a new gate run.
 
 | Phase | Work | Exit / gate |
 |---|---|---|
-| P0. gem5 architecture gate | Native gem5 `AuroraGPU` SimObject + memory bridge + smoke test; `gem5/tests/run_arch_gate.sh`; document in `docs/10-gem5.md` | Existing AISA kernels pass in gem5 with evidence published by the gem5 workstream; this is the gate used by P1–P6, including SoC/UMA changes |
+| P0. gem5 architecture gate | Native gem5 `AuroraGPU` SimObject + memory bridge + smoke test; `thirdparty/aurora-gem5/tests/run_arch_gate.sh`; document in `docs/10-gem5.md` | Existing AISA kernels pass in gem5 with evidence published by the gem5 workstream; this is the gate used by P1–P6, including SoC/UMA changes |
 | P1. LLM / matrix | `VK_KHR_cooperative_matrix` lowering and advertising; FP16 `MMA.M16N8K16.F16` RTL; wider-K encodings; tiled kernels and numerics coverage | Emulator golden vectors + gem5 gate for every new MMA encoding, then RTL unit/system tests; cooperative matrix feature tests |
 | P2. Memory and MMU | I-fetch translation, ASIDs/privilege, hardware A/D updates, 64-bit `LDG`/`STG`, same-word store coalescing, >4-byte and unaligned lane groups | Emulator differential + gem5 gate (memory-model change), then RTL system tests and coalescer A/B counts |
 | P3. Vulkan graphics on RTL | Graphics support in `SimBackend`; ICD graphics pipelines on the RTL; top-left fill rule, perspective-correct interpolation, back-face culling, far-plane clip, early-Z | gem5 gate for pipeline/ISA-visible changes; pixel-exact triangle/cube runs on RTL vs the models |

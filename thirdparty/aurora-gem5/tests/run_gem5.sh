@@ -6,7 +6,7 @@
 # (legacy vecadd, legacy SAXPY, command-ring dispatch) to pass.
 #
 # Usage:
-#   gem5/tests/run_gem5.sh [--strict] [-- gpu config options are fixed here]
+#   thirdparty/aurora-gem5/tests/run_gem5.sh [--strict]
 #
 # Environment:
 #   GEM5_OPT   path to build/RISCV/gem5.opt
@@ -28,7 +28,7 @@ require_toolchain
 
 mkdir -p "$OUTDIR"
 echo "== building gem5 smoke firmware =="
-make -C "$ROOT/gem5/firmware" smoke RISCV="$RISCV"
+make -C "$AURORA/firmware" smoke RISCV="$RISCV"
 
 OUT="$OUTDIR/smoke"
 rm -rf "$OUT"
@@ -37,7 +37,7 @@ mkdir -p "$OUT"
 echo "== running gem5: smoke =="
 set +e
 timeout 1800 "$GEM5_OPT" --outdir="$OUT" \
-    "$ROOT/gem5/configs/aurora_fs.py" \
+    "$AURORA/configs/aurora_fs.py" \
     --firmware "$ROOT/build/gem5/aurora_firmware.elf" \
     --cpu timing --caches \
     --gpu-cus 4 --gpu-warps 4 \

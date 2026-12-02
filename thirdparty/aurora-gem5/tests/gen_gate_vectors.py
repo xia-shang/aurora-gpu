@@ -6,7 +6,7 @@ which uses the reference emulator.  This script only serialises them.
 
 Usage::
 
-    PYTHONPATH=sw python3 gem5/tests/gen_gate_vectors.py \\
+    PYTHONPATH=sw python3 thirdparty/aurora-gem5/tests/gen_gate_vectors.py \\
         --out build/gem5/gate/gate_vectors.h
 """
 from __future__ import annotations
@@ -15,7 +15,8 @@ import argparse
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+# tests -> aurora-gem5 -> thirdparty -> repository root
+ROOT = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(ROOT / "sw"))
 
 from aurora_asm import golden  # noqa: E402

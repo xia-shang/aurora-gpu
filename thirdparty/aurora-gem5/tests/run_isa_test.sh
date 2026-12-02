@@ -5,11 +5,12 @@
 # used by the arch gate.  It is a development aid / pre-check, not a substitute
 # for gem5: the arch gate remains the required evidence for ISA changes.
 #
-# Usage: gem5/tests/run_isa_test.sh
+# Usage: thirdparty/aurora-gem5/tests/run_isa_test.sh
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "$HERE/../.." && pwd)"
+AURORA="$(cd "$HERE/.." && pwd)"
+ROOT="$(cd "$AURORA/../.." && pwd)"
 OUT="${OUTDIR:-$ROOT/build/gem5}/isa_debug"
 BIN="${OUTDIR:-$ROOT/build/gem5}/aurora_isa_test"
 
@@ -21,8 +22,8 @@ mkdir -p "$OUT"
 PYTHONPATH="$ROOT/sw" python3 "$HERE/gen_gate_vectors.py" \
     --out "$OUT/gate_vectors.h" --dump "$OUT" >/dev/null
 
-g++ -std=c++20 -O2 -I"$ROOT/gem5/src" \
-    "$ROOT/gem5/src/dev/aurora/aurora_isa.cc" \
+g++ -std=c++20 -O2 -I"$AURORA/src" \
+    "$AURORA/src/dev/aurora/aurora_isa.cc" \
     "$HERE/aurora_isa_test.cc" -o "$BIN"
 
 failed=0

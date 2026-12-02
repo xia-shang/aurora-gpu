@@ -6,8 +6,9 @@
  * semantic errors before a gem5 rebuild.
  *
  * Build and run from the repository root:
- *   g++ -std=c++20 -O2 -Igem5/src gem5/src/dev/aurora/aurora_isa.cc \
- *       gem5/tests/aurora_isa_test.cc -o build/gem5/aurora_isa_test
+ *   g++ -std=c++20 -O2 -Ithirdparty/aurora-gem5/src \
+ *       thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc \
+ *       thirdparty/aurora-gem5/tests/aurora_isa_test.cc -o build/gem5/aurora_isa_test
  *   for m in build/gem5/isa_debug/*.meta; do ...
  */
 #include "dev/aurora/aurora_isa.hh"

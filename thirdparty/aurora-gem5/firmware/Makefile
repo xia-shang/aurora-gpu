@@ -6,8 +6,12 @@
 #
 # Requires a RISC-V bare-metal GCC.  By default uses the rootless toolchain
 # under .tools/riscv (see docs/soc.md); override RISCV=/path/to/bin.
+#
+# Layout: this Makefile lives in thirdparty/aurora-gem5/firmware; the
+# repository root is four levels up.
 
-ROOT := ../..
+ROOT := ../../..
+AURORA := ..
 BUILD := $(ROOT)/build/gem5
 GATE_BUILD := $(BUILD)/gate
 RISCV ?= $(ROOT)/.tools/riscv/usr/bin
@@ -66,8 +70,8 @@ $(SAXPY_HDR): $(SAXPY_BIN) $(ROOT)/sw/soc/gen_kernel_blob.py
 $(SAXPY_DATA_HDR): gen_saxpy_data.py | $(BUILD)
 	$(PYTHON) gen_saxpy_data.py $@
 
-$(GATE_HDR): $(ROOT)/gem5/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py | $(GATE_BUILD)
-	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(ROOT)/gem5/tests/gen_gate_vectors.py --out $@
+$(GATE_HDR): $(AURORA)/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py | $(GATE_BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_gate_vectors.py --out $@
 
 $(BUILD)/start.o: start.S | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@

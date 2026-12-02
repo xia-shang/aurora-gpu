@@ -6,7 +6,8 @@ firmware must preload and check.  Expected results are produced by the
 reference simulator in :mod:`aurora_asm.emu`, not by hand, so adding a new
 instruction only requires adding the vector source and its window here.
 
-The gem5 arch-gate harness (``gem5/tests/gen_gate_vectors.py``) imports this
+The gem5 arch-gate harness
+(``thirdparty/aurora-gem5/tests/gen_gate_vectors.py``) imports this
 module and emits a C header consumed by the bare-metal gate firmware.
 
 SPDX-License-Identifier: Apache-2.0
@@ -112,7 +113,7 @@ VECTORS: list[GoldenVector] = [
     ),
     GoldenVector(
         "isa_alu",
-        "gem5/tests/programs/isa_alu.s",
+        "thirdparty/aurora-gem5/tests/programs/isa_alu.s",
         block=(1, 1, 1),
         data_words=0x1500 // 4,   # image window 0x1000..0x2500
         gold_base=0x2000,
@@ -120,7 +121,7 @@ VECTORS: list[GoldenVector] = [
     ),
     GoldenVector(
         "isa_fp",
-        "gem5/tests/programs/isa_fp.s",
+        "thirdparty/aurora-gem5/tests/programs/isa_fp.s",
         block=(1, 1, 1),
         data_base=0x1000,
         data_words=0x1500 // 4,   # image window 0x1000..0x2500
@@ -129,7 +130,7 @@ VECTORS: list[GoldenVector] = [
     ),
     GoldenVector(
         "isa_misc",
-        "gem5/tests/programs/isa_misc.s",
+        "thirdparty/aurora-gem5/tests/programs/isa_misc.s",
         block=(32, 1, 1),
         data_words=0x1500 // 4,   # image window 0x1000..0x2500
         gold_base=0x2000,

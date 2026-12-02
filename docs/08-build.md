@@ -113,7 +113,39 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 memory mapping, RTL limits and performance figures are in
 [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
 
-## 5. Clean and troubleshoot
+## 5. gem5 full-system build and architecture gate
+
+gem5 is a **git submodule** at `thirdparty/gem5/`, pinned to `v26.0.0.0` /
+commit `fed0e07e930fecf1e73dce94dd44e69a5bf70c46` (see `.gitmodules` and
+`thirdparty/aurora-gem5/GEM5_VERSION`).  Aurora's GPU model is an **EXTRAS
+overlay** in `thirdparty/aurora-gem5/`; no upstream gem5 file is modified.
+Build prerequisites are a C++20 compiler, `scons`, Python >= 3.10 with
+development headers, `m4` and zlib.
+
+```sh
+git submodule update --init --depth 1 thirdparty/gem5
+cd thirdparty/gem5
+scons build/RISCV/gem5.opt -j"$(nproc)" \
+    EXTRAS="$PWD/../aurora-gem5/src" PYTHON_CONFIG=python3-config
+# or from the repository root:
+thirdparty/aurora-gem5/tests/build_gem5.sh
+```
+
+Then run the smoke test and the mandatory ISA/architecture gate:
+
+```sh
+thirdparty/aurora-gem5/tests/run_gem5.sh
+thirdparty/aurora-gem5/tests/run_arch_gate.sh
+```
+
+The scripts use `.tools/riscv` for the bare-metal firmware toolchain and skip
+cleanly when gem5 or the toolchain is absent (`--strict` turns a skip into a
+failure).  gem5 build products stay in `thirdparty/gem5/build/` and test
+output in `build/gem5/`; both are git-ignored.  See
+[`10-gem5.md`](10-gem5.md) and
+[`../thirdparty/aurora-gem5/README.md`](../thirdparty/aurora-gem5/README.md).
+
+## 6. Clean and troubleshoot
 ```sh
 rm -rf build hw/build hw/target hw/project/target
 source scripts/env.sh

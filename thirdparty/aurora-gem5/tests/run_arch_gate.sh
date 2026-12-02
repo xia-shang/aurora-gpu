@@ -5,11 +5,11 @@
 # This is the mandatory gate before RTL work for any AISA/architecture change:
 #
 #   change ISA -> add or update vectors in sw/aurora_asm/golden.py
-#              -> gem5/tests/run_arch_gate.sh
+#              -> thirdparty/aurora-gem5/tests/run_arch_gate.sh
 #              -> only then RTL/Verilator validation
 #
 # Usage:
-#   gem5/tests/run_arch_gate.sh [--strict]
+#   thirdparty/aurora-gem5/tests/run_arch_gate.sh [--strict]
 #
 # Environment:
 #   GEM5_OPT   path to build/RISCV/gem5.opt
@@ -31,11 +31,11 @@ require_toolchain
 
 mkdir -p "$OUTDIR"
 echo "== generating golden vectors (reference emulator) =="
-PYTHONPATH="$ROOT/sw" python3 "$ROOT/gem5/tests/gen_gate_vectors.py" \
+PYTHONPATH="$ROOT/sw" python3 "$AURORA/tests/gen_gate_vectors.py" \
     --out "$OUTDIR/gate/gate_vectors.h"
 
 echo "== building gem5 arch-gate firmware =="
-make -C "$ROOT/gem5/firmware" gate RISCV="$RISCV"
+make -C "$AURORA/firmware" gate RISCV="$RISCV"
 
 OUT="$OUTDIR/gate-run"
 rm -rf "$OUT"
@@ -44,7 +44,7 @@ mkdir -p "$OUT"
 echo "== running gem5: architecture gate =="
 set +e
 timeout 1800 "$GEM5_OPT" --outdir="$OUT" \
-    "$ROOT/gem5/configs/aurora_fs.py" \
+    "$AURORA/configs/aurora_fs.py" \
     --firmware "$ROOT/build/gem5/gate_firmware.elf" \
     --cpu timing --caches \
     --gpu-cus 4 --gpu-warps 4 \
