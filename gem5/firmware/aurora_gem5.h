@@ -1,0 +1,143 @@
+/*
+ * Aurora gem5 test firmware common definitions.
+ *
+ * Bare-metal RV64I(M) firmware.  The Aurora MMIO register file is mapped at
+ * 0x1004_0000 in this SoC configuration; the device model shares the same
+ * system memory as the CPU (UMA), so AISA code and data live at ordinary
+ * physical addresses (0x40000 code, 0x1000 data, 0x20000 results).
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#ifndef AURORA_GEM5_H
+#define AURORA_GEM5_H
+
+typedef unsigned int u32;
+typedef unsigned long long u64;
+typedef volatile u32 vu32;
+
+#define AURORA_BASE 0x10040000u
+#define AURORA_REG(off) (*(vu32 *)(AURORA_BASE + (off)))
+
+#define R_MAGIC 0x0000u
+#define R_VERSION 0x0004u
+#define R_STATUS 0x0008u
+#define R_CONTROL 0x000cu
+#define R_CODE_ADDR 0x0010u
+#define R_CONST_ADDR 0x0014u
+#define R_GRID 0x0018u
+#define R_BLOCK 0x001cu
+#define R_ENTRY 0x0020u
+#define R_FENCE_SEQ 0x0024u
+#define R_FENCE_ACK 0x0028u
+#define R_IRQ_STATUS 0x002cu
+
+#define R_CP_ENABLE 0x0180u
+#define R_CP_RING_BASE 0x0184u
+#define R_CP_RING_SIZE 0x0188u
+#define R_CP_RING_TAIL 0x018cu
+#define R_CP_RING_HEAD 0x0190u
+#define R_CP_FENCE_SEQ_LO 0x0194u
+#define R_CP_FENCE_SEQ_HI 0x0198u
+#define R_CP_FENCE_ACK_LO 0x019cu
+#define R_CP_FENCE_ACK_HI 0x01a0u
+#define R_CP_IRQ_STATUS 0x01a4u
+#define R_CP_IRQ_MASK 0x01a8u
+#define R_CP_IRQ_CLEAR 0x01acu
+#define R_CP_STATUS 0x01b0u
+#define R_CP_FAULT 0x01b4u
+#define R_CP_CLEAR_FAULT 0x01b8u
+
+#define R_GEM5_CYCLES_LO 0x0400u
+#define R_GEM5_CYCLES_HI 0x0404u
+#define R_GEM5_INSTS_LO 0x0408u
+
+#define UART_BASE 0x10000000u
+#define UART_THR (*(vu32 *)(UART_BASE + 0u))
+
+#define AISA_CODE_ADDR 0x40000u
+#define AISA_DATA_ADDR 0x1000u
+#define AISA_OUT_ADDR 0x2000u
+#define RING_BASE 0x3000u
+#define RING_DESC 0x3100u
+#define TIMESTAMP_ADDR 0x1300u
+
+#define STATUS_BUSY 0x1u
+#define STATUS_DONE 0x2u
+#define STATUS_FAULT 0x4u
+
+static inline void uart_putc(int c)
+{
+    UART_THR = (u32)(c & 0xff);
+}
+
+static inline void uart_puts(const char *s)
+{
+    while (*s)
+        uart_putc(*s++);
+}
+
+static inline void uart_hex(u64 value, int digits)
+{
+    static const char hex[] = "0123456789abcdef";
+    uart_puts("0x");
+    for (int i = digits - 1; i >= 0; i--)
+        uart_putc(hex[(value >> (4 * i)) & 0xf]);
+}
+
+static inline void m5_exit(u64 code)
+{
+    register u64 a0 asm("a0") = code;
+    asm volatile(".word 0x4200007b" : : "r"(a0) : "memory");
+    for (;;)
+        ;
+}
+
+static inline void zero_range(u32 addr, u32 bytes)
+{
+    vu32 *p = (vu32 *)(unsigned long)addr;
+    for (u32 i = 0; i < bytes / 4; i++)
+        p[i] = 0;
+}
+
+static inline void copy_words(u32 addr, const u32 *src, u32 words)
+{
+    vu32 *dst = (vu32 *)(unsigned long)addr;
+    for (u32 i = 0; i < words; i++)
+        dst[i] = src[i];
+}
+
+static inline void write64(u32 addr, u64 value)
+{
+    *(vu32 *)(unsigned long)(addr) = (u32)value;
+    *(vu32 *)(unsigned long)(addr + 4) = (u32)(value >> 32);
+}
+
+static inline u64 read64(u32 addr)
+{
+    return (u64)(*(vu32 *)(unsigned long)(addr)) |
+           ((u64)(*(vu32 *)(unsigned long)(addr + 4)) << 32);
+}
+
+static inline u32 wait_legacy(void)
+{
+    for (u32 i = 0; i < 20000000u; i++) {
+        u32 status = AURORA_REG(R_STATUS);
+        if (status & (STATUS_DONE | STATUS_FAULT))
+            return status;
+    }
+    return 0xffffffffu;
+}
+
+static inline void launch_legacy(u32 code, u32 grid, u32 block, u32 entry)
+{
+    AURORA_REG(R_CODE_ADDR) = code;
+    AURORA_REG(R_CONST_ADDR) = 0;
+    AURORA_REG(R_GRID) = grid;
+    AURORA_REG(R_BLOCK) = block;
+    AURORA_REG(R_ENTRY) = entry;
+    AURORA_REG(R_FENCE_SEQ) = 1;
+    AURORA_REG(R_CONTROL) = 0x2u;   /* clear START so the next write is an edge */
+    AURORA_REG(R_CONTROL) = 0x3u;
+}
+
+#endif

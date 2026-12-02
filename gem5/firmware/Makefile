@@ -1,0 +1,96 @@
+# Aurora gem5 firmware build.
+#
+#   make                # build both smoke and gate firmware
+#   make smoke          # build/gem5/aurora_firmware.elf
+#   make gate           # build/gem5/gate_firmware.elf
+#
+# Requires a RISC-V bare-metal GCC.  By default uses the rootless toolchain
+# under .tools/riscv (see docs/soc.md); override RISCV=/path/to/bin.
+
+ROOT := ../..
+BUILD := $(ROOT)/build/gem5
+GATE_BUILD := $(BUILD)/gate
+RISCV ?= $(ROOT)/.tools/riscv/usr/bin
+CC := $(RISCV)/riscv64-unknown-elf-gcc
+OBJCOPY := $(RISCV)/riscv64-unknown-elf-objcopy
+PYTHON ?= python3
+
+ARCH := -march=rv64im -mabi=lp64 -mno-relax
+CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib \
+          -nostartfiles -Wall -Wextra -Werror -I. -I$(BUILD)
+LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
+
+KERNEL_SRCS := $(ROOT)/tests/programs/vecadd.s $(ROOT)/tests/programs/saxpy_f32.s
+VECADD_BIN := $(BUILD)/vecadd.bin
+SAXPY_BIN := $(BUILD)/saxpy.bin
+VECADD_HDR := $(BUILD)/vecadd_kernel.h
+SAXPY_HDR := $(BUILD)/saxpy_kernel.h
+SAXPY_DATA_HDR := $(BUILD)/saxpy_data.h
+GATE_HDR := $(GATE_BUILD)/gate_vectors.h
+
+SMOKE_OBJS := $(BUILD)/start.o $(BUILD)/main.o
+GATE_OBJS := $(BUILD)/start.o $(BUILD)/gate_main.o
+SMOKE_ELF := $(BUILD)/aurora_firmware.elf
+GATE_ELF := $(BUILD)/gate_firmware.elf
+
+.PHONY: all smoke gate clean check-toolchain
+
+all: smoke gate
+
+check-toolchain:
+	@if [ ! -x "$(CC)" ]; then \
+	    echo "error: $(CC) not found."; \
+	    echo "Install the rootless toolchain described in docs/soc.md, or run"; \
+	    echo "  make RISCV=/path/to/riscv64-unknown-elf/bin"; \
+	    exit 1; \
+	fi
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(GATE_BUILD):
+	mkdir -p $(GATE_BUILD)
+
+$(VECADD_BIN): $(ROOT)/tests/programs/vecadd.s | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(SAXPY_BIN): $(ROOT)/tests/programs/saxpy_f32.s | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(VECADD_HDR): $(VECADD_BIN) $(ROOT)/sw/soc/gen_kernel_blob.py
+	$(PYTHON) $(ROOT)/sw/soc/gen_kernel_blob.py $< vecadd_kernel > $@
+
+$(SAXPY_HDR): $(SAXPY_BIN) $(ROOT)/sw/soc/gen_kernel_blob.py
+	$(PYTHON) $(ROOT)/sw/soc/gen_kernel_blob.py $< saxpy_kernel > $@
+
+$(SAXPY_DATA_HDR): gen_saxpy_data.py | $(BUILD)
+	$(PYTHON) gen_saxpy_data.py $@
+
+$(GATE_HDR): $(ROOT)/gem5/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py | $(GATE_BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(ROOT)/gem5/tests/gen_gate_vectors.py --out $@
+
+$(BUILD)/start.o: start.S | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/main.o: main.c aurora_gem5.h $(VECADD_HDR) $(SAXPY_HDR) $(SAXPY_DATA_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(BUILD)/gate_main.o: gate_main.c aurora_gem5.h $(GATE_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(GATE_BUILD) -c $< -o $@
+
+$(SMOKE_ELF): $(SMOKE_OBJS) link.ld
+	$(CC) $(LDFLAGS) $(SMOKE_OBJS) -o $@
+	$(OBJCOPY) -O binary $@ $(BUILD)/aurora_firmware.bin
+	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/aurora_firmware.lst
+
+$(GATE_ELF): $(GATE_OBJS) link.ld
+	$(CC) $(LDFLAGS) $(GATE_OBJS) -o $@
+	$(OBJCOPY) -O binary $@ $(BUILD)/gate_firmware.bin
+	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/gate_firmware.lst
+
+smoke: check-toolchain $(SMOKE_ELF)
+
+gate: check-toolchain $(GATE_ELF)
+
+clean:
+	rm -rf $(BUILD)

@@ -1,0 +1,816 @@
+/*
+ * Aurora GPU gem5 device model.
+ *
+ * The device exposes the Aurora BAR0 register file (legacy launch registers
+ * and the command-processor window) and runs AISA kernels natively inside
+ * gem5.  Device-initiated memory traffic is issued through the DmaDevice's
+ * DMA port using gem5's atomic memory protocol, so every code fetch, descriptor
+ * read, kernel load/store and result write visits gem5's memory system.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#include "dev/aurora/aurora_gpu.hh"
+
+#include <algorithm>
+#include <cstring>
+#include <sstream>
+
+#include "base/addr_range.hh"
+#include "base/logging.hh"
+#include "base/trace.hh"
+#include "debug/AuroraGPU.hh"
+#include "mem/packet.hh"
+#include "mem/packet_access.hh"
+#include "mem/request.hh"
+#include "sim/core.hh"
+#include "sim/system.hh"
+
+namespace gem5
+{
+
+namespace
+{
+
+constexpr uint32_t LEGACY_MAGIC = 0x4155524fu;   // "AURO"
+constexpr uint32_t LEGACY_VERSION = 0x00010000u;
+
+constexpr uint32_t REG_MAGIC = 0x000;
+constexpr uint32_t REG_VERSION = 0x004;
+constexpr uint32_t REG_STATUS = 0x008;
+constexpr uint32_t REG_CONTROL = 0x00c;
+constexpr uint32_t REG_CODE_ADDR = 0x010;
+constexpr uint32_t REG_CONST_ADDR = 0x014;
+constexpr uint32_t REG_GRID = 0x018;
+constexpr uint32_t REG_BLOCK = 0x01c;
+constexpr uint32_t REG_ENTRY = 0x020;
+constexpr uint32_t REG_FENCE_SEQ = 0x024;
+constexpr uint32_t REG_FENCE_ACK = 0x028;
+constexpr uint32_t REG_IRQ_STATUS = 0x02c;
+constexpr uint32_t REG_SCRATCH0 = 0x040;
+
+constexpr uint32_t REG_CP_ENABLE = 0x180;
+constexpr uint32_t REG_CP_RING_BASE = 0x184;
+constexpr uint32_t REG_CP_RING_SIZE = 0x188;
+constexpr uint32_t REG_CP_RING_TAIL = 0x18c;
+constexpr uint32_t REG_CP_RING_HEAD = 0x190;
+constexpr uint32_t REG_CP_FENCE_SEQ_LO = 0x194;
+constexpr uint32_t REG_CP_FENCE_SEQ_HI = 0x198;
+constexpr uint32_t REG_CP_FENCE_ACK_LO = 0x19c;
+constexpr uint32_t REG_CP_FENCE_ACK_HI = 0x1a0;
+constexpr uint32_t REG_CP_IRQ_STATUS = 0x1a4;
+constexpr uint32_t REG_CP_IRQ_MASK = 0x1a8;
+constexpr uint32_t REG_CP_IRQ_CLEAR = 0x1ac;
+constexpr uint32_t REG_CP_STATUS = 0x1b0;
+constexpr uint32_t REG_CP_FAULT = 0x1b4;
+constexpr uint32_t REG_CP_CLEAR_FAULT = 0x1b8;
+constexpr uint32_t REG_CP_ROP_PASSED = 0x1bc;
+constexpr uint32_t REG_PERF_CTL = 0x200;
+constexpr uint32_t REG_PERF_NUM_CU = 0x250;
+constexpr uint32_t REG_PERF_WARPS_PER_CU = 0x254;
+constexpr uint32_t REG_PERF_LANES = 0x258;
+
+constexpr uint32_t REG_DBG_PC = 0x060;
+constexpr uint32_t REG_DBG_STATE = 0x064;
+constexpr uint32_t REG_DBG_FAULT = 0x068;
+
+// gem5-only diagnostics (not part of the RTL BAR0 map).
+constexpr uint32_t REG_GEM5_CYCLES_LO = 0x400;
+constexpr uint32_t REG_GEM5_CYCLES_HI = 0x404;
+constexpr uint32_t REG_GEM5_INSTS_LO = 0x408;
+constexpr uint32_t REG_GEM5_INSTS_HI = 0x40c;
+constexpr uint32_t REG_GEM5_WORKGROUPS = 0x410;
+constexpr uint32_t REG_GEM5_FAULT = 0x414;
+constexpr uint32_t REG_GEM5_DMA_READS = 0x418;
+constexpr uint32_t REG_GEM5_DMA_WRITES = 0x41c;
+constexpr uint32_t REG_GEM5_LANE_INSTS_LO = 0x420;
+constexpr uint32_t REG_GEM5_LANE_INSTS_HI = 0x424;
+
+enum CpOpcode : uint32_t
+{
+    CP_NOP = 0,
+    CP_DISPATCH = 1,
+    CP_DRAW = 2,
+    CP_COPY = 3,
+    CP_FILL = 4,
+    CP_FENCE = 5,
+    CP_WAIT = 6,
+    CP_TIMESTAMP = 7,
+    CP_WRITE_REG = 8,
+};
+
+constexpr uint32_t CP_IRQ_DONE = 1u << 0;
+constexpr uint32_t CP_IRQ_FAULT = 1u << 1;
+constexpr uint32_t CP_IRQ_FENCE = 1u << 2;
+
+constexpr uint32_t STATUS_BUSY = 1u << 0;
+constexpr uint32_t STATUS_DONE = 1u << 1;
+constexpr uint32_t STATUS_FAULT = 1u << 2;
+
+} // namespace
+
+AuroraGPU::AuroraGPU(const Params &p)
+    : DmaDevice(p),
+      pioAddr(p.pio_addr),
+      pioSize(p.pio_size),
+      pioDelay(p.pio_delay),
+      platform(p.platform),
+      interruptId(p.interrupt_id),
+      gpuCycle(p.gpu_cycle),
+      launchEvent([this] { processLaunch(); }, name() + ".launch"),
+      doneEvent([this] { processDone(); }, name() + ".done"),
+      stats(this)
+{
+    kernelOptions.numCus = p.num_cus;
+    kernelOptions.warpsPerCu = p.warps_per_cu;
+    kernelOptions.lanes = p.lanes;
+    kernelOptions.maxSteps = p.max_steps;
+    kernelOptions.smemBytes = p.smem_bytes;
+    kernelOptions.constBytes = p.const_bytes;
+    kernelOptions.issueCost = p.issue_cost;
+    kernelOptions.memCost = p.mem_cost;
+    kernelOptions.smemCost = p.smem_cost;
+    kernelOptions.fpCost = p.fp_cost;
+    kernelOptions.branchCost = p.branch_cost;
+    kernelOptions.barrierCost = p.barrier_cost;
+
+    // Statistics are registered by AuroraGPUStats' constructor.
+
+    if (pioSize < 0x500)
+        fatal("AuroraGPU BAR0 must be at least 0x500 bytes (got 0x%x)",
+              pioSize);
+}
+
+AuroraGPU::AuroraGPUStats::AuroraGPUStats(AuroraGPU *parent)
+    : statistics::Group(parent, "auroraGPU"),
+      ADD_STAT(launches, statistics::units::Count::get(),
+               "AISA kernels launched by the gem5 model"),
+      ADD_STAT(kernelFaults, statistics::units::Count::get(),
+               "AISA kernels that raised a fault"),
+      ADD_STAT(workgroups, statistics::units::Count::get(),
+               "Workgroups executed"),
+      ADD_STAT(warpInstructions, statistics::units::Count::get(),
+               "Warp instructions retired"),
+      ADD_STAT(laneInstructions, statistics::units::Count::get(),
+               "Active-lane instructions retired"),
+      ADD_STAT(modeledCycles, statistics::units::Tick::get(),
+               "Modeled GPU cycles (max over CUs, per launch)"),
+      ADD_STAT(busyCycles, statistics::units::Tick::get(),
+               "Modeled GPU busy cycles (sum over CUs)"),
+      ADD_STAT(dmaReads, statistics::units::Count::get(),
+               "Device DMA read transactions"),
+      ADD_STAT(dmaWrites, statistics::units::Count::get(),
+               "Device DMA write transactions"),
+      ADD_STAT(dmaReadBytes, statistics::units::Byte::get(),
+               "Bytes read through the device DMA port"),
+      ADD_STAT(dmaWriteBytes, statistics::units::Byte::get(),
+               "Bytes written through the device DMA port"),
+      ADD_STAT(dmaLatency, statistics::units::Tick::get(),
+               "Cumulative atomic DMA latency observed"),
+      ADD_STAT(cpCommands, statistics::units::Count::get(),
+               "Command-processor ring commands retired")
+{
+}
+
+void
+AuroraGPU::init()
+{
+    DmaDevice::init();
+    requestorId = sys->getRequestorId(this, "aurora-gpu");
+}
+
+AddrRangeList
+AuroraGPU::getAddrRanges() const
+{
+    return {AddrRange(pioAddr, pioSize)};
+}
+
+bool
+AuroraGPU::contains(uint64_t addr, unsigned size) const
+{
+    if (size == 0)
+        return false;
+    if (addr + size - 1 < addr)
+        return false;
+    return sys->isMemAddr(addr) && sys->isMemAddr(addr + size - 1);
+}
+
+bool
+AuroraGPU::read(uint64_t addr, unsigned size, void *data)
+{
+    if (!contains(addr, size))
+        return false;
+    Request::Flags flags = Request::UNCACHEABLE;
+    auto req = std::make_shared<Request>(addr, size, flags, requestorId);
+    PacketPtr pkt = new Packet(req, MemCmd::ReadReq);
+    pkt->dataStatic(static_cast<uint8_t *>(data));
+    const Tick latency = dmaPort.sendAtomic(pkt);
+    const bool ok = !pkt->isError();
+    delete pkt;
+
+    dmaReadsTotal++;
+    dmaReadBytesTotal += size;
+    dmaLatencyTicks += latency;
+    return ok;
+}
+
+bool
+AuroraGPU::write(uint64_t addr, unsigned size, const void *data)
+{
+    if (!contains(addr, size))
+        return false;
+    Request::Flags flags = Request::UNCACHEABLE;
+    auto req = std::make_shared<Request>(addr, size, flags, requestorId);
+    PacketPtr pkt = new Packet(req, MemCmd::WriteReq);
+    pkt->dataStatic(static_cast<uint8_t *>(const_cast<void *>(data)));
+    const Tick latency = dmaPort.sendAtomic(pkt);
+    const bool ok = !pkt->isError();
+    delete pkt;
+
+    dmaWritesTotal++;
+    dmaWriteBytesTotal += size;
+    dmaLatencyTicks += latency;
+    return ok;
+}
+
+bool
+AuroraGPU::readGuest(uint64_t addr, unsigned size, void *data)
+{
+    return read(addr, size, data);
+}
+
+bool
+AuroraGPU::writeGuest(uint64_t addr, unsigned size, const void *data)
+{
+    return write(addr, size, data);
+}
+
+bool
+AuroraGPU::readGuest32(uint64_t addr, uint32_t &value)
+{
+    uint8_t buf[4];
+    if (!read(addr, 4, buf))
+        return false;
+    value = le32(buf);
+    return true;
+}
+
+bool
+AuroraGPU::readGuest64(uint64_t addr, uint64_t &value)
+{
+    uint8_t buf[8];
+    if (!read(addr, 8, buf))
+        return false;
+    value = le64(buf);
+    return true;
+}
+
+bool
+AuroraGPU::writeGuest64(uint64_t addr, uint64_t value)
+{
+    uint8_t buf[8];
+    for (unsigned i = 0; i < 8; i++)
+        buf[i] = (value >> (8 * i)) & 0xff;
+    return write(addr, 8, buf);
+}
+
+uint32_t
+AuroraGPU::le32(const uint8_t *p)
+{
+    return static_cast<uint32_t>(p[0]) |
+           (static_cast<uint32_t>(p[1]) << 8) |
+           (static_cast<uint32_t>(p[2]) << 16) |
+           (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t
+AuroraGPU::le64(const uint8_t *p)
+{
+    return static_cast<uint64_t>(le32(p)) |
+           (static_cast<uint64_t>(le32(p + 4)) << 32);
+}
+
+// ------------------------------------------------------------ register file
+uint32_t
+AuroraGPU::readReg32(uint32_t offset)
+{
+    switch (offset) {
+      case REG_MAGIC: return LEGACY_MAGIC;
+      case REG_VERSION: return LEGACY_VERSION;
+      case REG_STATUS: return status;
+      case REG_CONTROL: return control;
+      case REG_CODE_ADDR: return codeAddr;
+      case REG_CONST_ADDR: return constAddr;
+      case REG_GRID: return grid;
+      case REG_BLOCK: return block;
+      case REG_ENTRY: return entry;
+      case REG_FENCE_SEQ: return fenceSeq;
+      case REG_FENCE_ACK: return fenceAck;
+      case REG_IRQ_STATUS: return irqStatus;
+      case REG_SCRATCH0: return scratch;
+
+      case REG_DBG_PC: return lastFaultPc;
+      case REG_DBG_STATE: return status;
+      case REG_DBG_FAULT: return lastFaultCode;
+
+      case REG_CP_ENABLE: return cpEnabled;
+      case REG_CP_RING_BASE: return cpRingBase;
+      case REG_CP_RING_SIZE: return cpRingSize;
+      case REG_CP_RING_TAIL: return cpRingTail;
+      case REG_CP_RING_HEAD: return cpRingHead;
+      case REG_CP_FENCE_SEQ_LO: return static_cast<uint32_t>(cpFenceSeq);
+      case REG_CP_FENCE_SEQ_HI: return static_cast<uint32_t>(cpFenceSeq >> 32);
+      case REG_CP_FENCE_ACK_LO: return static_cast<uint32_t>(cpFenceAck);
+      case REG_CP_FENCE_ACK_HI: return static_cast<uint32_t>(cpFenceAck >> 32);
+      case REG_CP_IRQ_STATUS: return cpIrqStatus;
+      case REG_CP_IRQ_MASK: return cpIrqMask;
+      case REG_CP_STATUS:
+        return (busy ? 1u : 0u) | (cpFaultCode ? 2u : 0u) |
+               (cpEnabled ? 4u : 0u);
+      case REG_CP_FAULT: return cpFaultCode;
+      case REG_CP_ROP_PASSED: return cpRopPassed;
+      case REG_PERF_NUM_CU: return kernelOptions.numCus;
+      case REG_PERF_WARPS_PER_CU: return kernelOptions.warpsPerCu;
+      case REG_PERF_LANES: return kernelOptions.lanes;
+
+      case REG_GEM5_CYCLES_LO: return static_cast<uint32_t>(gpuCyclesTotal);
+      case REG_GEM5_CYCLES_HI: return static_cast<uint32_t>(gpuCyclesTotal >> 32);
+      case REG_GEM5_INSTS_LO:
+        return static_cast<uint32_t>(gpuInstructionsTotal);
+      case REG_GEM5_INSTS_HI:
+        return static_cast<uint32_t>(gpuInstructionsTotal >> 32);
+      case REG_GEM5_LANE_INSTS_LO:
+        return static_cast<uint32_t>(gpuLaneInstructionsTotal);
+      case REG_GEM5_LANE_INSTS_HI:
+        return static_cast<uint32_t>(gpuLaneInstructionsTotal >> 32);
+      case REG_GEM5_WORKGROUPS:
+        return static_cast<uint32_t>(gpuWorkgroupsTotal);
+      case REG_GEM5_FAULT: return lastFaultCode;
+      case REG_GEM5_DMA_READS: return static_cast<uint32_t>(dmaReadsTotal);
+      case REG_GEM5_DMA_WRITES: return static_cast<uint32_t>(dmaWritesTotal);
+      default: return 0;
+    }
+}
+
+void
+AuroraGPU::writeReg32(uint32_t offset, uint32_t value)
+{
+    switch (offset) {
+      case REG_CONTROL: {
+        const bool start = (value & 1) && !(control & 1);
+        control = value;
+        if (start)
+            kickLegacy();
+        break;
+      }
+      case REG_CODE_ADDR: codeAddr = value; break;
+      case REG_CONST_ADDR: constAddr = value; break;
+      case REG_GRID: grid = value; break;
+      case REG_BLOCK: block = value; break;
+      case REG_ENTRY: entry = value; break;
+      case REG_FENCE_SEQ: fenceSeq = value; break;
+      case REG_IRQ_STATUS: irqStatus &= ~value; break;
+      case REG_SCRATCH0: scratch = value; break;
+
+      case REG_CP_ENABLE:
+        cpEnabled = value & 1;
+        if (!cpEnabled)
+            pendingRing = false;
+        break;
+      case REG_CP_RING_BASE: cpRingBase = value & ~0x3fu; break;
+      case REG_CP_RING_SIZE: cpRingSize = value; break;
+      case REG_CP_RING_TAIL:
+        cpRingTail = value & ~0xfu;
+        if (cpEnabled)
+            kickRing();
+        break;
+      case REG_CP_FENCE_SEQ_LO:
+        cpFenceSeq = (cpFenceSeq & 0xffffffff00000000ull) | value;
+        break;
+      case REG_CP_FENCE_SEQ_HI:
+        cpFenceSeq = (cpFenceSeq & 0x00000000ffffffffull) |
+                     (static_cast<uint64_t>(value) << 32);
+        break;
+      case REG_CP_IRQ_MASK: cpIrqMask = value & 0x7; break;
+      case REG_CP_IRQ_CLEAR:
+        if (value & 1)
+            cpIrqStatus = 0;
+        raiseInterrupt();
+        break;
+      case REG_CP_CLEAR_FAULT:
+        if (value & 1) {
+            cpFaultCode = 0;
+            lastFaultCode = 0;
+            clearLegacyStatus(STATUS_FAULT);
+        }
+        break;
+      case REG_PERF_CTL:
+        if (value & 1) {
+            gpuCyclesTotal = gpuInstructionsTotal = 0;
+            gpuLaneInstructionsTotal = gpuWorkgroupsTotal = 0;
+            gpuBusyCyclesTotal = 0;
+        }
+        break;
+      default:
+        break;
+    }
+}
+
+Tick
+AuroraGPU::read(PacketPtr pkt)
+{
+    const Addr offset = pkt->getAddr() - pioAddr;
+    const unsigned size = pkt->getSize();
+    if (size == 4) {
+        const uint32_t value = readReg32(static_cast<uint32_t>(offset));
+        pkt->makeResponse();
+        pkt->setLE<uint32_t>(value);
+    } else if (size == 8) {
+        const uint64_t lo = readReg32(static_cast<uint32_t>(offset));
+        const uint64_t hi = readReg32(static_cast<uint32_t>(offset + 4));
+        pkt->makeResponse();
+        pkt->setLE<uint64_t>(lo | (hi << 32));
+    } else {
+        pkt->makeResponse();
+    }
+    DPRINTF(AuroraGPU, "BAR0 read 0x%x size %u\n", offset, size);
+    return pioDelay;
+}
+
+Tick
+AuroraGPU::write(PacketPtr pkt)
+{
+    const Addr offset = pkt->getAddr() - pioAddr;
+    const unsigned size = pkt->getSize();
+    if (size == 4) {
+        const uint32_t value = pkt->getLE<uint32_t>();
+        pkt->makeResponse();
+        writeReg32(static_cast<uint32_t>(offset), value);
+        DPRINTF(AuroraGPU, "BAR0 write 0x%x = 0x%x\n", offset, value);
+    } else if (size == 8) {
+        const uint64_t value = pkt->getLE<uint64_t>();
+        pkt->makeResponse();
+        writeReg32(static_cast<uint32_t>(offset),
+                   static_cast<uint32_t>(value));
+        writeReg32(static_cast<uint32_t>(offset + 4),
+                   static_cast<uint32_t>(value >> 32));
+        DPRINTF(AuroraGPU, "BAR0 write 0x%x = 0x%llx\n", offset,
+                (unsigned long long)value);
+    } else {
+        pkt->makeResponse();
+    }
+    return pioDelay;
+}
+
+void
+AuroraGPU::clearLegacyStatus(uint32_t bits)
+{
+    status &= ~bits;
+}
+
+void
+AuroraGPU::setLegacyDone()
+{
+    status |= STATUS_DONE;
+    fenceAck = fenceSeq;
+    irqStatus |= CP_IRQ_DONE;
+}
+
+void
+AuroraGPU::kickLegacy()
+{
+    if (busy) {
+        pendingLegacy = true;
+        return;
+    }
+    pendingLegacy = false;
+    busy = true;
+    status = (status | STATUS_BUSY) & ~(STATUS_DONE | STATUS_FAULT);
+    irqStatus = 0;
+    if (!launchEvent.scheduled())
+        schedule(launchEvent, curTick() + pioDelay);
+}
+
+void
+AuroraGPU::kickRing()
+{
+    if (busy) {
+        pendingRing = true;
+        return;
+    }
+    pendingRing = false;
+    busy = true;
+    status = (status | STATUS_BUSY) & ~(STATUS_DONE | STATUS_FAULT);
+    if (!launchEvent.scheduled())
+        schedule(launchEvent, curTick() + pioDelay);
+}
+
+void
+AuroraGPU::processLaunch()
+{
+    if (!busy)
+        return;
+
+    completion = Completion();
+    if (cpEnabled) {
+        completion.cp = true;
+        processRing();
+    } else {
+        processLegacyLaunch();
+    }
+
+    const uint64_t cycles = std::max<uint64_t>(completion.cycles, 1);
+    const Tick delay = std::max<Tick>(static_cast<Tick>(cycles * gpuCycle),
+                                      static_cast<Tick>(1));
+    schedule(doneEvent, curTick() + delay);
+}
+
+void
+AuroraGPU::processLegacyLaunch()
+{
+    completion.cp = false;
+    aurora::LaunchConfig cfg;
+    cfg.codeAddr = codeAddr;
+    cfg.constAddr = constAddr;
+    cfg.constSize = kernelOptions.constBytes;
+    cfg.entry = entry;
+    cfg.grid[0] = grid;
+    cfg.grid[1] = 1;
+    cfg.grid[2] = 1;
+    cfg.block[0] = block;
+    cfg.block[1] = 1;
+    cfg.block[2] = 1;
+    cfg.smemBytes = 0;
+    runKernel(cfg);
+}
+
+void
+AuroraGPU::runKernel(const aurora::LaunchConfig &config)
+{
+    aurora::Kernel kernel(*this, config, kernelOptions);
+    const aurora::KernelStats ks = kernel.run();
+    recordKernel(ks);
+    completion.cycles += ks.cycles;
+    if (!ks.ok) {
+        completion.fault = true;
+        completion.faultCode =
+            ks.fault.code == aurora::FaultCode::NONE
+                ? 1
+                : static_cast<uint32_t>(ks.fault.code);
+        completion.faultPc = ks.fault.pc;
+        lastFaultCode = completion.faultCode;
+        lastFaultPc = ks.fault.pc;
+        DPRINTF(AuroraGPU, "kernel fault: %s\n", ks.fault.str());
+    }
+}
+
+void
+AuroraGPU::recordKernel(const aurora::KernelStats &ks)
+{
+    stats.launches++;
+    stats.workgroups += ks.workgroups;
+    stats.warpInstructions += ks.instructions;
+    stats.laneInstructions += ks.laneInstructions;
+    stats.modeledCycles += ks.cycles;
+    stats.busyCycles += ks.busyCycles;
+    stats.dmaReads = dmaReadsTotal;
+    stats.dmaWrites = dmaWritesTotal;
+    stats.dmaReadBytes = dmaReadBytesTotal;
+    stats.dmaWriteBytes = dmaWriteBytesTotal;
+    stats.dmaLatency = dmaLatencyTicks;
+
+    gpuCyclesTotal += ks.cycles;
+    gpuInstructionsTotal += ks.instructions;
+    gpuLaneInstructionsTotal += ks.laneInstructions;
+    gpuWorkgroupsTotal += ks.workgroups;
+    gpuBusyCyclesTotal += ks.busyCycles;
+
+    if (!ks.ok)
+        stats.kernelFaults++;
+}
+
+bool
+AuroraGPU::readRingHeader(uint32_t head, uint64_t &word0, uint64_t &word1)
+{
+    if (cpRingSize < 64 || (cpRingSize & (cpRingSize - 1)) != 0 ||
+        (cpRingBase & 0x3f) != 0)
+        return false;
+    const uint32_t offset = head & (cpRingSize - 1);
+    const uint64_t addr = static_cast<uint64_t>(cpRingBase) + offset;
+    return readGuest64(addr, word0) && readGuest64(addr + 8, word1);
+}
+
+void
+AuroraGPU::cpFault(uint32_t code, const std::string &message)
+{
+    if (completion.cpFaultCode != 0)
+        return;
+    completion.cpFaultCode = code;
+    completion.fault = true;
+    lastFaultCode = code;
+    DPRINTF(AuroraGPU, "CP fault 0x%x: %s\n", code, message);
+}
+
+void
+AuroraGPU::runDispatch(uint64_t descAddr, uint32_t descSize, uint32_t flags)
+{
+    if (descSize != 64) {
+        cpFault(0x40, "DISPATCH descriptor size is not 64");
+        return;
+    }
+    uint8_t desc[64];
+    for (unsigned i = 0; i < 64; i += 8) {
+        uint64_t word = 0;
+        if (!readGuest64(descAddr + i, word)) {
+            cpFault(0x41, "DISPATCH descriptor read failed");
+            return;
+        }
+        for (unsigned b = 0; b < 8; b++)
+            desc[i + b] = (word >> (8 * b)) & 0xff;
+    }
+
+    aurora::LaunchConfig cfg;
+    const uint64_t code = le64(desc + 0x00);
+    cfg.codeAddr = code & 0xffffffffull;
+    cfg.codeSize = le32(desc + 0x08);
+    cfg.entry = le32(desc + 0x0c);
+    cfg.constAddr = le64(desc + 0x10) & 0xffffffffffull;
+    cfg.constSize = le32(desc + 0x18);
+    cfg.smemBytes = le32(desc + 0x1c);
+    cfg.grid[0] = le32(desc + 0x20);
+    cfg.grid[1] = le32(desc + 0x24);
+    cfg.grid[2] = le32(desc + 0x28);
+    cfg.block[0] = le32(desc + 0x2c);
+    cfg.block[1] = le32(desc + 0x30);
+    cfg.block[2] = le32(desc + 0x34);
+
+    if ((code >> 32) != 0) {
+        cpFault(0x41, "DISPATCH code address does not fit in 32 bits");
+        return;
+    }
+    const uint64_t totalWg = cfg.totalWorkgroups();
+    if (totalWg == 0 || totalWg > 65535) {
+        cpFault(0x41, "DISPATCH workgroup count is outside 1..65535");
+        return;
+    }
+    const uint32_t totalThreads = cfg.totalThreads();
+    if (totalThreads == 0 || totalThreads > 128) {
+        cpFault(0x41, "DISPATCH thread count is outside 1..128");
+        return;
+    }
+    (void)flags;
+    runKernel(cfg);
+}
+
+void
+AuroraGPU::processRing()
+{
+    completion.cp = true;
+    if (!cpEnabled) {
+        cpFault(0x42, "command ring is not enabled");
+        return;
+    }
+    if (cpRingSize < 64 || (cpRingSize & (cpRingSize - 1)) != 0 ||
+        (cpRingBase & 0x3f) != 0) {
+        cpFault(0x42, "invalid ring base/size");
+        return;
+    }
+    if (static_cast<uint32_t>(cpRingTail - cpRingHead) > cpRingSize) {
+        cpFault(0x42, "ring overrun");
+        return;
+    }
+
+    uint32_t head = cpRingHead;
+    uint32_t commands = 0;
+    while (head != cpRingTail && commands < 4096) {
+        uint64_t word0 = 0, word1 = 0;
+        if (!readRingHeader(head, word0, word1)) {
+            cpFault(0x43, "ring header read failed");
+            break;
+        }
+        uint8_t hdr[16];
+        for (unsigned b = 0; b < 8; b++) {
+            hdr[b] = (word0 >> (8 * b)) & 0xff;
+            hdr[8 + b] = (word1 >> (8 * b)) & 0xff;
+        }
+        const uint32_t opcode = le32(hdr + 0);
+        const uint16_t flags = static_cast<uint16_t>(
+            hdr[4] | (hdr[5] << 8));
+        const uint16_t size = static_cast<uint16_t>(
+            hdr[6] | (hdr[7] << 8));
+        const uint64_t payload = le64(hdr + 8);
+
+        bool retired = true;
+        switch (opcode) {
+          case CP_NOP:
+            break;
+          case CP_DISPATCH:
+            if (size != 64) {
+                cpFault(0x40, "DISPATCH size is not 64");
+                retired = false;
+            } else {
+                runDispatch(payload, size, flags);
+                if (completion.cpFaultCode)
+                    retired = false;
+            }
+            break;
+          case CP_FENCE:
+            cpFenceAck = std::max(cpFenceAck, payload);
+            cpIrqStatus |= CP_IRQ_FENCE;
+            break;
+          case CP_WAIT:
+            if (cpFenceAck < payload) {
+                cpFault(0x44, "WAIT sequence cannot be satisfied");
+                retired = false;
+            }
+            break;
+          case CP_TIMESTAMP:
+            if (!writeGuest64(payload, gpuCyclesTotal + completion.cycles)) {
+                cpFault(0x43, "TIMESTAMP write failed");
+                retired = false;
+            }
+            break;
+          case CP_WRITE_REG: {
+            const uint32_t offset = static_cast<uint32_t>(payload >> 32);
+            if (offset < cpScratch.size())
+                cpScratch[offset] = static_cast<uint32_t>(payload);
+            break;
+          }
+          case CP_DRAW:
+          case CP_COPY:
+          case CP_FILL:
+            cpFault(0x40, "command is not modeled by the gem5 GPU device");
+            retired = false;
+            break;
+          default:
+            cpFault(0x40, "unknown command opcode");
+            retired = false;
+            break;
+        }
+
+        stats.cpCommands += 1;
+        if (!retired)
+            break;
+        head += 16;
+        if (flags & 1) {
+            cpFenceAck = std::max(cpFenceAck, cpFenceSeq);
+            cpIrqStatus |= CP_IRQ_FENCE;
+        }
+        if (flags & 2)
+            cpIrqStatus |= CP_IRQ_DONE;
+    }
+
+    completion.cpHead = head;
+    completion.cpFenceAck = cpFenceAck;
+    completion.cpIrqStatus = cpIrqStatus;
+}
+
+void
+AuroraGPU::raiseInterrupt()
+{
+    if (!platform)
+        return;
+    const bool legacyPending = (irqStatus & irqMask & 0x7) != 0;
+    const bool cpPending = (cpIrqStatus & cpIrqMask & 0x7) != 0;
+    if (legacyPending || cpPending)
+        platform->postPciInt(interruptId);
+    else
+        platform->clearPciInt(interruptId);
+}
+
+void
+AuroraGPU::processDone()
+{
+    busy = false;
+    status &= ~STATUS_BUSY;
+    if (completion.fault) {
+        status |= STATUS_FAULT;
+        irqStatus |= CP_IRQ_FAULT;
+        lastFaultCode = completion.faultCode ? completion.faultCode
+                                             : completion.cpFaultCode;
+        lastFaultPc = completion.faultPc;
+    } else {
+        setLegacyDone();
+    }
+
+    if (completion.cp) {
+        cpRingHead = completion.cpHead;
+        cpFenceAck = completion.cpFenceAck;
+        cpIrqStatus |= completion.cpIrqStatus;
+        if (completion.cpFaultCode)
+            cpFaultCode = completion.cpFaultCode;
+        else if (completion.fault)
+            cpFaultCode = completion.faultCode ? completion.faultCode : 0x46;
+    }
+
+    raiseInterrupt();
+
+    if (pendingLegacy) {
+        pendingLegacy = false;
+        kickLegacy();
+    } else if (pendingRing) {
+        pendingRing = false;
+        kickRing();
+    }
+}
+
+} // namespace gem5

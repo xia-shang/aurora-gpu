@@ -1,0 +1,17 @@
+# -*- mode:python -*-
+# Aurora GPU SimObject, built into gem5 through the EXTRAS mechanism.
+#
+# Point gem5's build at this directory:
+#
+#   scons build/RISCV/gem5.opt EXTRAS=/path/to/aurora/gem5/src
+#
+# The layout below the extras root mirrors gem5's own `src/` layout so that
+# generated params land in the usual places.
+
+Import('*')
+
+SimObject('dev/aurora/AuroraGPU.py', sim_objects=['AuroraGPU'])
+Source('dev/aurora/aurora_gpu.cc')
+Source('dev/aurora/aurora_isa.cc')
+
+DebugFlag('AuroraGPU', desc='Aurora GPU device transactions and launches')
