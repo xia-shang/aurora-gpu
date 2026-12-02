@@ -157,8 +157,8 @@ bazel test  //sw/vulkan/... \
   --test_env=AURORA_GLSLANG="$PWD/.tools/glslang/bin/glslangValidator"
 
 # gem5 stays a SCons build; these wrappers are manual/local and are not hermetic.
-bazel run //thirdparty/gem5:build
-bazel run //thirdparty/gem5:smoke
+bazel run //thirdparty/gem5-bazel:build
+bazel run //thirdparty/gem5-bazel:smoke
 ```
 
 `bazel build //...` builds the 26 non-`manual` targets. The full Python suite,

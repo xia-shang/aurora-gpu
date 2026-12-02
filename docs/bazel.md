@@ -79,8 +79,8 @@ bazel test //sw/vulkan/... \
   ├── //sw/vulkan:test_icd_lifetime        (sh_test → …_bin + glslang)
   └── //sw/vulkan:test_graphics            (sh_test → …_bin + glslang)
 
-//thirdparty/gem5:build                     (sh_binary, manual/local)
-//thirdparty/gem5:smoke                     (sh_binary, manual/local)
+//thirdparty/gem5-bazel:build                     (sh_binary, manual/local)
+//thirdparty/gem5-bazel:smoke                     (sh_binary, manual/local)
 //thirdparty/glslang:glslang                (sh_binary, manual/local)
 ```
 
@@ -102,8 +102,8 @@ Run from the repository root. `bazel` below is the wrapper installed by
 | `bazel build //...` | **PASS** — 26/26 targets |
 | `bazel test //sw/vulkan/...` (no glslang) | **PASS** — 5/5; the three SPIR-V tests SKIP |
 | `bazel test //... --test_env=AURORA_GLSLANG="$PWD/.tools/glslang/bin/glslangValidator"` | **PASS** — 9/9, including `test_compiler`, `test_icd_lifetime`, `test_graphics` |
-| `bazel build //thirdparty/gem5:build //thirdparty/gem5:smoke` | **PASS** |
-| `bazel run //thirdparty/gem5:smoke` | **SKIP** — `gem5.opt` is not built in `.tools/gem5` |
+| `bazel build //thirdparty/gem5-bazel:build //thirdparty/gem5-bazel:smoke` | **PASS** |
+| `bazel run //thirdparty/gem5-bazel:smoke` | **SKIP** — `gem5.opt` is not built in `.tools/gem5` |
 | `scripts/bazel.sh build //sw/libaurora:aurora` | **PASS** |
 
 Coexistence checks (no existing command changed):
@@ -201,7 +201,7 @@ CMake/CTest path already covers them and reports 14 passing tests here.
   `.tools` toolchain; it is not a build-system win.
 * **gem5** is built by SCons with the `EXTRAS=gem5/src` mechanism and its own
   Python/C++ configuration. The task explicitly forbids reimplementing it in
-  Bazel. `//thirdparty/gem5:{build,smoke}` are thin `manual`/`local` wrappers
+  Bazel. `//thirdparty/gem5-bazel:{build,smoke}` are thin `manual`/`local` wrappers
   around `gem5/tests/build_gem5.sh` and `gem5/tests/run_gem5.sh`.
 * **CMake** owns the Vulkan loader/demo/CTest matrix, including the ICD
   manifest and `VK_ICD_FILENAMES` environment. Bazel builds the ICD library and
