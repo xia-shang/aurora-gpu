@@ -126,23 +126,32 @@ def summarise(events, top_n=10):
         [(e["ts"], e["ts"] + e["dur"]) for e in compute],
         compute_start, compute_end) if compute else []
 
-    per_kernel = {}
+    # Group by (kernel, pipeline): the SPIR-V entry point is often just
+    # "main", so distinct pipelines with the same entry name stay separate.
+    dispatch_groups = {}
     for e in compute:
         if e["name"] != "Dispatch":
             continue
         kernel = str(e["args"].get("kernel", e["name"]))
-        d = per_kernel.setdefault(kernel, {
-            "kernel": kernel, "count": 0, "total_us": 0.0, "min_us": None,
-            "max_us": 0.0,
+        pipeline = e["args"].get("pipeline")
+        key = (kernel, pipeline)
+        d = dispatch_groups.setdefault(key, {
+            "kernel": kernel, "pipeline": pipeline, "count": 0,
+            "total_us": 0.0, "min_us": None, "max_us": 0.0,
         })
         d["count"] += 1
         d["total_us"] += e["dur"]
         d["min_us"] = e["dur"] if d["min_us"] is None else min(
             d["min_us"], e["dur"])
         d["max_us"] = max(d["max_us"], e["dur"])
-    for d in per_kernel.values():
+    names = defaultdict(int)
+    for (kernel, _pipeline) in dispatch_groups:
+        names[kernel] += 1
+    for (kernel, pipeline), d in dispatch_groups.items():
+        if names[kernel] > 1 and pipeline is not None:
+            d["kernel"] = f"{kernel}@0x{int(pipeline):x}"
         d["avg_us"] = d["total_us"] / d["count"] if d["count"] else 0.0
-    kernels = sorted(per_kernel.values(), key=lambda d: d["total_us"],
+    kernels = sorted(dispatch_groups.values(), key=lambda d: d["total_us"],
                      reverse=True)
 
     longest = sorted(compute, key=lambda e: e["dur"], reverse=True)[:top_n]
