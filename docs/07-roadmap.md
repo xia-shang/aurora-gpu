@@ -1,144 +1,134 @@
 # Aurora GPU — Roadmap
-Status (updated): M0–M3 complete (VS→raster→FS→ROP with depth/blend); M4 compute subset complete, graphics pending; M5/M6 in progress.
-Dates are relative project months from the M0 tag, not calendar commitments.
 
-## 1. Status and milestones
-| Milestone | State | Exit criteria |
+Status: M0–M3 are complete; M4 is complete for the documented compute subset and
+the headless graphics subset; M5 is complete for INT8 MMA and in progress for
+FP16/larger shapes; M6's host target is now an SoC-integrated GPU sharing
+general-purpose system memory with the CPU (UMA), not a discrete PCIe card.
+The RV32I `AuroraSoC` is the current vehicle; PCIe/DRM are not near-term items.
+Counts below are verified on this revision:
+205 Python tests (3 skipped), 17 CTest entries (3 skip without `aurora_sim`),
+212 `libaurora` mock checks and the simulator integration.
+
+Dates are deliberately absent. The forward plan is ordered by dependency and by
+the architecture gate in §4, not by calendar months.
+
+## 1. Milestones
+
+| Milestone | State | What is actually done |
 |---|---|---|
-| M0 Skeleton | ✅ Implemented | Specs 00–09, JDK/sbt/Chisel/Verilator toolchain, `AuroraTop` elaborates, 57 Python tests green |
-| M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
-| M2 Compute | ✅ Implemented (barriers/shared memory/32-bit standalone atomics/conservative coalescer) | Workgroup dispatch, shared memory, barriers, 32-bit device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce/atomic_sum pass in RTL |
-| M3 Graphics | ✅ VS→raster→FS→ROP→PPM works, including depth/blend | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
-| M4 Vulkan | 🟡 Compute ICD passes 17 CTest entries (3 RTL tests skip without `aurora_sim`); graphics subset has a depth-tested 3D cube; LLM extensions/timeline/sync2/tracing done, cooperative matrix next | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle/cube run through the API |
-| M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
-| M6 Host | 🟡 AXI/DRM/XiangShan skeleton in progress | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
+| M0 Skeleton | ✅ Implemented | Specs and subsystem docs, rootless toolchain bootstrap (`scripts/bootstrap-toolchain.sh`), Chisel elaboration, Verilator harness, assembler/emulator, Python suite |
+| M1 SIMT core | ✅ Implemented | ALU/FP/MEM/CTRL/MISC subset matches the emulator for the tested kernels; vecadd and branch_loop complete with `STATUS.done` |
+| M2 Compute | ✅ Implemented (1-D dispatch) | Workgroup dispatch, 32 KiB shared memory, `BAR.SYNC`, 32-bit global/shared atomics, conservative 32-lane coalescer; vecadd/SAXPY/shared reduction/atomics/coalescer pass in RTL |
+| M3 Graphics | ✅ Core path | VS → rasterizer → FS → ROP with depth test/blending, triangle and depth/cube demos, 32×32 SoC triangle; see the rasterizer gaps in §3 |
+| M4 Vulkan | ✅ Documented subset | ICD through the system loader, compute + headless graphics (triangle, depth-tested cube), `SimBackend` compute on the RTL, LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, tracing/profiler; cooperative matrix remains open |
+| M5 AI | 🟡 INT8 done, FP16 open | `MMA.M16N8K16` INT8 in assembler/emulator/RTL, tiled GEMM kernel and numerics tests; FP16 MMA is emulator-only; no FP16 RTL path |
+| M6 Host / SoC | 🟡 UMA target, SRAM today | RV32I + GPU SoC (`AuroraSoC`) with AXI4-Lite/AXI4 passes vecadd, triangle, CP ring and Sv39 MMU; the target is a GPU on the SoC interconnect sharing general-purpose system memory with the CPU; PCIe/DRM are not in the plan |
 
-### M0 — Skeleton
-- **Entry:** empty repository.
-- **Exit:** `scripts/sbt.sh hw compile` and `scripts/sbt.sh hw "runMain
-  aurora.Generator build/rtl"` succeed; `scripts/build_sim.sh` produces
-  `build/obj_dir/aurora_sim`; `PYTHONPATH=sw python3 -m unittest discover -s
-  tests` passes 57 tests; docs 00–09 exist.
-- **Dependencies:** none.
-- **Risks:** the referenced `scripts/bootstrap-toolchain.sh` is absent and
-  `.tools/` is a 2.9 GiB untracked cache; CI must be able to recreate it.
+### 1.1 Implemented inventory (short)
 
-### M1 — SIMT core
-- **Entry:** M0; Verilator harness loads a flat image.
-- **Exit:** every implemented ALU/FP/MEM/CTRL/MISC instruction produces the
-  same register/memory result as the emulator on directed and random programs;
-  `vecadd` and `branch_loop` complete with `STATUS.done` and exact results.
-- **Dependencies:** fix the current completion/placement debug; add Chisel
-  module benches; align FPU/ALU corner cases.
-- **Risks:** FP rounding (FFMA is non-fused in RTL), unsupported FP ops, missing
-  misalignment checks, and the lack of a per-warp scoreboard.
+- **RTL (`AuroraTop`):** 1–2 CUs × 2–4 warps × 32 lanes, L1I/L1D, 32 KiB
+  shared memory, lane coalescer, 32-bit atomics, per-CU Sv39 MMU on global data
+  accesses, command processor + DrawEngine, rasterizer, ROP.
+- **RTL (`AuroraSoC`):** RV32I core, 4 MiB SRAM, AXI4-Lite CSR path, two AXI4
+  memory masters, bare-metal firmware for MMIO and ring launches.
+- **Verification:** 205 Python tests; 17 CTest entries; Verilator system tests
+  for vecadd/atomics/coalescer/triangle/cube/MMU/CP/SoC; standalone Verilator
+  benches for `SharedMem` atomics, MMU, ROP and the CP.
+- **Software:** AISA assembler/emulator, `libaurora` (mock + simulator
+  backends), Vulkan ICD with SPIR-V→AISA compiler, host reference backend and
+  compute `SimBackend`, `aurora-prof` perf analyzer.
 
-### M2 — Compute
-- **Entry:** M1; RTL system tests green.
-- **Exit:** 2-D/3-D workgroup dispatch, `BAR.SYNC` across four warps, shared
-  memory banking, `ATOM`/`RED` at device scope, a coalescer that merges
-  contiguous lanes, and passing vecadd/SAXPY/shared_reduce in RTL.
-- **Dependencies:** M1; memory-ordering spec (`docs/03-memory-model.md`).
-- **Risks:** atomics ordering, coalescer correctness on misaligned lanes,
-  deadlock detection, and the single-outstanding memory port.
+## 2. What "complete" means here
 
-### M3 — Graphics
-- **Entry:** M2; compute kernels green.
-- **Exit:** `DRAW` decomposes into VS, primitive assembly, rasterization, FS,
-  ROP; a 256×256 triangle PPM matches the scalar reference; top-left and
-  shared-edge tests pass; early depth and blending are bit-exact.
-- **Dependencies:** M2; fragment payload format; DrawEngine state machine.
-- **Risks:** no divergence means FS code must be warp-uniform; shared-edge
-  ownership; clipping and perspective interpolation; no texture unit yet.
+A milestone is complete when its documented workload runs and is checked by a
+command in [`docs/06-verification.md`](06-verification.md). It does **not** mean
+the target architecture is complete. In particular, the RTL rasterizer is a
+bring-up implementation (no top-left rule, no perspective-correct interpolation,
+no back-face culling, no far-plane clip, no early-Z), and the Vulkan graphics
+path runs on the host reference rasterizer, not on the RTL.
 
-### M4 — Vulkan
-- **Entry:** M3; CP/ring design frozen.
-- **Exit:** CP consumes `AuroraCmd`, fences/IRQ/MSI work, `libaurora` exposes
-  the API in `docs/04-driver-api.md`, the ICD enumerates, and headless Vulkan
-  compute then a triangle run end-to-end.
-- **RTL compute backend (done):** `AURORA_VK_BACKEND=sim` runs the existing
-  `vecadd`/`saxpy` Vulkan pipelines through the system loader on
-  `build/obj_dir/aurora_sim`; see
-  [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).  Graphics remains on the
-  host `RefBackend` until the RTL rasterizer is integrated.
-- **LLM feature set (done):** `VK_KHR_shader_float16_int8`, 16/8-bit storage,
-  `VK_KHR_shader_integer_dot_product`, timeline semaphores, `synchronization2`
-  and the `AURORA_VK_TRACE`/`tools/perf/aurora_api_trace.py` profiler; the
-  `demos/llm/` INT8+FP16 GEMV demo verifies against CPU references.  The next
-  LLM feature is `VK_KHR_cooperative_matrix`, which needs real cooperative
-  matrix load/store/mul-add lowering in the software backend before it can be
-  advertised; it is currently reported unsupported.
-- **Dependencies:** M3; `aurora_spirv`; loader; CP/ring RTL.
-- **Risks:** SPIR-V divergence, descriptor lowering, synchronization bugs,
-  ICD loader versioning, and scope creep beyond the documented subset.
+## 3. Current gaps
 
-### M5 — AI
-- **Entry:** M4; compute path and descriptors stable.
-- **Exit:** `MMA.M16N8K16` INT8 and `.F16` units, fragment load/store, a tiled
-  GEMM kernel matching a NumPy reference within stated tolerances.
-- **Dependencies:** M2/M4; shared-memory layout; descriptor tables.
-- **Risks:** numerics, fragment layout mistakes, area/timing, and the lack of
-  a matrix compiler path.
-
-### M6 — Host
-- **Entry:** M3/M4; stable command ABI.
-- **Exit:** PCIe endpoint model with BAR0/BAR1, bus-master DMA, MSI; Linux
-  DRM/KMS skeleton with GEM-like BOs and fences; XiangShan integration with
-  IOMMU and interrupt routing.
-- **Dependencies:** M4; host platform availability; IOMMU model.
-- **Risks:** no host cache coherence, IOMMU programming, MSI routing, driver
-  upstreaming, and hardware availability.
-
-## 2. Twelve-month sequencing
-| Month | Workstream | Gate |
+| # | Gap | State / consequence |
 |---|---|---|
-| 0–1 | M0: toolchain, docs, elaboration, CI | M0 tag |
-| 1–3 | M1: fix RTL completion, ALU/FP/MEM parity, module benches | M1 tag |
-| 3–5 | M2: atomics (done), coalescer (done), barriers, 3-D dispatch | M2 tag |
-| 5–7 | M3: rasterizer, FS dispatch, ROP, PPM test | M3 tag |
-| 7–8 | CP/ring, fences, IRQ, `libaurora` | command ABI frozen |
-| 8–10 | M4: SPIR-V compute, ICD, headless triangle | M4 tag |
-| 10–11 | M5: MMA + GEMM | M5 tag |
-| 11–12 | M6: PCIe model, Linux driver skeleton, XiangShan | M6 tag |
+| 1 | Divergence/reconvergence | `BRA.P` faults on divergence; `BSSY`/`BSYNC` reserved. Shaders must be warp-uniform |
+| 2 | I-fetch MMU | Global `LDG`/`STG` translate under `useMmu`; instruction fetch, shared and constant accesses stay physical. No ASIDs or privilege checks (all requests supervisor) |
+| 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work, but there are no ASIDs, no privilege checks, no hardware A/D updates and no remote shootdown; Sv39 only (39 translated bits of the 48-bit container) |
+| 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word store groups, >4-byte widths, unaligned lanes, atomics and shared/constant accesses use the serialised fallback; one outstanding request |
+| 5 | 64-bit memory | RTL faults on `LDG.64`/`STG.64`; `LDGSTS`, `LDL`, `STL`, `LDSM` are unimplemented. The Vulkan `SimBackend` avoids 64-bit ALU ops with narrow addressing |
+| 6 | Textures / MSAA | `TEX`/`TXL`/`TLD` fault with illegal instruction; no sampler, texture cache or multisampling |
+| 7 | Vulkan graphics on RTL | `SimBackend` is compute-only; graphics pipelines are rejected. The RTL rasterizer/ROP is exercised by the non-ICD `tests/graphics/` demos |
+| 8 | Rasterizer features | Current RTL: no top-left fill rule, no back-face culling, no perspective-correct interpolation, no far-plane clip, no early-Z; depth is copied from v0 and tested in the ROP |
+| 9 | MMA | INT8 `M16N8K16` only. FP16 decodes and faults; TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; INT8 MMA is gated out of the Verilator bring-up configs |
+| 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is not advertised; the software backend has no cooperative matrix load/store/mul-add lowering |
+| 11 | Atomics/fences | 32-bit only in RTL; the SoC AXI bridge does a best-effort RMW, so device-scope atomicity across masters is phase 2; `MEMBAR` is a no-op |
+| 12 | L2 integration | `L2` exists in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory masters |
+| 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM today; general-purpose system memory (DRAM/UMA), its cache/coherence policy and the SoC interrupt controller are not implemented. There is no PCIe/VRAM path in the plan |
+| 14 | Verification depth | No Chisel module unit tests, no ISA differential RTL-vs-emulator random suite, no functional coverage, no CI (per project direction) |
+| 15 | Product claims | No Vulkan CTS, benchmark or hardware-FLOPS claim is made; the perf counters are a functional snapshot |
+| 16 | Launch geometry | The RTL launch registers and `SimBackend` are 1-D (`GRID`/`BLOCK` scalars); 2-D/3-D dispatch descriptors are target (`docs/cp-abi.md` reserves the fields) |
 
-The priority order is deliberate: finish compute RTL, then raster+FS, then
-CP/ring, Vulkan compute, Vulkan graphics, MMA, host integration. Vulkan cannot
-start before the CP/ring exists, and graphics cannot be validated before the
-rasterizer is bit-exact.
+## 4. Validation policy: gem5 is the pre-RTL architecture gate
 
-## 3. Known gaps (specific)
-1. **No divergence/reconvergence.** `BRA.P` raises fault 4 when active lanes
-   disagree; `BSSY`/`BSYNC` are reserved and do nothing.
-2. **No MMU/TLB/page walker in RTL.** All RTL addresses are physical; the
-   48-bit VA / Sv39 design exists only on paper.
-3. **Coalescer is conservative.** `SIMTCore` groups only 4-byte-aligned global
-   32-bit loads/stores by 64-byte line; same-word store groups, >4-byte
-   accesses, unaligned lanes, atomics and shared/constant accesses still use
-   the serialised one-lane-per-request path.
-4. **No texture unit.** `TEX`/`TXL`/`TLD` fault with illegal instruction.
-5. **No MMA.** `MMA.*`/`WMMA.*` fault with illegal instruction.
-6. **FFMA is not fused in RTL.** `FPU.scala` computes `FP32Mul` then `FP32Add`.
-7. **RTL atomics are 32-bit and standalone-only.** `ATOM`/`ATOMS`/`RED`
-   implement ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS for `U32`/`S32`; 8/16/64-bit
-   widths fault. Device-scope atomicity on the AXI/SoC path is phase 2 (the
-   bridge does a best-effort RMW). The emulator implements the wider widths.
-8. **RTL lacks 64/128-bit memory.** `typ=6/7` global accesses fault; `LDGSTS`,
-   `LDL`, `STL`, `LDSM` are unimplemented.
-9. **CP/ring/DMA/PCIe.** The top still exposes the simplified MMIO launch
-   path; the CP/DrawEngine feature branch adds the ring/DRAW sequencer.
-10. **Graphics hardware is partial.** The Rasterizer exists and the
-    VS→raster→FS flow renders a triangle; ROP/depth/blend and a hardware
-    DrawEngine are in progress.
-11. **Host software is partial.** `libaurora`, the Vulkan compute ICD and the
-    SPIR-V compiler exist; the DRM driver and PCIe/AXI bridges are in progress.
-12. **No RTL module benches.** `hw/src/test/scala/aurora/` is empty; system
-    tests are the only RTL tests, and completion is not yet green.
-13. **No coherence/ECC/IOMMU.** Single device domain, no host coherence, no
-    error-correcting memory.
-14. **Documentation overstates RTL.** `docs/02-architecture.md` describes TLB,
-    L2 slices, CP, and graphics blocks that are not in the Chisel today; its
-    status note and `docs/03-memory-model.md` are the authoritative split.
-15. **No benchmarks or CTS results.** None are claimed.
+Aurora is adding a **native gem5 model of the GPU itself for full-system
+simulation**: a RISC-V CPU plus an `AuroraGPU` SimObject in gem5, where the GPU
+executes AISA kernels against gem5's memory system. It is a model/bridge plus a
+smoke test, not a substitute for the RTL. The authoritative document is
+`docs/10-gem5.md`, owned by the gem5 workstream; this roadmap does not claim
+that the model or gate passes until that workstream publishes evidence.
 
-See [`docs/06-verification.md`](06-verification.md) for how each gap will be
-tested and [`docs/09-host-integration.md`](09-host-integration.md) for M6.
+**Required flow for every new instruction or architecture change:**
+
+1. **Specify + golden vectors.** Update the ISA/architecture text, the
+   assembler/emulator (`sw/aurora_asm/`) and the emulator golden vectors first.
+   The emulator is the functional reference.
+2. **Pass the gem5 architecture gate.** Run
+   `gem5/tests/run_arch_gate.sh` against the native gem5 model: the same AISA
+   kernels must execute correctly on the gem5 GPU SimObject and its memory
+   system. The script and its results are owned by the gem5 workstream.
+3. **Then change and test the RTL/SoC.** Only after step 2 is green: RTL
+   implementation, Verilator system tests, standalone module benches where they
+   exist, and an SoC run if the change crosses the host interface.
+
+A change without gem5 gate evidence is **not accepted**, even if the emulator
+and RTL tests pass. Docs-only corrections are exempt. The gate applies to new
+ISA instructions, MMU/coalescer/cache protocol changes, memory-model changes,
+SoC-bus/UMA/memory-map changes, and new accelerator blocks (MMA/cooperative
+matrix, texture, DMA); pure bug fixes that restore documented behaviour still
+need the existing test commands but not a new gate run.
+
+## 5. Forward plan
+
+| Phase | Work | Exit / gate |
+|---|---|---|
+| P0. gem5 architecture gate | Native gem5 `AuroraGPU` SimObject + memory bridge + smoke test; `gem5/tests/run_arch_gate.sh`; document in `docs/10-gem5.md` | Existing AISA kernels pass in gem5 with evidence published by the gem5 workstream; this is the gate used by P1–P6, including SoC/UMA changes |
+| P1. LLM / matrix | `VK_KHR_cooperative_matrix` lowering and advertising; FP16 `MMA.M16N8K16.F16` RTL; wider-K encodings; tiled kernels and numerics coverage | Emulator golden vectors + gem5 gate for every new MMA encoding, then RTL unit/system tests; cooperative matrix feature tests |
+| P2. Memory and MMU | I-fetch translation, ASIDs/privilege, hardware A/D updates, 64-bit `LDG`/`STG`, same-word store coalescing, >4-byte and unaligned lane groups | Emulator differential + gem5 gate (memory-model change), then RTL system tests and coalescer A/B counts |
+| P3. Vulkan graphics on RTL | Graphics support in `SimBackend`; ICD graphics pipelines on the RTL; top-left fill rule, perspective-correct interpolation, back-face culling, far-plane clip, early-Z | gem5 gate for pipeline/ISA-visible changes; pixel-exact triangle/cube runs on RTL vs the models |
+| P4. Textures / MSAA | Texture unit and samplers, texture cache, MSAA resolve, format expansion | gem5 gate (new block/ISA), then RTL tests and Vulkan format/sample tests |
+| P5. Performance | Extend the counter set and trace where it changes observable behaviour; keep `aurora-prof` reports reproducible | Perf tests; no marketed performance claim without a stated workload |
+| P6. SoC / UMA integration | General-purpose system memory behind the SoC interconnect; memory map and cache/coherence policy; interrupt controller and boot firmware; gem5 full-system model | gem5 SoC/UMA gate first, then SoC RTL tests; `docs/09-host-integration.md` is the contract. PCIe/DRM are not in this phase |
+
+Order rationale: P0 establishes the validation gate before any architecture
+work. P1 is the nearest product-facing gap and reuses the existing MMA path.
+P2 removes the memory-model limitations that both LLM and graphics work depend
+on. P3 and P4 make the RTL graphics path real rather than host-emulated. P6 is
+the host-platform direction (SoC/UMA) and follows the architecture work because
+it changes the memory map and validation model.
+
+## 6. Non-goals for the current plan
+
+- Full Vulkan conformance or a CTS pass.
+- Windows/display drivers, ray tracing, video decode.
+- Multi-GPU, host cache coherence, ECC or IOMMU (explicit fences/uncached
+  mappings are the v1 UMA assumption).
+- Performance targets or hardware FLOPS numbers.
+- Discrete PCIe/VRAM cards, MSI-X and Linux DRM: not part of this roadmap. A
+  PCIe transport is at most an optional long-term note in
+  [`docs/09-host-integration.md`](09-host-integration.md) §8.
+
+See [`docs/06-verification.md`](06-verification.md) for the commands that gate
+each area, [`docs/02-architecture.md`](02-architecture.md) for the current vs
+target architecture, [`docs/09-host-integration.md`](09-host-integration.md) for
+the SoC/UMA contract, and `docs/10-gem5.md` for the gem5 model and architecture
+gate (owned by the gem5 workstream).
