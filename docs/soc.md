@@ -336,8 +336,10 @@ address space.
   masters or the CPU. Device-scope SoC atomics need a memory-side atomic unit
   or AXI5 atomics (phase 2); the standalone Verilator memory model is the
   supported atomic platform today.
-- No PCIe (not planned), discrete BAR/VRAM, MSI/MSI-X, IOMMU, DMA descriptor
-  ring or Linux driver. General-purpose system memory behind the interconnect is
-  the target replacement for the 4 MiB on-chip SRAM.
+- No PCIe (not planned), discrete BAR/VRAM, MSI/MSI-X, DMA descriptor ring or
+  Linux driver. The IOMMU is a production-roadmap item (G4 in
+  [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)), not part of this SoC
+  bring-up. General-purpose system memory behind the interconnect is the
+  target replacement for the 4 MiB on-chip SRAM.
   Those remain future work; see `docs/09-host-integration.md` for the earlier
   target description.

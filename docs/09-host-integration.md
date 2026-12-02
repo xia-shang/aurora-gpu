@@ -12,6 +12,12 @@ items; §8 records them only as an explicitly optional long-term transport.
 > **Direction.** The earlier PCIe/BAR1/DMA/MSI/DRM plan is replaced by the
 > SoC/UMA target. AXI4-Lite and AXI4 bridge RTL written for that plan is reused
 > in `AuroraSoC`; no BAR1 aperture, PCIe endpoint or DRM work is scheduled.
+>
+> **Production note.** This document is the **bring-up** SoC/UMA contract. The
+> production plan (G4 in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md))
+> adds an I/O-coherent L2 with a non-coherent L1, ECC, and a shared GPU MMU +
+> RISC-V IOMMU; the "no hardware coherence" row below is the v1 baseline, not
+> a permanent restriction.
 
 ## 1. Status
 
