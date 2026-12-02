@@ -66,7 +66,11 @@ class L1Resp(c: AuroraConfig) extends Bundle {
 }
 
 class ICacheReq(c: AuroraConfig) extends Bundle {
+  // Virtual PC (32-bit code window). With `useMmu` the SIMTCore translates it
+  // through the Sv39 MMU first and supplies the physical address in `paddr`;
+  // L1I then tags/indexes by PA and the VA field is informational.
   val pc = UInt(32.W)
+  val paddr = if (c.useMmu) Some(UInt(c.addrBits.W)) else None
 }
 
 class ICacheResp extends Bundle {

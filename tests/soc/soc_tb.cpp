@@ -134,6 +134,7 @@ int main(int argc, char **argv) {
   bool triangle32 = false;
   bool ring = false;
   bool mmu = false;
+  bool mmu_fetch = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -151,6 +152,9 @@ int main(int argc, char **argv) {
       ring = true;
     } else if (a == "--mmu") {
       mmu = true;
+    } else if (a == "--mmu-fetch") {
+      mmu = true;
+      mmu_fetch = true;
     }
   }
   if (triangle32) {
@@ -165,6 +169,8 @@ int main(int argc, char **argv) {
           : "build/soc/soc_triangle.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
+    } else if (mmu_fetch) {
+      firmware = "build/soc/soc_mmu_fetch.bin";
     } else if (mmu) {
       firmware = "build/soc/soc_mmu.bin";
     }
@@ -371,13 +377,22 @@ int main(int argc, char **argv) {
                  "l1[0]=0x%08x l0[0]=0x%08x l0[1]=0x%08x\n",
                  root0, root1, l1_0, l0_0, l0_1);
   }
+  if (mmu_fetch) {
+    // Non-identity code page: VA 0x4000_2000 -> PA 0x0004_0000, R/W/X/A/D.
+    const uint32_t expected_l0_2 = ((0x00040000u >> 12) << 10) | 0xCFu;
+    uint32_t l0_2 = dbg_read_u32(MMU_L0 + 16);
+    ptes_ok = ptes_ok && l0_2 == expected_l0_2;
+    std::fprintf(stderr, "soc_tb: fetch code PTE l0[2]=0x%08x\n", l0_2);
+  }
 
   bool ok = got_exit && (exit_code == 0x600D0000u) &&
             ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0 &&
             ptes_ok;
   std::printf("soc_tb: %s (mode=%s exit=0x%08x status=0x%08x errors=%u "
               "ab_errors=%u ptes_ok=%d cycles=%llu)\n",
-              ok ? "PASS" : "FAIL", mmu ? "mmu" : "vecadd", exit_code, status,
+              ok ? "PASS" : "FAIL",
+              mmu_fetch ? "mmu-fetch" : (mmu ? "mmu" : "vecadd"),
+              exit_code, status,
               errors, ab_errors, int(ptes_ok), (unsigned long long)cycles);
   std::printf("soc_tb: uart=%s\n", uart.c_str());
   delete dut;

@@ -199,9 +199,12 @@ transaction-identical to the serialised path, and all seven kernels produce
 byte-identical data.
 
 **Limitations (v1).** Same-word store groups are serialised; only 4-byte
-aligned accesses coalesce (`LDG.64`/`LDG.128` are not implemented); the LSU is
-still single-outstanding, so a group costs a full L1 round trip; group masks
-are evaluated combinationally per lane; and requests are never merged across
+aligned accesses coalesce. 64-bit accesses (`LDG.64`/`STG.64`/`LD.64`/`ST.64`,
+`typ=6`) are implemented but always use the serialised per-lane path: the LSU
+issues two 4-byte word transactions per lane and the coalescer does not group
+their halves. `LDG.128`/`STG.128` remain unimplemented. The LSU is still
+single-outstanding, so a group costs a full L1 round trip; group masks are
+evaluated combinationally per lane; and requests are never merged across
 instructions or warps.
 
 ## 4. Memory map
@@ -229,24 +232,35 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
 - Global 1/2/4/8/16-byte accesses must be naturally aligned (the emulator
-  raises `MISALIGNED_ACCESS`; RTL does not yet check).
+  raises `MISALIGNED_ACCESS`; the RTL now checks 8-byte `typ=6` accesses but
+  still does not check 1/2/4-byte accesses).
 - 64-bit values use an aligned even/odd register pair, low word in the even
   register and at the lower address.
 - All memory, fetch, descriptors, and MMIO data are little-endian.
-- RTL lacks 64/128-bit global accesses; they fault. Target enables `LDG.64`,
-  `LDG.128`, `STG.64`, `STG.128`.
+- The RTL implements `LDG.64`/`STG.64`/`LD.64`/`ST.64` as two 4-byte word
+  transactions, so a 64-bit store is not single-copy atomic. 128-bit global
+  accesses (`LDG.128`/`STG.128`) still fault.
 
 ## 6. Current RTL gaps
 `MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
 phase 2; no `LDGSTS`, `LDL`/`STL`. The coalescer (§3.2) only groups 4-byte,
-4-byte-aligned global accesses and serialises same-word store groups; there is
-still one outstanding request per master (`MemArbiter`) with a
+4-byte-aligned global accesses and serialises same-word store groups; 64-bit
+accesses use two 4-byte word transactions and are not single-copy atomic;
+there is still one outstanding request per master (`MemArbiter`) with a
 single-outstanding L1/memory path, so a coalesced group is not pipelined.
 There are no misalignment
-checks: a misaligned 4-byte load truncates to the containing word, and the
+checks for 1/2/4-byte accesses: a misaligned 4-byte load truncates to the
+containing word, and the
 per-lane byte/halfword store path double-applies the sub-word byte offset (it
 writes at `addr + addr[1:0]`); both are pre-existing RTL behaviour that the
 coalescer deliberately leaves untouched in its fallback.
+
+Instruction fetch is translated by the same Sv39 MMU (see
+[`docs/mmu-integration.md`](mmu-integration.md) §3.4.1); L1I tags/indexes by
+physical address. A production memory hierarchy still needs L1 sectoring and
+MSHRs/miss queues, L2 attached to the CUs, ASIDs/PCID and shootdown, hardware
+A/D, an SMMU/IOMMU for device DMA, and a device-scope atomic design; see
+[`mmu-integration.md`](mmu-integration.md) §7.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.

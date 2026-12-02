@@ -247,7 +247,7 @@ Kernel::guestWrite(uint64_t addr, unsigned size, const uint8_t *in)
     return true;
 }
 
-uint32_t
+uint64_t
 Kernel::loadLE(uint64_t addr, unsigned size, bool signExtend)
 {
     uint8_t buf[16] = {0};
@@ -258,7 +258,7 @@ Kernel::loadLE(uint64_t addr, unsigned size, bool signExtend)
         value |= static_cast<uint64_t>(buf[i]) << (8 * i);
     if (signExtend && size < 8)
         return static_cast<uint32_t>(sext(value, size * 8));
-    return static_cast<uint32_t>(value);
+    return value;
 }
 
 void

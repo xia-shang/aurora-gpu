@@ -213,7 +213,9 @@ class Kernel
     bool guestRead(uint64_t addr, unsigned size, uint8_t *out);
     bool guestWrite(uint64_t addr, unsigned size, const uint8_t *in);
 
-    uint32_t loadLE(uint64_t addr, unsigned size, bool signExtend);
+    // Returns the little-endian value; 64-bit so the typ=6 (LDG.64/STG.64)
+    // path can hand the full pair to writePair().
+    uint64_t loadLE(uint64_t addr, unsigned size, bool signExtend);
     void storeLE(uint64_t addr, unsigned size, uint64_t value);
     void checkGlobal(uint64_t addr, unsigned size, const char *what);
     void checkShared(uint32_t addr, unsigned size, const char *what);

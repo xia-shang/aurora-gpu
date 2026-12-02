@@ -110,8 +110,12 @@ not predicated.
 ### 3.2 Types (`typ`)
 
 For ALU/MEM: `0=U8, 1=S8, 2=U16, 3=S16, 4=U32, 5=S32, 6=U64, 7=reserved`.
-Loads zero/sign-extend to 32 bits. `LDG` with `typ=6` writes a register pair;
-`typ=7` is a 128-bit load (four registers, TEX/MMA only).
+Loads narrower than 32 bits zero/sign-extend to 32 bits. `typ=6` is the
+**64-bit memory form** of the load/store opcodes: `LDG.64`, `LDG.U64`, `LD.64`,
+`STG.64`, `ST.64` (and the shared-only `LDS.64`/`STS.64`, which have their own
+opcodes 18/19). The data is an aligned even/odd register pair, low word in the
+even register and at the lower address; `typ=7` is a 128-bit load (four
+registers, TEX/MMA only).
 
 For FP: `0=F32, 1=F16 (stored in low half), 2=BF16, 3=F64 (reserved)`.
 `FSETP.*` are ordered comparisons except `FSETP.NE`, which is unordered.
@@ -236,6 +240,38 @@ held in a single register. All memory is little-endian.
 | 17 | `STL` | local memory store |
 | 18 | `LDS.64` | 64-bit shared load |
 | 19 | `STS.64` | 64-bit shared store |
+
+### 6.1 64-bit global accesses (`LDG.64`/`STG.64`/`LD.64`/`ST.64`)
+
+There is **no separate 64-bit global opcode**. A 64-bit global access is the
+existing `LDG`/`STG`/`LD`/`ST` opcode with `typ=6`; the assembler accepts the
+mnemonic spellings `LDG.64`, `LDG.U64`, `LD.64`, `LD.U64`, `STG.64`, `STG.U64`,
+`ST.64` and `ST.U64` and emits exactly that word. This follows directly from
+the two existing ISA rules and adds no conflicting encoding:
+
+- global byte addresses are already 64-bit and live in an aligned even/odd
+  pair (`R2n`, `R2n+1`) plus the sign-extended `imm18` byte offset, so the
+  *address* encoding does not change across widths;
+- 64-bit *values* use an aligned even/odd register pair, low word first, so
+  the *data* operand of a 64-bit load (destination) or store (source) is the
+  pair `rd:rd+1` / `rb:rb+1`. The pair base must be even and in range: a load
+  faults `1` (illegal instruction) unless `rd[0]=0` and `rd <= 30`, a store
+  faults unless `rb[0]=0` and `rb <= 30` (uniform pairs: `<= 14`).
+
+The access itself must be 8-byte aligned (fault `2`, misaligned access). There
+is no lane-size suffix interaction: `typ=6` overrides the width table, and
+`LDG.64` with a `S32`/`U32` suffix is not a defined mnemonic combination.
+
+**Implementation status.** The reference emulator and the native gem5 model
+implement typ=6 exactly as above (including the pair and alignment faults); it
+is covered by the `isa_mem64` gem5 arch-gate vector and by
+`tests/programs/copy64.s` on the Verilator RTL. The RTL LSU has no 64-bit L1
+word port: it performs the access as two 4-byte word transactions (low half
+then high half) at the same lane address pair, so a 64-bit store is **not**
+single-copy atomic in RTL and the lane coalescer always falls back to the
+serialised path for `typ=6`. The two halves are translated independently by
+the MMU, so an aligned 8-byte access that crosses a 4 KiB page boundary is
+handled correctly. `LDG.128`/`STG.128` (`typ=7`) remain unimplemented.
 
 Atomics (`ATOM`): `imm18[2:0]` selects `0=ADD, 1=MIN, 2=MAX, 3=AND, 4=OR,
 5=XOR, 6=EXCH, 7=CAS`. `rb` holds the operand (CAS: `rc` = compare value).
