@@ -1,0 +1,410 @@
+// LLM-oriented Vulkan extension and synchronisation tests (direct ICD link).
+//
+// Covers the advertised device-extension list, the feature/property queries
+// that back it, vkCreateDevice with those extensions enabled, timeline
+// semaphores, vkQueueSubmit2/vkCmdPipelineBarrier2 and the honest
+// "not advertised" status of cooperative matrix, descriptor indexing and
+// buffer device address.
+#include <vulkan/vulkan.h>
+
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                   \
+    do {                                                                    \
+        if (!(cond)) {                                                      \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,        \
+                         __LINE__);                                         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+#define VK_CHECK(expr)                                                      \
+    do {                                                                    \
+        VkResult _r = (expr);                                               \
+        if (_r != VK_SUCCESS) {                                             \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,         \
+                         static_cast<int>(_r), __FILE__, __LINE__);         \
+            ++g_failures;                                                   \
+        }                                                                   \
+    } while (0)
+
+bool has_extension(const std::vector<VkExtensionProperties>& exts,
+                   const char* name) {
+    for (const auto& e : exts)
+        if (std::strcmp(e.extensionName, name) == 0) return true;
+    return false;
+}
+
+const char* kEnabledExtensions[] = {
+    "VK_KHR_shader_float16_int8",
+    "VK_KHR_16bit_storage",
+    "VK_KHR_8bit_storage",
+    "VK_KHR_storage_buffer_storage_class",
+    "VK_KHR_shader_float_controls",
+    "VK_KHR_shader_integer_dot_product",
+    "VK_KHR_timeline_semaphore",
+    "VK_KHR_synchronization2",
+};
+
+}  // namespace
+
+int main() {
+    EXPECT(aurora_icd_live_objects() == 0, "ICD starts with live objects");
+
+    VkApplicationInfo app{};
+    app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+    app.apiVersion = VK_API_VERSION_1_3;
+    VkInstanceCreateInfo ici{};
+    ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+    ici.pApplicationInfo = &app;
+    VkInstance inst = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateInstance(&ici, nullptr, &inst));
+    if (!inst) return 1;
+
+    uint32_t count = 0;
+    VK_CHECK(vkEnumeratePhysicalDevices(inst, &count, nullptr));
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VK_CHECK(vkEnumeratePhysicalDevices(inst, &count, &phys));
+    if (!phys) return 1;
+
+    // ---- device extension enumeration ------------------------------------
+    {
+        uint32_t n = 0;
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      nullptr));
+        std::vector<VkExtensionProperties> exts(n);
+        VK_CHECK(vkEnumerateDeviceExtensionProperties(phys, nullptr, &n,
+                                                      exts.data()));
+        for (const char* name : kEnabledExtensions)
+            EXPECT(has_extension(exts, name), name);
+        EXPECT(!has_extension(exts, "VK_KHR_cooperative_matrix"),
+               "cooperative matrix is not advertised");
+        EXPECT(!has_extension(exts, "VK_EXT_descriptor_indexing"),
+               "descriptor indexing is not advertised");
+        EXPECT(!has_extension(exts, "VK_KHR_buffer_device_address"),
+               "buffer device address is not advertised");
+        std::printf("  device extensions: %u advertised\n", n);
+    }
+
+    // ---- feature queries --------------------------------------------------
+    {
+        VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
+        f16i8.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+        VkPhysicalDevice16BitStorageFeatures s16{};
+        s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+        VkPhysicalDevice8BitStorageFeatures s8{};
+        s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+        VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
+        dot.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+        VkPhysicalDeviceTimelineSemaphoreFeatures timeline{};
+        timeline.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+        VkPhysicalDeviceSynchronization2Features sync2{};
+        sync2.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop{};
+        coop.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+        VkPhysicalDeviceDescriptorIndexingFeatures di{};
+        di.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        f16i8.pNext = &s16;
+        s16.pNext = &s8;
+        s8.pNext = &dot;
+        dot.pNext = &timeline;
+        timeline.pNext = &sync2;
+        sync2.pNext = &coop;
+        coop.pNext = &di;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &f16i8;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(f16i8.shaderFloat16 == VK_TRUE, "shaderFloat16 advertised");
+        EXPECT(f16i8.shaderInt8 == VK_TRUE, "shaderInt8 advertised");
+        EXPECT(s16.storageBuffer16BitAccess == VK_TRUE,
+               "storageBuffer16BitAccess advertised");
+        EXPECT(s16.uniformAndStorageBuffer16BitAccess == VK_TRUE,
+               "uniformAndStorageBuffer16BitAccess advertised");
+        EXPECT(s16.storagePushConstant16 == VK_FALSE,
+               "storagePushConstant16 is not claimed");
+        EXPECT(s8.storageBuffer8BitAccess == VK_TRUE,
+               "storageBuffer8BitAccess advertised");
+        EXPECT(s8.uniformAndStorageBuffer8BitAccess == VK_TRUE,
+               "uniformAndStorageBuffer8BitAccess advertised");
+        EXPECT(dot.shaderIntegerDotProduct == VK_TRUE,
+               "shaderIntegerDotProduct advertised");
+        EXPECT(timeline.timelineSemaphore == VK_TRUE,
+               "timelineSemaphore advertised");
+        EXPECT(sync2.synchronization2 == VK_TRUE, "synchronization2 advertised");
+        EXPECT(coop.cooperativeMatrix == VK_FALSE,
+               "cooperativeMatrix reported false (not implemented)");
+        EXPECT(di.runtimeDescriptorArray == VK_FALSE &&
+                   di.descriptorBindingPartiallyBound == VK_FALSE,
+               "descriptor indexing reported false (not implemented)");
+    }
+
+    {
+        VkPhysicalDeviceFloatControlsProperties fc{};
+        fc.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+        VkPhysicalDeviceShaderIntegerDotProductProperties dp{};
+        dp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+        VkPhysicalDeviceTimelineSemaphoreProperties tp{};
+        tp.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES;
+        VkPhysicalDeviceVulkan13Properties v13{};
+        v13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES;
+        fc.pNext = &dp;
+        dp.pNext = &tp;
+        tp.pNext = &v13;
+        VkPhysicalDeviceProperties2 p2{};
+        p2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+        p2.pNext = &fc;
+        vkGetPhysicalDeviceProperties2(phys, &p2);
+        EXPECT(fc.shaderRoundingModeRTEFloat32 == VK_TRUE,
+               "float controls: RTE fp32 advertised");
+        EXPECT(fc.shaderRoundingModeRTEFloat16 == VK_TRUE,
+               "float controls: RTE fp16 advertised");
+        EXPECT(tp.maxTimelineSemaphoreValueDifference > 0,
+               "timeline max value difference is nonzero");
+    }
+
+    // ---- create a device with the advertised extensions ------------------
+    float prio = 1.0f;
+    VkDeviceQueueCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+    qci.queueFamilyIndex = 0;
+    qci.queueCount = 1;
+    qci.pQueuePriorities = &prio;
+    VkPhysicalDeviceFeatures2 base{};
+    base.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8{};
+    f16i8.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+    f16i8.shaderFloat16 = VK_TRUE;
+    f16i8.shaderInt8 = VK_TRUE;
+    VkPhysicalDevice16BitStorageFeatures s16{};
+    s16.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+    s16.storageBuffer16BitAccess = VK_TRUE;
+    s16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+    VkPhysicalDevice8BitStorageFeatures s8{};
+    s8.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+    s8.storageBuffer8BitAccess = VK_TRUE;
+    s8.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dot{};
+    dot.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+    dot.shaderIntegerDotProduct = VK_TRUE;
+    VkPhysicalDeviceTimelineSemaphoreFeatures tl{};
+    tl.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+    tl.timelineSemaphore = VK_TRUE;
+    VkPhysicalDeviceSynchronization2Features sync2{};
+    sync2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+    sync2.synchronization2 = VK_TRUE;
+    base.pNext = &f16i8;
+    f16i8.pNext = &s16;
+    s16.pNext = &s8;
+    s8.pNext = &dot;
+    dot.pNext = &tl;
+    tl.pNext = &sync2;
+    VkDeviceCreateInfo dci{};
+    dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+    dci.queueCreateInfoCount = 1;
+    dci.pQueueCreateInfos = &qci;
+    dci.enabledExtensionCount =
+        sizeof(kEnabledExtensions) / sizeof(kEnabledExtensions[0]);
+    dci.ppEnabledExtensionNames = kEnabledExtensions;
+    dci.pNext = &base;
+    VkDevice dev = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &dev));
+    if (!dev) return 1;
+
+    VkQueue queue = VK_NULL_HANDLE;
+    vkGetDeviceQueue(dev, 0, 0, &queue);
+
+    // Unsupported extension is refused loudly.
+    {
+        const char* bad[] = {"VK_KHR_cooperative_matrix"};
+        VkDeviceCreateInfo d2 = dci;
+        d2.enabledExtensionCount = 1;
+        d2.ppEnabledExtensionNames = bad;
+        VkDevice dev2 = VK_NULL_HANDLE;
+        EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
+                   VK_ERROR_EXTENSION_NOT_PRESENT,
+               "cooperative matrix extension is refused");
+    }
+
+    // ---- timeline semaphores ---------------------------------------------
+    VkSemaphoreTypeCreateInfo tci{};
+    tci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO;
+    tci.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE;
+    tci.initialValue = 0;
+    VkSemaphoreCreateInfo sci{};
+    sci.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+    sci.pNext = &tci;
+    VkSemaphore sem = VK_NULL_HANDLE, sem2 = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &sem));
+    VK_CHECK(vkCreateSemaphore(dev, &sci, nullptr, &sem2));
+
+    uint64_t value = 99;
+    VK_CHECK(vkGetSemaphoreCounterValue(dev, sem, &value));
+    EXPECT(value == 0, "timeline starts at its initial value");
+    VkSemaphoreSignalInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO;
+    si.semaphore = sem;
+    si.value = 5;
+    VK_CHECK(vkSignalSemaphore(dev, &si));
+    VK_CHECK(vkGetSemaphoreCounterValue(dev, sem, &value));
+    EXPECT(value == 5, "host signal sets the timeline value");
+
+    VkSemaphoreWaitInfo wi{};
+    wi.sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO;
+    wi.semaphoreCount = 1;
+    wi.pSemaphores = &sem;
+    uint64_t wait_value = 3;
+    wi.pValues = &wait_value;
+    EXPECT(vkWaitSemaphores(dev, &wi, 0) == VK_SUCCESS,
+           "timeline wait at an already-reached value succeeds");
+    wait_value = 6;
+    EXPECT(vkWaitSemaphores(dev, &wi, 1000000) == VK_TIMEOUT,
+           "timeline wait times out for an unreached value");
+
+    // ---- sync2: barrier2 + submit2 with timeline wait/signal ------------
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = 256;
+    bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateBuffer(dev, &bi, nullptr, &buf));
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(dev, buf, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mem));
+    VK_CHECK(vkBindBufferMemory(dev, buf, mem, 0));
+
+    VkCommandPoolCreateInfo cpci{};
+    cpci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+    cpci.queueFamilyIndex = 0;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateCommandPool(dev, &cpci, nullptr, &pool));
+    VkCommandBufferAllocateInfo cbai{};
+    cbai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+    cbai.commandPool = pool;
+    cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+    cbai.commandBufferCount = 1;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+    VK_CHECK(vkAllocateCommandBuffers(dev, &cbai, &cb));
+    VkCommandBufferBeginInfo cbbi{};
+    cbbi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(cb, &cbbi));
+
+    VkBufferMemoryBarrier2 bmb{};
+    bmb.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;
+    bmb.srcStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bmb.srcAccessMask = VK_ACCESS_2_SHADER_WRITE_BIT;
+    bmb.dstStageMask = VK_PIPELINE_STAGE_2_COMPUTE_SHADER_BIT;
+    bmb.dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT;
+    bmb.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    bmb.buffer = buf;
+    bmb.offset = 0;
+    bmb.size = VK_WHOLE_SIZE;
+    VkDependencyInfo dep{};
+    dep.sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO;
+    dep.bufferMemoryBarrierCount = 1;
+    dep.pBufferMemoryBarriers = &bmb;
+    vkCmdPipelineBarrier2(cb, &dep);
+    VK_CHECK(vkEndCommandBuffer(cb));
+
+    VkCommandBufferSubmitInfo cbsi{};
+    cbsi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO;
+    cbsi.commandBuffer = cb;
+    VkSemaphoreSubmitInfo ssi[2] = {};
+    ssi[0].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    ssi[0].semaphore = sem;
+    ssi[0].value = 5;
+    ssi[0].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    ssi[1].sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO;
+    ssi[1].semaphore = sem2;
+    ssi[1].value = 10;
+    ssi[1].stageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    VkSubmitInfo2 submit{};
+    submit.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO_2;
+    submit.waitSemaphoreInfoCount = 1;
+    submit.pWaitSemaphoreInfos = &ssi[0];
+    submit.commandBufferInfoCount = 1;
+    submit.pCommandBufferInfos = &cbsi;
+    submit.signalSemaphoreInfoCount = 1;
+    submit.pSignalSemaphoreInfos = &ssi[1];
+    VkFenceCreateInfo fci{};
+    fci.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO;
+    VkFence fence = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence));
+    VK_CHECK(vkQueueSubmit2(queue, 1, &submit, fence));
+    EXPECT(vkWaitForFences(dev, 1, &fence, VK_TRUE, 1000000000) == VK_SUCCESS,
+           "submit2 signals its fence");
+    VK_CHECK(vkGetSemaphoreCounterValue(dev, sem2, &value));
+    EXPECT(value == 10, "submit2 signals the timeline value from the submit");
+
+    // Core vkQueueSubmit with VkTimelineSemaphoreSubmitInfo.
+    uint64_t wait_vals[1] = {5};
+    uint64_t signal_vals[1] = {12};
+    VkTimelineSemaphoreSubmitInfo tsi{};
+    tsi.sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+    tsi.waitSemaphoreValueCount = 1;
+    tsi.pWaitSemaphoreValues = wait_vals;
+    tsi.signalSemaphoreValueCount = 1;
+    tsi.pSignalSemaphoreValues = signal_vals;
+    VkSubmitInfo submit1{};
+    submit1.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    submit1.pNext = &tsi;
+    submit1.waitSemaphoreCount = 1;
+    submit1.pWaitSemaphores = &sem;
+    submit1.commandBufferCount = 1;
+    submit1.pCommandBuffers = &cb;
+    submit1.signalSemaphoreCount = 1;
+    submit1.pSignalSemaphores = &sem2;
+    VkFence fence2 = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateFence(dev, &fci, nullptr, &fence2));
+    VK_CHECK(vkQueueSubmit(queue, 1, &submit1, fence2));
+    EXPECT(vkWaitForFences(dev, 1, &fence2, VK_TRUE, 1000000000) == VK_SUCCESS,
+           "vkQueueSubmit timeline wait/signal succeeds");
+    VK_CHECK(vkGetSemaphoreCounterValue(dev, sem2, &value));
+    EXPECT(value == 12, "vkQueueSubmit signals the requested timeline value");
+
+    // Cleanup.
+    vkDestroyFence(dev, fence, nullptr);
+    vkDestroyFence(dev, fence2, nullptr);
+    vkDestroyCommandPool(dev, pool, nullptr);
+    vkDestroyBuffer(dev, buf, nullptr);
+    vkFreeMemory(dev, mem, nullptr);
+    vkDestroySemaphore(dev, sem, nullptr);
+    vkDestroySemaphore(dev, sem2, nullptr);
+    vkDestroyDevice(dev, nullptr);
+    vkDestroyInstance(inst, nullptr);
+    EXPECT(aurora_icd_live_objects() == 0, "no leaked ICD objects");
+
+    if (g_failures) {
+        std::fprintf(stderr, "test_extensions: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_extensions: PASS\n");
+    return 0;
+}

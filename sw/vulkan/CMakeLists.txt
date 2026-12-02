@@ -254,6 +254,11 @@ target_compile_definitions(test_icd_lifetime PRIVATE
 add_dependencies(test_icd_lifetime shader_vecadd)
 add_test(NAME icd_lifetime COMMAND test_icd_lifetime)
 
+add_executable(test_extensions tests/test_extensions.cpp)
+target_include_directories(test_extensions PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_extensions PRIVATE vulkan_aurora)
+add_test(NAME llm_extensions COMMAND test_extensions)
+
 add_executable(test_loader tests/test_loader.cpp)
 target_include_directories(test_loader PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_loader PRIVATE "${VULKAN_LOADER_LIBRARY}")

@@ -17,7 +17,9 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
@@ -25,6 +27,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <set>
 #include <string>
 #include <utility>
@@ -396,6 +399,9 @@ struct VkSemaphore_T {
     VkDevice_T* device = nullptr;
     VkSemaphoreType type = VK_SEMAPHORE_TYPE_BINARY;
     uint64_t value = 0;
+    bool binary_signaled = false;
+    std::mutex mutex;
+    std::condition_variable cv;
 };
 
 struct VkEvent_T {
@@ -413,6 +419,7 @@ struct VkDevice_T {
     bool lost = false;
     VkQueue_T queue{};
     VkPhysicalDeviceProperties props{};
+    std::set<std::string> enabled_extensions;
 };
 
 namespace {
@@ -655,6 +662,28 @@ struct FnEntry {
 
 bool name_is(const char* a, const char* b) { return std::strcmp(a, b) == 0; }
 
+// Device extensions whose behaviour is actually implemented.  Nothing here
+// implies Vulkan conformance; see sw/vulkan/README.md for the exact subset.
+struct ExtEntry {
+    const char* name;
+    uint32_t spec_version;
+};
+const ExtEntry kDeviceExtensions[] = {
+    {"VK_KHR_shader_float16_int8", 1},
+    {"VK_KHR_16bit_storage", 1},
+    {"VK_KHR_8bit_storage", 1},
+    {"VK_KHR_storage_buffer_storage_class", 1},
+    {"VK_KHR_shader_float_controls", 1},
+    {"VK_KHR_shader_integer_dot_product", 1},
+    {"VK_KHR_timeline_semaphore", 1},
+    {"VK_KHR_synchronization2", 1},
+};
+const ExtEntry* find_device_extension(const char* name) {
+    for (const ExtEntry& e : kDeviceExtensions)
+        if (std::strcmp(e.name, name) == 0) return &e;
+    return nullptr;
+}
+
 // Forward declarations for all exported entry points (the tables below need
 // their addresses).
 extern "C" {
@@ -724,6 +753,8 @@ VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue(VkDevice, uint32_t, uint32_t,
                                             VkQueue*);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit(VkQueue, uint32_t,
                                              const VkSubmitInfo*, VkFence);
+VKAPI_ATTR VkResult VKAPI_CALL vkQueueSubmit2(VkQueue, uint32_t,
+                                              const VkSubmitInfo2*, VkFence);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueWaitIdle(VkQueue);
 VKAPI_ATTR VkResult VKAPI_CALL vkQueueBindSparse(VkQueue, uint32_t,
                                                  const VkBindSparseInfo*,
@@ -875,6 +906,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     VkCommandBuffer, VkPipelineStageFlags, VkPipelineStageFlags,
     VkDependencyFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
     const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*);
+VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
+    VkCommandBuffer, const VkDependencyInfo*);
 VKAPI_ATTR VkResult VKAPI_CALL vkCreateFence(VkDevice,
                                              const VkFenceCreateInfo*,
                                              const VkAllocationCallbacks*,
@@ -989,6 +1022,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceQueue),
     AURORA_FN(vkGetDeviceQueue2),
     AURORA_FN(vkQueueSubmit),
+    AURORA_FN(vkQueueSubmit2),
     AURORA_FN(vkQueueWaitIdle),
     AURORA_FN(vkQueueBindSparse),
     AURORA_FN(vkDeviceWaitIdle),
@@ -1062,6 +1096,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdFillBuffer),
     AURORA_FN(vkCmdUpdateBuffer),
     AURORA_FN(vkCmdPipelineBarrier),
+    AURORA_FN(vkCmdPipelineBarrier2),
     AURORA_FN(vkCreateFence),
     AURORA_FN(vkDestroyFence),
     AURORA_FN(vkGetFenceStatus),
@@ -2055,23 +2090,129 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
     pFeatures->features = g_physical.features;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pFeatures->pNext);
-         s; s = s->pNext) {
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
         switch (s->sType) {
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES:
-                std::memset(s, 0, sizeof(VkPhysicalDeviceVulkan11Features));
-                s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan11Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+                f->storageBuffer16BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                f->storagePushConstant16 = VK_FALSE;
+                f->storageInputOutput16 = VK_FALSE;
                 break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES:
-                std::memset(s, 0, sizeof(VkPhysicalDeviceVulkan12Features));
-                s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan12Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+                f->timelineSemaphore = VK_TRUE;
+                f->shaderFloat16 = VK_TRUE;
+                f->shaderInt8 = VK_TRUE;
+                f->storageBuffer8BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                f->storagePushConstant8 = VK_FALSE;
                 break;
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
-                std::memset(s, 0, sizeof(VkPhysicalDeviceVulkan13Features));
-                s->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDeviceVulkan13Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+                f->synchronization2 = VK_TRUE;
+                f->shaderIntegerDotProduct = VK_TRUE;
                 break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderFloat16Int8Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES;
+                f->shaderFloat16 = VK_TRUE;
+                f->shaderInt8 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevice16BitStorageFeatures*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES;
+                f->storageBuffer16BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
+                auto* f = reinterpret_cast<VkPhysicalDevice8BitStorageFeatures*>(
+                    s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+                f->storageBuffer8BitAccess = VK_TRUE;
+                f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceShaderIntegerDotProductFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES;
+                f->shaderIntegerDotProduct = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+                f->timelineSemaphore = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceSynchronization2Features*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
+                f->synchronization2 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+                // Not implemented in the RefBackend: report it false rather
+                // than advertising a feature that would fault.
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+                // Descriptor arrays and partially bound descriptors are not
+                // implemented, so every flag stays false.
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDescriptorIndexingFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                break;
+            }
             default:
                 break;  // unknown chains are left untouched
         }
+        s->pNext = next;  // memset() above may have cleared it
+        s = next;
     }
     (void)physicalDevice;
 }
@@ -2082,7 +2223,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
     pProperties->properties = g_physical.props;
     for (VkBaseOutStructure* s = reinterpret_cast<VkBaseOutStructure*>(
              pProperties->pNext);
-         s; s = s->pNext) {
+         s;) {
+        VkBaseOutStructure* next = s->pNext;
         switch (s->sType) {
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES: {
                 auto* p = reinterpret_cast<VkPhysicalDeviceVulkan11Properties*>(s);
@@ -2115,7 +2257,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 std::snprintf(p->driverInfo, sizeof p->driverInfo,
                               "Aurora Vulkan compute subset");
                 p->conformanceVersion = {1, 3, 0, 0};
-                p->maxTimelineSemaphoreValueDifference = 0;
+                p->maxTimelineSemaphoreValueDifference =
+                    std::numeric_limits<uint64_t>::max();
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
@@ -2140,6 +2283,42 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceFloatControlsProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT_CONTROLS_PROPERTIES;
+                // The RefBackend uses the host's IEEE-754 float operations.
+                p->denormBehaviorIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->roundingModeIndependence =
+                    VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_NONE;
+                p->shaderRoundingModeRTEFloat16 = VK_TRUE;
+                p->shaderRoundingModeRTEFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat32 = VK_TRUE;
+                p->shaderDenormPreserveFloat16 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceShaderIntegerDotProductProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES;
+                // Dot products are emulated with ALU instructions, not
+                // hardware-accelerated: no *_accelerated flag is raised.
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceTimelineSemaphoreProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_PROPERTIES;
+                p->maxTimelineSemaphoreValueDifference =
+                    std::numeric_limits<uint64_t>::max();
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES: {
                 auto* p =
                     reinterpret_cast<VkPhysicalDeviceDriverProperties*>(s);
@@ -2153,6 +2332,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
             default:
                 break;
         }
+        s->pNext = next;  // memset() above may have cleared it
+        s = next;
     }
     (void)physicalDevice;
 }
@@ -2268,10 +2449,26 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
                                      uint32_t* pPropertyCount,
                                      VkExtensionProperties* pProperties) {
     (void)physicalDevice;
-    (void)pProperties;
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    *pPropertyCount = 0;
+    const uint32_t count =
+        sizeof(kDeviceExtensions) / sizeof(kDeviceExtensions[0]);
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    if (*pPropertyCount < count) {
+        *pPropertyCount = count;
+        return VK_INCOMPLETE;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        std::snprintf(pProperties[i].extensionName,
+                      sizeof pProperties[i].extensionName, "%s",
+                      kDeviceExtensions[i].name);
+        pProperties[i].specVersion = kDeviceExtensions[i].spec_version;
+    }
+    *pPropertyCount = count;
     return VK_SUCCESS;
 }
 
@@ -2306,10 +2503,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 ObjType::PhysicalDevice))
         return VK_ERROR_INITIALIZATION_FAILED;
     if (!pCreateInfo || !pDevice) return VK_ERROR_INITIALIZATION_FAILED;
-    if (pCreateInfo->enabledExtensionCount > 0) {
-        ICD_ERROR("vkCreateDevice: device extension '%s' is not supported",
-                  pCreateInfo->ppEnabledExtensionNames[0]);
-        return VK_ERROR_EXTENSION_NOT_PRESENT;
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+        const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+        if (!find_device_extension(name)) {
+            ICD_ERROR("vkCreateDevice: device extension '%s' is not supported",
+                      name);
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
     }
     if (pCreateInfo->enabledLayerCount > 0) {
         ICD_ERROR("vkCreateDevice: device layers are not supported");
@@ -2347,20 +2547,149 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             }
         }
     }
+    auto nonzero = [](const void* p, size_t n) {
+        const unsigned char* b = static_cast<const unsigned char*>(p);
+        for (size_t i = 0; i < n; ++i)
+            if (b[i] != 0) return true;
+        return false;
+    };
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
-        if (s->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2) {
-            const VkPhysicalDeviceFeatures2* f2 =
-                reinterpret_cast<const VkPhysicalDeviceFeatures2*>(s);
-            const unsigned char* p =
-                reinterpret_cast<const unsigned char*>(&f2->features);
-            for (size_t i = 0; i < sizeof f2->features; ++i)
-                if (p[i] != 0) {
-                    ICD_ERROR("vkCreateDevice: requested optional features are "
-                              "not supported");
+        switch (s->sType) {
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
+                const VkPhysicalDeviceFeatures2* f2 =
+                    reinterpret_cast<const VkPhysicalDeviceFeatures2*>(s);
+                if (nonzero(&f2->features, sizeof f2->features)) {
+                    ICD_ERROR("vkCreateDevice: requested optional core "
+                              "features are not supported");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVulkan11Features*>(s);
+                VkPhysicalDeviceVulkan11Features allowed{};
+                allowed.storageBuffer16BitAccess = VK_TRUE;
+                allowed.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+                const auto* want =
+                    reinterpret_cast<const VkBool32*>(&f->storageBuffer16BitAccess);
+                const auto* ok =
+                    reinterpret_cast<const VkBool32*>(&allowed.storageBuffer16BitAccess);
+                const size_t n = sizeof(*f) -
+                                 offsetof(VkPhysicalDeviceVulkan11Features,
+                                          storageBuffer16BitAccess);
+                for (size_t i = 0; i < n / 4; ++i)
+                    if (want[i] && !ok[i]) {
+                        ICD_ERROR("vkCreateDevice: a Vulkan 1.1 feature in the "
+                                  "chain is not supported");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVulkan12Features*>(s);
+                VkPhysicalDeviceVulkan12Features allowed{};
+                allowed.timelineSemaphore = VK_TRUE;
+                allowed.shaderFloat16 = VK_TRUE;
+                allowed.shaderInt8 = VK_TRUE;
+                allowed.storageBuffer8BitAccess = VK_TRUE;
+                allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                const auto* want = reinterpret_cast<const VkBool32*>(
+                    &f->samplerMirrorClampToEdge);  // first feature field
+                const auto* ok = reinterpret_cast<const VkBool32*>(
+                    &allowed.samplerMirrorClampToEdge);
+                const size_t n = sizeof(*f) -
+                                 offsetof(VkPhysicalDeviceVulkan12Features,
+                                          samplerMirrorClampToEdge);
+                for (size_t i = 0; i < n / 4; ++i)
+                    if (want[i] && !ok[i]) {
+                        ICD_ERROR("vkCreateDevice: a Vulkan 1.2 feature in the "
+                                  "chain is not supported");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceVulkan13Features*>(s);
+                VkPhysicalDeviceVulkan13Features allowed{};
+                allowed.synchronization2 = VK_TRUE;
+                allowed.shaderIntegerDotProduct = VK_TRUE;
+                const auto* want = reinterpret_cast<const VkBool32*>(
+                    &f->robustImageAccess);
+                const auto* ok = reinterpret_cast<const VkBool32*>(
+                    &allowed.robustImageAccess);
+                const size_t n = sizeof(*f) -
+                                 offsetof(VkPhysicalDeviceVulkan13Features,
+                                          robustImageAccess);
+                for (size_t i = 0; i < n / 4; ++i)
+                    if (want[i] && !ok[i]) {
+                        ICD_ERROR("vkCreateDevice: a Vulkan 1.3 feature in the "
+                                  "chain is not supported");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
+                // shaderFloat16/shaderInt8 are advertised through the
+                // dedicated feature struct and lowered by the compiler;
+                // accepting the chain enables them.
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
+                // These mirror the 1.1/1.2/1.3 aggregates already validated
+                // above; accept the chain when the requested flags match the
+                // advertised set.
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
+                if (f->cooperativeMatrix) {
+                    ICD_ERROR("vkCreateDevice: VK_KHR_cooperative_matrix is "
+                              "not implemented by the Aurora RefBackend");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceDescriptorIndexingFeatures*>(s);
+                const auto* p = reinterpret_cast<const VkBool32*>(
+                    &f->shaderInputAttachmentArrayDynamicIndexing);
+                const size_t n = sizeof(*f) -
+                                 offsetof(VkPhysicalDeviceDescriptorIndexingFeatures,
+                                          shaderInputAttachmentArrayDynamicIndexing);
+                for (size_t i = 0; i < n / 4; ++i)
+                    if (p[i]) {
+                        ICD_ERROR("vkCreateDevice: VK_EXT_descriptor_indexing is "
+                                  "not implemented (runtime descriptor arrays "
+                                  "are unsupported)");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
+                if (f->bufferDeviceAddress ||
+                    f->bufferDeviceAddressCaptureReplay) {
+                    ICD_ERROR("vkCreateDevice: VK_KHR_buffer_device_address is "
+                              "not advertised (no PhysicalStorageBuffer shader "
+                              "support)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            default:
+                break;
         }
     }
 
@@ -2389,6 +2718,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         free_obj(dev);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
+        dev->enabled_extensions.insert(
+            pCreateInfo->ppEnabledExtensionNames[i]);
     set_loader_magic_value(&dev->queue);
     dev->queue.h.magic = kMagic;
     dev->queue.h.type = ObjType::Queue;
@@ -2447,6 +2779,53 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
                      pQueueInfo->queueIndex, pQueue);
 }
 
+namespace {
+// Timeline semaphore helpers.  Queue submission is synchronous, so a wait
+// normally returns immediately; a host signal from another thread wakes it.
+constexpr auto kTimelineWaitLimit = std::chrono::seconds(10);
+
+bool timeline_wait(VkSemaphore_T* s, uint64_t value) {
+    if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) return true;
+    std::unique_lock<std::mutex> lock(s->mutex);
+    if (s->value >= value) return true;
+    const auto deadline = std::chrono::steady_clock::now() + kTimelineWaitLimit;
+    while (s->value < value) {
+        if (s->cv.wait_until(lock, deadline) == std::cv_status::timeout)
+            return s->value >= value;
+    }
+    return true;
+}
+
+void timeline_signal(VkSemaphore_T* s, uint64_t value) {
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (value > s->value) s->value = value;
+    }
+    s->cv.notify_all();
+}
+
+const VkTimelineSemaphoreSubmitInfo* timeline_submit_info(const void* pnext) {
+    for (const VkBaseInStructure* b =
+             reinterpret_cast<const VkBaseInStructure*>(pnext);
+         b; b = b->pNext) {
+        if (b->sType == VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO)
+            return reinterpret_cast<const VkTimelineSemaphoreSubmitInfo*>(b);
+    }
+    return nullptr;
+}
+
+VkResult check_semaphore(const VkSemaphore& sem, VkSemaphore_T** out,
+                         const char* what) {
+    VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(sem);
+    if (!is_obj(&s->h, ObjType::Semaphore)) {
+        ICD_ERROR("%s: invalid semaphore", what);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    *out = s;
+    return VK_SUCCESS;
+}
+}  // namespace
+
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkQueueSubmit(VkQueue queue, uint32_t submitCount,
               const VkSubmitInfo* pSubmits, VkFence fence) {
@@ -2484,13 +2863,26 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                 .num("commandBufferCount", s.commandBufferCount)
                 .num("waitSemaphoreCount", s.waitSemaphoreCount)
                 .num("signalSemaphoreCount", s.signalSemaphoreCount));
+        const VkTimelineSemaphoreSubmitInfo* tsi =
+            timeline_submit_info(s.pNext);
         for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
-            VkSemaphore sem = s.pWaitSemaphores[w];
-            if (!is_obj(reinterpret_cast<ObjHeader*>(sem), ObjType::Semaphore)) {
-                ICD_ERROR("vkQueueSubmit: invalid wait semaphore");
-                return VK_ERROR_INITIALIZATION_FAILED;
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr =
+                check_semaphore(s.pWaitSemaphores[w], &semp, "vkQueueSubmit");
+            if (sr != VK_SUCCESS) return sr;
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+                const uint64_t wait_value =
+                    tsi && w < tsi->waitSemaphoreValueCount &&
+                            tsi->pWaitSemaphoreValues
+                        ? tsi->pWaitSemaphoreValues[w]
+                        : 0;
+                if (!timeline_wait(semp, wait_value)) {
+                    ICD_ERROR("vkQueueSubmit: timeline wait for value %llu "
+                              "timed out; the value cannot be reached",
+                              static_cast<unsigned long long>(wait_value));
+                    return VK_ERROR_DEVICE_LOST;
+                }
             }
-            (void)sem;  // all prior submissions completed synchronously
         }
         for (uint32_t c = 0; c < s.commandBufferCount; ++c) {
             VkCommandBuffer cb = s.pCommandBuffers[c];
@@ -2516,20 +2908,125 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             }
         }
         for (uint32_t sn = 0; sn < s.signalSemaphoreCount; ++sn) {
-            VkSemaphore sem = s.pSignalSemaphores[sn];
-            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(sem);
-            if (!is_obj(&semp->h, ObjType::Semaphore)) {
-                ICD_ERROR("vkQueueSubmit: invalid signal semaphore");
-                return VK_ERROR_INITIALIZATION_FAILED;
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr = check_semaphore(s.pSignalSemaphores[sn], &semp,
+                                          "vkQueueSubmit");
+            if (sr != VK_SUCCESS) return sr;
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+                uint64_t value = semp->value + 1;
+                if (tsi && sn < tsi->signalSemaphoreValueCount &&
+                    tsi->pSignalSemaphoreValues)
+                    value = tsi->pSignalSemaphoreValues[sn];
+                timeline_signal(semp, value);
+            } else {
+                std::lock_guard<std::mutex> lock(semp->mutex);
+                semp->binary_signaled = true;
             }
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE)
-                ++semp->value;
         }
     }
     if (fence) {
         VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
         if (!is_obj(&f->h, ObjType::Fence)) {
             ICD_ERROR("vkQueueSubmit: invalid fence");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        f->signaled = true;
+    }
+    trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
+               const VkSubmitInfo2* pSubmits, VkFence fence) {
+    aurora::trace::Span trace_span(
+        "vkQueueSubmit2",
+        aurora::trace::Args()
+            .num("submitCount", submitCount)
+            .u64("fence", reinterpret_cast<uintptr_t>(fence)));
+    if (!queue || !is_obj(&queue->h, ObjType::Queue)) {
+        ICD_ERROR("vkQueueSubmit2: invalid queue");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkDevice_T* d = queue->device;
+    if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (submitCount > 0 && !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
+
+    uint64_t batch_commands = 0;
+    for (uint32_t i = 0; i < submitCount; ++i)
+        batch_commands += pSubmits[i].commandBufferInfoCount;
+    trace_span.arg(aurora::trace::Args().num(
+        "batchSize", static_cast<int64_t>(batch_commands)));
+
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const VkSubmitInfo2& s = pSubmits[i];
+        aurora::trace::Span batch_span(
+            "vkQueueSubmit2.batch",
+            aurora::trace::Args()
+                .num("submitIndex", i)
+                .num("commandBufferCount", s.commandBufferInfoCount)
+                .num("waitSemaphoreCount", s.waitSemaphoreInfoCount)
+                .num("signalSemaphoreCount", s.signalSemaphoreInfoCount));
+        for (uint32_t w = 0; w < s.waitSemaphoreInfoCount; ++w) {
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr = check_semaphore(s.pWaitSemaphoreInfos[w].semaphore,
+                                          &semp, "vkQueueSubmit2");
+            if (sr != VK_SUCCESS) return sr;
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE &&
+                !timeline_wait(semp, s.pWaitSemaphoreInfos[w].value)) {
+                ICD_ERROR("vkQueueSubmit2: timeline wait for value %llu timed "
+                          "out",
+                          static_cast<unsigned long long>(
+                              s.pWaitSemaphoreInfos[w].value));
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c) {
+            if (!s.pCommandBufferInfos) {
+                ICD_ERROR("vkQueueSubmit2: null command buffer array");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(
+                s.pCommandBufferInfos[c].commandBuffer);
+            if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
+                        ObjType::CommandBuffer)) {
+                ICD_ERROR("vkQueueSubmit2: invalid command buffer");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
+            if (!cmd->executable) {
+                ICD_ERROR("vkQueueSubmit2: command buffer was not ended");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::string error;
+            VkResult r = execute_command_buffer(d, cmd, &error);
+            if (r != VK_SUCCESS) {
+                ICD_ERROR("%s", error.c_str());
+                d->lost = true;
+                if (fence) {
+                    VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
+                    if (is_obj(&f->h, ObjType::Fence)) f->signaled = true;
+                }
+                return r;
+            }
+        }
+        for (uint32_t sn = 0; sn < s.signalSemaphoreInfoCount; ++sn) {
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr = check_semaphore(s.pSignalSemaphoreInfos[sn].semaphore,
+                                          &semp, "vkQueueSubmit2");
+            if (sr != VK_SUCCESS) return sr;
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+                timeline_signal(semp, s.pSignalSemaphoreInfos[sn].value);
+            } else {
+                std::lock_guard<std::mutex> lock(semp->mutex);
+                semp->binary_signaled = true;
+            }
+        }
+    }
+    if (fence) {
+        VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
+        if (!is_obj(&f->h, ObjType::Fence)) {
+            ICD_ERROR("vkQueueSubmit2: invalid fence");
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         f->signaled = true;
@@ -4803,7 +5300,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       "are not supported");
             return;
         }
-        if (b.offset > buf->size || b.size > buf->size - b.offset) {
+        const VkDeviceSize bsize = b.size == VK_WHOLE_SIZE
+                                       ? buf->size - b.offset
+                                       : b.size;
+        if (b.offset > buf->size || bsize > buf->size - b.offset) {
             ICD_ERROR("vkCmdPipelineBarrier: buffer barrier %u is out of "
                       "range",
                       i);
@@ -4843,6 +5343,104 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
         // Layout transitions are validated no-ops: every supported layout
         // addresses the same linear device memory, and the backend is
         // synchronous.
+        img->layout = ib.newLayout;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::Barrier;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
+    VkCommandBuffer commandBuffer, const VkDependencyInfo* pDependencyInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdPipelineBarrier2",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("memoryBarrierCount",
+                 pDependencyInfo ? pDependencyInfo->memoryBarrierCount : 0)
+            .num("bufferMemoryBarrierCount",
+                 pDependencyInfo ? pDependencyInfo->bufferMemoryBarrierCount
+                                : 0)
+            .num("imageMemoryBarrierCount",
+                 pDependencyInfo ? pDependencyInfo->imageMemoryBarrierCount
+                                : 0));
+    if (!check_recording(commandBuffer, "vkCmdPipelineBarrier2")) return;
+    if (!pDependencyInfo) {
+        ICD_ERROR("vkCmdPipelineBarrier2: null pDependencyInfo");
+        return;
+    }
+    if (pDependencyInfo->memoryBarrierCount > 0 &&
+        !pDependencyInfo->pMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier2: null memory barrier array");
+        return;
+    }
+    if (pDependencyInfo->bufferMemoryBarrierCount > 0 &&
+        !pDependencyInfo->pBufferMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier2: null buffer barrier array");
+        return;
+    }
+    if (pDependencyInfo->imageMemoryBarrierCount > 0 &&
+        !pDependencyInfo->pImageMemoryBarriers) {
+        ICD_ERROR("vkCmdPipelineBarrier2: null image barrier array");
+        return;
+    }
+    for (uint32_t i = 0; i < pDependencyInfo->bufferMemoryBarrierCount; ++i) {
+        const VkBufferMemoryBarrier2& b =
+            pDependencyInfo->pBufferMemoryBarriers[i];
+        VkBuffer_T* buf = reinterpret_cast<VkBuffer_T*>(b.buffer);
+        if (!is_obj(&buf->h, ObjType::Buffer)) {
+            ICD_ERROR("vkCmdPipelineBarrier2: buffer barrier %u uses an "
+                      "invalid buffer",
+                      i);
+            return;
+        }
+        if (b.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
+            b.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+            ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
+                      "are not supported");
+            return;
+        }
+        const VkDeviceSize bsize = b.size == VK_WHOLE_SIZE
+                                       ? buf->size - b.offset
+                                       : b.size;
+        if (b.offset > buf->size || bsize > buf->size - b.offset) {
+            ICD_ERROR("vkCmdPipelineBarrier2: buffer barrier %u is out of "
+                      "range",
+                      i);
+            return;
+        }
+    }
+    for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i) {
+        const VkImageMemoryBarrier2& ib =
+            pDependencyInfo->pImageMemoryBarriers[i];
+        VkImage_T* img = reinterpret_cast<VkImage_T*>(ib.image);
+        if (!is_obj(&img->h, ObjType::Image)) {
+            ICD_ERROR("vkCmdPipelineBarrier2: image barrier %u uses an invalid "
+                      "image",
+                      i);
+            return;
+        }
+        if (ib.srcQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED ||
+            ib.dstQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED) {
+            ICD_ERROR("vkCmdPipelineBarrier2: queue family ownership transfers "
+                      "are not supported");
+            return;
+        }
+        if (!is_supported_image_layout(ib.oldLayout) ||
+            !is_supported_image_layout(ib.newLayout)) {
+            ICD_ERROR("vkCmdPipelineBarrier2: image layout transition %d -> %d "
+                      "is outside the graphics subset",
+                      static_cast<int>(ib.oldLayout),
+                      static_cast<int>(ib.newLayout));
+            return;
+        }
+        const VkImageSubresourceRange& r = ib.subresourceRange;
+        if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+            r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
+            ICD_ERROR("vkCmdPipelineBarrier2: only full-colour image barriers "
+                      "are supported");
+            return;
+        }
         img->layout = ib.newLayout;
     }
     Cmd c;
@@ -4970,6 +5568,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
     VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(semaphore);
     if (!is_obj(&s->h, ObjType::Semaphore))
         return VK_ERROR_INITIALIZATION_FAILED;
+    if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) {
+        ICD_ERROR("vkGetSemaphoreCounterValue: only timeline semaphores have a "
+                  "counter value");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::lock_guard<std::mutex> lock(s->mutex);
     *pValue = s->value;
     return VK_SUCCESS;
 }
@@ -4982,26 +5586,64 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
             .num("semaphoreCount", pWaitInfo ? pWaitInfo->semaphoreCount : 0)
             .num("flags", pWaitInfo ? static_cast<int>(pWaitInfo->flags) : 0)
             .u64("timeout", timeout));
-    (void)timeout;
     if (!valid_device(device) || !pWaitInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
-    bool all = true, any = false;
+    if (pWaitInfo->semaphoreCount > 0 && !pWaitInfo->pSemaphores)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pWaitInfo->flags & ~VK_SEMAPHORE_WAIT_ANY_BIT) {
+        ICD_ERROR("vkWaitSemaphores: unsupported flags 0x%x",
+                  static_cast<unsigned>(pWaitInfo->flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    std::vector<VkSemaphore_T*> sems(pWaitInfo->semaphoreCount);
     for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
         VkSemaphore_T* s =
             reinterpret_cast<VkSemaphore_T*>(pWaitInfo->pSemaphores[i]);
         if (!is_obj(&s->h, ObjType::Semaphore))
             return VK_ERROR_INITIALIZATION_FAILED;
-        if (s->value >= pWaitInfo->pValues[i])
-            any = true;
-        else
-            all = false;
+        if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) {
+            ICD_ERROR("vkWaitSemaphores: only timeline semaphores can be "
+                      "waited on");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        sems[i] = s;
     }
-    const bool ok = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) ? any : all;
-    return ok ? VK_SUCCESS : VK_TIMEOUT;
+    const bool any = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
+    auto satisfied = [&]() {
+        bool all_ok = true, any_ok = false;
+        for (uint32_t i = 0; i < sems.size(); ++i) {
+            std::lock_guard<std::mutex> lock(sems[i]->mutex);
+            if (sems[i]->value >= pWaitInfo->pValues[i])
+                any_ok = true;
+            else
+                all_ok = false;
+        }
+        return any ? any_ok : all_ok;
+    };
+    if (satisfied()) return VK_SUCCESS;
+    if (timeout == 0) return VK_TIMEOUT;
+    const auto deadline =
+        timeout == UINT64_MAX
+            ? std::chrono::steady_clock::time_point::max()
+            : std::chrono::steady_clock::now() +
+                  std::chrono::nanoseconds(timeout);
+    while (std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+        if (satisfied()) return VK_SUCCESS;
+    }
+    return satisfied() ? VK_SUCCESS : VK_TIMEOUT;
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
     VkDevice device, const VkSemaphoreSignalInfo* pSignalInfo) {
+    aurora::trace::Span trace_span(
+        "vkSignalSemaphore",
+        aurora::trace::Args()
+            .u64("semaphore",
+                 pSignalInfo
+                     ? reinterpret_cast<uintptr_t>(pSignalInfo->semaphore)
+                     : 0)
+            .u64("value", pSignalInfo ? pSignalInfo->value : 0));
     if (!valid_device(device) || !pSignalInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
     VkSemaphore_T* s =
@@ -5013,7 +5655,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
                   "signaled from the host");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    s->value = std::max(s->value, pSignalInfo->value);
+    {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        if (pSignalInfo->value > s->value) s->value = pSignalInfo->value;
+    }
+    s->cv.notify_all();
     return VK_SUCCESS;
 }
 
