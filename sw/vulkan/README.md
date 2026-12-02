@@ -236,6 +236,38 @@ wrote build/vulkan/cube.ppm (P6 PPM)
 cube: PASS
 ```
 
+![Vulkan depth-tested cube](../../docs/images/cube.png)
+
+The same cube is also rendered **without the ICD** on the A20 Verilator
+graphics pipeline (VS → hardware rasterizer → FS → ROP) as an optional RTL
+cross-check:
+
+```sh
+PYTHONPATH=sw python3 tests/graphics/run_cube.py --sim build/obj_dir/aurora_sim
+```
+
+It writes `build/rtl_cube.ppm` / `build/rtl_cube.png` (128×128), verifies the
+packed VS output and every pixel against `tests/test_rasterizer_model.py` +
+`tests/test_rop_model.py`, and reports the measured cycles:
+
+```
+ok   visible face +X: colour (255, 38, 38) appears 2174 times
+ok   visible face +Y: colour (38, 230, 51) appears 1285 times
+ok   visible face +Z: colour (51, 77, 255) appears 3191 times
+ok   hidden faces: no hidden-face colour wins a pixel (0)
+info cube: VS 1003 cycles, raster 71667 cycles, FS 325618 cycles, ROP 159721 cycles, 13300 fragments
+rtl_cube: PASS
+```
+
+The A20 rasterizer forwards only the first vertex's 24-bit depth for a
+triangle (no per-fragment depth interpolation, see
+`hw/src/main/scala/aurora/Rasterizer.scala`), so this cross-check submits the
+three hidden faces first and the three camera-facing faces last with the ROP
+depth test disabled (painter's ordering, exactly correct for a convex cube).
+The **depth-tested** cube is the Vulkan ICD path above (`demo_cube`).
+
+![RTL cube, 128x128](../../docs/images/rtl-cube.png)
+
 The LLM demo enables the eight advertised LLM extensions and runs a
 quantized INT8 GEMV plus an FP16 GEMV through the loader:
 

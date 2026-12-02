@@ -172,6 +172,14 @@ The stages are exactly `docs/02-architecture.md §3`: VS, primitive assembly,
 rasterization (top-left rule, 2×2 quads, early depth), FS, ROP. MSAA is later;
 v1 render passes use `sampleCount = 1`.
 
+The cube is also reproducible on the A20 RTL graphics path (no ICD) with
+`PYTHONPATH=sw python3 tests/graphics/run_cube.py --sim build/obj_dir/aurora_sim`,
+which renders 128×128 `build/rtl_cube.png` through the Verilator
+VS→raster→FS→ROP pipeline and compares every pixel against the rasterizer/ROP
+models.  That path uses painter's ordering because the A20 rasterizer forwards
+only the first vertex's depth for a whole triangle (no per-fragment depth
+interpolation); the Vulkan ICD path above performs the real depth test.
+
 ## 7. Synchronization mapping
 | Vulkan | Aurora |
 |---|---|
