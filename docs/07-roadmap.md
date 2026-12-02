@@ -35,6 +35,9 @@ the architecture gate in §4, not by calendar months.
   accesses, command processor + DrawEngine, rasterizer, ROP.
 - **RTL (`AuroraSoC`):** RV32I core, 4 MiB SRAM, AXI4-Lite CSR path, two AXI4
   memory masters, bare-metal firmware for MMIO and ring launches.
+- **RTL (`GpuMcu`, WIP):** pinned PicoRV32 firmware/front-end processor with a
+  16 KiB SRAM, four GPU contexts, CP ring ownership/doorbell/fence/status, a
+  256 MiB UMA aperture, and host boot/mailbox/context/preemption registers.
 - **Verification:** 205 Python tests; 17 CTest entries; Verilator system tests
   for vecadd/atomics/coalescer/triangle/cube/MMU/CP/SoC; standalone Verilator
   benches for `SharedMem` atomics, MMU, ROP and the CP.
@@ -78,6 +81,7 @@ GPU does instead, and the tradeoffs) is
 | 14 | Verification depth | No Chisel module unit tests, no ISA differential RTL-vs-emulator random suite, no functional coverage, no CI (per project direction) |
 | 15 | Product claims | No Vulkan CTS, benchmark or hardware-FLOPS claim is made; the perf counters are a functional snapshot |
 | 16 | Launch geometry | The RTL launch registers and `SimBackend` are 1-D (`GRID`/`BLOCK` scalars); 2-D/3-D dispatch descriptors are target (`docs/cp-abi.md` reserves the fields) |
+| 17 | GPU firmware processor | WIP: source for the PicoRV32 `GpuMcu`, firmware scheduler, host mailbox/context window and gem5 functional model is committed; build/elaborate/Verilator/gem5 verification is pending. Production gaps: MCU I-cache/MPU/ECC, hardware multi-ring contexts, mid-command preemption, IOMMU on the aperture, interrupt-driven mailbox — see [docs/11-gpu-mcu.md](11-gpu-mcu.md) |
 
 ## 4. Validation policy: gem5 is the pre-RTL architecture gate
 

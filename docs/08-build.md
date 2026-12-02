@@ -61,7 +61,26 @@ SKIP_RTL=1 scripts/build_sim.sh        # reuse hw/build/rtl/AuroraTop.sv
 
 `scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O1 -j 8`,
 top module `AuroraTop`, output directory `build/obj_dir`, and several width/
-latch warnings disabled. It links `sim/main.cpp`.
+latch warnings disabled. It links `sim/main.cpp` and the pinned
+`thirdparty/picorv32/picorv32.v` core. The PicoRV32 submodule must be
+initialized (`git submodule update --init thirdparty/picorv32`); the core is a
+gitlink, never vendored.
+
+### 2.1 GPU firmware (in-GPU PicoRV32)
+
+```sh
+scripts/build_gpu_fw.sh          # build/gpu-fw/{gpu_fw.elf,gpu_fw.bin,gpu_fw.lst}
+
+# Self-checking boot/mailbox/aperture/CP-ring/context-switch test.
+./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
+# or, after building the simulator:
+python3 tests/run_gpu_mcu_sim.py
+```
+
+The firmware is RV32I (`-march=rv32i -mabi=ilp32`), linked at 0 into the 16 KiB
+MCU SRAM. The host downloads it through `MCU_RAM_ADDR`/`MCU_RAM_DATA`/
+`MCU_RAM_WE` and boots with `MCU_CTL=1`. See
+[docs/11-gpu-mcu.md](11-gpu-mcu.md) for the ABI and bring-up status.
 
 ## 3. Assemble, emulate, simulate
 ```sh

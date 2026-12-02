@@ -85,6 +85,13 @@ python3 tools/perf/aurora-prof summary build/perf/vecadd_perf.json
 python3 tests/graphics/run_triangle.py --perf-trace build/perf/triangle_perf.json
 python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
     --html build/perf/triangle.html --chrome-trace build/perf/triangle.chrome.json
+
+# GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
+# CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + context switch.
+scripts/build_gpu_fw.sh
+./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
+python3 tests/run_gpu_mcu_sim.py
+PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a

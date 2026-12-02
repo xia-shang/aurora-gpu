@@ -2,8 +2,8 @@
 # Aurora gem5 smoke test.
 #
 # Builds the bare-metal firmware, runs the native AuroraGPU SimObject on the
-# gem5 RISC-V full-system platform, and requires the firmware's three checks
-# (legacy vecadd, legacy SAXPY, command-ring dispatch) to pass.
+# gem5 RISC-V full-system platform, and requires the firmware's four checks
+# (legacy vecadd, legacy SAXPY, command-ring dispatch, MCU mailbox) to pass.
 #
 # Usage:
 #   thirdparty/aurora-gem5/tests/run_gem5.sh [--strict]

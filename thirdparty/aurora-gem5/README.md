@@ -106,8 +106,16 @@ The build products live in `thirdparty/gem5/build/`, which is gitignored.
 ## Run the smoke test
 
 The firmware drives the GPU both through the legacy MMIO launch registers and
-through the command-processor ring, and exits with `m5_exit(0)` only if all
-three tests pass:
+through the command-processor ring, and exercises the GPU firmware/front-end
+MCU mailbox, and exits with `m5_exit(0)` only if all four tests pass:
+
+The MCU is a functional model of the in-GPU PicoRV32 control processor: the
+host window at `0x2c0..0x2ff` models boot/ready/heartbeat, the
+single-outstanding mailbox (`PING`, `HEARTBEAT`, `GPU_STATUS`, `CP_STATUS`,
+`CP_HEAD`, `PREEMPT`, `CTX_SWITCH`), context/switch state and CP status
+readback. It does not execute the RV32I firmware image; the RTL firmware
+(`sw/gpu-fw/`) is the end-to-end MCU→CP implementation. See
+[`docs/11-gpu-mcu.md`](../../docs/11-gpu-mcu.md).
 
 ```sh
 thirdparty/aurora-gem5/tests/run_gem5.sh
