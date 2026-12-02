@@ -15,6 +15,7 @@
 #include <vector>
 
 #include "aurora/backend.hpp"
+#include "aurora/aisa.hpp"
 #include "aurora/compiler.hpp"
 
 namespace {
@@ -291,7 +292,190 @@ void test_rejections() {
 
 }  // namespace
 
+
+// ---------------------------------------------------------------------------
+// Direct AISA MMA.M16N8K16 / .F16 execution test
+// ---------------------------------------------------------------------------
+namespace {
+
+void put_u64_bank(std::vector<uint8_t>& bank, uint32_t off, uint64_t value) {
+    std::memcpy(bank.data() + off, &value, 8);
+}
+
+uint16_t f16_of(float f) { return f32_to_f16(f); }
+
+void test_mma_backend() {
+    using namespace aurora::aisa;
+    auto backend = aurora::make_ref_backend();
+    {
+        // ---- INT8 MMA ----------------------------------------------------
+        std::vector<int8_t> a(16 * 16), b(16 * 8);
+        std::vector<int32_t> c(16 * 8, 0);
+        for (auto& x : a) x = rand_i8();
+        for (auto& x : b) x = rand_i8();
+        for (auto& x : c)
+            x = static_cast<int32_t>(next_rand() & 0xFFFFu) - 0x8000;
+        std::vector<int32_t> ref(16 * 8, 0);
+        for (int r = 0; r < 16; ++r)
+            for (int j = 0; j < 8; ++j) {
+                int32_t acc = c[r * 8 + j];
+                for (int k = 0; k < 16; ++k)
+                    acc += static_cast<int32_t>(a[r * 16 + k]) *
+                           static_cast<int32_t>(b[k * 8 + j]);
+                ref[r * 8 + j] = acc;
+            }
+        std::vector<uint8_t> input(32 * 32, 0);
+        for (int lane = 0; lane < 32; ++lane) {
+            uint8_t* rec = input.data() + lane * 32;
+            for (int w = 0; w < 2; ++w)
+                for (int i = 0; i < 4; ++i)
+                    rec[4 * w + i] = static_cast<uint8_t>(
+                        a[8 * lane + 4 * w + i]);
+            for (int i = 0; i < 4; ++i)
+                rec[8 + i] = static_cast<uint8_t>(b[4 * lane + i]);
+            std::memcpy(rec + 16, &c[4 * lane], 16);
+        }
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t in = mem.allocate(input.size(), 16, &err);
+        const uint64_t out = mem.allocate(32 * 16, 16, &err);
+        CHECK(in && out, "mma int8 allocations");
+        if (!in || !out) return;
+        CHECK(mem.write(in, input.data(), input.size(), &err), err.c_str());
+
+        Builder builder;
+        builder.emit(make_s2r(1, SR_LANEID));
+        builder.emit(make_alu_imm(alu::SHL, 2, 1, 5));  // lane*32
+        builder.emit(make_ldc(30, 0x100));
+        builder.emit(make_ldc(31, 0x104));
+        builder.emit(make_mov_imm(29, 1));
+        builder.emit(make_imad_wide(30, 2, 29, 30));
+        builder.emit(make_ldg(16, 30, 0, TYP_U64));
+        builder.emit(make_ldg(20, 30, 8, TYP_U32));
+        builder.emit(make_ldg(22, 30, 16, TYP_128));
+        builder.emit(make_mma(mma::M16N8K16, 22, 16, 20, 22));
+        builder.emit(make_alu_imm(alu::SHL, 2, 1, 4));  // lane*16
+        builder.emit(make_ldc(30, 0x110));
+        builder.emit(make_ldc(31, 0x114));
+        builder.emit(make_imad_wide(30, 2, 29, 30));
+        builder.emit(make_stg(30, 22, 0, TYP_128));
+        builder.emit(make_exit());
+        std::string berr;
+        CHECK(builder.finish(&berr), berr.c_str());
+        aurora::Kernel k;
+        k.code = builder.words();
+        k.entry_pc = 0;
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        put_u64_bank(k.constants, 0x100, in);
+        put_u64_bank(k.constants, 0x110, out);
+        k.launch.grid[0] = 1;
+        k.launch.block[0] = 32;
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        std::vector<int32_t> got(32 * 4);
+        CHECK(mem.read(out, got.data(), got.size() * 4, &err), err.c_str());
+        // The output is lane-linear: lane l words 4l..4l+3 = ref flat[4l..].
+        uint32_t bad = 0;
+        for (int lane = 0; lane < 32; ++lane)
+            for (int w = 0; w < 4; ++w)
+                if (got[4 * lane + w] != ref[4 * lane + w]) ++bad;
+        CHECK(bad == 0, "MMA.M16N8K16 matches the INT8 golden model");
+        std::printf("  MMA.M16N8K16: %s\n", bad == 0 ? "PASS" : "FAIL");
+    }
+    {
+        // ---- FP16 MMA ----------------------------------------------------
+        std::vector<uint16_t> a(16 * 16), b(16 * 8);
+        std::vector<float> c(16 * 8, 0.0f), ref(16 * 8, 0.0f);
+        for (auto& x : a) x = f16_of(rand_f32());
+        for (auto& x : b) x = f16_of(rand_f32());
+        for (auto& x : c) x = rand_f32();
+        for (int r = 0; r < 16; ++r)
+            for (int j = 0; j < 8; ++j) {
+                float acc = c[r * 8 + j];
+                for (int k = 0; k < 16; ++k) {
+                    volatile float product =
+                        f16_to_f32(a[r * 16 + k]) * f16_to_f32(b[k * 8 + j]);
+                    acc = acc + product;
+                }
+                ref[r * 8 + j] = acc;
+            }
+        std::vector<uint8_t> input(32 * 48, 0);
+        for (int lane = 0; lane < 32; ++lane) {
+            uint8_t* rec = input.data() + lane * 48;
+            for (int w = 0; w < 4; ++w) {
+                const uint32_t word =
+                    static_cast<uint32_t>(a[8 * lane + 2 * w]) |
+                    (static_cast<uint32_t>(a[8 * lane + 2 * w + 1]) << 16);
+                std::memcpy(rec + 4 * w, &word, 4);
+            }
+            for (int w = 0; w < 2; ++w) {
+                const uint32_t word =
+                    static_cast<uint32_t>(b[4 * lane + 2 * w]) |
+                    (static_cast<uint32_t>(b[4 * lane + 2 * w + 1]) << 16);
+                std::memcpy(rec + 16 + 4 * w, &word, 4);
+            }
+            std::memcpy(rec + 32, &c[4 * lane], 16);
+        }
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t in = mem.allocate(input.size(), 16, &err);
+        const uint64_t out = mem.allocate(32 * 16, 16, &err);
+        CHECK(in && out, "mma fp16 allocations");
+        if (!in || !out) return;
+        CHECK(mem.write(in, input.data(), input.size(), &err), err.c_str());
+
+        Builder builder;
+        builder.emit(make_s2r(1, SR_LANEID));
+        builder.emit(make_alu_imm(alu::SHL, 2, 1, 5));  // lane*32
+        builder.emit(make_alu_imm(alu::SHL, 3, 1, 4));  // lane*16
+        builder.emit(make_alu(alu::IADD, 2, 2, 3));     // lane*48
+        builder.emit(make_ldc(30, 0x100));
+        builder.emit(make_ldc(31, 0x104));
+        builder.emit(make_mov_imm(29, 1));
+        builder.emit(make_imad_wide(30, 2, 29, 30));
+        builder.emit(make_ldg(16, 30, 0, TYP_128));
+        builder.emit(make_ldg(20, 30, 16, TYP_U64));
+        builder.emit(make_ldg(22, 30, 32, TYP_128));
+        builder.emit(make_mma(mma::M16N8K16_F16, 22, 16, 20, 22));
+        builder.emit(make_alu_imm(alu::SHL, 2, 1, 4));
+        builder.emit(make_ldc(30, 0x110));
+        builder.emit(make_ldc(31, 0x114));
+        builder.emit(make_imad_wide(30, 2, 29, 30));
+        builder.emit(make_stg(30, 22, 0, TYP_128));
+        builder.emit(make_exit());
+        std::string berr;
+        CHECK(builder.finish(&berr), berr.c_str());
+        aurora::Kernel k;
+        k.code = builder.words();
+        k.entry_pc = 0;
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        put_u64_bank(k.constants, 0x100, in);
+        put_u64_bank(k.constants, 0x110, out);
+        k.launch.grid[0] = 1;
+        k.launch.block[0] = 32;
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, r.fault.message.c_str());
+        std::vector<float> got(32 * 4);
+        CHECK(mem.read(out, got.data(), got.size() * 4, &err), err.c_str());
+        uint32_t bad = 0;
+        for (int lane = 0; lane < 32; ++lane)
+            for (int w = 0; w < 4; ++w) {
+                const double e = std::fabs(static_cast<double>(
+                    got[4 * lane + w] - ref[4 * lane + w]));
+                if (e > 1e-6 * std::max(1.0, std::fabs(
+                                                static_cast<double>(
+                                                    ref[4 * lane + w]))))
+                    ++bad;
+            }
+        CHECK(bad == 0, "MMA.M16N8K16.F16 matches the FP16 golden model");
+        std::printf("  MMA.M16N8K16.F16: %s\n", bad == 0 ? "PASS" : "FAIL");
+    }
+}
+
+}  // namespace
+
 int main() {
+    test_mma_backend();
     test_int8_gemm();
     test_fp16_gemm();
     test_rejections();
@@ -302,3 +486,4 @@ int main() {
     std::printf("test_coopmat: PASS\n");
     return 0;
 }
+

@@ -1031,8 +1031,9 @@ private:
     std::map<size_t, std::vector<uint32_t>> coop_free_at_;
     std::vector<int> coop_free_tiles_;
     bool coop_single_block_ = false;
+    int value_limit_ = VALUE_LIMIT;
     int max_reg_ = 1;
-    uint32_t reg_used_ = 0;  // bits 1..VALUE_LIMIT
+    uint32_t reg_used_ = 0;  // bits 1..value_limit_
     int scratch_ = CONST_SCRATCH;
     int smem_bytes_ = 0;
     uint32_t currently_lowered_block_ = 0xFFFFFFFF;
@@ -1102,7 +1103,7 @@ int Compiler::alloc(int n) {
         return -1;
     }
     const int align = (n % 2 == 0) ? 2 : 1;
-    for (int start = 1; start + n - 1 <= VALUE_LIMIT; ++start) {
+    for (int start = 1; start + n - 1 <= value_limit_; ++start) {
         if (align == 2 && (start & 1)) continue;
         bool free = true;
         for (int k = 0; k < n; ++k)
@@ -1117,7 +1118,7 @@ int Compiler::alloc(int n) {
     }
     fail("register pressure exceeded: no contiguous run of " +
          std::to_string(n) + " free registers among R1..R" +
-         std::to_string(VALUE_LIMIT) +
+         std::to_string(value_limit_) +
          "; simplify the shader (split it into simpler kernels)");
     return -1;
 }
@@ -2688,8 +2689,10 @@ int Compiler::alloc_coop_tile(const std::string& what) {
         coop_free_tiles_.pop_back();
         return reused;
     }
-    const uint32_t bytes = 16u * 16u * 4u;  // one slot per 16x16 element
-    const int base = (smem_bytes_ + 3) & ~3;
+    // One 32-bit slot per element, row-major.  The MMA lowering packs the
+    // fragments from these slots; 32 slots per lane is the 16x16 maximum.
+    const uint32_t bytes = 16u * 16u * 4u;
+    const int base = (smem_bytes_ + 15) & ~15;
     if (static_cast<uint32_t>(base) + bytes > 32u * 1024u) {
         fail("cooperative matrix shared-memory tiles exceed the 32 KiB AISA "
              "v1 limit while lowering " + what +
@@ -2915,7 +2918,9 @@ static uint8_t coop_mem_typ(const Type* comp) {
     if (!comp) return aisa::TYP_U8;
     if (comp->kind == Type::Float)
         return comp->width == 16 ? aisa::TYP_U16 : aisa::TYP_U32;
-    if (comp->width == 8) return comp->is_signed ? aisa::TYP_S8 : aisa::TYP_U8;
+    // Staged INT8 elements are raw bytes; MMA.M16N8K16 sign-interprets the
+    // packed fragment bytes, so no sign extension is needed in the tile.
+    if (comp->width == 8) return aisa::TYP_U8;
     if (comp->width == 16)
         return comp->is_signed ? aisa::TYP_S16 : aisa::TYP_U16;
     return aisa::TYP_U32;
@@ -3143,49 +3148,81 @@ bool Compiler::lower_coop_muladd(const Insn& ins) {
 
     const Type* ac = type_of(at->coop_component);
     const Type* cc = type_of(ct->coop_component);
-    const Type* rc = type_of(rt->coop_component);
     const bool integer = ac->kind == Type::Int;
-    const uint32_t per_lane = rt->coop_rows * rt->coop_cols / 32;
-    const uint32_t k = at->coop_cols;
-
-    // R29 = lane*4 (accumulator/result tile address), R27 = (lane/16)*K*4
-    // (A row base), R28 = (lane%16)*4 (B column base).
-    b_.emit(aisa::make_s2r(29, aisa::SR_LANEID));
-    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 2));
+    if (!integer && cc->width != 32)
+        return fail("MMA.M16N8K16.F16 requires an FP32 cooperative matrix "
+                    "accumulator (C/Result FLOAT32)");
+    // Fragment register windows: A R16..R23 (reads R16,R17 for INT8 and
+    // R16..R19 for FP16), B R20..R23 (reads R20 / R20,R21), C/D R22..R25.
+    // R27 = lane, R28/R29 = address scratch.  validate_module() confines SSA
+    // values to R1..R15 for cooperative-matrix kernels, so no fragment
+    // register can hold a live non-fragment value.
     b_.emit(aisa::make_s2r(27, aisa::SR_LANEID));
-    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, 27, 27, 4));
-    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 27, 27, 6));  // *64 = K*4
-    b_.emit(aisa::make_s2r(28, aisa::SR_LANEID));
-    b_.emit(aisa::make_alu_imm(aisa::alu::AND, 28, 28, 15));
-    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 28, 28, 2));
-    for (uint32_t s = 0; s < per_lane; ++s) {
-        // R24 = accumulator, initialised from C.
-        b_.emit(aisa::make_lds(24, 29, c_tile + static_cast<int>(s) * 128));
-        if (!integer && cc->width == 16)
-            b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 24, 24));
-        for (uint32_t kk = 0; kk < k; ++kk) {
-            b_.emit(aisa::make_lds(
-                25, 27, a_tile + static_cast<int>(s) * 128 +
-                             static_cast<int>(kk) * 4));
-            b_.emit(aisa::make_lds(
-                26, 28, b_tile + static_cast<int>(kk) * 64));
-            if (integer) {
-                aisa::Instr imad = aisa::make_alu(aisa::alu::IMAD, 24, 25,
-                                                  26);
-                imad.rc = 24;
-                b_.emit(imad);
-            } else {
-                b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 25, 25));
-                b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 26, 26));
-                aisa::Instr ffma = aisa::make_fp(aisa::fp::FFMA, 24, 25, 26);
-                ffma.rc = 24;
-                b_.emit(ffma);
+
+    // A fragment: lane l holds row l/2, columns 8*(l%2)..+7 of the 16x16 A
+    // tile.  Pack the row-major staging words into the 2 (INT8) or 4 (FP16)
+    // MMA fragment registers.
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, 28, 27, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 28, 28, 6));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, 29, 27, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 5));
+    b_.emit(aisa::make_alu(aisa::alu::IADD, 28, 28, 29));
+    if (integer) {
+        for (int w = 0; w < 2; ++w) {
+            b_.emit(aisa::make_mov_imm(16 + w, 0));
+            for (int i = 0; i < 4; ++i) {
+                b_.emit(aisa::make_lds(29, 28, a_tile + (w * 4 + i) * 4));
+                if (i)
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 8 * i));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 16 + w, 16 + w, 29));
             }
         }
-        if (!integer && rc->width == 16)
-            b_.emit(aisa::make_fp1(aisa::fp::F2F_F16, 24, 24));
-        b_.emit(aisa::make_sts(29, 24,
-                               result_tile + static_cast<int>(s) * 128));
+    } else {
+        for (int w = 0; w < 4; ++w) {
+            b_.emit(aisa::make_mov_imm(16 + w, 0));
+            for (int h = 0; h < 2; ++h) {
+                b_.emit(aisa::make_lds(29, 28, a_tile + (w * 2 + h) * 4));
+                if (h) b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 16));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 16 + w, 16 + w, 29));
+            }
+        }
+    }
+
+    // B fragments and the accumulator: lane l holds row l/2 and the 4-column
+    // group 4*(l%2) of each 16x8 N tile.  Two MMA.M16N8K16 instructions cover
+    // the 16x16x16 cooperative matrix tile.
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, 28, 27, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 28, 28, 6));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, 29, 27, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 4));
+    b_.emit(aisa::make_alu(aisa::alu::IADD, 28, 28, 29));
+    for (int t = 0; t < 2; ++t) {
+        if (integer) {
+            b_.emit(aisa::make_mov_imm(20, 0));
+            for (int i = 0; i < 4; ++i) {
+                b_.emit(aisa::make_lds(29, 28, b_tile + t * 32 + i * 4));
+                if (i)
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 8 * i));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 20, 20, 29));
+            }
+        } else {
+            for (int w = 0; w < 2; ++w) {
+                b_.emit(aisa::make_mov_imm(20 + w, 0));
+                for (int h = 0; h < 2; ++h) {
+                    b_.emit(aisa::make_lds(
+                        29, 28, b_tile + t * 32 + (w * 2 + h) * 4));
+                    if (h)
+                        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 16));
+                    b_.emit(
+                        aisa::make_alu(aisa::alu::OR, 20 + w, 20 + w, 29));
+                }
+            }
+        }
+        b_.emit(aisa::make_lds(22, 28, c_tile + t * 32, aisa::TYP_128));
+        b_.emit(aisa::make_mma(integer ? aisa::mma::M16N8K16
+                                       : aisa::mma::M16N8K16_F16,
+                               22, 16, 20, 22));
+        b_.emit(aisa::make_sts(28, 22, result_tile + t * 32, aisa::TYP_128));
     }
     coop_values_[result_id] = result_tile;
     coop_value_types_[result_id] = result_type;
@@ -3576,6 +3613,10 @@ bool Compiler::validate_module() {
         if (!coop_validate_type(t, &err)) return fail(err);
     }
     if (uses_coopmat) {
+        // MMA fragment register windows live in R16..R25 (see
+        // lower_coop_muladd), so SSA values / private variables must stay in
+        // R1..R15 for kernels that use cooperative matrices.
+        value_limit_ = 15;
         if (graphics_)
             return fail("cooperative matrices are supported in compute "
                         "shaders only");

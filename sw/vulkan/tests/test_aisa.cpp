@@ -77,6 +77,14 @@ int main() {
         {"BRA +3", make_branch(3), 0x3000000000000300ull},
         {"BRA.P !P1,+4", make_branch_pred(1, true, 4),
          0x3052000000000400ull},
+        // Class-6 MMA references come from sw/aurora_asm/isa.py (op 0 =
+        // INT8, op 1 = FP16); the fragment ABI is docs/mma.md.
+        {"MMA.M16N8K16 R22,R16,R20,R22",
+         make_mma(mma::M16N8K16, 22, 16, 20, 22),
+         0x6000b20a58000000ull},
+        {"MMA.M16N8K16.F16 R22,R16,R20,R22",
+         make_mma(mma::M16N8K16_F16, 22, 16, 20, 22),
+         0x6040b20a58000000ull},
     };
 
     for (const Ref& r : refs) {
