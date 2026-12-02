@@ -372,7 +372,7 @@ claim.
 | `VK_KHR_shader_float_controls` | yes | properties report the host IEEE-754 default: RTE rounding, denormals preserved, independence `NONE` | no execution-mode control (`DenormPreserve` etc. are not lowered); only the default mode is guaranteed |
 | `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a tensor unit |
 | `VK_KHR_timeline_semaphore` | yes (`timelineSemaphore`) | timeline semaphore type, host signal, queue wait/signal values from `VkTimelineSemaphoreSubmitInfo`/`VkSemaphoreSubmitInfo`, `vkWaitSemaphores` with timeout and ANY/ALL | queue-side waits block the submitting thread (10 s cap, then `VK_ERROR_DEVICE_LOST`); binary semaphore waits are treated as already satisfied because submission is synchronous |
-| `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are validated but execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
+| `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
 
 Deliberately **not advertised**, with feature queries reporting false and
 extension enablement failing:

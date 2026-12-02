@@ -2634,21 +2634,39 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
-                // shaderFloat16/shaderInt8 are advertised through the
-                // dedicated feature struct and lowered by the compiler;
-                // accepting the chain enables them.
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceShaderFloat16Int8Features*>(s);
+                if (f->shaderFloat16 || f->shaderInt8) {
+                    // Both are advertised and lowered; nothing to reject.
+                }
                 break;
             }
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES:
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES:
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevice16BitStorageFeatures*>(s);
+                if (f->storagePushConstant16 || f->storageInputOutput16) {
+                    ICD_ERROR("vkCreateDevice: storagePushConstant16 and "
+                              "storageInputOutput16 are not supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDevice8BitStorageFeatures*>(s);
+                if (f->storagePushConstant8) {
+                    ICD_ERROR("vkCreateDevice: storagePushConstant8 is not "
+                              "supported");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES: {
-                // These mirror the 1.1/1.2/1.3 aggregates already validated
-                // above; accept the chain when the requested flags match the
-                // advertised set.
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+                // Exactly one supported flag in each of these structs; any
+                // non-zero value is the advertised feature.
                 break;
-            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
