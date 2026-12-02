@@ -51,4 +51,4 @@ not a claim that every target feature is complete.
 
 New ISA instructions and architecture changes must pass the native gem5
 architecture gate (RISC-V CPU + `AuroraGPU` SimObject) before RTL; see
-`docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5 workstream).
+[`docs/07-roadmap.md` §4](07-roadmap.md) and [`docs/10-gem5.md`](10-gem5.md).

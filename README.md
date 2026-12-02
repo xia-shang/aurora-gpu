@@ -14,7 +14,9 @@ shares general-purpose system memory with the CPU over the SoC interconnect
 (UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
 and PCIe/DRM are not near-term items. New ISA or architecture changes (including
 SoC/UMA memory-map changes) must first pass the native-gem5 architecture gate
-(`docs/07-roadmap.md` §4); `docs/10-gem5.md` is owned by the gem5 workstream.
+([roadmap §4](docs/07-roadmap.md), [gem5 model](docs/10-gem5.md)). The native
+gem5 model and its smoke/architecture-gate tests are implemented and passing in
+this tree.
 
 ## Architecture
 ```
@@ -166,7 +168,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 RTL unit + GEMM kernel; INT8 MMA is gated out of the Verilator bring-up configs; FP16 MMA is assembler/emulator-only |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
-| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject, pre-RTL gate for ISA/architecture changes; owned by the gem5 workstream — see `docs/10-gem5.md`, no passing result claimed here |
+| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
 
 ## Documentation
@@ -182,7 +184,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Build and run](docs/08-build.md)
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
-- gem5 architecture gate: `docs/10-gem5.md` (owned by the gem5 workstream)
+- [gem5 architecture gate](docs/10-gem5.md)
 
 ## License and contributing
 Aurora is licensed under the **Apache License 2.0**; see `LICENSE`.

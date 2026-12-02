@@ -70,12 +70,11 @@ path runs on the host reference rasterizer, not on the RTL.
 
 ## 4. Validation policy: gem5 is the pre-RTL architecture gate
 
-Aurora is adding a **native gem5 model of the GPU itself for full-system
+Aurora has a **native gem5 model of the GPU itself for full-system
 simulation**: a RISC-V CPU plus an `AuroraGPU` SimObject in gem5, where the GPU
-executes AISA kernels against gem5's memory system. It is a model/bridge plus a
-smoke test, not a substitute for the RTL. The authoritative document is
-`docs/10-gem5.md`, owned by the gem5 workstream; this roadmap does not claim
-that the model or gate passes until that workstream publishes evidence.
+executes AISA kernels against gem5's shared system memory (UMA). It is a
+functional model with analytical timing, not a substitute for the RTL. The
+authoritative document is [`10-gem5.md`](10-gem5.md).
 
 **Required flow for every new instruction or architecture change:**
 
@@ -85,7 +84,8 @@ that the model or gate passes until that workstream publishes evidence.
 2. **Pass the gem5 architecture gate.** Run
    `gem5/tests/run_arch_gate.sh` against the native gem5 model: the same AISA
    kernels must execute correctly on the gem5 GPU SimObject and its memory
-   system. The script and its results are owned by the gem5 workstream.
+   system. Verified vectors: vecadd, saxpy_f32, relu, shared_reduce,
+   atomic_sum, isa_alu, isa_fp, isa_misc. See [`10-gem5.md`](10-gem5.md) §8.
 3. **Then change and test the RTL/SoC.** Only after step 2 is green: RTL
    implementation, Verilator system tests, standalone module benches where they
    exist, and an SoC run if the change crosses the host interface.
@@ -131,4 +131,4 @@ See [`docs/06-verification.md`](06-verification.md) for the commands that gate
 each area, [`docs/02-architecture.md`](02-architecture.md) for the current vs
 target architecture, [`docs/09-host-integration.md`](09-host-integration.md) for
 the SoC/UMA contract, and `docs/10-gem5.md` for the gem5 model and architecture
-gate (owned by the gem5 workstream).
+gate ([`10-gem5.md`](10-gem5.md)).

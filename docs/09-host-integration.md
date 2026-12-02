@@ -111,8 +111,8 @@ pass the native gem5 gate before RTL: a RISC-V CPU plus the `AuroraGPU`
 SimObject in gem5, with the GPU executing AISA kernels against gem5's memory
 system. The required flow is in [`docs/07-roadmap.md`](07-roadmap.md) §4:
 specify + emulator golden vectors, run `gem5/tests/run_arch_gate.sh`, then RTL
-and SoC tests. The model and gate are owned by the gem5 workstream
-(`docs/10-gem5.md`); no passing result is claimed here. A UMA change without
+and SoC tests. The model and gate are implemented and passing; see
+[`10-gem5.md`](10-gem5.md). A UMA change without
 gate evidence is not accepted.
 
 ## 7. Phased plan

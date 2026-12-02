@@ -279,8 +279,8 @@ the SoC build additionally sets `useMmu=true`. The synthesizable default keeps
   target.
 - **Architecture gate:** every new instruction or architecture change runs
   through the native gem5 model (RISC-V CPU + `AuroraGPU` SimObject) before
-  RTL, using `gem5/tests/run_arch_gate.sh`; see `docs/07-roadmap.md` §4 and
-  `docs/10-gem5.md` (owned by the gem5 workstream).
+  RTL, using `gem5/tests/run_arch_gate.sh`; see [`docs/07-roadmap.md` §4](07-roadmap.md) and
+  [`docs/10-gem5.md`](10-gem5.md).
 - **Unit level:** Verilator testbenches for `SharedMem` atomics, MMU, ROP and
   the command processor; Chisel module benches for ALU/FPU/L1D/L2 are still a
   target.
