@@ -154,6 +154,31 @@ int main() {
                "descriptor indexing reported false (not implemented)");
     }
 
+    // Aggregate feature structs must be filled without truncating the chain.
+    {
+        VkPhysicalDeviceVulkan11Features a11{};
+        a11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        VkPhysicalDeviceVulkan12Features a12{};
+        a12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        VkPhysicalDeviceVulkan13Features a13{};
+        a13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        a11.pNext = &a12;
+        a12.pNext = &a13;
+        VkPhysicalDeviceFeatures2 f2{};
+        f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+        f2.pNext = &a11;
+        vkGetPhysicalDeviceFeatures2(phys, &f2);
+        EXPECT(a11.storageBuffer16BitAccess == VK_TRUE,
+               "1.1 aggregate fills storageBuffer16BitAccess");
+        EXPECT(a12.timelineSemaphore == VK_TRUE &&
+                   a12.shaderFloat16 == VK_TRUE &&
+                   a12.storageBuffer8BitAccess == VK_TRUE,
+               "1.2 aggregate fills timeline/fp16/8-bit storage");
+        EXPECT(a13.synchronization2 == VK_TRUE &&
+                   a13.shaderIntegerDotProduct == VK_TRUE,
+               "1.3 aggregate fills sync2/dot product (pNext preserved)");
+    }
+
     {
         VkPhysicalDeviceFloatControlsProperties fc{};
         fc.sType =
@@ -244,6 +269,34 @@ int main() {
         EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
                    VK_ERROR_EXTENSION_NOT_PRESENT,
                "cooperative matrix extension is refused");
+    }
+
+    // The aggregate Vulkan 1.1/1.2/1.3 feature structs are accepted too.
+    {
+        VkPhysicalDeviceVulkan11Features a11{};
+        a11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
+        a11.storageBuffer16BitAccess = VK_TRUE;
+        a11.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+        VkPhysicalDeviceVulkan12Features a12{};
+        a12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
+        a12.timelineSemaphore = VK_TRUE;
+        a12.shaderFloat16 = VK_TRUE;
+        a12.shaderInt8 = VK_TRUE;
+        a12.storageBuffer8BitAccess = VK_TRUE;
+        a12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+        VkPhysicalDeviceVulkan13Features a13{};
+        a13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+        a13.synchronization2 = VK_TRUE;
+        a13.shaderIntegerDotProduct = VK_TRUE;
+        a11.pNext = &a12;
+        a12.pNext = &a13;
+        VkDeviceCreateInfo d3 = dci;
+        d3.pNext = &a11;
+        VkDevice dev3 = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDevice(phys, &d3, nullptr, &dev3));
+        EXPECT(dev3 != VK_NULL_HANDLE,
+               "aggregate 1.1/1.2/1.3 feature chain enables the device");
+        if (dev3) vkDestroyDevice(dev3, nullptr);
     }
 
     // ---- timeline semaphores ---------------------------------------------
