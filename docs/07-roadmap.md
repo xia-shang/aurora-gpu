@@ -108,13 +108,16 @@ need the existing test commands but not a new gate run.
 | P4. Textures / MSAA | Texture unit and samplers, texture cache, MSAA resolve, format expansion | gem5 gate (new block/ISA), then RTL tests and Vulkan format/sample tests |
 | P5. Performance | Extend the counter set and trace where it changes observable behaviour; keep `aurora-prof` reports reproducible | Perf tests; no marketed performance claim without a stated workload |
 | P6. SoC / UMA integration | General-purpose system memory behind the SoC interconnect; memory map and cache/coherence policy; interrupt controller and boot firmware; gem5 full-system model | gem5 SoC/UMA gate first, then SoC RTL tests; `docs/09-host-integration.md` is the contract. PCIe/DRM are not in this phase |
+| P7. Build system | Additive Bazel path for host software: `libaurora`, `aurora-prof`, Vulkan core libraries/tests, `manual` gem5 wrappers; sbt/Verilator/CMake/SCons stay canonical for RTL/simulation | `bazel build //...` and `bazel test //...` pass as recorded in [`bazel.md`](bazel.md); no CI, no RTL/gem5 migration |
 
 Order rationale: P0 establishes the validation gate before any architecture
 work. P1 is the nearest product-facing gap and reuses the existing MMA path.
 P2 removes the memory-model limitations that both LLM and graphics work depend
 on. P3 and P4 make the RTL graphics path real rather than host-emulated. P6 is
 the host-platform direction (SoC/UMA) and follows the architecture work because
-it changes the memory map and validation model.
+it changes the memory map and validation model. P7 is deliberately last and
+additive: Bazel is a convenience/incremental-build path for the host software,
+not a replacement for the sbt/Verilator/SCons toolchains.
 
 ## 6. Non-goals for the current plan
 

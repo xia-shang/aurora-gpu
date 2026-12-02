@@ -12,6 +12,7 @@ atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator. See
 | Assembler / emulator / 205 tests | Implemented |
 | RTL system tests | Implemented (vecadd, atomics, coalescer, triangle/cube, CP, SoC/MMU) |
 | Re-bootstrap script | `scripts/bootstrap-toolchain.sh` (rootless, network required) |
+| Optional Bazel host build | Implemented (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core; see [`bazel.md`](bazel.md) |
 
 ## 1. Toolchain
 | Component | Version | Location inside the repo |
@@ -22,6 +23,7 @@ atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator. See
 | Scala | 2.13.15 | resolved from the local coursier cache |
 | munit | 1.0.2 | test dependency, currently unused |
 | Verilator | 5.032 | `.tools/root/usr/share/verilator` |
+| Bazel | 7.4.1 (optional) | `.tools/bazel` via `scripts/fetch-bazel.sh` |
 | Python | 3.12+ (3.14.4 here) | system Python; tools are dependency-free |
 | g++ / make | 15.2.0 / 4.4.1 | system; used by Verilator |
 
@@ -127,3 +129,49 @@ scripts/sbt.sh hw compile
   Verilator versions with the bundled ones.
 - The Verilator TB's `--trace` flag is currently ignored; no waveform is
   produced (see [`docs/06-verification.md`](06-verification.md)).
+
+## 6. Optional Bazel build (host software)
+
+Bazel is an **additive** path for the C/C++ host software and Python tools.
+It does not replace the sbt/Chisel, Verilator, CMake or gem5 builds above.
+See [`bazel.md`](bazel.md) for the target graph, migration phases and
+hermeticity caveats.
+
+```sh
+# One-time: Bazelisk (or the pinned Bazel) into the git-ignored .tools/bazel.
+scripts/fetch-bazel.sh
+export PATH="$PWD/.tools/bazel:$PATH"          # wrapper pins the output root
+
+# C driver: library, CLI and its tests (the simulator test skips without one).
+bazel build //sw/libaurora/...
+bazel test  //sw/libaurora/...
+
+# Python performance tool plus two slices of the Python suite.
+bazel build //tools/perf:aurora-prof
+bazel test  //tests:test_perf //tests:test_asm_sim
+
+# Vulkan C++ core (Vulkan headers are discovered from .tools/vulkan, /usr/include
+# or $AURORA_VULKAN_INCLUDE; the SPIR-V tests need an external glslang).
+bazel build //sw/vulkan:icd //sw/vulkan:vulkan_aurora
+bazel test  //sw/vulkan/... \
+  --test_env=AURORA_GLSLANG="$PWD/.tools/glslang/bin/glslangValidator"
+
+# gem5 stays a SCons build; these wrappers are manual/local and are not hermetic.
+bazel run //thirdparty/gem5:build
+bazel run //thirdparty/gem5:smoke
+```
+
+`bazel build //...` builds the 26 non-`manual` targets. The full Python suite,
+the Vulkan loader/demo CTest matrix and the RTL/Verilator flow keep their
+existing commands (`make test`, `make vulkan`, `scripts/build_sim.sh`). Bazel
+state lives under `.tools/bazel/`; `bazel-*` output symlinks are git-ignored.
+
+Requirements and limits:
+
+* Bazel 7.4.1 is pinned by `.bazelversion`. Bazel 8 needs `rules_cc`/
+  `rules_python` module dependencies and is not tested here.
+* GitHub release downloads were flaky in this environment;
+  `thirdparty/bazel_downloader.cfg` rewrites them to `mirror.bazel.build`
+  (integrity hashes are still verified).
+* Vulkan headers are host-discovered, `glslangValidator` is external, the
+  Vulkan loader/demos stay on CMake, and gem5 is never built by Bazel.

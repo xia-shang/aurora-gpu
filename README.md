@@ -77,6 +77,7 @@ SoC uses 4 MiB of on-chip SRAM).
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh` |
+| `thirdparty/` | Bazel dependency-discovery shims (Vulkan headers, glslang) and manual gem5 wrappers |
 | `build/`, `hw/build/`, `.tools/` | Generated artifacts and the self-contained toolchain cache (git-ignored) |
 
 ## Quick start
@@ -86,6 +87,13 @@ mkdir -p build
 
 # Python assembler/emulator/AI/MMU/coalescer/perf tests (205 tests)
 PYTHONPATH=sw python3 -m unittest discover -s tests
+
+# Optional Bazel path for the host software (C driver, perf tool, Vulkan core).
+# This is additive; sbt/Verilator/CMake/gem5 remain the canonical builds.
+# See docs/bazel.md for the target graph and caveats.
+scripts/fetch-bazel.sh
+export PATH="$PWD/.tools/bazel:$PATH"
+bazel test //sw/libaurora/... //tests:test_perf //tests:test_asm_sim
 
 # Assemble and run vecadd in the reference emulator
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
@@ -169,6 +177,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
 | Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
+| Bazel host build path | Optional and additive (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core libraries/tests, gem5 `manual` wrappers; sbt/Verilator/CMake/SCons unchanged — see [docs/bazel.md](docs/bazel.md) |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
 
 ## Documentation
@@ -182,6 +191,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Verification](docs/06-verification.md)
 - [Roadmap](docs/07-roadmap.md)
 - [Build and run](docs/08-build.md)
+- [Bazel build path](docs/bazel.md)
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
 - [gem5 architecture gate](docs/10-gem5.md)
