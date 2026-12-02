@@ -68,6 +68,12 @@ ignored.
 | `0x0038` | `FB_HEIGHT` | RW, default 256 |
 | `0x0040–0x005C` | `SCRATCH[0..7]` | RW scratch registers |
 
+The performance-counter window (`0x0200..0x12ff`: global counters, grid/kernel
+lifetime, per-CU counters, the 512-entry per-CU workgroup trace and the 64-entry
+PC hotspot tables) is documented separately in
+[`docs/perf.md`](perf.md). It is read-only apart from `PERF_CTL` and the
+trace/PC index registers, so it does not change the launch ABI.
+
 Writing `CONTROL[0]` snapshots code/const/grid/block/entry, clears done/fault,
 and starts workgroup 0. `CONTROL[1]` enables a level IRQ (`done || fault`); no
 separate mask exists. There is no busy-write protection: a start while running

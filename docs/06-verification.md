@@ -1,5 +1,5 @@
 # Aurora GPU — Verification
-Status: the Python suite is green (193 tests, 3 skipped); the Verilator harness runs
+Status: the Python suite is green (205 tests, 3 skipped); the Verilator harness runs
 compute kernels and the full triangle pipeline; the Vulkan compute ICD passes
 13/13 CTest cases through the system loader, including `vecadd`/`saxpy` compute
 dispatches on the Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora`
@@ -10,7 +10,7 @@ a scratch Verilator bench), and there is no coverage or CI configuration yet.
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 193, all passing (3 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 205, all passing (3 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | Rasterizer reference model + scratch Verilator bench; `SharedMem` atomic TB (`tests/atomics/`) | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
@@ -60,6 +60,15 @@ python3 tests/run_atomics_sim.py
 
 # Lane coalescer: coalesced vs serialised A/B on one build (emulator differential)
 python3 tests/run_coalesce_sim.py
+
+# Performance counters + Nsight-style reports (docs/perf.md)
+python3 tests/perf/run_perf_sim.py             # vecadd + triangle, end to end
+./build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 \
+    --perf --perf-trace build/perf/vecadd_perf.json
+python3 tools/perf/aurora-prof summary build/perf/vecadd_perf.json
+python3 tests/graphics/run_triangle.py --perf-trace build/perf/triangle_perf.json
+python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
+    --html build/perf/triangle.html --chrome-trace build/perf/triangle.chrome.json
 ```
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
@@ -73,8 +82,11 @@ restores the serialised LSU in the same binary for A/B transaction counts.
 tracing. The target is `--trace --trace-fst` with `Verilated::traceEverOn(true)`
 and an FST kept only on failure. Coverage is disabled (`VM_COVERAGE=0`);
 enabling `--coverage` and line/toggle reports is a CI task. The emulator
-exposes `Result.cycles`, `instructions`, `lane_instructions`, `exit_codes`;
-the RTL has no instruction trace buffer yet.
+exposes `Result.cycles`, `instructions`, `lane_instructions`, `exit_codes`.
+The RTL now has cycle-accurate performance counters, a 512-entry per-CU
+workgroup trace ring and a 64-entry PC hotspot table, sampled through the
+`0x0200..0x12ff` MMIO window (docs/perf.md); this is a counter snapshot, not an
+instruction trace or PMU sampling.
 
 ## 5. Rasterizer coverage rules (target, M3)
 - Edge functions in fixed point (1/256 subpixel) at pixel centers, inside the
@@ -126,6 +138,9 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | lane coalescer (7 kernels) | `python3 tests/run_coalesce_sim.py` | coalesced vs serialised on one build: contiguous 64 → 4 L1 requests and 36 → 6 memory transactions; strided/1-2-byte kernels identical; all dumps byte-identical to each other and the emulator |
 | `SharedMem` atomic unit TB | `python3 tests/atomics/run_smem.py` | 120/120 requests match the Python model (all eight selectors, 32-lane ADD, signed MIN/MAX, CAS) |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
+| perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 202 grid cycles, 199 SM-active, 16 issued; 64.8% long-scoreboard, 19.1% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write |
+| perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
+| perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 205-test Python suite green |
 | Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 13/13 pass through `libvulkan.so.1`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and skip without `aurora_sim` |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

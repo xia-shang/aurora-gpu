@@ -1,0 +1,584 @@
+# Aurora GPU — Performance counters and profiling
+
+Status: cycle-accurate hardware counters, a per-workgroup on-chip trace, an
+MMIO performance window, the `aurora_sim --perf-trace` JSON writer, and the
+Nsight-style `aurora-prof` analyzer are implemented and measured on the
+Verilator model. The counters are real RTL state, not estimated from wall-clock
+time and not invented by the analysis tool.
+
+This document defines every metric, the register map, the commands, two example
+reports (one synthetic, one measured), and the honest limits of what the
+current RTL can observe.
+
+---
+
+## 1. What is measured, and where
+
+```
+AuroraTop
+ ├─ SIMTCore  ── cycle counters, stall classes, instruction mix, per-warp issue,
+ │              64-entry PC hotspot table                        (per CU)
+ ├─ L1D / L1I ── request/hit/miss and L1->memory byte counters   (per CU)
+ ├─ ComputeUnit─ per-workgroup trace ring (start/end/CU/kernel)  (per CU)
+ └─ top       ── CU sums, grid/kernel lifetime, top-level memory-port traffic
+```
+
+* **Cycle-accurate.** Every `cycles`/`inst_executed`/stall/prefetch counter is
+  incremented from the same pipeline state that gates issue. Reads happen after
+  the kernel (or script) completes, so profiling does not perturb the measured
+  run. The simulator additionally records the absolute cycle stamp of every
+  workgroup dispatch and completion.
+* **On-chip, event-driven.** The PC hotspot table is not PMU sampling: an
+  executing instruction increments the exact PC's 16-bit count if its tag is
+  resident, otherwise it replaces the next round-robin slot. Counts are exact
+  for resident PCs and the reporter says so. See §8.
+* **Not measured.** There is no PMU, no clock-domain sampling, no per-instruction
+  traced timestamp, and no L2 slice performance counters (the standalone top
+  bypasses the L2). `lts__*`/`dram__*` below are the top-level harness memory
+  port, which is the closest real boundary available in this build.
+
+All counters live in the `0x0200..0x12ff` MMIO window, are cleared by
+`PERF_CTL.clear`, and are free-running between clears. A script that runs
+several kernels can therefore be sampled once at the end (all counters
+aggregate) while the trace still contains every workgroup with its kernel id.
+
+---
+
+## 2. Metric definitions
+
+Cycle stamps are **inclusive**: a workgroup launched at cycle `start` and
+completed at cycle `end` occupies `end - start + 1` cycles. The GPU window is
+`[first_start, last_end]` inclusive. This keeps
+`sm__cycles_active <= sm__cycles_elapsed * num_cus`.
+
+### 2.1 GPU / SM
+
+| Metric | Definition |
+|---|---|
+| `sm__cycles_elapsed` | `last_wg_end - first_wg_start + 1` (GPU timeline window). |
+| `sm__cycles_active` | Sum over CUs of cycles with a live workgroup (`started && !done && active != 0`). |
+| `sm__cycles_idle` | `elapsed * num_cus - active`, clamped at 0. |
+| `sm__cycles_grid` | Top-level `PERF_CYCLES`: sum of grid-lifetime cycles over kernels (legacy MMIO launch path). |
+| `sm__cycles_exec` | Cycles in the execute/MMA state (raw per-CU counter). |
+
+### 2.2 Scheduler and warp state
+
+| Metric | Definition |
+|---|---|
+| `smsp__inst_executed` | Warp instructions issued (one issue per CU per cycle maximum). |
+| `smsp__issue_active` | Cycles with an issued instruction; equals `inst_executed` because this core issues at most one instruction per cycle. |
+| `smsp__issue_slots_available` | Cycles where the scheduler had a ready warp available to issue (`idle && anyReady`). |
+| `smsp__warps_active` | Warp-cycles with a non-exited warp (sum of active warp masks per cycle). |
+| `smsp__warps_launched` | `warps_per_cu * dispatched_workgroups`. |
+| `smsp__warp_issue_stalled_no_ready` | Cycles in the idle state with no ready warp and no barrier waiter. |
+| `smsp__warp_issue_stalled_long_scoreboard` | Cycles in the memory/translation state (`sMem`/`sXlate`) waiting for an LSU request; this RTL is in-order and serialises the whole CU during a memory instruction. |
+| `smsp__warp_issue_stalled_barrier` | Cycles in the idle state with no ready warp because at least one warp is at `BAR.SYNC`. |
+| `smsp__warp_issue_stalled_icache` | Cycles in `sFetch` waiting for an instruction-cache response. |
+| `smsp__warp_issue_stalled_branch_resolving` | Structurally zero: branches resolve in one execute cycle in this RTL. |
+| `issue_or_execute` | Report-only remainder: `active - (no_ready + long_scoreboard + barrier + icache)`. It covers issue-attempt, execute and the completion cycle. |
+
+Derived values computed by `aurora-prof` (never stored in the RTL):
+
+* `issue_rate = inst_executed / cycles_active` (warp instructions per CU cycle,
+  0..1 in this single-issue core).
+* `issue_slot_utilization = inst_executed / (cycles_active * warps_per_cu)`
+  (fraction of the theoretical `warps` issue slots used; the task-level
+  "utilization" metric). Maximum is `1/warps_per_cu` because the CU has one
+  issue port.
+* `achieved_occupancy = warps_active / (cycles_active * warps_per_cu)`.
+* `warps_active_avg = warps_active / cycles_active`.
+* `memory_throughput = (dram_bytes_read + dram_bytes_write) / elapsed`.
+
+### 2.3 Instruction mix
+
+Counted once per executed warp instruction from the decoded class:
+`smsp__inst_executed_op_alu`, `_fp32`, `_lsu`, `_branch` (control),
+`_misc`, `_mma`, `_tex`, `_sys`. Their sum equals `smsp__inst_executed`
+(checked by the end-to-end test). TEX/SYS immediately fault in the current RTL
+but are counted as executed.
+
+### 2.4 Memory and instruction fetch
+
+| Metric | Definition |
+|---|---|
+| `l1tex__t_requests_pipe_lsu_mem_global_op_ld` | L1D read requests accepted (word and coalesced line requests count once). |
+| `..._op_st` | L1D write requests accepted. |
+| `..._op_atom` | L1D atomic requests accepted. |
+| `l1tex__t_hit_count_pipe_lsu` | Read requests that hit. Writes are write-through and invalidate; they are not counted as hits. |
+| `l1tex__t_hit_rate_pipe_lsu` | `read_hits / read_requests` (0 when no reads). |
+| `l1tex__t_mem_requests_pipe_lsu` | L1D -> memory requests (line fills, write-through stores, atomics). |
+| `l1tex__t_bytes_pipe_lsu` | Bytes of those requests: 64 per fill/line write, strobe count per word write, 4 per atomic. |
+| `l1tex__t_sectors_pipe_lsu` | `bytes / 32` (Nsight sector). |
+| `smsp__inst_fetch_requests` / `_hits` / `_hit_rate` | L1I fetch requests, hits and hit rate. |
+| `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
+| `lts__t_requests` | Top-level GPU memory-port requests (both harness ports, includes raster/ROP). |
+| `lts__t_sectors` | `(dram_bytes_read + dram_bytes_write) / 32`. |
+| `dram__bytes_read` | Bytes read at the top port: full 64-byte lines, 4 bytes for atomics. |
+| `dram__bytes_write` | Strobed bytes written at the top port. |
+
+There is no L2 in `AuroraTop` in this build; the `lts__*` and `dram__*` names are
+kept for Nsight-compatible tooling but denote the harness memory boundary.
+
+### 2.5 Workgroups and kernels
+
+Each CU has a 512-entry trace ring. Dispatching a workgroup records
+`{wgId, cuId, kernelId, startCycle}`; completion fills `endCycle` and a fault
+bit. Entries also carry a valid bit. The ring saturates (no wrap) and sets a
+sticky overflow flag. `kernelId` is incremented on every legacy `CONTROL.start`
+write, so VS/FS kernels in one script are distinguishable.
+
+`PERF_KERNELS`, `PERF_LAST_KERNEL_CYCLES` and `PERF_FENCE_CYCLES` describe the
+legacy MMIO grid path (start write to grid completion, which is also where
+`FENCE_ACK` is latched). The command-processor path still records workgroups and
+counters, but does not increment the kernel sequence.
+
+### 2.6 PC hotspots
+
+Per CU, 64 `{pc, count}` entries; an execute event increments the matching tag
+or claims the next round-robin slot. Counts saturate at 65535. `aurora-prof`
+merges entries by PC across CUs and reports the top PCs. The counts are exact
+for PCs that stay resident; this is *not* a sampled instruction trace and not a
+Nsight PC-sampling replacement.
+
+---
+
+## 3. MMIO map
+
+### 3.1 Global window (`PERF_BASE = 0x0200`)
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x0200` | `PERF_CTL` | W1P | bit0 clears all counters, traces and PC tables |
+| `0x0204` | `PERF_CYCLES` | RO | grid-lifetime cycles (sum over kernels) |
+| `0x0208` | `PERF_ISSUED` | RO | issued warp instructions |
+| `0x020c` | `PERF_ISSUE_SLOTS` | RO | cycles with a ready warp |
+| `0x0210` | `PERF_SCHED_BUBBLE` | RO | no-ready-warp cycles |
+| `0x0214` | `PERF_MEM_STALL` | RO | memory-state cycles |
+| `0x0218` | `PERF_BAR_STALL` | RO | barrier-stall cycles |
+| `0x021c` | `PERF_FETCH_STALL` | RO | instruction-fetch stalls |
+| `0x0220` | `PERF_EXEC_CYCLES` | RO | execute/MMA cycles |
+| `0x0224` | `PERF_BRANCHES` | RO | control instructions |
+| `0x0228` | `PERF_FP_INSTS` | RO | FP instructions |
+| `0x022c` | `PERF_MEM_INSTS` | RO | memory instructions |
+| `0x0230` | `PERF_ALU_INSTS` | RO | ALU instructions |
+| `0x0234` | `PERF_MISC_INSTS` | RO | MISC instructions |
+| `0x0238` | `PERF_MMA_INSTS` | RO | MMA instructions |
+| `0x023c` | `PERF_KERNELS` | RO | completed legacy grids |
+| `0x0240` | `PERF_LAST_KERNEL_CYCLES` | RO | last grid duration |
+| `0x0244` | `PERF_FENCE_CYCLES` | RO | last grid start -> fence ack |
+| `0x0248` | `PERF_LAST_GRID` | RO | last grid dimension |
+| `0x024c` | `PERF_LAST_BLOCK` | RO | last block dimension |
+| `0x0250` | `PERF_NUM_CU` | RO | instantiated CUs |
+| `0x0254` | `PERF_WARPS_PER_CU` | RO | warps per CU |
+| `0x0258` | `PERF_LANES` | RO | lanes per warp |
+| `0x025c` | `PERF_WARPS_ACTIVE` | RO | non-exited warp-cycles |
+| `0x0260` | `PERF_WG_TOTAL` | RO | dispatched workgroups (all CUs) |
+| `0x0264` | `PERF_MEM_REQS` | RO | top-level requests (both ports) |
+| `0x0268` | `PERF_MEM_READS` | RO | top-level reads |
+| `0x026c` | `PERF_MEM_WRITES` | RO | top-level writes |
+| `0x0270` | `PERF_MEM_READ_BYTES` | RO | top-level read bytes |
+| `0x0274` | `PERF_MEM_WRITE_BYTES` | RO | strobed write bytes |
+| `0x0278` | `PERF_L1_READ_REQS` | RO | L1D read requests |
+| `0x027c` | `PERF_L1_READ_HITS` | RO | L1D read hits |
+| `0x0280` | `PERF_L1_WRITE_REQS` | RO | L1D write requests |
+| `0x0284` | `PERF_L1_ATOMIC_REQS` | RO | L1D atomics |
+| `0x0288` | `PERF_L1_MEM_REQS` | RO | L1D -> memory requests |
+| `0x028c` | `PERF_L1_MEM_BYTES` | RO | L1D -> memory bytes |
+| `0x0290` | `PERF_I_REQS` | RO | L1I requests |
+| `0x0294` | `PERF_I_HITS` | RO | L1I hits |
+| `0x0298` | `PERF_I_MEM_REQS` | RO | L1I line fills |
+| `0x029c` | `PERF_I_MEM_BYTES` | RO | L1I fill bytes |
+| `0x02a0` | `PERF_TRACE_CAP` | RO | trace entries per CU (512) |
+| `0x02a4` | `PERF_TRACE_OVERFLOW` | RO | any CU trace overflowed |
+| `0x02a8` | `PERF_TEX_INSTS` | RO | TEX-class instructions |
+| `0x02ac` | `PERF_SYS_INSTS` | RO | SYS-class instructions |
+| `0x02b0` | `PERF_KERNEL_ID` | RO | current kernel sequence number |
+
+### 3.2 Per-CU window (`0x0300 + 0x100*cu`, up to 16 CUs)
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x000` | cycles active | RO | live-workgroup cycles |
+| `0x004` | warps active | RO | non-exited warp-cycles |
+| `0x008` | issued | RO | issued instructions |
+| `0x00c` | issue slots | RO | cycles with a ready warp |
+| `0x010` | scheduler bubble | RO | |
+| `0x014` | memory stall | RO | |
+| `0x018` | barrier stall | RO | |
+| `0x01c` | fetch stall | RO | |
+| `0x020` | execute cycles | RO | |
+| `0x024` | branches | RO | |
+| `0x028` | FP instructions | RO | |
+| `0x02c` | memory instructions | RO | |
+| `0x030` | ALU instructions | RO | |
+| `0x034` | MISC instructions | RO | |
+| `0x038` | MMA instructions | RO | |
+| `0x03c` | TEX instructions | RO | |
+| `0x040` | SYS instructions | RO | |
+| `0x044` | workgroups completed | RO | |
+| `0x048..0x064` | per-warp issue counts `[0..7]` | RO | warps beyond 8 are not exposed |
+| `0x068` | trace count | RO | valid entries |
+| `0x06c` | trace capacity | RO | 512 |
+| `0x070` | trace overflow | RO | sticky |
+| `0x074` | trace index | RW | entry selected for reads |
+| `0x078` | trace wgId | RO | |
+| `0x07c` | trace kernel/flags | RO | bits 7:0 kernel, 15:8 flags (bit0 valid, bit1 fault) |
+| `0x080` | trace start[31:0] | RO | |
+| `0x084` | trace start[47:32] | RO | |
+| `0x088` | trace end[31:0] | RO | |
+| `0x08c` | trace end[47:32] | RO | |
+| `0x090` | PC index | RW | 0..63 |
+| `0x094` | PC tag | RO | |
+| `0x098` | PC count | RO | |
+| `0x09c` | valid PC entries | RO | |
+| `0x0a0..0x0b4` | L1D counters | RO | read reqs/hits, write reqs, atomics, mem reqs/bytes |
+| `0x0b8..0x0c4` | L1I counters | RO | reqs, hits, mem reqs, mem bytes |
+
+Reading a trace entry: write the entry index to `0x074`, then read
+`0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
+There is no L2 slice window; top-level traffic is in the global window.
+
+---
+
+## 4. Commands
+
+Build the model (about five minutes; one CU, two warps, MMA off):
+
+```sh
+source scripts/env.sh
+scripts/build_sim.sh
+```
+
+### 4.1 Direct simulator use
+
+```sh
+PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
+    -o build/perf/vecadd.hex --image build/perf/vecadd.img
+
+./build/obj_dir/aurora_sim --image build/perf/vecadd.img \
+    --grid 1 --block 32 --perf --perf-trace build/perf/vecadd_perf.json
+# stderr: perf: sm_active=199 grid_cycles=202 issued=16 issue_rate=0.080 ...
+```
+
+`--perf` prints a one-line summary. `--perf-trace PATH` writes the JSON
+(`schema: aurora.perf.v1`). Both work with `--script`, in which case one sample
+covers every kernel the script runs. The existing `--image/--script/--dump`
+behavior is unchanged when neither flag is present.
+
+Assembly + triangle demo with perf:
+
+```sh
+PYTHONPATH=sw python3 tests/graphics/run_triangle.py \
+    --perf-trace build/perf/triangle_perf.json
+# also writes build/perf/triangle_perf_depth.json for the depth demo
+
+python3 tests/graphics/run_triangle.py   # unchanged, no perf window reads
+```
+
+### 4.2 `aurora-prof`
+
+The executable is `tools/perf/aurora-prof`; `tools/perf/aurora_perf.py` is both
+the library and a runnable equivalent.
+
+```sh
+tools/perf/aurora-prof summary  build/perf/vecadd_perf.json
+tools/perf/aurora-prof summary  build/perf/vecadd_perf.json --json
+tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
+    --html build/perf/triangle.html --chrome-trace build/perf/triangle.chrome.json
+tools/perf/aurora-prof kernel   build/perf/triangle_perf.json
+tools/perf/aurora-prof all      build/perf/triangle_perf.json --html report.html
+```
+
+* `summary` — GPU Speed Of Light, scheduler/occupancy, stall table, memory,
+  instruction mix, per-CU busy/idle, kernels.
+* `timeline` — per-CU busy/idle rows, ASCII overview, workgroup table, GPU gaps;
+  `--html` writes a self-contained SVG/HTML timeline with an API row, kernel
+  row, per-CU workgroup rows and hover titles (no external JS/CSS);
+  `--chrome-trace` writes Perfetto/Chrome JSON (`ts`/`dur` are simulation
+  cycles, recorded in the metadata).
+* `kernel` — Nsight Compute-style sections: SOL, Occupancy, Scheduler, Warp
+  State, Memory Workload, Instruction Mix, Top Hot PCs, Per-CU.
+* `all` — summary + kernel; optionally HTML and Chrome trace.
+* `--json` emits the derived report as JSON. `--out PATH` also writes text.
+* **Exit status 2** for unreadable/invalid JSON, missing required fields,
+  workgroup `end < start`, a CU id outside the configured range, or an interval
+  beyond `meta.sim_cycles`.
+
+### 4.3 Tests
+
+```sh
+PYTHONPATH=sw python3 -m unittest tests.test_perf          # analyzer unit tests
+PYTHONPATH=sw python3 -m unittest discover -s tests         # full Python suite
+python3 tests/perf/run_perf_sim.py                          # real vecadd + triangle
+# or: tests/perf/run_perf.sh
+```
+
+`run_perf_sim.py` assembles vecadd, runs the RTL with `--perf-trace`, checks
+counter/interval consistency, then runs the full triangle demo (which still
+validates every pixel against the models) and analyzes both traces. It prints
+SKIP when the simulator is not built.
+
+---
+
+## 5. JSON contract (`aurora.perf.v1`)
+
+```json
+{
+  "schema": "aurora.perf.v1",
+  "meta": {"tool": "aurora_sim", "image": "...", "script": "...",
+           "kernel": "vecadd.img", "grid": 1, "block": 32,
+           "cycles": 202, "kernels": 1, "last_kernel_cycles": 202,
+           "fence_cycles": 202, "kernel_id": 1, "sim_cycles": 1032,
+           "gpu_span_start": 22, "gpu_span_end": 223,
+           "trace_capacity": 512, "trace_overflow": false},
+  "config": {"num_cus": 1, "warps_per_cu": 2, "lanes": 32, "trace_capacity": 512},
+  "metrics": {"sm__cycles_active": 199, "smsp__inst_executed": 16, "...": 0},
+  "cus": [{"cu": 0, "metrics": {"...": 0}, "warp_issued": [16],
+           "pc_hist": [[0, 1]], "l1": {"...": 0}, "icache": {"...": 0},
+           "trace": {"count": 1, "capacity": 512, "overflow": false}}],
+  "workgroups": [{"wg": 0, "cu": 0, "kernel": 1, "start": 22, "end": 223,
+                  "fault": false}],
+  "pc_hist": [[0, 1]],
+  "api_spans": []
+}
+```
+
+`api_spans` is the overlay hook for the software side: a Vulkan/ICD trace can
+append `{"name": "vkQueueSubmit", "start": <cycle-or-ns>, "end": ..., "row":
+"API"}` entries; `timeline --html` renders them in the API row and
+`--chrome-trace` emits them on pid 1, next to GPU kernels/workgroups on pid 2.
+If absent, the report explicitly says "API trace not captured" instead of
+inventing spans. Keep the same clock unit for both sides.
+
+---
+
+## 6. Real demo report: vecadd (measured)
+
+Command:
+
+```sh
+./build/obj_dir/aurora_sim --image build/perf/vecadd.img --grid 1 --block 32 \
+    --perf --perf-trace build/perf/vecadd_perf.json
+```
+
+```text
+=== Aurora GPU summary: vecadd.img ===
+grid 1 block 32 | 1 CU x 2 warps x 32 lanes | 1 workgroups | 1 kernel(s)
+GPU window 22..223 cycles (202 cycles)
+
+GPU Speed Of Light
+  SM active                   199 SM-cycles ( 98.5% of 202 available)
+  Issue rate                0.080 warp-inst/cycle (  8.0% of 1/cycle)
+  Issue slot util            4.0% (issued / (active x 2 warps))
+  Achieved occupancy        50.0% (1.00 active warps/SM of 2)
+  Memory throughput         2.53 bytes/cycle (384 read + 128 write)
+
+Warp state (share of SM-active cycles)
+  no_ready_warp                 0    0.0%
+  long_scoreboard             129   64.8%
+  barrier                       0    0.0%
+  icache                       38   19.1%
+  branch_resolving              0    0.0%
+  issue_or_execute             32   16.1%
+
+Memory
+  L1D read requests             4  hit rate 0.0%
+  L1D write requests            2
+  L1D -> memory                 6 requests, 384 bytes
+  Top-level port                8 requests, 16 sectors
+  L1I                          16 requests, hit rate 87.5%
+
+Instruction mix
+  alu               5   31.2%
+  lsu               3   18.8%
+  branch            1    6.2%
+  misc              7   43.8%
+
+Per-CU timeline
+  CU0  busy       202 / idle         0 (100.0% busy)  1 workgroups  occupancy  50.0%  issue 0.080/cycle
+```
+
+What it says: vecadd is a tiny single-workgroup kernel. The CU is busy for the
+whole grid, but only one of the two resident warps ever has active lanes
+(`block=32`), so occupancy is exactly 50%. The 16 issued warp instructions are
+dominant-cost memory: 64.8% of active cycles are in the in-order memory stall,
+19.1% wait on the instruction cache (cold code), and only 16.1% are
+issue/execute. The 4 L1D reads are all cold line fills (0% hit) because this
+kernel touches each line once; the 6 L1D->memory requests move 384 bytes and
+the 2 stores write 128 bytes.
+
+## 7. Real demo report: triangle (measured)
+
+Command:
+
+```sh
+PYTHONPATH=sw python3 tests/graphics/run_triangle.py \
+    --perf-trace build/perf/triangle_perf.json
+tools/perf/aurora-prof summary build/perf/triangle_perf.json
+```
+
+```text
+=== Aurora GPU summary: triangle.img ===
+grid 183 block 32 | 1 CU x 2 warps x 32 lanes | 184 workgroups | 2 kernel(s)
+GPU window 18..173604 cycles (173587 cycles)
+
+GPU Speed Of Light
+  SM active               142.89k SM-cycles ( 82.3% of 173.59k available)
+  Issue rate                0.041 warp-inst/cycle (  4.1% of 1/cycle)
+  Issue slot util            2.1% (issued / (active x 2 warps))
+  Achieved occupancy        50.0% (1.00 active warps/SM of 2)
+  Memory throughput         8.89 bytes/cycle (1.12M read + 419.97k write)
+
+Warp state (share of SM-active cycles)
+  no_ready_warp                 0    0.0%
+  long_scoreboard         119.28k   83.5%
+  barrier                       0    0.0%
+  icache                   11.82k    8.3%
+  branch_resolving              0    0.0%
+  issue_or_execute         11.79k    8.3%
+
+Memory
+  L1D read requests        17.87k  hit rate 67.1%
+  L1D write requests        5.84k
+  L1D -> memory            11.72k requests, 399.77k bytes
+  Top-level port           35.06k requests, 48.24k sectors
+  L1I                       5.89k requests, hit rate 99.8%
+
+Instruction mix
+  alu           3.12k   52.8%
+  fp32             12    0.2%
+  lsu           1.11k   18.9%
+  branch          184    3.1%
+  misc          1.47k   24.9%
+
+Per-CU timeline
+  CU0  busy   143.44k / idle    30.15k ( 82.6% busy)  184 workgroups  occupancy  50.0%  issue 0.041/cycle
+       gap 581..30729 (30148 cycles)
+
+Kernels
+  kernel 1: 563 cycles, 1 workgroups, 18..580
+  kernel 2: 142876 cycles, 183 workgroups, 30729..173604
+```
+
+The timeline makes the stage structure visible without inventing anything: the
+vertex-shader grid (1 workgroup, 563 cycles) finishes at cycle 580, the
+rasterizer + host work owns the next 30,148 cycles (the GPU has no resident
+workgroup and the trace correctly shows the gap), and the 183 fragment-shader
+workgroups run back-to-back from 30,729 to 173,604. 83.5% of the fragment
+kernel's active cycles are memory stall: with one in-order issue port, any warp
+waiting on L1D blocks the whole CU. The depth demo (`triangle_perf_depth.json`)
+reports 3 kernels / 202 workgroups / 157,395 grid cycles.
+
+`tools/perf/aurora-prof timeline ... --html ...` turns exactly this data into a
+self-contained Nsight-Systems-style page: API row (placeholder unless
+`api_spans` is supplied), GPU kernel row, per-CU workgroup rows, and shaded GPU
+gaps. `--chrome-trace` opens in Perfetto/`chrome://tracing`; workgroup events
+are on `pid=2, tid=cu+1` and counter snapshots are on `pid=3`.
+
+## 8. Synthetic demo report
+
+The unit tests build a deterministic two-CU trace with known answers. Running
+the analyzer on it gives:
+
+```text
+=== Aurora GPU summary: synthetic.img ===
+grid 5 block 32 | 2 CU x 4 warps x 32 lanes | 5 workgroups | 2 kernel(s)
+GPU window 100..900 cycles (801 cycles)
+
+GPU Speed Of Light
+  SM active                 1.25k SM-cycles ( 78.3% of 1.60k available)
+  Issue rate                0.797 warp-inst/cycle ( 79.7% of 1/cycle)
+  Issue slot util           19.9% (issued / (active x 4 warps))
+  Achieved occupancy        41.8% (1.67 active warps/SM of 4)
+  Memory throughput         6.79 bytes/cycle (3.84k read + 1.60k write)
+
+Warp state (share of SM-active cycles)
+  no_ready_warp                30    2.4%
+  long_scoreboard             900   71.7%
+  barrier                      60    4.8%
+  icache                       50    4.0%
+  branch_resolving              0    0.0%
+  issue_or_execute            215   17.1%
+
+Per-CU timeline
+  CU0  busy       683 / idle       118 ( 85.3% busy)  3 workgroups  occupancy  43.9%  issue 0.878/cycle
+       gap 401..420 (19 cycles)
+       gap 701..800 (99 cycles)
+  CU1  busy       572 / idle       229 ( 71.4% busy)  2 workgroups  occupancy  39.3%  issue 0.699/cycle
+```
+
+The same fixture drives `tests/test_perf.py`: `issue_rate = 1000/1255`,
+`issue_slot_utilization = 1000/(1255*4)`, occupancy `2100/(1255*4)`, and the
+stall categories partition the 1,255 active cycles exactly.
+
+---
+
+## 9. Accuracy, sampling and limitations
+
+**Cycle-accurate**
+
+* All counters in §2.1–2.4 and the workgroup trace. The counters are updated
+  from the same `state`/issue conditions that control the core.
+* The top-level memory counters count real `req.fire` events on both harness
+  memory ports, including rasterizer and ROP traffic.
+* Workgroup start/end are the exact simulation cycles of dispatch and
+  completion (`end` is the cycle the completion handshake fires).
+
+**Approximate / sampled**
+
+* **PC hotspots:** exact counts for the 64 resident PCs per CU, round-robin
+  replacement otherwise. Report hot PCs as "top PCs in the tagged table", not
+  as a complete instruction histogram.
+* **Busy/idle from intervals vs counters:** per-CU busy time is reconstructed
+  from inclusive workgroup intervals, while `sm__cycles_active` counts pipeline
+  cycles inside a workgroup. They differ by a few cycles per workgroup
+  (launch/drain), so the report shows both and uses interval time for
+  timeline/idle and the counters for utilization.
+* **API spans:** not captured by the RTL. The JSON hook is documented; until
+  the Vulkan/ICD trace lands, the API row is explicitly empty.
+* **Chrome trace timestamps:** `ts`/`dur` are simulation cycles, not
+  nanoseconds; the file's metadata states this. Perfetto shows relative timing
+  correctly but not wall-clock units.
+
+**Hard limits of the current RTL**
+
+* The core has one in-order issue port and one in-flight memory instruction.
+  While any warp waits in `sMem`, the whole CU cannot issue, so
+  `long_scoreboard` is the dominant measured stall (64.8% vecadd, 83.5%
+  triangle) and `no_ready_warp` is near zero. This is the real behaviour of
+  this RTL, not a counter artifact; it is the main compute-perf finding.
+* Branch resolution is single-cycle; `branch_resolving` is structurally zero.
+* No L2 slice, PMU, clock gating or power counters; `lts__*`/`dram__*` are the
+  top-level memory boundary.
+* Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
+  cycles are simulation numbers, not silicon projections.
+* Trace ring: 512 workgroups per CU, saturating with a sticky overflow flag.
+  Long scripts/very large grids will lose intervals; the report warns.
+* Counters are 32-bit and wrap after ~4.29G cycles; trace start/end are 48-bit.
+* One workgroup is resident per CU at a time, so a "per-SM warp occupancy" above
+  1 warp for `block=32` cannot happen; block sizes below 32 leave warps with no
+  active lanes, which occupancy correctly reports.
+* Rasterizer and ROP have no per-stage counters; their time appears as GPU gaps
+  in the timeline and their traffic in the top-level memory counters. The
+  fragment workgroup count is `ceil(fragments/32)` and is visible in the trace.
+* The grid/kernel lifetime registers track the legacy MMIO launch path. In
+  command-processor mode the workgroup trace and CU counters still work, but
+  `PERF_KERNELS`/kernel ids do not advance.
+
+---
+
+## 10. Files
+
+| Path | Purpose |
+|---|---|
+| `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
+| `hw/src/main/scala/aurora/Memory.scala` | L1D/L1I request, hit and byte counters |
+| `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
+| `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, top-level port counters |
+| `hw/src/main/scala/aurora/Host.scala` | register offsets |
+| `sim/main.cpp` | `--perf`, `--perf-trace`, JSON writer |
+| `tools/perf/aurora_perf.py` | analyzer library + CLI |
+| `tools/perf/aurora-prof` | `aurora-prof` executable |
+| `tests/test_perf.py` | synthetic analyzer unit tests |
+| `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
+| `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
