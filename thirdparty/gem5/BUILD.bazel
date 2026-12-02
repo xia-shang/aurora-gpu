@@ -1,0 +1,22 @@
+package(default_visibility = ["//visibility:public"])
+
+# gem5 is built with its own SCons build and the EXTRAS mechanism; Bazel only
+# provides discoverable entry points. Both are manual/local: they clone gem5,
+# need scons/python3-dev/m4 and write outside Bazel's output tree.
+sh_binary(
+    name = "build",
+    srcs = ["build.sh"],
+    tags = [
+        "local",
+        "manual",
+    ],
+)
+
+sh_binary(
+    name = "smoke",
+    srcs = ["smoke.sh"],
+    tags = [
+        "local",
+        "manual",
+    ],
+)

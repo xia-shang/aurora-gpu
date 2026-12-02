@@ -1,0 +1,206 @@
+package(default_visibility = ["//visibility:public"])
+
+# Flags mirror sw/vulkan/CMakeLists.txt. The Vulkan ICD is a reference
+# implementation, not performance code, so warnings are not fatal here.
+_WARN_COPTS = [
+    "-Wall",
+    "-Wextra",
+    "-Wpedantic",
+    "-Wno-unused-parameter",
+]
+
+_WARN_COPTS_THREADS = _WARN_COPTS + ["-pthread"]
+
+cc_library(
+    name = "aisa",
+    srcs = ["src/aisa.cpp"],
+    hdrs = ["include/aurora/aisa.hpp"],
+    copts = _WARN_COPTS,
+    includes = ["include"],
+)
+
+cc_library(
+    name = "compiler",
+    srcs = ["src/compiler/spirv2aisa.cpp"],
+    hdrs = ["include/aurora/compiler.hpp"],
+    copts = _WARN_COPTS,
+    includes = ["include"],
+    # spirv2aisa.cpp consumes aurora/backend.hpp types. Bazel only mounts
+    # declared headers into the sandbox, so the header's owner is a dep even
+    # though the compiler does not link the backend implementation.
+    deps = [
+        ":aisa",
+        ":backend",
+    ],
+)
+
+cc_library(
+    name = "backend",
+    srcs = [
+        "src/backend/rasterizer.cpp",
+        "src/backend/ref_backend.cpp",
+        "src/backend/sim_backend.cpp",
+    ],
+    hdrs = [
+        "include/aurora/backend.hpp",
+        "include/aurora/rasterizer.hpp",
+    ],
+    copts = _WARN_COPTS,
+    defines = ["AURORA_VK_SIM_BACKEND=1"],
+    includes = ["include"],
+    deps = [":aisa"],
+)
+
+# The ICD sources need Vulkan headers. @aurora_vulkan_headers is a local
+# repository created by thirdparty/vulkan/extensions.bzl; see docs/bazel.md.
+cc_library(
+    name = "icd",
+    srcs = [
+        "src/icd/icd.cpp",
+        "src/trace.cpp",
+    ],
+    hdrs = ["include/aurora/trace.hpp"],
+    alwayslink = True,
+    copts = _WARN_COPTS_THREADS,
+    includes = ["include"],
+    linkopts = ["-pthread"],
+    deps = [
+        ":aisa",
+        ":backend",
+        ":compiler",
+        "@aurora_vulkan_headers//:vulkan",
+    ],
+)
+
+# Shared loader-facing ICD. Builds only when Vulkan headers are discoverable.
+cc_binary(
+    name = "vulkan_aurora",
+    linkopts = [
+        "-Wl,--no-undefined",
+        "-Wl,-Bsymbolic",
+    ],
+    linkshared = True,
+    deps = [":icd"],
+)
+
+cc_binary(
+    name = "spirv2aisa",
+    srcs = ["tools/spirv2aisa_main.cpp"],
+    copts = _WARN_COPTS,
+    deps = [
+        ":backend",
+        ":compiler",
+    ],
+)
+
+# Pure encoder/decoder test: no Vulkan headers, no SPIR-V files, no simulator.
+cc_test(
+    name = "test_aisa",
+    srcs = ["tests/test_aisa.cpp"],
+    copts = _WARN_COPTS,
+    deps = [":aisa"],
+)
+
+# Direct-ICD extension/feature test: links the ICD statically, needs no shader
+# files. This is the Bazel-native "does the ICD build and advertise what it
+# claims" check.
+cc_test(
+    name = "test_extensions",
+    srcs = ["tests/test_extensions.cpp"],
+    copts = _WARN_COPTS,
+    tags = ["local"],
+    deps = [":icd"],
+)
+
+# SPIR-V-consuming tests. The binary is compiled with AURORA_SPV_DIR=".", and
+# run_spv_test.sh assembles the shaders into a temp directory and runs it from
+# there. glslang is external (non-hermetic); the test SKIPs when it is absent.
+cc_binary(
+    name = "test_compiler_bin",
+    testonly = True,
+    srcs = ["tests/test_compiler.cpp"],
+    copts = _WARN_COPTS + ['-DAURORA_SPV_DIR=\\".\\"'],
+    deps = [
+        ":backend",
+        ":compiler",
+    ],
+)
+
+sh_test(
+    name = "test_compiler",
+    srcs = ["run_spv_test.sh"],
+    args = [
+        "$(rootpath :test_compiler_bin)",
+        "$(rootpath demos/vecadd.comp)",
+        "$(rootpath demos/saxpy.comp)",
+        "$(rootpath tests/shaders/shared_rotate.comp)",
+        "$(rootpath tests/shaders/llm_features.comp)",
+    ],
+    data = [
+        ":test_compiler_bin",
+        "demos/saxpy.comp",
+        "demos/vecadd.comp",
+        "tests/shaders/llm_features.comp",
+        "tests/shaders/shared_rotate.comp",
+    ],
+    tags = [
+        "local",
+        "no-sandbox",
+    ],
+)
+
+cc_binary(
+    name = "test_icd_lifetime_bin",
+    testonly = True,
+    srcs = ["tests/test_icd_lifetime.cpp"],
+    copts = _WARN_COPTS + ['-DAURORA_SPV_DIR=\\".\\"'],
+    deps = [":icd"],
+)
+
+sh_test(
+    name = "test_icd_lifetime",
+    srcs = ["run_spv_test.sh"],
+    args = [
+        "$(rootpath :test_icd_lifetime_bin)",
+        "$(rootpath demos/vecadd.comp)",
+    ],
+    data = [
+        ":test_icd_lifetime_bin",
+        "demos/vecadd.comp",
+    ],
+    tags = [
+        "local",
+        "no-sandbox",
+    ],
+)
+
+cc_binary(
+    name = "test_graphics_bin",
+    testonly = True,
+    srcs = ["tests/test_graphics.cpp"],
+    copts = _WARN_COPTS + ['-DAURORA_SPV_DIR=\\".\\"'],
+    deps = [":icd"],
+)
+
+sh_test(
+    name = "test_graphics",
+    srcs = ["run_spv_test.sh"],
+    args = [
+        "$(rootpath :test_graphics_bin)",
+        "$(rootpath demos/triangle/triangle.vert)",
+        "$(rootpath demos/triangle/triangle.frag)",
+        "$(rootpath tests/shaders/depth_tri.vert)",
+        "$(rootpath tests/shaders/depth_tri.frag)",
+    ],
+    data = [
+        ":test_graphics_bin",
+        "demos/triangle/triangle.frag",
+        "demos/triangle/triangle.vert",
+        "tests/shaders/depth_tri.frag",
+        "tests/shaders/depth_tri.vert",
+    ],
+    tags = [
+        "local",
+        "no-sandbox",
+    ],
+)

@@ -1,0 +1,12 @@
+package(default_visibility = ["//visibility:public"])
+
+# Not part of the Bazel build graph: glslang is an external binary used by the
+# SPIR-V test wrappers. Marked manual/local because it is not hermetic.
+sh_binary(
+    name = "glslang",
+    srcs = ["glslang.sh"],
+    tags = [
+        "local",
+        "manual",
+    ],
+)
