@@ -202,7 +202,7 @@ CMake/CTest path already covers them and reports 14 passing tests here.
 * **gem5** is built by SCons with the `EXTRAS=gem5/src` mechanism and its own
   Python/C++ configuration. The task explicitly forbids reimplementing it in
   Bazel. `//thirdparty/gem5-bazel:{build,smoke}` are thin `manual`/`local` wrappers
-  around `gem5/tests/build_gem5.sh` and `gem5/tests/run_gem5.sh`.
+  around `thirdparty/aurora-gem5/tests/build_gem5.sh` and `thirdparty/aurora-gem5/tests/run_gem5.sh`.
 * **CMake** owns the Vulkan loader/demo/CTest matrix, including the ICD
   manifest and `VK_ICD_FILENAMES` environment. Bazel builds the ICD library and
   the direct-link tests; CMake remains the loader-facing test driver.
