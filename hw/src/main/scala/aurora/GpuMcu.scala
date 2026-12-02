@@ -170,10 +170,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
       HostRegs.MCU_HEARTBEAT.U(16.W) -> heartbeat,
       HostRegs.MCU_MBOX_IN.U(16.W) -> mboxInData,
       HostRegs.MCU_MBOX_IN_CTL.U(16.W) ->
-        Cat(0.U(23.W), mboxInOpcode, mboxInValid),
+        Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
       HostRegs.MCU_MBOX_OUT.U(16.W) -> mboxOutData,
       HostRegs.MCU_MBOX_OUT_CTL.U(16.W) ->
-        Cat(0.U(22.W), mboxOutStatus, mboxOutError, mboxOutValid),
+        Cat(0.U(16.W), mboxOutStatus, 0.U(6.W), mboxOutError, mboxOutValid),
       HostRegs.MCU_IRQ_STATUS.U(16.W) ->
         Cat(0.U(29.W), trapSeen, irqToHost, mboxInValid),
       HostRegs.MCU_IRQ_MASK.U(16.W) -> irqMask,
@@ -263,7 +263,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val memValid = core.io.mem_valid
   val isLocal = memAddr < ramBytesU
   val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4100.U(32.W)
-  val isExt = memAddr >= 0x80000000.U(32.W)
+  val isExt = memAddr >= "h80000000".U(32.W)
   val isUnknown = !isLocal && !isMmio && !isExt
 
   val ramIdx = memAddr(idxBits + 1, 2)
@@ -278,7 +278,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
           mboxInValid, fwReady),
     McuMmio.HEARTBEAT.U(8.W) -> heartbeat,
     McuMmio.MBOX_IN.U(8.W) -> mboxInData,
-    McuMmio.MBOX_IN_CTL.U(8.W) -> Cat(0.U(23.W), mboxInOpcode, mboxInValid),
+    McuMmio.MBOX_IN_CTL.U(8.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
     McuMmio.MBOX_OUT.U(8.W) -> mboxOutData,
     McuMmio.IRQ_STATUS.U(8.W) ->
       Cat(0.U(28.W), preemptReq, trapSeen, irqToHost, mboxInValid),

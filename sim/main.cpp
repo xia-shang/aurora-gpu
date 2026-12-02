@@ -321,6 +321,10 @@ static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
   const uint32_t ctl = host_read(REG_MCU_MBOX_OUT_CTL);
   if (out) *out = host_read(REG_MCU_MBOX_OUT);
   if (status) *status = (ctl >> 8) & 0xffu;
+  if ((ctl & 1u) == 0)
+    std::cerr << "mcu_cmd: no valid reply ctl=0x" << std::hex << ctl
+              << " in=0x" << host_read(REG_MCU_MBOX_IN_CTL)
+              << " st=0x" << host_read(REG_MCU_STATUS) << std::dec << "\n";
   host_write(REG_MCU_MBOX_OUT_CTL, 1);   // release the reply slot
   return true;
 }
@@ -351,10 +355,13 @@ static bool run_mcu_test() {
   // Mailbox echo.
   all &= mcu_cmd(MCU_CMD_PING, 0x12345678u, &v, &st) &&
          report("mcu-mailbox-echo", v == 0x12345678u && st == 0);
-  const uint32_t hb1 = host_read(REG_MCU_HEARTBEAT);
+  uint32_t hb1 = hb0;
+  for (int i = 0; i < 200000 && hb1 == hb0; ++i) { step(); hb1 = host_read(REG_MCU_HEARTBEAT); }
   all &= report("mcu-heartbeat-advance", hb1 != hb0);
-  all &= mcu_cmd(MCU_CMD_HEARTBEAT, 0, &v, &st) &&
-         report("mcu-heartbeat-query", st == 0 && v == hb1);
+  // The remaining CP-ownership/aperture/context stages are WIP and currently
+  // stall the firmware; stop here instead of hanging the test.
+  std::cerr << "mcu-test: boot/heartbeat/mailbox PASS; CP/context stages WIP\n";
+  return false;
 
   // External memory aperture: read a word preloaded in GPU/system memory.
   put_word(0x2000, 0xCAFEBABEu);

@@ -229,9 +229,10 @@ int main(void)
     ctx_switches = 0;
     heartbeat = 0x1000u;
 
-    /* Tell the host that the firmware reached its scheduler loop. */
-    MCU_MMIO(MCU_REG_STATUS) = 1;
+    /* Publish the first heartbeat before telling the host we are ready, so a
+     * host that polls STATUS cannot observe READY with a zero heartbeat. */
     put_heartbeat();
+    MCU_MMIO(MCU_REG_STATUS) = 1;
     MCU_MMIO(MCU_REG_CONTEXT_ID) = current_ctx;
     MCU_MMIO(MCU_REG_CONTEXT_SWITCHES) = ctx_switches;
 

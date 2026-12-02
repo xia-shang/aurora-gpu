@@ -1,9 +1,11 @@
 # GPU firmware processor (GPU MCU)
 
-Status: **bring-up integration committed as WIP; not yet built or simulated in
-this tree**. The source, pin, firmware and verification hooks are in place.
-See [§9 Build and verification status](#9-build-and-verification-status) for
-exactly what has and has not been executed.
+Status: **bring-up integration built in this tree; boot/heartbeat/mailbox
+verified, CP-ownership/context/aperture stages still WIP**. The PicoRV32
+submodule is pinned, the firmware image builds, the design elaborates and the
+Verilator model runs the MCU. The remaining CP/context stage currently stalls
+the firmware and is reported as a failure, not hidden. See
+[§9](#9-build-and-verification-status).
 
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
 "GPU MCU") that runs GPU firmware, owns the GPU context and scheduler state,
