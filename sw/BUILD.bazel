@@ -1,0 +1,13 @@
+package(default_visibility = ["//visibility:public"])
+
+# Roll-up of the Bazel-native software test targets. The RTL/Verilator and
+# gem5 paths are intentional omissions; see docs/bazel.md.
+test_suite(
+    name = "unit_tests",
+    tests = [
+        "//sw/libaurora:test_libaurora",
+        "//sw/vulkan:test_aisa",
+        "//tests:test_asm_sim",
+        "//tests:test_perf",
+    ],
+)

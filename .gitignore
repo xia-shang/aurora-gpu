@@ -12,3 +12,7 @@ __pycache__/
 .venv/
 .worktrees/
 .tools
+
+# Bazel output symlinks and the local Bazelisk/Bazel cache.
+bazel-*
+.tools/bazel*

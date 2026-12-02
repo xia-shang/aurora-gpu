@@ -1,0 +1,6 @@
+package(default_visibility = ["//visibility:public"])
+
+# Loaded by MODULE.bazel; the generated @aurora_vulkan_headers repository is
+# what targets depend on. This package exists so the extension has a home and
+# can be changed without touching the module file.
+exports_files(["extensions.bzl"])

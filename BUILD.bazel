@@ -1,0 +1,22 @@
+package(default_visibility = ["//visibility:public"])
+
+# Bazel's own configuration files are not inputs to a target, but exporting
+# them keeps `bazel query` and editor integrations happy.
+exports_files([
+    ".bazelignore",
+    ".bazelrc",
+    ".bazelversion",
+    "MODULE.bazel",
+    "WORKSPACE.bazel",
+])
+
+# Convenience aliases for the two headline host targets.
+alias(
+    name = "aurora",
+    actual = "//sw/libaurora:aurora",
+)
+
+alias(
+    name = "aurora-prof",
+    actual = "//tools/perf:aurora-prof",
+)

@@ -1,0 +1,20 @@
+package(default_visibility = ["//visibility:public"])
+
+# A small, dependency-free slice of the 205-test Python suite. The rest of the
+# suite still runs through `make test` / unittest; see docs/bazel.md.
+py_test(
+    name = "test_asm_sim",
+    srcs = ["test_asm_sim.py"],
+    data = glob(["programs/*.s"]),
+    main = "test_asm_sim.py",
+    python_version = "PY3",
+    deps = ["//sw/aurora_asm:aurora_asm"],
+)
+
+py_test(
+    name = "test_perf",
+    srcs = ["test_perf.py"],
+    data = ["//tools/perf:aurora_perf.py"],
+    main = "test_perf.py",
+    python_version = "PY3",
+)

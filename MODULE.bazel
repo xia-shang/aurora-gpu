@@ -1,0 +1,19 @@
+module(
+    name = "aurora_gpu",
+    version = "0.1.0",
+    compatibility_level = 1,
+)
+
+# The only external repository is a *local* one: Vulkan headers are not
+# vendored, so the extension materialises @aurora_vulkan_headers from
+# $AURORA_VULKAN_INCLUDE, .tools/vulkan/include or /usr/include. It never
+# downloads anything. See thirdparty/vulkan/extensions.bzl and docs/bazel.md.
+vulkan = use_extension("//thirdparty/vulkan:extensions.bzl", "vulkan")
+use_repo(vulkan, "aurora_vulkan_headers")
+
+# No application-level BCR module dependencies are declared. The build uses
+# only built-in rules (cc_library/cc_test, py_binary/py_library/py_test,
+# sh_binary/sh_test, genrule) plus the host C/C++/Python toolchains. Bazel 7
+# itself still resolves a small set of built-in modules (bazel_features,
+# rules_java, ...); those are pinned by MODULE.bazel.lock and fetched once by
+# the repository cache. No build action downloads anything.

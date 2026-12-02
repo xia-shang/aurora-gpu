@@ -1,0 +1,72 @@
+package(default_visibility = ["//visibility:public"])
+
+# The driver and its two backends are dependency-free C11. The flags mirror
+# sw/libaurora/Makefile so Bazel and make cannot drift silently.
+_WARN_COPTS = [
+    "-std=c11",
+    "-Wall",
+    "-Wextra",
+    "-Werror",
+    "-pedantic",
+]
+
+cc_library(
+    name = "aurora",
+    srcs = [
+        "src/aurora.c",
+        "src/aurora_internal.h",
+        "src/backend_mock.c",
+        "src/backend_sim.c",
+        "src/embedded_kernels.h",
+    ],
+    hdrs = ["include/aurora.h"],
+    copts = _WARN_COPTS,
+    includes = ["include"],
+    linkstatic = True,
+)
+
+cc_binary(
+    name = "aurora_run",
+    srcs = [
+        "src/aurora_run.c",
+        "src/aurora_internal.h",
+        "src/embedded_kernels.h",
+    ],
+    copts = _WARN_COPTS,
+    deps = [":aurora"],
+)
+
+# Pure-C mock-backend unit tests: no simulator, no network, no external deps.
+cc_test(
+    name = "test_libaurora",
+    srcs = ["//tests/driver:test_libaurora.c"],
+    copts = _WARN_COPTS,
+    deps = [":aurora"],
+)
+
+# Simulator integration test. It is a cc_binary driven by a sh_test so that
+# the upstream exit-77 "no simulator / no backend contract" signal maps to a
+# Bazel PASS-with-SKIP instead of a failure. Enable with:
+#   bazel test //sw/libaurora:test_vecadd \
+#     --test_env=AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
+#     --test_env=AURORA_VECADD_BIN=$PWD/build/vecadd.img
+cc_binary(
+    name = "test_vecadd_bin",
+    testonly = True,
+    srcs = ["//tests/driver:test_vecadd.c"],
+    copts = _WARN_COPTS,
+    deps = [":aurora"],
+)
+
+sh_test(
+    name = "test_vecadd",
+    srcs = ["vecadd_test.sh"],
+    args = ["$(rootpath :test_vecadd_bin)"],
+    data = [":test_vecadd_bin"],
+    tags = ["local"],
+)
+
+filegroup(
+    name = "headers",
+    srcs = ["include/aurora.h"],
+)

@@ -1,0 +1,13 @@
+package(default_visibility = ["//visibility:public"])
+
+# Importable as `aurora_asm` (the same import the Python tests and the make
+# workflow use). The command-line entry points keep their documented
+# `PYTHONPATH=sw python3 -m aurora_asm.<tool>` form.
+py_library(
+    name = "aurora_asm",
+    srcs = glob(
+        ["*.py"],
+        exclude = ["examples/**"],
+    ),
+    imports = ["../.."],
+)

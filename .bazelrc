@@ -1,0 +1,31 @@
+# Aurora GPU - Bazel configuration. Bazel 7.4.1, bzlmod.
+#
+# Keep every byte of Bazel state inside the git-ignored .tools/ tree. Bazel's
+# .bazelrc does NOT expand %workspace% for startup options, so the output root
+# is set by the `bazel` wrapper installed by scripts/fetch-bazel.sh (and by
+# scripts/bazel.sh). When invoking bazelisk directly, source scripts/env.sh so
+# $HOME points under .tools/, or pass
+#   --output_user_root=$PWD/.tools/bazel/root
+# before the command.
+
+# bzlmod is the only dependency mechanism here; WORKSPACE.bazel is a marker.
+common --enable_bzlmod
+
+# The repository's C++ code is C++17 (sw/vulkan) and the C driver is C11.
+build --cxxopt=-std=c++17
+build --host_cxxopt=-std=c++17
+build --copt=-O2
+build --copt=-g
+build --strip=never
+
+# Do not leak the caller's environment into actions (Bazel 7's default, pinned
+# here for older/newer clients).
+build --incompatible_strict_action_env
+
+# Prefer Google's mirror for GitHub release assets (see the file for why).
+# Relative paths are resolved from the directory `bazel` is invoked in; run
+# Bazel commands from the repository root.
+common --experimental_downloader_config=thirdparty/bazel_downloader.cfg
+
+test --test_output=errors
+test --test_summary=detailed

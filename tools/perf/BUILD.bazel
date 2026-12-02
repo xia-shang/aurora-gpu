@@ -1,0 +1,12 @@
+package(default_visibility = ["//visibility:public"])
+
+# aurora-prof runs the implementation module directly. (The checked-in
+# `aurora-prof` shell entry point keeps working for the non-Bazel workflow.)
+py_binary(
+    name = "aurora-prof",
+    srcs = ["aurora_perf.py"],
+    main = "aurora_perf.py",
+    python_version = "PY3",
+)
+
+exports_files(["aurora_perf.py"])

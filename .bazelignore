@@ -1,0 +1,17 @@
+# Directories that are not Bazel packages. Output symlinks are listed so a
+# stale symlink can never make Bazel walk its own output tree.
+.git
+.tools
+.worktrees
+build
+hw/build
+hw/target
+hw/project/target
+docs/images
+bazel-bin
+bazel-out
+bazel-testlogs
+bazel-aurora_gpu
+bazel-bazel
+# Guard against a literal %workspace% directory (unsupported rc expansion).
+%workspace%

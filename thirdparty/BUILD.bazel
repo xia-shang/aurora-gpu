@@ -1,0 +1,8 @@
+package(default_visibility = ["//visibility:public"])
+
+# thirdparty contains only *discovery* shims for toolchain-provided
+# dependencies. Nothing here vendors a library; see thirdparty/README.md.
+exports_files([
+    "README.md",
+    "bazel_downloader.cfg",
+])

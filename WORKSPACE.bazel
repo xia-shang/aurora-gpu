@@ -1,0 +1,2 @@
+# Bazel 7 still needs a workspace marker even when bzlmod is enabled.
+# The build definition lives in MODULE.bazel; this file is intentionally empty.
