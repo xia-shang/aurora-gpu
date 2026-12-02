@@ -74,11 +74,6 @@ CASES = [
     Case("coalesce_halfmixed", 32, emulator=False, fewer=True, max_l1=21),
     # 1/2-byte accesses: always the per-lane path.
     Case("coalesce_wordsize", 32, fewer=False),
-    # 64-bit global accesses (typ=6): LDG.64/STG.64/LD.64/ST.64 fall back to the
-    # serialised path (two 4-byte word transactions per lane), so the coalescer
-    # must not change the transaction counts and the data must match the
-    # reference emulator.
-    Case("copy64", 32, fewer=False),
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")

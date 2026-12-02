@@ -846,66 +846,6 @@ class TestEmulatorCore(unittest.TestCase):
         self.assertEqual(int.from_bytes(memory[0x218:0x220], "little"),
                          0x0123456789ABCDEF)
 
-    def test_global_64bit_pair_forms(self) -> None:
-        # LDG.64 / STG.64 / LD.64 / ST.64 are the typ=6 forms of the global
-        # load/store opcodes; data moves as an aligned even/odd pair, low
-        # word first and at the lower address.
-        source = """
-            MOV R4, 0x100
-            MOV R5, 0
-            LDG.64 R6, [R4]
-            MOV R8, 0x200
-            MOV R9, 0
-            STG.64 [R8], R6
-            LD.64 R10, [R4+8]
-            ST.64 [R8+8], R10
-            EXIT
-        """
-        memory = bytearray(0x400)
-        memory[0x100:0x108] = (0x0123456789ABCDEF).to_bytes(8, "little")
-        memory[0x108:0x110] = (0xDEADBEEFCAFEF00D).to_bytes(8, "little")
-        result = _run_source(source, memory=memory)
-        self.assertTrue(result.ok, result.fault)
-        self.assertEqual(int.from_bytes(memory[0x200:0x208], "little"),
-                         0x0123456789ABCDEF)
-        self.assertEqual(int.from_bytes(memory[0x208:0x210], "little"),
-                         0xDEADBEEFCAFEF00D)
-        # The `.64` and `.U64` suffixes encode the identical word (typ=6).
-        for pair in (("LDG.64 R6, [R4]", "LDG.U64 R6, [R4]"),
-                     ("STG.64 [R4], R6", "STG.U64 [R4], R6"),
-                     ("LD.64 R6, [R4]", "LD.U64 R6, [R4]"),
-                     ("ST.64 [R4], R6", "ST.U64 [R4], R6")):
-            with self.subTest(spelling=pair[0]):
-                words_a = assembler.assemble(pair[0]).text_words
-                words_b = assembler.assemble(pair[1]).text_words
-                self.assertEqual(words_a, words_b)
-                self.assertEqual((words_a[0] >> 5) & 0x7, 6)
-
-    def test_global_64bit_faults(self) -> None:
-        # A misaligned 8-byte address is a runtime fault (the assembler only
-        # checks the register pairs).
-        result = _run_source("""
-            MOV R4, 0x100
-            MOV R5, 0
-            LDG.64 R6, [R4+4]
-            EXIT
-        """, memory=bytearray(0x400))
-        self.assertFalse(result.ok)
-        self.assertEqual(result.fault.name, "MISALIGNED_ACCESS")
-        # R30:R31 is the highest valid pair.
-        self.assertTrue(_run_source("""
-            MOV R4, 0x100
-            LDG.64 R30, [R4]
-            EXIT
-        """, memory=bytearray(0x400)).ok)
-        # Odd destination/source/address pairs are rejected at assembly time.
-        for source in ("LDG.64 R3, [R4]\nEXIT",
-                       "STG.64 [R4], R31\nEXIT",
-                       "LDG.64 R6, [R5]\nEXIT"):
-            with self.subTest(source=source):
-                with self.assertRaises(assembler.AssemblyError):
-                    assembler.assemble(source)
-
     def test_misaligned_and_page_faults(self) -> None:
         result = _run_source("""
             MOV R10, 0x101

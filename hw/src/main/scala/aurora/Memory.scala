@@ -363,21 +363,14 @@ class L1I(c: AuroraConfig) extends Module {
   val sIdle :: sHit :: sMiss :: sResp :: Nil = Enum(4)
   val state = RegInit(sIdle)
   val reqReg = Reg(new ICacheReq(c))
-  // Fetch addresses: with `useMmu` the SIMTCore pre-translates the PC and L1I
-  // tags/indexes/reads by the physical address; without it the PC is the
-  // physical address (unchanged pre-MMU behaviour).
-  val reqFetchAddr = if (c.useMmu) io.req.bits.paddr.get
-    else Cat(0.U((c.addrBits - 32).W), io.req.bits.pc)
-  val fetchAddr = if (c.useMmu) reqReg.paddr.get
-    else Cat(0.U((c.addrBits - 32).W), reqReg.pc)
   val readIdx = Mux(state === sIdle,
-    reqFetchAddr(offBits + idxBits - 1, offBits),
-    fetchAddr(offBits + idxBits - 1, offBits))
+    io.req.bits.pc(offBits + idxBits - 1, offBits),
+    reqReg.pc(offBits + idxBits - 1, offBits))
   val rdata = data.read(readIdx)
   val instReg = Reg(UInt(64.W))
-  val lineIdx = fetchAddr(offBits + idxBits - 1, offBits)
+  val lineIdx = reqReg.pc(offBits + idxBits - 1, offBits)
   val pairIdx = reqReg.pc(offBits - 1, 3)
-  val tag = fetchAddr(c.addrBits - 1, offBits + idxBits)
+  val tag = Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits + idxBits))
 
   io.req.ready := state === sIdle
   io.resp.valid := state === sResp
@@ -386,7 +379,7 @@ class L1I(c: AuroraConfig) extends Module {
 
   io.mem.req.valid := state === sMiss
   io.mem.req.bits.write := false.B
-  io.mem.req.bits.addr := Cat(fetchAddr(c.addrBits - 1, offBits), 0.U(offBits.W))
+  io.mem.req.bits.addr := Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits), 0.U(offBits.W))
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
   io.mem.req.bits.id := 0.U
@@ -403,8 +396,8 @@ class L1I(c: AuroraConfig) extends Module {
   switch(state) {
     is(sIdle) {
       when(io.req.valid) {
-        val reqLine = reqFetchAddr(offBits + idxBits - 1, offBits)
-        val reqTag = reqFetchAddr(c.addrBits - 1, offBits + idxBits)
+        val reqLine = io.req.bits.pc(offBits + idxBits - 1, offBits)
+        val reqTag = Cat(0.U((c.addrBits - 32).W), io.req.bits.pc(31, offBits + idxBits))
         reqReg := io.req.bits
         when(valid(reqLine) && tags(reqLine) === reqTag) {
           state := sHit

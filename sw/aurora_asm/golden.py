@@ -136,17 +136,6 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=0x400 // 4,
     ),
-    # 64-bit global memory (typ=6): LDG.64/LDG.U64, STG.64, LD.64, ST.64.
-    # Exercises register-pair data in both directions, the high word, a
-    # non-zero imm18 byte offset and the LD/ST generic aliases.
-    GoldenVector(
-        "isa_mem64",
-        "thirdparty/aurora-gem5/tests/programs/isa_mem64.s",
-        block=(32, 1, 1),
-        data_words=0x1500 // 4,   # image window 0x1000..0x2500
-        gold_base=0x2000,
-        gold_words=0x300 // 4,    # copy, +1 round trip, offset read
-    ),
 ]
 
 

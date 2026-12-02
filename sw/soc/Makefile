@@ -23,9 +23,6 @@ MMU_KERNEL_HDR := $(BUILD)/vecadd_mmu_kernel.h
 FAULT_KERNEL_SRC := kernels/mmu_fault.s
 FAULT_KERNEL_BIN := $(BUILD)/mmu_fault.bin
 FAULT_KERNEL_HDR := $(BUILD)/mmu_fault_kernel.h
-COPY64_KERNEL_SRC := kernels/copy64_mmu.s
-COPY64_KERNEL_BIN := $(BUILD)/copy64_mmu.bin
-COPY64_KERNEL_HDR := $(BUILD)/copy64_mmu_kernel.h
 VS_SRC := kernels/triangle_vs.s
 FS_SRC := kernels/triangle_fs.s
 FS32_SRC := kernels/triangle_fs32.s
@@ -47,8 +44,6 @@ RING_TRI32_ELF := $(BUILD)/soc_ring_triangle32.elf
 RING_TRI32_BIN := $(BUILD)/soc_ring_triangle32.bin
 MMU_ELF := $(BUILD)/soc_mmu.elf
 MMU_BIN := $(BUILD)/soc_mmu.bin
-MMU_FETCH_ELF := $(BUILD)/soc_mmu_fetch.elf
-MMU_FETCH_BIN := $(BUILD)/soc_mmu_fetch.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -57,8 +52,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 
 .PHONY: all clean check-toolchain
 
-all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_TRI32_BIN) $(MMU_BIN) \
-     $(MMU_FETCH_BIN)
+all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_TRI32_BIN) $(MMU_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -88,12 +82,6 @@ $(FAULT_KERNEL_BIN): $(FAULT_KERNEL_SRC) | $(BUILD)
 
 $(FAULT_KERNEL_HDR): $(FAULT_KERNEL_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< mmu_fault_kernel > $@
-
-$(COPY64_KERNEL_BIN): $(COPY64_KERNEL_SRC) | $(BUILD)
-	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
-
-$(COPY64_KERNEL_HDR): $(COPY64_KERNEL_BIN) gen_kernel_blob.py
-	$(PYTHON) gen_kernel_blob.py $< copy64_mmu_kernel > $@
 
 $(VS_BIN): $(VS_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
@@ -129,12 +117,8 @@ $(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain 
 	$(CC) $(CFLAGS) -DSOC_TRIANGLE -DSOC_TRIANGLE_SMALL -DSOC_CP_RING \
 	    -T link.ld -o $@ start.S main.c
 
-$(MMU_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) $(FAULT_KERNEL_HDR) \
-	    $(COPY64_KERNEL_HDR) check-toolchain | $(BUILD)
+$(MMU_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) $(FAULT_KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_MMU -T link.ld -o $@ start.S main.c
-
-$(MMU_FETCH_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) check-toolchain | $(BUILD)
-	$(CC) $(CFLAGS) -DSOC_MMU -DSOC_MMU_FETCH -T link.ld -o $@ start.S main.c
 
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
@@ -164,11 +148,6 @@ $(RING_TRI32_BIN): $(RING_TRI32_ELF)
 $(MMU_BIN): $(MMU_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_mmu.lst
-	@ls -l $@
-
-$(MMU_FETCH_BIN): $(MMU_FETCH_ELF)
-	$(OBJCOPY) -O binary $< $@
-	$(OBJDUMP) -d $< > $(BUILD)/soc_mmu_fetch.lst
 	@ls -l $@
 
 clean:
