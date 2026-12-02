@@ -111,7 +111,7 @@ add_custom_target(aurora_sim_rtl
   USES_TERMINAL)
 
 # ----- ICD shared library ---------------------------------------------------
-add_library(vulkan_aurora SHARED src/icd/icd.cpp)
+add_library(vulkan_aurora SHARED src/icd/icd.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
 target_link_libraries(vulkan_aurora PRIVATE aurora_compiler aurora_backend
@@ -307,3 +307,21 @@ add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# ----- API trace test -------------------------------------------------------
+# Runs the vecadd demo through the loader with AURORA_VK_TRACE and validates
+# the Chrome Trace JSON plus the perf summariser (tools/perf/aurora_api_trace.py).
+find_package(Python3 COMPONENTS Interpreter)
+if(Python3_Interpreter_FOUND)
+  add_test(NAME api_trace
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_api_trace.py"
+            "$<TARGET_FILE:aurora_vk_demo>"
+            "${DEMO_SPV_DIR}/vecadd.spv"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tools/perf/aurora_api_trace.py"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(api_trace PROPERTIES
+    ENVIRONMENT "VK_LOADER_DEBUG=error")
+  add_dependencies(aurora_vk_demo shader_vecadd)
+endif()

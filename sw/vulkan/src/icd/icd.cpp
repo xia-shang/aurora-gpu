@@ -33,6 +33,7 @@
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
 #include "aurora/rasterizer.hpp"
+#include "aurora/trace.hpp"
 
 // ---------------------------------------------------------------------------
 // Logging
@@ -1628,19 +1629,53 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
 
 VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                 std::string* error) {
+    // Device-timeline spans (pid 2).  Recorded around the synchronous backend
+    // call so the trace shows real GPU busy time, not just API call overhead.
+    auto gpu_start = []() -> uint64_t {
+        return aurora::trace::enabled() ? aurora::trace::now_ns() : 0;
+    };
+    auto gpu_event = [](const char* name, uint64_t start,
+                        const aurora::trace::Args& args) {
+        if (!aurora::trace::enabled()) return;
+        aurora::trace::event(name, "gpu", start,
+                             aurora::trace::now_ns() - start,
+                             aurora::trace::kGpuPid, aurora::trace::kGpuTid,
+                             args);
+    };
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
                 // RefBackend execution is sequential, but issue a real host
                 // fence so the barrier has observable memory-barrier semantics.
                 std::atomic_thread_fence(std::memory_order_seq_cst);
+                {
+                    const uint64_t start = gpu_start();
+                    gpu_event("Barrier", start, aurora::trace::Args());
+                }
                 break;
             case Cmd::Kind::Dispatch: {
+                const uint64_t start = gpu_start();
                 VkResult r = execute_dispatch(device, c, error);
+                aurora::trace::Args args;
+                args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
+                                       ? c.pipeline->kernel.name.c_str()
+                                       : "unknown");
+                args.num("gridX", c.gx).num("gridY", c.gy).num("gridZ", c.gz);
+                if (c.pipeline) {
+                    args.num("blockX", c.pipeline->local_size[0])
+                        .num("blockY", c.pipeline->local_size[1])
+                        .num("blockZ", c.pipeline->local_size[2])
+                        .u64("pipeline",
+                             reinterpret_cast<uintptr_t>(c.pipeline));
+                }
+                args.num("workgroups",
+                         static_cast<int64_t>(c.gx) * c.gy * c.gz);
+                gpu_event("Dispatch", start, args);
                 if (r != VK_SUCCESS) return r;
                 break;
             }
             case Cmd::Kind::CopyBuffer: {
+                const uint64_t start = gpu_start();
                 if (!c.src || !c.dst || !is_obj(&c.src->h, ObjType::Buffer) ||
                     !is_obj(&c.dst->h, ObjType::Buffer)) {
                     *error = "vkCmdCopyBuffer uses an invalid buffer";
@@ -1659,9 +1694,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdCopyBuffer: " + err;
                     return VK_ERROR_DEVICE_LOST;
                 }
+                gpu_event("CopyBuffer", start,
+                          aurora::trace::Args().u64("size", c.size));
                 break;
             }
             case Cmd::Kind::FillBuffer: {
+                const uint64_t start = gpu_start();
                 if (!c.dst || !c.dst->bound) {
                     *error = "vkCmdFillBuffer destination is not bound";
                     return VK_ERROR_INITIALIZATION_FAILED;
@@ -1675,9 +1713,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdFillBuffer: " + err;
                     return VK_ERROR_DEVICE_LOST;
                 }
+                gpu_event("FillBuffer", start,
+                          aurora::trace::Args().u64("size", c.size));
                 break;
             }
             case Cmd::Kind::UpdateBuffer: {
+                const uint64_t start = gpu_start();
                 if (!c.dst || !c.dst->bound) {
                     *error = "vkCmdUpdateBuffer destination is not bound";
                     return VK_ERROR_INITIALIZATION_FAILED;
@@ -1689,6 +1730,9 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdUpdateBuffer: " + err;
                     return VK_ERROR_DEVICE_LOST;
                 }
+                gpu_event("UpdateBuffer", start,
+                          aurora::trace::Args().u64("size",
+                                                    c.update_data.size()));
                 break;
             }
             case Cmd::Kind::ClearColorImage: {
@@ -1737,7 +1781,17 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::Draw: {
+                const uint64_t start = gpu_start();
                 VkResult r = execute_draw(device, c, error);
+                aurora::trace::Args args;
+                args.num("vertexCount", c.vertex_count);
+                args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
+                                       ? c.pipeline->kernel.name.c_str()
+                                       : "graphics");
+                if (c.pipeline)
+                    args.u64("pipeline",
+                             reinterpret_cast<uintptr_t>(c.pipeline));
+                gpu_event("Draw", start, args);
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -1839,8 +1893,18 @@ vkEnumerateInstanceLayerProperties(uint32_t* pPropertyCount,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
                  const VkAllocationCallbacks* pAllocator, VkInstance* pInstance) {
+    aurora::trace::Span trace_span(
+        "vkCreateInstance",
+        aurora::trace::Args()
+            .num("extensionCount",
+                 pCreateInfo ? pCreateInfo->enabledExtensionCount : 0)
+            .num("layerCount",
+                 pCreateInfo ? pCreateInfo->enabledLayerCount : 0));
     (void)pAllocator;
-    if (!pCreateInfo || !pInstance) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!pCreateInfo || !pInstance) {
+        trace_span.arg(aurora::trace::Args().str("result", "invalid-args"));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (pCreateInfo->sType != VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO) {
         ICD_ERROR("vkCreateInstance: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -1869,6 +1933,9 @@ vkCreateInstance(const VkInstanceCreateInfo* pCreateInfo,
     inst->api_version = requested;
     physical_device();
     *pInstance = reinterpret_cast<VkInstance>(inst);
+    trace_span.arg(aurora::trace::Args()
+                       .u64("instance", reinterpret_cast<uintptr_t>(inst))
+                       .num("apiVersion", requested));
     return VK_SUCCESS;
 }
 
@@ -2227,6 +2294,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateDevice(VkPhysicalDevice physicalDevice,
                const VkDeviceCreateInfo* pCreateInfo,
                const VkAllocationCallbacks* pAllocator, VkDevice* pDevice) {
+    aurora::trace::Span trace_span(
+        "vkCreateDevice",
+        aurora::trace::Args()
+            .num("extensionCount",
+                 pCreateInfo ? pCreateInfo->enabledExtensionCount : 0)
+            .num("queueCreateInfoCount",
+                 pCreateInfo ? pCreateInfo->queueCreateInfoCount : 0));
     (void)pAllocator;
     if (!is_obj(reinterpret_cast<ObjHeader*>(physicalDevice),
                 ObjType::PhysicalDevice))
@@ -2320,6 +2394,9 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->queue.h.type = ObjType::Queue;
     dev->queue.device = dev;
     *pDevice = reinterpret_cast<VkDevice>(dev);
+    trace_span.arg(aurora::trace::Args()
+                       .u64("device", reinterpret_cast<uintptr_t>(dev))
+                       .str("backend", dev->backend->name()));
     return VK_SUCCESS;
 }
 
@@ -2373,6 +2450,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkQueueSubmit(VkQueue queue, uint32_t submitCount,
               const VkSubmitInfo* pSubmits, VkFence fence) {
+    aurora::trace::Span trace_span(
+        "vkQueueSubmit",
+        aurora::trace::Args()
+            .num("submitCount", submitCount)
+            .u64("fence", reinterpret_cast<uintptr_t>(fence)));
     if (!queue || !is_obj(&queue->h, ObjType::Queue)) {
         ICD_ERROR("vkQueueSubmit: invalid queue");
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2381,8 +2463,27 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
     if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
     if (submitCount > 0 && !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
 
+    uint64_t batch_commands = 0;
+    uint32_t batch_wait_semaphores = 0, batch_signal_semaphores = 0;
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        batch_commands += pSubmits[i].commandBufferCount;
+        batch_wait_semaphores += pSubmits[i].waitSemaphoreCount;
+        batch_signal_semaphores += pSubmits[i].signalSemaphoreCount;
+    }
+    trace_span.arg(aurora::trace::Args()
+                       .num("batchSize",
+                            static_cast<int64_t>(batch_commands))
+                       .num("waitSemaphoreCount", batch_wait_semaphores)
+                       .num("signalSemaphoreCount", batch_signal_semaphores));
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo& s = pSubmits[i];
+        aurora::trace::Span batch_span(
+            "vkQueueSubmit.batch",
+            aurora::trace::Args()
+                .num("submitIndex", i)
+                .num("commandBufferCount", s.commandBufferCount)
+                .num("waitSemaphoreCount", s.waitSemaphoreCount)
+                .num("signalSemaphoreCount", s.signalSemaphoreCount));
         for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
             VkSemaphore sem = s.pWaitSemaphores[w];
             if (!is_obj(reinterpret_cast<ObjHeader*>(sem), ObjType::Semaphore)) {
@@ -2433,6 +2534,7 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
         }
         f->signaled = true;
     }
+    trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
 
@@ -2594,6 +2696,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceMemoryCommitment(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
                const VkAllocationCallbacks* pAllocator, VkBuffer* pBuffer) {
+    aurora::trace::Span trace_span(
+        "vkCreateBuffer",
+        aurora::trace::Args()
+            .u64("requestedSize", pCreateInfo ? pCreateInfo->size : 0)
+            .u64("usage", pCreateInfo ? pCreateInfo->usage : 0));
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pBuffer)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2607,6 +2714,9 @@ vkCreateBuffer(VkDevice device, const VkBufferCreateInfo* pCreateInfo,
     b->size = pCreateInfo->size;
     b->usage = pCreateInfo->usage;
     *pBuffer = reinterpret_cast<VkBuffer>(b);
+    trace_span.arg(aurora::trace::Args()
+                       .u64("buffer", reinterpret_cast<uintptr_t>(b))
+                       .u64("size", b->size));
     return VK_SUCCESS;
 }
 
@@ -2659,6 +2769,17 @@ vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
               const VkAllocationCallbacks* pAllocator, VkImage* pImage) {
+    aurora::trace::Span trace_span(
+        "vkCreateImage",
+        aurora::trace::Args()
+            .num("width",
+                 pCreateInfo ? static_cast<int64_t>(pCreateInfo->extent.width)
+                             : 0)
+            .num("height",
+                 pCreateInfo ? static_cast<int64_t>(pCreateInfo->extent.height)
+                             : 0)
+            .num("format", pCreateInfo ? static_cast<int>(pCreateInfo->format)
+                                       : 0));
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pImage)
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -2728,6 +2849,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->size = img->row_pitch * pCreateInfo->extent.height;
     img->layout = pCreateInfo->initialLayout;
     *pImage = reinterpret_cast<VkImage>(img);
+    trace_span.arg(aurora::trace::Args()
+                       .u64("image", reinterpret_cast<uintptr_t>(img))
+                       .u64("size", img->size));
     return VK_SUCCESS;
 }
 
@@ -3369,6 +3493,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
     VkDevice device, VkPipelineCache pipelineCache, uint32_t createInfoCount,
     const VkComputePipelineCreateInfo* pCreateInfos,
     const VkAllocationCallbacks* pAllocator, VkPipeline* pPipelines) {
+    aurora::trace::Span trace_span(
+        "vkCreateComputePipelines",
+        aurora::trace::Args().num("createInfoCount", createInfoCount));
     (void)pipelineCache;
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfos || !pPipelines)
@@ -3438,6 +3565,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         p->local_size[1] = cr.local_size[1];
         p->local_size[2] = cr.local_size[2];
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
+        if (i == 0)
+            trace_span.arg(aurora::trace::Args()
+                               .u64("pipeline", reinterpret_cast<uintptr_t>(p))
+                               .str("kernel", p->kernel.name.c_str()));
     }
     return overall;
 }
@@ -3998,6 +4129,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkFreeCommandBuffers(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     VkCommandBuffer commandBuffer,
     const VkCommandBufferBeginInfo* pBeginInfo) {
+    aurora::trace::Span trace_span(
+        "vkBeginCommandBuffer",
+        aurora::trace::Args().u64(
+            "commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer)));
     (void)pBeginInfo;
     if (!commandBuffer || !is_obj(&commandBuffer->h, ObjType::CommandBuffer))
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -4016,6 +4151,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
+    aurora::trace::Span trace_span(
+        "vkEndCommandBuffer",
+        aurora::trace::Args().u64(
+            "commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer)));
     if (!commandBuffer || !is_obj(&commandBuffer->h, ObjType::CommandBuffer))
         return VK_ERROR_INITIALIZATION_FAILED;
     VkCommandBuffer_T* cb = commandBuffer;
@@ -4029,6 +4168,8 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     }
     cb->recording = false;
     cb->executable = true;
+    trace_span.arg(aurora::trace::Args().num(
+        "commandCount", static_cast<int64_t>(cb->cmds.size())));
     return VK_SUCCESS;
 }
 
@@ -4067,6 +4208,12 @@ bool check_recording(VkCommandBuffer cb, const char* what) {
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
     VkCommandBuffer commandBuffer, VkPipelineBindPoint pipelineBindPoint,
     VkPipeline pipeline) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindPipeline",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("bindPoint", static_cast<int>(pipelineBindPoint))
+            .u64("pipeline", reinterpret_cast<uintptr_t>(pipeline)));
     if (!check_recording(commandBuffer, "vkCmdBindPipeline")) return;
     if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE &&
         pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
@@ -4086,6 +4233,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
         return;
     }
     commandBuffer->pipeline = p;
+    trace_span.arg(aurora::trace::Args().str("kernel", p->kernel.name.c_str()));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
@@ -4093,6 +4241,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
     VkPipelineLayout layout, uint32_t firstSet, uint32_t descriptorSetCount,
     const VkDescriptorSet* pDescriptorSets, uint32_t dynamicOffsetCount,
     const uint32_t* pDynamicOffsets) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindDescriptorSets",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("firstSet", firstSet)
+            .num("descriptorSetCount", descriptorSetCount)
+            .num("dynamicOffsetCount", dynamicOffsetCount));
     if (!check_recording(commandBuffer, "vkCmdBindDescriptorSets")) return;
     if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE) {
         ICD_ERROR("vkCmdBindDescriptorSets: only compute bind point supported");
@@ -4142,6 +4297,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPushConstants(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     VkCommandBuffer commandBuffer, uint32_t groupCountX,
     uint32_t groupCountY, uint32_t groupCountZ) {
+    aurora::trace::Span trace_span(
+        "vkCmdDispatch",
+        aurora::trace::Args()
+            .num("gridX", groupCountX)
+            .num("gridY", groupCountY)
+            .num("gridZ", groupCountZ));
     if (!check_recording(commandBuffer, "vkCmdDispatch")) return;
     if (!commandBuffer->pipeline) {
         ICD_ERROR("vkCmdDispatch: no compute pipeline is bound");
@@ -4164,6 +4325,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
     c.gx = groupCountX;
     c.gy = groupCountY;
     c.gz = groupCountZ;
+    trace_span.arg(aurora::trace::Args()
+                       .u64("pipeline",
+                            reinterpret_cast<uintptr_t>(c.pipeline))
+                       .str("kernel", c.pipeline->kernel.name.c_str())
+                       .num("blockX", c.pipeline->local_size[0])
+                       .num("blockY", c.pipeline->local_size[1])
+                       .num("blockZ", c.pipeline->local_size[2])
+                       .num("workgroups",
+                            static_cast<int64_t>(groupCountX) * groupCountY *
+                                groupCountZ));
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -4178,6 +4349,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
     VkCommandBuffer commandBuffer, VkBuffer srcBuffer, VkBuffer dstBuffer,
     uint32_t regionCount, const VkBufferCopy* pRegions) {
+    aurora::trace::Span trace_span(
+        "vkCmdCopyBuffer",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("regionCount", regionCount));
     if (!check_recording(commandBuffer, "vkCmdCopyBuffer")) return;
     VkBuffer_T* src = reinterpret_cast<VkBuffer_T*>(srcBuffer);
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
@@ -4206,6 +4382,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
     VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset,
     VkDeviceSize size, uint32_t data) {
+    aurora::trace::Span trace_span(
+        "vkCmdFillBuffer",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .u64("dstOffset", dstOffset)
+            .u64("size", size)
+            .num("data", static_cast<int64_t>(data)));
     if (!check_recording(commandBuffer, "vkCmdFillBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
@@ -4239,6 +4422,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdFillBuffer(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdUpdateBuffer(
     VkCommandBuffer commandBuffer, VkBuffer dstBuffer, VkDeviceSize dstOffset,
     VkDeviceSize dataSize, const void* pData) {
+    aurora::trace::Span trace_span(
+        "vkCmdUpdateBuffer",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .u64("dstOffset", dstOffset)
+            .u64("dataSize", dataSize));
     if (!check_recording(commandBuffer, "vkCmdUpdateBuffer")) return;
     VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
     if (!is_obj(&dst->h, ObjType::Buffer)) {
@@ -4358,6 +4547,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     VkCommandBuffer commandBuffer, uint32_t vertexCount,
     uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
+    aurora::trace::Span trace_span(
+        "vkCmdDraw",
+        aurora::trace::Args()
+            .num("vertexCount", vertexCount)
+            .num("instanceCount", instanceCount)
+            .num("firstVertex", firstVertex)
+            .u64("pipeline",
+                 reinterpret_cast<uintptr_t>(commandBuffer
+                                                 ? commandBuffer->pipeline
+                                                 : nullptr)));
     if (!check_recording(commandBuffer, "vkCmdDraw")) return;
     if (!commandBuffer->active_render_pass ||
         !commandBuffer->active_framebuffer) {
@@ -4390,6 +4589,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.vertex_buffers = commandBuffer->vertex_buffers;
     c.vertex_count = vertexCount;
     c.first_vertex = firstVertex;
+    trace_span.arg(aurora::trace::Args().str(
+        "kernel", commandBuffer->pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -4560,6 +4761,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
     const VkBufferMemoryBarrier* pBufferMemoryBarriers,
     uint32_t imageMemoryBarrierCount,
     const VkImageMemoryBarrier* pImageMemoryBarriers) {
+    aurora::trace::Span trace_span(
+        "vkCmdPipelineBarrier",
+        aurora::trace::Args()
+            .u64("commandBuffer", reinterpret_cast<uintptr_t>(commandBuffer))
+            .num("memoryBarrierCount", memoryBarrierCount)
+            .num("bufferMemoryBarrierCount", bufferMemoryBarrierCount)
+            .num("imageMemoryBarrierCount", imageMemoryBarrierCount));
     if (!check_recording(commandBuffer, "vkCmdPipelineBarrier")) return;
     (void)srcStageMask;
     (void)dstStageMask;
@@ -4692,6 +4900,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetFences(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
                 VkBool32 waitAll, uint64_t timeout) {
+    aurora::trace::Span trace_span(
+        "vkWaitForFences",
+        aurora::trace::Args()
+            .num("fenceCount", fenceCount)
+            .boolean("waitAll", waitAll != VK_FALSE)
+            .u64("timeout", timeout));
     if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
     // Submission is synchronous, so a fence that is not signaled can never
     // become signaled by this device.  Report VK_TIMEOUT instead of blocking.
@@ -4707,10 +4921,14 @@ vkWaitForFences(VkDevice device, uint32_t fenceCount, const VkFence* pFences,
         else
             all = false;
     }
-    if (waitAll ? all : any) return VK_SUCCESS;
+    if (waitAll ? all : any) {
+        trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
+        return VK_SUCCESS;
+    }
     (void)timeout;
     ICD_WARN("vkWaitForFences: fences cannot become signaled (synchronous "
              "backend); returning VK_TIMEOUT");
+    trace_span.arg(aurora::trace::Args().str("result", "VK_TIMEOUT"));
     return VK_TIMEOUT;
 }
 
@@ -4758,6 +4976,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
     VkDevice device, const VkSemaphoreWaitInfo* pWaitInfo, uint64_t timeout) {
+    aurora::trace::Span trace_span(
+        "vkWaitSemaphores",
+        aurora::trace::Args()
+            .num("semaphoreCount", pWaitInfo ? pWaitInfo->semaphoreCount : 0)
+            .num("flags", pWaitInfo ? static_cast<int>(pWaitInfo->flags) : 0)
+            .u64("timeout", timeout));
     (void)timeout;
     if (!valid_device(device) || !pWaitInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
