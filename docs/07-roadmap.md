@@ -104,7 +104,7 @@ need the existing test commands but not a new gate run.
 
 | Phase | Work | Exit / gate |
 |---|---|---|
-| P0. gem5 architecture gate | Native gem5 `AuroraGPU` SimObject + memory bridge + smoke test; `thirdparty/aurora-gem5/tests/run_arch_gate.sh`; document in `docs/10-gem5.md` | Existing AISA kernels pass in gem5 with evidence published by the gem5 workstream; this is the gate used by P1–P6, including SoC/UMA changes |
+| P0. gem5 architecture gate | Pinned `thirdparty/gem5` submodule + `thirdparty/aurora-gem5` native `AuroraGPU` SimObject, config, firmware and tests; `run_arch_gate.sh` | Implemented and passing: smoke (vecadd/SAXPY/ring) + 8 ISA/kernel gate vectors; this is the gate used by P1–P6, including SoC/UMA changes |
 | P1. LLM / matrix | `VK_KHR_cooperative_matrix` lowering and advertising; FP16 `MMA.M16N8K16.F16` RTL; wider-K encodings; tiled kernels and numerics coverage | Emulator golden vectors + gem5 gate for every new MMA encoding, then RTL unit/system tests; cooperative matrix feature tests |
 | P2. Memory and MMU | I-fetch translation, ASIDs/privilege, hardware A/D updates, 64-bit `LDG`/`STG`, same-word store coalescing, >4-byte and unaligned lane groups | Emulator differential + gem5 gate (memory-model change), then RTL system tests and coalescer A/B counts |
 | P3. Vulkan graphics on RTL | Graphics support in `SimBackend`; ICD graphics pipelines on the RTL; top-left fill rule, perspective-correct interpolation, back-face culling, far-plane clip, early-Z | gem5 gate for pipeline/ISA-visible changes; pixel-exact triangle/cube runs on RTL vs the models |
