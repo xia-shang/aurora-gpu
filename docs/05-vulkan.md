@@ -3,7 +3,7 @@ Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend and a software rasterizer for the
 fixed-function graphics stages. It is tested through the system Vulkan loader
-(16/16 CTest cases, vecadd + saxpy + triangle + LLM GEMV demos, plus compute
+(16 CTest entries with 3 RTL tests skipped when `aurora_sim` is absent; vecadd + saxpy + triangle + LLM GEMV demos, plus compute
 on the Verilator RTL model when `aurora_sim` is available). The graphics
 subset is a single linear RGBA8 colour attachment, triangle list, replace
 blend, no depth; samplers, storage images, blending, multisampling and
@@ -56,12 +56,14 @@ display engine.
 | `maxMemoryAllocationCount` | 4096 | driver limit |
 | `maxStorageBufferRange` | 256 MiB | device window |
 
-True: `robustBufferAccess`, `fullDrawIndexUint32`, `depthBiasClamp`,
-`fillModeNonSolid`, `wideLines` (1.0), `largePoints`. False: `geometryShader`,
-`tessellationShader`, `sparseBinding`, `shaderFloat64`, `shaderInt64`,
-`shaderInt16`, `imageCubeArray`, `sampleRateShading`, `dualSrcBlend`, `logicOp`,
-`depthClamp`, `samplerAnisotropy`, `occlusionQueryPrecise`, and
-vertex/fragment stage atomics/stores until M3+.
+Core `VkPhysicalDeviceFeatures` are all false: the ICD implements no optional
+core feature (`geometryShader`, `tessellationShader`, `sparseBinding`,
+`shaderFloat64`, `shaderInt64`, `shaderInt16`, `imageCubeArray`,
+`sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
+`samplerAnisotropy`, `occlusionQueryPrecise`, robust buffer access and
+vertex/fragment stage atomics/stores all report false).  The implemented LLM
+features are advertised through extension structures instead -- see the
+extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix).
 
 Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D images and
 `R32_SFLOAT`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for
