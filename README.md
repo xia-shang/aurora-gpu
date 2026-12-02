@@ -194,6 +194,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Roadmap](docs/07-roadmap.md)
 - [Build and run](docs/08-build.md)
 - [Bazel build path](docs/bazel.md)
+- [LLVM shader compiler (planned)](docs/12-llvm-compiler.md)
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
 - [gem5 architecture gate](docs/10-gem5.md)
