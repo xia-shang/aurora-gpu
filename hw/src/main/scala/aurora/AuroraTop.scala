@@ -31,18 +31,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val raster = Module(new Rasterizer(c))
   val rop = Module(new ROP(c))
   val cp = Module(new CommandProcessor(c))
+  // GPU firmware/front-end processor. It executes its own firmware from a
+  // private SRAM and drives the CP ring through a 16-register host window and
+  // an internal CP shadow (see docs/11-gpu-mcu.md).
+  val mcu = Module(new GpuMcu(c))
   // The CP memory master joins the CU request stream on the primary GPU port.
   // Keeping it on the existing port avoids changing the top-level interface.
   // Each CU contributes up to two masters: its L1 data/instruction port and,
   // when `useMmu`, its page-table walk port. Both join this arbiter, so the
   // walker traffic stays on the existing `io.mem` interface.
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
-  val arb = Module(new MemArbiter(c, cuMasters + 1))
+  val arb = Module(new MemArbiter(c, cuMasters + 2))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
   }
   arb.io.in(cuMasters) <> cp.io.mem
+  arb.io.in(cuMasters + 1) <> mcu.io.mem
   io.mem <> arb.io.out
   // The fixed-function rasterizer and the ROP share the graphics memory
   // master. In silicon this joins the L2 crossbar; in the Verilator harness it
@@ -172,15 +177,34 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val cpClearFault = RegInit(false.B)
   cpClearFault := false.B
 
-  cp.io.ringBase := cpRingBase
-  cp.io.ringSize := cpRingSize
-  cp.io.ringTail := cpRingTail
-  cp.io.enable := cpEnable
-  cp.io.fenceSeq := cpFenceSeq
-  cp.io.irqMask := cpIrqMask
-  cp.io.irqClear := cpIrqClear
-  cp.io.clearFault := cpClearFault
+  // The MCU can own the CP configuration (context/scheduler handover). The
+  // host keeps the shadow registers and can take ownership back at any time;
+  // CP status/head/fence-ack/IRQ/fault always come from the live CP.
+  val mcuOwnsCp = mcu.io.cpOwner
+  val cpEnableSrc = Mux(mcuOwnsCp, mcu.io.cp.enable, cpEnable)
+  val cpRingBaseSrc = Mux(mcuOwnsCp, mcu.io.cp.ringBase, cpRingBase)
+  val cpRingSizeSrc = Mux(mcuOwnsCp, mcu.io.cp.ringSize, cpRingSize)
+  val cpRingTailSrc = Mux(mcuOwnsCp, mcu.io.cp.ringTail, cpRingTail)
+  val cpFenceSeqSrc = Mux(mcuOwnsCp, mcu.io.cp.fenceSeq, cpFenceSeq)
+  val cpIrqMaskSrc = Mux(mcuOwnsCp, mcu.io.cp.irqMask, cpIrqMask)
+
+  cp.io.ringBase := cpRingBaseSrc
+  cp.io.ringSize := cpRingSizeSrc
+  cp.io.ringTail := cpRingTailSrc
+  cp.io.enable := cpEnableSrc
+  cp.io.fenceSeq := cpFenceSeqSrc
+  cp.io.irqMask := cpIrqMaskSrc
+  cp.io.irqClear := cpIrqClear || mcu.io.cp.irqClear
+  cp.io.clearFault := cpClearFault || mcu.io.cp.clearFault
   cp.io.clockCount := cycle
+
+  mcu.io.cpStatus.ringHead := cp.io.ringHead
+  mcu.io.cpStatus.fenceAck := cp.io.fenceAck
+  mcu.io.cpStatus.irqStatus := cp.io.irqStatus
+  mcu.io.cpStatus.busy := cp.io.busy
+  mcu.io.cpStatus.fault := cp.io.fault
+  mcu.io.cpStatus.faultCode := cp.io.faultCode
+  mcu.io.cpStatus.ropPassed := cp.io.ropPassed
 
   // MMU configuration (MMIO window 0x01e0..0x01f8), broadcast to every CU's
   // MMU and fault record. The host must only write these while the GPU is
@@ -251,6 +275,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val launchBlock = RegInit(32.U(32.W))
   val launchEntry = RegInit(0.U(32.W))
 
+  // MCU host window: a 16-register aperture at 0x02c0..0x02ff. Host traffic is
+  // gated into the MCU here; the top's CSR switch never sees these addresses.
+  val mcuSel = io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
+    io.host.addr < HostRegs.MCU_END.U(16.W)
+  mcu.io.host.valid := io.host.valid && mcuSel
+  mcu.io.host.write := io.host.write
+  mcu.io.host.addr := io.host.addr
+  mcu.io.host.wdata := io.host.wdata
+
   // Host register read mux.
   val hostRdata = MuxLookup(io.host.addr, 0.U(32.W))(
     Seq(
@@ -285,18 +318,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
       HostRegs.ROP_PASSED.U(16.W) -> ropPassed,
       HostRegs.ROP_FAULT.U(16.W) -> Cat(0.U(24.W), ropFault),
-      HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cpEnable),
-      HostRegs.CP_RING_BASE.U(16.W) -> cpRingBase(31, 0),
-      HostRegs.CP_RING_SIZE.U(16.W) -> cpRingSize,
-      HostRegs.CP_RING_TAIL.U(16.W) -> cpRingTail,
+      HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cpEnableSrc),
+      HostRegs.CP_RING_BASE.U(16.W) -> cpRingBaseSrc(31, 0),
+      HostRegs.CP_RING_SIZE.U(16.W) -> cpRingSizeSrc,
+      HostRegs.CP_RING_TAIL.U(16.W) -> cpRingTailSrc,
       HostRegs.CP_RING_HEAD.U(16.W) -> cp.io.ringHead,
-      HostRegs.CP_FENCE_SEQ_LO.U(16.W) -> cpFenceSeq(31, 0),
-      HostRegs.CP_FENCE_SEQ_HI.U(16.W) -> cpFenceSeq(63, 32),
+      HostRegs.CP_FENCE_SEQ_LO.U(16.W) -> cpFenceSeqSrc(31, 0),
+      HostRegs.CP_FENCE_SEQ_HI.U(16.W) -> cpFenceSeqSrc(63, 32),
       HostRegs.CP_FENCE_ACK_LO.U(16.W) -> cp.io.fenceAck(31, 0),
       HostRegs.CP_FENCE_ACK_HI.U(16.W) -> cp.io.fenceAck(63, 32),
       HostRegs.CP_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cp.io.irqStatus),
-      HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpIrqMask),
-      HostRegs.CP_STATUS.U(16.W) -> Cat(0.U(29.W), cpEnable, cp.io.fault, cp.io.busy),
+      HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpIrqMaskSrc),
+      HostRegs.CP_STATUS.U(16.W) -> Cat(0.U(29.W), cpEnableSrc, cp.io.fault, cp.io.busy),
       HostRegs.CP_FAULT.U(16.W) -> Cat(0.U(24.W), cp.io.faultCode),
       HostRegs.CP_ROP_PASSED.U(16.W) -> cp.io.ropPassed,
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
@@ -367,24 +400,6 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   when(io.host.valid && io.host.write) {
     switch(io.host.addr) {
       is(HostRegs.CONTROL.U(16.W)) {
-        when(io.host.wdata(0)) {
-          running := true.B
-          doneReg := false.B
-          faultReg := false.B
-          faultCode := 0.U
-          nextWg := 0.U
-          doneCnt := 0.U
-          for (i <- 0 until c.numCU) { cuBusy(i) := false.B }
-          launchCode := codeAddr
-          launchConst := constAddr
-          launchGrid := gridReg
-          launchBlock := blockReg
-          launchEntry := entryReg
-          kernelSeq := kernelSeq + 1.U
-          perfGridStart := cycle
-          perfLastGrid := gridReg
-          perfLastBlock := blockReg(9, 0)
-        }
         irqEnable := io.host.wdata(1)
         when(io.host.wdata(2)) {
           doneReg := false.B
@@ -505,11 +520,37 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     }
   }
 
+  // One launch source: a host CONTROL.start write, or the MCU's direct-launch
+  // doorbell (bring-up path; the production path is the MCU programming the CP
+  // and ringing CP_RING_TAIL). The MCU doorbell is ignored in CP mode so it
+  // cannot bypass the ring.
+  val hostStart = io.host.valid && io.host.write &&
+    (io.host.addr === HostRegs.CONTROL.U(16.W)) && io.host.wdata(0)
+  val mcuStart = mcu.io.gpuLaunch && !cpEnableSrc
+  when(hostStart || mcuStart) {
+    running := true.B
+    doneReg := false.B
+    faultReg := false.B
+    faultCode := 0.U
+    nextWg := 0.U
+    doneCnt := 0.U
+    for (i <- 0 until c.numCU) { cuBusy(i) := false.B }
+    launchCode := codeAddr
+    launchConst := constAddr
+    launchGrid := gridReg
+    launchBlock := blockReg
+    launchEntry := entryReg
+    kernelSeq := kernelSeq + 1.U
+    perfGridStart := cycle
+    perfLastGrid := gridReg
+    perfLastBlock := blockReg(9, 0)
+  }
+
   // ---------------------------------------------------------- launch source
   // Exactly one source feeds the scheduler. With CP_ENABLE clear the legacy
   // host path generates `launchGrid` workgroups from the launch registers.
   val hostLaunch = Wire(Decoupled(new KernelLaunch(c)))
-  hostLaunch.valid := !cpEnable && running && (nextWg < launchGrid)
+  hostLaunch.valid := !cpEnableSrc && running && (nextWg < launchGrid)
   hostLaunch.bits.codeAddr := launchCode
   hostLaunch.bits.constAddr := launchConst
   hostLaunch.bits.wgId := nextWg
@@ -518,13 +559,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   hostLaunch.bits.entryPc := launchEntry
 
   val launchSrc = Wire(Decoupled(new KernelLaunch(c)))
-  launchSrc.valid := Mux(cpEnable, cp.io.launch.valid, hostLaunch.valid)
-  launchSrc.bits.codeAddr := Mux(cpEnable, cp.io.launch.bits.codeAddr, hostLaunch.bits.codeAddr)
-  launchSrc.bits.constAddr := Mux(cpEnable, cp.io.launch.bits.constAddr, hostLaunch.bits.constAddr)
-  launchSrc.bits.wgId := Mux(cpEnable, cp.io.launch.bits.wgId, hostLaunch.bits.wgId)
-  launchSrc.bits.gridDim := Mux(cpEnable, cp.io.launch.bits.gridDim, hostLaunch.bits.gridDim)
-  launchSrc.bits.blockDim := Mux(cpEnable, cp.io.launch.bits.blockDim, hostLaunch.bits.blockDim)
-  launchSrc.bits.entryPc := Mux(cpEnable, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
+  launchSrc.valid := Mux(cpEnableSrc, cp.io.launch.valid, hostLaunch.valid)
+  launchSrc.bits.codeAddr := Mux(cpEnableSrc, cp.io.launch.bits.codeAddr, hostLaunch.bits.codeAddr)
+  launchSrc.bits.constAddr := Mux(cpEnableSrc, cp.io.launch.bits.constAddr, hostLaunch.bits.constAddr)
+  launchSrc.bits.wgId := Mux(cpEnableSrc, cp.io.launch.bits.wgId, hostLaunch.bits.wgId)
+  launchSrc.bits.gridDim := Mux(cpEnableSrc, cp.io.launch.bits.gridDim, hostLaunch.bits.gridDim)
+  launchSrc.bits.blockDim := Mux(cpEnableSrc, cp.io.launch.bits.blockDim, hostLaunch.bits.blockDim)
+  launchSrc.bits.entryPc := Mux(cpEnableSrc, cp.io.launch.bits.entryPc, hostLaunch.bits.entryPc)
 
   // Workgroup dispatch: at most one new workgroup per cycle, lowest idle CU.
   val idle = VecInit((0 until c.numCU).map(i => !cuBusy(i)))
@@ -537,11 +578,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val launchReady = VecInit((0 until c.numCU).map(i => cus(i).io.launch.ready))(sel)
   val launchFire = canLaunch && launchReady
   launchSrc.ready := launchFire
-  cp.io.launch.ready := cpEnable && launchFire
-  hostLaunch.ready := !cpEnable && launchFire
+  cp.io.launch.ready := cpEnableSrc && launchFire
+  hostLaunch.ready := !cpEnableSrc && launchFire
   when(launchFire) {
     cuBusy(sel) := true.B
-    when(!cpEnable) { nextWg := nextWg + 1.U }
+    when(!cpEnableSrc) { nextWg := nextWg + 1.U }
   }
 
   // ------------------------------------------------------------ completions
@@ -558,7 +599,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val doneAny = doneValids.asUInt.orR
   val doneFires = VecInit((0 until c.numCU).map(i => cus(i).io.done.fire))
   for (i <- 0 until c.numCU) {
-    cus(i).io.done.ready := Mux(cpEnable,
+    cus(i).io.done.ready := Mux(cpEnableSrc,
       cp.io.wgDone.ready && (doneSel === i.U),
       true.B)
     when(cus(i).io.done.fire) {
@@ -569,14 +610,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       }
     }
   }
-  cp.io.wgDone.valid := cpEnable && doneAny
+  cp.io.wgDone.valid := cpEnableSrc && doneAny
   val doneBits = VecInit((0 until c.numCU).map(i => cus(i).io.done.bits))
   cp.io.wgDone.bits := doneBits(doneSel)
 
   val doneNow = PopCount(doneFires)
   when(doneNow =/= 0.U) { doneCnt := doneCnt + doneNow }
 
-  when(!cpEnable && running && (nextWg >= launchGrid) &&
+  when(!cpEnableSrc && running && (nextWg >= launchGrid) &&
        (doneCnt + doneNow === launchGrid)) {
     running := false.B
     doneReg := true.B
@@ -594,16 +635,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // ------------------------------------------------------ graphics control
   // The CP drives the rasterizer and ROP while the ring is enabled; the host
   // MMIO path is unchanged otherwise.
-  raster.io.start := Mux(cpEnable, cp.io.raster.start, rasterStart)
+  raster.io.start := Mux(cpEnableSrc, cp.io.raster.start, rasterStart)
   raster.io.vertexBase :=
-    Mux(cpEnable, cp.io.raster.vertexBase, Cat(0.U((c.addrBits - 32).W), rVBase))
-  raster.io.triCount := Mux(cpEnable, cp.io.raster.triCount, rTris)
+    Mux(cpEnableSrc, cp.io.raster.vertexBase, Cat(0.U((c.addrBits - 32).W), rVBase))
+  raster.io.triCount := Mux(cpEnableSrc, cp.io.raster.triCount, rTris)
   raster.io.fragBase :=
-    Mux(cpEnable, cp.io.raster.fragBase, Cat(0.U((c.addrBits - 32).W), rFBase))
+    Mux(cpEnableSrc, cp.io.raster.fragBase, Cat(0.U((c.addrBits - 32).W), rFBase))
   raster.io.countAddr :=
-    Mux(cpEnable, cp.io.raster.countAddr, Cat(0.U((c.addrBits - 32).W), rCountAddr))
-  raster.io.widthIn := Mux(cpEnable, cp.io.raster.widthIn, rWidth(15, 0))
-  raster.io.heightIn := Mux(cpEnable, cp.io.raster.heightIn, rHeight(15, 0))
+    Mux(cpEnableSrc, cp.io.raster.countAddr, Cat(0.U((c.addrBits - 32).W), rCountAddr))
+  raster.io.widthIn := Mux(cpEnableSrc, cp.io.raster.widthIn, rWidth(15, 0))
+  raster.io.heightIn := Mux(cpEnableSrc, cp.io.raster.heightIn, rHeight(15, 0))
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount
@@ -613,21 +654,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     when(raster.io.fault =/= 0.U) { rasterFault := raster.io.fault }
   }
 
-  rop.io.start := Mux(cpEnable, cp.io.rop.start, ropStart)
+  rop.io.start := Mux(cpEnableSrc, cp.io.rop.start, ropStart)
   rop.io.cfg.fragBase :=
-    Mux(cpEnable, cp.io.rop.fragBase, Cat(0.U((c.addrBits - 32).W), ropFragBase))
+    Mux(cpEnableSrc, cp.io.rop.fragBase, Cat(0.U((c.addrBits - 32).W), ropFragBase))
   rop.io.cfg.colorBase :=
-    Mux(cpEnable, cp.io.rop.colorBase, Cat(0.U((c.addrBits - 32).W), ropColorBase))
+    Mux(cpEnableSrc, cp.io.rop.colorBase, Cat(0.U((c.addrBits - 32).W), ropColorBase))
   rop.io.cfg.depthBase :=
-    Mux(cpEnable, cp.io.rop.depthBase, Cat(0.U((c.addrBits - 32).W), ropDepthBase))
-  rop.io.cfg.fragCount := Mux(cpEnable, cp.io.rop.fragCount, ropFragCount)
-  rop.io.cfg.widthIn := Mux(cpEnable, cp.io.rop.widthIn, ropWidth(15, 0))
-  rop.io.cfg.heightIn := Mux(cpEnable, cp.io.rop.heightIn, ropHeight(15, 0))
-  rop.io.cfg.depthEnable := Mux(cpEnable, cp.io.rop.depthEnable, ropDepthEnable)
-  rop.io.cfg.depthWrite := Mux(cpEnable, cp.io.rop.depthWrite, ropDepthWrite)
-  rop.io.cfg.depthFunc := Mux(cpEnable, cp.io.rop.depthFunc, ropDepthFunc)
-  rop.io.cfg.blendMode := Mux(cpEnable, cp.io.rop.blendMode, ropBlendMode)
-  rop.io.cfg.writeMask := Mux(cpEnable, cp.io.rop.writeMask, ropWriteMask)
+    Mux(cpEnableSrc, cp.io.rop.depthBase, Cat(0.U((c.addrBits - 32).W), ropDepthBase))
+  rop.io.cfg.fragCount := Mux(cpEnableSrc, cp.io.rop.fragCount, ropFragCount)
+  rop.io.cfg.widthIn := Mux(cpEnableSrc, cp.io.rop.widthIn, ropWidth(15, 0))
+  rop.io.cfg.heightIn := Mux(cpEnableSrc, cp.io.rop.heightIn, ropHeight(15, 0))
+  rop.io.cfg.depthEnable := Mux(cpEnableSrc, cp.io.rop.depthEnable, ropDepthEnable)
+  rop.io.cfg.depthWrite := Mux(cpEnableSrc, cp.io.rop.depthWrite, ropDepthWrite)
+  rop.io.cfg.depthFunc := Mux(cpEnableSrc, cp.io.rop.depthFunc, ropDepthFunc)
+  rop.io.cfg.blendMode := Mux(cpEnableSrc, cp.io.rop.blendMode, ropBlendMode)
+  rop.io.cfg.writeMask := Mux(cpEnableSrc, cp.io.rop.writeMask, ropWriteMask)
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault
@@ -771,8 +812,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       }
     }
   }
-  io.host.rdata := Mux(perfInGlobal || perfInCu, perfRdata, hostRdata)
+  io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
+    Mux(perfInGlobal || perfInCu, perfRdata, hostRdata))
+
+  // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
+  // MCU firmware uses this for the optional direct-launch path and for
+  // diagnostics; the ring path uses the CP status ports below.
+  mcu.io.gpuStatus := Cat(0.U(29.W), faultReg, doneReg, running)
 
   io.irq := (irqEnable && (doneReg || faultReg || rasterDone || ropDone)) ||
-            (cpEnable && cp.io.irq)
+            (cpEnableSrc && cp.io.irq) || mcu.io.irq
 }

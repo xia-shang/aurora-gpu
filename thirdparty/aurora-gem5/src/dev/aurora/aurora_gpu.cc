@@ -69,6 +69,48 @@ constexpr uint32_t REG_PERF_NUM_CU = 0x250;
 constexpr uint32_t REG_PERF_WARPS_PER_CU = 0x254;
 constexpr uint32_t REG_PERF_LANES = 0x258;
 
+// GPU firmware/front-end MCU window (mirrors the RTL host map,
+// docs/11-gpu-mcu.md). The functional model boots instantly, processes the
+// mailbox synchronously and exposes context/CP state; it does not execute the
+// RV32I firmware image.
+constexpr uint32_t REG_MCU_CTL = 0x2c0;
+constexpr uint32_t REG_MCU_STATUS = 0x2c4;
+constexpr uint32_t REG_MCU_HEARTBEAT = 0x2c8;
+constexpr uint32_t REG_MCU_MBOX_IN = 0x2cc;
+constexpr uint32_t REG_MCU_MBOX_IN_CTL = 0x2d0;
+constexpr uint32_t REG_MCU_MBOX_OUT = 0x2d4;
+constexpr uint32_t REG_MCU_MBOX_OUT_CTL = 0x2d8;
+constexpr uint32_t REG_MCU_IRQ_STATUS = 0x2dc;
+constexpr uint32_t REG_MCU_IRQ_MASK = 0x2e0;
+constexpr uint32_t REG_MCU_RAM_ADDR = 0x2e4;
+constexpr uint32_t REG_MCU_RAM_DATA = 0x2e8;
+constexpr uint32_t REG_MCU_RAM_WE = 0x2ec;
+constexpr uint32_t REG_MCU_MEM_BASE_LO = 0x2f0;
+constexpr uint32_t REG_MCU_MEM_BASE_HI = 0x2f4;
+constexpr uint32_t REG_MCU_CONTEXT = 0x2f8;
+constexpr uint32_t REG_MCU_PREEMPT = 0x2fc;
+
+constexpr uint32_t MCU_STATUS_ENABLED = 1u << 0;
+constexpr uint32_t MCU_STATUS_FW_READY = 1u << 1;
+constexpr uint32_t MCU_STATUS_TRAP = 1u << 2;
+constexpr uint32_t MCU_STATUS_CMD_PENDING = 1u << 3;
+constexpr uint32_t MCU_STATUS_REPLY_PENDING = 1u << 4;
+constexpr uint32_t MCU_STATUS_HOST_IRQ = 1u << 5;
+constexpr uint32_t MCU_STATUS_MCU_IRQ = 1u << 6;
+constexpr uint32_t MCU_STATUS_CP_OWNER = 1u << 7;
+
+constexpr uint32_t MCU_CMD_PING = 0x01;
+constexpr uint32_t MCU_CMD_HEARTBEAT = 0x02;
+constexpr uint32_t MCU_CMD_GPU_STATUS = 0x03;
+constexpr uint32_t MCU_CMD_MEM_READ = 0x04;
+constexpr uint32_t MCU_CMD_CTX_CONFIG = 0x10;
+constexpr uint32_t MCU_CMD_DOORBELL = 0x11;
+constexpr uint32_t MCU_CMD_FENCE_WAIT = 0x12;
+constexpr uint32_t MCU_CMD_CP_STATUS = 0x13;
+constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
+constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
+constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
+
 constexpr uint32_t REG_DBG_PC = 0x060;
 constexpr uint32_t REG_DBG_STATE = 0x064;
 constexpr uint32_t REG_DBG_FAULT = 0x068;
@@ -332,6 +374,39 @@ AuroraGPU::readReg32(uint32_t offset)
       case REG_PERF_WARPS_PER_CU: return kernelOptions.warpsPerCu;
       case REG_PERF_LANES: return kernelOptions.lanes;
 
+      case REG_MCU_CTL: return mcuEnabled | (mcuCpOwner ? (1u << 3) : 0u);
+      case REG_MCU_STATUS:
+        return (mcuEnabled ? MCU_STATUS_ENABLED : 0u) |
+               (mcuFwReady ? MCU_STATUS_FW_READY : 0u) |
+               (mcuTrap ? MCU_STATUS_TRAP : 0u) |
+               (mcuMboxInValid ? MCU_STATUS_CMD_PENDING : 0u) |
+               (mcuMboxOutValid ? MCU_STATUS_REPLY_PENDING : 0u) |
+               ((mcuMboxOutValid && (mcuIrqMask & 2)) ?
+                    MCU_STATUS_HOST_IRQ : 0u) |
+               ((mcuMboxInValid && (mcuIrqMask & 1)) ?
+                    MCU_STATUS_MCU_IRQ : 0u) |
+               (mcuCpOwner ? MCU_STATUS_CP_OWNER : 0u);
+      case REG_MCU_HEARTBEAT: return mcuHeartbeat;
+      case REG_MCU_MBOX_IN: return mcuMboxIn;
+      case REG_MCU_MBOX_IN_CTL:
+        return (mcuMboxInValid ? 1u : 0u) | (mcuMboxOpcode << 8);
+      case REG_MCU_MBOX_OUT: return mcuMboxOut;
+      case REG_MCU_MBOX_OUT_CTL:
+        return (mcuMboxOutValid ? 1u : 0u) | (mcuMboxOutError ? 2u : 0u) |
+               (mcuMboxOutStatus << 8);
+      case REG_MCU_IRQ_STATUS:
+        return (mcuMboxInValid ? 1u : 0u) |
+               ((mcuMboxOutValid && (mcuIrqMask & 2)) ? 2u : 0u) |
+               (mcuTrap ? 4u : 0u);
+      case REG_MCU_IRQ_MASK: return mcuIrqMask;
+      case REG_MCU_RAM_ADDR: return mcuRamAddr;
+      case REG_MCU_RAM_DATA: return mcuRamData;
+      case REG_MCU_MEM_BASE_LO: return mcuMemBaseLo;
+      case REG_MCU_MEM_BASE_HI: return mcuMemBaseHi;
+      case REG_MCU_CONTEXT:
+        return (mcuContext & 0xffffu) | (mcuContextSwitches << 16);
+      case REG_MCU_PREEMPT: return mcuPreempt;
+
       case REG_GEM5_CYCLES_LO: return static_cast<uint32_t>(gpuCyclesTotal);
       case REG_GEM5_CYCLES_HI: return static_cast<uint32_t>(gpuCyclesTotal >> 32);
       case REG_GEM5_INSTS_LO:
@@ -410,9 +485,122 @@ AuroraGPU::writeReg32(uint32_t offset, uint32_t value)
             gpuBusyCyclesTotal = 0;
         }
         break;
+
+      case REG_MCU_CTL:
+        mcuEnabled = value & 1;
+        mcuCpOwner = (value >> 3) & 1;
+        if (value & 1) {
+            // The functional model boots the firmware instantly.
+            mcuFwReady = 1;
+            if (mcuHeartbeat == 0)
+                mcuHeartbeat = 1;
+        }
+        if (value & 2) {
+            mcuEnabled = mcuFwReady = mcuTrap = 0;
+            mcuHeartbeat = 0;
+            mcuMboxInValid = mcuMboxOutValid = 0;
+            mcuMboxOutError = mcuMboxOutStatus = 0;
+            mcuCpOwner = 0;
+            mcuContext = mcuContextSwitches = 0;
+            mcuPreempt = 0;
+        }
+        if (value & 4)
+            mcuTrap = 0;
+        break;
+      case REG_MCU_MBOX_IN: mcuMboxIn = value; break;
+      case REG_MCU_MBOX_IN_CTL:
+        mcuMboxInValid = value & 1;
+        mcuMboxOpcode = (value >> 8) & 0xff;
+        if (mcuMboxInValid)
+            mcuProcessCommand();
+        break;
+      case REG_MCU_MBOX_OUT_CTL:
+        if (value & 1) {
+            mcuMboxOutValid = 0;
+            mcuMboxOutError = 0;
+            mcuMboxOutStatus = 0;
+        }
+        break;
+      case REG_MCU_IRQ_MASK: mcuIrqMask = value & 3; break;
+      case REG_MCU_RAM_ADDR: mcuRamAddr = value & ~0x3u; break;
+      case REG_MCU_RAM_DATA: mcuRamData = value; break;
+      case REG_MCU_RAM_WE: mcuRamAddr += 4; break;
+      case REG_MCU_MEM_BASE_LO: mcuMemBaseLo = value; break;
+      case REG_MCU_MEM_BASE_HI: mcuMemBaseHi = value & 0xff; break;
+      case REG_MCU_PREEMPT:
+        if (value & 1) {
+            mcuPreempt = 1;
+            mcuContext = (mcuContext + 1) & 3;
+            mcuContextSwitches++;
+            mcuPreempt = 0;
+        }
+        break;
       default:
         break;
     }
+}
+
+void
+AuroraGPU::mcuProcessCommand()
+{
+    const uint32_t arg = mcuMboxIn;
+    mcuMboxOutError = 0;
+    mcuMboxOutStatus = 0;
+
+    switch (mcuMboxOpcode) {
+      case MCU_CMD_PING:
+        mcuMboxOut = arg;
+        break;
+      case MCU_CMD_HEARTBEAT:
+        // The RTL firmware increments first and replies with the new value;
+        // the common increment below makes the reply equal to MCU_HEARTBEAT.
+        mcuMboxOut = mcuHeartbeat + 1;
+        break;
+      case MCU_CMD_GPU_STATUS:
+        mcuMboxOut = status;
+        break;
+      case MCU_CMD_MEM_READ:
+        // Guest-memory reads from a PIO callback would need an event; the RTL
+        // path is the authoritative aperture implementation.
+        mcuMboxOut = 0;
+        mcuMboxOutError = 1;
+        mcuMboxOutStatus = 1;
+        break;
+      case MCU_CMD_CTX_CONFIG:
+        // Functional approximation: the descriptor fetch itself is RTL-only.
+        mcuContext = arg & 3;
+        mcuMboxOut = 0;
+        break;
+      case MCU_CMD_DOORBELL:
+        cpRingTail = arg & ~0xfu;
+        mcuMboxOut = cpRingTail;
+        break;
+      case MCU_CMD_FENCE_WAIT:
+        mcuMboxOut = static_cast<uint32_t>(cpFenceAck);
+        break;
+      case MCU_CMD_CP_STATUS:
+        mcuMboxOut = (busy ? 1u : 0u) | (cpFaultCode ? 2u : 0u) |
+                     (cpEnabled ? 4u : 0u);
+        break;
+      case MCU_CMD_CP_HEAD:
+        mcuMboxOut = cpRingHead;
+        break;
+      case MCU_CMD_PREEMPT:
+      case MCU_CMD_CTX_SWITCH:
+        mcuContext = arg & 3;
+        mcuContextSwitches++;
+        mcuMboxOut = mcuContext;
+        break;
+      default:
+        mcuMboxOut = 0xdead0000u | (mcuMboxOpcode << 8) | (arg & 0xff);
+        mcuMboxOutError = 1;
+        mcuMboxOutStatus = 1;
+        break;
+    }
+
+    mcuHeartbeat++;
+    mcuMboxInValid = 0;
+    mcuMboxOutValid = 1;
 }
 
 Tick

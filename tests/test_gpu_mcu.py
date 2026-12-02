@@ -1,0 +1,140 @@
+#!/usr/bin/env python3
+"""Static checks for the GPU firmware processor (GPU MCU) integration.
+
+These run without sbt/Verilator/gem5 and are part of the normal Python suite:
+
+  * the PicoRV32 core is a pinned submodule with the upstream URL and ISC
+    license (no vendored core source),
+  * the host MCU window offsets agree between the Chisel CSR map
+    (Host.scala) and the firmware ABI header (sw/gpu-fw/gpu_mcu.h),
+  * the firmware source/build script and the design doc are present.
+"""
+import os
+import re
+import subprocess
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HOST_SCALA = os.path.join(ROOT, "hw", "src", "main", "scala", "aurora", "Host.scala")
+FW_HEADER = os.path.join(ROOT, "sw", "gpu-fw", "gpu_mcu.h")
+GITMODULES = os.path.join(ROOT, ".gitmodules")
+PICO_DIR = os.path.join(ROOT, "thirdparty", "picorv32")
+DOC = os.path.join(ROOT, "docs", "11-gpu-mcu.md")
+
+
+def read(path):
+    with open(path, "r", encoding="utf-8") as f:
+        return f.read()
+
+
+class TestPicoRV32Pin(unittest.TestCase):
+    def test_submodule_url(self):
+        text = read(GITMODULES)
+        m = re.search(
+            r'\[submodule "thirdparty/picorv32"\]\s*\n\s*path = .*?\n\s*url = (\S+)',
+            text,
+        )
+        self.assertIsNotNone(m, "thirdparty/picorv32 submodule missing")
+        self.assertEqual(m.group(1), "https://github.com/YosysHQ/picorv32.git")
+
+    def test_no_vendored_core(self):
+        if not os.path.isdir(PICO_DIR):
+            self.skipTest("picorv32 submodule not initialized")
+        self.assertTrue(os.path.isfile(os.path.join(PICO_DIR, "picorv32.v")))
+        # The submodule is a git checkout, not a copied file in the parent.
+        git = subprocess.run(
+            ["git", "-C", PICO_DIR, "rev-parse", "HEAD"],
+            capture_output=True, text=True,
+        )
+        self.assertEqual(git.returncode, 0, "thirdparty/picorv32 is not a git checkout")
+        self.assertRegex(git.stdout.strip(), r"^[0-9a-f]{40}$")
+
+    def test_isc_license(self):
+        if not os.path.isdir(PICO_DIR):
+            self.skipTest("picorv32 submodule not initialized")
+        copying = read(os.path.join(PICO_DIR, "COPYING"))
+        self.assertIn("ISC License", copying)
+
+
+class TestHostMcpWindow(unittest.TestCase):
+    """The host window is the contract between RTL, firmware and gem5."""
+
+    NAMES = [
+        "CTL", "STATUS", "HEARTBEAT", "MBOX_IN", "MBOX_IN_CTL",
+        "MBOX_OUT", "MBOX_OUT_CTL", "IRQ_STATUS", "IRQ_MASK", "RAM_ADDR",
+        "RAM_DATA", "RAM_WE", "MEM_BASE_LO", "MEM_BASE_HI", "CONTEXT",
+        "PREEMPT",
+    ]
+
+    def test_rtl_offsets(self):
+        text = read(HOST_SCALA)
+        values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (MCU_\w+) = (0x[0-9a-fA-F]+)", text
+            )
+        }
+        for name in self.NAMES:
+            key = "MCU_" + name
+            self.assertIn(key, values, f"{key} missing from Host.scala")
+        # The window is contiguous, 4 bytes per register, and ends at 0x300.
+        base = values["MCU_CTL"]
+        self.assertEqual(base, 0x02C0)
+        for i, name in enumerate(self.NAMES):
+            self.assertEqual(values["MCU_" + name], base + 4 * i, name)
+        self.assertEqual(values["MCU_END"], base + 4 * len(self.NAMES))
+        self.assertEqual(values["MCU_END"], 0x0300)
+
+    def test_firmware_header_offsets(self):
+        text = read(FW_HEADER)
+        values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"#define\s+(MCU_HOST_\w+)\s+(0x[0-9a-fA-F]+)u", text
+            )
+        }
+        for name in self.NAMES:
+            key = "MCU_HOST_" + name
+            self.assertIn(key, values, f"{key} missing from gpu_mcu.h")
+        base = values["MCU_HOST_CTL"]
+        self.assertEqual(base, 0x02C0)
+        for i, name in enumerate(self.NAMES):
+            self.assertEqual(values["MCU_HOST_" + name], base + 4 * i, name)
+
+    def test_mcu_internal_window(self):
+        text = read(FW_HEADER)
+        self.assertIn("#define MCU_MMIO_BASE       0x00004000u", text)
+        self.assertIn("#define MCU_APERTURE_BASE   0x80000000u", text)
+        self.assertIn("#define MCU_RAM_BYTES       0x00004000u", text)
+        # Required command ABI entries.
+        for op in ("MCU_CMD_CTX_CONFIG", "MCU_CMD_DOORBELL",
+                   "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT"):
+            self.assertIn("#define " + op, text)
+
+
+class TestFirmwareSources(unittest.TestCase):
+    def test_firmware_files(self):
+        for path in ("link.ld", "start.S", "main.c", "gpu_mcu.h"):
+            self.assertTrue(
+                os.path.isfile(os.path.join(ROOT, "sw", "gpu-fw", path)), path
+            )
+        script = os.path.join(ROOT, "scripts", "build_gpu_fw.sh")
+        self.assertTrue(os.path.isfile(script))
+        self.assertTrue(os.access(script, os.X_OK), "build_gpu_fw.sh not executable")
+
+    def test_firmware_has_scheduler(self):
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        for token in ("program_cp", "context_switch", "do_preempt",
+                      "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO"):
+            self.assertIn(token, main_c)
+
+    def test_doc_present(self):
+        self.assertTrue(os.path.isfile(DOC))
+        text = read(DOC)
+        for token in ("PicoRV32", "ISC", "0x02c0", "Context descriptor",
+                      "limitations"):
+            self.assertIn(token, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

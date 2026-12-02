@@ -80,6 +80,32 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     uint32_t cpRopPassed = 0;
     std::array<uint32_t, 8> cpScratch{};
 
+    // GPU firmware/front-end MCU (PicoRV32 in RTL). The gem5 model provides a
+    // functional view of the firmware-visible control plane: boot/reset,
+    // heartbeat, mailbox command/reply, context state, and the host-visible
+    // MCU window. Ring execution itself is delegated to the existing CP path;
+    // the RTL firmware is the end-to-end MCU->CP implementation.
+    uint32_t mcuEnabled = 0;
+    uint32_t mcuFwReady = 0;
+    uint32_t mcuTrap = 0;
+    uint32_t mcuHeartbeat = 0;
+    uint32_t mcuMboxIn = 0;
+    uint32_t mcuMboxOpcode = 0;
+    uint32_t mcuMboxInValid = 0;
+    uint32_t mcuMboxOut = 0;
+    uint32_t mcuMboxOutValid = 0;
+    uint32_t mcuMboxOutError = 0;
+    uint32_t mcuMboxOutStatus = 0;
+    uint32_t mcuIrqMask = 0;
+    uint32_t mcuContext = 0;
+    uint32_t mcuContextSwitches = 0;
+    uint32_t mcuPreempt = 0;
+    uint32_t mcuCpOwner = 0;
+    uint32_t mcuRamAddr = 0;
+    uint32_t mcuRamData = 0;
+    uint32_t mcuMemBaseLo = 0;
+    uint32_t mcuMemBaseHi = 0;
+
     // Completion bookkeeping.
     bool busy = false;
     bool pendingLegacy = false;
@@ -141,6 +167,7 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     void setLegacyDone();
 
     void cpFault(uint32_t code, const std::string &message);
+    void mcuProcessCommand();
     void runDispatch(uint64_t descAddr, uint32_t descSize, uint32_t flags);
     void runKernel(const aurora::LaunchConfig &config);
 

@@ -182,6 +182,35 @@ object HostRegs {
   val PERF_CU_STRIDE = 0x0100
   val PERF_CU_END = 0x1300
 
+  // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
+  // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
+  // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture
+  // base. The MCU can also own the CP configuration (`MCU_CTL.cp_owner`);
+  // see docs/11-gpu-mcu.md for the full firmware/control-plane ABI.
+  val MCU_BASE = 0x02c0
+  val MCU_CTL = 0x02c0        // RW bit0 enable/boot, bit1 reset, bit2 clear trap,
+                              //    bit3 CP-ownership handover
+  val MCU_STATUS = 0x02c4     // RO bit0 enabled, bit1 fw_ready, bit2 trap,
+                              //    bit3 command pending, bit4 reply pending,
+                              //    bit5 host IRQ, bit6 MCU IRQ, bit7 CP owner
+  val MCU_HEARTBEAT = 0x02c8  // RO firmware heartbeat
+  val MCU_MBOX_IN = 0x02cc    // RW host -> MCU command argument
+  val MCU_MBOX_IN_CTL = 0x02d0 // RW write bit0=1, opcode in [15:8]
+  val MCU_MBOX_OUT = 0x02d4   // RO MCU -> host reply argument
+  val MCU_MBOX_OUT_CTL = 0x02d8 // RO bit0 valid, bit1 error, [15:8] status;
+                              //    write bit0=1 to clear
+  val MCU_IRQ_STATUS = 0x02dc // RO bit0 command, bit1 reply, bit2 trap
+  val MCU_IRQ_MASK = 0x02e0   // RW bit0 MCU IRQ to core, bit1 host IRQ
+  val MCU_RAM_ADDR = 0x02e4   // RW firmware SRAM byte address (word aligned)
+  val MCU_RAM_DATA = 0x02e8   // RW firmware SRAM load data
+  val MCU_RAM_WE = 0x02ec     // W1P write RAM_DATA at RAM_ADDR and auto-increment
+  val MCU_MEM_BASE_LO = 0x02f0 // RW GPU aperture base [31:0]
+  val MCU_MEM_BASE_HI = 0x02f4 // RW GPU aperture base [39:32]
+  val MCU_CONTEXT = 0x02f8    // RO current context [15:0], switches [31:16]
+  val MCU_PREEMPT = 0x02fc    // W1P bit0 request switch; RO bit0 pending,
+                              //    bit1 acknowledged
+  val MCU_END = 0x0300
+
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000
   val PERF_CU_WARPS_ACTIVE = 0x0004

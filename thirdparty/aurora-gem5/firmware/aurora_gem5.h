@@ -47,6 +47,35 @@ typedef volatile u32 vu32;
 #define R_CP_FAULT 0x01b4u
 #define R_CP_CLEAR_FAULT 0x01b8u
 
+#define R_MCU_CTL 0x02c0u
+#define R_MCU_STATUS 0x02c4u
+#define R_MCU_HEARTBEAT 0x02c8u
+#define R_MCU_MBOX_IN 0x02ccu
+#define R_MCU_MBOX_IN_CTL 0x02d0u
+#define R_MCU_MBOX_OUT 0x02d4u
+#define R_MCU_MBOX_OUT_CTL 0x02d8u
+#define R_MCU_IRQ_STATUS 0x02dcu
+#define R_MCU_IRQ_MASK 0x02e0u
+#define R_MCU_RAM_ADDR 0x02e4u
+#define R_MCU_RAM_DATA 0x02e8u
+#define R_MCU_RAM_WE 0x02ecu
+#define R_MCU_MEM_BASE_LO 0x02f0u
+#define R_MCU_MEM_BASE_HI 0x02f4u
+#define R_MCU_CONTEXT 0x02f8u
+#define R_MCU_PREEMPT 0x02fcu
+
+#define MCU_STATUS_ENABLED 0x1u
+#define MCU_STATUS_FW_READY 0x2u
+#define MCU_STATUS_TRAP 0x4u
+#define MCU_STATUS_CMD_PENDING 0x8u
+#define MCU_STATUS_REPLY_PENDING 0x10u
+
+#define MCU_CMD_PING 0x01u
+#define MCU_CMD_HEARTBEAT 0x02u
+#define MCU_CMD_GPU_STATUS 0x03u
+#define MCU_CMD_CP_STATUS 0x13u
+#define MCU_CMD_PREEMPT 0x15u
+
 #define R_GEM5_CYCLES_LO 0x0400u
 #define R_GEM5_CYCLES_HI 0x0404u
 #define R_GEM5_INSTS_LO 0x0408u

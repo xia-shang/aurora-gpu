@@ -18,4 +18,5 @@ verilator --cc --exe --build -O1 -j "${JOBS:-2}" \
   -o aurora_sim \
   -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
   -Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN -Wno-INFINITELOOP \
-  hw/build/rtl/AuroraTop.sv sim/main.cpp
+  hw/build/rtl/AuroraTop.sv sim/main.cpp \
+  thirdparty/picorv32/picorv32.v

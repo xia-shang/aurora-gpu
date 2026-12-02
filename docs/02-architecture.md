@@ -80,9 +80,12 @@
  AuroraTop (current)
   HostBus MMIO / CP ring
         │
+        ├── GpuMcu (PicoRV32 firmware/front-end processor: 16 KiB SRAM,
+        │     context/scheduler state, CP ring control/status, GPU aperture)
+        │
         ├── CommandProcessor + DrawEngine ───────────────┐
-        └── CU0..CU1 (L1I/L1D + smem; optional Sv39      ├─ MemArbiter ──► io.mem
-            MMU walker) ─────────────────────────────────┘   (primary)
+        ├── CU0..CU1 (L1I/L1D + smem; optional Sv39      ├─ MemArbiter ──► io.mem
+        │   MMU walker) ─────────────────────────────────┘   (primary)
         Rasterizer ──┐
         ROP ─────────┴─────────────────────────────────────── MemArbiter ──► io.mem2
                                                                 (graphics)
@@ -248,6 +251,7 @@ normative per-register map is `docs/04-driver-api.md` §3 and the CP window is
 | `0x180–0x1bc` | command processor: enable, ring base/size/head/tail, fences, IRQ, fault |
 | `0x1c0–0x1d4` | rasterizer/arbiter debug, coalescer memory counter |
 | `0x1e0–0x1f8` | MMU enable/SATP/flush/fault window |
+| `0x2c0–0x2ff` | GPU firmware processor: boot, SRAM load, mailbox, IRQ, context/preemption |
 | `0x200–0x12ff` | performance counters, workgroup trace, PC hotspots (`docs/perf.md`) |
 
 A launch is started by writing `CONTROL[0]` on the legacy path, or by writing
@@ -261,6 +265,20 @@ two memory ports in AXI4 masters; the Verilator harness drives `HostBus`/the
 two `AuroraMemPort`s directly. The GPU is integrated on the SoC and shares
 general-purpose system memory with the CPU (UMA); a discrete PCIe/VRAM card is
 not part of the plan. See `docs/09-host-integration.md`.
+
+### 6.1 GPU firmware / front-end processor
+
+`AuroraTop` contains a PicoRV32 RV32I firmware processor (`GpuMcu`) that boots
+from a private 16 KiB SRAM and owns the GPU context/scheduler state. It can
+take ownership of the command processor configuration (`MCU_CTL.cp_owner`),
+program the ring base/size/fence sequence, ring `CP_RING_TAIL`, observe
+`CP_RING_HEAD`/`CP_FENCE_ACK`/`CP_IRQ_STATUS`/`CP_FAULT`, and switch contexts
+at command boundaries. Its memory master is an input to the primary
+`MemArbiter`, so a 256 MiB aperture at `0x8000_0000` reaches the same UMA
+memory as the CUs/CP. The host window, firmware ABI, boot flow, gem5 model and
+bring-up limitations are in [docs/11-gpu-mcu.md](11-gpu-mcu.md). Status is
+bring-up (WIP): the RTL/firmware/gem5 source is committed, builds and
+simulation are pending.
 
 ## 7. Configuration
 

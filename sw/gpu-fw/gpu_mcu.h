@@ -1,0 +1,117 @@
+/*
+ * Aurora GPU firmware / front-end processor ABI.
+ *
+ * The MCU is a PicoRV32 (RV32I) core inside AuroraTop.  It boots from a
+ * private 16 KiB SRAM, owns the GPU context/scheduler state, and drives the
+ * command processor ring.  This header is shared by the bare-metal firmware
+ * and the host-side tests; keep the offsets in sync with
+ * hw/src/main/scala/aurora/GpuMcu.scala, hw/src/main/scala/aurora/Host.scala,
+ * sim/main.cpp and docs/11-gpu-mcu.md.
+ *
+ * SPDX-License-Identifier: Apache-2.0
+ */
+#ifndef AURORA_GPU_MCU_H
+#define AURORA_GPU_MCU_H
+
+/* MCU address map (PicoRV32 view). */
+#define MCU_RAM_BASE        0x00000000u
+#define MCU_RAM_BYTES       0x00004000u   /* 16 KiB private firmware SRAM */
+#define MCU_MMIO_BASE       0x00004000u
+#define MCU_MMIO_BYTES      0x00000100u
+#define MCU_APERTURE_BASE   0x80000000u   /* 256 MiB GPU/system-memory window */
+
+#define MCU_MMIO(off)       (*(volatile unsigned int *)(MCU_MMIO_BASE + (off)))
+#define MCU_APERTURE(off)   (*(volatile unsigned int *)(MCU_APERTURE_BASE + ((off) & 0x0fffffffu)))
+
+/* MCU-internal MMIO offsets (docs/11-gpu-mcu.md). */
+#define MCU_REG_STATUS          0x00u  /* bit0 fw_ready; write bit0=1 */
+#define MCU_REG_HEARTBEAT       0x04u
+#define MCU_REG_MBOX_IN         0x08u
+#define MCU_REG_MBOX_IN_CTL     0x0cu  /* bit0 valid, [15:8] opcode */
+#define MCU_REG_MBOX_IN_ACK     0x10u  /* W1P */
+#define MCU_REG_MBOX_OUT        0x14u
+#define MCU_REG_MBOX_OUT_SET    0x18u  /* W1P: bit0 valid, bit1 error, [15:8] status */
+#define MCU_REG_IRQ_STATUS      0x1cu
+#define MCU_REG_IRQ_CLEAR       0x20u  /* W1P: bit0 command, bit1 reply */
+#define MCU_REG_MEM_BASE_LO     0x24u
+#define MCU_REG_MEM_BASE_HI     0x28u
+#define MCU_REG_GPU_STATUS      0x2cu
+#define MCU_REG_GPU_LAUNCH      0x30u  /* W1P: direct legacy launch (bring-up) */
+#define MCU_REG_CONTEXT_ID      0x34u
+#define MCU_REG_CONTEXT_SWITCHES 0x38u
+#define MCU_REG_PREEMPT         0x3cu  /* RO bit0 pending */
+#define MCU_REG_PREEMPT_ACK     0x40u  /* W1P */
+#define MCU_REG_CP_ENABLE       0x44u
+#define MCU_REG_CP_RING_BASE    0x48u
+#define MCU_REG_CP_RING_BASE_HI 0x4cu
+#define MCU_REG_CP_RING_SIZE    0x50u
+#define MCU_REG_CP_RING_TAIL    0x54u
+#define MCU_REG_CP_RING_HEAD    0x58u
+#define MCU_REG_CP_FENCE_SEQ_LO 0x5cu
+#define MCU_REG_CP_FENCE_SEQ_HI 0x60u
+#define MCU_REG_CP_FENCE_ACK_LO 0x64u
+#define MCU_REG_CP_FENCE_ACK_HI 0x68u
+#define MCU_REG_CP_IRQ_STATUS   0x6cu
+#define MCU_REG_CP_IRQ_MASK     0x70u
+#define MCU_REG_CP_IRQ_CLEAR    0x74u
+#define MCU_REG_CP_STATUS       0x78u  /* bit0 busy, bit1 fault, bit2 enable */
+#define MCU_REG_CP_FAULT        0x7cu
+#define MCU_REG_CP_CLEAR_FAULT  0x80u
+#define MCU_REG_CP_ROP_PASSED   0x84u
+#define MCU_REG_CP_OWNER        0x88u
+#define MCU_REG_SCHED_STATE     0x8cu
+
+/* Host-visible MCU window (AuroraTop BAR0, host map). */
+#define MCU_HOST_CTL            0x02c0u
+#define MCU_HOST_STATUS         0x02c4u
+#define MCU_HOST_HEARTBEAT      0x02c8u
+#define MCU_HOST_MBOX_IN        0x02ccu
+#define MCU_HOST_MBOX_IN_CTL    0x02d0u
+#define MCU_HOST_MBOX_OUT       0x02d4u
+#define MCU_HOST_MBOX_OUT_CTL   0x02d8u
+#define MCU_HOST_IRQ_STATUS     0x02dcu
+#define MCU_HOST_IRQ_MASK       0x02e0u
+#define MCU_HOST_RAM_ADDR       0x02e4u
+#define MCU_HOST_RAM_DATA       0x02e8u
+#define MCU_HOST_RAM_WE         0x02ecu
+#define MCU_HOST_MEM_BASE_LO    0x02f0u
+#define MCU_HOST_MEM_BASE_HI    0x02f4u
+#define MCU_HOST_CONTEXT        0x02f8u
+#define MCU_HOST_PREEMPT        0x02fcu
+
+/* Host MCU_STATUS bits. */
+#define MCU_STATUS_ENABLED      0x00000001u
+#define MCU_STATUS_FW_READY     0x00000002u
+#define MCU_STATUS_TRAP         0x00000004u
+#define MCU_STATUS_CMD_PENDING  0x00000008u
+#define MCU_STATUS_REPLY_PENDING 0x00000010u
+#define MCU_STATUS_HOST_IRQ     0x00000020u
+#define MCU_STATUS_MCU_IRQ      0x00000040u
+#define MCU_STATUS_CP_OWNER     0x00000080u
+
+/* Mailbox commands.  The opcode travels in MBOX_IN_CTL[15:8] and the
+ * argument is the full 32-bit MBOX_IN word. */
+#define MCU_CMD_PING            0x01u  /* echo arg */
+#define MCU_CMD_HEARTBEAT       0x02u  /* return firmware heartbeat */
+#define MCU_CMD_GPU_STATUS      0x03u  /* return legacy AuroraTop STATUS */
+#define MCU_CMD_MEM_READ        0x04u  /* arg = system addr; return word */
+#define MCU_CMD_CTX_CONFIG      0x10u  /* arg = GPU descriptor address */
+#define MCU_CMD_DOORBELL        0x11u  /* arg = new CP ring tail */
+#define MCU_CMD_FENCE_WAIT      0x12u  /* arg = fence sequence */
+#define MCU_CMD_CP_STATUS       0x13u  /* return CP status word */
+#define MCU_CMD_CP_HEAD         0x14u  /* return CP ring head */
+#define MCU_CMD_PREEMPT         0x15u  /* arg = target context id */
+#define MCU_CMD_CTX_SWITCH      0x16u  /* arg = target context id */
+
+/* Context descriptor in GPU memory (MCU_CMD_CTX_CONFIG reads these words
+ * through the 0x8000_0000 aperture). */
+#define MCU_CTX_DESC_RING_BASE_LO  0u
+#define MCU_CTX_DESC_RING_SIZE     1u
+#define MCU_CTX_DESC_TAIL          2u
+#define MCU_CTX_DESC_FENCE_SEQ_LO  3u
+#define MCU_CTX_DESC_CONTEXT_ID    4u
+#define MCU_CTX_DESC_RING_BASE_HI  5u
+#define MCU_CTX_DESC_FENCE_SEQ_HI  6u
+#define MCU_CTX_DESC_WORDS         7u
+
+#endif /* AURORA_GPU_MCU_H */

@@ -39,6 +39,44 @@ static constexpr uint16_t REG_ROP_STATUS = 0x0170;
 static constexpr uint16_t REG_ROP_PASSED = 0x0174;
 static constexpr uint16_t REG_ROP_FAULT = 0x0178;
 
+// GPU firmware / front-end processor window (keep in sync with Host.scala and
+// sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
+// downloads the image through RAM_ADDR/RAM_DATA/RAM_WE, then writes CTL.bit0.
+static constexpr uint16_t REG_MCU_CTL = 0x02c0;
+static constexpr uint16_t REG_MCU_STATUS = 0x02c4;
+static constexpr uint16_t REG_MCU_HEARTBEAT = 0x02c8;
+static constexpr uint16_t REG_MCU_MBOX_IN = 0x02cc;
+static constexpr uint16_t REG_MCU_MBOX_IN_CTL = 0x02d0;
+static constexpr uint16_t REG_MCU_MBOX_OUT = 0x02d4;
+static constexpr uint16_t REG_MCU_MBOX_OUT_CTL = 0x02d8;
+static constexpr uint16_t REG_MCU_IRQ_STATUS = 0x02dc;
+static constexpr uint16_t REG_MCU_IRQ_MASK = 0x02e0;
+static constexpr uint16_t REG_MCU_RAM_ADDR = 0x02e4;
+static constexpr uint16_t REG_MCU_RAM_DATA = 0x02e8;
+static constexpr uint16_t REG_MCU_RAM_WE = 0x02ec;
+static constexpr uint16_t REG_MCU_MEM_BASE_LO = 0x02f0;
+static constexpr uint16_t REG_MCU_MEM_BASE_HI = 0x02f4;
+static constexpr uint16_t REG_MCU_CONTEXT = 0x02f8;
+static constexpr uint16_t REG_MCU_PREEMPT = 0x02fc;
+
+static constexpr uint32_t MCU_RAM_BYTES = 16 * 1024;
+static constexpr uint32_t MCU_STATUS_FW_READY = 0x2;
+static constexpr uint32_t MCU_STATUS_TRAP = 0x4;
+static constexpr uint32_t MCU_STATUS_CMD_PENDING = 0x8;
+static constexpr uint32_t MCU_STATUS_REPLY_PENDING = 0x10;
+
+// Mailbox opcodes (sw/gpu-fw/gpu_mcu.h).
+static constexpr uint32_t MCU_CMD_PING = 0x01;
+static constexpr uint32_t MCU_CMD_HEARTBEAT = 0x02;
+static constexpr uint32_t MCU_CMD_GPU_STATUS = 0x03;
+static constexpr uint32_t MCU_CMD_MEM_READ = 0x04;
+static constexpr uint32_t MCU_CMD_CTX_CONFIG = 0x10;
+static constexpr uint32_t MCU_CMD_DOORBELL = 0x11;
+static constexpr uint32_t MCU_CMD_FENCE_WAIT = 0x12;
+static constexpr uint32_t MCU_CMD_CP_STATUS = 0x13;
+static constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
+static constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
+
 // Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
 // Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
 // 0x100-byte window at 0x0300 + 0x100*cu with its counters, its workgroup
@@ -153,6 +191,8 @@ struct Options {
   uint32_t fb_w = 256, fb_h = 256;
   uint32_t coalesce = 1;
   std::string perf_trace;
+  std::string gpu_fw;
+  bool mcu_test = false;
   bool perf = false;
   bool trace = false;
   bool verbose = false;
@@ -173,6 +213,8 @@ static uint32_t get_word(uint64_t addr);
 static void put_word(uint64_t addr, uint32_t v);
 static void host_write(uint16_t addr, uint32_t data);
 static uint32_t host_read(uint16_t addr);
+static bool load_gpu_fw(const std::string &path);
+static bool run_mcu_test();
 static void tick();
 static void step();
 
@@ -214,6 +256,152 @@ static uint32_t get_word(uint64_t addr) {
 
 static void put_word(uint64_t addr, uint32_t v) {
   for (int i = 0; i < 4; i++) mem[(addr + i) % MEM_BYTES] = (v >> (8 * i)) & 0xff;
+}
+
+static void put_word64(uint64_t addr, uint64_t v) {
+  put_word(addr, (uint32_t)v);
+  put_word(addr + 4, (uint32_t)(v >> 32));
+}
+
+// ---------------------------------------------------------------- GPU MCU
+// Download an RV32I firmware image into the MCU's private SRAM through the
+// host RAM-load window, then release the core from reset.
+static bool load_gpu_fw(const std::string &path) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) {
+    std::cerr << "gpu-fw: cannot open " << path << "\n";
+    return false;
+  }
+  f.seekg(0, std::ios::end);
+  const std::streamoff len = f.tellg();
+  f.seekg(0, std::ios::beg);
+  if (len <= 0 || (uint64_t)len > MCU_RAM_BYTES) {
+    std::cerr << "gpu-fw: image size " << len << " is outside 1.."
+              << MCU_RAM_BYTES << "\n";
+    return false;
+  }
+  std::vector<uint8_t> image((size_t)len);
+  f.read((char *)image.data(), len);
+
+  host_write(REG_MCU_CTL, 0x2);          // hold reset and clear MCU state
+  host_write(REG_MCU_RAM_ADDR, 0);
+  for (size_t i = 0; i < image.size(); i += 4) {
+    uint32_t word = 0;
+    for (int b = 0; b < 4 && i + b < image.size(); b++)
+      word |= (uint32_t)image[i + b] << (8 * b);
+    host_write(REG_MCU_RAM_DATA, word);
+    host_write(REG_MCU_RAM_WE, 1);
+  }
+  host_write(REG_MCU_CTL, 1);            // boot
+  std::cerr << "gpu-fw: loaded " << image.size() << " bytes from " << path
+            << " and booted the MCU\n";
+  return true;
+}
+
+static bool mcu_wait(uint16_t addr, uint32_t mask, uint32_t value,
+                     uint64_t max_cycles, const char *what) {
+  const uint64_t start = cycle_count;
+  while (cycle_count - start < max_cycles) {
+    step();
+    if ((host_read(addr) & mask) == value)
+      return true;
+  }
+  std::cerr << "mcu-test: TIMEOUT waiting for " << what << " (addr=0x"
+            << std::hex << addr << " last=0x" << host_read(addr) << std::dec
+            << ")\n";
+  return false;
+}
+
+static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
+                    uint32_t *status = nullptr) {
+  host_write(REG_MCU_MBOX_IN, arg);
+  host_write(REG_MCU_MBOX_IN_CTL, 1u | ((uint32_t)op << 8));
+  if (!mcu_wait(REG_MCU_MBOX_OUT_CTL, 1, 1, 5000000, "mailbox reply"))
+    return false;
+  const uint32_t ctl = host_read(REG_MCU_MBOX_OUT_CTL);
+  if (out) *out = host_read(REG_MCU_MBOX_OUT);
+  if (status) *status = (ctl >> 8) & 0xffu;
+  host_write(REG_MCU_MBOX_OUT_CTL, 1);   // release the reply slot
+  return true;
+}
+
+// Boot the firmware and exercise the real control-plane path: heartbeat,
+// mailbox round-trip, DMA aperture, context descriptor, CP ring doorbell,
+// fence completion, head writeback, and a context switch (preemption hook).
+static bool run_mcu_test() {
+  auto report = [](const char *name, bool ok) {
+    std::cerr << (ok ? "PASS " : "FAIL ") << name << "\n";
+    return ok;
+  };
+  bool all = true;
+  uint32_t v = 0, st = 0;
+
+  if (!mcu_wait(REG_MCU_STATUS, MCU_STATUS_FW_READY, MCU_STATUS_FW_READY,
+                5000000, "firmware ready")) {
+    std::cerr << "GPU MCU TEST FAIL\n";
+    return false;
+  }
+  const uint32_t status = host_read(REG_MCU_STATUS);
+  all &= report("mcu-ready", (status & MCU_STATUS_FW_READY) != 0 &&
+                                  (status & MCU_STATUS_TRAP) == 0);
+
+  const uint32_t hb0 = host_read(REG_MCU_HEARTBEAT);
+  all &= report("mcu-heartbeat", hb0 != 0);
+
+  // Mailbox echo.
+  all &= mcu_cmd(MCU_CMD_PING, 0x12345678u, &v, &st) &&
+         report("mcu-mailbox-echo", v == 0x12345678u && st == 0);
+  const uint32_t hb1 = host_read(REG_MCU_HEARTBEAT);
+  all &= report("mcu-heartbeat-advance", hb1 != hb0);
+  all &= mcu_cmd(MCU_CMD_HEARTBEAT, 0, &v, &st) &&
+         report("mcu-heartbeat-query", st == 0 && v == hb1);
+
+  // External memory aperture: read a word preloaded in GPU/system memory.
+  put_word(0x2000, 0xCAFEBABEu);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, 0x2000u, &v, &st) &&
+         report("mcu-mem-aperture", st == 0 && v == 0xCAFEBABEu);
+
+  // Give the MCU CP ownership and stage a tiny ring: TIMESTAMP then FENCE.
+  host_write(REG_MCU_CTL, 1u | 0x8u);
+  put_word(0x2400, 0);                    // TIMESTAMP destination
+  put_word(0x3000, 7);                    // TIMESTAMP opcode
+  put_word(0x3004, 0);                    // flags/size
+  put_word64(0x3008, 0x2400);             // payload: device address
+  put_word(0x3010, 5);                    // FENCE opcode
+  put_word(0x3014, 0);
+  put_word64(0x3018, 1);                  // fence sequence 1
+
+  // Context descriptor in GPU memory: ring 0x3000, 256 B, tail 0, fence 1.
+  put_word(0x3800, 0x3000u);              // ring base lo
+  put_word(0x3804, 0x100u);               // ring size
+  put_word(0x3808, 0x0u);                 // initial tail
+  put_word(0x380c, 0x1u);                 // fence seq lo
+  put_word(0x3810, 0x0u);                 // context id
+  put_word(0x3814, 0x0u);                 // ring base hi
+  put_word(0x3818, 0x0u);                 // fence seq hi
+
+  all &= mcu_cmd(MCU_CMD_CTX_CONFIG, 0x3800u, &v, &st) &&
+         report("mcu-ctx-config", st == 0 && v == 0);
+  all &= mcu_cmd(MCU_CMD_DOORBELL, 0x20u, &v, &st) &&
+         report("mcu-cp-doorbell", st == 0 && v == 0x20u);
+  all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 1u, &v, &st) &&
+         report("mcu-cp-fence", st == 0 && v == 1u);
+
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
+         report("mcu-cp-head", st == 0 && v == 0x20u);
+  all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
+         report("mcu-cp-status", st == 0 && (v & 0x1u) == 0 &&
+                                      (v & 0x4u) != 0);
+  all &= report("mcu-cp-timestamp", get_word(0x2400) != 0);
+
+  // Preemption/context-switch hook: switch to context 1 and read the state.
+  all &= mcu_cmd(MCU_CMD_PREEMPT, 1u, &v, &st) &&
+         report("mcu-preempt", st == 0 && v == 1u);
+  const uint32_t context = host_read(REG_MCU_CONTEXT);
+  all &= report("mcu-context-state", (context & 0xffffu) == 1u &&
+                                      (context >> 16) >= 1u);
+
+  return all;
 }
 
 struct MemEvent { uint64_t cyc; char kind; uint64_t addr; int ready; };
@@ -533,6 +721,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       std::string n; if (!(ss >> n)) { fprintf(stderr, "script %d: bad C\n", lineno); return false; }
       uint64_t ncyc = std::strtoull(n.c_str(), nullptr, 0);
       for (uint64_t i = 0; i < ncyc; i++) step();
+    } else if (cmd == "FW") {
+      std::string p;
+      if (!(ss >> p)) { fprintf(stderr, "script %d: bad FW\n", lineno); return false; }
+      if (!load_gpu_fw(p)) return false;
     } else if (cmd == "G") {
       fprintf(stderr, "dbg: pc=0x%x state=0x%x active=0x%x flags=0x%x sched0=0x%x sched1=0x%x"
               " r1=%u r2=%u r8=0x%x r10=0x%x retired=%u\n",
@@ -939,6 +1131,8 @@ int main(int argc, char **argv) {
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--perf-trace") opt.perf_trace = next();
+    else if (a == "--gpu-fw") opt.gpu_fw = next();
+    else if (a == "--mcu-test") opt.mcu_test = true;
     else if (a == "--perf") opt.perf = true;
     else if (a == "--max-cycles") opt.max_cycles = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--trace") opt.trace = true;
@@ -946,13 +1140,14 @@ int main(int argc, char **argv) {
     else if (a == "--quiet") opt.quiet = true;
     else { std::cerr << "unknown arg " << a << "\n"; return 1; }
   }
-  if (opt.image.empty()) {
+  if (opt.image.empty() && !opt.mcu_test) {
     std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N] [--block N]\n"
-                 "                  [--coalesce 0|1] [--perf] [--perf-trace out.json]\n";
+                 "                  [--coalesce 0|1] [--perf] [--perf-trace out.json]\n"
+                 "                  [--gpu-fw fw.bin] [--mcu-test]\n";
     return 1;
   }
 
-  load_image(opt.image);
+  if (!opt.image.empty()) load_image(opt.image);
 
   dut = new VAuroraTop;
   dut->clock = 0;
@@ -977,6 +1172,21 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::cerr << "Aurora GPU online, version 0x" << std::hex << host_read(0x04) << std::dec << "\n";
+
+  // GPU firmware/front-end processor. `--mcu-test` is a self-checking
+  // bring-up test of the real control-plane path; `--gpu-fw` alone just boots
+  // the firmware so a script can drive it through the MCU MMIO window.
+  if (!opt.gpu_fw.empty()) {
+    if (!load_gpu_fw(opt.gpu_fw)) return 5;
+  }
+  if (opt.mcu_test) {
+    const bool ok = run_mcu_test();
+    std::cerr << (ok ? "GPU MCU TEST PASS\n" : "GPU MCU TEST FAIL\n");
+    dut->final();
+    delete dut;
+    return ok ? 0 : 5;
+  }
+
   // COALESCE_CTL: 1 keeps the lane coalescer enabled (RTL default), 0 restores
   // the serialised one-lane-per-L1-request path.
   host_write(0x00d4, opt.coalesce ? 1u : 0u);

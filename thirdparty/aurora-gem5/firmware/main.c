@@ -1,10 +1,11 @@
 /*
  * Aurora gem5 smoke-test firmware.
  *
- * Runs three end-to-end tests on the gem5 AuroraGPU model:
+ * Runs four end-to-end tests on the gem5 AuroraGPU model:
  *   1. legacy MMIO launch of the AISA vecadd kernel,
  *   2. legacy MMIO launch of the FP32 SAXPY kernel,
- *   3. command-processor ring submission (DISPATCH + TIMESTAMP + FENCE).
+ *   3. command-processor ring submission (DISPATCH + TIMESTAMP + FENCE),
+ *   4. GPU firmware/front-end MCU mailbox (ready/heartbeat/context/CP state).
  *
  * Results are checked against deterministic integer / exact-binary32 values.
  * The firmware prints through the HiFive UART and exits via m5_exit(0/1).
@@ -113,6 +114,72 @@ static int test_saxpy_legacy(void)
             return 0;
         }
     }
+    return 1;
+}
+
+/* GPU firmware/front-end MCU mailbox.  The gem5 model boots the firmware
+ * functionally: ready/heartbeat are set on MCU_CTL.start and mailbox commands
+ * are processed synchronously.  This checks the same protocol the RTL
+ * firmware implements (PING, HEARTBEAT, GPU_STATUS, CP_STATUS, PREEMPT). */
+static int mcu_cmd(u32 op, u32 arg, u32 *out)
+{
+    AURORA_REG(R_MCU_MBOX_IN) = arg;
+    AURORA_REG(R_MCU_MBOX_IN_CTL) = 1u | (op << 8);
+    for (u32 i = 0; i < 10000u; i++) {
+        const u32 ctl = AURORA_REG(R_MCU_MBOX_OUT_CTL);
+        if (ctl & 1u) {
+            *out = AURORA_REG(R_MCU_MBOX_OUT);
+            AURORA_REG(R_MCU_MBOX_OUT_CTL) = 1u;
+            return (ctl & 2u) ? 0 : 1;
+        }
+    }
+    return 0;
+}
+
+static int test_mcu_mailbox(void)
+{
+    u32 v = 0;
+
+    AURORA_REG(R_MCU_CTL) = 2u;           /* hold reset */
+    AURORA_REG(R_MCU_RAM_ADDR) = 0;
+    AURORA_REG(R_MCU_RAM_DATA) = 0x00000013u;
+    AURORA_REG(R_MCU_RAM_WE) = 1u;
+    AURORA_REG(R_MCU_CTL) = 1u;           /* boot */
+
+    u32 status = 0;
+    for (u32 i = 0; i < 10000u; i++) {
+        status = AURORA_REG(R_MCU_STATUS);
+        if (status & MCU_STATUS_FW_READY)
+            break;
+    }
+    if (!(status & MCU_STATUS_FW_READY) || (status & MCU_STATUS_TRAP))
+        return 0;
+
+    const u32 hb0 = AURORA_REG(R_MCU_HEARTBEAT);
+    if (hb0 == 0)
+        return 0;
+
+    if (!mcu_cmd(MCU_CMD_PING, 0x12345678u, &v) || v != 0x12345678u)
+        return 0;
+    const u32 hb1 = AURORA_REG(R_MCU_HEARTBEAT);
+    if (hb1 == hb0)
+        return 0;
+    if (!mcu_cmd(MCU_CMD_HEARTBEAT, 0, &v) ||
+        v != AURORA_REG(R_MCU_HEARTBEAT))
+        return 0;
+    if (!mcu_cmd(MCU_CMD_GPU_STATUS, 0, &v) ||
+        v != AURORA_REG(R_STATUS))
+        return 0;
+
+    AURORA_REG(R_CP_ENABLE) = 1u;
+    if (!mcu_cmd(MCU_CMD_CP_STATUS, 0, &v) || (v & 4u) == 0)
+        return 0;
+
+    if (!mcu_cmd(MCU_CMD_PREEMPT, 1u, &v) || v != 1u)
+        return 0;
+    const u32 context = AURORA_REG(R_MCU_CONTEXT);
+    if ((context & 0xffffu) != 1u || (context >> 16) == 0)
+        return 0;
     return 1;
 }
 
@@ -250,6 +317,7 @@ int main(void)
     report("vecadd-legacy", test_vecadd_legacy());
     report("saxpy-legacy", test_saxpy_legacy());
     report("ring-dispatch", test_ring());
+    report("mcu-mailbox", test_mcu_mailbox());
 
     uart_puts("gpu cycles=");
     uart_hex(read64(0x10040000u + R_GEM5_CYCLES_LO), 16);

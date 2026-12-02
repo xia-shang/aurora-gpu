@@ -7,7 +7,10 @@ hardware rasterizer → fragment shader → ROP with depth test and blending), t
 command processor/ring, and an Sv39 MMU on the global load/store path all run
 today; the RV32I `AuroraSoC` runs vecadd through real page tables. The Vulkan
 compute subset runs on the host reference backend and, for compute, on the RTL;
-Vulkan graphics runs on the ICD's host rasterizer/ROP, while the same
+an in-GPU PicoRV32 firmware/front-end processor owns the GPU context state and
+drives the command processor ring (WIP integration: source committed, build and
+simulation pending — see [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md)). Vulkan
+graphics runs on the ICD's host rasterizer/ROP, while the same
 VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL by the
 non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
 shares general-purpose system memory with the CPU over the SoC interconnect
@@ -36,6 +39,8 @@ EXTRAS overlay in [`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
  ┌──────▼──────────────────────────────────────────────────────────────┐
  │ AuroraTop (implemented subset, simulated)                           │
  │  HostBus → launch regs / CommandProcessor + DrawEngine              │
+ │  GpuMcu: PicoRV32 firmware processor — context/scheduler, CP ring   │
+ │          control/status, 16 KiB SRAM, GPU-memory aperture           │
  │                │                        │                           │
  │                ▼                        ▼                           │
  │       per-CU scheduler            rasterizer → FS → ROP             │
@@ -79,11 +84,12 @@ SoC uses 4 MiB of on-chip SRAM).
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
 | `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
+| `sw/gpu-fw/` | Bare-metal RV32I GPU firmware for the in-GPU PicoRV32 control processor (`link.ld`, `start.S`, `main.c`, `gpu_mcu.h`) |
 | `tests/` | 205 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/coalescer/perf models, triangle/cube demos, AI kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
-| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh` |
-| `thirdparty/` | Bazel dependency-discovery shims (Vulkan headers, glslang) and manual gem5 wrappers |
+| `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh`, `build_gpu_fw.sh` |
+| `thirdparty/` | Pinned `picorv32` (ISC) and `gem5` submodules, Bazel dependency-discovery shims (Vulkan headers, glslang) |
 | `build/`, `hw/build/`, `.tools/` | Generated artifacts and the self-contained toolchain cache (git-ignored) |
 
 ## Quick start
@@ -127,6 +133,12 @@ python3 tests/graphics/run_triangle.py --max-cycles 500000
 
 # Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
 tests/soc/run_soc.sh
+
+# GPU firmware processor: build the RV32I firmware and run the MCU bring-up
+# test (boot, heartbeat/mailbox, aperture, MCU-driven CP ring, context switch).
+scripts/build_gpu_fw.sh
+./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
+# or: python3 tests/run_gpu_mcu_sim.py
 
 # Same SoC, but the CPU submits DISPATCH/DRAW through the command ring
 tests/soc/run_soc.sh --ring
@@ -181,6 +193,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 17 CTest entries (3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP, no conformance |
 | AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 RTL unit + GEMM kernel; INT8 MMA is gated out of the Verilator bring-up configs; FP16 MMA is assembler/emulator-only |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
+| GPU firmware processor (`GpuMcu`) | WIP integration: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts, Verilator `--mcu-test`, and a gem5 functional model. Source committed; build/elaborate/simulate pending (see [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md)) |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
 | Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
 | Real-GPU roadmap | Bring-up baseline vs production-grade gap analysis, technique decisions (ISA/µarch/memory/IOMMU/front-end/graphics/tensor/compiler/validation/Vulkan) and phased G0–G8 plan with exit gates — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
@@ -204,6 +217,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
 - [gem5 architecture gate](docs/10-gem5.md)
+- [GPU firmware processor (MCU)](docs/11-gpu-mcu.md)
 
 ## License and contributing
 Aurora is licensed under the **Apache License 2.0**; see `LICENSE`. Vendored
@@ -211,7 +225,9 @@ third-party source keeps its upstream license: `thirdparty/gem5/` is gem5
 under the **BSD 3-Clause license** (see `thirdparty/gem5/LICENSE` and
 `thirdparty/gem5/COPYING`; bundled `ext/` components carry their own
 permissive licenses), and the Aurora overlay in `thirdparty/aurora-gem5/` is
-Apache-2.0.
+Apache-2.0. `thirdparty/picorv32/` is the pinned PicoRV32 core under the
+**ISC license** (see `thirdparty/picorv32/COPYING`); it is a git submodule, not
+vendored source.
 
 Contributions are welcome. Start with `docs/00-vision.md`,
 `docs/01-isa.md`, and `docs/08-build.md`, run the Python tests before and after

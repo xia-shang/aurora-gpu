@@ -1,0 +1,303 @@
+# GPU firmware processor (GPU MCU)
+
+Status: **bring-up integration committed as WIP; not yet built or simulated in
+this tree**. The source, pin, firmware and verification hooks are in place.
+See [§9 Build and verification status](#9-build-and-verification-status) for
+exactly what has and has not been executed.
+
+Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
+"GPU MCU") that runs GPU firmware, owns the GPU context and scheduler state,
+and drives/observes the command processor (CP) ring. This is the same role
+Imagination GPUs give their firmware processors and Arm GPUs give their
+firmware/controller MCUs; it is **not** a host CPU and not a replacement for
+the RV32I `AuroraSoC` bring-up CPU.
+
+## 1. Core choice
+
+| Candidate | License | Language | Why / why not |
+|---|---|---|---|
+| **PicoRV32** (selected) | **ISC** | Verilog-2005 | Small, single-file, permissive, well understood, no SystemVerilog requirement, native `mem_valid`/`mem_ready` bus maps cleanly onto the local SRAM/MMIO/aperture adapter. Upstream repo is archived but the pinned commit is stable. |
+| Ibex | Apache-2.0 | SystemVerilog | Clean RV32IMC core with a proper bus (possibly too large/complex for the bring-up; SystemVerilog adds Verilator/lint constraints). A good production migration target if the firmware grows beyond a control processor. |
+| VexRiscv | MIT | SpinalHDL (Verilog out) | Excellent plugin architecture, but generated Verilog/SpinalHDL integration is a heavier build dependency. |
+| SERV | ISC | Verilog | Smallest, but bit-serial and too slow for a control plane that must service fences/rings; better suited to always-on power domains. |
+
+The selected core is pinned as a git submodule:
+
+```
+thirdparty/picorv32   https://github.com/YosysHQ/picorv32.git
+                      ef203c2b0a3fb793280f5114941416c425c5b461
+```
+
+No core source is vendored; the RTL build adds
+`thirdparty/picorv32/picorv32.v` to the Verilator file list. PicoRV32 keeps
+its ISC license; the Aurora wrapper/sub-system remains Apache-2.0.
+
+## 2. Block diagram
+
+```
+ host BAR0 (0x02c0..0x02ff)                     GPU firmware SRAM (16 KiB)
+        │  boot / RAM load / mailbox / IRQ              ▲
+        ▼                                               │
+ ┌────────────────────────── GpuMcu ────────────────────┴─────────────┐
+ │  PicoRV32 (RV32I) ── mem_valid/ready ── address decoder             │
+ │      │                                   ├─ 0x0000..0x3fff SRAM      │
+ │      │                                   ├─ 0x4000..0x40ff MCU MMIO  │
+ │      │                                   └─ 0x8000_0000+ aperture    │
+ │      │                                                   │           │
+ │  context table / scheduler / preemption hook             │           │
+ │      │                                                   ▼           │
+ │      └── CP shadow (enable/ring base/size/tail/fence/IRQ)     MemArbiter
+ └───────────────┬───────────────────────────────────────────────┬────┘
+                 │ CP config / doorbell / fence                  │ GPU/system
+                 ▼                                               ▼ memory
+          CommandProcessor ── launches ── CUs/raster/ROP     (existing top port)
+```
+
+## 3. Memory map
+
+### 3.1 Host-visible MCU window (Aurora BAR0, 16 registers)
+
+The window lives in the free 0x02c0..0x02ff slot between the global perf block
+(ends at 0x02b0) and the per-CU perf block (starts at 0x0300).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x02c0` | `MCU_CTL` | RW | bit0 enable/boot, bit1 reset, bit2 clear trap, bit3 hand CP ownership to the MCU |
+| `0x02c4` | `MCU_STATUS` | RO | bit0 enabled, bit1 firmware ready, bit2 trap, bit3 command pending, bit4 reply pending, bit5 host IRQ, bit6 MCU IRQ, bit7 CP owner |
+| `0x02c8` | `MCU_HEARTBEAT` | RO | firmware heartbeat |
+| `0x02cc` | `MCU_MBOX_IN` | RW | host -> MCU command argument |
+| `0x02d0` | `MCU_MBOX_IN_CTL` | RW | write bit0=1 to post a command; opcode in `[15:8]`; bit1=1 cancels |
+| `0x02d4` | `MCU_MBOX_OUT` | RO | MCU -> host reply argument |
+| `0x02d8` | `MCU_MBOX_OUT_CTL` | RO | bit0 valid, bit1 error, `[15:8]` status; write bit0=1 to release |
+| `0x02dc` | `MCU_IRQ_STATUS` | RO | bit0 command pending, bit1 reply, bit2 trap |
+| `0x02e0` | `MCU_IRQ_MASK` | RW | bit0 deliver command IRQ to the MCU, bit1 deliver reply IRQ to the host |
+| `0x02e4` | `MCU_RAM_ADDR` | RW | firmware SRAM byte address (word aligned) |
+| `0x02e8` | `MCU_RAM_DATA` | RW | firmware SRAM load data |
+| `0x02ec` | `MCU_RAM_WE` | W1P | write `RAM_DATA` at `RAM_ADDR`, then auto-increment by 4 |
+| `0x02f0` | `MCU_MEM_BASE_LO` | RW | GPU aperture base `[31:0]` |
+| `0x02f4` | `MCU_MEM_BASE_HI` | RW | GPU aperture base `[39:32]` |
+| `0x02f8` | `MCU_CONTEXT` | RO | current context `[15:0]`, completed switches `[31:16]` |
+| `0x02fc` | `MCU_PREEMPT` | W1P/RO | write bit0=1 requests a context switch; read bit0 pending, bit1 acknowledged |
+
+### 3.2 MCU (PicoRV32) address map
+
+| Range | Size | Use |
+|---|---|---|
+| `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x3f00` |
+| `0x0000_4000..0x0000_40ff` | 256 B | MCU control/status + CP shadow (table below) |
+| `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; physical = `MCU_MEM_BASE + (addr & 0x0fff_ffff)` |
+
+The aperture is **not** a separate memory: the MCU memory master joins the
+existing top-level `MemArbiter` next to the CUs and CP, so MCU loads/stores use
+the same UMA path as every other GPU master.
+
+### 3.3 MCU-internal MMIO (firmware view)
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x4000` | `STATUS` | RW | read: fw_ready/pending/trap/preempt/CP-owner; write bit0=1 sets fw_ready |
+| `0x4004` | `HEARTBEAT` | RW | firmware heartbeat |
+| `0x4008` | `MBOX_IN` | RO | host command argument |
+| `0x400c` | `MBOX_IN_CTL` | RO | bit0 valid, `[15:8]` opcode |
+| `0x4010` | `MBOX_IN_ACK` | W1P | clear the command |
+| `0x4014` | `MBOX_OUT` | RW | reply argument |
+| `0x4018` | `MBOX_OUT_SET` | W1P | bit0 valid, bit1 error, `[15:8]` status |
+| `0x401c` | `IRQ_STATUS` | RO | command/reply/trap/preempt bits |
+| `0x4020` | `IRQ_CLEAR` | W1P | clear command/reply IRQ |
+| `0x4024`/`0x4028` | `MEM_BASE_LO/HI` | RW | aperture base |
+| `0x402c` | `GPU_STATUS` | RO | legacy AuroraTop STATUS |
+| `0x4030` | `GPU_LAUNCH` | W1P | optional direct legacy launch (bring-up only; ignored in CP mode) |
+| `0x4034`/`0x4038` | `CONTEXT_ID`/`CONTEXT_SWITCHES` | RW | software context state |
+| `0x403c`/`0x4040` | `PREEMPT`/`PREEMPT_ACK` | RO/W1P | host preemption request / firmware ack |
+| `0x4044` | `CP_ENABLE` | RW | CP enable shadow |
+| `0x4048`/`0x404c` | `CP_RING_BASE`/`CP_RING_BASE_HI` | RW | CP ring base (40-bit) |
+| `0x4050` | `CP_RING_SIZE` | RW | ring size in bytes |
+| `0x4054` | `CP_RING_TAIL` | RW | CP doorbell / producer offset |
+| `0x4058` | `CP_RING_HEAD` | RO | CP consumer offset |
+| `0x405c`/`0x4060` | `CP_FENCE_SEQ_LO/HI` | RW | fence sequence |
+| `0x4064`/`0x4068` | `CP_FENCE_ACK_LO/HI` | RO | completed fence |
+| `0x406c` | `CP_IRQ_STATUS` | RO | CP IRQ status |
+| `0x4070` | `CP_IRQ_MASK` | RW | CP IRQ mask |
+| `0x4074` | `CP_IRQ_CLEAR` | W1P | clear CP IRQ status |
+| `0x4078` | `CP_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable |
+| `0x407c` | `CP_FAULT` | RO | CP fault code |
+| `0x4080` | `CP_CLEAR_FAULT` | W1P | clear CP fault |
+| `0x4084` | `CP_ROP_PASSED` | RO | last ROP pass count |
+| `0x4088` | `CP_OWNER` | RO | MCU currently owns CP config |
+| `0x408c` | `SCHED_STATE` | RW | firmware scratch |
+
+## 4. Firmware ABI (mailbox)
+
+The mailbox is single-outstanding: the host writes `MBOX_IN`, then writes
+`MBOX_IN_CTL = 1 | (opcode << 8)`, and polls `MBOX_OUT_CTL` until bit0 is set.
+The reply is `MBOX_OUT`, with status `[15:8]` and the error bit at bit1. The
+host releases the reply by writing 1 to `MBOX_OUT_CTL`.
+
+| Opcode | Command | Argument | Reply |
+|---|---|---|---|
+| `0x01` | `PING` | arbitrary | argument (echo) |
+| `0x02` | `HEARTBEAT` | 0 | firmware heartbeat |
+| `0x03` | `GPU_STATUS` | 0 | legacy `STATUS` (busy/done/fault) |
+| `0x04` | `MEM_READ` | system byte address | 32-bit word read through the aperture |
+| `0x10` | `CTX_CONFIG` | GPU address of a 7-word descriptor | 0, or error status |
+| `0x11` | `DOORBELL` | new ring tail (16-byte aligned) | programmed tail |
+| `0x12` | `FENCE_WAIT` | fence sequence | completed sequence, or `0xffff_ffff` on timeout |
+| `0x13` | `CP_STATUS` | 0 | CP status `[7:0]`, fault `[15:8]`, head `[31:16]` |
+| `0x14` | `CP_HEAD` | 0 | CP ring head |
+| `0x15` | `PREEMPT` | target context | new context id, or `0xffff_fffe` if the CP never goes idle |
+| `0x16` | `CTX_SWITCH` | target context | new context id |
+
+### 4.1 Context descriptor
+
+`CTX_CONFIG` reads 7 words from GPU/system memory (little-endian, 4 bytes each):
+
+| Word | Field |
+|---|---|
+| 0 | ring base `[31:0]` |
+| 1 | ring size in bytes |
+| 2 | initial tail (doorbell) |
+| 3 | fence sequence `[31:0]` |
+| 4 | context id (`& 3`) |
+| 5 | ring base `[39:32]` |
+| 6 | fence sequence `[63:32]` |
+
+`program_cp()` disables the CP, clears a stale fault, updates ring base/size,
+tail, fence sequence and IRQ mask, then re-enables it. The host must set
+`MCU_CTL.cp_owner` (bit3) before the MCU's CP shadow is used by `AuroraTop`;
+otherwise the host CP registers remain authoritative.
+
+### 4.2 Scheduling / context state
+
+The firmware keeps four context descriptors in its private SRAM
+(`struct gpu_ctx`: base, size, tail, fence sequence, plus current id and switch
+count). `PREEMPT` waits for the CP to become idle (command-boundary
+preemption), saves the live CP shadow into the old context, programs the target
+context, increments `CONTEXT_SWITCHES`, and reports the new context id. The
+host can also request the same operation through `MCU_PREEMPT`; the firmware
+polls that bit in its scheduler loop and acknowledges through
+`PREEMPT_ACK`.
+
+## 5. Boot flow
+
+1. Host holds the MCU in reset (`MCU_CTL = 2`).
+2. Host streams `gpu_fw.bin` through `MCU_RAM_ADDR/DATA/WE` (auto-increment).
+3. Host writes `MCU_CTL = 1`: PicoRV32 leaves reset at `PROGADDR_RESET = 0`.
+4. `start.S` sets `sp = 0x3f00`, zeroes `.bss`, calls `main`.
+5. `main` writes `STATUS.fw_ready = 1`, initialises the heartbeat and enters
+   the scheduler loop.
+6. Host polls `MCU_STATUS.fw_ready`, then uses the mailbox. For ring work it
+   sets `MCU_CTL.cp_owner`, writes a context descriptor in GPU memory, sends
+   `CTX_CONFIG`, then `DOORBELL`, then `FENCE_WAIT`/`CP_HEAD`/`CP_STATUS`.
+
+The firmware image is linked at 0 and must stay below `0x4000`; the linker
+script asserts this.
+
+## 6. What is credible / production-shaped
+
+Implemented in this WIP:
+
+- Real open-source RV32I core executing firmware from private SRAM.
+- Host boot/RAM-download, reset, heartbeat, single-outstanding mailbox with
+  explicit valid/error/status bits.
+- Four-entry GPU context table, context switching, preemption at command
+  boundaries, context/switch counters visible to the host.
+- MCU exclusively owns/reprograms the CP ring (base/size/doorbell/fence/IRQ)
+  with an ownership handover bit; CP status/head/fence-ack/fault/ROP counters
+  feed back to the firmware.
+- MCU memory master on the existing top arbiter with a 256 MiB aperture, and
+  `MEM_READ`/descriptor fetch through it.
+- Firmware command set that a real driver could use: configure a context,
+  ring the doorbell, wait for a fence, inspect the CP, switch/preempt.
+- gem5 functional representation of the MCU window, boot/heartbeat/mailbox,
+  context state and CP status.
+
+## 7. Explicit limitations (bring-up vs production)
+
+- **No instruction cache / no MMU in the MCU.** Firmware executes from local
+  SRAM; external instruction fetch works through the aperture but is slow and
+  untested. No user/kernel isolation, no MPU/PMEM, no ECC on the SRAM.
+- **Preemption is at command boundaries.** The CP is single-outstanding and
+  has no mid-command abort; the firmware waits for `CP_STATUS.busy == 0`.
+  A production GPU needs CP command-abort/drain plus per-context page tables,
+  doorbells in hardware and isolation (IOMMU/SMMU) on the aperture.
+- **One context ring per switch.** Hardware currently has one CP ring; the
+  firmware time-multiplexes contexts by reprogramming it. Multiple hardware
+  rings/queues and doorbell registers are future work.
+- **Mailbox is single-outstanding and polled.** No interrupt handler is
+  installed in the bring-up firmware (PicoRV32 enters `0x10`; the stub parks).
+  `MCU_IRQ_MASK` can enable an IRQ once a real handler is written. No
+  shared-memory multi-slot mailbox yet.
+- **SRAM is a combinational-read `Mem` in Chisel.** Verilator-correct and
+  synthesizable as distributed RAM; production should use a registered-read
+  block RAM (the PicoRV32 ready handshake already supports the extra cycle).
+- **gem5 MCU model does not execute RV32I** and does not perform the aperture
+  DMA read from the mailbox path (it returns an error); it models the
+  firmware-visible control plane and CP status. The RTL firmware is the
+  end-to-end implementation. The gem5 model also does not kick the CP ring on
+  `DOORBELL`; it exposes the tail/head/fence registers.
+- **No power/clock gating, reset sequencer, watchdog or firmware update
+  protocol** yet.
+- **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
+  kernel from firmware; it is ignored while the CP is enabled. Production
+  firmware uses the CP ring.
+
+## 8. Files
+
+| Path | Contents |
+|---|---|
+| `thirdparty/picorv32/` | pinned PicoRV32 submodule (ISC) |
+| `hw/src/main/scala/aurora/PicoRV32.scala` | BlackBox, `McuCpCtrl`, `McuCpStatus` |
+| `hw/src/main/scala/aurora/GpuMcu.scala` | SRAM, decoder, mailbox, CP shadow, aperture adapter |
+| `hw/src/main/scala/aurora/AuroraTop.scala` | MCU integration, arbiter port, CP ownership mux |
+| `hw/src/main/scala/aurora/Host.scala` | host MCU window constants |
+| `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` |
+| `scripts/build_gpu_fw.sh` | RV32I firmware build |
+| `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
+| `tests/run_gpu_mcu_sim.py` | Verilator MCU boot/mailbox/ring test runner |
+| `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
+
+## 9. Build and verification status
+
+At the WIP commit:
+
+| Check | Status |
+|---|---|
+| PicoRV32 submodule pinned (`ef203c2...`) | done |
+| Chisel sources added (BlackBox, `GpuMcu`, top/host integration) | done, **not compiled** in this WIP |
+| RV32I firmware sources + build script | done, **not built** in this WIP |
+| Verilator simulator changes | done, **not built/run** in this WIP |
+| gem5 MCU functional model + smoke firmware | done, **not rebuilt/run** in this WIP |
+| Python static test | done, not yet run |
+| Baseline `sbt hw compile` before the MCU changes | **passed** (28 Scala sources) |
+
+Builds are intentionally paused: the host machine experienced memory-pressure
+freezes, so the remaining work is to build/elaborate and simulate serially with
+memory limits. Expected commands:
+
+```sh
+# toolchain
+source scripts/env.sh
+
+# Chisel compile + elaborate
+scripts/sbt.sh hw compile
+scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
+
+# firmware
+scripts/build_gpu_fw.sh
+
+# Verilator (one job, capped memory)
+scripts/build_sim.sh
+./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
+
+# gem5 (rebuilt with EXTRAS=thirdparty/aurora-gem5/src)
+thirdparty/aurora-gem5/tests/run_arch_gate.sh
+thirdparty/aurora-gem5/tests/run_gem5.sh
+
+# Python
+PYTHONPATH=sw python3 -m unittest discover -s tests
+```
+
+The first build pass is expected to surface elaboration issues (BlackBox
+parameter/port naming, Chisel width checks, Verilator pin warnings) and to
+validate the new sim/gem5 tests; this document will be updated with exact
+results.
