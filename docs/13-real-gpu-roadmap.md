@@ -55,11 +55,11 @@ names the shortcut, the production technique, and the tradeoff.
 | Execution model | One 32-lane warp per instruction, warp-uniform control flow only; `BRA.P` on divergence is a fault | Warp/SIMT execution with explicit divergence and reconvergence (`BSSY`/`BSYNC`/`PBREAK`, mask stack), plus subgroup/warp ops | Without divergence, any real shader with a data-dependent `if` or `while` is rejected. A mask stack is cheaper than per-thread PCs but constrains unstructured control flow |
 | Uniform datapath | 16 uniform registers, `*_uni` operand bit; mostly a scalar side-channel | Separate uniform/scalar datapath (AMD SALU, NVIDIA uniform registers) with its own issue and register file, so address/loop/descriptor arithmetic does not consume vector RF bandwidth | A uniform side-channel that shares vector issue slots gives back much of the benefit; a real scalar unit is extra area and another scheduler client |
 | Predication | 8 predicates/lane, per-instruction predicate enable/invert | Same idea, but with predicate definition/use tracking and predicate register allocation by the compiler | 8 predicates is adequate for shaders; the missing piece is compiler support and divergence correctness, not more predicate bits |
-| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 assembler/emulator only; BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
+| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 in the LLM host path and FP16 MMA only in the assembler/emulator; BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
 | Integer/tensor | INT8 `MMA.M16N8K16` in RTL (gated out of bring-up configs); FP16 MMA emulator-only; no packed INT8 destination; no FP8/INT4/TF32 | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
 | Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only and no I-fetch translation blocks large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
 | Memory model | `MEMBAR` is a no-op; atomics 32-bit and best-effort across the SoC bridge; no acquire/release semantics | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A no-op fence is a correctness bug in any multi-warp program. A real model needs protocol support in L1/L2 and a litmus suite; it cannot be bolted on by the compiler alone |
-| ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for scalar/control, ELF/ABI and debug; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
+| ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for ELF/ABI, debug and tooling; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
 
 ### 2.2 Microarchitecture
 
@@ -80,7 +80,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
 | Memory system | Two 512-bit masters to a flat 256 MiB Verilator array; 4 MiB SRAM SoC; no L2 in top | Sliced L2 + memory controller + DRAM scheduling (FR-FCFS), ECC, refresh, QoS, address hashing; UMA over the SoC interconnect | A flat array with a fixed latency cannot answer bandwidth or contention questions. A real controller is a block with its own verification and calibration |
-| Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (ACE-Lite/CHI-class or the RISC-V coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
+| Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
 | MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` only; no ASIDs, no privilege checks, no A/D updates, no remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, I-fetch translation, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
 | Atomics | 32-bit, best-effort SoC RMW; `MEMBAR` no-op | Device-scope SC atomics (32/64-bit, min/max/bitwise/CAS), red/atom in L2, memory-scope fences, forward-progress guarantees | A best-effort RMW silently loses updates. L2 atomics need serialisation per line and interaction with the coherence protocol |
 | Compression | None | Framebuffer/color/depth compression (AFBC/DCC-class), zero/constant lossless compression in L2; no lossy general compression in v2 | Compression saves UMA bandwidth but adds metadata, clears, and format-specific correctness cases |
@@ -152,11 +152,11 @@ implementation details; changing one requires the gem5 gate and a docs update.
 - warp-level MMA encodings (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8,
   `m16n8k8` TF32) and async-copy/TMA-class bulk operations.
 
-The ISA stays **RISC-V-adjacent**, not RISC-V: scalar/control conventions,
-ELF/ABI, debug and the firmware environment follow RISC-V where that buys
-tooling, while the warp execution and vector register model remain GPU-specific.
-AISA v1 remains the bring-up encoding and is kept decodable during the
-transition.
+The ISA stays **RISC-V-adjacent**, not RISC-V: ELF/ABI, debug and the firmware
+environment follow RISC-V where that buys tooling, while the instruction
+encoding, warp execution and vector register model remain AISA/GPU-specific.
+There is no RVV encoding and no `vsetvl` model. AISA v1 remains the bring-up
+encoding and is kept decodable during the transition.
 
 **Rejected.** (a) A wholesale switch to RVV: `vsetvl`/vector-length-agnostic
 code, per-element register layout and CPU exception semantics do not map to a
@@ -262,7 +262,8 @@ acquire/release invalidate protocol.
 ### D6 — Coherence and IOMMU: I/O-coherent L2, non-coherent L1, RISC-V IOMMU
 
 **Decision.** The GPU L2 is I/O-coherent with the CPU's last-level cache over
-the SoC fabric (ACE-Lite/CHI-class or the RISC-V coherent fabric). GPU L1s are
+the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent
+fabric). GPU L1s are
 **not** coherent: global stores are write-through, and acquire/release
 operations plus kernel/submission boundaries perform the required
 invalidate/flush. Page-table walks are coherent. On the SoC side, use the
@@ -417,15 +418,18 @@ UVM; record the argument.
 
 ### D14 — Software: Vulkan 1.3 core subset + standard extensions, CTS subset
 
-**Decision.** Target a documented Vulkan 1.3 core subset plus standard
-extensions: `VK_KHR_cooperative_matrix`, `VK_KHR_shader_float16_int8`,
-`VK_KHR_16bit_storage`, `VK_KHR_8bit_storage`,
-`VK_KHR_shader_integer_dot_product`, `VK_KHR_buffer_device_address`,
-`VK_KHR_synchronization2`, `VK_KHR_dynamic_rendering`, `VK_EXT_descriptor_indexing`,
-`VK_KHR_maintenance4`, `VK_KHR_copy_commands2`, `VK_KHR_timeline_semaphore`.
-Run a tracked dEQP-VK CTS subset; validation-layer errors are failures. No
-invented extensions and no custom capability bits. LLM kernels use the same
-standard extension set.
+**Decision.** Target a documented **Vulkan 1.3 core subset**, including the
+1.3 core promotions it relies on (synchronization2, dynamic rendering,
+maintenance4, copy-commands2, shader integer dot product) and the 1.2
+promotions (timeline semaphores, descriptor indexing, buffer device address),
+plus the standard extensions that are not core: `VK_KHR_cooperative_matrix`,
+and the `VK_KHR_shader_float16_int8` / `VK_KHR_16bit_storage` /
+`VK_KHR_8bit_storage` set the LLM path already uses (integer dot product is
+core in 1.3). Add `VK_EXT_subgroup_size_control` only if variable subgroup
+size is implemented; the target subgroup size is 32 to match a warp. Run a tracked
+dEQP-VK CTS subset; validation-layer errors are failures. No invented
+extensions and no custom capability bits. LLM kernels use the same standard
+extension set.
 
 **Rejected.** (a) A custom "Aurora" extension set: unportable and a toy
 signal. (b) Full CTS as a v2 gate: too large; a tracked subset is honest and
@@ -838,8 +842,8 @@ Open decisions to settle before/at G1:
 2. The uniform datapath split: a separate scalar issue port vs shared issue.
 3. L1 write policy after G4: stay write-through or move to write-back with
    acquire/release invalidate.
-4. The GPU/CPU coherence fabric: ACE-Lite/CHI-class vs the RISC-V coherent
-   fabric available on the target SoC.
+4. The GPU/CPU coherence fabric: an ACE-Lite/CHI-class AMBA fabric vs the
+   native coherent fabric available on the target SoC.
 5. Whether the GSP is RV32 or RV64, and whether it shares the application
    CPU's firmware image/toolchain.
 6. Preemption granularity required by the target workloads (boundary vs
@@ -871,13 +875,26 @@ Internal: [ISA](01-isa.md), [architecture](02-architecture.md),
 [MMU integration](mmu-integration.md), [CP ABI](cp-abi.md).
 
 External specifications and public architecture descriptions used for the
-technique comparisons: the Vulkan 1.3 specification and the Vulkan memory
-model; SPIR-V and SPIRV-LLVM-Translator; LLVM's code generation and machine
-code layers; the RISC-V IOMMU specification; gem5's memory system and
-SimObject APIs; NVIDIA's public Volta/Ampere/Hopper architecture descriptions
-(independent thread scheduling, convergence barriers, TMA/`mbarrier`,
-sectored caches); AMD's public GCN/RDNA descriptions (scalar unit, wave32/
-wave64, GTO scheduling); Intel's public Xe/EU descriptions (SIMD8/16/32,
-sub-partition scheduling); and public descriptions of tile-based deferred
-rendering for the TBDR comparison. Vendor performance marketing is
-deliberately not used as evidence.
+technique comparisons:
+
+- [Vulkan 1.3 specification](https://docs.vulkan.org/spec/latest/) and the
+  Vulkan memory model; the promoted-extension list in the
+  [Vulkan 1.3 version appendix](https://docs.vulkan.org/spec/latest/appendices/versions.html#versions-1.3).
+- [SPIR-V specification](https://registry.khronos.org/SPIR-V/specs/unified1/SPIRV.html),
+  [SPIRV-LLVM-Translator](https://github.com/KhronosGroup/SPIRV-LLVM-Translator)
+  and [LLVM's code-generation documentation](https://llvm.org/docs/CodeGenerator.html).
+- The [RISC-V IOMMU specification](https://github.com/riscv-non-isa/riscv-iommu).
+- [gem5 documentation](https://www.gem5.org/documentation/) (memory system,
+  SimObject and timing APIs).
+- [VK-GL-CTS / dEQP-VK](https://github.com/KhronosGroup/VK-GL-CTS) for the
+  conformance subset, and the
+  [`VK_KHR_cooperative_matrix` reference page](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html).
+- NVIDIA's public Volta/Ampere/Hopper architecture descriptions
+  (independent thread scheduling, convergence barriers, TMA/`mbarrier`,
+  sectored caches); AMD's public GCN/RDNA descriptions (scalar unit,
+  wave32/wave64, GTO scheduling); Intel's public Xe/EU descriptions
+  (SIMD8/16/32, sub-partition scheduling); and public descriptions of
+  tile-based deferred rendering for the TBDR comparison.
+
+Vendor performance marketing is deliberately not used as evidence. Numbers in
+this document are design targets or gate thresholds, not measurements.
