@@ -3,7 +3,8 @@
 A from-scratch, loader-visible Vulkan ICD for Aurora that lowers a defined
 SPIR-V compute and graphics subset to AISA v1 and executes it on the host
 reference backend.  The graphics path adds a software rasterizer for the
-fixed-function stages.
+fixed-function stages, a depth-testing ROP and a small set of GLSL demos
+(`triangle`, `cube`).
 
 ```
 Vulkan app
@@ -19,7 +20,8 @@ AISA RefBackend            ← host interpreter for the emitted subset (default)
 AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
 ```
 
-**Status: a real, working compute subset plus a headless graphics subset —
+**Status: a real, working compute subset plus a headless graphics subset with
+depth testing (the `cube` demo renders a 3D cube through the loader) —
 not a conformant Vulkan driver.**  The demos and tests run through
 `/usr/bin`'s Vulkan loader with
 `VK_ICD_FILENAMES`.  On top of the original compute subset it now provides
@@ -46,12 +48,12 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | LLM shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
-| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM`, color-attachment/transfer-src/transfer-dst usage, memory binding, views, `vkCmdClearColorImage`, validated no-op layout transitions |
-| Render passes | one color attachment (clear/load, store/dont-care, single subpass), framebuffers, begin/end, clear at pass start |
-| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, replace-blend color write mask |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation) |
+| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour and `VK_FORMAT_D32_SFLOAT` depth images, memory binding, views, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions |
+| Render passes | one colour attachment plus an optional D32 depth attachment (clear/load, store/dont-care, single subpass), framebuffers with colour+depth views, begin/end, clear at pass start |
+| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write with `LESS` and the other 7 compare ops, replace-blend color write mask, push constants |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth), host depth-test/write ROP |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
-| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `triangle` (256×256 RGBA8, per-vertex colors, PNG output) and `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) compiled from GLSL with `glslangValidator -V`, executed through the loader |
+| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM) and `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) compiled from GLSL with `glslangValidator -V`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines on `build/obj_dir/aurora_sim` (compute only; see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
 
 ## Build (no root required)
@@ -96,25 +98,26 @@ works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (16 tests):
+Expected (17 tests):
 
 ```
- 1/16 Test #1: aisa_encoding .................... Passed
- 2/16 Test #2: spirv_compiler ................... Passed
- 3/16 Test #3: spirv2aisa_cli ................... Passed
- 4/16 Test #4: spirv2aisa_rejects_unsupported ... Passed
- 5/16 Test #5: icd_lifetime ..................... Passed
- 6/16 Test #6: llm_extensions ................... Passed
- 7/16 Test #7: loader_enumeration ............... Passed
- 8/16 Test #8: graphics_pipeline ................ Passed
- 9/16 Test #9: demo_vecadd ...................... Passed
-10/16 Test #10: demo_saxpy ...................... Passed
-11/16 Test #11: demo_llm ........................ Passed
-12/16 Test #12: demo_triangle ................... Passed
-13/16 Test #13: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
-14/16 Test #14: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
-15/16 Test #15: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
-16/16 Test #16: api_trace ....................... Passed
+ 1/17 Test #1: aisa_encoding .................... Passed
+ 2/17 Test #2: spirv_compiler ................... Passed
+ 3/17 Test #3: spirv2aisa_cli ................... Passed
+ 4/17 Test #4: spirv2aisa_rejects_unsupported ... Passed
+ 5/17 Test #5: icd_lifetime ..................... Passed
+ 6/17 Test #6: llm_extensions ................... Passed
+ 7/17 Test #7: loader_enumeration ............... Passed
+ 8/17 Test #8: graphics_pipeline ................ Passed
+ 9/17 Test #9: demo_vecadd ...................... Passed
+10/17 Test #10: demo_saxpy ...................... Passed
+11/17 Test #11: demo_llm ........................ Passed
+12/17 Test #12: demo_triangle ................... Passed
+13/17 Test #13: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
+14/17 Test #14: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
+15/17 Test #15: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
+16/17 Test #16: api_trace ....................... Passed
+17/17 Test #17: demo_cube ....................... Passed
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -145,6 +148,14 @@ Expected (16 tests):
 - `demo_triangle` — runs `aurora_vk_triangle` through the loader; it draws a
   256×256 per-vertex-colored triangle, checks coverage/vertex colors and writes
   `build/vulkan/triangle.png`.
+- `demo_cube` — runs `aurora_vk_cube` through the loader; it renders a 512×512
+  3D cube with a D32 depth attachment and `depthCompareOp = LESS`, draws the
+  hidden faces *after* the visible ones, verifies the image against a CPU
+  reference rasterizer, checks the depth buffer (clear value, interpolated
+  depth) and writes `build/vulkan/cube.png` / `cube.ppm`.  `tests/test_cube.py`
+  re-parses the PNG (signature/IHDR/IDAT/CRC), checks the 512×512 RGBA8
+  dimensions, coverage and that only the three camera-facing face colours
+  appear (a hidden-face colour anywhere fails the test).
 - `demo_llm` — runs `aurora_vk_llm` through the loader with all eight LLM
   extensions enabled.  It computes a 1024×128 INT8 GEMV (decode M=1) and an
   FP16 GEMV, verifies both against CPU references, uses `vkQueueSubmit2` with a
@@ -176,6 +187,9 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_triangle build/vulkan/triangle.png
+
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_cube build/vulkan/cube.png build/vulkan/cube.ppm
 ```
 
 or `sw/vulkan/run.sh` (builds if needed, runs both).  Demo output:
@@ -200,6 +214,26 @@ vertex 1 (215,36): 12,230,14,255 -> green
 vertex 2 (128,210): 12,13,230,255 -> blue
 wrote build/vulkan/triangle.png
 triangle: PASS
+```
+
+The cube demo renders a depth-tested 512×512 cube (three camera-facing faces
+in red/green/blue, three hidden faces in cyan/magenta/yellow):
+
+```
+physical device: Aurora GPU (AISA RefBackend)
+apiVersion: 1.3.0
+cube: 512x512, 36 vertices / 12 triangles, depth VK_FORMAT_D32_SFLOAT
+cube: camera-facing faces: +X +Y +Z (drawn first; hidden faces drawn last so depth testing is observable)
+cube: coverage gpu=106414 cpu=106414 (40.6% of 262144 pixels), background 155730
+cube: reference mismatches 0 / 106414 covered (0.000%)
+cube: hidden-face colour pixels: 0
+cube: face +X sample (363,292) = 255,38,38 (want 255,38,38) ok
+cube: face +Y sample (256,134) = 38,230,51 (want 38,230,51) ok
+cube: face +Z sample (167,303) = 51,77,255 (want 51,77,255) ok
+cube: depth buffer 512x512, centre z=0.804451, corner z=1.000000, written=106414, sampled=2171 mismatches=0
+wrote build/vulkan/cube.png (512x512 PNG)
+wrote build/vulkan/cube.ppm (P6 PPM)
+cube: PASS
 ```
 
 The LLM demo enables the eight advertised LLM extensions and runs a
@@ -404,15 +438,53 @@ fragment output record vec4 colour at 0
 | Vertex outputs | `gl_Position` (vec4), `Location`-decorated float vectors 1–4, locations 0–15 | clip/cull distance, point size, multiple position outputs |
 | Fragment inputs | `Location`-decorated float vectors 1–4 (perspective-correct interpolation), locations 0–15 | integer/flat varyings, other builtins |
 | Fragment outputs | one `vec4` at location 0 | multiple outputs, non-vec4 outputs |
-| Storage | `Input`, `Output`, `Private`, `Function` | descriptors, push constants, shared memory, images/samplers |
+| Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function` | descriptor sets, shared memory, images/samplers |
 
 The ICD launches each stage as a 1-D block of 64 invocations.  The software
 rasterizer performs near-plane clipping (other clip planes are handled by the
 scissor/bounding-box clamp), perspective divide, viewport transform, backface
-culling, edge-function coverage and perspective-correct varying interpolation.
-There is no depth buffer, blending, multisample or top-left rule: triangles use
-replace semantics, so shared edges may be shaded twice (identical writes for
-the single supported color attachment).
+culling, edge-function coverage, perspective-correct varying interpolation and
+perspective-correct depth interpolation.  There is no blending, multisample or
+top-left rule: triangles use replace semantics, so shared edges may be
+generated twice; with a depth attachment the strict compare rejects the
+duplicate write, and without one the duplicate write is identical for the
+single supported colour attachment.
+
+### Depth attachment (`VK_FORMAT_D32_SFLOAT`)
+
+The graphics path supports one optional depth attachment:
+
+- a linear 2D `VK_FORMAT_D32_SFLOAT` image (usage
+  `DEPTH_STENCIL_ATTACHMENT_BIT`, aspect `DEPTH_BIT`), bound to framebuffer
+  attachment index 1 with
+  `VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL`;
+- render-pass attachment 1 with `loadOp` `CLEAR` (clear value is
+  `pClearValues[1].depthStencil.depth`), `LOAD` or `DONT_CARE`, and `storeOp`
+  `STORE`/`DONT_CARE`;
+- `VkPipelineDepthStencilStateCreateInfo` with `depthTestEnable`,
+  `depthWriteEnable` and any of the eight `VkCompareOp` values (the demo uses
+  `LESS`).  `depthBoundsTestEnable` and `stencilTestEnable` are rejected with
+  `VK_ERROR_FEATURE_NOT_PRESENT`; D16/D24S8/D32FS8 formats are rejected with
+  `VK_ERROR_FORMAT_NOT_SUPPORTED`;
+- `vkCmdClearDepthStencilImage` (depth aspect only) in addition to the
+  render-pass clear.
+
+Depth convention: the vertex shader writes Vulkan clip-space z (visible range
+`0 <= z <= w`).  The rasterizer divides by `w` (`z_ndc = z_clip / w`, in
+`[0, 1]`), interpolates `z_ndc` linearly in screen space (valid for a
+perspective projection) and maps it through the viewport depth range:
+`z_f = minDepth + (maxDepth - minDepth) * z_ndc`.  The ROP compares `z_f`
+against the stored D32 value and writes it when the compare passes and
+`depthWriteEnable` is set.
+
+Limitations: single sample, no MSAA; no far-plane clipping, so a fragment
+whose `z_f` falls outside `[0, 1]` is rejected when a depth attachment exists
+(rather than clipped); no depth bias/clamp/bounds; no stencil; early-Z is not
+performed (the fragment shader runs before the depth test); depth images have
+no transfer usage (read the attachment through mapped memory instead); image
+layouts including the depth layouts remain validated no-ops over the same
+linear host memory.  Graphics push constants must be covered by a range that
+starts at offset 0.
 
 ## RefBackend
 
@@ -484,13 +556,15 @@ viewport/scissor, triangle list), `vkCmdClearColorImage`,
 `vkCmdCopyBufferToImage` and validated no-op image layout transitions.
 
 Deliberately unsupported (returns an error + log): samplers, buffer views,
-optimal/mutable/cube/multisample images, formats other than R8G8B8A8_UNORM,
-multiple render-pass attachments/subpasses, depth/stencil, blending, dynamic
-state, instancing, indexed draws, geometry/tessellation stages, image sampling,
-storage images, `vkCmdDispatchIndirect`, sparse binding, specialization
-constants, descriptor arrays, dynamic descriptor offsets, uniform/storage texel
-buffers, query pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/
-`vkCmdWaitEvents2`, and queue-family ownership transfers.  The three
+optimal/mutable/cube/multisample images, image formats other than
+R8G8B8A8_UNORM and D32_SFLOAT, more than one colour attachment or more than
+one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
+bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
+geometry/tessellation stages, image sampling, storage images,
+`vkCmdDispatchIndirect`, sparse binding, specialization constants, descriptor
+arrays, dynamic descriptor offsets, uniform/storage texel buffers, query
+pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`,
+and queue-family ownership transfers.  The three
 LLM extensions that are *not* advertised (`VK_KHR_cooperative_matrix`,
 `VK_EXT_descriptor_indexing`, `VK_KHR_buffer_device_address`) fail extension
 enablement with `VK_ERROR_EXTENSION_NOT_PRESENT`; their feature queries report
@@ -511,10 +585,10 @@ Other gaps:
   it) with a 10 s safety cap.
 - No performance work: every dispatch is interpreted workgroup by workgroup.
   The API/GPU trace measures this honestly; nothing is cached or reordered.
-- Graphics has no depth buffer, blending, multisampling, top-left fill rule,
-  instancing or indexed draws; every draw synchronously runs vertex fetch,
-  a RefBackend vertex stage, the host rasterizer, a RefBackend fragment stage
-  and a host ROP.
+- Graphics has one depth attachment (`D32_SFLOAT`) but no blending,
+  multisampling, top-left fill rule, instancing or indexed draws; every draw
+  synchronously runs vertex fetch, a RefBackend vertex stage, the host
+  rasterizer, a RefBackend fragment stage and a host depth+colour ROP.
 - Image layout transitions are validated and tracked but are no-ops: all
   supported layouts address the same linear host-visible memory.
 - The ICD links with `-Wl,-Bsymbolic` so its internal `vk*` table references
@@ -535,6 +609,7 @@ Other gaps:
 | `tools/perf/aurora_api_trace.py` | trace summariser and self-contained HTML report |
 | `demos/*.comp`, `demos/host.c` | GLSL compute kernels and C host demo |
 | `demos/triangle/` | triangle vertex/fragment GLSL and C host demo + PNG writer |
+| `demos/cube/` | depth-tested 3D cube GLSL + C host demo, CPU reference rasterizer, PNG/PPM writer |
 | `demos/llm/` | INT8 and FP16 GEMV shaders, CPU-referenced LLM demo with latency report |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
 | `tests/` | C++ tests (including `test_graphics.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory and LLM-feature kernels, `test_api_trace.py`, negative-case script, `run_sim.sh` RTL driver |

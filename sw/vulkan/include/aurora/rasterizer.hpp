@@ -5,13 +5,15 @@
 //
 //   primitive assembly -> near-plane clip -> perspective divide ->
 //   viewport transform -> backface cull -> edge-function coverage ->
-//   perspective-correct varying interpolation
+//   perspective-correct varying interpolation + depth interpolation
 //
 // The result is a list of fragment records consumed by a vertex/fragment
-// shader kernel executed on RefBackend.  No depth buffer, blending, multisample
-// or top-left rule: triangles are filled with replace semantics and shared
-// edges may be covered twice (identical writes for the supported single
-// colour attachment).
+// shader kernel executed on RefBackend.  The rasterizer itself has no depth
+// buffer: it computes the per-fragment depth (NDC z after the viewport depth
+// transform) and the ICD's ROP performs the depth test/write against the
+// depth attachment.  No blending, multisample or top-left rule: triangles are
+// filled with replace semantics and shared edges may be covered twice (the
+// depth test resolves the duplicate write deterministically).
 #pragma once
 
 #include <cstdint>
@@ -71,7 +73,8 @@ struct RasterStats {
 // each, appended):
 //   bytes 0..3   u32 x (framebuffer column)
 //   bytes 4..7   u32 y (framebuffer row)
-//   bytes 8..15  zero padding
+//   bytes 8..11  f32 depth (viewport-transformed NDC z, Vulkan [0,1] range)
+//   bytes 12..15 zero padding
 //   varying[i]   interpolated vec4 (4 floats, host byte order) at
 //                `varying_offsets[i]`, which must be >= 16 and 16-aligned,
 //                with varying_offsets[i] + 16 <= fragment_stride.

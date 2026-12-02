@@ -19,6 +19,7 @@ struct ClipVertex {
 struct ScreenVertex {
     double x = 0.0;
     double y = 0.0;
+    double z = 0.0;  // NDC z in the Vulkan [0, 1] convention
     double w = 1.0;
     std::vector<double> vary;
 };
@@ -152,6 +153,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 sv[i].y = static_cast<double>(config.viewport.y) +
                           (ndc_y * 0.5 + 0.5) *
                               static_cast<double>(config.viewport.height);
+                sv[i].z = tri[i]->clip[2] * invw;
                 sv[i].w = tri[i]->clip[3];
                 sv[i].vary = tri[i]->vary;
             }
@@ -216,6 +218,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     const uint32_t uy = static_cast<uint32_t>(py);
                     std::memcpy(rec + 0, &ux, 4);
                     std::memcpy(rec + 4, &uy, 4);
+                    // NDC z is affine in screen space for a perspective
+                    // projection, so it is interpolated with the same
+                    // screen-space barycentrics (l0 + l1 + l2 == 1) and then
+                    // mapped through the viewport depth range:
+                    //   z_f = minDepth + (maxDepth - minDepth) * z_ndc
+                    // This is the documented Vulkan [0, 1] depth convention.
+                    const double ndc_z = l0 * sv[0].z + l1 * sv[1].z +
+                                         l2 * sv[2].z;
+                    const float depth = static_cast<float>(
+                        static_cast<double>(config.viewport.min_depth) +
+                        (static_cast<double>(config.viewport.max_depth) -
+                         static_cast<double>(config.viewport.min_depth)) *
+                            ndc_z);
+                    std::memcpy(rec + 8, &depth, 4);
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         for (uint32_t c = 0; c < 4; ++c) {
                             const double a = l0 * invw0 * sv[0].vary[4 * v + c];

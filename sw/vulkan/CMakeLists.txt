@@ -154,6 +154,23 @@ foreach(shader IN LISTS DEMO_SHADERS)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- cube demo shaders ----------------------------------------------------
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/cube.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/cube/cube.${ext}"
+            -o "${DEMO_SPV_DIR}/cube.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/demos/cube/cube.${ext}"
+    COMMENT "glslangValidator cube.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_cube_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/cube.${ext}.spv")
+endforeach()
+
 # Additional compiler/back-end test kernels (not part of the demo).
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/shared_rotate.spv"
@@ -195,6 +212,23 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
 endforeach()
 
+# ----- depth-test shaders (graphics_pipeline test) --------------------------
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/depth_tri.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/depth_tri.${ext}"
+            -o "${DEMO_SPV_DIR}/depth_tri.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/depth_tri.${ext}"
+    COMMENT "glslangValidator depth_tri.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_depth_tri_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
+endforeach()
+
 # ----- LLM GEMV shaders -----------------------------------------------------
 foreach(shader gemv_int8 gemv_fp16)
   add_custom_command(
@@ -223,6 +257,14 @@ target_compile_definitions(aurora_vk_triangle PRIVATE
   AURORA_SHADER_DIR="${DEMO_SPV_DIR}")
 add_dependencies(aurora_vk_triangle shader_triangle_vert
   shader_triangle_frag)
+
+add_executable(aurora_vk_cube demos/cube/cube.c)
+target_include_directories(aurora_vk_cube PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_cube PRIVATE "${VULKAN_LOADER_LIBRARY}" m)
+target_compile_definitions(aurora_vk_cube PRIVATE
+  AURORA_SHADER_DIR="${DEMO_SPV_DIR}"
+  AURORA_CUBE_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+add_dependencies(aurora_vk_cube shader_cube_vert shader_cube_frag)
 
 add_executable(aurora_vk_llm demos/llm/llm_demo.cpp)
 target_include_directories(aurora_vk_llm PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -292,7 +334,8 @@ target_include_directories(test_graphics PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_graphics PRIVATE vulkan_aurora)
 target_compile_definitions(test_graphics PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag)
+add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
+  shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 add_test(NAME demo_vecadd COMMAND aurora_vk_demo "${DEMO_SPV_DIR}/vecadd.spv")
@@ -368,4 +411,15 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(api_trace PROPERTIES
     ENVIRONMENT "VK_LOADER_DEBUG=error")
   add_dependencies(aurora_vk_demo shader_vecadd)
+
+  # Runs the depth-tested cube demo through the loader and validates the PNG
+  # it writes (dimensions, coverage, visible/hidden face colours).
+  add_test(NAME demo_cube
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_cube.py"
+            "$<TARGET_FILE:aurora_vk_cube>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(demo_cube PROPERTIES
+    ENVIRONMENT "VK_LOADER_DEBUG=error")
 endif()

@@ -3055,11 +3055,24 @@ bool Compiler::prepare_graphics_stage() {
             continue;
         }
         if (graphics_ && var.storage != StoragePrivate &&
-            var.storage != StorageFunction) {
+            var.storage != StorageFunction &&
+            var.storage != StoragePushConstant) {
             return fail("graphics shaders cannot use storage class " +
                         std::to_string(var.storage) +
-                        "; only Input, Output and Private/Function variables "
-                        "are supported");
+                        "; only Input, Output, PushConstant and "
+                        "Private/Function variables are supported");
+        }
+        if (var.storage == StoragePushConstant) {
+            // Record the highest push-constant byte the stage can touch so
+            // vkCreateGraphicsPipelines can reject a shader whose block is
+            // not covered by the VkPipelineLayout (a real Vulkan error).
+            const Type* pointee = type_of(vt->elem);
+            const uint32_t bytes =
+                pointee ? type_size_bytes(vt->elem) : 0;
+            if (bytes == 0)
+                return fail("graphics push constant block has an unsized type");
+            result_.graphics.push_constant_bytes =
+                std::max(result_.graphics.push_constant_bytes, bytes);
         }
     }
     if (stage_ == 0) {

@@ -215,6 +215,14 @@ struct VkRenderPass_T {
     VkAttachmentStoreOp store_op = VK_ATTACHMENT_STORE_OP_STORE;
     VkImageLayout initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageLayout final_layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    // Optional depth attachment (VK_FORMAT_D32_SFLOAT) at attachment index 1.
+    bool has_depth = false;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    VkImageLayout depth_initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VkImageLayout depth_final_layout =
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 };
 
 struct VkFramebuffer_T {
@@ -222,6 +230,7 @@ struct VkFramebuffer_T {
     VkDevice_T* device = nullptr;
     VkRenderPass_T* render_pass = nullptr;
     VkImageView_T* color_view = nullptr;
+    VkImageView_T* depth_view = nullptr;
     uint32_t width = 0;
     uint32_t height = 0;
 };
@@ -290,6 +299,9 @@ struct GraphicsPipelineState {
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkColorComponentFlags color_write_mask = 0xF;
+    bool depth_test_enable = false;
+    bool depth_write_enable = false;
+    VkCompareOp depth_compare_op = VK_COMPARE_OP_ALWAYS;
 };
 
 struct VkPipeline_T {
@@ -333,6 +345,7 @@ struct Cmd {
         UpdateBuffer,
         Barrier,
         ClearColorImage,
+        ClearDepthStencilImage,
         CopyImageToBuffer,
         CopyBufferToImage,
         BeginRenderPass,
@@ -367,6 +380,7 @@ struct Cmd {
     VkRenderPass_T* render_pass = nullptr;
     VkFramebuffer_T* framebuffer = nullptr;
     VkClearValue clear_value{};
+    VkClearValue depth_clear{};  // clear value for the depth attachment
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     uint32_t vertex_count = 0;
     uint32_t first_vertex = 0;
@@ -385,6 +399,7 @@ struct VkCommandBuffer_T {
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
     VkClearValue active_clear{};
+    VkClearValue active_depth_clear{};
     std::vector<Cmd> cmds;
 };
 
@@ -519,7 +534,8 @@ VkPhysicalDevice_T* physical_device() {
         l.maxFramebufferHeight = 4096;
         l.maxFramebufferLayers = 1;
         l.framebufferColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
-        l.framebufferDepthSampleCounts = 0;
+        // A single-sample D32 depth attachment is supported.
+        l.framebufferDepthSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.framebufferStencilSampleCounts = 0;
         l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxColorAttachments = 1;
@@ -590,13 +606,23 @@ VkResult unsupported(const char* what) {
 // Graphics subset format / layout helpers
 // ---------------------------------------------------------------------------
 
-bool is_supported_image_format(VkFormat format) {
+bool is_color_image_format(VkFormat format) {
     // v1 stores colour attachments as 8-bit RGBA UNORM.  sRGB, BGRA and
     // non-8-bit formats are rejected rather than silently reinterpreted.
     return format == VK_FORMAT_R8G8B8A8_UNORM;
 }
 
-bool is_supported_image_layout(VkImageLayout layout) {
+bool is_depth_image_format(VkFormat format) {
+    // One depth format only: 32-bit float.  D16/D24S8/D32FS8 and stencil
+    // formats are rejected loudly rather than silently reinterpreted.
+    return format == VK_FORMAT_D32_SFLOAT;
+}
+
+bool is_supported_image_format(VkFormat format) {
+    return is_color_image_format(format) || is_depth_image_format(format);
+}
+
+bool is_supported_color_layout(VkImageLayout layout) {
     switch (layout) {
         case VK_IMAGE_LAYOUT_UNDEFINED:
         case VK_IMAGE_LAYOUT_GENERAL:
@@ -609,10 +635,36 @@ bool is_supported_image_layout(VkImageLayout layout) {
     }
 }
 
-bool is_supported_image_usage(VkImageUsageFlags usage) {
+bool is_supported_depth_layout(VkImageLayout layout) {
+    switch (layout) {
+        case VK_IMAGE_LAYOUT_UNDEFINED:
+        case VK_IMAGE_LAYOUT_GENERAL:
+        case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_supported_image_layout(VkImageLayout layout) {
+    return is_supported_color_layout(layout) ||
+           is_supported_depth_layout(layout);
+}
+
+bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
+    if (usage == 0) return false;
+    if (is_depth_image_format(format)) {
+        // Depth images are depth attachments only: there is no DEPTH-aspect
+        // image copy/blit path, so transfer usage is rejected instead of
+        // being accepted and handled incorrectly.
+        const VkImageUsageFlags allowed =
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
+        return (usage & ~allowed) == 0;
+    }
     const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    if (!is_color_image_format(format)) return false;
     return usage != 0 && (usage & ~allowed) == 0;
 }
 
@@ -975,6 +1027,9 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t,
 VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*,
     uint32_t, const VkImageSubresourceRange*);
+VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
+    VkCommandBuffer, VkImage, VkImageLayout, const VkClearDepthStencilValue*,
+    uint32_t, const VkImageSubresourceRange*);
 VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
     VkCommandBuffer, VkImage, VkImageLayout, VkBuffer, uint32_t,
     const VkBufferImageCopy*);
@@ -1090,6 +1145,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBeginRenderPass),
     AURORA_FN(vkCmdEndRenderPass),
     AURORA_FN(vkCmdClearColorImage),
+    AURORA_FN(vkCmdClearDepthStencilImage),
     AURORA_FN(vkCmdCopyImageToBuffer),
     AURORA_FN(vkCmdCopyBufferToImage),
     AURORA_FN(vkCmdCopyBuffer),
@@ -1348,10 +1404,59 @@ VkResult execute_clear_color(VkDevice_T* device, VkImage_T* image,
     return VK_SUCCESS;
 }
 
+VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
+                             float depth, std::string* error) {
+    std::string err;
+    uint8_t* pixels = image_pixels(device, image, &err);
+    if (!pixels) {
+        *error = "depth clear: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    // VK_FORMAT_D32_SFLOAT is one 32-bit float per pixel; the clear value is
+    // clamped to the format range (Vulkan clamps depth clears to [0, 1]).
+    float value = depth;
+    if (!(value >= 0.0f)) value = 0.0f;  // also maps NaN to 0
+    if (value > 1.0f) value = 1.0f;
+    const uint32_t width = image->info.extent.width;
+    const uint32_t height = image->info.extent.height;
+    for (uint32_t y = 0; y < height; ++y) {
+        uint8_t* row = pixels + static_cast<uint64_t>(y) * image->row_pitch;
+        for (uint32_t x = 0; x < width; ++x)
+            std::memcpy(row + 4ull * x, &value, 4);
+    }
+    return VK_SUCCESS;
+}
+
+bool depth_compare(VkCompareOp op, float src, float dst) {
+    // NaN never passes a depth comparison.
+    if (!(src == src) || !(dst == dst)) return false;
+    switch (op) {
+        case VK_COMPARE_OP_NEVER:
+            return false;
+        case VK_COMPARE_OP_LESS:
+            return src < dst;
+        case VK_COMPARE_OP_EQUAL:
+            return src == dst;
+        case VK_COMPARE_OP_LESS_OR_EQUAL:
+            return src <= dst;
+        case VK_COMPARE_OP_GREATER:
+            return src > dst;
+        case VK_COMPARE_OP_NOT_EQUAL:
+            return src != dst;
+        case VK_COMPARE_OP_GREATER_OR_EQUAL:
+            return src >= dst;
+        case VK_COMPARE_OP_ALWAYS:
+            return true;
+        default:
+            return false;
+    }
+}
+
 VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
                                 uint32_t invocations, uint64_t in_base,
                                 uint32_t in_stride, uint64_t out_base,
-                                uint32_t out_stride, std::string* error) {
+                                uint32_t out_stride, const uint8_t* push,
+                                uint32_t push_bytes, std::string* error) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
     const uint32_t block = kernel.launch.block[0] ? kernel.launch.block[0] : 64;
@@ -1372,6 +1477,12 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
     put_u32(aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
     put_u64(aurora::abi::GRAPHICS_OUT_BASE, out_base);
     put_u32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
+    if (push && push_bytes) {
+        if (push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES)
+            push_bytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
+        std::memcpy(kernel.constants.data() + aurora::abi::PUSH_CONSTANT, push,
+                    push_bytes);
+    }
     aurora::DispatchResult r =
         device->backend->dispatch(kernel, device->memory);
     if (!r.ok) {
@@ -1440,6 +1551,21 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     VkImage_T* image = fb->color_view ? fb->color_view->image : nullptr;
     if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound) {
         *error = "vkCmdDraw: framebuffer attachment image is not bound";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkImage_T* depth_image = nullptr;
+    if (fb->render_pass && fb->render_pass->has_depth) {
+        depth_image = fb->depth_view ? fb->depth_view->image : nullptr;
+        if (!depth_image || !is_obj(&depth_image->h, ObjType::Image) ||
+            !depth_image->bound) {
+            *error = "vkCmdDraw: framebuffer has no bound depth attachment";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
+        !depth_image) {
+        *error = "vkCmdDraw: the pipeline enables depth testing but the "
+                 "render pass has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (cmd.vertex_count == 0) return VK_SUCCESS;
@@ -1532,7 +1658,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     }
     VkResult vr = launch_graphics_kernel(
         device, p->vertex_kernel, vpadded, in_stride ? vin.base : 0, in_stride,
-        vout.base, out_stride, error);
+        vout.base, out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
+        error);
     if (vr != VK_SUCCESS) return vr;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
@@ -1625,7 +1752,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         }
         vr = launch_graphics_kernel(device, p->fragment_kernel, fpad,
                                     fstaging.base, frag_stride, color_out.base,
-                                    16, error);
+                                    16, cmd.push,
+                                    p->layout ? p->layout->push_size : 0,
+                                    error);
         if (vr != VK_SUCCESS) return vr;
         std::vector<uint8_t> colors(color_bytes);
         if (!device->memory.read(color_out.base, colors.data(), color_bytes,
@@ -1642,6 +1771,15 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         const uint32_t width = image->info.extent.width;
         const uint32_t height = image->info.extent.height;
         const VkColorComponentFlags mask = p->graphics.color_write_mask;
+        float* depth_pixels = nullptr;
+        if (depth_image) {
+            depth_pixels = reinterpret_cast<float*>(image_pixels(
+                device, depth_image, &err));
+            if (!depth_pixels) {
+                *error = "depth attachment: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
         for (uint32_t i = 0; i < stats.fragments; ++i) {
             const uint8_t* rec =
                 fragments.data() + static_cast<size_t>(i) * frag_stride;
@@ -1649,6 +1787,24 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             std::memcpy(&x, rec + 0, 4);
             std::memcpy(&y, rec + 4, 4);
             if (x >= width || y >= height) continue;
+            float depth = 0.0f;
+            std::memcpy(&depth, rec + 8, 4);
+            if (depth_pixels) {
+                const size_t depth_index =
+                    static_cast<size_t>(y) * (depth_image->row_pitch / 4) + x;
+                // Vulkan clips the primitive to 0 <= z_ndc <= 1 (depth clamp
+                // is disabled).  This subset performs no far-plane clipping,
+                // so reject fragments outside the depth range instead of
+                // letting them corrupt the depth buffer; see the documented
+                // limitation in sw/vulkan/README.md.
+                if (depth < 0.0f || depth > 1.0f) continue;
+                if (p->graphics.depth_test_enable &&
+                    !depth_compare(p->graphics.depth_compare_op, depth,
+                                   depth_pixels[depth_index]))
+                    continue;
+                if (p->graphics.depth_write_enable)
+                    depth_pixels[depth_index] = depth;
+            }
             float color[4] = {0, 0, 0, 0};
             std::memcpy(color, colors.data() + static_cast<size_t>(i) * 16, 16);
             uint8_t* dst =
@@ -1776,8 +1932,29 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdClearColorImage: image is not bound";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
+                if (!is_color_image_format(c.image->info.format)) {
+                    *error = "vkCmdClearColorImage: image is not a colour "
+                             "image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
                 VkResult r = execute_clear_color(device, c.image, c.clear_color,
                                                  error);
+                if (r != VK_SUCCESS) return r;
+                break;
+            }
+            case Cmd::Kind::ClearDepthStencilImage: {
+                if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
+                    !c.image->bound) {
+                    *error = "vkCmdClearDepthStencilImage: image is not bound";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!is_depth_image_format(c.image->info.format)) {
+                    *error = "vkCmdClearDepthStencilImage: image is not a "
+                             "depth image";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkResult r = execute_clear_depth(
+                    device, c.image, c.depth_clear.depthStencil.depth, error);
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -1804,6 +1981,26 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (r != VK_SUCCESS) return r;
                 }
                 img->layout = c.render_pass->initial_layout;
+                if (c.render_pass->has_depth) {
+                    VkImage_T* depth_img =
+                        c.framebuffer->depth_view
+                            ? c.framebuffer->depth_view->image
+                            : nullptr;
+                    if (!depth_img || !is_obj(&depth_img->h, ObjType::Image) ||
+                        !depth_img->bound) {
+                        *error = "vkCmdBeginRenderPass: depth attachment "
+                                 "image is not bound";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (c.render_pass->depth_load_op ==
+                        VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                        VkResult r = execute_clear_depth(
+                            device, depth_img, c.depth_clear.depthStencil.depth,
+                            error);
+                        if (r != VK_SUCCESS) return r;
+                    }
+                    depth_img->layout = c.render_pass->depth_initial_layout;
+                }
                 break;
             }
             case Cmd::Kind::EndRenderPass: {
@@ -1812,6 +2009,12 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     VkImage_T* img = c.framebuffer->color_view->image;
                     if (is_obj(&img->h, ObjType::Image) && c.render_pass)
                         img->layout = c.render_pass->final_layout;
+                }
+                if (c.framebuffer && c.framebuffer->depth_view &&
+                    c.framebuffer->depth_view->image && c.render_pass) {
+                    VkImage_T* dimg = c.framebuffer->depth_view->image;
+                    if (is_obj(&dimg->h, ObjType::Image))
+                        dimg->layout = c.render_pass->depth_final_layout;
                 }
                 break;
             }
@@ -2051,10 +2254,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (!pFormatProperties) return;
     std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
     if (!is_supported_image_format(format)) return;
-    pFormatProperties->linearTilingFeatures =
-        VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-        VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (is_depth_image_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    }
     pFormatProperties->optimalTilingFeatures = 0;
     pFormatProperties->bufferFeatures = 0;
 }
@@ -2068,7 +2276,8 @@ vkGetPhysicalDeviceImageFormatProperties(
     if (!pImageFormatProperties) return VK_ERROR_INITIALIZATION_FAILED;
     std::memset(pImageFormatProperties, 0, sizeof *pImageFormatProperties);
     if (!is_supported_image_format(format) || type != VK_IMAGE_TYPE_2D ||
-        tiling != VK_IMAGE_TILING_LINEAR || !is_supported_image_usage(usage) ||
+        tiling != VK_IMAGE_TILING_LINEAR ||
+        !is_supported_image_usage(format, usage) ||
         flags != 0) {
         ICD_INFO("vkGetPhysicalDeviceImageFormatProperties: format %d / "
                  "tiling %d / usage 0x%x is outside the graphics subset",
@@ -3304,7 +3513,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (!is_supported_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: format %d is not supported (only "
-                  "VK_FORMAT_R8G8B8A8_UNORM)",
+                  "VK_FORMAT_R8G8B8A8_UNORM and VK_FORMAT_D32_SFLOAT)",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -3334,9 +3543,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: only VK_IMAGE_TILING_LINEAR is supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!is_supported_image_usage(pCreateInfo->usage)) {
-        ICD_ERROR("vkCreateImage: usage 0x%x is outside "
-                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST",
+    if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
+        ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
+                  "supported subset (colour: "
+                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST; depth: "
+                  "DEPTH_STENCIL_ATTACHMENT only)",
+                  static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -3345,7 +3557,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   static_cast<unsigned>(pCreateInfo->flags));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!is_supported_image_layout(pCreateInfo->initialLayout)) {
+    const bool depth_format = is_depth_image_format(pCreateInfo->format);
+    if (depth_format
+            ? !is_supported_depth_layout(pCreateInfo->initialLayout)
+            : !is_supported_color_layout(pCreateInfo->initialLayout)) {
         ICD_ERROR("vkCreateImage: initialLayout %d is not supported",
                   static_cast<int>(pCreateInfo->initialLayout));
         return VK_ERROR_INITIALIZATION_FAILED;
@@ -3438,10 +3653,15 @@ vkCreateImageView(VkDevice device, const VkImageViewCreateInfo* pCreateInfo,
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     const VkImageSubresourceRange& r = pCreateInfo->subresourceRange;
-    if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+    const VkImageAspectFlags expected_aspect =
+        is_depth_image_format(img->info.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
         r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
-        ICD_ERROR("vkCreateImageView: only the full colour subresource is "
-                  "supported (aspect COLOR, mip 0, layer 0)");
+        ICD_ERROR("vkCreateImageView: only the full %s subresource is "
+                  "supported (mip 0, layer 0)",
+                  expected_aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? "depth"
+                                                               : "colour");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const VkComponentMapping& cm = pCreateInfo->components;
@@ -3477,10 +3697,13 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
     std::memset(pLayout, 0, sizeof *pLayout);
     VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
     if (!is_obj(&img->h, ObjType::Image) || !pSubresource) return;
-    if (pSubresource->aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+    const VkImageAspectFlags expected_aspect =
+        is_depth_image_format(img->info.format) ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                                : VK_IMAGE_ASPECT_COLOR_BIT;
+    if (pSubresource->aspectMask != expected_aspect ||
         pSubresource->mipLevel != 0 || pSubresource->arrayLayer != 0) {
-        ICD_ERROR("vkGetImageSubresourceLayout: only COLOR mip 0 layer 0 is "
-                  "supported");
+        ICD_ERROR("vkGetImageSubresourceLayout: only mip 0 layer 0 of the "
+                  "image's aspect is supported");
         return;
     }
     pLayout->offset = 0;
@@ -3504,9 +3727,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         ICD_ERROR("vkCreateRenderPass: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->attachmentCount != 1) {
-        ICD_ERROR("vkCreateRenderPass: exactly one colour attachment is "
-                  "supported (got %u)",
+    if (pCreateInfo->attachmentCount != 1 &&
+        pCreateInfo->attachmentCount != 2) {
+        ICD_ERROR("vkCreateRenderPass: one colour attachment, optionally "
+                  "followed by one depth attachment, is supported (got %u)",
                   pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -3519,8 +3743,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     if (!pCreateInfo->pAttachments || !pCreateInfo->pSubpasses)
         return VK_ERROR_INITIALIZATION_FAILED;
     const VkAttachmentDescription& a = pCreateInfo->pAttachments[0];
-    if (!is_supported_image_format(a.format)) {
-        ICD_ERROR("vkCreateRenderPass: attachment format %d is not supported",
+    if (!is_color_image_format(a.format)) {
+        ICD_ERROR("vkCreateRenderPass: colour attachment format %d is not "
+                  "supported (only VK_FORMAT_R8G8B8A8_UNORM)",
                   static_cast<int>(a.format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -3547,23 +3772,67 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         ICD_ERROR("vkCreateRenderPass: stencil operations are not supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (!is_supported_image_layout(a.initialLayout) ||
-        !is_supported_image_layout(a.finalLayout)) {
-        ICD_ERROR("vkCreateRenderPass: layouts %d -> %d are outside the "
-                  "graphics subset",
+    if (!is_supported_color_layout(a.initialLayout) ||
+        !is_supported_color_layout(a.finalLayout)) {
+        ICD_ERROR("vkCreateRenderPass: colour attachment layouts %d -> %d are "
+                  "outside the graphics subset",
                   static_cast<int>(a.initialLayout),
                   static_cast<int>(a.finalLayout));
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    const bool has_depth = pCreateInfo->attachmentCount == 2;
+    const VkAttachmentDescription* depth_att = nullptr;
+    if (has_depth) {
+        depth_att = &pCreateInfo->pAttachments[1];
+        if (!is_depth_image_format(depth_att->format)) {
+            ICD_ERROR("vkCreateRenderPass: depth attachment format %d is not "
+                      "supported (only VK_FORMAT_D32_SFLOAT)",
+                      static_cast<int>(depth_att->format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (depth_att->samples != VK_SAMPLE_COUNT_1_BIT ||
+            depth_att->flags != 0) {
+            ICD_ERROR("vkCreateRenderPass: multisampling and attachment flags "
+                      "are not supported");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            depth_att->loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported depth loadOp %d",
+                      static_cast<int>(depth_att->loadOp));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (depth_att->storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            depth_att->storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: unsupported depth storeOp %d",
+                      static_cast<int>(depth_att->storeOp));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+            depth_att->stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: stencil operations are not "
+                      "supported");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!is_supported_depth_layout(depth_att->initialLayout) ||
+            !is_supported_depth_layout(depth_att->finalLayout)) {
+            ICD_ERROR("vkCreateRenderPass: depth attachment layouts %d -> %d "
+                      "are outside the graphics subset (UNDEFINED, GENERAL, "
+                      "DEPTH_STENCIL_ATTACHMENT_OPTIMAL)",
+                      static_cast<int>(depth_att->initialLayout),
+                      static_cast<int>(depth_att->finalLayout));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     const VkSubpassDescription& sp = pCreateInfo->pSubpasses[0];
     if (sp.pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
         ICD_ERROR("vkCreateRenderPass: subpass is not a graphics subpass");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (sp.inputAttachmentCount != 0 || sp.preserveAttachmentCount != 0 ||
-        sp.pDepthStencilAttachment != nullptr) {
-        ICD_ERROR("vkCreateRenderPass: input, preserve and depth/stencil "
-                  "attachments are not supported");
+    if (sp.inputAttachmentCount != 0 || sp.preserveAttachmentCount != 0) {
+        ICD_ERROR("vkCreateRenderPass: input and preserve attachments are not "
+                  "supported");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (sp.colorAttachmentCount != 1 || !sp.pColorAttachments ||
@@ -3580,6 +3849,29 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     }
     if (sp.pResolveAttachments != nullptr) {
         ICD_ERROR("vkCreateRenderPass: resolve attachments are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (has_depth) {
+        if (!sp.pDepthStencilAttachment) {
+            ICD_ERROR("vkCreateRenderPass: depth attachment 1 is described "
+                      "but the subpass has no pDepthStencilAttachment");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (sp.pDepthStencilAttachment->attachment != 1) {
+            ICD_ERROR("vkCreateRenderPass: depth attachment reference must "
+                      "use attachment index 1 (got %u)",
+                      sp.pDepthStencilAttachment->attachment);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (sp.pDepthStencilAttachment->layout !=
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+            ICD_ERROR("vkCreateRenderPass: subpass depth layout must be "
+                      "DEPTH_STENCIL_ATTACHMENT_OPTIMAL");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    } else if (sp.pDepthStencilAttachment != nullptr) {
+        ICD_ERROR("vkCreateRenderPass: the subpass references a depth "
+                  "attachment but the render pass has none");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     for (uint32_t i = 0; i < pCreateInfo->dependencyCount; ++i) {
@@ -3602,6 +3894,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     rp->store_op = a.storeOp;
     rp->initial_layout = a.initialLayout;
     rp->final_layout = a.finalLayout;
+    rp->has_depth = has_depth;
+    if (has_depth) {
+        rp->depth_format = depth_att->format;
+        rp->depth_load_op = depth_att->loadOp;
+        rp->depth_store_op = depth_att->storeOp;
+        rp->depth_initial_layout = depth_att->initialLayout;
+        rp->depth_final_layout = depth_att->finalLayout;
+    }
     *pRenderPass = reinterpret_cast<VkRenderPass>(rp);
     return VK_SUCCESS;
 }
@@ -3627,9 +3927,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         ICD_ERROR("vkCreateFramebuffer: invalid render pass");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->attachmentCount != 1 || !pCreateInfo->pAttachments) {
-        ICD_ERROR("vkCreateFramebuffer: exactly one colour attachment is "
-                  "supported");
+    const uint32_t expected_attachments = rp->has_depth ? 2u : 1u;
+    if (pCreateInfo->attachmentCount != expected_attachments ||
+        !pCreateInfo->pAttachments) {
+        ICD_ERROR("vkCreateFramebuffer: the render pass expects %u "
+                  "attachment(s) (colour%s), got %u",
+                  expected_attachments, rp->has_depth ? " + depth" : "",
+                  pCreateInfo->attachmentCount);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImageView_T* view =
@@ -3643,6 +3947,45 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         ICD_ERROR("vkCreateFramebuffer: attachment image is not bound to "
                   "memory");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (view->format != rp->format) {
+        ICD_ERROR("vkCreateFramebuffer: colour view format %d does not match "
+                  "the render pass colour format %d",
+                  static_cast<int>(view->format),
+                  static_cast<int>(rp->format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    VkImageView_T* depth_view = nullptr;
+    if (rp->has_depth) {
+        depth_view =
+            reinterpret_cast<VkImageView_T*>(pCreateInfo->pAttachments[1]);
+        if (!is_obj(&depth_view->h, ObjType::ImageView) ||
+            !depth_view->image ||
+            !is_obj(&depth_view->image->h, ObjType::Image)) {
+            ICD_ERROR("vkCreateFramebuffer: invalid depth attachment image "
+                      "view");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (!depth_view->image->bound) {
+            ICD_ERROR("vkCreateFramebuffer: depth attachment image is not "
+                      "bound to memory");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (depth_view->format != rp->depth_format) {
+            ICD_ERROR("vkCreateFramebuffer: depth view format %d does not "
+                      "match the render pass depth format %d",
+                      static_cast<int>(depth_view->format),
+                      static_cast<int>(rp->depth_format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
+        if (depth_view->image->info.extent.width !=
+                view->image->info.extent.width ||
+            depth_view->image->info.extent.height !=
+                view->image->info.extent.height) {
+            ICD_ERROR("vkCreateFramebuffer: depth attachment extent does not "
+                      "match the colour attachment");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
     }
     if (pCreateInfo->layers != 1) {
         ICD_ERROR("vkCreateFramebuffer: layers must be 1");
@@ -3662,6 +4005,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     fb->device = reinterpret_cast<VkDevice_T*>(device);
     fb->render_pass = rp;
     fb->color_view = view;
+    fb->depth_view = depth_view;
     fb->width = pCreateInfo->width;
     fb->height = pCreateInfo->height;
     *pFramebuffer = reinterpret_cast<VkFramebuffer>(fb);
@@ -4353,12 +4697,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         if (ci.pDepthStencilState) {
             const VkPipelineDepthStencilStateCreateInfo& ds =
                 *ci.pDepthStencilState;
-            if (ds.depthTestEnable != VK_FALSE ||
-                ds.depthWriteEnable != VK_FALSE ||
-                ds.depthBoundsTestEnable != VK_FALSE ||
-                ds.stencilTestEnable != VK_FALSE) {
-                ICD_ERROR("vkCreateGraphicsPipelines: depth/stencil testing is "
+            if (ds.depthBoundsTestEnable != VK_FALSE) {
+                ICD_ERROR("vkCreateGraphicsPipelines: depth bounds testing is "
                           "not supported");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (ds.stencilTestEnable != VK_FALSE) {
+                ICD_ERROR("vkCreateGraphicsPipelines: stencil testing is not "
+                          "supported (only VK_FORMAT_D32_SFLOAT depth, no "
+                          "stencil aspect)");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            const bool depth_used = ds.depthTestEnable != VK_FALSE ||
+                                    ds.depthWriteEnable != VK_FALSE;
+            if (ds.depthTestEnable != VK_FALSE &&
+                (ds.depthCompareOp < VK_COMPARE_OP_NEVER ||
+                 ds.depthCompareOp > VK_COMPARE_OP_ALWAYS)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid depthCompareOp "
+                          "%d",
+                          static_cast<int>(ds.depthCompareOp));
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (depth_used && !rp->has_depth) {
+                ICD_ERROR("vkCreateGraphicsPipelines: depth testing is "
+                          "enabled but the render pass has no depth "
+                          "attachment");
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
             }
@@ -4447,6 +4813,38 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
+        // A graphics push-constant block must be covered by a declared
+        // VkPushConstantRange.  Without this check the shader would read
+        // zero-filled constant-bank bytes: a silent wrong answer.
+        const uint32_t push_needed =
+            std::max(vcr.graphics.push_constant_bytes,
+                     fcr.graphics.push_constant_bytes);
+        if (push_needed > 0) {
+            // The compiler addresses the graphics push-constant block from
+            // constant-bank offset PUSH_CONSTANT (block offset 0).  A range
+            // with a non-zero offset would be copied at the wrong place, so
+            // only offset-0 ranges are accepted rather than silently
+            // misreading the constant bank.
+            bool push_ok = false;
+            for (const VkPushConstantRange& r : layout->push_ranges) {
+                const VkShaderStageFlags stages =
+                    r.stageFlags & (VK_SHADER_STAGE_VERTEX_BIT |
+                                    VK_SHADER_STAGE_FRAGMENT_BIT);
+                if (stages != 0 && r.offset == 0 && r.size >= push_needed) {
+                    push_ok = true;
+                    break;
+                }
+            }
+            if (!push_ok) {
+                ICD_ERROR("vkCreateGraphicsPipelines: shaders use %u bytes of "
+                          "push constants but no vertex/fragment range "
+                          "covering [0, %u) is declared (non-zero push range "
+                          "offsets are not supported)",
+                          push_needed, push_needed);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
 
         VkPipeline_T* p = new_obj<VkPipeline_T>();
         p->h.type = ObjType::Pipeline;
@@ -4466,6 +4864,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.cull_mode = cull;
         p->graphics.front_face = rs.frontFace;
         p->graphics.color_write_mask = cba.colorWriteMask;
+        if (ci.pDepthStencilState) {
+            p->graphics.depth_test_enable =
+                ci.pDepthStencilState->depthTestEnable != VK_FALSE;
+            p->graphics.depth_write_enable =
+                ci.pDepthStencilState->depthWriteEnable != VK_FALSE;
+            p->graphics.depth_compare_op = ci.pDepthStencilState->depthCompareOp;
+        }
         auto fill_kernel = [](aurora::Kernel* k,
                               const aurora::CompileResult& cr) {
             k->code = cr.code;
@@ -5010,15 +5415,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     c.kind = Cmd::Kind::BeginRenderPass;
     c.render_pass = rp;
     c.framebuffer = fb;
-    if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues)
-        c.clear_value = pBeginInfo->pClearValues[0];
-    else if (rp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-        ICD_ERROR("vkCmdBeginRenderPass: loadOp CLEAR requires a clear value");
+    const uint32_t needed_clears = rp->has_depth ? 2u : 1u;
+    const bool needs_clear = rp->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                             (rp->has_depth &&
+                              rp->depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR);
+    if (needs_clear && pBeginInfo->clearValueCount < needed_clears) {
+        ICD_ERROR("vkCmdBeginRenderPass: loadOp CLEAR requires %u clear "
+                  "value(s), got %u",
+                  needed_clears, pBeginInfo->clearValueCount);
         return;
     }
+    if (pBeginInfo->clearValueCount > 0 && pBeginInfo->pClearValues)
+        c.clear_value = pBeginInfo->pClearValues[0];
+    if (rp->has_depth && pBeginInfo->clearValueCount > 1 &&
+        pBeginInfo->pClearValues)
+        c.depth_clear = pBeginInfo->pClearValues[1];
     commandBuffer->active_render_pass = rp;
     commandBuffer->active_framebuffer = fb;
     commandBuffer->active_clear = c.clear_value;
+    commandBuffer->active_depth_clear = c.depth_clear;
     commandBuffer->cmds.push_back(std::move(c));
 }
 
@@ -5101,6 +5516,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.pipeline = commandBuffer->pipeline;
     c.render_pass = commandBuffer->active_render_pass;
     c.framebuffer = commandBuffer->active_framebuffer;
+    std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
     c.vertex_count = vertexCount;
     c.first_vertex = firstVertex;
@@ -5131,6 +5547,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
+    if (!is_color_image_format(img->info.format)) {
+        ICD_ERROR("vkCmdClearColorImage: image format %d is not a colour "
+                  "format",
+                  static_cast<int>(img->info.format));
+        return;
+    }
     if (!pColor || rangeCount == 0 || !pRanges) {
         ICD_ERROR("vkCmdClearColorImage: null colour or ranges");
         return;
@@ -5153,6 +5575,52 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         c.kind = Cmd::Kind::ClearColorImage;
         c.image = img;
         c.clear_color = *pColor;
+        commandBuffer->cmds.push_back(std::move(c));
+    }
+    img->layout = imageLayout;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearDepthStencilImage(
+    VkCommandBuffer commandBuffer, VkImage image, VkImageLayout imageLayout,
+    const VkClearDepthStencilValue* pDepthStencil, uint32_t rangeCount,
+    const VkImageSubresourceRange* pRanges) {
+    if (!check_recording(commandBuffer, "vkCmdClearDepthStencilImage")) return;
+    VkImage_T* img = reinterpret_cast<VkImage_T*>(image);
+    if (!is_obj(&img->h, ObjType::Image) || !img->bound) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: image is not a bound VkImage");
+        return;
+    }
+    if (!is_depth_image_format(img->info.format)) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: image format %d is not a "
+                  "supported depth format (VK_FORMAT_D32_SFLOAT)",
+                  static_cast<int>(img->info.format));
+        return;
+    }
+    if (!pDepthStencil || rangeCount == 0 || !pRanges) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: null clear value or ranges");
+        return;
+    }
+    if (!is_supported_depth_layout(imageLayout) ||
+        imageLayout == VK_IMAGE_LAYOUT_UNDEFINED) {
+        ICD_ERROR("vkCmdClearDepthStencilImage: layout %d is not usable for "
+                  "clears",
+                  static_cast<int>(imageLayout));
+        return;
+    }
+    for (uint32_t i = 0; i < rangeCount; ++i) {
+        const VkImageSubresourceRange& r = pRanges[i];
+        if (r.aspectMask != VK_IMAGE_ASPECT_DEPTH_BIT ||
+            r.baseMipLevel != 0 || r.levelCount != 1 ||
+            r.baseArrayLayer != 0 || r.layerCount != 1) {
+            ICD_ERROR("vkCmdClearDepthStencilImage: only the full depth "
+                      "subresource is supported");
+            return;
+        }
+        Cmd c;
+        c.kind = Cmd::Kind::ClearDepthStencilImage;
+        c.image = img;
+        c.depth_clear.depthStencil.depth = pDepthStencil->depth;
+        c.depth_clear.depthStencil.stencil = pDepthStencil->stencil;
         commandBuffer->cmds.push_back(std::move(c));
     }
     img->layout = imageLayout;
@@ -5343,8 +5811,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
                       "are not supported");
             return;
         }
-        if (!is_supported_image_layout(ib.oldLayout) ||
-            !is_supported_image_layout(ib.newLayout)) {
+        const bool depth_image = is_depth_image_format(img->info.format);
+        if (depth_image
+                ? (!is_supported_depth_layout(ib.oldLayout) ||
+                   !is_supported_depth_layout(ib.newLayout))
+                : (!is_supported_color_layout(ib.oldLayout) ||
+                   !is_supported_color_layout(ib.newLayout))) {
             ICD_ERROR("vkCmdPipelineBarrier: image layout transition %d -> %d "
                       "is outside the graphics subset",
                       static_cast<int>(ib.oldLayout),
@@ -5352,9 +5824,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(
             return;
         }
         const VkImageSubresourceRange& r = ib.subresourceRange;
-        if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+        const VkImageAspectFlags expected_aspect =
+            depth_image ? VK_IMAGE_ASPECT_DEPTH_BIT
+                        : VK_IMAGE_ASPECT_COLOR_BIT;
+        if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
             r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
-            ICD_ERROR("vkCmdPipelineBarrier: only full-colour image barriers "
+            ICD_ERROR("vkCmdPipelineBarrier: only full-aspect image barriers "
                       "are supported");
             return;
         }
@@ -5444,8 +5919,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
                       "are not supported");
             return;
         }
-        if (!is_supported_image_layout(ib.oldLayout) ||
-            !is_supported_image_layout(ib.newLayout)) {
+        const bool depth_image = is_depth_image_format(img->info.format);
+        if (depth_image
+                ? (!is_supported_depth_layout(ib.oldLayout) ||
+                   !is_supported_depth_layout(ib.newLayout))
+                : (!is_supported_color_layout(ib.oldLayout) ||
+                   !is_supported_color_layout(ib.newLayout))) {
             ICD_ERROR("vkCmdPipelineBarrier2: image layout transition %d -> %d "
                       "is outside the graphics subset",
                       static_cast<int>(ib.oldLayout),
@@ -5453,9 +5932,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(
             return;
         }
         const VkImageSubresourceRange& r = ib.subresourceRange;
-        if (r.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT || r.baseMipLevel != 0 ||
+        const VkImageAspectFlags expected_aspect =
+            depth_image ? VK_IMAGE_ASPECT_DEPTH_BIT
+                        : VK_IMAGE_ASPECT_COLOR_BIT;
+        if (r.aspectMask != expected_aspect || r.baseMipLevel != 0 ||
             r.levelCount != 1 || r.baseArrayLayer != 0 || r.layerCount != 1) {
-            ICD_ERROR("vkCmdPipelineBarrier2: only full-colour image barriers "
+            ICD_ERROR("vkCmdPipelineBarrier2: only full-aspect image barriers "
                       "are supported");
             return;
         }

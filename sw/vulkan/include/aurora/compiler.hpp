@@ -57,6 +57,9 @@ struct GraphicsInfo {
     std::vector<uint32_t> input_locations;
     std::vector<uint32_t> output_locations;
     bool has_position = false;
+    // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
+    // The ICD checks this against the VkPipelineLayout push-constant ranges.
+    uint32_t push_constant_bytes = 0;
 };
 
 struct CompileResult {
