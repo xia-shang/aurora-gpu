@@ -37,6 +37,52 @@ inline uint32_t as_bits(float f) {
     return b;
 }
 
+// IEEE-754 binary16 conversions with round-to-nearest-even.  AISA stores a
+// half in the low 16 bits of a 32-bit register (`docs/01-isa.md`).
+inline uint32_t f32_to_f16_bits(float f) {
+    uint32_t x = as_bits(f);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t exp = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu)
+        return sign | 0x7C00u | (mant ? 0x200u : 0u);  // inf / quiet NaN
+    int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+    if (e >= 31) return sign | 0x7C00u;  // overflow -> infinity
+    if (e <= 0) {
+        if (e < -10) return sign;  // underflow to zero
+        mant |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - e);
+        uint32_t half = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half & 1u))) ++half;
+        return sign | half;
+    }
+    uint32_t half = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+    return sign | half;
+}
+
+inline uint32_t f16_to_f32_bits(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        int e = -14;
+        while (!(mant & 0x400u)) {
+            mant <<= 1;
+            --e;
+        }
+        mant &= 0x3FFu;
+        return sign | (static_cast<uint32_t>(e + 127) << 23) | (mant << 13);
+    }
+    if (exp == 31)
+        return sign | 0x7F800000u | (mant << 13);
+    return sign | ((exp - 15 + 127) << 23) | (mant << 13);
+}
+
 inline uint32_t apply_fp_mods(uint32_t bits, bool abs, bool neg) {
     if (abs) bits &= 0x7FFFFFFFu;
     if (neg) bits ^= 0x80000000u;
@@ -837,6 +883,29 @@ bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
             case aisa::fp::FNEG:
                 res = as_bits(a) ^ 0x80000000u;
                 break;
+            case aisa::fp::F2F_F16:
+                res = f32_to_f16_bits(a);
+                break;
+            case aisa::fp::F2F_F32:
+                res = f16_to_f32_bits(
+                    static_cast<uint16_t>(w.r[i.ra][lane] & 0xFFFFu));
+                break;
+            case aisa::fp::FADD_F16: {
+                const float ha = as_float(f16_to_f32_bits(
+                    static_cast<uint16_t>(w.r[i.ra][lane] & 0xFFFFu)));
+                const float hb = as_float(f16_to_f32_bits(
+                    static_cast<uint16_t>(w.r[i.rb][lane] & 0xFFFFu)));
+                res = f32_to_f16_bits(ha + hb);
+                break;
+            }
+            case aisa::fp::FMUL_F16: {
+                const float ha = as_float(f16_to_f32_bits(
+                    static_cast<uint16_t>(w.r[i.ra][lane] & 0xFFFFu)));
+                const float hb = as_float(f16_to_f32_bits(
+                    static_cast<uint16_t>(w.r[i.rb][lane] & 0xFFFFu)));
+                res = f32_to_f16_bits(ha * hb);
+                break;
+            }
             case aisa::fp::F2I_S32:
                 res = static_cast<uint32_t>(sat_s32(a));
                 break;

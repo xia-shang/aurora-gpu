@@ -167,6 +167,13 @@ enum SpvOp : uint16_t {
     OpNoLine = 317,
     OpModuleProcessed = 330,
     OpExecutionModeId = 331,
+    // SPV_KHR_integer_dot_product
+    OpSDot = 4450,
+    OpUDot = 4451,
+    OpSUDot = 4452,
+    OpSDotAccSat = 4453,
+    OpUDotAccSat = 4454,
+    OpSUDotAccSat = 4455,
 };
 
 enum SpvDecoration : uint32_t {
@@ -509,7 +516,11 @@ bool parse_module(const uint8_t* data, size_t size, Module* m,
             }
             case OpTypeFloat: {
                 Type t;
-                t.kind = ins.args[1] == 32 ? Type::Float : Type::Unsupported;
+                // 16-bit arithmetic is emulated by converting through the
+                // RefBackend's F2F.F16/F2F.F32 instructions; 32-bit is native.
+                t.kind = (ins.args[1] == 16 || ins.args[1] == 32)
+                             ? Type::Float
+                             : Type::Unsupported;
                 t.width = ins.args[1];
                 m->types[ins.args[0]] = t;
                 break;
@@ -788,6 +799,32 @@ private:
             return t->width == 32;
         return false;
     }
+    // 8/16/32-bit int or float, or bool (stored in a full 32-bit register).
+    bool is_arithmetic_scalar(const Type* t) const {
+        if (!t) return false;
+        if (t->kind == Type::Bool) return true;
+        if (t->kind != Type::Int && t->kind != Type::Float) return false;
+        return t->width == 8 || t->width == 16 || t->width == 32;
+    }
+    const Type* scalar_elem(const Type* t) const {
+        if (!t) return nullptr;
+        return t->kind == Type::Vector ? type_of(t->elem) : t;
+    }
+    static uint32_t width_bytes(uint32_t bits) {
+        return bits == 8 ? 1u : (bits == 16 ? 2u : 4u);
+    }
+    // Bytes occupied by one component in a storage buffer (1/2/4).
+    uint32_t component_bytes(const Type* t) const {
+        const Type* e = scalar_elem(t);
+        if (!e || (e->kind != Type::Int && e->kind != Type::Float &&
+                   e->kind != Type::Bool))
+            return 0;
+        return width_bytes(e->width);
+    }
+    // Bytes occupied by a value in storage (packed 8/16-bit elements).
+    uint32_t value_storage_bytes(const Type* t) const {
+        return value_components(t) * component_bytes(t);
+    }
     uint32_t value_components(const Type* t) const {
         if (!t) return 0;
         if (t->kind == Type::Vector) return t->components;
@@ -883,6 +920,13 @@ private:
     bool lower_access_chain(const Insn& ins);
     bool lower_composite(const Insn& ins);
     bool lower_convert(const Insn& ins, uint8_t fpop);
+    bool lower_fconvert(const Insn& ins);
+    bool lower_int_convert(const Insn& ins);
+    bool lower_dot(const Insn& ins, bool signed_a, bool signed_b, bool acc,
+                   bool saturating);
+    bool normalize_int(int reg, const Type* scalar);
+    bool f16_to_f32(int dst, int src);
+    bool f32_to_f16(int dst, int src);
     bool lower_branch(const Insn& ins);
     bool lower_phi_copies(uint32_t target_block, int pred, bool invert);
     bool lower_barrier(const Insn& ins);
@@ -1013,12 +1057,16 @@ bool Compiler::alloc_val(const Type* t, uint32_t type_id, bool uniform,
                          Val* out) {
     const uint32_t n = value_components(t);
     if (n == 0 || n > 4)
-        return fail("only 32-bit scalar/vector (2-4 component) values are "
+        return fail("only scalar or 2-4 component vector values are "
                     "supported");
-    if (!is_32bit_scalar(t) && t->kind != Type::Vector)
-        return fail("only 32-bit scalar/vector values are supported");
-    if (t->kind == Type::Vector && !is_32bit_scalar(type_of(t->elem)))
-        return fail("only 32-bit vector components are supported");
+    if (t->kind == Type::Vector) {
+        if (!is_arithmetic_scalar(type_of(t->elem)))
+            return fail("only 8/16/32-bit int/float or bool vector components "
+                        "are supported");
+    } else if (!is_arithmetic_scalar(t)) {
+        return fail("only 8/16/32-bit int/float or bool scalar/vector values "
+                    "are supported");
+    }
     const int r = alloc(static_cast<int>(n));
     if (r < 0) return false;
     out->count = static_cast<int>(n);
@@ -1069,8 +1117,22 @@ bool Compiler::constant_val(uint32_t id, Val* out) {
     out->ok = true;
     const size_t words = c.is_composite ? c.words.size() : 1;
     if (words < n) return fail("malformed composite constant");
+    const Type* elem = scalar_elem(t);
     for (uint32_t k = 0; k < n; ++k) {
-        const uint32_t bits = c.is_composite ? c.words[k] : c.words[0];
+        uint32_t bits = c.is_composite ? c.words[k] : c.words[0];
+        // Normalise narrow integer constants to the register representation
+        // (sign-extended signed / zero-extended unsigned 32-bit).
+        if (elem && elem->kind == Type::Int && elem->width < 32) {
+            const uint32_t mask =
+                elem->width == 8 ? 0xFFu : 0xFFFFu;
+            bits &= mask;
+            if (elem->is_signed) {
+                const uint32_t sign = elem->width == 8 ? 0x80u : 0x8000u;
+                const uint32_t ext = elem->width == 8 ? 0xFFFFFF00u
+                                                      : 0xFFFF0000u;
+                if (bits & sign) bits |= ext;
+            }
+        }
         const int r = scratch_++;
         emit_const_into(r, bits);
         out->reg[k] = r;
@@ -1270,7 +1332,13 @@ bool Compiler::apply_index(Ptr* p, uint32_t current_type, uint32_t index_id,
         } else if (p->space == Ptr::InputBuiltin) {
             p->component += static_cast<int>(idx);
         } else {
-            p->const_offset += 4 * static_cast<int64_t>(idx);
+            // 8/16-bit vector components are packed in storage; 32-bit
+            // vectors and register-backed spaces use four bytes.
+            const uint32_t bytes =
+                (p->space == Ptr::Storage || p->space == Ptr::PushConstant)
+                    ? component_bytes(t)
+                    : 4u;
+            p->const_offset += bytes * static_cast<int64_t>(idx);
         }
         *next_type = t->elem;
         return true;
@@ -1433,7 +1501,15 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     if (n == 0 || n > 4)
         return fail("aggregate loads are not supported by the AISA subset");
 
+    const Type* elem = scalar_elem(result_type);
+    const uint32_t ebytes = component_bytes(result_type);
+    const bool narrow = elem && elem->kind != Type::Bool &&
+                        (elem->width == 8 || elem->width == 16);
+
     if (p.space == Ptr::VertexInput || p.space == Ptr::FragmentInput) {
+        if (narrow)
+            return fail("8/16-bit graphics stage inputs/outputs are not "
+                        "supported (storageInputOutput16 is false)");
         Val v;
         if (!alloc_val(result_type, result_type_id, false, &v)) return false;
         if (!graphics_address(p, abi::GRAPHICS_IN_BASE, graphics_in_stride_,
@@ -1477,6 +1553,9 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     }
 
     if (p.space == Ptr::PushConstant) {
+        if (narrow)
+            return fail("8/16-bit push constants are not supported "
+                        "(storagePushConstant8/16 are false)");
         if (!p.dyn.empty())
             return fail("dynamic indexing into push constants is not supported");
         const int64_t base = abi::PUSH_CONSTANT + p.const_offset;
@@ -1499,6 +1578,9 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     if (!compute_offset(p, &offset_reg)) return false;
 
     if (p.space == Ptr::Workgroup) {
+        if (narrow)
+            return fail("8/16-bit workgroup memory is not supported; use a "
+                        "storage buffer or expand to 32-bit values");
         const int64_t base = offset_reg >= 0 ? 0 : p.const_offset;
         if (bytes == 8 || bytes == 16) {
             const uint8_t typ = bytes == 8 ? aisa::TYP_U64 : aisa::TYP_128;
@@ -1545,6 +1627,24 @@ bool Compiler::load_ptr(const Ptr& p, uint32_t result_type_id, Val* out,
     const int64_t off = offset_reg >= 0 ? 0 : p.const_offset;
     if (off > ((1 << 17) - 1) || off < -(1 << 17))
         return fail("storage buffer access offset out of range");
+    if (narrow) {
+        uint8_t typ = aisa::TYP_U16;
+        if (elem->kind == Type::Float) {
+            typ = aisa::TYP_U16;  // raw fp16 bits, zero-extended
+        } else if (elem->width == 8) {
+            typ = elem->is_signed ? aisa::TYP_S8 : aisa::TYP_U8;
+        } else {
+            typ = elem->is_signed ? aisa::TYP_S16 : aisa::TYP_U16;
+        }
+        for (uint32_t c = 0; c < n; ++c) {
+            b_.emit(aisa::make_ldg(
+                v.reg[c], ADDR_PAIR,
+                static_cast<int32_t>(off + static_cast<int64_t>(c) * ebytes),
+                typ));
+        }
+        *out = v;
+        return true;
+    }
     if (bytes == 4) {
         b_.emit(aisa::make_ldg(v.reg[0], ADDR_PAIR, static_cast<int32_t>(off),
                                aisa::TYP_U32));
@@ -1580,6 +1680,9 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
         return fail("store to a read-only storage class");
 
     if (p.space == Ptr::VertexOutput || p.space == Ptr::FragmentOutput) {
+        if (component_bytes(type_of(value.type)) < 4)
+            return fail("8/16-bit graphics stage outputs are not supported "
+                        "(storageInputOutput16 is false)");
         const uint32_t bytes = value_bytes(type_of(value.type));
         if (!graphics_address(p, abi::GRAPHICS_OUT_BASE, graphics_out_stride_,
                               "graphics output"))
@@ -1603,7 +1706,15 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
         return true;
     }
 
-    const uint32_t bytes = value_bytes(type_of(value.type));
+    const Type* value_type = type_of(value.type);
+    const Type* elem = scalar_elem(value_type);
+    const uint32_t ebytes = component_bytes(value_type);
+    const bool narrow = elem && elem->kind != Type::Bool &&
+                        (elem->width == 8 || elem->width == 16);
+    if (p.space == Ptr::PushConstant && narrow)
+        return fail("8/16-bit push constants are not supported "
+                    "(storagePushConstant8/16 are false)");
+    const uint32_t bytes = value_bytes(value_type);
     int offset_reg = -1;
     if (!compute_offset(p, &offset_reg)) return false;
     const int64_t off = offset_reg >= 0 ? 0 : p.const_offset;
@@ -1611,6 +1722,9 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
         return fail("access offset out of range");
 
     if (p.space == Ptr::Workgroup) {
+        if (narrow)
+            return fail("8/16-bit workgroup memory is not supported; use a "
+                        "storage buffer or expand to 32-bit values");
         if (bytes == 8 || bytes == 16) {
             const uint8_t typ = bytes == 8 ? aisa::TYP_U64 : aisa::TYP_128;
             b_.emit(offset_reg >= 0
@@ -1651,6 +1765,23 @@ bool Compiler::store_ptr(const Ptr& p, const Insn& ins, const Val& value) {
                                          ADDR_PAIR));
         }
     }
+    if (narrow) {
+        uint8_t typ = aisa::TYP_U16;
+        if (elem->kind == Type::Float) {
+            typ = aisa::TYP_U16;
+        } else if (elem->width == 8) {
+            typ = elem->is_signed ? aisa::TYP_S8 : aisa::TYP_U8;
+        } else {
+            typ = elem->is_signed ? aisa::TYP_S16 : aisa::TYP_U16;
+        }
+        for (uint32_t c = 0; c < n; ++c) {
+            b_.emit(aisa::make_stg(
+                ADDR_PAIR, value.reg[c],
+                static_cast<int32_t>(off + static_cast<int64_t>(c) * ebytes),
+                typ));
+        }
+        return true;
+    }
     if (bytes == 4) {
         b_.emit(aisa::make_stg(ADDR_PAIR, value.reg[0],
                                static_cast<int32_t>(off), aisa::TYP_U32));
@@ -1688,14 +1819,44 @@ bool Compiler::lower_alu(const Insn& ins, uint8_t op, bool is_float) {
     if (a.count != static_cast<int>(n) || bb.count != static_cast<int>(n))
         return fail("arithmetic operand width mismatch");
     Val v;
-    if (!alloc_val(t, result_id, a.uniform && bb.uniform, &v)) return false;
+    if (!alloc_val(t, result_type, a.uniform && bb.uniform, &v)) return false;
+    const Type* elem = scalar_elem(t);
+    const bool half = is_float && elem && elem->width == 16;
     for (uint32_t c = 0; c < n; ++c) {
+        if (half) {
+            if (op == aisa::fp::FADD) {
+                b_.emit(aisa::make_fp(aisa::fp::FADD_F16, v.reg[c], a.reg[c],
+                                      bb.reg[c]));
+            } else if (op == aisa::fp::FMUL) {
+                b_.emit(aisa::make_fp(aisa::fp::FMUL_F16, v.reg[c], a.reg[c],
+                                      bb.reg[c]));
+            } else if (op == aisa::fp::FSUB) {
+                // No FSUB.F16: flip the sign bit of B and add.
+                emit_const_into(IMM_TMP, 0x8000);
+                b_.emit(aisa::make_alu(aisa::alu::XOR, v.reg[c], bb.reg[c],
+                                        IMM_TMP));
+                b_.emit(aisa::make_fp(aisa::fp::FADD_F16, v.reg[c], a.reg[c],
+                                      v.reg[c]));
+            } else if (op == aisa::fp::FDIV) {
+                // No FDIV.F16: widen both halves, divide in fp32 and round.
+                f16_to_f32(IMM_TMP, a.reg[c]);
+                f16_to_f32(IMM_TMP + 1, bb.reg[c]);
+                b_.emit(aisa::make_fp(aisa::fp::FDIV, IMM_TMP, IMM_TMP,
+                                      IMM_TMP + 1));
+                f32_to_f16(v.reg[c], IMM_TMP);
+            } else {
+                return fail("float16 arithmetic operation is not in the "
+                            "AISA-emulated subset (add/sub/mul/div only)");
+            }
+            continue;
+        }
         const aisa::Instr i =
             is_float ? aisa::make_fp(op, v.reg[c], a.reg[c], bb.reg[c])
                      : aisa::make_alu(op, v.reg[c], a.reg[c], bb.reg[c],
                                       t->is_signed ? aisa::TYP_S32
                                                    : aisa::TYP_U32);
         b_.emit(i);
+        if (!is_float && !normalize_int(v.reg[c], elem)) return false;
     }
     values_[result_id] = v;
     return true;
@@ -1715,12 +1876,20 @@ bool Compiler::lower_compare(const Insn& ins, bool is_float, uint8_t cmp_op,
         return fail("vector comparisons are not supported by the AISA subset; "
                     "compare scalars component-wise");
     Val v;
-    if (!alloc_val(rt, result_id, a.uniform && bb.uniform, &v)) return false;
-    if (is_float)
-        b_.emit(aisa::make_fsetp(cmp_op, P_CMP, a.reg[0], bb.reg[0]));
-    else
+    if (!alloc_val(rt, ins.args[0], a.uniform && bb.uniform, &v)) return false;
+    if (is_float) {
+        const Type* elem = scalar_elem(type_of(a.type));
+        if (elem && elem->width == 16) {
+            f16_to_f32(IMM_TMP, a.reg[0]);
+            f16_to_f32(IMM_TMP + 1, bb.reg[0]);
+            b_.emit(aisa::make_fsetp(cmp_op, P_CMP, IMM_TMP, IMM_TMP + 1));
+        } else {
+            b_.emit(aisa::make_fsetp(cmp_op, P_CMP, a.reg[0], bb.reg[0]));
+        }
+    } else {
         b_.emit(aisa::make_alu(cmp_op, P_CMP, a.reg[0], bb.reg[0],
                                unsigned_cmp ? aisa::TYP_U32 : aisa::TYP_S32));
+    }
     b_.emit(aisa::make_mov_imm(v.reg[0], 0));
     aisa::Instr one = aisa::make_mov_imm(v.reg[0], 1);
     one.pe = true;
@@ -1750,13 +1919,13 @@ bool Compiler::lower_select(const Insn& ins) {
     if (const_u32(cond_id, &cv)) {
         const Val& chosen = cv ? a : bb;
         Val v;
-        if (!alloc_val(t, result_id, chosen.uniform, &v)) return false;
+        if (!alloc_val(t, result_type, chosen.uniform, &v)) return false;
         for (uint32_t c = 0; c < n; ++c) emit_mov(v.reg[c], chosen, c);
         values_[result_id] = v;
         return true;
     }
     Val v;
-    if (!alloc_val(t, result_id, a.uniform && bb.uniform, &v)) return false;
+    if (!alloc_val(t, result_type, a.uniform && bb.uniform, &v)) return false;
     b_.emit(aisa::make_alu(aisa::alu::SETP_NE, P_SELECT, cond.reg[0], 0));
     for (uint32_t c = 0; c < n; ++c) {
         emit_mov(v.reg[c], bb, static_cast<int>(c));
@@ -1797,7 +1966,7 @@ bool Compiler::lower_ext_inst(const Insn& ins) {
         if (a.count != static_cast<int>(n))
             return fail("extended instruction width mismatch");
         Val v;
-        if (!alloc_val(t, result_id, a.uniform, &v)) return false;
+        if (!alloc_val(t, result_type, a.uniform, &v)) return false;
         for (uint32_t c = 0; c < n; ++c)
             b_.emit(aisa::make_fp1(op, v.reg[c], a.reg[c]));
         values_[result_id] = v;
@@ -1811,7 +1980,8 @@ bool Compiler::lower_ext_inst(const Insn& ins) {
         if (a.count != static_cast<int>(n) || bb.count != static_cast<int>(n))
             return fail("extended instruction width mismatch");
         Val v;
-        if (!alloc_val(t, result_id, a.uniform && bb.uniform, &v)) return false;
+        if (!alloc_val(t, result_type, a.uniform && bb.uniform, &v))
+            return false;
         for (uint32_t c = 0; c < n; ++c)
             b_.emit(aisa::make_fp(op, v.reg[c], a.reg[c], bb.reg[c]));
         values_[result_id] = v;
@@ -1833,7 +2003,7 @@ bool Compiler::lower_ext_inst(const Insn& ins) {
                 !resolve(ops[2], &c))
                 return false;
             Val v;
-            if (!alloc_val(t, result_id,
+            if (!alloc_val(t, result_type,
                            a.uniform && bb.uniform && c.uniform, &v))
                 return false;
             for (uint32_t k = 0; k < n; ++k) {
@@ -1852,7 +2022,7 @@ bool Compiler::lower_ext_inst(const Insn& ins) {
                 !resolve(ops[2], &hi))
                 return false;
             Val v;
-            if (!alloc_val(t, result_id, false, &v)) return false;
+            if (!alloc_val(t, result_type, false, &v)) return false;
             for (uint32_t c = 0; c < n; ++c) {
                 b_.emit(aisa::make_fp(aisa::fp::FMAX, v.reg[c], a.reg[c],
                                       lo.reg[c]));
@@ -1880,9 +2050,229 @@ bool Compiler::lower_convert(const Insn& ins, uint8_t fpop) {
     if (a.count != static_cast<int>(n))
         return fail("conversion width mismatch");
     Val v;
-    if (!alloc_val(t, result_id, a.uniform, &v)) return false;
+    if (!alloc_val(t, result_type, a.uniform, &v)) return false;
     for (uint32_t c = 0; c < n; ++c)
         b_.emit(aisa::make_fp1(fpop, v.reg[c], a.reg[c]));
+    values_[result_id] = v;
+    return true;
+}
+
+bool Compiler::normalize_int(int reg, const Type* scalar) {
+    if (!scalar || scalar->kind != Type::Int || scalar->width >= 32) return true;
+    const uint32_t bits = scalar->width == 8 ? 8u : 16u;
+    const uint32_t shift = 32u - bits;
+    emit_const_into(IMM_TMP, shift);
+    b_.emit(aisa::make_alu(aisa::alu::SHL, reg, reg, IMM_TMP));
+    if (scalar->is_signed) {
+        b_.emit(aisa::make_alu(aisa::alu::SAR, reg, reg, IMM_TMP));
+    } else {
+        emit_const_into(IMM_TMP, bits == 8 ? 0xFFu : 0xFFFFu);
+        b_.emit(aisa::make_alu(aisa::alu::AND, reg, reg, IMM_TMP));
+    }
+    return true;
+}
+
+bool Compiler::f16_to_f32(int dst, int src) {
+    b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, dst, src));
+    return true;
+}
+
+bool Compiler::f32_to_f16(int dst, int src) {
+    b_.emit(aisa::make_fp1(aisa::fp::F2F_F16, dst, src));
+    return true;
+}
+
+bool Compiler::lower_fconvert(const Insn& ins) {
+    if (ins.args.size() < 3) return fail("malformed OpFConvert");
+    const uint32_t result_type = ins.args[0];
+    const uint32_t result_id = ins.args[1];
+    const Type* rt = type_of(result_type);
+    Val a;
+    if (!resolve(ins.args[2], &a)) return false;
+    const Type* st = type_of(a.type);
+    const Type* re = scalar_elem(rt);
+    const Type* se = scalar_elem(st);
+    if (!re || !se || re->kind != Type::Float || se->kind != Type::Float)
+        return fail("OpFConvert operands must be floating point");
+    const uint32_t n = value_components(rt);
+    if (n == 0 || a.count != static_cast<int>(n))
+        return fail("OpFConvert width mismatch");
+    Val v;
+    if (!alloc_val(rt, result_type, a.uniform, &v)) return false;
+    for (uint32_t c = 0; c < n; ++c) {
+        if (se->width == 16 && re->width == 32) {
+            f16_to_f32(v.reg[c], a.reg[c]);
+        } else if (se->width == 32 && re->width == 16) {
+            f32_to_f16(v.reg[c], a.reg[c]);
+        } else if (se->width == re->width) {
+            emit_mov(v.reg[c], a, static_cast<int>(c));
+        } else {
+            return fail("OpFConvert supports only 16<->32-bit float "
+                        "conversions");
+        }
+    }
+    values_[result_id] = v;
+    return true;
+}
+
+bool Compiler::lower_int_convert(const Insn& ins) {
+    if (ins.args.size() < 3) return fail("malformed integer conversion");
+    const uint32_t result_type = ins.args[0];
+    const uint32_t result_id = ins.args[1];
+    const Type* rt = type_of(result_type);
+    Val a;
+    if (!resolve(ins.args[2], &a)) return false;
+    const Type* re = scalar_elem(rt);
+    if (!rt || !re || re->kind != Type::Int)
+        return fail("integer conversion result must be an integer");
+    const uint32_t n = value_components(rt);
+    if (n == 0 || a.count != static_cast<int>(n))
+        return fail("integer conversion width mismatch");
+    Val v;
+    if (!alloc_val(rt, result_type, a.uniform, &v)) return false;
+    for (uint32_t c = 0; c < n; ++c) {
+        emit_mov(v.reg[c], a, static_cast<int>(c));
+        if (!normalize_int(v.reg[c], re)) return false;
+    }
+    values_[result_id] = v;
+    return true;
+}
+
+bool Compiler::lower_dot(const Insn& ins, bool signed_a, bool signed_b,
+                         bool acc, bool saturating) {
+    if (ins.args.size() < 4) return fail("malformed integer dot product");
+    const uint32_t result_type = ins.args[0];
+    const uint32_t result_id = ins.args[1];
+    const Type* rt = type_of(result_type);
+    if (!rt || rt->kind != Type::Int || rt->width != 32)
+        return fail("OpSDot/OpUDot results must be a 32-bit integer");
+    Val a, b;
+    if (!resolve(ins.args[2], &a)) return false;
+    if (!resolve(ins.args[3], &b)) return false;
+    Val c;
+    if (acc) {
+        if (ins.args.size() < 5 || !resolve(ins.args[4], &c))
+            return fail("OpSDotAccSat/OpUDotAccSat are missing the "
+                        "accumulator operand");
+        if (c.count != 1)
+            return fail("the dot-product accumulator must be a scalar");
+    }
+    Val v;
+    if (!alloc_val(rt, result_type, a.uniform && b.uniform, &v)) return false;
+
+    const bool packed = a.count == 1 && b.count == 1;
+    if (!packed) {
+        if (a.count != b.count || a.count < 2 || a.count > 4)
+            return fail("integer dot product vector widths must match "
+                        "(2..4 components)");
+        if (saturating && acc) {
+            // Dot fits in 32 bits (<= 4 products of 8-bit values); accumulate
+            // the products first, then add C with overflow detection below.
+            b_.emit(aisa::make_mov_imm(v.reg[0], 0));
+        } else if (acc) {
+            emit_mov(v.reg[0], c, 0);
+        } else {
+            b_.emit(aisa::make_mov_imm(v.reg[0], 0));
+        }
+        for (int cix = 0; cix < a.count; ++cix) {
+            aisa::Instr m = aisa::make_alu(aisa::alu::IMAD, v.reg[0],
+                                            a.reg[cix], b.reg[cix]);
+            m.rc = static_cast<uint8_t>(v.reg[0]);
+            b_.emit(m);
+        }
+    } else {
+        // SPV_KHR_integer_dot_product packed form: four 8-bit lanes per
+        // 32-bit operand, selected by PackedVectorFormat4x8Bit (0).
+        uint32_t fmt = 0;
+        if (acc) {
+            if (ins.args.size() >= 6) fmt = ins.args[5];
+        } else if (ins.args.size() >= 5) {
+            fmt = ins.args[4];
+        }
+        if (fmt != 0)
+            return fail("only PackedVectorFormat4x8Bit integer dot products "
+                        "are supported");
+        if (saturating && acc) {
+            b_.emit(aisa::make_mov_imm(v.reg[0], 0));
+        } else if (acc) {
+            emit_mov(v.reg[0], c, 0);
+        } else {
+            b_.emit(aisa::make_mov_imm(v.reg[0], 0));
+        }
+        for (int k = 0; k < 4; ++k) {
+            if (signed_a) {
+                emit_const_into(IMM_TMP, static_cast<uint32_t>(24 - 8 * k));
+                b_.emit(aisa::make_alu(aisa::alu::SHL, IMM_TMP, a.reg[0],
+                                        IMM_TMP));
+                emit_const_into(IMM_TMP + 1, 24);
+                b_.emit(aisa::make_alu(aisa::alu::SAR, IMM_TMP, IMM_TMP,
+                                        IMM_TMP + 1));
+            } else {
+                emit_const_into(IMM_TMP, static_cast<uint32_t>(8 * k));
+                b_.emit(aisa::make_alu(aisa::alu::SHR, IMM_TMP, a.reg[0],
+                                        IMM_TMP));
+                emit_const_into(IMM_TMP + 1, 0xFFu);
+                b_.emit(aisa::make_alu(aisa::alu::AND, IMM_TMP, IMM_TMP,
+                                        IMM_TMP + 1));
+            }
+            if (signed_b) {
+                emit_const_into(IMM_TMP + 1, static_cast<uint32_t>(24 - 8 * k));
+                b_.emit(aisa::make_alu(aisa::alu::SHL, IMM_TMP + 1, b.reg[0],
+                                        IMM_TMP + 1));
+                emit_const_into(ADDR_PAIR, 24);
+                b_.emit(aisa::make_alu(aisa::alu::SAR, IMM_TMP + 1, IMM_TMP + 1,
+                                        ADDR_PAIR));
+            } else {
+                emit_const_into(IMM_TMP + 1, static_cast<uint32_t>(8 * k));
+                b_.emit(aisa::make_alu(aisa::alu::SHR, IMM_TMP + 1, b.reg[0],
+                                        IMM_TMP + 1));
+                emit_const_into(ADDR_PAIR, 0xFFu);
+                b_.emit(aisa::make_alu(aisa::alu::AND, IMM_TMP + 1, IMM_TMP + 1,
+                                        ADDR_PAIR));
+            }
+            aisa::Instr m = aisa::make_alu(aisa::alu::IMAD, v.reg[0], IMM_TMP,
+                                            IMM_TMP + 1);
+            m.rc = static_cast<uint8_t>(v.reg[0]);
+            b_.emit(m);
+        }
+    }
+    if (saturating && acc) {
+        // Saturating accumulator: dot fits in 32 bits, so save it, add C and
+        // clamp on 32-bit overflow (signed or unsigned, per the result type).
+        b_.emit(aisa::make_mov(ADDR_PAIR, v.reg[0]));  // dot
+        b_.emit(aisa::make_alu(aisa::alu::IADD, v.reg[0], v.reg[0], c.reg[0]));
+        if (rt->is_signed) {
+            // ovf = ((dot ^ res) & (c ^ res)) < 0
+            b_.emit(aisa::make_alu(aisa::alu::XOR, ADDR_PAIR, v.reg[0],
+                                    ADDR_PAIR));
+            b_.emit(aisa::make_alu(aisa::alu::XOR, ADDR_PAIR + 1, v.reg[0],
+                                    c.reg[0]));
+            b_.emit(aisa::make_alu(aisa::alu::AND, ADDR_PAIR, ADDR_PAIR,
+                                    ADDR_PAIR + 1));
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_CMP, ADDR_PAIR, 0));
+            emit_const_into(IMM_TMP, 0x7FFFFFFFu);
+            emit_const_into(IMM_TMP + 1, 0x80000000u);
+            // sat = (C < 0) ? INT_MIN : INT_MAX
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_SELECT, c.reg[0], 0));
+            aisa::Instr mov = aisa::make_mov(IMM_TMP, IMM_TMP + 1);
+            mov.pe = true;
+            mov.pred = P_SELECT;
+            b_.emit(mov);
+            aisa::Instr clamp = aisa::make_mov(v.reg[0], IMM_TMP);
+            clamp.pe = true;
+            clamp.pred = P_CMP;
+            b_.emit(clamp);
+        } else {
+            // Unsigned: overflow iff res < dot (C >= 0, dot >= 0).
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_CMP, v.reg[0],
+                                    ADDR_PAIR, aisa::TYP_U32));
+            emit_const_into(IMM_TMP, 0xFFFFFFFFu);
+            aisa::Instr clamp = aisa::make_mov(v.reg[0], IMM_TMP);
+            clamp.pe = true;
+            clamp.pred = P_CMP;
+            b_.emit(clamp);
+        }
+    }
     values_[result_id] = v;
     return true;
 }
@@ -1935,7 +2325,7 @@ bool Compiler::lower_composite(const Insn& ins) {
             if (n == 0 || n > 4)
                 return fail("composite construct result unsupported");
             Val v;
-            if (!alloc_val(t, result_id, true, &v)) return false;
+            if (!alloc_val(t, result_type, true, &v)) return false;
             uint32_t pos = 0;
             bool uniform = true;
             for (size_t i = 2; i < ins.args.size(); ++i) {
@@ -1967,7 +2357,7 @@ bool Compiler::lower_composite(const Insn& ins) {
                 return fail("composite extract of a sub-vector is not "
                             "supported");
             Val v;
-            if (!alloc_val(rt, result_id, src.uniform, &v)) return false;
+            if (!alloc_val(rt, result_type, src.uniform, &v)) return false;
             emit_mov(v.reg[0], src, component);
             values_[result_id] = v;
             return true;
@@ -1983,7 +2373,7 @@ bool Compiler::lower_composite(const Insn& ins) {
             if (ins.args.size() != 4 + n)
                 return fail("vector shuffle selector count mismatch");
             Val v;
-            if (!alloc_val(t, result_id, a.uniform && bb.uniform, &v))
+            if (!alloc_val(t, result_type, a.uniform && bb.uniform, &v))
                 return false;
             for (uint32_t c = 0; c < n; ++c) {
                 const uint32_t sel = ins.args[4 + c];
@@ -2005,7 +2395,7 @@ bool Compiler::lower_composite(const Insn& ins) {
             Val src;
             if (!resolve(ins.args[2], &src)) return false;
             Val v;
-            if (!alloc_val(type_of(result_type), result_id, src.uniform, &v))
+            if (!alloc_val(type_of(result_type), result_type, src.uniform, &v))
                 return false;
             for (int c = 0; c < src.count; ++c) emit_mov(v.reg[c], src, c);
             values_[result_id] = v;
@@ -2214,7 +2604,7 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             Val a;
             if (!resolve(ins.args[2], &a)) return false;
             Val v;
-            if (!alloc_val(type_of(ins.args[0]), ins.args[1], a.uniform, &v))
+            if (!alloc_val(type_of(ins.args[0]), ins.args[0], a.uniform, &v))
                 return false;
             emit_const_into(CONST_SCRATCH, 1);
             b_.emit(aisa::make_alu(aisa::alu::XOR, v.reg[0], a.reg[0],
@@ -2228,7 +2618,7 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             if (!resolve(ins.args[2], &a) || !resolve(ins.args[3], &bb))
                 return false;
             Val v;
-            if (!alloc_val(type_of(ins.args[0]), ins.args[1],
+            if (!alloc_val(type_of(ins.args[0]), ins.args[0],
                            a.uniform && bb.uniform, &v))
                 return false;
             const uint8_t op = ins.op == OpLogicalEqual ? aisa::alu::SETP_EQ
@@ -2249,7 +2639,7 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             Val a;
             if (!resolve(ins.args[2], &a)) return false;
             Val v;
-            if (!alloc_val(type_of(ins.args[0]), ins.args[1], a.uniform, &v))
+            if (!alloc_val(type_of(ins.args[0]), ins.args[0], a.uniform, &v))
                 return false;
             for (int c = 0; c < a.count; ++c)
                 b_.emit(aisa::make_alu(aisa::alu::ISUB, v.reg[c], 0, a.reg[c],
@@ -2261,10 +2651,18 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             Val a;
             if (!resolve(ins.args[2], &a)) return false;
             Val v;
-            if (!alloc_val(type_of(ins.args[0]), ins.args[1], a.uniform, &v))
+            if (!alloc_val(type_of(ins.args[0]), ins.args[0], a.uniform, &v))
                 return false;
-            for (int c = 0; c < a.count; ++c)
-                b_.emit(aisa::make_fp1(aisa::fp::FNEG, v.reg[c], a.reg[c]));
+            const Type* et = scalar_elem(type_of(a.type));
+            if (et && et->width == 16) {
+                emit_const_into(IMM_TMP, 0x8000);
+                for (int c = 0; c < a.count; ++c)
+                    b_.emit(aisa::make_alu(aisa::alu::XOR, v.reg[c],
+                                            a.reg[c], IMM_TMP));
+            } else {
+                for (int c = 0; c < a.count; ++c)
+                    b_.emit(aisa::make_fp1(aisa::fp::FNEG, v.reg[c], a.reg[c]));
+            }
             values_[ins.args[1]] = v;
             return true;
         }
@@ -2334,30 +2732,34 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             Val a;
             if (!resolve(ins.args[2], &a)) return false;
             const Type* rt = type_of(ins.args[0]);
-            if (value_bytes(rt) != value_bytes(type_of(a.type)))
-                return fail("bitcast between different widths is not supported");
+            if (value_components(rt) != value_components(type_of(a.type)) ||
+                component_bytes(rt) != component_bytes(type_of(a.type)))
+                return fail("bitcast between different component widths is not "
+                            "supported");
             Val v;
-            if (!alloc_val(rt, ins.args[1], a.uniform, &v)) return false;
+            if (!alloc_val(rt, ins.args[0], a.uniform, &v)) return false;
             for (uint32_t c = 0; c < value_components(rt); ++c)
                 emit_mov(v.reg[c], a, static_cast<int>(c));
             values_[ins.args[1]] = v;
             return true;
         }
         case OpUConvert:
-        case OpSConvert: {
-            Val a;
-            if (!resolve(ins.args[2], &a)) return false;
-            const Type* rt = type_of(ins.args[0]);
-            if (value_bytes(rt) != value_bytes(type_of(a.type)))
-                return fail("integer width conversion other than 32-bit is not "
-                            "supported");
-            Val v;
-            if (!alloc_val(rt, ins.args[1], a.uniform, &v)) return false;
-            for (uint32_t c = 0; c < value_components(rt); ++c)
-                emit_mov(v.reg[c], a, static_cast<int>(c));
-            values_[ins.args[1]] = v;
-            return true;
-        }
+        case OpSConvert:
+            return lower_int_convert(ins);
+        case OpFConvert:
+            return lower_fconvert(ins);
+        case OpSDot:
+            return lower_dot(ins, true, true, false, false);
+        case OpUDot:
+            return lower_dot(ins, false, false, false, false);
+        case OpSUDot:
+            return lower_dot(ins, true, false, false, false);
+        case OpSDotAccSat:
+            return lower_dot(ins, true, true, true, true);
+        case OpUDotAccSat:
+            return lower_dot(ins, false, false, true, true);
+        case OpSUDotAccSat:
+            return lower_dot(ins, true, false, true, true);
         case OpFunctionCall:
             return fail("function calls are not supported by the AISA subset "
                         "(inline the function)");
@@ -2405,19 +2807,49 @@ bool Compiler::validate_module() {
     if (m_.functions.at(m_.entry.id).blocks.empty())
         return fail("entry point has no blocks");
 
+    // Capabilities the AISA subset now lowers: 32-bit Shader (1), Float16
+    // (9), Int16 (22), Int8 (39), the 16/8-bit storage capabilities and the
+    // SPV_KHR_integer_dot_product group.  Everything else is rejected.
+    static const uint32_t kCapabilities[] = {
+        0,     // Matrix (unused by this subset, accepted for compatibility)
+        1,     // Shader
+        9,     // Float16
+        22,    // Int16
+        39,    // Int8
+        4433,  // StorageBuffer16BitAccess
+        4434,  // UniformAndStorageBuffer16BitAccess
+        4448,  // StorageBuffer8BitAccess
+        4449,  // UniformAndStorageBuffer8BitAccess
+        6016,  // DotProductInputAll
+        6017,  // DotProductInput4x8Bit
+        6018,  // DotProductInput4x8BitPacked
+        6019,  // DotProduct
+    };
     for (const Insn& ins : m_.insns) {
         if (ins.op != OpCapability || ins.args.empty()) continue;
         const uint32_t cap = ins.args[0];
-        if (cap != 1 /*Shader*/ && cap != 0 /*Matrix (unused)*/)
+        if (std::find(std::begin(kCapabilities), std::end(kCapabilities),
+                      cap) == std::end(kCapabilities))
             return fail("SPIR-V capability " + std::to_string(cap) +
                         " is not supported by the AISA Vulkan compute subset");
     }
+    static const char* kExtensions[] = {
+        "SPV_KHR_shader_float16_int8",
+        "SPV_KHR_16bit_storage",
+        "SPV_KHR_8bit_storage",
+        "SPV_KHR_storage_buffer_storage_class",
+        "SPV_KHR_integer_dot_product",
+    };
     for (const Insn& ins : m_.insns) {
         if (ins.op != OpExtension) continue;
         std::string ext;
         decode_string(ins.args, 0, &ext);
-        return fail("SPIR-V extension '" + ext +
-                    "' is not supported by the AISA Vulkan compute subset");
+        bool allowed = false;
+        for (const char* e : kExtensions)
+            if (ext == e) allowed = true;
+        if (!allowed)
+            return fail("SPIR-V extension '" + ext +
+                        "' is not supported by the AISA Vulkan compute subset");
     }
     for (const auto& t : m_.types) {
         if (t.second.kind == Type::Unsupported)

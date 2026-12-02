@@ -166,6 +166,18 @@ add_custom_command(
 add_custom_target(shader_shared_rotate ALL
   DEPENDS "${DEMO_SPV_DIR}/shared_rotate.spv")
 
+# SPIR-V feature kernels: 16/8-bit storage, fp16 arithmetic, int8 packed dot.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/llm_features.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/llm_features.comp"
+          -o "${DEMO_SPV_DIR}/llm_features.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/llm_features.comp"
+  COMMENT "glslangValidator llm_features.comp"
+  VERBATIM)
+add_custom_target(shader_llm_features ALL
+  DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
+
 # ----- graphics (triangle) shaders ------------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -220,7 +232,8 @@ if(SPIRV_OPT)
   target_compile_definitions(test_compiler PRIVATE
     AURORA_SPIRV_OPT="${SPIRV_OPT}")
 endif()
-add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate)
+add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
+  shader_llm_features)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"

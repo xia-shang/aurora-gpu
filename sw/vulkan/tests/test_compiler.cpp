@@ -352,6 +352,173 @@ void test_diagnostics() {
     }
 }
 
+
+uint16_t test_f32_to_half(float f) {
+    uint32_t x;
+    std::memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    uint32_t exp = (x >> 23) & 0xFFu;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp == 0xFFu) return static_cast<uint16_t>(sign | 0x7C00u |
+                                                   (mant ? 0x200u : 0u));
+    int32_t e = static_cast<int32_t>(exp) - 127 + 15;
+    if (e >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    if (e <= 0) {
+        if (e < -10) return static_cast<uint16_t>(sign);
+        mant |= 0x800000u;
+        const uint32_t shift = static_cast<uint32_t>(14 - e);
+        uint32_t half = mant >> shift;
+        const uint32_t rem = mant & ((1u << shift) - 1);
+        const uint32_t halfway = 1u << (shift - 1);
+        if (rem > halfway || (rem == halfway && (half & 1u))) ++half;
+        return static_cast<uint16_t>(sign | half);
+    }
+    uint32_t half = (static_cast<uint32_t>(e) << 10) | (mant >> 13);
+    const uint32_t rem = mant & 0x1FFFu;
+    if (rem > 0x1000u || (rem == 0x1000u && (half & 1u))) ++half;
+    return static_cast<uint16_t>(sign | half);
+}
+
+float test_half_to_f32(uint16_t h) {
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    uint32_t exp = (h >> 10) & 0x1Fu;
+    uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;
+        } else {
+            int e = -14;
+            while (!(mant & 0x400u)) {
+                mant <<= 1;
+                --e;
+            }
+            mant &= 0x3FFu;
+            bits = sign | (static_cast<uint32_t>(e + 127) << 23) |
+                   (mant << 13);
+        }
+    } else if (exp == 31) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp - 15 + 127) << 23) | (mant << 13);
+    }
+    float f;
+    std::memcpy(&f, &bits, 4);
+    return f;
+}
+
+// 16/8-bit storage, fp16 arithmetic and packed int8 dot product on the
+// RefBackend (the same path the LLM demo uses).
+void test_llm_features() {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/llm_features.spv";
+    aurora::CompileResult cr = compile_file(spv);
+    CHECK(cr.ok, error_text(cr).c_str());
+    if (!cr.ok) return;
+    CHECK(cr.bindings.size() == 10, "llm_features binding count");
+    CHECK(cr.local_size[0] == 64, "llm_features local size");
+
+    aurora::Memory mem;
+    std::string err;
+    std::vector<uint64_t> buf(10);
+    for (int i = 0; i < 10; ++i) {
+        const size_t bytes = i < 3 || i == 6 ? 256 : (i < 6 ? 128 : 64);
+        buf[i] = mem.allocate(bytes, 16, &err);
+        CHECK(buf[i] != 0, "llm_features allocation");
+    }
+    std::vector<uint8_t> pa(256), pb(256), ha(128), hb(128), i8a(64), i8b(64);
+    std::vector<int8_t> expect_a(256), expect_b(256);
+    for (uint32_t i = 0; i < 64; ++i) {
+        const int8_t a0 = static_cast<int8_t>(i - 32);
+        const int8_t a1 = static_cast<int8_t>(i);
+        const int8_t a2 = static_cast<int8_t>(-2 * i);
+        const int8_t a3 = static_cast<int8_t>(3 * i);
+        const int8_t b0 = static_cast<int8_t>(i);
+        const int8_t b1 = static_cast<int8_t>(i - 40);
+        const int8_t b2 = static_cast<int8_t>(i / 2);
+        const int8_t b3 = static_cast<int8_t>(-i);
+        uint32_t wa = static_cast<uint32_t>(static_cast<uint8_t>(a0)) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(a1)) << 8) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(a2)) << 16) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(a3)) << 24);
+        uint32_t wb = static_cast<uint32_t>(static_cast<uint8_t>(b0)) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(b1)) << 8) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(b2)) << 16) |
+                      (static_cast<uint32_t>(static_cast<uint8_t>(b3)) << 24);
+        put_u32(pa, 4 * i, wa);
+        put_u32(pb, 4 * i, wb);
+        expect_a[4 * i + 0] = a0;
+        expect_a[4 * i + 1] = a1;
+        expect_a[4 * i + 2] = a2;
+        expect_a[4 * i + 3] = a3;
+        expect_b[4 * i + 0] = b0;
+        expect_b[4 * i + 1] = b1;
+        expect_b[4 * i + 2] = b2;
+        expect_b[4 * i + 3] = b3;
+        const float fa = static_cast<float>(i % 8) * 0.5f - 1.0f;
+        const float fb = static_cast<float>(i % 4) * 0.25f + 0.5f;
+        const uint16_t hha = test_f32_to_half(fa);
+        const uint16_t hhb = test_f32_to_half(fb);
+        std::memcpy(ha.data() + 2 * i, &hha, 2);
+        std::memcpy(hb.data() + 2 * i, &hhb, 2);
+        i8a[i] = static_cast<uint8_t>(static_cast<int8_t>(i - 30));
+        i8b[i] = static_cast<uint8_t>(static_cast<int8_t>(-i + 10));
+    }
+    CHECK(mem.write(buf[0], pa.data(), pa.size(), &err), err.c_str());
+    CHECK(mem.write(buf[1], pb.data(), pb.size(), &err), err.c_str());
+    CHECK(mem.write(buf[3], ha.data(), ha.size(), &err), err.c_str());
+    CHECK(mem.write(buf[4], hb.data(), hb.size(), &err), err.c_str());
+    CHECK(mem.write(buf[7], i8a.data(), i8a.size(), &err), err.c_str());
+    CHECK(mem.write(buf[8], i8b.data(), i8b.size(), &err), err.c_str());
+
+    aurora::Kernel k = make_kernel(
+        cr, 1,
+        addrs({{0, buf[0]}, {1, buf[1]}, {2, buf[2]}, {3, buf[3]}, {4, buf[4]},
+               {5, buf[5]}, {6, buf[6]}, {7, buf[7]}, {8, buf[8]},
+               {9, buf[9]}}),
+        {});
+    auto backend = aurora::make_ref_backend();
+    aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (!r.ok) return;
+
+    std::vector<uint8_t> dots(256), hsum(128), hfloat(256), i8sum(64);
+    CHECK(mem.read(buf[2], dots.data(), dots.size(), &err), err.c_str());
+    CHECK(mem.read(buf[5], hsum.data(), hsum.size(), &err), err.c_str());
+    CHECK(mem.read(buf[6], hfloat.data(), hfloat.size(), &err), err.c_str());
+    CHECK(mem.read(buf[9], i8sum.data(), i8sum.size(), &err), err.c_str());
+    int bad_dot = 0, bad_half = 0, bad_hf = 0, bad_i8 = 0;
+    for (uint32_t i = 0; i < 64; ++i) {
+        int32_t dot = 0;
+        for (int j = 0; j < 4; ++j) {
+            dot += static_cast<int32_t>(expect_a[4 * i + j]) *
+                   static_cast<int32_t>(expect_b[4 * i + j]);
+        }
+        if (static_cast<int32_t>(get_u32(dots, 4 * i)) != dot) ++bad_dot;
+        const float fa = test_half_to_f32(static_cast<uint16_t>(
+            ha[2 * i] | (ha[2 * i + 1] << 8)));
+        const float fb = test_half_to_f32(static_cast<uint16_t>(
+            hb[2 * i] | (hb[2 * i + 1] << 8)));
+        const uint16_t expect_sum = test_f32_to_half(fa + fb);
+        const uint16_t got_sum = static_cast<uint16_t>(
+            hsum[2 * i] | (hsum[2 * i + 1] << 8));
+        if (got_sum != expect_sum) ++bad_half;
+        if (get_f32(hfloat, 4 * i) != fa * fb) ++bad_hf;
+        const int8_t sum = static_cast<int8_t>(i8a[i]) +
+                           static_cast<int8_t>(i8b[i]);
+        if (static_cast<int8_t>(i8sum[i]) != sum) ++bad_i8;
+    }
+    CHECK(bad_dot == 0, ("int8 packed dot mismatches: " +
+                         std::to_string(bad_dot)).c_str());
+    CHECK(bad_half == 0, ("fp16 add mismatches: " +
+                          std::to_string(bad_half)).c_str());
+    CHECK(bad_hf == 0, ("fp16 mul->float mismatches: " +
+                        std::to_string(bad_hf)).c_str());
+    CHECK(bad_i8 == 0, ("int8 add mismatches: " +
+                        std::to_string(bad_i8)).c_str());
+    std::printf("  llm_features: int8 dot, fp16 add/mul and int8 add: "
+                "64/64 ok\n");
+}
 }  // namespace
 
 int main() {
@@ -359,6 +526,7 @@ int main() {
     test_vecadd();
     test_saxpy_loop();
     test_shared_memory();
+    test_llm_features();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);
