@@ -15,3 +15,5 @@ bazel-aurora_gpu
 bazel-bazel
 # Guard against a literal %workspace% directory (unsupported rc expansion).
 %workspace%
+
+thirdparty/gem5
