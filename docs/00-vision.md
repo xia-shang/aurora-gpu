@@ -41,7 +41,7 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 | M1 SIMT core | ✅ AISA core executes ALU/FP/load-store/branch programs in Verilator |
 | M2 Compute | ✅ Workgroup dispatch, shared memory, barriers, 32-bit atomics; vector-add, SAXPY and atomic_sum pass |
 | M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator, with depth test and blending (bring-up rasterizer limitations remain in `docs/07-roadmap.md` §3) |
-| M4 Vulkan | ✅ Compute + headless graphics subset runs through the real Vulkan loader (triangle and depth-tested cube); compute also runs on the RTL backend. Cooperative matrix remains open |
+| M4 Vulkan | ✅ Compute + headless graphics subset runs through the real Vulkan loader (triangle and depth-tested cube); compute also runs on the RTL backend. `VK_KHR_cooperative_matrix` runs on the RefBackend (INT8 on the MMA tensor path, FP16 emulated); the RTL cooperative-matrix path remains open |
 | M5 AI | 🟡 INT8 `MMA.M16N8K16` unit, tiled GEMM kernel and numerics tests are done; FP16 RTL and wider shapes remain |
 | M6 Host / SoC | 🟡 RV32I + GPU SoC delivered (AXI4-Lite/AXI4, MMIO and CP ring, 4 MiB SRAM); target is SoC/UMA system memory. PCIe/DRM are not near-term items |
 

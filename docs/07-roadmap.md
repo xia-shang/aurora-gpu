@@ -24,8 +24,8 @@ the architecture gate in §4, not by calendar months.
 | M1 SIMT core | ✅ Implemented | ALU/FP/MEM/CTRL/MISC subset matches the emulator for the tested kernels; vecadd and branch_loop complete with `STATUS.done` |
 | M2 Compute | ✅ Implemented (1-D dispatch) | Workgroup dispatch, 32 KiB shared memory, `BAR.SYNC`, 32-bit global/shared atomics, conservative 32-lane coalescer; vecadd/SAXPY/shared reduction/atomics/coalescer pass in RTL |
 | M3 Graphics | ✅ Core path | VS → rasterizer → FS → ROP with depth test/blending, triangle and depth/cube demos, 32×32 SoC triangle; see the rasterizer gaps in §3 |
-| M4 Vulkan | ✅ Documented subset | ICD through the system loader, compute + headless graphics (triangle, depth-tested cube), `SimBackend` compute on the RTL, LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, tracing/profiler; cooperative matrix remains open |
-| M5 AI | 🟡 INT8 done, FP16 open | `MMA.M16N8K16` INT8 in assembler/emulator/RTL, tiled GEMM kernel and numerics tests; FP16 MMA is emulator-only; no FP16 RTL path |
+| M4 Vulkan | ✅ Documented subset | ICD through the system loader, compute + headless graphics (triangle, depth-tested cube), `SimBackend` compute on the RTL, LLM extensions (FP16/INT8 storage+math, INT8 dot), `VK_KHR_cooperative_matrix` lowered to AISA MMA (INT8→INT32 tensor path; FP16→FP32 functional emulation), timeline/sync2, tracing/profiler |
+| M5 AI | 🟡 INT8 done, FP16 open | `MMA.M16N8K16` INT8 in assembler/emulator/RTL, tiled GEMM kernel and numerics tests, Vulkan cooperative matrix lowered onto the INT8 MMA path; FP16 MMA is emulator-only; no FP16 RTL path |
 | M6 Host / SoC | 🟡 UMA target, SRAM today | RV32I + GPU SoC (`AuroraSoC`) with AXI4-Lite/AXI4 passes vecadd, triangle, CP ring and Sv39 MMU; the target is a GPU on the SoC interconnect sharing general-purpose system memory with the CPU; PCIe/DRM are not in the plan |
 
 ### 1.1 Implemented inventory (short)
@@ -71,7 +71,7 @@ GPU does instead, and the tradeoffs) is
 | 7 | Vulkan graphics on RTL | `SimBackend` is compute-only; graphics pipelines are rejected. The RTL rasterizer/ROP is exercised by the non-ICD `tests/graphics/` demos |
 | 8 | Rasterizer features | Current RTL: no top-left fill rule, no back-face culling, no perspective-correct interpolation, no far-plane clip, no early-Z; depth is copied from v0 and tested in the ROP |
 | 9 | MMA | INT8 `M16N8K16` only. FP16 decodes and faults; TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; INT8 MMA is gated out of the Verilator bring-up configs |
-| 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is not advertised; the software backend has no cooperative matrix load/store/mul-add lowering |
+| 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is advertised for 16×16×16 Subgroup tiles: INT8→INT32 lowers to two `MMA.M16N8K16` (the same path as the RTL `MMAUnit`), FP16→FP32 to two `MMA.M16N8K16.F16` (emulator-only; RTL faults).  The Vulkan staging uses 128-bit `LDS`/`STS`, so the coopmat path is RefBackend-only; packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain open |
 | 11 | Atomics/fences | 32-bit only in RTL; the SoC AXI bridge does a best-effort RMW, so device-scope atomicity across masters is phase 2; `MEMBAR` is a no-op |
 | 12 | L2 integration | `L2` exists in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory masters |
 | 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM today; general-purpose system memory (DRAM/UMA), its cache/coherence policy and the SoC interrupt controller are not implemented. There is no PCIe/VRAM path in the plan |
@@ -118,7 +118,6 @@ replace the gate.
 
 ## 5. Forward plan
 
-### 5.1 Production roadmap (G0–G8) — summary
 
 The production plan is defined in full in
 [`docs/13-real-gpu-roadmap.md` §4](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8):

@@ -741,7 +741,7 @@ const ExtEntry* find_device_extension(const char* name) {
 // executes.  The compiler supports M=N=K=16 with Subgroup scope and either
 // 8-bit signed integer inputs (SINT32 accumulate) or FP16 inputs (FP32
 // accumulate); see the cooperative matrix case in
-// src/compiler/spirv2aisa.cpp and the ELM section of sw/vulkan/README.md.
+// src/compiler/spirv2aisa.cpp and the extension matrix in sw/vulkan/README.md.
 struct CoopMatProperty {
     uint32_t m;
     uint32_t n;

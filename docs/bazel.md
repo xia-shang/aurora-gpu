@@ -114,7 +114,7 @@ Coexistence checks (no existing command changed):
 | `make -C sw/libaurora test-unit` | **PASS** — 212 checks |
 | `source scripts/env.sh && scripts/sbt.sh hw compile` | **PASS** — 28 Scala sources |
 | `cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8` | **PASS** |
-| `ctest --test-dir build/vulkan --output-on-failure` | **PASS** — 17 tests: 14 pass, 3 skip without `aurora_sim` |
+| `ctest --test-dir build/vulkan --output-on-failure` | **PASS** — 19 tests: 16 pass, 3 skip without `aurora_sim` |
 
 ## 5. External dependency discovery
 

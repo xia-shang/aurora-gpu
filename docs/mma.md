@@ -309,7 +309,31 @@ issues, see `docs/06-verification.md`).
 | `gemm_mma.s` default image + 8 random + sign extremes vs Python | `TestGemmMmaKernel` | pass |
 | Standalone RTL `MMAUnit` directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
 | RTL op 1 reports unsupported | `TestRtlStandalone` | pass |
+| C++ `RefBackend` execution of op 0/op 1 (random, nonzero accumulator) | `test_coopmat` | pass |
+| C++ encoder words for op 0/op 1 vs `isa.py` | `test_aisa` | pass |
 
 The kernel default image is the same A/B data as `matmul_i8.s`, so the MMA
 result can be cross-checked against the scalar kernel's documented values:
 `C[0][0] = -43`, `C[0][1] = 91`, `C[15][15] = -16`, `sum(C) = 452`.
+
+---
+
+## 11. Vulkan `VK_KHR_cooperative_matrix` mapping
+
+The Vulkan software stack (`sw/vulkan`) lowers
+`OpCooperativeMatrixMulAddKHR` onto this instruction pair.  A cooperative
+matrix value is staged in a per-workgroup shared-memory tile (16×16 32-bit
+slots, row-major); the lowering packs the lane's tile elements into the
+fragment registers documented in §3 and issues:
+
+| Cooperative matrix use | Advertised combination | AISA instruction |
+|---|---|---|
+| A 16×16×16, B 16×16×16, C/Result 16×16×16 | A/B `SINT8`, C/Result `SINT32` | two `MMA.M16N8K16` (N=8 sub-tiles) |
+| A 16×16×16, B 16×16×16, C/Result 16×16×16 | A/B `FLOAT16`, C/Result `FLOAT32` | two `MMA.M16N8K16.F16` (functional emulation; RTL faults) |
+
+Only Subgroup scope with a 32-invocation workgroup is supported, matching the
+warp-wide instruction.  The INT8 mapping executes the same datapath as the RTL
+`MMAUnit`; the FP16 mapping runs on the reference emulator only.  The
+cooperative matrix front end is in
+`sw/vulkan/src/compiler/spirv2aisa.cpp` (`lower_coop_muladd`) and the executor
+is `step_mma` in `sw/vulkan/src/backend/ref_backend.cpp`.

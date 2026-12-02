@@ -3,9 +3,10 @@ Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (17 CTest entries with 3 RTL tests skipped when `aurora_sim` is
-absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV demos, plus
-compute on the Verilator RTL model when `aurora_sim` is available). The
+Vulkan loader (19 CTest entries with 3 RTL tests skipped when `aurora_sim` is
+absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV + cooperative
+matrix GEMM demos, plus compute on the Verilator RTL model when `aurora_sim` is
+available). The
 graphics subset is one linear RGBA8 colour attachment plus an optional linear
 D32_SFLOAT depth attachment, triangle list, replace blend, depth test/write;
 samplers, storage images, blending beyond replace, multisampling and conformance
@@ -13,10 +14,12 @@ remain open.
 
 The LLM-oriented subset is implemented and advertised only where it executes:
 FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
-INT8 dot products (`OpSDot`/`OpUDot` and saturating variants), timeline
-semaphores and `synchronization2`. Cooperative matrix, descriptor indexing and
-buffer device address are **not** advertised; their feature queries report
-false. `AURORA_VK_TRACE` writes an API/GPU Chrome trace with a
+INT8 dot products (`OpSDot`/`OpUDot` and saturating variants),
+`VK_KHR_cooperative_matrix` (16x16x16, Subgroup scope; INT8->INT32 on the AISA
+`MMA.M16N8K16` path and FP16->FP32 functional emulation on
+`MMA.M16N8K16.F16`), timeline semaphores and `synchronization2`. Descriptor
+indexing and buffer device address are **not** advertised; their feature
+queries report false. `AURORA_VK_TRACE` writes an API/GPU Chrome trace with a
 `tools/perf/aurora_api_trace.py` summary. See
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix)
 for the exact extension matrix and emulation limits. Unsupported work fails at
@@ -39,7 +42,7 @@ mapping, RTL instruction limits and measured cycle counts are in
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, software rasterizer + RefBackend shaders | Blending, MSAA, quads/lines |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| SPIR-V | Structured compute subset with OpPhi, loops, barriers; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
+| SPIR-V | Structured compute subset with OpPhi, loops, barriers and cooperative matrix; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
