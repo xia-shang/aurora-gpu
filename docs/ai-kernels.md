@@ -2,8 +2,7 @@
 
 This document describes the hand-written AISA v1 assembly kernels added for the
 AI/compute track, their ABIs and tiling, the numerics they are validated
-against, and how the same algorithms are intended to map onto the planned MMA
-unit and onto Vulkan compute.
+against, and how the same algorithms map onto the MMA unit and Vulkan compute.
 
 > **Status.** Everything here runs on the **reference emulator**
 > (`sw/aurora_asm/emu.py`), not on RTL or silicon. The kernels are valid AISA v1
@@ -358,6 +357,7 @@ Interpretation:
 Reproduce a single kernel manually:
 
 ```sh
+mkdir -p build
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/matmul_i8.s \
     --bin build/matmul_i8.bin --image build/matmul_i8.img --quiet
 PYTHONPATH=sw python3 -m aurora_asm.emu build/matmul_i8.bin \
@@ -366,7 +366,7 @@ PYTHONPATH=sw python3 -m aurora_asm.emu build/matmul_i8.bin \
 
 ---
 
-## 7. Mapping to the planned MMA unit (INT8 / FP16, 16×8×16)
+## 7. Mapping to the MMA unit (INT8 implemented; FP16 emulator-only, 16×8×16)
 
 AISA v1 already reserves class 6:
 
@@ -427,9 +427,11 @@ or clocks, which are not modelled.
 
 ## 8. Mapping to Vulkan compute
 
-The Vulkan ICD and command stream are planned (M4); this section records how
-the kernels above are expected to be exposed. There is no ICD in this worktree
-yet, so this is an integration plan.
+The Vulkan ICD and command stream exist (compute + headless graphics); this
+section records how the kernels above are exposed or expected to be exposed.
+The compute subset runs on the host `RefBackend` and on the RTL through
+`SimBackend`; the compiler does not yet emit MMA or atomics, so the mapping
+below is still partly a plan.
 
 * **Dispatch geometry.** `vkCmdDispatch(gx,gy,gz)` maps to `grid`; the
   workgroup size (local size) maps to `block` and must satisfy
@@ -454,10 +456,10 @@ yet, so this is an integration plan.
   softmax reductions are written as shared-memory trees rather than shuffles
   so they work for any workgroup size and are deterministic.
 * **Pipelines.** Each kernel becomes a compute pipeline: the SPIR-V entry
-  point, local size and descriptor set layout are recorded in a pipeline
-  object; the backend emits an AISA image plus a kernel descriptor (code,
-  constant bank, `smem_bytes`, `num_gprs`). The reference backend runs that
-  image on `aurora_asm.emu`; the RTL backend will run it on Verilator.
+   point, local size and descriptor set layout are recorded in a pipeline
+   object; the backend emits an AISA image plus a kernel descriptor (code,
+   constant bank, `smem_bytes`, `num_gprs`). The reference backend runs that
+   image on `aurora_asm.emu`; `SimBackend` runs the compute subset on Verilator.
 * **Validation.** Vulkan tests compare against the same Python references used
   here (INT8 exact; FP32/softmax within tolerance). `VK_ERROR_FEATURE_NOT_PRESENT`
   is returned for anything outside this subset (e.g. workgroup > 128 threads,
@@ -497,8 +499,12 @@ Vulkan backend.
 7. **Atomics cannot carry an immediate byte offset** (`imm18[2:0]` is the
    selector). The checksum base register must already include the offset; here
    the checksum lives at its own word, so no addition is needed.
-8. **No MMA/TEX in the toolchain.** The assembler rejects unknown mnemonics
-   and the RTL faults on MMA class, so §7 is a plan, not tested code.
+8. **MMA is INT8-only in the toolchain; TEX is absent.** The assembler and
+   emulator implement `MMA.M16N8K16` INT8 and FP16, and the RTL implements the
+   INT8 form (the FP16 form decodes and faults). `TEX` is still rejected by the
+   toolchain/RTL, so texture mapping is a plan. `MMA.*` is gated out of the
+   Verilator bring-up configs but has a standalone RTL bench and
+   `tests/test_mma_model.py`.
 9. **Emulator instruction counts are not performance.** Workgroups run
    sequentially and there is no cache/latency model; `cycles` equals scheduler
    steps. The benchmark numbers must not be read as hardware throughput.

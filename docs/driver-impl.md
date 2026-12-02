@@ -3,8 +3,10 @@
 Status: **implemented and tested against the current Verilator simulator**.
 The library, mock backend, simulator backend, CLI and tests live under
 `sw/libaurora/` and `tests/driver/`.  The ring/command-processor ABI in
-[`04-driver-api.md`](04-driver-api.md) remains the target for the PCIe/ioctl
-backend; this document describes what exists today and how it maps forward.
+[`04-driver-api.md`](04-driver-api.md) is implemented in RTL
+([`cp-abi.md`](cp-abi.md)); a Linux ioctl backend remains optional.  The
+active host direction is an SoC-integrated GPU with unified system memory.
+This document describes what exists today and how it maps forward.
 
 ## 1. What is implemented
 
@@ -60,7 +62,7 @@ BOs are page-rounded internally but `aurora_bo_size()` reports the requested
 size, and `aurora_bo_read/write` bounds-check against the requested size.  A
 freed BO's page-rounded range is returned to the free list and coalesced with
 adjacent free ranges.  Device-only BOs are mappable in the simulation backends
-(the whole memory image is host-shared); the future PCIe backend will reject
+(the whole memory image is host-shared); a future OS/ioctl backend will reject
 `aurora_bo_map()` for them per `04-driver-api.md`.
 
 ## 3. Simulator backend protocol
@@ -191,8 +193,9 @@ because the grid is derived on-device.
 `aurora_raster_start(dev, vbase, tris, fbase, count_addr, w, h)` validates the
 framebuffer span (`w*h*4 <= 256 MiB - fbase`), the 4-byte-aligned count address,
 and the vertex base, then emits `R`.  `aurora_get_frag_count()` reads a
-little-endian u32 from the device-memory address passed as `count_addr`.  (The
-current RTL has no rasterizer; see §7.)
+little-endian u32 from the device-memory address passed as `count_addr`.  The
+current RTL does contain the rasterizer/ROP; the probe is opt-in because the
+`R` completion contract is not settled (see §7 item 6).
 
 `aurora_fence()` and `aurora_wait()` are satisfied immediately because every
 current backend submission is synchronous.  The fence sequence is maintained
@@ -255,44 +258,44 @@ written contract:
    MMIO-read command; if the rasterizer only exposes the fragment count in an
    MMIO register, a read-back path must be added.  This is an open contract
    question (see the lead checkpoint).
-6. **The current RTL has no rasterizer.**  `aurora_run triangle` therefore
-   requires `--raster` / `AURORA_ENABLE_RASTER=1`; without it the command exits
-   77 with a clear message instead of polling `0x9c` for 20 M cycles.  The
-   integration test's raster probe is similarly opt-in (`AURORA_TEST_RASTER=1`)
-   and sets `AURORA_SIM_MAX_CYCLES=50000`.
-7. **RTL second-indexed-load deviation (not a driver bug).**  With the canonical
-   `vecadd.s` and `A[i]=100+i`, `B[i]=200+i`, the emulator produces
-   `C[i]=300+2i` but the current RTL produces `C[i]=300+i` (the second `LDG`
-   appears to read element 0 for every lane).  A single-load kernel from
-   `0x1080` stores only lane 31's value, and constant-A + indexed-B gives a
-   constant result, so dependent-address forwarding after `IADD` is suspect.
-   This is reported to the lead for the RTL owners; the integration test prints
-   a non-fatal `NOTE:` and validates driver state-sharing with a constant B.
+6. **The raster probe is opt-in.**  The RTL top does contain the rasterizer/ROP
+   and `R` runs it, but `R` does not set `STATUS.done` in this revision, so the
+   simulator's script-level completion check exits 2 after a completed raster
+   and the integration test reports a skip.  The probe therefore stays opt-in
+   (`AURORA_TEST_RASTER=1`) and `aurora_run triangle` requires `--raster` /
+   `AURORA_ENABLE_RASTER=1`; without it the command exits 77 with a clear
+   message.  This is a contract gap, not a missing rasterizer.
+7. **The former RTL second-indexed-load deviation is fixed.**  With
+   `A[i]=100+i`, `B[i]=200+i`, the current RTL returns `C[i]=300+2i`; the
+   integration test's strict check now prints `strict indexed-load PASS`.  The
+   test still prints a non-fatal note if a future RTL revision regresses.
 8. **`#` in `D`/`P` paths is rejected.**  The simulator truncates a line at the
    first `#`, so allowing it in a path would silently change the target file.
 9. **`aurora_submit()` is a debug/raw escape hatch.**  It executes arbitrary
    `D`/`P` file writes and MMIO writes with the caller's privileges; it is not
    intended for untrusted input.
 
-## 8. Future PCIe / ioctl backend mapping
+## 8. Future ioctl / SoC backend mapping
 
 The public API is deliberately backend-agnostic.  A `linux` backend replaces
 `backend_sim.c` with an ioctl-based implementation behind the same
 `struct aurora_backend_ops` (or a richer vtable with asynchronous submit):
 
-| Current simulation mechanism | Target PCIe/ioctl mechanism |
+| Current simulation mechanism | Target ioctl/SoC mechanism |
 |---|---|
 | `aurora_device_open(path, workdir)` | `open("/dev/aurora")`; `AURORA_IOCTL_VERSION`/`AURORA_IOCTL_INFO`; workdir unused |
-| `calloc` 256 MiB image | mmap BAR/aperature or DMA-backed BOs; `aurora_mem_*` becomes copy ioctls or host mappings |
+| `calloc` 256 MiB image | map system memory (UMA) shared with the CPU; `aurora_mem_*` becomes copy ioctls or direct mappings |
 | BO bump/free-list in one image | GEM-like handles: `AURORA_IOCTL_BO_ALLOC/FREE/MMAP`; GPU addresses from the device MMU |
-| `aurora_kernel_load` memcpy | `AURORA_IOCTL_BO_WRITE` / DMA upload into a code BO |
-| `aurora_launch` writes script `L` | build `AuroraCmd{DISPATCH}` + `aurora_dispatch_desc` in a BO, write `RING_TAIL`, wait for `FENCE_ACK`/MSI |
+| `aurora_kernel_load` memcpy | `AURORA_IOCTL_BO_WRITE` into a code BO in system memory |
+| `aurora_launch` writes script `L` | build `AuroraCmd{DISPATCH}` + `aurora_dispatch_desc` in a BO, write `RING_TAIL`, wait for `FENCE_ACK`/IRQ |
 | `aurora_raster_start` writes `R` | `AuroraCmd{DRAW}` + draw descriptor |
 | `aurora_fence`/`aurora_wait` | timeline fence object; `WAIT`/IRQ; timeout in ms converted to ns |
 | `aurora_submit` raw script | debug-only ioctl (`AURORA_IOCTL_SUBMIT_SCRIPT`), compiled out in production |
 | simulator exit code → error | ioctl errno + `IRQ_STATUS`/fault-code mapping to `-EIO`/`-EFAULT`/… |
 
-The script grammar is a bring-up transport only.  The C API calls
+This ioctl path is optional (the active host direction is the bare-metal
+SoC/UMA path); a discrete PCIe card is not in the roadmap.  The script grammar
+is a bring-up transport only.  The C API calls
 (`aurora_bo_*`, `aurora_kernel_load`, `aurora_launch`, `aurora_raster_*`,
 `aurora_fence`, `aurora_wait`) are the stable surface that the Vulkan ICD will
 use; none of them exposes a script.
@@ -326,9 +329,8 @@ test_vecadd: first launch PASS (C[0..7] = 0 1 2 3 4 5 6 7)
 test_vecadd: second launch PASS (state persisted)
 test_vecadd: raw script S/pass-through PASS
 test_vecadd: LF (count-driven launch) PASS
-test_vecadd: NOTE: RTL second indexed load deviation: C[0]=300, C[1]=301;
-              emulator expects 300, 302 (driver hand-off is correct; RTL follow-up)
-test_vecadd: raster subtest SKIP: current RTL has no rasterizer
+test_vecadd: strict indexed-load PASS (C[i] = A[i] + B[i])
+test_vecadd: raster subtest SKIP: opt-in probe (set AURORA_TEST_RASTER=1)
 test_vecadd: PASS (109 checks)
 ```
 
