@@ -163,6 +163,25 @@ The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,
 not performance claims.
 
+### 9.1 P2 memory: 64-bit globals and I-fetch translation (status)
+
+Verified on branch `feature/ifetch` (commit `691c8b6`), in this order:
+
+| Check | Command | Result |
+|---|---|---|
+| ISA/ABI docs | `docs/01-isa.md` §3.2/§6.1 | `LDG.64`/`STG.64`/`LD.64`/`ST.64` documented as the typ=6 forms |
+| gem5 gate (first) | `thirdparty/aurora-gem5/tests/run_arch_gate.sh` | **PASS**, 9/9 vectors incl. `isa_mem64`; caught and fixed a real interpreter bug (`loadLE` truncated 64-bit loads) |
+| Python emulator/ISA suite | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 212 tests, 3 skipped, OK |
+| Chisel compile | `scripts/sbt.sh hw compile` | pass (64-bit and fetch revisions) |
+| SoC firmware | `make -C sw/soc RISCV=.tools/riscv/usr/bin` | `soc_mmu.bin` + new `soc_mmu_fetch.bin` build |
+| RTL system test, 64-bit | `python3 tests/run_coalesce_sim.py` (adds `copy64`) | **deferred**: heavy Verilator/gem5/SoC builds are being run serially because the host ran out of memory; run after `scripts/build_sim.sh` |
+| SoC MMU (data + 64-bit) | `tests/soc/run_soc.sh --mmu` | **deferred** (same reason); expected console `VECADD OK (mmu)` + `COPY64 OK (mmu)` + `MMU FAULT OK` |
+| SoC MMU fetch | `tests/soc/run_soc.sh --mmu-fetch` | **deferred** (same reason); expected `VECADD OK (mmu)` + `MMU FETCH FAULT OK` |
+
+The deferred rows are the only unverified parts of this change. No result above
+is a performance claim; the RTL/caches remain the bring-up models described in
+§8 and in [`mmu-integration.md`](mmu-integration.md) §7.
+
 ## 10. ROP depth/blend bring-up (Verilator)
 
 Command: `python3 tests/graphics/run_triangle.py --max-cycles 1000000`
@@ -192,6 +211,8 @@ tests/cp/run.sh
 
 # Full RV32I SoC integration through the ring
 scripts/build_soc.sh
+tests/soc/run_soc.sh --mmu
+tests/soc/run_soc.sh --mmu-fetch
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32
 ```
