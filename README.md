@@ -107,7 +107,14 @@ cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8
 ctest --test-dir build/vulkan --output-on-failure
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
     build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+    build/vulkan/aurora_vk_llm build/vulkan/shaders/gemv_int8.spv \
+                                  build/vulkan/shaders/gemv_fp16.spv
 ```
+
+`AURORA_VK_TRACE=trace.json` turns on the API/GPU trace;
+`sw/vulkan/tools/perf/aurora_api_trace.py trace.json --html report.html`
+prints the Nsight-Systems-style summary and writes a standalone report.
 
 ![Aurora RTL triangle](docs/images/triangle.png)
 
@@ -135,7 +142,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
 | `libaurora` user-space driver | Implemented (simulator backend) |
-| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 13/13 tests; compute runs on the Verilator RTL model too, graphics host rasterizer only, no conformance |
+| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 16/16 tests; LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; compute runs on the Verilator RTL model too, graphics host rasterizer only, no conformance |
 | AI kernels + MMA | INT8/FP32 kernels; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel; MMA is gated out of the Verilator bring-up configs |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle (legacy MMIO and CP ring); PCIe/DRM intentionally deferred |

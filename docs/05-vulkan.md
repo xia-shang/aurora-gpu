@@ -3,11 +3,22 @@ Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend and a software rasterizer for the
 fixed-function graphics stages. It is tested through the system Vulkan loader
-(13/13 CTest cases, vecadd + saxpy + triangle demos, plus compute on the
-Verilator RTL model when `aurora_sim` is available). The graphics subset is a
-single linear RGBA8 colour attachment, triangle list, replace blend, no depth;
-samplers, storage images, blending, multisampling and conformance remain M4+.
-Unsupported work fails at creation time; silent fallbacks are bugs.
+(16/16 CTest cases, vecadd + saxpy + triangle + LLM GEMV demos, plus compute
+on the Verilator RTL model when `aurora_sim` is available). The graphics
+subset is a single linear RGBA8 colour attachment, triangle list, replace
+blend, no depth; samplers, storage images, blending, multisampling and
+conformance remain M4+.
+
+The LLM-oriented subset is implemented and advertised only where it executes:
+FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
+INT8 dot products (`OpSDot`/`OpUDot` and saturating variants), timeline
+semaphores and `synchronization2`. Cooperative matrix, descriptor indexing and
+buffer device address are **not** advertised; their feature queries report
+false. `AURORA_VK_TRACE` writes an API/GPU Chrome trace with a
+`tools/perf/aurora_api_trace.py` summary. See
+[`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix)
+for the exact extension matrix and emulation limits. Unsupported work fails at
+creation time; silent fallbacks are bugs.
 
 `AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
 (`build/obj_dir/aurora_sim`) through the same ICD instead of the host

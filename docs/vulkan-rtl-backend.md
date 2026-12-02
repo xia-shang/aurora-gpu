@@ -6,7 +6,11 @@ Status: **implemented and verified**.  The existing Vulkan ICD
 and `saxpy` demos run end-to-end through the system Vulkan loader and verify
 1024/1024 elements on the RTL.  Graphics is **not** available on the RTL yet
 (the RTL build has no rasterizer/ROP), so the default `RefBackend` remains the
-backend for graphics and for all non-`sim` runs.
+backend for graphics and for all non-`sim` runs.  The LLM feature set
+(FP16, 16/8-bit storage, INT8 dot) is **not** part of the RTL test matrix: the
+RTL AISA build has no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV
+path is RefBackend-only; run the LLM demo and feature tests with the default
+backend.
 
 ```
 Vulkan app

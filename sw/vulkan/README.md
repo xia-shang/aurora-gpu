@@ -22,9 +22,14 @@ AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
 **Status: a real, working compute subset plus a headless graphics subset —
 not a conformant Vulkan driver.**  The demos and tests run through
 `/usr/bin`'s Vulkan loader with
-`VK_ICD_FILENAMES`.  Everything outside the documented subset fails loudly
+`VK_ICD_FILENAMES`.  On top of the original compute subset it now provides
+LLM-oriented shader features (FP16 arithmetic, 16/8-bit storage, packed INT8
+dot products) and a quantized GEMV demo, timeline semaphores and
+`synchronization2`, and an Nsight-Systems-style API/GPU trace
+(`AURORA_VK_TRACE`).  Everything outside the documented subset fails loudly
 (`VK_ERROR_FEATURE_NOT_PRESENT` / `VK_ERROR_INITIALIZATION_FAILED` + a log
-line); nothing is silently ignored.  There is no Vulkan conformance claim.
+line); nothing is silently ignored.  There is no Vulkan conformance claim and
+none of the emulated FP16/INT8/cooperative features imply one.
 
 ## What works (verified by `ctest`)
 
@@ -36,14 +41,17 @@ line); nothing is silently ignored.  There is no Vulkan conformance claim.
 | Descriptors | storage/uniform buffer bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
-| Synchronisation | fences signal synchronously on submit; binaries/timeline semaphores host-side; events |
+| Synchronisation | fences signal synchronously on submit; timeline semaphores with value waits/signals and `vkWaitSemaphores` timeouts; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
+| Device extensions | 8 implemented extensions (see the [extension matrix](#llm-extensions-and-feature-matrix)); `VK_KHR_cooperative_matrix`, `VK_EXT_descriptor_indexing` and `VK_KHR_buffer_device_address` are deliberately not advertised |
+| LLM shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), 10-binding mix tested on RefBackend |
+| API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM`, color-attachment/transfer-src/transfer-dst usage, memory binding, views, `vkCmdClearColorImage`, validated no-op layout transitions |
 | Render passes | one color attachment (clear/load, store/dont-care, single subpass), framebuffers, begin/end, clear at pass start |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, replace-blend color write mask |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
-| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop) and `triangle` (256×256 RGBA8, per-vertex colors, PNG output) compiled from GLSL with `glslangValidator -V`, executed through the loader |
+| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `triangle` (256×256 RGBA8, per-vertex colors, PNG output) and `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) compiled from GLSL with `glslangValidator -V`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines on `build/obj_dir/aurora_sim` (compute only; see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
 
 ## Build (no root required)
@@ -88,36 +96,46 @@ works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (13 tests):
+Expected (16 tests):
 
 ```
- 1/13 Test #1: aisa_encoding .................... Passed
- 2/13 Test #2: spirv_compiler ................... Passed
- 3/13 Test #3: spirv2aisa_cli ................... Passed
- 4/13 Test #4: spirv2aisa_rejects_unsupported ... Passed
- 5/13 Test #5: icd_lifetime ..................... Passed
- 6/13 Test #6: loader_enumeration ............... Passed
- 7/13 Test #7: graphics_pipeline ................ Passed
- 8/13 Test #8: demo_vecadd ...................... Passed
- 9/13 Test #9: demo_saxpy ....................... Passed
-10/13 Test #10: demo_triangle ................... Passed
-11/13 Test #11: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
-12/13 Test #12: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
-13/13 Test #13: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
+ 1/16 Test #1: aisa_encoding .................... Passed
+ 2/16 Test #2: spirv_compiler ................... Passed
+ 3/16 Test #3: spirv2aisa_cli ................... Passed
+ 4/16 Test #4: spirv2aisa_rejects_unsupported ... Passed
+ 5/16 Test #5: icd_lifetime ..................... Passed
+ 6/16 Test #6: llm_extensions ................... Passed
+ 7/16 Test #7: loader_enumeration ............... Passed
+ 8/16 Test #8: graphics_pipeline ................ Passed
+ 9/16 Test #9: demo_vecadd ...................... Passed
+10/16 Test #10: demo_saxpy ...................... Passed
+11/16 Test #11: demo_llm ........................ Passed
+12/16 Test #12: demo_triangle ................... Passed
+13/16 Test #13: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
+14/16 Test #14: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
+15/16 Test #15: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
+16/16 Test #16: api_trace ....................... Passed
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
   `sw/aurora_asm/isa.py` (the single source of truth).
 - `spirv_compiler` — compiles the demo shaders plus a shared-memory/barrier
-  kernel, executes them on the RefBackend, compares against the CPU; also runs
-  a `spirv-opt -O` variant to exercise `OpPhi`.
+  kernel and the `llm_features` kernel, executes them on the RefBackend,
+  compares against the CPU; also runs a `spirv-opt -O` variant to exercise
+  `OpPhi`.  The LLM case checks packed INT8 dot products, FP16 add/mul plus
+  F16↔F32 conversion, and INT8 storage/arithmetic (`tests/shaders/llm_features.comp`).
 - `spirv2aisa_rejects_unsupported` — image samplers, integer division,
   non-uniform branches and garbage SPIR-V are rejected with diagnostics.
 - `icd_lifetime` — links the ICD directly, checks all objects are released
   (`aurora_icd_live_objects()` test hook) and that unsupported features return
   the documented errors.
-- `loader_enumeration`, `demo_vecadd`, `demo_saxpy` — run through the
-  **system Vulkan loader** with `VK_ICD_FILENAMES=build/vulkan/aurora_icd.x86_64.json`.
+- `llm_extensions` — links the ICD directly: checks the advertised device
+  extension list, every `VkPhysicalDevice*Features`/properties query behind it
+  (including FP16/INT8/dot/timeline/sync2 and the `cooperativeMatrix = false`
+  answer), `vkCreateDevice` with the extensions and feature chain enabled,
+  timeline wait/signal values, `vkQueueSubmit2` and `vkCmdPipelineBarrier2`.
+- `loader_enumeration`, `demo_vecadd`, `demo_saxpy`, `demo_llm` — run through
+  the **system Vulkan loader** with `VK_ICD_FILENAMES=build/vulkan/aurora_icd.x86_64.json`.
 - `graphics_pipeline` — links the ICD directly: linear RGBA8 image creation /
   binding / view, `vkCmdClearColorImage`, render-pass clear, a full graphics
   pipeline + rasterizer + `vkCmdDraw` + `vkCmdCopyImageToBuffer` readback with
@@ -127,6 +145,14 @@ Expected (13 tests):
 - `demo_triangle` — runs `aurora_vk_triangle` through the loader; it draws a
   256×256 per-vertex-colored triangle, checks coverage/vertex colors and writes
   `build/vulkan/triangle.png`.
+- `demo_llm` — runs `aurora_vk_llm` through the loader with all eight LLM
+  extensions enabled.  It computes a 1024×128 INT8 GEMV (decode M=1) and an
+  FP16 GEMV, verifies both against CPU references, uses `vkQueueSubmit2` with a
+  timeline semaphore for the FP16 path, and prints median latency.
+- `api_trace` — runs the vecadd demo with `AURORA_VK_TRACE`, validates the
+  Chrome Trace Event JSON structure and runs the perf summariser, asserting a
+  nonzero dispatch duration, nonzero timeline gaps and the expected command
+  counts.
 - `demo_vecadd_sim`, `demo_saxpy_sim` — run the same demos through the loader
   with `AURORA_VK_BACKEND=sim` on the Verilator RTL model, verify 1024/1024
   elements and report the RTL cycle count.  Skipped when `AURORA_SIM`/the
@@ -176,6 +202,32 @@ wrote build/vulkan/triangle.png
 triangle: PASS
 ```
 
+The LLM demo enables the eight advertised LLM extensions and runs a
+quantized INT8 GEMV plus an FP16 GEMV through the loader:
+
+```sh
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_llm build/vulkan/shaders/gemv_int8.spv \
+                              build/vulkan/shaders/gemv_fp16.spv
+```
+
+```
+physical device: Aurora GPU (AISA RefBackend)
+device extensions enabled: 8
+int8 GEMV: rows=1024 K=128 M=1  PASS (max abs err 0)
+int8 latency: median 20240.0 us, min 20022.4 us  (7 iters)
+fp16 GEMV: rows=1024 K=128 M=1  PASS (max abs err 0)
+fp16 latency: median 53607.5 us, min 53553.9 us  (7 iters)
+int8 throughput: 0.01 Gop/s (2 MACs/output)
+llm demo: PASS
+```
+
+`gemv_int8.comp` packs four INT8 weights per 32-bit word and uses
+`dotPacked4x8EXT`; `gemv_fp16.comp` stores FP16 weights/activations and
+accumulates in FP32.  Both are verified against the CPU and are deliberately
+small enough to run in a CTest on the interpreter; the 0.01 Gop/s figure is an
+honest measure of the RefBackend, not a hardware projection.
+
 The demos do not link the ICD: they use the normal loader entry points, and
 the loader discovers the ICD through the manifest.
 
@@ -198,6 +250,41 @@ demo: PASS
 
 See [`docs/vulkan-rtl-backend.md`](../../docs/vulkan-rtl-backend.md) for the
 memory mapping, exact RTL limits and performance expectations.
+
+## API tracing (Nsight-Systems-style)
+
+Set `AURORA_VK_TRACE=<path.json>` to make the ICD write a Chrome Trace Event
+JSON file (`traceEvents`, complete `ph:"X"` events with `ts`/`dur` in µs).
+Tracing is off by default and the disabled path only checks a cached flag.
+
+Two timelines are recorded:
+
+| `cat` | `pid`/`tid` | Contents |
+|---|---|---|
+| `api` | `1` / real OS thread id | instance/device creation, buffer/image creation, command-buffer begin/end, bind pipeline/descriptor sets, dispatch/draw, copy/fill/update, pipeline barriers, queue submits (with batch size), fence/timeline waits |
+| `gpu` | `2` / `1` | device-timeline spans around dispatch, draw, copy, fill, update and barrier execution |
+
+Dispatch events carry `kernel`, `gridX/Y/Z`, `blockX/Y/Z`, `workgroups` and the
+`pipeline` handle, so the API and device timelines can be overlaid.  A
+summariser and a self-contained HTML report are provided:
+
+```sh
+AURORA_VK_TRACE=$PWD/build/vulkan/trace.json \
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
+
+python3 sw/vulkan/tools/perf/aurora_api_trace.py \
+  build/vulkan/trace.json --top 10 \
+  --json build/vulkan/summary.json --html build/vulkan/report.html
+```
+
+The summary reports total wall time, API call time, GPU busy time
+(union of dispatch/draw spans), utilisation, timeline holes/gaps, queue
+bubbles between device spans, per-kernel totals, the longest dispatches and
+command counts.  The HTML report renders the API/GPU timeline in a single
+self-contained page.  `tests/test_api_trace.py` (CTest `api_trace`) runs the
+vecadd demo through the loader and checks the JSON structure, a nonzero
+dispatch duration and nonzero gaps.
 
 ## Compiler CLI
 
@@ -238,12 +325,13 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 
 | Category | Supported | Rejected (with diagnostic) |
 |---|---|---|
-| Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, capabilities other than `Shader`, extensions |
-| Types | `void`, `bool`, 32-bit int/float, vectors 2–4, arrays, runtime arrays, structs, pointers | images, samplers, matrices, 64-bit int/float, opaque types |
-| Storage | StorageBuffer, Uniform (std430/std140 offsets), PushConstant, Workgroup, Private/Function locals, compute Input builtins | Output, UniformConstant, cross-workgroup, generic pointers |
-| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory` |
-| Integer | add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, bitcast 32-bit | div/mod/rem, 64-bit ops, saturating/bitfield ops |
-| Float | add/sub/mul/div, negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=` | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
+| Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
+| Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product` | everything else (named in the diagnostic) |
+| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers | images, samplers, matrices, 64-bit int/float, opaque types |
+| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins | Output, UniformConstant, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
+| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory` |
+| Integer | 8/16/32-bit add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, `OpSConvert`/`OpUConvert`; `OpSDot`/`OpUDot`/`OpSUDot` and `Op*AccSat` for packed 4×8-bit and i8 vectors | div/mod/rem, 64-bit ops, `OpSUDotAccSat` beyond 32-bit accumulation, bitfield ops |
+| Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Fsqrt`, `FMax`, `FMin`, `Fma`, `FClamp` | floor/ceil/round/trunc/fract/pow/exp/log/trig |
 | Control flow | structured branches/loops/`OpPhi`, constant folding of branch conditions | `OpSwitch`, `OpKill`, function calls, multiple entry functions |
 | Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `SubgroupSize` (32) | `LocalInvocationIndex`, subgroup ops, all graphics builtins |
@@ -260,7 +348,41 @@ into an error.  If-conversion of single-block `if` bodies is a TODO.
 Other compiler limits: one entry point per module (the module's `OpEntryPoint`
 is used, `pName` is recorded but not matched); no specialization constants;
 live SSA registers must fit in R1–R23 (clear diagnostic otherwise); dynamic
-push-constant indexing is rejected.
+push-constant indexing is rejected.  FP16 values live in the low 16 bits of a
+32-bit AISA register; int8/int16 values are kept sign- or zero-extended in a
+32-bit register and truncated/sign-extended after each arithmetic result, so
+the observable semantics match the declared SPIR-V integer width.  INT8 dot
+products are emulated with shifts/`IMAD` (see the extension matrix); there is
+no tensor-core or cooperative-matrix path.
+
+### LLM extensions and feature matrix
+
+The ICD advertises only extensions whose behaviour it executes.  Feature
+queries (`vkGetPhysicalDeviceFeatures2`, `vkGetPhysicalDeviceProperties2`) fill
+the matching structures; `vkCreateDevice` accepts exactly this extension list
+and rejects a request for unsupported features.  Nothing here is a conformance
+claim.
+
+| Extension | Advertised | Implemented behaviour | Honest limits |
+|---|---|---|---|
+| `VK_KHR_shader_float16_int8` | yes (`shaderFloat16`, `shaderInt8`) | FP16 add/sub/mul/div, negate, compares, F16↔F32 conversion; INT8 storage, arithmetic and conversions | FP16 arithmetic is emulated by widening to FP32 and rounding back (F2F.F16/F2F.F32); INT8 arithmetic runs on 32-bit ALU with truncation. `shaderInt16` is not advertised |
+| `VK_KHR_16bit_storage` | yes (`storageBuffer16BitAccess`, `uniformAndStorageBuffer16BitAccess`) | packed `f16`/`i16`/`u16` scalars and vectors in storage/uniform buffers (std430 `ArrayStride` honoured) | `storagePushConstant16` and `storageInputOutput16` are false; no 16-bit workgroup memory |
+| `VK_KHR_8bit_storage` | yes (`storageBuffer8BitAccess`, `uniformAndStorageBuffer8BitAccess`) | packed `i8`/`u8` scalars and vectors in storage/uniform buffers | `storagePushConstant8` is false; no 8-bit workgroup memory |
+| `VK_KHR_storage_buffer_storage_class` | yes | the StorageBuffer storage class is what the compiler already uses; extension is a compatibility alias | none |
+| `VK_KHR_shader_float_controls` | yes | properties report the host IEEE-754 default: RTE rounding, denormals preserved, independence `NONE` | no execution-mode control (`DenormPreserve` etc. are not lowered); only the default mode is guaranteed |
+| `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a tensor unit |
+| `VK_KHR_timeline_semaphore` | yes (`timelineSemaphore`) | timeline semaphore type, host signal, queue wait/signal values from `VkTimelineSemaphoreSubmitInfo`/`VkSemaphoreSubmitInfo`, `vkWaitSemaphores` with timeout and ANY/ALL | queue-side waits block the submitting thread (10 s cap, then `VK_ERROR_DEVICE_LOST`); binary semaphore waits are treated as already satisfied because submission is synchronous |
+| `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are validated but execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
+
+Deliberately **not advertised**, with feature queries reporting false and
+extension enablement failing:
+
+| Feature | Why not | Status / next |
+|---|---|---|
+| `VK_KHR_cooperative_matrix` | no `OpTypeCooperativeMatrix*` lowering, no matrix load/store or multiply in the software backend; claiming it would fault | **Next LLM feature.**  Implement `16×8×16`/`16×16×16` INT8 and FP16 tile load/store plus mul-add in `RefBackend` (the AISA `MMA.M16N8K16` encodings already exist in the ISA but have no Vulkan lowering), then advertise real query shapes |
+| `VK_EXT_descriptor_indexing` | descriptor sets hold one descriptor per binding; runtime arrays, partially bound and update-after-bind descriptors are not implemented | not started |
+| `VK_KHR_buffer_device_address` | no `PhysicalStorageBuffer` pointers / `OpConvertUToPtr` in the compiler, so advertising the address space would be dishonest | not started (the flat host-address memory model would make the address query itself easy) |
+| `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float`, subgroup ops | not implemented | not claimed |
 
 ### Graphics stages (vertex / fragment)
 
@@ -304,8 +426,13 @@ the compiler emits:
   and constant memory;
 - device memory is host memory behind a checked allocation registry, so
   `vkMapMemory` and the interpreter see the same bytes;
-- not a cycle model: no caches, coalescing, latency, atomics, or MMIO.  The
-  Python emulator (`sw/aurora_asm/emu.py`) remains the ISA golden model.
+- FP16 support for the ISA-defined `F2F.F16` (F32→F16, round-to-nearest-even),
+  `F2F.F32` (F16→F32), `FADD.F16` and `FMUL.F16` operations, which back the
+  emulated `shaderFloat16` path; the compiler lowers FP16 sub/div to those
+  primitives plus FP32;
+- not a cycle model: no caches, coalescing, latency, atomics, MMIO, tensor
+  units or cooperative matrices.  The Python emulator (`sw/aurora_asm/emu.py`)
+  remains the ISA golden model.
 
 ## SimBackend (Verilator RTL)
 
@@ -333,6 +460,11 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
   accesses and no per-access bounds checking.
 - Slow by design: ≈10^4 RTL cycles/s plus a 256 MiB image round trip per
   dispatch (vecadd ≈19.4k cycles / ≈2 s, saxpy ≈46k cycles / ≈4 s).
+- The LLM extensions are **not** validated on this backend: the RTL build has
+  no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV path is
+  RefBackend-only.  The INT8 dot path lowers to shifts/`IMAD` and may run, but
+  it is not part of the RTL test matrix.  Use the default RefBackend for the
+  LLM feature tests.
 
 Exact mapping, environment variables, build targets, cycle measurements and
 failure diagnostics are in
@@ -357,8 +489,12 @@ multiple render-pass attachments/subpasses, depth/stencil, blending, dynamic
 state, instancing, indexed draws, geometry/tessellation stages, image sampling,
 storage images, `vkCmdDispatchIndirect`, sparse binding, specialization
 constants, descriptor arrays, dynamic descriptor offsets, uniform/storage texel
-buffers, query pools/timestamps, dynamic rendering, 1.3 sync2 commands, and
-device/instance extensions (the ICD advertises none).
+buffers, query pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/
+`vkCmdWaitEvents2`, and queue-family ownership transfers.  The three
+LLM extensions that are *not* advertised (`VK_KHR_cooperative_matrix`,
+`VK_EXT_descriptor_indexing`, `VK_KHR_buffer_device_address`) fail extension
+enablement with `VK_ERROR_EXTENSION_NOT_PRESENT`; their feature queries report
+false.
 
 Other gaps:
 
@@ -369,9 +505,12 @@ Other gaps:
 - The instance accepts API versions ≤1.3.  Tooling that requests 1.4 (the
   system `vulkaninfo` does) is correctly refused with
   `VK_ERROR_INCOMPATIBLE_DRIVER`; use the loader-level tests instead.
-- No external-synchronisation, timeline-wait blocking, or queue-family
-  transfer semantics beyond the single compute+transfer family.
+- No external-synchronisation or queue-family transfer semantics beyond the
+  single compute+transfer family.  Timeline waits are host-side: a queue wait
+  blocks the submitting thread until the value is reached (host signals wake
+  it) with a 10 s safety cap.
 - No performance work: every dispatch is interpreted workgroup by workgroup.
+  The API/GPU trace measures this honestly; nothing is cached or reordered.
 - Graphics has no depth buffer, blending, multisampling, top-left fill rule,
   instancing or indexed draws; every draw synchronously runs vertex fetch,
   a RefBackend vertex stage, the host rasterizer, a RefBackend fragment stage
@@ -391,10 +530,13 @@ Other gaps:
 | `include/aurora/rasterizer.hpp`, `src/backend/rasterizer.cpp` | software rasterizer: clip, perspective divide, edge functions, interpolation |
 | `include/aurora/compiler.hpp`, `src/compiler/spirv2aisa.cpp` | SPIR-V subset compiler |
 | `tools/spirv2aisa_main.cpp` | compiler CLI |
-| `src/icd/icd.cpp` | Vulkan ICD entry points and object model |
+| `src/icd/icd.cpp` | Vulkan ICD entry points, object model, extensions, timeline/sync2 |
+| `include/aurora/trace.hpp`, `src/trace.cpp` | `AURORA_VK_TRACE` Chrome Trace Event writer (API + GPU timelines) |
+| `tools/perf/aurora_api_trace.py` | trace summariser and self-contained HTML report |
 | `demos/*.comp`, `demos/host.c` | GLSL compute kernels and C host demo |
 | `demos/triangle/` | triangle vertex/fragment GLSL and C host demo + PNG writer |
+| `demos/llm/` | INT8 and FP16 GEMV shaders, CPU-referenced LLM demo with latency report |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
-| `tests/` | C++ tests (including `test_graphics.cpp`, `test_sim_backend.cpp`), shared-memory test kernel, negative-case script, `run_sim.sh` RTL driver |
+| `tests/` | C++ tests (including `test_graphics.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory and LLM-feature kernels, `test_api_trace.py`, negative-case script, `run_sim.sh` RTL driver |
 | `scripts/fetch-vulkan.sh` | pinned toolchain acquisition |
 | `../../docs/vulkan-rtl-backend.md` | RTL backend mapping, limits, performance and tests |
