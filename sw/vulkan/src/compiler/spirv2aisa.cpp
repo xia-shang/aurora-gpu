@@ -174,6 +174,12 @@ enum SpvOp : uint16_t {
     OpSDotAccSat = 4453,
     OpUDotAccSat = 4454,
     OpSUDotAccSat = 4455,
+    // SPV_KHR_cooperative_matrix
+    OpTypeCooperativeMatrixKHR = 4456,
+    OpCooperativeMatrixLoadKHR = 4457,
+    OpCooperativeMatrixStoreKHR = 4458,
+    OpCooperativeMatrixMulAddKHR = 4459,
+    OpCooperativeMatrixLengthKHR = 4460,
 };
 
 enum SpvDecoration : uint32_t {
@@ -244,6 +250,7 @@ struct Type {
         Struct,
         Pointer,
         Function,
+        CooperativeMatrix,
         Unsupported,
     } kind = Unknown;
     uint32_t width = 0;
@@ -254,6 +261,19 @@ struct Type {
     std::vector<uint32_t> members;
     bool array_length_known = false;
     uint32_t array_length = 0;
+    // SPV_KHR_cooperative_matrix type parameters.  The *_id fields are the
+    // SPIR-V constant ids; the resolved values are filled in by
+    // validate_module() (constants are declared after types).
+    uint32_t coop_component_id = 0;
+    uint32_t coop_scope_id = 0;
+    uint32_t coop_rows_id = 0;
+    uint32_t coop_cols_id = 0;
+    uint32_t coop_use_id = 0;
+    uint32_t coop_component = 0;
+    uint32_t coop_scope = 0;
+    uint32_t coop_rows = 0;
+    uint32_t coop_cols = 0;
+    uint32_t coop_use = 0;
 };
 
 struct ConstVal {
@@ -570,6 +590,22 @@ bool parse_module(const uint8_t* data, size_t size, Module* m,
                 m->types[ins.args[0]] = t;
                 break;
             }
+            case OpTypeCooperativeMatrixKHR: {
+                if (ins.args.size() < 6) {
+                    *error = "malformed OpTypeCooperativeMatrixKHR";
+                    return false;
+                }
+                Type t;
+                t.kind = Type::CooperativeMatrix;
+                t.coop_component_id = ins.args[1];
+                t.coop_scope_id = ins.args[2];
+                t.coop_rows_id = ins.args[3];
+                t.coop_cols_id = ins.args[4];
+                t.coop_use_id = ins.args[5];
+                t.elem = ins.args[1];
+                m->types[ins.args[0]] = t;
+                break;
+            }
             case OpTypeMatrix:
             case OpTypeImage:
             case OpTypeSampler:
@@ -876,6 +912,7 @@ private:
             Workgroup,
             Function,
             Private,
+            Cooperative,
             InputBuiltin,
             // Graphics stages read/write canonical staging records through the
             // graphics constant-bank ABI (see aurora/backend.hpp).
@@ -895,6 +932,7 @@ private:
         uint32_t builtin = 0;
         int component = 0;
         int function_base = 0;
+        int coop_tile = -1;
         bool uniform = true;
     };
     bool access_chain(const Insn& ins, Ptr* out);
@@ -924,6 +962,34 @@ private:
     bool lower_int_convert(const Insn& ins);
     bool lower_dot(const Insn& ins, bool signed_a, bool signed_b, bool acc,
                    bool saturating);
+    // SPV_KHR_cooperative_matrix.  A cooperative matrix value lives in a
+    // per-workgroup shared-memory tile (one 32-bit slot per element,
+    // row-major); each of the 32 invocations of a subgroup owns
+    // rows*cols/32 elements.  Load/store move elements between global memory
+    // and the tile; mul-add expands to scalar MACs on the existing AISA ALU.
+    const Type* coop_type(uint32_t type_id) const;
+    const Type* coop_type_of_value(uint32_t id) const;
+    int alloc_coop_tile(const std::string& what);
+    bool coop_value_tile(uint32_t id, int* tile);
+    void prepare_coop_liveness();
+    void apply_coop_frees(size_t index);
+    bool lower_coop_load(const Insn& ins);
+    bool lower_coop_store(const Insn& ins);
+    bool lower_coop_muladd(const Insn& ins);
+    bool lower_coop_length(const Insn& ins);
+    bool lower_coop_copy(int dst_tile, int src_tile, uint32_t type_id);
+    bool lower_coop_fill(int dst_tile, uint32_t type_id, uint32_t scalar_bits);
+    bool lower_coop_fill_reg(int dst_tile, uint32_t type_id, int reg);
+    bool coop_validate_type(const Type& t, std::string* error) const;
+    bool coop_validate_muladd(const Type& a, const Type& b, const Type& c,
+                              const Type& r, uint32_t operands,
+                              std::string* error);
+    // Emits the global address of element (lane + e*32) of a cooperative
+    // matrix load/store for the current lane into ADDR_PAIR and returns the
+    // per-element immediate offset plus the lane*4 shared-memory base.
+    bool coop_element_address(const Ptr& p, const Type& matrix,
+                              uint32_t stride, uint32_t layout, bool store,
+                              int* base_imm, int* step_imm, int* lane_x4);
     bool normalize_int(int reg, const Type* scalar);
     bool f16_to_f32(int dst, int src);
     bool f32_to_f16(int dst, int src);
@@ -958,6 +1024,13 @@ private:
     std::map<uint32_t, std::vector<Insn>> phi_insns_;
     std::map<uint32_t, int> block_labels_;
     std::map<uint32_t, BindingSlot> slots_;
+    std::map<uint32_t, int> coop_vars_;    // variable id -> smem tile offset
+    std::map<uint32_t, int> coop_values_;  // SSA id -> smem tile offset
+    std::map<uint32_t, uint32_t> coop_value_types_;  // SSA id -> matrix type
+    std::map<uint32_t, size_t> coop_last_use_;
+    std::map<size_t, std::vector<uint32_t>> coop_free_at_;
+    std::vector<int> coop_free_tiles_;
+    bool coop_single_block_ = false;
     int max_reg_ = 1;
     uint32_t reg_used_ = 0;  // bits 1..VALUE_LIMIT
     int scratch_ = CONST_SCRATCH;
@@ -2293,6 +2366,19 @@ bool Compiler::lower_load(const Insn& ins) {
     const uint32_t result_type = ins.args[0];
     const uint32_t result_id = ins.args[1];
     const uint32_t ptr_id = ins.args[2];
+    if (coop_type(result_type)) {
+        auto pv = pointer_values_.find(ptr_id);
+        if (pv == pointer_values_.end() || pv->second.space != Ptr::Cooperative)
+            return fail("OpLoad of a cooperative matrix must read a "
+                        "cooperative matrix variable");
+        const int dst = alloc_coop_tile("OpLoad of a cooperative matrix");
+        if (dst < 0) return false;
+        if (!lower_coop_copy(dst, pv->second.coop_tile, result_type))
+            return false;
+        coop_values_[result_id] = dst;
+        coop_value_types_[result_id] = result_type;
+        return true;
+    }
     auto pv = pointer_values_.find(ptr_id);
     if (pv == pointer_values_.end())
         return fail("OpLoad operand is not a tracked pointer (only module "
@@ -2307,6 +2393,22 @@ bool Compiler::lower_store(const Insn& ins) {
     if (ins.args.size() < 2) return fail("malformed OpStore");
     const uint32_t ptr_id = ins.args[0];
     auto pv = pointer_values_.find(ptr_id);
+    if (pv != pointer_values_.end() && pv->second.space == Ptr::Cooperative) {
+        const Type* t = coop_type(pv->second.pointee);
+        if (!t) return fail("cooperative matrix variable has a bad pointee");
+        const uint32_t value_id = ins.args[1];
+        int src_tile = 0;
+        if (coop_value_tile(value_id, &src_tile))
+            return lower_coop_copy(pv->second.coop_tile, src_tile,
+                                   pv->second.pointee);
+        auto cit = m_.constants.find(value_id);
+        if (cit != m_.constants.end() && coop_type(cit->second.type) &&
+            !cit->second.words.empty())
+            return lower_coop_fill(pv->second.coop_tile, pv->second.pointee,
+                                   cit->second.words[0]);
+        return fail("OpStore of a cooperative matrix must store a cooperative "
+                    "matrix value or constant");
+    }
     if (pv == pointer_values_.end())
         return fail("OpStore pointer is not a tracked pointer");
     Val value;
@@ -2327,6 +2429,28 @@ bool Compiler::lower_composite(const Insn& ins) {
         case OpCompositeConstruct: {
             const uint32_t result_type = ins.args[0];
             const uint32_t result_id = ins.args[1];
+            if (coop_type(result_type)) {
+                // Cooperative matrix construct with one scalar constituent:
+                // every element of the matrix is the scalar splat.
+                if (ins.args.size() != 3)
+                    return fail("cooperative matrix OpCompositeConstruct "
+                                "requires exactly one scalar constituent");
+                Val scalar;
+                if (!resolve(ins.args[2], &scalar) || scalar.count != 1)
+                    return fail("cooperative matrix OpCompositeConstruct "
+                                "constituent must be a scalar");
+                if (!scalar.uniform)
+                    return fail("cooperative matrix OpCompositeConstruct "
+                                "constituent must be dynamically uniform");
+                const int tile =
+                    alloc_coop_tile("cooperative matrix OpCompositeConstruct");
+                if (tile < 0) return false;
+                if (!lower_coop_fill_reg(tile, result_type, scalar.reg[0]))
+                    return false;
+                coop_values_[result_id] = tile;
+                coop_value_types_[result_id] = result_type;
+                return true;
+            }
             const Type* t = type_of(result_type);
             const uint32_t n = value_components(t);
             if (n == 0 || n > 4)
@@ -2534,6 +2658,560 @@ bool Compiler::lower_barrier(const Insn& ins) {
 }
 
 // ---------------------------------------------------------------------------
+// SPV_KHR_cooperative_matrix
+// ---------------------------------------------------------------------------
+//
+// The software lowering keeps each cooperative matrix value in a shared-memory
+// tile (one 32-bit slot per element, row-major).  The 32 invocations of the
+// subgroup own the tile elements round-robin: invocation `lane` owns elements
+// lane, lane+32, ...  OpCooperativeMatrixLoadKHR/StoreKHR move those elements
+// between global memory and the tile, and OpCooperativeMatrixMulAddKHR expands
+// to scalar multiply-accumulates on the existing AISA ALU.  Because a
+// workgroup is exactly one subgroup (local_size_x = 32) the lowering is
+// warp-synchronous: no extra barriers are needed inside a cooperative
+// operation.  Everything below reuses existing AISA instructions (LDS/STS/
+// LDG/STG/IMAD/FFMA/F2F), so no new ISA opcode or gem5 golden is required.
+
+const Type* Compiler::coop_type(uint32_t type_id) const {
+    const Type* t = type_of(type_id);
+    return t && t->kind == Type::CooperativeMatrix ? t : nullptr;
+}
+
+const Type* Compiler::coop_type_of_value(uint32_t id) const {
+    auto it = coop_value_types_.find(id);
+    return it == coop_value_types_.end() ? nullptr : coop_type(it->second);
+}
+
+int Compiler::alloc_coop_tile(const std::string& what) {
+    if (!coop_free_tiles_.empty()) {
+        const int reused = coop_free_tiles_.back();
+        coop_free_tiles_.pop_back();
+        return reused;
+    }
+    const uint32_t bytes = 16u * 16u * 4u;  // one slot per 16x16 element
+    const int base = (smem_bytes_ + 3) & ~3;
+    if (static_cast<uint32_t>(base) + bytes > 32u * 1024u) {
+        fail("cooperative matrix shared-memory tiles exceed the 32 KiB AISA "
+             "v1 limit while lowering " + what +
+             "; reduce the number of live cooperative matrix values");
+        return -1;
+    }
+    smem_bytes_ = base + static_cast<int>(bytes);
+    return base;
+}
+
+// Computes last-use positions for cooperative matrix values so their 1 KiB
+// shared-memory tiles can be reused.  Only straight-line (single-block)
+// functions are analysed; multi-block kernels keep every tile alive.  This is
+// conservative: a tile is never reused while a value could still be read.
+void Compiler::prepare_coop_liveness() {
+    coop_last_use_.clear();
+    coop_free_at_.clear();
+    coop_free_tiles_.clear();
+    const Function& fn = m_.functions.at(m_.entry.id);
+    if (fn.blocks.size() != 1) {
+        coop_single_block_ = false;
+        return;
+    }
+    coop_single_block_ = true;
+    const Block& block = fn.blocks.front();
+    std::map<uint32_t, size_t> def_index;
+    for (size_t i = 0; i < block.insns.size(); ++i) {
+        const Insn& ins = block.insns[i];
+        uint32_t result_id = 0;
+        if (ins.op == OpLoad || ins.op == OpCooperativeMatrixLoadKHR ||
+            ins.op == OpCooperativeMatrixMulAddKHR ||
+            ins.op == OpCompositeConstruct) {
+            if (ins.args.size() >= 2 && coop_type(ins.args[0]))
+                result_id = ins.args[1];
+        }
+        if (result_id) def_index[result_id] = i;
+    }
+    for (auto& kv : def_index) coop_last_use_[kv.first] = kv.second;
+    for (size_t i = 0; i < block.insns.size(); ++i)
+        for (uint32_t arg : block.insns[i].args) {
+            auto it = coop_last_use_.find(arg);
+            if (it != coop_last_use_.end()) it->second = i;
+        }
+    for (const auto& kv : coop_last_use_)
+        coop_free_at_[kv.second].push_back(kv.first);
+}
+
+void Compiler::apply_coop_frees(size_t index) {
+    auto it = coop_free_at_.find(index);
+    if (it == coop_free_at_.end()) return;
+    for (uint32_t id : it->second) {
+        auto vit = coop_values_.find(id);
+        if (vit == coop_values_.end()) continue;
+        coop_free_tiles_.push_back(vit->second);
+        coop_values_.erase(vit);
+        coop_value_types_.erase(id);
+    }
+}
+
+bool Compiler::coop_value_tile(uint32_t id, int* tile) {
+    auto it = coop_values_.find(id);
+    if (it == coop_values_.end()) return false;
+    *tile = it->second;
+    return true;
+}
+
+bool Compiler::coop_validate_type(const Type& t, std::string* error) const {
+    if (t.coop_scope != 3) {  // Subgroup
+        *error = "cooperative matrix scope " + std::to_string(t.coop_scope) +
+                 " is not supported; the Aurora software lowering supports "
+                 "Subgroup scope (3) only";
+        return false;
+    }
+    if (t.coop_use > 2) {
+        *error = "cooperative matrix use " + std::to_string(t.coop_use) +
+                 " is not supported (expected MatrixA=0, MatrixB=1 or "
+                 "MatrixAccumulator=2)";
+        return false;
+    }
+    if (t.coop_rows != 16 || t.coop_cols != 16) {
+        *error = "unsupported cooperative matrix shape " +
+                 std::to_string(t.coop_rows) + "x" +
+                 std::to_string(t.coop_cols) +
+                 "; the Aurora subset supports M=N=K=16 (16x16x16) only";
+        return false;
+    }
+    const Type* comp = type_of(t.coop_component);
+    if (!comp || (comp->kind != Type::Int && comp->kind != Type::Float)) {
+        *error = "cooperative matrix component type must be a scalar integer "
+                 "or float";
+        return false;
+    }
+    // A/B carry the 8-bit integer or FP16 input components; the accumulator
+    // carries 32-bit integer/float (or FP16) components.
+    if (t.coop_use == 0 || t.coop_use == 1) {
+        if (comp->kind == Type::Int && comp->width != 8) {
+            *error = "unsupported cooperative matrix input component width " +
+                     std::to_string(comp->width) +
+                     " bits; the Aurora subset supports SINT8/UINT8 (A/B) or "
+                     "FLOAT16 (A/B)";
+            return false;
+        }
+        if (comp->kind == Type::Float && comp->width != 16) {
+            *error = "unsupported cooperative matrix input component width " +
+                     std::to_string(comp->width) +
+                     " bits; the Aurora subset supports FLOAT16 components for "
+                     "A/B";
+            return false;
+        }
+    } else if (comp->kind == Type::Int && comp->width != 32) {
+        *error = "unsupported cooperative matrix accumulator component width " +
+                 std::to_string(comp->width) +
+                 " bits; the Aurora subset supports SINT32 accumulators";
+        return false;
+    } else if (comp->kind == Type::Float && comp->width != 16 &&
+               comp->width != 32) {
+        *error = "unsupported cooperative matrix accumulator component width " +
+                 std::to_string(comp->width) +
+                 " bits; the Aurora subset supports FLOAT32 accumulators";
+        return false;
+    }
+    return true;
+}
+
+bool Compiler::coop_validate_muladd(const Type& a, const Type& b,
+                                    const Type& c, const Type& r,
+                                    uint32_t operands, std::string* error) {
+    // MatrixA is MxK, MatrixB is KxN, the accumulator/result are MxN.
+    if (a.coop_use != 0 || b.coop_use != 1 || c.coop_use != 2 ||
+        r.coop_use != 2) {
+        *error = "OpCooperativeMatrixMulAddKHR requires MatrixA (use 0) for A, "
+                 "MatrixB (use 1) for B and MatrixAccumulator (use 2) for C "
+                 "and the result";
+        return false;
+    }
+    if (a.coop_scope != b.coop_scope || a.coop_scope != c.coop_scope ||
+        a.coop_scope != r.coop_scope) {
+        *error = "OpCooperativeMatrixMulAddKHR operands must have the same "
+                 "scope";
+        return false;
+    }
+    if (a.coop_rows != c.coop_rows || b.coop_cols != c.coop_cols ||
+        a.coop_cols != b.coop_rows) {
+        *error = "OpCooperativeMatrixMulAddKHR MxNxK dimensions are "
+                 "inconsistent: A is " + std::to_string(a.coop_rows) + "x" +
+                 std::to_string(a.coop_cols) + ", B is " +
+                 std::to_string(b.coop_rows) + "x" +
+                 std::to_string(b.coop_cols) + ", C/Result is " +
+                 std::to_string(c.coop_rows) + "x" +
+                 std::to_string(c.coop_cols);
+        return false;
+    }
+    if (operands & ~0x1Fu) {
+        *error = "OpCooperativeMatrixMulAddKHR has unknown MatrixOperands bits "
+                 "0x" + std::to_string(operands);
+        return false;
+    }
+    if (operands & 0x10u) {
+        *error = "OpCooperativeMatrixMulAddKHR SaturatingAccumulationKHR is "
+                 "not supported (the advertised properties report "
+                 "saturatingAccumulation = VK_FALSE)";
+        return false;
+    }
+    const Type* ac = type_of(a.coop_component);
+    const Type* bc = type_of(b.coop_component);
+    const Type* cc = type_of(c.coop_component);
+    const Type* rc = type_of(r.coop_component);
+    if (!ac || !bc || !cc || !rc) {
+        *error = "OpCooperativeMatrixMulAddKHR has an unknown component type";
+        return false;
+    }
+    const bool ints = ac->kind == Type::Int && bc->kind == Type::Int;
+    const bool floats = ac->kind == Type::Float && bc->kind == Type::Float;
+    if (!ints && !floats) {
+        *error = "OpCooperativeMatrixMulAddKHR A and B component types must "
+                 "both be integer or both be floating point";
+        return false;
+    }
+    if (ints) {
+        if (ac->width != 8 || bc->width != 8 || cc->kind != Type::Int ||
+            rc->kind != Type::Int || cc->width != 32 || rc->width != 32) {
+            *error = "unsupported cooperative matrix integer combination: "
+                     "supported is A=SINT8, B=SINT8, C=SINT32, Result=SINT32";
+            return false;
+        }
+        // The tile stores sign- or zero-extended 8-bit elements, so the
+        // Matrix{A,B}SignedComponentsKHR flags must match the component types.
+        const bool a_signed = (operands & 0x1u) != 0;
+        const bool b_signed = (operands & 0x2u) != 0;
+        if (a_signed != ac->is_signed || b_signed != bc->is_signed) {
+            *error = "OpCooperativeMatrixMulAddKHR signedness flags do not "
+                     "match the A/B component types";
+            return false;
+        }
+    } else {
+        if (ac->width != 16 || bc->width != 16 || cc->kind != Type::Float ||
+            rc->kind != Type::Float ||
+            (cc->width != 16 && cc->width != 32) ||
+            (rc->width != 16 && rc->width != 32)) {
+            *error = "unsupported cooperative matrix float combination: "
+                     "supported is A=FLOAT16, B=FLOAT16, C=FLOAT32, "
+                     "Result=FLOAT32";
+            return false;
+        }
+    }
+    return true;
+}
+
+// Adds a 32-bit byte offset in `reg` to the 64-bit descriptor address pair.
+static void add_to_address_pair(aisa::Builder& b, int reg, bool narrow) {
+    if (narrow) {
+        b.emit(aisa::make_alu(aisa::alu::IADD, 30, reg, 30));
+    } else {
+        b.emit(aisa::make_mov_imm(24, 1));
+        b.emit(aisa::make_imad_wide(30, reg, 24, 30));
+    }
+}
+
+// Global-memory element width/sign used to stage one cooperative matrix
+// component.  8-bit integers are sign/zero extended into the 32-bit shared
+// tile; FP16 is kept as raw 16-bit bits; 32-bit accumulators are full words.
+static uint8_t coop_mem_typ(const Type* comp) {
+    if (!comp) return aisa::TYP_U8;
+    if (comp->kind == Type::Float)
+        return comp->width == 16 ? aisa::TYP_U16 : aisa::TYP_U32;
+    if (comp->width == 8) return comp->is_signed ? aisa::TYP_S8 : aisa::TYP_U8;
+    if (comp->width == 16)
+        return comp->is_signed ? aisa::TYP_S16 : aisa::TYP_U16;
+    return aisa::TYP_U32;
+}
+
+bool Compiler::coop_element_address(const Ptr& p, const Type& matrix,
+                                    uint32_t stride, uint32_t layout,
+                                    bool store, int* base_imm, int* step_imm,
+                                    int* lane_x4) {
+    if (p.space != Ptr::Storage)
+        return fail("cooperative matrix load/store must point into a storage "
+                    "buffer (the Aurora lowering does not support Workgroup "
+                    "pointers)");
+    if (layout > 1)
+        return fail("OpCooperativeMatrixLoadKHR/StoreKHR layout " +
+                    std::to_string(layout) +
+                    " is not RowMajorKHR(0) or ColumnMajorKHR(1)");
+    if (store && stride == 0)
+        return fail("OpCooperativeMatrixStoreKHR Stride must be greater than 0");
+    const Type* comp = type_of(matrix.coop_component);
+    const Type* pointee = type_of(p.pointee);
+    if (!comp || !pointee || value_components(pointee) != 1 ||
+        (pointee->kind != Type::Int && pointee->kind != Type::Float) ||
+        pointee->width != comp->width)
+        return fail("cooperative matrix load/store pointer must point to a "
+                    "scalar with the same width as the matrix component type");
+    const uint32_t ebytes = width_bytes(comp->width);
+    const uint64_t stride_bytes = static_cast<uint64_t>(stride) * ebytes;
+    const bool row_major = layout == 0;
+    // Element (lane + e*32): row = lane/16 + 2e, col = lane%16.
+    // RowMajor:  offset = row*stride + col
+    // ColumnMajor: offset = col*stride + row
+    *step_imm = static_cast<int>(row_major ? 2 * stride_bytes : 2 * ebytes);
+    *base_imm = p.dyn.empty() ? static_cast<int>(p.const_offset) : 0;
+    // Every emitted per-element immediate must fit the signed 18-bit field.
+    const uint32_t per_lane = matrix.coop_rows * matrix.coop_cols / 32;
+    const int64_t last = static_cast<int64_t>(*base_imm) +
+                         static_cast<int64_t>(per_lane - 1) * *step_imm;
+    if (last > (1 << 17) - 1 || last < -(1 << 17) ||
+        *step_imm < -(1 << 17) || *step_imm > (1 << 17) - 1)
+        return fail("cooperative matrix load/store element offsets exceed the "
+                    "AISA 18-bit immediate range; reduce the row stride");
+
+    auto sit = slots_.find(p.var_id);
+    if (sit == slots_.end())
+        return fail("cooperative matrix pointer is missing a storage buffer "
+                    "binding");
+    b_.emit(aisa::make_ldc(30, static_cast<int32_t>(
+                                     sit->second.const_bank_offset)));
+    b_.emit(aisa::make_ldc(31, static_cast<int32_t>(
+                                     sit->second.const_bank_offset + 4)));
+    if (!p.dyn.empty()) {
+        int offset_reg = -1;
+        if (!compute_offset(p, &offset_reg)) return false;
+        b_.emit(aisa::make_mov(25, offset_reg));
+        add_to_address_pair(b_, 25, opts_.narrow_addresses);
+    }
+    // Per-lane element offset.
+    b_.emit(aisa::make_s2r(27, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, 25, 27, 4));   // row
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, 26, 27, 15));  // col
+    const int64_t row_factor =
+        row_major ? static_cast<int64_t>(stride_bytes) : ebytes;
+    const int64_t col_factor =
+        row_major ? ebytes : static_cast<int64_t>(stride_bytes);
+    if (row_factor > (1 << 17) - 1)
+        return fail("cooperative matrix row stride exceeds the AISA immediate "
+                    "range");
+    if (row_factor != 1)
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, 25, 25,
+                                   static_cast<int32_t>(row_factor)));
+    if (col_factor == 2)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 26, 26, 1));
+    else if (col_factor == 4)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 26, 26, 2));
+    else if (col_factor != 1) {
+        if (col_factor > (1 << 17) - 1)
+            return fail("cooperative matrix column stride exceeds the AISA "
+                        "immediate range");
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, 26, 26,
+                                   static_cast<int32_t>(col_factor)));
+    }
+    b_.emit(aisa::make_alu(aisa::alu::IADD, 25, 25, 26));
+    add_to_address_pair(b_, 25, opts_.narrow_addresses);
+    // lane*4 is the shared-memory base of this invocation's tile elements.
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 24, 27, 2));
+    *lane_x4 = 24;
+    return true;
+}
+
+bool Compiler::lower_coop_copy(int dst_tile, int src_tile, uint32_t type_id) {
+    const Type* t = coop_type(type_id);
+    if (!t) return fail("cooperative matrix tile copy of a non-matrix type");
+    const uint32_t per_lane = t->coop_rows * t->coop_cols / 32;
+    b_.emit(aisa::make_s2r(24, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 24, 24, 2));
+    for (uint32_t e = 0; e < per_lane; ++e) {
+        b_.emit(aisa::make_lds(25, 24, src_tile + static_cast<int>(e) * 128));
+        b_.emit(aisa::make_sts(24, 25, dst_tile + static_cast<int>(e) * 128));
+    }
+    return true;
+}
+
+bool Compiler::lower_coop_fill_reg(int dst_tile, uint32_t type_id, int reg) {
+    const Type* t = coop_type(type_id);
+    if (!t) return fail("cooperative matrix fill of a non-matrix type");
+    const uint32_t per_lane = t->coop_rows * t->coop_cols / 32;
+    b_.emit(aisa::make_s2r(24, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 24, 24, 2));
+    for (uint32_t e = 0; e < per_lane; ++e)
+        b_.emit(aisa::make_sts(24, reg,
+                               dst_tile + static_cast<int>(e) * 128));
+    return true;
+}
+
+bool Compiler::lower_coop_fill(int dst_tile, uint32_t type_id,
+                               uint32_t scalar_bits) {
+    // Moves the scalar into R25 (special-cased for wide constants) and then
+    // broadcasts it to this invocation's tile elements.
+    if (!emit_const_into(25, scalar_bits)) return false;
+    return lower_coop_fill_reg(dst_tile, type_id, 25);
+}
+
+bool Compiler::lower_coop_load(const Insn& ins) {
+    if (ins.args.size() < 4) return fail("malformed OpCooperativeMatrixLoadKHR");
+    const uint32_t result_type = ins.args[0];
+    const uint32_t result_id = ins.args[1];
+    const Type* t = coop_type(result_type);
+    if (!t) return fail("OpCooperativeMatrixLoadKHR result is not a "
+                        "cooperative matrix type");
+    uint32_t layout = 0, stride = 0;
+    if (!const_u32(ins.args[3], &layout))
+        return fail("OpCooperativeMatrixLoadKHR MemoryLayout must be a 32-bit "
+                    "integer constant");
+    if (ins.args.size() < 5 || !const_u32(ins.args[4], &stride))
+        return fail("OpCooperativeMatrixLoadKHR requires a 32-bit integer "
+                    "constant Stride");
+    if (ins.args.size() > 5 && ins.args[5] != 0)
+        return fail("OpCooperativeMatrixLoadKHR memory operands (Volatile, "
+                    "MakePointerAvailable, ...) are not supported");
+    auto pv = pointer_values_.find(ins.args[2]);
+    if (pv == pointer_values_.end())
+        return fail("OpCooperativeMatrixLoadKHR pointer is not a tracked "
+                    "storage buffer pointer");
+    const int tile = alloc_coop_tile("OpCooperativeMatrixLoadKHR");
+    if (tile < 0) return false;
+    int base_imm = 0, step_imm = 0, lane_x4 = 24;
+    if (!coop_element_address(pv->second, *t, stride, layout, false, &base_imm,
+                              &step_imm, &lane_x4))
+        return false;
+    const uint32_t per_lane = t->coop_rows * t->coop_cols / 32;
+    const Type* comp = type_of(t->coop_component);
+    uint8_t mem_typ = coop_mem_typ(comp);
+    for (uint32_t e = 0; e < per_lane; ++e) {
+        const int imm = base_imm + static_cast<int>(e) * step_imm;
+        b_.emit(aisa::make_ldg(26, 30, imm, mem_typ));
+        b_.emit(aisa::make_sts(lane_x4, 26,
+                               tile + static_cast<int>(e) * 128));
+    }
+    coop_values_[result_id] = tile;
+    coop_value_types_[result_id] = result_type;
+    return true;
+}
+
+bool Compiler::lower_coop_store(const Insn& ins) {
+    if (ins.args.size() < 3) return fail("malformed OpCooperativeMatrixStoreKHR");
+    const uint32_t ptr_id = ins.args[0];
+    const uint32_t object_id = ins.args[1];
+    uint32_t layout = 0, stride = 0;
+    if (!const_u32(ins.args[2], &layout))
+        return fail("OpCooperativeMatrixStoreKHR MemoryLayout must be a "
+                    "32-bit integer constant");
+    if (ins.args.size() < 4 || !const_u32(ins.args[3], &stride))
+        return fail("OpCooperativeMatrixStoreKHR requires a 32-bit integer "
+                    "constant Stride");
+    if (ins.args.size() > 4 && ins.args[4] != 0)
+        return fail("OpCooperativeMatrixStoreKHR memory operands are not "
+                    "supported");
+    auto pv = pointer_values_.find(ptr_id);
+    if (pv == pointer_values_.end())
+        return fail("OpCooperativeMatrixStoreKHR pointer is not a tracked "
+                    "storage buffer pointer");
+    const Type* t = coop_type_of_value(object_id);
+    int src_tile = 0;
+    if (!t || !coop_value_tile(object_id, &src_tile))
+        return fail("OpCooperativeMatrixStoreKHR object must be a cooperative "
+                    "matrix value produced in this function");
+    int base_imm = 0, step_imm = 0, lane_x4 = 24;
+    if (!coop_element_address(pv->second, *t, stride, layout, true, &base_imm,
+                              &step_imm, &lane_x4))
+        return false;
+    const uint32_t per_lane = t->coop_rows * t->coop_cols / 32;
+    const Type* comp = type_of(t->coop_component);
+    uint8_t mem_typ = coop_mem_typ(comp);
+    for (uint32_t e = 0; e < per_lane; ++e) {
+        const int imm = base_imm + static_cast<int>(e) * step_imm;
+        b_.emit(aisa::make_lds(26, lane_x4,
+                               src_tile + static_cast<int>(e) * 128));
+        b_.emit(aisa::make_stg(30, 26, imm, mem_typ));
+    }
+    return true;
+}
+
+bool Compiler::lower_coop_muladd(const Insn& ins) {
+    if (ins.args.size() < 5) return fail("malformed OpCooperativeMatrixMulAddKHR");
+    const uint32_t result_type = ins.args[0];
+    const uint32_t result_id = ins.args[1];
+    const Type* rt = coop_type(result_type);
+    const Type* at = coop_type_of_value(ins.args[2]);
+    const Type* bt = coop_type_of_value(ins.args[3]);
+    const Type* ct = coop_type_of_value(ins.args[4]);
+    if (!rt || !at || !bt || !ct)
+        return fail("OpCooperativeMatrixMulAddKHR operands must be cooperative "
+                    "matrix values produced in this function");
+    const uint32_t operands = ins.args.size() > 5 ? ins.args[5] : 0;
+    std::string error;
+    if (!coop_validate_muladd(*at, *bt, *ct, *rt, operands, &error))
+        return fail(error);
+    int a_tile = 0, b_tile = 0, c_tile = 0;
+    coop_value_tile(ins.args[2], &a_tile);
+    coop_value_tile(ins.args[3], &b_tile);
+    coop_value_tile(ins.args[4], &c_tile);
+    const int result_tile = alloc_coop_tile("OpCooperativeMatrixMulAddKHR");
+    if (result_tile < 0) return false;
+
+    const Type* ac = type_of(at->coop_component);
+    const Type* cc = type_of(ct->coop_component);
+    const Type* rc = type_of(rt->coop_component);
+    const bool integer = ac->kind == Type::Int;
+    const uint32_t per_lane = rt->coop_rows * rt->coop_cols / 32;
+    const uint32_t k = at->coop_cols;
+
+    // R29 = lane*4 (accumulator/result tile address), R27 = (lane/16)*K*4
+    // (A row base), R28 = (lane%16)*4 (B column base).
+    b_.emit(aisa::make_s2r(29, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 29, 29, 2));
+    b_.emit(aisa::make_s2r(27, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, 27, 27, 4));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 27, 27, 6));  // *64 = K*4
+    b_.emit(aisa::make_s2r(28, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, 28, 28, 15));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, 28, 28, 2));
+    for (uint32_t s = 0; s < per_lane; ++s) {
+        // R24 = accumulator, initialised from C.
+        b_.emit(aisa::make_lds(24, 29, c_tile + static_cast<int>(s) * 128));
+        if (!integer && cc->width == 16)
+            b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 24, 24));
+        for (uint32_t kk = 0; kk < k; ++kk) {
+            b_.emit(aisa::make_lds(
+                25, 27, a_tile + static_cast<int>(s) * 128 +
+                             static_cast<int>(kk) * 4));
+            b_.emit(aisa::make_lds(
+                26, 28, b_tile + static_cast<int>(kk) * 64));
+            if (integer) {
+                aisa::Instr imad = aisa::make_alu(aisa::alu::IMAD, 24, 25,
+                                                  26);
+                imad.rc = 24;
+                b_.emit(imad);
+            } else {
+                b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 25, 25));
+                b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, 26, 26));
+                aisa::Instr ffma = aisa::make_fp(aisa::fp::FFMA, 24, 25, 26);
+                ffma.rc = 24;
+                b_.emit(ffma);
+            }
+        }
+        if (!integer && rc->width == 16)
+            b_.emit(aisa::make_fp1(aisa::fp::F2F_F16, 24, 24));
+        b_.emit(aisa::make_sts(29, 24,
+                               result_tile + static_cast<int>(s) * 128));
+    }
+    coop_values_[result_id] = result_tile;
+    coop_value_types_[result_id] = result_type;
+    return true;
+}
+
+bool Compiler::lower_coop_length(const Insn& ins) {
+    if (ins.args.size() < 3)
+        return fail("malformed OpCooperativeMatrixLengthKHR");
+    const Type* t = coop_type(ins.args[2]);
+    if (!t) return fail("OpCooperativeMatrixLengthKHR operand is not a "
+                        "cooperative matrix type");
+    const Type* result_type = type_of(ins.args[0]);
+    if (!result_type || result_type->kind != Type::Int ||
+        result_type->width != 32 || result_type->is_signed)
+        return fail("OpCooperativeMatrixLengthKHR result must be a 32-bit "
+                    "unsigned integer");
+    Val v;
+    if (!alloc_val(result_type, ins.args[0], true, &v)) return false;
+    if (!emit_const_into(v.reg[0], t->coop_rows * t->coop_cols / 32))
+        return false;
+    values_[ins.args[1]] = v;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
 // Instruction dispatch
 // ---------------------------------------------------------------------------
 
@@ -2554,6 +3232,14 @@ bool Compiler::lower_insn(const Block& block, const Insn& ins) {
             return lower_load(ins);
         case OpStore:
             return lower_store(ins);
+        case OpCooperativeMatrixLoadKHR:
+            return lower_coop_load(ins);
+        case OpCooperativeMatrixStoreKHR:
+            return lower_coop_store(ins);
+        case OpCooperativeMatrixMulAddKHR:
+            return lower_coop_muladd(ins);
+        case OpCooperativeMatrixLengthKHR:
+            return lower_coop_length(ins);
         case OpAccessChain:
         case OpInBoundsAccessChain:
             return lower_access_chain(ins);
@@ -2831,6 +3517,10 @@ bool Compiler::validate_module() {
         6017,  // DotProductInput4x8Bit
         6018,  // DotProductInput4x8BitPacked
         6019,  // DotProduct
+        5345,  // VulkanMemoryModel (required by SPV_KHR_cooperative_matrix
+               // when the Shader capability is declared in SPIR-V 1.3/1.4)
+        5346,  // VulkanMemoryModelDeviceScope
+        6022,  // CooperativeMatrixKHR
     };
     for (const Insn& ins : m_.insns) {
         if (ins.op != OpCapability || ins.args.empty()) continue;
@@ -2846,6 +3536,8 @@ bool Compiler::validate_module() {
         "SPV_KHR_8bit_storage",
         "SPV_KHR_storage_buffer_storage_class",
         "SPV_KHR_integer_dot_product",
+        "SPV_KHR_cooperative_matrix",
+        "SPV_KHR_vulkan_memory_model",
     };
     for (const Insn& ins : m_.insns) {
         if (ins.op != OpExtension) continue;
@@ -2862,6 +3554,39 @@ bool Compiler::validate_module() {
         if (t.second.kind == Type::Unsupported)
             return fail("module uses an unsupported SPIR-V type (image, "
                         "sampler, matrix, 64-bit float, or opaque type)");
+    }
+    // Resolve and validate the cooperative matrix type parameters.
+    bool uses_coopmat = false;
+    for (auto& kv : m_.types) {
+        Type& t = kv.second;
+        if (t.kind != Type::CooperativeMatrix) continue;
+        uses_coopmat = true;
+        auto resolve = [&](uint32_t id, uint32_t* value) {
+            return const_u32(id, value);
+        };
+        if (!resolve(t.coop_scope_id, &t.coop_scope) ||
+            !resolve(t.coop_rows_id, &t.coop_rows) ||
+            !resolve(t.coop_cols_id, &t.coop_cols) ||
+            !resolve(t.coop_use_id, &t.coop_use)) {
+            return fail("OpTypeCooperativeMatrixKHR scope/rows/columns/use "
+                        "must be 32-bit integer constants");
+        }
+        t.coop_component = t.coop_component_id;
+        std::string err;
+        if (!coop_validate_type(t, &err)) return fail(err);
+    }
+    if (uses_coopmat) {
+        if (graphics_)
+            return fail("cooperative matrices are supported in compute "
+                        "shaders only");
+        // The software lowering distributes one tile across the 32 lanes of a
+        // single subgroup; a workgroup of exactly 32 invocations is one
+        // subgroup and keeps the lowering warp-synchronous.
+        if (m_.entry.local_size[0] != 32 || m_.entry.local_size[1] != 1 ||
+            m_.entry.local_size[2] != 1)
+            return fail("cooperative matrix lowering requires "
+                        "local_size_x = 32 and local_size_y = local_size_z = "
+                        "1 (one subgroup per workgroup)");
     }
     // Function parameters would require a calling convention; the entry point
     // must have none.
@@ -3183,7 +3908,33 @@ bool Compiler::initialize_variable_pointers() {
 bool Compiler::initialize_private_vars() {
     for (const auto& v : m_.variables) {
         if (v.second.storage != StoragePrivate) continue;
-        const Type* t = type_of(v.second.type);
+        const Type* vt = type_of(v.second.type);
+        const Type* t =
+            vt && vt->kind == Type::Pointer ? type_of(vt->elem) : nullptr;
+        if (t && t->kind == Type::CooperativeMatrix) {
+            const int tile = alloc_coop_tile("private cooperative matrix");
+            if (tile < 0) return false;
+            coop_vars_[v.first] = tile;
+            permanent_.insert(v.first);
+            Ptr p;
+            p.space = Ptr::Cooperative;
+            p.var_id = v.first;
+            p.pointee = vt->elem;
+            p.coop_tile = tile;
+            pointer_values_[v.first] = p;
+            uint32_t bits = 0;
+            if (v.second.initializer) {
+                auto cit = m_.constants.find(v.second.initializer);
+                if (cit == m_.constants.end() ||
+                    !coop_type(cit->second.type) ||
+                    cit->second.words.empty())
+                    return fail("non-constant private cooperative matrix "
+                                "initializer");
+                bits = cit->second.words[0];
+            }
+            if (!lower_coop_fill(tile, vt->elem, bits)) return false;
+            continue;
+        }
         const uint32_t n = value_components(t);
         if (n == 0 || n > 4)
             return fail("private variables must be 32-bit scalar/vector");
@@ -3219,6 +3970,10 @@ bool Compiler::preallocate_phis() {
                 return fail("malformed OpPhi");
             const uint32_t type_id = ins.args[0];
             const uint32_t result_id = ins.args[1];
+            if (coop_type(type_id))
+                return fail("OpPhi on cooperative matrix values is not "
+                            "supported by the Aurora lowering; unroll the "
+                            "loop so the accumulator stays in one variable");
             Val v;
             if (!alloc_val(type_of(type_id), type_id, true, &v)) return false;
             values_[result_id] = v;
@@ -3254,6 +4009,32 @@ bool Compiler::emit_entry_prologue() {
             const Type* pt = t && t->kind == Type::Pointer ? type_of(t->elem)
                                                           : nullptr;
             if (!pt) return fail("function variable has a bad type");
+            const uint32_t init = ins.args.size() > 3 ? ins.args[3] : 0;
+            if (pt->kind == Type::CooperativeMatrix) {
+                const int tile =
+                    alloc_coop_tile("function cooperative matrix variable");
+                if (tile < 0) return false;
+                coop_vars_[var_id] = tile;
+                permanent_.insert(var_id);
+                Ptr p;
+                p.space = Ptr::Cooperative;
+                p.var_id = var_id;
+                p.pointee = t->elem;
+                p.coop_tile = tile;
+                pointer_values_[var_id] = p;
+                uint32_t bits = 0;
+                if (init) {
+                    auto cit = m_.constants.find(init);
+                    if (cit == m_.constants.end() ||
+                        !coop_type(cit->second.type) ||
+                        cit->second.words.empty())
+                        return fail("non-constant cooperative matrix variable "
+                                    "initializer");
+                    bits = cit->second.words[0];
+                }
+                if (!lower_coop_fill(tile, t->elem, bits)) return false;
+                continue;
+            }
             const uint32_t n = value_components(pt);
             if (n == 0 || n > 4)
                 return fail("only scalar/vector local variables are supported "
@@ -3270,7 +4051,6 @@ bool Compiler::emit_entry_prologue() {
             p.function_base = r;
             p.uniform = true;
             pointer_values_[var_id] = p;
-            const uint32_t init = ins.args.size() > 3 ? ins.args[3] : 0;
             if (init) {
                 Val c;
                 if (!constant_val(init, &c))
@@ -3291,6 +4071,7 @@ bool produces_result(uint16_t op) {
     switch (op) {
         case OpNop:
         case OpStore:
+        case OpCooperativeMatrixStoreKHR:
         case OpBranch:
         case OpBranchConditional:
         case OpSwitch:
@@ -3423,6 +4204,7 @@ CompileResult Compiler::run() {
     b_.bind(block_labels_.at(fn.blocks.front().id));
     if (!initialize_private_vars()) return finish_failure();
     if (!preallocate_phis()) return finish_failure();
+    prepare_coop_liveness();
     if (!emit_entry_prologue()) return finish_failure();
     mark_cross_block_values();
 
@@ -3437,6 +4219,7 @@ CompileResult Compiler::run() {
             if (ins.op == OpVariable) continue;  // prologue
             if (ins.op == OpPhi) continue;       // edge copies
             if (!lower_insn(block, ins)) return finish_failure();
+            apply_coop_frees(ii);
         }
         apply_frees(block.insns.size());
     }

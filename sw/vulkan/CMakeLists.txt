@@ -243,6 +243,35 @@ foreach(shader gemv_int8 gemv_fp16)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- cooperative matrix GEMM shaders (Vulkan 1.3 + SPV_KHR_cooperative_matrix)
+foreach(shader coopmat_gemm_int8 coopmat_gemm_fp16)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/llm/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/demos/llm/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (vulkan1.3)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+# Negative-case cooperative matrix shaders for the compiler tests.
+foreach(shader coopmat_bad_shape coopmat_bad_local coopmat_bad_type
+        coopmat_bad_stride)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.3
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp (negative case)"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -272,6 +301,14 @@ target_link_libraries(aurora_vk_llm PRIVATE "${VULKAN_LOADER_LIBRARY}")
 target_compile_definitions(aurora_vk_llm PRIVATE
   AURORA_LLM_SHADER_DIR="${DEMO_SPV_DIR}")
 add_dependencies(aurora_vk_llm shader_gemv_int8 shader_gemv_fp16)
+
+add_executable(aurora_vk_gemm demos/llm/gemm_demo.cpp)
+target_include_directories(aurora_vk_gemm PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_gemm PRIVATE "${VULKAN_LOADER_LIBRARY}")
+target_compile_definitions(aurora_vk_gemm PRIVATE
+  AURORA_LLM_SHADER_DIR="${DEMO_SPV_DIR}")
+add_dependencies(aurora_vk_gemm shader_coopmat_gemm_int8
+  shader_coopmat_gemm_fp16)
 
 # ----- tests ----------------------------------------------------------------
 enable_testing()
@@ -338,6 +375,15 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
+add_executable(test_coopmat tests/test_coopmat.cpp)
+target_link_libraries(test_coopmat PRIVATE aurora_compiler aurora_backend)
+target_compile_definitions(test_coopmat PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_coopmat shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16
+  shader_coopmat_bad_shape shader_coopmat_bad_local shader_coopmat_bad_type
+  shader_coopmat_bad_stride)
+add_test(NAME coopmat_lowering COMMAND test_coopmat)
+
 add_test(NAME demo_vecadd COMMAND aurora_vk_demo "${DEMO_SPV_DIR}/vecadd.spv")
 set_tests_properties(demo_vecadd PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
@@ -350,6 +396,12 @@ set_tests_properties(demo_saxpy PROPERTIES
 add_test(NAME demo_llm COMMAND aurora_vk_llm
          "${DEMO_SPV_DIR}/gemv_int8.spv" "${DEMO_SPV_DIR}/gemv_fp16.spv")
 set_tests_properties(demo_llm PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
+add_test(NAME demo_coopmat COMMAND aurora_vk_gemm
+         "${DEMO_SPV_DIR}/coopmat_gemm_int8.spv"
+         "${DEMO_SPV_DIR}/coopmat_gemm_fp16.spv")
+set_tests_properties(demo_coopmat PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
 add_test(NAME demo_triangle COMMAND aurora_vk_triangle

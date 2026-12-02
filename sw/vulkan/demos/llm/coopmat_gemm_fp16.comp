@@ -1,0 +1,42 @@
+// Cooperative-matrix GEMM: C[MxN] = A[MxK] * B[KxN] with FP16 inputs and an
+// FP32 accumulator.
+//
+// M = N = K = 64, one 16x16x16 VK_KHR_cooperative_matrix tile per workgroup
+// and four K-steps per output tile.  A is row-major MxK, B is row-major KxN and
+// C is row-major MxN (FP32 elements).
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer A { float16_t a[]; };
+layout(set = 0, binding = 1) buffer B { float16_t b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+
+#define TILE 16
+#define N 64
+#define K 64
+
+#define CM_KSTEP(kt)                                                          \
+    coopMatLoad(mA, a, (ty * TILE) * K + (kt) * TILE, K,                      \
+                gl_CooperativeMatrixLayoutRowMajor);                          \
+    coopMatLoad(mB, b, (kt) * TILE * N + tx * TILE, N,                        \
+                gl_CooperativeMatrixLayoutRowMajor);                          \
+    mC = coopMatMulAdd(mA, mB, mC);
+
+void main() {
+    const uint tx = gl_WorkGroupID.x;
+    const uint ty = gl_WorkGroupID.y;
+    coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseA> mA;
+    coopmat<float16_t, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseB> mB;
+    coopmat<float, gl_ScopeSubgroup, TILE, TILE, gl_MatrixUseAccumulator> mC =
+        coopmat<float, gl_ScopeSubgroup, TILE, TILE,
+                gl_MatrixUseAccumulator>(0.0);
+    CM_KSTEP(0)
+    CM_KSTEP(1)
+    CM_KSTEP(2)
+    CM_KSTEP(3)
+    coopMatStore(mC, c, (ty * TILE) * N + tx * TILE, N,
+                 gl_CooperativeMatrixLayoutRowMajor);
+}

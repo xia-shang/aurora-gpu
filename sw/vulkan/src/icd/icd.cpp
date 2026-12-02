@@ -729,12 +729,38 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
+    {"VK_KHR_cooperative_matrix", 2},
 };
 const ExtEntry* find_device_extension(const char* name) {
     for (const ExtEntry& e : kDeviceExtensions)
         if (std::strcmp(e.name, name) == 0) return &e;
     return nullptr;
 }
+
+// Cooperative matrix configurations the RefBackend lowering actually
+// executes.  The compiler supports M=N=K=16 with Subgroup scope and either
+// 8-bit signed integer inputs (SINT32 accumulate) or FP16 inputs (FP32
+// accumulate); see the cooperative matrix case in
+// src/compiler/spirv2aisa.cpp and the ELM section of sw/vulkan/README.md.
+struct CoopMatProperty {
+    uint32_t m;
+    uint32_t n;
+    uint32_t k;
+    VkComponentTypeKHR a;
+    VkComponentTypeKHR b;
+    VkComponentTypeKHR c;
+    VkComponentTypeKHR r;
+    VkBool32 saturating;
+    VkScopeKHR scope;
+};
+const CoopMatProperty kCoopMatProperties[] = {
+    {16, 16, 16, VK_COMPONENT_TYPE_SINT8_KHR, VK_COMPONENT_TYPE_SINT8_KHR,
+     VK_COMPONENT_TYPE_SINT32_KHR, VK_COMPONENT_TYPE_SINT32_KHR, VK_FALSE,
+     VK_SCOPE_SUBGROUP_KHR},
+    {16, 16, 16, VK_COMPONENT_TYPE_FLOAT16_KHR,
+     VK_COMPONENT_TYPE_FLOAT16_KHR, VK_COMPONENT_TYPE_FLOAT32_KHR,
+     VK_COMPONENT_TYPE_FLOAT32_KHR, VK_FALSE, VK_SCOPE_SUBGROUP_KHR},
+};
 
 // Forward declarations for all exported entry points (the tables below need
 // their addresses).
@@ -997,6 +1023,11 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance,
                                                                const char*);
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
     VkPhysicalDevice, uint32_t*, VkPhysicalDeviceToolProperties*);
+VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VkPhysicalDevice, VkPhysicalDeviceCooperativeMatrixFeaturesKHR*);
+VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice, uint32_t*, VkCooperativeMatrixPropertiesKHR*);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceGroupPeerMemoryFeatures(
     VkDevice, uint32_t, uint32_t, uint32_t, VkPeerMemoryFeatureFlags*);
 VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(VkDevice,
@@ -1066,6 +1097,8 @@ const FnEntry kInstanceFns[] = {
     AURORA_FN(vkGetPhysicalDeviceExternalFenceProperties),
     AURORA_FN(vkGetPhysicalDeviceExternalSemaphoreProperties),
     AURORA_FN(vkGetPhysicalDeviceToolProperties),
+    AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR),
+    AURORA_FN(vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR),
     AURORA_FN(vkEnumerateDeviceExtensionProperties),
     AURORA_FN(vkEnumerateDeviceLayerProperties),
     AURORA_FN(vkCreateDevice),
@@ -1212,6 +1245,8 @@ PFN_vkVoidFunction lookup_physical(const char* name) {
         "vkGetPhysicalDeviceExternalFenceProperties",
         "vkGetPhysicalDeviceExternalSemaphoreProperties",
         "vkGetPhysicalDeviceToolProperties",
+        "vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR",
+        "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR",
         "vkEnumerateDeviceExtensionProperties",
         "vkEnumerateDeviceLayerProperties",
         "vkCreateDevice",
@@ -2391,13 +2426,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
-                // Not implemented in the RefBackend: report it false rather
-                // than advertising a feature that would fault.
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
+                // The lowering is emulated on the AISA ALU, and every global
+                // access is bounds-checked by the RefBackend, so robust
+                // buffer access is honest too.
+                f->cooperativeMatrix = VK_TRUE;
+                f->cooperativeMatrixRobustBufferAccess = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
@@ -2538,6 +2576,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->conformanceVersion = {1, 3, 0, 0};
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceCooperativeMatrixPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                // The lowering is compute-only.
+                p->cooperativeMatrixSupportedStages =
+                    VK_SHADER_STAGE_COMPUTE_BIT;
+                break;
+            }
             default:
                 break;
         }
@@ -2649,6 +2698,51 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
     (void)physicalDevice;
     (void)pToolProperties;
     if (pToolCount) *pToolCount = 0;
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkGetPhysicalDeviceCooperativeMatrixFeaturesKHR(
+    VkPhysicalDevice physicalDevice,
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR* pFeatures) {
+    (void)physicalDevice;
+    if (!pFeatures) return;
+    pFeatures->cooperativeMatrix = VK_TRUE;
+    pFeatures->cooperativeMatrixRobustBufferAccess = VK_TRUE;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL
+vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR(
+    VkPhysicalDevice physicalDevice, uint32_t* pPropertyCount,
+    VkCooperativeMatrixPropertiesKHR* pProperties) {
+    (void)physicalDevice;
+    if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
+    const uint32_t count =
+        sizeof(kCoopMatProperties) / sizeof(kCoopMatProperties[0]);
+    if (!pProperties) {
+        *pPropertyCount = count;
+        return VK_SUCCESS;
+    }
+    if (*pPropertyCount < count) {
+        *pPropertyCount = count;
+        return VK_INCOMPLETE;
+    }
+    for (uint32_t i = 0; i < count; ++i) {
+        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
+        pProperties[i].sType =
+            VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+        pProperties[i].MSize = kCoopMatProperties[i].m;
+        pProperties[i].NSize = kCoopMatProperties[i].n;
+        pProperties[i].KSize = kCoopMatProperties[i].k;
+        pProperties[i].AType = kCoopMatProperties[i].a;
+        pProperties[i].BType = kCoopMatProperties[i].b;
+        pProperties[i].CType = kCoopMatProperties[i].c;
+        pProperties[i].ResultType = kCoopMatProperties[i].r;
+        pProperties[i].saturatingAccumulation =
+            kCoopMatProperties[i].saturating;
+        pProperties[i].scope = kCoopMatProperties[i].scope;
+    }
+    *pPropertyCount = count;
     return VK_SUCCESS;
 }
 
@@ -2879,10 +2973,26 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
-                if (f->cooperativeMatrix) {
-                    ICD_ERROR("vkCreateDevice: VK_KHR_cooperative_matrix is "
-                              "not implemented by the Aurora RefBackend");
+                if (f->cooperativeMatrixRobustBufferAccess &&
+                    !f->cooperativeMatrix) {
+                    ICD_ERROR("vkCreateDevice: "
+                              "cooperativeMatrixRobustBufferAccess requires "
+                              "cooperativeMatrix");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->cooperativeMatrix) {
+                    bool enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_KHR_cooperative_matrix") == 0)
+                            enabled = true;
+                    if (!enabled) {
+                        ICD_ERROR("vkCreateDevice: cooperativeMatrix requires "
+                                  "the VK_KHR_cooperative_matrix extension to "
+                                  "be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
                 }
                 break;
             }

@@ -166,6 +166,8 @@ private:
                   uint32_t pc);
     bool step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                  uint32_t pc);
+    bool step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                  uint32_t pc);
     bool step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                   uint32_t pc);
     bool step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
@@ -560,6 +562,8 @@ bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
             return step_alu(ctx, w, instr, mask, pc);
         case aisa::CLS_FP:
             return step_fp(ctx, w, instr, mask, pc);
+        case aisa::CLS_MMA:
+            return step_mma(ctx, w, instr, mask, pc);
         case aisa::CLS_MEM:
             return step_mem(ctx, w, instr, mask, pc);
         case aisa::CLS_CTRL:
@@ -925,6 +929,84 @@ bool RefBackendImpl::step_fp(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  ": " + i.disasm(pc));
         }
         w.r[i.rd][lane] = res;
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// MEM
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_mma(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                              uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    uint32_t a_regs = 0, b_regs = 0;
+    if (op == aisa::mma::M16N8K16) {
+        a_regs = 2;  // A 16x16 int8 = 2 words per lane
+        b_regs = 1;  // B 16x8  int8 = 1 word per lane
+    } else if (op == aisa::mma::M16N8K16_F16) {
+        a_regs = 4;  // A 16x16 f16 = 4 words per lane
+        b_regs = 2;  // B 16x8  f16 = 2 words per lane
+    } else {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "MMA opcode " + std::to_string(op) +
+                         " is not supported (only MMA.M16N8K16 and "
+                         "MMA.M16N8K16.F16)");
+    }
+    // The fragments are warp-wide; the whole warp must be live even though
+    // the predicate mask only selects which lanes write their D registers.
+    if (w.active != 0xFFFFFFFFu)
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "MMA needs a full 32-lane warp");
+    if (i.ra_uni || i.rb_uni || i.rd_uni)
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "MMA fragment bases must be per-lane GPRs");
+    if (i.ra + 8 > 32 || i.rb + 4 > 32 || i.rc + 4 > 32 || i.rd + 4 > 32)
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "MMA register block out of range");
+
+    auto s8 = [](uint32_t word, uint32_t byte) -> int32_t {
+        return static_cast<int8_t>(static_cast<uint8_t>(
+            (word >> (8 * byte)) & 0xFFu));
+    };
+    for (uint32_t r = 0; r < 16; ++r) {
+        for (uint32_t j = 0; j < 8; ++j) {
+            const uint32_t lane = 2 * r + j / 4;
+            const uint32_t wj = j % 4;
+            uint32_t result = 0;
+            if (op == aisa::mma::M16N8K16) {
+                int32_t acc =
+                    static_cast<int32_t>(w.r[i.rc + wj][lane]);
+                for (uint32_t k = 0; k < 16; ++k) {
+                    const uint32_t av = s8(
+                        w.r[i.ra + ((k % 8) / 4)][2 * r + k / 8], k % 4);
+                    const uint32_t bv =
+                        s8(w.r[i.rb][2 * k + j / 4], j % 4);
+                    acc += static_cast<int32_t>(av) *
+                           static_cast<int32_t>(bv);
+                }
+                result = static_cast<uint32_t>(acc);
+            } else {
+                float acc = as_float(w.r[i.rc + wj][lane]);
+                for (uint32_t k = 0; k < 16; ++k) {
+                    const uint32_t aw =
+                        w.r[i.ra + ((k % 8) / 2)][2 * r + k / 8];
+                    const uint32_t a_bits = (aw >> (16 * (k % 2))) & 0xFFFFu;
+                    const uint32_t bw =
+                        w.r[i.rb + ((j % 4) / 2)][2 * k + j / 4];
+                    const uint32_t b_bits =
+                        (bw >> (16 * (j % 2))) & 0xFFFFu;
+                    const float product =
+                        as_float(f16_to_f32_bits(
+                            static_cast<uint16_t>(a_bits))) *
+                        as_float(f16_to_f32_bits(
+                            static_cast<uint16_t>(b_bits)));
+                    acc = as_float(as_bits(acc + product));
+                }
+                result = as_bits(acc);
+            }
+            if (mask & (1u << lane)) w.r[i.rd + wj][lane] = result;
+        }
     }
     return true;
 }

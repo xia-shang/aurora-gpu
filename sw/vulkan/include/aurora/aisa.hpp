@@ -190,6 +190,15 @@ enum : uint8_t {
 };
 }  // namespace misc
 
+// Class-6 MMA ops.  The M16N8K16 fragment ABI and semantics are defined by
+// docs/mma.md and sw/aurora_asm/mma.py (the golden model).
+namespace mma {
+enum : uint8_t {
+    M16N8K16 = 0,      // INT8 A/B -> INT32 C/D
+    M16N8K16_F16 = 1,  // FP16 A/B -> FP32 C/D
+};
+}  // namespace mma
+
 // Special register numbers (`S2R` immediate).
 enum SpecialReg : uint32_t {
     SR_LANEID = 0,
@@ -270,6 +279,7 @@ Instr make_exit(int rd);
 Instr make_bar_sync();
 Instr make_membar(uint32_t scope);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
+Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc);
 Instr make_fsetp(uint8_t op, int pred, int ra, int rb);
 
 // A tiny assembly emitter with labels and BRA patching, used by the SPIR-V

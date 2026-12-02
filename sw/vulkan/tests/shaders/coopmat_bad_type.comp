@@ -1,0 +1,19 @@
+// Negative case: only INT8 and FP16 input components are supported.
+#version 460
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types : require
+layout(local_size_x = 32) in;
+layout(set = 0, binding = 0) buffer A { float a[]; };
+layout(set = 0, binding = 1) buffer B { float b[]; };
+layout(set = 0, binding = 2) buffer C { float c[]; };
+void main() {
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> mA;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> mB;
+    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> mC =
+        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopMatLoad(mA, a, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, b, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    mC = coopMatMulAdd(mA, mB, mC);
+    coopMatStore(mC, c, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+}

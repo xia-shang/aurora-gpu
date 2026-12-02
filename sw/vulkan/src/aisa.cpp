@@ -121,6 +121,13 @@ const char* mem_name(uint8_t op) {
     return op < 20 ? n[op] : "?";
 }
 
+const char* mma_name(uint8_t op) {
+    static const char* n[] = {"MMA.M16N8K16", "MMA.M16N8K16.F16",
+                              "MMA.M16N8K8.TF32", "MMA.SYNC", "WMMA.LOAD",
+                              "WMMA.STORE"};
+    return op < 6 ? n[op] : "MMA.?";
+}
+
 const char* typ_suffix_mem(uint8_t typ) {
     static const char* n[] = {".U8", ".S8", ".U16", ".S16", ".U32", ".S32",
                               ".U64", ".128"};
@@ -272,6 +279,12 @@ std::string Instr::disasm(uint64_t pc) const {
                     out = "MISC." + std::to_string(base);
                     break;
             }
+            break;
+        }
+        case CLS_MMA: {
+            std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u, R%u",
+                          mma_name(base), rd, ra, rb, rc);
+            out = buf;
             break;
         }
         default:
@@ -456,6 +469,17 @@ Instr make_membar(uint32_t scope) {
     i.cls = CLS_CTRL;
     i.op = ctrl::MEMBAR;
     i.imm18 = scope & 0x3FFFF;
+    return i;
+}
+
+Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc) {
+    Instr i;
+    i.cls = CLS_MMA;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.rc = static_cast<uint8_t>(rc);
     return i;
 }
 
