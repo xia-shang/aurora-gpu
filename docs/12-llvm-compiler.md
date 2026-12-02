@@ -1,6 +1,8 @@
 # LLVM-based Vulkan shader compiler
 
-Status: **planned** (roadmap P8). The hand-written SPIR-V→AISA compiler in
+Status: **planned** (roadmap **G2**, formerly P8; see
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D12 and §4). The
+hand-written SPIR-V→AISA compiler in
 `sw/vulkan/src/compiler/spirv2aisa.cpp` remains the reference and fallback until
 the LLVM path passes the same tests.
 

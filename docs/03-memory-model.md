@@ -6,6 +6,13 @@ model. Most of the target now exists: Sv39 translation, the coalescer and
 Memory-model changes are architecture changes, so they must pass the gem5 gate
 before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
+> **Production note.** This is the **bring-up v1** memory model. It is not the
+> final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a
+> shared GPU MMU + RISC-V IOMMU are G4 requirements in
+> [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D5/D6. The
+> "no host cache coherence / no ECC" target below describes v1, not a permanent
+> restriction.
+
 > Note: an Sv39-compatible MMU/TLB/page walker lives in
 > `hw/src/main/scala/aurora/MMU.scala`, is verified by `tests/mmu/` (Verilator
 > + a Python reference model), and is now integrated on the SIMT global data

@@ -8,6 +8,12 @@ plus a simulator vecadd integration. RTL module-level testbenches cover
 `SharedMem` atomics, MMU, ROP and the CP; ALU/FPU/cache benches, coverage and CI
 are still absent.
 
+This is the **bring-up baseline** verification status. The production
+verification plan (calibrated gem5 timing/cycle model, random ISA differential
+RTL-vs-emulator, UVM/formal for caches/coherence/MMU/IOMMU/preemption, PMU
+counters and a tracked Vulkan CTS subset) is in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D13 and §5.
+
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|

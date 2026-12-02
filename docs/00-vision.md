@@ -49,6 +49,12 @@ Milestones are tagged on the current history (`m1-compute`, `m2-compute`,
 `m3-graphics`, `m3-rop`, `m4-*`, `m5-vulkan-cube`); a tag marks a checkpoint,
 not a claim that every target feature is complete.
 
+The milestones above are the **bring-up baseline**. The production-grade
+architecture, the technique decisions behind it (ISA, microarchitecture,
+memory/UMA/IOMMU, front-end/contexts, graphics, tensor, compiler, validation
+and Vulkan) and the phased G0–G8 plan are in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md).
+
 New ISA instructions and architecture changes must pass the native gem5
 architecture gate (RISC-V CPU + `AuroraGPU` SimObject) before RTL; see
 [`docs/07-roadmap.md` §4](07-roadmap.md) and [`docs/10-gem5.md`](10-gem5.md).

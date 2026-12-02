@@ -39,6 +39,14 @@
 > `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR window. Instruction-fetch
 > translation, ASIDs and privilege checks remain phase 2; see
 > `docs/mmu-integration.md`.
+>
+> **Production plan.** This document describes the bring-up architecture and
+> its target refinements. The production-grade requirements are different in
+> kind: 4-scheduler SMs, scoreboards/operand collectors, a banked register
+> file, MSHR/sectored caches, a sliced L2 + memory controller, I/O-coherent
+> L2, contexts/preemption and real texture/MSAA blocks. Those technique
+> decisions and the phased G0–G8 plan are in
+> [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3–§4.
 
 ## 1. System overview
 

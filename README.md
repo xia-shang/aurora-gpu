@@ -12,13 +12,17 @@ VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL b
 non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
 shares general-purpose system memory with the CPU over the SoC interconnect
 (UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
-and PCIe/DRM are not near-term items. New ISA or architecture changes (including
-SoC/UMA memory-map changes) must first pass the native-gem5 architecture gate
-([roadmap §4](docs/07-roadmap.md), [gem5 model](docs/10-gem5.md)). The native
-gem5 model and its smoke/architecture-gate tests are implemented and passing in
-this tree; gem5 is a git submodule pinned under `thirdparty/gem5/`, with the
-Aurora SimObject, config, firmware and gate as an EXTRAS overlay in
-[`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
+and PCIe/DRM are not near-term items. This tree is a **bring-up baseline**, not
+a production-GPU architecture: the production gap analysis, technique
+decisions and G0–G8 plan are in
+[`docs/13-real-gpu-roadmap.md`](docs/13-real-gpu-roadmap.md). New ISA or
+architecture changes (including SoC/UMA memory-map changes) must first pass
+the native-gem5 architecture gate ([roadmap §4](docs/07-roadmap.md), [gem5
+model](docs/10-gem5.md)); that gate remains mandatory in the production plan.
+The native gem5 model and its smoke/architecture-gate tests are implemented
+and passing in this tree; gem5 is a git submodule pinned under
+`thirdparty/gem5/`, with the Aurora SimObject, config, firmware and gate as an
+EXTRAS overlay in [`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
 
 ## Architecture
 ```
@@ -179,6 +183,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
 | Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
+| Real-GPU roadmap | Bring-up baseline vs production-grade gap analysis, technique decisions (ISA/µarch/memory/IOMMU/front-end/graphics/tensor/compiler/validation/Vulkan) and phased G0–G8 plan with exit gates — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
 | Bazel host build path | Optional and additive (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core libraries/tests, gem5 `manual` wrappers; sbt/Verilator/CMake/SCons unchanged — see [docs/bazel.md](docs/bazel.md) |
 | CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
 
@@ -192,9 +197,10 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Vulkan on the RTL simulator](docs/vulkan-rtl-backend.md)
 - [Verification](docs/06-verification.md)
 - [Roadmap](docs/07-roadmap.md)
+- [Real-GPU architecture roadmap](docs/13-real-gpu-roadmap.md) — gap analysis, technique decisions, G0–G8 phases
 - [Build and run](docs/08-build.md)
 - [Bazel build path](docs/bazel.md)
-- [LLVM shader compiler (planned)](docs/12-llvm-compiler.md)
+- [LLVM shader compiler (planned, G2)](docs/12-llvm-compiler.md)
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
 - [gem5 architecture gate](docs/10-gem5.md)
