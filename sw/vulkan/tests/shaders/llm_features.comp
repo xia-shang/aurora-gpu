@@ -16,6 +16,10 @@ layout(set = 0, binding = 6) buffer HalfFloat { float hfloat[64]; };
 layout(set = 0, binding = 7) buffer I8A { int8_t i8a[64]; };
 layout(set = 0, binding = 8) buffer I8B { int8_t i8b[64]; };
 layout(set = 0, binding = 9) buffer I8Sum { int8_t i8sum[64]; };
+layout(set = 0, binding = 10) buffer DotSat { int dotsat[64]; };
+layout(set = 0, binding = 11) buffer Addend { int addend[64]; };
+layout(set = 0, binding = 12) buffer UDotSat { uint udotsat[64]; };
+layout(set = 0, binding = 13) buffer UAddend { uint uaddend[64]; };
 
 void main() {
     uint i = gl_GlobalInvocationID.x;
@@ -24,4 +28,7 @@ void main() {
     hsum[i] = s;
     hfloat[i] = float(ha[i] * hb[i]);
     i8sum[i] = i8a[i] + i8b[i];
+    dotsat[i] = dotPacked4x8AccSatEXT(packed_a[i], packed_b[i], addend[i]);
+    udotsat[i] = dotPacked4x8AccSatEXT(uint(packed_a[i]), uint(packed_b[i]),
+                                       uaddend[i]);
 }

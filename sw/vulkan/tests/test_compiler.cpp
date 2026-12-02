@@ -415,18 +415,22 @@ void test_llm_features() {
     aurora::CompileResult cr = compile_file(spv);
     CHECK(cr.ok, error_text(cr).c_str());
     if (!cr.ok) return;
-    CHECK(cr.bindings.size() == 10, "llm_features binding count");
+    CHECK(cr.bindings.size() == 14, "llm_features binding count");
     CHECK(cr.local_size[0] == 64, "llm_features local size");
 
     aurora::Memory mem;
     std::string err;
-    std::vector<uint64_t> buf(10);
-    for (int i = 0; i < 10; ++i) {
-        const size_t bytes = i < 3 || i == 6 ? 256 : (i < 6 ? 128 : 64);
+    std::vector<uint64_t> buf(14);
+    for (int i = 0; i < 14; ++i) {
+        const size_t bytes = i < 3 || i == 6 || i == 10 || i == 11 || i == 12 ||
+                                     i == 13
+                                 ? 256
+                                 : (i < 6 ? 128 : 64);
         buf[i] = mem.allocate(bytes, 16, &err);
         CHECK(buf[i] != 0, "llm_features allocation");
     }
     std::vector<uint8_t> pa(256), pb(256), ha(128), hb(128), i8a(64), i8b(64);
+    std::vector<uint8_t> addend(256), uaddend(256);
     std::vector<int8_t> expect_a(256), expect_b(256);
     for (uint32_t i = 0; i < 64; ++i) {
         const int8_t a0 = static_cast<int8_t>(i - 32);
@@ -463,6 +467,12 @@ void test_llm_features() {
         std::memcpy(hb.data() + 2 * i, &hhb, 2);
         i8a[i] = static_cast<uint8_t>(static_cast<int8_t>(i - 30));
         i8b[i] = static_cast<uint8_t>(static_cast<int8_t>(-i + 10));
+        // Exercise saturating accumulation: even rows add INT_MAX/UINT_MAX-ish,
+        // odd rows add INT_MIN.
+        put_u32(addend, 4 * i,
+                (i & 1) ? 0x80000000u : 0x7FFFFFFFu);
+        put_u32(uaddend, 4 * i,
+                (i & 1) ? 0xFFFFFFF0u : 0x00000010u);
     }
     CHECK(mem.write(buf[0], pa.data(), pa.size(), &err), err.c_str());
     CHECK(mem.write(buf[1], pb.data(), pb.size(), &err), err.c_str());
@@ -470,12 +480,16 @@ void test_llm_features() {
     CHECK(mem.write(buf[4], hb.data(), hb.size(), &err), err.c_str());
     CHECK(mem.write(buf[7], i8a.data(), i8a.size(), &err), err.c_str());
     CHECK(mem.write(buf[8], i8b.data(), i8b.size(), &err), err.c_str());
+    CHECK(mem.write(buf[11], addend.data(), addend.size(), &err), err.c_str());
+    CHECK(mem.write(buf[13], uaddend.data(), uaddend.size(), &err),
+          err.c_str());
 
     aurora::Kernel k = make_kernel(
         cr, 1,
         addrs({{0, buf[0]}, {1, buf[1]}, {2, buf[2]}, {3, buf[3]}, {4, buf[4]},
                {5, buf[5]}, {6, buf[6]}, {7, buf[7]}, {8, buf[8]},
-               {9, buf[9]}}),
+               {9, buf[9]}, {10, buf[10]}, {11, buf[11]}, {12, buf[12]},
+               {13, buf[13]}}),
         {});
     auto backend = aurora::make_ref_backend();
     aurora::DispatchResult r = backend->dispatch(k, mem);
@@ -483,11 +497,14 @@ void test_llm_features() {
     if (!r.ok) return;
 
     std::vector<uint8_t> dots(256), hsum(128), hfloat(256), i8sum(64);
+    std::vector<uint8_t> dotsat(256), udotsat(256);
     CHECK(mem.read(buf[2], dots.data(), dots.size(), &err), err.c_str());
     CHECK(mem.read(buf[5], hsum.data(), hsum.size(), &err), err.c_str());
     CHECK(mem.read(buf[6], hfloat.data(), hfloat.size(), &err), err.c_str());
     CHECK(mem.read(buf[9], i8sum.data(), i8sum.size(), &err), err.c_str());
-    int bad_dot = 0, bad_half = 0, bad_hf = 0, bad_i8 = 0;
+    CHECK(mem.read(buf[10], dotsat.data(), dotsat.size(), &err), err.c_str());
+    CHECK(mem.read(buf[12], udotsat.data(), udotsat.size(), &err), err.c_str());
+    int bad_dot = 0, bad_half = 0, bad_hf = 0, bad_i8 = 0, bad_sat = 0;
     for (uint32_t i = 0; i < 64; ++i) {
         int32_t dot = 0;
         for (int j = 0; j < 4; ++j) {
@@ -507,6 +524,31 @@ void test_llm_features() {
         const int8_t sum = static_cast<int8_t>(i8a[i]) +
                            static_cast<int8_t>(i8b[i]);
         if (static_cast<int8_t>(i8sum[i]) != sum) ++bad_i8;
+        auto clamp_i32 = [](int64_t v) {
+            if (v > INT32_MAX) return INT32_MAX;
+            if (v < INT32_MIN) return INT32_MIN;
+            return static_cast<int32_t>(v);
+        };
+        auto clamp_u32 = [](int64_t v) {
+            if (v < 0) return 0u;
+            if (v > static_cast<int64_t>(UINT32_MAX))
+                return UINT32_MAX;
+            return static_cast<uint32_t>(v);
+        };
+        const int32_t sat = clamp_i32(
+            static_cast<int64_t>(dot) +
+            static_cast<int32_t>(get_u32(addend, 4 * i)));
+        if (static_cast<int32_t>(get_u32(dotsat, 4 * i)) != sat) ++bad_sat;
+        uint32_t udot = 0;
+        for (int j = 0; j < 4; ++j)
+            udot += static_cast<uint32_t>(
+                        static_cast<uint8_t>(expect_a[4 * i + j])) *
+                    static_cast<uint32_t>(
+                        static_cast<uint8_t>(expect_b[4 * i + j]));
+        const uint32_t usat = clamp_u32(
+            static_cast<int64_t>(udot) +
+            static_cast<int64_t>(get_u32(uaddend, 4 * i)));
+        if (get_u32(udotsat, 4 * i) != usat) ++bad_sat;
     }
     CHECK(bad_dot == 0, ("int8 packed dot mismatches: " +
                          std::to_string(bad_dot)).c_str());
@@ -516,7 +558,9 @@ void test_llm_features() {
                         std::to_string(bad_hf)).c_str());
     CHECK(bad_i8 == 0, ("int8 add mismatches: " +
                         std::to_string(bad_i8)).c_str());
-    std::printf("  llm_features: int8 dot, fp16 add/mul and int8 add: "
+    CHECK(bad_sat == 0, ("saturating dot mismatches: " +
+                         std::to_string(bad_sat)).c_str());
+    std::printf("  llm_features: int8 dot/AccSat, fp16 add/mul and int8 add: "
                 "64/64 ok\n");
 }
 }  // namespace

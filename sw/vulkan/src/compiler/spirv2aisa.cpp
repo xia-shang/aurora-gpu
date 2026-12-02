@@ -1853,8 +1853,8 @@ bool Compiler::lower_alu(const Insn& ins, uint8_t op, bool is_float) {
         const aisa::Instr i =
             is_float ? aisa::make_fp(op, v.reg[c], a.reg[c], bb.reg[c])
                      : aisa::make_alu(op, v.reg[c], a.reg[c], bb.reg[c],
-                                      t->is_signed ? aisa::TYP_S32
-                                                   : aisa::TYP_U32);
+                                      t->is_signed ? aisa::TYP_U32
+                                                   : aisa::TYP_S32);
         b_.emit(i);
         if (!is_float && !normalize_int(v.reg[c], elem)) return false;
     }
@@ -1887,8 +1887,10 @@ bool Compiler::lower_compare(const Insn& ins, bool is_float, uint8_t cmp_op,
             b_.emit(aisa::make_fsetp(cmp_op, P_CMP, a.reg[0], bb.reg[0]));
         }
     } else {
+        // AISA typ[0] is the unsigned flag (docs/01-isa.md): TYP_S32 = 5
+        // has bit 0 set, TYP_U32 = 4 does not.
         b_.emit(aisa::make_alu(cmp_op, P_CMP, a.reg[0], bb.reg[0],
-                               unsigned_cmp ? aisa::TYP_U32 : aisa::TYP_S32));
+                               unsigned_cmp ? aisa::TYP_S32 : aisa::TYP_U32));
     }
     b_.emit(aisa::make_mov_imm(v.reg[0], 0));
     aisa::Instr one = aisa::make_mov_imm(v.reg[0], 1);
@@ -2249,25 +2251,30 @@ bool Compiler::lower_dot(const Insn& ins, bool signed_a, bool signed_b,
                                     c.reg[0]));
             b_.emit(aisa::make_alu(aisa::alu::AND, ADDR_PAIR, ADDR_PAIR,
                                     ADDR_PAIR + 1));
-            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_CMP, ADDR_PAIR, 0));
-            emit_const_into(IMM_TMP, 0x7FFFFFFFu);
-            emit_const_into(IMM_TMP + 1, 0x80000000u);
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_CMP, ADDR_PAIR, 0,
+                                    aisa::TYP_U32));
+            // emit_const_into must not target IMM_TMP itself (it uses R28 as
+            // its own synthesis temporary), so materialise into the address
+            // pair, which is free at this point.
+            emit_const_into(ADDR_PAIR, 0x7FFFFFFFu);
+            emit_const_into(ADDR_PAIR + 1, 0x80000000u);
             // sat = (C < 0) ? INT_MIN : INT_MAX
-            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_SELECT, c.reg[0], 0));
-            aisa::Instr mov = aisa::make_mov(IMM_TMP, IMM_TMP + 1);
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_SELECT, c.reg[0], 0,
+                                    aisa::TYP_U32));
+            aisa::Instr mov = aisa::make_mov(ADDR_PAIR, ADDR_PAIR + 1);
             mov.pe = true;
             mov.pred = P_SELECT;
             b_.emit(mov);
-            aisa::Instr clamp = aisa::make_mov(v.reg[0], IMM_TMP);
+            aisa::Instr clamp = aisa::make_mov(v.reg[0], ADDR_PAIR);
             clamp.pe = true;
             clamp.pred = P_CMP;
             b_.emit(clamp);
         } else {
             // Unsigned: overflow iff res < dot (C >= 0, dot >= 0).
             b_.emit(aisa::make_alu(aisa::alu::SETP_LT, P_CMP, v.reg[0],
-                                    ADDR_PAIR, aisa::TYP_U32));
-            emit_const_into(IMM_TMP, 0xFFFFFFFFu);
-            aisa::Instr clamp = aisa::make_mov(v.reg[0], IMM_TMP);
+                                    ADDR_PAIR, aisa::TYP_S32));
+            emit_const_into(ADDR_PAIR, 0xFFFFFFFFu);
+            aisa::Instr clamp = aisa::make_mov(v.reg[0], ADDR_PAIR);
             clamp.pe = true;
             clamp.pred = P_CMP;
             b_.emit(clamp);
