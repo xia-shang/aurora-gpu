@@ -9,7 +9,7 @@ Dates are relative project months from the M0 tag, not calendar commitments.
 | M1 SIMT core | ✅ Implemented | ALU/FP/load-store/branch subset matches the emulator; vecadd and branch_loop complete in RTL with correct memory |
 | M2 Compute | ✅ Implemented (barriers/shared memory/32-bit standalone atomics/conservative coalescer) | Workgroup dispatch, shared memory, barriers, 32-bit device-scope atomics, coalescer; vecadd/SAXPY/shared_reduce/atomic_sum pass in RTL |
 | M3 Graphics | ✅ VS→raster→FS→ROP→PPM works, including depth/blend | Triangle pipeline (VS, PA, raster, FS, ROP) renders a PPM in Verilator; top-left/shared-edge tests pass |
-| M4 Vulkan | 🟡 Compute ICD passes 16 CTest entries (3 RTL tests skip without `aurora_sim`); graphics subset in progress; LLM extensions/timeline/sync2/tracing done, cooperative matrix next | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle run through the API |
+| M4 Vulkan | 🟡 Compute ICD passes 17 CTest entries (3 RTL tests skip without `aurora_sim`); graphics subset has a depth-tested 3D cube; LLM extensions/timeline/sync2/tracing done, cooperative matrix next | CP/ring + `libaurora`; ICD loads; headless Vulkan compute then triangle/cube run through the API |
 | M5 AI | 🟡 Emulator kernels + MMA unit in progress | INT8/FP16 MMA unit, tiled GEMM kernel, numerics tests |
 | M6 Host | 🟡 AXI/DRM/XiangShan skeleton in progress | PCIe endpoint model, DMA/MSI, Linux DRM skeleton, XiangShan/RV64 integration |
 

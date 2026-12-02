@@ -1,13 +1,14 @@
 # Aurora GPU — Vulkan 1.3 Subset
 Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
-a bit-accurate AISA reference backend and a software rasterizer for the
-fixed-function graphics stages. It is tested through the system Vulkan loader
-(16 CTest entries with 3 RTL tests skipped when `aurora_sim` is absent; vecadd + saxpy + triangle + LLM GEMV demos, plus compute
-on the Verilator RTL model when `aurora_sim` is available). The graphics
-subset is a single linear RGBA8 colour attachment, triangle list, replace
-blend, no depth; samplers, storage images, blending, multisampling and
-conformance remain M4+.
+a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
+ROP for the fixed-function graphics stages. It is tested through the system
+Vulkan loader (17 CTest entries with 3 RTL tests skipped when `aurora_sim` is
+absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV demos, plus
+compute on the Verilator RTL model when `aurora_sim` is available). The
+graphics subset is one linear RGBA8 colour attachment plus an optional linear
+D32_SFLOAT depth attachment, triangle list, replace blend, depth test/write;
+samplers, storage images, blending, multisampling and conformance remain M4+.
 
 The LLM-oriented subset is implemented and advertised only where it executes:
 FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
@@ -33,7 +34,7 @@ limits and measured cycle counts are in
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
-| Render pass / graphics | Headless single-colour-attachment triangle path (software rasterizer + RefBackend shaders) | Depth, blending, MSAA, quads/lines |
+| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, software rasterizer + RefBackend shaders | Blending, MSAA, quads/lines |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | SPIR-V | Structured compute subset with OpPhi, loops, barriers; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
 | CTS | Not started | No conformance claim |
@@ -65,10 +66,12 @@ vertex/fragment stage atomics/stores all report false).  The implemented LLM
 features are advertised through extension structures instead -- see the
 extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix).
 
-Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D images and
-`R32_SFLOAT`, `R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for
-vertex attributes. The target list (`R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`,
-`R8_UNORM`, `D32_SFLOAT`) remains for the BO-backed implementation.
+Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D colour
+images, `D32_SFLOAT` for linear 2D depth images and `R32_SFLOAT`,
+`R32G32_SFLOAT`, `R32G32B32_SFLOAT`, `R32G32B32A32_SFLOAT` for vertex
+attributes. The target list (`R8G8B8A8_UNORM/SRGB`, `B8G8R8A8_UNORM/SRGB`,
+`R8_UNORM`, `D24S8`) remains for the BO-backed implementation; D24S8/D16 are
+explicitly rejected today.
 `vkGetPhysicalDeviceFormatProperties` reports only implemented bits. An
 unsupported format/image returns `VK_ERROR_FORMAT_NOT_SUPPORTED`; an
 unsupported feature returns `VK_ERROR_FEATURE_NOT_PRESENT`; an unknown
@@ -127,35 +130,43 @@ addresses in the constant bank plus `LDG`/`STG`; combined image samplers to
 (`docs/01-isa.md §12`).
 
 ## 6. Render-pass mapping
-Implemented by `sw/vulkan` for a single colour attachment and one subpass (the
-`Aurora` column names the equivalent hardware stage; the reference backend
-executes it in software).
+Implemented by `sw/vulkan` for one colour attachment plus an optional
+`D32_SFLOAT` depth attachment and one subpass (the `Aurora` column names the
+equivalent hardware stage; the reference backend executes it in software).
 
 | Vulkan | Aurora |
 |---|---|
-| Attachment image | linear/2D image BO |
-| `loadOp = CLEAR` | CP `FILL` before the draw |
+| Colour attachment image | linear/2D RGBA8 image BO |
+| Depth attachment image | linear/2D D32_SFLOAT image BO |
+| `loadOp = CLEAR` (colour) | CP `FILL` with `pClearValues[0]` before the draw |
+| `loadOp = CLEAR` (depth) | CP `FILL` with `pClearValues[1].depthStencil.depth`, default 1.0 |
 | `loadOp = LOAD` | preserve image contents |
-| `storeOp = STORE` | ROP writes color/depth |
+| `storeOp = STORE` | ROP writes colour/depth |
 | Subpass | `DRAW` command range |
 | Subpass dependency | `FENCE` / `MEMBAR.GPU` |
 | Cull/front-face/depth/blend state | `aurora_draw_desc` fields |
 | Vertex / fragment stage | VS dispatch / FS dispatch |
 
-Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle`):
+Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
+`demo_cube`):
 
 | Area | Supported | Gaps |
 |---|---|---|
-| Images | 2D, linear, RGBA8 UNORM, 1 mip/layer/sample, `COLOR_ATTACHMENT` / `TRANSFER_SRC` / `TRANSFER_DST`, device-local + host-visible | optimal tiling, sRGB/BGRA/float formats, mips, arrays, cubemaps, MSAA |
-| Render pass | 1 colour attachment, `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | multiple attachments/subpasses, depth/stencil, resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bias, wide lines |
+| Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer/sample, device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, MSAA |
+| Render pass | 1 colour attachment + optional D32 depth attachment (index 1), `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, resolve, multiview |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write with all 8 compare ops, push constants (offset 0), replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, mapped image memory | image↔image copies, blits |
 
 The rasterizer does near-plane clipping, perspective divide, viewport transform,
-backface culling and edge-function coverage.  It has no top-left fill rule (a
-shared edge may be shaded twice; writes are identical for the single supported
-attachment) and no depth test.
+backface culling, edge-function coverage, perspective-correct varying
+interpolation and NDC-z depth interpolation (`z_ndc = z_clip / w`, mapped
+through `minDepth..maxDepth`).  It has no top-left fill rule (a shared edge may
+be generated twice; with a depth attachment the strict compare rejects the
+duplicate, otherwise the writes are identical for the single supported colour
+attachment).  There is no far-plane clip: when a depth attachment is present,
+fragments whose final depth is outside `[0, 1]` are dropped instead of clipped.
+The ROP performs the depth compare/write after fragment shading (no early-Z).
 
 The stages are exactly `docs/02-architecture.md §3`: VS, primitive assembly,
 rasterization (top-left rule, 2×2 quads, early depth), FS, ROP. MSAA is later;
@@ -207,8 +218,10 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
 2. Descriptors, storage/uniform buffers, push constants, timestamps.
 3. Headless triangle: VS + raster + FS + ROP — **done** for the reference
-   backend (`demo_triangle`, vertex-colour corners, PNG output); pixel-exact
-   comparison against the RTL rasterizer model remains.
+   backend (`demo_triangle`, vertex-colour corners, PNG output); depth-tested
+   3D cube — **done** (`demo_cube`: D32 depth attachment, `LESS` depth test,
+   512×512 PNG/PPM, CPU reference rasterizer with zero pixel mismatches);
+   pixel-exact comparison against the RTL rasterizer model remains.
 4. Synchronization, timeline semaphores, queries, negative paths.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
