@@ -179,9 +179,11 @@ def expected_memory(frags, cfg, size, depth_clear=None):
     return mem, result
 
 
-def run_sim(sim, image, script, max_cycles):
+def run_sim(sim, image, script, max_cycles, perf_trace=None):
     cmd = [sim, "--image", image, "--script", script,
            "--max-cycles", str(max_cycles), "--quiet"]
+    if perf_trace:
+        cmd += ["--perf-trace", perf_trace]
     print("running:", " ".join(cmd))
     proc = subprocess.run(cmd, capture_output=True, text=True)
     sys.stdout.write(proc.stderr)
@@ -243,6 +245,9 @@ def main():
     ap.add_argument("--out", default=os.path.join(ROOT, "build/triangle.ppm"))
     ap.add_argument("--out-depth", default=os.path.join(ROOT, "build/triangle_depth.ppm"))
     ap.add_argument("--max-cycles", default="8000000")
+    ap.add_argument("--perf-trace", default=None,
+                    help="write the single-triangle perf trace JSON here "
+                         "(the depth demo gets a *_depth suffix)")
     args = ap.parse_args()
 
     build = os.path.join(ROOT, "build")
@@ -296,7 +301,7 @@ P {COLOR_BASE} {WIDTH} {HEIGHT} {args.out}
     single_mem, single_res = expected_memory(
         single_frags, single_cfg, COLOR_BASE + WIDTH * HEIGHT * 4)
 
-    stats = run_sim(args.sim, img_path, script_path, args.max_cycles)
+    stats = run_sim(args.sim, img_path, script_path, args.max_cycles, args.perf_trace)
     check("single VS output", open(os.path.join(build, "triangle_vertices.bin"), "rb").read()
           == packed_vertices(single), "packed vertex records match the model")
     check("single raster count", stats.get("frags") == len(single_frags),
@@ -373,7 +378,11 @@ P {COLOR_BASE} {WIDTH} {HEIGHT} {args.out_depth}
         depth_frags, depth_cfg, DEPTH_BASE + WIDTH * HEIGHT * 4,
         depth_clear=(DEPTH_BASE, DEPTH_BASE + WIDTH * HEIGHT * 4))
 
-    stats = run_sim(args.sim, depth_img_path, depth_script_path, args.max_cycles)
+    depth_perf = None
+    if args.perf_trace:
+        stem, ext = os.path.splitext(args.perf_trace)
+        depth_perf = stem + "_depth" + (ext or ".json")
+    stats = run_sim(args.sim, depth_img_path, depth_script_path, args.max_cycles, depth_perf)
     check("depth VS output", open(os.path.join(build, "triangle_depth_vertices.bin"), "rb").read()
           == packed_vertices(depth_tris_spec), "both triangles' packed records match the model")
     check("depth raster count", stats.get("frags") == len(depth_frags),
