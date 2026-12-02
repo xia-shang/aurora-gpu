@@ -496,7 +496,7 @@ SoC reaches them through AXI4-Lite (`0x8000_0180` etc.).
 | `0x01b8` | `CP_CLEAR_FAULT` | W1P | write bit0=1 to clear the fault and resume |
 | `0x01bc` | `CP_ROP_PASSED` | RO | fragments passed by the last CP-driven ROP job |
 
-`CPU` here means the integrated RV32I SoC; a PCIe BAR0 bridge can expose the
+`CPU` here means the integrated RV32I SoC; an SoC AXI4-Lite bridge exposes the
 same layout. `fenceSeq`/`fenceAck` are 64-bit in the CP and split into two
 32-bit registers; write `_HI` before `_LO` only if the low half could
 transiently acknowledge a fence the host has not yet finished preparing (the

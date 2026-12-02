@@ -1,43 +1,52 @@
 # Aurora GPU — Verification
 Status: the Python suite is green (205 tests, 3 skipped); the Verilator harness runs
-compute kernels and the full triangle pipeline; the Vulkan compute ICD passes
-13/13 CTest cases through the system loader, including `vecadd`/`saxpy` compute
-dispatches on the Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora`
-passes 212 mock checks plus a simulator vecadd integration. RTL module-level
-testbenches are still thin (the rasterizer has a reference-model test suite and
-a scratch Verilator bench), and there is no coverage or CI configuration yet.
+compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
+the Vulkan suite passes 17/17 CTest cases through the system loader (3 skip
+without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
+Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock checks
+plus a simulator vecadd integration. RTL module-level testbenches cover
+`SharedMem` atomics, MMU, ROP and the CP; ALU/FPU/cache benches, coverage and CI
+are still absent.
 
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
 | Python unit/ISA tests | 205, all passing (3 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | Rasterizer reference model + scratch Verilator bench; `SharedMem` atomic TB (`tests/atomics/`) | ALU/FPU/LSU/cache benches |
-| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle (VS→raster→FS→PPM) | GEMM/triangle with ROP/depth |
-| Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + PCIe backend |
-| Vulkan tests | 13/13 CTest (compiler, ICD lifetime, loader, graphics, vecadd/saxpy on RefBackend and RTL) | CTS subset |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
+| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters | Wider ISA differential |
+| Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
+| Vulkan tests | 17/17 CTest (compiler, ICD lifetime, loader, graphics, cube, LLM, trace, vecadd/saxpy on RefBackend and RTL) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
 1. **Python unit tests** (`tests/test_asm_sim.py`): encoding round-trip,
    directives/expressions, error paths, emulator semantics, sample programs,
    randomized ALU differential (emulator vs a Python model, not RTL).
-2. **ISA differential** (target): assemble each instruction, run emulator and
+2. **Architecture gate:** every new instruction or architecture change runs
+   emulator golden vectors, then the native gem5 model (RISC-V CPU +
+   `AuroraGPU` SimObject) via `gem5/tests/run_arch_gate.sh`, and only then the
+   RTL/SoC tests. A change without gate evidence is not accepted. See
+   `docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5
+   workstream); no passing gate result is claimed here.
+3. **ISA differential** (target): assemble each instruction, run emulator and
    RTL on the same flat image, compare registers, memory, and fault codes.
    Random streams come from `isa.py` with constrained operands.
-3. **Module testbenches** (target): Chisel `assert`s plus Verilator benches for
-   `ALU`, `FPU` (`FP32Add`/`FP32Mul`/`FP32ToInt`/`IntToFP32`), `L1D`, `L2`,
-   `SharedMem`, `MemArbiter`, later rasterizer/ROP.
-4. **System tests** (in progress): `sim/main.cpp` loads a flat 256 MiB image,
-   drives `HostBus`, services the 512-bit port with 4-cycle latency, dumps
-   memory or a PPM.
-5. **Driver tests** (target): `libaurora` ioctls and ICD tests against the
-   emulator and Verilator backends.
+4. **Module testbenches:** Verilator benches for `SharedMem` atomics, MMU, ROP
+   and the CP; Chisel `assert`s plus benches for `ALU`, `FPU`, `L1D`, `L2` and
+   `MemArbiter` remain target.
+5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
+   `HostBus`, services the 512-bit ports with 4-cycle latency, runs scripted
+   launches/raster/ROP, and dumps memory or a PPM. The SoC adds CPU+GPU, CP
+   ring and MMU runs.
+6. **Driver tests:** `libaurora` mock + simulator integration and ICD tests
+   against the emulator and Verilator backends; the ioctl backend is target.
 
 ## 3. Exact commands (repository root)
 ```sh
 source scripts/env.sh
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 193 tests (3 skipped)
+mkdir -p build
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 205 tests (3 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -115,12 +124,12 @@ The Khronos validation layer is external; tests run with
 `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation` and treat validation errors as
 failures. Fault injection covers illegal instruction, misaligned access, page
 fault, divergent branch, barrier deadlock, trap, watchdog (ISA codes 1–7), and
-AXI/DMA errors once the host bridge exists.
+AXI errors once the SoC bridge/controller is exercised under fault injection.
 
 ## 8. CI plan
 No CI file is checked in. Target jobs: Python (`unittest`, assembler
 round-trip); RTL (JDK 21 + sbt cache + Verilator build + smoke/vecadd logs);
-driver/Vulkan once they exist. `.tools/` (2.9 GiB) is cached by key; RTL/sim
+driver/Vulkan once they exist. `.tools/` (about 3.4 GiB here) is cached by key; RTL/sim
 artifacts upload only on failure. Every command above must run unmodified in
 CI.
 
@@ -141,7 +150,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 202 grid cycles, 199 SM-active, 16 issued; 64.8% long-scoreboard, 19.1% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 205-test Python suite green |
-| Vulkan vecadd/saxpy | `ctest --test-dir build/vulkan` | 13/13 pass through `libvulkan.so.1`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and skip without `aurora_sim` |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 17/17 pass through `libvulkan.so.1` (3 skip without `aurora_sim`); `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,
@@ -185,13 +194,14 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM):
 | Test | Result |
 |---|---|
 | CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
-| SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 11,481 cycles |
+| SoC vecadd, MMIO path (regression) | PASS, `errors=0`, ~11.5k cycles |
 | SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, ~12.7k cycles, `CP_IRQ_STATUS=0x5`, head==tail |
-| SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, 145,732 cycles |
-| SoC 32×32 triangle, one ring DRAW (VS→raster→FS→ROP) | PASS, 392 fragments, 392 ROP-passed, pixel-identical, 141,403 cycles |
+| SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, ~146k cycles |
+| SoC 32×32 triangle, one ring DRAW (VS→raster→FS→ROP) | PASS, 392 fragments, 392 ROP-passed, pixel-identical, ~141k–146k cycles |
 
-The MMIO triangle32 cycle count corrects the stale 76,691 figure in earlier
-notes: the current RTL+firmware measures 145,732 cycles both on master and on
-this branch. The ring DRAW is slightly faster because the hardware, not the
-CPU, sequences the three stages. These are functional bring-up numbers, not
+Cycle counts move with the firmware and RTL revision; the earlier 76,691 figure
+was stale, and the values above are approximate same-revision measurements
+(see `docs/soc.md` §8 for the exact console output of one run). The ring DRAW
+is in the same range as the MMIO path because the hardware, not the CPU,
+sequences the three stages. These are functional bring-up numbers, not
 performance claims.

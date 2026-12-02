@@ -1,138 +1,140 @@
-# Aurora GPU — Host Integration
-Status: **entirely planned**. There is no PCIe endpoint, AXI bridge, MSI,
-Linux driver, device tree, ACPI table, or XiangShan integration in the tree.
-This document defines the M6 target and the contracts the RTL and driver must
-meet; the current top is exercised only through the Verilator `HostBus`.
+# Aurora GPU — SoC Integration and Unified Memory
 
-> **M6 direction change.** The current milestone instead builds a local
-> RV32I + GPU SoC (`AuroraSoC`) with AXI4-Lite MMIO and AXI4 memory bridges;
-> see [`docs/soc.md`](soc.md). This document is retained as the target for a
-> future PCIe/XiangShan endpoint and is not part of the current deliverable.
+Status: the implemented host platform is the simulated RV32I + GPU SoC
+(`AuroraSoC`): an AXI4-Lite path into the GPU BAR0 CSR window, two AXI4 memory
+masters, and 4 MiB of on-chip SRAM shared by the CPU and GPU. The target is an
+**SoC-integrated GPU using general-purpose system memory**: the GPU is a master
+on the SoC interconnect and reads/writes the same system memory as the CPU
+(unified/shared memory), instead of being a discrete PCIe card with its own
+VRAM. PCIe, MSI/MSI-X and a Linux DRM driver are **not** near-term roadmap
+items; §8 records them only as an explicitly optional long-term transport.
+
+> **Direction.** The earlier PCIe/BAR1/DMA/MSI/DRM plan is replaced by the
+> SoC/UMA target. AXI4-Lite and AXI4 bridge RTL written for that plan is reused
+> in `AuroraSoC`; no BAR1 aperture, PCIe endpoint or DRM work is scheduled.
 
 ## 1. Status
-| Layer | Current | Target |
+
+| Layer | Current (simulated `AuroraSoC`) | Target (SoC/UMA) |
 |---|---|---|
-| Host link | None | PCIe Gen4 ×8 endpoint |
-| BARs | None | BAR0 64 KiB CSRs, BAR1 256 MiB aperture |
-| DMA | None | Bus-master, 64-bit, descriptor ring |
-| Interrupts | Level `irq` pin in simulation | MSI-X, four vectors |
-| SoC bus | Direct `HostBus`/`AuroraMemPort` | AXI4-Lite CSR + AXI4 master |
-| Linux | None | DRM/KMS skeleton, GEM-like BOs, fences |
-| Firmware | None | Device tree and ACPI bindings |
-| XiangShan | None | RV64 PCIe RC, IOMMU, IMSIC routing |
+| Host link | AXI4-Lite CSR + two AXI4 memory masters | Same SoC interconnect; no discrete PCIe link |
+| CSR window | 64 KiB BAR0-style window at `0x8000_0000` over AXI4-Lite | Same window in the SoC address map |
+| GPU memory | 4 MiB on-chip SRAM shared with the CPU | General-purpose system memory (DRAM/UMA) over the interconnect |
+| Device memory / VRAM | None (no VRAM concept) | None: buffers, framebuffer and ring live in system memory |
+| DMA | GPU is a bus master; no separate DMA engine | GPU masters system memory; an SoC DMA engine is optional |
+| Interrupts | Level `irq` output + CP `IRQ_STATUS`/`IRQ_MASK` | SoC interrupt controller (PLIC/CLINT-class) |
+| Coherence | No hardware coherence; explicit fences | UMA policy to be defined (uncached/fenced first) |
+| Linux / DRM | None | Not near-term; userspace `libaurora`/Vulkan only |
+| Firmware | Bare-metal RV32I loads kernels and rings the CP | SoC boot firmware + memory-map/DT description |
 
 ## 2. Block diagram
+
 ```
-+---------------------------+          PCIe Gen4 x8          +-----------------------------+
-| XiangShan RV64 host       |<------------------------------->| Aurora PCIe endpoint       |
-|  CPUs  DDR  IOMMU  IMSIC  |          root complex           |  BAR0 64 KiB  BAR1 256 MiB |
-+---------------------------+                                 |  DMA engine   MSI-X        |
-                                                              +--------------+--------------+
-                                                                             |
-                                                     +-----------------------+---------------------+
-                                                     | AXI4-Lite 32-bit CSR  | AXI4 512-bit master |
-                                                     +-----------------------+---------------------+
-                                                                             |
-                                                              +--------------v--------------+
-                                                              | AuroraTop                   |
-                                                              |  CP / DrawEngine / CUs / L2 |
-                                                              +-----------------------------+
-```
-
-`AuroraTop` currently exposes `HostBus` (32-bit register bus) and
-`AuroraMemPort` (40-bit address, 512-bit data, one outstanding request). The
-bridges wrap those; the CP/ring and DMA engine do not exist yet.
-
-## 3. PCIe endpoint
-- Device ID and class code are assigned at M6; BAR0 is a 64 KiB non-prefetchable
-  MMIO window, BAR1 a 256 MiB prefetchable aperture for BOs.
-- Bus-master DMA uses 64-bit addresses and a 32-byte descriptor:
-  `{ u64 src; u64 dst; u64 len; u32 flags; u32 next; }`, where `flags` selects
-  host→device/device→host and completion IRQ, and `next` links a ring.
-- MSI-X vectors: 0 = workgroup/grid done, 1 = fault, 2 = fence complete, 3 =
-  CP/ring event. `IRQ_MASK` gates each source; a masked source stays pending in
-  `IRQ_STATUS`.
-- A DMA transfer is coherent only at explicit command boundaries. The host must
-  not mutate a buffer while a command referencing it is in flight.
-
-## 4. AXI4-Lite / AXI4 bridge
-- AXI4-Lite slave: 32-bit data, 16-bit address within BAR0, one outstanding
-  read and write, maps 1:1 onto `HostBus` (`valid/write/addr/wdata/rdata/ready`).
-- AXI4 master: 512-bit data, 40-bit address, INCR bursts, write strobes,
-  4-bit IDs to distinguish L1I, L1D, and walker traffic. The bridge must
-  convert the single-outstanding `AuroraMemPort` into AXI transactions without
-  reordering same-ID requests.
-- One clock domain in v1. If the PCIe/AXI clock differs, a simple asynchronous
-  bridge with a synchronous handshake is required; no cache-coherent AXI
-  connection is assumed.
-
-## 5. Linux DRM/KMS skeleton
-Target modules: `aurora_pci.c` (probe/remove, BAR mapping, MSI-X),
-`aurora_drm.c` (DRM device, file ops), `aurora_gem.c` (BO create/mmap/dma-buf),
-`aurora_fence.c` (`dma_fence` over `FENCE_SEQ`/`FENCE_ACK`), `aurora_ioctl.c`.
-
-| ioctl | Purpose |
-|---|---|
-| `AURORA_IOCTL_GET_PARAM` | MAGIC/VERSION, memory size, CU count, IRQ |
-| `AURORA_IOCTL_GEM_CREATE` | size/alignment/flags → GEM handle + mmap offset |
-| `AURORA_IOCTL_GEM_MMAP` | map a BO (uncached or write-combined) |
-| `AURORA_IOCTL_SUBMIT` | BO handles + command-buffer bytes + fence out |
-| `AURORA_IOCTL_WAIT_FENCE` | wait for a 64-bit sequence with timeout |
-| `AURORA_IOCTL_RESET` | GPU reset, bumps the fence epoch |
-| `AURORA_IOCTL_GET_TIMESTAMP` | 64-bit device timestamp |
-
-A GEM-like BO is a `drm_gem_object` with a scatter-gather table or physically
-contiguous allocation, a device address, and optional dma-buf export. Fences
-wrap the CP sequence and complete from the MSI handler. DRM/KMS modesetting is
-out of scope for the first skeleton: there is no display controller in v1, so
-only the render node and dumb/linear buffers are exposed initially.
-
-## 6. Device tree and ACPI
-Device tree (target):
-
-```dts
-gpu@40000000 {
-    compatible = "aurora,gpu-v1";
-    reg = <0x0 0x40000000 0x0 0x00010000>,   /* BAR0 CSRs */
-          <0x0 0x80000000 0x0 0x10000000>;   /* BAR1 aperture */
-    reg-names = "csr", "vram";
-    interrupts = <0 32 4>, <0 33 4>, <0 34 4>, <0 35 4>;
-    interrupt-names = "done", "fault", "fence", "ring";
-    dma-ranges = <0x0 0x0 0x0 0x0 0x100000000>;
-    iommus = <&iommu 0x10>;
-};
++------------------------------- SoC -----------------------------------------+
+|                                                                             |
+|  RISC-V CPU ── AXI4-Lite ──────────────────────────────► Aurora BAR0 CSRs    |
+|      │                                                                      |
+|      │  system interconnect (AXI4)                                          |
+|      ├──────────────► system memory (UMA: code, BOs, ring, framebuffer) ◄──┐ |
+|      │                                                     ▲               │ |
+|      │                                                     │ AXI4 masters  │ |
+|      │                                              ┌──────┴──────┐        │ |
+|      │                                              │ Aurora GPU  │────────┘ |
+|      │                                              │ CUs / CP /  │          |
+|      │                                              │ raster /ROP │          |
+|      │                                              └─────────────┘          |
+|  interrupt controller ◄── irq / CP IRQ status                               |
++-----------------------------------------------------------------------------+
 ```
 
-ACPI uses HID `AUR0001`, `_CRS` for the two BARs and interrupts, and `_DSD`
-for the same names. Firmware must describe the IOMMU stream ID; without it the
-driver falls back to identity-mapped, pinned DMA.
+There is no PCIe root complex, BAR1 aperture or VRAM in the target. The GPU is
+another master on the SoC interconnect, and the framebuffer/ring/buffers are
+ordinary system-memory allocations.
 
-## 7. XiangShan integration
-- **Host:** RV64 application cores, PCIe root complex, DDR, PLIC/IMSIC, IOMMU.
-- **No host cache coherence in v1.** BAR1 must be mapped write-combined or
-  uncached. The driver flushes CPU caches around submissions, and the GPU
-  issues `MEMBAR.GPU` at command boundaries. Shared buffers are pinned and
-  owned by one side at a time.
-- **Translation:** a GPU VA is translated by the GPU page tables
-  (`docs/03-memory-model.md`) to a GPU physical address; the IOMMU translates
-  that to a host physical address. Without an IOMMU, the driver programs
-  identity mappings and pins all BOs.
-- **Interrupt routing:** MSI-X messages target the IMSIC; the driver requests
-  one Linux IRQ per vector. Shared/legacy INTx is a fallback only.
-- **Address width:** XiangShan's physical address map must reserve the BAR1
-  aperture and the DMA window; 64-bit DMA masks are required.
+## 3. Unified memory model
 
-## 8. Phased plan
+- **One physical memory.** The CPU and GPU address the same system memory (UMA).
+  The current SoC uses a 4 MiB 64-bit-word SRAM; the target replaces it with
+  general-purpose system memory behind the SoC interconnect.
+- **No VRAM split.** `aurora_bo_*` allocations are system-memory ranges with a
+  GPU-visible device address. There is no separate local-memory pool to copy
+  into or out of.
+- **GPU page tables.** The Sv39 MMU on the GPU global data path can translate
+  GPU virtual addresses to system physical addresses when enabled. On the SoC
+  the boot firmware owns the page tables; without the MMU, addresses are
+  physical. Instruction fetch remains physical (phase-2 gap).
+- **Coherence.** v1 has no hardware CPU↔GPU cache coherence. The first UMA
+  implementation must use uncached/write-combined mappings for shared buffers or
+  explicit `MEMBAR.GPU` plus CPU cache maintenance at command boundaries. A
+  coherent interconnect is a later option, not an assumption.
+- **Memory attributes.** The SoC must define which system-memory regions are
+  cacheable by the CPU, which are device/uncached for the GPU, and where the
+  framebuffer lives. A framebuffer row is `width × 4` bytes of 32-bit BGRA8,
+  little-endian; the base is 64-byte aligned.
+
+## 4. SoC bus contract
+
+- **AXI4-Lite slave (CSR):** 32-bit data, 16-bit address within the 64 KiB CSR
+  window, one outstanding read and write, mapped 1:1 onto `HostBus`
+  (`valid/write/addr/wdata/rdata/ready`). The register map is
+  [`docs/04-driver-api.md`](04-driver-api.md) §3 and the CP window is
+  [`docs/cp-abi.md`](cp-abi.md) §9.
+- **AXI4 masters (memory):** one per `AuroraMemPort`: 512-bit data, 40-bit
+  address, INCR bursts, byte strobes. `AuroraSoC` currently has two (the CU/CP
+  primary port and the rasterizer/ROP graphics port); `Axi4Master` converts a
+  512-bit line request into eight 8-byte beats and reassembles read responses.
+- **Clock domain:** one clock in v1. If the SoC interconnect runs at a different
+  clock, a simple asynchronous bridge with a synchronous handshake is required;
+  no cache-coherent AXI connection is assumed.
+- **Ordering:** the GPU memory port is single-outstanding per master. The
+  interconnect must not reorder same-master requests; different masters may
+  interleave. Atomics are best-effort read-modify-write in the AXI bridge, so
+  device-scope atomicity across masters remains phase 2.
+
+## 5. Interrupts, firmware and software
+
+- The GPU exposes a level `irq` plus the CP `IRQ_STATUS`/`IRQ_MASK`/`IRQ_CLEAR`
+  window. The SoC wires these to its interrupt controller; the current
+  bare-metal firmware polls `STATUS`/fence registers instead.
+- Firmware copies kernels and data into system memory, writes the launch
+  registers (legacy path) or the ring registers (`CP_ENABLE`), rings the
+  doorbell and waits for completion/fence. `tests/soc/` exercises both paths.
+- Userspace accesses the GPU through `libaurora` and the Vulkan ICD; both
+  currently use the simulator backend. A future OS port would add an ioctl
+  backend behind the same API (`docs/driver-impl.md` §8), but DRM/KMS is not a
+  near-term deliverable.
+
+## 6. gem5 gate for SoC/UMA changes
+
+SoC, memory-map, UMA and coherence changes are architecture changes and must
+pass the native gem5 gate before RTL: a RISC-V CPU plus the `AuroraGPU`
+SimObject in gem5, with the GPU executing AISA kernels against gem5's memory
+system. The required flow is in [`docs/07-roadmap.md`](07-roadmap.md) §4:
+specify + emulator golden vectors, run `gem5/tests/run_arch_gate.sh`, then RTL
+and SoC tests. The model and gate are owned by the gem5 workstream
+(`docs/10-gem5.md`); no passing result is claimed here. A UMA change without
+gate evidence is not accepted.
+
+## 7. Phased plan
+
 | Phase | Deliverable | Exit |
 |---|---|---|
-| P0 | Verilator host model: AXI4-Lite shim over `HostBus`, DMA model | CPU writes/reads BAR0 and moves a buffer via DMA |
-| P1 | FPGA PCIe endpoint with BAR0/BAR1 and MSI | Linux enumerates the device and runs a DMA test |
-| P2 | XiangShan root complex + IOMMU + IMSIC | GPU enumerated, MSI delivered, translation verified |
-| P3 | DRM/KMS skeleton with GEM/fences and `libaurora` | Headless compute and triangle through the driver |
-| P4 | Upstreaming and hardening | Reset/error recovery, hotplug, CI on real hardware |
+| S0 | SoC bus + CSR bridge | **Done:** RV32I writes/reads BAR0, GPU masters SRAM, MMIO and CP-ring workloads pass |
+| S1 | General-purpose system memory (UMA) | GPU and CPU share a system-memory image; framebuffer/BOs/ring live there; memory attributes documented; gem5 gate first |
+| S2 | Interrupt controller + boot firmware | SoC routes GPU IRQ/fence events; firmware sets up the memory map and page tables |
+| S3 | OS/userspace backend (optional) | An ioctl backend behind `libaurora` if an OS port is in scope; DRM/KMS only if display support is added |
+| — | PCIe/DRM (not scheduled) | See §8; not part of the current roadmap |
 
-Each phase reuses the same command ABI and fence sequence, so the Verilator
-backend, FPGA, and XiangShan paths differ only in the transport.
+## 8. Optional long-term transport (not scheduled)
 
-See [`docs/04-driver-api.md`](04-driver-api.md) for the userspace contract and
-[`docs/07-roadmap.md`](07-roadmap.md) for M6 dependencies.
+If the project later targets a discrete card, a PCIe endpoint (BAR0 CSRs, a
+system-memory aperture, bus-master DMA and MSI-X) and a Linux DRM driver could
+be added behind the same command ABI. This is explicitly **out of scope for the
+current roadmap**: there is no BAR1/VRAM plan, no MSI/MSI-X work, no device-tree
+or ACPI work and no DRM schedule. The SoC/UMA target in this document is the
+primary and only active host integration.
+
+See [`docs/soc.md`](soc.md) for the implemented SoC, [`docs/04-driver-api.md`](04-driver-api.md)
+for the register window, [`docs/03-memory-model.md`](03-memory-model.md) for the
+memory model, and [`docs/07-roadmap.md`](07-roadmap.md) for milestone/gate
+sequencing.

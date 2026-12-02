@@ -5,8 +5,10 @@ Aurora is a clean-sheet, fully open-source GPU built with open tooling:
 - **RTL**: Chisel (Scala), emitted as Verilog, simulated with Verilator.
 - **ISA**: AISA v1, a SIMT ISA designed for graphics, compute and AI workloads.
 - **Software**: assembler, ELF/command-stream tooling, user-space driver, Vulkan ICD.
-- **Host**: architecture-neutral; validated with an x86-64 host and designed to sit
-  behind a RISC-V host such as XiangShan over PCIe/CXL (see `docs/09-host-integration.md`).
+- **Host**: architecture-neutral; validated with an x86-64 build host and
+  designed as an SoC-integrated GPU sharing general-purpose system memory with
+  a RISC-V CPU (e.g. a XiangShan-class core), not as a discrete PCIe card with
+  VRAM (see `docs/09-host-integration.md`).
 
 The project is deliberately structured so that every layer is inspectable and
 reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
@@ -35,12 +37,18 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 
 | Milestone | Definition of done |
 |---|---|
-| M0 Skeleton | Toolchain bootstrap, specs, Chisel elaboration, Verilator harness |
+| M0 Skeleton | ✅ Toolchain bootstrap, specs, Chisel elaboration, Verilator harness |
 | M1 SIMT core | ✅ AISA core executes ALU/FP/load-store/branch programs in Verilator |
 | M2 Compute | ✅ Workgroup dispatch, shared memory, barriers, 32-bit atomics; vector-add, SAXPY and atomic_sum pass |
-| M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator (flat shading) |
-| M4 Vulkan | 🟡 Compute subset runs through the real Vulkan loader; graphics pipeline pending |
-| M5 AI | INT8/FP16 matrix unit, tiled GEMM kernel, numerics tests |
-| M6 Host | XiangShan/RISC-V PCIe endpoint model, Linux driver skeleton |
+| M3 Graphics | ✅ Triangle pipeline in RTL produces a PPM/PNG framebuffer in Verilator, with depth test and blending (bring-up rasterizer limitations remain in `docs/07-roadmap.md` §3) |
+| M4 Vulkan | ✅ Compute + headless graphics subset runs through the real Vulkan loader (triangle and depth-tested cube); compute also runs on the RTL backend. Cooperative matrix remains open |
+| M5 AI | 🟡 INT8 `MMA.M16N8K16` unit, tiled GEMM kernel and numerics tests are done; FP16 RTL and wider shapes remain |
+| M6 Host / SoC | 🟡 RV32I + GPU SoC delivered (AXI4-Lite/AXI4, MMIO and CP ring, 4 MiB SRAM); target is SoC/UMA system memory. PCIe/DRM are not near-term items |
 
-Milestones will be tagged `m0`…`m6`; no such tags exist in this revision yet.
+Milestones are tagged on the current history (`m1-compute`, `m2-compute`,
+`m3-graphics`, `m3-rop`, `m4-*`, `m5-vulkan-cube`); a tag marks a checkpoint,
+not a claim that every target feature is complete.
+
+New ISA instructions and architecture changes must pass the native gem5
+architecture gate (RISC-V CPU + `AuroraGPU` SimObject) before RTL; see
+`docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5 workstream).

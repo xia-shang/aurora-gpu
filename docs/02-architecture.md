@@ -1,27 +1,42 @@
 # Aurora GPU — Architecture
 
-> **Implementation status.** This document describes the target architecture.
-> The current RTL contains the SIMT cores, L1I/L1D, shared memory, the
-> fixed-function rasterizer, the ROP (depth test + blending), the simplified
-> launch register file, and the Verilator harness. The compute path and the
-> VS→raster→FS→ROP triangle flow run in Verilator, including a two-triangle
-> depth/blend test; the Vulkan compute subset runs against a reference backend.
-> The command processor, ring, DMA, MMU/TLB/page walker, DrawEngine, primitive
-> assembly, texture unit, MMA unit, host bridges, and L2 integration are
-> not implemented yet. Concretely, the top bypasses the L2 and exposes two
-> memory master ports (CUs, and the rasterizer+ROP graphics arbiter) to the
-> harness; transfers are one 64-byte line and stores are write-through. A
-> conservative lane coalescer lives inline in the SIMT LSU (no standalone
-> `Coalescer` module); see `docs/03-memory-model.md` §3.2.
-> The current MMIO map is in `docs/04-driver-api.md §3`; the ring map in §6
-> below is the target. `AuroraConfig.fbWidth/fbHeight` are not wired into
-> `AuroraTop`; the demo uses 128×128 via the raster MMIO registers.
+> **Implementation status.** This document describes the target architecture;
+> the rest of this note is the implemented-vs-target split.
 >
-> An Sv39-compatible MMU/TLB/page walker (`MMU.scala`, `tests/mmu/`) is
-> implemented, verified against a Python reference model, and integrated on the
-> SIMT global data path (`AuroraConfig.useMmu`): per-CU TLB + page-walk cache,
-> a dedicated walker memory master joined into the primary memory port, and an
-> `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR window. Instruction fetch
+> **Implemented in the current RTL (`AuroraTop`):** the SIMT cores with
+> L1I/L1D and shared memory, the conservative lane coalescer inline in the SIMT
+> LSU (no standalone `Coalescer` module), 32-bit global/shared atomics, a
+> per-CU Sv39 MMU/TLB/page walker on global data accesses
+> (`AuroraConfig.useMmu`, `MMU.scala`, `tests/mmu/`), the command processor +
+> DrawEngine + 16-byte ring, the triangle rasterizer, the ROP with depth test
+> and blending, the launch/CSR register file, and the Verilator harness. The
+> compute path, VS→raster→FS→ROP (including the two-triangle depth/blend demo
+> and the 128×128 cube), CP ring launches, and SoC Sv39 vecadd run in Verilator;
+> the Vulkan compute subset runs on the host reference backend and on the RTL
+> through `SimBackend`.
+>
+> **Not implemented / still target:** an integrated L2 (the `L2` module exists
+> in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory
+> masters), a texture unit, a DMA engine, general-purpose system memory behind
+> the SoC interconnect (UMA; the current SoC uses 4 MiB of on-chip SRAM),
+> Vulkan graphics on the RTL, I-fetch translation and ASIDs, the FP16 MMA unit,
+> 64/128-bit global memory, and full primitive assembly beyond the rasterizer's
+> per-triangle setup. A discrete PCIe/VRAM host is **not** in the plan: the GPU
+> is SoC-integrated and shares system memory with the CPU. The RTL rasterizer
+> is intentionally simple: no top-left fill rule, no back-face culling, no
+> perspective-correct interpolation, no far-plane clip and no early-Z; the ROP
+> does depth test/write and blending after shading. See `docs/07-roadmap.md` §3.
+>
+> The current MMIO map is in `docs/04-driver-api.md` §3 and the current CP
+> register map in `docs/cp-abi.md` §9; the CP/ring map in §6 below is the older
+> target sketch and is superseded by `docs/cp-abi.md`. `AuroraConfig.fbWidth/
+> fbHeight` are not wired into `AuroraTop`; demos set the raster dimensions via
+> MMIO (128×128 for the standalone triangle/cube, 256×256 default).
+>
+> An Sv39-compatible MMU/TLB/page walker is integrated on the SIMT global data
+> path: per-CU TLB + per-CU 8-entry page-walk cache, a dedicated walker memory
+> master joined into the primary memory port, and an
+> `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR window. Instruction-fetch
 > translation, ASIDs and privilege checks remain phase 2; see
 > `docs/mmu-integration.md`.
 
@@ -31,26 +46,46 @@
         Vulkan application
                 │  Vulkan 1.3 API
         libvulkan_aurora.so  (ICD)
-                │  libaurora: device memory, command buffers, pipelines
-                │  AISA code + Aurora command stream (ACB)
+                │  libaurora: BOs, launches, fences
+                │  AISA code + command stream
 ────────────────┼──────────────────────────────────────────────────────────────
-                │  PCIe BAR0 (MMIO) + bus-master DMA (AXI4)
+                │  SoC interconnect: AXI4-Lite CSRs + AXI4 memory masters
 ┌───────────────▼─────────────────────────────────────────────────────────────┐
-│ AuroraGPU SoC                                                               │
+│ AuroraGPU (SoC-integrated)                                                  │
 │                                                                             │
 │  HostIF ──► CommandProcessor ──► WorkgroupScheduler ──► CU0 ──► L1I/L1D ──┐  │
 │    │             │   │                                 CU1 ──► L1I/L1D ──┤  │
 │    │             │   └──► DrawEngine ──► PrimitiveAssembly ──► Rasterizer │  │
 │    │             │                       │                                │  │
 │    │             │                       └──► FragmentBuffer              │  │
-│    │             ├──► DMA                                                   │  │
 │    │             └──► ROP (depth, blend) ◄── fragment export                │  │
 │    │                                                                        │  │
 │    └──► IRQ                         L2 slices (2 × 128 KiB) ◄──────────────┘  │
 │                                          │                                    │
-│                                          └──► AXI4 master ──► DRAM           │
+│                                          └──► AXI4 masters ──► system memory │
 └──────────────────────────────────────────────────────────────────────────────┘
 ```
+
+### 1.1 Implemented structure (for contrast with the target above)
+
+```
+ AuroraTop (current)
+  HostBus MMIO / CP ring
+        │
+        ├── CommandProcessor + DrawEngine ───────────────┐
+        └── CU0..CU1 (L1I/L1D + smem; optional Sv39      ├─ MemArbiter ──► io.mem
+            MMU walker) ─────────────────────────────────┘   (primary)
+        Rasterizer ──┐
+        ROP ─────────┴─────────────────────────────────────── MemArbiter ──► io.mem2
+                                                                (graphics)
+
+ AuroraSoC wraps AuroraTop:
+  RV32I CPU ── AXI4-Lite ──► BAR0 CSRs
+  4 MiB SRAM ◄── Axi4Ram ×2 ◄── Axi4Master ×2 ◄── io.mem / io.mem2
+```
+
+The `L2` module is not instantiated in `AuroraTop`; the two `AuroraMemPort`s go
+directly to the Verilator memory model (or the SoC's two AXI4 masters).
 
 Single clock domain in v1 (target 500 MHz on a modern process; simulation uses
 an abstract memory latency). The design is fully parameterized by
@@ -67,7 +102,9 @@ A CU is an independent SIMT processor with:
   combinational (the `sublanes` parameter reserves a time-multiplexed datapath
   for area-optimized builds).
 - Functional units: integer ALU, FP32 FMA/div/sqrt, branch unit, LSU, SFU.
-- 32 KiB shared memory (16 banks of 2 KiB), workgroup barriers, atomics.
+- 32 KiB shared memory (target: 16 banks of 2 KiB; the current RTL is a
+  single-ported 32-bit array — see `docs/ai-kernels.md` §4), workgroup barriers,
+  atomics.
 - 16 KiB L1 data cache, 8 KiB L1 instruction cache, both 64-byte lines.
 - TLB (32 entries) and a page-table walker request port to the MMU.
 
@@ -102,36 +139,49 @@ uses one 512-bit line transfer, not 32-byte beats.
 
 ## 3. Graphics pipeline
 
-Draws are executed as a sequence of hardware stages orchestrated by the
-`DrawEngine`:
+Draws are executed as a sequence of stages orchestrated by the `DrawEngine`.
+The list below is the target; the parenthetical notes state what this revision
+actually implements.
 
 1. **Vertex fetch + vertex shader.** The vertex shader is an ordinary AISA
    kernel. Each thread reads its attributes from the vertex buffer, computes
    the clip-space position, and writes a 32-byte vertex record
-   `{x,y,z,w, r,g,b,a}` to the vertex output buffer.
+   `{x,y,z,w, r,g,b,a}` to the vertex output buffer. *Implemented:* the VS is a
+   kernel writing the packed 32-byte record; the RTL rasterizer reads three
+   consecutive records per triangle.
 2. **Primitive assembly.** Reads the vertex output buffer, forms triangles
    (list/strip), computes the signed area, culls back faces (configurable),
    clips against the near plane, and performs perspective divide + viewport
-   transform.
+   transform. *Current RTL:* per-triangle setup inside `Rasterizer.scala` for a
+   triangle list only; near-plane clipping and viewport/16.16 setup are done,
+   but there is no strip assembly, back-face culling or far-plane clip.
 3. **Rasterization.** Edge-function rasterizer walks 2×2 pixel quads inside the
    triangle bounding box, applies the top-left fill rule, interpolates
-   varyings perspective-correctly, and performs early depth test.
+   varyings perspective-correctly, and performs early depth test. *Current RTL:*
+   edge functions at pixel centers and a clamped bounding box; no top-left fill
+   rule, no 2×2 quad requirement, no perspective-correct interpolation, no
+   early-Z. Depth and `invw` come from vertex 0 and are forwarded to the ROP;
+   the fragment shader re-derives interpolants when it needs them.
 4. **Fragment shading.** For every covered pixel the rasterizer writes a
    64-byte fragment payload to the fragment buffer. A fragment-shader kernel is
    then dispatched over all pixels; threads with an empty coverage bit exit
    immediately. The shader reads the payload, computes its color, and exports it
-   through `STG`/`EXP`.
+   through `STG`/`EXP`. *Implemented:* the FS kernel is dispatched by the
+   legacy MMIO path or by the CP's DRAW sequence; it writes the shaded RGBA8
+   color to fragment record word 6 (byte offset 24).
 5. **ROP.** The fragment shader writes its shaded RGBA8 color to fragment
-   record word 6 (byte offset 24). The ROP then reads each record, performs
-   the depth test/write (`LESS`/`LEQUAL`/`ALWAYS`/`NEVER`) against a 24-bit
-   depth buffer, blends the shaded color with the destination
-   (`none`/`src-alpha`/`additive`), applies the per-channel write mask, and
-   writes the final color buffer. In the current top the host programs the ROP
-   through MMIO and starts it after the fragment-shader kernel completes.
+   record word 6. The ROP then reads each record, performs the depth test/write
+   (`LESS`/`LEQUAL`/`ALWAYS`/`NEVER`) against a 24-bit depth buffer, blends the
+   shaded color with the destination (`none`/`src-alpha`/`additive`), applies
+   the per-channel write mask, and writes the final color buffer.
+   *Implemented:* `ROP.scala`, programmed through MMIO or run by a CP DRAW;
+   depth compare/write and blending happen after fragment shading (no early-Z).
 
 Stages 1 and 4 run on the same SIMT cores as compute kernels; there is no
 separate shader ISA. This is the central design choice: *graphics is compute
-with fixed-function helpers*.
+with fixed-function helpers*. The Vulkan ICD's graphics path uses its own
+software implementation of stages 2–5 on the host; the RTL path above is
+reached by the non-ICD `tests/graphics/` demos and by the CP.
 
 ## 4. Command processor
 
@@ -143,14 +193,16 @@ struct AuroraCmd { u32 opcode; u16 flags; u16 size; u64 payload; };
 
 Supported commands: `NOP`, `DISPATCH`, `DRAW`, `COPY`, `FILL`, `FENCE`,
 `WAIT`, `TIMESTAMP`, `WRITE_REG`. Descriptors are fetched through the L2.
-The CP owns the workgroup scheduler, retires fences, raises MSI interrupts, and
-updates the ring head pointer.
+The CP owns the workgroup scheduler, retires fences, raises the interrupt line
+(and the CP `IRQ_STATUS` bits), and updates the ring head pointer.
 
 Draw commands are decomposed by the DrawEngine into VS dispatch, rasterization,
 and FS dispatch. The engine is a state machine, not a general-purpose core, so
 its behavior is fully documented and testable.
 
 ## 5. Memory hierarchy and MMU
+
+Target:
 
 - Unified 48-bit virtual address space shared with the host driver.
 - 4 KiB pages, 3-level page table (Sv39-compatible layout: 9+9+9+12).
@@ -159,34 +211,48 @@ its behavior is fully documented and testable.
   silicon; the framebuffer, command ring, and buffers live there.
 - v1 can run with translation disabled (`MMU_ENABLE=0`) for bring-up.
 
+Implemented:
+
+- Global `LDG`/`STG` use Sv39 translation when `AuroraConfig.useMmu` is set and
+  firmware sets `MMU_ENABLE`; instruction fetch, shared and constant accesses
+  remain physical.
+- Per-CU 32-entry TLB and per-CU 8-entry page-walk cache; 4 KiB, 2 MiB and
+  1 GiB leaves. No ASIDs, no privilege checks, no hardware A/D updates, no
+  remote shootdown.
+- The SoC build (`useMmu=true`) runs vecadd through real page tables; the
+  standalone Verilator build defaults to `useMmu=false` (`PA = VA[39:0]`).
+  Details and the CSR window are in `docs/mmu-integration.md`.
+
 ## 6. Host interface
 
-BAR0 register file:
+The implemented 32-bit register window is the one in `Host.scala`; the
+normative per-register map is `docs/04-driver-api.md` §3 and the CP window is
+`docs/cp-abi.md` §9. The windows are:
 
-| Offset | Register |
+| Range | Contents |
 |---|---|
-| 0x0000 | `MAGIC` = `0x4155524F` ("AURO") |
-| 0x0004 | `VERSION` |
-| 0x0008 | `STATUS` (idle, busy, fault, irq) |
-| 0x000C | `CONTROL` (enable, reset, irq enable) |
-| 0x0010 | `RING_BASE` (64-bit) |
-| 0x0018 | `RING_SIZE` |
-| 0x0020 | `RING_HEAD` (device writeback) |
-| 0x0028 | `RING_TAIL` (doorbell, host write) |
-| 0x0030 | `IRQ_STATUS` |
-| 0x0034 | `IRQ_MASK` |
-| 0x0038 | `FENCE_SEQ` |
-| 0x003C | `FENCE_ACK` |
-| 0x0040 | `SCRATCH[8]` |
+| `0x000–0x03c` | identity, status, launch, fence and IRQ registers |
+| `0x040–0x05c` | scratch registers |
+| `0x060–0x0d0` | debug registers, lane-coalescer control/counters |
+| `0x080–0x0a8` | rasterizer launch and status |
+| `0x0e0–0x13c` | PC / instruction history |
+| `0x140–0x178` | ROP configuration, status, passed/fault counters |
+| `0x180–0x1bc` | command processor: enable, ring base/size/head/tail, fences, IRQ, fault |
+| `0x1c0–0x1d4` | rasterizer/arbiter debug, coalescer memory counter |
+| `0x1e0–0x1f8` | MMU enable/SATP/flush/fault window |
+| `0x200–0x12ff` | performance counters, workgroup trace, PC hotspots (`docs/perf.md`) |
 
-A doorbell write to `RING_TAIL` starts command processing. The CP writes
-`RING_HEAD` after retiring commands and raises an interrupt when
-`IRQ_STATUS & IRQ_MASK != 0`.
+A launch is started by writing `CONTROL[0]` on the legacy path, or by writing
+`CP_RING_TAIL` when `CP_ENABLE` is set. The CP writes `CP_RING_HEAD` after
+retiring commands and raises an interrupt when `CP_IRQ_STATUS & CP_IRQ_MASK`
+is non-zero. The older target sketch (`RING_BASE=0x10`, `RING_SIZE=0x18`, …)
+in previous revisions was never implemented; `docs/cp-abi.md` is authoritative.
 
-For real hosts the register file is wrapped in an AXI4-Lite slave and the
-memory port in an AXI4 master; the Verilator harness drives the register
-interface directly. XiangShan integration is described in
-`docs/09-host-integration.md`.
+For the RV32I SoC the register file is wrapped in an AXI4-Lite slave and the
+two memory ports in AXI4 masters; the Verilator harness drives `HostBus`/the
+two `AuroraMemPort`s directly. The GPU is integrated on the SoC and shares
+general-purpose system memory with the CPU (UMA); a discrete PCIe/VRAM card is
+not part of the plan. See `docs/09-host-integration.md`.
 
 ## 7. Configuration
 
@@ -199,17 +265,29 @@ interface directly. XiangShan integration is described in
 | `l1Bytes` | 16 KiB | per CU |
 | `l2Bytes` | 256 KiB | shared |
 | `addrBits` | 40 | physical address |
-| `fbWidth × fbHeight` | 256 × 256 | demo framebuffer |
+| `fbWidth × fbHeight` | 256 × 256 | not wired into `AuroraTop`; raster MMIO sets the demo size |
+
+The Verilator `Generator` and the SoC generator override the defaults:
+`numCU=1`, `warpsPerCU=2`, `useMMA=false` to keep the C++ model bounded;
+the SoC build additionally sets `useMmu=true`. The synthesizable default keeps
+2 CUs × 4 warps with MMA enabled, `useMmu=false` and the coalescer enabled.
 
 ## 8. Verification strategy
 
-- **ISA level:** Python reference simulator, random instruction tests against
-  the RTL, assembler round-trip tests.
-- **Unit level:** Chisel `assert`s plus Verilator testbenches for ALU, FPU,
-  caches, rasterizer coverage, and ROP blending.
-- **System level:** Verilator runs real kernels and renders triangles; the
-  resulting memory images are compared against the reference simulator.
-- **Driver level:** Vulkan ICD tests run against both the reference backend and
-  the RTL simulator backend.
+- **ISA level:** Python reference simulator, assembler round-trip and emulator
+  differential tests; the RTL-vs-emulator random differential suite is still a
+  target.
+- **Architecture gate:** every new instruction or architecture change runs
+  through the native gem5 model (RISC-V CPU + `AuroraGPU` SimObject) before
+  RTL, using `gem5/tests/run_arch_gate.sh`; see `docs/07-roadmap.md` §4 and
+  `docs/10-gem5.md` (owned by the gem5 workstream).
+- **Unit level:** Verilator testbenches for `SharedMem` atomics, MMU, ROP and
+  the command processor; Chisel module benches for ALU/FPU/L1D/L2 are still a
+  target.
+- **System level:** Verilator runs real kernels, CP ring launches, triangles and
+  the cube; memory images are compared against the reference emulator/models.
+  The SoC adds CPU+GPU and MMU runs.
+- **Driver level:** `libaurora` mock + simulator tests; Vulkan ICD tests run
+  against both the reference backend and the RTL compute backend.
 
 See `docs/06-verification.md`.

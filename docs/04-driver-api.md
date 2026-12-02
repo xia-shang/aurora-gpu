@@ -1,23 +1,29 @@
 # Aurora GPU — Driver API (`libaurora`)
-Status: **the userspace library and ring/command-processor ABI do not exist
-yet**. The only implemented host interface is the 32-bit MMIO register file in
-`hw/src/main/scala/aurora/Host.scala`, driven directly by the Verilator TB
-(`sim/main.cpp`). The target ABI below is normative for M4.
+Status: **the ring/command-processor ABI and a user-space library are
+implemented**. The CP, DrawEngine and 16-byte ring are in the RTL
+(`docs/cp-abi.md`); `libaurora` has a mock and a Verilator-simulator backend
+(`docs/driver-impl.md`). The Linux ioctl ABI sketch in §2 and §7 remains a
+future backend option; the active host direction is SoC/UMA. The implemented C
+API differs from the target sketch below — use `docs/driver-impl.md` for the
+current functions.
 
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| MMIO register file | Implemented: 32-bit `HostBus`, simplified launch | Ring/doorbell, IRQ mask, fences |
-| Command processor | Absent | `AuroraCmd` ring, descriptor fetch, CP |
-| `libaurora` | Absent | C ABI over `/dev/aurora` |
-| Kernel descriptors | Not consumed; launch registers | 64-byte dispatch descriptor |
-| Fences / IRQ | `FENCE_SEQ`/`FENCE_ACK`, level IRQ | Sequence fences, MSI |
-| Thread safety | N/A | Per-object rules in §7 |
+| MMIO register file | Implemented: 32-bit `HostBus`, legacy launch + CP window | Implemented (`docs/cp-abi.md` §9) |
+| Command processor | Implemented: `AuroraCmd` ring, descriptors, fences, IRQ (`docs/cp-abi.md`) | — |
+| `libaurora` | Implemented: C API over a mock/simulator backend (`docs/driver-impl.md`) | C ABI over `/dev/aurora` |
+| Kernel descriptors | Implemented 64-byte DISPATCH and 128-byte DRAW descriptors; launch registers for the legacy path | ioctl wrappers |
+| Fences / IRQ | Implemented CP sequence fences + level IRQ; host `FENCE_SEQ`/`FENCE_ACK` on the legacy path | SoC interrupt controller |
+| Thread safety | Implemented per-object rules in `docs/driver-impl.md` §5 | Same rules across ioctls |
 
-## 2. Userspace API (target)
+## 2. Userspace API (target ioctl shape)
 Opaque handles: `aurora_device`, `aurora_bo`, `aurora_cmdbuf`, `aurora_fence`.
 Functions return `0` or a negative `errno`-style code; pointers are non-NULL on
-success.
+success. This is the future ioctl-facing API; the implemented simulator
+library in `docs/driver-impl.md` has `aurora_device_open`, `aurora_bo_alloc`,
+`aurora_launch`, `aurora_raster_start`, `aurora_fence`/`aurora_wait`, and a
+script escape hatch instead.
 
 ```c
 aurora_device *aurora_open(const char *path);       /* NULL: first device */
@@ -63,10 +69,22 @@ ignored.
 | `0x0024` | `FENCE_SEQ` | RW host fence sequence |
 | `0x0028` | `FENCE_ACK` | RO, latched at grid completion |
 | `0x002C` | `IRQ_STATUS` | RO: bit0 done, bit1 fault |
-| `0x0030` | `FB_BASE` | RW framebuffer base (target draw path) |
+| `0x0030` | `FB_BASE` | RW framebuffer base (ROP/draw path) |
 | `0x0034` | `FB_WIDTH` | RW, default 256 |
 | `0x0038` | `FB_HEIGHT` | RW, default 256 |
 | `0x0040–0x005C` | `SCRATCH[0..7]` | RW scratch registers |
+
+Subsystem windows in the same BAR0 CSR space (all 32-bit):
+
+| Range | Subsystem |
+|---|---|
+| `0x0060–0x00d0` | debug registers, coalescer control/counters |
+| `0x0080–0x00a8` | rasterizer launch/status/count |
+| `0x0140–0x0178` | ROP depth/blend configuration, status, passed/fault |
+| `0x0180–0x01bc` | command processor (`docs/cp-abi.md` §9) |
+| `0x01c0–0x01d4` | rasterizer/arbiter debug, coalescer memory counter |
+| `0x01e0–0x01f8` | MMU enable/SATP/flush/fault (`docs/mmu-integration.md` §3.5) |
+| `0x0200–0x12ff` | performance counters, trace ring, PC hotspots (`docs/perf.md`) |
 
 The performance-counter window (`0x0200..0x12ff`: global counters, grid/kernel
 lifetime, per-CU counters, the 512-entry per-CU workgroup trace and the 64-entry
@@ -79,12 +97,16 @@ and starts workgroup 0. `CONTROL[1]` enables a level IRQ (`done || fault`); no
 separate mask exists. There is no busy-write protection: a start while running
 restarts the grid, so software must not do that.
 
-Target ring map (`docs/02-architecture.md §6`): `RING_BASE` (64-bit) `0x10`,
-`RING_SIZE` `0x18`, `RING_HEAD` `0x20`, `RING_TAIL` `0x28`, `IRQ_STATUS`
-`0x30`, `IRQ_MASK` `0x34`, `FENCE_SEQ` `0x38`, `FENCE_ACK` `0x3C`.
+The earlier target sketch (`RING_BASE=0x10`, `RING_SIZE=0x18`, `RING_HEAD=0x20`,
+`RING_TAIL=0x28`, `IRQ_STATUS=0x30`, `IRQ_MASK=0x34`, `FENCE_SEQ=0x38`,
+`FENCE_ACK=0x3C`) was never implemented: those offsets are the legacy launch
+registers. The implemented CP window is `0x0180–0x01bc` and is documented in
+`docs/cp-abi.md` §9.
 
-## 4. Command-buffer ABI (target)
-The CP consumes 16-byte headers from a device-memory ring:
+## 4. Command-buffer ABI (target ioctl shape)
+The CP consumes 16-byte headers from a device-memory ring. The implemented CP
+uses the same header shape with a 128-byte DRAW descriptor; `docs/cp-abi.md`
+is authoritative for the fields this revision executes.
 
 ```c
 struct AuroraCmd {          /* 16 bytes, 16-byte aligned */
@@ -95,17 +117,17 @@ struct AuroraCmd {          /* 16 bytes, 16-byte aligned */
 };
 ```
 
-| Opcode | Name | `payload` / descriptor |
-|---|---|---|
-| 0 | `NOP` | ignored |
-| 1 | `DISPATCH` | `aurora_dispatch_desc` (64 B) |
-| 2 | `DRAW` | `aurora_draw_desc` (80 B) |
-| 3 | `COPY` | `aurora_copy_desc` (32 B) |
-| 4 | `FILL` | `aurora_fill_desc` (24 B) |
-| 5 | `FENCE` | 64-bit sequence (inline) |
-| 6 | `WAIT` | 64-bit sequence (inline) |
-| 7 | `TIMESTAMP` | device address for a 64-bit ns value |
-| 8 | `WRITE_REG` | `(offset << 32) | value` (debug) |
+| Opcode | Name | `payload` / descriptor | State |
+|---|---|---|---|
+| 0 | `NOP` | ignored | Implemented |
+| 1 | `DISPATCH` | 64-byte `aurora_dispatch_desc` | Implemented |
+| 2 | `DRAW` | 128-byte draw descriptor | Implemented |
+| 3 | `COPY` | `aurora_copy_desc` (32 B) | Reserved; CP faults `0x40` |
+| 4 | `FILL` | `aurora_fill_desc` (24 B) | Reserved; CP faults `0x40` |
+| 5 | `FENCE` | 64-bit sequence (inline) | Implemented |
+| 6 | `WAIT` | 64-bit sequence (inline) | Implemented (single producer; timeout faults) |
+| 7 | `TIMESTAMP` | device address for a 64-bit ns value | Implemented |
+| 8 | `WRITE_REG` | `(offset << 32) | value` (debug scratch) | Implemented |
 
 ```c
 struct aurora_dispatch_desc {       /* 64 B */
@@ -124,15 +146,16 @@ struct aurora_fill_desc {           /* 24 B */
 
 `DRAW` carries VS/FS code and constant addresses, vertex/index buffers,
 framebuffer/depth bases, dimensions, cull/blend/write-mask state, and primitive
-count; its layout is owned by M3. The CP fetches descriptors through L2,
-validates `size`, and writes `RING_HEAD` only after retirement.
+count; the implemented 128-byte layout is in `docs/cp-abi.md` §5. The CP fetches
+descriptors through its own memory master (the top bypasses the L2), validates
+`size`, and writes `RING_HEAD` only after retirement.
 The implemented command-processor and descriptor ABI is in
 [`docs/cp-abi.md`](cp-abi.md).
 The CP derives the AISA kernel-descriptor fields (`docs/01-isa.md §12`) and the
 launch state from this dispatch descriptor; the 64-byte size here is the CP
 ABI, not the ISA descriptor.
 
-## 5. Fence and IRQ flow (target)
+## 5. Fence and IRQ flow
 1. Host writes `FENCE_SEQ = N`, then rings `RING_TAIL`.
 2. The CP executes in order; `FENCE N` performs `MEMBAR.GPU`.
 3. On retirement the CP writes `FENCE_ACK = N` and raises `IRQ_STATUS.fence`
@@ -155,9 +178,10 @@ uint32_t ack = bar[0x28/4];  uint32_t irq = bar[0x2c/4];
 ```
 
 Read results through a host mapping or DMA (target). The current Verilator TB
-preloads/dumps the flat 256 MiB store; there is no host-visible result path.
+preloads/dumps the flat 256 MiB store and `libaurora` reloads `--save`; there is
+no host-visible result path in hardware yet.
 The target equivalent is a mapped BO containing `AuroraCmd{DISPATCH}`, a
-`RING_TAIL` write, then a poll or MSI wait and `FENCE_ACK` read.
+`RING_TAIL` write, then a poll or interrupt wait and `FENCE_ACK` read.
 
 The Vulkan `SimBackend` drives exactly this sequence today through the
 testbench script (`L code grid block const entry`) and `--save` image

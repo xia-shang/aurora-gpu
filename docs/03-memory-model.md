@@ -1,7 +1,10 @@
 # Aurora GPU — Memory Model
 Status: this document separates **current RTL** (what the Chisel in
 `hw/src/main/scala/aurora/` actually does) from the **target** v1 memory
-model. The target does not exist today.
+model. Most of the target now exists: Sv39 translation, the coalescer and
+32-bit atomics are implemented; the rows below mark what is still target.
+Memory-model changes are architecture changes, so they must pass the gem5 gate
+before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
 > Note: an Sv39-compatible MMU/TLB/page walker lives in
 > `hw/src/main/scala/aurora/MMU.scala`, is verified by `tests/mmu/` (Verilator
@@ -19,7 +22,7 @@ model. The target does not exist today.
 | MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | One shared direct-mapped 256 KiB cache, 64 B lines, write-through stores | Sliced/banked L2, ECC, write-through, device-scope coherence |
+| L2 | `L2` module in `Memory.scala`; **not instantiated in `AuroraTop`**, which bypasses it and goes straight to the two 512-bit memory ports | Sliced/banked L2, ECC, write-through, device-scope coherence |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
@@ -44,12 +47,12 @@ is 48 bits; v1 translates 39.
 | Property | v1 value |
 |---|---|
 | Pages | 4 KiB leaf at level 0; 2 MiB leaf at level 1 |
-| 1 GiB leaf | Reserved; walker faults |
+| 1 GiB leaf | Supported at level 2; `pte[27:10]` must be zero (misaligned superpage otherwise) |
 | PTE | 64-bit with `V R W X U G A D RSW PPN[39:12]`, page-aligned root |
 | `satp`-equivalent | `MMU_ROOT` (PA of level-2 table) + `MMU_MODE` |
-| TLB | Per-CU 32 entries, 4-way, 8 sets, 4 KiB and 2 MiB |
-| Page-walk cache | Shared 64 entries keyed by `(root, VPN[2:1])` |
-| Shootdown | `CCTL` TLB-invalidate selector + fence sequence; no remote shootdown |
+| TLB | Per-CU 32 entries, 4-way, 8 sets, 4 KiB/2 MiB/1 GiB |
+| Page-walk cache | Target: shared 64 entries keyed by `(root, VPN[2:1])`; current RTL: per-CU 8-entry cache |
+| Shootdown | `MMU_FLUSH` (write-1-pulse) flushes the per-CU TLB/PWC; no remote shootdown |
 
 The walker checks `V`, `R/W/X`, user/supervisor, and `A/D`; `W=1,R=0` is
 reserved. Faults set `STATUS.fault` with ISA fault code 3. On a TLB miss the
@@ -59,7 +62,7 @@ mode.
 ## 3. Caches and coherence
 v1 is a **single-GPU, single-device** coherence domain. There is no host cache
 coherence: the driver uses uncached/write-combined mappings plus explicit
-fences, or copies through DMA.
+fences/cache maintenance.
 
 The target v1 keeps **write-through L1 and L2** (no dirty lines, no writeback
 traffic to reason about); a write-back L2 is a later optimization. Ordering
@@ -69,12 +72,14 @@ device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
 `RED` matches them; a CP `FENCE` is an implicit `MEMBAR.GPU` before
 `FENCE_ACK`; a command boundary and doorbell are CP ordering boundaries.
 
-Current RTL: L1D and L2 are direct-mapped 64-byte lines with 512-bit (64-byte)
-transfers. L1D is write-through, no write-allocate: a store hit invalidates and
-sends the strobed write to L2; a store miss goes straight to L2. L2 is a single
-shared cache (not the two slices in `docs/02-architecture.md`), also
-write-through on stores and allocate-on-read. No dirty writeback, ECC, MESI,
-snooping, or host coherence.
+Current RTL: L1D is a direct-mapped 64-byte-line cache with 512-bit (64-byte)
+transfers, write-through and no write-allocate: a store hit invalidates and
+sends the strobed write to the memory port; a store miss goes straight to the
+port. The `L2` module is a single shared direct-mapped cache, also write-through
+on stores and allocate-on-read, but `AuroraTop` does not instantiate it: the CU
+and CP traffic leaves through `io.mem` and the rasterizer/ROP traffic through
+`io.mem2` (the target two-slice L2 in `docs/02-architecture.md` is not built).
+There is no dirty writeback, ECC, MESI, snooping, or host coherence.
 
 The LSU coalescer (§3.2) also sends *full-line* requests over this path: one
 line read fills L1D once for a group of lanes, and one strobed 512-bit line
@@ -87,7 +92,7 @@ The RTL implements 32-bit atomics on two paths:
 
 | Path | Instruction | Where the RMW happens |
 |---|---|---|
-| Global | `ATOM`, `RED` | backing memory behind L1D/L2 (Verilator `sim/main.cpp`) |
+| Global | `ATOM`, `RED` | backing memory behind L1D (the top bypasses the `L2` module; Verilator `sim/main.cpp`) |
 | Shared | `ATOMS` | `SharedMem`'s single-outstanding port |
 
 **Sideband encoding.** `AuroraMemReq` and `L1Req` carry
@@ -99,11 +104,12 @@ The RTL implements 32-bit atomics on two paths:
 the LSU sends `write=1` to the MMU for `ATOM`/`RED` because an RMW needs write
 permission, even when a CAS ultimately fails.
 
-**Cache behaviour.** L1D and L2 treat atomics as uncached read-modify-writes:
-the request bypasses the arrays, the matching line (if present) is invalidated,
-and the response is forwarded to the LSU. This prevents a later load from
-observing a stale line. The L1D/L2 request path remains single-outstanding,
-so atomics naturally serialise with all other traffic in this design.
+**Cache behaviour.** L1D (and the `L2` module when it is instantiated) treats
+atomics as uncached read-modify-writes: the request bypasses the arrays, the
+matching line (if present) is invalidated, and the response is forwarded to the
+LSU. This prevents a later load from observing a stale line. The request path
+remains single-outstanding, so atomics naturally serialise with all other
+traffic in this design.
 
 **Ordering.** The standalone Verilator memory model executes each lane's RMW
 in order at the memory port, so 32 lanes issuing `ATOM.ADD` to one address see
@@ -157,9 +163,9 @@ as its address, fills L1D once on a miss and returns the whole line; the LSU
 hands every member lane the word at `addr[5:2]` and then applies the existing
 zero/sign extension. A line store sends the full 512-bit data word plus 64-bit
 byte strobes (one 4-byte strobe per member) in a single request; L1D
-invalidates a matching line and forwards it to L2, which writes the strobed
-line through to memory. Word mode is unchanged: 32-bit data with a 4-bit
-strobe at the lane address.
+invalidates a matching line and forwards it to the memory port, which writes
+the strobed line through to backing memory. Word mode is unchanged: 32-bit data
+with a 4-bit strobe at the lane address.
 
 **MMU.** A 64-byte line always lies inside one 4 KiB page, so a translated
 group translates only its leader and reuses the leader's physical line base
@@ -171,7 +177,7 @@ runtime; its reset value is `AuroraConfig.coalesce`, and `aurora_sim
 --coalesce 0` drives it low to measure the serialised path on the same build.
 `COALESCE_L1_REQ` (0x00d8) counts L1D data requests, `COALESCE_L1_LINE`
 (0x00dc) counts the line-mode subset, and `COALESCE_L1_MEM` (0x01d4) counts the
-L1D → L2 requests they produced. All are free-running since reset and summed
+L1D → memory requests they produced. All are free-running since reset and summed
 over the CUs. The testbench additionally counts external memory-port requests
 (`mem_req`/`mem_write` on its `coalesce:` summary line).
 
@@ -208,7 +214,7 @@ Target driver map (40-bit physical, v1 sizes):
 | `0x0100_0000–0x01FF_FFFF` | 16 MiB | command ring + CP scratch |
 | `0x0200_0000–0x02FF_FFFF` | 16 MiB | framebuffer (256×256×4 default) |
 | `0x0300_0000–0x0FFF_FFFF` | 208 MiB | buffers, images, heap |
-| `0x1000_0000–0x1FFF_FFFF` | 256 MiB | host-visible/DMA aperture |
+| `0x1000_0000–0x1FFF_FFFF` | 256 MiB | host-visible system-memory aperture (UMA) |
 
 The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 64-byte aligned; rows are `width × 4` bytes, 32-bit BGRA8, little-endian.
@@ -227,8 +233,9 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 `MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
 phase 2; no `LDGSTS`, `LDL`/`STL`. The coalescer (§3.2) only groups 4-byte,
 4-byte-aligned global accesses and serialises same-word store groups; there is
-still one outstanding request per master (`MemArbiter`) with single-outstanding
-L1/L2, so a coalesced group is not pipelined. There are no misalignment
+still one outstanding request per master (`MemArbiter`) with a
+single-outstanding L1/memory path, so a coalesced group is not pipelined.
+There are no misalignment
 checks: a misaligned 4-byte load truncates to the containing word, and the
 per-lane byte/halfword store path double-applies the sub-word byte offset (it
 writes at `addr + addr[1:0]`); both are pre-existing RTL behaviour that the

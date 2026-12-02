@@ -1,16 +1,17 @@
 # Aurora GPU — Building and Running
-Status: the toolchain, Chisel elaboration, Verilator build, assembler, emulator,
-and 57 Python tests all work in this checkout. RTL system-test completion is
-still under debug (see [`docs/06-verification.md`](06-verification.md)).
+Status: the toolchain, Chisel elaboration, Verilator build, assembler, emulator
+and all 205 Python tests work in this checkout; the RTL system tests (vecadd,
+atomics, coalescer, triangle/cube, CP ring, SoC/MMU) pass in Verilator. See
+[`docs/06-verification.md`](06-verification.md).
 
 | Area | State |
 |---|---|
 | Toolchain under `.tools/` | Implemented |
 | Chisel compile / RTL emission | Implemented |
 | Verilator simulator build | Implemented |
-| Assembler / emulator / 57 tests | Implemented |
-| RTL system-test completion | In progress |
-| Re-bootstrap script | Missing (referenced by `env.sh`) |
+| Assembler / emulator / 205 tests | Implemented |
+| RTL system tests | Implemented (vecadd, atomics, coalescer, triangle/cube, CP, SoC/MMU) |
+| Re-bootstrap script | `scripts/bootstrap-toolchain.sh` (rootless, network required) |
 
 ## 1. Toolchain
 | Component | Version | Location inside the repo |
@@ -24,7 +25,8 @@ still under debug (see [`docs/06-verification.md`](06-verification.md)).
 | Python | 3.12+ (3.14.4 here) | system Python; tools are dependency-free |
 | g++ / make | 15.2.0 / 4.4.1 | system; used by Verilator |
 
-`.tools/` is a self-contained, git-ignored cache (2.9 GiB). It holds the JDK,
+`.tools/` is a self-contained, git-ignored cache (about 3.4 GiB in this
+checkout; it grows with the sbt/coursier caches). It holds the JDK,
 Verilator, sbt launcher, `home/.sbt`, `sbt-base/`, `coursier/`, and
 `cache/llvm-firtool/1.62.1` for Chisel's SystemVerilog emission. No host path
 outside the repository is required.
@@ -32,9 +34,9 @@ outside the repository is required.
 `scripts/env.sh` sets `JAVA_HOME`, `PATH`, `VERILATOR_ROOT`, `HOME`,
 `XDG_*`, `COURSIER_CACHE`, `JAVA_TOOL_OPTIONS`, `SBT_OPTS`, and `PYTHONPATH`,
 then creates the writable cache directories. Source it in every shell; running
-it as a subprocess does not affect the caller. The `scripts/bootstrap-toolchain.sh`
-mentioned in that script is **not present** in this revision; the tree is
-pre-populated, and builds do not download anything if the caches are intact.
+it as a subprocess does not affect the caller. `scripts/bootstrap-toolchain.sh`
+recreates `.tools/` rootlessly (it needs network access and `curl`, `tar`,
+`dpkg-deb`); builds do not download anything if the caches are intact.
 
 ## 2. Build
 From the repository root:
@@ -61,7 +63,8 @@ latch warnings disabled. It links `sim/main.cpp`.
 
 ## 3. Assemble, emulate, simulate
 ```sh
-# Python unit tests (57 tests)
+# Python unit tests (205 tests)
+mkdir -p build
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Assemble vecadd: hex for $readmemh, bin for the emulator, img for both,
@@ -96,7 +99,7 @@ The ICD can run its compute dispatches on the simulator built above:
 sw/vulkan/scripts/fetch-vulkan.sh                  # Vulkan headers + glslang
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
 cmake --build build/vulkan -j"$(nproc)"
-ctest --test-dir build/vulkan --output-on-failure  # 13 tests; the 3 *_sim
+ctest --test-dir build/vulkan --output-on-failure  # 17 tests; the 3 *_sim
                                                    # tests skip without aurora_sim
 
 AURORA_VK_BACKEND=sim AURORA_SIM=$PWD/build/obj_dir/aurora_sim \

@@ -23,9 +23,11 @@ The 128×128 triangle variant is implemented and reaches the fragment-shader
 stage, but is too slow in the `-O0` bring-up Verilator model for the automated
 test; the 32×32 variant is the testable graphics case for this milestone.
 
-This replaces the earlier PCIe/BAR/MSI/DRM plan for M6. AXI4-Lite and AXI4
-bridge RTL written for that plan is reused here; the PCIe endpoint, host-side
-BAR model, MSI and Linux DRM work are **not** part of this deliverable.
+This replaces the earlier PCIe/BAR/MSI/DRM plan for M6: the target is an
+SoC-integrated GPU sharing general-purpose system memory (UMA) with the CPU.
+AXI4-Lite and AXI4 bridge RTL written for the earlier plan is reused here; a
+PCIe endpoint, discrete VRAM, MSI and Linux DRM work are **not** part of this
+plan.
 
 ## 1. Block diagram
 
@@ -89,7 +91,7 @@ Implemented:
   response.
 - Reset vector `0x0000_0000`; byte/half/word stores produce byte strobes.
 
-Not implemented (deliberate, documented gaps):
+Not implemented in the RV32I CPU core (deliberate, documented gaps):
 - Compressed (RVC) instructions, M/A/F/D extensions, CSR instructions,
   interrupts/PLIC/CLINT, traps, MMU, caches, fetch pipelining, multiple
   outstanding accesses. Firmware is compiled with `-march=rv32i -mabi=ilp32
@@ -305,10 +307,11 @@ address space.
                 fragments=392 pixels=392 center=0xffff2020 cycles=145873)
   ```
 
-  The ring DRAW is slightly shorter than the MMIO path (145,873 vs 150,191
-  cycles) because the CPU no longer polls each of the three launch/raster/ROP
-  stages separately; the CP sequences them in hardware. This is a functional
-  bring-up number, not a performance claim.
+  The ring DRAW measures 145,873 cycles vs 145,732 for the MMIO path in these
+  runs (earlier revisions reported 150,191 for MMIO; counts move with the
+  firmware/RTL revision). The CP sequences the three stages in hardware rather
+  than the CPU polling each one. This is a functional bring-up number, not a
+  performance claim.
 
   ![SoC 32×32 triangle](images/soc-triangle32.png)
 
@@ -333,6 +336,8 @@ address space.
   masters or the CPU. Device-scope SoC atomics need a memory-side atomic unit
   or AXI5 atomics (phase 2); the standalone Verilator memory model is the
   supported atomic platform today.
-- No PCIe, host BAR, MSI/MSI-X, IOMMU, DMA descriptor ring or Linux driver.
+- No PCIe (not planned), discrete BAR/VRAM, MSI/MSI-X, IOMMU, DMA descriptor
+  ring or Linux driver. General-purpose system memory behind the interconnect is
+  the target replacement for the 4 MiB on-chip SRAM.
   Those remain future work; see `docs/09-host-integration.md` for the earlier
   target description.

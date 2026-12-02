@@ -21,7 +21,7 @@ Verification status (this branch):
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
 | Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 286/286 requests pass |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 185 tests, 3 skipped, OK |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 205 tests, 3 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 72,638 SoC cycles |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS (unchanged behaviour through the bypass) |
@@ -129,9 +129,8 @@ Start at `a = satp PPN << 12`; for `i = 2,1,0` read the 8-byte PTE at
 5. Non-leaf: level 0 is a reserved encoding (fault); otherwise
    `a = PPN << 12` and continue.
 
-A 1 GiB leaf is accepted by this implementation (and covered by the tests),
-although `docs/03-memory-model.md` still lists it as reserved; the standalone
-MMU follows the implementation task's 1G requirement.
+A 1 GiB leaf is accepted by this implementation and covered by the tests; the
+standalone MMU follows the 1G-leaf requirement.
 
 ### 2.5 Fault codes
 

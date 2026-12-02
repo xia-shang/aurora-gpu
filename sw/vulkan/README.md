@@ -558,7 +558,9 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
   accesses use a 32-bit `IADD` instead of `IMAD.WIDE`.  All simulator addresses
   fit in 32 bits, so this is exact for the image.
 - Compute only.  `vkCreateGraphicsPipelines` returns
-  `VK_ERROR_FEATURE_NOT_PRESENT` because the RTL build has no rasterizer/ROP.
+  `VK_ERROR_FEATURE_NOT_PRESENT` because this backend implements compute only
+  (the RTL top does have a rasterizer/ROP, exercised by the non-ICD
+  `tests/graphics/` demos, but the ICD graphics path is not lowered to it).
 - 1-D dispatch only (`grid = gx × 1 × 1`, `block = n × 1 × 1`), n ≤ 128
   threads, ≤65535 workgroups, ≤32 KiB shared memory, no 64/128-bit memory
   accesses and no per-access bounds checking.

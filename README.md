@@ -3,58 +3,75 @@ Aurora is a clean-sheet, fully open-source SIMT GPU: a Chisel-generated RTL core
 simulated with Verilator, the AISA v1 instruction set, a dependency-free Python
 assembler and reference emulator, a user-space driver, and a Vulkan 1.3 compute
 ICD. The compute path, the programmable triangle pipeline (vertex shader →
-hardware rasterizer → fragment shader → ROP with depth test and blending), and
-a Vulkan compute subset all run today against the simulator; an Sv39 MMU/TLB is
-integrated on the global load/store path (the RV32I SoC runs vecadd through real
-page tables), while PCIe and the full Vulkan graphics path remain roadmap items
-and are labelled as such.
+hardware rasterizer → fragment shader → ROP with depth test and blending), the
+command processor/ring, and an Sv39 MMU on the global load/store path all run
+today; the RV32I `AuroraSoC` runs vecadd through real page tables. The Vulkan
+compute subset runs on the host reference backend and, for compute, on the RTL;
+Vulkan graphics runs on the ICD's host rasterizer/ROP, while the same
+VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL by the
+non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
+shares general-purpose system memory with the CPU over the SoC interconnect
+(UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
+and PCIe/DRM are not near-term items. New ISA or architecture changes (including
+SoC/UMA memory-map changes) must first pass the native-gem5 architecture gate
+(`docs/07-roadmap.md` §4); `docs/10-gem5.md` is owned by the gem5 workstream.
 
 ## Architecture
 ```
- Vulkan application                         (libvulkan_aurora.so: compute + graphics subset)
+ Vulkan application                       (libvulkan_aurora.so: compute + graphics subset)
         │
         ▼
- libaurora: BOs, command buffers, fences    (planned)
-        │  AISA code + Aurora command buffer (ACB)
+ libaurora: BOs, launches, fences          (implemented, simulator backend)
+        │  AISA code + MMIO launch / CP ring command stream
  ───────┼──────────────────────────────────────────────────────────────
-        │  PCIe BAR0 (MMIO) + bus-master DMA (planned)
+        │  SoC bus: AXI4-Lite CSR window + AXI4 masters; no PCIe/VRAM
  ┌──────▼──────────────────────────────────────────────────────────────┐
- │ AuroraTop (implemented subset)                                      │
- │  HostBus → launch regs → per-CU scheduler → CU0..CU1                 │
- │                                      │  SIMT core + L1I/L1D + smem  │
- │                                      └────────────► shared L2       │
- │  CommandProcessor/DrawEngine → scheduler + raster → FS → ROP         │
- │  (ring DRAW, or legacy MMIO launch/raster/ROP when CP disabled)      │
- └─────────────────────────────────────────────────────────────────────┘
+ │ AuroraTop (implemented subset, simulated)                           │
+ │  HostBus → launch regs / CommandProcessor + DrawEngine              │
+ │                │                        │                           │
+ │                ▼                        ▼                           │
+ │       per-CU scheduler            rasterizer → FS → ROP             │
+ │       CU0..CU1: SIMT + L1I/L1D + smem, per-CU Sv39 MMU (optional)   │
+ │                └──────────┬─────────────┘                           │
+ │                    MemArbiter (primary)   MemArbiter (graphics)     │
+ └───────────────────────────┼─────────────────────┼───────────────────┘
+                             ▼                     ▼
+              two 512-bit memory masters (no L2 in the top;
+              the L2 module exists but AuroraTop bypasses it)
         │
         ▼
-   AXI4 master → DRAM (target; Verilator TB models 256 MiB)
+   Verilator TB: flat 256 MiB DRAM; AuroraSoC: 4 MiB shared SRAM today,
+   target = general-purpose system memory (UMA) over the SoC interconnect
 ```
 
 The current `AuroraTop` implements the host register file, workgroup launch,
 two `ComputeUnit`s with 32-lane SIMT cores, private 8 KiB L1I/16 KiB L1D, 32 KiB
-shared memory, a shared 256 KiB L2, the graphics rasterizer, and the ROP
-(depth test + color blending). The rasterizer and ROP share one 512-bit
-graphics memory master through a two-input arbiter. The command processor and
-DrawEngine are integrated: a DISPATCH or DRAW command in a host-written ring
-runs VS → raster → FS → ROP, with fences and interrupts. The legacy MMIO
-launch path remains available while CP mode is disabled. A per-CU Sv39
-MMU/TLB/page walker translates global `LDG`/`STG` when the build sets
-`AuroraConfig.useMmu` and firmware enables `MMU_ENABLE`; the walker gets its
-own CU memory master but shares the existing top-level port. I-fetch
-translation, texture unit, PCIe, and driver integration do not exist yet.
+shared memory, the graphics rasterizer, and the ROP (depth test + color
+blending). The rasterizer and ROP share one 512-bit graphics memory master
+through a two-input arbiter; the CUs (and page walkers) plus the CP share the
+primary master. A 256 KiB `L2` module exists in `Memory.scala` but the top
+bypasses it. The command processor and DrawEngine are integrated: a DISPATCH or
+DRAW command in a host-written ring runs VS → raster → FS → ROP, with fences
+and interrupts. The legacy MMIO launch path remains available while CP mode is
+disabled. A per-CU Sv39 MMU/TLB/page walker translates global `LDG`/`STG` when
+the build sets `AuroraConfig.useMmu` and firmware enables `MMU_ENABLE`; the
+walker gets its own CU memory master but shares the existing top-level port.
+INT8 `MMA.M16N8K16` is implemented in the RTL but gated out of the Verilator
+bring-up configs. Still missing: I-fetch translation, texture unit, FP16 MMA,
+64/128-bit global memory, and SoC/UMA system-memory integration (the current
+SoC uses 4 MiB of on-chip SRAM).
 
 ## Repository layout
 | Path | Contents |
 |---|---|
 | `docs/` | Vision, ISA, architecture, memory model, driver API, Vulkan, verification, roadmap, build, host integration |
 | `hw/src/main/scala/aurora/` | Chisel RTL: `SIMTCore`, `ALU`, `FPU`, `Memory`, `MMU`, `ComputeUnit`, `Rasterizer`, `ROP`, `AuroraTop`, `ISA`, `Host` |
-| `hw/src/test/scala/aurora/` | Empty; module testbenches are a roadmap item |
+| `hw/src/test/scala/aurora/` | Empty; module-level Verilator testbenches live under `tests/{atomics,mmu,rop,cp}` |
 | `sw/aurora_asm/` | AISA assembler, encoder (`isa.py`), reference emulator, AI kernels |
 | `sw/libaurora/` | User-space driver: BOs, launches, raster control, simulator backend |
 | `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
-| `tests/` | 185 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU models, triangle demo, AI kernels |
+| `tests/` | 205 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/coalescer/perf models, triangle/cube demos, AI kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh` |
@@ -63,8 +80,9 @@ translation, texture unit, PCIe, and driver integration do not exist yet.
 ## Quick start
 ```sh
 source scripts/env.sh
+mkdir -p build
 
-# Python assembler/emulator/AI/MMU tests (185 tests)
+# Python assembler/emulator/AI/MMU/coalescer/perf tests (205 tests)
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Assemble and run vecadd in the reference emulator
@@ -103,8 +121,10 @@ tests/soc/run_soc.sh --mmu
 
 # Vulkan compute ICD (through the real loader)
 sw/vulkan/scripts/fetch-vulkan.sh
-cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8
-ctest --test-dir build/vulkan --output-on-failure
+cmake -S sw/vulkan -B build/vulkan \
+    -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim      # optional: enables the 3 RTL tests
+cmake --build build/vulkan -j8
+ctest --test-dir build/vulkan --output-on-failure   # 17 tests, 3 skip without aurora_sim
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
     build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
@@ -132,7 +152,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 ## Current status
 | Component | Status |
 |---|---|
-| AISA v1 spec, assembler, reference emulator | Implemented; 193 Python tests pass (3 skipped) |
+| AISA v1 spec, assembler, reference emulator | Implemented; 205 Python tests pass (3 skipped) |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
@@ -141,12 +161,13 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. Same-word store ordering and >4-byte widths remain phase 2 |
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
-| `libaurora` user-space driver | Implemented (simulator backend) |
-| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 16 CTest entries (3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; compute runs on the Verilator RTL model too, graphics host rasterizer only, no conformance |
-| AI kernels + MMA | INT8/FP32 kernels; `MMA.M16N8K16` INT8 RTL unit + 53-instruction GEMM kernel; MMA is gated out of the Verilator bring-up configs |
+| `libaurora` user-space driver | Implemented (mock + simulator backend); OS/ioctl backend not scheduled |
+| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 17 CTest entries (3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP, no conformance |
+| AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 RTL unit + GEMM kernel; INT8 MMA is gated out of the Verilator bring-up configs; FP16 MMA is assembler/emulator-only |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
-| Host integration | RV32I SoC passes CPU→GPU vecadd and 32×32 triangle (legacy MMIO and CP ring); PCIe/DRM intentionally deferred |
-| CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL unit TBs; no coverage yet |
+| Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
+| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject, pre-RTL gate for ISA/architecture changes; owned by the gem5 workstream — see `docs/10-gem5.md`, no passing result claimed here |
+| CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
 
 ## Documentation
 - [Vision and scope](docs/00-vision.md)
@@ -161,6 +182,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Build and run](docs/08-build.md)
 - [Host integration](docs/09-host-integration.md)
 - [RV32I SoC](docs/soc.md)
+- gem5 architecture gate: `docs/10-gem5.md` (owned by the gem5 workstream)
 
 ## License and contributing
 Aurora is licensed under the **Apache License 2.0**; see `LICENSE`.

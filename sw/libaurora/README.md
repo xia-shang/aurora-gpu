@@ -6,7 +6,7 @@ Aurora GPU.  The current device backend is the Verilator simulator
 simulator is absent.  The same API is the layer the Vulkan ICD will call.
 
 See [`docs/driver-impl.md`](../../docs/driver-impl.md) for the backend protocol,
-threading model, error codes and the PCIe/ioctl mapping.
+threading model, error codes and the ioctl mapping.
 
 ## Build
 
@@ -55,5 +55,7 @@ aurora_device_close(dev);
 ./build/aurora_run --mock triangle
 ```
 
-`aurora_run` exits 77 when the simulator or a requested hardware feature
-(notably the rasterizer, currently absent from the RTL) is unavailable.
+`aurora_run` exits 77 when the simulator or a requested hardware feature is
+unavailable.  The RTL contains the rasterizer/ROP; the CLI's triangle raster
+probe is opt-in because the `R` completion contract is not settled
+(`docs/driver-impl.md` §7).

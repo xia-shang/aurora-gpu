@@ -4,9 +4,10 @@ Status: **implemented and verified**.  The existing Vulkan ICD
 (`sw/vulkan`) can execute the compute subset on the Verilator RTL model
 (`build/obj_dir/aurora_sim`) instead of the host `RefBackend`.  The `vecadd`
 and `saxpy` demos run end-to-end through the system Vulkan loader and verify
-1024/1024 elements on the RTL.  Graphics is **not** available on the RTL yet
-(the RTL build has no rasterizer/ROP), so the default `RefBackend` remains the
-backend for graphics and for all non-`sim` runs.  The LLM feature set
+1024/1024 elements on the RTL.  `SimBackend` is **compute-only**: Vulkan
+graphics stays on the host `RefBackend` (the RTL top does contain a rasterizer
+and ROP, but the ICD graphics path is not lowered to it; the non-ICD
+`tests/graphics/` demos drive the RTL stages directly).  The LLM feature set
 (FP16, 16/8-bit storage, INT8 dot) is **not** part of the RTL test matrix: the
 RTL AISA build has no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV
 path is RefBackend-only; run the LLM demo and feature tests with the default
@@ -250,7 +251,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | `vkCreateGraphicsPipelines` returns `VK_ERROR_FEATURE_NOT_PRESENT` on `SimBackend`; the RTL has no rasterizer/ROP.  The `aurora_vk_triangle` demo does not expect pipeline-creation failure and aborts after reporting the error. |
+| Graphics | `vkCreateGraphicsPipelines` returns `VK_ERROR_FEATURE_NOT_PRESENT` on `SimBackend`: the backend implements compute only. The RTL top's rasterizer/ROP is reached by the non-ICD `tests/graphics/` demos, not by the ICD. The `aurora_vk_triangle` demo does not expect pipeline-creation failure and aborts after reporting the error. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

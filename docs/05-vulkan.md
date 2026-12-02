@@ -8,7 +8,8 @@ absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV demos, plus
 compute on the Verilator RTL model when `aurora_sim` is available). The
 graphics subset is one linear RGBA8 colour attachment plus an optional linear
 D32_SFLOAT depth attachment, triangle list, replace blend, depth test/write;
-samplers, storage images, blending, multisampling and conformance remain M4+.
+samplers, storage images, blending beyond replace, multisampling and conformance
+remain open.
 
 The LLM-oriented subset is implemented and advertised only where it executes:
 FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
@@ -23,8 +24,10 @@ creation time; silent fallbacks are bugs.
 
 `AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
 (`build/obj_dir/aurora_sim`) through the same ICD instead of the host
-`RefBackend`; graphics remains host-only.  The memory mapping, RTL instruction
-limits and measured cycle counts are in
+`RefBackend`; Vulkan graphics remains on the host reference rasterizer/ROP.
+The RTL top does contain the rasterizer and ROP, exercised by the non-ICD
+`tests/graphics/` demos, but `SimBackend` does not yet drive them.  The memory
+mapping, RTL instruction limits and measured cycle counts are in
 [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
 
 ## 1. Status
@@ -168,9 +171,10 @@ attachment).  There is no far-plane clip: when a depth attachment is present,
 fragments whose final depth is outside `[0, 1]` are dropped instead of clipped.
 The ROP performs the depth compare/write after fragment shading (no early-Z).
 
-The stages are exactly `docs/02-architecture.md §3`: VS, primitive assembly,
-rasterization (top-left rule, 2×2 quads, early depth), FS, ROP. MSAA is later;
-v1 render passes use `sampleCount = 1`.
+The stages follow `docs/02-architecture.md §3` (VS, primitive assembly,
+rasterization, FS, ROP), with the deviations stated above: the current ICD
+rasterizer has no top-left rule, no early-Z (the ROP tests after shading) and
+no far-plane clip. MSAA is later; v1 render passes use `sampleCount = 1`.
 
 The cube is also reproducible on the A20 RTL graphics path (no ICD) with
 `PYTHONPATH=sw python3 tests/graphics/run_cube.py --sim build/obj_dir/aurora_sim`,
@@ -228,8 +232,10 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 3. Headless triangle: VS + raster + FS + ROP — **done** for the reference
    backend (`demo_triangle`, vertex-colour corners, PNG output); depth-tested
    3D cube — **done** (`demo_cube`: D32 depth attachment, `LESS` depth test,
-   512×512 PNG/PPM, CPU reference rasterizer with zero pixel mismatches);
-   pixel-exact comparison against the RTL rasterizer model remains.
+   512×512 PNG/PPM, CPU reference rasterizer with zero pixel mismatches). The
+   non-ICD RTL cube path compares every pixel against the rasterizer/ROP models
+   (`tests/graphics/run_cube.py`); a Vulkan-rendered image compared
+   pixel-exactly against the RTL pipeline for the same scene remains open.
 4. Synchronization, timeline semaphores, queries, negative paths.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
