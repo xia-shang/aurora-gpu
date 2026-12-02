@@ -12,6 +12,7 @@
 #include <deque>
 #include <fstream>
 #include <iostream>
+#include <map>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -38,6 +39,102 @@ static constexpr uint16_t REG_ROP_STATUS = 0x0170;
 static constexpr uint16_t REG_ROP_PASSED = 0x0174;
 static constexpr uint16_t REG_ROP_FAULT = 0x0178;
 
+// Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
+// Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
+// 0x100-byte window at 0x0300 + 0x100*cu with its counters, its workgroup
+// trace ring and its PC hotspot table. See docs/perf.md.
+static constexpr uint16_t REG_PERF_CTL = 0x0200;
+static constexpr uint16_t REG_PERF_CYCLES = 0x0204;
+static constexpr uint16_t REG_PERF_ISSUED = 0x0208;
+static constexpr uint16_t REG_PERF_ISSUE_SLOTS = 0x020c;
+static constexpr uint16_t REG_PERF_SCHED_BUBBLE = 0x0210;
+static constexpr uint16_t REG_PERF_MEM_STALL = 0x0214;
+static constexpr uint16_t REG_PERF_BAR_STALL = 0x0218;
+static constexpr uint16_t REG_PERF_FETCH_STALL = 0x021c;
+static constexpr uint16_t REG_PERF_EXEC_CYCLES = 0x0220;
+static constexpr uint16_t REG_PERF_BRANCHES = 0x0224;
+static constexpr uint16_t REG_PERF_FP_INSTS = 0x0228;
+static constexpr uint16_t REG_PERF_MEM_INSTS = 0x022c;
+static constexpr uint16_t REG_PERF_ALU_INSTS = 0x0230;
+static constexpr uint16_t REG_PERF_MISC_INSTS = 0x0234;
+static constexpr uint16_t REG_PERF_MMA_INSTS = 0x0238;
+static constexpr uint16_t REG_PERF_KERNELS = 0x023c;
+static constexpr uint16_t REG_PERF_LAST_KERNEL_CYCLES = 0x0240;
+static constexpr uint16_t REG_PERF_FENCE_CYCLES = 0x0244;
+static constexpr uint16_t REG_PERF_LAST_GRID = 0x0248;
+static constexpr uint16_t REG_PERF_LAST_BLOCK = 0x024c;
+static constexpr uint16_t REG_PERF_NUM_CU = 0x0250;
+static constexpr uint16_t REG_PERF_WARPS_PER_CU = 0x0254;
+static constexpr uint16_t REG_PERF_LANES = 0x0258;
+static constexpr uint16_t REG_PERF_WARPS_ACTIVE = 0x025c;
+static constexpr uint16_t REG_PERF_WG_TOTAL = 0x0260;
+static constexpr uint16_t REG_PERF_MEM_REQS = 0x0264;
+static constexpr uint16_t REG_PERF_MEM_READS = 0x0268;
+static constexpr uint16_t REG_PERF_MEM_WRITES = 0x026c;
+static constexpr uint16_t REG_PERF_MEM_READ_BYTES = 0x0270;
+static constexpr uint16_t REG_PERF_MEM_WRITE_BYTES = 0x0274;
+static constexpr uint16_t REG_PERF_L1_READ_REQS = 0x0278;
+static constexpr uint16_t REG_PERF_L1_READ_HITS = 0x027c;
+static constexpr uint16_t REG_PERF_L1_WRITE_REQS = 0x0280;
+static constexpr uint16_t REG_PERF_L1_ATOMIC_REQS = 0x0284;
+static constexpr uint16_t REG_PERF_L1_MEM_REQS = 0x0288;
+static constexpr uint16_t REG_PERF_L1_MEM_BYTES = 0x028c;
+static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
+static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
+static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;
+static constexpr uint16_t REG_PERF_I_MEM_BYTES = 0x029c;
+static constexpr uint16_t REG_PERF_TRACE_CAP = 0x02a0;
+static constexpr uint16_t REG_PERF_TRACE_OVERFLOW = 0x02a4;
+static constexpr uint16_t REG_PERF_TEX_INSTS = 0x02a8;
+static constexpr uint16_t REG_PERF_SYS_INSTS = 0x02ac;
+static constexpr uint16_t REG_PERF_KERNEL_ID = 0x02b0;
+static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
+static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
+
+static constexpr uint16_t PERF_CU_CYCLES = 0x0000;
+static constexpr uint16_t PERF_CU_WARPS_ACTIVE = 0x0004;
+static constexpr uint16_t PERF_CU_ISSUED = 0x0008;
+static constexpr uint16_t PERF_CU_ISSUE_SLOTS = 0x000c;
+static constexpr uint16_t PERF_CU_SCHED_BUBBLE = 0x0010;
+static constexpr uint16_t PERF_CU_MEM_STALL = 0x0014;
+static constexpr uint16_t PERF_CU_BAR_STALL = 0x0018;
+static constexpr uint16_t PERF_CU_FETCH_STALL = 0x001c;
+static constexpr uint16_t PERF_CU_EXEC_CYCLES = 0x0020;
+static constexpr uint16_t PERF_CU_BRANCHES = 0x0024;
+static constexpr uint16_t PERF_CU_FP_INSTS = 0x0028;
+static constexpr uint16_t PERF_CU_MEM_INSTS = 0x002c;
+static constexpr uint16_t PERF_CU_ALU_INSTS = 0x0030;
+static constexpr uint16_t PERF_CU_MISC_INSTS = 0x0034;
+static constexpr uint16_t PERF_CU_MMA_INSTS = 0x0038;
+static constexpr uint16_t PERF_CU_TEX_INSTS = 0x003c;
+static constexpr uint16_t PERF_CU_SYS_INSTS = 0x0040;
+static constexpr uint16_t PERF_CU_WG_DONE = 0x0044;
+static constexpr uint16_t PERF_CU_WARP_ISSUED = 0x0048;
+static constexpr uint16_t PERF_CU_TRACE_COUNT = 0x0068;
+static constexpr uint16_t PERF_CU_TRACE_CAP = 0x006c;
+static constexpr uint16_t PERF_CU_TRACE_OVERFLOW = 0x0070;
+static constexpr uint16_t PERF_CU_TRACE_INDEX = 0x0074;
+static constexpr uint16_t PERF_CU_TRACE_WG = 0x0078;
+static constexpr uint16_t PERF_CU_TRACE_KERNEL = 0x007c;
+static constexpr uint16_t PERF_CU_TRACE_START_LO = 0x0080;
+static constexpr uint16_t PERF_CU_TRACE_START_HI = 0x0084;
+static constexpr uint16_t PERF_CU_TRACE_END_LO = 0x0088;
+static constexpr uint16_t PERF_CU_TRACE_END_HI = 0x008c;
+static constexpr uint16_t PERF_CU_PC_INDEX = 0x0090;
+static constexpr uint16_t PERF_CU_PC_TAG = 0x0094;
+static constexpr uint16_t PERF_CU_PC_COUNT = 0x0098;
+static constexpr uint16_t PERF_CU_PC_ENTRIES = 0x009c;
+static constexpr uint16_t PERF_CU_L1_READ_REQS = 0x00a0;
+static constexpr uint16_t PERF_CU_L1_READ_HITS = 0x00a4;
+static constexpr uint16_t PERF_CU_L1_WRITE_REQS = 0x00a8;
+static constexpr uint16_t PERF_CU_L1_ATOMIC_REQS = 0x00ac;
+static constexpr uint16_t PERF_CU_L1_MEM_REQS = 0x00b0;
+static constexpr uint16_t PERF_CU_L1_MEM_BYTES = 0x00b4;
+static constexpr uint16_t PERF_CU_I_REQS = 0x00b8;
+static constexpr uint16_t PERF_CU_I_HITS = 0x00bc;
+static constexpr uint16_t PERF_CU_I_MEM_REQS = 0x00c0;
+static constexpr uint16_t PERF_CU_I_MEM_BYTES = 0x00c4;
+
 struct Options {
   std::string image;
   std::string script;
@@ -55,6 +152,8 @@ struct Options {
   uint32_t fb_base = 0;
   uint32_t fb_w = 256, fb_h = 256;
   uint32_t coalesce = 1;
+  std::string perf_trace;
+  bool perf = false;
   bool trace = false;
   bool verbose = false;
   bool quiet = false;
@@ -459,6 +558,365 @@ static void save_image(const std::string &path) {
   std::cerr << "saved " << mem.size() << " byte device image -> " << path << "\n";
 }
 
+// ---------------------------------------------------------------- perf trace
+// Read the whole performance window after the run and write the JSON consumed
+// by tools/perf/aurora_perf.py (schema "aurora.perf.v1"). The reads happen
+// after the completion status was already sampled, so they never perturb a
+// measured kernel; the JSON records `sim_cycles` as of entry.
+static std::string json_escape(const std::string &s) {
+  std::string o;
+  o.reserve(s.size() + 8);
+  for (char ch : s) {
+    switch (ch) {
+      case '"': o += "\\\""; break;
+      case '\\': o += "\\\\"; break;
+      case '\n': o += "\\n"; break;
+      case '\r': o += "\\r"; break;
+      case '\t': o += "\\t"; break;
+      default:
+        if ((unsigned char)ch < 0x20) {
+          char buf[8];
+          snprintf(buf, sizeof(buf), "\\u%04x", (unsigned char)ch);
+          o += buf;
+        } else {
+          o += ch;
+        }
+    }
+  }
+  return o;
+}
+
+static std::string base_name(const std::string &p) {
+  auto slash = p.find_last_of("/\\");
+  return slash == std::string::npos ? p : p.substr(slash + 1);
+}
+
+struct PerfWg {
+  uint32_t wg = 0;
+  uint32_t cu = 0;
+  uint32_t kernel = 0;
+  uint32_t flags = 0;
+  uint64_t start = 0;
+  uint64_t end = 0;
+};
+
+struct PerfCu {
+  uint32_t cycles_active = 0, warps_active = 0, issued = 0, issue_slots = 0;
+  uint32_t sched_bubble = 0, mem_stall = 0, bar_stall = 0, fetch_stall = 0;
+  uint32_t exec_cycles = 0;
+  uint32_t branches = 0, fp_insts = 0, mem_insts = 0, alu_insts = 0;
+  uint32_t misc_insts = 0, mma_insts = 0, tex_insts = 0, sys_insts = 0;
+  uint32_t wg_done = 0;
+  uint32_t warp_issued[8] = {0};
+  uint32_t trace_count = 0, trace_cap = 0, trace_overflow = 0;
+  uint32_t l1_read_reqs = 0, l1_read_hits = 0, l1_write_reqs = 0;
+  uint32_t l1_atomic_reqs = 0, l1_mem_reqs = 0, l1_mem_bytes = 0;
+  uint32_t i_reqs = 0, i_hits = 0, i_mem_reqs = 0, i_mem_bytes = 0;
+  std::vector<std::pair<uint32_t, uint32_t>> pc_hist;  // (pc, count)
+};
+
+static bool capture_perf(const std::string &path, bool print) {
+  const uint64_t sim_cycles = cycle_count;
+  const uint32_t num_cu = host_read(REG_PERF_NUM_CU);
+  const uint32_t warps = host_read(REG_PERF_WARPS_PER_CU);
+  const uint32_t lanes = host_read(REG_PERF_LANES);
+  if (!num_cu || !warps || !lanes) {
+    fprintf(stderr, "perf: performance window not present "
+                    "(num_cu=%u warps=%u lanes=%u)\n", num_cu, warps, lanes);
+    return false;
+  }
+  const uint32_t trace_cap = host_read(REG_PERF_TRACE_CAP);
+  const uint32_t trace_overflow = host_read(REG_PERF_TRACE_OVERFLOW);
+
+  const uint32_t g_grid_cycles = host_read(REG_PERF_CYCLES);
+  const uint32_t g_issued = host_read(REG_PERF_ISSUED);
+  const uint32_t g_issue_slots = host_read(REG_PERF_ISSUE_SLOTS);
+  const uint32_t g_sched = host_read(REG_PERF_SCHED_BUBBLE);
+  const uint32_t g_mem = host_read(REG_PERF_MEM_STALL);
+  const uint32_t g_bar = host_read(REG_PERF_BAR_STALL);
+  const uint32_t g_fetch = host_read(REG_PERF_FETCH_STALL);
+  const uint32_t g_exec = host_read(REG_PERF_EXEC_CYCLES);
+  const uint32_t g_branch = host_read(REG_PERF_BRANCHES);
+  const uint32_t g_fp = host_read(REG_PERF_FP_INSTS);
+  const uint32_t g_meminst = host_read(REG_PERF_MEM_INSTS);
+  const uint32_t g_alu = host_read(REG_PERF_ALU_INSTS);
+  const uint32_t g_misc = host_read(REG_PERF_MISC_INSTS);
+  const uint32_t g_mma = host_read(REG_PERF_MMA_INSTS);
+  const uint32_t g_tex = host_read(REG_PERF_TEX_INSTS);
+  const uint32_t g_sys = host_read(REG_PERF_SYS_INSTS);
+  const uint32_t g_warp_active = host_read(REG_PERF_WARPS_ACTIVE);
+  const uint32_t g_kernels = host_read(REG_PERF_KERNELS);
+  const uint32_t g_last_cycles = host_read(REG_PERF_LAST_KERNEL_CYCLES);
+  const uint32_t g_fence_cycles = host_read(REG_PERF_FENCE_CYCLES);
+  const uint32_t g_last_grid = host_read(REG_PERF_LAST_GRID);
+  const uint32_t g_last_block = host_read(REG_PERF_LAST_BLOCK);
+  const uint32_t g_kernel_id = host_read(REG_PERF_KERNEL_ID);
+  const uint32_t g_mem_reqs = host_read(REG_PERF_MEM_REQS);
+  const uint32_t g_mem_reads = host_read(REG_PERF_MEM_READS);
+  const uint32_t g_mem_writes = host_read(REG_PERF_MEM_WRITES);
+  const uint32_t g_mem_read_bytes = host_read(REG_PERF_MEM_READ_BYTES);
+  const uint32_t g_mem_write_bytes = host_read(REG_PERF_MEM_WRITE_BYTES);
+  const uint32_t g_l1_read_reqs = host_read(REG_PERF_L1_READ_REQS);
+  const uint32_t g_l1_read_hits = host_read(REG_PERF_L1_READ_HITS);
+  const uint32_t g_l1_write_reqs = host_read(REG_PERF_L1_WRITE_REQS);
+  const uint32_t g_l1_atomic_reqs = host_read(REG_PERF_L1_ATOMIC_REQS);
+  const uint32_t g_l1_mem_reqs = host_read(REG_PERF_L1_MEM_REQS);
+  const uint32_t g_l1_mem_bytes = host_read(REG_PERF_L1_MEM_BYTES);
+  const uint32_t g_i_reqs = host_read(REG_PERF_I_REQS);
+  const uint32_t g_i_hits = host_read(REG_PERF_I_HITS);
+  const uint32_t g_i_mem_reqs = host_read(REG_PERF_I_MEM_REQS);
+  const uint32_t g_i_mem_bytes = host_read(REG_PERF_I_MEM_BYTES);
+
+  std::vector<PerfCu> cus(num_cu);
+  std::vector<PerfWg> wgs;
+  std::map<uint32_t, uint64_t> pc_merge;
+  for (uint32_t cu = 0; cu < num_cu; cu++) {
+    const uint16_t base = (uint16_t)(REG_PERF_CU_BASE + cu * PERF_CU_STRIDE);
+    PerfCu &c = cus[cu];
+    c.cycles_active = host_read(base + PERF_CU_CYCLES);
+    c.warps_active = host_read(base + PERF_CU_WARPS_ACTIVE);
+    c.issued = host_read(base + PERF_CU_ISSUED);
+    c.issue_slots = host_read(base + PERF_CU_ISSUE_SLOTS);
+    c.sched_bubble = host_read(base + PERF_CU_SCHED_BUBBLE);
+    c.mem_stall = host_read(base + PERF_CU_MEM_STALL);
+    c.bar_stall = host_read(base + PERF_CU_BAR_STALL);
+    c.fetch_stall = host_read(base + PERF_CU_FETCH_STALL);
+    c.exec_cycles = host_read(base + PERF_CU_EXEC_CYCLES);
+    c.branches = host_read(base + PERF_CU_BRANCHES);
+    c.fp_insts = host_read(base + PERF_CU_FP_INSTS);
+    c.mem_insts = host_read(base + PERF_CU_MEM_INSTS);
+    c.alu_insts = host_read(base + PERF_CU_ALU_INSTS);
+    c.misc_insts = host_read(base + PERF_CU_MISC_INSTS);
+    c.mma_insts = host_read(base + PERF_CU_MMA_INSTS);
+    c.tex_insts = host_read(base + PERF_CU_TEX_INSTS);
+    c.sys_insts = host_read(base + PERF_CU_SYS_INSTS);
+    c.wg_done = host_read(base + PERF_CU_WG_DONE);
+    for (uint32_t w = 0; w < 8 && w < warps; w++)
+      c.warp_issued[w] = host_read((uint16_t)(base + PERF_CU_WARP_ISSUED + 4 * w));
+    c.trace_count = host_read(base + PERF_CU_TRACE_COUNT);
+    c.trace_cap = host_read(base + PERF_CU_TRACE_CAP);
+    c.trace_overflow = host_read(base + PERF_CU_TRACE_OVERFLOW);
+    for (uint32_t i = 0; i < c.trace_count && i < c.trace_cap; i++) {
+      host_write((uint16_t)(base + PERF_CU_TRACE_INDEX), i);
+      PerfWg wg;
+      wg.wg = host_read(base + PERF_CU_TRACE_WG);
+      uint32_t kf = host_read(base + PERF_CU_TRACE_KERNEL);
+      wg.kernel = kf & 0xff;
+      wg.flags = (kf >> 8) & 0xff;
+      wg.cu = cu;
+      wg.start = (uint64_t)host_read(base + PERF_CU_TRACE_START_LO) |
+                 ((uint64_t)host_read(base + PERF_CU_TRACE_START_HI) << 32);
+      wg.end = (uint64_t)host_read(base + PERF_CU_TRACE_END_LO) |
+               ((uint64_t)host_read(base + PERF_CU_TRACE_END_HI) << 32);
+      wgs.push_back(wg);
+    }
+    for (uint32_t i = 0; i < 64; i++) {
+      host_write((uint16_t)(base + PERF_CU_PC_INDEX), i);
+      const uint32_t tag = host_read(base + PERF_CU_PC_TAG);
+      const uint32_t cnt = host_read(base + PERF_CU_PC_COUNT);
+      if (cnt) {
+        c.pc_hist.push_back({tag, cnt});
+        pc_merge[tag] += cnt;
+      }
+    }
+    c.l1_read_reqs = host_read(base + PERF_CU_L1_READ_REQS);
+    c.l1_read_hits = host_read(base + PERF_CU_L1_READ_HITS);
+    c.l1_write_reqs = host_read(base + PERF_CU_L1_WRITE_REQS);
+    c.l1_atomic_reqs = host_read(base + PERF_CU_L1_ATOMIC_REQS);
+    c.l1_mem_reqs = host_read(base + PERF_CU_L1_MEM_REQS);
+    c.l1_mem_bytes = host_read(base + PERF_CU_L1_MEM_BYTES);
+    c.i_reqs = host_read(base + PERF_CU_I_REQS);
+    c.i_hits = host_read(base + PERF_CU_I_HITS);
+    c.i_mem_reqs = host_read(base + PERF_CU_I_MEM_REQS);
+    c.i_mem_bytes = host_read(base + PERF_CU_I_MEM_BYTES);
+  }
+  uint64_t g_cycles = 0;
+  for (const PerfCu &c : cus) g_cycles += c.cycles_active;
+  std::sort(wgs.begin(), wgs.end(), [](const PerfWg &a, const PerfWg &b) {
+    if (a.start != b.start) return a.start < b.start;
+    return a.wg < b.wg;
+  });
+  uint64_t span_start = 0, span_end = 0;
+  if (!wgs.empty()) {
+    span_start = wgs.front().start;
+    span_end = wgs.front().end;
+    for (auto &w : wgs) span_end = std::max(span_end, w.end);
+  }
+  // Cycle stamps are inclusive: a workgroup launched at `start` and completed
+  // at `end` occupies end-start+1 cycles.
+  const uint64_t span = span_end >= span_start && !wgs.empty()
+      ? span_end - span_start + 1 : 0;
+  const uint64_t idle = span * num_cu > g_cycles ? span * num_cu - g_cycles : 0;
+  const double l1_hit = g_l1_read_reqs ? (double)g_l1_read_hits / g_l1_read_reqs : 0.0;
+  const double i_hit = g_i_reqs ? (double)g_i_hits / g_i_reqs : 0.0;
+
+  if (print) {
+    fprintf(stderr,
+            "perf: sm_active=%llu grid_cycles=%u issued=%u issue_rate=%.3f warps_active=%u "
+            "stalls(no_ready=%u mem=%u barrier=%u icache=%u) wgs=%zu "
+            "l1_hit=%.3f mem_read=%uB mem_write=%uB\n",
+            (unsigned long long)g_cycles, g_grid_cycles, g_issued,
+            g_cycles ? (double)g_issued / g_cycles : 0.0,
+            g_warp_active, g_sched, g_mem, g_bar, g_fetch, wgs.size(), l1_hit,
+            g_mem_read_bytes, g_mem_write_bytes);
+  }
+  if (path.empty()) return true;
+
+  std::ofstream f(path);
+  if (!f) {
+    fprintf(stderr, "perf: cannot write %s\n", path.c_str());
+    return false;
+  }
+  std::ostringstream o;
+  o << "{\n";
+  o << "  \"schema\": \"aurora.perf.v1\",\n";
+  o << "  \"meta\": {\n";
+  o << "    \"tool\": \"aurora_sim\",\n";
+  o << "    \"image\": \"" << json_escape(opt.image) << "\",\n";
+  o << "    \"script\": \"" << json_escape(opt.script) << "\",\n";
+  o << "    \"kernel\": \"" << json_escape(base_name(opt.image)) << "\",\n";
+  o << "    \"grid\": " << g_last_grid << ",\n";
+  o << "    \"block\": " << g_last_block << ",\n";
+  o << "    \"cycles\": " << g_grid_cycles << ",\n";
+  o << "    \"kernels\": " << g_kernels << ",\n";
+  o << "    \"last_kernel_cycles\": " << g_last_cycles << ",\n";
+  o << "    \"fence_cycles\": " << g_fence_cycles << ",\n";
+  o << "    \"kernel_id\": " << g_kernel_id << ",\n";
+  o << "    \"sim_cycles\": " << sim_cycles << ",\n";
+  o << "    \"gpu_span_start\": " << span_start << ",\n";
+  o << "    \"gpu_span_end\": " << span_end << ",\n";
+  o << "    \"trace_capacity\": " << trace_cap << ",\n";
+  o << "    \"trace_overflow\": " << (trace_overflow ? "true" : "false") << "\n";
+  o << "  },\n";
+  o << "  \"config\": {\"num_cus\": " << num_cu << ", \"warps_per_cu\": " << warps
+    << ", \"lanes\": " << lanes << ", \"trace_capacity\": " << trace_cap << "},\n";
+  o << "  \"metrics\": {\n";
+  o << "    \"sm__cycles_active\": " << g_cycles << ",\n";
+  o << "    \"sm__cycles_grid\": " << g_grid_cycles << ",\n";
+  o << "    \"sm__cycles_elapsed\": " << span << ",\n";
+  o << "    \"sm__cycles_idle\": " << idle << ",\n";
+  o << "    \"smsp__inst_executed\": " << g_issued << ",\n";
+  o << "    \"smsp__inst_executed_op_alu\": " << g_alu << ",\n";
+  o << "    \"smsp__inst_executed_op_fp32\": " << g_fp << ",\n";
+  o << "    \"smsp__inst_executed_op_lsu\": " << g_meminst << ",\n";
+  o << "    \"smsp__inst_executed_op_branch\": " << g_branch << ",\n";
+  o << "    \"smsp__inst_executed_op_misc\": " << g_misc << ",\n";
+  o << "    \"smsp__inst_executed_op_mma\": " << g_mma << ",\n";
+  o << "    \"smsp__inst_executed_op_tex\": " << g_tex << ",\n";
+  o << "    \"smsp__inst_executed_op_sys\": " << g_sys << ",\n";
+  o << "    \"smsp__issue_active\": " << g_issued << ",\n";
+  o << "    \"smsp__issue_slots_available\": " << g_issue_slots << ",\n";
+  o << "    \"smsp__warps_active\": " << g_warp_active << ",\n";
+  o << "    \"smsp__warps_launched\": " << (uint64_t)warps * wgs.size() << ",\n";
+  o << "    \"smsp__warp_issue_stalled_no_ready\": " << g_sched << ",\n";
+  o << "    \"smsp__warp_issue_stalled_long_scoreboard\": " << g_mem << ",\n";
+  o << "    \"smsp__warp_issue_stalled_barrier\": " << g_bar << ",\n";
+  o << "    \"smsp__warp_issue_stalled_icache\": " << g_fetch << ",\n";
+  o << "    \"smsp__warp_issue_stalled_branch_resolving\": 0,\n";
+  o << "    \"sm__cycles_exec\": " << g_exec << ",\n";
+  o << "    \"l1tex__t_requests_pipe_lsu_mem_global_op_ld\": " << g_l1_read_reqs << ",\n";
+  o << "    \"l1tex__t_requests_pipe_lsu_mem_global_op_st\": " << g_l1_write_reqs << ",\n";
+  o << "    \"l1tex__t_requests_pipe_lsu_mem_global_op_atom\": " << g_l1_atomic_reqs << ",\n";
+  o << "    \"l1tex__t_requests_pipe_lsu\": " << g_l1_read_reqs + g_l1_write_reqs + g_l1_atomic_reqs << ",\n";
+  o << "    \"l1tex__t_hit_count_pipe_lsu\": " << g_l1_read_hits << ",\n";
+  o << "    \"l1tex__t_hit_rate_pipe_lsu\": " << l1_hit << ",\n";
+  o << "    \"l1tex__t_mem_requests_pipe_lsu\": " << g_l1_mem_reqs << ",\n";
+  o << "    \"l1tex__t_bytes_pipe_lsu\": " << g_l1_mem_bytes << ",\n";
+  o << "    \"l1tex__t_sectors_pipe_lsu\": " << g_l1_mem_bytes / 32 << ",\n";
+  o << "    \"smsp__inst_fetch_requests\": " << g_i_reqs << ",\n";
+  o << "    \"smsp__inst_fetch_hits\": " << g_i_hits << ",\n";
+  o << "    \"smsp__inst_fetch_hit_rate\": " << i_hit << ",\n";
+  o << "    \"smsp__inst_fetch_mem_requests\": " << g_i_mem_reqs << ",\n";
+  o << "    \"smsp__inst_fetch_bytes\": " << g_i_mem_bytes << ",\n";
+  o << "    \"lts__t_requests\": " << g_mem_reqs << ",\n";
+  o << "    \"lts__t_sectors\": " << (uint64_t)(g_mem_read_bytes + g_mem_write_bytes) / 32 << ",\n";
+  o << "    \"dram__bytes_read\": " << g_mem_read_bytes << ",\n";
+  o << "    \"dram__bytes_write\": " << g_mem_write_bytes << "\n";
+  o << "  },\n";
+  o << "  \"cus\": [\n";
+  for (uint32_t cu = 0; cu < num_cu; cu++) {
+    PerfCu &c = cus[cu];
+    o << "    {\"cu\": " << cu << ", \"metrics\": {";
+    o << "\"sm__cycles_active\": " << c.cycles_active;
+    o << ", \"smsp__inst_executed\": " << c.issued;
+    o << ", \"smsp__issue_slots_available\": " << c.issue_slots;
+    o << ", \"smsp__warps_active\": " << c.warps_active;
+    o << ", \"smsp__warp_issue_stalled_no_ready\": " << c.sched_bubble;
+    o << ", \"smsp__warp_issue_stalled_long_scoreboard\": " << c.mem_stall;
+    o << ", \"smsp__warp_issue_stalled_barrier\": " << c.bar_stall;
+    o << ", \"smsp__warp_issue_stalled_icache\": " << c.fetch_stall;
+    o << ", \"smsp__inst_executed_op_alu\": " << c.alu_insts;
+    o << ", \"smsp__inst_executed_op_fp32\": " << c.fp_insts;
+    o << ", \"smsp__inst_executed_op_lsu\": " << c.mem_insts;
+    o << ", \"smsp__inst_executed_op_branch\": " << c.branches;
+    o << ", \"smsp__inst_executed_op_misc\": " << c.misc_insts;
+    o << ", \"smsp__inst_executed_op_mma\": " << c.mma_insts;
+    o << ", \"smsp__inst_executed_op_tex\": " << c.tex_insts;
+    o << ", \"smsp__inst_executed_op_sys\": " << c.sys_insts;
+    o << ", \"sm__cycles_issue_active\": " << c.issued;
+    o << ", \"sm__cycles_exec\": " << c.exec_cycles << "}";
+    o << ", \"workgroups\": " << c.wg_done;
+    o << ", \"warp_issued\": [";
+    for (uint32_t w = 0; w < 8 && w < warps; w++) {
+      if (w) o << ", ";
+      o << c.warp_issued[w];
+    }
+    o << "]";
+    o << ", \"pc_hist\": [";
+    for (size_t i = 0; i < c.pc_hist.size(); i++) {
+      if (i) o << ", ";
+      o << "[" << c.pc_hist[i].first << ", " << c.pc_hist[i].second << "]";
+    }
+    o << "]";
+    o << ", \"l1\": {\"read_reqs\": " << c.l1_read_reqs
+      << ", \"read_hits\": " << c.l1_read_hits
+      << ", \"write_reqs\": " << c.l1_write_reqs
+      << ", \"atomic_reqs\": " << c.l1_atomic_reqs
+      << ", \"mem_reqs\": " << c.l1_mem_reqs
+      << ", \"mem_bytes\": " << c.l1_mem_bytes << "}";
+    o << ", \"icache\": {\"reqs\": " << c.i_reqs << ", \"hits\": " << c.i_hits
+      << ", \"mem_reqs\": " << c.i_mem_reqs << ", \"mem_bytes\": " << c.i_mem_bytes << "}";
+    o << ", \"trace\": {\"count\": " << c.trace_count << ", \"capacity\": "
+      << c.trace_cap << ", \"overflow\": " << (c.trace_overflow ? "true" : "false")
+      << "}}";
+    if (cu + 1 != num_cu) o << ",";
+    o << "\n";
+  }
+  o << "  ],\n";
+  o << "  \"workgroups\": [\n";
+  for (size_t i = 0; i < wgs.size(); i++) {
+    PerfWg &w = wgs[i];
+    o << "    {\"wg\": " << w.wg << ", \"cu\": " << w.cu << ", \"kernel\": "
+      << w.kernel << ", \"start\": " << w.start << ", \"end\": " << w.end
+      << ", \"fault\": " << ((w.flags & 2) ? "true" : "false") << "}";
+    if (i + 1 != wgs.size()) o << ",";
+    o << "\n";
+  }
+  o << "  ],\n";
+  o << "  \"pc_hist\": [";
+  {
+    std::vector<std::pair<uint32_t, uint64_t>> merged(pc_merge.begin(), pc_merge.end());
+    std::sort(merged.begin(), merged.end(),
+              [](const std::pair<uint32_t, uint64_t> &a,
+                 const std::pair<uint32_t, uint64_t> &b) {
+                if (a.second != b.second) return a.second > b.second;
+                return a.first < b.first;
+              });
+    for (size_t i = 0; i < merged.size(); i++) {
+      if (i) o << ", ";
+      o << "[" << merged[i].first << ", " << merged[i].second << "]";
+    }
+  }
+  o << "],\n";
+  o << "  \"api_spans\": []\n";
+  o << "}\n";
+  f << o.str();
+  f.close();
+  std::cerr << "wrote perf trace " << path << " (" << wgs.size()
+            << " workgroups, " << num_cu << " CUs)\n";
+  return true;
+}
+
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
   for (int i = 1; i < argc; i++) {
@@ -480,6 +938,8 @@ int main(int argc, char **argv) {
     else if (a == "--fb-width") opt.fb_w = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
+    else if (a == "--perf-trace") opt.perf_trace = next();
+    else if (a == "--perf") opt.perf = true;
     else if (a == "--max-cycles") opt.max_cycles = std::strtoull(next().c_str(), nullptr, 0);
     else if (a == "--trace") opt.trace = true;
     else if (a == "--verbose") opt.verbose = true;
@@ -487,7 +947,8 @@ int main(int argc, char **argv) {
     else { std::cerr << "unknown arg " << a << "\n"; return 1; }
   }
   if (opt.image.empty()) {
-    std::cerr << "usage: aurora_sim --image img.bin [--grid N] [--block N] [--coalesce 0|1]\n";
+    std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N] [--block N]\n"
+                 "                  [--coalesce 0|1] [--perf] [--perf-trace out.json]\n";
     return 1;
   }
 
@@ -519,6 +980,9 @@ int main(int argc, char **argv) {
   // COALESCE_CTL: 1 keeps the lane coalescer enabled (RTL default), 0 restores
   // the serialised one-lane-per-L1-request path.
   host_write(0x00d4, opt.coalesce ? 1u : 0u);
+  // Clear the perf window once at the start so a script with several kernels is
+  // sampled as one run. This write happens before `start` is captured below.
+  if (opt.perf || !opt.perf_trace.empty()) host_write(REG_PERF_CTL, 1);
 
   if (opt.fb_base) {
     host_write(0x30, opt.fb_base);
@@ -562,6 +1026,9 @@ int main(int argc, char **argv) {
           host_read(0x00d4) & 1u, host_read(0x00d8), host_read(0x00dc),
           host_read(0x01d4), (unsigned long long)mem_req_count,
           (unsigned long long)mem_write_count);
+  if (opt.perf || !opt.perf_trace.empty()) {
+    if (!capture_perf(opt.perf_trace, opt.perf)) return 4;
+  }
   if (!(status & 0x2)) {
     std::cerr << "*** kernel did not complete (status=0x" << std::hex << status << ")\n";
     std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)

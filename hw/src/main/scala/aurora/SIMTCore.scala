@@ -30,6 +30,35 @@ class SIMTCore(c: AuroraConfig) extends Module {
     /** Runtime enable for the lane coalescer (host CSR `COALESCE_CTL`). Only
       * consulted when `c.coalesce` is true. */
     val coalesceEn = Input(Bool())
+    /** Re-usable cycle-accurate performance counters (docs/perf.md). `perfClear`
+      * is a one-cycle pulse from the host `PERF_CTL` register; the counters are
+      * free-running between clears so a whole script (several kernels) can be
+      * sampled once, exactly like a PMU snapshot. */
+    val perfClear = Input(Bool())
+    val perfPcIndex = Input(UInt(6.W))
+    val perf = Output(new Bundle {
+      val cyclesActive = UInt(32.W)
+      val warpsActiveCycles = UInt(32.W)
+      val issued = UInt(32.W)
+      val issueSlots = UInt(32.W)
+      val schedBubble = UInt(32.W)
+      val memStall = UInt(32.W)
+      val barStall = UInt(32.W)
+      val fetchStall = UInt(32.W)
+      val execCycles = UInt(32.W)
+      val aluInsts = UInt(32.W)
+      val fpInsts = UInt(32.W)
+      val memInsts = UInt(32.W)
+      val ctrlInsts = UInt(32.W)
+      val miscInsts = UInt(32.W)
+      val mmaInsts = UInt(32.W)
+      val texInsts = UInt(32.W)
+      val sysInsts = UInt(32.W)
+      val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
+      val pcTag = UInt(32.W)
+      val pcCount = UInt(32.W)
+      val pcEntries = UInt(8.W)
+    })
     val dbg = Output(new Bundle {
       val pc = UInt(32.W)
       val state = UInt(3.W)
@@ -915,4 +944,140 @@ class SIMTCore(c: AuroraConfig) extends Module {
   when(allArrived && barWait.asUInt.orR) {
     for (wb <- 0 until W) { barWait(wb) := false.B }
   }
+
+  // Performance counters -----------------------------------------------------
+  //
+  // All counters are exact cycle counts taken from the same pipeline state that
+  // gates issue, so `cyclesActive` is the number of cycles in which this CU had
+  // a live workgroup and every cycle is classified into exactly one of
+  // issue-slot / fetch / execute / memory / scheduler-bubble / barrier-bubble.
+  //
+  // The 64-entry PC table is a small tagged hotspot histogram: an executing
+  // instruction either increments its exact PC's count or takes the next
+  // round-robin slot. It is *not* a PMU sample: the counts are exact for the
+  // PCs that remain resident, and eviction is approximate (documented in
+  // docs/perf.md).
+  val PerfPcEntries = 64
+  val perfCyclesActive = RegInit(0.U(32.W))
+  val perfWarpsActive = RegInit(0.U(32.W))
+  val perfIssued = RegInit(0.U(32.W))
+  val perfIssueSlots = RegInit(0.U(32.W))
+  val perfSchedBubble = RegInit(0.U(32.W))
+  val perfMemStall = RegInit(0.U(32.W))
+  val perfBarStall = RegInit(0.U(32.W))
+  val perfFetchStall = RegInit(0.U(32.W))
+  val perfExecCycles = RegInit(0.U(32.W))
+  val perfAluInsts = RegInit(0.U(32.W))
+  val perfFpInsts = RegInit(0.U(32.W))
+  val perfMemInsts = RegInit(0.U(32.W))
+  val perfCtrlInsts = RegInit(0.U(32.W))
+  val perfMiscInsts = RegInit(0.U(32.W))
+  val perfMmaInsts = RegInit(0.U(32.W))
+  val perfTexInsts = RegInit(0.U(32.W))
+  val perfSysInsts = RegInit(0.U(32.W))
+  val perfWarpIssued = RegInit(VecInit(Seq.fill(W)(0.U(32.W))))
+  val perfPcTag = RegInit(VecInit(Seq.fill(PerfPcEntries)(0.U(32.W))))
+  val perfPcCount = RegInit(VecInit(Seq.fill(PerfPcEntries)(0.U(16.W))))
+  val perfPcRR = RegInit(0.U(6.W))
+
+  val perfOn = started && !doneReg && !allZero
+  val perfExec = perfOn && state === sExec
+  val perfIssueFire = io.ireq.fire
+  val activeWarps = PopCount(VecInit((0 until W).map(wb => active(wb) =/= 0.U)))
+
+  when(io.perfClear) {
+    perfCyclesActive := 0.U
+    perfWarpsActive := 0.U
+    perfIssued := 0.U
+    perfIssueSlots := 0.U
+    perfSchedBubble := 0.U
+    perfMemStall := 0.U
+    perfBarStall := 0.U
+    perfFetchStall := 0.U
+    perfExecCycles := 0.U
+    perfAluInsts := 0.U
+    perfFpInsts := 0.U
+    perfMemInsts := 0.U
+    perfCtrlInsts := 0.U
+    perfMiscInsts := 0.U
+    perfMmaInsts := 0.U
+    perfTexInsts := 0.U
+    perfSysInsts := 0.U
+    for (i <- 0 until W) { perfWarpIssued(i) := 0.U }
+    for (i <- 0 until PerfPcEntries) {
+      perfPcTag(i) := 0.U
+      perfPcCount(i) := 0.U
+    }
+    perfPcRR := 0.U
+  }.otherwise {
+    when(perfOn) {
+      perfCyclesActive := perfCyclesActive + 1.U
+      perfWarpsActive := perfWarpsActive + activeWarps
+      when(state === sIdle && anyReady) {
+        perfIssueSlots := perfIssueSlots + 1.U
+      }
+      when(perfIssueFire) {
+        perfIssued := perfIssued + 1.U
+        perfWarpIssued(chosen) := perfWarpIssued(chosen) + 1.U
+      }
+      when(state === sFetch) { perfFetchStall := perfFetchStall + 1.U }
+      when(state === sExec || state === sMma) { perfExecCycles := perfExecCycles + 1.U }
+      when(state === sMem || state === sXlate) { perfMemStall := perfMemStall + 1.U }
+      when(state === sIdle && !anyReady) {
+        when(barWait.asUInt.orR) { perfBarStall := perfBarStall + 1.U }
+          .otherwise { perfSchedBubble := perfSchedBubble + 1.U }
+      }
+      when(perfExec) {
+        switch(d.cls) {
+          is(ISA.CLS_ALU.U) { perfAluInsts := perfAluInsts + 1.U }
+          is(ISA.CLS_FP.U) { perfFpInsts := perfFpInsts + 1.U }
+          is(ISA.CLS_MEM.U) { perfMemInsts := perfMemInsts + 1.U }
+          is(ISA.CLS_CTRL.U) { perfCtrlInsts := perfCtrlInsts + 1.U }
+          is(ISA.CLS_MISC.U) { perfMiscInsts := perfMiscInsts + 1.U }
+          is(ISA.CLS_MMA.U) { perfMmaInsts := perfMmaInsts + 1.U }
+          is(ISA.CLS_TEX.U) { perfTexInsts := perfTexInsts + 1.U }
+          is(ISA.CLS_SYS.U) { perfSysInsts := perfSysInsts + 1.U }
+        }
+      }
+    }
+    when(perfExec) {
+      val pcNow = pc(w)
+      val pcHit = VecInit((0 until PerfPcEntries).map { i =>
+        perfPcCount(i) =/= 0.U && perfPcTag(i) === pcNow
+      })
+      when(pcHit.asUInt.orR) {
+        val hitIdx = PriorityEncoder(pcHit.asUInt)
+        when(perfPcCount(hitIdx) =/= "hffff".U) {
+          perfPcCount(hitIdx) := perfPcCount(hitIdx) + 1.U
+        }
+      }.otherwise {
+        perfPcTag(perfPcRR) := pcNow
+        perfPcCount(perfPcRR) := 1.U
+        perfPcRR := Mux(perfPcRR === (PerfPcEntries - 1).U, 0.U, perfPcRR + 1.U)
+      }
+    }
+  }
+
+  io.perf.cyclesActive := perfCyclesActive
+  io.perf.warpsActiveCycles := perfWarpsActive
+  io.perf.issued := perfIssued
+  io.perf.issueSlots := perfIssueSlots
+  io.perf.schedBubble := perfSchedBubble
+  io.perf.memStall := perfMemStall
+  io.perf.barStall := perfBarStall
+  io.perf.fetchStall := perfFetchStall
+  io.perf.execCycles := perfExecCycles
+  io.perf.aluInsts := perfAluInsts
+  io.perf.fpInsts := perfFpInsts
+  io.perf.memInsts := perfMemInsts
+  io.perf.ctrlInsts := perfCtrlInsts
+  io.perf.miscInsts := perfMiscInsts
+  io.perf.mmaInsts := perfMmaInsts
+  io.perf.texInsts := perfTexInsts
+  io.perf.sysInsts := perfSysInsts
+  io.perf.warpIssued := perfWarpIssued
+  io.perf.pcTag := perfPcTag(io.perfPcIndex)
+  io.perf.pcCount := perfPcCount(io.perfPcIndex).pad(32)
+  io.perf.pcEntries := PopCount(VecInit(
+    (0 until PerfPcEntries).map(i => perfPcCount(i) =/= 0.U))).pad(8)
 }

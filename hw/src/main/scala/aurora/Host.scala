@@ -122,6 +122,111 @@ object HostRegs {
   val MMU_FAULT = 0x01f0        // RO bit0 valid, bit16 write, [15:8] MMU detail, [31:24] ISA fault code
   val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
   val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
+
+  // Performance-counter window (docs/perf.md). The block is deliberately
+  // read-mostly: the simulator samples it after a kernel (or a whole script)
+  // completes, exactly like a profiler reading a PMU snapshot. `PERF_CTL` is
+  // the only write besides the trace/PC-table index registers.
+  //
+  // Global window 0x0200..0x02bf: aggregate counters over every CU since the
+  // last `PERF_CTL` clear, plus the grid/kernel lifetime counters. Per-CU
+  // window 0x0300 + 0x100*cu: the same counters for one CU, its per-warp issue
+  // counts, its on-chip workgroup trace ring and its PC hotspot table.
+  val PERF_BASE = 0x0200
+  val PERF_CTL = 0x0200          // W1P bit0: clear all counters, trace and PC tables
+  val PERF_CYCLES = 0x0204       // RO cycles with a grid running (sum of kernel spans)
+  val PERF_ISSUED = 0x0208       // RO issued warp instructions, all CUs
+  val PERF_ISSUE_SLOTS = 0x020c  // RO cycles a ready warp was available to issue
+  val PERF_SCHED_BUBBLE = 0x0210 // RO cycles with no ready warp (not at a barrier)
+  val PERF_MEM_STALL = 0x0214    // RO cycles in sMem/sXlate (long-scoreboard stall)
+  val PERF_BAR_STALL = 0x0218    // RO cycles with no ready warp because of a barrier
+  val PERF_FETCH_STALL = 0x021c  // RO cycles waiting for an instruction-cache response
+  val PERF_EXEC_CYCLES = 0x0220  // RO cycles in sExec/sMma
+  val PERF_BRANCHES = 0x0224     // RO control instructions executed
+  val PERF_FP_INSTS = 0x0228     // RO FP instructions executed
+  val PERF_MEM_INSTS = 0x022c    // RO memory instructions executed
+  val PERF_ALU_INSTS = 0x0230    // RO ALU instructions executed
+  val PERF_MISC_INSTS = 0x0234   // RO MISC instructions executed
+  val PERF_MMA_INSTS = 0x0238    // RO MMA instructions executed
+  val PERF_KERNELS = 0x023c      // RO completed grids (legacy MMIO launch path)
+  val PERF_LAST_KERNEL_CYCLES = 0x0240 // RO duration of the last grid
+  val PERF_FENCE_CYCLES = 0x0244 // RO cycles from the last grid start to its fence ack
+  val PERF_LAST_GRID = 0x0248    // RO grid dimension of the last grid
+  val PERF_LAST_BLOCK = 0x024c   // RO block dimension of the last grid
+  val PERF_NUM_CU = 0x0250       // RO instantiated CU count
+  val PERF_WARPS_PER_CU = 0x0254 // RO warps per CU
+  val PERF_LANES = 0x0258        // RO lanes per warp
+  val PERF_WARPS_ACTIVE = 0x025c // RO warp-cycles with a non-exited warp
+  val PERF_WG_TOTAL = 0x0260     // RO dispatched workgroups across all CUs
+  val PERF_MEM_REQS = 0x0264     // RO top-level memory-port requests (both ports)
+  val PERF_MEM_READS = 0x0268    // RO top-level read requests
+  val PERF_MEM_WRITES = 0x026c   // RO top-level write requests
+  val PERF_MEM_READ_BYTES = 0x0270  // RO bytes read at the memory port
+  val PERF_MEM_WRITE_BYTES = 0x0274 // RO strobed bytes written
+  val PERF_L1_READ_REQS = 0x0278 // RO L1D read requests (all CUs)
+  val PERF_L1_READ_HITS = 0x027c // RO L1D read hits
+  val PERF_L1_WRITE_REQS = 0x0280 // RO L1D write requests
+  val PERF_L1_ATOMIC_REQS = 0x0284 // RO L1D atomic requests
+  val PERF_L1_MEM_REQS = 0x0288  // RO L1D -> memory requests
+  val PERF_L1_MEM_BYTES = 0x028c // RO L1D -> memory bytes
+  val PERF_I_REQS = 0x0290       // RO instruction-cache requests
+  val PERF_I_HITS = 0x0294       // RO instruction-cache hits
+  val PERF_I_MEM_REQS = 0x0298   // RO instruction-cache memory requests
+  val PERF_I_MEM_BYTES = 0x029c  // RO instruction-cache memory bytes
+  val PERF_TRACE_CAP = 0x02a0    // RO workgroup trace capacity per CU
+  val PERF_TRACE_OVERFLOW = 0x02a4 // RO any per-CU trace ring overflowed
+  val PERF_TEX_INSTS = 0x02a8    // RO TEX-class instructions (fault in this RTL)
+  val PERF_SYS_INSTS = 0x02ac    // RO SYS-class instructions (fault in this RTL)
+  val PERF_KERNEL_ID = 0x02b0    // RO current kernel sequence number
+  val PERF_CU_BASE = 0x0300      // per-CU window base, stride 0x100, up to 16 CUs
+  val PERF_CU_STRIDE = 0x0100
+  val PERF_CU_END = 0x1300
+
+  // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
+  val PERF_CU_CYCLES = 0x0000
+  val PERF_CU_WARPS_ACTIVE = 0x0004
+  val PERF_CU_ISSUED = 0x0008
+  val PERF_CU_ISSUE_SLOTS = 0x000c
+  val PERF_CU_SCHED_BUBBLE = 0x0010
+  val PERF_CU_MEM_STALL = 0x0014
+  val PERF_CU_BAR_STALL = 0x0018
+  val PERF_CU_FETCH_STALL = 0x001c
+  val PERF_CU_EXEC_CYCLES = 0x0020
+  val PERF_CU_BRANCHES = 0x0024
+  val PERF_CU_FP_INSTS = 0x0028
+  val PERF_CU_MEM_INSTS = 0x002c
+  val PERF_CU_ALU_INSTS = 0x0030
+  val PERF_CU_MISC_INSTS = 0x0034
+  val PERF_CU_MMA_INSTS = 0x0038
+  val PERF_CU_TEX_INSTS = 0x003c
+  val PERF_CU_SYS_INSTS = 0x0040
+  val PERF_CU_WG_DONE = 0x0044
+  val PERF_CU_WARP_ISSUED = 0x0048 // [0x0048..0x0064]: 8 warp counters
+  val PERF_CU_TRACE_COUNT = 0x0068
+  val PERF_CU_TRACE_CAP = 0x006c
+  val PERF_CU_TRACE_OVERFLOW = 0x0070
+  val PERF_CU_TRACE_INDEX = 0x0074  // RW trace-read index
+  val PERF_CU_TRACE_WG = 0x0078     // RO trace entry wgId
+  val PERF_CU_TRACE_KERNEL = 0x007c // RO trace entry kernel|flags<<8
+  val PERF_CU_TRACE_START_LO = 0x0080
+  val PERF_CU_TRACE_START_HI = 0x0084
+  val PERF_CU_TRACE_END_LO = 0x0088
+  val PERF_CU_TRACE_END_HI = 0x008c
+  val PERF_CU_PC_INDEX = 0x0090     // RW PC-table index
+  val PERF_CU_PC_TAG = 0x0094       // RO PC of the indexed hotspot entry
+  val PERF_CU_PC_COUNT = 0x0098     // RO executed-instruction count of that PC
+  val PERF_CU_PC_ENTRIES = 0x009c   // RO number of valid hotspot entries
+  val PERF_CU_L1_READ_REQS = 0x00a0
+  val PERF_CU_L1_READ_HITS = 0x00a4
+  val PERF_CU_L1_WRITE_REQS = 0x00a8
+  val PERF_CU_L1_ATOMIC_REQS = 0x00ac
+  val PERF_CU_L1_MEM_REQS = 0x00b0
+  val PERF_CU_L1_MEM_BYTES = 0x00b4
+  val PERF_CU_I_REQS = 0x00b8
+  val PERF_CU_I_HITS = 0x00bc
+  val PERF_CU_I_MEM_REQS = 0x00c0
+  val PERF_CU_I_MEM_BYTES = 0x00c4
+
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
 }

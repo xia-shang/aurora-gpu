@@ -170,6 +170,18 @@ class L1D(c: AuroraConfig) extends Module {
     val req = Flipped(Decoupled(new L1Req(c)))
     val resp = Decoupled(new L1Resp(c))
     val mem = new AuroraMemPort(c)
+    val perfClear = Input(Bool())
+    /** Cycle-accurate L1D traffic counters for the perf window (docs/perf.md).
+      * `readHits` counts read requests that hit; a write hit is still
+      * write-through and is counted as a memory request, not as a read hit. */
+    val stats = Output(new Bundle {
+      val readReqs = UInt(32.W)
+      val readHits = UInt(32.W)
+      val writeReqs = UInt(32.W)
+      val atomicReqs = UInt(32.W)
+      val memReqs = UInt(32.W)
+      val memBytes = UInt(32.W)
+    })
   })
 
   val lineBytes = c.dataBits / 8
@@ -284,6 +296,43 @@ class L1D(c: AuroraConfig) extends Module {
     }
   }
 
+  // Performance counters (docs/perf.md).
+  val stReadReqs = RegInit(0.U(32.W))
+  val stReadHits = RegInit(0.U(32.W))
+  val stWriteReqs = RegInit(0.U(32.W))
+  val stAtomicReqs = RegInit(0.U(32.W))
+  val stMemReqs = RegInit(0.U(32.W))
+  val stMemBytes = RegInit(0.U(32.W))
+  when(io.perfClear) {
+    stReadReqs := 0.U
+    stReadHits := 0.U
+    stWriteReqs := 0.U
+    stAtomicReqs := 0.U
+    stMemReqs := 0.U
+    stMemBytes := 0.U
+  }.otherwise {
+    when(io.req.fire) {
+      when(io.req.bits.atomic) { stAtomicReqs := stAtomicReqs + 1.U }
+        .elsewhen(io.req.bits.write) { stWriteReqs := stWriteReqs + 1.U }
+        .otherwise {
+          stReadReqs := stReadReqs + 1.U
+          when(isHit) { stReadHits := stReadHits + 1.U }
+        }
+    }
+    when(io.mem.req.fire) {
+      stMemReqs := stMemReqs + 1.U
+      stMemBytes := stMemBytes + Mux(io.mem.req.bits.write,
+        PopCount(io.mem.req.bits.strb).pad(32),
+        Mux(io.mem.req.bits.atomic, 4.U(32.W), (lineBytes).U(32.W)))
+    }
+  }
+  io.stats.readReqs := stReadReqs
+  io.stats.readHits := stReadHits
+  io.stats.writeReqs := stWriteReqs
+  io.stats.atomicReqs := stAtomicReqs
+  io.stats.memReqs := stMemReqs
+  io.stats.memBytes := stMemBytes
+
 }
 
 /** Per-CU instruction cache, 8 KiB, 64-byte lines, two instructions per fetch. */
@@ -292,6 +341,13 @@ class L1I(c: AuroraConfig) extends Module {
     val req = Flipped(Decoupled(new ICacheReq(c)))
     val resp = Decoupled(new ICacheResp)
     val mem = new AuroraMemPort(c)
+    val perfClear = Input(Bool())
+    val stats = Output(new Bundle {
+      val reqs = UInt(32.W)
+      val hits = UInt(32.W)
+      val memReqs = UInt(32.W)
+      val memBytes = UInt(32.W)
+    })
   })
 
   val lineBytes = 64
@@ -367,6 +423,34 @@ class L1I(c: AuroraConfig) extends Module {
       when(io.resp.ready) { state := sIdle }
     }
   }
+
+  // Performance counters (docs/perf.md).
+  val stReqs = RegInit(0.U(32.W))
+  val stHits = RegInit(0.U(32.W))
+  val stMemReqs = RegInit(0.U(32.W))
+  val stMemBytes = RegInit(0.U(32.W))
+  val reqLineIdx = io.req.bits.pc(offBits + idxBits - 1, offBits)
+  val reqTagBits = Cat(0.U((c.addrBits - 32).W), io.req.bits.pc(31, offBits + idxBits))
+  val reqIsHit = valid(reqLineIdx) && tags(reqLineIdx) === reqTagBits
+  when(io.perfClear) {
+    stReqs := 0.U
+    stHits := 0.U
+    stMemReqs := 0.U
+    stMemBytes := 0.U
+  }.otherwise {
+    when(io.req.fire) {
+      stReqs := stReqs + 1.U
+      when(reqIsHit) { stHits := stHits + 1.U }
+    }
+    when(io.mem.req.fire) {
+      stMemReqs := stMemReqs + 1.U
+      stMemBytes := stMemBytes + lineBytes.U(32.W)
+    }
+  }
+  io.stats.reqs := stReqs
+  io.stats.hits := stHits
+  io.stats.memReqs := stMemReqs
+  io.stats.memBytes := stMemBytes
 
 }
 

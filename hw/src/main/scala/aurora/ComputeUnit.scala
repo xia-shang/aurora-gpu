@@ -29,6 +29,56 @@ class ComputeUnit(c: AuroraConfig) extends Module {
     val clockCount = Input(UInt(64.W))
     /** Lane-coalescer enable, broadcast from the host CSR file. */
     val coalesceEn = Input(Bool())
+    /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
+    val perfClear = Input(Bool())
+    /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
+    val kernelId = Input(UInt(8.W))
+    /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */
+    val perfTraceIndex = Input(UInt(9.W))
+    /** PC-hotspot read index selected by `PERF_CU_PC_INDEX`. */
+    val perfPcIndex = Input(UInt(6.W))
+    val perf = Output(new Bundle {
+      val cyclesActive = UInt(32.W)
+      val warpsActiveCycles = UInt(32.W)
+      val issued = UInt(32.W)
+      val issueSlots = UInt(32.W)
+      val schedBubble = UInt(32.W)
+      val memStall = UInt(32.W)
+      val barStall = UInt(32.W)
+      val fetchStall = UInt(32.W)
+      val execCycles = UInt(32.W)
+      val aluInsts = UInt(32.W)
+      val fpInsts = UInt(32.W)
+      val memInsts = UInt(32.W)
+      val ctrlInsts = UInt(32.W)
+      val miscInsts = UInt(32.W)
+      val mmaInsts = UInt(32.W)
+      val texInsts = UInt(32.W)
+      val sysInsts = UInt(32.W)
+      val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
+      val wgDone = UInt(32.W)
+      val traceCount = UInt(16.W)
+      val traceCap = UInt(16.W)
+      val traceOverflow = Bool()
+      val traceWg = UInt(32.W)
+      val traceKernel = UInt(8.W)
+      val traceFlags = UInt(8.W)
+      val traceStart = UInt(48.W)
+      val traceEnd = UInt(48.W)
+      val pcTag = UInt(32.W)
+      val pcCount = UInt(32.W)
+      val pcEntries = UInt(8.W)
+      val l1ReadReqs = UInt(32.W)
+      val l1ReadHits = UInt(32.W)
+      val l1WriteReqs = UInt(32.W)
+      val l1AtomicReqs = UInt(32.W)
+      val l1MemReqs = UInt(32.W)
+      val l1MemBytes = UInt(32.W)
+      val iReqs = UInt(32.W)
+      val iHits = UInt(32.W)
+      val iMemReqs = UInt(32.W)
+      val iMemBytes = UInt(32.W)
+    })
     /** Coalescer diagnostics: L1D data requests, of which line requests, and
       * the L1D -> L2 memory requests they produced (free-running counters). */
     val l1Req = Output(UInt(32.W))
@@ -62,6 +112,8 @@ class ComputeUnit(c: AuroraConfig) extends Module {
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount
   core.io.coalesceEn := io.coalesceEn
+  core.io.perfClear := io.perfClear
+  core.io.perfPcIndex := io.perfPcIndex
   io.dbg <> core.io.dbg
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
@@ -87,6 +139,97 @@ class ComputeUnit(c: AuroraConfig) extends Module {
   io.l1Req := l1ReqCnt
   io.l1Line := l1LineCnt
   io.l1Mem := l1MemCnt
+
+  l1d.io.perfClear := io.perfClear
+  l1i.io.perfClear := io.perfClear
+
+  // Per-CU workgroup trace ring (docs/perf.md). One workgroup is resident per
+  // CU at a time, so the dispatch records the start and stashes its slot; the
+  // completion fills in the end cycle. Capacity is 512 entries; on overflow the
+  // ring stops recording and sets the sticky overflow flag.
+  val TraceCap = 512
+  val traceWg = Reg(Vec(TraceCap, UInt(32.W)))
+  val traceKernel = Reg(Vec(TraceCap, UInt(8.W)))
+  val traceFlags = Reg(Vec(TraceCap, UInt(8.W)))
+  val traceStart = Reg(Vec(TraceCap, UInt(48.W)))
+  val traceEnd = Reg(Vec(TraceCap, UInt(48.W)))
+  val traceCount = RegInit(0.U(10.W))
+  val traceOverflow = RegInit(false.B)
+  val traceSlot = Reg(UInt(9.W))
+  val traceSlotValid = RegInit(false.B)
+  val wgDoneCnt = RegInit(0.U(32.W))
+  val traceWidx = traceCount(8, 0)
+
+  when(io.perfClear) {
+    traceCount := 0.U
+    traceOverflow := false.B
+    traceSlotValid := false.B
+    wgDoneCnt := 0.U
+  }.otherwise {
+    when(io.launch.fire) {
+      when(traceCount < TraceCap.U) {
+        traceWg(traceWidx) := io.launch.bits.wgId
+        traceKernel(traceWidx) := io.kernelId
+        traceFlags(traceWidx) := 0.U
+        traceStart(traceWidx) := io.clockCount(47, 0)
+        traceEnd(traceWidx) := 0.U
+        traceSlot := traceWidx
+        traceSlotValid := true.B
+        traceCount := traceCount + 1.U
+      }.otherwise {
+        traceOverflow := true.B
+        traceSlotValid := false.B
+      }
+    }
+    when(io.done.fire && traceSlotValid) {
+      traceEnd(traceSlot) := io.clockCount(47, 0)
+      // bit0 = entry valid, bit1 = workgroup faulted.
+      traceFlags(traceSlot) := Cat(0.U(6.W), io.done.bits.fault, 1.U(1.W))
+      traceSlotValid := false.B
+    }
+    when(io.done.fire) { wgDoneCnt := wgDoneCnt + 1.U }
+  }
+
+  io.perf.cyclesActive := core.io.perf.cyclesActive
+  io.perf.warpsActiveCycles := core.io.perf.warpsActiveCycles
+  io.perf.issued := core.io.perf.issued
+  io.perf.issueSlots := core.io.perf.issueSlots
+  io.perf.schedBubble := core.io.perf.schedBubble
+  io.perf.memStall := core.io.perf.memStall
+  io.perf.barStall := core.io.perf.barStall
+  io.perf.fetchStall := core.io.perf.fetchStall
+  io.perf.execCycles := core.io.perf.execCycles
+  io.perf.aluInsts := core.io.perf.aluInsts
+  io.perf.fpInsts := core.io.perf.fpInsts
+  io.perf.memInsts := core.io.perf.memInsts
+  io.perf.ctrlInsts := core.io.perf.ctrlInsts
+  io.perf.miscInsts := core.io.perf.miscInsts
+  io.perf.mmaInsts := core.io.perf.mmaInsts
+  io.perf.texInsts := core.io.perf.texInsts
+  io.perf.sysInsts := core.io.perf.sysInsts
+  io.perf.warpIssued := core.io.perf.warpIssued
+  io.perf.wgDone := wgDoneCnt
+  io.perf.traceCount := traceCount.pad(16)
+  io.perf.traceCap := TraceCap.U
+  io.perf.traceOverflow := traceOverflow
+  io.perf.traceWg := traceWg(io.perfTraceIndex)
+  io.perf.traceKernel := traceKernel(io.perfTraceIndex)
+  io.perf.traceFlags := traceFlags(io.perfTraceIndex)
+  io.perf.traceStart := traceStart(io.perfTraceIndex)
+  io.perf.traceEnd := traceEnd(io.perfTraceIndex)
+  io.perf.pcTag := core.io.perf.pcTag
+  io.perf.pcCount := core.io.perf.pcCount
+  io.perf.pcEntries := core.io.perf.pcEntries
+  io.perf.l1ReadReqs := l1d.io.stats.readReqs
+  io.perf.l1ReadHits := l1d.io.stats.readHits
+  io.perf.l1WriteReqs := l1d.io.stats.writeReqs
+  io.perf.l1AtomicReqs := l1d.io.stats.atomicReqs
+  io.perf.l1MemReqs := l1d.io.stats.memReqs
+  io.perf.l1MemBytes := l1d.io.stats.memBytes
+  io.perf.iReqs := l1i.io.stats.reqs
+  io.perf.iHits := l1i.io.stats.hits
+  io.perf.iMemReqs := l1i.io.stats.memReqs
+  io.perf.iMemBytes := l1i.io.stats.memBytes
 
   if (c.useMmu) {
     val mmu = Module(new MMU(c))

@@ -65,6 +65,60 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   cycle := cycle + 1.U
   for (i <- 0 until c.numCU) { cus(i).io.clockCount := cycle }
 
+  // ------------------------------------------------------------ perf window
+  // Cycle-accurate performance counters and the on-chip workgroup trace
+  // (docs/perf.md). The host samples the whole window after a kernel or after
+  // a complete script; `PERF_CTL.clear` resets every counter, the trace ring
+  // and the PC hotspot tables. None of this state feeds the functional path.
+  val perfClear = RegInit(false.B)
+  perfClear := false.B
+  val kernelSeq = RegInit(0.U(8.W))
+  val perfGridStart = RegInit(0.U(64.W))
+  val perfGridCycles = RegInit(0.U(32.W))
+  val perfKernelCount = RegInit(0.U(32.W))
+  val perfLastKernelCycles = RegInit(0.U(32.W))
+  val perfFenceCycles = RegInit(0.U(32.W))
+  val perfLastGrid = RegInit(0.U(32.W))
+  val perfLastBlock = RegInit(0.U(32.W))
+  val cuTraceIdx = RegInit(VecInit(Seq.fill(c.numCU)(0.U(9.W))))
+  val cuPcIdx = RegInit(VecInit(Seq.fill(c.numCU)(0.U(6.W))))
+  for (i <- 0 until c.numCU) {
+    cus(i).io.perfClear := perfClear
+    cus(i).io.kernelId := kernelSeq
+    cus(i).io.perfTraceIndex := cuTraceIdx(i)
+    cus(i).io.perfPcIndex := cuPcIdx(i)
+  }
+
+  // Memory-port counters: every request that leaves Aurora, split by read/write
+  // and by the bytes it moves. Reads are full 64-byte lines; atomics return one
+  // 32-bit word; writes move the strobed byte count.
+  val perfMemReqs = RegInit(0.U(32.W))
+  val perfMemReads = RegInit(0.U(32.W))
+  val perfMemWrites = RegInit(0.U(32.W))
+  val perfMemReadBytes = RegInit(0.U(32.W))
+  val perfMemWriteBytes = RegInit(0.U(32.W))
+  when(perfClear) {
+    perfMemReqs := 0.U
+    perfMemReads := 0.U
+    perfMemWrites := 0.U
+    perfMemReadBytes := 0.U
+    perfMemWriteBytes := 0.U
+  }.otherwise {
+    for (port <- Seq(io.mem, io.mem2)) {
+      when(port.req.fire) {
+        perfMemReqs := perfMemReqs + 1.U
+        when(port.req.bits.write) {
+          perfMemWrites := perfMemWrites + 1.U
+          perfMemWriteBytes := perfMemWriteBytes + PopCount(port.req.bits.strb).pad(32)
+        }.otherwise {
+          perfMemReads := perfMemReads + 1.U
+          perfMemReadBytes := perfMemReadBytes +
+            Mux(port.req.bits.atomic, 4.U(32.W), (c.dataBits / 8).U(32.W))
+        }
+      }
+    }
+  }
+
   // Host-visible registers.
   val codeAddr = RegInit(0.U(32.W))
   val constAddr = RegInit(0.U(32.W))
@@ -198,7 +252,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val launchEntry = RegInit(0.U(32.W))
 
   // Host register read mux.
-  io.host.rdata := MuxLookup(io.host.addr, 0.U(32.W))(
+  val hostRdata = MuxLookup(io.host.addr, 0.U(32.W))(
     Seq(
       HostRegs.MAGIC.U(16.W) -> HostRegs.MAGIC_VALUE.U(32.W),
       HostRegs.VERSION.U(16.W) -> HostRegs.VERSION_VALUE.U(32.W),
@@ -326,6 +380,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
           launchGrid := gridReg
           launchBlock := blockReg
           launchEntry := entryReg
+          kernelSeq := kernelSeq + 1.U
+          perfGridStart := cycle
+          perfLastGrid := gridReg
+          perfLastBlock := blockReg(9, 0)
         }
         irqEnable := io.host.wdata(1)
         when(io.host.wdata(2)) {
@@ -408,6 +466,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       is((HostRegs.SCRATCH0 + 20).U(16.W)) { scratch(5) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 24).U(16.W)) { scratch(6) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 28).U(16.W)) { scratch(7) := io.host.wdata }
+      is(HostRegs.PERF_CTL.U(16.W)) {
+        when(io.host.wdata(0)) {
+          perfClear := true.B
+          kernelSeq := 0.U
+          perfGridCycles := 0.U
+          perfKernelCount := 0.U
+          perfLastKernelCycles := 0.U
+          perfFenceCycles := 0.U
+          perfLastGrid := 0.U
+          perfLastBlock := 0.U
+          perfGridStart := cycle
+          for (i <- 0 until c.numCU) {
+            cuTraceIdx(i) := 0.U
+            cuPcIdx(i) := 0.U
+          }
+        }
+      }
+    }
+    // Per-CU perf window: only the two read-index registers are writable.
+    when(io.host.addr >= HostRegs.PERF_CU_BASE.U &&
+         io.host.addr < HostRegs.PERF_CU_END.U) {
+      val perfCuOff = io.host.addr - HostRegs.PERF_CU_BASE.U
+      val perfCuSel = perfCuOff(11, 8)
+      val perfCuReg = perfCuOff(7, 0)
+      when(perfCuSel < c.numCU.U) {
+        for (i <- 0 until c.numCU) {
+          when(perfCuSel === i.U) {
+            when(perfCuReg === HostRegs.PERF_CU_TRACE_INDEX.U) {
+              cuTraceIdx(i) := io.host.wdata(8, 0)
+            }
+            when(perfCuReg === HostRegs.PERF_CU_PC_INDEX.U) {
+              cuPcIdx(i) := io.host.wdata(5, 0)
+            }
+          }
+        }
+      }
     }
   }
 
@@ -487,7 +581,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     running := false.B
     doneReg := true.B
     fenceAck := fenceSeq
+    perfLastKernelCycles := (cycle - perfGridStart)(31, 0)
+    perfFenceCycles := (cycle - perfGridStart)(31, 0)
+    perfKernelCount := perfKernelCount + 1.U
   }
+
+  // Wall-clock cycles with a grid resident (sum over kernels). This is the
+  // denominator for the GPU-timeline rows; per-CU active/idle comes from the
+  // CU counters.
+  when(running && !perfClear) { perfGridCycles := perfGridCycles + 1.U }
 
   // ------------------------------------------------------ graphics control
   // The CP drives the rasterizer and ROP while the ring is enabled; the host
@@ -535,6 +637,141 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     ropFault := rop.io.fault
     ropPassed := rop.io.passed
   }
+
+  // ---------------------------------------------------------- perf read mux
+  // The whole 0x0200..0x12ff window is served here, outside the dense
+  // HostRegs MuxLookup, so adding counters does not grow that lookup.
+  def perfSum(f: ComputeUnit => UInt): UInt = {
+    // Truncate each add to 32 bits so narrow inputs (e.g. a 16-bit trace
+    // count) are widened first and the final result is always a DW.
+    cus.map(f).map(_.pad(32)).reduce((a, b) => (a +& b)(31, 0))
+  }
+  val anyTraceOverflow = cus.map(_.io.perf.traceOverflow).reduce(_ || _)
+  val perfInGlobal = io.host.addr >= HostRegs.PERF_BASE.U &&
+    io.host.addr < HostRegs.PERF_CU_BASE.U
+  val perfInCu = io.host.addr >= HostRegs.PERF_CU_BASE.U &&
+    io.host.addr < HostRegs.PERF_CU_END.U
+  val perfRdata = WireDefault(0.U(32.W))
+
+  when(perfInGlobal) {
+    // Offsets relative to PERF_BASE (see Host.scala for the register names).
+    switch(io.host.addr(7, 0)) {
+      is(0x04.U) { perfRdata := perfGridCycles }
+      is(0x08.U) { perfRdata := perfSum(_.io.perf.issued) }
+      is(0x0c.U) { perfRdata := perfSum(_.io.perf.issueSlots) }
+      is(0x10.U) { perfRdata := perfSum(_.io.perf.schedBubble) }
+      is(0x14.U) { perfRdata := perfSum(_.io.perf.memStall) }
+      is(0x18.U) { perfRdata := perfSum(_.io.perf.barStall) }
+      is(0x1c.U) { perfRdata := perfSum(_.io.perf.fetchStall) }
+      is(0x20.U) { perfRdata := perfSum(_.io.perf.execCycles) }
+      is(0x24.U) { perfRdata := perfSum(_.io.perf.ctrlInsts) }
+      is(0x28.U) { perfRdata := perfSum(_.io.perf.fpInsts) }
+      is(0x2c.U) { perfRdata := perfSum(_.io.perf.memInsts) }
+      is(0x30.U) { perfRdata := perfSum(_.io.perf.aluInsts) }
+      is(0x34.U) { perfRdata := perfSum(_.io.perf.miscInsts) }
+      is(0x38.U) { perfRdata := perfSum(_.io.perf.mmaInsts) }
+      is(0x3c.U) { perfRdata := perfKernelCount }
+      is(0x40.U) { perfRdata := perfLastKernelCycles }
+      is(0x44.U) { perfRdata := perfFenceCycles }
+      is(0x48.U) { perfRdata := perfLastGrid }
+      is(0x4c.U) { perfRdata := perfLastBlock }
+      is(0x50.U) { perfRdata := c.numCU.U }
+      is(0x54.U) { perfRdata := c.warpsPerCU.U }
+      is(0x58.U) { perfRdata := c.lanes.U }
+      is(0x5c.U) { perfRdata := perfSum(_.io.perf.warpsActiveCycles) }
+      is(0x60.U) { perfRdata := perfSum(_.io.perf.traceCount) }
+      is(0x64.U) { perfRdata := perfMemReqs }
+      is(0x68.U) { perfRdata := perfMemReads }
+      is(0x6c.U) { perfRdata := perfMemWrites }
+      is(0x70.U) { perfRdata := perfMemReadBytes }
+      is(0x74.U) { perfRdata := perfMemWriteBytes }
+      is(0x78.U) { perfRdata := perfSum(_.io.perf.l1ReadReqs) }
+      is(0x7c.U) { perfRdata := perfSum(_.io.perf.l1ReadHits) }
+      is(0x80.U) { perfRdata := perfSum(_.io.perf.l1WriteReqs) }
+      is(0x84.U) { perfRdata := perfSum(_.io.perf.l1AtomicReqs) }
+      is(0x88.U) { perfRdata := perfSum(_.io.perf.l1MemReqs) }
+      is(0x8c.U) { perfRdata := perfSum(_.io.perf.l1MemBytes) }
+      is(0x90.U) { perfRdata := perfSum(_.io.perf.iReqs) }
+      is(0x94.U) { perfRdata := perfSum(_.io.perf.iHits) }
+      is(0x98.U) { perfRdata := perfSum(_.io.perf.iMemReqs) }
+      is(0x9c.U) { perfRdata := perfSum(_.io.perf.iMemBytes) }
+      is(0xa0.U) { perfRdata := cus(0).io.perf.traceCap.pad(32) }
+      is(0xa4.U) { perfRdata := Mux(anyTraceOverflow, 1.U(32.W), 0.U(32.W)) }
+      is(0xa8.U) { perfRdata := perfSum(_.io.perf.texInsts) }
+      is(0xac.U) { perfRdata := perfSum(_.io.perf.sysInsts) }
+      is(0xb0.U) { perfRdata := kernelSeq.pad(32) }
+    }
+  }.elsewhen(perfInCu) {
+    val perfCuOff = io.host.addr - HostRegs.PERF_CU_BASE.U
+    val perfCuSel = perfCuOff(11, 8)
+    val perfCuReg = perfCuOff(7, 0)
+    when(perfCuSel < c.numCU.U) {
+      val cu = Mux1H((0 until c.numCU).map(i =>
+        (perfCuSel === i.U, cus(i).io.perf)))
+      val traceIdxRead = MuxLookup(perfCuSel, 0.U(32.W))(
+        (0 until c.numCU).map(i => i.U -> cuTraceIdx(i).pad(32)))
+      val pcIdxRead = MuxLookup(perfCuSel, 0.U(32.W))(
+        (0 until c.numCU).map(i => i.U -> cuPcIdx(i).pad(32)))
+      switch(perfCuReg) {
+        is(HostRegs.PERF_CU_CYCLES.U(8.W)) { perfRdata := cu.cyclesActive }
+        is(HostRegs.PERF_CU_WARPS_ACTIVE.U(8.W)) { perfRdata := cu.warpsActiveCycles }
+        is(HostRegs.PERF_CU_ISSUED.U(8.W)) { perfRdata := cu.issued }
+        is(HostRegs.PERF_CU_ISSUE_SLOTS.U(8.W)) { perfRdata := cu.issueSlots }
+        is(HostRegs.PERF_CU_SCHED_BUBBLE.U(8.W)) { perfRdata := cu.schedBubble }
+        is(HostRegs.PERF_CU_MEM_STALL.U(8.W)) { perfRdata := cu.memStall }
+        is(HostRegs.PERF_CU_BAR_STALL.U(8.W)) { perfRdata := cu.barStall }
+        is(HostRegs.PERF_CU_FETCH_STALL.U(8.W)) { perfRdata := cu.fetchStall }
+        is(HostRegs.PERF_CU_EXEC_CYCLES.U(8.W)) { perfRdata := cu.execCycles }
+        is(HostRegs.PERF_CU_BRANCHES.U(8.W)) { perfRdata := cu.ctrlInsts }
+        is(HostRegs.PERF_CU_FP_INSTS.U(8.W)) { perfRdata := cu.fpInsts }
+        is(HostRegs.PERF_CU_MEM_INSTS.U(8.W)) { perfRdata := cu.memInsts }
+        is(HostRegs.PERF_CU_ALU_INSTS.U(8.W)) { perfRdata := cu.aluInsts }
+        is(HostRegs.PERF_CU_MISC_INSTS.U(8.W)) { perfRdata := cu.miscInsts }
+        is(HostRegs.PERF_CU_MMA_INSTS.U(8.W)) { perfRdata := cu.mmaInsts }
+        is(HostRegs.PERF_CU_TEX_INSTS.U(8.W)) { perfRdata := cu.texInsts }
+        is(HostRegs.PERF_CU_SYS_INSTS.U(8.W)) { perfRdata := cu.sysInsts }
+        is(HostRegs.PERF_CU_WG_DONE.U(8.W)) { perfRdata := cu.wgDone }
+        is(HostRegs.PERF_CU_TRACE_COUNT.U(8.W)) { perfRdata := cu.traceCount.pad(32) }
+        is(HostRegs.PERF_CU_TRACE_CAP.U(8.W)) { perfRdata := cu.traceCap.pad(32) }
+        is(HostRegs.PERF_CU_TRACE_OVERFLOW.U(8.W)) {
+          perfRdata := Mux(cu.traceOverflow, 1.U(32.W), 0.U(32.W))
+        }
+        is(HostRegs.PERF_CU_TRACE_INDEX.U(8.W)) { perfRdata := traceIdxRead }
+        is(HostRegs.PERF_CU_TRACE_WG.U(8.W)) { perfRdata := cu.traceWg }
+        is(HostRegs.PERF_CU_TRACE_KERNEL.U(8.W)) {
+          perfRdata := Cat(cu.traceFlags, cu.traceKernel).pad(32)
+        }
+        is(HostRegs.PERF_CU_TRACE_START_LO.U(8.W)) { perfRdata := cu.traceStart(31, 0) }
+        is(HostRegs.PERF_CU_TRACE_START_HI.U(8.W)) { perfRdata := cu.traceStart(47, 32) }
+        is(HostRegs.PERF_CU_TRACE_END_LO.U(8.W)) { perfRdata := cu.traceEnd(31, 0) }
+        is(HostRegs.PERF_CU_TRACE_END_HI.U(8.W)) { perfRdata := cu.traceEnd(47, 32) }
+        is(HostRegs.PERF_CU_PC_INDEX.U(8.W)) { perfRdata := pcIdxRead }
+        is(HostRegs.PERF_CU_PC_TAG.U(8.W)) { perfRdata := cu.pcTag }
+        is(HostRegs.PERF_CU_PC_COUNT.U(8.W)) { perfRdata := cu.pcCount }
+        is(HostRegs.PERF_CU_PC_ENTRIES.U(8.W)) { perfRdata := cu.pcEntries.pad(32) }
+        is(HostRegs.PERF_CU_L1_READ_REQS.U(8.W)) { perfRdata := cu.l1ReadReqs }
+        is(HostRegs.PERF_CU_L1_READ_HITS.U(8.W)) { perfRdata := cu.l1ReadHits }
+        is(HostRegs.PERF_CU_L1_WRITE_REQS.U(8.W)) { perfRdata := cu.l1WriteReqs }
+        is(HostRegs.PERF_CU_L1_ATOMIC_REQS.U(8.W)) { perfRdata := cu.l1AtomicReqs }
+        is(HostRegs.PERF_CU_L1_MEM_REQS.U(8.W)) { perfRdata := cu.l1MemReqs }
+        is(HostRegs.PERF_CU_L1_MEM_BYTES.U(8.W)) { perfRdata := cu.l1MemBytes }
+        is(HostRegs.PERF_CU_I_REQS.U(8.W)) { perfRdata := cu.iReqs }
+        is(HostRegs.PERF_CU_I_HITS.U(8.W)) { perfRdata := cu.iHits }
+        is(HostRegs.PERF_CU_I_MEM_REQS.U(8.W)) { perfRdata := cu.iMemReqs }
+        is(HostRegs.PERF_CU_I_MEM_BYTES.U(8.W)) { perfRdata := cu.iMemBytes }
+      }
+      // The per-warp issue counters are a small array after WG_DONE.
+      when(perfCuReg >= HostRegs.PERF_CU_WARP_ISSUED.U(8.W) &&
+           perfCuReg < (HostRegs.PERF_CU_WARP_ISSUED + 8 * 4).U(8.W)) {
+        val warpSel = (perfCuReg - HostRegs.PERF_CU_WARP_ISSUED.U) >> 2
+        when(warpSel < c.warpsPerCU.U) {
+          perfRdata := MuxLookup(warpSel, 0.U(32.W))(
+            (0 until c.warpsPerCU).map(i => i.U -> cu.warpIssued(i)))
+        }
+      }
+    }
+  }
+  io.host.rdata := Mux(perfInGlobal || perfInCu, perfRdata, hostRdata)
 
   io.irq := (irqEnable && (doneReg || faultReg || rasterDone || ropDone)) ||
             (cpEnable && cp.io.irq)
