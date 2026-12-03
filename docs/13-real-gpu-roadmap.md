@@ -498,7 +498,7 @@ semaphores, descriptor indexing, buffer device address), the
 | Phase | Status | Requires | Depends on | Verification for exit |
 |---|---|---|---|---|
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
-| G1 AISA v2, memory model, reference semantics | not started | G0 | G0 | V0 + gem5 L0 |
+| G1 AISA v2, memory model, reference semantics | in progress (spec + verified 64-bit slice) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | not started | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | not started | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
@@ -547,11 +547,23 @@ CI service.
 
 ### G1 — AISA v2, memory model and reference semantics
 
-**Status:** not started. AISA v1 is the bring-up ISA; `BSSY`/`BSYNC` are
-reserved opcodes with no semantics, `MEMBAR` is a no-op, and no v2 encoding
-exists. **Verification:** V0 emulator + gem5 L0. **Depends on:** G0.
-**Unblocks:** G2 (ABI), G3 (decode/execution), G4 (memory model). No RTL
-implementation in this phase.
+**Status:** in progress — **spec + reference slice**. AISA v1 remains the
+bring-up ISA; `BSSY`/`BSYNC` are still reserved opcodes in the reference
+toolchain, `MEMBAR` is still a no-op, and no RTL implements v2.
+[`16-aisa-v2.md`](16-aisa-v2.md) now specifies the v2 register file/vector
+view, divergence and mask stack, 64-bit flat addressing, the scoped memory
+model, the data formats and the dual-decode encoding (64-bit v2-C + 128-bit
+v2-L). The first **implemented** increment is the 64-bit class-7 slice:
+`F2F.E4M3`, `F2F.E5M2`, `FP82F.E4M3`, `FP82F.E5M2` and `LEA.64`, with
+`F2F.F16`/`F2F.F32`/`F2F.BF16`/`FADD.F16`/`FMUL.F16` now also modelled by the
+gem5 interpreter. It passes the emulator corpus (246 tests), the host
+interpreter differential and the native gem5 L0 gate (`run_arch_gate.sh
+--strict`, 11/11 vectors). **Everything else in G1 is not done** — the
+divergence, scoped memory model, v2-L encoding, 64+ register file and tensor
+formats are spec-only; no RTL change was made or is claimed.
+**Verification:** V0 emulator + gem5 L0. **Depends on:** G0. **Unblocks:** G2
+(ABI), G3 (decode/execution), G4 (memory model). No RTL implementation in this
+phase.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -561,6 +573,17 @@ implementation in this phase.
 | G1.4 | Memory model: scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators, all-width atomics, fence semantics; update [memory model](03-memory-model.md). | Spec + litmus corpus (MP/SB/LB/IRIW/WRC/RWC-style) + runner. | Only allowed outcomes occur; availability/visibility is stated operationally. |
 | G1.5 | Reference implementation: assembler round-trip, emulator semantics, ABI/ELF/debug conventions, golden-vector framework. | `sw/aurora_asm` changes + `golden.py` vectors. | Assembler/disassembler round-trip; the emulator implements every new instruction. |
 | G1.6 | gem5 interpreter port and gate extension. | `thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc` + gate vectors. | Every vector passes the native gem5 L0 gate with `--strict`; no RTL change was needed to claim G1. |
+
+**Progress this revision (only what is verified):**
+
+| # | State | Evidence |
+|---|---|---|
+| G1.1 | Partial: dual-decode scheme and v2-C field contract frozen in `docs/16`; v2-L 128-bit layout is a proposal, not frozen | `isa.py` metadata + round-trip tests |
+| G1.2 | Spec only | none |
+| G1.3 | Partial: FP16/BF16/FP8/E5M2/E4M3 conversion + NaN/overflow/rounding contract frozen and implemented; TF32/INT8/INT4 are spec-only | `tests/test_aisa_v2.py`, `isa_v2_numerics` |
+| G1.4 | Spec only: scope/order model and litmus expectations stated; no fences or scoped atomics implemented | none |
+| G1.5 | Partial: 5 new class-7 instructions, assembler/disassembler round-trip, 2 golden vectors; ABI/ELF/debug conventions still spec-only | `run_isa_test.sh` PASS |
+| G1.6 | Partial: gem5 interpreter implements the slice and the previously missing FP16/BF16 conversions; no v2-L/divergence port | `run_arch_gate.sh --strict` PASS, 11 vectors |
 
 **Deliverables:** frozen AISA v2 spec; updated memory-model spec; assembler,
 emulator and gem5 interpreter; extended golden-vector corpus. **Exit

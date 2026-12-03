@@ -14,6 +14,12 @@ in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--exec
 the litmus and full-system evidence required for it is in
 [`14-verification-plan.md`](14-verification-plan.md) §3.2 and §5.
 
+The AISA v2 ordering contract (`.cta`/`.gpu`/`.sys` scope inclusion,
+acquire/release, scoped and all-width atomics, cache operators) is specified
+in [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model). It is
+**spec-only**: nothing in the current RTL, emulator or gem5 model implements
+it.
+
 > **Production note.** This is the **bring-up v1** memory model. It is not the
 > final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a
 > shared GPU MMU + RISC-V IOMMU are G4 requirements in

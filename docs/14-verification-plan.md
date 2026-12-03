@@ -114,7 +114,7 @@ This table is the verification gate around it.
 | Pass criteria | Start with targets of ±15% on kernel cycles and ±10% on memory throughput; tighten only when justified. A held-out benchmark outside budget is a model defect, not an accepted result. |
 | Can validate | Queueing, outstanding requests, cache/MSHR pressure, occupancy, bandwidth, relative effects of architecture changes. |
 | Cannot validate | Exact RTL pipeline hazards, clock frequency, area/power, analog/DRAM protocol details, silicon. |
-| Current status | L0 only: 9 architecture-gate vectors plus smoke, recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence). Atomic DMA, fixed per-instruction adders, no L1/MSHR/DRAM timing, no calibration. **No calibrated timing number is claimed.** |
+| Current status | L0 only: 11 architecture-gate vectors plus smoke (9 at the G0 baseline; the G1 reference slice added `isa_v2_numerics`/`isa_v2_mem64`), recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence) and [`16-aisa-v2.md` §9.3](16-aisa-v2.md#93-evidence). Atomic DMA, fixed per-instruction adders, no L1/MSHR/DRAM timing, no calibration. **No calibrated timing number is claimed.** |
 
 ### V4 — FPGA and emulation
 

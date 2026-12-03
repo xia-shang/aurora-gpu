@@ -13,8 +13,11 @@ simulator (`sw/aurora_sim`), and the RTL (`hw/src/main/scala/aurora/core`).
 reserved, `MEMBAR` is a no-op). The production ISA, **AISA v2**, is G1 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g1--aisa-v2-memory-model-and-reference-semantics):
 128-bit word, 64+ registers, divergence/reconvergence, wider data types,
-64-bit flat addressing and a scoped memory model. It is **not implemented**
-and this document does not describe it.
+64-bit flat addressing and a scoped memory model. Its normative proposal is
+[`16-aisa-v2.md`](16-aisa-v2.md). Only the 64-bit class-7 compatibility slice
+(FP8 conversions and `LEA.64`) is implemented and gem5-gate-verified; the
+128-bit encoding, divergence, 64+ registers and the scoped memory model are
+spec-only and this document does not describe them.
 
 ## 1. Execution model
 

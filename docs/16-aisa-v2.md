@@ -1,0 +1,846 @@
+# AISA v2 — Aurora Instruction Set Architecture, version 2
+
+Status: **specification draft + verified reference slice.** This document is
+the normative proposal for AISA v2.0 (roadmap G1). Only the 64-bit
+compatibility slice in [§9](#9-reference-slice-implemented-and-verified) is
+implemented and gate-verified today; the rest is marked **spec-only** and is
+not implemented in the assembler, emulator, gem5 interpreter or RTL. Nothing in
+this document is a production-conformance claim.
+
+AISA v1 (`docs/01-isa.md`) remains the bring-up ISA and is unchanged. v2 is
+**dual-decoded**: every v1 word keeps its meaning, and class 7 (SYS), which was
+reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
+
+| Area | v2.0 decision | Status |
+|---|---|---|
+| Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L spec-only |
+| Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | spec-only |
+| Divergence | mask/reconvergence stack, `BSSY`/`BSYNC`/`PBREAK` | spec-only |
+| Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
+| Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | spec-only |
+| Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | FP8 verified; others spec-only |
+| Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C verified |
+
+## 1. Scope and non-goals
+
+### 1.1 Goals
+
+1. Raise the software-visible machine to a production GPU ISA without breaking
+   the v1 bring-up toolchain: a v1 binary runs unchanged on a v2 machine.
+2. Give the compiler (G2) a stable target with enough registers, wide
+   addressing, real divergence and a defined memory model before RTL work
+   (G3/G4).
+3. Make every instruction's semantics testable in the reference emulator and
+   the gem5 L0 gate before any RTL is written.
+4. Freeze data formats and conversion/rounding rules so numerics (G5) and the
+   compiler agree bit-exactly.
+
+### 1.2 Non-goals for v2.0
+
+- Per-thread independent PCs (roadmap D4). v2.0 is warp-SIMT with a
+  reconvergence stack; independent thread scheduling is deferred.
+- A separate vector register file with its own state. v2.0 aliases the
+  128-bit vector view onto the 32-bit register file ([§3](#3-register-file)).
+- RVV or any imported vector ISA.
+- Sparse/structured MMA, WGMMA-style async tensor cores, and TMA. v2.0 defines
+  the fragment ABI and FP8/TF32 operand formats only.
+- Preemption state formats and context save/restore (G7).
+- Cache coherence with the host CPU. v2.0 states the ordering contract; the
+  G4 fabric provides it.
+- Hardware support for the v2 features is explicitly out of scope for G1; no
+  RTL change is allowed to claim G1.
+
+## 2. Execution model
+
+| Concept | v2.0 definition |
+|---|---|
+| Lane | One thread; 32 lanes per warp (fixed) |
+| Warp | 32 lanes, one fetched instruction stream, one active mask and one mask stack |
+| Workgroup (CTA) | 1–512 threads (1–16 warps; the G1 reference model keeps the v1 4-warp limit until G3) |
+| Grid | Set of workgroups dispatched by one command |
+| Active mask | 32-bit mask of lanes that are executing the current path |
+| Predicate | 1 bit per lane, `P0..P7` |
+| Divergence | Supported. A conditional branch may split the active mask; the paths execute under separate masks and reconverge at a `BSSY`/`BSYNC` region boundary |
+| Uniform context | One integer value per warp (`UR0..UR63`), executed on the scalar datapath |
+
+At kernel entry all lanes are active, `P0..P7` are 1, `R0 = 0`, `UR0 = 0`, and
+`PC = entry`. `EXIT` clears a lane from the active mask; when the mask is zero
+the warp's context is released. `KILL` does the same without an exit code.
+Faults are warp-granular: the first faulting lane determines the fault record,
+and the warp is torn down.
+
+The instruction pointer is per warp. Divergent execution is modelled by the
+mask stack, not by per-lane PCs: a diverged path is a *continuation* with a
+mask and a resume PC. This is the classic reconvergence-stack model (Volta-like
+convergence barriers are one implementation strategy; see §4).
+
+### 2.1 Memory and visibility
+
+AISA v2 is a weak memory model with explicit acquire/release and scoped
+fences ([§5](#5-addressing-and-memory-model)). Within a lane, accesses to the
+same address are performed in program order. There is no implicit ordering
+between lanes, warps or workgroups except through the mechanisms in §5.4.
+
+## 3. Register file
+
+### 3.1 Scalar registers
+
+`R0..R63`, 32 bits per lane, 64 registers per lane.
+
+- `R0` reads as zero and ignores writes.
+- A 64-bit value occupies an aligned even/odd pair `(R2n, R2n+1)`, low word in
+  `R2n` and at the lower byte address (little-endian).
+- 128-bit values occupy a 4-register aligned group `(R4n..R4n+3)`, low word
+  first.
+- `R32..R63` are **not reachable by v1 64-bit words**: the v1 encoding has
+  5-bit register fields. They are reachable by v2-L words (8-bit fields) and by
+  the v2 register ABI. Code generated for v1 semantics may use `R0..R31`
+  only.
+
+### 3.2 128-bit vector view
+
+v2.0 defines 16 vector registers:
+
+```
+V0  = R0:R1:R2:R3      V8  = R32:R33:R34:R35
+V1  = R4:R5:R6:R7      V9  = R36:R37:R38:R39
+...                    ...
+V7  = R28:R29:R30:R31  V15 = R60:R61:R62:R63
+```
+
+`Vn` is a **view**, not extra state: a 128-bit vector instruction reads and
+writes the four underlying 32-bit GPRs. Consequences:
+
+- the base register (`R4n`) must be 4-aligned; a vector instruction that names
+  a non-aligned base is an illegal instruction;
+- the compiler must allocate vector values as indivisible 4-register groups,
+  which constrains register pressure;
+- a vector write clobbers four scalar registers and vice versa.
+
+Alternatives considered:
+
+| Option | Cost | Benefit | Decision |
+|---|---|---|---|
+| A. Alias `V` onto 64 GPRs (chosen) | No extra state; allocation constraints | Any scalar op is a free lane-wise vector op; no moves; 8 KiB RF/warp | v2.0 |
+| B. Separate 16×128-bit `V` file | +8 KiB RF/warp; `V↔R` moves; two scoreboards | Cleaner allocation, vector sub-register ops | Revisit in G3 if slack or allocation pressure demands it |
+| C. 32×256-bit registers | Large RF, wide encoding, LLVM churn | More vector capacity | Not v2.0 |
+
+The 8 KiB/warp budget assumes 4 resident warps per scheduler (G3 target); that
+is a scheduling choice, not an ISA requirement.
+
+### 3.3 Uniform (scalar) registers
+
+`UR0..UR63`, 32 bits per warp, one copy. `UR0` is hardwired zero. Uniform
+values are written by the uniform datapath (`UADD`, `MOV.U`, `S2UR`, ...),
+which executes once per warp on the scalar unit and is **not predicated**: the
+`PE` bit must be 0 for a uniform instruction. A 64-bit uniform value uses an
+even/odd pair.
+
+Uniform instructions may read `UR` and immediates only. Moving data between
+`UR` and `R` is explicit:
+
+| Instruction | Semantics |
+|---|---|
+| `S2UR URd, %sr` | special register → uniform register |
+| `MOV.U URd, URa/imm` | uniform move |
+| `UR2R Rd, URa` | broadcast a uniform value to every lane |
+| `R2UR URd, Ra` | reduce a uniform value; **fault** if active lanes disagree |
+
+The scalar unit computes loop counters, addresses and descriptors once per
+warp; per-lane values (`S2R %laneid`, `%tid`) are scalar-issue but not
+uniform (they are lane-varying).
+
+### 3.4 Predicates and special registers
+
+`P0..P7`: one bit per lane; all start true. Predicate-writing instructions
+(`SETP.*`, FSETP, VOTE, R2P) ignore the per-lane predicate (they cannot be
+predicated). `P7` is the destination of `FCHK`.
+
+Special registers (v1 ids 0–25 in `docs/01-isa.md` §2.4) are kept. v2 adds:
+
+| ID | Name | Meaning | Status |
+|---|---|---|---|
+| 26 | `%isa_version` | `0x0002_0000` for v2.0 (major[15:8], minor[7:0]) | proposed |
+| 27 | `%isa_features` | bitmask: 0 = v2-C numerics, 1 = v2-C addressing, 2 = v2-L, 3 = divergence, 4 = scoped memory model, 5 = FP8, 6 = TF32, 7 = INT4 | proposed |
+| 28 | `%warps_per_cta` | resident warp count for the dispatch | proposed |
+
+A driver or kernel uses `S2R` on 26/27 to select code paths; a v1 machine
+returns 0 (or faults) and a v2 machine returns the constants above.
+
+### 3.5 Register ABI (initial, to be frozen by G2)
+
+| Registers | Convention |
+|---|---|
+| `R0` | hardwired zero |
+| `R1..R3` | scratch / parameter-pointer temporaries |
+| `R4..R11` | argument and return registers (pairs for 64-bit) |
+| `R12..R15` | scratch |
+| `R16..R31` | callee-saved |
+| `R32..R47` | vector/tensor temporaries (`V8..V11`) |
+| `R48..R63` | caller-saved vector/tensor scratch |
+| `UR0..UR15` | uniform temporaries |
+| `UR16..UR63` | uniform callee-saved |
+
+Function calls are still reserved in v2.0 (the v1 `CALL` opcode remains
+reserved); the ABI above is the G2 starting point and may change until the
+G2 ABI freeze.
+
+## 4. Divergence and reconvergence
+
+### 4.1 Mask stack
+
+Each warp owns a mask stack of depth 8. An entry is
+
+```
+{ reconv_pc : u32,      // byte PC where the region reconverges
+  saved_mask : u32,     // active mask at BSSY
+  path_masks : u32[?],  // masks of paths that have not yet reached reconv_pc
+  wait_mask  : u32 }    // lanes already waiting at BSYNC
+```
+
+Depth overflow, pop-underflow, an unreachable reconvergence target, and a
+`BSYNC` executed outside its region are illegal-instruction faults
+(code 1).
+
+### 4.2 Instructions
+
+| Instruction | Encoding | Semantics |
+|---|---|---|
+| `BSSY <reconv>` | CTRL op 10, `imm18` = signed half-word delta to the reconvergence PC (v2-L recomputes as imm32) | Push `{reconv_pc, saved_mask = active mask, path_masks = 0}`. Must be immediately followed (PC+8) by the conditional branch it guards; otherwise illegal instruction. |
+| `BRA.P` | CTRL op 1 (v1) | v1 requires a uniform predicate and faults otherwise (`DIVERGENT_BRANCH`). In v2 a non-uniform predicate diverges: the taken and fall-through masks are recorded against the innermost `BSSY` entry. A divergent `BRA.P` without an enclosing `BSSY` is an illegal instruction. |
+| `BSYNC` | CTRL op 11 | The active lanes enter the innermost region's wait set. When every non-exited lane of `saved_mask` has arrived (or exited/`PBREAK`-ed), restore `active = saved_mask` (minus exited lanes) and pop. If this is not the innermost region, illegal instruction. |
+| `PBREAK` | v2-L CTRL class, opcode to be assigned (v1 class-3 op 12 is the `BREAK` trap) | For each lane where the guard holds: restore `active |= that lane` (it leaves the region), pop nothing; the remaining lanes continue. The region's `BSYNC` reconverges the rest and finally restores `saved_mask`. A `PBREAK` outside a region is illegal. |
+| `BARA`/`BAR.SYNC` | CTRL op 4 | Must be executed with a *convergent* warp: all lanes of the warp that are still alive participate. A warp that arrives at a barrier with divergent masks faults (`BARRIER_DEADLOCK`, code 5); software must reconverge before barriers. |
+
+Ordering of the two paths of a divergent branch is **not architecturally
+visible** except through the memory model. The reference emulator executes the
+taken path first, then the fall-through; hardware may interleave at any
+instruction boundary. Software may not rely on the order.
+
+### 4.3 Structured control flow
+
+v2.0 requires structured control flow. Statically:
+
+- `BSSY`/`BSYNC` nest properly; a region's `BSYNC` is outside all inner
+  regions;
+- the reconvergence target is 8-byte aligned (16-byte for a v2-L target) and
+  not inside a nested region;
+- a region's `BSYNC` is reachable from every path of the region;
+- backward branches inside a region that change the active mask must re-enter
+  through the region's `BSSY`; otherwise the mask stack is unbalanced.
+
+These rules are checked by the assembler/verifier at assemble time where
+possible and by the emulator's dynamic mask-stack checks otherwise. Breaking
+them is undefined behaviour in v2.0; a later revision may define a tolerant
+scheduler.
+
+### 4.4 Forward progress
+
+- The scheduler must be **weakly fair** over runnable path contexts and ready
+  warps: a context that is continuously runnable is eventually issued.
+- A lane that has executed `EXIT`/`KILL` is never revived and never
+  participates in a later reconvergence or barrier.
+- A spin loop whose exit predicate depends on another divergent path of the
+  **same warp** cannot make progress (the other path must be scheduled for the
+  value to change). v2.0 defines this as a software bug: use `VOTE`,
+  `SHFL`, a barrier or a reconvergence point for cross-lane communication.
+  The reference emulator detects the resulting no-progress run with the
+  watchdog (`WATCHDOG_TIMEOUT`, code 7) rather than hanging, and the gem5
+  model uses `maxSteps` likewise.
+- A warp waiting at `BSYNC` does not block other warps or other path contexts
+  of the same warp from issuing.
+
+### 4.5 Warp-wide operations and subgroups
+
+Warp-wide ops (`VOTE.*`, `SHFL.*`, `MATCH.ANY`, `BALLOT.SYNC`, `REDUX`) operate
+on the **active mask of the issuing instruction**, not on the whole warp. They
+are not predicated. `SHFL` reads inactive lanes as their own value (v1 rule,
+kept). v2 adds:
+
+| Op | Semantics |
+|---|---|
+| `MATCH.ANY` | ballot of lanes whose value equals the issuing lane's value, within the active mask |
+| `REDUX.ADD/MIN/MAX/AND/OR` | warp reduction of a 32-bit value over the active mask into a uniform value; `REDUX` writes `URd` |
+| `BALLOT.SYNC` | like `VOTE.BALLOT` but requires convergent execution; faults otherwise |
+
+Subgroup width is not a v2.0 concept: all warp ops are 32-lane with masks.
+
+## 5. Addressing and memory model
+
+### 5.1 Flat 64-bit addresses
+
+v2.0 makes **all pointers 64-bit flat virtual addresses**:
+
+- Global, local and parameter memory use a 64-bit VA container. Arithmetic is
+  performed modulo 2^64 (`LEA.64`, `IADD64`, `ISUB64`).
+- The address of a memory operation is `base_pair + sign_extend(imm18)` for
+  64-bit v2-C words, and `base_pair + sign_extend(imm32)` for v2-L words. The
+  sum wraps modulo 2^64.
+- Shared memory is a distinct 32-bit **byte-offset** space accessed by
+  `LDS`/`STS`; it is not a VA. Generic pointers do not cover shared memory in
+  v2.0 (A64 `generic` is not modelled). A future revision may map shared
+  memory into a reserved high VA window.
+- The current hardware container is a 48-bit VA and a 40-bit PA
+  ([memory model](03-memory-model.md) §2); v2.0 keeps those widths as the
+  **G4 target** and requires that `VA[63:48]` is the sign-extension of
+  `VA[47]` (canonical). Non-canonical addresses fault (code 3).
+- All memory is little-endian. Instructions are little-endian 64-bit (v1 and
+  v2-C) or 128-bit (v2-L) words.
+- Alignment: 1/2/4/8/16-byte accesses must be naturally aligned;
+  misalignment faults with code 2. A 16-byte load/store is *not* required to
+  be single-copy atomic (see §5.4).
+
+`LEA.64 rd, ra, rb` (class 7 op 4) is the canonical flat-address add:
+
+```
+rd_pair = (ra_pair + zero_extend32(rb)) & 0xFFFF_FFFF_FFFF_FFFF
+```
+
+`rb` is a 32-bit unsigned index; it is **zero-extended**, not sign-extended,
+so an index of `0xFFFF_FFFF` adds 4 GiB − 1. `rd`/`ra` must be aligned even
+pairs; `rb` may be a uniform register. This keeps array indexing in 32 bits
+while the base is 64 bits, and makes wraparound explicit.
+
+### 5.2 Address spaces
+
+| Space | Addressing | Instructions |
+|---|---|---|
+| Global | 64-bit VA | `LDG`/`STG`, atomics, `LDGSTS` |
+| Local (per-thread stack/spill) | 64-bit VA | `LDL`/`STL` |
+| Shared (workgroup) | 32-bit offset | `LDS`/`STS`, `ATOMS`, `LDSM` |
+| Constant | 32-bit offset into a ≤64 KiB bank | `LDC` |
+| Parameter | constant bank, offset 0 from the kernel descriptor | `LDC` |
+| Instruction | 64-bit VA | fetch |
+
+### 5.3 Atomics
+
+`ATOM` (global) and `ATOMS` (shared) take an explicit scope and memory order:
+
+```
+ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.{RELAXED,ACQ,REL,ACQ_REL}.{CTA,GPU,SYS}
+```
+
+- Widths 1, 2, 4 and 8 bytes; `MIN`/`MAX` are signed for `.S*` types and
+  unsigned for `.U*`; FP `FADD`/`FMIN`/`FMAX` atomics are defined for FP32 in
+  v2.0 and are open for FP16/FP64.
+- 16-byte atomics (`EXCH.128`, `CAS.128`) are defined syntactically but are
+  **deferred to G4** because no current path can guarantee 16-byte atomicity.
+- An RMW is atomic at its scope: no other access at that scope observes an
+  intermediate state. `RED` is the same operation without a return value.
+- The default order for an unqualified v1 `ATOM` is `ACQ_REL` at `GPU` scope
+  (matching the v1 "sequentially consistent at device scope" statement).
+- v1 `ATOM` selectors keep their encodings (`imm18[2:0]`); scope and order
+  ride the v2-L `scope`/`flags` fields.
+
+### 5.4 Ordering
+
+v2.0 is a **release/acquire scope model**:
+
+1. **Coherence.** Per address, all accesses are in a single total order
+   (SC per location). A read returns the value of the last write before it in
+   that order that is not ordered after the read.
+2. **Atomicity.** A naturally aligned access of 1/2/4/8 bytes is single-copy
+   atomic. A 16-byte load/store may be observed in two 8-byte pieces unless it
+   is an atomic instruction.
+3. **Release/acquire.** A release operation at scope *S* (a `STG.REL.<S>`,
+   `ATOM.*.REL.<S>`, or `MEMBAR.REL.<S>`) makes every prior write of that lane
+   visible to a thread that performs an acquire at scope *S'* where *S'* is at
+   least as strong as *S* and observes the release (by reading its value or a
+   later value in coherence order, or via a fence). Atomics are always
+   `ACQ_REL` unless a weaker order is requested.
+4. **Fences.** `MEMBAR.ACQ_REL.<S>` orders all prior accesses before all later
+   accesses at scope *S*; `MEMBAR.ACQ`/`MEMBAR.REL` are one-sided. Scope
+   inclusion: `CTA ⊆ GPU ⊆ SYS`; ordering at a weaker scope does not order
+   accesses at a stronger scope.
+5. **Program order** is respected per lane for same-address accesses and for
+   release/acquire ordering of different addresses.
+6. **No thin air.** Causality cycles are forbidden (the model is
+   release/acquire, not value speculation).
+
+Operational visibility rule (the statement the litmus runner checks): *a write
+W becomes visible to an acquire A at scope S when A reads W or a write later
+than W in the coherence order of W's address and the release/acquire chain
+between W and A is at scope S or stronger.* A release without a matching
+acquire orders nothing.
+
+Expected outcomes for the G1.4 litmus corpus (`relaxed` = unqualified loads/
+stores; `ar` = `STG.REL.GPU`/`LDG.ACQ.GPU`):
+
+| Litmus | Relaxed allowed | Acq/rel allowed |
+|---|---|---|
+| MP (message passing) | `r1=1, r2=0` | forbidden |
+| SB (store buffering) | `r1=0, r2=0` | forbidden |
+| LB (load buffering) | `r1=1, r2=1` | forbidden with acq/rel on both sides |
+| IRIW | independent readers disagree | forbidden at one scope with fences |
+| WRC | write-to-read causality | forbidden with acq/rel |
+| RWC | read-to-write causality | forbidden with acq/rel |
+
+These expectations are frozen here; the G1.4 deliverable is the runner and the
+emulator model that enforce them. **The current emulator is sequentially
+consistent and does not implement fences**: `MEMBAR` is a no-op, so every
+litmus above currently produces the strongest (SC) outcome. That is a v1
+bring-up limitation, not v2 conformance.
+
+### 5.5 Cache operators
+
+v2-L load/store qualifiers (spec-only):
+
+| Qualifier | Meaning |
+|---|---|
+| `.CA` | cache at all levels (default) |
+| `.CG` | cache at device/L2 only, bypass L1 |
+| `.CS` | streaming; evict-first |
+| `.LU` | last use; invalidate after read |
+| `.CV` | volatile; bypass caches |
+| `.WB` | write-back (default for stores) |
+| `.WT` | write-through |
+| `.ACQ`/`.REL` | acquire/release order at the scope in the instruction |
+
+An unqualified v1 `LDG`/`STG` maps to `.CA`/`.WB` with relaxed order.
+
+### 5.6 v1 compatibility mapping
+
+| v1 construct | v2 meaning |
+|---|---|
+| `MEMBAR.CTA/GPU/SYS` | `MEMBAR.ACQ_REL.CTA/GPU/SYS` (still a no-op in the current model) |
+| `ATOM`/`ATOMS` | `ACQ_REL` at `GPU` scope |
+| 32-bit shared offsets | unchanged |
+| `LDG`/`STG` 64-bit pairs | unchanged, addresses are already 64-bit containers |
+
+The v1 RTL's best-effort SoC-scope atomics remain a G4 item; the v2 model
+requires the scope to be honoured or the operation to fault.
+
+## 6. Data formats and numerics
+
+### 6.1 Format table
+
+| Format | Name | ebits | mbits | bias | inf | canonical qNaN | max finite | min subnormal |
+|---|---|---|---|---|---|---|---|---|
+| FP32 | binary32 | 8 | 23 | 127 | yes | `0x7FC00000` | 3.4028235e38 | 2^-149 |
+| FP16 | binary16 | 5 | 10 | 15 | yes | `0x7E00` | 65504 | 2^-24 |
+| BF16 | bfloat16 | 8 | 7 | 127 | yes | `0x7FC0` | 3.3895314e38 | 2^-133 |
+| FP8 | E4M3 | 4 | 3 | 7 | no | `0x7F` | 448 | 2^-9 |
+| FP8 | E5M2 | 5 | 2 | 15 | yes | `0x7E` | 57344 | 2^-16 |
+| TF32 | tensor float | 8 | 10 | 127 | yes | `0x7FC00000` (container) | 3.4028235e38 | n/a (container) |
+| INT8 | two's complement | — | 7 | — | — | — | 127 | -128 |
+| UINT8 | unsigned | — | 8 | — | — | — | 255 | 0 |
+| INT4 | two's complement | — | 3 | — | — | — | 7 | -8 |
+| UINT4 | unsigned | — | 4 | — | — | — | 15 | 0 |
+
+Default rounding is **round-to-nearest, ties-to-even (RNE)**. Denormals are
+supported (gradual underflow, no flush-to-zero). Signed zero is preserved.
+Every NaN input (quiet or signalling) produces the format's canonical quiet
+NaN; NaN payload propagation is **not** specified in v2.0. Conversions to
+integers round toward zero and saturate; `.SAT` on FP conversions clamps to
+`[0,1]` (v1 rule).
+
+### 6.2 FP8 E4M3 and E5M2
+
+The two FP8 formats are the OCP-style 8-bit floats:
+
+- **E4M3**: sign, 4-bit exponent (bias 7), 3-bit mantissa. There is no
+  infinity: exponent field 15 with mantissa 7 is the only NaN encoding
+  (`0x7F`/`0xFF`, fraction payload 7). Exponent field 15 with mantissa 0–6 is
+  finite (256–448). Maximum finite 448 = `0x7E`; minimum normal 2^-6; minimum
+  subnormal 2^-9.
+- **E5M2**: sign, 5-bit exponent (bias 15), 2-bit mantissa. Exponent field 31
+  is infinity (`0x7C`/`0xFC`) or NaN (any other payload, canonical `0x7E`).
+  Maximum finite 57344 = `0x7B`; minimum normal 2^-14; minimum subnormal
+  2^-16.
+
+**Conversion F32 → FP8** is saturating:
+
+| Input | E4M3 result | E5M2 result |
+|---|---|---|
+| NaN | `0x7F` / `0xFF` | `0x7E` / `0xFE` |
+| +inf / -inf | `0x7E` / `0xFE` (max finite) | `0x7C` / `0xFC` |
+| magnitude > max finite + half ulp | `0x7E` / `0xFE` | infinity |
+| magnitude in `[max finite - half ulp, max finite + half ulp]` | rounds to `0x7E` | rounds to max finite |
+| value rounding into the E4M3 NaN pattern (e.g. 465–480) | `0x7E` (saturate) | n/a |
+| magnitude < half min subnormal | signed zero | signed zero |
+
+The reference algorithm is integer-based and normative (it is implemented
+bit-exactly in `sw/aurora_asm/emu.py`):
+
+```
+significand, lsb_exp = f32 significand and exponent of its LSB
+exponent = lsb_exp + bit_length(significand) - 1
+emin = 1 - bias; emax = (2^ebits - 2) - bias
+target_lsb = max(exponent, emin) - mbits
+M = round_to_nearest_even(significand / 2^(target_lsb - lsb_exp))
+if M carried: M >>= 1; exponent += 1
+if exponent > emax: saturate (max finite) or infinity
+if exponent < emin: subnormal -> exponent field 0, mantissa M
+else: exponent field = exponent + bias, mantissa = M - 2^mbits
+```
+
+**Conversion FP8 → FP32** is exact: every FP8 value is representable in
+binary32, including subnormals. The result is placed in the destination
+register; the source is `ra[7:0]`.
+
+**Instructions (verified slice, class 7):**
+
+| Op | Mnemonic | Semantics |
+|---|---|---|
+| 0 | `F2F.E4M3 Rd, Ra` | `Rd[7:0] = fp8_e4m3(Ra as f32)`, `Rd[31:8] = 0` |
+| 1 | `F2F.E5M2 Rd, Ra` | `Rd[7:0] = fp8_e5m2(Ra as f32)` |
+| 2 | `FP82F.E4M3 Rd, Ra` | `Rd = f32(fp8_e4m3(Ra[7:0]))` |
+| 3 | `FP82F.E5M2 Rd, Ra` | `Rd = f32(fp8_e5m2(Ra[7:0]))` |
+
+Example codes: `1.0 → 0x38` (E4M3), `448 → 0x7E`, `464 → 0x7E` (tie to
+even), `480 → 0x7E` (saturation); `1.0 → 0x3C` (E5M2), `57344 → 0x7B`,
+`65520 → 0x7C` (overflow to infinity).
+
+### 6.3 FP16 and BF16
+
+FP16 and BF16 use the same narrow-format algorithm with the table's
+parameters. FP16 arithmetic (`FADD.F16`, `FMUL.F16`) computes the exact result
+in binary32 and rounds once to FP16; addition and multiplication of two FP16
+values are exact in binary32, so no double rounding occurs. BF16 has no
+arithmetic in v2.0: widen with a 16-bit left shift and use FP32.
+
+The v1 conversion ops (`F2F.F16`, `F2F.F32`, `F2F.BF16`, `FADD.F16`,
+`FMUL.F16`) now use this integer contract in both the reference emulator and
+the gem5 interpreter (they previously faulted in gem5; see §9).
+
+### 6.4 TF32
+
+TF32 is an **operand interpretation**, not a storage format: it reuses a
+32-bit FP32 container with the low 13 mantissa bits ignored/zeroed (8-bit
+exponent, 10-bit mantissa, bias 127). `F2F.TF32` rounds an FP32 value to TF32
+(RNE on the 10-bit mantissa) and writes the container; MMA reads TF32
+containers. TF32 has FP32's range. Non-goal for v2.0: TF32 arithmetic outside
+MMA.
+
+### 6.5 INT8 and INT4
+
+- INT8/UINT8 are two's-complement/unsigned 8-bit integers.
+- INT4/UINT4 are 4-bit; **8 values are packed per 32-bit register**, element 0
+  in bits `[3:0]`, element *n* in bits `[4n+3:4n]`. MMA fragments use that
+  packing. `I2I.SAT.S4`/`U4` pack/unpack scalar conversions.
+- Integer conversions saturate; integer arithmetic wraps modulo the width
+  unless `.SAT` is given.
+- Dot products accumulate in INT32; `MMA` integer accumulation wraps modulo
+  2^32 (a `.SAT` variant saturates).
+
+### 6.6 Tensor/MMA implications
+
+v2.0 keeps the v1 fragment ABI: A = 16×K, B = K×8, C/D = 16×8, lane-linear
+packing (see [`mma.md`](mma.md)) and extends it with formats:
+
+| MMA | K | A regs/lane | B regs/lane | C/D regs/lane | Status |
+|---|---|---|---|---|---|
+| `MMA.M16N8K16.S8` | 16 | 2 | 1 | 4 (INT32) | v1 implemented |
+| `MMA.M16N8K16.F16` | 16 | 4 | 2 | 4 (FP32) | v1 emulator only |
+| `MMA.M16N8K8.TF32` | 8 | 4 | 2 | 4 (FP32) | spec-only |
+| `MMA.M16N8K32.E4M3/E5M2` | 32 | 4 | 2 | 4 (FP32) | spec-only |
+| `MMA.M16N8K32.S4/U4` | 32 | 2 | 1 | 4 (INT32) | spec-only |
+
+FP8 MMA requires software-managed scaling: v2.0 defines per-tensor scale
+factors applied with `FMUL` before the MMA (no implicit scale state) and
+optional `MMA.SCALE.A/B` registers in a later revision. Accumulation is FP32
+for FP8/TF32 and INT32 for INT8/INT4. Fragment bases must satisfy the
+alignment rules of §3.1; a misaligned fragment is an illegal instruction.
+
+## 7. Encoding
+
+### 7.1 Dual decode
+
+```
+fetch 8 bytes at PC
+if word[63:60] == 7 and word[59:54] == 0x3f:   // v2-L marker
+    fetch 8 more bytes at PC+8; decode the 128-bit v2-L word
+elif word[63:60] == 7:                          // v2-C extension
+    decode the 64-bit class-7 word (v2-C)
+else:
+    decode the 64-bit word exactly as AISA v1
+```
+
+- Class 7 (SYS) was **reserved** in v1: a v1-only decoder faults on it and the
+  v1 assembler emits no class-7 instruction (except reserved `BSSY`/`BSYNC`,
+  which are class 3). Therefore class 7 is a safe escape.
+- v1 words keep their field layout and meaning (§7.2); a v2 machine executes
+  them unchanged.
+- A v2 binary that uses v2-C or v2-L faults on a v1 machine with
+  `ILLEGAL_INSTRUCTION`; there is no mode bit to set.
+
+### 7.2 v1 64-bit word (unchanged)
+
+See [`01-isa.md`](01-isa.md) §3. Fields: class 63:60, op 59:54 (bit 5 =
+immediate form), PE 53, PI 52, pred 51:49, rd 47:43, ra 41:37, rb 35:31,
+rc 30:26, imm18 25:8, typ 7:5, sat 4, abs/neg 3:0.
+
+### 7.3 v2-C: 64-bit class-7 extension (implemented)
+
+Same field layout as v1 with `class = 7`. The five defined opcodes are listed
+in §9.1. `op = 0x3f` is reserved as the v2-L marker; `op = 5..62` are
+reserved and fault. For every v2-C instruction:
+
+- `typ`, `sat` and the four `abs/neg` bits are **reserved and must be zero**;
+- `rd_uni` must be zero (uniform destinations are illegal); `ra_uni`/`rb_uni`
+  select uniform sources where the instruction allows them;
+- `PE/PI/pred` implement the v1 predicate rule;
+- a non-zero reserved field is an illegal instruction (checked by both
+  implementations).
+
+### 7.4 v2-L: 128-bit words (proposal, spec-only)
+
+A v2-L instruction is two little-endian 64-bit halves and must be 16-byte
+aligned. `lo` is at `PC`, `hi` at `PC+8`:
+
+```
+lo (PC+0)
+ 63:60  = 0x7            v2 escape (class 7)
+ 59:54  = 0x3f           v2-L marker
+ 53:50  = class[3:0]     0=ALU 1=FP 2=MEM 3=CTRL 4=MISC 5=TEX 6=MMA
+                         7=UNIFORM 8=SYSTEM 9=VECTOR 10..15 reserved
+ 49:44  = op[5:0]        64 opcodes per class
+ 43:36  = rd[7:0]        register index 0..255
+ 35:28  = ra[7:0]
+ 27:20  = rb[7:0]
+ 19:12  = rc[7:0]
+ 11:4   = typ[7:0]       format / width / address-space selector
+ 3:0    = 0              reserved
+
+hi (PC+8)
+ 63:32  = imm32          signed immediate / offset / 32-bit selector
+ 31     = PE
+ 30     = PI
+ 29:27  = pred[2:0]
+ 26:24  = scope[2:0]     0=CTA 1=GPU 2=SYS
+ 23:21  = round[2:0]     0=RNE 1=RZ 2=RD 3=RU 4=SAT_RNE
+ 20:18  = cacheop[2:0]   CA/CG/CS/LU/CV/WB/WT
+ 17:16  = flags[1:0]     acquire/release
+ 15:12  = abs/neg[3:0]
+ 11:8   = aux[3:0]       instruction-specific
+ 7:0    = 0              reserved
+```
+
+Consequences:
+
+- **8-bit register fields** reach `R0..R255`; v2.0 implements `R0..R63` and
+  `UR0..UR63`, and a register index above 63 is an illegal instruction.
+- **8-bit `typ`** can name every format, address space and access width without
+  overloading the mnemonic; the assembler still emits readable suffixes.
+- **32-bit immediate** covers byte offsets, 32-bit constants and ±2 GiB
+  branches. 64-bit constants come from the constant bank (`LDC.64`) or two
+  `MOV`s.
+- Branch targets: `BRA`/`BRA.P` take a signed byte displacement from `PC+16`
+  (`imm32`), `JMP` takes an absolute 32-bit byte address. Targets must be
+  8-byte aligned (16-byte if the target is a v2-L word).
+- The 16-byte alignment keeps a v2-L instruction inside one 64-byte cache
+  line and makes fetch/predecode a two-cycle fixed pattern.
+
+Why 128-bit rather than a 64-bit-plus-extension format: the register file,
+`typ` and `imm32` requirements do not fit a 64-bit word without an escape per
+instruction; a fixed 16-byte length keeps decode simple and LLVM MC work
+bounded. The cost is instruction-fetch bandwidth for v2-L-heavy code; the G3
+model must measure it. This remains open decision 1 (§11).
+
+### 7.5 Constant pools
+
+`LDC.64 Rd, [offset]` loads 64-bit constants from the kernel constant bank
+(≤64 KiB). A v2-L `MOV Rd, imm32` gives zero/sign-extended 32-bit constants.
+A future v2.x may add a PC-relative literal pool; v2.0 does not.
+
+## 8. Assembler syntax and migration
+
+### 8.1 Registers and operands
+
+`R0..R63`, `UR0..UR63`, `P0..P7`, `V0..V15`, special registers `%laneid`, ...
+`[Rbase+imm]` memory operands; a 64-bit base is an even pair. Pairs are written
+as the even register (`R4` means `R4:R5`).
+
+### 8.2 Mnemonics and suffixes
+
+```
+F2F.E4M3   R4, R1              ; f32 -> FP8 E4M3, low byte
+FP82F.E5M2 R6, R4              ; FP8 E5M2 low byte -> f32
+LEA.64     R8, R4, R6          ; 64-bit base + zero-extended 32-bit index
+LDG.64     R10, [R4+8]         ; one naturally aligned 8-byte value
+STG.64     [R4], R10
+
+; v2-L forms (spec-only, not accepted by the current assembler)
+LDG.ACQ.GPU.R64 R10, [R4]
+STG.REL.SYS     [R4], R10
+ATOM.ADD.ACQ_REL.GPU.S32 R9, [R4], R8
+MEMBAR.ACQ_REL.GPU
+BSSY 0x120
+@P0 BRA 0x100
+BSYNC
+UADD UR4, UR2, UR3
+VADD.F32x4 V4, V0, V1
+```
+
+Suffix grammar: `OP[.type][.scope][.order][.cacheop]`. Types: `.F32`, `.F16`,
+`.BF16`, `.E4M3`, `.E5M2`, `.TF32`, `.S8/.U8/.S16/...`, `.S4/.U4`, `.64`,
+`.128`. Scopes: `.CTA/.GPU/.SYS`. Orders: `.ACQ/.REL/.ACQ_REL/.RELAXED`.
+Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
+`.F32x4`, `.F16x8`, `.S8x16`, `.S4x32`.
+
+### 8.3 Migration
+
+1. **Source compatibility.** v1 source assembles unchanged with the v1 target.
+   The v2 target adds mnemonics; it does not change v1 mnemonics.
+2. **Binary compatibility.** v1 images run on v2 hardware unchanged. v2 images
+   do not run on v1 hardware (class-7 fault). A v2 image that contains only v1
+   words is identical to a v1 image.
+3. **Toolchain mode.** The intended interface is `--isa=v1|v2` (default `v1`)
+   and an `.isa v2` source directive. **Not implemented yet**: the current
+   reference toolchain accepts the v2-C mnemonics unconditionally because they
+   were illegal in v1; the mode flag is a G1.1 deliverable.
+4. **Capability detection.** `S2R %isa_version` / `%isa_features` (§3.4),
+   proposal only.
+5. **ELF.** Proposal: `e_flags` bit 0 marks an AISA v2 image; the kernel
+   descriptor `num_gprs` grows to 64 and a new `flags` word selects v2. The
+   current 40-byte descriptor is unchanged for v1 images.
+6. **Deprecations.** None in v2.0. The v1 generic `LD`/`ST` remain
+   global-only; v2 code uses `LDG`/`STG` with scopes.
+
+## 9. Reference slice (implemented and verified)
+
+The first G1 increment is the **64-bit compatibility slice**: five class-7
+instructions plus the retrofitted narrow-format conversions. It is implemented
+in `sw/aurora_asm/{isa,assembler,emu}.py`, in the gem5 interpreter
+(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in two golden
+vectors. No RTL was changed.
+
+### 9.1 Instructions
+
+| Class | Op | Mnemonic | Operands | Semantics |
+|---|---|---|---|---|
+| 7 | 0 | `F2F.E4M3` | `Rd, Ra` | FP32 → FP8 E4M3, saturating, RNE; `Rd[7:0]`, upper bits zero |
+| 7 | 1 | `F2F.E5M2` | `Rd, Ra` | FP32 → FP8 E5M2, RNE |
+| 7 | 2 | `FP82F.E4M3` | `Rd, Ra` | FP8 E4M3 `Ra[7:0]` → FP32 |
+| 7 | 3 | `FP82F.E5M2` | `Rd, Ra` | FP8 E5M2 `Ra[7:0]` → FP32 |
+| 7 | 4 | `LEA.64` | `Rd_pair, Ra_pair, Rb` | 64-bit base + zero-extended 32-bit index, modulo 2^64 |
+
+Reserved: class 7 `op = 5..62`; `op = 0x3f` is the v2-L marker. For these five
+instructions `typ`, `sat`, `abs/neg` and `rd_uni` are reserved and must be
+zero. `LEA.64` requires aligned even `Rd`/`Ra` pairs; `Rb` may be uniform.
+
+The window also **completes** v1 numerics in the gem5 interpreter: `F2F.F16`,
+`F2F.F32`, `F2F.BF16`, `FADD.F16` and `FMUL.F16` were previously
+illegal-instruction faults there and now use the same integer conversion
+contract as the reference emulator (§6.2–6.3). This is a reference-model
+alignment, not an instruction-set change.
+
+Known v1 clarification adopted (documented, not changed): `MOV`'s immediate
+form places the raw 18-bit pattern in the destination (zero-extension of the
+encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
+`0xFFFF_FFF0` must build it explicitly; the v2 assembler documents this.
+
+### 9.2 Golden vectors
+
+| Vector | Program | Coverage |
+|---|---|---|
+| `isa_v2_numerics` | `thirdparty/aurora-gem5/tests/programs/isa_v2_numerics.s` | 32 FP32 inputs × 8 conversions (E4M3/E5M2/FP16/BF16 both directions) + 6 FP16 arithmetic results; zeros, signed zeros, subnormals, ties, max finite, overflow, ±inf, NaN |
+| `isa_v2_mem64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s` | `LDG.64`/`STG.64` round-trip and immediate offsets; `LEA.64` carry/wraparound/zero-extension; one golden window covers inputs, round-trip and results |
+
+Expected images come from the reference emulator (`sw/aurora_asm/golden.py`);
+nothing is hand-computed.
+
+### 9.3 Evidence
+
+Commands and results (recorded for the G1 status update):
+
+```
+# unit + golden-vector corpus (V0, reference semantics)
+PYTHONPATH=sw python3 -m unittest discover -s tests
+# -> Ran 246 tests, OK (skipped=5)
+
+# host-side C++ interpreter vs the same golden vectors (pre-check)
+thirdparty/aurora-gem5/tests/run_isa_test.sh
+# -> PASS: AISA interpreter matched all golden vectors
+
+# mandatory gate: native gem5 L0, all 11 vectors, strict
+# (this worktree has no submodule build, so the shared artifacts are passed
+# explicitly; the gem5 EXTRAS sources were rebuilt from the same interpreter)
+GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
+RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
+LD_LIBRARY_PATH=/home/aq/ws/gpu/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
+thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
+# -> GATE PASS all 0x0b vectors (9 v1 + isa_v2_numerics + isa_v2_mem64)
+```
+
+The gem5 gate compares the memory result window, not GPRs; the emulator unit
+tests cover register results and the conversion corner cases. No RTL build or
+RTL change is part of this evidence.
+
+### 9.4 What is *not* verified
+
+- Divergence/reconvergence (§4) has no implementation.
+- The scoped memory model and atomics (§5.3–5.5) have no implementation;
+  `MEMBAR` is still a no-op and the model is sequentially consistent.
+- v2-L encoding (§7.4) has no implementation, assembler support or vectors.
+- TF32/INT4 formats, vector-register instructions and the uniform datapath have
+  no implementation.
+- No RTL, synthesis or performance claim follows from this slice.
+
+## 10. Non-goals and explicitly deferred items
+
+| Item | Why deferred |
+|---|---|
+| Per-thread PCs (D4) | v2.0 uses the mask stack; independent scheduling is a later decision |
+| Separate vector register file | §3.2 alternative B; revisit at G3 |
+| 16-byte atomics | G4 coherence/atomicity path |
+| FP64 | Not needed by the workload set; FP32 + FP16/BF16/FP8 covers it |
+| Sparse/async MMA (TMA, `mbarrier`) | G5 after the basic MMA/FP8 ABI is stable |
+| Preemption state | G7 |
+| Global addressing of shared memory | Generic pointers stay global-only in v2.0 |
+| Graphics-specific formats (10-10-10-2, sRGB) | G6 |
+
+## 11. Open decisions
+
+| # | Decision | Options | Owner / when |
+|---|---|---|---|
+| 1 | Final word width | 128-bit v2-L (current proposal) vs 64-bit + extension words | G1.1 paper decode + LLVM MC prototype (G2) |
+| 2 | Uniform datapath split | Separate scalar issue port vs shared issue with lane-mask off | G3 scheduler model |
+| 3 | L1 write policy | Write-through (v1) vs write-back with acquire/release invalidate | G4 |
+| 4 | Coherence fabric | ACE-Lite/CHI vs native target-SoC fabric | G4 |
+| 5 | GSP | RV32 vs RV64, shared firmware image | G7 |
+| 6 | Preemption granularity | Boundary vs instruction-level | G7 |
+| 7 | Graphics tiling | From G6 measurements | G6 |
+| 8 | Register count | 64 vs 32+vector-file vs 128 | G3 area study |
+| 9 | FP8 scaling | Software pre-scale (v2.0) vs MMA scale operands | G5 |
+| 10 | v2 mode flag | `--isa` flag vs `.isa` directive vs ELF flag only | G1.1 |
+
+## Appendix A — v2-C opcode map (class 7)
+
+```
+op    mnemonic      operands           notes
+0     F2F.E4M3      Rd, Ra             f32 -> e4m3[7:0]
+1     F2F.E5M2      Rd, Ra             f32 -> e5m2[7:0]
+2     FP82F.E4M3    Rd, Ra             e4m3[7:0] -> f32
+3     FP82F.E5M2    Rd, Ra             e5m2[7:0] -> f32
+4     LEA.64        Rd_pair, Ra_pair, Rb
+5..62 reserved       —                 illegal instruction
+63    (v2-L prefix) —                 length 16, marker in word0
+```
+
+All other fields follow `docs/01-isa.md` §3. `typ`/`sat`/`abs/neg`/`rd_uni`
+are zero.
+
+## Appendix B — conversion reference vectors
+
+| Input (f32 bits) | E4M3 | E5M2 | FP16 | BF16 |
+|---|---|---|---|---|
+| `0x00000000` (+0) | `0x00` | `0x00` | `0x0000` | `0x0000` |
+| `0x80000000` (−0) | `0x80` | `0x80` | `0x8000` | `0x8000` |
+| `0x3F800000` (1.0) | `0x38` | `0x3C` | `0x3C00` | `0x3F80` |
+| `0x3FC00000` (1.5) | `0x3C` | `0x3E` | `0x3E00` | `0x3FC0` |
+| `0x43E00000` (448) | `0x7E` | `0x5F` | `0x5F00` | `0x43E0` |
+| `0x43E80000` (464) | `0x7E` | `0x5F` | `0x5F40` | `0x43E8` |
+| `0x43F00000` (480) | `0x7E` | `0x60` | `0x5F80` | `0x43F0` |
+| `0x477FE000` (65504) | `0x7E` | `0x7C` | `0x7BFF` | `0x4780` |
+| `0x477FF000` (65520) | `0x7E` | `0x7C` | `0x7C00` | `0x4780` |
+| `0x7F800000` (+inf) | `0x7E` | `0x7C` | `0x7C00` | `0x7F80` |
+| `0x7FC00000` (NaN) | `0x7F` | `0x7E` | `0x7E00` | `0x7FC0` |
+
+## Appendix C — glossary
+
+- **v2-C**: 64-bit class-7 compatibility instructions.
+- **v2-L**: 128-bit v2 instructions, prefixed by the class-7 `0x3f` marker.
+- **Slice**: the implemented/verified subset in §9.
+- **Scope**: ordering domain (`CTA` ⊂ `GPU` ⊂ `SYS`).
+- **Mask stack**: per-warp reconvergence state for divergence.
