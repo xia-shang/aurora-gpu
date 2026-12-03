@@ -111,7 +111,8 @@ class TestHostMcpWindow(unittest.TestCase):
         # Required command ABI entries.
         for op in ("MCU_CMD_CTX_CONFIG", "MCU_CMD_DOORBELL",
                    "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT",
-                   "MCU_CMD_LAUNCH"):
+                   "MCU_CMD_LAUNCH", "MCU_CMD_IRQ_MODE",
+                   "MCU_CMD_IRQ_STATS"):
             self.assertIn("#define " + op, text)
 
 
@@ -159,6 +160,7 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-cp-fence", "mcu-cp-head", "mcu-cp-timestamp",
             "mcu-preempt", "mcu-preempt-hook", "mcu-context-restore",
             "mcu-ring2-fence", "mcu-dispatch-launch", "mcu-dispatch-output",
+            "mcu-irq-armed", "mcu-irq-ping", "mcu-irq-count",
         ):
             self.assertIn(f'"{stage}"', sim)
 

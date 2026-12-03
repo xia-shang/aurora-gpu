@@ -57,6 +57,10 @@ REQUIRED_STAGES = [
     "mcu-dispatch-head",
     "mcu-dispatch-status",
     "mcu-dispatch-fence",
+    "mcu-irq-armed",
+    "mcu-irq-ping",
+    "mcu-irq-count",
+    "mcu-irq-disarm",
 ]
 
 

@@ -40,6 +40,15 @@ static struct gpu_ctx ctx[NUM_CONTEXTS];
 static u32 current_ctx;
 static u32 ctx_switches;
 static u32 heartbeat;
+static volatile u32 irq_count;
+static u32 irq_mode;
+
+/* maskirq x0: clear the PicoRV32 IRQ mask so the mailbox IRQ can be taken.
+ * The core resets with all IRQs masked. */
+static void irq_enable(void)
+{
+    __asm__ volatile(".word 0x0600000b");
+}
 
 static void delay(u32 n)
 {
@@ -308,9 +317,33 @@ static void handle_command(u32 ctl)
         break;
     }
 
+    case MCU_CMD_IRQ_MODE:
+        irq_mode = arg & 1u;
+        if (irq_mode)
+            irq_enable();
+        respond(irq_mode, 0);
+        break;
+
+    case MCU_CMD_IRQ_STATS:
+        respond(irq_count, 0);
+        break;
+
     default:
         respond(0xdead0000u | op, 1);
         break;
+    }
+}
+
+/* Mailbox IRQ handler (entered from start.S at PROGADDR_IRQ).  It consumes the
+ * command before dispatching it, exactly like the polled path, so a late ACK
+ * cannot swallow the host's next command. */
+void irq_handler(void)
+{
+    u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
+    irq_count++;
+    if (ctl & 1u) {
+        MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
+        handle_command(ctl);
     }
 }
 
@@ -330,6 +363,13 @@ int main(void)
     for (;;) {
         if (MCU_MMIO(MCU_REG_PREEMPT) & 1u) {
             do_preempt();
+        }
+
+        if (irq_mode) {
+            delay(500);
+            heartbeat++;
+            put_heartbeat();
+            continue;
         }
 
         u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);

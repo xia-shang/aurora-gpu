@@ -169,6 +169,8 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x15` | `PREEMPT` | target context | new context id, or `0xffff_fffe` if the CP never goes idle |
 | `0x16` | `CTX_SWITCH` | target context | new context id |
 | `0x17` | `LAUNCH` | address of a 5-word launch spec | fence sequence, or `0xffff_ffff` on timeout/fault |
+| `0x18` | `IRQ_MODE` | bit0: 1 = handle the mailbox in IRQ, 0 = poll | new mode |
+| `0x19` | `IRQ_STATS` | 0 | IRQ handler entry count |
 
 ### 4.1 Context descriptor
 
@@ -229,6 +231,24 @@ FENCE state). The reply is the completed sequence, or `0xffff_ffff` on
 timeout/fault. This path is covered by the real `vecadd` kernel in
 `--mcu-test`; the test checks all 32 output words, the ring head and the fence.
 
+### 4.4 Interrupt-driven mailbox
+
+The default scheduler loop polls the mailbox. `IRQ_MODE 1` switches the
+mailbox to the interrupt path:
+
+1. the host sets `MCU_IRQ_MASK.bit0` (host window) so a posted command raises
+   the MCU IRQ;
+2. the firmware executes `maskirq x0` to unmask the PicoRV32 IRQ input and
+   stops polling;
+3. `start.S` enters at `PROGADDR_IRQ` (`0x10`), saves the caller-saved
+   registers, calls `irq_handler()` and executes `retirq`. The handler ACKs the
+   command before dispatching it, exactly like the polled path.
+
+`IRQ_MODE 0` returns to polling; the host should also clear `MCU_IRQ_MASK.bit0`.
+`IRQ_STATS` returns the handler entry count, which the test uses to prove the
+command was serviced by the interrupt path rather than the poll loop. There is
+one non-nested handler and no per-command latency bound yet.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -242,6 +262,8 @@ timeout/fault. This path is covered by the real `vecadd` kernel in
    `CTX_CONFIG`, then `DOORBELL`, then `FENCE_WAIT`/`CP_HEAD`/`CP_STATUS`.
    For a real kernel it writes the 5-word launch spec and sends `LAUNCH`; the
    firmware builds and submits the `DISPATCH` command itself.
+7. Optionally, the host enables `MCU_IRQ_MASK.bit0` and sends `IRQ_MODE 1` to
+   move the mailbox onto the interrupt handler.
 
 The firmware image is linked at 0 and must stay below `0x4000`; the linker
 script asserts this.
@@ -272,6 +294,8 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   the firmware writes the ring header/descriptor through the aperture,
   programs the CP, rings the doorbell and waits for launch+fence. The
   `--mcu-test` `vecadd` verifies all 32 output words.
+- Interrupt-driven mailbox mode: PicoRV32 `maskirq` + a real `retirq` handler
+  in `start.S`; `IRQ_STATS` proves the command was serviced by the handler.
 - CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
   8-byte-aligned offset within a 64-byte line land in the backing store.
 - gem5 functional representation of the MCU window, boot/heartbeat/mailbox,
@@ -293,10 +317,10 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
   DISPATCH descriptor is future work, as is a hardware doorbell per ring.
-- **Mailbox is single-outstanding and polled.** No interrupt handler is
-  installed in the bring-up firmware (PicoRV32 enters `0x10`; the stub parks).
-  `MCU_IRQ_MASK` can enable an IRQ once a real handler is written. No
-  shared-memory multi-slot mailbox yet.
+- **Mailbox is single-outstanding; IRQ mode is one non-nested handler.** The
+  default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler for the
+  command line. There is no shared-memory multi-slot mailbox, no per-command
+  latency bound, and no nested/preemptible reply handling yet.
 - **SRAM is a combinational-read `Mem` in Chisel.** Verilator-correct and
   synthesizable as distributed RAM; production should use a registered-read
   block RAM (the PicoRV32 ready handshake already supports the extra cycle).
@@ -338,11 +362,11 @@ memory-capped build flow:
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2024 B (16 KiB limit) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2476 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
 | Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`) | pass, 634.7 s Verilator walltime (14m37s total, 1.92 GB allocated) |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 31 named stages, **5363 cycles**, 5.0 s wall |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 31 stages |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 35 named stages, **7711 cycles**, 19.8 s wall |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 35 stages |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu` | pass, 12 tests |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
@@ -350,9 +374,14 @@ Representative per-command latencies from the verbose run (cycles): mailbox
 ping 144, heartbeat query 124, aperture `MEM_READ` 134, `CTX_CONFIG` (7
 descriptor words) 436, doorbell 156, fence wait 182, head read 122, mailbox
 preempt 490, context switch back 470, second doorbell/fence/head 152/182/122,
-firmware-built `DISPATCH`+launch+fence 844. The launch executes 32 threads of
+firmware-built `DISPATCH`+launch+fence 898. The launch executes 32 threads of
 the `vecadd` kernel and the test checks all 32 output words
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`).
+
+IRQ mode adds `IRQ_MODE` arm (410 cycles), an interrupt-serviced ping
+(236 cycles), `IRQ_STATS` (372 cycles, count 3) and disarm (374 cycles). The
+higher wall time is the non-nested IRQ handler plus the polled heartbeat loop;
+the cycle count is still deterministic.
 
 ### 9.1 Defects found by the end-to-end test
 

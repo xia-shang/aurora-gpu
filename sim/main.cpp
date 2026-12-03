@@ -78,6 +78,8 @@ static constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
 static constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
 static constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
 static constexpr uint32_t MCU_CMD_LAUNCH = 0x17;
+static constexpr uint32_t MCU_CMD_IRQ_MODE = 0x18;
+static constexpr uint32_t MCU_CMD_IRQ_STATS = 0x19;
 
 // Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
 // Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
@@ -531,6 +533,20 @@ static bool run_mcu_test() {
                                         (v & 0x4u) != 0, v, st);
   all &= report("mcu-dispatch-fence", host_read(0x019c) == 3u,
                 host_read(0x019c), 0);
+
+  // Interrupt-driven mailbox: the host enables the command IRQ, the firmware
+  // masks in the PicoRV32 IRQ, stops polling and handles the next commands
+  // from the IRQ handler. IRQ_STATS proves the handler ran.
+  host_write(REG_MCU_IRQ_MASK, 1u);
+  all &= mcu_cmd(MCU_CMD_IRQ_MODE, 1u, &v, &st) &&
+         report("mcu-irq-armed", st == 0 && v == 1u, v, st);
+  all &= mcu_cmd(MCU_CMD_PING, 0x1a2b3c4du, &v, &st) &&
+         report("mcu-irq-ping", st == 0 && v == 0x1a2b3c4du, v, st);
+  all &= mcu_cmd(MCU_CMD_IRQ_STATS, 0, &v, &st) &&
+         report("mcu-irq-count", st == 0 && v >= 1u, v, st);
+  all &= mcu_cmd(MCU_CMD_IRQ_MODE, 0u, &v, &st) &&
+         report("mcu-irq-disarm", st == 0 && v == 0u, v, st);
+  host_write(REG_MCU_IRQ_MASK, 0u);
 
   return all;
 }

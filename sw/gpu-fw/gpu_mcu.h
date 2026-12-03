@@ -112,6 +112,9 @@
  * the aperture, programs the CP, rings the doorbell and waits for the fence. */
 #define MCU_LAUNCH_SPEC_WORDS   5u
 
+#define MCU_CMD_IRQ_MODE        0x18u  /* arg bit0: 1 = handle mailbox in IRQ, 0 = poll */
+#define MCU_CMD_IRQ_STATS       0x19u  /* return the IRQ handler entry count */
+
 /* Context descriptor in GPU memory (MCU_CMD_CTX_CONFIG reads these words
  * through the 0x8000_0000 aperture). */
 #define MCU_CTX_DESC_RING_BASE_LO  0u

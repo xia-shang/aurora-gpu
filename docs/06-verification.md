@@ -93,8 +93,8 @@ python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
 
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
-# save/restore + a firmware-built DISPATCH of a real vecadd kernel. The runner
-# asserts every stage.
+# save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
+# interrupt-driven mailbox handler. The runner asserts every stage.
 scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 python3 tests/run_gpu_mcu_sim.py

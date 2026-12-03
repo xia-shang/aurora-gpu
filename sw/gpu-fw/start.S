@@ -14,7 +14,7 @@
 _start:
     j       _boot
     .org    0x10
-    j       _irq_stub
+    j       _irq_entry
 
 _boot:
     la      sp, _stack_top
@@ -31,10 +31,45 @@ _boot:
 3:
     j       3b
 
-_irq_stub:
-    /* No IRQ handler in the bring-up firmware: a spurious interrupt parks
-     * here.  The scheduler is polled, so no IRQ should arrive unless the host
-     * explicitly enables MCU_IRQ_MASK bit 0. */
-    j       _irq_stub
+_irq_entry:
+    /* PicoRV32 jumps here with the interrupted PC saved in q0 (x32) because
+     * ENABLE_REGS_16_31/QREGS are on.  Save every caller-saved register the C
+     * handler may clobber, call it, then return with retirq. */
+    addi    sp, sp, -64
+    sw      ra, 60(sp)
+    sw      t0, 56(sp)
+    sw      t1, 52(sp)
+    sw      t2, 48(sp)
+    sw      a0, 44(sp)
+    sw      a1, 40(sp)
+    sw      a2, 36(sp)
+    sw      a3, 32(sp)
+    sw      a4, 28(sp)
+    sw      a5, 24(sp)
+    sw      a6, 20(sp)
+    sw      a7, 16(sp)
+    sw      t3, 12(sp)
+    sw      t4, 8(sp)
+    sw      t5, 4(sp)
+    sw      t6, 0(sp)
+    call    irq_handler
+    lw      ra, 60(sp)
+    lw      t0, 56(sp)
+    lw      t1, 52(sp)
+    lw      t2, 48(sp)
+    lw      a0, 44(sp)
+    lw      a1, 40(sp)
+    lw      a2, 36(sp)
+    lw      a3, 32(sp)
+    lw      a4, 28(sp)
+    lw      a5, 24(sp)
+    lw      a6, 20(sp)
+    lw      a7, 16(sp)
+    lw      t3, 12(sp)
+    lw      t4, 8(sp)
+    lw      t5, 4(sp)
+    lw      t6, 0(sp)
+    addi    sp, sp, 64
+    .word   0x0400000b          /* retirq */
 
     .size _start, .-_start
