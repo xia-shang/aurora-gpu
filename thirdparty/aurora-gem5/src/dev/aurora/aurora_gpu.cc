@@ -110,6 +110,9 @@ constexpr uint32_t MCU_CMD_CP_STATUS = 0x13;
 constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
 constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
 constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
+constexpr uint32_t MCU_CMD_LAUNCH = 0x17;
+constexpr uint32_t MCU_CMD_IRQ_MODE = 0x18;
+constexpr uint32_t MCU_CMD_IRQ_STATS = 0x19;
 
 constexpr uint32_t REG_DBG_PC = 0x060;
 constexpr uint32_t REG_DBG_STATE = 0x064;
@@ -590,6 +593,22 @@ AuroraGPU::mcuProcessCommand()
         mcuContext = arg & 3;
         mcuContextSwitches++;
         mcuMboxOut = mcuContext;
+        break;
+      case MCU_CMD_LAUNCH:
+        // Firmware-driven DISPATCH is an RTL-firmware path: this model does
+        // not execute RV32I or kick the CP ring, so report the same explicit
+        // unsupported error as MEM_READ instead of pretending to launch.
+        mcuMboxOut = 0xffffffffu;
+        mcuMboxOutError = 1;
+        mcuMboxOutStatus = 1;
+        break;
+      case MCU_CMD_IRQ_MODE:
+        // Commands are processed synchronously in this model; there is no
+        // asynchronous mailbox IRQ to switch.  Report the requested mode.
+        mcuMboxOut = arg & 1u;
+        break;
+      case MCU_CMD_IRQ_STATS:
+        mcuMboxOut = 0;
         break;
       default:
         mcuMboxOut = 0xdead0000u | (mcuMboxOpcode << 8) | (arg & 0xff);

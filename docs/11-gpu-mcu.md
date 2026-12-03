@@ -330,8 +330,10 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   synchronously in the SimObject, so the RTL ack-ordering race cannot occur
   there. The RTL firmware is the end-to-end implementation. The gem5 model
   also does not kick the CP ring on `DOORBELL`; it exposes the tail/head/fence
-  registers. No gem5 model change was needed for this verification pass: the
-  host MMIO window and mailbox ABI are unchanged.
+  registers. `LAUNCH` returns the explicit unsupported error in gem5 (it does
+  not execute the firmware or a CP dispatch); `IRQ_MODE` reports the requested
+  mode and `IRQ_STATS` returns 0 because the model processes commands
+  synchronously. The host MMIO window is unchanged.
 - **No power/clock gating, reset sequencer, watchdog or firmware update
   protocol** yet.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
