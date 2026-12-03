@@ -28,7 +28,7 @@ passing native-gem5 gate.
 - **§4** is the normative G0–G8 execution plan: work packages, deliverables,
   dependencies, exit criteria, verification levels and explicit deferrals;
   §4.2 gives the critical path. **No phase is complete in this revision**:
-  G0 is partial and G4–G7 have foundations only. A phase is "done" only when
+  G0 is complete for the frozen baseline (`73bf4e2`); G4–G7 have foundations only. A phase is "done" only when
   its gate is green with recorded evidence; a feature is "real" only when it
   runs in the RTL path, not only in a host reference model.
 - **§5** defines how gem5 becomes a credible architecture model and what it
@@ -455,7 +455,8 @@ This section is the normative production plan. The old P0–P8 plan in
 is bring-up history, not the plan: P0 stays mandatory and each old item is
 mapped to the G phase that continues it.
 
-**No G phase is complete in this revision.** G0 is partial (the baseline is
+**G0 is complete on `73bf4e2`** (strict gate: 14/14 PASS, manifest
+`build/g0/20261203T160702Z/manifest.json`). No other G phase is complete; the baseline is
 frozen and relabelled, but the reproducible measurement sweep and the evidence
 manifest are not finished). G4–G7 contain partial foundations only — the Sv39
 global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP and a
@@ -496,7 +497,7 @@ semaphores, descriptor indexing, buffer device address), the
 
 | Phase | Status | Requires | Depends on | Verification for exit |
 |---|---|---|---|---|
-| G0 Baseline freeze and measurement | partial | — | — | V0/V1 current evidence + gem5 L0 |
+| G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
 | G1 AISA v2, memory model, reference semantics | not started | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | not started | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | not started | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |

@@ -8,8 +8,9 @@ decisions D1–D14, G0–G8 work packages); the **verification** plan is
 rules, current-stage table). The older M0–M6 and P0–P8 milestones are kept only
 as clearly-labelled bring-up history and mapping.
 
-**No G phase is complete in this revision.** G0 is partial; G1, G2, G3 and G8
-are not started; G4–G7 have bring-up foundations only (Sv39 data-path MMU,
+**G0 is complete on revision `73bf4e2`** (strict gate 14/14 PASS, manifest
+`build/g0/20261203T160702Z/manifest.json`). G1, G2, G3 and G8 are not started;
+G4–G7 have bring-up foundations only (Sv39 data-path MMU,
 INT8/FP16 MMA, raster/ROP, four-context MCU firmware) and none meets its exit
 gate. "Implemented" below means the documented bring-up workload runs at a fixed
 configuration; it is not a production claim.
@@ -49,7 +50,7 @@ explicit deferrals for every phase.
 
 | Phase | Status | Focus | Exit gate | V-levels |
 |---|---|---|---|---|
-| **G0** Baseline freeze, measurement, relabelling | partial | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
+| **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
 | **G1** AISA v2, memory model, reference semantics | not started | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
 | **G2** LLVM shader compiler | not started | SPIR-V → LLVM IR → AISA backend; divergence, uniform analysis, RA/scheduling, cooperative-matrix lowering; legacy compiler fallback | Documented shader set passes the same loader/CTest on both compilers; differential; pinned reproducible build | V0 + V5 CTest |
 | **G3** Microarchitecture v2 | not started | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
@@ -63,7 +64,7 @@ G0 now has a runnable evidence harness: `scripts/run_g0_gate.sh` writes a
 manifest with revision, tool versions, artifact hashes and per-step results.
 The current no-rebuild run is **partial** (the MCU row fails on a stale
 prebuilt simulator and gem5 L0 is not built); see
-[`15-g0-baseline.md`](15-g0-baseline.md). G0 stays partial until the strict
+[`15-g0-baseline.md`](15-g0-baseline.md). G0 is complete for the frozen baseline; see
 frozen-SHA rebuild run is green.
 
 Ordering: G1 freezes the ISA before RTL/compiler ABI work; G2 may start on

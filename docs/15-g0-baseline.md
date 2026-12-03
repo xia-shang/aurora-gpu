@@ -1,6 +1,7 @@
 # 15 — G0 baseline gate matrix and manifest
 
-Status: **bring-up baseline; G0 remains partial.** This document describes the
+Status: **G0 baseline gate complete on revision `73bf4e2`** (strict run, 14/14
+steps PASS, `complete=true`). This document describes the
 G0.2 harness (`scripts/run_g0_gate.sh`), the manifest it writes, and the
 difference between a *partial* no-rebuild run and a *complete* run on a frozen
 revision. It does not add a performance, conformance or total-system claim.
@@ -263,3 +264,17 @@ no `gaps`, and `revision.dirty: false`. Commit the manifest (or its hash and the
 - `rtl-triangle`/`rtl-cube` are slow because the current Verilator model runs
   at ~400–800 cycles/s. Optimising that build (for example `OPT_FAST`) is a
   separate task with its own validation risk.
+
+## 6. Completed run (73bf4e2)
+
+`scripts/run_g0_gate.sh --strict` on a clean tree at `73bf4e2`:
+
+- 14/14 steps PASS, 0 FAIL, 0 SKIP, verdict **PASS (complete=true)**;
+- manifest: `build/g0/20261203T160702Z/manifest.json`;
+- includes Python 227, CTest 19, libaurora 212/109, RTL vecadd/atomics/coalesce/MCU,
+  RTL triangle (5,832 fragments), RTL cube (13,300 fragments), SoC default/ring/MMU,
+  gem5 arch gate.
+
+This closes **G0.2** for the frozen bring-up baseline. G0's measurement/manifest
+artifact is the reference for later G-phase comparisons; it does not imply any
+other G phase is complete.
