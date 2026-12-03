@@ -291,7 +291,7 @@ masters is **phase 2**, and the SoC firmware does not yet use atomics.
 | 3 | `EXIT` | deactivate lane; `rd` carries exit code |
 | 4 | `BAR.SYNC` | workgroup barrier; all warps must arrive |
 | 5 | `BAR.ARRIVE` | arrive without waiting |
-| 6 | `MEMBAR` | `imm18`: 0=CTA, 1=GPU, 2=system |
+| 6 | `MEMBAR` | `imm18`: 0=CTA, 1=GPU, 2=system (v2 adds `imm18[4:3]` for order; §11) |
 | 7 | `TRAP` | abort kernel, set error status |
 | 8 | `YIELD` | hint to scheduler |
 | 9 | `KILL` | deactivate lane immediately |
@@ -390,6 +390,19 @@ ops 2–5 remain reserved.
 Stores place the value in `rb` and the address base pair in `ra`.
 - No cache coherence with the host CPU in v1; buffers are synchronized through
   fences and command-buffer boundaries (see `docs/03-memory-model.md`).
+
+**AISA v2 extension (reference slice).**  The class-3 `MEMBAR` word keeps its
+v1 encoding: `imm18[2:0]` is the scope (0=CTA, 1=GPU, 2=SYS) and remains
+`ACQ_REL` for those legacy words.  v2 adds the order in `imm18[4:3]`
+(0=`ACQ_REL`, 1=`RELAXED`, 2=`ACQ`, 3=`REL`) and reserves `imm18[17:5]`; the
+assembler spells these `MEMBAR.<order>.<scope>` / `FENCE.<order>.<scope>`.
+Scoped loads/stores (`LDG`/`STG` with `.ACQ`/`.REL`) and scoped atomics are
+class-7 v2 instructions in
+[`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model) §5.3–5.4 and
+§9.6, not v1 opcodes.  The reference emulator and gem5 interpreter implement
+them in a sequentially consistent model; the v1 RTL still treats `MEMBAR` as
+a no-op and implements only 32-bit `ATOM`/`RED`/`ATOMS` at best-effort
+device scope.  Real weak-memory/scope semantics and RTL fences are G4.
 
 ## 12. Kernel ABI
 

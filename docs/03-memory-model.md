@@ -7,18 +7,24 @@ Memory-model changes are architecture changes, so they must pass the gem5 gate
 before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
 **Verification status:** this is a description of the bring-up model, not a
-proof of it. There is no litmus suite, `MEMBAR` is a no-op, atomics are 32-bit
-and the SoC bridge's RMW is best-effort. The production memory model
-(scoped acquire/release, all-width atomics, I/O-coherent L2, MMU/IOMMU) is G4
+proof of it. RTL `MEMBAR` is a no-op, RTL atomics are 32-bit and the SoC
+bridge's RMW is best-effort.  The AISA v2 scoped-memory *operations* are
+implemented in the reference assembler/emulator and the gem5 interpreter, and
+the G1.4 litmus corpus (`tests/litmus/`) runs there, but both models are
+sequentially consistent: they do not model weak visibility or TSO, so fences
+have no observable ordering.  The production memory model (weak
+scoped acquire/release, all-width atomics, I/O-coherent L2, MMU/IOMMU) is G4
 in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
 the litmus and full-system evidence required for it is in
 [`14-verification-plan.md`](14-verification-plan.md) §3.2 and §5.
 
 The AISA v2 ordering contract (`.cta`/`.gpu`/`.sys` scope inclusion,
 acquire/release, scoped and all-width atomics, cache operators) is specified
-in [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model). It is
-**spec-only**: nothing in the current RTL, emulator or gem5 model implements
-it.
+in [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model).  The
+scoped memory *instructions* are implemented in the reference emulator and
+the gem5 interpreter (G1.4, [`16-aisa-v2.md`](16-aisa-v2.md) §9.6), but both
+models are sequentially consistent; the weak visibility model, cache
+operators and the RTL fences/atomics are **not implemented** and remain G4.
 
 > **Production note.** This is the **bring-up v1** memory model. It is not the
 > final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a

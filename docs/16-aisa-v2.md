@@ -18,7 +18,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 | Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | spec-only |
 | Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
-| Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | spec-only |
+| Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; weak model spec-only |
 | Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
 | Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C verified |
 
@@ -359,6 +359,13 @@ ATOM.{ADD,MIN,MAX,AND,OR,XOR,EXCH,CAS}.{RELAXED,ACQ,REL,ACQ_REL}.{CTA,GPU,SYS}
 - v1 `ATOM` selectors keep their encodings (`imm18[2:0]`); scope and order
   ride the v2-L `scope`/`flags` fields.
 
+The G1.4 reference slice implements the scoped forms in 64-bit v2-C words
+(§7.3, §9.6): widths 1/2/4/8 bytes for `ATOM`/`ATOMS`/`RED`, matching the v1
+emulator's atomic width support.  A 16-byte atomic (`typ=7`) assembles but is
+an illegal instruction in both models, per the G4 deferral above.  The default
+unqualified v1 `ATOM`/`ATOMS`/`RED` keep their v1 word encoding and therefore
+keep their `ACQ_REL`-at-`GPU` meaning; scoped code uses the explicit forms.
+
 ### 5.4 Ordering
 
 v2.0 is a **release/acquire scope model**:
@@ -402,11 +409,19 @@ stores; `ar` = `STG.REL.GPU`/`LDG.ACQ.GPU`):
 | WRC | write-to-read causality | forbidden with acq/rel |
 | RWC | read-to-write causality | forbidden with acq/rel |
 
-These expectations are frozen here; the G1.4 deliverable is the runner and the
-emulator model that enforce them. **The current emulator is sequentially
-consistent and does not implement fences**: `MEMBAR` is a no-op, so every
-litmus above currently produces the strongest (SC) outcome. That is a v1
-bring-up limitation, not v2 conformance.
+These expectations are frozen here and are executable in
+`tests/litmus/corpus.py`; `tests/litmus/run_litmus.py` runs every
+(test × style × scope) variant and rejects a forbidden outcome.  The G1.4
+reference slice decodes, validates and executes the scoped loads/stores,
+atomics and `MEMBAR`/`FENCE` forms in both the Python emulator and the gem5
+interpreter (§9.6), **but both models are still sequentially consistent**.
+They have one single-copy-atomic store and no per-scope visibility window, so
+`MEMBAR` is an ordering no-op and the runners observe only an SC outcome.
+`--model sc` in the litmus runner therefore requires the observed outcome to be
+SC-producible; a future weak/TSO model uses `--model weak`, which accepts any
+permitted outcome and still fails on a forbidden one.  Implementing the weak
+model (store buffers, scope-aware visibility, real RTL fences) is G4, not part
+of G1.4.
 
 ### 5.5 Cache operators
 
@@ -429,7 +444,7 @@ An unqualified v1 `LDG`/`STG` maps to `.CA`/`.WB` with relaxed order.
 
 | v1 construct | v2 meaning |
 |---|---|
-| `MEMBAR.CTA/GPU/SYS` | `MEMBAR.ACQ_REL.CTA/GPU/SYS` (still a no-op in the current model) |
+| `MEMBAR.CTA/GPU/SYS` | `MEMBAR.ACQ_REL.CTA/GPU/SYS`; the encoding is unchanged and the reference models are SC, so the fence has no observable effect |
 | `ATOM`/`ATOMS` | `ACQ_REL` at `GPU` scope |
 | 32-bit shared offsets | unchanged |
 | `LDG`/`STG` 64-bit pairs | unchanged, addresses are already 64-bit containers |
@@ -646,8 +661,10 @@ rc 30:26, imm18 25:8, typ 7:5, sat 4, abs/neg 3:0.
 ### 7.3 v2-C: 64-bit class-7 extension (implemented)
 
 Same field layout as v1 with `class = 7`. The defined opcodes are listed in
-§9.1 and Appendix A. `op = 0x3f` is reserved as the v2-L marker; `op = 16..62`
-are reserved and fault. For every v2-C instruction:
+§9.1, §9.6 and Appendix A. `op = 0x3f` is reserved as the v2-L marker;
+`op = 16..20` are the scoped-memory reference slice and `op = 21..62` are
+reserved and fault. For every v2-C instruction except the scoped-memory
+opcodes:
 
 - `typ`, `sat` and the four `abs/neg` bits are **reserved and must be zero**;
 - `rd_uni` must be zero (uniform destinations are illegal); `ra_uni`/`rb_uni`
@@ -655,6 +672,31 @@ are reserved and fault. For every v2-C instruction:
 - `PE/PI/pred` implement the v1 predicate rule;
 - a non-zero reserved field is an illegal instruction (checked by both
   implementations).
+
+**Scoped-memory exception (G1.4).** Class-7 opcodes 16..20 are the scoped
+memory-order reference slice and give the reserved fields a defined meaning
+instead of requiring zero:
+
+| Field | Scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` meaning |
+|---|---|
+| `typ[2:0]` | v1 memory width/signedness (0=U8, 1=S8, 2=U16, 3=S16, 4=U32, 5=S32, 6=U64, 7=128) |
+| `sat` | reserved, must be zero |
+| `abs_a:neg_a` | scope: 0=`CTA`, 1=`GPU`, 2=`SYS`, 3=reserved/fault |
+| `abs_b:neg_b` | order: 0=`RELAXED`, 1=`ACQ`, 2=`REL`, 3=`ACQ_REL` |
+| `imm18` | signed byte offset (`LDG`/`STG`) or atomic selector (`ATOM`/`RED`/`ATOMS`; byte offset must be zero) |
+| `rd_uni`, `rc` (load/store) | reserved, must be zero; `rd` is reserved on stores and `RED` |
+
+Opcode map: 16=`LDG.<order>.<scope>`, 17=`STG.<order>.<scope>`,
+18=`ATOM.<sel>.<order>.<scope>`, 19=`RED.<sel>.<order>.<scope>`,
+20=`ATOMS.<sel>.<order>.<scope>`.  A load accepts `RELAXED`/`ACQ` only and a
+store accepts `RELAXED`/`REL` only; the assembler does not offer the other
+combinations and a raw word with one faults.  `MEMBAR`/`FENCE` stay in the v1
+class-3 op 6 word: `imm18[2:0]`=scope, `imm18[4:3]`=order
+(0=`ACQ_REL`, 1=`RELAXED`, 2=`ACQ`, 3=`REL`), `imm18[17:5]`=reserved.  The
+legacy `imm18` 0/1/2 encodings are exactly `ACQ_REL.CTA/GPU/SYS`, so every v1
+`MEMBAR` word is unchanged.  These fields are the v2-C reference-slice
+encoding; the 128-bit v2-L proposal (§7.4) keeps its separate `scope` and
+`flags` fields.
 
 ### 7.4 v2-L: 128-bit words (proposal, spec-only)
 
@@ -739,11 +781,15 @@ LEA.64     R22, R24, R26       ; 64-bit base + zero-extended 32-bit index
 LDG.64     R10, [R4+8]         ; one naturally aligned 8-byte value
 STG.64     [R4], R10
 
-; v2-L forms (spec-only, not accepted by the current assembler)
-LDG.ACQ.GPU.R64 R10, [R4]
-STG.REL.SYS     [R4], R10
-ATOM.ADD.ACQ_REL.GPU.S32 R9, [R4], R8
+; scoped 64-bit v2-C forms (implemented reference slice, §9.6)
+LDG.ACQ.GPU R10, [R4]
+STG.REL.SYS [R4], R10
+ATOM.ADD.ACQ_REL.GPU R9, [R4], R8
 MEMBAR.ACQ_REL.GPU
+
+; v2-L 128-bit forms (spec-only, not accepted by the current assembler)
+LDG.ACQ.GPU.R64 R10, [R4]
+ATOM.ADD.ACQ_REL.GPU.S32 R9, [R4], R8
 BSSY 0x120
 @P0 BRA 0x100
 BSYNC
@@ -778,14 +824,16 @@ Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
 
 ## 9. Reference slices (implemented and verified)
 
-Three G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
+Four G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
 in the gem5 interpreter
-(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in five golden
-vectors: the **64-bit compatibility slice** (the original five class-7
+(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in the golden
+vector corpus: the **64-bit compatibility slice** (the original five class-7
 instructions plus the retrofitted narrow-format conversions; §9.1), the
 **numeric-format slice** (class-7 TF32, BF16 widening and INT8/INT4
-conversion/packing; §9.1) and the **divergence reference slice** (class-3
-`BSSY`/`BSYNC`/`PBREAK`; §9.5). No RTL was changed.
+conversion/packing; §9.1), the **divergence reference slice** (class-3
+`BSSY`/`BSYNC`/`PBREAK`; §9.5) and the **scoped-memory reference slice**
+(class-7 scoped loads/stores/atomics plus `MEMBAR`/`FENCE`, and the litmus
+corpus; §9.6). No RTL was changed.
 
 ### 9.1 Instructions
 
@@ -808,9 +856,11 @@ conversion/packing; §9.1) and the **divergence reference slice** (class-3
 | 7 | 14 | `UNPACK.S4` | `Rd_pair, Ra` | 8 INT4 nibbles → 8 sign-extended int8 byte lanes |
 | 7 | 15 | `UNPACK.U4` | `Rd_pair, Ra` | 8 UINT4 nibbles → 8 zero-extended int8 byte lanes |
 
-Reserved: class 7 `op = 16..62`; `op = 0x3f` is the v2-L marker. For all 16
-instructions `typ`, `sat`, `abs/neg` and `rd_uni` are reserved and must be
-zero; an unsupported form faults. `LEA.64`, `PACK.S4/U4` and
+Reserved: class 7 `op = 21..62`; `op = 0x3f` is the v2-L marker. Opcodes
+16..20 are the scoped-memory reference slice (§7.3, §9.6), so the reserved
+fields become scope/order there. For the 16 numeric instructions in this
+table `typ`, `sat`, `abs/neg` and `rd_uni` are reserved and must be zero; an
+unsupported form faults. `LEA.64`, `PACK.S4/U4` and
 `UNPACK.S4/U4` require aligned even register pairs; scalar sources
 (`LEA.64`'s index and `UNPACK`'s packed word) may be uniform, and a source
 pair may be a uniform pair. The integer ops saturate and write only the
@@ -836,6 +886,9 @@ encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
 | `isa_v2_mem64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s` | `LDG.64`/`STG.64` round-trip and immediate offsets; `LEA.64` carry/wraparound/zero-extension; one golden window covers inputs, round-trip and results |
 | `isa_v2_divergence` | `thirdparty/aurora-gem5/tests/programs/isa_v2_divergence.s` | nested divergent if/else (2 levels), `BSYNC` reconvergence and mask snapshots, predicated lanes after reconvergence, a uniform branch inside a region, and 8 simultaneously open regions (depth limit) |
 | `isa_v2_loop_break` | `thirdparty/aurora-gem5/tests/programs/isa_v2_loop_break.s` | per-lane `PBREAK` loop break with different exit iterations, uniform loop back-edge, reconvergence to the full mask |
+| `isa_v2_scoped_mem` | `thirdparty/aurora-gem5/tests/programs/isa_v2_scoped_mem.s` | scoped 32/64-bit `LDG`/`STG` round-trips, 32/64-bit global `ATOM`/`RED` and shared `ATOMS` old/new values including a 64-bit CAS, and every `MEMBAR`/`FENCE` order/scope form |
+| `litmus_mp`, `litmus_sb`, `litmus_lb`, `litmus_iriw`, `litmus_wrc`, `litmus_rwc` | `tests/litmus/programs/` (generated from `tests/litmus/corpus.py`) | four-warp litmus corpus at `GPU` scope with `STG.REL`/`LDG.ACQ` on the causally ordered accesses; the expected window is the emulator's SC outcome, checked by the runner to be in the permitted set |
+| `litmus_mp_relaxed`, `litmus_mp_fence` | `tests/litmus/programs/` | the same MP program with explicit `RELAXED` scoped accesses and with plain accesses plus `MEMBAR.ACQ_REL.GPU`, exercising the scoped-op and fence encodings on gem5 |
 
 Expected images come from the reference emulator (`sw/aurora_asm/golden.py`);
 nothing is hand-computed.
@@ -847,32 +900,48 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 283 tests, OK (skipped=5)
+# -> Ran 300 tests, OK (skipped=5)
+
+# litmus corpus: 54 (test x style x scope) variants
+tests/litmus/run_litmus.sh --check-programs
+# -> PASS: 54 litmus variants, only permitted outcomes
+#    (0 weak-only outcome(s) observed under the SC model)
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all 14 golden vectors
+# -> PASS: AISA interpreter matched all 23 golden vectors
 
-# mandatory gate: native gem5 L0, all 14 vectors, strict
-# (this worktree has no submodule build, so the shared artifacts are passed
-# explicitly; the gem5 interpreter was rebuilt incrementally from the same
-# aurora_isa.cc)
+# incremental rebuild of the shared gem5 binary with this interpreter
+# (copy aurora_isa.{cc,hh} into the shared gem5 source tree, then)
+scons build/RISCV/gem5.opt -j"$(nproc)"
+# -> SCONS_EXIT=0
+
+# mandatory gate: native gem5 L0, all 23 vectors, strict
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
-LD_LIBRARY_PATH=/home/aq/ws/gpu/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
+LD_LIBRARY_PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x0e vectors (9 v1 + isa_v2_numerics + isa_v2_numeric2 +
-#    isa_v2_mem64 + isa_v2_divergence + isa_v2_loop_break)
+# -> GATE PASS all 0x17 vectors (9 v1 + 5 v2 slices + isa_v2_scoped_mem +
+#    8 litmus vectors)
 ```
 
 The gem5 gate compares the memory result window, not GPRs; the emulator unit
 tests cover register results, the mask snapshots and the conversion corner
-cases. No RTL build or RTL change is part of this evidence.
+cases.  The vector also exposed and fixed a gem5-only bug: shared-memory
+`LDS`/`STS`/`ATOMS` were routed through guest physical memory (so shared
+offset 0 aliased firmware memory).  They now use the interpreter's separate
+shared array, matching the Python emulator.  No RTL build or RTL change is
+part of this evidence.
 
 ### 9.4 What is *not* verified
 
-- The scoped memory model and atomics (§5.3–5.5) have no implementation;
-  `MEMBAR` is still a no-op and the model is sequentially consistent.
+- The scoped memory **operations** are implemented and validated (§9.6), but
+  there is **no weak/TSO model**: the reference emulator and the gem5
+  interpreter are sequentially consistent, so fences have no observable
+  ordering and only SC-producible litmus outcomes occur.  Real weak-model
+  semantics, scope-aware visibility and RTL fences are G4.
+- Cache operators (`.CA/.CG/.CS/.LU/.CV/.WB/.WT`, §5.5) remain spec-only; the
+  reference slice accepts no cache-op suffix.
 - v2-L encoding (§7.4) has no implementation, assembler support or vectors.
 - The FP8/TF32/INT4 MMA shapes (§6.6), vector-register instructions and the
   uniform datapath have no implementation. The numeric slice verifies operand
@@ -906,6 +975,73 @@ misnesting, a divergent spin-wait (`WATCHDOG_TIMEOUT`, not a hang) and the
 barrier guard. The two passing vectors above are the gate evidence; a fault
 cannot be a pass/fail gate vector because the gate firmware requires
 `STATUS_DONE`.
+
+### 9.6 Scoped-memory reference slice (G1.4)
+
+The ordering model of §5.4 is executable for the **operations**, not yet for a
+weak memory system: the assembler, the Python reference emulator and the gem5
+interpreter decode and validate scoped loads/stores, scoped atomics and
+`MEMBAR`/`FENCE`, and both models execute the memory operation with the v1
+width/selector semantics.  Both models remain sequentially consistent, so the
+scope/order metadata adds no observable ordering (see §5.4 and §9.4).
+
+| Class | Op | Mnemonic | Operands | Semantics |
+|---|---|---|---|---|
+| 7 | 16 | `LDG.<order>.<scope>[.type]` | `Rd, [Ra+off]` | global load; `order` is `RELAXED` or `ACQ` |
+| 7 | 17 | `STG.<order>.<scope>[.type]` | `[Ra+off], Rb` | global store; `order` is `RELAXED` or `REL` |
+| 7 | 18 | `ATOM.<sel>.<order>.<scope>[.type]` | `Rd, [Ra], Rb[, Rc]` | scoped global RMW; same eight selectors as v1; returns the old value |
+| 7 | 19 | `RED.<sel>.<order>.<scope>[.type]` | `[Ra], Rb[, Rc]` | scoped global reduction; no destination |
+| 7 | 20 | `ATOMS.<sel>.<order>.<scope>[.type]` | `Rd, [Ra], Rb[, Rc]` | scoped shared-memory RMW; returns the old value |
+| 3 | 6 | `MEMBAR.<order>.<scope>` / `FENCE.<order>.<scope>` | — | scope fence; `MEMBAR.CTA/GPU/SYS` are the legacy `ACQ_REL` words |
+
+Scope is `CTA`/`GPU`/`SYS`; order is `RELAXED`/`ACQ`/`REL`/`ACQ_REL`.  The
+word encoding is the §7.3 scoped-memory exception: `typ` is the v1 width,
+`abs_a:neg_a` is the scope, `abs_b:neg_b` is the order, `sat` is reserved.
+Widths 1/2/4/8 are implemented for atomics; a 16-byte atomic assembles but is
+an `ILLEGAL_INSTRUCTION` in both models.  A 64-bit atomic/load/store uses the
+usual even register pair.  `RED` writes no register.
+
+Both implementations fault (code 1) on: a scope value of 3; a non-zero `sat`
+bit; `REL`/`ACQ_REL` on a load; `ACQ`/`ACQ_REL` on a store; a 16-byte atomic;
+a non-zero atomic byte offset; `rd_uni` on a load or atomic destination; a
+non-zero `rd` on a store or `RED`; the class-7 immediate-form opcode bit; and
+a `MEMBAR` with a non-zero reserved `imm18[17:5]` or scope 3.  The assembler
+rejects every order/scope token combination not listed above, so those cases
+only reachable from a raw word are the runtime faults.
+
+#### Litmus corpus and runner
+
+`tests/litmus/corpus.py` holds MP, SB, LB, IRIW, WRC and RWC as small AISA
+programs.  Each test runs one role per warp in a single 128-thread workgroup
+(four warps; the only concurrency either model has) and writes its observed
+values to 0x2000; RWC also checks the final value of `x` at 0x1000.  Every
+test has three styles (`relaxed`, `acqrel`, `fence`) and three scopes
+(`CTA`, `GPU`, `SYS`), giving 54 variants.  The frozen weak outcomes are:
+
+| Test | Permitted only when relaxed | Forbidden with acq/rel or fences |
+|---|---|---|
+| MP | `r1=1, r2=0` | `r1=1, r2=0` |
+| SB | `r1=0, r2=0` | `r1=0, r2=0` |
+| LB | `r1=1, r2=1` | `r1=1, r2=1` |
+| IRIW | `r1=1, r2=0, r3=1, r4=0` | the same |
+| WRC | `r1=1, r2=1, r3=0` | the same |
+| RWC | `r1=1, r2=1, final x=1` | the same |
+
+`tests/litmus/run_litmus.py` executes every variant under the emulator,
+rejects an outcome outside the permitted set, and (in the default
+`--model sc`) rejects a weak-only outcome.  `--model weak` is the switch a
+future TSO/weak model will use.  A unit test also calls the checker with each
+frozen weak outcome to prove that the acq/rel/fence variants reject it.  The
+gem5 gate runs the representative checked-in programs
+(`tests/litmus/programs/litmus_*_acqrel.s`, plus the MP relaxed and fence
+variants and `isa_v2_scoped_mem.s`); its golden window is the emulator's SC
+outcome, which the runner has already checked is permitted.
+
+Evidence for this slice is recorded in §9.3: the Python suite, the standalone
+C++ interpreter check and the native gem5 L0 gate all pass with the new
+vectors.  The model is still SC, so observing only the SC outcome is expected,
+not a fence failure; the litmus files are the reusable corpus for the G4 weak
+model and RTL.
 
 ## 10. Non-goals and explicitly deferred items
 
@@ -955,12 +1091,18 @@ op    mnemonic      operands           notes
 13    PACK.U4       Rd, Ra_pair        8 int8 -> 8 UINT4 nibbles
 14    UNPACK.S4     Rd_pair, Ra        8 INT4 -> 8 int8 byte lanes
 15    UNPACK.U4     Rd_pair, Ra        8 UINT4 -> 8 int8 byte lanes
-16..62 reserved     —                  illegal instruction
+16    LDG.<order>.<scope>              Rd, [Ra+off]       scoped global load
+17    STG.<order>.<scope>              [Ra+off], Rb       scoped global store
+18    ATOM.<sel>.<order>.<scope>       Rd, [Ra], Rb[,Rc]  scoped global RMW
+19    RED.<sel>.<order>.<scope>        [Ra], Rb[,Rc]      scoped global reduction
+20    ATOMS.<sel>.<order>.<scope>      Rd, [Ra], Rb[,Rc]  scoped shared RMW
+21..62 reserved     —                  illegal instruction
 63    (v2-L prefix) —                  length 16, marker in word0
 ```
 
-All other fields follow `docs/01-isa.md` §3. `typ`/`sat`/`abs/neg`/`rd_uni`
-are zero.
+All other fields follow `docs/01-isa.md` §3. For op 0..15 `typ`/`sat`/
+`abs/neg`/`rd_uni` are zero; for op 16..20 they carry the width and
+scope/order as specified in §7.3.
 
 ## Appendix B — conversion reference vectors
 
