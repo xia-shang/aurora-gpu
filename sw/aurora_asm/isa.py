@@ -50,6 +50,16 @@ __all__ = [
     "ORDER_NAMES", "MEMBAR_ORDER_ACQ_REL", "MEMBAR_ORDER_RELAXED",
     "MEMBAR_ORDER_ACQ", "MEMBAR_ORDER_REL", "MEMBAR_ORDER_NAMES",
     "membar_imm18", "scoped_scope", "scoped_order",
+    # ISA capability descriptor (docs/16-aisa-v2.md §3.4, §8.3)
+    "ISA_VERSION_V1", "ISA_VERSION", "ISA_FEATURE_NAMES", "ISA_FEATURES",
+    "ISA_FEATURE_V2C_NUMERICS", "ISA_FEATURE_V2C_ADDRESSING",
+    "ISA_FEATURE_V2L", "ISA_FEATURE_DIVERGENCE",
+    "ISA_FEATURE_SCOPED_MEMORY", "ISA_FEATURE_FP8", "ISA_FEATURE_TF32",
+    "ISA_FEATURE_INT4", "ISA_FEATURE_SUBGROUP",
+    # v2 subgroup/warp operations (docs/16-aisa-v2.md §4.5)
+    "REDUX_SELECTOR_NAMES", "REDUX_ADD", "REDUX_MIN", "REDUX_MAX",
+    "REDUX_AND", "REDUX_OR", "REDUX_XOR",
+    "SUBGROUP_MISC_OPS",
     # instruction
     "Instruction", "encode", "decode", "sign_extend", "fits_signed",
     "wrap32", "wrap64",
@@ -155,6 +165,45 @@ TYP_F32 = 0
 TYP_F16 = 1
 TYP_BF16 = 2
 TYP_F64 = 3
+
+# ---------------------------------------------------------------------------
+# ISA capability descriptor (docs/16-aisa-v2.md §3.4, §8.3)
+#
+# ``S2R %isa_version`` returns the major/minor version in bits [15:8]/[7:0];
+# ``S2R %isa_features`` returns this feature bitmask.  The reference models
+# implement every slice listed here, so a v2 reference machine reports
+# ``ISA_FEATURES`` = 0x1ff.  A v1-only machine returns 0 from both registers.
+# The constants are mirrored by ``kIsaVersion``/``kIsaFeatures`` in
+# ``thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.hh``.
+# ---------------------------------------------------------------------------
+
+ISA_VERSION_V1 = 0x0001_0000
+ISA_VERSION = 0x0002_0000  # AISA v2.0
+
+ISA_FEATURE_V2C_NUMERICS = 1 << 0
+ISA_FEATURE_V2C_ADDRESSING = 1 << 1
+ISA_FEATURE_V2L = 1 << 2
+ISA_FEATURE_DIVERGENCE = 1 << 3
+ISA_FEATURE_SCOPED_MEMORY = 1 << 4
+ISA_FEATURE_FP8 = 1 << 5
+ISA_FEATURE_TF32 = 1 << 6
+ISA_FEATURE_INT4 = 1 << 7
+ISA_FEATURE_SUBGROUP = 1 << 8
+
+ISA_FEATURE_NAMES: tuple[str, ...] = (
+    "v2c_numerics",
+    "v2c_addressing",
+    "v2l",
+    "divergence",
+    "scoped_memory",
+    "fp8",
+    "tf32",
+    "int4",
+    "subgroup",
+)
+
+#: Feature bitmask advertised by the v2 reference machine (all slices).
+ISA_FEATURES = (1 << len(ISA_FEATURE_NAMES)) - 1
 
 # ---------------------------------------------------------------------------
 # v2-L: 128-bit words (AISA v2, docs/16-aisa-v2.md §7.4)
@@ -706,6 +755,9 @@ SPECIAL_REGISTER_NAMES: tuple[str, ...] = (
     "%exitcode",
     "%lanemask",
     "%vmcnt",
+    "%isa_version",
+    "%isa_features",
+    "%warps_per_cta",
 )
 
 SPECIAL_REGISTERS: dict[str, int] = {
@@ -736,6 +788,9 @@ SPECIAL_REGISTERS: dict[str, int] = {
     "exitcode": 23,
     "lanemask": 24,
     "vmcnt": 25,
+    "isa_version": 26,
+    "isa_features": 27,
+    "warps_per_cta": 28,
     # friendly aliases
     "lane": 0,
     "warpid": 1,
@@ -750,11 +805,14 @@ SPECIAL_REGISTERS: dict[str, int] = {
     "fragy": 21,
     "frontface": 22,
     "lanemask_eq": 24,
+    "isaversion": 26,
+    "isafeatures": 27,
+    "warpspercta": 28,
 }
 
 
 def parse_special_register(text: str) -> int:
-    """Parse a special-register name (``%laneid``) or numeric id (0..25)."""
+    """Parse a special-register name (``%laneid``) or numeric id (0..28)."""
     raw = text.strip()
     if not raw:
         raise ValueError("expected a special register name, got an empty operand")
@@ -844,6 +902,10 @@ class OpInfo:
     #: False for instructions that must execute for the whole (convergent)
     #: warp: the assembler rejects an ``@P`` prefix on them.
     predicable: bool = True
+    #: True for instructions that are defined only by AISA v2 even though they
+    #: use an AISA v1 word layout (e.g. reserved class-4 opcodes).  ``--isa v1``
+    #: rejects them and the assembler records the image as a v2 image.
+    v2_only: bool = False
 
     @property
     def allows_imm_form(self) -> bool:
@@ -924,6 +986,8 @@ TM_SEXT = "alu_sext"
 TM_FP = "fp"
 #: FSETP: typ[0]=0 ordered, typ[0]=1 unordered.
 TM_FP_CMP = "fp_cmp"
+#: No type suffix is legal (v2 subgroup ops leave typ reserved and zero).
+TM_FIXED = "fixed"
 
 _ALU_INFOS: list[OpInfo] = [
     OpInfo("IADD", CLS_ALU, 0, (RD, RA, RB_IMM)),
@@ -1124,11 +1188,65 @@ _MISC_INFOS: list[OpInfo] = [
     OpInfo("S2R.64", CLS_MISC, 15, (RD_PAIR, SR)),
     OpInfo("BREAK.MISC", CLS_MISC, 16, (), aliases=("BREAK.MISC",)),
     OpInfo("FLO.MISC", CLS_MISC, 17, (RD, RA)),
-    OpInfo("BALLOT.SYNC", CLS_MISC, 18),
-    OpInfo("MATCH.ANY", CLS_MISC, 19),
+    # AISA v2 subgroup/warp ops occupy reserved AISA v1 MISC opcodes.  A v1
+    # machine faults on a reserved opcode, so these remain v2-only; the
+    # assembler's ``--isa v1`` target rejects them up front.
+    OpInfo("BALLOT.SYNC", CLS_MISC, 18, (RD, P_SRC), typ_mode=TM_FIXED,
+           v2_only=True,
+           predicable=False,
+           notes="v2: convergent active-mask ballot; faults on a divergent "
+                 "warp"),
+    OpInfo("MATCH.ANY", CLS_MISC, 19, (RD, RA), typ_mode=TM_FIXED,
+           v2_only=True,
+           predicable=False,
+           notes="v2: per-lane ballot of active lanes with the same value"),
     OpInfo("SWITCH", CLS_MISC, 20),
     OpInfo("I2IP", CLS_MISC, 21),
+    # REDUX writes a uniform register; the reduction selector rides in imm18
+    # (the same convention as the ATOM/RED selectors).
+    OpInfo("REDUX.ADD", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=0,
+           v2_only=True, predicable=False,
+           notes="v2: warp reduction over the active mask into URd"),
+    OpInfo("REDUX.MIN", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=1,
+           v2_only=True, predicable=False,
+           notes="v2: signed 32-bit minimum over the active mask into URd"),
+    OpInfo("REDUX.MAX", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=2,
+           v2_only=True, predicable=False,
+           notes="v2: signed 32-bit maximum over the active mask into URd"),
+    OpInfo("REDUX.AND", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=3,
+           v2_only=True, predicable=False,
+           notes="v2: bitwise AND over the active mask into URd"),
+    OpInfo("REDUX.OR", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=4,
+           v2_only=True, predicable=False,
+           notes="v2: bitwise OR over the active mask into URd"),
+    OpInfo("REDUX.XOR", CLS_MISC, 22, (UR_RD, RA), typ_mode=TM_FIXED,
+           fixed_imm18=5,
+           v2_only=True, predicable=False,
+           notes="v2: bitwise XOR over the active mask into URd"),
 ]
+
+#: ``REDUX`` selector values (``imm18``) and their mnemonic suffixes.
+REDUX_ADD = 0
+REDUX_MIN = 1
+REDUX_MAX = 2
+REDUX_AND = 3
+REDUX_OR = 4
+REDUX_XOR = 5
+REDUX_SELECTOR_NAMES: tuple[str, ...] = (
+    "ADD", "MIN", "MAX", "AND", "OR", "XOR",
+)
+
+#: Class-4 MISC opcodes assigned by AISA v2 (reserved in AISA v1).
+SUBGROUP_MISC_OPS: dict[str, int] = {
+    "BALLOT.SYNC": 18,
+    "MATCH.ANY": 19,
+    "REDUX": 22,
+}
 
 #: Opcode tables for the instruction classes.  TEX is still decode-only; the
 #: class-6 MMA ops below are implemented by the emulator and (INT8) by the RTL.
@@ -1565,6 +1683,8 @@ def _typ_suffix(inst: Instruction, info: OpInfo) -> str:
         if typ == 1:
             return "UN"
         return f"T{typ}"
+    if mode == TM_FIXED:
+        return ""
     return f"T{typ}"
 
 

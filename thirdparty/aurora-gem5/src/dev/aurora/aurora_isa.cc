@@ -803,6 +803,10 @@ Kernel::special(int lane, uint32_t sr)
       case 23: return 0;
       case 24: return w.mask;
       case 25: return w.vmcnt & MASK32;
+      case 26: return kIsaVersion;              // %isa_version
+      case 27: return kIsaFeatures;             // %isa_features
+      case 28:                                  // %warps_per_cta
+        return static_cast<uint32_t>((cfg.totalThreads() + 31) / 32);
       default:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "special register " + std::to_string(sr) + " does not exist",
@@ -2300,6 +2304,19 @@ Kernel::pathDone(Warp &w)
     }
 }
 
+void
+Kernel::requireConvergent(Warp &w, const char *mnemonic)
+{
+    for (uint32_t i = 0; i < w.maskDepth; i++) {
+        const MaskRegion &region = w.maskStack[i];
+        if (!region.pending.empty() || region.waitMask != 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  std::string(mnemonic) +
+                  " requires convergent execution; the warp is diverged "
+                  "(reconverge at BSYNC first)");
+    }
+}
+
 // ---------------------------------------------------------------- MISC
 uint32_t
 Kernel::execMisc(Warp &w, const Inst &inst, uint32_t mask)
@@ -2441,6 +2458,113 @@ Kernel::execMisc(Warp &w, const Inst &inst, uint32_t mask)
         });
         return opt.issueCost;
       }
+      case 18: {                 // BALLOT.SYNC (v2 subgroup op)
+        if (inst.immForm())
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BALLOT.SYNC has no immediate form");
+        if (inst.pe)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BALLOT.SYNC is warp-wide and cannot be predicated");
+        if (inst.rdUni)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BALLOT.SYNC destination must be a GPR");
+        if (inst.imm18)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BALLOT.SYNC reserved imm18 field is non-zero");
+        if (inst.sat || inst.typ || inst.absA || inst.negA || inst.absB ||
+            inst.negB)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BALLOT.SYNC reserved field is non-zero");
+        requireConvergent(w, "BALLOT.SYNC");
+        uint32_t ballot = 0;
+        lanes(mask, [&](int lane) {
+            if (getPred(lane, inst.pred))
+                ballot |= 1u << lane;
+        });
+        lanes(mask, [&](int lane) {
+            writeReg(lane, inst.rd, ballot);
+        });
+        return opt.issueCost;
+      }
+      case 19: {                 // MATCH.ANY (v2 subgroup op)
+        if (inst.immForm())
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MATCH.ANY has no immediate form");
+        if (inst.pe)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MATCH.ANY is warp-wide and cannot be predicated");
+        if (inst.rdUni)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MATCH.ANY destination must be a GPR");
+        if (inst.imm18)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MATCH.ANY reserved imm18 field is non-zero");
+        if (inst.sat || inst.typ || inst.absA || inst.negA || inst.absB ||
+            inst.negB)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MATCH.ANY reserved field is non-zero");
+        lanes(mask, [&](int lane) {
+            const uint32_t own = readReg(lane, inst.ra, inst.raUni);
+            uint32_t ballot = 0;
+            lanes(mask, [&](int other) {
+                if (readReg(other, inst.ra, inst.raUni) == own)
+                    ballot |= 1u << other;
+            });
+            writeReg(lane, inst.rd, ballot);
+        });
+        return opt.issueCost;
+      }
+      case 22: {                 // REDUX.<selector> (v2 subgroup op)
+        if (inst.immForm())
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX has no immediate form");
+        if (inst.pe)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX is warp-wide and cannot be predicated");
+        if (!inst.rdUni)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX destination must be a uniform register");
+        if (inst.imm18 >> 3)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX reserved imm18 field is non-zero");
+        if (inst.sat || inst.typ || inst.absA || inst.negA || inst.absB ||
+            inst.negB)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX reserved field is non-zero");
+        const uint32_t selector = inst.imm18 & 7;
+        if (selector > 5)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "REDUX selector " + std::to_string(selector) +
+                  " is not defined");
+        uint32_t result = 0;
+        bool initialised = false;
+        lanes(mask, [&](int lane) {
+            const uint32_t value = readReg(lane, inst.ra, inst.raUni);
+            if (!initialised) {
+                result = value;
+                initialised = true;
+                return;
+            }
+            switch (selector) {
+              case 0: result += value; break;                    // ADD
+              case 1:                                            // MIN (s32)
+                if (static_cast<int32_t>(value) <
+                    static_cast<int32_t>(result))
+                    result = value;
+                break;
+              case 2:                                            // MAX (s32)
+                if (static_cast<int32_t>(value) >
+                    static_cast<int32_t>(result))
+                    result = value;
+                break;
+              case 3: result &= value; break;                    // AND
+              case 4: result |= value; break;                    // OR
+              default: result ^= value; break;                   // XOR
+            }
+        });
+        writeReg(0, inst.rd, result, true);
+        return opt.issueCost;
+      }
       case 17: {                 // FLO (MISC alias)
         lanes(mask, [&](int lane) {
             writeReg(lane, inst.rd,
@@ -2448,7 +2572,7 @@ Kernel::execMisc(Warp &w, const Inst &inst, uint32_t mask)
         });
         return opt.issueCost;
       }
-      case 16: case 18: case 19: case 20: case 21:
+      case 16: case 20: case 21:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "MISC opcode " + std::to_string(op) +
               " is reserved/unsupported");

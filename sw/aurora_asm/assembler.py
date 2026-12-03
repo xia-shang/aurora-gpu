@@ -379,6 +379,8 @@ _GENERIC_TYPE_SUFFIX = {
 
 
 def _suffix_to_typ(mode: str, suffix: str, line: SourceLine) -> int:
+    if mode == isa.TM_FIXED:
+        _fail(line, f"type suffix .{suffix} is not valid for this instruction")
     m = re.fullmatch(r"T([0-7])", suffix)
     if m:
         return int(m.group(1))
@@ -446,6 +448,8 @@ def _resolve_mnemonic(mnemonic: str, line: SourceLine
         if suffix == "SAT":
             if sat_set:
                 _fail(line, "duplicate .SAT suffix")
+            if info.typ_mode == isa.TM_FIXED:
+                _fail(line, f"{info.mnemonic} does not take a .SAT suffix")
             sat = True
             sat_set = True
             continue
@@ -513,6 +517,44 @@ class AssembledProgram:
     #: ``v2`` when any v2 construct was emitted, else ``v1``.
     isa_mode: str = "v1"
 
+    # -- capability descriptor (docs/16-aisa-v2.md §3.4, §8.3) -------------
+    @property
+    def isa_version(self) -> int:
+        """The AISA version this image targets (``S2R %isa_version``)."""
+        return isa.ISA_VERSION if self.isa_mode == "v2" else isa.ISA_VERSION_V1
+
+    @property
+    def isa_features(self) -> int:
+        """Feature bitmask advertised by the target machine."""
+        return isa.ISA_FEATURES if self.isa_mode == "v2" else 0
+
+    @property
+    def e_flags(self) -> int:
+        """ELF ``e_flags`` proposal: bit 0 marks an AISA v2 image (§8.3)."""
+        return 1 if self.isa_mode == "v2" else 0
+
+    def capability_descriptor(self) -> dict[str, object]:
+        """Tool-readable capability metadata (also emitted in ``to_dict``)."""
+        return {
+            "isa": self.isa_mode,
+            "isa_version": f"0x{self.isa_version:08x}",
+            "isa_features": f"0x{self.isa_features:08x}",
+            "e_flags": self.e_flags,
+            "feature_names": [
+                name for bit, name in enumerate(isa.ISA_FEATURE_NAMES)
+                if self.isa_features & (1 << bit)
+            ],
+        }
+
+    def elf_note(self) -> bytes:
+        """The ``.note.aurora.isa`` ELF note payload for this image."""
+        from . import capability
+        return capability.build_note(
+            isa_version=self.isa_version,
+            isa_features=self.isa_features,
+            e_flags=self.e_flags,
+        )
+
     # -- conversions ------------------------------------------------------
     @property
     def words(self) -> list[int]:
@@ -572,6 +614,9 @@ class AssembledProgram:
             "version": 1,
             "filename": self.filename,
             "isa": self.isa_mode,
+            "isa_version": f"0x{self.isa_version:08x}",
+            "isa_features": f"0x{self.isa_features:08x}",
+            "e_flags": self.e_flags,
             "kernel": self.kernel,
             "entry": self.entry,
             "text_base": self.text_base,
@@ -825,6 +870,12 @@ class _Assembler:
                 _fail(line, f"{info.mnemonic} is an AISA v2 class-7 "
                             f"instruction; assemble with --isa v2 (or add "
                             f"'.isa v2')")
+            self.saw_v2 = True
+        elif info.v2_only:
+            if self.isa_mode == "v1":
+                _fail(line, f"{info.mnemonic} is an AISA v2 instruction "
+                            f"(a reserved AISA v1 word); assemble with "
+                            f"--isa v2 (or add '.isa v2')")
             self.saw_v2 = True
         if self._current_pc() % 8:
             _fail(line, "instruction is not 8-byte aligned "
@@ -1563,6 +1614,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                              "(default: its assembled address)")
     parser.add_argument("--listing", dest="listing_path",
                         help="emit human-readable listing")
+    parser.add_argument("--elf-note", dest="elf_note_path",
+                        help="emit the .note.aurora.isa ELF capability note")
+    parser.add_argument("--capability", dest="capability_path",
+                        help="emit an aurora-isa capability JSON file "
+                             "(isa_version, isa_features, e_flags)")
     parser.add_argument("--data-base", type=_parse_int, default=DEFAULT_DATA_BASE,
                         help=f"initial .data address (default 0x{DEFAULT_DATA_BASE:x})")
     parser.add_argument("--no-check-divergence", action="store_true",
@@ -1591,7 +1647,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     if not any([args.output, args.json_path, args.bin_path, args.image_path,
-                args.listing_path]):
+                args.listing_path, args.elf_note_path,
+                args.capability_path]):
         args.output = str(Path(args.input).with_suffix(".hex"))
 
     try:
@@ -1609,6 +1666,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.listing_path:
             Path(args.listing_path).write_text(_write_listing(program),
                                                encoding="utf-8")
+        if args.elf_note_path:
+            Path(args.elf_note_path).write_bytes(program.elf_note())
+        if args.capability_path:
+            metadata = {
+                "format": "aurora-isa",
+                "version": 1,
+                "filename": program.filename,
+                "kernel": program.kernel,
+                "entry": program.entry,
+                **program.capability_descriptor(),
+            }
+            Path(args.capability_path).write_text(
+                json.dumps(metadata, indent=2) + "\n", encoding="utf-8")
     except (OSError, ValueError) as exc:
         print(f"error: cannot write output: {exc}", file=sys.stderr)
         return 2

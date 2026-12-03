@@ -28,6 +28,12 @@ constexpr uint32_t kMaxUniform = 16;
 constexpr uint32_t kMaxPreds = 8;
 constexpr uint32_t kMaxMaskDepth = 8;  // AISA v2 reconvergence stack depth
 
+// ISA capability descriptor (docs/16-aisa-v2.md §3.4, §8.3), mirrored by
+// aurora_asm.isa.ISA_VERSION/ISA_FEATURES.
+constexpr uint32_t kIsaVersion = 0x00020000;  // AISA v2.0
+constexpr uint32_t kIsaFeatures = 0x000001ff;  // every implemented slice
+constexpr uint32_t kIsaFeatureSubgroup = 1u << 8;
+
 // AISA v2-L 128-bit word (docs/16-aisa-v2.md §7.4).
 constexpr uint8_t kV2LClassEscape = 7;
 constexpr uint8_t kV2LMarker = 0x3f;
@@ -287,6 +293,7 @@ class Kernel
     void checkRegionTarget(uint32_t target);
     void addWaiters(Warp &w, uint32_t lanes);
     void pathDone(Warp &w);
+    void requireConvergent(Warp &w, const char *mnemonic);
 
     uint32_t step(Warp &w, uint32_t &maskOut);
     uint32_t execAlu(Warp &w, const Inst &inst, uint32_t mask);

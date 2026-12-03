@@ -31,6 +31,7 @@ class GoldenVectorsTest(unittest.TestCase):
              "isa_v2_numerics", "isa_v2_numeric2", "isa_v2_mem64",
              "isa_v2_divergence", "isa_v2_loop_break", "isa_v2_scoped_mem",
              "isa_v2_vecreg", "isa_v2_r64",
+             "isa_v2_subgroup", "isa_v2_capability",
              "litmus_mp", "litmus_sb", "litmus_lb", "litmus_iriw",
              "litmus_wrc", "litmus_rwc", "litmus_mp_relaxed",
              "litmus_mp_fence"},
@@ -116,6 +117,32 @@ class GoldenVectorsTest(unittest.TestCase):
                          [0, 0, 0, 0])
         self.assertEqual([_u32(result.gold, 0x050 + 4 * i) for i in range(4)],
                          [0xFFFFFFFF, 0x7FFFFFFF, 1, 0])
+
+    def test_v2_subgroup_golden(self) -> None:
+        result = self.results["isa_v2_subgroup"]
+        # Per-lane blocks have a 0x80 stride; lane 0 / lane 16 are enough to
+        # pin both MATCH.ANY groups and the full-warp reductions.
+        self.assertEqual(_u32(result.gold, 0x000), 0x0000FFFF)
+        self.assertEqual(_u32(result.gold, 0x080), 0x0000FFFF)
+        self.assertEqual(_u32(result.gold, 0x080 + 16 * 4), 0xFFFF0000)
+        self.assertEqual(_u32(result.gold, 0x100), 496)   # REDUX.ADD
+        self.assertEqual(_u32(result.gold, 0x180), 0)     # REDUX.MIN
+        self.assertEqual(_u32(result.gold, 0x200), 31)    # REDUX.MAX
+        self.assertEqual(_u32(result.gold, 0x280), 0)     # REDUX.AND
+        self.assertEqual(_u32(result.gold, 0x300), 31)    # REDUX.OR
+        self.assertEqual(_u32(result.gold, 0x380), 0)     # REDUX.XOR
+        self.assertEqual(_u32(result.gold, 0x400), 0)     # SHFL.IDX(0)
+        self.assertEqual(_u32(result.gold, 0x480 + 2 * 4), 3)  # lane2 ^ 1
+        self.assertEqual(_u32(result.gold, 0x500), 0x00005555)
+        self.assertEqual(_u32(result.gold, 0x500 + 4), 0x0000AAAA)
+        self.assertEqual(_u32(result.gold, 0x580), 240)   # even-path sum
+        self.assertEqual(_u32(result.gold, 0x580 + 4), 256)  # odd-path sum
+
+    def test_v2_capability_golden(self) -> None:
+        result = self.results["isa_v2_capability"]
+        self.assertEqual(_u32(result.gold, 0x0), 0x00020000)
+        self.assertEqual(_u32(result.gold, 0x4), 0x000001FF)
+        self.assertEqual(_u32(result.gold, 0x8), 1)
 
 
 if __name__ == "__main__":

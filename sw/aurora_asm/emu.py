@@ -1441,6 +1441,33 @@ class _Sim:
                          f"branch target 0x{target:x} is not 8-byte aligned")
         warp.pc = target
 
+    # -- AISA v2 subgroup/warp ops (docs/16 §4.5) -------------------------
+    def _require_convergent(self, warp: _Warp, mnemonic: str) -> None:
+        """Fault unless every live path of the warp is at the same PC."""
+        for entry in warp.mask_stack:
+            if entry.pending or entry.wait_mask:
+                raise _Fault(
+                    FaultCode.ILLEGAL_INSTRUCTION,
+                    f"{mnemonic} requires convergent execution; the warp is "
+                    f"diverged (reconverge at BSYNC first)",
+                    next(_lanes(warp.mask), None))
+
+    @staticmethod
+    def _check_subgroup_reserved(inst: isa.Instruction,
+                                 mnemonic: str) -> None:
+        if inst.op & isa.OP_IMM_FORM:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"{mnemonic} has no immediate form "
+                         f"(opcode bit 5 is reserved)")
+        if inst.pe:
+            raise _Fault(
+                FaultCode.ILLEGAL_INSTRUCTION,
+                f"{mnemonic} is warp-wide and cannot be predicated")
+        if (inst.sat or inst.typ or inst.abs_a or inst.neg_a
+                or inst.abs_b or inst.neg_b):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"{mnemonic} reserved field is non-zero")
+
     # -- misc -------------------------------------------------------------
     def _exec_misc(self, warp: _Warp, inst: isa.Instruction, mask: int,
                    pred_writer: bool) -> None:
@@ -1554,12 +1581,83 @@ class _Sim:
                              (self._special(warp, lane, inst.imm18 + 1) << 32))
                 self._write_pair(warp, lane, inst.rd, value)
             return
+        if op == 18:  # BALLOT.SYNC
+            self._check_subgroup_reserved(inst, "BALLOT.SYNC")
+            if inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "BALLOT.SYNC destination must be a GPR")
+            if inst.imm18:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "BALLOT.SYNC reserved imm18 field is non-zero")
+            self._require_convergent(warp, "BALLOT.SYNC")
+            ballot = 0
+            for lane in _lanes(mask):
+                if self._get_pred(warp, lane, inst.pred):
+                    ballot |= 1 << lane
+            for lane in _lanes(mask):
+                self._write_reg(warp, lane, inst.rd, ballot)
+            return
+        if op == 19:  # MATCH.ANY
+            self._check_subgroup_reserved(inst, "MATCH.ANY")
+            if inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "MATCH.ANY destination must be a GPR")
+            if inst.imm18:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "MATCH.ANY reserved imm18 field is non-zero")
+            values = {
+                lane: self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                for lane in _lanes(mask)
+            }
+            groups: dict[int, int] = {}
+            for lane, value in values.items():
+                groups[value] = groups.get(value, 0) | (1 << lane)
+            for lane, value in values.items():
+                self._write_reg(warp, lane, inst.rd, groups[value])
+            return
+        if op == 22:  # REDUX.<selector>
+            self._check_subgroup_reserved(inst, "REDUX")
+            if not inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "REDUX destination must be a uniform register")
+            selector = inst.imm18 & 7
+            if inst.imm18 >> 3:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "REDUX reserved imm18 field is non-zero")
+            if selector >= len(isa.REDUX_SELECTOR_NAMES):
+                raise _Fault(
+                    FaultCode.ILLEGAL_INSTRUCTION,
+                    f"REDUX selector {selector} is not defined")
+            values = [self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                      for lane in _lanes(mask)]
+            if not values:
+                result = 0
+            elif selector == isa.REDUX_ADD:
+                result = sum(values) & MASK32
+            elif selector == isa.REDUX_MIN:
+                result = min(isa.sign_extend(v, 32) for v in values) & MASK32
+            elif selector == isa.REDUX_MAX:
+                result = max(isa.sign_extend(v, 32) for v in values) & MASK32
+            elif selector == isa.REDUX_AND:
+                result = MASK32
+                for value in values:
+                    result &= value
+            elif selector == isa.REDUX_OR:
+                result = 0
+                for value in values:
+                    result |= value
+            else:  # REDUX_XOR
+                result = 0
+                for value in values:
+                    result ^= value
+            self._write_reg(warp, 0, inst.rd, result, uniform=True)
+            return
         if op == 17:  # FLO (MISC alias)
             for lane in _lanes(mask):
                 value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
                 self._write_reg(warp, lane, inst.rd, _flo(value))
             return
-        if op in (16, 18, 19, 20, 21):
+        if op in (16, 20, 21):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"MISC opcode {op} is reserved/unsupported")
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -2003,6 +2101,12 @@ class _Sim:
             return warp.mask
         if sr == 25:
             return warp.vmcnt & MASK32
+        if sr == 26:  # %isa_version
+            return isa.ISA_VERSION
+        if sr == 27:  # %isa_features
+            return isa.ISA_FEATURES
+        if sr == 28:  # %warps_per_cta
+            return (bx * by * bz + 31) // 32
         if 17 <= sr <= 22:
             return 0
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,

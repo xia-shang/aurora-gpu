@@ -15,6 +15,7 @@ Run from the repository root::
 from __future__ import annotations
 
 import math
+import json
 import struct
 import sys
 import tempfile
@@ -24,7 +25,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "sw"))
 
-from aurora_asm import assembler, emu, golden, isa  # noqa: E402
+from aurora_asm import assembler, capability, emu, golden, isa  # noqa: E402
 
 M32 = (1 << 32) - 1
 
@@ -1659,6 +1660,402 @@ class TestIsaMode(unittest.TestCase):
             words = [int(line, 16) for line in out.read_text().split()]
             self.assertEqual(len(words), 3)  # VADD.128 = two words + EXIT
             self.assertTrue(isa.is_long_word(words[0]))
+
+
+# ---------------------------------------------------------------------------
+# AISA v2 subgroup/warp ops (docs/16-aisa-v2.md §4.5)
+# ---------------------------------------------------------------------------
+
+
+class TestSubgroupEncoding(unittest.TestCase):
+    """Reserved AISA v1 MISC opcodes become v2 subgroup/warp ops."""
+
+    CASES = {
+        "BALLOT.SYNC R4, P0": (isa.CLS_MISC, 18, 0),
+        "MATCH.ANY R5, R2": (isa.CLS_MISC, 19, 0),
+        "REDUX.ADD UR2, R1": (isa.CLS_MISC, 22, isa.REDUX_ADD),
+        "REDUX.MIN UR3, R2": (isa.CLS_MISC, 22, isa.REDUX_MIN),
+        "REDUX.MAX UR4, R3": (isa.CLS_MISC, 22, isa.REDUX_MAX),
+        "REDUX.AND UR5, R4": (isa.CLS_MISC, 22, isa.REDUX_AND),
+        "REDUX.OR UR6, R5": (isa.CLS_MISC, 22, isa.REDUX_OR),
+        "REDUX.XOR UR7, R6": (isa.CLS_MISC, 22, isa.REDUX_XOR),
+    }
+
+    def test_round_trip_and_fields(self) -> None:
+        for text, (cls, op, selector) in self.CASES.items():
+            with self.subTest(text=text):
+                word = assembler.assemble(text, isa="v2").text_words[0]
+                inst = isa.decode(word)
+                self.assertEqual(inst.cls, cls, text)
+                self.assertEqual(inst.op_base, op, text)
+                self.assertEqual(inst.imm18, selector, text)
+                self.assertFalse(inst.typ, text)
+                self.assertTrue(isa.disasm(word, 0).startswith(text.split()[0]))
+                self.assertEqual(
+                    assembler.assemble(isa.disasm(word, 0), isa="v2")
+                    .text_words[0], word, text)
+
+    def test_v1_rejects_subgroup_ops(self) -> None:
+        for text in self.CASES:
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v1")
+
+    def test_auto_marks_image_v2(self) -> None:
+        program = assembler.assemble("BALLOT.SYNC R1, P0")
+        self.assertEqual(program.isa_mode, "v2")
+        self.assertEqual(program.isa_version, isa.ISA_VERSION)
+
+    def test_no_type_or_sat_suffix(self) -> None:
+        for text in ("REDUX.ADD.T1 UR2, R1", "REDUX.ADD.SAT UR2, R1",
+                     "BALLOT.SYNC.T0 R1, P0", "MATCH.ANY.U32 R1, R2"):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+
+    def test_not_predicable(self) -> None:
+        for text in ("@P0 BALLOT.SYNC R1, P0", "@P0 MATCH.ANY R1, R2",
+                     "@P0 REDUX.ADD UR1, R2"):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+
+    def test_wrong_destination_register_class(self) -> None:
+        # The assembler enforces the operand kinds; a raw word faults instead.
+        for text in ("REDUX.ADD R1, R2", "MATCH.ANY UR1, R2",
+                     "BALLOT.SYNC UR1, P0"):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+
+
+class TestSubgroupSemantics(unittest.TestCase):
+    """Active-mask semantics in the reference emulator."""
+
+    PROGRAM = """
+        .text
+        .kernel subgroup
+        S2R R1, %laneid
+        SETP.LT P0, R1, 16
+        BALLOT.SYNC R2, P0
+        SHR R3, R1, 4
+        MATCH.ANY R4, R3
+        REDUX.ADD UR2, R1
+        MOV R5, UR2
+        REDUX.MIN UR2, R1
+        MOV R6, UR2
+        REDUX.MAX UR2, R1
+        MOV R7, UR2
+        REDUX.AND UR2, R3
+        MOV R8, UR2
+        REDUX.OR UR2, R1
+        MOV R9, UR2
+        REDUX.XOR UR2, R1
+        MOV R10, UR2
+        SHFL.IDX R11, R1, 0
+        SHL R12, R1, 2
+        MOV R20, 0x2000
+        MOV R21, 0
+        LEA.64 R22, R20, R12
+        STG [R22], R2
+        STG [R22+0x80], R4
+        STG [R22+0x100], R5
+        STG [R22+0x180], R6
+        STG [R22+0x200], R7
+        STG [R22+0x280], R8
+        STG [R22+0x300], R9
+        STG [R22+0x380], R10
+        STG [R22+0x400], R11
+        EXIT
+    """
+
+    def test_full_warp_ops(self) -> None:
+        memory = bytearray(0x4000)
+        result = _run_source(self.PROGRAM, block=(32, 1, 1), memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        for lane in range(32):
+            base = 0x2000 + 4 * lane
+            self.assertEqual(_u32(memory, base), 0x0000FFFF, f"lane {lane}")
+            expected_match = 0x0000FFFF if lane < 16 else 0xFFFF0000
+            self.assertEqual(_u32(memory, base + 0x80), expected_match,
+                             f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x100), 496, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x180), 0, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x200), 31, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x280), 0, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x300), 31, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x380), 0, f"lane {lane}")
+            self.assertEqual(_u32(memory, base + 0x400), 0, f"lane {lane}")
+
+    def test_redux_signed_min_max_and_wrap(self) -> None:
+        source = """
+            .text
+            S2R R1, %laneid
+            IADD R2, R1, -20         ; lanes 0..19 negative, 20..31 positive
+            REDUX.MIN UR2, R2
+            REDUX.MAX UR3, R2
+            REDUX.ADD UR4, R1
+            MOV R5, UR2
+            MOV R6, UR3
+            MOV R7, UR4
+            SHL R8, R1, 2
+            MOV R20, 0x2000
+            MOV R21, 0
+            LEA.64 R22, R20, R8
+            STG [R22], R5
+            STG [R22+0x80], R6
+            STG [R22+0x100], R7
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        result = _run_source(source, block=(32, 1, 1), memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        # Signed -20 is the minimum and +11 the maximum.
+        self.assertEqual(_u32(memory, 0x2000), (-20) & M32)
+        self.assertEqual(_u32(memory, 0x2080), 11)
+        self.assertEqual(_u32(memory, 0x2100), 496)
+
+    def test_divergent_match_any_and_redux_use_path_mask(self) -> None:
+        source = """
+            .text
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0
+            SHR R3, R1, 4
+            BSSY join
+            @P0 BRA even
+            MATCH.ANY R4, R3
+            REDUX.ADD UR2, R1
+            MOV R5, UR2
+            BRA join
+        even:
+            MATCH.ANY R4, R3
+            REDUX.ADD UR2, R1
+            MOV R5, UR2
+        join:
+            BSYNC
+            SHL R6, R1, 2
+            MOV R20, 0x2000
+            MOV R21, 0
+            LEA.64 R22, R20, R6
+            STG [R22], R4
+            STG [R22+0x80], R5
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        result = _run_source(source, block=(32, 1, 1), memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x2000), 0x00005555)       # even, group 0
+        self.assertEqual(_u32(memory, 0x2080), 240)              # even sum
+        self.assertEqual(_u32(memory, 0x2004), 0x0000AAAA)       # odd, group 0
+        self.assertEqual(_u32(memory, 0x2084), 256)              # odd sum
+        self.assertEqual(_u32(memory, 0x2040), 0x55550000)       # lane 16
+        self.assertEqual(_u32(memory, 0x20C0), 240)              # lane 16
+        self.assertEqual(_u32(memory, 0x2044), 0xAAAA0000)       # lane 17
+        self.assertEqual(_u32(memory, 0x20C4), 256)              # lane 17
+
+    def test_ballot_sync_faults_when_diverged(self) -> None:
+        source = """
+            .text
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0
+            BSSY join
+            @P0 BRA even
+            BALLOT.SYNC R3, P0
+            BRA join
+        even:
+            NOP
+        join:
+            BSYNC
+            EXIT
+        """
+        result = _run_source(source, block=(32, 1, 1))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("convergent", result.fault.message)
+
+
+class TestSubgroupFaults(unittest.TestCase):
+    """Raw words must not be able to bypass the operand/field contract."""
+
+    @staticmethod
+    def _run_word(word: int) -> emu.Result:
+        exit_word = assembler.assemble("EXIT", isa="v1").text_words[0]
+        return emu.run([word, exit_word], block=(1, 1, 1),
+                       memory=bytearray(0x1000), max_steps=4)
+
+    def _assert_illegal(self, word: int, what: str) -> None:
+        result = self._run_word(word)
+        self.assertFalse(result.ok, what)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION", what)
+
+    def test_redux_reserved_fields(self) -> None:
+        word = assembler.assemble("REDUX.ADD UR2, R1", isa="v2").text_words[0]
+        cases = {
+            "GPR destination": word & ~(1 << isa.SHIFT_RD_UNI),
+            "typ": word | (1 << isa.SHIFT_TYP),
+            "sat": word | (1 << isa.SHIFT_SAT),
+            "abs_a": word | (1 << isa.SHIFT_ABS_A),
+            "selector 6": word | (6 << isa.SHIFT_IMM18),
+            "selector 7": word | (7 << isa.SHIFT_IMM18),
+            "imm18 above selector": word | (1 << (isa.SHIFT_IMM18 + 3)),
+            "immediate form": word | (isa.OP_IMM_FORM << isa.SHIFT_OP),
+            "predicated": word | (1 << isa.SHIFT_PE),
+        }
+        for what, raw in cases.items():
+            with self.subTest(what=what):
+                self._assert_illegal(raw, what)
+
+    def test_ballot_and_match_any_reserved_fields(self) -> None:
+        ballot = assembler.assemble("BALLOT.SYNC R2, P0",
+                                    isa="v2").text_words[0]
+        match = assembler.assemble("MATCH.ANY R2, R1",
+                                   isa="v2").text_words[0]
+        for name, word in (("ballot", ballot), ("match", match)):
+            for what, mask in (
+                ("rd_uni", 1 << isa.SHIFT_RD_UNI),
+                ("typ", 1 << isa.SHIFT_TYP),
+                ("sat", 1 << isa.SHIFT_SAT),
+                ("imm18", 1 << isa.SHIFT_IMM18),
+                ("immediate form", isa.OP_IMM_FORM << isa.SHIFT_OP),
+                ("predicated", 1 << isa.SHIFT_PE),
+            ):
+                with self.subTest(op=name, field=what):
+                    self._assert_illegal(word | mask, f"{name} {what}")
+
+
+# ---------------------------------------------------------------------------
+# Capability/ABI descriptor (docs/16-aisa-v2.md §3.4, §8.3)
+# ---------------------------------------------------------------------------
+
+
+class TestCapabilityABI(unittest.TestCase):
+    def test_s2r_constants(self) -> None:
+        source = """
+            .text
+            S2R R2, %isa_version
+            S2R R3, %isa_features
+            S2R R4, %warps_per_cta
+            MOV R10, 0x2000
+            MOV R11, 0
+            STG [R10], R2
+            STG [R10+4], R3
+            STG [R10+8], R4
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        result = _run_source(source, block=(64, 1, 1), memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x2000), isa.ISA_VERSION)
+        self.assertEqual(_u32(memory, 0x2004), isa.ISA_FEATURES)
+        self.assertEqual(_u32(memory, 0x2008), 2)  # 64 threads = 2 warps
+
+    def test_feature_bitmask_contract(self) -> None:
+        self.assertEqual(isa.ISA_VERSION, 0x00020000)
+        self.assertEqual(isa.ISA_FEATURES, 0x1FF)
+        bits = {
+            isa.ISA_FEATURE_V2C_NUMERICS: 0,
+            isa.ISA_FEATURE_V2C_ADDRESSING: 1,
+            isa.ISA_FEATURE_V2L: 2,
+            isa.ISA_FEATURE_DIVERGENCE: 3,
+            isa.ISA_FEATURE_SCOPED_MEMORY: 4,
+            isa.ISA_FEATURE_FP8: 5,
+            isa.ISA_FEATURE_TF32: 6,
+            isa.ISA_FEATURE_INT4: 7,
+            isa.ISA_FEATURE_SUBGROUP: 8,
+        }
+        for bit, index in bits.items():
+            self.assertEqual(bit, 1 << index)
+            self.assertTrue(isa.ISA_FEATURE_NAMES[index])
+        self.assertTrue(isa.ISA_FEATURES & isa.ISA_FEATURE_SUBGROUP)
+        self.assertEqual(len(isa.ISA_FEATURE_NAMES), 9)
+
+    def test_special_register_names(self) -> None:
+        for name, sr in (("%isa_version", 26), ("%isa_features", 27),
+                         ("%warps_per_cta", 28)):
+            self.assertEqual(isa.parse_special_register(name), sr)
+            self.assertEqual(isa.format_special_register(sr), name)
+        self.assertEqual(isa.parse_special_register("isa_features"), 27)
+
+    def test_image_capability_fields(self) -> None:
+        v1 = assembler.assemble("EXIT", isa="v1")
+        v2 = assembler.assemble("F2F.E4M3 R1, R2", isa="v2")
+        self.assertEqual((v1.isa_version, v1.isa_features, v1.e_flags),
+                         (isa.ISA_VERSION_V1, 0, 0))
+        self.assertEqual((v2.isa_version, v2.isa_features, v2.e_flags),
+                         (isa.ISA_VERSION, isa.ISA_FEATURES,
+                          capability.ELF_EF_AURORA_V2))
+        data = v2.to_dict()
+        self.assertEqual(data["isa_version"], "0x00020000")
+        self.assertEqual(data["isa_features"], "0x000001ff")
+        self.assertEqual(data["e_flags"], 1)
+
+    def test_note_round_trip(self) -> None:
+        image = assembler.assemble("EXIT", isa="v2")
+        note = image.elf_note()
+        parsed = capability.parse_note(note)
+        self.assertEqual(parsed.isa_version, isa.ISA_VERSION)
+        self.assertEqual(parsed.isa_features, isa.ISA_FEATURES)
+        self.assertEqual(parsed.e_flags, capability.ELF_EF_AURORA_V2)
+        self.assertTrue(parsed.is_v2)
+        self.assertIn("subgroup", parsed.feature_names)
+        self.assertEqual(capability.NOTE_SECTION, ".note.aurora.isa")
+        # The name is NUL-terminated and padded to 4 bytes.
+        self.assertEqual(note[:12],
+                         (7).to_bytes(4, "little") +
+                         (16).to_bytes(4, "little") +
+                         (1).to_bytes(4, "little"))
+        self.assertEqual(note[12:20], b"Aurora\0\0")
+
+    def test_note_parse_rejects_malformed_descriptors(self) -> None:
+        note = assembler.assemble("EXIT", isa="v2").elf_note()
+        bad = {
+            "truncated header": note[:8],
+            "wrong type": note[:8] + (2).to_bytes(4, "little") + note[12:],
+            "wrong name": note[:12] + b"Other\0\0\0" + note[20:],
+            "reserved word": note[:-4] + (1).to_bytes(4, "little"),
+        }
+        for what, data in bad.items():
+            with self.subTest(what=what):
+                with self.assertRaises(ValueError):
+                    capability.parse_note(data)
+
+    def test_cli_emits_capability_and_note(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "program.s"
+            src.write_text("F2F.E4M3 R1, R2\nEXIT\n", encoding="utf-8")
+            hex_out = Path(tmp) / "program.hex"
+            note_out = Path(tmp) / "program.note"
+            cap_out = Path(tmp) / "aurora-isa.json"
+            self.assertEqual(assembler.main([
+                str(src), "-o", str(hex_out), "--isa", "v2",
+                "--elf-note", str(note_out), "--capability", str(cap_out),
+                "--quiet",
+            ]), 0)
+            parsed = capability.parse_note(note_out.read_bytes())
+            self.assertEqual(parsed.isa_version, isa.ISA_VERSION)
+            metadata = json.loads(cap_out.read_text(encoding="utf-8"))
+            self.assertEqual(metadata["format"], "aurora-isa")
+            self.assertEqual(metadata["isa"], "v2")
+            self.assertEqual(metadata["e_flags"], 1)
+            self.assertEqual(metadata["isa_features"], "0x000001ff")
+
+    def test_golden_vectors_present(self) -> None:
+        names = {v.name for v in golden.VECTORS}
+        self.assertIn("isa_v2_subgroup", names)
+        self.assertIn("isa_v2_capability", names)
+        for name in ("isa_v2_subgroup", "isa_v2_capability"):
+            vector = next(v for v in golden.VECTORS if v.name == name)
+            result = golden.generate(vector)
+            self.assertGreater(len(result.code), 2)
+            self.assertGreater(len(result.gold), 0)
+        capability_vector = next(v for v in golden.VECTORS
+                                 if v.name == "isa_v2_capability")
+        gold = golden.generate(capability_vector).gold
+        words = [int.from_bytes(gold[4 * i:4 * i + 4], "little")
+                 for i in range(3)]
+        self.assertEqual(words, [isa.ISA_VERSION, isa.ISA_FEATURES, 1])
 
 
 if __name__ == "__main__":

@@ -217,7 +217,9 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(by_class[isa.CLS_MEM], 39)
         # 19 v1/v2-C control ops + 12 scoped MEMBAR/FENCE order/scope forms.
         self.assertEqual(by_class[isa.CLS_CTRL], 31)
-        self.assertEqual(by_class[isa.CLS_MISC], 22)
+        # 22 v1/v2-C misc ops + the 6 REDUX selector forms added by v2
+        # (BALLOT.SYNC/MATCH.ANY reuse the existing reserved entries).
+        self.assertEqual(by_class[isa.CLS_MISC], 28)
         # 16 numeric v2-C ops + the 300 scoped-memory forms (12 scoped
         # LDG/STG + 3 * 8 selectors * 4 orders * 3 scopes for ATOM/RED/ATOMS).
         self.assertEqual(by_class[isa.CLS_SYS], 316)
