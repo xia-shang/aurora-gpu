@@ -269,6 +269,11 @@ _FMT_F16 = (5, 10, 15, True, 0x200, 0x7BFF)
 _FMT_BF16 = (8, 7, 127, True, 0x40, 0x7F7F)
 _FMT_E4M3 = (4, 3, 7, False, 0x7, 0x7E)
 _FMT_E5M2 = (5, 2, 15, True, 0x2, 0x7B)
+#: TF32 is a binary32 container with a 10-bit mantissa: the narrow-format
+#: algorithm produces an 18-bit (8+10) code that is shifted into the high bits
+#: of the 32-bit container.  ``0x3FBFF`` is the unused max-finite fallback (a
+#: format with an infinity never saturates).
+_FMT_TF32 = (8, 10, 127, True, 0x200, 0x3FBFF)
 
 
 def _rne_shift(value: int, shift: int) -> int:
@@ -379,6 +384,89 @@ def _narrow_to_f32_bits(code: int, fmt: tuple[int, int, int, bool, int, int]
         return sign_bit | (scaled >> (-(126 + exponent)))
     return (sign_bit | ((exp_field - bias + 127) << 23) |
             (man << (23 - mbits)))
+
+
+# ---------------------------------------------------------------------------
+# v2 numeric helpers (TF32, BF16 widening, INT8/INT4 pack/unpack)
+# ---------------------------------------------------------------------------
+
+
+def _f32_to_tf32_bits(bits: int) -> int:
+    """Round a binary32 bit pattern to a TF32 container (RNE).
+
+    TF32 keeps binary32's 8-bit exponent and narrows the mantissa to 10 bits;
+    the 13 low bits of the container are zero.  The integer narrow-format
+    contract supplies rounding, the canonical quiet NaN (sign preserved) and
+    overflow to +/-infinity.
+    """
+    return (_f32_to_narrow_bits(bits, _FMT_TF32) << 13) & MASK32
+
+
+def _tf32_to_f32_bits(bits: int) -> int:
+    """Interpret a TF32 container as binary32 (the low 13 bits are ignored).
+
+    A container whose 10-bit mantissa is non-zero is a NaN and widens to the
+    canonical quiet NaN; the sign is preserved.  An all-zero mantissa is
+    infinity.  Every other container is already a valid binary32 value.
+    """
+    value = bits & 0xFFFFE000
+    if (value & 0x7F800000) == 0x7F800000:
+        sign = value & 0x80000000
+        if value & 0x007FE000:
+            return sign | 0x7FC00000
+        return sign | 0x7F800000
+    return value
+
+
+def _bf16_to_f32_bits(bits: int) -> int:
+    """Exactly widen a bfloat16 bit pattern to binary32."""
+    return _narrow_to_f32_bits(bits & 0xFFFF, _FMT_BF16)
+
+
+def _sat_int_bits(value: int, bits: int, signed: bool) -> int:
+    """Sign-extend a 32-bit source and saturate it to ``bits``.
+
+    The result is the low ``bits`` bits of the narrow two's-complement (or
+    unsigned) value; callers zero-extend it into a 32-bit register, matching
+    the FP8 conversion convention.
+    """
+    value = isa.sign_extend(value & MASK32, 32)
+    if signed:
+        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
+    else:
+        lo, hi = 0, (1 << bits) - 1
+    return min(max(value, lo), hi) & ((1 << bits) - 1)
+
+
+def _pack_int4(value: int, signed: bool) -> int:
+    """Saturate eight int8 byte lanes from a 64-bit pair into int4 nibbles.
+
+    Element ``n`` (the byte at bits ``[8n+7:8n]``) lands in bits ``[4n+3:4n]``
+    of the result (docs/16-aisa-v2.md §6.5).  The source bytes are always
+    interpreted as signed int8; ``signed`` selects the destination range
+    ([-8, 7] for ``PACK.S4``, [0, 15] for ``PACK.U4``).
+    """
+    result = 0
+    for n in range(8):
+        byte = (value >> (8 * n)) & 0xFF
+        result |= _sat_int_bits(isa.sign_extend(byte, 8), 4, signed) << (4 * n)
+    return result & MASK32
+
+
+def _unpack_int4(value: int, signed: bool) -> int:
+    """Expand eight int4 nibbles into int8 byte lanes of a 64-bit value.
+
+    This is the inverse of :func:`_pack_int4`: nibble ``n`` becomes the byte at
+    bits ``[8n+7:8n]``.  ``signed`` sign-extends the nibble to 8 bits;
+    otherwise the nibble is zero-extended.  The arithmetic inverse for values
+    that were already in range is exact for both variants.
+    """
+    result = 0
+    for n in range(8):
+        nibble = (value >> (4 * n)) & 0xF
+        byte = (isa.sign_extend(nibble, 4) & 0xFF) if signed else nibble
+        result |= byte << (8 * n)
+    return result & MASK64
 
 
 def _fdiv(a: float, b: float) -> float:
@@ -1513,6 +1601,45 @@ class _Sim:
                 index = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
                 self._write_pair(warp, lane, inst.rd,
                                  (base + (index & MASK32)) & MASK64)
+            return
+        if op == 5:  # F2F.TF32
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _f32_to_tf32_bits(value))
+            return
+        if op == 6:  # TF322F
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _tf32_to_f32_bits(value))
+            return
+        if op == 7:  # BF162F
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _bf16_to_f32_bits(value))
+            return
+        if 8 <= op <= 11:  # I2I.S8/U8/S4/U4
+            width, signed = ((8, True) if op == 8 else
+                             (8, False) if op == 9 else
+                             (4, True) if op == 10 else (4, False))
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _sat_int_bits(value, width, signed))
+            return
+        if op in (12, 13):  # PACK.S4 / PACK.U4
+            for lane in _lanes(mask):
+                source = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _pack_int4(source, op == 12))
+            return
+        if op in (14, 15):  # UNPACK.S4 / UNPACK.U4
+            for lane in _lanes(mask):
+                source = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_pair(warp, lane, inst.rd,
+                                 _unpack_int4(source, op == 14))
             return
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                      f"SYS opcode {op} is not defined in AISA v2.0",

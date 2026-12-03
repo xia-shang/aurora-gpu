@@ -84,6 +84,17 @@ class TestEncoding(unittest.TestCase):
         "FP82F.E4M3 R1, R2": (isa.CLS_SYS, 2),
         "FP82F.E5M2 R1, R2": (isa.CLS_SYS, 3),
         "LEA.64 R4, R6, R7": (isa.CLS_SYS, 4),
+        "F2F.TF32 R1, R2": (isa.CLS_SYS, 5),
+        "TF322F R1, R2": (isa.CLS_SYS, 6),
+        "BF162F R1, R2": (isa.CLS_SYS, 7),
+        "I2I.S8 R1, R2": (isa.CLS_SYS, 8),
+        "I2I.U8 R1, R2": (isa.CLS_SYS, 9),
+        "I2I.S4 R1, R2": (isa.CLS_SYS, 10),
+        "I2I.U4 R1, R2": (isa.CLS_SYS, 11),
+        "PACK.S4 R1, R2": (isa.CLS_SYS, 12),
+        "PACK.U4 R1, R2": (isa.CLS_SYS, 13),
+        "UNPACK.S4 R4, R1": (isa.CLS_SYS, 14),
+        "UNPACK.U4 R4, R1": (isa.CLS_SYS, 15),
     }
 
     def test_round_trip(self) -> None:
@@ -104,7 +115,8 @@ class TestEncoding(unittest.TestCase):
         self.assertTrue(isa.disasm(word).startswith(".dword 0x"))
 
     def test_unknown_sys_opcode_faults(self) -> None:
-        word = isa.encode(isa.Instruction(cls=isa.CLS_SYS, op=5))
+        # 16 is above the 16 defined G1.3 numeric opcodes (0..15).
+        word = isa.encode(isa.Instruction(cls=isa.CLS_SYS, op=16))
         result = emu.run([word], block=(1, 1, 1),
                          memory=bytearray(0x1000), max_steps=4)
         self.assertFalse(result.ok)
@@ -112,28 +124,48 @@ class TestEncoding(unittest.TestCase):
 
     def test_reserved_fields_fault(self) -> None:
         # v2-C leaves typ/sat/abs/neg and rd_uni reserved and requires zero.
+        for op in range(16):
+            for inst in (
+                isa.Instruction(cls=isa.CLS_SYS, op=op, typ=1),
+                isa.Instruction(cls=isa.CLS_SYS, op=op, sat=True),
+                isa.Instruction(cls=isa.CLS_SYS, op=op, abs_a=True),
+                isa.Instruction(cls=isa.CLS_SYS, op=op, neg_b=True),
+                isa.Instruction(cls=isa.CLS_SYS, op=op, rd_uni=True),
+            ):
+                result = emu.run([isa.encode(inst)], block=(1, 1, 1),
+                                 memory=bytearray(0x1000), max_steps=4)
+                self.assertFalse(result.ok, inst)
+                self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION", inst)
+                self.assertIn("reserved SYS", result.fault.message, inst)
+
+    def test_suffixes_rejected(self) -> None:
+        for text in ("F2F.E4M3.SAT R1, R2", "F2F.E4M3.T1 R1, R2",
+                     "F2F.TF32.SAT R1, R2", "I2I.S8.SAT R1, R2",
+                     "PACK.S4.T1 R1, R2"):
+            with self.assertRaises(assembler.AssemblyError):
+                assembler.assemble(text)
+
+    def test_numeric_pairs_fault_on_unaligned_registers(self) -> None:
+        # The assembler rejects these; a raw encoded word must fault too.
         for inst in (
-            isa.Instruction(cls=isa.CLS_SYS, op=0, typ=1),
-            isa.Instruction(cls=isa.CLS_SYS, op=0, sat=True),
-            isa.Instruction(cls=isa.CLS_SYS, op=0, abs_a=True),
-            isa.Instruction(cls=isa.CLS_SYS, op=0, rd_uni=True),
+            isa.Instruction(cls=isa.CLS_SYS, op=12, rd=1, ra=3),   # PACK
+            isa.Instruction(cls=isa.CLS_SYS, op=14, rd=5, ra=1),   # UNPACK
         ):
             result = emu.run([isa.encode(inst)], block=(1, 1, 1),
                              memory=bytearray(0x1000), max_steps=4)
             self.assertFalse(result.ok, inst)
             self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION", inst)
-            self.assertIn("reserved SYS", result.fault.message, inst)
-
-    def test_suffixes_rejected(self) -> None:
-        for text in ("F2F.E4M3.SAT R1, R2", "F2F.E4M3.T1 R1, R2"):
-            with self.assertRaises(assembler.AssemblyError):
-                assembler.assemble(text)
 
     def test_lea64_requires_aligned_pairs(self) -> None:
         with self.assertRaises(assembler.AssemblyError):
             assembler.assemble("LEA.64 R5, R6, R7")
         with self.assertRaises(assembler.AssemblyError):
             assembler.assemble("LEA.64 R4, R7, R8")
+        # The INT4 pack/unpack ops use the same aligned pair rule.
+        with self.assertRaises(assembler.AssemblyError):
+            assembler.assemble("PACK.S4 R1, R3")
+        with self.assertRaises(assembler.AssemblyError):
+            assembler.assemble("UNPACK.S4 R5, R1")
 
 
 class TestFP8(unittest.TestCase):
@@ -283,6 +315,238 @@ class TestNarrowFormats(unittest.TestCase):
                          _f16(0.333251953125 ** 2))
 
 
+class TestTF32(unittest.TestCase):
+    """TF32 rounding/reinterpretation contract (docs/16-aisa-v2.md §6.4)."""
+
+    # (binary32 input, expected TF32 container).  The container is 8/10 with
+    # the same bias as binary32, so the exponent range is unchanged.
+    ENCODE = [
+        (0x00000000, 0x00000000),        # +0
+        (0x80000000, 0x80000000),        # -0
+        (0x3F800000, 0x3F800000),        # 1.0
+        (0x3FC00000, 0x3FC00000),        # 1.5
+        (0x3F800FFF, 0x3F800000),        # just below the tie
+        (0x3F801000, 0x3F800000),        # tie -> even (1.0)
+        (0x3F801001, 0x3F802000),        # just above the tie
+        (0x3F803000, 0x3F804000),        # tie -> even (mantissa 2)
+        (0x3FFFF000, 0x40000000),        # carry: tie -> 2.0
+        (0x3FFFF800, 0x40000000),        # carry: round up
+        (0x3FFFFC00, 0x40000000),        # carry: round up (not a tie)
+        (0x7F7FE000, 0x7F7FE000),        # maximum finite TF32
+        (0x7F7FFFFF, 0x7F800000),        # max finite f32 overflows -> +inf
+        (0xFF7FFFFF, 0xFF800000),        # -max finite f32 -> -inf
+        (0x7F800000, 0x7F800000),        # +inf
+        (0xFF800000, 0xFF800000),        # -inf
+        (0x00000001, 0x00000000),        # smallest subnormal -> 0
+        (0x00001000, 0x00000000),        # subnormal tie -> even -> 0
+        (0x00001001, 0x00002000),        # subnormal round up
+        (0x007FFFFF, 0x00800000),        # max subnormal -> min normal
+        (0x00800000, 0x00800000),        # min normal
+        (0x3EAAAAAB, 0x3EAAA000),        # 1/3
+        (0x7FC00000, 0x7FC00000),        # canonical qNaN
+        (0x7FA00001, 0x7FC00000),        # signalling NaN payload
+        (0xFFC00001, 0xFFC00000),        # negative NaN, sign preserved
+    ]
+
+    def test_encode_rne(self) -> None:
+        for bits, expected in self.ENCODE:
+            self.assertEqual(emu._f32_to_tf32_bits(bits), expected,
+                             f"0x{bits:08x}")
+
+    def test_widen_ignores_low_13_bits(self) -> None:
+        self.assertEqual(emu._tf32_to_f32_bits(0x3F801FFF), 0x3F800000)
+        self.assertEqual(emu._tf32_to_f32_bits(0x00001FFF), 0x00000000)
+        self.assertEqual(emu._tf32_to_f32_bits(0x00002000), 0x00002000)
+        self.assertEqual(emu._tf32_to_f32_bits(0x7F7FE000), 0x7F7FE000)
+        # An infinity container ignores the trailing payload bits.
+        self.assertEqual(emu._tf32_to_f32_bits(0x7F800FFF), 0x7F800000)
+        self.assertEqual(emu._tf32_to_f32_bits(0xFF800FFF), 0xFF800000)
+
+    def test_widen_nan_canonicalises(self) -> None:
+        self.assertEqual(emu._tf32_to_f32_bits(0x7FC00001), 0x7FC00000)
+        self.assertEqual(emu._tf32_to_f32_bits(0x7FA00001), 0x7FC00000)
+        self.assertEqual(emu._tf32_to_f32_bits(0xFFC00001), 0xFFC00000)
+        # The low 13 bits alone do not make a NaN in a TF32 container.
+        self.assertEqual(emu._tf32_to_f32_bits(0x7F800001), 0x7F800000)
+
+    def test_round_trip_of_representable_values(self) -> None:
+        # Every already-representable TF32 container survives a round trip.
+        for code in (0x00000000, 0x80000000, 0x3F800000, 0x3EAAA000,
+                     0x7F7FE000, 0x7F800000, 0xFF800000, 0x00800000,
+                     0x00002000):
+            self.assertEqual(emu._f32_to_tf32_bits(code), code)
+
+
+class TestBF16Widen(unittest.TestCase):
+    """BF162F is the exact widening companion of the v1 F2F.BF16 narrow op."""
+
+    TABLE = [
+        (0x0000, 0x00000000),
+        (0x8000, 0x80000000),
+        (0x3F80, 0x3F800000),
+        (0xBF80, 0xBF800000),
+        (0x3EAB, 0x3EAB0000),
+        (0x7F7F, 0x7F7F0000),
+        (0x7F80, 0x7F800000),
+        (0xFF80, 0xFF800000),
+        (0x7FC0, 0x7FC00000),
+        (0xFFC0, 0xFFC00000),        # sign preserved
+        (0x0001, 0x00010000),        # 2^-133, a binary32 subnormal
+        (0x007F, 0x007F0000),
+        (0x0080, 0x00800000),        # minimum normal
+    ]
+
+    def test_widen_exact(self) -> None:
+        for code, expected in self.TABLE:
+            self.assertEqual(emu._bf16_to_f32_bits(code), expected,
+                             f"0x{code:04x}")
+
+    def test_narrow_then_widen_is_identity(self) -> None:
+        # All non-NaN bfloat16 values survive narrow -> widen unchanged.
+        for code in (0x0000, 0x8000, 0x3F80, 0x7F7F, 0x0080, 0x007F):
+            self.assertEqual(_bf16(_f32(emu._bf16_to_f32_bits(code))), code)
+
+
+class TestIntegerFormats(unittest.TestCase):
+    """I2I.S8/U8/S4/U4: sign-extension, saturation and signedness."""
+
+    # (signed int32 input, S8, U8, S4, U4); results are zero-extended into
+    # the 32-bit destination, so a negative narrow value is its low bits.
+    TABLE = [
+        (0, 0x00, 0x00, 0x0, 0x0),
+        (1, 0x01, 0x01, 0x1, 0x1),
+        (-1, 0xFF, 0x00, 0xF, 0x0),
+        (127, 0x7F, 0x7F, 0x7, 0xF),
+        (128, 0x7F, 0x80, 0x7, 0xF),
+        (-128, 0x80, 0x00, 0x8, 0x0),
+        (-129, 0x80, 0x00, 0x8, 0x0),
+        (255, 0x7F, 0xFF, 0x7, 0xF),
+        (256, 0x7F, 0xFF, 0x7, 0xF),
+        (-256, 0x80, 0x00, 0x8, 0x0),
+        (7, 0x07, 0x07, 0x7, 0x7),
+        (8, 0x08, 0x08, 0x7, 0x8),
+        (-8, 0xF8, 0x00, 0x8, 0x0),
+        (-9, 0xF7, 0x00, 0x8, 0x0),
+        (15, 0x0F, 0x0F, 0x7, 0xF),
+        (16, 0x10, 0x10, 0x7, 0xF),
+        (-16, 0xF0, 0x00, 0x8, 0x0),
+        (0x7FFFFFFF, 0x7F, 0xFF, 0x7, 0xF),
+        (-0x80000000, 0x80, 0x00, 0x8, 0x0),
+        (0xFFFF, 0x7F, 0xFF, 0x7, 0xF),
+    ]
+
+    def test_saturation_table(self) -> None:
+        for value, s8, u8, s4, u4 in self.TABLE:
+            self.assertEqual(emu._sat_int_bits(value, 8, True), s8, value)
+            self.assertEqual(emu._sat_int_bits(value, 8, False), u8, value)
+            self.assertEqual(emu._sat_int_bits(value, 4, True), s4, value)
+            self.assertEqual(emu._sat_int_bits(value, 4, False), u4, value)
+
+    def test_high_bits_zeroed(self) -> None:
+        # The instruction writes only the narrow field and zeros the rest.
+        source = f"""
+{_mov32("R1", 0x12345678)}
+            I2I.U8 R2, R1
+            MOV R10, 0x100
+            MOV R11, 0
+            STG [R10], R2
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x100), 0xFF)
+
+
+class TestInt4Packing(unittest.TestCase):
+    """INT4 pack/unpack order and saturation (docs/16-aisa-v2.md §6.5)."""
+
+    # 4 x 8 signed int8 byte lanes.  Each expected pair is
+    # (PACK.S4, PACK.U4, UNPACK.S4 low/high, UNPACK.U4 low/high).
+    TABLE = [
+        ((0, 1, -1, 7, -8, 127, -128, 8),
+         0x78787F10, 0x80F07010,
+         0x07FF0100, 0x07F807F8, 0x07000100, 0x08000F00),
+        ((-9, 15, 16, -16, 100, -100, 2, -2),
+         0xE2878778, 0x020F0FF0,
+         0xF80707F8, 0xFE02F807, 0x000F0F00, 0x0002000F),
+        ((-128, 127, -1, 1, 0, -8, 8, -9),
+         0x87801F78, 0x080010F0,
+         0x01FF07F8, 0xF807F800, 0x01000F00, 0x00080000),
+        ((3, -3, 5, -5, 11, -11, 6, -6),
+         0xA687B5D3, 0x060B0503,
+         0xFB05FD03, 0xFA06F807, 0x00050003, 0x0006000B),
+    ]
+
+    @staticmethod
+    def _pair(bytes_) -> int:
+        value = 0
+        for n, byte in enumerate(bytes_):
+            value |= (byte & 0xFF) << (8 * n)
+        return value
+
+    def test_pack_order_and_saturation(self) -> None:
+        for bytes_, s4, u4, *_ in self.TABLE:
+            packed = emu._pack_int4(self._pair(bytes_), True)
+            unsigned = emu._pack_int4(self._pair(bytes_), False)
+            self.assertEqual(packed, s4, bytes_)
+            self.assertEqual(unsigned, u4, bytes_)
+            # Element 0 sits in bits [3:0] and element 7 in [31:28].
+            self.assertEqual(packed & 0xF, max(-8, min(7, bytes_[0])) & 0xF)
+            self.assertEqual((packed >> 28) & 0xF,
+                             max(-8, min(7, bytes_[7])) & 0xF)
+
+    def test_unpack_order_and_extension(self) -> None:
+        for bytes_, s4, u4, s_lo, s_hi, u_lo, u_hi in self.TABLE:
+            signed = emu._unpack_int4(s4, True)
+            unsigned = emu._unpack_int4(u4, False)
+            self.assertEqual(signed & 0xFFFFFFFF, s_lo, bytes_)
+            self.assertEqual(signed >> 32, s_hi, bytes_)
+            self.assertEqual(unsigned & 0xFFFFFFFF, u_lo, bytes_)
+            self.assertEqual(unsigned >> 32, u_hi, bytes_)
+
+    def test_unpack_signed_byte_lanes(self) -> None:
+        # Nibble 0xF sign-extends to the byte 0xFF, not 0x0F.
+        value = emu._unpack_int4(0x0000000F, True)
+        self.assertEqual(value & 0xFF, 0xFF)
+        self.assertEqual(emu._unpack_int4(0x0000000F, False) & 0xFF, 0x0F)
+
+
+class TestNumeric2Emu(unittest.TestCase):
+    """The new numeric ops execute in the reference emulator end to end."""
+
+    def test_numeric2_golden_windows(self) -> None:
+        vector = next(v for v in golden.VECTORS
+                      if v.name == "isa_v2_numeric2")
+        result = golden.generate(vector)
+        gold = result.gold
+
+        def u32(off: int) -> int:
+            return int.from_bytes(gold[off:off + 4], "little")
+
+        # TF32: input 7 is the RNE carry 0x3FFFF800 -> 2.0; input 8 is the
+        # maximum finite binary32, which overflows to +inf.
+        self.assertEqual(u32(7 * 16 + 0), 0x40000000)
+        self.assertEqual(u32(7 * 16 + 4), 0x40000000)
+        self.assertEqual(u32(8 * 16 + 0), 0x7F800000)
+        self.assertEqual(u32(9 * 16 + 0), 0xFF800000)
+        # BF16 widening of 1/3 (input 18) is exact.
+        self.assertEqual(u32(18 * 16 + 8), 0x00003EAB)
+        self.assertEqual(u32(18 * 16 + 12), 0x3EAB0000)
+        # Signed/unsigned saturation: input 4 is 128, input 5 is -128.
+        self.assertEqual(u32(0x140 + 4 * 16 + 0), 0x0000007F)
+        self.assertEqual(u32(0x140 + 4 * 16 + 4), 0x00000080)
+        self.assertEqual(u32(0x140 + 5 * 16 + 0), 0x00000080)
+        self.assertEqual(u32(0x140 + 5 * 16 + 4), 0x00000000)
+        # INT4 packing order: element 0 is the low nibble.
+        self.assertEqual(u32(0x280), 0x78787F10)
+        self.assertEqual(u32(0x284), 0x80F07010)
+        self.assertEqual(u32(0x288), 0x07FF0100)
+        self.assertEqual(u32(0x28C), 0x07F807F8)
+        self.assertEqual(u32(0x290), 0x07000100)
+        self.assertEqual(u32(0x294), 0x08000F00)
+
+
 class TestAddressing(unittest.TestCase):
     """LEA.64 and 64-bit load/store semantics."""
 
@@ -355,6 +619,7 @@ class TestAddressing(unittest.TestCase):
     def test_isa_v2_golden_vectors(self) -> None:
         names = {v.name for v in golden.VECTORS}
         self.assertIn("isa_v2_numerics", names)
+        self.assertIn("isa_v2_numeric2", names)
         self.assertIn("isa_v2_mem64", names)
         for vector in golden.VECTORS:
             if not vector.name.startswith("isa_v2"):

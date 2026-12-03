@@ -187,6 +187,7 @@ constexpr NarrowFormat kF16{5, 10, 15, true, 0x200, 0x7bff};
 constexpr NarrowFormat kBF16{8, 7, 127, true, 0x40, 0x7f7f};
 constexpr NarrowFormat kE4M3{4, 3, 7, false, 0x7, 0x7e};
 constexpr NarrowFormat kE5M2{5, 2, 15, true, 0x2, 0x7b};
+constexpr NarrowFormat kTF32{8, 10, 127, true, 0x200, 0x3fbff};
 
 inline uint32_t
 f32ToNarrowBits(uint32_t bits, const NarrowFormat &fmt)
@@ -294,6 +295,82 @@ narrowToF32Bits(uint32_t code, const NarrowFormat &fmt)
     return signBit |
            (static_cast<uint32_t>(expField - fmt.bias + 127) << 23) |
            (man << (23 - fmt.mbits));
+}
+
+/** Round binary32 to a TF32 container (RNE, low 13 mantissa bits zero). */
+inline uint32_t
+f32ToTf32Bits(uint32_t bits)
+{
+    return f32ToNarrowBits(bits, kTF32) << 13;
+}
+
+/** Interpret a TF32 container as binary32 (low 13 bits ignored). */
+inline uint32_t
+tf32ToF32Bits(uint32_t bits)
+{
+    const uint32_t value = bits & 0xffffe000u;
+    if ((value & 0x7f800000u) == 0x7f800000u) {
+        const uint32_t sign = value & 0x80000000u;
+        if (value & 0x007fe000u)
+            return sign | 0x7fc00000u;
+        return sign | 0x7f800000u;
+    }
+    return value;
+}
+
+/** Exactly widen bfloat16 to binary32. */
+inline uint32_t
+bf16ToF32Bits(uint32_t bits)
+{
+    return narrowToF32Bits(bits & 0xffffu, kBF16);
+}
+
+/** Sign-extend a 32-bit source and saturate it to ``bits``. */
+inline uint32_t
+satIntBits(int32_t value, unsigned bits, bool signedDst)
+{
+    const int32_t lo = signedDst ? -(1 << (bits - 1)) : 0;
+    const int32_t hi = signedDst ? (1 << (bits - 1)) - 1
+                                 : (1 << bits) - 1;
+    const uint32_t mask = (1u << bits) - 1u;
+    if (value < lo)
+        return static_cast<uint32_t>(lo) & mask;
+    if (value > hi)
+        return static_cast<uint32_t>(hi) & mask;
+    return static_cast<uint32_t>(value) & mask;
+}
+
+/** Pack eight signed int8 byte lanes into eight saturated int4 nibbles. */
+inline uint32_t
+packInt4(uint64_t value, bool signedDst)
+{
+    uint32_t result = 0;
+    for (unsigned n = 0; n < 8; n++) {
+        const int32_t byte = static_cast<int8_t>((value >> (8 * n)) & 0xffu);
+        result |= satIntBits(byte, 4, signedDst) << (4 * n);
+    }
+    return result;
+}
+
+/** Expand eight int4 nibbles into int8 byte lanes of a 64-bit value. */
+inline uint64_t
+unpackInt4(uint32_t value, bool signedDst)
+{
+    uint64_t result = 0;
+    for (unsigned n = 0; n < 8; n++) {
+        const uint32_t nibble = (value >> (4 * n)) & 0xfu;
+        uint32_t byte;
+        if (signedDst) {
+            const int32_t signedNibble = (nibble & 0x8u)
+                                             ? static_cast<int32_t>(nibble) - 16
+                                             : static_cast<int32_t>(nibble);
+            byte = static_cast<uint32_t>(signedNibble) & 0xffu;
+        } else {
+            byte = nibble;
+        }
+        result |= static_cast<uint64_t>(byte) << (8 * n);
+    }
+    return result;
 }
 
 } // namespace
@@ -1549,6 +1626,53 @@ Kernel::execSys(Warp &w, const Inst &inst, uint32_t mask)
             const uint64_t base = readPair(lane, inst.ra, inst.raUni);
             const uint32_t index = readReg(lane, inst.rb, inst.rbUni);
             writePair(lane, inst.rd, base + index);
+        });
+        return opt.issueCost;
+    }
+    if (op == 5) { // F2F.TF32
+        lanes(mask, [&](int lane) {
+            writeReg(lane, inst.rd,
+                    f32ToTf32Bits(readReg(lane, inst.ra, inst.raUni)));
+        });
+        return opt.issueCost;
+    }
+    if (op == 6) { // TF322F
+        lanes(mask, [&](int lane) {
+            writeReg(lane, inst.rd,
+                    tf32ToF32Bits(readReg(lane, inst.ra, inst.raUni)));
+        });
+        return opt.issueCost;
+    }
+    if (op == 7) { // BF162F
+        lanes(mask, [&](int lane) {
+            writeReg(lane, inst.rd,
+                    bf16ToF32Bits(readReg(lane, inst.ra, inst.raUni)));
+        });
+        return opt.issueCost;
+    }
+    if (op >= 8 && op <= 11) { // I2I.S8 / U8 / S4 / U4
+        const unsigned bits = (op <= 9) ? 8 : 4;
+        const bool signedDst = (op == 8 || op == 10);
+        lanes(mask, [&](int lane) {
+            const uint32_t value = readReg(lane, inst.ra, inst.raUni);
+            writeReg(lane, inst.rd,
+                    satIntBits(static_cast<int32_t>(value), bits, signedDst));
+        });
+        return opt.issueCost;
+    }
+    if (op == 12 || op == 13) { // PACK.S4 / PACK.U4
+        const bool signedDst = (op == 12);
+        lanes(mask, [&](int lane) {
+            const uint64_t value = readPair(lane, inst.ra, inst.raUni);
+            writeReg(lane, inst.rd, packInt4(value, signedDst));
+        });
+        return opt.issueCost;
+    }
+    if (op == 14 || op == 15) { // UNPACK.S4 / UNPACK.U4
+        const bool signedDst = (op == 14);
+        lanes(mask, [&](int lane) {
+            const uint32_t value = readReg(lane, inst.ra, inst.raUni);
+            writePair(lane, inst.rd, unpackInt4(value, signedDst));
         });
         return opt.issueCost;
     }

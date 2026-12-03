@@ -840,9 +840,11 @@ _MMA_INFOS: list[OpInfo] = [
 #:
 #: Class 7 was reserved in AISA v1, so every class-7 word is unambiguously
 #: v2-only and the v1 encoder/decoder is unchanged (dual decode, see
-#: ``docs/16-aisa-v2.md`` §7).  These five ops are the reference slice:
-#: narrow-format conversions and flat 64-bit address arithmetic.  The full
-#: v2 ISA uses 128-bit words (op 0x3f of class 7 is the long prefix).
+#: ``docs/16-aisa-v2.md`` §7).  These are the reference slices: the original
+#: narrow-format conversions (FP8/FP16/BF16), flat 64-bit address arithmetic,
+#: and the G1.3 numeric-format slice (TF32, BF16 widening, integer
+#: saturating conversions and INT4 pack/unpack).  The full v2 ISA uses 128-bit
+#: words (op 0x3f of class 7 is the long prefix).
 _SYS_INFOS: list[OpInfo] = [
     OpInfo(
         "F2F.E4M3", CLS_SYS, 0, (RD, RA),
@@ -860,6 +862,47 @@ _SYS_INFOS: list[OpInfo] = [
     OpInfo(
         "LEA.64", CLS_SYS, 4, (RD_PAIR, RA_PAIR, RB),
         notes="v2: rd pair = (ra pair + zero_extend32(rb)) mod 2^64"),
+    OpInfo(
+        "F2F.TF32", CLS_SYS, 5, (RD, RA),
+        notes="v2: F32 -> TF32 container (RNE on the 10-bit mantissa, low 13 "
+              "bits zero, canonical qNaN, overflow to infinity)"),
+    OpInfo(
+        "TF322F", CLS_SYS, 6, (RD, RA),
+        notes="v2: TF32 container -> F32 (low 13 bits ignored; canonical "
+              "qNaN for a non-zero 10-bit mantissa)"),
+    OpInfo(
+        "BF162F", CLS_SYS, 7, (RD, RA),
+        notes="v2: bfloat16 (ra[15:0]) -> F32, exact"),
+    OpInfo(
+        "I2I.S8", CLS_SYS, 8, (RD, RA),
+        notes="v2: signed 32-bit ra -> saturated INT8 in rd[7:0], "
+              "rd[31:8] = 0"),
+    OpInfo(
+        "I2I.U8", CLS_SYS, 9, (RD, RA),
+        notes="v2: signed 32-bit ra -> saturated UINT8 in rd[7:0], "
+              "rd[31:8] = 0"),
+    OpInfo(
+        "I2I.S4", CLS_SYS, 10, (RD, RA),
+        notes="v2: signed 32-bit ra -> saturated INT4 in rd[3:0], upper "
+              "bits zero"),
+    OpInfo(
+        "I2I.U4", CLS_SYS, 11, (RD, RA),
+        notes="v2: signed 32-bit ra -> saturated UINT4 in rd[3:0], upper "
+              "bits zero"),
+    OpInfo(
+        "PACK.S4", CLS_SYS, 12, (RD, RA_PAIR),
+        notes="v2: eight signed int8 byte lanes -> eight saturated INT4 "
+              "nibbles; element n from byte n to bits [4n+3:4n]"),
+    OpInfo(
+        "PACK.U4", CLS_SYS, 13, (RD, RA_PAIR),
+        notes="v2: eight signed int8 byte lanes -> eight saturated UINT4 "
+              "nibbles; element n from byte n to bits [4n+3:4n]"),
+    OpInfo(
+        "UNPACK.S4", CLS_SYS, 14, (RD_PAIR, RA),
+        notes="v2: eight INT4 nibbles -> eight sign-extended int8 byte lanes"),
+    OpInfo(
+        "UNPACK.U4", CLS_SYS, 15, (RD_PAIR, RA),
+        notes="v2: eight UINT4 nibbles -> eight zero-extended int8 byte lanes"),
 ]
 
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(

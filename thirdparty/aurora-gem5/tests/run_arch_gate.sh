@@ -68,4 +68,16 @@ fi
 echo "== gate summary =="
 grep -E "^(GATE|Aurora gem5 arch gate)" "$OUT/run.log"
 
+# Every vector in the shared golden-vector list must have reported a pass.
+# This catches a stale gate_vectors.h or a vector skipped by the firmware.
+echo "== verifying every golden vector ran =="
+while IFS= read -r name; do
+    [[ -z "$name" ]] && continue
+    if ! grep -qx "GATE PASS $name" "$OUT/run.log"; then
+        echo "FAIL: golden vector '$name' did not report GATE PASS" >&2
+        exit 1
+    fi
+done < <(PYTHONPATH="$ROOT/sw" python3 -c \
+    'from aurora_asm import golden; print("\n".join(v.name for v in golden.VECTORS))')
+
 echo "PASS: gem5 architecture gate (log: $OUT/run.log, stats: $OUT/stats.txt)"

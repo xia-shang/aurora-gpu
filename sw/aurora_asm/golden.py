@@ -155,6 +155,15 @@ VECTORS: list[GoldenVector] = [
         gold_words=32 * 8 + 6,    # 8 results/input + 6 FP16 arithmetic results
     ),
     GoldenVector(
+        "isa_v2_numeric2",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_numeric2.s",
+        block=(1, 1, 1),
+        data_base=0x1000,
+        data_words=48,            # 20 f32 + 20 int32 + 4 int8x8 pack inputs
+        gold_base=0x2000,
+        gold_words=0x2e0 // 4,    # TF32/BF16 + integer + INT4 pack windows
+    ),
+    GoldenVector(
         "isa_v2_mem64",
         "thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s",
         block=(1, 1, 1),
