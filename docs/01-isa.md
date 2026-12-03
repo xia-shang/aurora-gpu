@@ -14,12 +14,14 @@ the v1 RTL. The production ISA, **AISA v2**, is G1 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g1--aisa-v2-memory-model-and-reference-semantics):
 128-bit word, 64+ registers, divergence/reconvergence, wider data types,
 64-bit flat addressing and a scoped memory model. Its normative proposal is
-[`16-aisa-v2.md`](16-aisa-v2.md). Only the 64-bit class-7 compatibility slice
-(FP8 conversions and `LEA.64`) and the class-3 divergence reference slice
-(`BSSY`/`BSYNC`/`PBREAK`, implemented in the assembler, reference emulator and
-gem5 interpreter) are implemented and gem5-gate-verified; no RTL implements
-them. The 128-bit encoding, 64+ registers and the scoped memory model are
-spec-only and this document does not describe them.
+[`16-aisa-v2.md`](16-aisa-v2.md). The implemented and gem5-gate-verified
+reference slices are the 64-bit class-7 compatibility slice (FP8/FP16/BF16
+conversions, the G1.3 TF32/BF16-widening/INT8/INT4 conversion and packing
+ops, and `LEA.64`) and the class-3 divergence reference slice
+(`BSSY`/`BSYNC`/`PBREAK`), in the assembler, reference emulator and gem5
+interpreter; no RTL implements them. The 128-bit encoding, 64+ registers and
+the scoped memory model are spec-only and this document does not describe
+them.
 
 ## 1. Execution model
 
@@ -118,7 +120,7 @@ not predicated.
 | 4 | MISC | moves, special regs, warp ops, permutes |
 | 5 | TEX | texture sampling |
 | 6 | MMA | matrix instructions (AI) |
-| 7 | SYS | reserved |
+| 7 | SYS | reserved in v1; the v2-C reference slice (conversions and pack ops) is in [`16-aisa-v2.md`](16-aisa-v2.md) §9.1 |
 
 ### 3.2 Types (`typ`)
 

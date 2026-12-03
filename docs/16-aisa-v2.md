@@ -2,7 +2,7 @@
 
 Status: **specification draft + verified reference slices.** This document is
 the normative proposal for AISA v2.0 (roadmap G1). The 64-bit compatibility
-slice and the divergence reference slice in
+slice, the numeric-format slice and the divergence reference slice in
 [§9](#9-reference-slices-implemented-and-verified) are implemented and
 gate-verified today; the rest is marked **spec-only** and is not implemented
 in the assembler, emulator, gem5 interpreter or RTL. Nothing in this document
@@ -19,7 +19,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 | Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
 | Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | spec-only |
-| Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | FP8 verified; others spec-only |
+| Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
 | Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C verified |
 
 ## 1. Scope and non-goals
@@ -448,7 +448,7 @@ requires the scope to be honoured or the operation to fault.
 | BF16 | bfloat16 | 8 | 7 | 127 | yes | `0x7FC0` | 3.3895314e38 | 2^-133 |
 | FP8 | E4M3 | 4 | 3 | 7 | no | `0x7F` | 448 | 2^-9 |
 | FP8 | E5M2 | 5 | 2 | 15 | yes | `0x7E` | 57344 | 2^-16 |
-| TF32 | tensor float | 8 | 10 | 127 | yes | `0x7FC00000` (container) | 3.4028235e38 | n/a (container) |
+| TF32 | tensor float | 8 | 10 | 127 | yes | `0x7FC00000` (container) | `0x7F7FE000` | 2^-149 (container) |
 | INT8 | two's complement | — | 7 | — | — | — | 127 | -128 |
 | UINT8 | unsigned | — | 8 | — | — | — | 255 | 0 |
 | INT4 | two's complement | — | 3 | — | — | — | 7 | -8 |
@@ -458,8 +458,16 @@ Default rounding is **round-to-nearest, ties-to-even (RNE)**. Denormals are
 supported (gradual underflow, no flush-to-zero). Signed zero is preserved.
 Every NaN input (quiet or signalling) produces the format's canonical quiet
 NaN; NaN payload propagation is **not** specified in v2.0. Conversions to
-integers round toward zero and saturate; `.SAT` on FP conversions clamps to
+integers round toward zero and saturate; integer-to-integer narrowing
+saturates to the destination range; `.SAT` on FP conversions clamps to
 `[0,1]` (v1 rule).
+
+TF32 is a binary32 **container**: the largest finite code is `0x7F7FE000`
+(3.4028233e38), the smallest subnormal is binary32's 2^-149, and the 13 low
+container bits are ignored on read and zero on write. TF32 has no separate
+rounding mode: `F2F.TF32` uses the same integer RNE contract as the other
+narrow formats, preserves infinities and overflows to infinity when RNE
+carries past the largest finite code.
 
 ### 6.2 FP8 E4M3 and E5M2
 
@@ -524,11 +532,14 @@ FP16 and BF16 use the same narrow-format algorithm with the table's
 parameters. FP16 arithmetic (`FADD.F16`, `FMUL.F16`) computes the exact result
 in binary32 and rounds once to FP16; addition and multiplication of two FP16
 values are exact in binary32, so no double rounding occurs. BF16 has no
-arithmetic in v2.0: widen with a 16-bit left shift and use FP32.
+arithmetic in v2.0: widen with `BF162F` (or the equivalent 16-bit left shift)
+and use FP32. `BF162F` is exact, including bfloat16 subnormals, which widen
+below binary32's minimum normal and become binary32 subnormals.
 
 The v1 conversion ops (`F2F.F16`, `F2F.F32`, `F2F.BF16`, `FADD.F16`,
-`FMUL.F16`) now use this integer contract in both the reference emulator and
-the gem5 interpreter (they previously faulted in gem5; see §9).
+`FMUL.F16`) and the class-7 `BF162F` widening use this integer contract in
+both the reference emulator and the gem5 interpreter (they previously faulted
+in gem5; see §9).
 
 ### 6.4 TF32
 
@@ -536,19 +547,54 @@ TF32 is an **operand interpretation**, not a storage format: it reuses a
 32-bit FP32 container with the low 13 mantissa bits ignored/zeroed (8-bit
 exponent, 10-bit mantissa, bias 127). `F2F.TF32` rounds an FP32 value to TF32
 (RNE on the 10-bit mantissa) and writes the container; MMA reads TF32
-containers. TF32 has FP32's range. Non-goal for v2.0: TF32 arithmetic outside
-MMA.
+containers. TF32 has FP32's exponent range and gradual underflow; rounding is
+the integer narrow-format contract of §6.2, so a carry out of the mantissa
+increments the exponent, a tie rounds to the even mantissa, and an RNE carry
+past `0x7F7FE000` produces signed infinity. NaN inputs (quiet or signalling,
+any payload) become the sign-preserving canonical quiet NaN `0x7FC00000`
+(`0xFFC00000` for a negative input); infinities are preserved. `TF322F`
+interprets a container: the low 13 bits are ignored, a non-zero 10-bit
+mantissa is canonicalised to the same quiet NaN, an all-zero mantissa with an
+all-ones exponent is infinity, and every other container is already a valid
+binary32 value. Non-goal for v2.0: TF32 arithmetic outside MMA.
+
+| Op | Mnemonic | Semantics |
+|---|---|---|
+| 5 | `F2F.TF32 Rd, Ra` | `Rd = tf32_round(Ra as f32)` (RNE, canonical NaN, overflow to inf) |
+| 6 | `TF322F Rd, Ra` | `Rd = f32(Ra as tf32 container)` (low 13 bits ignored, NaN canonicalised) |
 
 ### 6.5 INT8 and INT4
 
 - INT8/UINT8 are two's-complement/unsigned 8-bit integers.
 - INT4/UINT4 are 4-bit; **8 values are packed per 32-bit register**, element 0
   in bits `[3:0]`, element *n* in bits `[4n+3:4n]`. MMA fragments use that
-  packing. `I2I.SAT.S4`/`U4` pack/unpack scalar conversions.
+  packing.
+- `I2I.S8`/`I2I.U8` sign-extend the 32-bit source and saturate it to
+  INT8/UINT8, writing the narrow value in `Rd[7:0]` and zeroing `Rd[31:8]`.
+  `I2I.S4`/`I2I.U4` do the same to INT4/UINT4 in `Rd[3:0]` and zero the upper
+  bits. Signedness is selected by the mnemonic and saturation is implicit:
+  the v2-C `typ`/`sat` fields remain reserved and zero.
+- `PACK.S4`/`PACK.U4` read eight **signed int8** byte lanes from a GPR pair
+  (element 0 = bits `[7:0]` of the low word) and write eight saturated INT4
+  nibbles. `UNPACK.S4`/`UNPACK.U4` invert the operation: eight nibbles become
+  eight int8 byte lanes of a destination pair, sign-extended for `.S4` and
+  zero-extended for `.U4`.
 - Integer conversions saturate; integer arithmetic wraps modulo the width
-  unless `.SAT` is given.
+  unless `.SAT` is given. `PACK.U4` from a negative int8 saturates to zero,
+  and `PACK.S4` clamps to `[-8, 7]`.
 - Dot products accumulate in INT32; `MMA` integer accumulation wraps modulo
   2^32 (a `.SAT` variant saturates).
+
+| Op | Mnemonic | Operands | Semantics |
+|---|---|---|---|
+| 8 | `I2I.S8` | `Rd, Ra` | signed 32 → saturated INT8 in `Rd[7:0]` |
+| 9 | `I2I.U8` | `Rd, Ra` | signed 32 → saturated UINT8 in `Rd[7:0]` |
+| 10 | `I2I.S4` | `Rd, Ra` | signed 32 → saturated INT4 in `Rd[3:0]` |
+| 11 | `I2I.U4` | `Rd, Ra` | signed 32 → saturated UINT4 in `Rd[3:0]` |
+| 12 | `PACK.S4` | `Rd, Ra_pair` | 8 int8 byte lanes → 8 INT4 nibbles |
+| 13 | `PACK.U4` | `Rd, Ra_pair` | 8 int8 byte lanes → 8 UINT4 nibbles |
+| 14 | `UNPACK.S4` | `Rd_pair, Ra` | 8 INT4 nibbles → 8 sign-extended int8 byte lanes |
+| 15 | `UNPACK.U4` | `Rd_pair, Ra` | 8 UINT4 nibbles → 8 zero-extended int8 byte lanes |
 
 ### 6.6 Tensor/MMA implications
 
@@ -599,9 +645,9 @@ rc 30:26, imm18 25:8, typ 7:5, sat 4, abs/neg 3:0.
 
 ### 7.3 v2-C: 64-bit class-7 extension (implemented)
 
-Same field layout as v1 with `class = 7`. The five defined opcodes are listed
-in §9.1. `op = 0x3f` is reserved as the v2-L marker; `op = 5..62` are
-reserved and fault. For every v2-C instruction:
+Same field layout as v1 with `class = 7`. The defined opcodes are listed in
+§9.1 and Appendix A. `op = 0x3f` is reserved as the v2-L marker; `op = 16..62`
+are reserved and fault. For every v2-C instruction:
 
 - `typ`, `sat` and the four `abs/neg` bits are **reserved and must be zero**;
 - `rd_uni` must be zero (uniform destinations are illegal); `ra_uni`/`rb_uni`
@@ -683,7 +729,13 @@ as the even register (`R4` means `R4:R5`).
 ```
 F2F.E4M3   R4, R1              ; f32 -> FP8 E4M3, low byte
 FP82F.E5M2 R6, R4              ; FP8 E5M2 low byte -> f32
-LEA.64     R8, R4, R6          ; 64-bit base + zero-extended 32-bit index
+F2F.TF32   R8, R1              ; f32 -> TF32 container (RNE)
+TF322F     R9, R8              ; TF32 container -> f32
+BF162F     R10, R11            ; bf16 low half -> f32
+I2I.S8     R12, R1             ; signed 32 -> saturated INT8
+PACK.S4    R14, R16            ; 8 int8 bytes in R16:R17 -> 8 INT4 nibbles
+UNPACK.U4  R18, R20            ; 8 UINT4 nibbles in R20 -> 8 bytes in R18:R19
+LEA.64     R22, R24, R26       ; 64-bit base + zero-extended 32-bit index
 LDG.64     R10, [R4+8]         ; one naturally aligned 8-byte value
 STG.64     [R4], R10
 
@@ -726,13 +778,14 @@ Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
 
 ## 9. Reference slices (implemented and verified)
 
-Two G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
+Three G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
 in the gem5 interpreter
-(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in four golden
-vectors: the **64-bit compatibility slice** (five class-7 instructions plus
-the retrofitted narrow-format conversions; §9.1) and the **divergence
-reference slice** (class-3 `BSSY`/`BSYNC`/`PBREAK`; §9.5). No RTL was
-changed.
+(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in five golden
+vectors: the **64-bit compatibility slice** (the original five class-7
+instructions plus the retrofitted narrow-format conversions; §9.1), the
+**numeric-format slice** (class-7 TF32, BF16 widening and INT8/INT4
+conversion/packing; §9.1) and the **divergence reference slice** (class-3
+`BSSY`/`BSYNC`/`PBREAK`; §9.5). No RTL was changed.
 
 ### 9.1 Instructions
 
@@ -743,10 +796,25 @@ changed.
 | 7 | 2 | `FP82F.E4M3` | `Rd, Ra` | FP8 E4M3 `Ra[7:0]` → FP32 |
 | 7 | 3 | `FP82F.E5M2` | `Rd, Ra` | FP8 E5M2 `Ra[7:0]` → FP32 |
 | 7 | 4 | `LEA.64` | `Rd_pair, Ra_pair, Rb` | 64-bit base + zero-extended 32-bit index, modulo 2^64 |
+| 7 | 5 | `F2F.TF32` | `Rd, Ra` | FP32 → TF32 container, RNE on 10 bits, canonical NaN, overflow → inf |
+| 7 | 6 | `TF322F` | `Rd, Ra` | TF32 container → FP32 (low 13 bits ignored, NaN canonicalised) |
+| 7 | 7 | `BF162F` | `Rd, Ra` | BF16 `Ra[15:0]` → FP32, exact (including bf16 subnormals) |
+| 7 | 8 | `I2I.S8` | `Rd, Ra` | signed 32 → saturated INT8 in `Rd[7:0]`, upper bits zero |
+| 7 | 9 | `I2I.U8` | `Rd, Ra` | signed 32 → saturated UINT8 in `Rd[7:0]` |
+| 7 | 10 | `I2I.S4` | `Rd, Ra` | signed 32 → saturated INT4 in `Rd[3:0]` |
+| 7 | 11 | `I2I.U4` | `Rd, Ra` | signed 32 → saturated UINT4 in `Rd[3:0]` |
+| 7 | 12 | `PACK.S4` | `Rd, Ra_pair` | 8 signed int8 byte lanes → 8 saturated INT4 nibbles (element 0 in bits [3:0]) |
+| 7 | 13 | `PACK.U4` | `Rd, Ra_pair` | 8 signed int8 byte lanes → 8 saturated UINT4 nibbles |
+| 7 | 14 | `UNPACK.S4` | `Rd_pair, Ra` | 8 INT4 nibbles → 8 sign-extended int8 byte lanes |
+| 7 | 15 | `UNPACK.U4` | `Rd_pair, Ra` | 8 UINT4 nibbles → 8 zero-extended int8 byte lanes |
 
-Reserved: class 7 `op = 5..62`; `op = 0x3f` is the v2-L marker. For these five
+Reserved: class 7 `op = 16..62`; `op = 0x3f` is the v2-L marker. For all 16
 instructions `typ`, `sat`, `abs/neg` and `rd_uni` are reserved and must be
-zero. `LEA.64` requires aligned even `Rd`/`Ra` pairs; `Rb` may be uniform.
+zero; an unsupported form faults. `LEA.64`, `PACK.S4/U4` and
+`UNPACK.S4/U4` require aligned even register pairs; scalar sources
+(`LEA.64`'s index and `UNPACK`'s packed word) may be uniform, and a source
+pair may be a uniform pair. The integer ops saturate and write only the
+narrow field (upper destination bits are zero), matching the FP8 convention.
 
 The window also **completes** v1 numerics in the gem5 interpreter: `F2F.F16`,
 `F2F.F32`, `F2F.BF16`, `FADD.F16` and `FMUL.F16` were previously
@@ -764,6 +832,7 @@ encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
 | Vector | Program | Coverage |
 |---|---|---|
 | `isa_v2_numerics` | `thirdparty/aurora-gem5/tests/programs/isa_v2_numerics.s` | 32 FP32 inputs × 8 conversions (E4M3/E5M2/FP16/BF16 both directions) + 6 FP16 arithmetic results; zeros, signed zeros, subnormals, ties, max finite, overflow, ±inf, NaN |
+| `isa_v2_numeric2` | `thirdparty/aurora-gem5/tests/programs/isa_v2_numeric2.s` | 20 FP32 inputs through `F2F.TF32`/`TF322F` and BF16 narrow/widen, 20 int32 inputs through `I2I.S8/U8/S4/U4`, 4 int8 pairs through `PACK.S4/U4`+`UNPACK.S4/U4`; RNE ties (down/up/carry), subnormal underflow/normalisation, max-finite overflow to ±inf, NaN payloads, signed/unsigned saturation boundaries, INT4 nibble order |
 | `isa_v2_mem64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s` | `LDG.64`/`STG.64` round-trip and immediate offsets; `LEA.64` carry/wraparound/zero-extension; one golden window covers inputs, round-trip and results |
 | `isa_v2_divergence` | `thirdparty/aurora-gem5/tests/programs/isa_v2_divergence.s` | nested divergent if/else (2 levels), `BSYNC` reconvergence and mask snapshots, predicated lanes after reconvergence, a uniform branch inside a region, and 8 simultaneously open regions (depth limit) |
 | `isa_v2_loop_break` | `thirdparty/aurora-gem5/tests/programs/isa_v2_loop_break.s` | per-lane `PBREAK` loop break with different exit iterations, uniform loop back-edge, reconvergence to the full mask |
@@ -778,21 +847,22 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 270 tests, OK (skipped=5)
+# -> Ran 283 tests, OK (skipped=5)
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all 13 golden vectors
+# -> PASS: AISA interpreter matched all 14 golden vectors
 
-# mandatory gate: native gem5 L0, all 13 vectors, strict
+# mandatory gate: native gem5 L0, all 14 vectors, strict
 # (this worktree has no submodule build, so the shared artifacts are passed
-# explicitly; the gem5 EXTRAS sources were rebuilt from the same interpreter)
+# explicitly; the gem5 interpreter was rebuilt incrementally from the same
+# aurora_isa.cc)
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
 LD_LIBRARY_PATH=/home/aq/ws/gpu/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x0d vectors (9 v1 + isa_v2_numerics + isa_v2_mem64 +
-#    isa_v2_divergence + isa_v2_loop_break)
+# -> GATE PASS all 0x0e vectors (9 v1 + isa_v2_numerics + isa_v2_numeric2 +
+#    isa_v2_mem64 + isa_v2_divergence + isa_v2_loop_break)
 ```
 
 The gem5 gate compares the memory result window, not GPRs; the emulator unit
@@ -804,8 +874,9 @@ cases. No RTL build or RTL change is part of this evidence.
 - The scoped memory model and atomics (§5.3–5.5) have no implementation;
   `MEMBAR` is still a no-op and the model is sequentially consistent.
 - v2-L encoding (§7.4) has no implementation, assembler support or vectors.
-- TF32/INT4 formats, vector-register instructions and the uniform datapath have
-  no implementation.
+- The FP8/TF32/INT4 MMA shapes (§6.6), vector-register instructions and the
+  uniform datapath have no implementation. The numeric slice verifies operand
+  conversion and packing only, not tensor-core execution.
 - No RTL implements divergence/reconvergence (roadmap G3.3); the RTL
   `BSSY`/`BSYNC` cases are still no-ops. No RTL, synthesis or performance
   claim follows from these slices.
@@ -873,8 +944,19 @@ op    mnemonic      operands           notes
 2     FP82F.E4M3    Rd, Ra             e4m3[7:0] -> f32
 3     FP82F.E5M2    Rd, Ra             e5m2[7:0] -> f32
 4     LEA.64        Rd_pair, Ra_pair, Rb
-5..62 reserved       —                 illegal instruction
-63    (v2-L prefix) —                 length 16, marker in word0
+5     F2F.TF32      Rd, Ra             f32 -> tf32 container (RNE)
+6     TF322F        Rd, Ra             tf32 container -> f32
+7     BF162F        Rd, Ra             bf16[15:0] -> f32
+8     I2I.S8        Rd, Ra             32 -> saturated INT8
+9     I2I.U8        Rd, Ra             32 -> saturated UINT8
+10    I2I.S4        Rd, Ra             32 -> saturated INT4
+11    I2I.U4        Rd, Ra             32 -> saturated UINT4
+12    PACK.S4       Rd, Ra_pair        8 int8 -> 8 INT4 nibbles
+13    PACK.U4       Rd, Ra_pair        8 int8 -> 8 UINT4 nibbles
+14    UNPACK.S4     Rd_pair, Ra        8 INT4 -> 8 int8 byte lanes
+15    UNPACK.U4     Rd_pair, Ra        8 UINT4 -> 8 int8 byte lanes
+16..62 reserved     —                  illegal instruction
+63    (v2-L prefix) —                  length 16, marker in word0
 ```
 
 All other fields follow `docs/01-isa.md` §3. `typ`/`sat`/`abs/neg`/`rd_uni`
@@ -882,19 +964,35 @@ are zero.
 
 ## Appendix B — conversion reference vectors
 
-| Input (f32 bits) | E4M3 | E5M2 | FP16 | BF16 |
-|---|---|---|---|---|
-| `0x00000000` (+0) | `0x00` | `0x00` | `0x0000` | `0x0000` |
-| `0x80000000` (−0) | `0x80` | `0x80` | `0x8000` | `0x8000` |
-| `0x3F800000` (1.0) | `0x38` | `0x3C` | `0x3C00` | `0x3F80` |
-| `0x3FC00000` (1.5) | `0x3C` | `0x3E` | `0x3E00` | `0x3FC0` |
-| `0x43E00000` (448) | `0x7E` | `0x5F` | `0x5F00` | `0x43E0` |
-| `0x43E80000` (464) | `0x7E` | `0x5F` | `0x5F40` | `0x43E8` |
-| `0x43F00000` (480) | `0x7E` | `0x60` | `0x5F80` | `0x43F0` |
-| `0x477FE000` (65504) | `0x7E` | `0x7C` | `0x7BFF` | `0x4780` |
-| `0x477FF000` (65520) | `0x7E` | `0x7C` | `0x7C00` | `0x4780` |
-| `0x7F800000` (+inf) | `0x7E` | `0x7C` | `0x7C00` | `0x7F80` |
-| `0x7FC00000` (NaN) | `0x7F` | `0x7E` | `0x7E00` | `0x7FC0` |
+| Input (f32 bits) | E4M3 | E5M2 | FP16 | BF16 | TF32 container |
+|---|---|---|---|---|---|
+| `0x00000000` (+0) | `0x00` | `0x00` | `0x0000` | `0x0000` | `0x00000000` |
+| `0x80000000` (−0) | `0x80` | `0x80` | `0x8000` | `0x8000` | `0x80000000` |
+| `0x3F800000` (1.0) | `0x38` | `0x3C` | `0x3C00` | `0x3F80` | `0x3F800000` |
+| `0x3FC00000` (1.5) | `0x3C` | `0x3E` | `0x3E00` | `0x3FC0` | `0x3FC00000` |
+| `0x43E00000` (448) | `0x7E` | `0x5F` | `0x5F00` | `0x43E0` | `0x43E00000` |
+| `0x43E80000` (464) | `0x7E` | `0x5F` | `0x5F40` | `0x43E8` | `0x43E80000` |
+| `0x43F00000` (480) | `0x7E` | `0x60` | `0x5F80` | `0x43F0` | `0x43F00000` |
+| `0x477FE000` (65504) | `0x7E` | `0x7C` | `0x7BFF` | `0x4780` | `0x477FE000` |
+| `0x477FF000` (65520) | `0x7E` | `0x7C` | `0x7C00` | `0x4780` | `0x47800000` |
+| `0x7F800000` (+inf) | `0x7E` | `0x7C` | `0x7C00` | `0x7F80` | `0x7F800000` |
+| `0x7FC00000` (NaN) | `0x7F` | `0x7E` | `0x7E00` | `0x7FC0` | `0x7FC00000` |
+
+TF32 RNE corner examples: `0x3F801000 → 0x3F800000` (tie down to even),
+`0x3F803000 → 0x3F804000` (tie up to even), `0x3FFFF000 → 0x40000000`
+(carry), `0x7F7FFFFF → 0x7F800000` (max-finite overflow to +inf),
+`0x007FFFFF → 0x00800000` (max subnormal → min normal), and
+`0x00001000 → 0x00000000` (subnormal tie → even). `TF322F` ignores the 13 low
+bits: `0x3F801FFF → 0x3F800000`, `0x7F800FFF → 0x7F800000`.
+
+BF16 widening is an exact bit move: `0x3F80 → 0x3F800000`,
+`0x0080 → 0x00800000`, `0x007F → 0x007F0000` (a binary32 subnormal),
+`0x7FC0 → 0x7FC00000`, `0xFFC0 → 0xFFC00000`.
+
+INT4 pack example: eight signed int8 lanes `[0, 1, -1, 7, -8, 127, -128, 8]`
+produce `PACK.S4 = 0x78787F10` and `PACK.U4 = 0x80F07010`; element 0 is the low
+nibble. `UNPACK.S4` of `0x78787F10` is `0x07F807F807FF0100` (element 0 in byte
+0), and `UNPACK.U4` of `0x80F07010` is `0x08000F0007000100`.
 
 ## Appendix C — glossary
 
