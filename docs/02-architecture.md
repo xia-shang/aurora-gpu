@@ -19,9 +19,11 @@
 > in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory
 > masters), a texture unit, a DMA engine, general-purpose system memory behind
 > the SoC interconnect (UMA; the current SoC uses 4 MiB of on-chip SRAM),
-> Vulkan graphics on the RTL, I-fetch translation and ASIDs, the FP16 MMA unit,
-> 64/128-bit global memory, and full primitive assembly beyond the rasterizer's
-> per-triangle setup. A discrete PCIe/VRAM host is **not** in the plan: the GPU
+> Vulkan graphics on the RTL, I-fetch translation and ASIDs, LLM tensor
+> formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async copies,
+> and full primitive assembly beyond the rasterizer's per-triangle setup.
+> INT8/FP16 MMA and 64/128-bit global/shared accesses are implemented.
+> A discrete PCIe/VRAM host is **not** in the plan: the GPU
 > is SoC-integrated and shares system memory with the CPU. The RTL rasterizer
 > is intentionally simple: no top-left fill rule, no back-face culling, no
 > perspective-correct interpolation, no far-plane clip and no early-Z; the ROP

@@ -199,9 +199,13 @@ run with `MMU_ENABLE=0` (bypass `PA = VA[39:0]`).
 - Translation is per lane and serialised, matching the existing one-lane-per-
   transaction LSU; other warps keep running through their own `sIdle` slots.
   A TLB miss stalls only the issuing warp.
-- `LDG.64` (`typ=6`) is **not** translated/enabled: the current core steps one
-  32-bit word per lane and already faults on `typ=6`/`typ=7`. Supporting 64-bit
-  global loads is a follow-up in the LSU, not an MMU change.
+- 64/128-bit global accesses (`LDG`/`STG` with `typ=6/7`) are supported: the
+  LSU translates the lane's base virtual address once and then issues the
+  aligned 32-bit word transactions (`memWord = 0..words-1`) at the translated
+  physical address plus `4*memWord`.  A naturally aligned 8/16-byte access
+  cannot cross a 4 KiB page, so one translation covers every word.  The
+  per-word re-walk only re-reads the same translation (the TLB normally hits);
+  misaligned wide accesses fault with `MISALIGNED_ACCESS` before translation.
 
 ### 3.3 Memory arbitration
 

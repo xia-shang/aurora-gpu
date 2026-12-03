@@ -164,9 +164,11 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
   fault/clear-fault.  `DRAW`/`COPY`/`FILL` return the CP "not implemented"
   fault `0x40` because the graphics pipeline is not in the gem5 model yet.
 * AISA v1 functional ISA inside the SimObject: per-lane GPRs, predicates,
-  uniform registers, global/shared/constant memory, atomics, branches,
-  barriers, warp ops, FP32 arithmetic/conversions.  TEX/MMA/FP16 arithmetic
-  fault with `ILLEGAL_INSTRUCTION` (input vectors in the gate avoid them).
+  uniform registers, global/shared/constant memory (1-16 byte widths),
+  atomics, branches, barriers, warp ops, FP32 arithmetic/conversions, and
+  warp MMA (`MMA.M16N8K16` INT8->INT32 and `MMA.M16N8K16.F16` FP16->FP32).
+  TEX and FP16 scalar arithmetic fault with `ILLEGAL_INSTRUCTION` (input
+  vectors in the gate avoid them).
 * Multi-CU scheduling: workgroups are assigned round-robin to `num_cus`;
   each workgroup runs its warps round-robin with a per-instruction cost
   model (global memory +24, shared +8, FP +4, control +6, barrier +20 cycles,
@@ -188,7 +190,10 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
 * The GPU has no L1/L2 cache model.  Shared memory is modeled functionally.
   The reference config uses uncacheable AISA buffers so the CPU and the
   device observe the same memory.
-* No rasterizer, ROP, TEX, MMA or graphics memory path.  CP `DRAW` faults.
+* No rasterizer, ROP, TEX or graphics memory path.  CP `DRAW` faults.
+* Warp MMA (class 6 op 0/1: INT8->INT32 and FP16->FP32) is modeled;
+  `TF32`/`MMA.SYNC`/`WMMA.*` are not.  The `mma_f16` golden vector covers
+  FP16 MMA plus 128/64-bit staging in the arch gate.
 * FP16/BF16 arithmetic and F2F conversions are not modeled yet (they fault).
 * The interpreter is single-threaded per launch; gem5 time advances to the
   end of the modeled launch, so the device's fine-grained overlap with the CPU

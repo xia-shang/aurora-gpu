@@ -11,10 +11,12 @@ and ROP, but the ICD graphics path is not lowered to it; the non-ICD
 (FP16, 16/8-bit storage, INT8 dot) is **not** part of the RTL test matrix: the
 RTL AISA build has no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV
 path is RefBackend-only; run the LLM demo and feature tests with the default
-backend.  `VK_KHR_cooperative_matrix` is also RefBackend-only today: the RTL
-`MMAUnit` implements INT8 `MMA.M16N8K16` but faults on `MMA.M16N8K16.F16`, and
-the fragment staging uses 128-bit `LDS`/`STS`, which the current RTL memory
-path does not implement.
+backend.  `VK_KHR_cooperative_matrix` is still RefBackend-only: the RTL `MMAUnit`
+implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`, and the 128/64-bit
+`LDS`/`STS` staging widths now exist in the RTL LSU, but the Vulkan
+`SimBackend` does not yet emit the cooperative-matrix staging sequence.  The
+reference backend remains the executor until that lowering lands (stretch
+item, docs/mma.md §11).
 
 ```
 Vulkan app
@@ -258,7 +260,7 @@ Useful environment knobs:
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
-| Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them.  The RTL `MMAUnit` implements INT8 `MMA.M16N8K16` only; `MMA.M16N8K16.F16` decodes and faults.  The Vulkan cooperative-matrix lowering also uses 128-bit `LDS`/`STS`, so it is not run on the RTL yet. |
+| Shared memory | ≤32 KiB; barriers work (warp-synchronous release); 32-bit `ATOMS`/`ATOM`/`RED` exist in the RTL, but the Vulkan compiler subset does not emit them.  The RTL `MMAUnit` implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`; the Vulkan cooperative-matrix lowering still runs on the reference backend because the `SimBackend` staging sequence is not implemented yet. |
 | Memory ops | 32-bit and smaller loads/stores only.  64/128-bit (`vec2`/`vec4` at 8/16 bytes per thread) memory operations fault in the RTL; 64-bit ALU ops are avoided by the narrow-address compile mode. |
 | Bounds checking | The RTL does not bounds-check against Vulkan allocations.  An out-of-range access lands somewhere in the 256 MiB image; only live allocations are copied back, so corruption can be silent.  `RefBackend` remains the bounds-checked reference. |
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |

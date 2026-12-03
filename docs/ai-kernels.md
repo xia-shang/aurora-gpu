@@ -366,7 +366,7 @@ PYTHONPATH=sw python3 -m aurora_asm.emu build/matmul_i8.bin \
 
 ---
 
-## 7. Mapping to the MMA unit (INT8 implemented; FP16 emulator-only, 16×8×16)
+## 7. Mapping to the MMA unit (INT8 and FP16 implemented, 16×8×16)
 
 AISA v1 already reserves class 6:
 
@@ -499,12 +499,12 @@ Vulkan backend.
 7. **Atomics cannot carry an immediate byte offset** (`imm18[2:0]` is the
    selector). The checksum base register must already include the offset; here
    the checksum lives at its own word, so no addition is needed.
-8. **MMA is INT8-only in the toolchain; TEX is absent.** The assembler and
-   emulator implement `MMA.M16N8K16` INT8 and FP16, and the RTL implements the
-   INT8 form (the FP16 form decodes and faults). `TEX` is still rejected by the
-   toolchain/RTL, so texture mapping is a plan. `MMA.*` is gated out of the
-   Verilator bring-up configs but has a standalone RTL bench and
-   `tests/test_mma_model.py`.
+8. **MMA covers INT8 and FP16; TEX is absent.** The assembler, emulator, gem5
+   model and RTL implement `MMA.M16N8K16` and `MMA.M16N8K16.F16` (the RTL
+   FP16 form is a 16-cycle binary32 accumulation chain).  The Verilator
+   system config includes the MMA unit, and there is a standalone RTL bench
+   plus `tests/test_mma_model.py` and `tests/run_mma_f16_sim.py`.  `TEX` is
+   still rejected by the toolchain/RTL, so texture mapping is a plan.
 9. **Emulator instruction counts are not performance.** Workgroups run
    sequentially and there is no cache/latency model; `cycles` equals scheduler
    steps. The benchmark numbers must not be read as hardware throughput.

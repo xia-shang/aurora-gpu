@@ -1,19 +1,22 @@
 # Aurora warp MMA (`MMA.M16N8K16`)
 
-Status: **implemented and tested end to end** for the INT8 → INT32 form:
-assembler, disassembler, reference emulator, and a synthesizable RTL `MMAUnit`
-integrated into `SIMTCore`.  The FP16 form is implemented by the assembler and
-emulator and documented below; the RTL decodes it and raises a clean
-illegal-instruction fault (see §9).
+Status: **implemented and tested end to end** for both K=16 forms — INT8 →
+INT32 and FP16 → FP32: assembler, disassembler, reference emulator, the
+native gem5 AISA interpreter, and a synthesizable RTL `MMAUnit` integrated
+into `SIMTCore`.  The FP16 RTL datapath is a 16-step binary32 accumulator
+chain (§6/§7), and the 128/64-bit shared-memory staging widths used by
+cooperative-matrix lowering are implemented in the LSU (§7.1).
 
 | Layer | INT8 `MMA.M16N8K16` | FP16 `MMA.M16N8K16.F16` |
 |---|---|---|
 | Assembler / disassembler | yes | yes |
 | Reference emulator | yes (exact integer) | yes (binary32 accumulator) |
-| RTL `MMAUnit` | yes (2-stage, combinational dot tree) | decodes, faults |
-| `SIMTCore` integration | yes (`ra/rb/rc/rd` bases) | clean fault |
-| Kernel test | `tests/programs/gemm_mma.s` | emulator-level fragments |
-| RTL test | standalone Verilator bench + random vectors | unsupported-op check |
+| gem5 AISA interpreter | yes (golden vector `mma_f16` covers op 1) | yes |
+| RTL `MMAUnit` | yes (2-stage, combinational dot tree) | yes (16-step FP32 chain) |
+| `SIMTCore` integration | yes (`ra/rb/rc/rd` bases) | yes (same fragment ABI) |
+| Kernel test | `tests/programs/gemm_mma.s` | `.../tests/programs/gemm_mma_f16.s` |
+| RTL test | standalone Verilator bench + random vectors | directed + random vectors |
+| System test | — | `tests/run_mma_f16_sim.py` (RTL vs emulator) |
 
 The opcodes are AISA class 6 (`CLS_MMA`), op 0 and op 1, as reserved in
 `docs/01-isa.md` §10.  The single source of truth for the layout is
@@ -168,7 +171,7 @@ epilogue runs.
 
 ---
 
-## 6. FP16 semantics (reference emulator)
+## 6. FP16 semantics (reference emulator, gem5 and RTL)
 
 `MMA.M16N8K16.F16` converts each half to binary32, multiplies, and accumulates
 in binary32:
@@ -182,12 +185,29 @@ D[r][j] = bits(acc)
 
 * The product of two FP16 values is exact in binary64 (11×11-bit significand),
   so the only rounding is the binary32 accumulation, in `k` order.
-* This is **not** an FMA chain and does not use a wider tensor-core
-  accumulator: the value differs from an exact-sum-then-round implementation
-  in the last bit for some inputs.  `aurora_asm.mma.reference_f16` is the
-  golden model; any future RTL FP16 path must reproduce it.
-* NaN/Inf propagate through the binary32 helpers (`_f32_bits`).
-* FP16 is emulator/assembler-only today; the RTL faults (§9).
+* This is **not** a K-wide tensor-core accumulator: there is one binary32
+  round per `k` step, not one round for the whole dot product.
+  `aurora_asm.mma.reference_f16` is the golden model.
+* The gem5 interpreter mirrors the emulator instruction for instruction
+  (exact half→float conversion, binary64 product/sum intermediate, binary32
+  round per step), so the arch gate checks the FP16 op against the same
+  reference as the assembler tests.
+* The RTL converts each half to binary32 exactly and uses an FP32
+  multiply/accumulate step.  Every FP16×FP16 product has a 22-bit significand
+  and is therefore exact in binary32: rounding the product is a no-op.  The
+  remaining sum is rounded once to binary32 in both implementations (the
+  emulator's binary64 intermediate only matters when the exact sum needs more
+  than 53 bits, which requires the product to sit >2^29 below the accumulator,
+  where it is far below the binary32 rounding position and cannot change the
+  result).  Directed and random differential tests lock this down (§10).
+* FP16 subnormal inputs are converted exactly (half 2^-24 becomes a normal
+  binary32); `FP16ToFP32` has a directed subnormal/Inf regression test.
+* Infinities propagate correctly.  NaN *payloads and sign* are not part of
+  the contract: the RTL and gem5 canonicalise every NaN result to
+  `0x7fc00000` (`FPUtil.qNaN`), while the Python reference inherits the host
+  IEEE arithmetic's NaN sign (for example `-Inf * 0` can be a negative NaN).
+  NaN-producing operations are therefore excluded from the bit-exact
+  differential; the random suites use finite inputs.
 
 ---
 
@@ -195,21 +215,35 @@ D[r][j] = bits(acc)
 
 `hw/src/main/scala/aurora/MMA.scala`:
 
-* `MMAUnit(lanes = 32)` — two-stage, warp-wide.
+* `MMAUnit(lanes = 32)` — warp-wide, non-pipelined.
   * Inputs: `a` (`32 × 8` words), `b` (`32 × 4`), `c` (`32 × 4`), `op`, `start`.
   * Outputs: `d` (`32 × 4`), `done`, `supported`.
   * `start` is a one-cycle pulse.  The unit samples `op` and the fragments on
-    that edge (`busy <= 1`), and asserts `done` for one cycle afterwards with
-    the registered result on `d`.  Consecutive MMAs are not pipelined: the
-    next `start` must wait for `done`.  Latency: start edge → next cycle done.
-* Datapath: per output element `(r,j)` a parameterised dot-product tree
+    that edge (`busy <= 1`), and asserts `done` for one cycle with the
+    registered result on `d`.  Consecutive MMAs are not pipelined: the next
+    `start` must wait for `done`.
+  * `supported` is high for op 0 and op 1; the reserved class-6 opcodes are
+    rejected by `SIMTCore` before `start` (clean `ILLEGAL_INSTRUCTION`).
+* INT8 datapath: per output element `(r,j)` a parameterised dot-product tree
   (`MMADot.int8Dot`) of 16 signed 8×8 multipliers and a balanced 4-level
   `+&` adder tree, plus the C accumulator.  128 output elements per warp =
   2048 multipliers.  All operand extraction indices are compile-time
   constants, so the fragment layout costs no runtime muxing beyond the
-  register-file read ports.
-* `supported` is high only for op 0.  Op 1 (FP16) and the reserved class-6
-  ops are rejected by `SIMTCore` before `start`.
+  register-file read ports.  Latency: `start` edge → next cycle `done`.
+* FP16 datapath: on `start` the unit demuxes the A (4 words/lane) and B
+  (2 words/lane) fragments into 16×16 / 16×8 half matrices and latches the C
+  matrix.  It then walks `k = 0..15`, one step per cycle: 16 A halves and 8 B
+  halves are converted with `FP16ToFP32` (new in `FPU.scala`; exact, no
+  rounding), 128 `FP32Mul` instances form exact products, and 128 `FP32Add`
+  instances add them to the 128 live binary32 accumulators.  On the last step
+  the accumulators are written to the D lanes.  Latency: 16 cycles after the
+  `start` edge.
+* The FP16 chain exposed a rounding bug in the shared `FP32Add`: for
+  oppositely-signed operands the bits dropped while aligning the smaller
+  significand were fed to the sticky bit without borrowing one from the
+  guard-bit position, which could round a tie up by one ULP.  `FP32Add` now
+  borrows one in the subtract path; this fixed the MMA differential and is
+  also the correct IEEE-754 RNE behaviour for `FADD`/`FFMA`.
 
 `SIMTCore` integration (`hw/src/main/scala/aurora/SIMTCore.scala`):
 
@@ -217,16 +251,47 @@ D[r][j] = bits(acc)
   `sIdle → sFetch → sExec → {sMem, sMma} → sIdle`).
 * In `sExec`, class 6 checks the opcode, the four register windows and the
   uniform bits, then enters `sMma`.  It does not retire the PC in `sExec`.
-* In `sMma`, cycle 1 pulses `start`; cycle 2 sees `done`, writes
-  `rd..rd+3` for every lane in the execution mask, advances the PC by 8 and
-  returns to `sIdle`.  The warp stalls the whole core for those cycles; there
-  is no per-warp overlap.
+* In `sMma`, cycle 1 pulses `start`; the state machine waits for `done`
+  (1 cycle for INT8, 16 for FP16), writes `rd..rd+3` for every lane in the
+  execution mask, advances the PC by 8 and returns to `sIdle`.  The warp
+  stalls the whole core for those cycles; there is no per-warp overlap.
 * Faults: unsupported MMA opcode, out-of-range register window, uniform base
   register, or a warp with fewer than 32 lanes all raise
   `ILLEGAL_INSTRUCTION` (`faultCode = 1`) and deactivate the warp cleanly.
 
 The emulator executes one MMA in one scheduler step (it is a functional
 model), so `Result.instructions` counts it like any other instruction.
+
+### 7.1 128/64-bit shared-memory staging (`LDS.128`/`STS.128`)
+
+Cooperative-matrix staging needs 16-byte per-lane moves: an A fragment is
+four registers, a B fragment two.  `docs/01-isa.md` §6 defines `typ=7` as a
+16-byte access (four consecutive registers per lane) and `typ=6` as 8 bytes
+(an even register pair); `LDS.128`/`STS.128` are the `.128` forms of the
+ordinary shared-memory opcodes, and `LDS.64`/`STS.64` are opcodes 18/19.
+The reference emulator and the gem5 interpreter already implemented these
+widths; the RTL LSU previously raised `ILLEGAL_INSTRUCTION` for `typ` 6/7.
+
+The RTL now implements them in `SIMTCore`'s `sMem` state machine:
+
+* A wide access is split into naturally aligned 32-bit word transactions,
+  one per cycle, walking `memWord = 0..words-1` for the current lane.  The
+  shared-memory port therefore stays a single 32-bit Read/Write port; the L1D
+  path sees the same per-lane word requests as four ordinary loads/stores.
+* Loads write the four (or two) destination registers per lane when the last
+  word returns; stores read the source quad/pair into `memStoreW` at decode
+  time.  Writes to `R0` are discarded individually, matching the emulator.
+* Windows and alignment are checked at decode: `rd+3 ≤ 31` (128-bit load),
+  `rb+3 ≤ 31` (128-bit store), an even pair for 64-bit, and the address must
+  be 8/16-byte aligned.  Violations raise `ILLEGAL_INSTRUCTION` or
+  `MISALIGNED_ACCESS` (code 2), matching the emulator.
+* The lane coalescer only groups 4-byte, 4-byte-aligned, per-line accesses
+  (`docs/03-memory-model.md` §3.2); wide accesses fall back to the serialised
+  one-lane-per-request path.  There is no line-mode request for `typ` 6/7.
+* Wide accesses work for global (`LDG`/`STG`), shared (`LDS`/`STS`) and
+  constant (`LDC`) spaces; global wide accesses still translate one base
+  address per word through the MMU when `useMmu` is set (a 16-byte aligned
+  access cannot cross a 4 KiB page).
 
 ---
 
@@ -258,31 +323,51 @@ PYTHONPATH=sw python3 -m unittest tests.test_mma_model.TestRtlStandalone
 `aurora_asm.mma`, drives the binary, and compares bit-exactly.  If the binary
 is absent (or `AURORA_MMA_SIM` points elsewhere) those tests skip.
 
-Full-system RTL elaboration (checks that the unit integrates into the GPU):
+gem5 architecture gate (the mandatory ISA gate; see `docs/10-gem5.md`).  The
+`mma_f16` vector is
+[`thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s`](../thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s):
+
+```sh
+thirdparty/aurora-gem5/tests/run_arch_gate.sh
+# ... GATE PASS mma_f16 / GATE PASS all vectors
+```
+
+Full-system RTL elaboration and the RTL/emulator differential for both the
+FP16 GEMM and the wide shared-memory vector:
 
 ```sh
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"    # hw/build/rtl
+scripts/build_sim.sh                                       # build/obj_dir/aurora_sim
+python3 tests/run_mma_f16_sim.py
 ```
 
-Full-system Verilator execution of `gemm_mma.s` is possible with
-`scripts/build_sim.sh` and the normal `aurora_sim` harness, but is not part of
-the default suite (the RTL system harness still has unrelated completion/debug
-issues, see `docs/06-verification.md`).
+`tests/run_mma_f16_sim.py` assembles `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
+global→shared staging) and `tests/programs/smem_wide.s` (pure 128/64-bit
+shared staging with cross-lane rotation reads), runs the reference emulator
+and `aurora_sim` on the same flat image, and requires the 0x1000..0x25ff
+region to match word for word.  It is not part of the default unit-test
+suite because it needs the Verilator system build.
 
 ---
 
 ## 9. Limitations and non-goals
 
-* **No RTL FP16.**  `MMA.M16N8K16.F16` is decoded, `supported=0`, and
-  `SIMTCore` faults with `ILLEGAL_INSTRUCTION`.  A real FP16 datapath would
-  need 128 sequential binary32 accumulator chains (to match §6) or a
-  redesign of the documented rounding; that is left for a follow-up.
+* **No FP8/BF16/TF32/INT4 and no other tensor shapes beyond `M16N8K16`.**
+  BF16/TF32 would need input conversion and (for BF16) a wider accumulator
+  contract; FP8/INT4 need scaling and packing rules.  None are advertised.
+* **FP16 is sequential, not a tensor core.**  The 16-step chain is a
+  correctness-oriented model: 16 cycles per MMA, 128 parallel FP32 adders and
+  128 multipliers instantiated.  There is no pipelining, no multi-warp
+  overlap, no sparse tensor support and no clock/area or FLOPS claim.
 * **No `MMA.M16N8K8.TF32`, `MMA.SYNC`, `WMMA.LOAD`, `WMMA.STORE`.**  They
   decode to the reserved class-6 opcodes and fault.
 * **No packed INT8 destination.**  D is 4 × INT32 per lane.
 * **No sparse/packed operand compression, no shared-memory swizzle or
-  `ldmatrix`.**  Staging is explicit `LDS`/`LDG`.
+  `ldmatrix`, no async copy (`LDGSTS`).**  Staging is explicit `LDS`/`LDG`;
+  the 128/64-bit staging widths exist (§7.1) but are still one 32-bit word
+  per cycle on a single-ported shared array, so bank conflicts/swizzle are a
+  future memory-system item.
 * **Warp-wide only.**  A partial warp (< 32 lanes) faults; predication only
   gates the D writeback, the fragments are read from all 32 lanes.
 * **No multi-warp cooperation.**  `MMA.SYNC`/`WMMA.*` would provide the
@@ -307,14 +392,24 @@ issues, see `docs/06-verification.md`).
 | Emulator single-MMA fragments, INT8 + FP16, random | `TestEmulatorSingleMma` | pass |
 | Emulator faults: TF32 op, register window, partial warp, predication | `TestEmulatorSingleMma` | pass |
 | `gemm_mma.s` default image + 8 random + sign extremes vs Python | `TestGemmMmaKernel` | pass |
-| Standalone RTL `MMAUnit` directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
-| RTL op 1 reports unsupported | `TestRtlStandalone` | pass |
+| gem5 AISA interpreter vs the `mma_f16` golden vector (INT8+FP16 path, 128/64-bit staging) | `run_arch_gate.sh` | **GATE PASS all 9 vectors** |
+| Standalone RTL `MMAUnit` INT8 directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
+| Standalone RTL `MMAUnit` FP16 directed (identity) + 12 random vectors (random C) vs `reference_f16` | `TestRtlStandalone` | pass |
+| Standalone RTL FP16 subnormal-input + Inf propagation (exact conversion, no NaN sign comparison) | `TestRtlStandalone` | pass |
+| RTL system: `gemm_mma_f16.s` + `smem_wide.s` vs emulator, word-exact | `tests/run_mma_f16_sim.py` | pass |
+| Emulator 128-bit `LDS.128`/`STS.128` round-trip and wide misalignment/window faults | `TestEmulatorCore` | pass |
+| Emulator 64-bit shared load/store (`STS.64`/`LDS.64`) | `TestEmulatorCore` | pass |
+| `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `tests/run_mma_f16_sim.py`, `TestEmulatorCore` | pass |
 | C++ `RefBackend` execution of op 0/op 1 (random, nonzero accumulator) | `test_coopmat` | pass |
 | C++ encoder words for op 0/op 1 vs `isa.py` | `test_aisa` | pass |
 
 The kernel default image is the same A/B data as `matmul_i8.s`, so the MMA
 result can be cross-checked against the scalar kernel's documented values:
 `C[0][0] = -43`, `C[0][1] = 91`, `C[15][15] = -16`, `sum(C) = 452`.
+
+The FP16 gate/vector data is documented in `gemm_mma_f16.s`: with
+`A[r][k] = ((16r+k) mod 7 - 3)/2` and `B[k][j] = ((5k+3j) mod 9 - 4)/4`,
+`C[0][0] = -0.75`, `C[0][1] = -0.375`, `C[15][15] = -3.5`, `sum(C) = 5.125`.
 
 ---
 
@@ -329,11 +424,18 @@ fragment registers documented in §3 and issues:
 | Cooperative matrix use | Advertised combination | AISA instruction |
 |---|---|---|
 | A 16×16×16, B 16×16×16, C/Result 16×16×16 | A/B `SINT8`, C/Result `SINT32` | two `MMA.M16N8K16` (N=8 sub-tiles) |
-| A 16×16×16, B 16×16×16, C/Result 16×16×16 | A/B `FLOAT16`, C/Result `FLOAT32` | two `MMA.M16N8K16.F16` (functional emulation; RTL faults) |
+| A 16×16×16, B 16×16×16, C/Result 16×16×16 | A/B `FLOAT16`, C/Result `FLOAT32` | two `MMA.M16N8K16.F16` |
 
 Only Subgroup scope with a 32-invocation workgroup is supported, matching the
-warp-wide instruction.  The INT8 mapping executes the same datapath as the RTL
-`MMAUnit`; the FP16 mapping runs on the reference emulator only.  The
-cooperative matrix front end is in
+warp-wide instruction.  Both mappings now lower to instructions the RTL and
+gem5 implement, and the 128/64-bit staging widths they need exist (§7.1).
+The Vulkan runtime still executes the lowering on the reference backend: the
+`SimBackend` (RTL) cooperative-matrix path, including the shared-tile staging
+sequence for a 16×16×16 tile, is the remaining integration item in
+`docs/13-real-gpu-roadmap.md` G5 (stretch).  The cooperative matrix front end is in
 `sw/vulkan/src/compiler/spirv2aisa.cpp` (`lower_coop_muladd`) and the executor
 is `step_mma` in `sw/vulkan/src/backend/ref_backend.cpp`.
+
+Remaining tensor gaps: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` /
+shared-memory swizzle, async copies, multi-warp `MMA.SYNC`, and the RTL
+`SimBackend` cooperative-matrix pipeline.

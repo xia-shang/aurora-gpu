@@ -55,8 +55,8 @@ names the shortcut, the production technique, and the tradeoff.
 | Execution model | One 32-lane warp per instruction, warp-uniform control flow only; `BRA.P` on divergence is a fault | Warp/SIMT execution with explicit divergence and reconvergence (`BSSY`/`BSYNC`/`PBREAK`, mask stack), plus subgroup/warp ops | Without divergence, any real shader with a data-dependent `if` or `while` is rejected. A mask stack is cheaper than per-thread PCs but constrains unstructured control flow |
 | Uniform datapath | 16 uniform registers, `*_uni` operand bit; mostly a scalar side-channel | Separate uniform/scalar datapath (AMD SALU, NVIDIA uniform registers) with its own issue and register file, so address/loop/descriptor arithmetic does not consume vector RF bandwidth | A uniform side-channel that shares vector issue slots gives back much of the benefit; a real scalar unit is extra area and another scheduler client |
 | Predication | 8 predicates/lane, per-instruction predicate enable/invert | Same idea, but with predicate definition/use tracking and predicate register allocation by the compiler | 8 predicates is adequate for shaders; the missing piece is compiler support and divergence correctness, not more predicate bits |
-| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 in the LLM host path and FP16 MMA only in the assembler/emulator; BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
-| Integer/tensor | INT8 `MMA.M16N8K16` in RTL (gated out of bring-up configs); FP16 MMA emulator-only; no packed INT8 destination; no FP8/INT4/TF32 | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
+| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 MMA now in RTL and gem5 (FP32 accumulate); BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
+| Integer/tensor | INT8 and FP16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16 is a 16-step binary32 chain) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
 | Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only and no I-fetch translation blocks large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
 | Memory model | `MEMBAR` is a no-op; atomics 32-bit and best-effort across the SoC bridge; no acquire/release semantics | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A no-op fence is a correctness bug in any multi-warp program. A real model needs protocol support in L1/L2 and a litmus suite; it cannot be bolted on by the compiler alone |
 | ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for ELF/ABI, debug and tooling; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
@@ -71,7 +71,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Branch/reconvergence | Warp-uniform only; divergence faults; `BSSY`/`BSYNC` reserved | SIMT reconvergence stack with explicit tokens, or Volta-style independent thread scheduling with per-thread PCs; at minimum a correct mask stack and forward-progress rule | The stack is cheap but needs structured CFG and can deadlock on divergent spin-wait; per-thread PCs cost area but solve unstructured progress. Start with the stack, test the pathological cases |
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | 16 KiB direct-mapped, 64 B lines, write-through, no write-allocate, no MSHR, 512-bit transfer | 32–64 KiB per SM, 128 B lines with 32 B sectors, set-associative, MSHRs, write-through or write-back per policy, tag/data banking, hit-under-miss | Direct-mapped, one-outstanding, 64 B-line L1 turns strided/atomics traffic into a serial queue. Sectors reduce over-fetch; MSHRs add replay/merge complexity |
-| Shared memory | 32 KiB single-ported 32-bit array, simple barrier | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
+| Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
 | L2 | Module exists but `AuroraTop` bypasses it; two 512-bit ports | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | A bypassed L2 means every CU miss is a long-latency system access. Slicing/coherence/ECC are a large verification surface |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
@@ -112,9 +112,9 @@ names the shortcut, the production technique, and the tradeoff.
 
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
-| Matrix | INT8 `MMA.M16N8K16`, gated out of bring-up configs; FP16 emulator-only | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
+| Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the Verilator system config includes the unit | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; no async copy | `cp.async`/TMA-class bulk copies with `mbarrier`, multi-stage shared-memory pipeline, prefetch, async group commit/wait | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
-| Cooperative matrix | Not advertised; no load/store/mul-add lowering | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
+| Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
 | Compiler | Hand-written SPIR-V→AISA emitter for a subset | LLVM + SPIRV-LLVM-Translator with an AISA backend; divergence/reconvergence, uniform analysis, register allocation, scheduling, subgroup/cooperative-matrix lowering; hand-written compiler kept as fallback | A hand-written emitter cannot scale to real shaders. An LLVM backend is a multi-quarter investment but is the only path to a credible compiler |
 | LLM kernels | Hand-written GEMV/GEMM, INT8/FP16 storage+math, INT8 dot | Cooperative-matrix GEMM/GEMV/attention, quantization (INT8/FP8) with defined scales, async pipeline, tiling chosen by the compiler | Hand-tuned demos do not generalise. Standard Vulkan extensions only; no invented capability bits |
 
@@ -581,7 +581,7 @@ register/shared operands, `ldmatrix`, TMA-class async copy + `mbarrier`,
 multi-stage pipelines; lower `VK_KHR_cooperative_matrix` and the standard
 LLM extension set; build GEMM/GEMV/attention kernels with quantization.
 Remove the "INT8 MMA gated out of the bring-up configs" caveat for the
-target config.
+target config (done for the Verilator system config in the FP16 MMA step).
 
 **Chosen techniques.** Warp MMA; async copy/TMA; cooperative matrix →
 MMA; standard Vulkan extensions only; defined quantization scales/rounding.
@@ -596,6 +596,29 @@ performance report exists, or no performance claim is made.
 Vulkan CTS subset.
 
 **Dependencies.** G1, G2, G3, G4. **Old-plan mapping:** P1 (LLM/matrix).
+
+**Status (partial, FP16 + wide staging landed).** The FP16 half of the
+matrix path is now real on both models:
+
+* `MMA.M16N8K16.F16` executes in the native gem5 AISA interpreter
+  (binary32 round per k step) and in the RTL `MMAUnit` (16-cycle sequential
+  FP32 chain with exact FP16→FP32 conversion); `SIMTCore` accepts both
+  class-6 ops.  The gem5-first gate vector
+  `thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s` passes in
+  `run_arch_gate.sh` alongside the existing vectors.
+* The cooperative-matrix staging widths are implemented: `typ=6/7`
+  64/128-bit global/shared/constant accesses (four or two registers per
+  lane) are split into aligned 32-bit LSU transactions with the documented
+  alignment/window faults; wide accesses fall back to the serialised lane
+  path, so the coalescer is unchanged.
+* `tests/run_mma_f16_sim.py` checks the FP16 GEMM and the cross-lane
+  128/64-bit shared-memory vector against the reference emulator on the
+  Verilator RTL model, word-exact.
+
+Still open for G5: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` and
+shared-memory swizzle/banking, async copies + `mbarrier`, multi-warp
+`MMA.SYNC`, the RTL `SimBackend` cooperative-matrix pipeline, and any
+performance claim (the FP16 unit is a correctness model, not a tensor core).
 
 ### G6 — Graphics v2 on the RTL path (new)
 
