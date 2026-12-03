@@ -3,7 +3,8 @@
 Status: **specification draft + verified reference slices.** This document is
 the normative proposal for AISA v2.0 (roadmap G1). The 64-bit compatibility
 slice, the numeric-format slice, the divergence reference slice, the
-scoped-memory slice and the v2-L 128-bit vector/64-register slice in
+scoped-memory slice, the v2-L 128-bit vector/64-register slice and the
+subgroup/warp + capability slice in
 [§9](#9-reference-slices-implemented-and-verified) are implemented and
 gate-verified today; the rest is marked **spec-only** and is not implemented
 in the assembler, emulator, gem5 interpreter or RTL. The 128-bit word layout
@@ -17,8 +18,10 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 | Area | v2.0 decision | Status |
 |---|---|---|
 | Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L layout frozen; reference slice verified |
-| Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | 64 GPRs + `V0..V15` alias verified; uniform regs spec-only |
+| Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | 64 GPRs + `V0..V15` alias verified; `UR0..UR15` implemented, `UR16..UR63` spec-only |
 | Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
+| Warp ops | `VOTE`/`SHFL` kept; v2 `BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*` over the active mask | verified reference slice; 32-lane only |
+| Capability | `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, `e_flags`/`.note.aurora.isa` | verified in toolchain + models; no loader consumes it |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
 | Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; weak model spec-only |
 | Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
@@ -174,12 +177,23 @@ Special registers (v1 ids 0–25 in `docs/01-isa.md` §2.4) are kept. v2 adds:
 
 | ID | Name | Meaning | Status |
 |---|---|---|---|
-| 26 | `%isa_version` | `0x0002_0000` for v2.0 (major[15:8], minor[7:0]) | proposed |
-| 27 | `%isa_features` | bitmask: 0 = v2-C numerics, 1 = v2-C addressing, 2 = v2-L, 3 = divergence, 4 = scoped memory model, 5 = FP8, 6 = TF32, 7 = INT4 | proposed |
-| 28 | `%warps_per_cta` | resident warp count for the dispatch | proposed |
+| 26 | `%isa_version` | `0x0002_0000` for v2.0 (major[15:8], minor[7:0]) | implemented (G1.1) |
+| 27 | `%isa_features` | bitmask: 0 = v2-C numerics, 1 = v2-C addressing, 2 = v2-L, 3 = divergence, 4 = scoped memory model, 5 = FP8, 6 = TF32, 7 = INT4, 8 = subgroup/warp ops | implemented (G1.1) |
+| 28 | `%warps_per_cta` | resident warp count for the dispatch | implemented (G1.1) |
 
 A driver or kernel uses `S2R` on 26/27 to select code paths; a v1 machine
 returns 0 (or faults) and a v2 machine returns the constants above.
+
+The v2.0 feature bitmask is a contract, not a probe hint.  This reference
+machine implements every listed slice and returns `0x0000_01ff`
+([Appendix F](#appendix-f--v2-subgroupwarp-ops-and-capability-descriptor));
+the constants live in `aurora_asm.isa.ISA_VERSION` / `ISA_FEATURES` and are
+mirrored by `kIsaVersion` / `kIsaFeatures` in the gem5 interpreter.  A v1
+image assembled with `--isa v1` is described as version `0x0001_0000` with a
+zero feature mask; the `S2R` words themselves are ordinary v1 encodings, so a
+capability probe can be shipped in a v1 binary.  See §8.3 item 4 and
+[`capability.py`](../sw/aurora_asm/capability.py) for the emitted
+`.note.aurora.isa` descriptor.
 
 ### 3.5 Register ABI (initial, to be frozen by G2)
 
@@ -294,16 +308,37 @@ the list is bounded by the 32 lanes of a warp.
 
 Warp-wide ops (`VOTE.*`, `SHFL.*`, `MATCH.ANY`, `BALLOT.SYNC`, `REDUX`) operate
 on the **active mask of the issuing instruction**, not on the whole warp. They
-are not predicated. `SHFL` reads inactive lanes as their own value (v1 rule,
-kept). v2 adds:
+are not predicated (an `@P` prefix is a static assembler error and a raw word
+with `PE=1` is an `ILLEGAL_INSTRUCTION` fault). `SHFL` reads inactive lanes as
+their own value (v1 rule, kept). v2 adds:
 
 | Op | Semantics |
 |---|---|
 | `MATCH.ANY` | ballot of lanes whose value equals the issuing lane's value, within the active mask |
-| `REDUX.ADD/MIN/MAX/AND/OR` | warp reduction of a 32-bit value over the active mask into a uniform value; `REDUX` writes `URd` |
+| `REDUX.ADD/MIN/MAX/AND/OR/XOR` | warp reduction of a 32-bit value over the active mask into a uniform value; `REDUX` writes `URd`. `ADD` wraps modulo 2^32, `MIN`/`MAX` are signed 32-bit, the rest are bitwise |
 | `BALLOT.SYNC` | like `VOTE.BALLOT` but requires convergent execution; faults otherwise |
 
 Subgroup width is not a v2.0 concept: all warp ops are 32-lane with masks.
+
+**Encoding (implemented reference slice).** The three v2 ops reuse reserved
+AISA v1 class-4 MISC opcodes, so no v1 word changes meaning and a v1 machine
+faults on them as reserved:
+
+| Class | Op | Mnemonic | Operands | Encoding |
+|---|---|---|---|---|
+| 4 | 18 | `BALLOT.SYNC` | `Rd, Psrc` | `rd` = destination GPR, `pred` = source predicate; `imm18`/`typ`/`sat`/`abs`/`neg`/`rd_uni` reserved, zero |
+| 4 | 19 | `MATCH.ANY` | `Rd, Ra` | `rd` = destination GPR, `ra` = source GPR or `URa`; reserved fields zero |
+| 4 | 22 | `REDUX.<sel>` | `URd, Ra` | `rd_uni=1`, `rd` = uniform destination, `ra` = source GPR or `URa`, `imm18[2:0]` = selector (0 `ADD`, 1 `MIN`, 2 `MAX`, 3 `AND`, 4 `OR`, 5 `XOR`), `imm18[17:3]` reserved |
+
+`BALLOT.SYNC` is the only warp op with a convergence requirement: it faults
+with `ILLEGAL_INSTRUCTION` (code 1) when any open mask-stack region is split
+(a pending fall-through path or lanes parked at a boundary).  `MATCH.ANY` and
+`REDUX` are legal on a diverged warp and see exactly the current active mask;
+`REDUX` never writes a per-lane register.  The defined v1 shuffle forms
+(`SHFL.IDX/UP/DOWN/XOR`, MISC op 6..9) remain the shuffle/broadcast mechanism
+— `SHFL.IDX Rd, Ra, 0` is the broadcast form and `SHFL.XOR` the butterfly.
+The vector `isa_v2_subgroup` covers every selector, both masks and a divergent
+`MATCH.ANY`/`REDUX` pair.
 
 ## 5. Addressing and memory model
 
@@ -883,17 +918,33 @@ An immediate-form v2-L `MOV.S32 Rd, imm32` accepts a signed value or a raw
    Python library's `assemble()` keeps `isa="auto"` as its default (the
    historical permissive behaviour); pass `isa="v1"`/`"v2"` to select a target
    explicitly. The emulator accepts both (it is the dual-decoded machine).
-4. **Capability detection.** `S2R %isa_version` / `%isa_features` (§3.4),
-   proposal only.
-5. **ELF.** Proposal: `e_flags` bit 0 marks an AISA v2 image; the kernel
-   descriptor `num_gprs` grows to 64 and a new `flags` word selects v2. The
-   current 40-byte descriptor is unchanged for v1 images.
+4. **Capability detection (implemented in the reference models).**
+   `S2R %isa_version` returns `0x0002_0000` and `%isa_features` returns the
+   bitmask of §3.4; `S2R %warps_per_cta` returns the dispatch's warp count.
+   The constants are exposed by `aurora_asm.isa.ISA_VERSION` /
+   `ISA_FEATURES` and by the capability descriptor below.
+5. **ELF / metadata (implemented in the toolchain, not consumed by a loader
+   yet).** `e_flags` bit 0 marks an AISA v2 image.  The assembler emits two
+   artifacts:
+
+   * `--elf-note FILE` writes the `.note.aurora.isa` ELF note: name
+     `Aurora\0`, type 1, and a 16-byte descriptor
+     `{u32 isa_version, u32 isa_features, u32 e_flags, u32 reserved=0}`;
+   * `--capability FILE` writes the documented `aurora-isa` JSON metadata
+     (`format`, `isa`, `isa_version`, `isa_features`, `e_flags`,
+     `feature_names`, `kernel`, `entry`).
+
+   The same fields also appear in the `--json` listing, and
+   `aurora_asm.capability.build_note()` / `parse_note()` round-trip them.
+   The kernel descriptor `num_gprs` still grows to 64 and a future `flags`
+   word selects v2; the 40-byte descriptor is unchanged for v1 images.  No
+   ELF loader, driver or hardware reads the note today (see §9.4).
 6. **Deprecations.** None in v2.0. The v1 generic `LD`/`ST` remain
    global-only; v2 code uses `LDG`/`STG` with scopes.
 
 ## 9. Reference slices (implemented and verified)
 
-Five G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
+Six G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
 in the gem5 interpreter
 (`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in the golden
 vector corpus: the **64-bit compatibility slice** (the original five class-7
@@ -904,7 +955,10 @@ conversion/packing; §9.1), the **divergence reference slice** (class-3
 (class-7 scoped loads/stores/atomics plus `MEMBAR`/`FENCE`, and the litmus
 corpus; §9.6), and the **v2-L 128-bit slice** (the frozen word layout,
 `V0..V15` aliasing, `R32..R63` addressing, vector ALU/bitwise ops and 128-bit
-loads/stores; §9.7). No RTL was changed.
+loads/stores; §9.7).  The **subgroup/warp and capability slice** (§9.8) adds
+`BALLOT.SYNC`, `MATCH.ANY`, the six `REDUX` selectors, `S2R
+%isa_version`/`%isa_features`/`%warps_per_cta` and the `.note.aurora.isa` /
+`aurora-isa` descriptor.  No RTL was changed.
 
 ### 9.1 Instructions
 
@@ -960,6 +1014,8 @@ encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
 | `isa_v2_scoped_mem` | `thirdparty/aurora-gem5/tests/programs/isa_v2_scoped_mem.s` | scoped 32/64-bit `LDG`/`STG` round-trips, 32/64-bit global `ATOM`/`RED` and shared `ATOMS` old/new values including a 64-bit CAS, and every `MEMBAR`/`FENCE` order/scope form |
 | `isa_v2_vecreg` | `thirdparty/aurora-gem5/tests/programs/isa_v2_vecreg.s` | all 32 lanes: `VADD/VSUB.S32x4`, `VAND/VOR/VXOR.128`, `VMOV.128`, `VLD.128[.ACQ.GPU]`/`VST.128[.REL.GPU]` with a signed imm32 offset, the `V0`/`V8`/`V9`/`V11`/`V15` aliases (R0..R3, R32..R35, R36..R39, R44..R47, R60..R63) and `R0` staying zero through a vector write |
 | `isa_v2_r64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_r64.s` | scalar `IADD/ISUB/IMUL/MOV.S32` entirely in `R32..R63` (with imm32 negative/raw patterns and 32-bit wrap), `V10/V12/V15` reads, `V0` proving `R0` is hardwired, and a 128-bit reload into a fresh high register group |
+| `isa_v2_subgroup` | `thirdparty/aurora-gem5/tests/programs/isa_v2_subgroup.s` | `BALLOT.SYNC` under a lane predicate, `MATCH.ANY` grouping, all six `REDUX` selectors read back from `URd`, `SHFL.IDX` broadcast, `SHFL.XOR` butterfly, and `MATCH.ANY`/`REDUX` on a divergent even/odd path (path masks, not the full warp) |
+| `isa_v2_capability` | `thirdparty/aurora-gem5/tests/programs/isa_v2_capability.s` | `S2R %isa_version` = `0x0002_0000`, `%isa_features` = `0x0000_01ff`, `%warps_per_cta` = 1; the same constants are emitted by the toolchain descriptor |
 | `litmus_mp`, `litmus_sb`, `litmus_lb`, `litmus_iriw`, `litmus_wrc`, `litmus_rwc` | `tests/litmus/programs/` (generated from `tests/litmus/corpus.py`) | four-warp litmus corpus at `GPU` scope with `STG.REL`/`LDG.ACQ` on the causally ordered accesses; the expected window is the emulator's SC outcome, checked by the runner to be in the permitted set |
 | `litmus_mp_relaxed`, `litmus_mp_fence` | `tests/litmus/programs/` | the same MP program with explicit `RELAXED` scoped accesses and with plain accesses plus `MEMBAR.ACQ_REL.GPU`, exercising the scoped-op and fence encodings on gem5 |
 
@@ -973,7 +1029,13 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 324 tests, OK (skipped=5)
+# -> Ran 346 tests, OK (skipped=5)
+#    (the isolated build worktree needed the pinned picorv32 submodule
+#     checked out for the two test_gpu_mcu checks; no source test changed)
+#    The slice's own modules:
+PYTHONPATH=sw python3 -m unittest tests.test_aisa_v2 tests.test_asm_sim \
+    tests.test_arch_gate
+# -> Ran 177 tests, OK
 
 # litmus corpus: 54 (test x style x scope) variants
 tests/litmus/run_litmus.sh --check-programs
@@ -982,11 +1044,10 @@ tests/litmus/run_litmus.sh --check-programs
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all 25 golden vectors
+# -> PASS: AISA interpreter matched all 27 golden vectors
 
 # rebuild the shared gem5 binary with the Aurora EXTRAS overlay (the rootless
-# toolchain PATH/LD_LIBRARY_PATH selects the uv Python; this run was a full
-# rebuild because the EXTRAS path changed, not just the interpreter)
+# toolchain PATH/LD_LIBRARY_PATH selects the uv Python)
 REPO=$(pwd)
 (cd thirdparty/gem5 && \
   PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/venv/bin:\
@@ -997,14 +1058,22 @@ cpython-3.13.18-linux-x86_64-gnu/lib:$LD_LIBRARY_PATH \
   scons build/RISCV/gem5.opt -j"$(nproc)" \
     EXTRAS="$REPO/thirdparty/aurora-gem5/src")
 # -> SCONS_EXIT=0
+# In this isolated worktree the pinned thirdparty/gem5 submodule is not
+# initialised, so the pre-existing rootless checkout at
+# .worktrees/gem5/.tools/gem5 was refreshed with the same aurora_isa.{cc,hh}
+# (the sync_into_gem5.sh layout) and rebuilt with the identical scons
+# command.  The interpreter change forced a full rebuild there
+# (SCONS_EXIT=0, then one incremental relink after the final edit).
 
-# mandatory gate: native gem5 L0, all 25 vectors, strict
+# mandatory gate: native gem5 L0, all 27 vectors, strict
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
 LD_LIBRARY_PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x19 vectors (9 v1 + 8 v2-slice vectors, including
-#    isa_v2_vecreg and isa_v2_r64, + 8 litmus vectors)
+# -> GATE PASS all 0x1b vectors (9 v1 + 10 v2-slice vectors, including
+#    isa_v2_vecreg, isa_v2_r64, isa_v2_subgroup and isa_v2_capability,
+#    + 8 litmus vectors)
+#    gate log: build/gem5/gate-run/run.log
 ```
 
 The gem5 gate compares the memory result window, not GPRs; the emulator unit
@@ -1029,15 +1098,21 @@ part of this evidence.
   `absneg`, `VADD.F32x4` and the wider vector types (`.F16x8`, `.S8x16`,
   `.S4x32`) are spec-only. The vector unit has no separate register file and
   no 128-bit atomic; a 16-byte access is not single-copy atomic.
-- The FP8/TF32/INT4 MMA shapes (§6.6) and the uniform datapath have no
-  implementation. The numeric slice verifies operand conversion and packing
-  only, not tensor-core execution.
+- The FP8/TF32/INT4 MMA shapes (§6.6) and the uniform arithmetic datapath
+  (`UADD`, ...) have no implementation. The numeric slice verifies operand
+  conversion and packing only, not tensor-core execution; `REDUX` writes the
+  existing uniform register file (observed with `MOV Rd, URd`) but does not
+  add a general scalar ALU.
 - No RTL implements divergence/reconvergence (roadmap G3.3); the RTL
   `BSSY`/`BSYNC` cases are still no-ops. No RTL, synthesis or performance
   claim follows from these slices.
-- ABI/ELF, debug conventions and capability detection (`S2R %isa_version` /
-  `%isa_features`) are proposals; no ELF flag or driver path selects v2.
-- Subgroup/warp ops and per-thread PCs remain spec-only (D4).
+- The capability/ABI **proposal** is implemented by the toolchain and the
+  reference models (§3.4, §8.3 item 5, §9.8), but no ELF loader, driver or
+  hardware path consumes `e_flags` or `.note.aurora.isa` yet; a v2 image is
+  selected only by the source target/CLI.  Debug conventions remain
+  spec-only.
+- Subgroup/warp ops are implemented for 32-lane warps (§9.8).  **Per-thread
+  PCs remain spec-only (D4).**  Subgroup width is not configurable in v2.0.
 
 ### 9.5 Divergence reference slice (G1.2)
 
@@ -1194,8 +1269,48 @@ was changed or is claimed.
 
 **Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/UNIFORM/SYSTEM
 classes, `round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
-128-bit atomics and a separate vector file are spec-only.  ABI/ELF flags,
-subgroup ops and per-thread PCs remain open G1/G2 items.
+128-bit atomics and a separate vector file are spec-only.  ELF integration,
+per-thread PCs and the remaining misnamed classes remain open G1/G2 items.
+
+### 9.8 Subgroup/warp ops and capability descriptor (G1.2, G1.5)
+
+The §4.5 warp ops and the §3.4 capability registers are implemented in the
+same three places as the other slices: `isa.py` (encoding metadata and the
+feature constants), `assembler.py` (mnemonics, `--isa v1|v2` enforcement,
+capability outputs) and `emu.py`/`aurora_isa.cc` (semantics and faults).  The
+ops reuse reserved AISA v1 class-4 MISC opcodes, so the v1 word layout is
+unchanged and a v1 machine faults on them as reserved.
+
+| Op | Enc | Semantics | Faults |
+|---|---|---|---|
+| `BALLOT.SYNC Rd, Psrc` | MISC 18, `rd`, `pred` | active-mask ballot of `Psrc`; writes every active lane | `PE=1`, `rd_uni`, `imm18≠0`, any reserved field, or a split mask stack (`ILLEGAL_INSTRUCTION`) |
+| `MATCH.ANY Rd, Ra` | MISC 19, `rd`, `ra` | per active lane, ballot of active lanes whose `Ra` equals that lane's value | `PE=1`, `rd_uni`, `imm18≠0`, reserved field |
+| `REDUX.<sel> URd, Ra` | MISC 22, `rd_uni=1`, `ra`, `imm18[2:0]` | reduce `Ra` over the active mask into `URd`: `ADD` (mod 2^32), signed `MIN`/`MAX`, `AND`/`OR`/`XOR` | `PE=1`, `rd_uni=0`, `imm18[17:3]≠0`, selector > 5, reserved field |
+
+`BALLOT.SYNC`'s convergence test is dynamic: any open mask region with a
+pending continuation or parked lanes is a split warp.  Exited lanes simply do
+not participate.  `MATCH.ANY` and `REDUX` are the cross-lane communication
+primitives allowed by the forward-progress rule (§4.4); they work under a
+divergent mask.  The shuffle/broadcast form is the existing v1 `SHFL` family:
+`SHFL.IDX Rd, Ra, 0` broadcasts lane 0 and `SHFL.XOR` is the butterfly; a new
+v2 encoding is not needed.
+
+**Capability/ABI.** `S2R %isa_version` / `%isa_features` /
+`%warps_per_cta` are implemented in both models.  The toolchain emits the
+same descriptor as the `.note.aurora.isa` ELF note (`--elf-note`) and as
+`aurora-isa` JSON (`--capability`), and the `--json` listing carries the
+same fields.  `capability.py` builds/parses the note and validates its size,
+name, type and reserved word.
+
+**Evidence.** `tests/test_aisa_v2.py` (`TestSubgroupEncoding`,
+`TestSubgroupSemantics`, `TestSubgroupFaults`, `TestCapabilityABI`) covers
+field placement, `--isa v1` rejection, the active/path masks, all six
+selectors, signed `MIN`/`MAX`, the divergence fault, raw-word reserved-field
+faults, the `S2R` constants, note round-trip/rejection and the CLI outputs.
+The golden vectors `isa_v2_subgroup` and `isa_v2_capability` are in §9.2;
+the emulator generates their expected windows, the standalone C++ interpreter
+matches all 27 vectors, and the native gem5 L0 gate runs them with
+`--strict` (§9.3).  No RTL was changed or is claimed.
 
 ## 10. Non-goals and explicitly deferred items
 
@@ -1223,7 +1338,7 @@ subgroup ops and per-thread PCs remain open G1/G2 items.
 | 7 | Graphics tiling | From G6 measurements | G6 |
 | 8 | Register count | 64 vs 32+vector-file vs 128 | G3 area study |
 | 9 | FP8 scaling | Software pre-scale (v2.0) vs MMA scale operands | G5 |
-| 10 | v2 mode flag | **Resolved for the toolchain:** `--isa v1|v2` (CLI default `v1`) plus the `.isa v2` directive are implemented; ELF `e_flags` and capability detection remain open | G1.1 (toolchain done), G2 (ELF) |
+| 10 | v2 mode flag | **Resolved for the toolchain:** `--isa v1|v2` (CLI default `v1`), the `.isa v2` directive, `e_flags` bit 0, the `.note.aurora.isa` note, the `aurora-isa` JSON file and `S2R %isa_version`/`%isa_features` are implemented; a real ELF loader/driver path remains open | G1.1 (toolchain + models done), G2 (ELF/loader integration) |
 
 ## Appendix A — v2-C opcode map (class 7)
 
@@ -1257,6 +1372,10 @@ op    mnemonic      operands           notes
 All other fields follow `docs/01-isa.md` §3. For op 0..15 `typ`/`sat`/
 `abs/neg`/`rd_uni` are zero; for op 16..20 they carry the width and
 scope/order as specified in §7.3.
+
+The v2 subgroup/warp ops do **not** use the class-7 escape: they reuse
+reserved AISA v1 class-4 MISC opcodes 18, 19 and 22 (Appendix F), which keeps
+the 64-bit v2-C class-7 namespace at op 0..20 and leaves 21..62 reserved.
 
 ## Appendix B — conversion reference vectors
 
@@ -1336,3 +1455,43 @@ models. `Vn` is encoded as the base GPR index `4n`; `rd`/`ra`/`rb`/`rc` are
 8-bit fields; the memory base is an even 64-bit pair and `simm32` is
 sign-extended. `round`, `cacheop`, `aux` and `absneg` must be zero. A v2-L
 instruction is 16-byte aligned and its two halves are `lo` then `hi`.
+
+## Appendix F — v2 subgroup/warp ops and capability descriptor
+
+Class-4 MISC additions (all reserved in AISA v1, so a v1 machine faults):
+
+```
+op  mnemonic       operands       fields
+18  BALLOT.SYNC    Rd, Psrc       rd = GPR, pred = source predicate
+19  MATCH.ANY      Rd, Ra         rd = GPR, ra = GPR/URa
+22  REDUX.<sel>    URd, Ra        rd_uni = 1, rd = URd, ra = GPR/URa,
+                                 imm18[2:0] = 0 ADD / 1 MIN / 2 MAX /
+                                              3 AND / 4 OR / 5 XOR
+```
+
+Reduction selectors: `ADD` wraps modulo 2^32; `MIN`/`MAX` compare as signed
+32-bit; `AND`/`OR`/`XOR` are bitwise.  Active mask = `warp.mask`; the ops are
+not predicable.  `BALLOT.SYNC` additionally requires a convergent warp.
+
+Special registers:
+
+```
+id  name              value (reference v2 machine)
+26  %isa_version      0x0002_0000
+27  %isa_features     0x0000_01ff
+28  %warps_per_cta    ceil(block.x*block.y*block.z / 32)
+```
+
+Feature bits: 0 `v2-C numerics`, 1 `v2-C addressing`, 2 `v2-L`, 3 `divergence`,
+4 `scoped memory`, 5 `FP8`, 6 `TF32`, 7 `INT4`, 8 `subgroup/warp ops`.
+
+Capability artifacts:
+
+```
+ELF note .note.aurora.isa:  name "Aurora\0", type 1,
+                            desc = {u32 version, u32 features, u32 e_flags,
+                                    u32 reserved=0}
+ELF e_flags bit 0:          image contains AISA v2 instructions
+aurora-isa JSON:            --capability FILE (format/isa/isa_version/
+                            isa_features/e_flags/feature_names/kernel/entry)
+```

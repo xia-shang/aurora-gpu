@@ -23,9 +23,11 @@ interpreter; no RTL implements them. The G1.1 v2-L 128-bit word layout is
 frozen and its reference slice (64 GPRs `R0..R63`, the `V0..V15` alias of
 `R4n..R4n+3`, `IADD/ISUB/IMUL/MOV.S32`, `VLD/VST.128` and the 128-bit
 vector ALU/bitwise ops) is implemented in the assembler, emulator and gem5
-interpreter, as is the scoped memory operation slice. The remaining v2-L
-classes, the weak memory model, ABI/ELF and per-thread PCs are spec-only and
-this document does not describe them; see
+interpreter, as is the scoped memory operation slice and the v2 subgroup/warp
+reference slice (`BALLOT.SYNC`/`MATCH.ANY`/`REDUX` plus `S2R
+%isa_version`/`%isa_features`). The remaining v2-L
+classes, the weak memory model, loader integration for ABI/ELF and
+per-thread PCs are spec-only and this document does not describe them; see
 [`16-aisa-v2.md`](16-aisa-v2.md) §7.4 and §9.7.
 
 ## 1. Execution model
@@ -80,6 +82,9 @@ A 64-bit uniform value uses an aligned pair.
 | 23 | `EXITCODE` | value returned by `EXIT` |
 | 24 | `LANEMASK` | active mask of this warp |
 | 25 | `VMCNT` | retired instruction counter |
+| 26 | `ISA_VERSION` | v2 only: `0x0002_0000` (`16-aisa-v2.md` §3.4) |
+| 27 | `ISA_FEATURES` | v2 only: implemented-feature bitmask |
+| 28 | `WARPS_PER_CTA` | v2 only: resident warp count for the dispatch |
 
 ## 3. Instruction encoding
 
@@ -337,13 +342,18 @@ are not part of the v1 RTL contract.
 | 15 | `S2R.64` | 64-bit special register into register pair |
 | 16 | `BREAK` | breakpoint |
 | 17 | `FLO` | find leading one |
-| 18 | `BALLOT.SYNC` | reserved |
-| 19 | `MATCH.ANY` | reserved |
+| 18 | `BALLOT.SYNC` | reserved in v1; v2: convergent active-mask ballot of a predicate (see `16-aisa-v2.md` §4.5) |
+| 19 | `MATCH.ANY` | reserved in v1; v2: per-lane ballot of active lanes with the same value |
 | 20 | `SWITCH` | reserved |
 | 21 | `I2IP` | reserved |
+| 22 | `REDUX.ADD/MIN/MAX/AND/OR/XOR` | reserved in v1; v2: warp reduction into a uniform register (`16-aisa-v2.md` §4.5) |
 
 `S2R`/`S2UR` use `imm18` for the special-register id. `SHFL` is warp-wide and
 ignores the lane predicate; inactive source lanes return their own value.
+
+The v2-only opcodes 18/19/22 are reserved words in AISA v1: a v1 decoder
+faults on them and the assembler's `--isa v1` target refuses to emit them.
+A v2 machine implements the warp semantics in `16-aisa-v2.md` §4.5 / §9.8.
 
 ## 9. Texture class (5)
 

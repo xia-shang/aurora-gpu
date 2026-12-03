@@ -566,13 +566,18 @@ include the **v2-L 128-bit reference slice**: the frozen 16-byte word layout,
 the full 64-GPR file, the `V0..V15 = R4n..R4n+3` alias (no separate vector
 file), `R32..R63` addressing, `IADD/ISUB/IMUL/MOV.S32`, `VLD/VST.128` with
 scoped order/scope and the 128-bit vector ALU/bitwise ops, plus the
-`--isa v1|v2` assembler target and the `.isa v2` directive.  They pass the
-emulator corpus (324 tests, 5 skipped), the host interpreter differential
-(25/25 vectors) and the native gem5 L0 gate (`run_arch_gate.sh --strict`,
-25/25 vectors).
+`--isa v1|v2` assembler target and the `.isa v2` directive.  The **G1.2/G1.5
+subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
+`REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
+`S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
+`.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
+assembler.  They pass the emulator corpus (346 tests, 5 skipped), the host
+interpreter differential (27/27 vectors) and the native gem5 L0 gate
+(`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
-FP/CTRL/MMA/UNIFORM classes, subgroup/warp ops, ABI/ELF and per-thread PCs
-are spec-only; no RTL change was made or is claimed.
+FP/CTRL/MMA/UNIFORM classes, FP8/TF32/INT4 MMA formats, a real ELF/loader
+integration for the capability note and per-thread PCs are spec-only; no RTL
+change was made or is claimed.
 **Verification:** V0 emulator + gem5 L0. **Depends on:** G0. **Unblocks:** G2
 (ABI), G3 (decode/execution), G4 (memory model). No RTL implementation in this
 phase.
@@ -590,12 +595,12 @@ phase.
 
 | # | State | Evidence |
 |---|---|---|
-| G1.1 | Partial: dual-decode scheme and v2-C field contract frozen; the v2-L 128-bit layout is **frozen and implemented** (16-byte words, 8-bit `rd/ra/rb/rc`, 8-bit `typ`, `imm32`, `scope`/`flags`, 64 GPRs, `V0..V15` alias), with the `--isa v1|v2` target; constant pools (`LDC.64`), the remaining v2-L classes, ABI/ELF and capability detection are spec-only | `docs/16` §7.4/§9.7, `isa.py`, `tests/test_aisa_v2.py` (`TestV2LEncoding`, `TestIsaMode`), `isa_v2_vecreg`, `isa_v2_r64`, gem5 gate |
-| G1.2 | Partial: mask stack depth 8, `BSSY`/`BSYNC`/`PBREAK`, static structured-CFG checks plus dynamic overflow/underflow/misnest/unbalanced/double-arrival faults, barrier divergence guard; directed nested-if/else, loop-break, uniform-branch, reconvergence, predication and spin-wait-watchdog tests; subgroup/warp ops are spec-only | `tests/test_aisa_v2.py`, `isa_v2_divergence`, `isa_v2_loop_break`, gem5 gate |
+| G1.1 | Partial: dual-decode scheme and v2-C field contract frozen; the v2-L 128-bit layout is **frozen and implemented** (16-byte words, 8-bit `rd/ra/rb/rc`, 8-bit `typ`, `imm32`, `scope`/`flags`, 64 GPRs, `V0..V15` alias), with the `--isa v1|v2` target; `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, the `.note.aurora.isa` note and `aurora-isa` JSON capability descriptor are implemented in the models/toolchain (no loader consumes them); constant pools (`LDC.64`) and the remaining v2-L classes are spec-only | `docs/16` §7.4/§9.7/§9.8, `isa.py`, `capability.py`, `tests/test_aisa_v2.py` (`TestV2LEncoding`, `TestIsaMode`, `TestCapabilityABI`), `isa_v2_vecreg`, `isa_v2_r64`, `isa_v2_capability`, gem5 gate |
+| G1.2 | Partial: mask stack depth 8, `BSSY`/`BSYNC`/`PBREAK`, static structured-CFG checks plus dynamic overflow/underflow/misnest/unbalanced/double-arrival faults, barrier divergence guard; directed nested-if/else, loop-break, uniform-branch, reconvergence, predication and spin-wait-watchdog tests; v2 subgroup/warp ops (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`, `SHFL` broadcast/butterfly) are implemented over the active/path mask with the divergence fault; per-thread PCs remain spec-only | `tests/test_aisa_v2.py` (`TestSubgroup*`), `isa_v2_divergence`, `isa_v2_loop_break`, `isa_v2_subgroup`, gem5 gate |
 | G1.3 | Partial: FP16/BF16/FP8 conversion, TF32 rounding/reinterpretation, BF16 widening and INT8/INT4 saturating conversion plus pack/unpack implemented with the shared integer RNE and canonical-NaN contract; FP8/TF32/INT4 MMA shapes and tensor fragment layouts are spec-only | `tests/test_aisa_v2.py`, `isa_v2_numerics`, `isa_v2_numeric2`, gem5 gate |
 | G1.4 | Partial: scoped `LDG`/`STG`, scoped 32/64-bit `ATOM`/`RED`/`ATOMS`, `MEMBAR`/`FENCE` order+scope forms and fault checks implemented in the assembler, Python emulator and gem5 interpreter; MP/SB/LB/IRIW/WRC/RWC corpus (54 variants) + runner assert permitted/forbidden outcomes. The reference models are still SC, so weak/TSO outcomes are not modeled; real weak semantics and RTL fences are G4 | `tests/test_aisa_v2.py`, `tests/test_litmus.py`, `tests/litmus/`, `isa_v2_scoped_mem` + `litmus_*` vectors, gem5 gate |
-| G1.5 | Partial: reference assembler/disassembler round-trip for every implemented instruction, including the G1.4 scoped ops and the G1.1 v2-L 128-bit forms (16-byte records, `.qword` fallback, `--isa v1|v2`); ABI/ELF/debug conventions still spec-only | `run_isa_test.sh` PASS, 25 vectors |
-| G1.6 | Partial: gem5 interpreter implements all five slices (64-bit, numeric, divergence, scoped memory, v2-L 128-bit) with the 64-GPR file and the vector alias; no RTL port | `run_arch_gate.sh --strict` PASS, 25 vectors |
+| G1.5 | Partial: reference assembler/disassembler round-trip for every implemented instruction, including the G1.4 scoped ops, the G1.1 v2-L 128-bit forms (16-byte records, `.qword` fallback, `--isa v1|v2`) and the subgroup/capability ops; the `.note.aurora.isa` note and `aurora-isa` JSON are emitted and parsed; debug conventions and a real ELF/loader path remain spec-only | `run_isa_test.sh` PASS, 27 vectors |
+| G1.6 | Partial: gem5 interpreter implements all six slices (64-bit, numeric, divergence, scoped memory, v2-L 128-bit, subgroup/capability) with the 64-GPR file, the vector alias and the capability registers; no RTL port | `run_arch_gate.sh --strict` PASS, 27 vectors |
 
 **Deliverables:** frozen AISA v2 spec; updated memory-model spec; assembler,
 emulator and gem5 interpreter; extended golden-vector corpus. **Exit

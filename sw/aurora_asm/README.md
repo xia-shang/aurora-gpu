@@ -8,6 +8,7 @@ Dependency-free Python 3.12+ tools for the Aurora GPU ISA (`docs/01-isa.md`):
 | `assembler.py` | Two-pass assembler, listing/JSON/binary/image outputs, CLI. |
 | `asm.py` | CLI alias: `python3 -m aurora_asm.asm`. |
 | `emu.py` | Reference SIMT simulator (golden model) and its CLI. |
+| `capability.py` | AISA capability descriptor: `.note.aurora.isa` ELF note build/parse and the `isa_version`/`isa_features`/`e_flags` contract (`S2R %isa_version`/`%isa_features`). |
 | `mma.py` | Warp-MMA fragment layout (`MMA.M16N8K16`, `.F16`) and reference arithmetic model used by the assembler, emulator and tests. |
 | `__init__.py` | Lazy public API (`assemble`, `run`, `Result`, `Fault`, `isa`, …). |
 
@@ -206,19 +207,26 @@ CLI (also available as `python3 -m aurora_asm.asm`):
 PYTHONPATH=sw python3 -m aurora_asm.assembler input.s \
     -o out.hex [--emit-json out.json] [--bin out.bin] \
     [--image out.img] [--image-data-offset HEX] [--listing out.lst] \
+    [--elf-note out.note] [--capability aurora-isa.json] \
     [--data-base HEX] [--isa v1|v2|auto] [--quiet]
 ```
 
 * `--isa` — source target. The CLI defaults to `v1`, which rejects AISA v2
   class-7 and v2-L instructions; `v2` accepts them; `auto` is the permissive
   library default. A source file can also raise its target with `.isa v2`.
+* `--elf-note` — write the binary `.note.aurora.isa` ELF note
+  (`Aurora\0`/type 1 + `{version, features, e_flags, reserved}`).
+* `--capability` — write the documented `aurora-isa` JSON metadata
+  (`format`, `isa`, `isa_version`, `isa_features`, `e_flags`,
+  `feature_names`, `kernel`, `entry`).
 * `-o/--output` — **64-bit hex image** for `$readmemh`: one 16-hex-digit
   instruction word per line (e.g. `4040080000000200`). Words are numeric
   values; when loaded as little-endian bytes they form the instruction stream.
   A v2-L 128-bit instruction is two consecutive lines (`lo`, then `hi`).
 * `--bin` — raw binary, 8 bytes little-endian per instruction.
 * `--emit-json` (alias `--json`) — JSON with:
-  `format`, `filename`, `kernel`, `entry`, `text_base`, `text_size`,
+  `format`, `filename`, `isa`, `isa_version`, `isa_features`, `e_flags`,
+  `kernel`, `entry`, `text_base`, `text_size`,
   `text_words` (`0x…` strings), `data_base`, `data_size`, `data_hex`, `labels`,
   `segments` (`kind/addr/size`), and `instructions` (one entry per instruction:
   `addr`, `hex` = 16 digits, `word` = `0x…`, `file`, `line`, `source`).
@@ -341,16 +349,53 @@ CTRL (19):
   MEMBAR.CTA MEMBAR.GPU MEMBAR.SYS
   TRAP YIELD KILL BSSY BSYNC BREAK NOP JMP.IND CALL PBREAK
 
-MISC (22):
+MISC (28):
   MOV S2R S2UR VOTE.ALL VOTE.ANY VOTE.BALLOT
   SHFL.IDX SHFL.UP SHFL.DOWN SHFL.XOR PRMT
   R2P P2R CS2R MOV.U S2R.64 BREAK.MISC FLO.MISC
-  BALLOT.SYNC MATCH.ANY SWITCH I2IP
+  SWITCH I2IP
+  BALLOT.SYNC MATCH.ANY
+  REDUX.ADD REDUX.MIN REDUX.MAX REDUX.AND REDUX.OR REDUX.XOR
 ```
 
 Aliases: `MEMBAR` = `MEMBAR.CTA`, `MEMBAR.SYSTEM` = `MEMBAR.SYS`.
 Assembler extensions: `.dword`/`.ascii`, `.T<n>` type override,
 `LDG.128`/`STG.128` (canonicalised to typ 7), `LDG.64` etc.
+
+### AISA v2 subgroup/warp ops and capability
+
+The v2 warp operations use reserved AISA v1 MISC opcodes 18/19/22, so a v1
+machine faults on them. They operate on the issuing instruction's active
+mask and are not predicable:
+
+```
+        BALLOT.SYNC R4, P0          ; active-mask ballot; faults if diverged
+        MATCH.ANY   R5, R3          ; ballot of active lanes with the same R3
+        REDUX.ADD   UR2, R1         ; active-mask reduce into a uniform reg
+        MOV         R6, UR2         ; move the uniform result to every lane
+        SHFL.IDX    R7, R1, 0       ; broadcast lane 0 (defined v1 shuffle)
+```
+
+`REDUX` selectors are `ADD` (mod 2^32), signed `MIN`/`MAX`, and
+`AND`/`OR`/`XOR`. `BALLOT.SYNC` faults with `ILLEGAL_INSTRUCTION` while any
+mask-stack region is split; `MATCH.ANY`/`REDUX` are legal on a diverged warp
+and reduce over the path's mask.
+
+Capability detection and the descriptor:
+
+```
+        S2R R1, %isa_version        ; 0x00020000 on a v2 machine
+        S2R R2, %isa_features       ; 0x000001ff (bits 0..8)
+        S2R R3, %warps_per_cta      ; warps in this dispatch
+```
+
+`--elf-note FILE` writes the `.note.aurora.isa` ELF note and
+`--capability FILE` writes the documented `aurora-isa` JSON metadata; the same
+fields appear in `--json`. `aurora_asm.capability.build_note()` /
+`parse_note()` round-trip the note. `e_flags` bit 0 marks a v2 image. The
+`--isa v1` target still accepts the `S2R` words (they are v1 encodings) so a
+probe kernel can be shipped in a v1 binary, but rejects the v2-only warp
+mnemonics.
 
 ### AISA v2 divergence
 
@@ -445,9 +490,11 @@ listing.
   opcodes (`TF32`, `MMA.SYNC`, `WMMA.*`) are present in `isa.py` for reference
   but are not assembled; executing them raises `ILLEGAL_INSTRUCTION`.
 * Not simulated (assembling them works, executing raises
-  `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `CALL`,
-  `BALLOT.SYNC`, `MATCH.ANY`, `SWITCH`, `I2IP`. `BREAK` raises a trap fault
-  (simulation breakpoint).
+  `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `CALL`, `SWITCH`,
+  `I2IP`. `BREAK` raises a trap fault (simulation breakpoint).
+* Capability detection is implemented in the assembler/emulator/interpreter
+  and emitted as a `.note.aurora.isa` ELF note + `aurora-isa` JSON, but no ELF
+  loader or driver consumes it yet; debug conventions remain spec-only.
 * AISA v1 has no divergence/reconvergence support. The reference emulator
   implements the v2 mask stack (`BSSY`/`BSYNC`/`PBREAK`); a divergent branch
   outside a region is an illegal instruction, and `BAR.SYNC` on a divergent
