@@ -1253,6 +1253,18 @@ class _Sim:
             self._arrived.add(warp.warp_id)
             return
         if op == 6:  # MEMBAR
+            # v2 order/scope encoding (docs/16-aisa-v2.md §7.3): imm18[2:0]
+            # is the scope and imm18[4:3] the order; everything above is
+            # reserved.  The reference model is sequentially consistent, so a
+            # legal fence orders nothing extra (docs/16 §5.4).
+            if (inst.imm18 >> 5) or inst.typ or inst.sat or inst.abs_a \
+                    or inst.neg_a or inst.abs_b or inst.neg_b:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "MEMBAR reserved field is non-zero", None)
+            if (inst.imm18 & 7) > isa.SCOPE_SYS:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"MEMBAR scope {inst.imm18 & 7} is not CTA/GPU/SYS",
+                             None)
             return
         if op == 7:  # TRAP
             raise _Fault(FaultCode.TRAP, "TRAP instruction executed")
@@ -1568,6 +1580,63 @@ class _Sim:
             for w in range(mma.D_BLOCK):
                 self._write_reg(warp, lane, inst.rd + w, d_frag[lane][w])
 
+    # -- G1.4 scoped-memory class-7 forms ---------------------------------
+    def _exec_scoped_mem(self, warp: _Warp, inst: isa.Instruction,
+                         mask: int) -> None:
+        """Scoped loads/stores/atomics (docs/16-aisa-v2.md §5.3-5.4).
+
+        The reference emulator has one sequentially consistent, single-copy
+        atomic memory shared by every warp and workgroup.  Scope and order are
+        decoded and validated, but in an SC model they add no further
+        guarantee and remove none; a weak/TSO memory system is not modeled
+        (docs/16 §5.4).
+        """
+        op = inst.op_base
+        lane = next(_lanes(mask), None)
+        if inst.sat:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "scoped memory instruction has the reserved .SAT bit "
+                         "set", lane)
+        scope = isa.scoped_scope(inst)
+        order = isa.scoped_order(inst)
+        if scope > isa.SCOPE_SYS:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"memory scope {scope} is not CTA/GPU/SYS", lane)
+        if op in (16, 17):
+            # A plain load can only be relaxed or acquire; a plain store can
+            # only be relaxed or release.  ACQ_REL is an RMW order.
+            if op == 16 and order not in (isa.ORDER_RELAXED, isa.ORDER_ACQ):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "LDG order must be RELAXED or ACQ", lane)
+            if op == 17 and order not in (isa.ORDER_RELAXED, isa.ORDER_REL):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "STG order must be RELAXED or REL", lane)
+            if inst.rd_uni or inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped load/store reserved field is non-zero",
+                             lane)
+            if op == 17 and inst.rd:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped store has a non-zero rd field", lane)
+        else:
+            if inst.imm18 >> 3:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "atomic immediate byte offset must be zero", lane)
+            size, _ = self._mem_type(inst.typ)
+            if size == 16:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "128-bit atomics are not modeled", lane)
+            if op in (18, 20) and inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped atomic destination must be a GPR", lane)
+            if op == 19 and (inst.rd or inst.rd_uni):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "scoped RED has no destination register", lane)
+        # The memory work itself is exactly the v1 operation at the same
+        # address/width/selector; only ordering metadata differs.
+        mapped_op = {16: 0, 17: 1, 18: 11, 19: 10, 20: 12}[op]
+        self._exec_mem(warp, inst.replace(op=mapped_op), mask)
+
     # -- v2 64-bit compatibility class ------------------------------------
     def _exec_sys(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         """AISA v2 class-7 (SYS) instructions -- the 64-bit reference slice.
@@ -1576,6 +1645,13 @@ class _Sim:
         docs/16-aisa-v2.md §7 for the encoding and §9 for the slice.
         """
         op = inst.op_base
+        if inst.op & isa.OP_IMM_FORM:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "class-7 immediate-form bit is reserved",
+                         next(_lanes(mask), None))
+        if 16 <= op <= 20:
+            self._exec_scoped_mem(warp, inst, mask)
+            return
         if (inst.rd_uni or inst.sat or inst.typ or inst.abs_a or inst.neg_a
                 or inst.abs_b or inst.neg_b):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,

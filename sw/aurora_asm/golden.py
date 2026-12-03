@@ -190,6 +190,96 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=0x180 // 4,    # counter, sum and reconverged mask
     ),
+    # G1.4 scoped-memory reference slice: explicit-scope acquire/release
+    # loads and stores, 32/64-bit global atomics, shared atomics and every
+    # MEMBAR/FENCE order/scope form.
+    GoldenVector(
+        "isa_v2_scoped_mem",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_scoped_mem.s",
+        block=(1, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=0x50 // 4,     # round-trips, atomic old/new values
+    ),
+    # Litmus corpus (tests/litmus).  The four warps of one workgroup are the
+    # concurrent threads; the checked-in programs are generated from
+    # tests/litmus/corpus.py and are the acq/rel GPU variants unless the name
+    # says otherwise.
+    GoldenVector(
+        "litmus_mp",
+        "tests/litmus/programs/litmus_mp_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=2,             # r1 = flag, r2 = x
+    ),
+    GoldenVector(
+        "litmus_sb",
+        "tests/litmus/programs/litmus_sb_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=2,             # r1 = y, r2 = x
+    ),
+    GoldenVector(
+        "litmus_lb",
+        "tests/litmus/programs/litmus_lb_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=2,             # r1 = x, r2 = y
+    ),
+    GoldenVector(
+        "litmus_iriw",
+        "tests/litmus/programs/litmus_iriw_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=4,             # R: r1/r2, S: r3/r4
+    ),
+    GoldenVector(
+        "litmus_wrc",
+        "tests/litmus/programs/litmus_wrc_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=3,             # r1 = x, r2 = y, r3 = x
+    ),
+    GoldenVector(
+        "litmus_rwc",
+        "tests/litmus/programs/litmus_rwc_acqrel.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        # The RWC outcome includes the final value of x at 0x1000, so the
+        # checked window spans the variables and both result words.
+        gold_base=0x1000,
+        gold_words=0x1008 // 4,
+    ),
+    GoldenVector(
+        "litmus_mp_relaxed",
+        "tests/litmus/programs/litmus_mp_relaxed.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=2,
+    ),
+    GoldenVector(
+        "litmus_mp_fence",
+        "tests/litmus/programs/litmus_mp_fence.s",
+        block=(128, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=2,
+    ),
 ]
 
 

@@ -433,7 +433,8 @@ def _resolve_mnemonic(mnemonic: str, line: SourceLine
             _fail(line, f"multiple type suffixes in {mnemonic!r}")
         typ = _suffix_to_typ(info.typ_mode, suffix, line)
         typ_set = True
-    if info.cls == isa.CLS_SYS and (typ_set or sat):
+    if (info.cls == isa.CLS_SYS and info.typ_mode == isa.TM_NONE
+            and (typ_set or sat)):
         _fail(line, f"{info.mnemonic} does not take a type or .SAT suffix")
     return info, typ, sat
 
@@ -870,6 +871,13 @@ class _Assembler:
         # Immediate-form bit is set by _encode_operand; memory-pair alignment
         # rules that depend on typ are checked here.
         inst = self._check_memory_pairs(inst, info, line)
+        # Scoped-memory class-7 forms carry scope/order in the v2-C fields that
+        # are reserved for the numeric slice (docs/16-aisa-v2.md §7.3).
+        if info.scope is not None:
+            order = info.order if info.order is not None else 0
+            inst = inst.replace(
+                abs_a=bool(info.scope & 2), neg_a=bool(info.scope & 1),
+                abs_b=bool(order & 2), neg_b=bool(order & 1))
         if info.mnemonic == "LOP3" and inst.imm18 > 0xFF:
             _fail(line, f"LOP3 LUT 0x{inst.imm18:x} does not fit in 8 bits")
         return inst
@@ -1114,26 +1122,35 @@ class _Assembler:
     def _check_memory_pairs(self, inst: isa.Instruction, info: isa.OpInfo,
                             line: SourceLine) -> isa.Instruction:
         op = info.op
-        if info.cls != isa.CLS_MEM:
+        scoped = info.cls == isa.CLS_SYS and info.scope is not None
+        if info.cls != isa.CLS_MEM and not scoped:
             return inst
+        if scoped:
+            load_ops = (16,)          # LDG.<order>.<scope>
+            store_ops = (17,)         # STG.<order>.<scope>
+            atom_ops = (18, 19, 20)   # ATOM / RED / ATOMS
+        else:
+            load_ops = (0, 2, 4, 6, 16, 18)  # LDG/LD/LDS/LDC/LDL/LDS.64
+            store_ops = (1, 3, 5, 17, 19)    # STG/ST/STS/STL/STS.64
+            atom_ops = (10, 11, 12)          # RED/ATOM/ATOMS
         # 64-bit loads write a pair; 64-bit stores consume a pair.
         if inst.typ == isa.TYP_U64:
-            if op in (0, 2, 4, 6, 16, 18):  # LDG/LD/LDS/LDC/LDL/LDS.64
+            if op in load_ops:
                 if inst.rd & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even destination pair")
-            if op in (1, 3, 5, 17, 19):  # STG/ST/STS/STL/STS.64
+            if op in store_ops:
                 if inst.rb & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even source pair")
-            if op in (10, 11, 12):  # RED/ATOM/ATOMS
+            if op in atom_ops:
                 if inst.rb & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even operand pair")
-                if op == 11 and inst.rd & 1:
+                if op in (11, 18, 20) and inst.rd & 1:
                     _fail(line, f"{info.mnemonic} with 64-bit width needs an "
                                 f"even destination pair")
-                if op in (10, 11, 12) and (inst.imm18 & 7) == 7:
+                if (inst.imm18 & 7) == 7:
                     # CAS compare value pair
                     if inst.rc & 1:
                         _fail(line, f"{info.mnemonic} CAS needs an even compare pair")

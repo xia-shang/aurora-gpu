@@ -29,7 +29,10 @@ class GoldenVectorsTest(unittest.TestCase):
             {"vecadd", "saxpy_f32", "relu", "shared_reduce", "atomic_sum",
              "isa_alu", "isa_fp", "isa_misc", "mma_f16",
              "isa_v2_numerics", "isa_v2_numeric2", "isa_v2_mem64",
-             "isa_v2_divergence", "isa_v2_loop_break"},
+             "isa_v2_divergence", "isa_v2_loop_break", "isa_v2_scoped_mem",
+             "litmus_mp", "litmus_sb", "litmus_lb", "litmus_iriw",
+             "litmus_wrc", "litmus_rwc", "litmus_mp_relaxed",
+             "litmus_mp_fence"},
         )
 
     def test_each_vector_has_code_and_gold(self) -> None:

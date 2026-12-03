@@ -1051,5 +1051,197 @@ class TestDivergenceEmu(unittest.TestCase):
             self.assertGreater(len(result.gold), 0, vector.name)
 
 
+class TestScopedMemoryEncoding(unittest.TestCase):
+    """The G1.4 scoped-memory class-7 and MEMBAR encodings."""
+
+    CASES = {
+        "LDG.RELAXED.CTA R1, [R4]": (16, isa.SCOPE_CTA, isa.ORDER_RELAXED),
+        "LDG.ACQ.GPU R1, [R4+8]": (16, isa.SCOPE_GPU, isa.ORDER_ACQ),
+        "LDG.ACQ.SYS.64 R2, [R4]": (16, isa.SCOPE_SYS, isa.ORDER_ACQ),
+        "STG.RELAXED.GPU [R4], R1": (17, isa.SCOPE_GPU,
+                                     isa.ORDER_RELAXED),
+        "STG.REL.SYS [R4], R1": (17, isa.SCOPE_SYS, isa.ORDER_REL),
+        "STG.REL.CTA.64 [R4], R2": (17, isa.SCOPE_CTA, isa.ORDER_REL),
+        "ATOM.ADD.ACQ_REL.GPU R1, [R4], R6": (18, isa.SCOPE_GPU,
+                                              isa.ORDER_ACQ_REL),
+        "ATOM.CAS.REL.SYS.64 R6, [R4], R8, R10": (18, isa.SCOPE_SYS,
+                                                  isa.ORDER_REL),
+        "RED.ADD.ACQ.CTA [R4], R6": (19, isa.SCOPE_CTA, isa.ORDER_ACQ),
+        "ATOMS.ADD.RELAXED.GPU R1, [R2], R6": (20, isa.SCOPE_GPU,
+                                               isa.ORDER_RELAXED),
+    }
+
+    def test_round_trip(self) -> None:
+        for text, (op, scope, order) in self.CASES.items():
+            word = assembler.assemble(".text\n" + text + "\n").text_words[0]
+            inst = isa.decode(word)
+            self.assertEqual(inst.cls, isa.CLS_SYS, text)
+            self.assertEqual(inst.op_base, op, text)
+            self.assertEqual(isa.scoped_scope(inst), scope, text)
+            self.assertEqual(isa.scoped_order(inst), order, text)
+            canonical = isa.disasm(word)
+            self.assertEqual(
+                assembler.assemble(".text\n" + canonical + "\n").text_words[0],
+                word, text)
+
+    def test_membar_legacy_words_are_unchanged(self) -> None:
+        legacy = {
+            "MEMBAR": 0,
+            "MEMBAR.CTA": 0,
+            "MEMBAR.GPU": 1,
+            "MEMBAR.SYS": 2,
+            "MEMBAR.SYSTEM": 2,
+        }
+        for text, imm18 in legacy.items():
+            word = assembler.assemble(".text\n" + text + "\n").text_words[0]
+            inst = isa.decode(word)
+            self.assertEqual(inst.cls, isa.CLS_CTRL)
+            self.assertEqual(inst.op_base, 6)
+            self.assertEqual(inst.imm18, imm18, text)
+
+    def test_membar_order_scope_encoding(self) -> None:
+        expected = {
+            "MEMBAR.RELAXED.CTA": isa.membar_imm18(1, 0),
+            "MEMBAR.ACQ.GPU": isa.membar_imm18(2, 1),
+            "MEMBAR.REL.SYS": isa.membar_imm18(3, 2),
+            "MEMBAR.ACQ_REL.GPU": isa.membar_imm18(0, 1),
+            "FENCE.ACQ.CTA": isa.membar_imm18(2, 0),
+            "FENCE": isa.membar_imm18(0, 0),
+        }
+        for text, imm18 in expected.items():
+            word = assembler.assemble(".text\n" + text + "\n").text_words[0]
+            self.assertEqual(isa.decode(word).imm18, imm18, text)
+
+    def test_unsupported_order_combinations_are_rejected(self) -> None:
+        for text in ("LDG.REL.GPU R1, [R4]",
+                     "LDG.ACQ_REL.GPU R1, [R4]",
+                     "STG.ACQ.GPU [R4], R1",
+                     "STG.ACQ_REL.GPU [R4], R1",
+                     "LDG.ACQ.BOGUS R1, [R4]",
+                     "ATOM.ADD.BOGUS.GPU R1, [R4], R6",
+                     "MEMBAR.BOGUS.GPU"):
+            with self.assertRaises(assembler.AssemblyError, msg=text):
+                assembler.assemble(".text\n" + text + "\n")
+
+    def test_gate_vector_present(self) -> None:
+        names = {v.name for v in golden.VECTORS}
+        self.assertIn("isa_v2_scoped_mem", names)
+
+
+class TestScopedMemorySemantics(unittest.TestCase):
+    def _word(self, text: str) -> int:
+        return assembler.assemble(".text\n" + text + "\n").text_words[0]
+
+    def _run_word(self, word: int) -> emu.Result:
+        return emu.run([word, self._word("EXIT")], block=(1, 1, 1),
+                       memory=bytearray(0x4000))
+
+    def _assert_illegal(self, word: int, what: str) -> None:
+        result = self._run_word(word)
+        self.assertFalse(result.ok, what)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION", what)
+
+    def test_scoped_load_store_and_fences(self) -> None:
+        source = """
+            .text
+            .kernel scoped
+            MOV R4, 0x1000
+            MOV R5, 0
+            MOV R6, 0x1122
+            SHL R6, R6, 16
+            IADD R6, R6, 0x3344
+            STG.REL.GPU [R4], R6
+            MEMBAR.ACQ_REL.GPU
+            LDG.ACQ.CTA R7, [R4]
+            MEMBAR.ACQ.SYS
+            STG.REL.CTA.64 [R4+8], R6
+            LDG.ACQ.SYS.64 R8, [R4+8]
+            STG [R4+0x100], R7
+            STG [R4+0x104], R8
+            STG [R4+0x108], R9
+            EXIT
+        """
+        result = _run_source(source, memory=bytearray(0x4000))
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(result.memory, 0x1000), 0x11223344)
+        self.assertEqual(_u32(result.memory, 0x1100), 0x11223344)
+        self.assertEqual(_u32(result.memory, 0x1104), 0x11223344)
+        self.assertEqual(_u32(result.memory, 0x1108), 0x11223344)
+
+    def test_scoped_32_and_64_bit_atomics(self) -> None:
+        source = """
+            .text
+            .kernel atomics
+            MOV R4, 0x1000
+            MOV R5, 0
+            MOV R8, 0x100
+            STG [R4], R8
+            MOV R8, 5
+            ATOM.ADD.RELAXED.CTA R6, [R4], R8
+            STG [R4+0x100], R6
+            LDG R7, [R4]
+            STG [R4+0x104], R7
+            MOV R8, 0x200
+            MOV R9, 0x105
+            ATOM.CAS.ACQ_REL.SYS R6, [R4], R8, R9
+            STG [R4+0x108], R6
+            MOV R14, 0x1008
+            MOV R15, 0
+            MOV R10, 0
+            MOV R11, 0
+            STG.64 [R14], R10
+            MOV R8, 2
+            MOV R9, 1
+            ATOM.ADD.ACQ_REL.GPU.64 R6, [R14], R8
+            STG [R4+0x10c], R6
+            STG [R4+0x110], R7
+            LDG.64 R12, [R14]
+            STG [R4+0x114], R12
+            STG [R4+0x118], R13
+            EXIT
+        """
+        result = _run_source(source, memory=bytearray(0x4000))
+        self.assertTrue(result.ok, result.fault)
+        # 32-bit add: old 0x100, new 0x105.
+        self.assertEqual(_u32(result.memory, 0x1100), 0x100)
+        self.assertEqual(_u32(result.memory, 0x1104), 0x105)
+        # CAS succeeds: old 0x105.
+        self.assertEqual(_u32(result.memory, 0x1108), 0x105)
+        # 64-bit add: old 0, new 0x0000000100000002.
+        self.assertEqual(_u32(result.memory, 0x110c), 0)
+        self.assertEqual(_u32(result.memory, 0x1110), 0)
+        self.assertEqual(_u32(result.memory, 0x1114), 2)
+        self.assertEqual(_u32(result.memory, 0x1118), 1)
+
+    def test_atomic_width_and_scope_faults(self) -> None:
+        load = self._word("LDG.ACQ.GPU R1, [R4]")
+        self._assert_illegal((load & ~0xF) | (3 << 2),
+                             "scope 3 is illegal")
+        self._assert_illegal(load | (1 << 4), "sat is reserved")
+        self._assert_illegal(load | (1 << 26), "rc is reserved on a load")
+        store = self._word("STG.REL.GPU [R4], R1")
+        self._assert_illegal(store | (1 << 43), "rd is reserved on a store")
+        atom = self._word("ATOM.ADD.RELAXED.GPU R1, [R4], R6")
+        self._assert_illegal((atom & ~(7 << 5)) | (7 << 5),
+                             "128-bit atomics are not modeled")
+        self._assert_illegal(atom | (1 << 11), "atomic offset must be zero")
+        red = self._word("RED.ADD.ACQ.GPU [R4], R6")
+        self._assert_illegal(red | (1 << 43), "RED has no destination")
+
+    def test_membar_reserved_fields_fault(self) -> None:
+        words = {
+            "reserved imm18 bit": self._word("MEMBAR.GPU") | (1 << 13),
+            "scope 3": (self._word("MEMBAR.GPU") & ~(7 << 8)) | (3 << 8),
+            "typ": self._word("MEMBAR.GPU") | (1 << 5),
+        }
+        for what, word in words.items():
+            self._assert_illegal(word, what)
+
+    def test_class7_immediate_form_bit_is_reserved(self) -> None:
+        word = self._word("ATOM.ADD.ACQ_REL.GPU R1, [R4], R6")
+        self._assert_illegal(word | (0x20 << 54),
+                             "class-7 imm-form bit is reserved")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -215,8 +215,12 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(by_class[isa.CLS_ALU], 32)
         self.assertEqual(by_class[isa.CLS_FP], 32)
         self.assertEqual(by_class[isa.CLS_MEM], 39)
-        self.assertEqual(by_class[isa.CLS_CTRL], 19)
+        # 19 v1/v2-C control ops + 12 scoped MEMBAR/FENCE order/scope forms.
+        self.assertEqual(by_class[isa.CLS_CTRL], 31)
         self.assertEqual(by_class[isa.CLS_MISC], 22)
+        # 16 numeric v2-C ops + the 300 scoped-memory forms (12 scoped
+        # LDG/STG + 3 * 8 selectors * 4 orders * 3 scopes for ATOM/RED/ATOMS).
+        self.assertEqual(by_class[isa.CLS_SYS], 316)
 
     def test_immediate_forms(self) -> None:
         cases: list[tuple[isa.OpInfo, str]] = []

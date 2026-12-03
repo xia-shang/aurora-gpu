@@ -1322,6 +1322,22 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
         return readReg(lane, inst.ra, inst.raUni) + inst.simm18();
     };
 
+    // Shared memory is a separate 32-bit-offset space in AISA (docs/01-isa.md
+    // §6, docs/16-aisa-v2.md §5.2); it must not alias guest physical memory.
+    auto loadShared = [&](uint64_t addr, unsigned n,
+                          bool signExtend_) -> uint64_t {
+        uint64_t value = 0;
+        for (unsigned i = 0; i < n; i++)
+            value |= static_cast<uint64_t>(shared[addr + i]) << (8 * i);
+        if (signExtend_ && n < 8)
+            value = static_cast<uint64_t>(sext(value, n * 8));
+        return value;
+    };
+    auto storeShared = [&](uint64_t addr, unsigned n, uint64_t value) {
+        for (unsigned i = 0; i < n; i++)
+            shared[addr + i] = static_cast<uint8_t>(value >> (8 * i));
+    };
+
     auto loadToRegs = [&](int lane, uint64_t addr, bool shared) {
         if (shared)
             checkShared(static_cast<uint32_t>(addr), size, "shared load");
@@ -1333,18 +1349,22 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
                       "128-bit load destination out of range", lane);
             for (unsigned i = 0; i < 4; i++) {
                 const uint32_t word = static_cast<uint32_t>(
-                    loadLE(addr + 4 * i, 4, false));
+                    shared ? loadShared(addr + 4 * i, 4, false)
+                           : loadLE(addr + 4 * i, 4, false));
                 writeReg(lane, inst.rd + i, word);
             }
             return;
         }
         if (size == 8) {
-            const uint64_t raw = loadLE(addr, 8, false);
+            const uint64_t raw = shared ? loadShared(addr, 8, false)
+                                        : loadLE(addr, 8, false);
             writePair(lane, inst.rd, raw);
             return;
         }
         writeReg(lane, inst.rd,
-                 static_cast<uint32_t>(loadLE(addr, size, signExtend)));
+                 static_cast<uint32_t>(
+                     shared ? loadShared(addr, size, signExtend)
+                            : loadLE(addr, size, signExtend)));
     };
 
     auto storeFromRegs = [&](int lane, uint64_t addr, bool shared) {
@@ -1364,8 +1384,13 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
                 static_cast<uint64_t>(readReg(lane, inst.rb + 2, false)) |
                 (static_cast<uint64_t>(readReg(lane, inst.rb + 3, false))
                  << 32);
-            storeLE(addr, 8, lo);
-            storeLE(addr + 8, 8, hi);
+            if (shared) {
+                storeShared(addr, 8, lo);
+                storeShared(addr + 8, 8, hi);
+            } else {
+                storeLE(addr, 8, lo);
+                storeLE(addr + 8, 8, hi);
+            }
             return;
         }
         uint64_t raw = 0;
@@ -1374,7 +1399,10 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
         } else {
             raw = readReg(lane, inst.rb, inst.rbUni);
         }
-        storeLE(addr, size, raw);
+        if (shared)
+            storeShared(addr, size, raw);
+        else
+            storeLE(addr, size, raw);
     };
 
     switch (op) {
@@ -1448,7 +1476,9 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
                             "shared atomic");
             else
                 checkGlobal(addr, size, "atomic");
-            const uint64_t oldValue = loadLE(addr, size, false);
+            const uint64_t oldValue = sharedAtomic
+                ? loadShared(addr, size, false)
+                : loadLE(addr, size, false);
             uint64_t operand, compare;
             if (size == 8) {
                 operand = readPair(lane, inst.rb, inst.rbUni);
@@ -1458,7 +1488,9 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
                 operand = readReg(lane, inst.rb, inst.rbUni) & m;
                 compare = readReg(lane, inst.rc, false) & m;
             }
-            const uint64_t m = (1ull << (8 * size)) - 1;
+            // ``1ull << 64`` is undefined; size 8 keeps the full word.
+            const uint64_t m =
+                size == 8 ? ~0ull : (1ull << (8 * size)) - 1;
             uint64_t newValue = oldValue;
             switch (selector) {
               case 0: newValue = (oldValue + operand) & m; break;
@@ -1480,7 +1512,10 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
               case 6: newValue = operand; break;
               case 7: newValue = (oldValue == compare) ? operand : oldValue; break;
             }
-            storeLE(addr, size, newValue);
+            if (sharedAtomic)
+                storeShared(addr, size, newValue);
+            else
+                storeLE(addr, size, newValue);
             if (op == 11 || op == 12) {
                 if (size == 8)
                     writePair(lane, inst.rd, oldValue);
@@ -1597,10 +1632,81 @@ Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
 }
 
 // ---------------------------------------------------------------- SYS (v2)
+//
+// G1.4 scoped-memory forms (class-7 op 16..20).  The v2-C word carries the
+// ordering metadata in the fields that the numeric slice reserves:
+//
+//   sat         reserved, must be zero
+//   absA/negA   scope[1:0] (CTA/GPU/SYS)
+//   absB/negB   order[1:0] (RELAXED/ACQ/REL/ACQ_REL)
+//
+// ``typ`` remains the v1 width/signedness code and ``imm18`` the v1 offset or
+// atomic selector, so the memory operation itself is exactly the v1
+// semantics.  This model is sequentially consistent: scope/order are decoded
+// and validated but add no observable ordering (docs/16-aisa-v2.md §5.4).
+uint32_t
+Kernel::execScopedMem(Warp &w, const Inst &inst, uint32_t mask)
+{
+    const uint8_t op = inst.opBase();
+    const uint8_t scope = (inst.absA ? 2 : 0) | (inst.negA ? 1 : 0);
+    const uint8_t order = (inst.absB ? 2 : 0) | (inst.negB ? 1 : 0);
+    if (inst.sat)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "scoped memory instruction has the reserved sat bit set");
+    if (scope > 2)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "memory scope " + std::to_string(scope) +
+              " is not CTA/GPU/SYS");
+    if (op == 16 || op == 17) {
+        if (op == 16 && order != 0 && order != 1)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "LDG order must be RELAXED or ACQ");
+        if (op == 17 && order != 0 && order != 2)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "STG order must be RELAXED or REL");
+        if (inst.rdUni || inst.rc != 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "scoped load/store reserved field is non-zero");
+        if (op == 17 && inst.rd != 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "scoped store has a non-zero rd field");
+    } else {
+        if (inst.imm18 >> 3)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "atomic immediate byte offset must be zero");
+        const unsigned size = kMemBytes[inst.typ & 7];
+        if (size == 16)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "128-bit atomics are not modeled");
+        if ((op == 18 || op == 20) && inst.rdUni)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "scoped atomic destination must be a GPR");
+        if (op == 19 && (inst.rd != 0 || inst.rdUni))
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "scoped RED has no destination register");
+    }
+
+    Inst mapped = inst;
+    switch (op) {
+      case 16: mapped.op = 0; break;   // LDG
+      case 17: mapped.op = 1; break;   // STG
+      case 18: mapped.op = 11; break;  // ATOM
+      case 19: mapped.op = 10; break;  // RED
+      case 20: mapped.op = 12; break;  // ATOMS
+      default: break;
+    }
+    return execMem(w, mapped, mask);
+}
+
 uint32_t
 Kernel::execSys(Warp &w, const Inst &inst, uint32_t mask)
 {
     const uint8_t op = inst.opBase();
+    if (inst.immForm())
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "class-7 immediate-form bit is reserved");
+    if (op >= 16 && op <= 20)
+        return execScopedMem(w, inst, mask);
     if (inst.rdUni || inst.sat || inst.typ || inst.absA || inst.negA ||
         inst.absB || inst.negB)
         fault(FaultCode::ILLEGAL_INSTRUCTION,
@@ -1741,7 +1847,21 @@ Kernel::execCtrl(Warp &w, const Inst &inst, uint32_t mask, uint32_t pcBefore)
       case 5:                    // BAR.ARRIVE
         arrived[w.warpId] = 1;
         return opt.issueCost;
-      case 6:                    // MEMBAR
+      case 6: {                  // MEMBAR / FENCE
+        // v2 encoding: imm18[2:0] = scope, imm18[4:3] = order, imm18[17:5]
+        // reserved.  v1 words (imm18 0/1/2) are ACQ_REL at their scope.  The
+        // model is sequentially consistent, so a legal fence adds no
+        // observable ordering (docs/16-aisa-v2.md §5.4).
+        if ((inst.imm18 >> 5) || inst.typ || inst.sat || inst.absA ||
+            inst.negA || inst.absB || inst.negB)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MEMBAR reserved field is non-zero");
+        if ((inst.imm18 & 7) > 2)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "MEMBAR scope " + std::to_string(inst.imm18 & 7) +
+                  " is not CTA/GPU/SYS");
+        return opt.issueCost;
+      }
       case 8:                    // YIELD
       case 13:                   // NOP
         return opt.issueCost;

@@ -44,6 +44,12 @@ __all__ = [
     "CLS_MMA", "CLS_SYS", "CLASS_NAMES",
     "TYP_U8", "TYP_S8", "TYP_U16", "TYP_S16", "TYP_U32", "TYP_S32",
     "TYP_U64", "TYP_128", "TYP_F32", "TYP_F16", "TYP_BF16", "TYP_F64",
+    # scoped-memory ordering (docs/16-aisa-v2.md §5.4, §7.3)
+    "SCOPE_CTA", "SCOPE_GPU", "SCOPE_SYS", "SCOPE_NAMES",
+    "ORDER_RELAXED", "ORDER_ACQ", "ORDER_REL", "ORDER_ACQ_REL",
+    "ORDER_NAMES", "MEMBAR_ORDER_ACQ_REL", "MEMBAR_ORDER_RELAXED",
+    "MEMBAR_ORDER_ACQ", "MEMBAR_ORDER_REL", "MEMBAR_ORDER_NAMES",
+    "membar_imm18", "scoped_scope", "scoped_order",
     # instruction
     "Instruction", "encode", "decode", "sign_extend", "fits_signed",
     "wrap32", "wrap64",
@@ -128,6 +134,54 @@ TYP_F32 = 0
 TYP_F16 = 1
 TYP_BF16 = 2
 TYP_F64 = 3
+
+# ---------------------------------------------------------------------------
+# Scoped-memory ordering (AISA v2, docs/16-aisa-v2.md §5.4)
+#
+# Scope inclusion is CTA (0) subset GPU (1) subset SYS (2).  The v2-C
+# reference slice carries the scope and order of a scoped memory operation in
+# the otherwise-reserved ``abs_a/neg_a`` (scope) and ``abs_b/neg_b`` (order)
+# bits of the class-7 word (see docs/16-aisa-v2.md §7.3).
+# ---------------------------------------------------------------------------
+
+SCOPE_CTA = 0
+SCOPE_GPU = 1
+SCOPE_SYS = 2
+SCOPE_NAMES = ("CTA", "GPU", "SYS")
+
+ORDER_RELAXED = 0
+ORDER_ACQ = 1
+ORDER_REL = 2
+ORDER_ACQ_REL = 3
+ORDER_NAMES = ("RELAXED", "ACQ", "REL", "ACQ_REL")
+
+#: ``MEMBAR``/``FENCE`` order codes.  They differ from :data:`ORDER_*`
+#: because the legacy v1 encodings (``imm18`` 0/1/2) must remain
+#: ``ACQ_REL.CTA/GPU/SYS``: order 0 is ACQ_REL, so the old words are unchanged.
+MEMBAR_ORDER_ACQ_REL = 0
+MEMBAR_ORDER_RELAXED = 1
+MEMBAR_ORDER_ACQ = 2
+MEMBAR_ORDER_REL = 3
+MEMBAR_ORDER_NAMES = ("ACQ_REL", "RELAXED", "ACQ", "REL")
+
+
+def membar_imm18(order: int, scope: int) -> int:
+    """Pack a ``MEMBAR``/``FENCE`` order and scope into the v1 ``imm18`` field."""
+    if not 0 <= order <= 3:
+        raise ValueError(f"MEMBAR order code {order} does not fit in 2 bits")
+    if not 0 <= scope <= 2:
+        raise ValueError(f"scope {scope} is not CTA/GPU/SYS")
+    return (order << 3) | scope
+
+
+def scoped_scope(inst: "Instruction") -> int:
+    """Decode the 2-bit scope of a scoped-memory class-7 instruction."""
+    return (2 if inst.abs_a else 0) | (1 if inst.neg_a else 0)
+
+
+def scoped_order(inst: "Instruction") -> int:
+    """Decode the 2-bit order of a scoped-memory class-7 instruction."""
+    return (2 if inst.abs_b else 0) | (1 if inst.neg_b else 0)
 
 
 def sign_extend(value: int, bits: int) -> int:
@@ -522,6 +576,9 @@ class OpInfo:
     default_typ: int = 0
     fixed_rd: int | None = None
     fixed_imm18: int | None = None
+    #: Scoped-memory class-7 ops encode scope/order in the abs/neg bits.
+    scope: int | None = None
+    order: int | None = None
     branch: str | None = None  # "rel" or "abs"
     prefer_explicit_typ: bool = False
     aliases: tuple[str, ...] = ()
@@ -767,6 +824,29 @@ _CTRL_INFOS: list[OpInfo] = [
                  "at its BSYNC"),
 ]
 
+# Scoped ``MEMBAR``/``FENCE`` forms.  The v1 encodings (``imm18`` 0/1/2) are
+# the ``MEMBAR.CTA/GPU/SYS`` entries above and remain ACQ_REL at their scope,
+# so old binaries are unchanged.  New order/scope pairs set the order code in
+# ``imm18[4:3]`` and leave ``imm18[17:5]`` reserved (checked by both models).
+for _membar_order in range(4):
+    for _membar_scope in range(3):
+        _membar_name = (f"MEMBAR.{MEMBAR_ORDER_NAMES[_membar_order]}"
+                        f".{SCOPE_NAMES[_membar_scope]}")
+        _membar_aliases = [
+            f"FENCE.{MEMBAR_ORDER_NAMES[_membar_order]}"
+            f".{SCOPE_NAMES[_membar_scope]}"
+        ]
+        if _membar_order == MEMBAR_ORDER_ACQ_REL and _membar_scope == SCOPE_CTA:
+            _membar_aliases.append("FENCE")
+        _CTRL_INFOS.append(OpInfo(
+            _membar_name, CLS_CTRL, 6,
+            fixed_imm18=membar_imm18(_membar_order, _membar_scope),
+            aliases=tuple(_membar_aliases),
+            notes="v2: scoped fence/order barrier (release/acquire at scope); "
+                  "reference model is sequentially consistent so this is a "
+                  "decode/validation no-op today",
+        ))
+
 _MISC_INFOS: list[OpInfo] = [
     OpInfo("MOV", CLS_MISC, 0, (RD, RA_IMM)),
     OpInfo("S2R", CLS_MISC, 1, (RD, SR)),
@@ -905,9 +985,76 @@ _SYS_INFOS: list[OpInfo] = [
         notes="v2: eight UINT4 nibbles -> eight zero-extended int8 byte lanes"),
 ]
 
+# ---------------------------------------------------------------------------
+# G1.4 scoped-memory class-7 reference slice (docs/16-aisa-v2.md §5.4, §7.3)
+#
+# The 64-bit v2-C word has no free opcode-suffix field, so the reference slice
+# reuses the v2-C reserved fields:
+#   * ``typ``  = the v1 memory width/signedness code (TM_MEM);
+#   * ``sat``  = reserved, must be zero;
+#   * ``abs_a/neg_a`` = scope[1:0] (CTA/GPU/SYS);
+#   * ``abs_b/neg_b`` = order[1:0] (RELAXED/ACQ/REL/ACQ_REL).
+# The full v2-L word keeps the separate scope/flags fields in docs/16 §7.4.
+# ``imm18`` stays the v1 signed byte offset for loads/stores and the atomic
+# selector for atomics (the byte offset must be zero), so v1 atomics keep
+# their encodings.
+# ---------------------------------------------------------------------------
+_SCOPED_MEM_INFOS: list[OpInfo] = []
+
+_SCOPED_LOAD_ORDERS = (ORDER_RELAXED, ORDER_ACQ)
+_SCOPED_STORE_ORDERS = (ORDER_RELAXED, ORDER_REL)
+
+for _scope in range(3):
+    _scope_name = SCOPE_NAMES[_scope]
+    for _order in _SCOPED_LOAD_ORDERS:
+        _SCOPED_MEM_INFOS.append(OpInfo(
+            f"LDG.{ORDER_NAMES[_order]}.{_scope_name}", CLS_SYS, 16,
+            (RD, MEM_G), typ_mode=TM_MEM, default_typ=TYP_U32,
+            scope=_scope, order=_order,
+            notes="v2: global load with an explicit acquire scope; "
+                  "relaxed loads order nothing",
+        ))
+    for _order in _SCOPED_STORE_ORDERS:
+        _SCOPED_MEM_INFOS.append(OpInfo(
+            f"STG.{ORDER_NAMES[_order]}.{_scope_name}", CLS_SYS, 17,
+            (MEM_G, RB), typ_mode=TM_MEM, default_typ=TYP_U32,
+            scope=_scope, order=_order,
+            notes="v2: global store with an explicit release scope; "
+                  "relaxed stores order nothing",
+        ))
+    for _sel, _sel_name in enumerate(_ATOM_SELECTOR_NAMES):
+        _atomic_ops = ((RD, MEM_GA, RB, RC) if _sel_name == "CAS"
+                       else (RD, MEM_GA, RB))
+        _red_ops = ((MEM_GA, RB, RC) if _sel_name == "CAS"
+                    else (MEM_GA, RB))
+        _shared_ops = ((RD, MEM_SA, RB, RC) if _sel_name == "CAS"
+                       else (RD, MEM_SA, RB))
+        for _order in range(4):
+            _order_name = ORDER_NAMES[_order]
+            _SCOPED_MEM_INFOS.append(OpInfo(
+                f"ATOM.{_sel_name}.{_order_name}.{_scope_name}", CLS_SYS, 18,
+                _atomic_ops, typ_mode=TM_MEM, default_typ=TYP_U32,
+                fixed_imm18=_sel, scope=_scope, order=_order,
+                notes="v2: scoped global atomic RMW; returns the pre-update "
+                      "value; 64 bits needs an even destination/operand pair",
+            ))
+            _SCOPED_MEM_INFOS.append(OpInfo(
+                f"RED.{_sel_name}.{_order_name}.{_scope_name}", CLS_SYS, 19,
+                _red_ops, typ_mode=TM_MEM, default_typ=TYP_U32,
+                fixed_imm18=_sel, scope=_scope, order=_order,
+                notes="v2: scoped global reduction; no return value",
+            ))
+            _SCOPED_MEM_INFOS.append(OpInfo(
+                f"ATOMS.{_sel_name}.{_order_name}.{_scope_name}", CLS_SYS, 20,
+                _shared_ops, typ_mode=TM_MEM, default_typ=TYP_U32,
+                fixed_imm18=_sel, scope=_scope, order=_order,
+                notes="v2: scoped shared-memory atomic RMW; returns the "
+                      "pre-update value",
+            ))
+
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(
     _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS +
-    _MMA_INFOS + _SYS_INFOS
+    _MMA_INFOS + _SYS_INFOS + _SCOPED_MEM_INFOS
 )
 
 MNEMONICS: dict[str, OpInfo] = {}
@@ -943,6 +1090,18 @@ def opinfo_for_instruction(inst: Instruction) -> OpInfo | None:
             continue
         if info.fixed_rd is not None and inst.rd != info.fixed_rd:
             continue
+        if (info.cls == CLS_CTRL and info.op == 6
+                and (inst.typ or inst.sat or inst.abs_a or inst.neg_a
+                     or inst.abs_b or inst.neg_b)):
+            # MEMBAR/FENCE reserved fields must be zero (docs/16 §7.3).
+            continue
+        if info.scope is not None:
+            # Scoped-memory class-7 forms: ``sat`` is reserved and the
+            # abs/neg bits carry scope/order (docs/16-aisa-v2.md §7.3).
+            if inst.sat or scoped_scope(inst) != info.scope:
+                continue
+            if scoped_order(inst) != info.order:
+                continue
         return info
     return None
 
