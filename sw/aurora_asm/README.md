@@ -4,7 +4,7 @@ Dependency-free Python 3.12+ tools for the Aurora GPU ISA (`docs/01-isa.md`):
 
 | File | Purpose |
 |---|---|
-| `isa.py` | **Single source of truth** for the 64-bit encoding, opcode tables, register helpers, `encode`/`decode`/`disasm`. Pure functions, no I/O. |
+| `isa.py` | **Single source of truth** for the 64-bit encoding, the frozen v2-L 128-bit layout, opcode tables, register helpers and `encode`/`decode`/`disasm` (plus `encode_long`/`decode_long`/`disasm_long`). Pure functions, no I/O. |
 | `assembler.py` | Two-pass assembler, listing/JSON/binary/image outputs, CLI. |
 | `asm.py` | CLI alias: `python3 -m aurora_asm.asm`. |
 | `emu.py` | Reference SIMT simulator (golden model) and its CLI. |
@@ -80,7 +80,9 @@ A:  .word 1, 2, 3           ; label on the same line as a directive
 | `.equ NAME, EXPR` | define a constant symbol |
 | `.word V[, V…]` | emit 32-bit little-endian values |
 | `.dword V[, V…]` | emit 64-bit little-endian values (extension useful for `.dword` disassembly) |
+| `.qword V[, V…]` | emit 128-bit little-endian values (used to round-trip an unknown v2-L word) |
 | `.byte V[, V…]` | emit bytes (`-128..255`) |
+| `.isa v1\|v2\|auto` | select the source target from this line (see the v2-L section) |
 | `.asciz "..."` / `.string "..."` | emit UTF-8 bytes plus a NUL terminator |
 | `.ascii "..."` | emit bytes without the terminator |
 
@@ -204,12 +206,16 @@ CLI (also available as `python3 -m aurora_asm.asm`):
 PYTHONPATH=sw python3 -m aurora_asm.assembler input.s \
     -o out.hex [--emit-json out.json] [--bin out.bin] \
     [--image out.img] [--image-data-offset HEX] [--listing out.lst] \
-    [--data-base HEX] [--quiet]
+    [--data-base HEX] [--isa v1|v2|auto] [--quiet]
 ```
 
+* `--isa` — source target. The CLI defaults to `v1`, which rejects AISA v2
+  class-7 and v2-L instructions; `v2` accepts them; `auto` is the permissive
+  library default. A source file can also raise its target with `.isa v2`.
 * `-o/--output` — **64-bit hex image** for `$readmemh`: one 16-hex-digit
   instruction word per line (e.g. `4040080000000200`). Words are numeric
   values; when loaded as little-endian bytes they form the instruction stream.
+  A v2-L 128-bit instruction is two consecutive lines (`lo`, then `hi`).
 * `--bin` — raw binary, 8 bytes little-endian per instruction.
 * `--emit-json` (alias `--json`) — JSON with:
   `format`, `filename`, `kernel`, `entry`, `text_base`, `text_size`,
@@ -378,6 +384,30 @@ inside a region, depth 8). Mask-stack overflow/underflow, a `BSYNC` at the
 wrong address, a divergent branch without a region and an unbalanced region
 are runtime `ILLEGAL_INSTRUCTION` faults. Use `--no-check-divergence` (or
 `assemble(..., check_divergence=False)`) only for encoding experiments.
+
+### AISA v2-L 128-bit words
+
+The v2-L layout (`docs/16-aisa-v2.md` §7.4) is frozen and implemented for the
+ALU/MEM/VECTOR reference slice. A v2-L instruction is 16 bytes and must be
+16-byte aligned, so use `.align 16` when mixing it with 8-byte v1 words:
+
+```asm
+        .align 16
+        IADD.S32   R40, R32, R33     ; 8-bit fields reach R32..R63
+        MOV.S32    R63, 0x12345678   ; 32-bit immediate
+        VADD.S32x4 V4, V0, V1        ; Vn aliases R4n..R4n+3
+        VLD.128.ACQ.GPU V8, [R40+0x10]
+        VST.128.REL.SYS [R40-8], V8
+```
+
+Vector operands are written `V0..V15` and encoded as the base GPR index `4n`;
+they are a *view* of the scalar file, not extra state, so `R0` stays hardwired
+zero. `VLD/VST.128` use a 64-bit even register pair as the base and a signed
+32-bit byte offset, and accept `.RELAXED`/`.ACQ` (loads) or
+`.RELAXED`/`.REL` (stores) with `.CTA`/`.GPU`/`.SYS`. All other v2-L fields
+(`round`, `cacheop`, `aux`, `absneg`) are reserved and must be zero. The
+64-bit v1/v2-C words cannot name `R32+`; the assembler rejects such a source
+line with a pointer to the v2-L path.
 
 ## Example programs
 

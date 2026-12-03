@@ -2,11 +2,13 @@
 
 Status: **specification draft + verified reference slices.** This document is
 the normative proposal for AISA v2.0 (roadmap G1). The 64-bit compatibility
-slice, the numeric-format slice and the divergence reference slice in
+slice, the numeric-format slice, the divergence reference slice, the
+scoped-memory slice and the v2-L 128-bit vector/64-register slice in
 [§9](#9-reference-slices-implemented-and-verified) are implemented and
 gate-verified today; the rest is marked **spec-only** and is not implemented
-in the assembler, emulator, gem5 interpreter or RTL. Nothing in this document
-is a production-conformance claim.
+in the assembler, emulator, gem5 interpreter or RTL. The 128-bit word layout
+([§7.4](#74-v2-l-128-bit-words-frozen)) is **frozen** for the reference
+slice. Nothing in this document is a production-conformance claim.
 
 AISA v1 (`docs/01-isa.md`) remains the bring-up ISA and is unchanged. v2 is
 **dual-decoded**: every v1 word keeps its meaning, and class 7 (SYS), which was
@@ -14,13 +16,13 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 
 | Area | v2.0 decision | Status |
 |---|---|---|
-| Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L spec-only |
-| Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | spec-only |
+| Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L layout frozen; reference slice verified |
+| Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | 64 GPRs + `V0..V15` alias verified; uniform regs spec-only |
 | Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
 | Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; weak model spec-only |
 | Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
-| Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C verified |
+| Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C + v2-L verified |
 
 ## 1. Scope and non-goals
 
@@ -96,7 +98,11 @@ between lanes, warps or workgroups except through the mechanisms in §5.4.
 - `R32..R63` are **not reachable by v1 64-bit words**: the v1 encoding has
   5-bit register fields. They are reachable by v2-L words (8-bit fields) and by
   the v2 register ABI. Code generated for v1 semantics may use `R0..R31`
-  only.
+  only. **Implemented (G1.1):** the reference assembler, Python emulator and
+  gem5 interpreter have the full 64-register file; the v2-L `IADD.S32`,
+  `ISUB.S32`, `IMUL.S32` and `MOV.S32` instructions are the reference path
+  that reaches `R32..R63`, and a 64-bit v1/v2-C word that names `R32+` is
+  rejected by the assembler (it cannot be encoded) and faults in the models.
 
 ### 3.2 128-bit vector view
 
@@ -117,6 +123,13 @@ writes the four underlying 32-bit GPRs. Consequences:
 - the compiler must allocate vector values as indivisible 4-register groups,
   which constrains register pressure;
 - a vector write clobbers four scalar registers and vice versa.
+
+**Implemented (G1.1):** the reference slice aliases `V0..V15` onto
+`R4n..R4n+3` with no separate state. `VMOV.128`, `VADD.S32x4`, `VSUB.S32x4`,
+`VAND.128`, `VOR.128`, `VXOR.128`, `VLD.128` and `VST.128` operate on the
+scalar file; `R0` remains hardwired zero even when a vector write targets the
+`V0` group. A vector operand is encoded as its base GPR index `4n` in the
+8-bit field, and a non-4-aligned base is an illegal instruction.
 
 Alternatives considered:
 
@@ -698,10 +711,10 @@ legacy `imm18` 0/1/2 encodings are exactly `ACQ_REL.CTA/GPU/SYS`, so every v1
 encoding; the 128-bit v2-L proposal (§7.4) keeps its separate `scope` and
 `flags` fields.
 
-### 7.4 v2-L: 128-bit words (proposal, spec-only)
+### 7.4 v2-L: 128-bit words (frozen)
 
-A v2-L instruction is two little-endian 64-bit halves and must be 16-byte
-aligned. `lo` is at `PC`, `hi` at `PC+8`:
+**Frozen by G1.1.** A v2-L instruction is two little-endian 64-bit halves and
+must be 16-byte aligned. `lo` is at `PC`, `hi` at `PC+8`:
 
 ```
 lo (PC+0)
@@ -731,26 +744,68 @@ hi (PC+8)
  7:0    = 0              reserved
 ```
 
+Detection is a two-step check: `lo[63:60] == 0x7` **and**
+`lo[59:54] == 0x3f`. A bare 64-bit class-7 word with `op = 0x3f` and no
+second half is therefore not a valid instruction; the 64-bit disassembler
+renders it as `.dword` and a 64-bit executor faults. Once the marker matches,
+the decoder reads 16 bytes and validates:
+
+| Field | Frozen rule |
+|---|---|
+| `lo[3:0]`, `hi[7:0]` | reserved, must be zero (a non-zero value is an illegal instruction) |
+| `rd/ra/rb/rc` | 8-bit index; v2.0 implements `R0..R63`, an index ≥ 64 is an illegal instruction |
+| vector operands (`Vn`) | encoded as the base GPR index `4n`; the base must be 4-aligned and ≤ 60, otherwise illegal |
+| `imm32` | sign-extended for offsets/addresses; `MOV.S32` writes its low 32 bits |
+| `PE/PI/pred` | the v1 predicate rule; every implemented v2-L op is predicable |
+| `scope` | 0=`CTA`, 1=`GPU`, 2=`SYS`; 3..7 illegal for every implemented memory op |
+| `flags[1:0]` | memory order 0=`RELAXED`, 1=`ACQ`, 2=`REL`, 3=`ACQ_REL`; a load accepts 0/1 and a store 0/2 |
+| `round`, `cacheop`, `aux`, `absneg` | reserved by the reference slice; must be zero |
+
+The v2-L class namespace is separate from the v1 4-bit `class` values:
+
+| Class | Name | Reference-slice status |
+|---|---|---|
+| 0 | ALU | `IADD.S32`, `ISUB.S32`, `IMUL.S32`, `MOV.S32` |
+| 1 | FP | spec-only |
+| 2 | MEM | `VLD.128`, `VST.128` (with `.RELAXED`/`.ACQ`/`.REL` and `.CTA`/`.GPU`/`.SYS`) |
+| 3 | CTRL | spec-only (32-bit PC-relative branches) |
+| 4 | MISC | spec-only |
+| 5 | TEX | spec-only |
+| 6 | MMA | spec-only |
+| 7 | UNIFORM | spec-only |
+| 8 | SYSTEM | spec-only |
+| 9 | VECTOR | `VMOV.128`, `VADD.S32x4`, `VSUB.S32x4`, `VAND.128`, `VOR.128`, `VXOR.128` |
+| 10..15 | reserved | illegal instruction |
+
+The reference-slice opcode map is [Appendix E](#appendix-e--v2-l-opcode-map-reference-slice).
+
 Consequences:
 
 - **8-bit register fields** reach `R0..R255`; v2.0 implements `R0..R63` and
-  `UR0..UR63`, and a register index above 63 is an illegal instruction.
+  `UR0..UR63`, and a register index above 63 is an illegal instruction.  The
+  v1/v2-C 5-bit words still reach only `R0..R31`, so dual decode keeps its
+  compatibility guarantee.
 - **8-bit `typ`** can name every format, address space and access width without
   overloading the mnemonic; the assembler still emits readable suffixes.
+  The reference slice implements `typ=0` (`.S32x4` vector lanes / `.S32`
+  scalar) and `typ=7` (`.128`); any other `typ` on an implemented opcode is an
+  illegal instruction.
 - **32-bit immediate** covers byte offsets, 32-bit constants and ±2 GiB
-  branches. 64-bit constants come from the constant bank (`LDC.64`) or two
-  `MOV`s.
+  branches (the branch half is spec-only). 64-bit constants come from the
+  constant bank (`LDC.64`) or two `MOV`s.
 - Branch targets: `BRA`/`BRA.P` take a signed byte displacement from `PC+16`
   (`imm32`), `JMP` takes an absolute 32-bit byte address. Targets must be
-  8-byte aligned (16-byte if the target is a v2-L word).
+  8-byte aligned (16-byte if the target is a v2-L word). **Spec-only:** the
+  reference slice has no v2-L control-flow class, so v2-L code branches with
+  the dual-decoded v1 64-bit `BRA`/`BRA.P` words.
 - The 16-byte alignment keeps a v2-L instruction inside one 64-byte cache
   line and makes fetch/predecode a two-cycle fixed pattern.
 
 Why 128-bit rather than a 64-bit-plus-extension format: the register file,
 `typ` and `imm32` requirements do not fit a 64-bit word without an escape per
 instruction; a fixed 16-byte length keeps decode simple and LLVM MC work
-bounded. The cost is instruction-fetch bandwidth for v2-L-heavy code; the G3
-model must measure it. This remains open decision 1 (§11).
+bounded. The layout is frozen; the cost is instruction-fetch bandwidth for
+v2-L-heavy code, which the G3 model must measure (open decision 1, §11).
 
 ### 7.5 Constant pools
 
@@ -787,9 +842,17 @@ STG.REL.SYS [R4], R10
 ATOM.ADD.ACQ_REL.GPU R9, [R4], R8
 MEMBAR.ACQ_REL.GPU
 
-; v2-L 128-bit forms (spec-only, not accepted by the current assembler)
-LDG.ACQ.GPU.R64 R10, [R4]
-ATOM.ADD.ACQ_REL.GPU.S32 R9, [R4], R8
+; v2-L 128-bit forms (implemented reference slice, §9.7)
+.align 16
+IADD.S32    R40, R32, R33
+MOV.S32     R63, 0x12345678
+VMOV.128    V8, V0
+VADD.S32x4  V4, V0, V1
+VAND.128    V12, V8, V0
+VLD.128.ACQ.GPU  V4, [R40+0x10]
+VST.128.REL.SYS  [R40-8], V12
+
+; spec-only v2-L/spec forms (not accepted by the current assembler)
 BSSY 0x120
 @P0 BRA 0x100
 BSYNC
@@ -801,7 +864,9 @@ Suffix grammar: `OP[.type][.scope][.order][.cacheop]`. Types: `.F32`, `.F16`,
 `.BF16`, `.E4M3`, `.E5M2`, `.TF32`, `.S8/.U8/.S16/...`, `.S4/.U4`, `.64`,
 `.128`. Scopes: `.CTA/.GPU/.SYS`. Orders: `.ACQ/.REL/.ACQ_REL/.RELAXED`.
 Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
-`.F32x4`, `.F16x8`, `.S8x16`, `.S4x32`.
+`.S32x4` (implemented), `.F32x4`, `.F16x8`, `.S8x16`, `.S4x32` (spec-only).
+An immediate-form v2-L `MOV.S32 Rd, imm32` accepts a signed value or a raw
+32-bit pattern (like the v1 `imm18` convention).
 
 ### 8.3 Migration
 
@@ -810,10 +875,14 @@ Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
 2. **Binary compatibility.** v1 images run on v2 hardware unchanged. v2 images
    do not run on v1 hardware (class-7 fault). A v2 image that contains only v1
    words is identical to a v1 image.
-3. **Toolchain mode.** The intended interface is `--isa=v1|v2` (default `v1`)
-   and an `.isa v2` source directive. **Not implemented yet**: the current
-   reference toolchain accepts the v2-C mnemonics unconditionally because they
-   were illegal in v1; the mode flag is a G1.1 deliverable.
+3. **Toolchain mode (implemented).** The assembler CLI takes `--isa v1|v2`
+   (default `v1`) and a source file may raise the target with `.isa v2`.
+   `v1` rejects class-7 (v2-C), v2-L and `R32..R63` operands, so a v1 image
+   cannot accidentally contain a v2-only word. `v2` is a strict superset:
+   every v1 program assembles byte-identically. For backward compatibility the
+   Python library's `assemble()` keeps `isa="auto"` as its default (the
+   historical permissive behaviour); pass `isa="v1"`/`"v2"` to select a target
+   explicitly. The emulator accepts both (it is the dual-decoded machine).
 4. **Capability detection.** `S2R %isa_version` / `%isa_features` (§3.4),
    proposal only.
 5. **ELF.** Proposal: `e_flags` bit 0 marks an AISA v2 image; the kernel
@@ -824,7 +893,7 @@ Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
 
 ## 9. Reference slices (implemented and verified)
 
-Four G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
+Five G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
 in the gem5 interpreter
 (`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in the golden
 vector corpus: the **64-bit compatibility slice** (the original five class-7
@@ -833,7 +902,9 @@ instructions plus the retrofitted narrow-format conversions; §9.1), the
 conversion/packing; §9.1), the **divergence reference slice** (class-3
 `BSSY`/`BSYNC`/`PBREAK`; §9.5) and the **scoped-memory reference slice**
 (class-7 scoped loads/stores/atomics plus `MEMBAR`/`FENCE`, and the litmus
-corpus; §9.6). No RTL was changed.
+corpus; §9.6), and the **v2-L 128-bit slice** (the frozen word layout,
+`V0..V15` aliasing, `R32..R63` addressing, vector ALU/bitwise ops and 128-bit
+loads/stores; §9.7). No RTL was changed.
 
 ### 9.1 Instructions
 
@@ -887,6 +958,8 @@ encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
 | `isa_v2_divergence` | `thirdparty/aurora-gem5/tests/programs/isa_v2_divergence.s` | nested divergent if/else (2 levels), `BSYNC` reconvergence and mask snapshots, predicated lanes after reconvergence, a uniform branch inside a region, and 8 simultaneously open regions (depth limit) |
 | `isa_v2_loop_break` | `thirdparty/aurora-gem5/tests/programs/isa_v2_loop_break.s` | per-lane `PBREAK` loop break with different exit iterations, uniform loop back-edge, reconvergence to the full mask |
 | `isa_v2_scoped_mem` | `thirdparty/aurora-gem5/tests/programs/isa_v2_scoped_mem.s` | scoped 32/64-bit `LDG`/`STG` round-trips, 32/64-bit global `ATOM`/`RED` and shared `ATOMS` old/new values including a 64-bit CAS, and every `MEMBAR`/`FENCE` order/scope form |
+| `isa_v2_vecreg` | `thirdparty/aurora-gem5/tests/programs/isa_v2_vecreg.s` | all 32 lanes: `VADD/VSUB.S32x4`, `VAND/VOR/VXOR.128`, `VMOV.128`, `VLD.128[.ACQ.GPU]`/`VST.128[.REL.GPU]` with a signed imm32 offset, the `V0`/`V8`/`V9`/`V11`/`V15` aliases (R0..R3, R32..R35, R36..R39, R44..R47, R60..R63) and `R0` staying zero through a vector write |
+| `isa_v2_r64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_r64.s` | scalar `IADD/ISUB/IMUL/MOV.S32` entirely in `R32..R63` (with imm32 negative/raw patterns and 32-bit wrap), `V10/V12/V15` reads, `V0` proving `R0` is hardwired, and a 128-bit reload into a fresh high register group |
 | `litmus_mp`, `litmus_sb`, `litmus_lb`, `litmus_iriw`, `litmus_wrc`, `litmus_rwc` | `tests/litmus/programs/` (generated from `tests/litmus/corpus.py`) | four-warp litmus corpus at `GPU` scope with `STG.REL`/`LDG.ACQ` on the causally ordered accesses; the expected window is the emulator's SC outcome, checked by the runner to be in the permitted set |
 | `litmus_mp_relaxed`, `litmus_mp_fence` | `tests/litmus/programs/` | the same MP program with explicit `RELAXED` scoped accesses and with plain accesses plus `MEMBAR.ACQ_REL.GPU`, exercising the scoped-op and fence encodings on gem5 |
 
@@ -900,7 +973,7 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 300 tests, OK (skipped=5)
+# -> Ran 324 tests, OK (skipped=5)
 
 # litmus corpus: 54 (test x style x scope) variants
 tests/litmus/run_litmus.sh --check-programs
@@ -909,20 +982,29 @@ tests/litmus/run_litmus.sh --check-programs
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all 23 golden vectors
+# -> PASS: AISA interpreter matched all 25 golden vectors
 
-# incremental rebuild of the shared gem5 binary with this interpreter
-# (copy aurora_isa.{cc,hh} into the shared gem5 source tree, then)
-scons build/RISCV/gem5.opt -j"$(nproc)"
+# rebuild the shared gem5 binary with the Aurora EXTRAS overlay (the rootless
+# toolchain PATH/LD_LIBRARY_PATH selects the uv Python; this run was a full
+# rebuild because the EXTRAS path changed, not just the interpreter)
+REPO=$(pwd)
+(cd thirdparty/gem5 && \
+  PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/venv/bin:\
+/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/bin:\
+/home/aq/ws/gpu/.worktrees/gem5/.tools/bin:$PATH \
+  LD_LIBRARY_PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/\
+cpython-3.13.18-linux-x86_64-gnu/lib:$LD_LIBRARY_PATH \
+  scons build/RISCV/gem5.opt -j"$(nproc)" \
+    EXTRAS="$REPO/thirdparty/aurora-gem5/src")
 # -> SCONS_EXIT=0
 
-# mandatory gate: native gem5 L0, all 23 vectors, strict
+# mandatory gate: native gem5 L0, all 25 vectors, strict
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
 LD_LIBRARY_PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x17 vectors (9 v1 + 5 v2 slices + isa_v2_scoped_mem +
-#    8 litmus vectors)
+# -> GATE PASS all 0x19 vectors (9 v1 + 8 v2-slice vectors, including
+#    isa_v2_vecreg and isa_v2_r64, + 8 litmus vectors)
 ```
 
 The gem5 gate compares the memory result window, not GPRs; the emulator unit
@@ -942,13 +1024,20 @@ part of this evidence.
   semantics, scope-aware visibility and RTL fences are G4.
 - Cache operators (`.CA/.CG/.CS/.LU/.CV/.WB/.WT`, §5.5) remain spec-only; the
   reference slice accepts no cache-op suffix.
-- v2-L encoding (§7.4) has no implementation, assembler support or vectors.
-- The FP8/TF32/INT4 MMA shapes (§6.6), vector-register instructions and the
-  uniform datapath have no implementation. The numeric slice verifies operand
-  conversion and packing only, not tensor-core execution.
+- The v2-L reference slice (§9.7) covers ALU, VECTOR and MEM only. The v2-L
+  FP/CTRL/MISC/TEX/MMA/UNIFORM/SYSTEM classes, `round`/`cacheop`/`aux`/
+  `absneg`, `VADD.F32x4` and the wider vector types (`.F16x8`, `.S8x16`,
+  `.S4x32`) are spec-only. The vector unit has no separate register file and
+  no 128-bit atomic; a 16-byte access is not single-copy atomic.
+- The FP8/TF32/INT4 MMA shapes (§6.6) and the uniform datapath have no
+  implementation. The numeric slice verifies operand conversion and packing
+  only, not tensor-core execution.
 - No RTL implements divergence/reconvergence (roadmap G3.3); the RTL
   `BSSY`/`BSYNC` cases are still no-ops. No RTL, synthesis or performance
   claim follows from these slices.
+- ABI/ELF, debug conventions and capability detection (`S2R %isa_version` /
+  `%isa_features`) are proposals; no ELF flag or driver path selects v2.
+- Subgroup/warp ops and per-thread PCs remain spec-only (D4).
 
 ### 9.5 Divergence reference slice (G1.2)
 
@@ -1043,6 +1132,71 @@ vectors.  The model is still SC, so observing only the SC outcome is expected,
 not a fence failure; the litmus files are the reusable corpus for the G4 weak
 model and RTL.
 
+### 9.7 v2-L 128-bit vector / 64-register reference slice (G1.1, G1.6)
+
+The frozen §7.4 layout is implemented in the reference assembler, the Python
+emulator and the gem5 interpreter.  The slice deliberately covers the three
+things the 128-bit word exists for — 8-bit register fields, a 32-bit immediate
+and a 128-bit vector view — with one small coherent instruction family per v2-L
+class:
+
+| Class | Op | Mnemonic | Operands | Semantics |
+|---|---|---|---|---|
+| 0 (ALU) | 0 | `IADD.S32` | `Rd, Ra, Rb` | `Rd = (Ra + Rb) mod 2^32`; reaches `R0..R63` |
+| 0 | 1 | `ISUB.S32` | `Rd, Ra, Rb` | `Rd = (Ra − Rb) mod 2^32` |
+| 0 | 2 | `IMUL.S32` | `Rd, Ra, Rb` | `Rd = (Ra × Rb) mod 2^32` |
+| 0 | 3 | `MOV.S32` | `Rd, imm32` | `Rd = imm32[31:0]` (signed or raw pattern) |
+| 2 (MEM) | 0 | `VLD.128[.order][.scope]` | `Vd, [Ra_pair + simm32]` | 16-byte global load into `R4d..R4d+3`; `order` is `RELAXED`/`ACQ` |
+| 2 | 1 | `VST.128[.order][.scope]` | `[Ra_pair + simm32], Vb` | 16-byte global store from `R4b..R4b+3`; `order` is `RELAXED`/`REL` |
+| 9 (VECTOR) | 0 | `VMOV.128` | `Vd, Va` | copy 16 bytes (four GPRs) |
+| 9 | 1 | `VADD.S32x4` | `Vd, Va, Vb` | four independent 32-bit adds, each mod 2^32 |
+| 9 | 2 | `VSUB.S32x4` | `Vd, Va, Vb` | four independent 32-bit subtracts |
+| 9 | 3 | `VAND.128` | `Vd, Va, Vb` | 128-bit bitwise AND |
+| 9 | 4 | `VOR.128` | `Vd, Va, Vb` | 128-bit bitwise OR |
+| 9 | 5 | `VXOR.128` | `Vd, Va, Vb` | 128-bit bitwise XOR |
+
+`Vn` is encoded as the base GPR index `4n` in the 8-bit field, so the vector
+operand names the same `R4n..R4n+3` group the scalar view uses and there is no
+vector register file.  `R0` remains hardwired zero: a write to `V0` clobbers
+`R1..R3` but leaves `R0` at zero.  A non-4-aligned vector base, a base above
+60, a 128-bit base pair above 62, or a 64-bit word that names `R32+` is
+rejected by the assembler and faults in both models.  The 128-bit load/store
+uses a 64-bit even pair base and a sign-extended `simm32` byte offset; the
+address wraps modulo 2^64 and must be 16-byte aligned (code 2 otherwise).  The
+scoped order/scope fields are decoded and validated; as in §9.6 the reference
+models are sequentially consistent, so they add no observable ordering.
+
+**Why this set.** The three families exercise every field the layout adds —
+the 8-bit `rd/ra/rb`, `typ`, `imm32`, `PE/PI/pred`, `scope` and `flags` — with
+the smallest useful semantics: integer vector arithmetic and bitwise ops cover
+the scalar-file alias with no new state, `VLD/VST.128` cover the wide memory
+path and the 64-bit base pair, and `IADD/ISUB/IMUL/MOV.S32` are the minimal
+scalar path that can address `R32..R63`.  Float vector ops, shuffles, 128-bit
+atomics, v2-L control flow and the uniform class are deliberately left to G3
+and later; they do not change the frozen field layout.
+
+**Compatibility.** A v1 program assembles byte-identically with `--isa v1`
+(the CLI default) and `--isa v2`; the emulator executes both because the
+machine is dual-decoded.  `--isa v1` rejects class-7 (v2-C) and v2-L
+mnemonics, and `.isa v2` raises a file's target.  The Python library keeps
+`isa="auto"` as its default for existing callers.
+
+**Evidence.** `tests/test_aisa_v2.py` (`TestV2LEncoding`,
+`TestV2LVectorEmu`, `TestV2LR64Emu`, `TestIsaMode`) covers field placement,
+round-trip, aliasing, `R0`, predication, scoped forms, misalignment/page
+faults and every reserved-field fault.  `tests/test_arch_gate.py` checks the
+two vector images independently of the generator.  The golden vectors
+`isa_v2_vecreg` (all 32 lanes, per-lane result blocks) and `isa_v2_r64`
+(scalar `R32..R63`, `V0/V10/V12/V15`) are in §9.2; the reference emulator
+generates the expected windows, the standalone C++ interpreter matches all 25
+vectors, and the native gem5 L0 gate runs them with `--strict` (§9.3).  No RTL
+was changed or is claimed.
+
+**Not covered by this slice.** The v2-L FP/CTRL/MISC/TEX/MMA/UNIFORM/SYSTEM
+classes, `round`/`cacheop`/`aux`/`absneg`, `.F32x4`/`.F16x8`/`.S8x16`/`.S4x32`,
+128-bit atomics and a separate vector file are spec-only.  ABI/ELF flags,
+subgroup ops and per-thread PCs remain open G1/G2 items.
+
 ## 10. Non-goals and explicitly deferred items
 
 | Item | Why deferred |
@@ -1060,7 +1214,7 @@ model and RTL.
 
 | # | Decision | Options | Owner / when |
 |---|---|---|---|
-| 1 | Final word width | 128-bit v2-L (current proposal) vs 64-bit + extension words | G1.1 paper decode + LLVM MC prototype (G2) |
+| 1 | Final word width | **Resolved for the v2.0 reference layout:** 128-bit v2-L is frozen (§7.4). Still open: whether the final hardware keeps 16-byte instructions or a 64-bit + extension format, to be decided by the G3 fetch-bandwidth/area model and the G2 LLVM MC prototype | G3 model / G2 prototype |
 | 2 | Uniform datapath split | Separate scalar issue port vs shared issue with lane-mask off | G3 scheduler model |
 | 3 | L1 write policy | Write-through (v1) vs write-back with acquire/release invalidate | G4 |
 | 4 | Coherence fabric | ACE-Lite/CHI vs native target-SoC fabric | G4 |
@@ -1069,7 +1223,7 @@ model and RTL.
 | 7 | Graphics tiling | From G6 measurements | G6 |
 | 8 | Register count | 64 vs 32+vector-file vs 128 | G3 area study |
 | 9 | FP8 scaling | Software pre-scale (v2.0) vs MMA scale operands | G5 |
-| 10 | v2 mode flag | `--isa` flag vs `.isa` directive vs ELF flag only | G1.1 |
+| 10 | v2 mode flag | **Resolved for the toolchain:** `--isa v1|v2` (CLI default `v1`) plus the `.isa v2` directive are implemented; ELF `e_flags` and capability detection remain open | G1.1 (toolchain done), G2 (ELF) |
 
 ## Appendix A — v2-C opcode map (class 7)
 
@@ -1158,3 +1312,27 @@ All other class-3 opcodes keep their AISA v1 meaning (`docs/01-isa.md` §7).
 (G3.3 implements them in hardware), while the reference emulator/interpreter
 implement the v2 semantics above. `PBREAK` reuses a formerly unassigned
 class-3 opcode, so a v1 decoder faults on it as an illegal instruction.
+
+## Appendix E — v2-L opcode map (reference slice)
+
+```
+class op  mnemonic        operands                 typ  scope/flags
+0     0   IADD.S32        Rd, Ra, Rb               0    —
+0     1   ISUB.S32        Rd, Ra, Rb               0    —
+0     2   IMUL.S32        Rd, Ra, Rb               0    —
+0     3   MOV.S32         Rd, imm32                0    —
+2     0   VLD.128         Vd, [Ra_pair+simm32]     7    flags=0/1, scope=0..2
+2     1   VST.128         [Ra_pair+simm32], Vb     7    flags=0/2, scope=0..2
+9     0   VMOV.128        Vd, Va                   7    —
+9     1   VADD.S32x4      Vd, Va, Vb               0    —
+9     2   VSUB.S32x4      Vd, Va, Vb               0    —
+9     3   VAND.128        Vd, Va, Vb               7    —
+9     4   VOR.128         Vd, Va, Vb               7    —
+9     5   VXOR.128        Vd, Va, Vb               7    —
+```
+
+All other v2-L class/op pairs are illegal instructions in the reference
+models. `Vn` is encoded as the base GPR index `4n`; `rd`/`ra`/`rb`/`rc` are
+8-bit fields; the memory base is an even 64-bit pair and `simm32` is
+sign-extended. `round`, `cacheop`, `aux` and `absneg` must be zero. A v2-L
+instruction is 16-byte aligned and its two halves are `lo` then `hi`.

@@ -19,9 +19,14 @@ reference slices are the 64-bit class-7 compatibility slice (FP8/FP16/BF16
 conversions, the G1.3 TF32/BF16-widening/INT8/INT4 conversion and packing
 ops, and `LEA.64`) and the class-3 divergence reference slice
 (`BSSY`/`BSYNC`/`PBREAK`), in the assembler, reference emulator and gem5
-interpreter; no RTL implements them. The 128-bit encoding, 64+ registers and
-the scoped memory model are spec-only and this document does not describe
-them.
+interpreter; no RTL implements them. The G1.1 v2-L 128-bit word layout is
+frozen and its reference slice (64 GPRs `R0..R63`, the `V0..V15` alias of
+`R4n..R4n+3`, `IADD/ISUB/IMUL/MOV.S32`, `VLD/VST.128` and the 128-bit
+vector ALU/bitwise ops) is implemented in the assembler, emulator and gem5
+interpreter, as is the scoped memory operation slice. The remaining v2-L
+classes, the weak memory model, ABI/ELF and per-thread PCs are spec-only and
+this document does not describe them; see
+[`16-aisa-v2.md`](16-aisa-v2.md) §7.4 and §9.7.
 
 ## 1. Execution model
 
