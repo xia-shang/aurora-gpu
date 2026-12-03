@@ -1,11 +1,12 @@
 # AISA v2 — Aurora Instruction Set Architecture, version 2
 
-Status: **specification draft + verified reference slice.** This document is
-the normative proposal for AISA v2.0 (roadmap G1). Only the 64-bit
-compatibility slice in [§9](#9-reference-slice-implemented-and-verified) is
-implemented and gate-verified today; the rest is marked **spec-only** and is
-not implemented in the assembler, emulator, gem5 interpreter or RTL. Nothing in
-this document is a production-conformance claim.
+Status: **specification draft + verified reference slices.** This document is
+the normative proposal for AISA v2.0 (roadmap G1). The 64-bit compatibility
+slice and the divergence reference slice in
+[§9](#9-reference-slices-implemented-and-verified) are implemented and
+gate-verified today; the rest is marked **spec-only** and is not implemented
+in the assembler, emulator, gem5 interpreter or RTL. Nothing in this document
+is a production-conformance claim.
 
 AISA v1 (`docs/01-isa.md`) remains the bring-up ISA and is unchanged. v2 is
 **dual-decoded**: every v1 word keeps its meaning, and class 7 (SYS), which was
@@ -15,7 +16,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 |---|---|---|
 | Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L spec-only |
 | Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | spec-only |
-| Divergence | mask/reconvergence stack, `BSSY`/`BSYNC`/`PBREAK` | spec-only |
+| Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
 | Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | spec-only |
 | Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | FP8 verified; others spec-only |
@@ -192,47 +193,73 @@ G2 ABI freeze.
 Each warp owns a mask stack of depth 8. An entry is
 
 ```
-{ reconv_pc : u32,      // byte PC where the region reconverges
+{ reconv_pc : u32,      // byte PC of the region's BSYNC instruction
   saved_mask : u32,     // active mask at BSSY
-  path_masks : u32[?],  // masks of paths that have not yet reached reconv_pc
-  wait_mask  : u32 }    // lanes already waiting at BSYNC
+  wait_mask  : u32,     // lanes parked at the region boundary (BSYNC/PBREAK)
+  pending    : [(u32 mask, u32 pc), ...]  // reference-model continuation list
+}
 ```
 
-Depth overflow, pop-underflow, an unreachable reconvergence target, and a
-`BSYNC` executed outside its region are illegal-instruction faults
-(code 1).
+A `BSSY` push that would exceed depth 8, a `BSYNC`/`PBREAK` with no open
+region, a `BSYNC` that is not the innermost region's `reconv_pc`, a lane that
+arrives at the region boundary twice, a divergent branch with no open region,
+and a region whose non-exited lanes can never reconverge are
+illegal-instruction faults (code 1). `BAR.SYNC` while any open region is split
+or waiting is a `BARRIER_DEADLOCK` fault (code 5), because the warp can never
+satisfy the barrier as a convergent unit.
 
 ### 4.2 Instructions
 
 | Instruction | Encoding | Semantics |
 |---|---|---|
-| `BSSY <reconv>` | CTRL op 10, `imm18` = signed half-word delta to the reconvergence PC (v2-L recomputes as imm32) | Push `{reconv_pc, saved_mask = active mask, path_masks = 0}`. Must be immediately followed (PC+8) by the conditional branch it guards; otherwise illegal instruction. |
-| `BRA.P` | CTRL op 1 (v1) | v1 requires a uniform predicate and faults otherwise (`DIVERGENT_BRANCH`). In v2 a non-uniform predicate diverges: the taken and fall-through masks are recorded against the innermost `BSSY` entry. A divergent `BRA.P` without an enclosing `BSSY` is an illegal instruction. |
-| `BSYNC` | CTRL op 11 | The active lanes enter the innermost region's wait set. When every non-exited lane of `saved_mask` has arrived (or exited/`PBREAK`-ed), restore `active = saved_mask` (minus exited lanes) and pop. If this is not the innermost region, illegal instruction. |
-| `PBREAK` | v2-L CTRL class, opcode to be assigned (v1 class-3 op 12 is the `BREAK` trap) | For each lane where the guard holds: restore `active |= that lane` (it leaves the region), pop nothing; the remaining lanes continue. The region's `BSYNC` reconverges the rest and finally restores `saved_mask`. A `PBREAK` outside a region is illegal. |
-| `BARA`/`BAR.SYNC` | CTRL op 4 | Must be executed with a *convergent* warp: all lanes of the warp that are still alive participate. A warp that arrives at a barrier with divergent masks faults (`BARRIER_DEADLOCK`, code 5); software must reconverge before barriers. |
+| `BSSY <reconv>` | CTRL op 10, `imm18` = signed half-word delta from PC+8 to the reconvergence PC (the same convention as `BRA`; v2-L would recompute it as imm32) | Push `{reconv_pc = PC+8+8*imm18, saved_mask = active mask, wait_mask = 0, pending = []}`. The target must be the 8-byte-aligned `BSYNC` instruction that closes the region; a `BSSY` is not predicable. Depth 8; a ninth push is an overflow fault. The reference slice permits an arbitrary structured region body between `BSSY` and `BSYNC` (the original proposal required the guarded branch at PC+8; that restriction is relaxed because loops with `PBREAK` need a region body before the branch). |
+| `BRA.P` / `@P BRA` | CTRL op 1 (v1); a predicate prefix on op 0 has the same rule | If the predicate selects all active lanes the branch is uniform and takes the target. If it is false for all active lanes, execution falls through. If it selects a strict, non-empty subset and a region is open, the branch diverges: the taken lanes jump to the target and the fall-through mask with the next PC is appended to the innermost region's `pending` list. A divergent branch with no open region is an illegal instruction. |
+| `BSYNC` | CTRL op 11 | The current active mask joins the innermost region's `wait_mask`; the current path ends. If a continuation is pending it resumes (LIFO); otherwise the region reconverges when `saved_mask & ~exited_mask` is covered by `wait_mask`, the entry is popped, and execution continues at `reconv_pc + 8` with the reconverged mask. A `BSYNC` is not predicable and must execute at the innermost region's `reconv_pc`; otherwise illegal instruction. |
+| `PBREAK` | CTRL op 16, guard through `PE`/`PI`/`pred` | Lanes for which the guard holds leave the current path and park in the innermost region's `wait_mask`; the remaining lanes continue at PC+8. If every active lane breaks, the path is finished and the region is treated as if `BSYNC` had arrived. A `PBREAK` outside a region is illegal instruction. |
+| `BARA`/`BAR.SYNC` | CTRL op 4 | Must be executed with a *convergent* warp: all lanes of the warp that are still alive participate. A warp that arrives at a barrier while any open region is split or waiting faults (`BARRIER_DEADLOCK`, code 5); software must reconverge before barriers. |
 
-Ordering of the two paths of a divergent branch is **not architecturally
-visible** except through the memory model. The reference emulator executes the
-taken path first, then the fall-through; hardware may interleave at any
-instruction boundary. Software may not rely on the order.
+Ordering of the paths of a divergent branch is **not architecturally visible**
+except through the memory model. The reference emulator executes the taken
+path first and resumes pending fall-through paths in LIFO order; hardware may
+interleave at any instruction boundary. Software may not rely on the order.
 
 ### 4.3 Structured control flow
 
-v2.0 requires structured control flow. Statically:
+v2.0 requires structured control flow. The reference toolchain splits the
+rules into **static** checks (assembler errors) and **dynamic** checks
+(runtime faults):
+
+Static, enforced by `assembler.validate_divergence` (always on; disable with
+`assemble(..., check_divergence=False)` or `--no-check-divergence`):
 
 - `BSSY`/`BSYNC` nest properly; a region's `BSYNC` is outside all inner
   regions;
-- the reconvergence target is 8-byte aligned (16-byte for a v2-L target) and
-  not inside a nested region;
-- a region's `BSYNC` is reachable from every path of the region;
-- backward branches inside a region that change the active mask must re-enter
-  through the region's `BSSY`; otherwise the mask stack is unbalanced.
+- a `BSSY`'s reconvergence target is exactly the `BSYNC` that closes it,
+  is forward and 8-byte aligned;
+- a `PBREAK` is statically inside at least one open region;
+- at most 8 regions are open at any point in the instruction stream.
 
-These rules are checked by the assembler/verifier at assemble time where
-possible and by the emulator's dynamic mask-stack checks otherwise. Breaking
-them is undefined behaviour in v2.0; a later revision may define a tolerant
-scheduler.
+Dynamic, enforced by the reference emulator and the gem5 interpreter:
+
+- mask-stack overflow (push at depth 8) and underflow (pop with no region);
+- a `BSYNC` executed at anything other than the innermost region's target;
+- a lane arriving at the region boundary twice;
+- a divergent branch with no open region;
+- a `PBREAK` with no open region;
+- an unreachable reconvergence target: when the last path finishes, every
+  non-exited lane of `saved_mask` must be in `wait_mask` (an `EXIT`/`KILL`
+  lane is removed from the reconverged mask instead).
+
+These static rules are necessary but not sufficient: an unstructured branch
+can jump over or into a region. Such a program is caught dynamically when the
+wrong `BSYNC` executes, when the stack overflows/underflows, or when the
+region cannot reconverge; otherwise the behaviour is that of the mask-stack
+model (the reference model has no independent per-lane PCs). The reference
+model also accepts a divergent **backward** branch inside a region: the
+fall-through mask is appended to the region's continuation list instead of
+requiring re-entry through `BSSY`. Since a lane that has fallen into a
+continuation no longer executes, the pending masks are pairwise disjoint and
+the list is bounded by the 32 lanes of a warp.
 
 ### 4.4 Forward progress
 
@@ -697,13 +724,15 @@ Cache ops: `.CA/.CG/.CS/.LU/.CV/.WB/.WT`. Vector types add a width:
 6. **Deprecations.** None in v2.0. The v1 generic `LD`/`ST` remain
    global-only; v2 code uses `LDG`/`STG` with scopes.
 
-## 9. Reference slice (implemented and verified)
+## 9. Reference slices (implemented and verified)
 
-The first G1 increment is the **64-bit compatibility slice**: five class-7
-instructions plus the retrofitted narrow-format conversions. It is implemented
-in `sw/aurora_asm/{isa,assembler,emu}.py`, in the gem5 interpreter
-(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in two golden
-vectors. No RTL was changed.
+Two G1 increments are implemented in `sw/aurora_asm/{isa,assembler,emu}.py`,
+in the gem5 interpreter
+(`thirdparty/aurora-gem5/src/dev/aurora/aurora_isa.cc`), and in four golden
+vectors: the **64-bit compatibility slice** (five class-7 instructions plus
+the retrofitted narrow-format conversions; §9.1) and the **divergence
+reference slice** (class-3 `BSSY`/`BSYNC`/`PBREAK`; §9.5). No RTL was
+changed.
 
 ### 9.1 Instructions
 
@@ -736,6 +765,8 @@ encoded pattern), while `IADD`/`ISUB` sign-extend it. Code that needs
 |---|---|---|
 | `isa_v2_numerics` | `thirdparty/aurora-gem5/tests/programs/isa_v2_numerics.s` | 32 FP32 inputs × 8 conversions (E4M3/E5M2/FP16/BF16 both directions) + 6 FP16 arithmetic results; zeros, signed zeros, subnormals, ties, max finite, overflow, ±inf, NaN |
 | `isa_v2_mem64` | `thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s` | `LDG.64`/`STG.64` round-trip and immediate offsets; `LEA.64` carry/wraparound/zero-extension; one golden window covers inputs, round-trip and results |
+| `isa_v2_divergence` | `thirdparty/aurora-gem5/tests/programs/isa_v2_divergence.s` | nested divergent if/else (2 levels), `BSYNC` reconvergence and mask snapshots, predicated lanes after reconvergence, a uniform branch inside a region, and 8 simultaneously open regions (depth limit) |
+| `isa_v2_loop_break` | `thirdparty/aurora-gem5/tests/programs/isa_v2_loop_break.s` | per-lane `PBREAK` loop break with different exit iterations, uniform loop back-edge, reconvergence to the full mask |
 
 Expected images come from the reference emulator (`sw/aurora_asm/golden.py`);
 nothing is hand-computed.
@@ -747,35 +778,63 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 246 tests, OK (skipped=5)
+# -> Ran 270 tests, OK (skipped=5)
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all golden vectors
+# -> PASS: AISA interpreter matched all 13 golden vectors
 
-# mandatory gate: native gem5 L0, all 11 vectors, strict
+# mandatory gate: native gem5 L0, all 13 vectors, strict
 # (this worktree has no submodule build, so the shared artifacts are passed
 # explicitly; the gem5 EXTRAS sources were rebuilt from the same interpreter)
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
 LD_LIBRARY_PATH=/home/aq/ws/gpu/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x0b vectors (9 v1 + isa_v2_numerics + isa_v2_mem64)
+# -> GATE PASS all 0x0d vectors (9 v1 + isa_v2_numerics + isa_v2_mem64 +
+#    isa_v2_divergence + isa_v2_loop_break)
 ```
 
 The gem5 gate compares the memory result window, not GPRs; the emulator unit
-tests cover register results and the conversion corner cases. No RTL build or
-RTL change is part of this evidence.
+tests cover register results, the mask snapshots and the conversion corner
+cases. No RTL build or RTL change is part of this evidence.
 
 ### 9.4 What is *not* verified
 
-- Divergence/reconvergence (§4) has no implementation.
 - The scoped memory model and atomics (§5.3–5.5) have no implementation;
   `MEMBAR` is still a no-op and the model is sequentially consistent.
 - v2-L encoding (§7.4) has no implementation, assembler support or vectors.
 - TF32/INT4 formats, vector-register instructions and the uniform datapath have
   no implementation.
-- No RTL, synthesis or performance claim follows from this slice.
+- No RTL implements divergence/reconvergence (roadmap G3.3); the RTL
+  `BSSY`/`BSYNC` cases are still no-ops. No RTL, synthesis or performance
+  claim follows from these slices.
+
+### 9.5 Divergence reference slice (G1.2)
+
+The class-3 divergence instructions and the mask stack of §4 are implemented
+in the reference assembler/emulator and in the gem5 interpreter. The
+structured-CFG rules of §4.3 are static assembler errors; the remaining rules
+are runtime faults. The architectural mask-stack depth is 8.
+
+| Class | Op | Mnemonic | Encoding | Semantics |
+|---|---|---|---|---|
+| 3 | 10 | `BSSY <reconv>` | `imm18` = signed half-word delta from PC+8 | push a region; target must be its closing `BSYNC` |
+| 3 | 11 | `BSYNC` | no operands | arrive at the innermost region and resume/reconverge |
+| 3 | 16 | `PBREAK` | `PE`/`PI`/`pred` guard | guarded lanes leave the region and wait for reconvergence |
+
+`BSSY`/`BSYNC` are not predicable; `PBREAK` is the predicated form. Mask-stack
+overflow/underflow, a `BSYNC` at the wrong address, double arrival, a
+divergent branch/`PBREAK` with no region, and an unbalanced region fault with
+`ILLEGAL_INSTRUCTION` (code 1). `BAR.SYNC` on a divergent warp faults with
+`BARRIER_DEADLOCK` (code 5).
+
+Directed negative tests live in `tests/test_aisa_v2.py`
+(`TestDivergenceCFG`, `TestDivergenceEmu`); they cover overflow/underflow,
+misnesting, a divergent spin-wait (`WATCHDOG_TIMEOUT`, not a hang) and the
+barrier guard. The two passing vectors above are the gate evidence; a fault
+cannot be a pass/fail gate vector because the gate firmware requires
+`STATUS_DONE`.
 
 ## 10. Non-goals and explicitly deferred items
 
@@ -844,3 +903,18 @@ are zero.
 - **Slice**: the implemented/verified subset in §9.
 - **Scope**: ordering domain (`CTA` ⊂ `GPU` ⊂ `SYS`).
 - **Mask stack**: per-warp reconvergence state for divergence.
+
+## Appendix D — class-3 divergence opcode map (reference slice)
+
+```
+op    mnemonic      operand(s)          notes
+10    BSSY          reconv label        v2; imm18 = (reconv - (PC+8)) / 8
+11    BSYNC         —                   v2; must be the region's reconv PC
+16    PBREAK        @P guard            v2; predicated region break
+```
+
+All other class-3 opcodes keep their AISA v1 meaning (`docs/01-isa.md` §7).
+`BSSY`/`BSYNC` were reserved in v1; the current v1 RTL decodes them as no-ops
+(G3.3 implements them in hardware), while the reference emulator/interpreter
+implement the v2 semantics above. `PBREAK` reuses a formerly unassigned
+class-3 opcode, so a v1 decoder faults on it as an illegal instruction.

@@ -547,20 +547,22 @@ CI service.
 
 ### G1 — AISA v2, memory model and reference semantics
 
-**Status:** in progress — **spec + reference slice**. AISA v1 remains the
-bring-up ISA; `BSSY`/`BSYNC` are still reserved opcodes in the reference
-toolchain, `MEMBAR` is still a no-op, and no RTL implements v2.
+**Status:** in progress — **spec + verified reference slices**. AISA v1
+remains the bring-up ISA; `MEMBAR` is still a no-op and no RTL implements v2.
 [`16-aisa-v2.md`](16-aisa-v2.md) now specifies the v2 register file/vector
 view, divergence and mask stack, 64-bit flat addressing, the scoped memory
 model, the data formats and the dual-decode encoding (64-bit v2-C + 128-bit
-v2-L). The first **implemented** increment is the 64-bit class-7 slice:
-`F2F.E4M3`, `F2F.E5M2`, `FP82F.E4M3`, `FP82F.E5M2` and `LEA.64`, with
-`F2F.F16`/`F2F.F32`/`F2F.BF16`/`FADD.F16`/`FMUL.F16` now also modelled by the
-gem5 interpreter. It passes the emulator corpus (246 tests), the host
-interpreter differential and the native gem5 L0 gate (`run_arch_gate.sh
---strict`, 11/11 vectors). **Everything else in G1 is not done** — the
-divergence, scoped memory model, v2-L encoding, 64+ register file and tensor
-formats are spec-only; no RTL change was made or is claimed.
+v2-L). The **implemented** increments are the 64-bit class-7 slice
+(`F2F.E4M3`, `F2F.E5M2`, `FP82F.E4M3`, `FP82F.E5M2`, `LEA.64`, plus the
+retrofitted `F2F.F16`/`F2F.F32`/`F2F.BF16`/`FADD.F16`/`FMUL.F16`) and the
+class-3 divergence reference slice (`BSSY`/`BSYNC`/`PBREAK`, mask stack depth
+8, static structured-CFG validation and the dynamic mask-stack faults), in
+the assembler, the reference emulator and the gem5 interpreter. They pass the
+emulator corpus (270 tests, 5 skipped), the host interpreter differential
+(13/13 vectors) and the native gem5 L0 gate (`run_arch_gate.sh --strict`,
+13/13 vectors). **Everything else in G1 is not done** — the scoped memory
+model, v2-L encoding, 64+ register file, subgroup/warp ops and tensor formats
+are spec-only; no RTL change was made or is claimed.
 **Verification:** V0 emulator + gem5 L0. **Depends on:** G0. **Unblocks:** G2
 (ABI), G3 (decode/execution), G4 (memory model). No RTL implementation in this
 phase.
@@ -579,11 +581,11 @@ phase.
 | # | State | Evidence |
 |---|---|---|
 | G1.1 | Partial: dual-decode scheme and v2-C field contract frozen in `docs/16`; v2-L 128-bit layout is a proposal, not frozen | `isa.py` metadata + round-trip tests |
-| G1.2 | Spec only | none |
+| G1.2 | Partial: mask stack depth 8, `BSSY`/`BSYNC`/`PBREAK`, static structured-CFG checks plus dynamic overflow/underflow/misnest/unbalanced/double-arrival faults, barrier divergence guard; directed nested-if/else, loop-break, uniform-branch, reconvergence, predication and spin-wait-watchdog tests; subgroup/warp ops are spec-only | `tests/test_aisa_v2.py`, `isa_v2_divergence`, `isa_v2_loop_break`, gem5 gate |
 | G1.3 | Partial: FP16/BF16/FP8/E5M2/E4M3 conversion + NaN/overflow/rounding contract frozen and implemented; TF32/INT8/INT4 are spec-only | `tests/test_aisa_v2.py`, `isa_v2_numerics` |
 | G1.4 | Spec only: scope/order model and litmus expectations stated; no fences or scoped atomics implemented | none |
-| G1.5 | Partial: 5 new class-7 instructions, assembler/disassembler round-trip, 2 golden vectors; ABI/ELF/debug conventions still spec-only | `run_isa_test.sh` PASS |
-| G1.6 | Partial: gem5 interpreter implements the slice and the previously missing FP16/BF16 conversions; no v2-L/divergence port | `run_arch_gate.sh --strict` PASS, 11 vectors |
+| G1.5 | Partial: 8 new instructions (5 class-7 + 3 class-3), assembler/disassembler round-trip, 4 golden vectors; ABI/ELF/debug conventions still spec-only | `run_isa_test.sh` PASS, 13 vectors |
+| G1.6 | Partial: gem5 interpreter implements both slices and the previously missing FP16/BF16 conversions; no v2-L port | `run_arch_gate.sh --strict` PASS, 13 vectors |
 
 **Deliverables:** frozen AISA v2 spec; updated memory-model spec; assembler,
 emulator and gem5 interpreter; extended golden-vector corpus. **Exit

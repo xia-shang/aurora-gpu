@@ -9,14 +9,16 @@ This document is normative for the assembler (`sw/aurora_asm`), the reference
 simulator (`sw/aurora_sim`), and the RTL (`hw/src/main/scala/aurora/core`).
 
 **Scope.** AISA v1 is the **bring-up ISA**: a 64-bit word, 32 GPRs/lane,
-5-bit register fields and warp-uniform control flow (`BSSY`/`BSYNC` are
-reserved, `MEMBAR` is a no-op). The production ISA, **AISA v2**, is G1 in
+5-bit register fields and warp-uniform control flow (`MEMBAR` is a no-op) in
+the v1 RTL. The production ISA, **AISA v2**, is G1 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g1--aisa-v2-memory-model-and-reference-semantics):
 128-bit word, 64+ registers, divergence/reconvergence, wider data types,
 64-bit flat addressing and a scoped memory model. Its normative proposal is
 [`16-aisa-v2.md`](16-aisa-v2.md). Only the 64-bit class-7 compatibility slice
-(FP8 conversions and `LEA.64`) is implemented and gem5-gate-verified; the
-128-bit encoding, divergence, 64+ registers and the scoped memory model are
+(FP8 conversions and `LEA.64`) and the class-3 divergence reference slice
+(`BSSY`/`BSYNC`/`PBREAK`, implemented in the assembler, reference emulator and
+gem5 interpreter) are implemented and gem5-gate-verified; no RTL implements
+them. The 128-bit encoding, 64+ registers and the scoped memory model are
 spec-only and this document does not describe them.
 
 ## 1. Execution model
@@ -291,16 +293,20 @@ masters is **phase 2**, and the SoC firmware does not yet use atomics.
 | 7 | `TRAP` | abort kernel, set error status |
 | 8 | `YIELD` | hint to scheduler |
 | 9 | `KILL` | deactivate lane immediately |
-| 10 | `BSSY` | push reconvergence token (reserved) |
-| 11 | `BSYNC` | reconverge (reserved) |
+| 10 | `BSSY` | v1: reserved (RTL: no-op); v2: push a reconvergence region, `imm18` = PC-relative target of its `BSYNC` (see `16-aisa-v2.md` §4) |
+| 11 | `BSYNC` | v1: reserved (RTL: no-op); v2: reconverge the innermost region |
 | 12 | `BREAK` | breakpoint trap (simulation) |
 | 13 | `NOP` | no operation |
 | 14 | `JMP.IND` | PC = `ra` (32-bit byte address) |
 | 15 | `CALL` | reserved |
+| 16 | `PBREAK` | v2 only: predicated region break (guarded lanes wait at the region's `BSYNC`) |
 
-`BRA` and `BRA.P` targets must be 8-byte aligned. `BRA.P` is only valid when
-the predicate is warp-uniform; hardware raises a `DIVERGENT_BRANCH` fault
-otherwise.
+`BRA` and `BRA.P` targets must be 8-byte aligned. In the v1 RTL `BRA.P` is
+only valid when the predicate is warp-uniform; hardware raises a
+`DIVERGENT_BRANCH` fault otherwise. The v2 reference emulator allows a
+non-uniform `BRA.P` inside a `BSSY`/`BSYNC` region (divergence) and faults
+with `ILLEGAL_INSTRUCTION` when no region is open. `BSSY`/`BSYNC`/`PBREAK`
+are not part of the v1 RTL contract.
 
 ## 8. Misc class (4)
 
