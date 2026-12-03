@@ -332,22 +332,33 @@ thirdparty/aurora-gem5/tests/run_arch_gate.sh
 # ... GATE PASS mma_f16 / GATE PASS all vectors
 ```
 
-Full-system RTL elaboration and the RTL/emulator differential for both the
-FP16 GEMM and the wide shared-memory vector:
+Full-system RTL elaboration:
 
 ```sh
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"    # hw/build/rtl
 scripts/build_sim.sh                                       # build/obj_dir/aurora_sim
-python3 tests/run_mma_f16_sim.py
 ```
 
-`tests/run_mma_f16_sim.py` assembles `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
-global→shared staging) and `tests/programs/smem_wide.s` (pure 128/64-bit
-shared staging with cross-lane rotation reads), runs the reference emulator
-and `aurora_sim` on the same flat image, and requires the 0x1000..0x25ff
-region to match word for word.  It is not part of the default unit-test
-suite because it needs the Verilator system build.
+RTL/emulator system differential (`tests/run_mma_f16_sim.py`): it assembles
+`tests/programs/smem_wide.s` (pure 128/64-bit shared staging with cross-lane
+rotation reads) and, with `--mma`, `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
+global→shared staging), runs the reference emulator and `aurora_sim` on the
+same flat image, and requires the 0x1000..0x25ff region to match word for
+word:
+
+```sh
+python3 tests/run_mma_f16_sim.py          # wide-staging case on the default build
+python3 tests/run_mma_f16_sim.py --mma    # needs an opt-in MMA-enabled top
+```
+
+The default `Generator` sim config keeps `useMMA=false` to bound the
+Verilator C++ build; the MMA-enabled full top was attempted in this change
+and failed in the host memory budget (one g++ translation unit reached
+15.4 GB with a 30 GB host under `-j2`), so the GEMM system case is opt-in and
+was **not** executed here.  The executed RTL evidence for FP16 MMA is the
+standalone `MMAUnit` bench; the gem5 gate covers the ISA semantics.  The
+128/64-bit LSU path is exercised by `smem_wide.s` once a system build exists.
 
 ---
 
@@ -396,10 +407,11 @@ suite because it needs the Verilator system build.
 | Standalone RTL `MMAUnit` INT8 directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
 | Standalone RTL `MMAUnit` FP16 directed (identity) + 12 random vectors (random C) vs `reference_f16` | `TestRtlStandalone` | pass |
 | Standalone RTL FP16 subnormal-input + Inf propagation (exact conversion, no NaN sign comparison) | `TestRtlStandalone` | pass |
-| RTL system: `gemm_mma_f16.s` + `smem_wide.s` vs emulator, word-exact | `tests/run_mma_f16_sim.py` | pass |
+| RTL system: `smem_wide.s` vs emulator, word-exact (default build) | `tests/run_mma_f16_sim.py` | provided; system build not produced in this change |
+| RTL system: `gemm_mma_f16.s` vs emulator, word-exact (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | provided; MMA-enabled top not built (host memory) |
 | Emulator 128-bit `LDS.128`/`STS.128` round-trip and wide misalignment/window faults | `TestEmulatorCore` | pass |
 | Emulator 64-bit shared load/store (`STS.64`/`LDS.64`) | `TestEmulatorCore` | pass |
-| `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `tests/run_mma_f16_sim.py`, `TestEmulatorCore` | pass |
+| `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `TestEmulatorCore` | emulator pass; RTL pending system build |
 | C++ `RefBackend` execution of op 0/op 1 (random, nonzero accumulator) | `test_coopmat` | pass |
 | C++ encoder words for op 0/op 1 vs `isa.py` | `test_aisa` | pass |
 

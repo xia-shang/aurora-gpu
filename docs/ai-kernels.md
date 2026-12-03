@@ -501,9 +501,11 @@ Vulkan backend.
    the checksum lives at its own word, so no addition is needed.
 8. **MMA covers INT8 and FP16; TEX is absent.** The assembler, emulator, gem5
    model and RTL implement `MMA.M16N8K16` and `MMA.M16N8K16.F16` (the RTL
-   FP16 form is a 16-cycle binary32 accumulation chain).  The Verilator
-   system config includes the MMA unit, and there is a standalone RTL bench
-   plus `tests/test_mma_model.py` and `tests/run_mma_f16_sim.py`.  `TEX` is
+   FP16 form is a 16-cycle binary32 accumulation chain).  MMA stays gated
+   out of the default Verilator system config (the MMA-enabled full top
+   exceeds this host's Verilator build budget); the executed RTL evidence is
+   the standalone bench plus `tests/test_mma_model.py`, and
+   `tests/run_mma_f16_sim.py` is the opt-in system differential.  `TEX` is
    still rejected by the toolchain/RTL, so texture mapping is a plan.
 9. **Emulator instruction counts are not performance.** Workgroups run
    sequentially and there is no cache/latency model; `cycles` equals scheduler

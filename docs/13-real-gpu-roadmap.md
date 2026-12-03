@@ -112,7 +112,7 @@ names the shortcut, the production technique, and the tradeoff.
 
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
-| Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the Verilator system config includes the unit | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
+| Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); MMA stays gated out of the default Verilator system config | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; no async copy | `cp.async`/TMA-class bulk copies with `mbarrier`, multi-stage shared-memory pipeline, prefetch, async group commit/wait | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
 | Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
 | Compiler | Hand-written SPIR-V→AISA emitter for a subset | LLVM + SPIRV-LLVM-Translator with an AISA backend; divergence/reconvergence, uniform analysis, register allocation, scheduling, subgroup/cooperative-matrix lowering; hand-written compiler kept as fallback | A hand-written emitter cannot scale to real shaders. An LLVM backend is a multi-quarter investment but is the only path to a credible compiler |
@@ -581,7 +581,8 @@ register/shared operands, `ldmatrix`, TMA-class async copy + `mbarrier`,
 multi-stage pipelines; lower `VK_KHR_cooperative_matrix` and the standard
 LLM extension set; build GEMM/GEMV/attention kernels with quantization.
 Remove the "INT8 MMA gated out of the bring-up configs" caveat for the
-target config (done for the Verilator system config in the FP16 MMA step).
+target config (still gated in the default Verilator config: the MMA-enabled
+full-top C++ build exceeds the current host memory budget).
 
 **Chosen techniques.** Warp MMA; async copy/TMA; cooperative matrix →
 MMA; standard Vulkan extensions only; defined quantization scales/rounding.
@@ -611,9 +612,12 @@ matrix path is now real on both models:
   lane) are split into aligned 32-bit LSU transactions with the documented
   alignment/window faults; wide accesses fall back to the serialised lane
   path, so the coalescer is unchanged.
-* `tests/run_mma_f16_sim.py` checks the FP16 GEMM and the cross-lane
-  128/64-bit shared-memory vector against the reference emulator on the
-  Verilator RTL model, word-exact.
+* `tests/run_mma_f16_sim.py` provides the RTL/emulator differential for the
+  cross-lane 128/64-bit shared-memory vector (default build) and the FP16
+  GEMM (`--mma`, opt-in MMA-enabled top).  The MMA-enabled full-top Verilator
+  build exceeded the current host memory budget (one g++ TU >15 GB), so the
+  system differential is provided but not executed in this step; the
+  executed FP16 RTL evidence is the standalone `MMAUnit` bench.
 
 Still open for G5: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` and
 shared-memory swizzle/banking, async copies + `mbarrier`, multi-warp
