@@ -330,10 +330,10 @@ MEM (39):
   ATOMS.ADD ATOMS.MIN ATOMS.MAX ATOMS.AND ATOMS.OR ATOMS.XOR ATOMS.EXCH ATOMS.CAS
   RED.ADD RED.MIN RED.MAX RED.AND RED.OR RED.XOR RED.EXCH RED.CAS
 
-CTRL (18):
+CTRL (19):
   BRA BRA.P JMP EXIT BAR.SYNC BAR.ARRIVE
   MEMBAR.CTA MEMBAR.GPU MEMBAR.SYS
-  TRAP YIELD KILL BSSY BSYNC BREAK NOP JMP.IND CALL
+  TRAP YIELD KILL BSSY BSYNC BREAK NOP JMP.IND CALL PBREAK
 
 MISC (22):
   MOV S2R S2UR VOTE.ALL VOTE.ANY VOTE.BALLOT
@@ -345,6 +345,39 @@ MISC (22):
 Aliases: `MEMBAR` = `MEMBAR.CTA`, `MEMBAR.SYSTEM` = `MEMBAR.SYS`.
 Assembler extensions: `.dword`/`.ascii`, `.T<n>` type override,
 `LDG.128`/`STG.128` (canonicalised to typ 7), `LDG.64` etc.
+
+### AISA v2 divergence
+
+The assembler, reference emulator and gem5 interpreter implement the AISA v2
+structured mask stack (`docs/16-aisa-v2.md` §4):
+
+```
+        BSSY done              ; push a region; target is its BSYNC
+        @P0 BRA even           ; non-uniform predicate diverges the warp
+        ... fall-through path ...
+        BRA done
+even:
+        ... taken path ...
+done:
+        BSYNC                  ; reconverge and restore the saved mask
+
+        BSSY loop_done
+loop:
+        SETP.GE P2, R5, R6
+        @P2 PBREAK             ; guarded lanes leave the region
+        ...
+        BRA loop
+loop_done:
+        BSYNC
+```
+
+`BSSY <label>` and `BSYNC` are warp-convergent and reject an `@P` prefix;
+`PBREAK` is the predicated region break. The assembler statically validates
+the structure (proper nesting, target is the matching `BSYNC`, `PBREAK`
+inside a region, depth 8). Mask-stack overflow/underflow, a `BSYNC` at the
+wrong address, a divergent branch without a region and an unbalanced region
+are runtime `ILLEGAL_INSTRUCTION` faults. Use `--no-check-divergence` (or
+`assemble(..., check_divergence=False)`) only for encoding experiments.
 
 ## Example programs
 
@@ -382,10 +415,13 @@ listing.
   opcodes (`TF32`, `MMA.SYNC`, `WMMA.*`) are present in `isa.py` for reference
   but are not assembled; executing them raises `ILLEGAL_INSTRUCTION`.
 * Not simulated (assembling them works, executing raises
-  `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `BSSY`, `BSYNC`,
-  `CALL`, `BALLOT.SYNC`, `MATCH.ANY`, `SWITCH`, `I2IP`. `BREAK` raises a trap
-  fault (simulation breakpoint).
-* AISA v1 has no divergence/reconvergence support; divergent branches fault.
+  `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `CALL`,
+  `BALLOT.SYNC`, `MATCH.ANY`, `SWITCH`, `I2IP`. `BREAK` raises a trap fault
+  (simulation breakpoint).
+* AISA v1 has no divergence/reconvergence support. The reference emulator
+  implements the v2 mask stack (`BSSY`/`BSYNC`/`PBREAK`); a divergent branch
+  outside a region is an illegal instruction, and `BAR.SYNC` on a divergent
+  warp is a `BARRIER_DEADLOCK` fault.
 * Atomic immediate offsets must be zero (selector shares `imm18[2:0]`).
 * The RTL implements 32-bit `ATOM`/`ATOMS`/`RED` only (all eight selectors,
   `U32`/`S32`); 8/16/64-bit atomic widths and non-zero atomic offsets fault

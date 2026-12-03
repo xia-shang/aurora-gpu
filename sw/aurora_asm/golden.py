@@ -163,6 +163,24 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x1000,
         gold_words=0x58 // 4,     # inputs, round-trip and LEA.64 results
     ),
+    GoldenVector(
+        "isa_v2_divergence",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_divergence.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=0x280 // 4,    # nested if/else, masks, depth 8, predication
+    ),
+    GoldenVector(
+        "isa_v2_loop_break",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_loop_break.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=0x180 // 4,    # counter, sum and reconverged mask
+    ),
 ]
 
 

@@ -24,7 +24,8 @@ from . import isa
 
 __all__ = [
     "AssemblyError", "InstructionRecord", "AssembledProgram",
-    "assemble", "assemble_file", "DEFAULT_DATA_BASE", "main",
+    "assemble", "assemble_file", "validate_divergence",
+    "MAX_MASK_STACK_DEPTH", "DEFAULT_DATA_BASE", "main",
 ]
 
 DEFAULT_DATA_BASE = 0x1000
@@ -836,6 +837,9 @@ class _Assembler:
         self._encoding_addr = item.addr
         inst = isa.Instruction(cls=info.cls, op=info.op, typ=typ, sat=sat)
         if item.pe:
+            if not info.predicable:
+                _fail(line, f"{info.mnemonic} is warp-convergent and cannot "
+                            f"take an @P predicate")
             if info.uses_pred_field or info.writes_predicate:
                 _fail(line, f"{info.mnemonic} cannot be predicated with @P")
             inst = inst.replace(pe=True, pi=item.pi, pred=item.pred)
@@ -1141,8 +1145,84 @@ class _Assembler:
 # ---------------------------------------------------------------------------
 
 
+MAX_MASK_STACK_DEPTH = 8
+"""AISA v2 mask-stack depth (docs/16-aisa-v2.md §4.1)."""
+
+
+def _record_line(rec: InstructionRecord) -> SourceLine:
+    return SourceLine(rec.filename, rec.lineno, rec.source)
+
+
+def validate_divergence(records: Sequence[InstructionRecord],
+                        text_size: int) -> None:
+    """Statically validate the AISA v2 structured control flow.
+
+    The checks are deliberately static and conservative; the emulator and the
+    gem5 interpreter add the dynamic checks (a divergent branch without a
+    region, a BSYNC reached out of order, mask-stack overflow/underflow,
+    double arrival and an unbalanced region).  Here we reject:
+
+    * a ``BSYNC`` with no matching ``BSSY`` (or a ``BSSY`` left open);
+    * a ``BSSY`` whose reconvergence target is not exactly its ``BSYNC``;
+    * a ``PBREAK`` outside a statically enclosing region;
+    * more than 8 simultaneously open regions (static depth).
+
+    Regions are matched by address order, so a region's ``BSYNC`` must follow
+    its ``BSSY`` and inner regions must close before outer ones.
+    """
+    text_records = [rec for rec in records if rec.addr < text_size]
+    if not text_records:
+        return
+    bsync_addrs: set[int] = set()
+    for rec in text_records:
+        inst = isa.decode(rec.word)
+        if inst.cls == isa.CLS_CTRL and inst.op_base == 11:
+            bsync_addrs.add(rec.addr)
+    stack: list[tuple[int, int]] = []  # (bssy addr, reconvergence target)
+    for rec in text_records:
+        inst = isa.decode(rec.word)
+        if inst.cls != isa.CLS_CTRL:
+            continue
+        op = inst.op_base
+        line = _record_line(rec)
+        if op == 10:  # BSSY
+            target = rec.addr + 8 + inst.simm18 * 8
+            if target & 7:
+                _fail(line, f"BSSY reconvergence target 0x{target:x} is not "
+                            f"8-byte aligned")
+            if target <= rec.addr:
+                _fail(line, f"BSSY reconvergence target 0x{target:x} must "
+                            f"follow the BSSY at 0x{rec.addr:x}")
+            if target not in bsync_addrs:
+                _fail(line, f"BSSY target 0x{target:x} is not a BSYNC "
+                            f"instruction in this program")
+            if len(stack) >= MAX_MASK_STACK_DEPTH:
+                _fail(line, f"mask-stack depth {MAX_MASK_STACK_DEPTH} exceeded "
+                            f"(BSSY at 0x{rec.addr:x})")
+            stack.append((rec.addr, target))
+        elif op == 11:  # BSYNC
+            if not stack:
+                _fail(line, f"BSYNC at 0x{rec.addr:x} has no matching BSSY")
+            bssy_addr, target = stack[-1]
+            if target != rec.addr:
+                _fail(line, f"BSYNC at 0x{rec.addr:x} does not close the "
+                            f"innermost region opened by BSSY 0x{bssy_addr:x} "
+                            f"(target 0x{target:x})")
+            stack.pop()
+        elif op == 16:  # PBREAK
+            if not stack:
+                _fail(line, f"PBREAK at 0x{rec.addr:x} is outside a "
+                            f"BSSY/BSYNC region")
+    if stack:
+        bssy_addr, target = stack[-1]
+        rec = next(r for r in text_records if r.addr == bssy_addr)
+        _fail(_record_line(rec), f"BSSY at 0x{bssy_addr:x} has no matching "
+                                 f"BSYNC (target 0x{target:x})")
+
+
 def assemble(source: str, *, filename: str = "<string>",
-             data_base: int = DEFAULT_DATA_BASE) -> AssembledProgram:
+             data_base: int = DEFAULT_DATA_BASE,
+             check_divergence: bool = True) -> AssembledProgram:
     """Assemble AISA source text into an :class:`AssembledProgram`."""
     if data_base < 0:
         raise ValueError("data_base must be non-negative")
@@ -1152,6 +1232,8 @@ def assemble(source: str, *, filename: str = "<string>",
 
     text_size = (max(text_map) + 1) if text_map else 0
     text_size = _align_up(text_size, 8)
+    if check_divergence:
+        validate_divergence(records, text_size)
     text_bytes = bytearray(text_size)
     for addr, byte in text_map.items():
         text_bytes[addr] = byte
@@ -1192,10 +1274,12 @@ def assemble(source: str, *, filename: str = "<string>",
 
 
 def assemble_file(path: str | Path, *,
-                  data_base: int = DEFAULT_DATA_BASE) -> AssembledProgram:
+                  data_base: int = DEFAULT_DATA_BASE,
+                  check_divergence: bool = True) -> AssembledProgram:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
-    return assemble(text, filename=str(p), data_base=data_base)
+    return assemble(text, filename=str(p), data_base=data_base,
+                    check_divergence=check_divergence)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,11 +1328,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                         help="emit human-readable listing")
     parser.add_argument("--data-base", type=_parse_int, default=DEFAULT_DATA_BASE,
                         help=f"initial .data address (default 0x{DEFAULT_DATA_BASE:x})")
+    parser.add_argument("--no-check-divergence", action="store_true",
+                        help="skip the static AISA v2 BSSY/BSYNC/PBREAK "
+                             "structured-CFG validation")
     parser.add_argument("--quiet", action="store_true", help="suppress summary")
     args = parser.parse_args(argv)
 
     try:
-        program = assemble_file(args.input, data_base=args.data_base)
+        program = assemble_file(args.input, data_base=args.data_base,
+                                check_divergence=not args.no_check_divergence)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"error: cannot read {args.input}: {exc}", file=sys.stderr)
         return 2

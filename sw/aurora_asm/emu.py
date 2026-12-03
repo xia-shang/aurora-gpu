@@ -29,7 +29,7 @@ import json
 import math
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
@@ -463,9 +463,24 @@ def _flo(value: int) -> int:
 # ---------------------------------------------------------------------------
 
 
+MAX_MASK_STACK_DEPTH = 8
+
+
+@dataclass
+class _MaskEntry:
+    """One AISA v2 reconvergence region (docs/16-aisa-v2.md §4.1)."""
+
+    reconv_pc: int
+    saved_mask: int
+    wait_mask: int = 0
+    #: LIFO continuations ``(mask, pc)`` for paths not yet at ``reconv_pc``.
+    pending: list[tuple[int, int]] = field(default_factory=list)
+
+
 class _Warp:
     __slots__ = ("wg", "warp_id", "lane_base", "nlanes", "gpr", "pred", "ur",
-                 "mask", "pc", "done", "waiting", "vmcnt")
+                 "mask", "pc", "done", "waiting", "vmcnt", "mask_stack",
+                 "exited")
 
     def __init__(self, wg: int, warp_id: int, lane_base: int, nlanes: int):
         self.wg = wg
@@ -480,6 +495,8 @@ class _Warp:
         self.done = False
         self.waiting = False
         self.vmcnt = 0
+        self.mask_stack: list[_MaskEntry] = []
+        self.exited = 0
 
 
 class _Sim:
@@ -1100,15 +1117,27 @@ class _Sim:
     def _exec_ctrl(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         op = inst.op_base
         if op in (0, 1, 2):  # BRA / BRA.P / JMP
-            if mask not in (0, warp.mask):
-                raise _Fault(FaultCode.DIVERGENT_BRANCH,
-                             "branch predicate is not warp-uniform")
-            if mask == 0:
-                return
             if op == 2:
                 target = inst.imm18 * 8
             else:
                 target = self.current_pc + 8 + inst.simm18 * 8
+            if mask == 0:
+                return
+            if mask == warp.mask:
+                self._jump_to(warp, target)
+                return
+            # Non-uniform predicate: v2 divergence.  The taken lanes jump;
+            # the fall-through mask is saved against the innermost region and
+            # resumed when the current path reaches the region's BSYNC.
+            if op == 2:
+                raise _Fault(FaultCode.DIVERGENT_BRANCH,
+                             "JMP target is only defined for a convergent warp")
+            if not warp.mask_stack:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "divergent branch without an enclosing BSSY region")
+            entry = warp.mask_stack[-1]
+            entry.pending.append((warp.mask & ~mask, warp.pc))
+            warp.mask = mask
             self._jump_to(warp, target)
             return
         if op == 3:  # EXIT
@@ -1119,10 +1148,15 @@ class _Sim:
                     if self.exit_code == 0:
                         self.exit_code = code
             warp.mask &= ~mask
+            warp.exited |= mask
             if warp.mask == 0:
-                warp.done = True
+                self._path_done(warp)
             return
         if op == 4:  # BAR.SYNC
+            if any(e.pending or e.wait_mask for e in warp.mask_stack):
+                raise _Fault(FaultCode.BARRIER_DEADLOCK,
+                             "BAR.SYNC reached by a divergent warp; "
+                             "reconverge at BSYNC first")
             self._arrived.add(warp.warp_id)
             self._waiting[warp.warp_id] = warp.pc
             warp.waiting = True
@@ -1138,8 +1172,39 @@ class _Sim:
             return
         if op == 9:  # KILL
             warp.mask &= ~mask
+            warp.exited |= mask
             if warp.mask == 0:
-                warp.done = True
+                self._path_done(warp)
+            return
+        if op == 10:  # BSSY: push a reconvergence region
+            if inst.pe:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "BSSY must be executed by the whole warp")
+            if len(warp.mask_stack) >= MAX_MASK_STACK_DEPTH:
+                raise _Fault(
+                    FaultCode.ILLEGAL_INSTRUCTION,
+                    f"mask-stack overflow: depth {MAX_MASK_STACK_DEPTH} "
+                    f"exceeded at BSSY")
+            target = self.current_pc + 8 + inst.simm18 * 8
+            self._check_region_target(target)
+            warp.mask_stack.append(_MaskEntry(target, warp.mask))
+            return
+        if op == 11:  # BSYNC: arrive at the innermost region's target
+            if inst.pe:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "BSYNC must be executed by the whole warp")
+            if not warp.mask_stack:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "mask-stack underflow: BSYNC without a BSSY")
+            entry = warp.mask_stack[-1]
+            if entry.reconv_pc != self.current_pc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"BSYNC at 0x{self.current_pc:x} does not match "
+                             f"the innermost region's target "
+                             f"0x{entry.reconv_pc:x}")
+            self._add_waiters(warp, warp.mask)
+            warp.mask = 0
+            self._path_done(warp)
             return
         if op == 12:  # BREAK (breakpoint trap)
             raise _Fault(FaultCode.TRAP, "BREAK instruction executed")
@@ -1158,8 +1223,78 @@ class _Sim:
                              "JMP.IND target is not warp-uniform")
             self._jump_to(warp, targets.pop())
             return
+        if op == 16:  # PBREAK: guard lanes leave the innermost region
+            if not warp.mask_stack:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "PBREAK outside a BSSY/BSYNC region")
+            breakers = mask
+            if breakers == 0:
+                return
+            self._add_waiters(warp, breakers)
+            warp.mask &= ~breakers
+            if warp.mask == 0:
+                self._path_done(warp)
+            return
         raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                      f"CTRL opcode {op} is not supported by this simulator")
+
+    # -- AISA v2 mask stack ----------------------------------------------
+    def _check_region_target(self, target: int) -> None:
+        if target < 0 or target + 8 > self.code_bytes:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"BSSY target 0x{target:x} is outside the program")
+        if target & 7:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"BSSY target 0x{target:x} is not 8-byte aligned")
+        tinst = isa.decode(self.words[target // 8])
+        if tinst.cls != isa.CLS_CTRL or tinst.op_base != 11:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"BSSY target 0x{target:x} is not a BSYNC instruction")
+
+    def _add_waiters(self, warp: _Warp, lanes: int) -> None:
+        entry = warp.mask_stack[-1]
+        if entry.wait_mask & lanes:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "a lane reached the region boundary more than once",
+                         next(_lanes(lanes), None))
+        entry.wait_mask |= lanes
+
+    def _path_done(self, warp: _Warp) -> None:
+        """Resume the next path of the innermost region, or reconverge.
+
+        Called when the current path reaches its BSYNC, breaks out of the
+        region, or loses its last active lane to ``EXIT``/``KILL``.
+        """
+        while True:
+            if not warp.mask_stack:
+                warp.mask = 0
+                warp.done = True
+                return
+            entry = warp.mask_stack[-1]
+            while entry.pending:
+                cont_mask, cont_pc = entry.pending.pop()
+                cont_mask &= ~warp.exited
+                if cont_mask:
+                    warp.mask = cont_mask
+                    warp.pc = cont_pc
+                    return
+            reconv = entry.saved_mask & ~warp.exited
+            if reconv & ~entry.wait_mask:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "unbalanced mask stack: lanes of the region "
+                             "never reached its BSYNC")
+            warp.mask_stack.pop()
+            warp.mask = reconv
+            if reconv:
+                target = entry.reconv_pc + 8
+                if target < 0 or target + 8 > self.code_bytes:
+                    raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                 f"reconvergence target 0x{target:x} is "
+                                 f"outside the program")
+                warp.pc = target
+                return
+            # All reconverged lanes exited: the path ends here; keep unwinding
+            # the enclosing region.
 
     def _jump_to(self, warp: _Warp, target: int) -> None:
         if target < 0 or target + 8 > self.code_bytes:

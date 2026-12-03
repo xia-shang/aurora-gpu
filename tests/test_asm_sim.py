@@ -200,7 +200,10 @@ class TestEncoding(unittest.TestCase):
                 word = isa.encode(inst)
                 self.assertEqual(isa.decode(word), inst)
                 text = isa.disasm(word, 0)
-                rebuilt = assembler.assemble(text)
+                # Encoding round-trip only: the sample words for the v2
+                # divergence ops are not a structured BSSY/BSYNC program, so
+                # skip the static CFG pass.
+                rebuilt = assembler.assemble(text, check_divergence=False)
                 self.assertEqual(len(rebuilt.text_words), 1, text)
                 self.assertEqual(rebuilt.text_words[0], word,
                                  f"{info.mnemonic}: {text}")
@@ -212,7 +215,7 @@ class TestEncoding(unittest.TestCase):
         self.assertEqual(by_class[isa.CLS_ALU], 32)
         self.assertEqual(by_class[isa.CLS_FP], 32)
         self.assertEqual(by_class[isa.CLS_MEM], 39)
-        self.assertEqual(by_class[isa.CLS_CTRL], 18)
+        self.assertEqual(by_class[isa.CLS_CTRL], 19)
         self.assertEqual(by_class[isa.CLS_MISC], 22)
 
     def test_immediate_forms(self) -> None:
@@ -868,6 +871,8 @@ class TestEmulatorCore(unittest.TestCase):
         self.assertEqual(result.fault.code, int(emu.FaultCode.PAGE_FAULT))
 
     def test_divergent_branch_fault(self) -> None:
+        # v2: a divergent BRA.P is legal inside a BSSY/BSYNC region; outside
+        # one it is an illegal instruction (docs/16-aisa-v2.md §4.2).
         result = _run_source("""
             S2R R1, %laneid
             SETP.LT P0, R1, 16
@@ -877,7 +882,8 @@ class TestEmulatorCore(unittest.TestCase):
             EXIT
         """, block=(32, 1, 1))
         self.assertFalse(result.ok)
-        self.assertEqual(result.fault.name, "DIVERGENT_BRANCH")
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("without an enclosing BSSY", result.fault.message)
 
     def test_trap_and_watchdog(self) -> None:
         result = _run_source("TRAP")

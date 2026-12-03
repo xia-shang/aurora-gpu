@@ -1,9 +1,11 @@
-"""Unit tests for the AISA v2 reference slice (docs/16-aisa-v2.md).
+"""Unit tests for the AISA v2 reference slices (docs/16-aisa-v2.md).
 
 Covers the dual-decoded class-7 (SYS) instructions implemented by the
 reference emulator and the assembler: FP8 E4M3/E5M2 conversions, canonical
 NaN/overflow rules for the narrow formats, and 64-bit flat address arithmetic
-with ``LEA.64``.  The same vectors drive the gem5 arch gate.
+with ``LEA.64``; and the class-3 divergence reference slice (``BSSY``,
+``BSYNC``, ``PBREAK``, mask stack depth 8, structured-CFG validation).  The
+same vectors drive the gem5 arch gate.
 
 Run from the repository root::
 
@@ -360,6 +362,428 @@ class TestAddressing(unittest.TestCase):
             result = golden.generate(vector)
             self.assertGreater(len(result.code), 0)
             self.assertGreater(len(result.gold), 0)
+
+
+class TestDivergenceEncoding(unittest.TestCase):
+    """Class-3 BSSY/BSYNC/PBREAK are the implemented v2 divergence slice."""
+
+    def test_opcodes(self) -> None:
+        expected = {"BSSY": 10, "BSYNC": 11, "PBREAK": 16}
+        for mnemonic, op in expected.items():
+            info = isa.lookup_mnemonic(mnemonic)
+            self.assertIsNotNone(info, mnemonic)
+            self.assertEqual(info.cls, isa.CLS_CTRL, mnemonic)
+            self.assertEqual(info.op, op, mnemonic)
+
+    def test_round_trip(self) -> None:
+        source = """
+            BSSY done
+            @P0 PBREAK
+        done:
+            BSYNC
+            EXIT
+        """
+        program = assembler.assemble(source)
+        rendered = [isa.disasm(rec.word, rec.addr) for rec in program.records]
+        self.assertEqual(rendered[0], "BSSY 0x10")
+        self.assertEqual(rendered[1], "@P0 PBREAK")
+        self.assertEqual(rendered[2], "BSYNC")
+        for rec, text in zip(program.records, rendered):
+            word = assembler.assemble(text, check_divergence=False).text_words[0]
+            self.assertEqual(word, rec.word, text)
+
+    def test_reconvergence_target_is_pc_relative(self) -> None:
+        # At address 0 the BSSY target 0x20 is the signed half-word delta 3
+        # from PC+8, the same convention as BRA.
+        program = assembler.assemble("""
+            BSSY 0x20
+            NOP
+            .org 0x20
+            BSYNC
+            EXIT
+        """)
+        inst = isa.decode(program.text_words[0])
+        self.assertEqual(inst.simm18, 3)
+
+    def test_bssy_and_bsync_reject_predication(self) -> None:
+        for text in ("@P0 BSSY 0x20", "@P0 BSYNC"):
+            with self.assertRaises(assembler.AssemblyError, msg=text):
+                assembler.assemble(text)
+        # PBREAK is the one predicated divergence instruction.
+        assembler.assemble("""
+            BSSY done
+            @P0 PBREAK
+        done:
+            BSYNC
+            EXIT
+        """)
+
+
+class TestDivergenceCFG(unittest.TestCase):
+    """Static structured-CFG validation in the assembler."""
+
+    def _error(self, source: str) -> str:
+        with self.assertRaises(assembler.AssemblyError) as ctx:
+            assembler.assemble(source)
+        return str(ctx.exception)
+
+    def test_valid_nested_regions(self) -> None:
+        assembler.assemble("""
+            BSSY outer_end
+            BSSY inner_end
+            IADD R1, R0, 1
+        inner_end:
+            BSYNC
+        outer_end:
+            BSYNC
+            EXIT
+        """)
+
+    def test_bsync_without_bssy(self) -> None:
+        self.assertIn("no matching BSSY", self._error("""
+            BSYNC
+            EXIT
+        """))
+
+    def test_unterminated_region(self) -> None:
+        message = self._error("""
+            BSSY done
+            BSSY done
+            NOP
+        done:
+            BSYNC
+            EXIT
+        """)
+        self.assertIn("no matching BSYNC", message)
+
+    def test_pbreak_outside_region(self) -> None:
+        self.assertIn("outside a BSSY/BSYNC region", self._error("""
+            @P0 PBREAK
+            EXIT
+        """))
+
+    def test_bssy_target_must_be_bsync(self) -> None:
+        self.assertIn("is not a BSYNC", self._error("""
+            BSSY not_a_bsync
+            NOP
+        not_a_bsync:
+            EXIT
+        """))
+
+    def test_misnested_bsync(self) -> None:
+        self.assertIn("does not close the innermost region", self._error("""
+            BSSY outer_end
+            BSSY outer_end
+            NOP
+            BSYNC
+        outer_end:
+            BSYNC
+            EXIT
+        """))
+
+    def test_static_depth_limit(self) -> None:
+        lines: list[str] = []
+        for i in range(9):
+            lines.append(f"    BSSY region_{i}")
+        for i in range(8, -1, -1):
+            lines.append(f"region_{i}:")
+            lines.append("    BSYNC")
+        lines.append("    EXIT")
+        self.assertIn("depth 8 exceeded",
+                      self._error("\n".join(lines)))
+
+    def test_validation_can_be_disabled(self) -> None:
+        program = assembler.assemble("BSYNC", check_divergence=False)
+        self.assertEqual(len(program.text_words), 1)
+
+
+def _run_lanes(source: str, *, block: int = 32, memory_size: int = 0x4000,
+               check_divergence: bool = True
+               ) -> tuple[emu.Result, bytearray]:
+    program = assembler.assemble(source, check_divergence=check_divergence)
+    memory = bytearray(memory_size)
+    result = emu.run(program, block=(block, 1, 1), memory=memory)
+    return result, memory
+
+
+class TestDivergenceEmu(unittest.TestCase):
+    """Dynamic mask-stack semantics in the reference emulator."""
+
+    NESTED_IF = """
+        S2R R1, %laneid
+        AND R2, R1, 1
+        SETP.EQ P0, R2, 0          ; even lanes
+        AND R3, R1, 2
+        SETP.EQ P1, R3, 0          ; bit 1 clear
+        MOV R4, 0
+        BSSY outer_join
+        @P0 BRA even_path
+        ; ---- odd path ----
+        BSSY odd_join
+        @P1 BRA odd_b1
+        IADD R4, R4, 0x10
+        BRA odd_join
+    odd_b1:
+        IADD R4, R4, 0x20
+    odd_join:
+        BSYNC
+        IADD R4, R4, 1
+        BRA outer_join
+        ; ---- even path ----
+    even_path:
+        BSSY even_join
+        @P1 BRA even_b1
+        IADD R4, R4, 0x40
+        BRA even_join
+    even_b1:
+        IADD R4, R4, 0x80
+    even_join:
+        BSYNC
+        IADD R4, R4, 2
+    outer_join:
+        BSYNC
+        SHL R5, R1, 2
+        MOV R10, 0x2000
+        MOV R11, 0
+        LEA.64 R12, R10, R5
+        STG [R12], R4
+        S2R R6, %lanemask
+        STG [R12+0x100], R6
+        EXIT
+    """
+
+    def test_nested_if_else_and_reconvergence(self) -> None:
+        result, memory = _run_lanes(self.NESTED_IF)
+        self.assertTrue(result.ok, result.fault)
+        full_mask = (1 << 32) - 1
+        for lane in range(32):
+            value = _u32(memory, 0x2000 + 4 * lane)
+            mask = _u32(memory, 0x2100 + 4 * lane)
+            if lane & 1:
+                expected = 1 + (0x20 if not (lane & 2) else 0x10)
+            else:
+                expected = 2 + (0x80 if not (lane & 2) else 0x40)
+            self.assertEqual(value, expected, f"lane {lane}")
+            # BSYNC restored the full mask for every lane.
+            self.assertEqual(mask, full_mask, f"lane {lane}")
+
+    def test_uniform_branch_in_region(self) -> None:
+        result, memory = _run_lanes("""
+            MOV R8, 0
+            SETP.EQ P3, R0, 0          ; true for all lanes
+            BSSY u_taken_join
+            @P3 BRA u_taken
+            IADD R8, R8, 1             ; must be skipped by every lane
+            BRA u_taken_join
+        u_taken:
+            IADD R8, R8, 8
+        u_taken_join:
+            BSYNC
+            SETP.EQ P4, R8, -1         ; false for all lanes
+            BSSY u_fall_join
+            @P4 BRA never
+            IADD R8, R8, 0x10          ; uniform fall-through
+            BRA u_fall_join
+        never:
+            IADD R8, R8, 0x100         ; must be skipped
+        u_fall_join:
+            BSYNC
+            MOV R10, 0x2000
+            MOV R11, 0
+            STG [R10], R8
+            S2R R3, %lanemask
+            STG [R10+4], R3
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x2000), 0x18)
+        self.assertEqual(_u32(memory, 0x2004), (1 << 32) - 1)
+
+    def test_predicated_lanes_after_reconvergence(self) -> None:
+        result, memory = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0          ; even lanes
+            BSSY join
+            @P0 BRA even
+            BRA join
+        even:
+            NOP
+        join:
+            BSYNC
+            MOV R9, 0
+            @P0 IADD R9, R9, 0x100
+            @!P0 IADD R9, R9, 0x200
+            SHL R5, R1, 2
+            MOV R10, 0x2000
+            MOV R11, 0
+            LEA.64 R12, R10, R5
+            STG [R12], R9
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        for lane in range(32):
+            self.assertEqual(_u32(memory, 0x2000 + 4 * lane),
+                             0x100 if lane % 2 == 0 else 0x200,
+                             f"lane {lane}")
+
+    def test_loop_break_per_lane(self) -> None:
+        result, memory = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 3
+            IADD R6, R2, 2             ; limit = 2..5 per lane
+            MOV R5, 0                  ; i
+            MOV R7, 0                  ; sum
+            BSSY loop_done
+        loop:
+            SETP.GE P2, R5, R6
+            @P2 PBREAK
+            IADD R7, R7, R5
+            IADD R5, R5, 1
+            BRA loop
+        loop_done:
+            BSYNC
+            SHL R3, R1, 2
+            MOV R10, 0x2000
+            MOV R11, 0
+            LEA.64 R12, R10, R3
+            STG [R12], R5
+            STG [R12+0x100], R7
+            S2R R8, %lanemask
+            STG [R12+0x200], R8
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        for lane in range(32):
+            limit = 2 + (lane & 3)
+            self.assertEqual(_u32(memory, 0x2000 + 4 * lane), limit,
+                             f"lane {lane} counter")
+            self.assertEqual(_u32(memory, 0x2100 + 4 * lane),
+                             limit * (limit - 1) // 2,
+                             f"lane {lane} sum")
+            self.assertEqual(_u32(memory, 0x2200 + 4 * lane),
+                             (1 << 32) - 1, f"lane {lane} reconverged mask")
+
+    def test_max_depth_eight(self) -> None:
+        lines = ["    MOV R4, 0x77"]
+        for i in range(8):
+            lines.append(f"    BSSY d{i}")
+        for i in range(7, -1, -1):
+            lines.append(f"d{i}:")
+            lines.append("    BSYNC")
+        lines.append("    EXIT")
+        program = assembler.assemble("\n".join(lines))
+        result = emu.run(program, block=(1, 1, 1), memory=bytearray(0x400))
+        self.assertTrue(result.ok, result.fault)
+
+    def test_runtime_overflow_and_underflow(self) -> None:
+        # Raw words bypass the assembler so the runtime check is exercised.
+        words = []
+        for i in range(9):
+            pc = i * 8
+            delta = (72 - (pc + 8)) // 8
+            words.append(isa.encode(isa.Instruction(
+                cls=isa.CLS_CTRL, op=10, imm18=delta)))
+        words.append(isa.encode(isa.Instruction(cls=isa.CLS_CTRL, op=11)))
+        result = emu.run(words, block=(1, 1, 1), memory=bytearray(0x400))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("overflow", result.fault.message)
+
+        result = emu.run([isa.encode(isa.Instruction(cls=isa.CLS_CTRL, op=11))],
+                         block=(1, 1, 1), memory=bytearray(0x400))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("underflow", result.fault.message)
+
+    def test_divergent_branch_without_region(self) -> None:
+        result, _ = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0
+            @P0 BRA target
+            MOV R3, 1
+        target:
+            EXIT
+        """)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("without an enclosing BSSY", result.fault.message)
+
+    def test_pbreak_without_region(self) -> None:
+        result, _ = _run_lanes("""
+            @P0 PBREAK
+            EXIT
+        """, check_divergence=False)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("PBREAK outside", result.fault.message)
+
+    def test_bsync_mismatch_faults(self) -> None:
+        result, _ = _run_lanes("""
+            BSSY outer_end
+            BSSY inner_end
+            BRA outer_end
+        inner_end:
+            BSYNC
+        outer_end:
+            BSYNC
+            EXIT
+        """)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("does not match the innermost region", result.fault.message)
+
+    def test_barrier_in_divergent_path_faults(self) -> None:
+        result, _ = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0
+            BSSY join
+            @P0 BRA even
+            BRA join
+        even:
+            BAR.SYNC
+        join:
+            BSYNC
+            EXIT
+        """)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "BARRIER_DEADLOCK")
+
+    def test_divergent_spin_wait_times_out(self) -> None:
+        # The even path spins on a value only the odd path could write; the
+        # defined outcome is the watchdog, not a hang (docs/16 §4.4).
+        program = assembler.assemble("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0          ; even lanes
+            BSSY done
+            @P0 BRA even_spin
+            MOV R2, 1
+            BRA done
+        even_spin:
+            SETP.EQ P1, R2, 0
+            @P1 BRA even_spin
+        done:
+            BSYNC
+            EXIT
+        """)
+        result = emu.run(program, block=(32, 1, 1),
+                         memory=bytearray(0x400), max_steps=500)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "WATCHDOG_TIMEOUT")
+
+    def test_divergence_golden_vectors(self) -> None:
+        names = {v.name for v in golden.VECTORS}
+        self.assertIn("isa_v2_divergence", names)
+        self.assertIn("isa_v2_loop_break", names)
+        for vector in golden.VECTORS:
+            if vector.name not in ("isa_v2_divergence", "isa_v2_loop_break"):
+                continue
+            result = golden.generate(vector)
+            self.assertGreater(len(result.code), 0, vector.name)
+            self.assertGreater(len(result.gold), 0, vector.name)
 
 
 if __name__ == "__main__":

@@ -526,6 +526,9 @@ class OpInfo:
     prefer_explicit_typ: bool = False
     aliases: tuple[str, ...] = ()
     notes: str = ""
+    #: False for instructions that must execute for the whole (convergent)
+    #: warp: the assembler rejects an ``@P`` prefix on them.
+    predicable: bool = True
 
     @property
     def allows_imm_form(self) -> bool:
@@ -750,12 +753,18 @@ _CTRL_INFOS: list[OpInfo] = [
     OpInfo("TRAP", CLS_CTRL, 7),
     OpInfo("YIELD", CLS_CTRL, 8),
     OpInfo("KILL", CLS_CTRL, 9),
-    OpInfo("BSSY", CLS_CTRL, 10),
-    OpInfo("BSYNC", CLS_CTRL, 11),
+    OpInfo("BSSY", CLS_CTRL, 10, (LABEL_REL,), branch="rel",
+           predicable=False,
+           notes="v2: push a reconvergence region; target is its BSYNC"),
+    OpInfo("BSYNC", CLS_CTRL, 11, predicable=False,
+           notes="v2: reconverge the innermost BSSY region"),
     OpInfo("BREAK", CLS_CTRL, 12),
     OpInfo("NOP", CLS_CTRL, 13),
     OpInfo("JMP.IND", CLS_CTRL, 14, (RA,)),
     OpInfo("CALL", CLS_CTRL, 15),
+    OpInfo("PBREAK", CLS_CTRL, 16,
+           notes="v2: @P guard: lanes leave the innermost region and wait "
+                 "at its BSYNC"),
 ]
 
 _MISC_INFOS: list[OpInfo] = [
