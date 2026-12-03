@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 namespace aurora
@@ -25,6 +26,7 @@ constexpr uint32_t kMaxWarps = 4;      // AISA v1: at most 128 threads/workgroup
 constexpr uint32_t kMaxRegs = 32;
 constexpr uint32_t kMaxUniform = 16;
 constexpr uint32_t kMaxPreds = 8;
+constexpr uint32_t kMaxMaskDepth = 8;  // AISA v2 reconvergence stack depth
 
 enum class FaultCode : uint8_t
 {
@@ -128,6 +130,16 @@ struct KernelStats
     std::string summary() const;
 };
 
+/** One AISA v2 reconvergence region (docs/16-aisa-v2.md §4.1). */
+struct MaskRegion
+{
+    uint32_t reconvPc = 0;   // byte address of the region's BSYNC
+    uint32_t savedMask = 0;  // active mask at BSSY
+    uint32_t waitMask = 0;   // lanes parked at the region boundary
+    // LIFO continuations (mask, pc) for paths that have not arrived yet.
+    std::vector<std::pair<uint32_t, uint32_t>> pending;
+};
+
 /** One workgroup's warp state. */
 struct Warp
 {
@@ -142,6 +154,9 @@ struct Warp
     std::array<std::array<uint32_t, kMaxRegs>, kLanes> gpr{};
     std::array<uint8_t, kLanes> pred{};   // bit i = P[i]
     std::array<uint32_t, kMaxUniform> ur{};
+    std::array<MaskRegion, kMaxMaskDepth> maskStack{};
+    uint32_t maskDepth = 0;
+    uint32_t exitedMask = 0;
 };
 
 class Kernel
@@ -234,6 +249,10 @@ class Kernel
 
     uint32_t special(int lane, uint32_t sr);
     uint64_t clock64() const;
+
+    void checkRegionTarget(uint32_t target);
+    void addWaiters(Warp &w, uint32_t lanes);
+    void pathDone(Warp &w);
 
     uint32_t step(Warp &w, uint32_t &maskOut);
     uint32_t execAlu(Warp &w, const Inst &inst, uint32_t mask);

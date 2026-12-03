@@ -713,6 +713,14 @@ Kernel::resetWorkgroup(uint32_t wgId)
             g.fill(0);
         w.pred.fill(0xff);
         w.ur.fill(0);
+        w.maskDepth = 0;
+        w.exitedMask = 0;
+        for (auto &region : w.maskStack) {
+            region.reconvPc = 0;
+            region.savedMask = 0;
+            region.waitMask = 0;
+            region.pending.clear();
+        }
     }
     shared.assign(cfg.smemBytes, 0);
     arrived.clear();
@@ -1556,16 +1564,28 @@ Kernel::execCtrl(Warp &w, const Inst &inst, uint32_t mask, uint32_t pcBefore)
     const uint8_t op = inst.opBase();
     switch (op) {
       case 0: case 1: case 2: {
-        if (mask != 0 && mask != w.mask)
-            fault(FaultCode::DIVERGENT_BRANCH,
-                  "branch predicate is not warp-uniform");
-        if (mask == 0)
-            return opt.issueCost;
         uint32_t target;
         if (op == 2)
             target = inst.imm18 * 8;
         else
             target = pcBefore + 8 + static_cast<uint32_t>(inst.simm18() * 8);
+        if (mask == 0)
+            return opt.issueCost;
+        if (mask == w.mask) {
+            jumpTo(w, target);
+            return opt.issueCost + opt.branchCost;
+        }
+        // Non-uniform predicate: v2 divergence.  The taken lanes jump; the
+        // fall-through mask resumes when this path reaches the region BSYNC.
+        if (op == 2)
+            fault(FaultCode::DIVERGENT_BRANCH,
+                  "JMP target is only defined for a convergent warp");
+        if (w.maskDepth == 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "divergent branch without an enclosing BSSY region");
+        MaskRegion &region = w.maskStack[w.maskDepth - 1];
+        region.pending.emplace_back(w.mask & ~mask, w.pc);
+        w.mask = mask;
         jumpTo(w, target);
         return opt.issueCost + opt.branchCost;
       }
@@ -1578,11 +1598,18 @@ Kernel::execCtrl(Warp &w, const Inst &inst, uint32_t mask, uint32_t pcBefore)
             }
         });
         w.mask &= ~mask;
+        w.exitedMask |= mask;
         if (w.mask == 0)
-            w.done = true;
+            pathDone(w);
         return opt.issueCost;
       }
       case 4:                    // BAR.SYNC
+        for (uint32_t i = 0; i < w.maskDepth; i++) {
+            const MaskRegion &region = w.maskStack[i];
+            if (!region.pending.empty() || region.waitMask != 0)
+                fault(FaultCode::BARRIER_DEADLOCK,
+                      "BAR.SYNC reached by a divergent warp; reconverge first");
+        }
         arrived[w.warpId] = 1;
         waiting[w.warpId] = w.pc;
         w.waiting = true;
@@ -1599,9 +1626,43 @@ Kernel::execCtrl(Warp &w, const Inst &inst, uint32_t mask, uint32_t pcBefore)
         fault(FaultCode::TRAP, "trap instruction executed");
       case 9:                    // KILL
         w.mask &= ~mask;
+        w.exitedMask |= mask;
         if (w.mask == 0)
-            w.done = true;
+            pathDone(w);
         return opt.issueCost;
+      case 10: {                 // BSSY: push a reconvergence region
+        if (inst.pe)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BSSY must be executed by the whole warp");
+        if (w.maskDepth >= kMaxMaskDepth)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "mask-stack overflow: depth 8 exceeded at BSSY");
+        const uint32_t target =
+            pcBefore + 8 + static_cast<uint32_t>(inst.simm18() * 8);
+        checkRegionTarget(target);
+        MaskRegion &region = w.maskStack[w.maskDepth++];
+        region.reconvPc = target;
+        region.savedMask = w.mask;
+        region.waitMask = 0;
+        region.pending.clear();
+        return opt.issueCost;
+      }
+      case 11: {                 // BSYNC: arrive at the region target
+        if (inst.pe)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BSYNC must be executed by the whole warp");
+        if (w.maskDepth == 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "mask-stack underflow: BSYNC without a BSSY");
+        const MaskRegion &region = w.maskStack[w.maskDepth - 1];
+        if (region.reconvPc != pcBefore)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "BSYNC does not match the innermost region target");
+        addWaiters(w, w.mask);
+        w.mask = 0;
+        pathDone(w);
+        return opt.issueCost;
+      }
       case 14: {                 // JMP.IND
         if (mask != 0 && mask != w.mask)
             fault(FaultCode::DIVERGENT_BRANCH,
@@ -1623,9 +1684,86 @@ Kernel::execCtrl(Warp &w, const Inst &inst, uint32_t mask, uint32_t pcBefore)
         jumpTo(w, target);
         return opt.issueCost + opt.branchCost;
       }
+      case 16: {                 // PBREAK: guarded lanes leave the region
+        if (w.maskDepth == 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "PBREAK outside a BSSY/BSYNC region");
+        if (mask == 0)
+            return opt.issueCost;
+        addWaiters(w, mask);
+        w.mask &= ~mask;
+        if (w.mask == 0)
+            pathDone(w);
+        return opt.issueCost;
+      }
       default:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "CTRL opcode " + std::to_string(op) + " is not supported");
+    }
+}
+
+void
+Kernel::checkRegionTarget(uint32_t target)
+{
+    const uint32_t codeLimit = cfg.codeSize ? cfg.codeSize : (1u << 20);
+    if (target + 8 > codeLimit)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "BSSY target outside the program");
+    if (target & 7)
+        fault(FaultCode::ILLEGAL_INSTRUCTION, "BSSY target is misaligned");
+    const Inst targetInst = decode(fetchWord(target));
+    if (targetInst.cls != 3 || targetInst.opBase() != 11)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "BSSY target is not a BSYNC instruction");
+}
+
+void
+Kernel::addWaiters(Warp &w, uint32_t lanes)
+{
+    MaskRegion &region = w.maskStack[w.maskDepth - 1];
+    if (region.waitMask & lanes)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "a lane reached the region boundary more than once");
+    region.waitMask |= lanes;
+}
+
+void
+Kernel::pathDone(Warp &w)
+{
+    while (true) {
+        if (w.maskDepth == 0) {
+            w.mask = 0;
+            w.done = true;
+            return;
+        }
+        MaskRegion &region = w.maskStack[w.maskDepth - 1];
+        while (!region.pending.empty()) {
+            const auto continuation = region.pending.back();
+            region.pending.pop_back();
+            const uint32_t contMask = continuation.first & ~w.exitedMask;
+            if (contMask) {
+                w.mask = contMask;
+                w.pc = continuation.second;
+                return;
+            }
+        }
+        const uint32_t reconv = region.savedMask & ~w.exitedMask;
+        if (reconv & ~region.waitMask)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "unbalanced mask stack: lanes never reached the region "
+                  "BSYNC");
+        w.maskDepth--;
+        w.mask = reconv;
+        if (reconv) {
+            const uint32_t codeLimit =
+                cfg.codeSize ? cfg.codeSize : (1u << 20);
+            const uint32_t target = region.reconvPc + 8;
+            if (target + 8 > codeLimit)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "reconvergence target outside the program");
+            w.pc = target;
+            return;
+        }
     }
 }
 
