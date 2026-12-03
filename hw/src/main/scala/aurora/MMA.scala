@@ -5,39 +5,30 @@ import chisel3.util._
 
 /** Warp-level matrix-multiply-accumulate (MMA) unit.
   *
-  * Implements two `MMA.M16N8K16` forms for a 32-lane warp:
+  * Implements `MMA.M16N8K16` (INT8 -> INT32) for a 32-lane warp:
   *
   *   D[r][j] = C[r][j] + sum(k = 0 .. 15) A[r][k] * B[k][j]
   *
-  * with A 16x16, B 16x8 and C/D 16x8:
-  *
-  *   op 0  `MMA.M16N8K16`      INT8 x INT8 -> INT32 accumulation
-  *   op 1  `MMA.M16N8K16.F16`  FP16 x FP16 -> FP32 accumulation
-  *
-  * The per-lane register layout (see docs/mma.md) is "lane-linear": each
-  * fragment register block is the row-major operand streamed into lanes, four
-  * bytes (or two FP16 values) per register:
+  * with A 16x16, B 16x8 and C/D 16x8.  The per-lane register layout (see
+  * docs/mma.md) is "lane-linear": each fragment register block is the
+  * row-major operand streamed into lanes, four bytes per register:
   *
   *   A: lane l holds A[l/2][8*(l%2) .. 8*(l%2)+7]  (regs ra .. ra+7 reserved;
-  *      K=16 consumes ra, ra+1 for INT8 and ra..ra+3 for FP16)
+  *      K=16 consumes ra, ra+1)
   *   B: lane l holds B[l/2][4*(l%2) .. 4*(l%2)+3]  (regs rb .. rb+3 reserved;
-  *      K=16 consumes rb for INT8 and rb, rb+1 for FP16)
+  *      K=16 consumes rb)
   *   C/D: lane l holds D[l/2][4*(l%2) .. 4*(l%2)+3] (rd .. rd+3)
   *
-  * The unit is a non-pipelined engine: `start` (a one-cycle pulse) samples the
-  * fragments and the opcode, and `done` is asserted for exactly one cycle
-  * afterwards with the result on `d`.
+  * The unit is a two-stage, non-pipelined engine: `start` samples the
+  * fragments and the opcode into a register bank, and `done` is asserted for
+  * exactly one cycle afterwards with the result on `d`.  `start` must be a
+  * one-cycle pulse.  The datapath is a balanced, parameterised dot-product
+  * tree (16 signed 8x8 multipliers plus a 4-level adder tree per output
+  * element, 128 elements per warp).
   *
-  * INT8 is a two-stage engine: the dot-product tree is combinational, so
-  * `done` follows `start` on the next cycle.
-  *
-  * FP16 is a sequential accumulator: each output element needs 16 binary32
-  * round-to-nearest additions in k order (docs/mma.md section 6), so the unit
-  * walks k = 0..15, one step per cycle, updating all 128 accumulator elements
-  * in parallel.  `done` follows 16 cycles after `start`.  FP16 x FP16
-  * products are exact in binary32, so `FP32Mul` followed by `FP32Add`
-  * reproduces the reference `binary64 product, binary32 rounded sum`
-  * semantics exactly.
+  * FP16 (`MMA.M16N8K16.F16`, op 1) is decoded but not implemented in RTL:
+  * `supported` is low and the caller must fault.  The reference emulator
+  * implements the FP16 semantics (docs/mma.md section 6).
   */
 object MMA {
   // Class-6 opcodes (mirror ISA.Mma and sw/aurora_asm/isa.py).
@@ -58,10 +49,6 @@ object MMA {
   val INT8_B_REGS = 1
   val F16_A_REGS = 4
   val F16_B_REGS = 2
-
-  /** Cycles from the `start` edge to `done` for each supported op. */
-  val INT8_CYCLES = 1
-  val F16_CYCLES = K
 
   def aRegs(op: Int): Int = if (op == OP_F16) F16_A_REGS else INT8_A_REGS
   def bRegs(op: Int): Int = if (op == OP_F16) F16_B_REGS else INT8_B_REGS
@@ -121,27 +108,8 @@ class MMAUnit(val lanes: Int = 32) extends Module {
     io.b(lane)(0)(8 * byte + 7, 8 * byte).asSInt
   }
 
-  // -- FP16 fragment element extraction -----------------------------------
-  // Two halves per word, low half first (sw/aurora_asm/mma.py pack_f16_*).
-  def a16(row: Int, k: Int): UInt = {
-    val lane = 2 * row + k / 8
-    val word = (k % 8) / 2
-    val half = k % 2
-    io.a(lane)(word)(16 * half + 15, 16 * half)
-  }
-
-  def b16(k: Int, col: Int): UInt = {
-    val lane = 2 * k + col / 4
-    val word = (col % 4) / 2
-    val half = col % 2
-    io.b(lane)(word)(16 * half + 15, 16 * half)
-  }
-
-  /** C/D element (row, col): 32-bit word in the lane-linear layout. */
-  def dWord(row: Int, col: Int): Int = 2 * row + col / 4
-
-  // -- INT8 16x8 output dot products (combinational) -----------------------
-  val dInt8 = Wire(Vec(lanes, Vec(MMA.D_BLOCK, UInt(32.W))))
+  // -- 16x8 output dot products -------------------------------------------
+  val dComb = Wire(Vec(lanes, Vec(MMA.D_BLOCK, UInt(32.W))))
   for (lane <- 0 until lanes) {
     val row = lane / 2
     for (w <- 0 until MMA.D_BLOCK) {
@@ -150,94 +118,22 @@ class MMAUnit(val lanes: Int = 32) extends Module {
         (0 until MMA.K).map(k => a8(row, k)),
         (0 until MMA.K).map(k => b8(k, col)))
       val acc = io.c(lane)(w).asSInt
-      dInt8(lane)(w) := (dot + acc).asUInt
-    }
-  }
-
-  // -- FP16 sequential datapath -------------------------------------------
-  // Fragments are sampled into matrix form on `start`, so the per-step
-  // operand selection is a compile-time-shaped mux over the k step counter.
-  val aMat = Reg(Vec(MMA.M, Vec(MMA.K, UInt(16.W))))
-  val bMat = Reg(Vec(MMA.K, Vec(MMA.N, UInt(16.W))))
-  val cMat = Reg(Vec(MMA.M, Vec(MMA.N, UInt(32.W))))
-  val step = RegInit(0.U(log2Ceil(MMA.K).W))
-
-  val aF32 = Wire(Vec(MMA.M, UInt(32.W)))
-  val bF32 = Wire(Vec(MMA.N, UInt(32.W)))
-  for (r <- 0 until MMA.M) {
-    val cvt = Module(new FP16ToFP32)
-    cvt.io.a := aMat(r)(step)
-    aF32(r) := cvt.io.out
-  }
-  for (j <- 0 until MMA.N) {
-    val cvt = Module(new FP16ToFP32)
-    cvt.io.a := bMat(step)(j)
-    bF32(j) := cvt.io.out
-  }
-
-  val accNext = Wire(Vec(MMA.M, Vec(MMA.N, UInt(32.W))))
-  for (r <- 0 until MMA.M) {
-    for (j <- 0 until MMA.N) {
-      val mul = Module(new FP32Mul)
-      mul.io.a := aF32(r)
-      mul.io.b := bF32(j)
-      val add = Module(new FP32Add)
-      add.io.a := cMat(r)(j)
-      add.io.b := mul.io.out
-      accNext(r)(j) := add.io.out
+      dComb(lane)(w) := (dot + acc).asUInt
     }
   }
 
   // -- start / done handshake ---------------------------------------------
   val busy = RegInit(false.B)
-  val isF16 = RegInit(false.B)
-  val donePulse = RegInit(false.B)
   val dReg = RegInit(VecInit(Seq.fill(lanes)(
     VecInit(Seq.fill(MMA.D_BLOCK)(0.U(32.W))))))
 
-  io.supported := io.op === MMA.OP_INT8.U || io.op === MMA.OP_F16.U
-  io.d := dReg
-
-  donePulse := false.B
+  io.supported := io.op === MMA.OP_INT8.U
   when(io.start && io.supported) {
     busy := true.B
-    isF16 := io.op === MMA.OP_F16.U
-    step := 0.U
-    when(io.op === MMA.OP_F16.U) {
-      for (r <- 0 until MMA.M) {
-        for (k <- 0 until MMA.K) { aMat(r)(k) := a16(r, k) }
-      }
-      for (k <- 0 until MMA.K) {
-        for (j <- 0 until MMA.N) { bMat(k)(j) := b16(k, j) }
-      }
-      for (r <- 0 until MMA.M) {
-        for (j <- 0 until MMA.N) { cMat(r)(j) := io.c(dWord(r, j))(j % 4) }
-      }
-    }.otherwise {
-      dReg := dInt8
-    }
+    dReg := dComb
   }.elsewhen(busy) {
-    when(isF16) {
-      for (r <- 0 until MMA.M) {
-        for (j <- 0 until MMA.N) { cMat(r)(j) := accNext(r)(j) }
-      }
-      when(step === (MMA.K - 1).U) {
-        for (r <- 0 until MMA.M) {
-          for (j <- 0 until MMA.N) {
-            dReg(dWord(r, j))(j % 4) := accNext(r)(j)
-          }
-        }
-        busy := false.B
-        donePulse := true.B
-      }.otherwise {
-        step := step + 1.U
-      }
-    }.otherwise {
-      busy := false.B
-    }
+    busy := false.B
   }
-
-  // INT8 keeps its original one-cycle done; FP16 pulses done after the last
-  // accumulator step.
-  io.done := donePulse || (busy && !isF16)
+  io.done := busy
+  io.d := dReg
 }

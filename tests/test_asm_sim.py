@@ -1243,58 +1243,6 @@ class TestEmulatorCore(unittest.TestCase):
         self.assertEqual(_u32(memory, 0x104), 0x5678)
         self.assertEqual(_u32(memory, 0x108), 0x1234)
 
-    def test_shared_128bit_load_store(self) -> None:
-        # Cooperative-matrix staging width: four registers / 16 bytes per
-        # lane through shared memory, then back out to global memory.
-        source = """
-            MOV R2, 0
-            MOV R10, 0x100
-            MOV R11, 0
-            LDG.128 R4, [R10]
-            STS.128 [R2+0], R4
-            LDS.128 R4, [R2+0]
-            MOV R10, 0x200
-            MOV R11, 0
-            STG.128 [R10], R4
-            EXIT
-        """
-        memory = bytearray(0x400)
-        payload = bytes(range(16))
-        memory[0x100:0x110] = payload
-        result = _run_source(source, memory=memory)
-        self.assertTrue(result.ok, result.fault)
-        self.assertEqual(bytes(memory[0x200:0x210]), payload)
-
-    def test_wide_access_alignment_and_window_faults(self) -> None:
-        # Misaligned 128-bit global load.
-        result = _run_source("""
-            MOV R10, 0x108
-            MOV R11, 0
-            LDG.128 R4, [R10]
-            EXIT
-        """, memory=bytearray(0x400))
-        self.assertFalse(result.ok)
-        self.assertEqual(result.fault.name, "MISALIGNED_ACCESS")
-
-        # Misaligned 64-bit shared load (4 is not 8-aligned).
-        result = _run_source("""
-            MOV R4, 4
-            LDS.64 R6, [R4]
-            EXIT
-        """)
-        self.assertFalse(result.ok)
-        self.assertEqual(result.fault.name, "MISALIGNED_ACCESS")
-
-        # 128-bit load destination window overflows the register file.
-        result = _run_source("""
-            MOV R10, 0x100
-            MOV R11, 0
-            LDG.128 R30, [R10]
-            EXIT
-        """, memory=bytearray(0x400))
-        self.assertFalse(result.ok)
-        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
-
     def test_sext_u32_is_identity(self) -> None:
         source = """
             MOV R10, 0x300

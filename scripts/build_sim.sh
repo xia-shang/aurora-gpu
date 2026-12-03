@@ -13,6 +13,8 @@ if [[ "${SKIP_RTL:-0}" != "1" ]]; then
 fi
 mkdir -p build
 verilator --cc --exe --build -O1 -j "${JOBS:-2}" \
+  --output-split 20000 --output-split-cfuncs 20000 \
+  -CFLAGS -O0 \
   --top-module AuroraTop \
   -Mdir build/obj_dir \
   -o aurora_sim \

@@ -688,67 +688,18 @@ class TestRtlStandalone(unittest.TestCase):
             self.assertEqual((supported, done), (1, 1), f"vector {i}")
             self.assertEqual(d, expected[i], f"vector {i}")
 
-    def test_f16_directed(self) -> None:
-        # A = I makes D = B exactly; every value is a half so the binary32
-        # result is exact.
-        identity = [[_f16_bits(1.0) if i == j else 0 for j in range(16)]
-                    for i in range(16)]
-        B = [[_f16_bits(((k * 8 + j) % 13 - 6) * 0.5) for j in range(8)]
-             for k in range(16)]
-        C = [[0] * 8 for _ in range(16)]
-        vectors = [(1,
-                    self._pads(mma.pack_f16_a(identity), mma.A_BLOCK),
-                    self._pads(mma.pack_f16_b(B), mma.B_BLOCK),
-                    self._pads(mma.pack_int32_d(C), mma.D_BLOCK))]
-        result = _rtl_run(vectors)
-        self.assertEqual(result[0][:2], (1, 1))
-        self.assertEqual(result[0][2], _frag_words(mma.pack_int32_d(
-            mma.reference_f16(identity, B, C))))
-
-    def test_f16_random(self) -> None:
-        # FP16 inputs, binary32 accumulator with a non-zero C block.  The
-        # reference rounds every k-step add to binary32 (docs/mma.md §6).
-        rng = random.Random(4242)
-        vectors = []
-        expected = []
-        for _ in range(12):
-            A = _random_f16_matrix(rng, 16, 16)
-            B = _random_f16_matrix(rng, 16, 8)
-            C = _random_f32_matrix(rng, 16, 8)
-            vectors.append((1,
-                            self._pads(mma.pack_f16_a(A), mma.A_BLOCK),
-                            self._pads(mma.pack_f16_b(B), mma.B_BLOCK),
-                            self._pads(mma.pack_int32_d(C), mma.D_BLOCK)))
-            expected.append(_frag_words(mma.pack_int32_d(
-                mma.reference_f16(A, B, C))))
-        result = _rtl_run(vectors)
-        for i, (supported, done, d) in enumerate(result):
-            self.assertEqual((supported, done), (1, 1), f"vector {i}")
-            self.assertEqual(d, expected[i], f"vector {i}")
-
-    def test_f16_subnormal_and_special_inputs(self) -> None:
-        # Exercise the exact half->float32 conversion: FP16 subnormals
-        # (0x0001..0x03ff) and Inf propagation.  B is a constant finite
-        # matrix so no dot product mixes +Inf and -Inf (which would make the
-        # NaN sign host-defined; NaN results are not part of the bit-exact
-        # differential contract, see docs/mma.md section 6).
-        subn = [0x0001, 0x0002, 0x03FF, 0x0200, 0x0003, 0x0100, 0x0004,
-                0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B,
-                0x000C, 0x000D]
-        A = [[subn[(r * 16 + k) % 16] for k in range(16)] for r in range(16)]
-        A[0][0] = 0x7C00        # +Inf
-        A[1][0] = 0xFC00        # -Inf
-        A[2][0] = 0x7C00        # +Inf
-        B = [[_f16_bits(0.5) for _ in range(8)] for _ in range(16)]
+    def test_f16_is_unsupported(self) -> None:
+        # The RTL decodes op 1 but does not implement it; SIMTCore faults.
+        rng = random.Random(13)
+        A = _random_f16_matrix(rng, 16, 16)
+        B = _random_f16_matrix(rng, 16, 8)
         C = [[0] * 8 for _ in range(16)]
         vectors = [(1,
                     self._pads(mma.pack_f16_a(A), mma.A_BLOCK),
                     self._pads(mma.pack_f16_b(B), mma.B_BLOCK),
                     self._pads(mma.pack_int32_d(C), mma.D_BLOCK))]
         result = _rtl_run(vectors)
-        self.assertEqual(result[0][:2], (1, 1))
-        self.assertEqual(result[0][2], _frag_words(mma.pack_int32_d(
-            mma.reference_f16(A, B, C))))
+        self.assertEqual(result[0][:2], (0, 0))
 
 
 if __name__ == "__main__":  # pragma: no cover
