@@ -499,7 +499,7 @@ semaphores, descriptor indexing, buffer device address), the
 |---|---|---|---|---|
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
 | G1 AISA v2, memory model, reference semantics | in progress (spec + verified 64-bit slice) | G0 | G0 | V0 + gem5 L0 |
-| G2 LLVM shader compiler | not started | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
+| G2 LLVM shader compiler | partial (bring-up slice: SPIR-V→LLVM IR→`opt`→AISA for vecadd/SAXPY, opt-in) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | not started | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
@@ -615,9 +615,17 @@ RTL implementation, per-thread-PC independent scheduling (D4), RVV.
 
 ### G2 — LLVM shader compiler
 
-**Status:** not started. The hand-written SPIR-V→AISA emitter is the only
-compiler; [LLVM compiler](12-llvm-compiler.md) is a plan and no LLVM code is in
-the tree. **Verification:** V0 compiler differential + V5 CTest/loader.
+**Status:** partial — bring-up slice implemented.  An opt-in
+`AURORA_VK_COMPILER=llvm` path now runs SPIR-V → in-tree minimal LLVM IR
+front-end → external LLVM 18 `opt` (verify/mem2reg/instcombine/simplifycfg) →
+isolated LLVM-IR→AISA emitter.  vecadd and SAXPY compile through it and produce
+byte-identical output to the legacy compiler on `RefBackend`, with AISA word
+images the existing loader runs.  The hand-written SPIR-V→AISA emitter remains
+the default and reference compiler; SPIRV-LLVM-Translator, shared memory,
+graphics, LLM kernels, divergence lowering and register allocation are **not**
+implemented.  Details, API, commands and the exact subset are in
+[LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler
+differential (`llvm_compiler`) + V5 CTest/loader (`demo_vecadd_llvm`).
 **Depends on:** G1 ABI freeze; the backend skeleton may start on AISA v1.
 **Unblocks:** G5/G6 shader lowering quality.
 
@@ -629,6 +637,16 @@ the tree. **Verification:** V0 compiler differential + V5 CTest/loader.
 | G2.4 | Divergence/reconvergence lowering, uniform-datapath analysis, register allocation, list scheduling, occupancy heuristics. | Backend passes + targeted shaders. | Divergent shaders and register-pressure cases compile correctly; spill/occupancy numbers are reported. |
 | G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube on the RTL. | At least one cooperative-matrix shader and the graphics shaders run through the RTL path. |
 | G2.6 | Keep the legacy compiler as `AURORA_VK_COMPILER=legacy`; integrate both into the loader tests. | CMake/CTest wiring. | The suite is green for both compilers; a missing LLVM build fails loudly. |
+
+**Slice status:** G2.1 partial (LLVM 18.1.8 pinned fetch script + manifest;
+SPIRV-LLVM-Translator not used; Bazel toolchain missing). G2.2 partial
+(isolated LLVM-IR→AISA emitter, AISA v1 word image + existing `CompileResult`
+metadata; no object/ELF emission and no ABI document yet). G2.3 partial
+(vecadd + SAXPY differential, byte-identical; reduction/GEMV/GEMM/coopmat not
+implemented). G2.4 not started (no register allocator; one GPR per SSA value,
+28-register cap; no divergence lowering). G2.5 not started. G2.6 partial
+(legacy default, `llvm` opt-in, both wired into CTest; missing toolchain SKIPs
+in tests and fails loudly at runtime when explicitly requested).
 
 **Deliverables:** pinned LLVM toolchain; AISA backend and ABI; differential
 suite; `legacy` fallback. **Exit criteria:** (a) the documented shader set

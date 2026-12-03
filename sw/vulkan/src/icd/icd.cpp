@@ -35,6 +35,7 @@
 
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
+#include "aurora/compiler_llvm.hpp"
 #include "aurora/rasterizer.hpp"
 #include "aurora/trace.hpp"
 
@@ -65,6 +66,22 @@ constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 // host AISA interpreter, "sim" uses the Verilator RTL model through
 // `aurora_sim`.  Any other value fails device creation loudly.
 const char* backend_env() { return std::getenv("AURORA_VK_BACKEND"); }
+
+// AURORA_VK_COMPILER selects the shader compiler: unset or "legacy" uses the
+// hand-written SPIR-V->AISA compiler (the default and the reference path);
+// "llvm" uses the opt-in LLVM bring-up path.  A missing LLVM toolchain is a
+// loud compile failure, not a silent fallback, so a run cannot claim LLVM
+// coverage it did not execute.
+aurora::CompileResult compile_shader(const uint8_t* data, size_t size,
+                                     const aurora::CompileOptions& options) {
+    const char* env = std::getenv("AURORA_VK_COMPILER");
+    if (env && std::strcmp(env, "llvm") == 0)
+        return aurora::compile_spirv_llvm(data, size, options).result;
+    if (env && env[0] && std::strcmp(env, "legacy") != 0)
+        ICD_WARN("AURORA_VK_COMPILER='%s' is not legacy|llvm; using legacy",
+                 env);
+    return aurora::compile_spirv(data, size, options);
+}
 
 bool sim_backend_requested() {
     const char* env = backend_env();
@@ -4508,7 +4525,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         // The RTL AISA subset has no 64-bit ALU ops; compile storage-buffer
         // addressing with 32-bit adds when that backend is active.
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
-        aurora::CompileResult cr = aurora::compile_spirv(
+        aurora::CompileResult cr = compile_shader(
             reinterpret_cast<const uint8_t*>(module->code.data()),
             module->code.size() * 4, opts);
         if (!cr.ok) {
@@ -4862,7 +4879,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =
                 reinterpret_cast<VkShaderModule_T*>(st->module);
-            *out = aurora::compile_spirv(
+            *out = compile_shader(
                 reinterpret_cast<const uint8_t*>(m->code.data()),
                 m->code.size() * 4, opts);
             if (!out->ok) {

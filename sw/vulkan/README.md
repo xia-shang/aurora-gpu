@@ -20,6 +20,14 @@ AISA RefBackend            ← host interpreter for the emitted subset (default)
 AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
 ```
 
+The shader compiler is selectable with `AURORA_VK_COMPILER`: unset/`legacy`
+uses the hand-written `spirv2aisa` compiler above; `llvm` uses the opt-in G2
+bring-up path (`llvm/`: minimal SPIR-V→LLVM IR front-end, external LLVM 18
+`opt`, then an LLVM-IR→AISA emitter).  The LLVM path currently covers vecadd
+and SAXPY only and is not linked against libLLVM; see
+[docs/12-llvm-compiler.md](../../docs/12-llvm-compiler.md) for the exact subset,
+the pinned toolchain (`scripts/fetch-llvm.sh`) and the differential tests.
+
 **Status: a real, working compute subset plus a headless graphics subset with
 depth testing (the `cube` demo renders a 3D cube through the loader) —
 not a conformant Vulkan driver.**  The demos and tests run through

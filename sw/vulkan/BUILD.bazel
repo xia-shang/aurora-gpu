@@ -51,6 +51,30 @@ cc_library(
     deps = [":aisa"],
 )
 
+# Opt-in LLVM bring-up compiler (G2). No LLVM library is linked: the tool
+# shells out to an `opt` binary discovered at run time (AURORA_LLVM_OPT /
+# AURORA_LLVM_DIR / PATH), so this target has no external toolchain dep.
+cc_library(
+    name = "compiler_llvm",
+    srcs = [
+        "llvm/compile_llvm.cpp",
+        "llvm/llvm_ir_to_aisa.cpp",
+        "llvm/spirv_to_llvm.cpp",
+        "llvm/llvm_toolchain.cpp",
+    ],
+    hdrs = [
+        "include/aurora/compiler_llvm.hpp",
+        "llvm/llvm_backend.hpp",
+    ],
+    copts = _WARN_COPTS,
+    includes = ["include"],
+    deps = [
+        ":aisa",
+        ":backend",
+        ":compiler",
+    ],
+)
+
 # The ICD sources need Vulkan headers. @aurora_vulkan_headers is a local
 # repository created by thirdparty/vulkan/extensions.bzl; see docs/bazel.md.
 cc_library(
@@ -68,6 +92,7 @@ cc_library(
         ":aisa",
         ":backend",
         ":compiler",
+        ":compiler_llvm",
         "@aurora_vulkan_headers//:vulkan",
     ],
 )

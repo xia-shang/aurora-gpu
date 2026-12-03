@@ -1,0 +1,24 @@
+{
+  "comment": "Pinned toolchain for the opt-in Aurora Vulkan LLVM bring-up path (G2). Fetched by sw/vulkan/scripts/fetch-llvm.sh; .tools/ is gitignored. No LLVM library is linked: only the opt/llvm tools are executed, and only when AURORA_VK_COMPILER=llvm is requested.",
+  "llvm": {
+    "version": "18.1.8",
+    "release_tag": "llvmorg-18.1.8",
+    "archive": "clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz",
+    "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz",
+    "sha256": "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36",
+    "install_prefix": ".tools/llvm",
+    "tools_used": ["opt"],
+    "opt_passes": "verify,mem2reg,instcombine,simplifycfg"
+  },
+  "runtime_compat": {
+    "reason": "The Ubuntu 18.04 prebuilt opt dynamically requires libtinfo.so.5.",
+    "package": "libtinfo5_6.1+20181013-2ubuntu2_amd64.deb",
+    "url": "http://old-releases.ubuntu.com/ubuntu/pool/main/n/ncurses/libtinfo5_6.1+20181013-2ubuntu2_amd64.deb",
+    "sha256": "d57134b4d33bfa3e75348610e03a4d99d5e3a842e5a03bd409839c7eb56e17cb",
+    "install": "extracted into .tools/llvm/lib; find_opt puts that directory on the child LD_LIBRARY_PATH"
+  },
+  "spirv_llvm_translator": {
+    "bundled": false,
+    "reason": "Not used in this slice. The front-end is a documented minimal SPIR-V reader for the vecadd/SAXPY subset; see docs/12-llvm-compiler.md."
+  }
+}
