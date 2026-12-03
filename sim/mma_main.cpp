@@ -219,10 +219,19 @@ int main(int argc, char **argv) {
 
     dut->io_op = op & 3;
     // The caller only starts supported ops, exactly like SIMTCore.
-    bool supported = (op == 0);
+    // Ops 0 (INT8) and 1 (FP16 MMA) are supported.  INT8 completes on the
+    // cycle after `start`; FP16 walks K=16 accumulator steps, so poll done.
+    bool supported = (op == 0 || op == 1);
     dut->io_start = supported ? 1 : 0;
     tick();
     bool done = dut->io_done != 0;
+    // `start` must be a one-cycle pulse: deassert it before polling so the
+    // FP16 sequencer does not restart.
+    dut->io_start = 0;
+    for (int cycle = 0; cycle < 64 && !done; ++cycle) {
+      tick();
+      done = dut->io_done != 0;
+    }
     std::cout << (dut->io_supported != 0) << " " << done << "\n";
     if (done) {
       for (int l = 0; l < 32; ++l) {

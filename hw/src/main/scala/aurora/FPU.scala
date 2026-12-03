@@ -54,8 +54,14 @@ class FP32Add extends Module {
   val sameSign = sa === sb
   val bigExt = bigSig.pad(29) << 3
   val smallExt = smallShifted.pad(29)
+  // Subtraction: the bits of the smaller significand that `smallShifted`
+  // truncates are a fraction delta in (0,1) at the guard-bit scale.  The
+  // exact value is bigExt - smallShifted - delta, so borrow one and let the
+  // sticky bit represent (1 - delta).  Without the borrow the result rounds
+  // up across a tie (the FP16 MMA accumulator chains hit this).
+  val borrow = Mux(sameSign, false.B, droppedSmall)
   val sumRaw = Wire(UInt(30.W))
-  sumRaw := Mux(sameSign, bigExt +& smallExt, bigExt - smallExt)
+  sumRaw := Mux(sameSign, bigExt +& smallExt, bigExt - smallExt - borrow)
   val stickyRaw = droppedSmall
 
   val mag = sumRaw(28, 0)
@@ -178,6 +184,59 @@ class FP32Mul extends Module {
       infRes,
       FPUtil.inf(sa ^ sb),
       Mux(zeroRes, Cat(sa ^ sb, 0.U(31.W)), Mux(expFinal >= 255.U, FPUtil.inf(sa ^ sb), normalOut))
+    )
+  )
+}
+
+/** IEEE-754 binary16 to binary32 conversion, exact (never rounds).
+  *
+  * Every binary16 value is exactly representable in binary32, including the
+  * subnormal range (half 2^-24 becomes a normal binary32 number).  NaNs are
+  * canonicalised to the positive quiet NaN, matching the Python reference
+  * emulator and the gem5 AISA interpreter; infinities keep their sign.
+  *
+  * This is the converter the FP16 MMA datapath uses to feed exact FP16xFP16
+  * products into binary32 multipliers/adders (docs/mma.md section 6).
+  */
+class FP16ToFP32 extends Module {
+  val io = IO(new Bundle {
+    val a = Input(UInt(16.W))
+    val out = Output(UInt(32.W))
+  })
+
+  val sign = io.a(15)
+  val exp = io.a(14, 10)
+  val frac = io.a(9, 0)
+
+  val isZero = exp === 0.U && frac === 0.U
+  val isSub = exp === 0.U && frac =/= 0.U
+  val isNaN = exp === 31.U && frac =/= 0.U
+  val isInf = exp === 31.U && frac === 0.U
+
+  // Subnormal half: frac * 2^-24 = 1.<frac> * 2^(p-24), p = top bit of frac.
+  // The 5-bit shift (14..23) keeps the dynamic shifter small.
+  // Index (0..9) of frac's highest set bit.  PriorityEncoder(Reverse(x))
+  // counts leading zeros, so subtract from the field width.
+  val p = 9.U - PriorityEncoder(Reverse(frac))
+  val shift = (23.U - p)(4, 0)
+  val subMant = (frac << shift)(22, 0)
+  val subExp = (103.U +& p)(7, 0)
+
+  io.out := Mux(
+    isZero,
+    Cat(sign, 0.U(31.W)),
+    Mux(
+      isNaN,
+      FPUtil.qNaN,
+      Mux(
+        isInf,
+        Cat(sign, 255.U(8.W), 0.U(23.W)),
+        Mux(
+          isSub,
+          Cat(sign, subExp, subMant),
+          Cat(sign, (exp +& 112.U)(7, 0), (frac << 13)(22, 0))
+        )
+      )
     )
   )
 }
