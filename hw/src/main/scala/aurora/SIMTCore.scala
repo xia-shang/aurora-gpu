@@ -346,6 +346,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // Lanes already covered by a line request of the current memory
   // instruction. Cleared when the instruction enters `sMem`.
   val memServed = RegInit(VecInit(Seq.fill(L)(false.B)))
+  // Multiword accesses (64/128-bit LDS/STS/LDG/STG/LDC, docs/01-isa.md §6):
+  // the LSU moves one 32-bit word per cycle, walking memWord 0..words-1 per
+  // lane.  memStoreW holds the store source words, memLdW the loaded words.
+  val memWord = RegInit(0.U(2.W))
+  val memStoreW = RegInit(VecInit(Seq.fill(L)(
+    VecInit(Seq.fill(4)(0.U(32.W))))))
+  val memLdW = RegInit(VecInit(Seq.fill(L)(
+    VecInit(Seq.fill(4)(0.U(32.W))))))
 
   io.dreq.valid := false.B
   io.dreq.bits.write := false.B
@@ -520,7 +528,20 @@ class SIMTCore(c: AuroraConfig) extends Module {
           val badAtomic = isAtomic &&
             (d.typ =/= ISA.TYP_U32.U) && (d.typ =/= ISA.TYP_S32.U)
           val badAtomicOffset = isAtomic && d.imm.asUInt(17, 3) =/= 0.U
-          when(d.typ === ISA.TYP_U64.U || d.typ === ISA.TYP_128.U) {
+          // 64/128-bit accesses use an even register-pair / four-register
+          // window and must be naturally aligned (docs/01-isa.md §6).  The
+          // emulator rejects misaligned wide accesses with MISALIGNED_ACCESS;
+          // narrow sub-word accesses keep the permissive RTL shift path.
+          val isWide64 = d.typ === ISA.TYP_U64.U
+          val isWide128 = d.typ === ISA.TYP_128.U
+          val isStoreOp = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
+            d.opBase === ISA.Mem.STS.U
+          val loadWindowOk = Mux(isWide128, d.rd <= 28.U,
+            Mux(isWide64, !d.rd(0) && d.rd <= 30.U, true.B))
+          val storeWindowOk = Mux(isWide128, d.rb <= 28.U,
+            Mux(isWide64, !d.rb(0) && d.rb <= 30.U, true.B))
+          val windowOk = Mux(isStoreOp, storeWindowOk, loadWindowOk)
+          when(!windowOk) {
             faultThis := true.B
             faultCodeThis := 1.U
           }.elsewhen(badAtomic || badAtomicOffset) {
@@ -534,23 +555,43 @@ class SIMTCore(c: AuroraConfig) extends Module {
             val isConst = d.opBase === ISA.Mem.LDC.U
             val off32 = Mux(isAtomic, 0.U(32.W), imm32)
             val off64 = Mux(isAtomic, 0.U(64.W), d.imm.pad(64).asUInt)
+            val badAlign = Wire(Vec(L, Bool()))
+            for (l <- 0 until L) { badAlign(l) := false.B }
             for (l <- 0 until L) {
               val lo = srcVal(d.ra, d.raUni, l)
               val hi = srcVal(d.ra + 1.U, d.raUni, l)
               val addr64 = Cat(hi, lo) + off64
-              memAddr(l) := Mux(isConst, launchReg.constAddr + imm32,
+              val addr = Mux(isConst, launchReg.constAddr + imm32,
                 Mux(isShared, lo + off32, addr64(c.addrBits - 1, 0)))
+              memAddr(l) := addr
               if (c.useMmu) {
                 // Keep the full 64-bit virtual address for translation. Shared
                 // and constant accesses never reach the MMU, so their value
                 // here is irrelevant (but defined to avoid a latch).
                 memVaddr.get(l) := addr64
               }
-              memStore(l) := srcVal(d.rb, d.rbUni, l)
+              // Source words for a 64/128-bit store.  A 128-bit store reads
+              // all four registers per lane; a 64-bit store honours rbUni.
+              for (k <- 0 until 4) {
+                val uni = Mux(isWide128, false.B,
+                  if (k == 0) d.rbUni else Mux(isWide64, d.rbUni, false.B))
+                // The index is truncated to five bits for narrow accesses,
+                // where words 1..3 are don't-care; wide accesses are window
+                // checked so the truncation never loses a real register.
+                memStoreW(l)(k) := srcVal((d.rb +& k.U)(4, 0), uni, l)
+              }
+              memStore(l) := memStoreW(l)(0)
               memCmp(l) := srcVal(d.rc, false.B, l)
+              badAlign(l) := execMask(l) && (
+                (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
+                  (d.typ === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
             }
             for (l <- 0 until L) { memExec(l) := execMask(l) }
             for (l <- 0 until L) { memServed(l) := false.B }
+            when(badAlign.reduce(_ || _)) {
+              faultThis := true.B
+              faultCodeThis := 2.U
+            }
             memOp := d.opBase
             memRd := d.rd
             memRdUni := d.rdUni
@@ -561,6 +602,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             memAtomicOp := d.imm.asUInt(2, 0)
             memAtomicSigned := d.typ(0)
             memLane := 0.U
+            memWord := 0.U
             memBusy := false.B
             xlValid := false.B
             state := sMem
@@ -580,7 +622,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
             d.rc <= (31 - MMA.D_BLOCK + 1).U &&
             d.rd <= (31 - MMA.D_BLOCK + 1).U &&
             !d.raUni && !d.rbUni && !d.rdUni
-          when(d.opBase =/= ISA.Mma.M16N8K16.U) {
+          // Both K=16 shapes share the fragment ABI; the unit selects the
+          // INT8 or FP16 datapath from the opcode (docs/mma.md).
+          val supportedOp = d.opBase === ISA.Mma.M16N8K16.U ||
+            d.opBase === ISA.Mma.M16N8K16_F16.U
+          when(!supportedOp) {
             faultThis := true.B
             faultCodeThis := 1.U
           }.elsewhen(!blocksOk) {
@@ -685,7 +731,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val addr = memAddr(laneIdx)
     val byteOff = addr(1, 0)
     val size = MuxLookup(memTyp, 4.U)(
-      Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U, 6.U -> 4.U)
+      Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U,
+        5.U -> 4.U, 6.U -> 8.U, 7.U -> 16.U)
     )
     val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
     val isAtomic = memAtomic
@@ -695,6 +742,32 @@ class SIMTCore(c: AuroraConfig) extends Module {
       Mux(size === 2.U, "h3".U(4.W), "hf".U(4.W)))
     val strb = (maskBits << byteOff)(3, 0)
     val storeData = (memStore(laneIdx) << byteShift)(31, 0)
+    // 64/128-bit accesses are split into aligned 32-bit word transactions:
+    // the lane is served once per word, `memWord` walking 0..words-1.
+    val multiWord = size > 4.U
+    val words = size >> 2
+    val lastWord = memWord === (words - 1.U)
+    val wordAddr = (addr + (memWord << 2.U))(c.addrBits - 1, 0)
+    val wordStoreData = Mux(multiWord, memStoreW(laneIdx)(memWord), storeData)
+    val wordStrb = Mux(multiWord, "hf".U(4.W), strb)
+
+    def completeWord(idx: UInt, data: UInt): Unit = {
+      when(multiWord) {
+        memLdW(idx)(memWord) := data
+        when(lastWord) {
+          memServed(idx) := true.B
+          memLane := Mux(memIsConst, L.U, lane + 1.U)
+          memWord := 0.U
+        }.otherwise {
+          memWord := memWord + 1.U
+        }
+      }.otherwise {
+        memLd(idx) := data
+        if (c.coalesce) { memServed(idx) := true.B }
+        memLane := Mux(memIsConst, L.U, lane + 1.U)
+      }
+      xlValid := false.B
+    }
 
     // Active lanes of this instruction that no line request has covered yet and
     // that share the current lane's 64-byte line.
@@ -759,9 +832,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       when(memIsShared) {
         when(io.sresp.valid) {
           memBusy := false.B
-          memLd(laneIdx) := io.sresp.bits.data
-          memLane := Mux(memIsConst, L.U, lane + 1.U)
-          xlValid := false.B
+          completeWord(laneIdx, io.sresp.bits.data)
         }
       }.otherwise {
         when(io.dresp.valid) {
@@ -780,35 +851,57 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 }
               }
             }.otherwise {
-              memLd(laneIdx) := io.dresp.bits.data
-              memServed(laneIdx) := true.B
+              completeWord(laneIdx, io.dresp.bits.data)
             }
           } else {
-            memLd(laneIdx) := io.dresp.bits.data
+            completeWord(laneIdx, io.dresp.bits.data)
           }
-          memLane := Mux(memIsConst, L.U, lane + 1.U)
           xlValid := false.B
         }
       }
     }.elsewhen(!validLane) {
       // RED has no destination; ATOM/ATOMS return the old word in memLd.
       when(!isStore && !noReturn) {
-        for (l <- 0 until L) {
-          when(memExec(l) && memRd =/= 0.U) {
-            val laddr = memAddr(l)
-            val off = laddr(1, 0)
-            val sh = off * 8.U
-            val lsize = MuxLookup(memTyp, 4.U)(
-              Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U, 6.U -> 4.U)
-            )
-            val raw = Mux(memIsConst, memLd(0), memLd(l)) >> sh
-            val ext = Mux(lsize === 1.U,
-              Mux(memTyp === ISA.TYP_S8.U, raw(7, 0).asSInt.pad(32).asUInt, raw(7, 0).pad(32)),
-              Mux(lsize === 2.U,
-                Mux(memTyp === ISA.TYP_S16.U, raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
-                raw))
-            when(memRdUni) { uregs(w)(memRd(3, 0)) := ext }
-              .otherwise { regs(w)(l.U)(memRd) := ext }
+        when(memTyp === ISA.TYP_128.U) {
+          // Four destination registers per lane; writes to R0 are discarded.
+          for (l <- 0 until L) {
+            when(memExec(l)) {
+              for (k <- 0 until 4) {
+                val idx = (memRd +& k.U)(4, 0)
+                val src = Mux(memIsConst, memLdW(0)(k), memLdW(l)(k))
+                when(idx =/= 0.U) { regs(w)(l.U)(idx) := src }
+              }
+            }
+          }
+        }.elsewhen(memTyp === ISA.TYP_U64.U) {
+          // Even register pair per lane (window checked at decode).
+          for (l <- 0 until L) {
+            when(memExec(l)) {
+              val lo = Mux(memIsConst, memLdW(0)(0), memLdW(l)(0))
+              val hiSrc = Mux(memIsConst, memLdW(0)(1), memLdW(l)(1))
+              when(memRd =/= 0.U) { regs(w)(l.U)(memRd) := lo }
+              val hi = (memRd +& 1.U)(4, 0)
+              when(hi =/= 0.U) { regs(w)(l.U)(hi) := hiSrc }
+            }
+          }
+        }.otherwise {
+          for (l <- 0 until L) {
+            when(memExec(l) && memRd =/= 0.U) {
+              val laddr = memAddr(l)
+              val off = laddr(1, 0)
+              val sh = off * 8.U
+              val lsize = MuxLookup(memTyp, 4.U)(
+                Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U)
+              )
+              val raw = Mux(memIsConst, memLd(0), memLd(l)) >> sh
+              val ext = Mux(lsize === 1.U,
+                Mux(memTyp === ISA.TYP_S8.U, raw(7, 0).asSInt.pad(32).asUInt, raw(7, 0).pad(32)),
+                Mux(lsize === 2.U,
+                  Mux(memTyp === ISA.TYP_S16.U, raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
+                  raw))
+              when(memRdUni) { uregs(w)(memRd(3, 0)) := ext }
+                .otherwise { regs(w)(l.U)(memRd) := ext }
+            }
           }
         }
       }
@@ -817,15 +910,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }.elsewhen(memIsConst) {
       io.dreq.valid := true.B
       io.dreq.bits.write := false.B
-      io.dreq.bits.addr := addr
+      io.dreq.bits.addr := wordAddr
       memBusy := true.B
     }.elsewhen(memExec(laneIdx) && !memServed(laneIdx)) {
       when(memIsShared) {
         io.sreq.valid := true.B
         io.sreq.bits.write := isStore
-        io.sreq.bits.addr := addr(14, 0)
-        io.sreq.bits.data := storeData
-        io.sreq.bits.strb := strb
+        io.sreq.bits.addr := wordAddr(14, 0)
+        io.sreq.bits.data := wordStoreData
+        io.sreq.bits.strb := wordStrb
         io.sreq.bits.atomic := isAtomic
         io.sreq.bits.atomicOp := memAtomicOp
         io.sreq.bits.atomicData := memStore(laneIdx)
@@ -836,9 +929,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
         def issueGlobal(paddr: UInt): Unit = {
           io.dreq.valid := true.B
           io.dreq.bits.write := isStore
-          io.dreq.bits.addr := paddr
-          io.dreq.bits.data := storeData
-          io.dreq.bits.strb := strb
+          io.dreq.bits.addr := (paddr + (memWord << 2.U))(c.addrBits - 1, 0)
+          io.dreq.bits.data := wordStoreData
+          io.dreq.bits.strb := wordStrb
           io.dreq.bits.atomic := isAtomic
           io.dreq.bits.atomicOp := memAtomicOp
           io.dreq.bits.atomicData := memStore(laneIdx)
