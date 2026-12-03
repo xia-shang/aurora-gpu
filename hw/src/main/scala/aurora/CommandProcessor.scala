@@ -484,11 +484,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
     is(sTimestamp) {
       val addr = curPayload(c.addrBits - 1, 0)
+      // The memory port carries 64-byte lines: align the address down and use
+      // the in-line byte offset for the strobes/data lane.  Passing the
+      // unaligned address made a timestamp at +8 within a line land at +16 in
+      // the backing store.
+      val lineAddr = Cat(addr(c.addrBits - 1, 6), 0.U(6.W))
       val byteOff = Cat(addr(5, 3), 0.U(3.W))
       val dataShift = Cat(addr(5, 3), 0.U(6.W))
       memReqValid := true.B
       memReqWrite := true.B
-      memReqAddr := addr
+      memReqAddr := lineAddr
       memReqData := (io.clockCount.pad(c.dataBits) << dataShift)(c.dataBits - 1, 0)
       memReqStrb := (0xFF.U((c.dataBits / 8).W) << byteOff)((c.dataBits / 8) - 1, 0)
       when(io.mem.req.ready) { stateNextRaw := sTimestampWait }

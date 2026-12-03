@@ -72,7 +72,10 @@ static void save_cp_to_ctx(struct gpu_ctx *c)
 }
 
 /* Program the CP from a context descriptor.  Disable while reprogramming,
- * clear a stale fault, then enable with the new ring and fence sequence. */
+ * clear a stale fault, then enable with the new ring and fence sequence.  A
+ * context with no ring (size 0) leaves the CP disabled: enabling it would
+ * make the (still valid) config check fail on the stale head pointer, and an
+ * empty context should not consume ring commands. */
 static void program_cp(const struct gpu_ctx *c)
 {
     MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
@@ -85,7 +88,8 @@ static void program_cp(const struct gpu_ctx *c)
     MCU_MMIO(MCU_REG_CP_FENCE_SEQ_HI) = c->fence_hi;
     MCU_MMIO(MCU_REG_CP_IRQ_MASK) = 7;
     MCU_MMIO(MCU_REG_CP_IRQ_CLEAR) = 1;
-    MCU_MMIO(MCU_REG_CP_ENABLE) = 1;
+    if (c->size != 0)
+        MCU_MMIO(MCU_REG_CP_ENABLE) = 1;
 }
 
 static int cp_idle(void)
@@ -243,8 +247,13 @@ int main(void)
 
         u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
         if (ctl & 1u) {
-            handle_command(ctl);
+            /* Consume the command before acting on it.  MBOX_IN_ACK is a
+             * write-one-to-clear of the valid bit shared with the host, so a
+             * late ACK races with the host issuing its next command and can
+             * swallow it (the host is single-outstanding and only issues the
+             * next command after seeing this reply). */
             MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
+            handle_command(ctl);
         } else {
             delay(500);
             heartbeat++;

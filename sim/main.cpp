@@ -76,6 +76,7 @@ static constexpr uint32_t MCU_CMD_FENCE_WAIT = 0x12;
 static constexpr uint32_t MCU_CMD_CP_STATUS = 0x13;
 static constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
 static constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
+static constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
 
 // Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
 // Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
@@ -309,22 +310,40 @@ static bool mcu_wait(uint16_t addr, uint32_t mask, uint32_t value,
   std::cerr << "mcu-test: TIMEOUT waiting for " << what << " (addr=0x"
             << std::hex << addr << " last=0x" << host_read(addr) << std::dec
             << ")\n";
+  std::cerr << "  mcu: status=0x" << std::hex << host_read(REG_MCU_STATUS)
+            << " hb=0x" << host_read(REG_MCU_HEARTBEAT)
+            << " ctx=0x" << host_read(REG_MCU_CONTEXT)
+            << " preempt=0x" << host_read(REG_MCU_PREEMPT) << std::dec << "\n";
+  std::cerr << "  cp: status=0x" << std::hex << host_read(0x01b0)
+            << " fault=0x" << host_read(0x01b4)
+            << " head=0x" << host_read(0x0190)
+            << " ack=0x" << host_read(0x019c)
+            << " irq=0x" << host_read(0x01a4) << std::dec << "\n";
   return false;
 }
 
 static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
-                    uint32_t *status = nullptr) {
+                    uint32_t *status = nullptr,
+                    uint64_t max_cycles = 2000000) {
+  const uint64_t start = cycle_count;
   host_write(REG_MCU_MBOX_IN, arg);
   host_write(REG_MCU_MBOX_IN_CTL, 1u | ((uint32_t)op << 8));
-  if (!mcu_wait(REG_MCU_MBOX_OUT_CTL, 1, 1, 5000000, "mailbox reply"))
+  if (!mcu_wait(REG_MCU_MBOX_OUT_CTL, 1, 1, max_cycles, "mailbox reply"))
     return false;
+  const uint64_t elapsed = cycle_count - start;
   const uint32_t ctl = host_read(REG_MCU_MBOX_OUT_CTL);
   if (out) *out = host_read(REG_MCU_MBOX_OUT);
   if (status) *status = (ctl >> 8) & 0xffu;
-  if ((ctl & 1u) == 0)
+  if (opt.verbose)
+    std::cerr << "  mcu cmd 0x" << std::hex << (unsigned)op << " reply=0x"
+              << (out ? *out : 0) << " status=0x" << ((ctl >> 8) & 0xffu)
+              << " (" << std::dec << elapsed << " cycles)\n";
+  if ((ctl & 1u) == 0) {
     std::cerr << "mcu_cmd: no valid reply ctl=0x" << std::hex << ctl
               << " in=0x" << host_read(REG_MCU_MBOX_IN_CTL)
               << " st=0x" << host_read(REG_MCU_STATUS) << std::dec << "\n";
+    return false;
+  }
   host_write(REG_MCU_MBOX_OUT_CTL, 1);   // release the reply slot
   return true;
 }
@@ -333,8 +352,13 @@ static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
 // mailbox round-trip, DMA aperture, context descriptor, CP ring doorbell,
 // fence completion, head writeback, and a context switch (preemption hook).
 static bool run_mcu_test() {
-  auto report = [](const char *name, bool ok) {
-    std::cerr << (ok ? "PASS " : "FAIL ") << name << "\n";
+  auto report = [](const char *name, bool ok, uint32_t value = 0,
+                   uint32_t status = 0) {
+    std::cerr << (ok ? "PASS " : "FAIL ") << name;
+    if (opt.verbose)
+      std::cerr << " (value=0x" << std::hex << value << " status=0x" << status
+                << std::dec << ")";
+    std::cerr << "\n";
     return ok;
   };
   bool all = true;
@@ -354,22 +378,24 @@ static bool run_mcu_test() {
 
   // Mailbox echo.
   all &= mcu_cmd(MCU_CMD_PING, 0x12345678u, &v, &st) &&
-         report("mcu-mailbox-echo", v == 0x12345678u && st == 0);
+         report("mcu-mailbox-echo", v == 0x12345678u && st == 0, v, st);
+  const uint32_t hb_before = host_read(REG_MCU_HEARTBEAT);
+  all &= mcu_cmd(MCU_CMD_HEARTBEAT, 0, &v, &st) &&
+         report("mcu-mailbox-heartbeat", st == 0 && v != 0 && v >= hb_before,
+                v, st);
   uint32_t hb1 = hb0;
   for (int i = 0; i < 200000 && hb1 == hb0; ++i) { step(); hb1 = host_read(REG_MCU_HEARTBEAT); }
-  all &= report("mcu-heartbeat-advance", hb1 != hb0);
-  // The remaining CP-ownership/aperture/context stages are WIP and currently
-  // stall the firmware; stop here instead of hanging the test.
-  std::cerr << "mcu-test: boot/heartbeat/mailbox PASS; CP/context stages WIP\n";
-  return false;
+  all &= report("mcu-heartbeat-advance", hb1 != hb0, hb1, 0);
 
   // External memory aperture: read a word preloaded in GPU/system memory.
   put_word(0x2000, 0xCAFEBABEu);
   all &= mcu_cmd(MCU_CMD_MEM_READ, 0x2000u, &v, &st) &&
-         report("mcu-mem-aperture", st == 0 && v == 0xCAFEBABEu);
+         report("mcu-mem-aperture", st == 0 && v == 0xCAFEBABEu, v, st);
 
   // Give the MCU CP ownership and stage a tiny ring: TIMESTAMP then FENCE.
   host_write(REG_MCU_CTL, 1u | 0x8u);
+  const uint32_t owner_status = host_read(REG_MCU_STATUS);
+  all &= report("mcu-cp-owner", (owner_status & 0x80u) != 0, owner_status, 0);
   put_word(0x2400, 0);                    // TIMESTAMP destination
   put_word(0x3000, 7);                    // TIMESTAMP opcode
   put_word(0x3004, 0);                    // flags/size
@@ -388,25 +414,74 @@ static bool run_mcu_test() {
   put_word(0x3818, 0x0u);                 // fence seq hi
 
   all &= mcu_cmd(MCU_CMD_CTX_CONFIG, 0x3800u, &v, &st) &&
-         report("mcu-ctx-config", st == 0 && v == 0);
+         report("mcu-ctx-config", st == 0 && v == 0, v, st);
   all &= mcu_cmd(MCU_CMD_DOORBELL, 0x20u, &v, &st) &&
-         report("mcu-cp-doorbell", st == 0 && v == 0x20u);
+         report("mcu-cp-doorbell", st == 0 && v == 0x20u, v, st);
   all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 1u, &v, &st) &&
-         report("mcu-cp-fence", st == 0 && v == 1u);
+         report("mcu-cp-fence", st == 0 && v == 1u, v, st);
 
   all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
-         report("mcu-cp-head", st == 0 && v == 0x20u);
+         report("mcu-cp-head", st == 0 && v == 0x20u, v, st);
   all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
          report("mcu-cp-status", st == 0 && (v & 0x1u) == 0 &&
-                                      (v & 0x4u) != 0);
-  all &= report("mcu-cp-timestamp", get_word(0x2400) != 0);
+                                      (v & 0x2u) == 0 && (v & 0x4u) != 0, v, st);
+  all &= report("mcu-cp-timestamp", get_word(0x2400) != 0, get_word(0x2400), 0);
+  // The host-side CP view must agree with the firmware's shadow view.
+  all &= report("mcu-cp-rtl-head", host_read(0x0190) == 0x20u,
+                host_read(0x0190), 0);
+  all &= report("mcu-cp-rtl-fence", host_read(0x019c) == 1u,
+                host_read(0x019c), 0);
 
-  // Preemption/context-switch hook: switch to context 1 and read the state.
+  // Mailbox preemption: switch to context 1 (empty, so the CP is left disabled)
+  // and verify the firmware's context state and a clean CP (no fault).
   all &= mcu_cmd(MCU_CMD_PREEMPT, 1u, &v, &st) &&
-         report("mcu-preempt", st == 0 && v == 1u);
-  const uint32_t context = host_read(REG_MCU_CONTEXT);
+         report("mcu-preempt", st == 0 && v == 1u, v, st);
+  uint32_t context = host_read(REG_MCU_CONTEXT);
   all &= report("mcu-context-state", (context & 0xffffu) == 1u &&
-                                      (context >> 16) >= 1u);
+                                      (context >> 16) >= 1u, context, 0);
+  all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
+         report("mcu-cp-post-preempt", st == 0 && (v & 0x3u) == 0, v, st);
+
+  // Hardware preemption hook (MCU_PREEMPT register, not the mailbox): the
+  // firmware polls it in its scheduler loop, switches at the command boundary
+  // and acknowledges through PREEMPT_ACK.
+  host_write(REG_MCU_PREEMPT, 1u);
+  if (!mcu_wait(REG_MCU_PREEMPT, 0x2u, 0x2u, 2000000, "preemption ack")) {
+    all &= report("mcu-preempt-hook", false);
+  } else {
+    context = host_read(REG_MCU_CONTEXT);
+    all &= report("mcu-preempt-hook", (context & 0xffffu) == 2u &&
+                                       (context >> 16) >= 2u, context, 0);
+  }
+  host_write(REG_MCU_PREEMPT, 2u);        // release the acknowledgement
+
+  // Switch back to context 0 through the mailbox; its CP shadow (ring, tail,
+  // fence) must be restored and the ring must execute another command pair.
+  all &= mcu_cmd(MCU_CMD_CTX_SWITCH, 0u, &v, &st) &&
+         report("mcu-context-restore", st == 0 && v == 0u, v, st);
+  context = host_read(REG_MCU_CONTEXT);
+  all &= report("mcu-context-restored", (context & 0xffffu) == 0u &&
+                                        (context >> 16) >= 3u, context, 0);
+  all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
+         report("mcu-cp-restored", st == 0 && (v & 0x3u) == 0 &&
+                                    (v & 0x4u) != 0, v, st);
+
+  // Second command pair at ring offset 0x20: the restored context really runs.
+  put_word(0x2408, 0);
+  put_word(0x3020, 7);                    // TIMESTAMP
+  put_word(0x3024, 0);
+  put_word64(0x3028, 0x2408);
+  put_word(0x3030, 5);                    // FENCE seq 2
+  put_word(0x3034, 0);
+  put_word64(0x3038, 2);
+  all &= mcu_cmd(MCU_CMD_DOORBELL, 0x40u, &v, &st) &&
+         report("mcu-ring2-doorbell", st == 0 && v == 0x40u, v, st);
+  all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 2u, &v, &st) &&
+         report("mcu-ring2-fence", st == 0 && v == 2u, v, st);
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
+         report("mcu-ring2-head", st == 0 && v == 0x40u, v, st);
+  all &= report("mcu-ring2-timestamp", get_word(0x2408) != 0,
+                get_word(0x2408), 0);
 
   return all;
 }
@@ -1187,7 +1262,9 @@ int main(int argc, char **argv) {
     if (!load_gpu_fw(opt.gpu_fw)) return 5;
   }
   if (opt.mcu_test) {
+    const uint64_t mcu_start = cycle_count;
     const bool ok = run_mcu_test();
+    std::cerr << "mcu-test: " << (cycle_count - mcu_start) << " cycles\n";
     std::cerr << (ok ? "GPU MCU TEST PASS\n" : "GPU MCU TEST FAIL\n");
     dut->final();
     delete dut;

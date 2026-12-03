@@ -87,12 +87,20 @@ python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
     --html build/perf/triangle.html --chrome-trace build/perf/triangle.chrome.json
 
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
-# CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + context switch.
+# CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
+# save/restore + a second ring submission. The runner asserts every stage.
 scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 python3 tests/run_gpu_mcu_sim.py
 PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
+
+The RTL `--mcu-test` is the end-to-end reference: PicoRV32 executes the RV32I
+firmware from its private SRAM, the firmware drives the real CP over the MCU
+shadow, and the test poll-checks the host-visible MCU/CP registers and the
+backing-store timestamp words. The gem5 overlay models the MCU window
+functionally but does not execute RV32I or the aperture DMA path; it is not a
+cycle-accurate substitute for this test.
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values

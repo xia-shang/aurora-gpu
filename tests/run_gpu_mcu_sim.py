@@ -4,7 +4,11 @@
 Builds the RV32I firmware image, then runs the self-checking `--mcu-test`
 inside `aurora_sim`.  The test covers firmware boot from local SRAM, heartbeat
 and mailbox, the GPU-memory aperture, MCU-driven CP ring configuration,
-doorbell, fence completion, head writeback and a context switch.
+doorbell, TIMESTAMP+FENCE completion, head writeback, CP status, mailbox and
+hardware preemption, context save/restore and a second ring submission.
+
+The runner checks every named stage, not just the final banner, so a stage that
+silently regresses (or is removed) fails the test.
 
 Usage:
     python3 tests/run_gpu_mcu_sim.py [--sim PATH] [--skip-build]
@@ -19,6 +23,36 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SIM = os.path.join(ROOT, "build", "obj_dir", "aurora_sim")
 FW_BIN = os.path.join(ROOT, "build", "gpu-fw", "gpu_fw.bin")
+
+# Every stage printed by run_mcu_test() in sim/main.cpp.  Keep in sync.
+REQUIRED_STAGES = [
+    "mcu-ready",
+    "mcu-heartbeat",
+    "mcu-mailbox-echo",
+    "mcu-mailbox-heartbeat",
+    "mcu-heartbeat-advance",
+    "mcu-mem-aperture",
+    "mcu-cp-owner",
+    "mcu-ctx-config",
+    "mcu-cp-doorbell",
+    "mcu-cp-fence",
+    "mcu-cp-head",
+    "mcu-cp-status",
+    "mcu-cp-timestamp",
+    "mcu-cp-rtl-head",
+    "mcu-cp-rtl-fence",
+    "mcu-preempt",
+    "mcu-context-state",
+    "mcu-cp-post-preempt",
+    "mcu-preempt-hook",
+    "mcu-context-restore",
+    "mcu-context-restored",
+    "mcu-cp-restored",
+    "mcu-ring2-doorbell",
+    "mcu-ring2-fence",
+    "mcu-ring2-head",
+    "mcu-ring2-timestamp",
+]
 
 
 def build_firmware():
@@ -51,10 +85,17 @@ def main():
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
     out = proc.stdout + proc.stderr
     sys.stdout.write(out)
-    if proc.returncode != 0 or "GPU MCU TEST PASS" not in out:
+    failed = [line for line in out.splitlines() if line.startswith("FAIL ")]
+    missing = [name for name in REQUIRED_STAGES if f"PASS {name}" not in out]
+    if proc.returncode != 0 or "GPU MCU TEST PASS" not in out or failed or missing:
+        if failed:
+            print("FAIL: stages reported failure:", ", ".join(failed), file=sys.stderr)
+        if missing:
+            print("FAIL: stages missing from output:", ", ".join(missing),
+                  file=sys.stderr)
         print("FAIL: GPU MCU test did not pass", file=sys.stderr)
         return 1
-    print("PASS: GPU MCU firmware boot/mailbox/CP ring test")
+    print(f"PASS: GPU MCU firmware test ({len(REQUIRED_STAGES)} stages)")
     return 0
 
 

@@ -8,8 +8,10 @@ command processor/ring, and an Sv39 MMU on the global load/store path all run
 today; the RV32I `AuroraSoC` runs vecadd through real page tables. The Vulkan
 compute subset runs on the host reference backend and, for compute, on the RTL;
 an in-GPU PicoRV32 firmware/front-end processor owns the GPU context state and
-drives the command processor ring (WIP integration: source committed, build and
-simulation pending — see [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md)). Vulkan
+drives the command processor ring (RTL-verified end to end by `--mcu-test`:
+boot/heartbeat/mailbox, aperture, CP ownership, TIMESTAMP+FENCE ring,
+preemption and context restore — see
+[docs/11-gpu-mcu.md](docs/11-gpu-mcu.md)). Vulkan
 graphics runs on the ICD's host rasterizer/ROP, while the same
 VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL by the
 non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
@@ -134,8 +136,9 @@ python3 tests/graphics/run_triangle.py --max-cycles 500000
 # Run the RV32I CPU + GPU SoC (bare-metal vecadd firmware)
 tests/soc/run_soc.sh
 
-# GPU firmware processor: build the RV32I firmware and run the MCU bring-up
-# test (boot, heartbeat/mailbox, aperture, MCU-driven CP ring, context switch).
+# GPU firmware processor: build the RV32I firmware and run the self-checking
+# MCU test (boot, heartbeat/mailbox, aperture, MCU-owned CP ring with
+# TIMESTAMP+FENCE, preemption and context restore).
 scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 # or: python3 tests/run_gpu_mcu_sim.py
@@ -193,7 +196,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 | Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 17 CTest entries (3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP, no conformance |
 | AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 RTL unit + GEMM kernel; INT8 MMA is gated out of the Verilator bring-up configs; FP16 MMA is assembler/emulator-only |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
-| GPU firmware processor (`GpuMcu`) | WIP integration: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts, Verilator `--mcu-test`, and a gem5 functional model. Source committed; build/elaborate/simulate pending (see [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md)) |
+| GPU firmware processor (`GpuMcu`) | RTL-verified: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts. Verilator `--mcu-test` runs the full sequence (ready/heartbeat, mailbox ping+heartbeat, aperture read, CP ownership, TIMESTAMP+FENCE ring, head/status readback, mailbox and hardware preemption, context restore, second ring) and `tests/run_gpu_mcu_sim.py` asserts every stage; gem5 keeps a functional (non-RV32I) model of the same window. See [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md) |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
 | Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
 | Real-GPU roadmap | Bring-up baseline vs production-grade gap analysis, technique decisions (ISA/µarch/memory/IOMMU/front-end/graphics/tensor/compiler/validation/Vulkan) and phased G0–G8 plan with exit gates — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |

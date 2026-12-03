@@ -1,10 +1,12 @@
 # GPU firmware processor (GPU MCU)
 
-Status: **bring-up integration built in this tree; boot/heartbeat/mailbox
-verified, CP-ownership/context/aperture stages still WIP**. The PicoRV32
-submodule is pinned, the firmware image builds, the design elaborates and the
-Verilator model runs the MCU. The remaining CP/context stage currently stalls
-the firmware and is reported as a failure, not hidden. See
+Status: **RTL-verified control path.** The PicoRV32 submodule is pinned, the
+RV32I firmware image builds, the design elaborates, and the Verilator
+`--mcu-test` runs the complete boot → heartbeat/mailbox → aperture → CP
+ownership → TIMESTAMP+FENCE ring → head/fence readback → preemption → context
+restore → second ring sequence and reports `GPU MCU TEST PASS`. The gem5
+overlay models the same host window functionally (it does not execute RV32I);
+the RTL firmware is the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
 
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
@@ -135,6 +137,14 @@ The mailbox is single-outstanding: the host writes `MBOX_IN`, then writes
 The reply is `MBOX_OUT`, with status `[15:8]` and the error bit at bit1. The
 host releases the reply by writing 1 to `MBOX_OUT_CTL`.
 
+The firmware consumes the command (`MBOX_IN_ACK = 1`) **before** executing it
+and only produces the reply afterwards. `MBOX_IN_ACK` is a write-one-to-clear
+of the same valid bit the host sets, so acknowledging after `respond()` would
+race with the host posting its next command after seeing the reply: the late
+ack clears the new command and both sides wait forever. Keeping the host
+single-outstanding and acking first makes the handshake safe (verified by the
+back-to-back mailbox commands in `--mcu-test`).
+
 | Opcode | Command | Argument | Reply |
 |---|---|---|---|
 | `0x01` | `PING` | arbitrary | argument (echo) |
@@ -164,7 +174,12 @@ host releases the reply by writing 1 to `MBOX_OUT_CTL`.
 | 6 | fence sequence `[63:32]` |
 
 `program_cp()` disables the CP, clears a stale fault, updates ring base/size,
-tail, fence sequence and IRQ mask, then re-enables it. The host must set
+tail, fence sequence and IRQ mask, then re-enables it when the descriptor has a
+non-zero ring size. A context with no ring (size 0) leaves the CP disabled:
+the CP keeps its head pointer across disable/enable, so enabling an empty
+context against a stale head would trip the ring-config check. Context
+descriptors in firmware SRAM are the authoritative copy; the live CP shadow is
+saved back into the old context on every switch. The host must set
 `MCU_CTL.cp_owner` (bit3) before the MCU's CP shadow is used by `AuroraTop`;
 otherwise the host CP registers remain authoritative.
 
@@ -196,20 +211,27 @@ script asserts this.
 
 ## 6. What is credible / production-shaped
 
-Implemented in this WIP:
+Implemented and exercised end-to-end in RTL by `--mcu-test`:
 
 - Real open-source RV32I core executing firmware from private SRAM.
 - Host boot/RAM-download, reset, heartbeat, single-outstanding mailbox with
-  explicit valid/error/status bits.
+  explicit valid/error/status bits and a race-free ack-before-process order.
 - Four-entry GPU context table, context switching, preemption at command
-  boundaries, context/switch counters visible to the host.
+  boundaries, context/switch counters visible to the host. Both the mailbox
+  `PREEMPT`/`CTX_SWITCH` commands and the hardware `MCU_PREEMPT` hook are
+  exercised; a restored context runs a second doorbell/fence pair.
 - MCU exclusively owns/reprograms the CP ring (base/size/doorbell/fence/IRQ)
   with an ownership handover bit; CP status/head/fence-ack/fault/ROP counters
-  feed back to the firmware.
+  feed back to the firmware. The host CP CSR view is checked against the
+  firmware's view in the same test.
 - MCU memory master on the existing top arbiter with a 256 MiB aperture, and
-  `MEM_READ`/descriptor fetch through it.
+  `MEM_READ`/descriptor fetch through it. Aperture requests are 64-byte line
+  aligned with word selection in the response, matching the CP and CU memory
+  protocol.
 - Firmware command set that a real driver could use: configure a context,
   ring the doorbell, wait for a fence, inspect the CP, switch/preempt.
+- CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
+  8-byte-aligned offset within a 64-byte line land in the backing store.
 - gem5 functional representation of the MCU window, boot/heartbeat/mailbox,
   context state and CP status.
 
@@ -234,9 +256,12 @@ Implemented in this WIP:
   block RAM (the PicoRV32 ready handshake already supports the extra cycle).
 - **gem5 MCU model does not execute RV32I** and does not perform the aperture
   DMA read from the mailbox path (it returns an error); it models the
-  firmware-visible control plane and CP status. The RTL firmware is the
-  end-to-end implementation. The gem5 model also does not kick the CP ring on
-  `DOORBELL`; it exposes the tail/head/fence registers.
+  firmware-visible control plane and CP status. Mailbox commands are handled
+  synchronously in the SimObject, so the RTL ack-ordering race cannot occur
+  there. The RTL firmware is the end-to-end implementation. The gem5 model
+  also does not kick the CP ring on `DOORBELL`; it exposes the tail/head/fence
+  registers. No gem5 model change was needed for this verification pass: the
+  host MMIO window and mailbox ABI are unchanged.
 - **No power/clock gating, reset sequencer, watchdog or firmware update
   protocol** yet.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
@@ -255,51 +280,66 @@ Implemented in this WIP:
 | `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` |
 | `scripts/build_gpu_fw.sh` | RV32I firmware build |
 | `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
-| `tests/run_gpu_mcu_sim.py` | Verilator MCU boot/mailbox/ring test runner |
+| `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-At the WIP commit:
+Verified in this worktree (branch `feature/mcu2`, based on master `f304f6b`)
+with the serial, memory-capped build flow:
 
-| Check | Status |
+| Check | Result |
 |---|---|
-| PicoRV32 submodule pinned (`ef203c2...`) | done |
-| Chisel sources added (BlackBox, `GpuMcu`, top/host integration) | done, **not compiled** in this WIP |
-| RV32I firmware sources + build script | done, **not built** in this WIP |
-| Verilator simulator changes | done, **not built/run** in this WIP |
-| gem5 MCU functional model + smoke firmware | done, **not rebuilt/run** in this WIP |
-| Python static test | done, not yet run |
-| Baseline `sbt hw compile` before the MCU changes | **passed** (28 Scala sources) |
+| PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 1520 B (16 KiB limit) |
+| Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
+| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`) | pass, 408.5 s Verilator walltime (7m19s total, 726 MB allocated) |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 26 named stages, **4189 cycles**, 3.8 s wall |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 26 stages |
+| `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu` | pass, 12 tests |
+| gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
-Builds are intentionally paused: the host machine experienced memory-pressure
-freezes, so the remaining work is to build/elaborate and simulate serially with
-memory limits. Expected commands:
+Representative per-command latencies from the verbose run (cycles): mailbox
+ping 144, heartbeat query 124, aperture `MEM_READ` 134, `CTX_CONFIG` (7
+descriptor words) 436, doorbell 156, fence wait 182, head read 122, mailbox
+preempt 490, context switch back 470, second doorbell/fence/head 152/182/122.
+
+### 9.1 Defects found by the end-to-end test
+
+All three were real control-path bugs, found by enabling the full sequence
+rather than stopping at the heartbeat:
+
+1. **Mailbox ack/reply race.** The firmware acknowledged `MBOX_IN` *after*
+   `respond()`. The host could see the reply, post its next command, and then
+   the late ack cleared the new command's valid bit: the MCU stayed alive and
+   heartbeating while the host timed out. Fix: consume the command
+   (`MBOX_IN_ACK`) before executing it (single-outstanding host contract).
+2. **MCU aperture word read.** The aperture adapter sent the unaligned word
+   address on the 64-byte-line memory port and then selected `addr[5:2]` from
+   the response. Reads at +4/+12 of a descriptor line returned the word at
+   +8/+16, so the ring size and fence sequence read as zero and the CP faulted
+   with `0x42` (`BadConfig`). Fix: align the line address down and select the
+   requested word from the line (`extLineOff`).
+3. **CP TIMESTAMP line write.** `TIMESTAMP` also sent the unaligned payload
+   address with in-line strobes, so a timestamp at `+8` landed at `+16` in the
+   backing store. This was caught by the second ring's timestamp at `0x2408`.
+   Fix: issue the 64-byte-aligned line address in `CommandProcessor.sTimestamp`.
+
+Commands used (one heavy build at a time; `build_sim.sh` applies the memory
+cap):
 
 ```sh
 # toolchain
 source scripts/env.sh
 
-# Chisel compile + elaborate
-scripts/sbt.sh hw compile
-scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
-
 # firmware
 scripts/build_gpu_fw.sh
 
-# Verilator (one job, capped memory)
-scripts/build_sim.sh
+# Chisel compile + elaborate + Verilator (JOBS=2; capped at 28 GB, serial)
+JOBS=2 scripts/build_sim.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 
-# gem5 (rebuilt with EXTRAS=thirdparty/aurora-gem5/src)
-thirdparty/aurora-gem5/tests/run_arch_gate.sh
-thirdparty/aurora-gem5/tests/run_gem5.sh
-
-# Python
-PYTHONPATH=sw python3 -m unittest discover -s tests
+# Python end-to-end + static
+python3 tests/run_gpu_mcu_sim.py
+PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
 ```
-
-The first build pass is expected to surface elaboration issues (BlackBox
-parameter/port naming, Chisel width checks, Verilator pin warnings) and to
-validate the new sim/gem5 tests; this document will be updated with exact
-results.

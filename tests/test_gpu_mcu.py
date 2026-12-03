@@ -20,6 +20,8 @@ FW_HEADER = os.path.join(ROOT, "sw", "gpu-fw", "gpu_mcu.h")
 GITMODULES = os.path.join(ROOT, ".gitmodules")
 PICO_DIR = os.path.join(ROOT, "thirdparty", "picorv32")
 DOC = os.path.join(ROOT, "docs", "11-gpu-mcu.md")
+GPU_MCU = os.path.join(ROOT, "hw", "src", "main", "scala", "aurora", "GpuMcu.scala")
+SIM = os.path.join(ROOT, "sim", "main.cpp")
 
 
 def read(path):
@@ -127,6 +129,36 @@ class TestFirmwareSources(unittest.TestCase):
         for token in ("program_cp", "context_switch", "do_preempt",
                       "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO"):
             self.assertIn(token, main_c)
+
+    def test_firmware_consumes_command_before_handling(self):
+        """The shared valid bit must be cleared before the reply is produced.
+
+        MBOX_IN_ACK is a W1P clear shared with the host.  If the firmware acks
+        after respond(), a host that has seen the reply can post its next
+        command before the late ack arrives and lose that command.
+        """
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        ack = main_c.index("MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;")
+        handle = main_c.index("handle_command(ctl);")
+        self.assertLess(ack, handle, "firmware must ack the command before handling it")
+
+    def test_aperture_requests_are_line_aligned(self):
+        """The MCU aperture must issue 64-byte line addresses, not word addrs."""
+        text = read(GPU_MCU)
+        self.assertIn("extAddr(27, 6)", text)
+        self.assertIn("extLineOff", text)
+
+    def test_mcu_test_is_complete(self):
+        sim = read(SIM)
+        self.assertNotIn("CP/context stages WIP", sim)
+        for stage in (
+            "mcu-mailbox-echo", "mcu-mailbox-heartbeat",
+            "mcu-mem-aperture", "mcu-ctx-config", "mcu-cp-doorbell",
+            "mcu-cp-fence", "mcu-cp-head", "mcu-cp-timestamp",
+            "mcu-preempt", "mcu-preempt-hook", "mcu-context-restore",
+            "mcu-ring2-fence",
+        ):
+            self.assertIn(f'"{stage}"', sim)
 
     def test_doc_present(self):
         self.assertTrue(os.path.isfile(DOC))

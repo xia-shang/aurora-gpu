@@ -405,7 +405,13 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val extWdata = Reg(UInt(32.W))
   val extRdata = Reg(UInt(32.W))
 
-  val extAddr40 = (memBase + Cat(0.U(12.W), extAddr(27, 0)))(c.addrBits - 1, 0)
+  // Requests on the Aurora memory port are 64-byte lines: align the line
+  // address down and use `extWord` to select the requested word out of the
+  // response.  (Passing the unaligned word address made every access whose
+  // offset in the line was non-zero return a different word, e.g. a descriptor
+  // read at +4 returned the word at +8.)
+  val extLineOff = Cat(extAddr(27, 6), 0.U(6.W))
+  val extAddr40 = (memBase + Cat(0.U(12.W), extLineOff))(c.addrBits - 1, 0)
   val extWdata512 = VecInit((0 until 16).map(i =>
     Mux(extWord === i.U, extWdata, 0.U(32.W)))).asUInt
   val extStrb64 = VecInit((0 until 16).map(i =>
