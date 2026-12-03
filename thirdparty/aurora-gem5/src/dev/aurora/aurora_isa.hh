@@ -213,7 +213,7 @@ class Kernel
     bool guestRead(uint64_t addr, unsigned size, uint8_t *out);
     bool guestWrite(uint64_t addr, unsigned size, const uint8_t *in);
 
-    uint32_t loadLE(uint64_t addr, unsigned size, bool signExtend);
+    uint64_t loadLE(uint64_t addr, unsigned size, bool signExtend);
     void storeLE(uint64_t addr, unsigned size, uint64_t value);
     void checkGlobal(uint64_t addr, unsigned size, const char *what);
     void checkShared(uint32_t addr, unsigned size, const char *what);
@@ -239,6 +239,7 @@ class Kernel
     uint32_t execAlu(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execFp(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execMem(Warp &w, const Inst &inst, uint32_t mask);
+    uint32_t execMma(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execCtrl(Warp &w, const Inst &inst, uint32_t mask,
                       uint32_t pcBefore);
     uint32_t execMisc(Warp &w, const Inst &inst, uint32_t mask);

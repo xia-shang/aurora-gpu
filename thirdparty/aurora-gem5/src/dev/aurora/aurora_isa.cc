@@ -123,6 +123,35 @@ floBits(uint32_t value)
     return 31u - static_cast<uint32_t>(__builtin_clz(value));
 }
 
+/** IEEE-754 binary16 to binary32, exact (every half is a float32 value).
+  *
+  * NaN is canonicalised to the positive quiet NaN, matching the Python
+  * reference emulator's ``struct.pack('<f', ...)`` behaviour.
+  */
+inline uint32_t
+halfToFloatBits(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h >> 15) << 31;
+    const uint32_t exp = (h >> 10) & 0x1fu;
+    const uint32_t frac = h & 0x3ffu;
+    if (exp == 0) {
+        if (frac == 0)
+            return sign;
+        // Subnormal half: normalise into a normal float32.  The value is
+        // frac * 2^-24 = 1.<...> * 2^(p-24) where p is frac's top bit.
+        const uint32_t p = 31u - static_cast<uint32_t>(__builtin_clz(frac));
+        const uint32_t fexp = p + 103u;
+        const uint32_t mant = (frac - (1u << p)) << (23u - p);
+        return sign | (fexp << 23) | (mant & 0x7fffffu);
+    }
+    if (exp == 31) {
+        if (frac == 0)
+            return sign | 0x7f800000u;
+        return 0x7fc00000u;
+    }
+    return sign | ((exp + 112u) << 23) | (frac << 13);
+}
+
 } // namespace
 
 const char *
@@ -247,7 +276,7 @@ Kernel::guestWrite(uint64_t addr, unsigned size, const uint8_t *in)
     return true;
 }
 
-uint32_t
+uint64_t
 Kernel::loadLE(uint64_t addr, unsigned size, bool signExtend)
 {
     uint8_t buf[16] = {0};
@@ -257,8 +286,8 @@ Kernel::loadLE(uint64_t addr, unsigned size, bool signExtend)
     for (unsigned i = 0; i < size; i++)
         value |= static_cast<uint64_t>(buf[i]) << (8 * i);
     if (signExtend && size < 8)
-        return static_cast<uint32_t>(sext(value, size * 8));
-    return static_cast<uint32_t>(value);
+        return static_cast<uint64_t>(sext(value, size * 8));
+    return value;
 }
 
 void
@@ -675,6 +704,7 @@ Kernel::step(Warp &w, uint32_t &maskOut)
       case 2: cost += execMem(w, inst, mask) - opt.issueCost; break;
       case 3: cost += execCtrl(w, inst, mask, pcBefore) - opt.issueCost; break;
       case 4: cost += execMisc(w, inst, mask) - opt.issueCost; break;
+      case 6: cost += execMma(w, inst, mask) - opt.issueCost; break;
       default:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "instruction class " + std::to_string(inst.cls) +
@@ -1072,7 +1102,8 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
                 fault(FaultCode::ILLEGAL_INSTRUCTION,
                       "128-bit load destination out of range", lane);
             for (unsigned i = 0; i < 4; i++) {
-                const uint32_t word = loadLE(addr + 4 * i, 4, false);
+                const uint32_t word = static_cast<uint32_t>(
+                    loadLE(addr + 4 * i, 4, false));
                 writeReg(lane, inst.rd + i, word);
             }
             return;
@@ -1082,7 +1113,8 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
             writePair(lane, inst.rd, raw);
             return;
         }
-        writeReg(lane, inst.rd, loadLE(addr, size, signExtend));
+        writeReg(lane, inst.rd,
+                 static_cast<uint32_t>(loadLE(addr, size, signExtend)));
     };
 
     auto storeFromRegs = [&](int lane, uint64_t addr, bool shared) {
@@ -1233,6 +1265,105 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "MEM opcode " + std::to_string(op) + " is not supported");
     }
+}
+
+// ---------------------------------------------------------------- MMA
+//
+// Warp-level matrix multiply-accumulate (AISA class 6).  The per-lane
+// fragment ABI is shared with sw/aurora_asm/mma.py and the RTL MMAUnit
+// (docs/mma.md):
+//
+//   op 0  MMA.M16N8K16       A 16x16 int8,  B 16x8 int8,  C/D 16x8 int32
+//   op 1  MMA.M16N8K16.F16   A 16x16 f16,   B 16x8 f16,   C/D 16x8 f32
+//
+// A/B/C/D are per-lane register *blocks* starting at ra/rb/rc/rd; K=16
+// consumes four A words and two B words for FP16.  The dot product is
+// accumulated in binary32 in k order, exactly like the reference emulator
+// (each FP16xFP16 product is exact in binary32, so mul-then-add reproduces
+// the emulator's binary64 intermediate followed by a binary32 round).
+uint32_t
+Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
+{
+    // Per-lane ABI register blocks (docs/mma.md): A reserves 8, B 4, C/D 4.
+    constexpr uint32_t kABlock = 8, kD = 4;
+    constexpr uint32_t kM = 16, kN = 8, kK = 16;
+    const uint8_t op = inst.opBase();
+
+    if (op != 0 && op != 1)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "MMA opcode " + std::to_string(op) +
+              " is not supported (only MMA.M16N8K16 and .F16)");
+    if (w.nlanes != 32)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "MMA needs a full 32-lane warp (this warp has " +
+              std::to_string(w.nlanes) + " lanes)");
+    if (inst.raUni || inst.rbUni || inst.rdUni)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "MMA fragment bases must be per-lane GPRs");
+    if (inst.ra + kABlock > 32 || inst.rb + kD > 32 || inst.rc + kD > 32 ||
+        inst.rd + kD > 32)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "MMA register block out of range (A R" +
+              std::to_string(inst.ra) + "..R" +
+              std::to_string(inst.ra + kABlock - 1) + ", B R" +
+              std::to_string(inst.rb) + "..R" +
+              std::to_string(inst.rb + kD - 1) + ", C R" +
+              std::to_string(inst.rc) + "..R" +
+              std::to_string(inst.rc + kD - 1) + ", D R" +
+              std::to_string(inst.rd) + "..R" +
+              std::to_string(inst.rd + kD - 1) + ")");
+
+    auto aWord = [&](int lane, uint32_t k) -> uint32_t {
+        return w.gpr[lane][inst.ra + (k % 8) / 2];
+    };
+    auto bWord = [&](int lane, uint32_t j) -> uint32_t {
+        return w.gpr[lane][inst.rb + (j % 4) / 2];
+    };
+
+    // lane holding A[row][k]: 2*row + k/8; B[k][j]: 2*k + j/4.
+    auto aLane = [](uint32_t row, uint32_t k) { return 2 * row + k / 8; };
+    auto bLane = [](uint32_t k, uint32_t j) { return 2 * k + j / 4; };
+
+    for (uint32_t r = 0; r < kM; r++) {
+        for (uint32_t j = 0; j < kN; j++) {
+            const uint32_t dLane = 2 * r + j / 4;
+            const uint32_t dWord = j % 4;
+            uint32_t d = 0;
+            if (op == 0) {
+                uint32_t acc = w.gpr[dLane][inst.rc + dWord];
+                for (uint32_t k = 0; k < kK; k++) {
+                    const uint32_t aw = w.gpr[aLane(r, k)][inst.ra +
+                                                          (k % 8) / 4];
+                    const uint32_t bw = w.gpr[bLane(k, j)][inst.rb];
+                    const int32_t a = static_cast<int8_t>(
+                        (aw >> (8 * (k % 4))) & 0xff);
+                    const int32_t b = static_cast<int8_t>(
+                        (bw >> (8 * (j % 4))) & 0xff);
+                    acc += static_cast<uint32_t>(a * b);
+                }
+                d = acc;
+            } else {
+                float acc = f32(w.gpr[dLane][inst.rc + dWord]);
+                for (uint32_t k = 0; k < kK; k++) {
+                    const uint16_t ah = static_cast<uint16_t>(
+                        aWord(aLane(r, k), k) >> (16 * (k % 2)));
+                    const uint16_t bh = static_cast<uint16_t>(
+                        bWord(bLane(k, j), j) >> (16 * (j % 2)));
+                    const float a = f32(halfToFloatBits(ah));
+                    const float b = f32(halfToFloatBits(bh));
+                    acc = static_cast<float>(static_cast<double>(acc) +
+                                             static_cast<double>(a) *
+                                                 static_cast<double>(b));
+                }
+                d = f32bits(acc);
+            }
+            // The reference emulator writes only the lanes selected by the
+            // predicate mask (the fragments are always read warp-wide).
+            if ((mask & (1u << dLane)) && (inst.rd + dWord) != 0)
+                w.gpr[dLane][inst.rd + dWord] = d;
+        }
+    }
+    return opt.issueCost;
 }
 
 // ---------------------------------------------------------------- CTRL

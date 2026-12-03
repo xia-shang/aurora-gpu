@@ -136,6 +136,15 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=0x400 // 4,
     ),
+    GoldenVector(
+        "mma_f16",
+        "thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0x408 // 4,    # A, B and the guards
+        gold_base=0x2000,
+        gold_words=0x400 // 4,    # C (0x2000..0x23ff)
+    ),
 ]
 
 
