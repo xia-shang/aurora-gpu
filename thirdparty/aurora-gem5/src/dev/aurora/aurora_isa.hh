@@ -240,6 +240,7 @@ class Kernel
     uint32_t execFp(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execMem(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execMma(Warp &w, const Inst &inst, uint32_t mask);
+    uint32_t execSys(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execCtrl(Warp &w, const Inst &inst, uint32_t mask,
                       uint32_t pcBefore);
     uint32_t execMisc(Warp &w, const Inst &inst, uint32_t mask);

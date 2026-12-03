@@ -432,6 +432,8 @@ def _resolve_mnemonic(mnemonic: str, line: SourceLine
             _fail(line, f"multiple type suffixes in {mnemonic!r}")
         typ = _suffix_to_typ(info.typ_mode, suffix, line)
         typ_set = True
+    if info.cls == isa.CLS_SYS and (typ_set or sat):
+        _fail(line, f"{info.mnemonic} does not take a type or .SAT suffix")
     return info, typ, sat
 
 

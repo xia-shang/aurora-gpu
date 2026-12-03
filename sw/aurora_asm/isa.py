@@ -827,9 +827,35 @@ _MMA_INFOS: list[OpInfo] = [
               "ra=A base (4 regs), rb=B base (2), rc=C base (4), rd=D base (4)"),
 ]
 
+#: AISA v2 64-bit compatibility-class instructions (class 7 = SYS).
+#:
+#: Class 7 was reserved in AISA v1, so every class-7 word is unambiguously
+#: v2-only and the v1 encoder/decoder is unchanged (dual decode, see
+#: ``docs/16-aisa-v2.md`` §7).  These five ops are the reference slice:
+#: narrow-format conversions and flat 64-bit address arithmetic.  The full
+#: v2 ISA uses 128-bit words (op 0x3f of class 7 is the long prefix).
+_SYS_INFOS: list[OpInfo] = [
+    OpInfo(
+        "F2F.E4M3", CLS_SYS, 0, (RD, RA),
+        notes="v2: F32 -> FP8 E4M3 (saturating, RNE); result in rd[7:0], "
+              "rd[31:8] = 0"),
+    OpInfo(
+        "F2F.E5M2", CLS_SYS, 1, (RD, RA),
+        notes="v2: F32 -> FP8 E5M2 (RNE); result in rd[7:0], rd[31:8] = 0"),
+    OpInfo(
+        "FP82F.E4M3", CLS_SYS, 2, (RD, RA),
+        notes="v2: FP8 E4M3 (ra[7:0]) -> F32"),
+    OpInfo(
+        "FP82F.E5M2", CLS_SYS, 3, (RD, RA),
+        notes="v2: FP8 E5M2 (ra[7:0]) -> F32"),
+    OpInfo(
+        "LEA.64", CLS_SYS, 4, (RD_PAIR, RA_PAIR, RB),
+        notes="v2: rd pair = (ra pair + zero_extend32(rb)) mod 2^64"),
+]
+
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(
     _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS +
-    _MMA_INFOS
+    _MMA_INFOS + _SYS_INFOS
 )
 
 MNEMONICS: dict[str, OpInfo] = {}

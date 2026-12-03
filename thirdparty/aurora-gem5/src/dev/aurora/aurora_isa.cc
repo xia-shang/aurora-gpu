@@ -152,6 +152,150 @@ halfToFloatBits(uint16_t h)
     return sign | ((exp + 112u) << 23) | (frac << 13);
 }
 
+/** Round value / 2^shift to nearest, ties to even. */
+inline uint64_t
+rneShift(uint64_t value, int shift)
+{
+    if (shift <= 0)
+        return value << -shift;
+    const uint64_t divisor = 1ull << shift;
+    uint64_t quotient = value / divisor;
+    const uint64_t remainder = value % divisor;
+    const uint64_t half = divisor >> 1;
+    if (remainder > half || (remainder == half && (quotient & 1)))
+        quotient++;
+    return quotient;
+}
+
+/** A narrow binary format (binary16, bfloat16 or FP8).
+  *
+  * ``nanFraction`` is the canonical quiet-NaN payload (fraction bits only) and
+  * ``maxFinite`` is used by formats without an infinity (E4M3).  Rounding is
+  * RNE; overflow is saturating for E4M3 and goes to infinity otherwise.
+  */
+struct NarrowFormat
+{
+    unsigned ebits;
+    unsigned mbits;
+    int bias;
+    bool hasInf;
+    uint32_t nanFraction;
+    uint32_t maxFinite;
+};
+
+constexpr NarrowFormat kF16{5, 10, 15, true, 0x200, 0x7bff};
+constexpr NarrowFormat kBF16{8, 7, 127, true, 0x40, 0x7f7f};
+constexpr NarrowFormat kE4M3{4, 3, 7, false, 0x7, 0x7e};
+constexpr NarrowFormat kE5M2{5, 2, 15, true, 0x2, 0x7b};
+
+inline uint32_t
+f32ToNarrowBits(uint32_t bits, const NarrowFormat &fmt)
+{
+    const unsigned width = fmt.ebits + fmt.mbits;
+    const uint32_t sign = (bits >> 31) & 1u;
+    const uint32_t signBit = sign << width;
+    const uint32_t exp = (bits >> 23) & 0xffu;
+    const uint32_t man = bits & 0x7fffffu;
+    const uint32_t expMask = (1u << fmt.ebits) - 1u;
+
+    if (exp == 0xffu) {
+        if (man)
+            return signBit | (expMask << fmt.mbits) | fmt.nanFraction;
+        if (fmt.hasInf)
+            return signBit | (expMask << fmt.mbits);
+        return signBit | fmt.maxFinite;
+    }
+
+    uint64_t significand;
+    int lsbExp;
+    if (exp) {
+        significand = (1ull << 23) | man;
+        lsbExp = static_cast<int>(exp) - 127 - 23;
+    } else {
+        significand = man;
+        lsbExp = -126 - 23;
+    }
+    if (significand == 0)
+        return signBit;
+
+    int exponent = lsbExp + 63 - __builtin_clzll(significand);
+    const int emin = 1 - fmt.bias;
+    const int emax = fmt.hasInf ? static_cast<int>(expMask) - 1 - fmt.bias
+                                : static_cast<int>(expMask) - fmt.bias;
+    const int targetLsb = std::max(exponent, emin) -
+                          static_cast<int>(fmt.mbits);
+    uint64_t mantissa = rneShift(significand, targetLsb - lsbExp);
+
+    if (mantissa >= (1ull << (fmt.mbits + 1))) {
+        mantissa >>= 1;
+        exponent++;
+    }
+    if (exponent > emax) {
+        if (fmt.hasInf)
+            return signBit | (expMask << fmt.mbits);
+        return signBit | fmt.maxFinite;
+    }
+
+    uint32_t expField;
+    uint32_t mantField;
+    if (exponent < emin) {
+        expField = 0;
+        mantField = static_cast<uint32_t>(mantissa);
+        if (mantField >= (1u << fmt.mbits)) {
+            expField = 1;
+            mantField = 0;
+        }
+    } else {
+        expField = static_cast<uint32_t>(exponent + fmt.bias);
+        mantField = static_cast<uint32_t>(mantissa) -
+                    (1u << fmt.mbits);
+    }
+    uint32_t code = (expField << fmt.mbits) | mantField;
+    if (!fmt.hasInf && expField == expMask &&
+        mantField == (1u << fmt.mbits) - 1u)
+        code = fmt.maxFinite;
+    return signBit | code;
+}
+
+inline uint32_t
+narrowToF32Bits(uint32_t code, const NarrowFormat &fmt)
+{
+    const unsigned width = fmt.ebits + fmt.mbits;
+    const uint32_t sign = (code >> width) & 1u;
+    const uint32_t signBit = sign << 31;
+    const uint32_t expMask = (1u << fmt.ebits) - 1u;
+    const uint32_t expField = (code >> fmt.mbits) & expMask;
+    const uint32_t man = code & ((1u << fmt.mbits) - 1u);
+
+    if (expField == expMask) {
+        if (!fmt.hasInf) {
+            if (man == (1u << fmt.mbits) - 1u)
+                return signBit | 0x7fc00000u;
+        } else if (man) {
+            return signBit | 0x7fc00000u;
+        } else {
+            return signBit | 0x7f800000u;
+        }
+    }
+    if (expField == 0) {
+        if (man == 0)
+            return signBit;
+        const unsigned msb = 31u - static_cast<unsigned>(__builtin_clz(man));
+        const int exponent = 1 - fmt.bias - static_cast<int>(fmt.mbits) +
+                             static_cast<int>(msb);
+        if (exponent >= -126) {
+            return signBit | (static_cast<uint32_t>(exponent + 127) << 23) |
+                   ((man << (23 - msb)) & 0x7fffffu);
+        }
+        // bfloat16 subnormals reach below binary32's minimum normal.
+        const uint32_t scaled = man << (23 - msb);
+        return signBit | (scaled >> (-(126 + exponent)));
+    }
+    return signBit |
+           (static_cast<uint32_t>(expField - fmt.bias + 127) << 23) |
+           (man << (23 - fmt.mbits));
+}
+
 } // namespace
 
 const char *
@@ -705,6 +849,7 @@ Kernel::step(Warp &w, uint32_t &maskOut)
       case 3: cost += execCtrl(w, inst, mask, pcBefore) - opt.issueCost; break;
       case 4: cost += execMisc(w, inst, mask) - opt.issueCost; break;
       case 6: cost += execMma(w, inst, mask) - opt.issueCost; break;
+      case 7: cost += execSys(w, inst, mask) - opt.issueCost; break;
       default:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "instruction class " + std::to_string(inst.cls) +
@@ -995,12 +1140,8 @@ Kernel::execFp(Warp &w, const Inst &inst, uint32_t mask)
           }
           case 10: result = f32bits(static_cast<float>(sext(aBits, 32))); break;
           case 11: result = f32bits(static_cast<float>(aBits)); break;
-          case 12: fault(FaultCode::ILLEGAL_INSTRUCTION,
-                         "F2F.F16 is not modeled in the gem5 interpreter",
-                         lane); break;
-          case 13: fault(FaultCode::ILLEGAL_INSTRUCTION,
-                         "F2F.F32 is not modeled in the gem5 interpreter",
-                         lane); break;
+          case 12: result = f32ToNarrowBits(aBits, kF16) & 0xffffu; break;
+          case 13: result = narrowToF32Bits(aBits & 0xffffu, kF16); break;
           case 20:
             if (std::isnan(a) || a == 0.0f)
                 result = 0x7fc00000u;
@@ -1015,9 +1156,7 @@ Kernel::execFp(Warp &w, const Inst &inst, uint32_t mask)
             break;
           case 23: result = aBits & 0x7fffffffu; break;
           case 24: result = (aBits ^ 0x80000000u) & MASK32; break;
-          case 25: fault(FaultCode::ILLEGAL_INSTRUCTION,
-                         "F2F.BF16 is not modeled in the gem5 interpreter",
-                         lane); break;
+          case 25: result = f32ToNarrowBits(aBits, kBF16) & 0xffffu; break;
           case 26: {
             const float v = a;
             const int64_t lo = std::numeric_limits<int64_t>::min();
@@ -1045,11 +1184,17 @@ Kernel::execFp(Warp &w, const Inst &inst, uint32_t mask)
             break;
           case 29: result = floBits(aBits); break;
           case 30:
-          case 31:
-            fault(FaultCode::ILLEGAL_INSTRUCTION,
-                  "FP16 arithmetic is not modeled in the gem5 interpreter",
-                  lane);
+          case 31: {
+            float ha = f32(narrowToF32Bits(aBits & 0xffffu, kF16));
+            float hb = f32(narrowToF32Bits(bBits & 0xffffu, kF16));
+            if (inst.absA) ha = std::fabs(ha);
+            if (inst.negA) ha = -ha;
+            if (inst.absB) hb = std::fabs(hb);
+            if (inst.negB) hb = -hb;
+            const float half = op == 30 ? ha + hb : ha * hb;
+            result = f32ToNarrowBits(f32bits(half), kF16) & 0xffffu;
             break;
+          }
           default:
             fault(FaultCode::ILLEGAL_INSTRUCTION,
                   "FP opcode " + std::to_string(op) + " is reserved", lane);
@@ -1364,6 +1509,44 @@ Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
         }
     }
     return opt.issueCost;
+}
+
+// ---------------------------------------------------------------- SYS (v2)
+uint32_t
+Kernel::execSys(Warp &w, const Inst &inst, uint32_t mask)
+{
+    const uint8_t op = inst.opBase();
+    if (inst.rdUni || inst.sat || inst.typ || inst.absA || inst.negA ||
+        inst.absB || inst.negB)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "reserved SYS instruction field is non-zero");
+    if (op <= 1) {
+        const NarrowFormat &fmt = op == 0 ? kE4M3 : kE5M2;
+        lanes(mask, [&](int lane) {
+            const uint32_t value = readReg(lane, inst.ra, inst.raUni);
+            writeReg(lane, inst.rd, f32ToNarrowBits(value, fmt));
+        });
+        return opt.issueCost;
+    }
+    if (op <= 3) {
+        const NarrowFormat &fmt = op == 2 ? kE4M3 : kE5M2;
+        lanes(mask, [&](int lane) {
+            const uint32_t value = readReg(lane, inst.ra, inst.raUni);
+            writeReg(lane, inst.rd, narrowToF32Bits(value & 0xffu, fmt));
+        });
+        return opt.issueCost;
+    }
+    if (op == 4) { // LEA.64
+        lanes(mask, [&](int lane) {
+            const uint64_t base = readPair(lane, inst.ra, inst.raUni);
+            const uint32_t index = readReg(lane, inst.rb, inst.rbUni);
+            writePair(lane, inst.rd, base + index);
+        });
+        return opt.issueCost;
+    }
+    fault(FaultCode::ILLEGAL_INSTRUCTION,
+          "SYS opcode " + std::to_string(op) +
+          " is not defined in AISA v2.0");
 }
 
 // ---------------------------------------------------------------- CTRL

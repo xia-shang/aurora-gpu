@@ -261,18 +261,124 @@ def _f16(bits: int) -> float:
     return struct.unpack("<e", struct.pack("<H", bits & 0xFFFF))[0]
 
 
-def _f16_bits(value: float) -> int:
-    try:
-        return struct.unpack("<H", struct.pack("<e", value))[0]
-    except OverflowError:
-        return 0x7C00 if value > 0 else 0xFC00
+#: Narrow binary formats as ``(ebits, mbits, bias, has_inf, nan_fraction,
+#: max_finite_code)``.  ``nan_fraction`` is the canonical quiet-NaN payload
+#: (fraction bits only) and ``max_finite_code`` is only used by formats without
+#: an infinity (E4M3).  See docs/16-aisa-v2.md §6.
+_FMT_F16 = (5, 10, 15, True, 0x200, 0x7BFF)
+_FMT_BF16 = (8, 7, 127, True, 0x40, 0x7F7F)
+_FMT_E4M3 = (4, 3, 7, False, 0x7, 0x7E)
+_FMT_E5M2 = (5, 2, 15, True, 0x2, 0x7B)
 
 
-def _bf16_bits(f32_bits: int) -> int:
-    """Round a binary32 bit pattern to bfloat16, round-to-nearest-even."""
-    lsb = (f32_bits >> 16) & 1
-    rounded = (f32_bits + 0x7FFF + lsb) & MASK32
-    return (rounded >> 16) & 0xFFFF
+def _rne_shift(value: int, shift: int) -> int:
+    """Round ``value / 2**shift`` to nearest, ties to even (shift > 0)."""
+    if shift <= 0:
+        return value << -shift
+    quotient, remainder = divmod(value, 1 << shift)
+    half = 1 << (shift - 1)
+    if remainder > half or (remainder == half and (quotient & 1)):
+        quotient += 1
+    return quotient
+
+
+def _f32_to_narrow_bits(bits: int, fmt: tuple[int, int, int, bool, int, int]
+                        ) -> int:
+    """Round a binary32 bit pattern to a narrow format (RNE, saturating).
+
+    NaN inputs produce the format's canonical quiet NaN.  Overflow produces
+    +/-inf when the format has one, else the signed maximum finite value
+    (E4M3).  The returned value is the narrow encoding in the low bits.
+    """
+    ebits, mbits, bias, has_inf, nan_fraction, max_finite = fmt
+    width = ebits + mbits
+    sign = (bits >> 31) & 1
+    exp = (bits >> 23) & 0xFF
+    man = bits & 0x7FFFFF
+    sign_bit = sign << width
+
+    if exp == 0xFF:
+        if man:
+            return sign_bit | (((1 << ebits) - 1) << mbits) | nan_fraction
+        if has_inf:
+            return sign_bit | (((1 << ebits) - 1) << mbits)
+        return sign_bit | max_finite
+
+    if exp:
+        significand = (1 << 23) | man
+        lsb_exp = exp - 127 - 23
+    else:
+        significand = man
+        lsb_exp = -126 - 23
+    if significand == 0:
+        return sign_bit
+
+    # Unbiased exponent of the leading bit and the value of the target LSB.
+    exponent = lsb_exp + significand.bit_length() - 1
+    emin = 1 - bias
+    emax = ((1 << ebits) - 2) - bias if has_inf else ((1 << ebits) - 1) - bias
+    target_lsb = max(exponent, emin) - mbits
+    mantissa = _rne_shift(significand, target_lsb - lsb_exp)
+
+    if mantissa >= (1 << (mbits + 1)):  # rounding carried into a new exponent
+        mantissa >>= 1
+        exponent += 1
+
+    if exponent > emax:
+        if has_inf:
+            return sign_bit | (((1 << ebits) - 1) << mbits)
+        return sign_bit | max_finite
+
+    if exponent < emin:
+        exp_field = 0
+        mant_field = mantissa
+        if mant_field >= (1 << mbits):  # rounded up to the minimum normal
+            exp_field = 1
+            mant_field = 0
+    else:
+        exp_field = exponent + bias
+        mant_field = mantissa - (1 << mbits)
+
+    code = (exp_field << mbits) | mant_field
+    if not has_inf and exp_field == (1 << ebits) - 1 and \
+            mant_field == (1 << mbits) - 1:
+        code = max_finite
+    return sign_bit | code
+
+
+def _narrow_to_f32_bits(code: int, fmt: tuple[int, int, int, bool, int, int]
+                        ) -> int:
+    """Exactly widen a narrow-format bit pattern to binary32."""
+    ebits, mbits, bias, has_inf, _nan_fraction, _max_finite = fmt
+    width = ebits + mbits
+    sign = (code >> width) & 1
+    exp_field = (code >> mbits) & ((1 << ebits) - 1)
+    man = code & ((1 << mbits) - 1)
+    sign_bit = sign << 31
+    exp_mask = (1 << ebits) - 1
+    if exp_field == exp_mask:
+        if not has_inf:
+            # E4M3 has no infinity: only the all-ones payload is NaN.
+            if man == (1 << mbits) - 1:
+                return sign_bit | 0x7FC00000
+        elif man:
+            return sign_bit | 0x7FC00000
+        else:
+            return sign_bit | 0x7F800000
+    if exp_field == 0:
+        if man == 0:
+            return sign_bit
+        msb = man.bit_length() - 1
+        exponent = 1 - bias - mbits + msb
+        if exponent >= -126:
+            return (sign_bit | ((exponent + 127) << 23) |
+                    ((man << (23 - msb)) & 0x7FFFFF))
+        # bfloat16 subnormals reach below binary32's minimum normal, so the
+        # widened value can itself be a binary32 subnormal.
+        scaled = man << (23 - msb)          # value * 2^(23 - exponent)
+        return sign_bit | (scaled >> (-(126 + exponent)))
+    return (sign_bit | ((exp_field - bias + 127) << 23) |
+            (man << (23 - mbits)))
 
 
 def _fdiv(a: float, b: float) -> float:
@@ -533,9 +639,11 @@ class _Sim:
             self._exec_misc(warp, inst, mask, pred_writer)
         elif cls == isa.CLS_MMA:
             self._exec_mma(warp, inst, mask)
+        elif cls == isa.CLS_SYS:
+            self._exec_sys(warp, inst, mask)
         else:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"class {cls} is not supported in AISA v1.0")
+                         f"class {cls} is not supported in AISA v1.0/v2.0")
 
     @staticmethod
     def _is_predicate_writer(inst: isa.Instruction) -> bool:
@@ -737,9 +845,9 @@ class _Sim:
             elif op == 11:
                 result_bits = _f32_bits(float(a_bits))
             elif op == 12:
-                result_bits = _f16_bits(a) & 0xFFFF
+                result_bits = _f32_to_narrow_bits(a_bits, _FMT_F16) & 0xFFFF
             elif op == 13:
-                result_bits = _f32_bits(_f16(a_bits & 0xFFFF))
+                result_bits = _narrow_to_f32_bits(a_bits & 0xFFFF, _FMT_F16)
             elif op == 20:
                 result_bits = _f32_bits(_fdiv(1.0, a))
             elif op == 21:
@@ -749,7 +857,7 @@ class _Sim:
             elif op == 24:
                 result_bits = (a_bits ^ 0x80000000) & MASK32
             elif op == 25:
-                result_bits = _bf16_bits(a_bits) & 0xFFFF
+                result_bits = _f32_to_narrow_bits(a_bits, _FMT_BF16) & 0xFFFF
             elif op == 26:
                 pair_result = _f2int(a, True, 64) & MASK64
             elif op == 27:
@@ -759,8 +867,8 @@ class _Sim:
             elif op == 29:
                 result_bits = _flo(a_bits)
             elif op == 30 or op == 31:
-                ha = _f16(a_bits & 0xFFFF)
-                hb = _f16(b_bits & 0xFFFF)
+                ha = _f32(_narrow_to_f32_bits(a_bits & 0xFFFF, _FMT_F16))
+                hb = _f32(_narrow_to_f32_bits(b_bits & 0xFFFF, _FMT_F16))
                 if inst.abs_a:
                     ha = abs(ha)
                 if inst.neg_a:
@@ -770,7 +878,8 @@ class _Sim:
                 if inst.neg_b:
                     hb = -hb
                 half = ha + hb if op == 30 else ha * hb
-                result_bits = _f16_bits(half) & 0xFFFF
+                result_bits = _f32_to_narrow_bits(_f32_bits(half), _FMT_F16) \
+                    & 0xFFFF
             else:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"FP opcode {op} is reserved", lane)
@@ -1235,6 +1344,44 @@ class _Sim:
         for lane in _lanes(mask):
             for w in range(mma.D_BLOCK):
                 self._write_reg(warp, lane, inst.rd + w, d_frag[lane][w])
+
+    # -- v2 64-bit compatibility class ------------------------------------
+    def _exec_sys(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
+        """AISA v2 class-7 (SYS) instructions -- the 64-bit reference slice.
+
+        Class 7 was reserved in v1, so these words are v2-only.  See
+        docs/16-aisa-v2.md §7 for the encoding and §9 for the slice.
+        """
+        op = inst.op_base
+        if (inst.rd_uni or inst.sat or inst.typ or inst.abs_a or inst.neg_a
+                or inst.abs_b or inst.neg_b):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved SYS instruction field is non-zero",
+                         next(_lanes(mask), None))
+        if op in (0, 1):
+            fmt = _FMT_E4M3 if op == 0 else _FMT_E5M2
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _f32_to_narrow_bits(value, fmt))
+            return
+        if op in (2, 3):
+            fmt = _FMT_E4M3 if op == 2 else _FMT_E5M2
+            for lane in _lanes(mask):
+                value = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                self._write_reg(warp, lane, inst.rd,
+                                _narrow_to_f32_bits(value & 0xFF, fmt))
+            return
+        if op == 4:  # LEA.64
+            for lane in _lanes(mask):
+                base = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                index = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
+                self._write_pair(warp, lane, inst.rd,
+                                 (base + (index & MASK32)) & MASK64)
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"SYS opcode {op} is not defined in AISA v2.0",
+                     next(_lanes(mask), None))
 
     # -- special registers ------------------------------------------------
     def _clock64(self) -> int:

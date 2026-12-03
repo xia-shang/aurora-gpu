@@ -27,7 +27,8 @@ class GoldenVectorsTest(unittest.TestCase):
         self.assertEqual(
             set(self.results),
             {"vecadd", "saxpy_f32", "relu", "shared_reduce", "atomic_sum",
-             "isa_alu", "isa_fp", "isa_misc", "mma_f16"},
+             "isa_alu", "isa_fp", "isa_misc", "mma_f16",
+             "isa_v2_numerics", "isa_v2_mem64"},
         )
 
     def test_each_vector_has_code_and_gold(self) -> None:

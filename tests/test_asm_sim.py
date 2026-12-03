@@ -270,7 +270,8 @@ class TestEncoding(unittest.TestCase):
             isa.parse_special_register("%bogus")
 
     def test_disasm_unknown_word(self) -> None:
-        word = (isa.CLS_SYS << isa.SHIFT_CLASS) | (1 << isa.SHIFT_PE)
+        # Class 5 (TEX) is decode-only: the assembler has no TEX mnemonics.
+        word = (isa.CLS_TEX << isa.SHIFT_CLASS) | (1 << isa.SHIFT_PE)
         text = isa.disasm(word, 0)
         self.assertTrue(text.startswith(".dword 0x"))
         self.assertEqual(assembler.assemble(text).text_words[0], word)
@@ -886,8 +887,8 @@ class TestEmulatorCore(unittest.TestCase):
         self.assertEqual(result.cycles, 25)
 
     def test_illegal_instruction(self) -> None:
-        # class 7 (SYS) is reserved.
-        result = _run_source(".dword 0x7000000000000000\n EXIT")
+        # Class 5 (TEX) is not executed by the reference emulator.
+        result = _run_source(".dword 0x5000000000000000\n EXIT")
         self.assertFalse(result.ok)
         self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
 

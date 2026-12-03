@@ -145,6 +145,24 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=0x400 // 4,    # C (0x2000..0x23ff)
     ),
+    GoldenVector(
+        "isa_v2_numerics",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_numerics.s",
+        block=(1, 1, 1),
+        data_base=0x1000,
+        data_words=32,            # 32 binary32 inputs
+        gold_base=0x2000,
+        gold_words=32 * 8 + 6,    # 8 results/input + 6 FP16 arithmetic results
+    ),
+    GoldenVector(
+        "isa_v2_mem64",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_mem64.s",
+        block=(1, 1, 1),
+        data_base=0x1000,
+        data_words=8,             # two u64 inputs
+        gold_base=0x1000,
+        gold_words=0x58 // 4,     # inputs, round-trip and LEA.64 results
+    ),
 ]
 
 
