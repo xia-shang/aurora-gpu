@@ -53,9 +53,23 @@ __all__ = [
     # instruction
     "Instruction", "encode", "decode", "sign_extend", "fits_signed",
     "wrap32", "wrap64",
+    # v2-L 128-bit word (docs/16-aisa-v2.md §7.4)
+    "V2L_MARKER", "V2L_CLASS_ESCAPE", "V2L_CLASS_NAMES",
+    "V2L_CLASS_ALU", "V2L_CLASS_FP", "V2L_CLASS_MEM", "V2L_CLASS_CTRL",
+    "V2L_CLASS_MISC", "V2L_CLASS_TEX", "V2L_CLASS_MMA", "V2L_CLASS_UNIFORM",
+    "V2L_CLASS_SYSTEM", "V2L_CLASS_VECTOR",
+    "SHIFT_L_CLASS", "SHIFT_L_OP", "SHIFT_L_RD", "SHIFT_L_RA", "SHIFT_L_RB",
+    "SHIFT_L_RC", "SHIFT_L_TYP", "SHIFT_L_IMM32", "SHIFT_L_PE", "SHIFT_L_PI",
+    "SHIFT_L_PRED", "SHIFT_L_SCOPE", "SHIFT_L_ROUND", "SHIFT_L_CACHEOP",
+    "SHIFT_L_FLAGS", "SHIFT_L_ABSNEG", "SHIFT_L_AUX",
+    "LongInstruction", "encode_long", "decode_long", "is_long_word",
+    "long_words", "LongOpInfo", "ALL_LONG_OP_INFOS", "LONG_MNEMONICS",
+    "LONG_OPINFO_BY_KEY", "lookup_long_mnemonic",
+    "long_opinfo_for_instruction", "disasm_long",
     # registers
-    "parse_gpr", "parse_ur", "parse_pred", "parse_register",
-    "format_gpr", "format_ur", "format_pred",
+    "MAX_GPR", "MAX_GPR_V1", "MAX_VREG",
+    "parse_gpr", "parse_ur", "parse_pred", "parse_vreg", "parse_register",
+    "format_gpr", "format_ur", "format_pred", "format_vreg",
     "parse_special_register", "format_special_register",
     "SPECIAL_REGISTER_NAMES", "SPECIAL_REGISTERS",
     # opcode metadata / disassembly
@@ -98,6 +112,13 @@ MASK64 = (1 << 64) - 1
 MASK32 = (1 << 32) - 1
 MASK18 = (1 << 18) - 1
 
+#: Number of addressable 32-bit GPRs in AISA v2 (v2-L 8-bit fields).
+MAX_GPR = 64
+#: A v1/v2-C 64-bit word has 5-bit register fields, so it reaches R0..R31.
+MAX_GPR_V1 = 32
+#: Number of 128-bit vector views ``V0..V15`` (docs/16-aisa-v2.md §3.2).
+MAX_VREG = 16
+
 # Instruction classes.
 CLS_ALU = 0
 CLS_FP = 1
@@ -134,6 +155,70 @@ TYP_F32 = 0
 TYP_F16 = 1
 TYP_BF16 = 2
 TYP_F64 = 3
+
+# ---------------------------------------------------------------------------
+# v2-L: 128-bit words (AISA v2, docs/16-aisa-v2.md §7.4)
+#
+# A v2-L instruction is two little-endian 64-bit halves: ``lo`` at the
+# instruction address and ``hi`` at address+8.  ``lo[63:60] = 7`` (the v1
+# class-7 escape) and ``lo[59:54] = 0x3f`` (the v2-L marker) are checked by
+# every decoder.  The remaining fields are:
+#
+#   lo: class[3:0] op[5:0] rd[7:0] ra[7:0] rb[7:0] rc[7:0] typ[7:0] 0
+#   hi: imm32 PE PI pred[2:0] scope[2:0] round[2:0] cacheop[2:0]
+#       flags[1:0] absneg[3:0] aux[3:0] 0
+#
+# The v2-L class is a *separate* namespace from the v1 4-bit ``CLS_*`` values:
+# it is only meaningful once the two marker fields matched.
+# ---------------------------------------------------------------------------
+
+V2L_CLASS_ESCAPE = 7
+V2L_MARKER = 0x3F
+
+V2L_CLASS_ALU = 0
+V2L_CLASS_FP = 1
+V2L_CLASS_MEM = 2
+V2L_CLASS_CTRL = 3
+V2L_CLASS_MISC = 4
+V2L_CLASS_TEX = 5
+V2L_CLASS_MMA = 6
+V2L_CLASS_UNIFORM = 7
+V2L_CLASS_SYSTEM = 8
+V2L_CLASS_VECTOR = 9
+
+V2L_CLASS_NAMES = {
+    V2L_CLASS_ALU: "ALU",
+    V2L_CLASS_FP: "FP",
+    V2L_CLASS_MEM: "MEM",
+    V2L_CLASS_CTRL: "CTRL",
+    V2L_CLASS_MISC: "MISC",
+    V2L_CLASS_TEX: "TEX",
+    V2L_CLASS_MMA: "MMA",
+    V2L_CLASS_UNIFORM: "UNIFORM",
+    V2L_CLASS_SYSTEM: "SYSTEM",
+    V2L_CLASS_VECTOR: "VECTOR",
+}
+
+# lo shifts
+SHIFT_L_CLASS = 50
+SHIFT_L_OP = 44
+SHIFT_L_RD = 36
+SHIFT_L_RA = 28
+SHIFT_L_RB = 20
+SHIFT_L_RC = 12
+SHIFT_L_TYP = 4
+
+# hi shifts
+SHIFT_L_IMM32 = 32
+SHIFT_L_PE = 31
+SHIFT_L_PI = 30
+SHIFT_L_PRED = 27
+SHIFT_L_SCOPE = 24
+SHIFT_L_ROUND = 21
+SHIFT_L_CACHEOP = 18
+SHIFT_L_FLAGS = 16
+SHIFT_L_ABSNEG = 12
+SHIFT_L_AUX = 8
 
 # ---------------------------------------------------------------------------
 # Scoped-memory ordering (AISA v2, docs/16-aisa-v2.md §5.4)
@@ -348,22 +433,184 @@ def decode(word: int) -> Instruction:
     )
 
 
+@dataclass(frozen=True, slots=True)
+class LongInstruction:
+    """A decoded AISA v2-L 128-bit instruction (docs/16-aisa-v2.md §7.4).
+
+    ``rd``/``ra``/``rb``/``rc`` are 8-bit register fields.  For vector
+    instructions they hold the *base* GPR index ``4n`` of the ``Vn`` view, so a
+    vector operand is written ``Vn`` and aliases ``R4n..R4n+3``.  ``typ`` is
+    the 8-bit type/format selector.  ``imm32`` is stored as the raw 32-bit
+    pattern; use :attr:`simm32` for its sign-extended value.
+
+    ``flags[1:0]`` is the memory order (RELAXED/ACQ/REL/ACQ_REL) for the
+    reference-slice loads/stores; ``scope[2:0]`` is CTA/GPU/SYS.
+    """
+
+    vcls: int = 0
+    vop: int = 0
+    rd: int = 0
+    ra: int = 0
+    rb: int = 0
+    rc: int = 0
+    typ: int = 0
+    imm32: int = 0
+    pe: bool = False
+    pi: bool = False
+    pred: int = 0
+    scope: int = 0
+    round: int = 0
+    cacheop: int = 0
+    flags: int = 0
+    absneg: int = 0
+    aux: int = 0
+
+    @property
+    def simm32(self) -> int:
+        """The sign-extended 32-bit immediate."""
+        return sign_extend(self.imm32, 32)
+
+    def replace(self, **changes: object) -> "LongInstruction":
+        return replace(self, **changes)
+
+    def encode(self) -> tuple[int, int]:
+        return encode_long(self)
+
+    def mnemonic(self) -> str:
+        info = long_opinfo_for_instruction(self)
+        if info is None:
+            return ".qword"
+        return info.mnemonic
+
+
+def is_long_word(word: int) -> bool:
+    """True when a 64-bit word carries the v2-L escape and marker."""
+    word = int(word)
+    return ((word >> SHIFT_CLASS) & 0xF) == V2L_CLASS_ESCAPE and (
+        (word >> SHIFT_OP) & 0x3F) == V2L_MARKER
+
+
+def _check_long_field(value: int, bits: int, name: str) -> int:
+    value = int(value)
+    if not 0 <= value < (1 << bits):
+        raise ValueError(f"{name}={value} does not fit in {bits} bits")
+    return value
+
+
+def encode_long(inst: LongInstruction | None = None, /,
+                **fields: object) -> tuple[int, int]:
+    """Encode a :class:`LongInstruction` into ``(lo, hi)`` 64-bit words.
+
+    ``imm32`` may be given as a signed Python int; it is masked to 32 bits.
+    ``lo[3:0]`` and ``hi[7:0]`` are always written as zero (reserved).
+    """
+    if inst is None:
+        inst = LongInstruction(**fields)  # type: ignore[arg-type]
+    elif fields:
+        inst = replace(inst, **fields)  # type: ignore[arg-type]
+    if not isinstance(inst, LongInstruction):
+        raise TypeError("encode_long() expects a LongInstruction or keyword "
+                        "fields")
+
+    lo = 0
+    lo |= _check_long_field(V2L_CLASS_ESCAPE, 4, "class escape") << SHIFT_CLASS
+    lo |= _check_long_field(V2L_MARKER, 6, "v2-L marker") << SHIFT_OP
+    lo |= _check_long_field(inst.vcls, 4, "vcls") << SHIFT_L_CLASS
+    lo |= _check_long_field(inst.vop, 6, "vop") << SHIFT_L_OP
+    lo |= _check_long_field(inst.rd, 8, "rd") << SHIFT_L_RD
+    lo |= _check_long_field(inst.ra, 8, "ra") << SHIFT_L_RA
+    lo |= _check_long_field(inst.rb, 8, "rb") << SHIFT_L_RB
+    lo |= _check_long_field(inst.rc, 8, "rc") << SHIFT_L_RC
+    lo |= _check_long_field(inst.typ, 8, "typ") << SHIFT_L_TYP
+
+    imm = int(inst.imm32)
+    if not -(1 << 31) <= imm <= MASK32:
+        raise ValueError(f"imm32={imm} does not fit in 32 bits")
+
+    hi = 0
+    hi |= (imm & MASK32) << SHIFT_L_IMM32
+    hi |= (1 if inst.pe else 0) << SHIFT_L_PE
+    hi |= (1 if inst.pi else 0) << SHIFT_L_PI
+    hi |= _check_long_field(inst.pred, 3, "pred") << SHIFT_L_PRED
+    hi |= _check_long_field(inst.scope, 3, "scope") << SHIFT_L_SCOPE
+    hi |= _check_long_field(inst.round, 3, "round") << SHIFT_L_ROUND
+    hi |= _check_long_field(inst.cacheop, 3, "cacheop") << SHIFT_L_CACHEOP
+    hi |= _check_long_field(inst.flags, 2, "flags") << SHIFT_L_FLAGS
+    hi |= _check_long_field(inst.absneg, 4, "absneg") << SHIFT_L_ABSNEG
+    hi |= _check_long_field(inst.aux, 4, "aux") << SHIFT_L_AUX
+    return lo, hi
+
+
+def long_words(inst: LongInstruction) -> list[int]:
+    """Return the two 64-bit words of a v2-L instruction, low half first."""
+    lo, hi = encode_long(inst)
+    return [lo, hi]
+
+
+def decode_long(lo: int, hi: int) -> LongInstruction:
+    """Decode the two 64-bit halves of a v2-L word.
+
+    Raises :class:`ValueError` for a missing marker or for a non-zero
+    reserved field, so the emulator can turn it into an illegal-instruction
+    fault.  Register/type range checks belong to the executor.
+    """
+    lo = int(lo)
+    hi = int(hi)
+    if not 0 <= lo <= MASK64 or not 0 <= hi <= MASK64:
+        raise ValueError("v2-L half does not fit in 64 bits")
+    if not is_long_word(lo):
+        raise ValueError(f"0x{lo:016x} is not a v2-L prefix word")
+    if lo & 0xF:
+        raise ValueError("v2-L reserved lo[3:0] field is non-zero")
+    if hi & 0xFF:
+        raise ValueError("v2-L reserved hi[7:0] field is non-zero")
+    return LongInstruction(
+        vcls=(lo >> SHIFT_L_CLASS) & 0xF,
+        vop=(lo >> SHIFT_L_OP) & 0x3F,
+        rd=(lo >> SHIFT_L_RD) & 0xFF,
+        ra=(lo >> SHIFT_L_RA) & 0xFF,
+        rb=(lo >> SHIFT_L_RB) & 0xFF,
+        rc=(lo >> SHIFT_L_RC) & 0xFF,
+        typ=(lo >> SHIFT_L_TYP) & 0xFF,
+        imm32=(hi >> SHIFT_L_IMM32) & MASK32,
+        pe=bool((hi >> SHIFT_L_PE) & 1),
+        pi=bool((hi >> SHIFT_L_PI) & 1),
+        pred=(hi >> SHIFT_L_PRED) & 0x7,
+        scope=(hi >> SHIFT_L_SCOPE) & 0x7,
+        round=(hi >> SHIFT_L_ROUND) & 0x7,
+        cacheop=(hi >> SHIFT_L_CACHEOP) & 0x7,
+        flags=(hi >> SHIFT_L_FLAGS) & 0x3,
+        absneg=(hi >> SHIFT_L_ABSNEG) & 0xF,
+        aux=(hi >> SHIFT_L_AUX) & 0xF,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Register helpers
 # ---------------------------------------------------------------------------
 
-_GPR_RE = re.compile(r"^[Rr]([0-9]|[12][0-9]|3[01])$")
+_GPR_RE = re.compile(r"^[Rr]([0-9]|[1-5][0-9]|6[0-3])$")
 _UR_RE = re.compile(r"^[Uu][Rr]([0-9]|1[0-5])$")
 _PRED_RE = re.compile(r"^[Pp]([0-7])$")
+_VREG_RE = re.compile(r"^[Vv]([0-9]|1[0-5])$")
 
 
 def parse_gpr(text: str) -> int:
-    """Parse ``R0``..``R31`` (case-insensitive) into a register index."""
+    """Parse ``R0``..``R63`` (case-insensitive) into a register index."""
     text = text.strip()
     m = _GPR_RE.match(text)
     if not m:
-        raise ValueError(f"expected a GPR R0..R31, got {text!r}")
+        raise ValueError(f"expected a GPR R0..R63, got {text!r}")
     return int(m.group(1))
+
+
+def parse_vreg(text: str) -> int:
+    """Parse ``V0``..``V15`` into the base GPR index ``4n``."""
+    text = text.strip()
+    m = _VREG_RE.match(text)
+    if not m:
+        raise ValueError(f"expected a vector register V0..V15, got {text!r}")
+    return int(m.group(1)) * 4
 
 
 def parse_ur(text: str) -> int:
@@ -387,8 +634,9 @@ def parse_pred(text: str) -> int:
 def parse_register(text: str) -> tuple[str, int]:
     """Parse any register operand.
 
-    Returns ``(kind, index)`` where ``kind`` is ``"gpr"``, ``"ur"`` or
-    ``"pred"``.  Special registers are not parsed here; use
+    Returns ``(kind, index)`` where ``kind`` is ``"gpr"``, ``"ur"``, ``"vreg"``
+    or ``"pred"``.  A vector register is returned as its base GPR index
+    (``Vn`` -> ``4n``).  Special registers are not parsed here; use
     :func:`parse_special_register`.
     """
     text = text.strip()
@@ -401,15 +649,25 @@ def parse_register(text: str) -> tuple[str, int]:
     except ValueError:
         pass
     try:
+        return "vreg", parse_vreg(text)
+    except ValueError:
+        pass
+    try:
         return "pred", parse_pred(text)
     except ValueError:
         raise ValueError(
-            f"expected a register (R0..R31, UR0..UR15 or P0..P7), got {text!r}"
+            f"expected a register (R0..R63, V0..V15, UR0..UR15 or P0..P7), "
+            f"got {text!r}"
         ) from None
 
 
 def format_gpr(index: int) -> str:
     return f"R{index}"
+
+
+def format_vreg(index: int) -> str:
+    """Format a base GPR index as the corresponding ``Vn`` view."""
+    return f"V{index // 4}"
 
 
 def format_ur(index: int) -> str:
@@ -1052,6 +1310,166 @@ for _scope in range(3):
                       "pre-update value",
             ))
 
+# ---------------------------------------------------------------------------
+# AISA v2-L 128-bit reference slice (docs/16-aisa-v2.md §7.4, §9.7)
+#
+# The frozen v2-L layout is exercised by three small, coherent families:
+#
+#   * VECTOR: 128-bit move, 4x32-bit integer add/sub and 128-bit bitwise ops.
+#     Vector operands name ``Vn`` and are encoded as the base GPR index ``4n``,
+#     so every vector op aliases the scalar file R4n..R4n+3 (no extra state).
+#   * MEM: 128-bit global load/store through a 64-bit base pair plus a signed
+#     32-bit byte offset, with the scoped order/scope in ``flags``/``scope``.
+#   * ALU: scalar 32-bit add/sub/multiply and a 32-bit immediate move.  These
+#     are the instructions that reach R32..R63 through the 8-bit fields.
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class LongOpInfo:
+    """Static description of one v2-L opcode (one mnemonic)."""
+
+    mnemonic: str
+    cls: int          # v2-L class namespace (V2L_CLASS_*)
+    op: int           # 6-bit opcode
+    operands: tuple[Operand, ...] = ()
+    typ: int = 0
+    scope: int | None = None
+    flags: int | None = None
+    aliases: tuple[str, ...] = ()
+    notes: str = ""
+    predicable: bool = True
+
+    @property
+    def is_long(self) -> bool:
+        return True
+
+    @property
+    def allows_imm_form(self) -> bool:
+        return False
+
+    @property
+    def uses_pred_field(self) -> bool:
+        return False
+
+    @property
+    def writes_predicate(self) -> bool:
+        return False
+
+
+# Long-operand shorthands ----------------------------------------------------
+
+G8_RD = _o("gpr8", "rd")
+G8_RA = _o("gpr8", "ra")
+G8_RB = _o("gpr8", "rb")
+G8_RA_PAIR = _o("gpr8_pair", "ra")
+V_RD = _o("vreg", "rd")
+V_RA = _o("vreg", "ra")
+V_RB = _o("vreg", "rb")
+MEM_G32 = _o("mem_g32", "ra")
+IMM32 = _o("imm32", "imm32")
+
+
+_LONG_VECTOR_INFOS: list[LongOpInfo] = [
+    LongOpInfo("VMOV.128", V2L_CLASS_VECTOR, 0, (V_RD, V_RA), typ=TYP_128,
+               notes="move the 16-byte Vn group (R4n..R4n+3)"),
+    LongOpInfo("VADD.S32x4", V2L_CLASS_VECTOR, 1, (V_RD, V_RA, V_RB), typ=0,
+               notes="four signed 32-bit lane adds; each lane wraps mod 2^32"),
+    LongOpInfo("VSUB.S32x4", V2L_CLASS_VECTOR, 2, (V_RD, V_RA, V_RB), typ=0,
+               notes="four signed 32-bit lane subtracts; wraps mod 2^32"),
+    LongOpInfo("VAND.128", V2L_CLASS_VECTOR, 3, (V_RD, V_RA, V_RB),
+               typ=TYP_128, notes="128-bit bitwise AND"),
+    LongOpInfo("VOR.128", V2L_CLASS_VECTOR, 4, (V_RD, V_RA, V_RB),
+               typ=TYP_128, notes="128-bit bitwise OR"),
+    LongOpInfo("VXOR.128", V2L_CLASS_VECTOR, 5, (V_RD, V_RA, V_RB),
+               typ=TYP_128, notes="128-bit bitwise XOR"),
+]
+
+_LONG_ALU_INFOS: list[LongOpInfo] = [
+    LongOpInfo("IADD.S32", V2L_CLASS_ALU, 0, (G8_RD, G8_RA, G8_RB), typ=0,
+               notes="32-bit scalar add, wraps mod 2^32; reaches R0..R63"),
+    LongOpInfo("ISUB.S32", V2L_CLASS_ALU, 1, (G8_RD, G8_RA, G8_RB), typ=0,
+               notes="32-bit scalar subtract, wraps mod 2^32"),
+    LongOpInfo("IMUL.S32", V2L_CLASS_ALU, 2, (G8_RD, G8_RA, G8_RB), typ=0,
+               notes="32-bit scalar multiply, wraps mod 2^32"),
+    LongOpInfo("MOV.S32", V2L_CLASS_ALU, 3, (G8_RD, IMM32), typ=0,
+               notes="write the low 32 bits of imm32 to Rd"),
+]
+
+#: ``VLD.128`` accepts RELAXED/ACQ; ``VST.128`` accepts RELAXED/REL.  The
+#: scoped order/scope ride ``hi.flags[1:0]``/``hi.scope[2:0]`` (§7.4).
+_LONG_MEM_INFOS: list[LongOpInfo] = []
+
+
+def _long_mem_name(op: str, order: int, scope: int) -> str:
+    return f"{op}.128.{ORDER_NAMES[order]}.{SCOPE_NAMES[scope]}"
+
+
+for _scope in range(3):
+    _scope_name = SCOPE_NAMES[_scope]
+    for _order in _SCOPED_LOAD_ORDERS:
+        if _order == ORDER_RELAXED and _scope == SCOPE_CTA:
+            _name = "VLD.128"
+            _aliases = [f"VLD.128.{ORDER_NAMES[_order]}.{_scope_name}"]
+        else:
+            _name = f"VLD.128.{ORDER_NAMES[_order]}.{_scope_name}"
+            _aliases = []
+        _LONG_MEM_INFOS.append(LongOpInfo(
+            _name, V2L_CLASS_MEM, 0, (V_RD, MEM_G32), typ=TYP_128,
+            scope=_scope, flags=_order, aliases=tuple(_aliases),
+            notes="128-bit global load from a 64-bit base pair + signed "
+                  "imm32 offset; scoped order/scope are validated but the "
+                  "reference model is sequentially consistent",
+        ))
+    for _order in _SCOPED_STORE_ORDERS:
+        if _order == ORDER_RELAXED and _scope == SCOPE_CTA:
+            _name = "VST.128"
+            _aliases = [f"VST.128.{ORDER_NAMES[_order]}.{_scope_name}"]
+        else:
+            _name = f"VST.128.{ORDER_NAMES[_order]}.{_scope_name}"
+            _aliases = []
+        _LONG_MEM_INFOS.append(LongOpInfo(
+            _name, V2L_CLASS_MEM, 1, (MEM_G32, V_RB), typ=TYP_128,
+            scope=_scope, flags=_order, aliases=tuple(_aliases),
+            notes="128-bit global store from a 64-bit base pair + signed "
+                  "imm32 offset",
+        ))
+
+ALL_LONG_OP_INFOS: tuple[LongOpInfo, ...] = tuple(
+    _LONG_ALU_INFOS + _LONG_MEM_INFOS + _LONG_VECTOR_INFOS
+)
+
+LONG_MNEMONICS: dict[str, LongOpInfo] = {}
+LONG_OPINFO_BY_KEY: dict[tuple[int, int], list[LongOpInfo]] = {}
+
+for _info in ALL_LONG_OP_INFOS:
+    LONG_MNEMONICS.setdefault(_info.mnemonic.upper(), _info)
+    for _alias in _info.aliases:
+        LONG_MNEMONICS.setdefault(_alias.upper(), _info)
+    LONG_OPINFO_BY_KEY.setdefault((_info.cls, _info.op), []).append(_info)
+
+
+def lookup_long_mnemonic(name: str) -> LongOpInfo | None:
+    """Exact (case-insensitive) v2-L mnemonic/alias lookup."""
+    return LONG_MNEMONICS.get(name.strip().upper())
+
+
+def long_opinfo_for_instruction(inst: LongInstruction) -> LongOpInfo | None:
+    """Find the v2-L opcode metadata for a decoded long instruction."""
+    candidates = LONG_OPINFO_BY_KEY.get((inst.vcls, inst.vop))
+    if not candidates:
+        return None
+    for info in candidates:
+        if info.typ != inst.typ:
+            continue
+        if info.scope is not None and info.scope != inst.scope:
+            continue
+        if info.flags is not None and info.flags != inst.flags:
+            continue
+        return info
+    return None
+
+
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(
     _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS +
     _MMA_INFOS + _SYS_INFOS + _SCOPED_MEM_INFOS
@@ -1280,6 +1698,52 @@ def disasm(word: int, pc: int = 0) -> str:
         mnemonic = (
             f"@!{format_pred(inst.pred)} " if inst.pi else f"@{format_pred(inst.pred)} "
         ) + mnemonic
+    if parts:
+        return f"{mnemonic} {', '.join(parts)}"
+    return mnemonic
+
+
+def _format_long_operand(inst: LongInstruction, opnd: Operand) -> str | None:
+    kind = opnd.kind
+    if kind == "gpr8":
+        return format_gpr(int(getattr(inst, opnd.role)))
+    if kind == "gpr8_pair":
+        return format_gpr(int(getattr(inst, opnd.role)))
+    if kind == "vreg":
+        return format_vreg(int(getattr(inst, opnd.role)))
+    if kind == "mem_g32":
+        return _format_mem(inst, format_gpr(inst.ra), inst.simm32)
+    if kind == "imm32":
+        return str(inst.simm32)
+    raise ValueError(f"cannot format v2-L operand kind {kind!r}")
+
+
+def disasm_long(lo: int, hi: int, pc: int = 0) -> str:
+    """Render a v2-L 128-bit word as readable assembly.
+
+    Unknown or malformed long words render as ``.qword 0x...`` (the assembler
+    directive emits the two halves verbatim), so the output can be fed back to
+    the assembler.  ``pc`` is accepted for symmetry with :func:`disasm`; no
+    reference-slice instruction uses PC-relative addressing.
+    """
+    try:
+        inst = decode_long(lo, hi)
+    except ValueError:
+        return f".qword 0x{(hi << 64) | lo:032x}"
+    info = long_opinfo_for_instruction(inst)
+    if info is None:
+        return f".qword 0x{(hi << 64) | lo:032x}"
+
+    parts: list[str] = []
+    for opnd in info.operands:
+        text = _format_long_operand(inst, opnd)
+        if text is not None:
+            parts.append(text)
+
+    mnemonic = info.mnemonic
+    if inst.pe:
+        prefix = ("@!" if inst.pi else "@") + format_pred(inst.pred) + " "
+        mnemonic = prefix + mnemonic
     if parts:
         return f"{mnemonic} {', '.join(parts)}"
     return mnemonic

@@ -1,13 +1,21 @@
-"""AISA v1 two-pass assembler.
+"""AISA v1/v2 two-pass assembler.
 
 Syntax is documented in ``sw/aurora_asm/README.md``.  The assembler is a pure
 library at its core (:func:`assemble`, :func:`assemble_file`) and also provides
 a CLI::
 
     PYTHONPATH=sw python3 -m aurora_asm.assembler in.s -o out.hex \
-        --emit-json out.json --bin out.bin --listing out.lst --image out.img
+        --isa v2 --emit-json out.json --bin out.bin --listing out.lst \
+        --image out.img
 
 The CLI is also reachable as ``python3 -m aurora_asm.asm``.
+
+``--isa v1`` (the CLI default) restricts source to the AISA v1 target: class 7
+(v2-C) mnemonics and v2-L 128-bit words are rejected.  ``--isa v2`` accepts
+the v1 ISA, the v2-C extension words and the 128-bit v2-L words.  The library
+keeps ``isa="auto"`` as its default so existing callers that assemble v2
+source keep working; pass ``isa="v1"``/``"v2"`` to select a target explicitly.
+A source file may also write ``.isa v2`` to raise the target from that line.
 """
 
 from __future__ import annotations
@@ -24,13 +32,17 @@ from . import isa
 
 __all__ = [
     "AssemblyError", "InstructionRecord", "AssembledProgram",
-    "assemble", "assemble_file", "validate_divergence",
+    "assemble", "assemble_file", "validate_divergence", "ISA_MODES",
     "MAX_MASK_STACK_DEPTH", "DEFAULT_DATA_BASE", "main",
 ]
 
 DEFAULT_DATA_BASE = 0x1000
 DEFAULT_IMAGE_DATA_OFFSET = 0x100000
 CONST_BANK_SIZE = 0x10000  # 64 KiB constant bank (LDC)
+
+#: Accepted assembler targets.  ``auto`` is the permissive library default;
+#: the CLI default is ``v1`` (docs/16-aisa-v2.md §8.3).
+ISA_MODES = ("auto", "v1", "v2")
 
 
 # ---------------------------------------------------------------------------
@@ -398,12 +410,16 @@ def _suffix_to_typ(mode: str, suffix: str, line: SourceLine) -> int:
 
 
 def _resolve_mnemonic(mnemonic: str, line: SourceLine
-                      ) -> tuple[isa.OpInfo, int, bool]:
+                      ) -> tuple[isa.OpInfo | isa.LongOpInfo, int, bool]:
     """Resolve a possibly suffixed mnemonic to (opinfo, typ, sat)."""
     name = mnemonic.strip().upper()
     info = isa.lookup_mnemonic(name)
     if info is not None:
         return info, info.default_typ, False
+    long_info = isa.lookup_long_mnemonic(name)
+    if long_info is not None:
+        # v2-L mnemonics are exact: no .SAT/.T<n>/type suffix may follow.
+        return long_info, long_info.typ, False
 
     suffixes: list[str] = []
     base = name
@@ -415,7 +431,11 @@ def _resolve_mnemonic(mnemonic: str, line: SourceLine
             _fail(line, f"unknown instruction mnemonic {mnemonic!r}")
         suffixes.insert(0, suffix)
         info = isa.lookup_mnemonic(base)
-        if info is not None:
+        long_info = isa.lookup_long_mnemonic(base)
+        if info is not None or long_info is not None:
+            if long_info is not None:
+                _fail(line, f"v2-L instruction {long_info.mnemonic} does not "
+                            f"take a suffix")
             break
 
     typ = info.default_typ
@@ -451,9 +471,15 @@ class InstructionRecord:
     source: str
     filename: str
     lineno: int
+    #: High 64-bit half of a v2-L 128-bit word (``None`` for a 64-bit word).
+    word_hi: int | None = None
+
+    @property
+    def long(self) -> bool:
+        return self.word_hi is not None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "addr": self.addr,
             "hex": f"{self.word:016x}",
             "word": f"0x{self.word:016x}",
@@ -461,6 +487,13 @@ class InstructionRecord:
             "line": self.lineno,
             "source": self.source,
         }
+        if self.word_hi is not None:
+            data["hex_hi"] = f"{self.word_hi:016x}"
+            data["word_hi"] = f"0x{self.word_hi:016x}"
+            data["width"] = 16
+        else:
+            data["width"] = 8
+        return data
 
 
 @dataclass
@@ -476,6 +509,9 @@ class AssembledProgram:
     kernel: str | None
     entry: int
     filename: str
+    #: Target that was actually used (``v1``/``v2``); ``auto`` resolves to
+    #: ``v2`` when any v2 construct was emitted, else ``v1``.
+    isa_mode: str = "v1"
 
     # -- conversions ------------------------------------------------------
     @property
@@ -535,6 +571,7 @@ class AssembledProgram:
             "format": "aurora-asm",
             "version": 1,
             "filename": self.filename,
+            "isa": self.isa_mode,
             "kernel": self.kernel,
             "entry": self.entry,
             "text_base": self.text_base,
@@ -569,6 +606,11 @@ class _Item:
     size: int = 0
     typ: int = 0
     sat: bool = False
+    #: True for a 128-bit v2-L word; ``info`` is then an
+    #: :class:`aurora_asm.isa.LongOpInfo`.
+    long: bool = False
+    #: Target in force at this source line (see :data:`ISA_MODES`).
+    isa_mode: str = "auto"
 
 
 _PRED_PREFIX_RE = re.compile(r"^@\s*(!?)\s*[Pp]([0-7])\s+")
@@ -596,10 +638,15 @@ def _align_up(value: int, alignment: int) -> int:
 
 
 class _Assembler:
-    def __init__(self, source: str, filename: str, data_base: int):
+    def __init__(self, source: str, filename: str, data_base: int,
+                 isa_mode: str = "auto"):
+        if isa_mode not in ISA_MODES:
+            raise ValueError(f"isa mode {isa_mode!r} is not one of {ISA_MODES}")
         self.source = source
         self.filename = filename
         self.data_base = data_base
+        self.isa_mode = isa_mode
+        self.saw_v2 = False
         self.symbols: dict[str, int] = {}       # labels + equates (pass 1 state)
         self.labels: dict[str, int] = {}
         self.equates: dict[str, int] = {}
@@ -651,6 +698,13 @@ class _Assembler:
         directive = parts[0].lower()
         rest = parts[1].strip() if len(parts) > 1 else ""
 
+        if directive == ".isa":
+            value = rest.lower()
+            if value not in ISA_MODES:
+                _fail(line, f".isa expects one of {', '.join(ISA_MODES)}, "
+                            f"got {rest!r}")
+            self.isa_mode = value
+            return
         if directive == ".text":
             self.seg = "text"
             self.items.append(_Item("layout", "text", self.text_pc, line))
@@ -708,8 +762,8 @@ class _Assembler:
             self.equates[name] = value
             self.symbols[name] = value
             return
-        if directive in (".word", ".dword", ".byte"):
-            width = {".word": 4, ".dword": 8, ".byte": 1}[directive]
+        if directive in (".word", ".dword", ".qword", ".byte"):
+            width = {".word": 4, ".dword": 8, ".qword": 16, ".byte": 1}[directive]
             if not rest:
                 _fail(line, f"{directive} requires at least one value")
             try:
@@ -757,20 +811,37 @@ class _Assembler:
         mnemonic = parts[0]
         operands_text = parts[1] if len(parts) > 1 else ""
         info, typ, sat = _resolve_mnemonic(mnemonic, line)
+        long = isinstance(info, isa.LongOpInfo)
+        if long:
+            if self.isa_mode == "v1":
+                _fail(line, f"{info.mnemonic} is an AISA v2-L instruction; "
+                            f"assemble with --isa v2 (or add '.isa v2')")
+            if self._current_pc() % 16:
+                _fail(line, "v2-L instruction is not 16-byte aligned "
+                            f"(address 0x{self._current_pc():x}); use .align 16")
+            self.saw_v2 = True
+        elif info.cls == isa.CLS_SYS:
+            if self.isa_mode == "v1":
+                _fail(line, f"{info.mnemonic} is an AISA v2 class-7 "
+                            f"instruction; assemble with --isa v2 (or add "
+                            f"'.isa v2')")
+            self.saw_v2 = True
         if self._current_pc() % 8:
             _fail(line, "instruction is not 8-byte aligned "
                         f"(address 0x{self._current_pc():x}); use .align 8")
 
         # Immediate forms are only defined for ALU/MISC-style rb operands.
-        if info.allows_imm_form and info.cls not in (isa.CLS_ALU, isa.CLS_MISC):
+        if (not long and info.allows_imm_form
+                and info.cls not in (isa.CLS_ALU, isa.CLS_MISC)):
             _fail(line, f"{info.mnemonic} does not support an immediate form")
 
         addr = self._current_pc()
-        self._set_pc(addr + 8)
+        size = 16 if long else 8
+        self._set_pc(addr + size)
         self.items.append(_Item(
             "instr", self.seg, addr, line, info=info,
             operands_text=operands_text.strip(), pe=pe, pi=pi, pred=pred,
-            size=8, typ=typ, sat=sat,
+            size=size, typ=typ, sat=sat, long=long, isa_mode=self.isa_mode,
         ))
 
     # -- pass 2 -----------------------------------------------------------
@@ -783,12 +854,26 @@ class _Assembler:
                 continue
             if item.kind == "instr":
                 assert item.info is not None
+                target = text_map if item.seg == "text" else data_map
+                if item.long:
+                    linst = self._encode_long(item)
+                    lo, hi = isa.encode_long(linst)
+                    if item.addr % 16:
+                        _fail(item.line,
+                              "internal error: unaligned v2-L instruction")
+                    self._emit(target, item.addr,
+                               lo.to_bytes(8, "little") + hi.to_bytes(8, "little"),
+                               item.line)
+                    records.append(InstructionRecord(
+                        addr=item.addr, word=lo, word_hi=hi,
+                        source=item.line.text.strip(),
+                        filename=item.line.filename, lineno=item.line.lineno))
+                    continue
                 inst = self._encode_instruction(
                     item, item.typ, item.sat, item.operands_text)
                 word = isa.encode(inst)
                 if item.addr % 8:
                     _fail(item.line, "internal error: unaligned instruction")
-                target = text_map if item.seg == "text" else data_map
                 payload = word.to_bytes(8, "little")
                 self._emit(target, item.addr, payload, item.line)
                 records.append(InstructionRecord(
@@ -813,7 +898,8 @@ class _Assembler:
             target[a] = byte
 
     def _encode_data(self, item: _Item) -> bytes:
-        width = {".byte": 1, ".word": 4, ".dword": 8}[item.directive]
+        width = {".byte": 1, ".word": 4, ".dword": 8,
+                 ".qword": 16}[item.directive]
         out = bytearray()
         for arg in item.args:
             value = _eval_expr(arg, self.symbols, item.addr, item.line)
@@ -905,6 +991,7 @@ class _Assembler:
                                 "AISA v1.0")
                 raise
             self._check_pair(idx, pair, line, info.mnemonic)
+            self._check_v1_reg(idx, line, info.mnemonic)
             if role == "rd" and uni:
                 _fail(line, "uniform registers cannot be a destination here; "
                             "use MOV.U/S2UR")
@@ -954,6 +1041,7 @@ class _Assembler:
                 return inst.replace(op=inst.op | isa.OP_IMM_FORM)
             if role == "rd" and uni:
                 _fail(line, "uniform registers cannot be a destination here")
+            self._check_v1_reg(idx, line, info.mnemonic)
             return self._set_reg(inst, role, idx, uni)
         if kind == "ur_or_imm":
             if re.fullmatch(r"[Uu][Rr]([0-9]|1[0-5])", text):
@@ -981,6 +1069,7 @@ class _Assembler:
             pair = kind == "mem_g"
             self._check_pair(base, pair, line, info.mnemonic,
                              what="address base")
+            self._check_v1_reg(base, line, info.mnemonic)
             return inst.replace(ra=base, ra_uni=uni,
                                 imm18=self._check_simm18(offset, line) & isa.MASK18)
         if kind == "mem_g_atom" or kind == "mem_s_atom":
@@ -988,6 +1077,7 @@ class _Assembler:
             pair = kind == "mem_g_atom"
             self._check_pair(base, pair, line, info.mnemonic,
                              what="address base")
+            self._check_v1_reg(base, line, info.mnemonic)
             if offset != 0:
                 _fail(line, "atomic instructions cannot encode an immediate "
                             "byte offset (imm18[2:0] is the atomic selector); "
@@ -1032,8 +1122,118 @@ class _Assembler:
             uni, idx = self._parse_reg_operand(text, line)
             if uni:
                 _fail(line, "EXIT exit-code operand must be a GPR")
+            self._check_v1_reg(idx, line, info.mnemonic)
             return inst.replace(rd=idx)
         _fail(line, f"internal error: unsupported operand kind {kind!r}")
+
+    # -- v2-L 128-bit instruction encoding --------------------------------
+    def _encode_long(self, item: _Item) -> isa.LongInstruction:
+        info = item.info
+        assert isinstance(info, isa.LongOpInfo)
+        line = item.line
+        self._encoding_addr = item.addr
+        inst = isa.LongInstruction(vcls=info.cls, vop=info.op, typ=item.typ)
+        if info.scope is not None:
+            inst = inst.replace(scope=info.scope, flags=info.flags or 0)
+        if item.pe:
+            if not info.predicable:
+                _fail(line, f"{info.mnemonic} is warp-convergent and cannot "
+                            f"take an @P predicate")
+            inst = inst.replace(pe=True, pi=item.pi, pred=item.pred)
+
+        if item.operands_text:
+            try:
+                raw_operands = _split_operands(item.operands_text)
+            except ValueError as exc:
+                _fail(line, str(exc))
+        else:
+            raw_operands = []
+        required = [opnd for opnd in info.operands if not opnd.optional]
+        if len(raw_operands) < len(required):
+            _fail(line, f"{info.mnemonic} expects at least {len(required)} "
+                        f"operand(s), got {len(raw_operands)}")
+        if len(raw_operands) > len(info.operands):
+            _fail(line, f"{info.mnemonic} expects at most {len(info.operands)} "
+                        f"operand(s), got {len(raw_operands)}")
+        for opnd, text in zip(info.operands, raw_operands):
+            inst = self._encode_long_operand(
+                inst, info, opnd, text.strip(), line)
+        if item.isa_mode == "v1":
+            _fail(line, f"{info.mnemonic} is an AISA v2-L instruction")
+        return inst
+
+    def _encode_long_operand(self, inst: isa.LongInstruction,
+                             info: isa.LongOpInfo, opnd: isa.Operand,
+                             text: str, line: SourceLine) -> isa.LongInstruction:
+        kind = opnd.kind
+        role = opnd.role
+        if kind == "gpr8":
+            try:
+                idx = isa.parse_gpr(text)
+            except ValueError as exc:
+                _fail(line, str(exc))
+            return inst.replace(**{role: idx})
+        if kind == "gpr8_pair":
+            try:
+                idx = isa.parse_gpr(text)
+            except ValueError as exc:
+                _fail(line, str(exc))
+            if idx & 1:
+                _fail(line, f"{info.mnemonic} needs an even 64-bit base pair, "
+                            f"got {isa.format_gpr(idx)}")
+            if idx > isa.MAX_GPR - 2:
+                _fail(line, f"{info.mnemonic} base pair R{idx}:R{idx + 1} is "
+                            f"out of range")
+            return inst.replace(**{role: idx})
+        if kind == "vreg":
+            try:
+                idx = isa.parse_vreg(text)
+            except ValueError as exc:
+                _fail(line, str(exc))
+            return inst.replace(**{role: idx})
+        if kind == "mem_g32":
+            base, offset = self._parse_long_mem(text, line)
+            return inst.replace(ra=base, imm32=offset)
+        if kind == "imm32":
+            value = _eval_expr(text, self.symbols, self._dot_for(None), line)
+            # A raw 32-bit pattern is accepted as well, matching the v1
+            # ``imm18`` convention (``MOV`` writes the low 32 bits).
+            if not -(1 << 31) <= value <= isa.MASK32:
+                _fail(line, f"immediate {value} does not fit in the 32-bit "
+                            f"field [-2147483648, 4294967295]")
+            return inst.replace(imm32=value)
+        _fail(line, f"internal error: unsupported v2-L operand kind {kind!r}")
+
+    def _parse_long_mem(self, text: str, line: SourceLine) -> tuple[int, int]:
+        """Parse ``[Rbase+offset]`` for a v2-L 128-bit memory operand."""
+        m = _BRACKET_RE.match(text.strip())
+        if not m:
+            _fail(line, f"expected a memory operand [base+offset], got {text!r}")
+        inner = m.group(1).strip()
+        reg_match = re.match(r"([Rr](?:6[0-3]|[1-5][0-9]|[0-9]))", inner)
+        if not reg_match:
+            _fail(line, f"v2-L memory operand needs an R0..R63 base: {text!r}")
+        reg_text = reg_match.group(1)
+        rest = inner[reg_match.end():].strip()
+        if rest and rest[0] not in "+-":
+            _fail(line, f"expected '+' or '-' after the base register: {text!r}")
+        offset = 0
+        if rest:
+            offset = _eval_expr(rest, self.symbols, self._dot_for(None), line)
+        try:
+            base = isa.parse_gpr(reg_text)
+        except ValueError as exc:
+            _fail(line, str(exc))
+        if base & 1:
+            _fail(line, f"v2-L memory base must be an even 64-bit pair, got "
+                        f"{isa.format_gpr(base)}")
+        if base > isa.MAX_GPR - 2:
+            _fail(line, f"v2-L memory base pair R{base}:R{base + 1} is out of "
+                        f"range")
+        if not isa.fits_signed(offset, 32):
+            _fail(line, f"memory offset {offset} is outside the signed 32-bit "
+                        f"range [-2147483648, 2147483647]")
+        return base, offset
 
     # -- operand helpers --------------------------------------------------
     def _dot_for(self, inst: isa.Instruction) -> int:
@@ -1045,7 +1245,7 @@ class _Assembler:
         text = text.strip()
         if re.fullmatch(r"[Uu][Rr]([0-9]|1[0-5])", text):
             return True, isa.parse_ur(text)
-        if re.fullmatch(r"[Rr]([0-9]|[12][0-9]|3[01])", text):
+        if re.fullmatch(r"[Rr](6[0-3]|[1-5][0-9]|[0-9])", text):
             return False, isa.parse_gpr(text)
         if text and (text[0].isdigit() or text[0] in "+-(") or "|" in text:
             _fail(line, f"expected a register, got {text!r}")
@@ -1055,6 +1255,9 @@ class _Assembler:
             _fail(line, str(exc))
         if kind == "pred":
             _fail(line, f"expected a GPR/UR operand, got predicate {text!r}")
+        if kind == "vreg":
+            _fail(line, f"vector register {text!r} is only valid in a v2-L "
+                        f"instruction")
         return kind == "ur", idx
 
     def _split_absneg(self, text: str, line: SourceLine) -> tuple[bool, bool, str]:
@@ -1081,7 +1284,7 @@ class _Assembler:
             _fail(line, f"expected a memory operand [base+offset], got {text!r}")
         inner = m.group(1).strip()
         reg_match = re.match(
-            r"([Uu][Rr](?:1[0-5]|[0-9])|[Rr](?:3[01]|[12][0-9]|[0-9]))",
+            r"([Uu][Rr](?:1[0-5]|[0-9])|[Rr](?:6[0-3]|[1-5][0-9]|[0-9]))",
             inner)
         if not reg_match:
             _fail(line, f"memory operand needs a base register: {text!r}")
@@ -1111,6 +1314,13 @@ class _Assembler:
         if pair and (idx & 1):
             _fail(line, f"{mnemonic} needs an aligned even {what} pair, "
                         f"got index {idx}")
+
+    @staticmethod
+    def _check_v1_reg(idx: int, line: SourceLine, mnemonic: str) -> None:
+        if idx >= isa.MAX_GPR_V1:
+            _fail(line, f"{mnemonic} is a 64-bit word with 5-bit register "
+                        f"fields, so it addresses R0..R31 only; R32..R63 needs "
+                        f"a v2-L instruction (--isa v2)")
 
     @staticmethod
     def _check_simm18(value: int, line: SourceLine) -> int:
@@ -1239,11 +1449,14 @@ def validate_divergence(records: Sequence[InstructionRecord],
 
 def assemble(source: str, *, filename: str = "<string>",
              data_base: int = DEFAULT_DATA_BASE,
-             check_divergence: bool = True) -> AssembledProgram:
+             check_divergence: bool = True,
+             isa: str = "auto") -> AssembledProgram:
     """Assemble AISA source text into an :class:`AssembledProgram`."""
     if data_base < 0:
         raise ValueError("data_base must be non-negative")
-    asm = _Assembler(source, filename, int(data_base))
+    if isa not in ISA_MODES:
+        raise ValueError(f"isa mode {isa!r} is not one of {ISA_MODES}")
+    asm = _Assembler(source, filename, int(data_base), isa)
     asm.layout()
     text_map, data_map, records = asm.emit()
 
@@ -1287,16 +1500,19 @@ def assemble(source: str, *, filename: str = "<string>",
         kernel=asm.kernel,
         entry=asm.entry,
         filename=filename,
+        isa_mode=("v2" if asm.saw_v2 else
+                  ("v1" if asm.isa_mode == "auto" else asm.isa_mode)),
     )
 
 
 def assemble_file(path: str | Path, *,
                   data_base: int = DEFAULT_DATA_BASE,
-                  check_divergence: bool = True) -> AssembledProgram:
+                  check_divergence: bool = True,
+                  isa: str = "auto") -> AssembledProgram:
     p = Path(path)
     text = p.read_text(encoding="utf-8")
     return assemble(text, filename=str(p), data_base=data_base,
-                    check_divergence=check_divergence)
+                    check_divergence=check_divergence, isa=isa)
 
 
 # ---------------------------------------------------------------------------
@@ -1316,7 +1532,11 @@ def _write_listing(program: AssembledProgram) -> str:
             lines.append(f";   0x{addr:08x}  {name}")
     lines.append("")
     for rec in program.records:
-        lines.append(f"{rec.addr:08x}  {rec.word:016x}  {rec.source}")
+        if rec.word_hi is not None:
+            lines.append(f"{rec.addr:08x}  {rec.word:016x} {rec.word_hi:016x}  "
+                         f"{rec.source}")
+        else:
+            lines.append(f"{rec.addr:08x}  {rec.word:016x}  {rec.source}")
     return "\n".join(lines) + "\n"
 
 
@@ -1348,12 +1568,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--no-check-divergence", action="store_true",
                         help="skip the static AISA v2 BSSY/BSYNC/PBREAK "
                              "structured-CFG validation")
+    parser.add_argument("--isa", choices=ISA_MODES, default="v1",
+                        help="source target: v1 (default) rejects AISA v2 "
+                             "class-7 and v2-L instructions; v2 accepts them; "
+                             "auto is the permissive library default")
     parser.add_argument("--quiet", action="store_true", help="suppress summary")
     args = parser.parse_args(argv)
 
     try:
         program = assemble_file(args.input, data_base=args.data_base,
-                                check_divergence=not args.no_check_divergence)
+                                check_divergence=not args.no_check_divergence,
+                                isa=args.isa)
     except (OSError, UnicodeError, ValueError) as exc:
         print(f"error: cannot read {args.input}: {exc}", file=sys.stderr)
         return 2

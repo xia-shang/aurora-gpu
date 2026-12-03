@@ -30,6 +30,7 @@ class GoldenVectorsTest(unittest.TestCase):
              "isa_alu", "isa_fp", "isa_misc", "mma_f16",
              "isa_v2_numerics", "isa_v2_numeric2", "isa_v2_mem64",
              "isa_v2_divergence", "isa_v2_loop_break", "isa_v2_scoped_mem",
+             "isa_v2_vecreg", "isa_v2_r64",
              "litmus_mp", "litmus_sb", "litmus_lb", "litmus_iriw",
              "litmus_wrc", "litmus_rwc", "litmus_mp_relaxed",
              "litmus_mp_fence"},
@@ -77,6 +78,44 @@ class GoldenVectorsTest(unittest.TestCase):
         # gate firmware clears all of 0x1000..0x2fff before preloading.)
         self.assertEqual(_u32(result.data, 0x400), 0xDEADBEEF)
         self.assertEqual(_u32(result.data, 0x404), 0xCAFEBABE)
+
+    def test_v2_vecreg_golden(self) -> None:
+        # Lane 0's result block at 0x1000: V1 = [0x11,0x12,0x13,0x14],
+        # V2 = [0x100,0x200,0x300,0x400], so V3 = V1+V2, V8 = V2,
+        # V5 = V3&V2, V6 = V3|V2, V7 = V3^V2 and V0 = V1 (R0 = 0).
+        result = self.results["isa_v2_vecreg"]
+        self.assertEqual([_u32(result.gold, 4 * i) for i in range(4)],
+                         [0x111, 0x212, 0x313, 0x414])
+        self.assertEqual([_u32(result.gold, 0x10 + 4 * i) for i in range(4)],
+                         [0x100, 0x200, 0x300, 0x400])
+        self.assertEqual([_u32(result.gold, 0x20 + 4 * i) for i in range(4)],
+                         [0x100, 0x200, 0x300, 0x400])
+        self.assertEqual([_u32(result.gold, 0x30 + 4 * i) for i in range(4)],
+                         [0x111, 0x212, 0x313, 0x414])
+        self.assertEqual([_u32(result.gold, 0x40 + 4 * i) for i in range(4)],
+                         [0x11, 0x12, 0x13, 0x14])
+        self.assertEqual([_u32(result.gold, 0x70 + 4 * i) for i in range(4)],
+                         [0x122, 0x224, 0x326, 0x428])  # V15 = V9 + V1
+        self.assertEqual([_u32(result.gold, 0x80 + 4 * i) for i in range(4)],
+                         [0, 0x12, 0x13, 0x14])  # V0: R0 stays zero
+
+    def test_v2_r64_golden(self) -> None:
+        # Scalar R32..R63 arithmetic, computed independently.
+        result = self.results["isa_v2_r64"]
+        self.assertEqual(_u32(result.gold, 0x000), 0x12345678)
+        self.assertEqual(_u32(result.gold, 0x004), 0x2468ACF0)
+        self.assertEqual(_u32(result.gold, 0x008),
+                         (0x2468ACF0 * 0x12345678) & 0xFFFFFFFF)
+        self.assertEqual(_u32(result.gold, 0x00C), 0xEDCBA988)
+        self.assertEqual(_u32(result.gold, 0x010), 0x7FFFFFFF)
+        self.assertEqual(_u32(result.gold, 0x014), 0x80000000)
+        self.assertEqual(_u32(result.gold, 0x020), 0xDEADBEEF)
+        self.assertEqual(_u32(result.gold, 0x024), 0xBD5B7DDE)
+        # V0 stores R0..R3; R0 stays hardwired zero.
+        self.assertEqual([_u32(result.gold, 0x030 + 4 * i) for i in range(4)],
+                         [0, 0, 0, 0])
+        self.assertEqual([_u32(result.gold, 0x050 + 4 * i) for i in range(4)],
+                         [0xFFFFFFFF, 0x7FFFFFFF, 1, 0])
 
 
 if __name__ == "__main__":

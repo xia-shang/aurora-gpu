@@ -598,6 +598,49 @@ Kernel::Inst::simm18() const
     return sext(imm18, 18);
 }
 
+int64_t
+Kernel::LongInst::simm32() const
+{
+    return sext(imm32, 32);
+}
+
+bool
+Kernel::isLongWord(uint64_t lo)
+{
+    return ((lo >> 60) & 0xf) == kV2LClassEscape &&
+           ((lo >> 54) & 0x3f) == kV2LMarker;
+}
+
+Kernel::LongInst
+Kernel::decodeLong(uint64_t lo, uint64_t hi)
+{
+    if ((lo & 0xf) != 0)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L reserved lo[3:0] field is non-zero");
+    if ((hi & 0xff) != 0)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L reserved hi[7:0] field is non-zero");
+    LongInst inst;
+    inst.vcls = (lo >> 50) & 0xf;
+    inst.vop = (lo >> 44) & 0x3f;
+    inst.rd = (lo >> 36) & 0xff;
+    inst.ra = (lo >> 28) & 0xff;
+    inst.rb = (lo >> 20) & 0xff;
+    inst.rc = (lo >> 12) & 0xff;
+    inst.typ = (lo >> 4) & 0xff;
+    inst.imm32 = (hi >> 32) & 0xffffffff;
+    inst.pe = (hi >> 31) & 1;
+    inst.pi = (hi >> 30) & 1;
+    inst.pred = (hi >> 27) & 7;
+    inst.scope = (hi >> 24) & 7;
+    inst.round = (hi >> 21) & 7;
+    inst.cacheop = (hi >> 18) & 7;
+    inst.flags = (hi >> 16) & 3;
+    inst.absneg = (hi >> 12) & 0xf;
+    inst.aux = (hi >> 8) & 0xf;
+    return inst;
+}
+
 void
 Kernel::fault(FaultCode code, const std::string &msg, int lane)
 {
@@ -918,6 +961,19 @@ Kernel::step(Warp &w, uint32_t &maskOut)
     const uint64_t word = fetchWord(w.pc);
     curWord = static_cast<uint32_t>(word);
     curPc = w.pc;
+    if (isLongWord(word)) {
+        if (w.pc & 15)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "v2-L instruction is not 16-byte aligned");
+        const uint64_t hi = fetchWord(w.pc + 8);
+        const LongInst linst = decodeLong(word, hi);
+        const uint32_t mask = execMaskLong(linst);
+        maskOut = mask;
+        w.pc += 16;
+        w.vmcnt++;
+        stats.laneInstructions += popcount32(mask);
+        return execLong(w, linst, mask);
+    }
     const Inst inst = decode(word);
     const bool predWriter = isPredWriter(inst);
     const uint32_t mask = execMask(inst, predWriter);
@@ -1785,6 +1841,239 @@ Kernel::execSys(Warp &w, const Inst &inst, uint32_t mask)
     fault(FaultCode::ILLEGAL_INSTRUCTION,
           "SYS opcode " + std::to_string(op) +
           " is not defined in AISA v2.0");
+}
+
+// ---------------------------------------------------------------- v2-L
+uint32_t
+Kernel::execMaskLong(const LongInst &inst)
+{
+    Warp &w = warp();
+    if (!inst.pe)
+        return w.mask;
+    const uint32_t bit = 1u << inst.pred;
+    uint32_t mask = 0;
+    uint32_t active = w.mask;
+    while (active) {
+        const int lane = __builtin_ctz(active);
+        active &= ~(1u << lane);
+        if ((bool)(w.pred[lane] & bit) ^ inst.pi)
+            mask |= 1u << lane;
+    }
+    return mask;
+}
+
+void
+Kernel::checkLongReserved(const LongInst &inst)
+{
+    if (inst.round || inst.cacheop || inst.aux || inst.absneg)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "reserved v2-L field is non-zero (round/cacheop/aux/absneg)");
+    if (inst.rd >= kMaxRegs || inst.ra >= kMaxRegs || inst.rb >= kMaxRegs ||
+        inst.rc >= kMaxRegs)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L register field is outside R0..R63");
+    if (inst.vcls != kV2LClassAlu && inst.vcls != kV2LClassMem &&
+        inst.vcls != kV2LClassVector)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L class " + std::to_string(inst.vcls) +
+              " is not implemented");
+}
+
+void
+Kernel::readVec(int lane, uint32_t index, uint64_t &lo, uint64_t &hi)
+{
+    if ((index & 3) || index > kMaxRegs - 4)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "vector base R" + std::to_string(index) +
+              " is not an aligned 4-register group (V0..V15)", lane);
+    lo = static_cast<uint64_t>(readReg(lane, index, false)) |
+         (static_cast<uint64_t>(readReg(lane, index + 1, false)) << 32);
+    hi = static_cast<uint64_t>(readReg(lane, index + 2, false)) |
+         (static_cast<uint64_t>(readReg(lane, index + 3, false)) << 32);
+}
+
+void
+Kernel::writeVec(int lane, uint32_t index, uint64_t lo, uint64_t hi)
+{
+    if ((index & 3) || index > kMaxRegs - 4)
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "vector base R" + std::to_string(index) +
+              " is not an aligned 4-register group (V0..V15)", lane);
+    writeReg(lane, index, static_cast<uint32_t>(lo));
+    writeReg(lane, index + 1, static_cast<uint32_t>(lo >> 32));
+    writeReg(lane, index + 2, static_cast<uint32_t>(hi));
+    writeReg(lane, index + 3, static_cast<uint32_t>(hi >> 32));
+}
+
+uint64_t
+Kernel::longAddress(int lane, const LongInst &inst)
+{
+    const uint64_t base = readPair(lane, inst.ra, false);
+    return base + static_cast<uint64_t>(inst.simm32());
+}
+
+uint32_t
+Kernel::execLong(Warp &w, const LongInst &inst, uint32_t mask)
+{
+    checkLongReserved(inst);
+    const uint8_t op = inst.vop;
+
+    if (inst.vcls == kV2LClassAlu) {
+        if (inst.scope || inst.flags)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "reserved v2-L ALU scope/flags field is non-zero");
+        if (inst.typ != 0)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "v2-L ALU type " + std::to_string(inst.typ) +
+                  " is not implemented; the reference slice defines .S32 (0)");
+        if (op <= 2) {
+            if (inst.rc)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "reserved v2-L ALU rc field is non-zero");
+            lanes(mask, [&](int lane) {
+                const uint32_t a = readReg(lane, inst.ra, false);
+                const uint32_t b = readReg(lane, inst.rb, false);
+                const uint32_t value = (op == 0) ? (a + b)
+                                      : (op == 1) ? (a - b) : (a * b);
+                writeReg(lane, inst.rd, value);
+            });
+            return opt.issueCost;
+        }
+        if (op == 3) { // MOV.S32 Rd, imm32
+            if (inst.ra || inst.rb || inst.rc)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "reserved v2-L MOV field is non-zero");
+            lanes(mask, [&](int lane) {
+                writeReg(lane, inst.rd, inst.imm32);
+            });
+            return opt.issueCost;
+        }
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L ALU opcode " + std::to_string(op) + " is not defined");
+    }
+
+    if (inst.vcls == kV2LClassVector) {
+        if (inst.scope || inst.flags)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "reserved v2-L vector scope/flags field is non-zero");
+        if (inst.rc)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "reserved v2-L vector rc field is non-zero");
+        if (op == 0) { // VMOV.128
+            if (inst.typ != kTyp128)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "VMOV.128 needs type .128 (7)");
+            lanes(mask, [&](int lane) {
+                uint64_t lo, hi;
+                readVec(lane, inst.ra, lo, hi);
+                writeVec(lane, inst.rd, lo, hi);
+            });
+            return opt.issueCost;
+        }
+        if (op == 1 || op == 2) { // VADD/VSUB.S32x4
+            if (inst.typ != 0)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "VADD/VSUB.S32x4 needs type .S32x4 (0)");
+            lanes(mask, [&](int lane) {
+                uint64_t alo, ahi, blo, bhi;
+                readVec(lane, inst.ra, alo, ahi);
+                readVec(lane, inst.rb, blo, bhi);
+                const uint32_t a[4] = {
+                    static_cast<uint32_t>(alo),
+                    static_cast<uint32_t>(alo >> 32),
+                    static_cast<uint32_t>(ahi),
+                    static_cast<uint32_t>(ahi >> 32)};
+                const uint32_t b[4] = {
+                    static_cast<uint32_t>(blo),
+                    static_cast<uint32_t>(blo >> 32),
+                    static_cast<uint32_t>(bhi),
+                    static_cast<uint32_t>(bhi >> 32)};
+                uint32_t r[4];
+                for (int i = 0; i < 4; i++)
+                    r[i] = (op == 1) ? (a[i] + b[i]) : (a[i] - b[i]);
+                writeVec(lane, inst.rd,
+                         static_cast<uint64_t>(r[0]) |
+                             (static_cast<uint64_t>(r[1]) << 32),
+                         static_cast<uint64_t>(r[2]) |
+                             (static_cast<uint64_t>(r[3]) << 32));
+            });
+            return opt.issueCost;
+        }
+        if (op >= 3 && op <= 5) { // VAND/VOR/VXOR.128
+            if (inst.typ != kTyp128)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "VAND/VOR/VXOR.128 needs type .128 (7)");
+            lanes(mask, [&](int lane) {
+                uint64_t alo, ahi, blo, bhi;
+                readVec(lane, inst.ra, alo, ahi);
+                readVec(lane, inst.rb, blo, bhi);
+                uint64_t rlo, rhi;
+                if (op == 3) {
+                    rlo = alo & blo;
+                    rhi = ahi & bhi;
+                } else if (op == 4) {
+                    rlo = alo | blo;
+                    rhi = ahi | bhi;
+                } else {
+                    rlo = alo ^ blo;
+                    rhi = ahi ^ bhi;
+                }
+                writeVec(lane, inst.rd, rlo, rhi);
+            });
+            return opt.issueCost;
+        }
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L vector opcode " + std::to_string(op) + " is not defined");
+    }
+
+    if (inst.vcls == kV2LClassMem) {
+        if (inst.typ != kTyp128)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "v2-L memory type " + std::to_string(inst.typ) +
+                  " is not implemented; the reference slice defines .128 (7)");
+        if (inst.scope > 2)
+            fault(FaultCode::ILLEGAL_INSTRUCTION,
+                  "v2-L memory scope " + std::to_string(inst.scope) +
+                  " is not CTA/GPU/SYS");
+        if (op == 0) { // VLD.128
+            if (inst.flags != 0 && inst.flags != 1)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "VLD.128 order must be RELAXED or ACQ");
+            if (inst.rb || inst.rc)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "reserved VLD.128 rb/rc field is non-zero");
+            lanes(mask, [&](int lane) {
+                const uint64_t addr = longAddress(lane, inst);
+                checkGlobal(addr, 16, "v2-L 128-bit load");
+                const uint64_t lo = loadLE(addr, 8, false);
+                const uint64_t hi = loadLE(addr + 8, 8, false);
+                writeVec(lane, inst.rd, lo, hi);
+            });
+            return opt.issueCost + opt.memCost;
+        }
+        if (op == 1) { // VST.128
+            if (inst.flags != 0 && inst.flags != 2)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "VST.128 order must be RELAXED or REL");
+            if (inst.rd || inst.rc)
+                fault(FaultCode::ILLEGAL_INSTRUCTION,
+                      "reserved VST.128 rd/rc field is non-zero");
+            lanes(mask, [&](int lane) {
+                const uint64_t addr = longAddress(lane, inst);
+                checkGlobal(addr, 16, "v2-L 128-bit store");
+                uint64_t lo, hi;
+                readVec(lane, inst.rb, lo, hi);
+                storeLE(addr, 8, lo);
+                storeLE(addr + 8, 8, hi);
+            });
+            return opt.issueCost + opt.memCost;
+        }
+        fault(FaultCode::ILLEGAL_INSTRUCTION,
+              "v2-L MEM opcode " + std::to_string(op) + " is not defined");
+    }
+
+    fault(FaultCode::ILLEGAL_INSTRUCTION,
+          "v2-L class " + std::to_string(inst.vcls) + " is not implemented");
 }
 
 // ---------------------------------------------------------------- CTRL

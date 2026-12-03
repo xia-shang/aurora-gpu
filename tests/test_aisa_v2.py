@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -1241,6 +1242,423 @@ class TestScopedMemorySemantics(unittest.TestCase):
         word = self._word("ATOM.ADD.ACQ_REL.GPU R1, [R4], R6")
         self._assert_illegal(word | (0x20 << 54),
                              "class-7 imm-form bit is reserved")
+
+
+def _long_words(text: str, *, isa_mode: str = "v2") -> tuple[int, int]:
+    """Assemble one v2-L mnemonic and return its ``(lo, hi)`` words."""
+    program = assembler.assemble(text, isa=isa_mode)
+    records = [rec for rec in program.records if rec.word_hi is not None]
+    if len(records) != 1:
+        raise AssertionError(f"{text!r} did not encode exactly one v2-L word")
+    return records[0].word, records[0].word_hi  # type: ignore[return-value]
+
+
+def _run_long_source(source: str, *, block=(1, 1, 1),
+                     memory: bytearray | None = None,
+                     max_steps: int = 4096) -> emu.Result:
+    program = assembler.assemble(source, isa="v2")
+    if memory is None:
+        memory = bytearray(0x4000)
+    return emu.run(program, grid=(1, 1, 1), block=block, memory=memory,
+                   max_steps=max_steps)
+
+
+class TestV2LEncoding(unittest.TestCase):
+    """The frozen v2-L 128-bit layout (docs/16-aisa-v2.md §7.4)."""
+
+    CASES = {
+        "IADD.S32 R40, R32, R33": (isa.V2L_CLASS_ALU, 0),
+        "ISUB.S32 R41, R40, R33": (isa.V2L_CLASS_ALU, 1),
+        "IMUL.S32 R42, R40, R41": (isa.V2L_CLASS_ALU, 2),
+        "MOV.S32 R63, 0x12345678": (isa.V2L_CLASS_ALU, 3),
+        "VMOV.128 V15, V0": (isa.V2L_CLASS_VECTOR, 0),
+        "VADD.S32x4 V0, V4, V8": (isa.V2L_CLASS_VECTOR, 1),
+        "VSUB.S32x4 V4, V8, V12": (isa.V2L_CLASS_VECTOR, 2),
+        "VAND.128 V1, V2, V3": (isa.V2L_CLASS_VECTOR, 3),
+        "VOR.128 V5, V6, V7": (isa.V2L_CLASS_VECTOR, 4),
+        "VXOR.128 V12, V13, V14": (isa.V2L_CLASS_VECTOR, 5),
+        "VLD.128 V4, [R40+0x10]": (isa.V2L_CLASS_MEM, 0),
+        "VST.128 [R40-8], V12": (isa.V2L_CLASS_MEM, 1),
+        "VLD.128.ACQ.GPU V8, [R32]": (isa.V2L_CLASS_MEM, 0),
+        "VST.128.REL.SYS [R60+16], V15": (isa.V2L_CLASS_MEM, 1),
+    }
+
+    def test_marker_and_field_positions(self) -> None:
+        lo, hi = _long_words("VLD.128 V4, [R40+0x10]")
+        self.assertTrue(isa.is_long_word(lo))
+        self.assertEqual((lo >> isa.SHIFT_CLASS) & 0xF, 7)
+        self.assertEqual((lo >> isa.SHIFT_OP) & 0x3F, 0x3F)
+        self.assertEqual((lo >> isa.SHIFT_L_CLASS) & 0xF, isa.V2L_CLASS_MEM)
+        self.assertEqual((lo >> isa.SHIFT_L_OP) & 0x3F, 0)
+        self.assertEqual((lo >> isa.SHIFT_L_RD) & 0xFF, 16)   # V4 -> R16
+        self.assertEqual((lo >> isa.SHIFT_L_RA) & 0xFF, 40)   # R40 pair
+        self.assertEqual((lo >> isa.SHIFT_L_TYP) & 0xFF, isa.TYP_128)
+        self.assertEqual(lo & 0xF, 0)
+        self.assertEqual(hi & 0xFF, 0)
+        self.assertEqual((hi >> isa.SHIFT_L_IMM32) & M32, 0x10)
+
+    def test_scalar_register_and_immediate_fields(self) -> None:
+        lo, hi = _long_words("MOV.S32 R63, 0x12345678")
+        self.assertEqual((lo >> isa.SHIFT_L_RD) & 0xFF, 63)
+        self.assertEqual((lo >> isa.SHIFT_L_TYP) & 0xFF, 0)
+        self.assertEqual((hi >> isa.SHIFT_L_IMM32) & M32, 0x12345678)
+        lo, hi = _long_words("IADD.S32 R40, R32, R33")
+        self.assertEqual((lo >> isa.SHIFT_L_RD) & 0xFF, 40)
+        self.assertEqual((lo >> isa.SHIFT_L_RA) & 0xFF, 32)
+        self.assertEqual((lo >> isa.SHIFT_L_RB) & 0xFF, 33)
+        # A raw 32-bit pattern is accepted, matching the imm18 convention.
+        lo, hi = _long_words("MOV.S32 R40, 0xdeadbeef")
+        self.assertEqual((hi >> isa.SHIFT_L_IMM32) & M32, 0xDEADBEEF)
+
+    def test_round_trip(self) -> None:
+        for text, (cls, op) in self.CASES.items():
+            with self.subTest(text=text):
+                lo, hi = _long_words(text)
+                inst = isa.decode_long(lo, hi)
+                self.assertEqual(inst.vcls, cls, text)
+                self.assertEqual(inst.vop, op, text)
+                rendered = isa.disasm_long(lo, hi, 0)
+                rebuilt = assembler.assemble(rendered, isa="v2")
+                self.assertEqual(rebuilt.text_words, [lo, hi], rendered)
+
+    def test_scoped_memory_suffixes(self) -> None:
+        cases = (
+            ("VLD.128 V4, [R40]", isa.ORDER_RELAXED, isa.SCOPE_CTA),
+            ("VLD.128.RELAXED.GPU V4, [R40]",
+             isa.ORDER_RELAXED, isa.SCOPE_GPU),
+            ("VLD.128.ACQ.SYS V4, [R40]",
+             isa.ORDER_ACQ, isa.SCOPE_SYS),
+            ("VST.128 [R40], V4", isa.ORDER_RELAXED, isa.SCOPE_CTA),
+            ("VST.128.RELAXED.GPU [R40], V4",
+             isa.ORDER_RELAXED, isa.SCOPE_GPU),
+            ("VST.128.REL.SYS [R40], V4",
+             isa.ORDER_REL, isa.SCOPE_SYS),
+        )
+        for text, flags, scope in cases:
+            lo, hi = _long_words(text)
+            inst = isa.decode_long(lo, hi)
+            self.assertEqual(inst.flags, flags, text)
+            self.assertEqual(inst.scope, scope, text)
+
+    def test_non_marker_is_not_long(self) -> None:
+        self.assertFalse(isa.is_long_word(0))
+        self.assertFalse(isa.is_long_word(0x7 << 60))
+        with self.assertRaises(ValueError):
+            isa.decode_long(0x7 << 60, 0)
+        word = isa.encode(isa.Instruction(cls=isa.CLS_SYS, op=0x3F))
+        self.assertTrue(isa.is_long_word(word))
+        # The 64-bit disassembler still reports the bare prefix as data.
+        self.assertTrue(isa.disasm(word).startswith(".dword 0x"))
+
+    def test_unknown_long_word_round_trips_as_qword(self) -> None:
+        lo, hi = isa.encode_long(isa.LongInstruction(vcls=15))
+        text = isa.disasm_long(lo, hi)
+        self.assertTrue(text.startswith(".qword 0x"), text)
+        program = assembler.assemble(text)
+        self.assertEqual(program.text_words, [lo, hi])
+
+    def test_requires_sixteen_byte_alignment(self) -> None:
+        with self.assertRaises(assembler.AssemblyError) as ctx:
+            assembler.assemble("MOV R1, 0\nVADD.S32x4 V0, V4, V8", isa="v2")
+        self.assertIn("16-byte aligned", ctx.exception.message)
+
+    def test_golden_vectors_present(self) -> None:
+        names = {v.name for v in golden.VECTORS}
+        self.assertIn("isa_v2_vecreg", names)
+        self.assertIn("isa_v2_r64", names)
+        for vector in golden.VECTORS:
+            if vector.name not in ("isa_v2_vecreg", "isa_v2_r64"):
+                continue
+            result = golden.generate(vector)
+            self.assertGreater(len(result.code), 2)
+            self.assertGreater(len(result.gold), 0)
+
+
+class TestV2LVectorEmu(unittest.TestCase):
+    """V0..V15 alias R4n..R4n+3; no separate vector state."""
+
+    def test_lanewise_integer_ops_and_alias(self) -> None:
+        source = """
+            MOV.S32 R4, 0x00000011
+            MOV.S32 R5, 0x00000022
+            MOV.S32 R6, 0x00000033
+            MOV.S32 R7, 0x00000044
+            MOV.S32 R8,  0x00000100
+            MOV.S32 R9,  0x00000200
+            MOV.S32 R10, 0x00000300
+            MOV.S32 R11, 0x00000400
+            .align 16
+            VADD.S32x4 V3, V1, V2
+            VSUB.S32x4 V4, V3, V1
+            VAND.128 V5, V3, V2
+            VOR.128  V6, V3, V2
+            VXOR.128 V7, V3, V2
+            VMOV.128 V8, V4
+            MOV.S32 R40, 0x100
+            MOV.S32 R41, 0
+            VST.128 [R40], V3
+            VST.128 [R40+0x10], V4
+            VST.128 [R40+0x20], V5
+            VST.128 [R40+0x30], V6
+            VST.128 [R40+0x40], V7
+            VST.128 [R40+0x50], V8
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual([_u32(memory, 0x100 + 4 * i) for i in range(4)],
+                         [0x111, 0x222, 0x333, 0x444])
+        self.assertEqual([_u32(memory, 0x110 + 4 * i) for i in range(4)],
+                         [0x100, 0x200, 0x300, 0x400])
+        self.assertEqual([_u32(memory, 0x120 + 4 * i) for i in range(4)],
+                         [0x100, 0x200, 0x300, 0x400])
+        self.assertEqual([_u32(memory, 0x130 + 4 * i) for i in range(4)],
+                         [0x111, 0x222, 0x333, 0x444])
+        self.assertEqual([_u32(memory, 0x140 + 4 * i) for i in range(4)],
+                         [0x11, 0x22, 0x33, 0x44])
+        # VMOV V8, V4 writes R32..R35 through the same word.
+        self.assertEqual([_u32(memory, 0x150 + 4 * i) for i in range(4)],
+                         [0x100, 0x200, 0x300, 0x400])
+
+    def test_v0_alias_keeps_r0_zero(self) -> None:
+        source = """
+            MOV.S32 R1, 0x1111
+            MOV.S32 R2, 0x2222
+            MOV.S32 R3, 0x3333
+            .align 16
+            VMOV.128 V0, V0
+            MOV.S32 R40, 0x100
+            MOV.S32 R41, 0
+            VST.128 [R40], V0
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual([_u32(memory, 0x100 + 4 * i) for i in range(4)],
+                         [0, 0x1111, 0x2222, 0x3333])
+
+    def test_scoped_load_store(self) -> None:
+        source = """
+            MOV.S32 R4, 0x0A0B0C0D
+            MOV.S32 R5, 0x01020304
+            MOV.S32 R40, 0x180
+            MOV.S32 R41, 0
+            .align 16
+            VST.128.REL.GPU [R40], V1
+            VLD.128.ACQ.GPU V8, [R40]
+            VST.128 [R40+0x10], V8
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u64(memory, 0x180), 0x010203040A0B0C0D)
+        self.assertEqual(_u64(memory, 0x188), 0)
+        self.assertEqual(_u64(memory, 0x190), 0x010203040A0B0C0D)
+
+    def test_predication(self) -> None:
+        source = """
+            MOV.S32 R4, 7
+            MOV.S32 R8, 9
+            SETP.EQ P0, R0, R0
+            .align 16
+            @P0  VADD.S32x4 V3, V1, V2
+            @!P0 VADD.S32x4 V4, V1, V2
+            MOV.S32 R40, 0x100
+            MOV.S32 R41, 0
+            VST.128 [R40], V3
+            VST.128 [R40+0x10], V4
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x100), 16)
+        self.assertEqual(_u32(memory, 0x110), 0)
+
+    def test_raw_word_faults(self) -> None:
+        def run_long(inst: isa.LongInstruction, *, entry: int = 0,
+                     memory_size: int = 0x400):
+            words = isa.long_words(inst)
+            if entry:
+                words = [0] * (entry // 8) + words
+            return emu.run(words, block=(1, 1, 1),
+                           memory=bytearray(memory_size), entry=entry,
+                           max_steps=64)
+
+        def assert_illegal(inst, needle, **kwargs):
+            result = run_long(inst, **kwargs)
+            self.assertFalse(result.ok, inst)
+            self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION", inst)
+            self.assertIn(needle, result.fault.message)
+
+        alu = isa.LongInstruction(vcls=isa.V2L_CLASS_ALU, vop=0,
+                                  rd=1, ra=2, rb=3)
+        assert_illegal(alu.replace(rd=64), "outside R0..R63")
+        assert_illegal(alu.replace(typ=1), "type 1")
+        assert_illegal(alu.replace(round=1), "reserved v2-L")
+        assert_illegal(alu.replace(scope=1), "scope/flags")
+        assert_illegal(alu.replace(vcls=15), "class 15")
+        vector = isa.LongInstruction(vcls=isa.V2L_CLASS_VECTOR, vop=1,
+                                     rd=0, ra=2, rb=8, typ=0)
+        assert_illegal(vector, "aligned 4-register group")
+        mem = isa.LongInstruction(vcls=isa.V2L_CLASS_MEM, vop=0,
+                                  rd=4, ra=40, typ=isa.TYP_128)
+        assert_illegal(mem.replace(typ=0), "type 0")
+        assert_illegal(mem.replace(flags=isa.ORDER_REL), "RELAXED or ACQ")
+        assert_illegal(mem.replace(scope=3), "scope 3")
+        # A 128-bit prefix at an 8-byte (not 16-byte) address is illegal.
+        lo, hi = _long_words("VMOV.128 V4, V0")
+        result = emu.run([0, lo, hi], block=(1, 1, 1),
+                         memory=bytearray(0x400), entry=8, max_steps=8)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "ILLEGAL_INSTRUCTION")
+        self.assertIn("16-byte aligned", result.fault.message)
+        # Reserved halves are rejected by decode.
+        result = emu.run([lo | 1, hi], block=(1, 1, 1),
+                         memory=bytearray(0x400), max_steps=8)
+        self.assertFalse(result.ok)
+        self.assertIn("reserved lo[3:0]", result.fault.message)
+        result = emu.run([lo, hi | 1], block=(1, 1, 1),
+                         memory=bytearray(0x400), max_steps=8)
+        self.assertFalse(result.ok)
+        self.assertIn("reserved hi[7:0]", result.fault.message)
+
+    def test_misaligned_and_out_of_bounds_128_access(self) -> None:
+        source = """
+            MOV.S32 R40, 0x1008
+            MOV.S32 R41, 0
+            .align 16
+            VLD.128 V4, [R40]
+            EXIT
+        """
+        memory = bytearray(0x4000)
+        result = _run_long_source(source, memory=memory)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "MISALIGNED_ACCESS")
+        source = """
+            MOV.S32 R40, 0x1000
+            MOV.S32 R41, 0
+            .align 16
+            VLD.128 V4, [R40]
+            EXIT
+        """
+        result = _run_long_source(source, memory=bytearray(0x1000))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "PAGE_FAULT")
+
+
+class TestV2LR64Emu(unittest.TestCase):
+    """R32..R63 are reachable only through the 8-bit v2-L fields."""
+
+    def test_scalar_high_registers(self) -> None:
+        source = """
+            MOV.S32 R40, 0x12345678
+            IADD.S32 R41, R40, R40
+            IMUL.S32 R42, R41, R40
+            ISUB.S32 R43, R40, R41
+            MOV.S32 R0, 0xdead
+            MOV.S32 R50, 0x100
+            MOV.S32 R51, 0
+            VST.128 [R50], V10
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x100), 0x12345678)
+        self.assertEqual(_u32(memory, 0x104), 0x2468acf0)
+        self.assertEqual(_u32(memory, 0x108), 0x3BE9B080)
+        self.assertEqual(_u32(memory, 0x10C), 0xEDCBA988)
+
+    def test_immediate_wrap_and_vector_write(self) -> None:
+        source = """
+            MOV.S32 R48, 0x7fffffff
+            MOV.S32 R49, 1
+            IADD.S32 R49, R48, R49
+            MOV.S32 R60, 0xdeadbeef
+            IADD.S32 R61, R60, R60
+            MOV.S32 R44, -1
+            MOV.S32 R45, 0x7fffffff
+            MOV.S32 R34, 0x100
+            MOV.S32 R35, 0
+            .align 16
+            VST.128 [R34], V12
+            VST.128 [R34+0x10], V15
+            VST.128 [R34+0x20], V11
+            VLD.128 V11, [R34]
+            VADD.S32x4 V11, V11, V12
+            VST.128 [R34+0x30], V11
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_long_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual([_u32(memory, 0x100 + 4 * i) for i in range(4)],
+                         [0x7FFFFFFF, 0x80000000, 0, 0])
+        self.assertEqual([_u32(memory, 0x110 + 4 * i) for i in range(4)],
+                         [0xDEADBEEF, 0xBD5B7DDE, 0, 0])
+        self.assertEqual([_u32(memory, 0x120 + 4 * i) for i in range(4)],
+                         [0xFFFFFFFF, 0x7FFFFFFF, 0, 0])
+        self.assertEqual([_u32(memory, 0x130 + 4 * i) for i in range(4)],
+                         [0xFFFFFFFE, 0, 0, 0])
+
+    def test_golden_r64_windows(self) -> None:
+        vector = next(v for v in golden.VECTORS if v.name == "isa_v2_r64")
+        result = golden.generate(vector)
+        self.assertEqual(result.code[0] & isa.MASK64, result.code[0])
+        self.assertGreater(len(result.gold), 0)
+
+
+class TestIsaMode(unittest.TestCase):
+    """``--isa v1|v2`` (docs/16-aisa-v2.md §8.3 item 3)."""
+
+    V2_SOURCE = "VADD.S32x4 V0, V4, V8"
+    V2C_SOURCE = "F2F.E4M3 R1, R2"
+
+    def test_v1_rejects_v2_only_constructs(self) -> None:
+        for source in (self.V2_SOURCE, self.V2C_SOURCE,
+                       "LEA.64 R40, R42, R1"):
+            with self.subTest(source=source):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(source, isa="v1")
+
+    def test_v2_accepts_v1_programs(self) -> None:
+        source = "IADD R1, R2, R3\nEXIT\n"
+        v1 = assembler.assemble(source, isa="v1")
+        v2 = assembler.assemble(source, isa="v2")
+        self.assertEqual(v1.text_words, v2.text_words)
+        self.assertEqual(v1.isa_mode, "v1")
+        self.assertEqual(v2.isa_mode, "v2")
+
+    def test_auto_is_permissive(self) -> None:
+        program = assembler.assemble(self.V2_SOURCE)
+        self.assertEqual(program.isa_mode, "v2")
+        self.assertEqual(len(program.text_words), 2)
+
+    def test_isa_directive(self) -> None:
+        program = assembler.assemble(".isa v2\n" + self.V2_SOURCE, isa="v1")
+        self.assertEqual(program.isa_mode, "v2")
+        with self.assertRaises(assembler.AssemblyError):
+            assembler.assemble(".isa v9\nEXIT", isa="v1")
+
+    def test_cli_default_is_v1(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "program.s"
+            src.write_text(self.V2_SOURCE + "\nEXIT\n")
+            out = Path(tmp) / "program.hex"
+            self.assertEqual(
+                assembler.main([str(src), "-o", str(out), "--quiet"]), 2)
+            self.assertFalse(out.exists())
+            self.assertEqual(
+                assembler.main([str(src), "-o", str(out), "--isa", "v2",
+                                "--quiet"]), 0)
+            self.assertTrue(out.exists())
+            words = [int(line, 16) for line in out.read_text().split()]
+            self.assertEqual(len(words), 3)  # VADD.128 = two words + EXIT
+            self.assertTrue(isa.is_long_word(words[0]))
 
 
 if __name__ == "__main__":

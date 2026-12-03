@@ -23,10 +23,18 @@ namespace aurora
 
 constexpr uint32_t kLanes = 32;
 constexpr uint32_t kMaxWarps = 4;      // AISA v1: at most 128 threads/workgroup
-constexpr uint32_t kMaxRegs = 32;
+constexpr uint32_t kMaxRegs = 64;      // AISA v2: R0..R63 via v2-L fields
 constexpr uint32_t kMaxUniform = 16;
 constexpr uint32_t kMaxPreds = 8;
 constexpr uint32_t kMaxMaskDepth = 8;  // AISA v2 reconvergence stack depth
+
+// AISA v2-L 128-bit word (docs/16-aisa-v2.md §7.4).
+constexpr uint8_t kV2LClassEscape = 7;
+constexpr uint8_t kV2LMarker = 0x3f;
+constexpr uint8_t kV2LClassAlu = 0;
+constexpr uint8_t kV2LClassMem = 2;
+constexpr uint8_t kV2LClassVector = 9;
+constexpr uint8_t kTyp128 = 7;
 
 enum class FaultCode : uint8_t
 {
@@ -192,7 +200,33 @@ class Kernel
         int64_t simm18() const;
     };
 
+    /** A decoded AISA v2-L 128-bit instruction. */
+    struct LongInst
+    {
+        uint8_t vcls;
+        uint8_t vop;
+        uint8_t rd;
+        uint8_t ra;
+        uint8_t rb;
+        uint8_t rc;
+        uint8_t typ;
+        uint32_t imm32;
+        bool pe;
+        bool pi;
+        uint8_t pred;
+        uint8_t scope;
+        uint8_t round;
+        uint8_t cacheop;
+        uint8_t flags;
+        uint8_t absneg;
+        uint8_t aux;
+
+        int64_t simm32() const;
+    };
+
     static Inst decode(uint64_t word);
+    static bool isLongWord(uint64_t lo);
+    LongInst decodeLong(uint64_t lo, uint64_t hi);
 
     GuestMem &mem;
     LaunchConfig cfg;
@@ -261,6 +295,12 @@ class Kernel
     uint32_t execMma(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execScopedMem(Warp &w, const Inst &inst, uint32_t mask);
     uint32_t execSys(Warp &w, const Inst &inst, uint32_t mask);
+    uint32_t execLong(Warp &w, const LongInst &inst, uint32_t mask);
+    uint32_t execMaskLong(const LongInst &inst);
+    void checkLongReserved(const LongInst &inst);
+    void readVec(int lane, uint32_t index, uint64_t &lo, uint64_t &hi);
+    void writeVec(int lane, uint32_t index, uint64_t lo, uint64_t hi);
+    uint64_t longAddress(int lane, const LongInst &inst);
     uint32_t execCtrl(Warp &w, const Inst &inst, uint32_t mask,
                       uint32_t pcBefore);
     uint32_t execMisc(Warp &w, const Inst &inst, uint32_t mask);

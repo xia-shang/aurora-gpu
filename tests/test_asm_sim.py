@@ -257,14 +257,18 @@ class TestEncoding(unittest.TestCase):
 
     def test_register_helpers(self) -> None:
         self.assertEqual(isa.parse_gpr("r31"), 31)
+        self.assertEqual(isa.parse_gpr("R63"), 63)
         self.assertEqual(isa.parse_ur("UR15"), 15)
         self.assertEqual(isa.parse_pred("P7"), 7)
+        self.assertEqual(isa.parse_vreg("V15"), 60)
         self.assertEqual(isa.format_gpr(4), "R4")
+        self.assertEqual(isa.format_vreg(16), "V4")
         self.assertEqual(isa.format_ur(4), "UR4")
         self.assertEqual(isa.format_pred(4), "P4")
         self.assertEqual(isa.parse_register("UR3"), ("ur", 3))
         self.assertEqual(isa.parse_register("P2"), ("pred", 2))
-        for bad in ("R32", "UR16", "P8", "foo", "R-1"):
+        self.assertEqual(isa.parse_register("V4"), ("vreg", 16))
+        for bad in ("R64", "V16", "UR16", "P8", "foo", "R-1"):
             with self.assertRaises(ValueError):
                 isa.parse_register(bad)
         self.assertEqual(isa.parse_special_register("%laneid"), 0)
@@ -454,7 +458,7 @@ table:
     def test_error_cases(self) -> None:
         cases = [
             ("BADOP R1, R2, R3", "unknown instruction"),
-            ("IADD R32, R1, R2", "expected a register"),
+            ("IADD R32, R1, R2", "r32..r63"),
             ("IADD R1, R2, 131072", "signed 18-bit"),
             ("IADD R1, R2, -131073", "signed 18-bit"),
             ("@P1 SETP.EQ P0, R1, R2", "cannot be predicated"),

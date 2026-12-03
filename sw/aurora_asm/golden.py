@@ -202,6 +202,26 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=0x50 // 4,     # round-trips, atomic old/new values
     ),
+    # G1.1/G1.6 v2-L 128-bit reference slice: vector-register aliasing and
+    # 64-register addressing through the 128-bit word's 8-bit fields.
+    GoldenVector(
+        "isa_v2_vecreg",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_vecreg.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x1000,
+        gold_words=0x2000 // 4,   # 32 lanes * 0x100-byte result blocks
+    ),
+    GoldenVector(
+        "isa_v2_r64",
+        "thirdparty/aurora-gem5/tests/programs/isa_v2_r64.s",
+        block=(1, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x100,
+        gold_words=0x60 // 4,     # scalar R32..R63, V10/V12/V15, V0
+    ),
     # Litmus corpus (tests/litmus).  The four warps of one workgroup are the
     # concurrent threads; the checked-in programs are generated from
     # tests/litmus/corpus.py and are the acq/rel GPU variants unless the name

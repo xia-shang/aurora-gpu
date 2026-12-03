@@ -575,7 +575,9 @@ class _Warp:
         self.warp_id = warp_id
         self.lane_base = lane_base
         self.nlanes = nlanes
-        self.gpr = [[0] * 32 for _ in range(32)]
+        # AISA v2 implements 64 GPRs; v1 64-bit words cannot name R32..R63
+        # (5-bit fields), so this is a strict superset of the v1 file.
+        self.gpr = [[0] * isa.MAX_GPR for _ in range(32)]
         self.pred = [0xFF] * 32  # all predicates start true
         self.ur = [0] * 16
         self.mask = (1 << nlanes) - 1
@@ -709,7 +711,7 @@ class _Sim:
             self._arrived.clear()
 
     # -- instruction fetch ------------------------------------------------
-    def _fetch(self, warp: _Warp) -> isa.Instruction:
+    def _fetch(self, warp: _Warp) -> isa.Instruction | isa.LongInstruction:
         pc = warp.pc
         if pc < 0 or pc + 8 > self.code_bytes:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -719,10 +721,26 @@ class _Sim:
                          f"misaligned PC 0x{pc:x}")
         word = self.words[pc // 8]
         self.current_word = word
+        if isa.is_long_word(word):
+            if pc & 15:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"v2-L instruction at 0x{pc:x} is not 16-byte "
+                             f"aligned")
+            if pc + 16 > self.code_bytes:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"v2-L instruction at 0x{pc:x} is truncated")
+            hi = self.words[pc // 8 + 1]
+            try:
+                return isa.decode_long(word, hi)
+            except ValueError as exc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION, str(exc))
         return isa.decode(word)
 
     def _step(self, warp: _Warp) -> None:
         inst = self._fetch(warp)
+        if isinstance(inst, isa.LongInstruction):
+            self._step_long(warp, inst)
+            return
         pred_writer = self._is_predicate_writer(inst)
         mask = self._exec_mask(warp, inst, pred_writer)
         warp.vmcnt += 1
@@ -749,6 +767,16 @@ class _Sim:
         else:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"class {cls} is not supported in AISA v1.0/v2.0")
+
+    def _step_long(self, warp: _Warp, inst: isa.LongInstruction) -> None:
+        """Decode/execute one v2-L 128-bit instruction."""
+        self._check_long_reserved(inst)
+        mask = self._exec_mask(warp, inst, False)
+        warp.vmcnt += 1
+        self.current_pc = warp.pc
+        warp.pc += 16
+        self.lane_instructions += _popcount(mask)
+        self._exec_long(warp, inst, mask)
 
     @staticmethod
     def _is_predicate_writer(inst: isa.Instruction) -> bool:
@@ -784,6 +812,10 @@ class _Sim:
                 raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                              f"uniform register UR{index} does not exist", lane)
             return warp.ur[index]
+        if index >= isa.MAX_GPR:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"GPR R{index} does not exist (v2.0 has R0..R63)",
+                         lane)
         if index == 0:
             return 0
         return warp.gpr[lane][index]
@@ -798,6 +830,10 @@ class _Sim:
             if index != 0:
                 warp.ur[index] = value
             return
+        if index >= isa.MAX_GPR:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"GPR R{index} does not exist (v2.0 has R0..R63)",
+                         lane)
         if index == 0:
             return
         warp.gpr[lane][index] = value
@@ -807,7 +843,7 @@ class _Sim:
         if index & 1:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"register pair base R{index} is not even", lane)
-        if index + 1 > 31:
+        if index + 1 >= isa.MAX_GPR:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"register pair R{index}:R{index + 1} is out of range",
                          lane)
@@ -817,7 +853,7 @@ class _Sim:
 
     def _write_pair(self, warp: _Warp, lane: int, index: int, value: int,
                     uniform: bool = False) -> None:
-        if index & 1 or index + 1 > 31:
+        if index & 1 or index + 1 >= isa.MAX_GPR:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"invalid register pair base R{index}", lane)
         value &= MASK64
@@ -1636,6 +1672,202 @@ class _Sim:
         # address/width/selector; only ordering metadata differs.
         mapped_op = {16: 0, 17: 1, 18: 11, 19: 10, 20: 12}[op]
         self._exec_mem(warp, inst.replace(op=mapped_op), mask)
+
+    # -- v2-L 128-bit reference slice -------------------------------------
+    def _check_long_reserved(self, inst: isa.LongInstruction) -> None:
+        """Reject the v2-L fields reserved by the reference slice (§7.4)."""
+        if inst.round or inst.cacheop or inst.aux or inst.absneg:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L field is non-zero (round/cacheop/aux/"
+                         "absneg)")
+        for name, index in (("rd", inst.rd), ("ra", inst.ra),
+                            ("rb", inst.rb), ("rc", inst.rc)):
+            if index >= isa.MAX_GPR:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"v2-L {name} field R{index} is outside R0..R63")
+        if inst.vcls not in (isa.V2L_CLASS_ALU, isa.V2L_CLASS_MEM,
+                             isa.V2L_CLASS_VECTOR):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"v2-L class {inst.vcls} is not implemented")
+
+    def _read_vreg(self, warp: _Warp, lane: int, index: int) -> int:
+        """Read the 128-bit vector view ``V(index/4)`` as a little-endian int."""
+        if index & 3 or index > isa.MAX_GPR - 4:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"vector base R{index} is not an aligned 4-register "
+                         f"group (V0..V15)", lane)
+        value = 0
+        for i in range(4):
+            value |= self._read_reg(warp, lane, index + i, False) << (32 * i)
+        return value
+
+    def _write_vreg(self, warp: _Warp, lane: int, index: int,
+                    value: int) -> None:
+        if index & 3 or index > isa.MAX_GPR - 4:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"vector base R{index} is not an aligned 4-register "
+                         f"group (V0..V15)", lane)
+        value &= (1 << 128) - 1
+        for i in range(4):
+            self._write_reg(warp, lane, index + i,
+                            (value >> (32 * i)) & MASK32)
+
+    @staticmethod
+    def _vec_add(a: int, b: int, subtract: bool = False) -> int:
+        out = 0
+        for i in range(4):
+            lane_a = (a >> (32 * i)) & MASK32
+            lane_b = (b >> (32 * i)) & MASK32
+            lane_r = ((lane_a - lane_b) if subtract else (lane_a + lane_b))
+            out |= (lane_r & MASK32) << (32 * i)
+        return out
+
+    def _exec_long(self, warp: _Warp, inst: isa.LongInstruction,
+                   mask: int) -> None:
+        """Execute one v2-L 128-bit reference-slice instruction."""
+        if inst.vcls == isa.V2L_CLASS_ALU:
+            self._exec_long_alu(warp, inst, mask)
+            return
+        if inst.vcls == isa.V2L_CLASS_VECTOR:
+            self._exec_long_vector(warp, inst, mask)
+            return
+        if inst.vcls == isa.V2L_CLASS_MEM:
+            self._exec_long_mem(warp, inst, mask)
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"v2-L class {inst.vcls} is not implemented")
+
+    def _exec_long_alu(self, warp: _Warp, inst: isa.LongInstruction,
+                       mask: int) -> None:
+        if inst.scope or inst.flags:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L ALU scope/flags field is non-zero")
+        if inst.typ != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"v2-L ALU type {inst.typ} is not implemented; "
+                         f"the reference slice defines .S32 (0)")
+        op = inst.vop
+        if op in (0, 1, 2):
+            if inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved v2-L ALU rc field is non-zero")
+            for lane in _lanes(mask):
+                a = self._read_reg(warp, lane, inst.ra, False)
+                b = self._read_reg(warp, lane, inst.rb, False)
+                if op == 0:
+                    value = (a + b) & MASK32
+                elif op == 1:
+                    value = (a - b) & MASK32
+                else:
+                    value = (a * b) & MASK32
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        if op == 3:  # MOV.S32 Rd, imm32
+            if inst.ra or inst.rb or inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved v2-L MOV field is non-zero")
+            value = inst.imm32 & MASK32
+            for lane in _lanes(mask):
+                self._write_reg(warp, lane, inst.rd, value)
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"v2-L ALU opcode {op} is not defined")
+
+    def _exec_long_vector(self, warp: _Warp, inst: isa.LongInstruction,
+                          mask: int) -> None:
+        if inst.scope or inst.flags:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L vector scope/flags field is non-zero")
+        if inst.rc:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved v2-L vector rc field is non-zero")
+        op = inst.vop
+        if op == 0:  # VMOV.128
+            if inst.typ != isa.TYP_128:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"VMOV.128 needs type .128 (7), got {inst.typ}")
+            for lane in _lanes(mask):
+                self._write_vreg(warp, lane, inst.rd,
+                                 self._read_vreg(warp, lane, inst.ra))
+            return
+        if op in (1, 2):  # VADD/VSUB.S32x4
+            if inst.typ != 0:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"VADD/VSUB.S32x4 needs type .S32x4 (0), "
+                             f"got {inst.typ}")
+            for lane in _lanes(mask):
+                a = self._read_vreg(warp, lane, inst.ra)
+                b = self._read_vreg(warp, lane, inst.rb)
+                self._write_vreg(warp, lane, inst.rd,
+                                 self._vec_add(a, b, subtract=(op == 2)))
+            return
+        if op in (3, 4, 5):  # VAND/VOR/VXOR.128
+            if inst.typ != isa.TYP_128:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"VAND/VOR/VXOR.128 needs type .128 (7), "
+                             f"got {inst.typ}")
+            for lane in _lanes(mask):
+                a = self._read_vreg(warp, lane, inst.ra)
+                b = self._read_vreg(warp, lane, inst.rb)
+                if op == 3:
+                    value = a & b
+                elif op == 4:
+                    value = a | b
+                else:
+                    value = a ^ b
+                self._write_vreg(warp, lane, inst.rd, value)
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"v2-L vector opcode {op} is not defined")
+
+    def _exec_long_mem(self, warp: _Warp, inst: isa.LongInstruction,
+                       mask: int) -> None:
+        if inst.typ != isa.TYP_128:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"v2-L memory type {inst.typ} is not implemented; "
+                         f"the reference slice defines .128 (7)")
+        scope = inst.scope
+        order = inst.flags
+        if scope > isa.SCOPE_SYS:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"v2-L memory scope {scope} is not CTA/GPU/SYS")
+        op = inst.vop
+        if op == 0:  # VLD.128
+            if order not in (isa.ORDER_RELAXED, isa.ORDER_ACQ):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "VLD.128 order must be RELAXED or ACQ")
+            if inst.rb or inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved VLD.128 rb/rc field is non-zero")
+            for lane in _lanes(mask):
+                addr = self._long_address(warp, lane, inst)
+                self._check_bounds(addr, 16, len(self.memory),
+                                   "v2-L 128-bit load", lane)
+                raw = int.from_bytes(bytes(self.memory[addr:addr + 16]),
+                                     "little")
+                self._write_vreg(warp, lane, inst.rd, raw)
+            return
+        if op == 1:  # VST.128
+            if order not in (isa.ORDER_RELAXED, isa.ORDER_REL):
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "VST.128 order must be RELAXED or REL")
+            if inst.rd or inst.rc:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved VST.128 rd/rc field is non-zero")
+            for lane in _lanes(mask):
+                addr = self._long_address(warp, lane, inst)
+                self._check_bounds(addr, 16, len(self.memory),
+                                   "v2-L 128-bit store", lane)
+                value = self._read_vreg(warp, lane, inst.rb)
+                self.memory[addr:addr + 16] = value.to_bytes(16, "little")
+            return
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"v2-L MEM opcode {op} is not defined")
+
+    def _long_address(self, warp: _Warp, lane: int,
+                      inst: isa.LongInstruction) -> int:
+        base = self._read_pair(warp, lane, inst.ra, False)
+        return (base + isa.sign_extend(inst.imm32, 32)) & MASK64
 
     # -- v2 64-bit compatibility class ------------------------------------
     def _exec_sys(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
