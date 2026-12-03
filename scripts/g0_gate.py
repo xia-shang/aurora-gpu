@@ -263,8 +263,10 @@ def collect_revision() -> dict:
     for line in (git("submodule", "status", "--recursive") or "").splitlines():
         parts = line.split()
         if len(parts) >= 2:
-            submodules.append({"state": parts[0][:1], "sha": parts[0].lstrip("+-U"),
-                               "path": parts[1], "checked_out": parts[0][0] != "-"})
+            prefix = line[0] if line[:1] in " +-U" else "?"
+            submodules.append({"state": "ok" if prefix == " " else prefix,
+                               "sha": parts[0].lstrip("+-U"),
+                               "path": parts[1], "checked_out": prefix != "-"})
     describe = git("describe", "--always", "--dirty")
     return {
         "sha": sha,
@@ -325,7 +327,7 @@ def collect_config() -> dict:
             m = re.search(rf"\b{name}\s*=\s*([A-Za-z0-9_.]+)", text)
             if m:
                 value = m.group(1)
-                out[name] = value if value in ("true", "false") else (
+                out[name] = (value == "true") if value in ("true", "false") else (
                     int(value) if value.isdigit() else value)
         return out
 
@@ -400,8 +402,11 @@ def run_step(step: Step, ctx: dict) -> dict:
         log.write(f"# cwd: {ROOT}\n# timeout_s: {step.timeout}\n")
         log.write(f"# started: {entry['started_utc']}\n\n")
         log.flush()
+        prefix = ""
+        if step.kind == "build":
+            prefix = ('ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true\n')
         proc = subprocess.Popen(
-            ["bash", "-c", "set -o pipefail\n" + step.cmd],
+            ["bash", "-c", "set -o pipefail\n" + prefix + step.cmd],
             cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
             start_new_session=True, text=True,
         )
@@ -514,6 +519,7 @@ def build_steps(riscv_available: bool) -> list[Step]:
              'ctest --test-dir "$BUILD/vulkan" --output-on-failure',
              requires=("vulkan",), tools=("ctest",), timeout=1800,
              parse=(("total", r"out of (\d+)\n", int),
+                    ("percent_passed", r"(\d+)% tests passed", int),
                     ("failed", r"(\d+) tests failed out of", int),
                     ("secs", r"Total Test time \(real\) = ([\d.]+)", float))),
         Step("libaurora-unit", "libaurora mock unit tests",

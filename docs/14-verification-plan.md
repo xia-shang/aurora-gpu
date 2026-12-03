@@ -258,6 +258,13 @@ change. Re-running them on the G0 manifest is G0.2 work.
 This table is the seed of the G0 manifest; G0.1 expands it with the exact
 commands and artifact hashes, and G0.2 re-runs every gate on it.
 
+**Executable form.** [`scripts/run_g0_gate.sh`](../scripts/run_g0_gate.sh)
+re-runs this matrix and writes a machine-readable manifest with per-step
+PASS/FAIL/SKIP, durations, counts, artifact hashes and a top-level verdict;
+see [`15-g0-baseline.md`](15-g0-baseline.md). A no-rebuild run is **partial**
+by construction (stale artifacts, gem5 not built); a complete G0.2 run needs
+`--build --strict` on the frozen revision.
+
 ### 5.1 Partially verified today
 
 | Area | Evidence | Level | Honest limits |

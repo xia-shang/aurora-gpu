@@ -59,6 +59,13 @@ explicit deferrals for every phase.
 | **G7** Front-end, contexts, preemption, firmware | partial | RISC-V GSP firmware, multi-ring CP, per-process contexts/ASID/VMID, doorbells, boundary-first preemption, save/restore, per-context reset, power/clock gating | Multi-context isolation; bounded preemption latency; save/restore correct; reset recovers a hang; gem5 full-system context test | V1/V2 + V3 L1 |
 | **G8** Validation, performance, conformance, release | not started | UVM/random/formal, random ISA differential RTL-vs-emulator, coverage, PMU/perf tooling, tracked dEQP-VK CTS subset, stress/soak, release criteria; **consumes [`14-verification-plan.md`](14-verification-plan.md)** | V0–V5 green for the release config; every earlier gate re-runs from clean; CTS expected-failure list; release evidence bundle | V0–V5 + release gate |
 
+G0 now has a runnable evidence harness: `scripts/run_g0_gate.sh` writes a
+manifest with revision, tool versions, artifact hashes and per-step results.
+The current no-rebuild run is **partial** (the MCU row fails on a stale
+prebuilt simulator and gem5 L0 is not built); see
+[`15-g0-baseline.md`](15-g0-baseline.md). G0 stays partial until the strict
+frozen-SHA rebuild run is green.
+
 Ordering: G1 freezes the ISA before RTL/compiler ABI work; G2 may start on
 AISA v1 and finish on v2; G3 may overlap G2; G5 and G6 need G2+G3+G4; G7 needs
 G3+G4; G8 closes the program. The critical path is

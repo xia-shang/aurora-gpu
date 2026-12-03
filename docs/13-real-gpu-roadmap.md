@@ -515,6 +515,17 @@ phase's scope is complete.
 measurement manifest and counter sweep are open. **Verification:** V0/V1
 bring-up evidence + gem5 L0. **Depends on:** none. **Unblocks:** G1.
 
+**G0.2 evidence (this revision).** The gate matrix is now executable as
+`scripts/run_g0_gate.sh`, which records revision, tool versions, artifact
+hashes and per-step PASS/FAIL/SKIP in `build/g0/<timestamp>/manifest.json`.
+A no-rebuild run on the `f62ed28` baseline is recorded in
+[15-g0-baseline.md](15-g0-baseline.md#6-current-status-2026-12-03-f62ed28):
+10 rows pass, the MCU row fails because the reused simulator predates the MCU
+dispatch/IRQ commits, and gem5 L0 is skipped because `gem5.opt` is not built.
+The full G0.2 gate matrix therefore stays **open** until a `--build --strict`
+run on a clean frozen revision is green; the manifest is not yet a
+frozen-SHA evidence table.
+
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G0.1 | Freeze the baseline: commit/tag, pinned toolchain and submodule SHAs, RTL/sim configuration (CUs, warps, MMA off, MMU on the SoC), gate commands. | Baseline manifest in [verification plan §5](14-verification-plan.md) and [roadmap §1](07-roadmap.md). | A reader reproduces the table without guessing a config. |
