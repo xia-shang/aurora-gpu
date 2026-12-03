@@ -7,6 +7,13 @@ future backend option; the active host direction is SoC/UMA. The implemented C
 API differs from the target sketch below — use `docs/driver-impl.md` for the
 current functions.
 
+**Production note.** The current driver is a **bring-up** user-space library
+with no kernel interface, so there are no real per-process contexts, isolation
+or preemption. Those are G7 requirements in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
+their full-system evidence is V1/V2 in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
@@ -127,7 +134,7 @@ struct AuroraCmd {          /* 16 bytes, 16-byte aligned */
 | 5 | `FENCE` | 64-bit sequence (inline) | Implemented |
 | 6 | `WAIT` | 64-bit sequence (inline) | Implemented (single producer; timeout faults) |
 | 7 | `TIMESTAMP` | device address for a 64-bit ns value | Implemented |
-| 8 | `WRITE_REG` | `(offset << 32) | value` (debug scratch) | Implemented |
+| 8 | `WRITE_REG` | `(offset << 32) \| value` (debug scratch) | Implemented |
 
 ```c
 struct aurora_dispatch_desc {       /* 64 B */

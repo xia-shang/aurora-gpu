@@ -17,15 +17,20 @@ VS→raster→FS→ROP stages are also exercised directly in the Verilator RTL b
 non-ICD `tests/graphics/` demos. The host direction is an SoC-integrated GPU that
 shares general-purpose system memory with the CPU over the SoC interconnect
 (UMA), not a discrete PCIe card with VRAM; the RV32I SoC is the current vehicle,
-and PCIe/DRM are not near-term items. This tree is a **bring-up baseline**, not
-a production-GPU architecture: the production gap analysis, technique
-decisions and G0–G8 plan are in
-[`docs/13-real-gpu-roadmap.md`](docs/13-real-gpu-roadmap.md). New ISA or
+and PCIe/DRM are not near-term items. This tree is a **bring-up baseline with
+partial verification**, not a production GPU: the production gap analysis,
+technique decisions and normative G0–G8 execution plan are in
+[`docs/13-real-gpu-roadmap.md`](docs/13-real-gpu-roadmap.md); the layered
+verification plan (V0–V5, evidence rules, current-stage table) is in
+[`docs/14-verification-plan.md`](docs/14-verification-plan.md). **No G phase is
+complete in this revision**; G4–G7 have bring-up foundations only. New ISA or
 architecture changes (including SoC/UMA memory-map changes) must first pass
 the native-gem5 architecture gate ([roadmap §4](docs/07-roadmap.md), [gem5
 model](docs/10-gem5.md)); that gate remains mandatory in the production plan.
 The native gem5 model and its smoke/architecture-gate tests are implemented
-and passing in this tree; gem5 is a git submodule pinned under
+and recorded as passing at the pinned revision ([docs/10-gem5.md](docs/10-gem5.md)
+§10); re-run the gate on the G0 manifest before quoting it as a release
+result. gem5 is a git submodule pinned under
 `thirdparty/gem5/`, with the Aurora SimObject, config, firmware and gate as an
 EXTRAS overlay in [`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
 
@@ -90,7 +95,7 @@ SoC uses 4 MiB of on-chip SRAM).
 | `sw/vulkan/` | Vulkan 1.3 compute ICD, SPIR-V→AISA compiler, reference backend |
 | `sw/soc/` | Bare-metal RV32I firmware and AISA kernels for `AuroraSoC` |
 | `sw/gpu-fw/` | Bare-metal RV32I GPU firmware for the in-GPU PicoRV32 control processor (`link.ld`, `start.S`, `main.c`, `gpu_mcu.h`) |
-| `tests/` | 205 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/coalescer/perf models, triangle/cube demos, AI kernels |
+| `tests/` | 227 Python tests, AISA kernels, driver tests, ROP/rasterizer/MMU/coalescer/perf models, triangle/cube demos, AI kernels |
 | `tests/soc/` | Verilator CPU+GPU SoC testbench and runner |
 | `sim/main.cpp` | Verilator testbench: flat 256 MiB memory, host MMIO, dumps/PPM |
 | `scripts/` | `env.sh`, `sbt.sh`, `build_sim.sh`, `build_soc.sh`, `build_gpu_fw.sh` |
@@ -102,7 +107,7 @@ SoC uses 4 MiB of on-chip SRAM).
 source scripts/env.sh
 mkdir -p build
 
-# Python assembler/emulator/AI/MMU/coalescer/perf tests (205 tests)
+# Python assembler/emulator/AI/MMU/coalescer/perf tests (227 tests)
 PYTHONPATH=sw python3 -m unittest discover -s tests
 
 # Optional Bazel path for the host software (C driver, perf tool, Vulkan core).
@@ -158,7 +163,7 @@ sw/vulkan/scripts/fetch-vulkan.sh
 cmake -S sw/vulkan -B build/vulkan \
     -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim      # optional: enables the 3 RTL tests
 cmake --build build/vulkan -j8
-ctest --test-dir build/vulkan --output-on-failure   # 17 tests, 3 skip without aurora_sim
+ctest --test-dir build/vulkan --output-on-failure   # 19 tests, 3 skip without aurora_sim
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
     build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
@@ -183,28 +188,29 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 
 ![RV32I SoC triangle](docs/images/soc-triangle32.png)
 
-## Current status
+## Current status (bring-up baseline, partial verification)
 | Component | Status |
 |---|---|
-| AISA v1 spec, assembler, reference emulator | Implemented; 205 Python tests pass (3 skipped) |
+| AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); 227 Python tests pass (5 skipped) |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
 | L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
-| Graphics (VS + raster + FS + ROP) | Working end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly |
+| Graphics (VS + raster + FS + ROP) | Bring-up path works end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly. Production graphics (top-left rule, 2×2 quads, perspective-correct, clipping/culling, early-Z, MSAA, textures, RTL ICD path) is open — G6 |
 | MMU / TLB / page walker | Sv39 per-CU MMU integrated on the global LSU path (`useMmu`), 32-entry TLB + 8-entry walker cache, walker master on the existing top port; MMIO `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT`; SoC vecadd runs mapped pages and faults with ISA code 3. I-fetch translation and ASIDs are planned |
-| Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. 64/128-bit `LDG`/`STG`/`LDS`/`STS`/`LDC` are implemented as aligned 32-bit word transactions on the serialised lane path (cooperative-matrix staging width); same-word store ordering and line coalescing of wide accesses remain phase 2 |
+| Memory coalescing | Conservative 32-lane LSU coalescer (`AuroraConfig.coalesce`, runtime `COALESCE_CTL`): 4-byte-aligned lanes grouped by 64-byte line, one line-mode L1D read/write per group, per-lane fallback for atomics, shared/constant, unaligned, non-4-byte and same-word store groups; 32 contiguous lanes drop from 64 to 4 L1 data requests. `tests/run_coalesce_sim.py` checks coalesced-vs-serialised data byte-identically and reports the counters. 64/128-bit `LDG`/`STG`/`LDS`/`STS`/`LDC` are bring-up aligned 32-bit word transactions on the serialised lane path (cooperative-matrix staging width); sector masks, same-word store merge and multiple outstanding requests are G3 |
 | Atomics | 32-bit `ATOM`/`RED` (global, standalone Verilator memory model) and `ATOMS` (shared) with ADD/MIN/MAX/AND/OR/XOR/EXCH/CAS; old-value return, CAS success/failure, L1D/L2 bypass+invalidate; `tests/run_atomics_sim.py` and `tests/atomics/run_smem.py`; wider widths and SoC-scope atomicity are phase 2 |
 | Command processor / DrawEngine | Integrated in `AuroraTop`: ring DISPATCH (vecadd) and DRAW (VS→raster→FS→ROP) pass in the RV32I SoC; CP unit testbench checks launches, raster, ROP, fences/IRQs |
 | `libaurora` user-space driver | Implemented (mock + simulator backend); OS/ioctl backend not scheduled |
-| Vulkan 1.3 subset (compute + graphics) | Compute + headless graphics ICD, 17 CTest entries (3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), `VK_KHR_cooperative_matrix` lowered to AISA MMA for both INT8→INT32 and FP16→FP32 (executed by the reference backend), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP, no conformance |
-| AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 (combinational dot tree) and `.F16` (16-step FP32 accumulation chain) in RTL with the shared fragment ABI, plus the native gem5 interpreter; `gemm_mma.s`/`gemm_mma_f16.s` GEMM kernels, `tests/run_mma_f16_sim.py` RTL/emulator differential, gem5 `mma_f16` arch-gate vector; the default Verilator system config keeps the unit out (MMA-enabled full-top builds are opt-in; see docs/mma.md). Remaining tensor gaps: FP8/BF16/TF32/INT4, `ldmatrix`/swizzle, async copies, multi-warp `MMA.SYNC`, RTL `SimBackend` cooperative-matrix path |
+| Vulkan 1.3 subset (compute + graphics) | Bring-up compute + headless graphics ICD, 19 CTest entries (17 core + 2 Python-driven; 3 skip without aurora_sim); LLM extensions (FP16/INT8 storage+math, INT8 dot), `VK_KHR_cooperative_matrix` lowered to AISA MMA for both INT8→INT32 and FP16→FP32 (executed by the reference backend), timeline/sync2, `AURORA_VK_TRACE` + perf report, INT8/FP16 GEMV demo; Vulkan compute runs on the Verilator RTL model too, Vulkan graphics on the host rasterizer/ROP, no CTS and no conformance claim |
+| AI kernels + MMA | INT8/FP32 emulator kernels; `MMA.M16N8K16` INT8 (combinational dot tree) and `.F16` (16-step FP32 accumulation chain) in RTL with the shared fragment ABI, plus the native gem5 interpreter; `gemm_mma.s`/`gemm_mma_f16.s` GEMM kernels, `tests/run_mma_f16_sim.py` RTL/emulator differential, gem5 `mma_f16` arch-gate vector; the default Verilator system config keeps the unit out (MMA-enabled full-top builds are opt-in and exceed the current host budget; see docs/mma.md). This is the **G5 foundation**: FP8/BF16/TF32/INT4, `ldmatrix`/swizzle, async copies, multi-warp `MMA.SYNC` and the RTL `SimBackend` cooperative-matrix path remain open |
 | RV32I + GPU SoC (`AuroraSoC`) | Implemented: RV32I core, 4 MiB SRAM, AXI4-Lite/AXI4 bridges; vecadd, 32×32 VS→raster→FS→ROP triangle and Sv39 MMU vecadd pass in Verilator, MMIO-driven and command-ring-driven |
 | GPU firmware processor (`GpuMcu`) | RTL-verified: pinned PicoRV32 (ISC) submodule, Chisel BlackBox + 16 KiB SRAM/MMIO/aperture subsystem, host boot/mailbox/context window, RV32I firmware with a four-context scheduler that configures the CP ring, rings the doorbell, waits for fences and switches/preempts contexts. Verilator `--mcu-test` runs the full sequence (ready/heartbeat, mailbox ping+heartbeat, aperture read, CP ownership, TIMESTAMP+FENCE ring, head/status readback, mailbox and hardware preemption, context restore, second ring) and `tests/run_gpu_mcu_sim.py` asserts every stage; gem5 keeps a functional (non-RV32I) model of the same window. See [docs/11-gpu-mcu.md](docs/11-gpu-mcu.md) |
 | Host integration | RV32I SoC passes CPU→GPU vecadd, 32×32 triangle (legacy MMIO and CP ring) and Sv39 vecadd; target is a GPU on the SoC interconnect sharing general-purpose system memory (UMA); no discrete PCIe/VRAM plan |
-| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (8 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md) |
-| Real-GPU roadmap | Bring-up baseline vs production-grade gap analysis, technique decisions (ISA/µarch/memory/IOMMU/front-end/graphics/tensor/compiler/validation/Vulkan) and phased G0–G8 plan with exit gates — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
+| Architecture-change gate | Native gem5 model of RISC-V CPU + AuroraGPU SimObject on shared UMA memory; ISA/arch changes must pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (9 golden vectors, smoke test) before RTL — see [docs/10-gem5.md](docs/10-gem5.md). This is the functional L0 gate, not a timing model |
+| Real-GPU roadmap | Normative production plan: bring-up vs production-grade gap analysis, technique decisions D1–D14, G0–G8 execution plan with work packages/exit gates, and the G0–G8 status (no phase complete; G0 partial) — see [docs/13-real-gpu-roadmap.md](docs/13-real-gpu-roadmap.md) |
+| Verification plan | Layered V0–V5 strategy (unit → subsystem → SoC → calibrated gem5 → FPGA → CTS/LLM), evidence rules, current-stage table and milestones to total-system verification — see [docs/14-verification-plan.md](docs/14-verification-plan.md) |
 | Bazel host build path | Optional and additive (Bazel 7.4.1): `libaurora`, `aurora-prof`, Vulkan core libraries/tests, gem5 `manual` wrappers; sbt/Verilator/CMake/SCons unchanged — see [docs/bazel.md](docs/bazel.md) |
-| CI, module testbenches, coverage | Local checks only (per project direction); Python + CTest + RTL system/unit TBs; no coverage yet |
+| CI, coverage, formal | Local checks only (per project direction); Python + CTest + RTL system TBs and standalone benches for `SharedMem`/MMU/ROP/CP/`MMAUnit`; no random ISA differential, formal, coverage or CI yet |
 
 ## Documentation
 - [Vision and scope](docs/00-vision.md)
@@ -217,6 +223,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 - [Verification](docs/06-verification.md)
 - [Roadmap](docs/07-roadmap.md)
 - [Real-GPU architecture roadmap](docs/13-real-gpu-roadmap.md) — gap analysis, technique decisions, G0–G8 phases
+- [Layered verification plan (V0–V5)](docs/14-verification-plan.md) — evidence rules, current verification status, path to total-system verification
 - [Build and run](docs/08-build.md)
 - [Bazel build path](docs/bazel.md)
 - [LLVM shader compiler (planned, G2)](docs/12-llvm-compiler.md)

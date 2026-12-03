@@ -10,6 +10,13 @@ This document defines every metric, the register map, the commands, two example
 reports (one synthetic, one measured), and the honest limits of what the
 current RTL can observe.
 
+**Scope.** These are **bring-up functional counters**, not a PMU and not a
+calibrated performance model. They are valid evidence only with the workload,
+configuration and measurement method attached. The PMU requirements,
+counter-validation method and V3 calibration gate are in
+[`14-verification-plan.md`](14-verification-plan.md) §3.4 and §V3; no
+performance claim may use this document alone.
+
 ---
 
 ## 1. What is measured, and where

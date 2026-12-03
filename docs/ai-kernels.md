@@ -7,11 +7,15 @@ against, and how the same algorithms map onto the MMA unit and Vulkan compute.
 > **Status.** Everything here runs on the **reference emulator**
 > (`sw/aurora_asm/emu.py`), not on RTL or silicon. The kernels are valid AISA v1
 > (ALU/FP/MEM/CTRL/MISC only). The warp MMA path (`MMA.M16N8K16` INT8 and
-> `.F16`) is now implemented by the assembler, emulator and — for INT8 — the
-> RTL; see [`docs/mma.md`](mma.md) and `tests/test_mma_model.py`. TEX and the
-> other class-6 ops are still rejected. No hardware FLOPS or cycle-accurate
-> numbers are claimed — the benchmark below reports emulator instruction
-> counts only.
+> `.F16`) is implemented by the assembler, emulator, gem5 interpreter and an
+> RTL `MMAUnit`; the RTL system-level GEMM build is opt-in and gated out of the
+> default Verilator config. See [`docs/mma.md`](mma.md) and
+> `tests/test_mma_model.py`. This is a **bring-up** tensor path, not the G5
+> production set (BF16/FP8/TF32/INT4, `ldmatrix`, async copies, multi-warp
+> `MMA.SYNC` are open); TEX and the other class-6 ops are still rejected. No
+> hardware FLOPS or cycle-accurate numbers are claimed — the benchmark below
+> reports emulator instruction counts only. The G5 verification gates are in
+> [`14-verification-plan.md`](14-verification-plan.md).
 
 | Artifact | Purpose |
 |---|---|

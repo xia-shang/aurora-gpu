@@ -21,7 +21,7 @@ Verification status (this branch):
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
 | Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 286/286 requests pass |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 205 tests, 3 skipped, OK |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 227 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 72,638 SoC cycles |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS (unchanged behaviour through the bypass) |

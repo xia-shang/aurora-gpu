@@ -1,7 +1,11 @@
 # Aurora GPU — Architecture
 
 > **Implementation status.** This document describes the target architecture;
-> the rest of this note is the implemented-vs-target split.
+> the rest of this note is the implemented-vs-target split. The tree is a
+> **bring-up baseline with partial verification**: the implemented list below
+> runs at fixed configurations, not as a production GPU. The normative plan is
+> [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) (G0–G8) and the evidence
+> layers are [`14-verification-plan.md`](14-verification-plan.md) (V0–V5).
 >
 > **Implemented in the current RTL (`AuroraTop`):** the SIMT cores with
 > L1I/L1D and shared memory, the conservative lane coalescer inline in the SIMT
@@ -22,7 +26,9 @@
 > Vulkan graphics on the RTL, I-fetch translation and ASIDs, LLM tensor
 > formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async copies,
 > and full primitive assembly beyond the rasterizer's per-triangle setup.
-> INT8/FP16 MMA and 64/128-bit global/shared accesses are implemented.
+> INT8/FP16 MMA and 64/128-bit global/shared accesses are implemented in the
+> bring-up configuration (MMA is gated out of the default Verilator top; wide
+> accesses are serialised 32-bit transactions).
 > A discrete PCIe/VRAM host is **not** in the plan: the GPU
 > is SoC-integrated and shares system memory with the CPU. The RTL rasterizer
 > is intentionally simple: no top-left fill rule, no back-face culling, no
@@ -48,7 +54,9 @@
 > file, MSHR/sectored caches, a sliced L2 + memory controller, I/O-coherent
 > L2, contexts/preemption and real texture/MSAA blocks. Those technique
 > decisions and the phased G0–G8 plan are in
-> [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3–§4.
+> [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3–§4; the verification
+> layers and current status are in
+> [`14-verification-plan.md`](14-verification-plan.md).
 
 ## 1. System overview
 
@@ -279,8 +287,11 @@ at command boundaries. Its memory master is an input to the primary
 `MemArbiter`, so a 256 MiB aperture at `0x8000_0000` reaches the same UMA
 memory as the CUs/CP. The host window, firmware ABI, boot flow, gem5 model and
 bring-up limitations are in [docs/11-gpu-mcu.md](11-gpu-mcu.md). Status is
-bring-up (WIP): the RTL/firmware/gem5 source is committed, builds and
-simulation are pending.
+**implemented and RTL-verified for the bring-up scope**: the RV32I firmware
+boots, the mailbox/aperture/CP path runs, and four contexts switch at command
+boundaries (`--mcu-test`, 26 stages). Production gaps (multi-ring hardware,
+IOMMU on the aperture, mid-command preemption, MCU I-cache/MPU/ECC, power/clock
+gating) are G7 work.
 
 ## 7. Configuration
 
@@ -320,4 +331,8 @@ the SoC build additionally sets `useMmu=true`. The synthesizable default keeps
 - **Driver level:** `libaurora` mock + simulator tests; Vulkan ICD tests run
   against both the reference backend and the RTL compute backend.
 
-See `docs/06-verification.md`.
+This is **partial verification** at the V0/V1/V2 bring-up level; there is no
+random ISA differential, formal, coverage, calibrated timing (V3), FPGA (V4) or
+CTS (V5). See [`docs/06-verification.md`](06-verification.md) for the commands
+and [`docs/14-verification-plan.md`](14-verification-plan.md) for the levels,
+evidence rules and current-stage table.

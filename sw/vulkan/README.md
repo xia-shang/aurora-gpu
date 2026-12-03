@@ -342,7 +342,7 @@ MMA instructions (the N=8 tile width), so the whole 16×16×16 product is 2
 MMA instructions instead of ~384 scalar MAC/load instructions.  The INT8 form
 is the same tensor path the RTL MMAUnit implements; the FP16 form executes on
 the RefBackend's `MMA.M16N8K16.F16` model and is explicitly *functional
-emulation* (see the extension matrix).  See [§MMA lowering](#mma-lowering).
+emulation* (see the extension matrix).  See [§MMA lowering](#mma-lowering-vk_khr_cooperative_matrix).
 
 The demos do not link the ICD: they use the normal loader entry points, and
 the loader discovers the ICD through the manifest.
@@ -473,7 +473,7 @@ values live in the low 16 bits of a
 the observable semantics match the declared SPIR-V integer width.  INT8 dot
 products are emulated with shifts/`IMAD` (see the extension matrix); there is
 no separate tensor-core ISA for `OpSDot`, but cooperative matrix mul-add does
-lower to the class-6 `MMA.M16N8K16` path (see [MMA lowering](#mma-lowering)).
+lower to the class-6 `MMA.M16N8K16` path (see [MMA lowering](#mma-lowering-vk_khr_cooperative_matrix)).
 
 ### LLM extensions and feature matrix
 

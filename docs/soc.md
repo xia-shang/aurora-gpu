@@ -10,6 +10,13 @@ completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd, and
 → framebuffer path. The fragment shader writes its shaded color to fragment
 record word 6 and the ROP copies/blends it into the framebuffer.
 
+**Scope.** This is the **bring-up SoC** (fixed workloads, on-chip SRAM), not
+the target UMA/DRAM platform. General-purpose system memory, an IOMMU,
+hardware contexts and multi-process isolation are G4/G7 work in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
+the full-system (V2) evidence required for them is in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 The command processor is integrated into `AuroraTop`, so the same workloads
 can also be submitted through an in-SRAM command ring:
 `tests/soc/run_soc.sh --ring` submits a DISPATCH + TIMESTAMP + FENCE ring for

@@ -8,6 +8,12 @@ The library, mock backend, simulator backend, CLI and tests live under
 active host direction is an SoC-integrated GPU with unified system memory.
 This document describes what exists today and how it maps forward.
 
+This is a **bring-up user-space driver**: it has no kernel interface, so no
+per-process contexts, VM isolation or preemption. Those are G7 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
+V1/V2 full-system evidence is in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 ## 1. What is implemented
 
 | Piece | Path | Purpose |

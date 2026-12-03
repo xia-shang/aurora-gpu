@@ -9,6 +9,15 @@ overlay models the same host window functionally (it does not execute RV32I);
 the RTL firmware is the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
 
+**Scope.** This is the **G7 foundation**: four software-multiplexed contexts
+and command-boundary preemption on a single CP ring. Production front-end work
+(multiple hardware rings, per-process page tables + IOMMU on the aperture,
+mid-command preemption, interrupt-driven firmware, MCU I-cache/MPU/ECC,
+power/clock gating) is defined in
+[`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
+its full-system evidence is V1/V2 in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
 "GPU MCU") that runs GPU firmware, owns the GPU context and scheduler state,
 and drives/observes the command processor (CP) ring. This is the same role

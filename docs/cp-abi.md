@@ -5,6 +5,13 @@ Verilator**. This document is normative for `CommandProcessor`, `DrawEngine`,
 the command ring and the descriptors. `AuroraTop` instantiates the CP and the
 RV32I firmware drives it through BAR0; see §9 for the MMIO map and wiring.
 
+This is the **bring-up single-ring CP**. Multiple hardware rings, per-process
+contexts and mid-command preemption are G7 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
+the firmware/MCU verification path is in
+[`11-gpu-mcu.md`](11-gpu-mcu.md) and
+[`14-verification-plan.md`](14-verification-plan.md).
+
 Files:
 
 - `hw/src/main/scala/aurora/CommandProcessor.scala` — ring, command decode,
@@ -191,7 +198,7 @@ Ring rules:
 | 5 | `FENCE` | 0 | Inline 64-bit sequence; set `fenceAck = max(ack, seq)` |
 | 6 | `WAIT` | 0 | Inline 64-bit sequence; stall until `fenceAck >= seq` |
 | 7 | `TIMESTAMP` | 0 | 64-bit device address; store `clockCount` there |
-| 8 | `WRITE_REG` | 0 | `(offset << 32) | value`; write `scratch[offset]` if `offset < 8` |
+| 8 | `WRITE_REG` | 0 | `(offset << 32) \| value`; write `scratch[offset]` if `offset < 8` |
 | other | — | — | Fault `0x40` |
 
 `flags` bit 0 (`fence-after`) makes any command retire by setting

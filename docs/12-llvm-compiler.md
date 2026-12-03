@@ -6,6 +6,11 @@ hand-written SPIR-V→AISA compiler in
 `sw/vulkan/src/compiler/spirv2aisa.cpp` remains the reference and fallback until
 the LLVM path passes the same tests.
 
+This is **not started**: no LLVM dependency, backend or build path exists in
+the tree. The exit gate and evidence (compiler differential, V5 CTest) are in
+[`14-verification-plan.md`](14-verification-plan.md) and
+[roadmap §4](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan).
+
 ## Goal
 
 Use LLVM as the shader compilation infrastructure for Vulkan:

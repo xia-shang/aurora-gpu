@@ -6,6 +6,14 @@ model. Most of the target now exists: Sv39 translation, the coalescer and
 Memory-model changes are architecture changes, so they must pass the gem5 gate
 before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
+**Verification status:** this is a description of the bring-up model, not a
+proof of it. There is no litmus suite, `MEMBAR` is a no-op, atomics are 32-bit
+and the SoC bridge's RMW is best-effort. The production memory model
+(scoped acquire/release, all-width atomics, I/O-coherent L2, MMU/IOMMU) is G4
+in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
+the litmus and full-system evidence required for it is in
+[`14-verification-plan.md`](14-verification-plan.md) §3.2 and §5.
+
 > **Production note.** This is the **bring-up v1** memory model. It is not the
 > final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a
 > shared GPU MMU + RISC-V IOMMU are G4 requirements in
@@ -29,7 +37,7 @@ before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 | MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` module in `Memory.scala`; **not instantiated in `AuroraTop`**, which bypasses it and goes straight to the two 512-bit memory ports | Sliced/banked L2, ECC, write-through, device-scope coherence |
+| L2 | `L2` module in `Memory.scala`; **not instantiated in `AuroraTop`**, which bypasses it and goes straight to the two 512-bit memory ports | G4: sliced write-back L2 + memory controller, ECC, device-scope coherence |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
@@ -71,8 +79,9 @@ v1 is a **single-GPU, single-device** coherence domain. There is no host cache
 coherence: the driver uses uncached/write-combined mappings plus explicit
 fences/cache maintenance.
 
-The target v1 keeps **write-through L1 and L2** (no dirty lines, no writeback
-traffic to reason about); a write-back L2 is a later optimization. Ordering
+The bring-up target keeps **write-through L1** and an initially write-through
+L2 (no dirty lines to reason about); G4 moves the L2 to write-back with ECC
+once the coherence protocol is verified. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
 device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and

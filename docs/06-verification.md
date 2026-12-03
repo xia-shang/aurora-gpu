@@ -1,28 +1,32 @@
 # Aurora GPU — Verification
-Status: the Python suite is green (205 tests, 3 skipped); the Verilator harness runs
+Status: **partial verification of the bring-up baseline.** The Python suite is
+green (227 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite passes 17/17 CTest cases through the system loader (3 skip
+the Vulkan suite has 19 CTest entries (17 core + 2 Python-driven; 3 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
 Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
-`SharedMem` atomics, MMU, ROP and the CP; ALU/FPU/cache benches, coverage and CI
-are still absent.
+`SharedMem` atomics, MMU, ROP, the CP and the standalone `MMAUnit`;
+ALU/FPU/LSU/L1/L2/scheduler benches, random ISA differential, formal,
+coverage and CI are still absent.
 
 This is the **bring-up baseline** verification status. The production
-verification plan (calibrated gem5 timing/cycle model, random ISA differential
-RTL-vs-emulator, UVM/formal for caches/coherence/MMU/IOMMU/preemption, PMU
-counters and a tracked Vulkan CTS subset) is in
-[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D13 and §5.
+verification plan is layered (`V0`–`V5`: calibrated gem5 timing/cycle model,
+random ISA differential RTL-vs-emulator, UVM/formal for
+caches/coherence/MMU/IOMMU/preemption, PMU counters and a tracked Vulkan CTS
+subset) in [`14-verification-plan.md`](14-verification-plan.md); the technique
+decision is [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D13 and the
+phase gates are §4. **No layer beyond the table in §9 is claimed.**
 
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 205, all passing (3 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 227, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters | Wider ISA differential |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 17/17 CTest (compiler, ICD lifetime, loader, graphics, cube, LLM, trace, vecadd/saxpy on RefBackend and RTL) | CTS subset |
+| Vulkan tests | 19 CTest entries (17 core + 2 Python-driven; 3 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -35,7 +39,8 @@ counters and a tracked Vulkan CTS subset) is in
    `thirdparty/aurora-gem5/tests/run_arch_gate.sh`, and only then the RTL/SoC
    tests. A change without gate evidence is not accepted. See
    `docs/07-roadmap.md` §4 and `docs/10-gem5.md` (owned by the gem5
-   workstream); no passing gate result is claimed here.
+   workstream); the recorded L0 result is in `docs/10-gem5.md` §10 and must be
+   re-run on the G0 manifest/release revision, not inferred from this file.
 3. **ISA differential** (target): assemble each instruction, run emulator and
    RTL on the same flat image, compare registers, memory, and fault codes.
    Random streams come from `isa.py` with constrained operands.
@@ -53,7 +58,7 @@ counters and a tracked Vulkan CTS subset) is in
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 205 tests (3 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 227 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -171,12 +176,14 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 202 grid cycles, 199 SM-active, 16 issued; 64.8% long-scoreboard, 19.1% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
-| perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 205-test Python suite green |
-| Vulkan suite | `ctest --test-dir build/vulkan` | 17/17 pass through `libvulkan.so.1` (3 skip without `aurora_sim`); `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
+| perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 227-test Python suite green |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 19 entries (17 core + 2 Python-driven); 3 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,
-not performance claims.
+not performance claims, and they are not total-system verification; the
+current-stage table and its limits are in
+[`14-verification-plan.md` §5](14-verification-plan.md#5-current-stage-what-is-verified-today).
 
 ## 10. ROP depth/blend bring-up (Verilator)
 

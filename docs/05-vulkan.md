@@ -1,5 +1,5 @@
 # Aurora GPU — Vulkan 1.3 Subset
-Status: **a working Vulkan 1.3 compute + headless graphics subset exists** in
+Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
@@ -25,6 +25,16 @@ queries report false. `AURORA_VK_TRACE` writes an API/GPU Chrome trace with a
 for the exact extension matrix and emulation limits. Unsupported work fails at
 creation time; silent fallbacks are bugs.
 
+**Production note.** This is a **bring-up subset with no CTS run**. The
+production target is the Vulkan 1.3 core subset plus only the standard
+extensions selected in
+[D14](13-real-gpu-roadmap.md#d14--software-vulkan-13-core-subset--standard-extensions-cts-subset);
+an extension is advertised only when the RTL path executes it. Cooperative
+matrix, graphics v2 and LLM are G5/G6 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
+the CTS, validation-layer and end-to-end evidence required for them is V5 in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 `AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
 (`build/obj_dir/aurora_sim`) through the same ICD instead of the host
 `RefBackend`; Vulkan graphics remains on the host reference rasterizer/ROP.
@@ -40,7 +50,7 @@ mapping, RTL instruction limits and measured cycle counts are in
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
-| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, software rasterizer + RefBackend shaders | Blending, MSAA, quads/lines |
+| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, host reference rasterizer + RefBackend shaders | RTL graphics path (G6), blending, MSAA, quads/lines |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | SPIR-V | Structured compute subset with OpPhi, loops, barriers and cooperative matrix; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
 | CTS | Not started | No conformance claim |

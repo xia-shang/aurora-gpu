@@ -8,6 +8,14 @@ lane, uniform registers, and explicit SIMT operations.
 This document is normative for the assembler (`sw/aurora_asm`), the reference
 simulator (`sw/aurora_sim`), and the RTL (`hw/src/main/scala/aurora/core`).
 
+**Scope.** AISA v1 is the **bring-up ISA**: a 64-bit word, 32 GPRs/lane,
+5-bit register fields and warp-uniform control flow (`BSSY`/`BSYNC` are
+reserved, `MEMBAR` is a no-op). The production ISA, **AISA v2**, is G1 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g1--aisa-v2-memory-model-and-reference-semantics):
+128-bit word, 64+ registers, divergence/reconvergence, wider data types,
+64-bit flat addressing and a scoped memory model. It is **not implemented**
+and this document does not describe it.
+
 ## 1. Execution model
 
 | Concept | Definition |

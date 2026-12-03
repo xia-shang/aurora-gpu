@@ -19,6 +19,14 @@ items; §8 records them only as an explicitly optional long-term transport.
 > RISC-V IOMMU; the "no hardware coherence" row below is the v1 baseline, not
 > a permanent restriction.
 
+**Verification status:** the simulated SoC runs fixed bring-up workloads
+(vecadd, 32×32 triangle, CP ring, Sv39 MMU) against 4 MiB of on-chip SRAM. It is
+not a general-purpose UMA/DRAM system: there is no IOMMU isolation, context
+isolation or coherence test. The UMA/IOMMU exit gates are G4/G7 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
+and the evidence layers are V2 in
+[`14-verification-plan.md`](14-verification-plan.md).
+
 ## 1. Status
 
 | Layer | Current (simulated `AuroraSoC`) | Target (SoC/UMA) |
@@ -29,7 +37,7 @@ items; §8 records them only as an explicitly optional long-term transport.
 | Device memory / VRAM | None (no VRAM concept) | None: buffers, framebuffer and ring live in system memory |
 | DMA | GPU is a bus master; no separate DMA engine | GPU masters system memory; an SoC DMA engine is optional |
 | Interrupts | Level `irq` output + CP `IRQ_STATUS`/`IRQ_MASK` | SoC interrupt controller (PLIC/CLINT-class) |
-| Coherence | No hardware coherence; explicit fences | UMA policy to be defined (uncached/fenced first) |
+| Coherence | No hardware coherence; explicit fences | I/O-coherent L2 with a non-coherent L1 (G4); acquire/release + kernel-boundary maintenance |
 | Linux / DRM | None | Not near-term; userspace `libaurora`/Vulkan only |
 | Firmware | Bare-metal RV32I loads kernels and rings the CP | SoC boot firmware + memory-map/DT description |
 

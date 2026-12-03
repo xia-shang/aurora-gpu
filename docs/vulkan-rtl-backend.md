@@ -1,6 +1,7 @@
 # Vulkan on the Aurora RTL simulator (`SimBackend`)
 
-Status: **implemented and verified**.  The existing Vulkan ICD
+Status: **implemented and verified for the compute subset** (a bring-up
+fragment, not a production backend).  The existing Vulkan ICD
 (`sw/vulkan`) can execute the compute subset on the Verilator RTL model
 (`build/obj_dir/aurora_sim`) instead of the host `RefBackend`.  The `vecadd`
 and `saxpy` demos run end-to-end through the system Vulkan loader and verify
@@ -17,6 +18,11 @@ implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`, and the 128/64-bit
 `SimBackend` does not yet emit the cooperative-matrix staging sequence.  The
 reference backend remains the executor until that lowering lands (stretch
 item, docs/mma.md §11).
+
+The production backend gates (graphics/cooperative matrix on the RTL, CTS) are
+G5/G6 in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
+and V5 in [`14-verification-plan.md`](14-verification-plan.md). This document
+does not claim them.
 
 ```
 Vulkan app

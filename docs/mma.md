@@ -1,11 +1,17 @@
 # Aurora warp MMA (`MMA.M16N8K16`)
 
-Status: **implemented and tested end to end** for both K=16 forms — INT8 →
-INT32 and FP16 → FP32: assembler, disassembler, reference emulator, the
-native gem5 AISA interpreter, and a synthesizable RTL `MMAUnit` integrated
-into `SIMTCore`.  The FP16 RTL datapath is a 16-step binary32 accumulator
-chain (§6/§7), and the 128/64-bit shared-memory staging widths used by
-cooperative-matrix lowering are implemented in the LSU (§7.1).
+Status: **implemented and tested at the block/emulator level** for both K=16
+forms — INT8 → INT32 and FP16 → FP32: assembler, disassembler, reference
+emulator, the native gem5 AISA interpreter, and a synthesizable RTL `MMAUnit`
+integrated into `SIMTCore`. The FP16 RTL datapath is a 16-step binary32
+accumulator chain (§6/§7), and the 128/64-bit shared-memory staging widths
+used by cooperative-matrix lowering are implemented in the LSU (§7.1). This is
+the **G5 foundation, not the complete G5 tensor architecture**: BF16/FP8/TF32/
+INT4, `ldmatrix`/swizzle, async copies and multi-warp `MMA.SYNC` are open, and
+MMA is gated out of the default Verilator system config (the full-top MMA
+build exceeds the current host memory budget). See
+[`13-real-gpu-roadmap.md` G5](13-real-gpu-roadmap.md#g5--computetensor-and-llm)
+and [`14-verification-plan.md`](14-verification-plan.md).
 
 | Layer | INT8 `MMA.M16N8K16` | FP16 `MMA.M16N8K16.F16` |
 |---|---|---|
@@ -17,6 +23,12 @@ cooperative-matrix lowering are implemented in the LSU (§7.1).
 | Kernel test | `tests/programs/gemm_mma.s` | `.../tests/programs/gemm_mma_f16.s` |
 | RTL test | standalone Verilator bench + random vectors | directed + random vectors |
 | System test | — | `tests/run_mma_f16_sim.py` (RTL vs emulator) |
+
+The "system test" row means the runner is provided: in the default build the
+`smem_wide` case and four wide fault cases execute, while the FP16 GEMM
+system case requires the opt-in MMA-enabled full top, whose Verilator build
+currently exceeds the host memory budget. The executed FP16 RTL evidence today
+is the standalone `MMAUnit` bench; do not quote the GEMM system case as run.
 
 The opcodes are AISA class 6 (`CLS_MMA`), op 0 and op 1, as reserved in
 `docs/01-isa.md` §10.  The single source of truth for the layout is
