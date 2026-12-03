@@ -16,7 +16,7 @@ echo "[soc] elaborating AuroraSoC"
 
 echo "[soc] building Verilator model"
 mkdir -p "$ROOT/build"
-verilator --cc --exe --build -O1 -j 8 \
+verilator --cc --exe --build -O1 -j "${JOBS:-8}" \
   --top-module AuroraSoC \
   -Mdir "$ROOT/build/soc_obj" \
   -o aurora_soc_sim \
