@@ -610,14 +610,17 @@ matrix path is now real on both models:
 * The cooperative-matrix staging widths are implemented: `typ=6/7`
   64/128-bit global/shared/constant accesses (four or two registers per
   lane) are split into aligned 32-bit LSU transactions with the documented
-  alignment/window faults; wide accesses fall back to the serialised lane
-  path, so the coalescer is unchanged.
-* `tests/run_mma_f16_sim.py` provides the RTL/emulator differential for the
+  alignment/window faults, including the dedicated `LDS.64`/`STS.64`
+  opcodes; wide accesses fall back to the serialised lane path, so the
+  coalescer is unchanged.
+* `tests/run_mma_f16_sim.py` is the RTL/emulator differential for the
   cross-lane 128/64-bit shared-memory vector (default build) and the FP16
-  GEMM (`--mma`, opt-in MMA-enabled top).  The MMA-enabled full-top Verilator
-  build exceeded the current host memory budget (one g++ TU >15 GB), so the
-  system differential is provided but not executed in this step; the
-  executed FP16 RTL evidence is the standalone `MMAUnit` bench.
+  GEMM (`--mma`, opt-in MMA-enabled top).  The default-build `smem_wide`
+  case and four wide misalignment/window fault cases pass word-exactly
+  against the emulator; the MMA-enabled full-top Verilator build exceeds
+  the current host memory budget (one g++ TU >15 GB), so the GEMM system
+  case is provided but not executed.  The executed FP16 RTL evidence is the
+  standalone `MMAUnit` bench.
 
 Still open for G5: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` and
 shared-memory swizzle/banking, async copies + `mbarrier`, multi-warp

@@ -1323,8 +1323,22 @@ int main(int argc, char **argv) {
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;
   }
-  if (!(status & 0x2)) {
+  // A fault is sticky in STATUS (bit1 done, bit2 fault) and the per-CU
+  // record is folded into MMU_FAULT[31:24] (host reg 0x01f0) when the CU
+  // reports done.  Print it for both the faulted and the non-completed case
+  // so a failing differential names the ISA fault code, not just "status=6".
+  if (status & 0x4) {
+    const uint32_t f = host_read(0x01f0);
+    std::cerr << "*** kernel faulted (status=0x" << std::hex << status << ")\n";
+    std::cerr << "fault: code=" << ((f >> 24) & 0xffu)
+              << " mmu_detail=0x" << std::hex << ((f >> 8) & 0xffu)
+              << " mmu_valid=" << (f & 1u) << " mmu_write=" << ((f >> 16) & 1u)
+              << " fault_addr=0x" << host_read(0x01f8) << host_read(0x01f4)
+              << std::dec << "\n";
+  } else if (!(status & 0x2)) {
     std::cerr << "*** kernel did not complete (status=0x" << std::hex << status << ")\n";
+  }
+  if (!(status & 0x2) || (status & 0x4)) {
     std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)
               << " inst=0x" << host_read(0x6c) << host_read(0x68)
               << " active=0x" << host_read(0x70) << " flags=0x" << host_read(0x74)

@@ -505,8 +505,10 @@ Vulkan backend.
    out of the default Verilator system config (the MMA-enabled full top
    exceeds this host's Verilator build budget); the executed RTL evidence is
    the standalone bench plus `tests/test_mma_model.py`, and
-   `tests/run_mma_f16_sim.py` is the opt-in system differential.  `TEX` is
-   still rejected by the toolchain/RTL, so texture mapping is a plan.
+   `tests/run_mma_f16_sim.py` is the system differential (the default build
+   runs the 128/64-bit staging and wide fault cases; the FP16 GEMM needs the
+   opt-in MMA top).  `TEX` is still rejected by the toolchain/RTL, so texture
+   mapping is a plan.
 9. **Emulator instruction counts are not performance.** Workgroups run
    sequentially and there is no cache/latency model; `cycles` equals scheduler
    steps. The benchmark numbers must not be read as hardware throughput.

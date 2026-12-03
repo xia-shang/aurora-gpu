@@ -1,18 +1,32 @@
 #!/usr/bin/env python3
-"""RTL system test for FP16 MMA and the 128-bit shared-memory path.
+"""RTL system differential for the 128-bit shared-memory path (and, opt-in,
+FP16 MMA).
 
-Runs two AISA kernels on the Verilator RTL model and on the reference
-emulator from the same flat image, and requires the image-visible result
-region to match word for word:
+Runs AISA kernels on the Verilator RTL model and on the reference emulator
+from the same flat image, and requires the image-visible result region to
+match word for word:
 
-* ``thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s`` -- 16x16x16 FP16 GEMM with two
-  ``MMA.M16N8K16.F16`` instructions.  Staging uses ``LDG.128``/``STS.128``
-  for A and B, one ``LDS.128`` for the A fragment, one ``LDS.64`` per B
-  N-tile fragment and ``STG.128`` for the two FP32 result blocks.
 * ``tests/programs/smem_wide.s`` -- pure 128/64-bit shared-memory staging:
   per-lane ``STS.128``/``STS.64`` followed by cross-lane
   ``LDS.128``/``LDS.64`` reads (lane rotations) stored with
   ``STG.128``/``STG.64``.
+* the ``tests/programs/wide_*.s`` negative cases -- one misaligned 128-bit
+  global load, one misaligned 64-bit shared load, and one 128-bit
+  load/store register-window overflow.  Both the emulator and the RTL must
+  raise the same ISA fault code (2 = misaligned, 1 = illegal/window).
+* ``thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s`` (``--mma`` only)
+  -- 16x16x16 FP16 GEMM with two ``MMA.M16N8K16.F16`` instructions.  Staging
+  uses ``LDG.128``/``STS.128`` for A and B, one ``LDS.128`` for the A
+  fragment, one ``LDS.64`` per B N-tile fragment and ``STG.128`` for the two
+  FP32 result blocks.
+
+The read/write staging case runs on the default ``scripts/build_sim.sh``
+model.  The FP16 MMA case needs an AuroraTop built with
+``AuroraConfig.useMMA = true``; the default Verilator config keeps the MMA
+unit out to bound the C++ build (one g++ translation unit for the MMA tree
+exceeds this host's memory budget with the full top), so pass ``--mma`` only
+after an explicit opt-in MMA build.  Without ``--mma`` the GEMM case is
+reported as SKIP.
 
 The golden image comes from the reference emulator, so this is a true
 RTL/emulator differential; docs/mma.md section 8 has the build commands.
@@ -94,6 +108,48 @@ def assemble(src: str, out_hex: str, out_image: str) -> None:
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
 
 
+def run_fault_case(sim: str, src: str, name: str, max_cycles: str) -> None:
+    """Require the RTL and the emulator to raise the same ISA fault code."""
+    build = os.path.join(ROOT, "build")
+    os.makedirs(build, exist_ok=True)
+    img_path = os.path.join(build, f"{name}.img")
+    assemble(src, os.path.join(build, f"{name}.hex"), img_path)
+
+    program = assembler.assemble_file(src)
+    reference = emu.run(program, grid=(1, 1, 1), block=(32, 1, 1),
+                        memory=bytearray(0x80000))
+    if reference.ok:
+        raise SystemExit(f"FAIL emulator ({name}): expected a fault, got ok")
+    wanted = int(reference.fault.code)
+
+    cmd = [sim, "--image", img_path, "--grid", "1", "--block", "32",
+           "--max-cycles", max_cycles]
+    print("running:", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        sys.stdout.write(proc.stderr)
+        raise SystemExit(f"FAIL simulator exited {proc.returncode} ({name})")
+    m = re.search(r"cycles=(\d+) status=0x([0-9a-fA-F]+)", proc.stderr)
+    if not m:
+        sys.stdout.write(proc.stderr)
+        raise SystemExit(f"FAIL could not parse simulator status ({name})")
+    cycles, status = int(m.group(1)), int(m.group(2), 16)
+    if status & 0x4 == 0:
+        raise SystemExit(
+            f"FAIL expected a fault ({name}, status=0x{status:x})")
+    fm = re.search(r"fault: code=(\d+)", proc.stderr)
+    if not fm:
+        sys.stdout.write(proc.stderr)
+        raise SystemExit(f"FAIL simulator did not report the fault code ({name})")
+    got = int(fm.group(1))
+    if got != wanted:
+        raise SystemExit(
+            f"FAIL fault code mismatch ({name}): RTL {got} != "
+            f"emulator {wanted} ({reference.fault.name})")
+    print(f"PASS {name}: RTL fault code {got} ({reference.fault.name}) "
+          f"matches the emulator; RTL cycles={cycles}")
+
+
 def run_case(sim: str, src: str, name: str, check, max_cycles: str) -> int:
     build = os.path.join(ROOT, "build")
     os.makedirs(build, exist_ok=True)
@@ -150,13 +206,26 @@ def run_case(sim: str, src: str, name: str, check, max_cycles: str) -> int:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
+    ap.add_argument("--mma", action="store_true",
+                    help="also run the FP16 GEMM case; requires an AuroraTop "
+                         "built with useMMA=true (not the default sim build)")
     ap.add_argument("--max-cycles", default="200000")
     args = ap.parse_args()
 
-    run_case(args.sim, os.path.join(ROOT, "thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s"),
-             "gemm_mma_f16", check_gemm_golden, args.max_cycles)
     run_case(args.sim, os.path.join(ROOT, "tests/programs/smem_wide.s"),
              "smem_wide", check_smem_golden, args.max_cycles)
+    for name in ("wide_misaligned_ldg128", "wide_misaligned_lds64",
+                 "wide_window_lds128", "wide_window_stg128"):
+        run_fault_case(args.sim, os.path.join(ROOT, "tests/programs",
+                                              f"{name}.s"),
+                       name, args.max_cycles)
+    if args.mma:
+        run_case(args.sim, os.path.join(
+                     ROOT, "thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s"),
+                 "gemm_mma_f16", check_gemm_golden, args.max_cycles)
+    else:
+        print("SKIP gemm_mma_f16: the default aurora_sim keeps useMMA=false; "
+              "rebuild with an MMA-enabled Generator and pass --mma")
     return 0
 
 

@@ -399,6 +399,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   def isMemOp(op: UInt): Bool =
     (op === ISA.Mem.LDG.U) || (op === ISA.Mem.STG.U) || (op === ISA.Mem.LD.U) ||
       (op === ISA.Mem.ST.U) || (op === ISA.Mem.LDS.U) || (op === ISA.Mem.STS.U) ||
+      (op === ISA.Mem.LDS64.U) || (op === ISA.Mem.STS64.U) ||
       (op === ISA.Mem.LDC.U) || (op === ISA.Mem.RED.U) ||
       (op === ISA.Mem.ATOM.U) || (op === ISA.Mem.ATOMS.U)
 
@@ -534,8 +535,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           // narrow sub-word accesses keep the permissive RTL shift path.
           val isWide64 = d.typ === ISA.TYP_U64.U
           val isWide128 = d.typ === ISA.TYP_128.U
+          // The dedicated 64-bit shared opcodes (18/19) are stores/loads just
+          // like the `.U64` forms of the ordinary opcodes: they share the
+          // 8-byte, even-pair and shared-space rules.
           val isStoreOp = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
-            d.opBase === ISA.Mem.STS.U
+            d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
           val loadWindowOk = Mux(isWide128, d.rd <= 28.U,
             Mux(isWide64, !d.rd(0) && d.rd <= 30.U, true.B))
           val storeWindowOk = Mux(isWide128, d.rb <= 28.U,
@@ -549,8 +553,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
             faultCodeThis := 1.U
           }.otherwise {
             val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
-              d.opBase === ISA.Mem.STS.U
-            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.STS.U ||
+              d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
+            val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
+              d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U ||
               d.opBase === ISA.Mem.ATOMS.U
             val isConst = d.opBase === ISA.Mem.LDC.U
             val off32 = Mux(isAtomic, 0.U(32.W), imm32)
@@ -580,7 +585,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 // checked so the truncation never loses a real register.
                 memStoreW(l)(k) := srcVal((d.rb +& k.U)(4, 0), uni, l)
               }
-              memStore(l) := memStoreW(l)(0)
+              // Narrow stores read their data combinationally from the
+              // register file: `memStoreW` is a register, so reading it back
+              // in the same decode would latch the previous instruction's
+              // word.  Wide stores use the captured quad/pair above.
+              memStore(l) := srcVal(d.rb, d.rbUni, l)
               memCmp(l) := srcVal(d.rc, false.B, l)
               badAlign(l) := execMask(l) && (
                 (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
@@ -734,7 +743,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
       Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U,
         5.U -> 4.U, 6.U -> 8.U, 7.U -> 16.U)
     )
-    val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U || memOp === ISA.Mem.STS.U
+    val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
+      memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U
     val isAtomic = memAtomic
     val noReturn = memOp === ISA.Mem.RED.U
     val byteShift = byteOff * 8.U
@@ -990,7 +1000,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     when(state === sXlate) {
       val laneIdx = memLane(log2Ceil(L) - 1, 0)
       val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
-        memOp === ISA.Mem.STS.U || memOp === ISA.Mem.ATOM.U ||
+        memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
+        memOp === ISA.Mem.ATOM.U ||
         memOp === ISA.Mem.RED.U
       val resp = io.mmuResp.get
       resp.ready := true.B

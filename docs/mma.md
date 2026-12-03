@@ -270,9 +270,8 @@ four registers, a B fragment two.  `docs/01-isa.md` §6 defines `typ=7` as a
 (an even register pair); `LDS.128`/`STS.128` are the `.128` forms of the
 ordinary shared-memory opcodes, and `LDS.64`/`STS.64` are opcodes 18/19.
 The reference emulator and the gem5 interpreter already implemented these
-widths; the RTL LSU previously raised `ILLEGAL_INSTRUCTION` for `typ` 6/7.
-
-The RTL now implements them in `SIMTCore`'s `sMem` state machine:
+widths; the RTL LSU first raised `ILLEGAL_INSTRUCTION` for `typ` 6/7 and now
+implements them in `SIMTCore`'s `sMem` state machine:
 
 * A wide access is split into naturally aligned 32-bit word transactions,
   one per cycle, walking `memWord = 0..words-1` for the current lane.  The
@@ -281,6 +280,12 @@ The RTL now implements them in `SIMTCore`'s `sMem` state machine:
 * Loads write the four (or two) destination registers per lane when the last
   word returns; stores read the source quad/pair into `memStoreW` at decode
   time.  Writes to `R0` are discarded individually, matching the emulator.
+* The dedicated 64-bit shared opcodes 18 (`LDS.64`) and 19 (`STS.64`) decode
+  through the same path as the `.U64` type suffix.  (The first integrated
+  revision omitted 18/19 from the memory-opcode set, so a `STS.64` raised
+  `ILLEGAL_INSTRUCTION` before any result was written, and narrow store data
+  was latched one instruction late by reading the `memStoreW` register back
+  at decode.  Both are fixed.)
 * Windows and alignment are checked at decode: `rd+3 ≤ 31` (128-bit load),
   `rb+3 ≤ 31` (128-bit store), an even pair for 64-bit, and the address must
   be 8/16-byte aligned.  Violations raise `ILLEGAL_INSTRUCTION` or
@@ -345,7 +350,10 @@ RTL/emulator system differential (`tests/run_mma_f16_sim.py`): it assembles
 rotation reads) and, with `--mma`, `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
 global→shared staging), runs the reference emulator and `aurora_sim` on the
 same flat image, and requires the 0x1000..0x25ff region to match word for
-word:
+word.  It also runs four negative `tests/programs/wide_*.s` kernels (a
+misaligned 128-bit global load, a misaligned 64-bit shared load, and a
+128-bit load/store register-window overflow) and requires the RTL fault code
+to equal the emulator's:
 
 ```sh
 python3 tests/run_mma_f16_sim.py          # wide-staging case on the default build
@@ -353,12 +361,24 @@ python3 tests/run_mma_f16_sim.py --mma    # needs an opt-in MMA-enabled top
 ```
 
 The default `Generator` sim config keeps `useMMA=false` to bound the
-Verilator C++ build; the MMA-enabled full top was attempted in this change
-and failed in the host memory budget (one g++ translation unit reached
-15.4 GB with a 30 GB host under `-j2`), so the GEMM system case is opt-in and
-was **not** executed here.  The executed RTL evidence for FP16 MMA is the
-standalone `MMAUnit` bench; the gem5 gate covers the ISA semantics.  The
-128/64-bit LSU path is exercised by `smem_wide.s` once a system build exists.
+Verilator C++ build; the MMA-enabled full top exceeds this host's memory
+budget (the earlier attempt saw one g++ translation unit reach 15.4 GB on a
+30 GB host under `-j2`), so the GEMM system case is opt-in and was **not**
+executed here.  The default model itself also needs `scripts/build_sim.sh`'s
+`--output-split`/`-CFLAGS -O0` flags: without them a single root translation
+unit grew past 21.6 GB and was killed under the 28 GB cap.  The executed RTL
+evidence for FP16 MMA is the standalone `MMAUnit` bench; the gem5 gate
+covers the ISA semantics.
+
+The default-build wide differential passes: `smem_wide.s` matches the
+emulator word for word (C at 0x2000 and D at 0x2400, lane rotations
+included), and the four fault kernels report codes 2/2/1/1 like the
+emulator.  The first integrated revision failed here: its LSU knew `typ`
+6/7 on the ordinary opcodes but not the dedicated `LDS.64`/`STS.64` opcodes
+18/19, so `smem_wide.s` raised fault 1 at the `STS.64` at PC 0x70 and never
+reached C.  The 128-bit half of the same kernel was already word-exact
+(128 words, 128 `STG.128` writes).  Section 7.1 records the fix, which also
+restores combinational narrow-store data.
 
 ---
 
@@ -407,11 +427,12 @@ standalone `MMAUnit` bench; the gem5 gate covers the ISA semantics.  The
 | Standalone RTL `MMAUnit` INT8 directed + 16 random vectors vs model | `TestRtlStandalone` | pass |
 | Standalone RTL `MMAUnit` FP16 directed (identity) + 12 random vectors (random C) vs `reference_f16` | `TestRtlStandalone` | pass |
 | Standalone RTL FP16 subnormal-input + Inf propagation (exact conversion, no NaN sign comparison) | `TestRtlStandalone` | pass |
-| RTL system: `smem_wide.s` vs emulator, word-exact (default build) | `tests/run_mma_f16_sim.py` | provided; system build not produced in this change |
-| RTL system: `gemm_mma_f16.s` vs emulator, word-exact (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | provided; MMA-enabled top not built (host memory) |
+| RTL system: `smem_wide.s` vs emulator, word-exact (default build) | `tests/run_mma_f16_sim.py` | **PASS** (1408 words, C 0x2000 and D 0x2400) |
+| RTL system: wide fault codes vs emulator (4 misaligned/window kernels) | `tests/run_mma_f16_sim.py` | **PASS** (codes 2/2/1/1) |
+| RTL system: `gemm_mma_f16.s` vs emulator, word-exact (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | not run: the MMA-enabled top exceeds the host Verilator budget |
 | Emulator 128-bit `LDS.128`/`STS.128` round-trip and wide misalignment/window faults | `TestEmulatorCore` | pass |
 | Emulator 64-bit shared load/store (`STS.64`/`LDS.64`) | `TestEmulatorCore` | pass |
-| `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `TestEmulatorCore` | emulator pass; RTL pending system build |
+| `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `TestEmulatorCore` | emulator and RTL pass |
 | C++ `RefBackend` execution of op 0/op 1 (random, nonzero accumulator) | `test_coopmat` | pass |
 | C++ encoder words for op 0/op 1 vs `isa.py` | `test_aisa` | pass |
 

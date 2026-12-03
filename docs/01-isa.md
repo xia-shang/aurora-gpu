@@ -241,6 +241,17 @@ Atomics (`ATOM`): `imm18[2:0]` selects `0=ADD, 1=MIN, 2=MAX, 3=AND, 4=OR,
 5=XOR, 6=EXCH, 7=CAS`. `rb` holds the operand (CAS: `rc` = compare value).
 Width from `typ`. Atomics are sequentially consistent at device scope.
 
+**Wide accesses.** `typ=6` (8-byte) and `typ=7` (16-byte) loads/stores are
+implemented in every space (`LDG`/`STG`, `LDS`/`STS`, `LDC`), including the
+dedicated `LDS.64`/`STS.64` opcodes 18/19. A load writes an aligned even
+destination pair or a four-register destination window; a store consumes an
+aligned source pair/window. The address must be naturally aligned (8/16
+bytes). The RTL executes a wide access as one naturally aligned 32-bit word
+transaction per cycle on the serialised lane path. A register-window overflow
+or a misaligned wide address faults at decode with code 1
+(`ILLEGAL_INSTRUCTION`) or 2 (`MISALIGNED_ACCESS`), matching the reference
+emulator; narrow sub-word accesses keep the permissive shift path.
+
 **Implementation status (RTL).** The standalone Verilator system implements
 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) with all eight selectors.
 `ATOM`/`ATOMS` return the pre-update value in `rd`; `RED` does not write a

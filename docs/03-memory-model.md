@@ -199,10 +199,11 @@ transaction-identical to the serialised path, and all seven kernels produce
 byte-identical data.
 
 **Limitations (v1).** Same-word store groups are serialised; only 4-byte
-aligned accesses coalesce (`LDG.64`/`LDG.128` are not implemented); the LSU is
-still single-outstanding, so a group costs a full L1 round trip; group masks
-are evaluated combinationally per lane; and requests are never merged across
-instructions or warps.
+aligned accesses coalesce, while 8/16-byte accesses are word-split on the
+serialised lane path (`LDG.64`/`LDG.128` are implemented, but not
+line-coalesced); the LSU is still single-outstanding, so a group costs a full
+L1 round trip; group masks are evaluated combinationally per lane; and
+requests are never merged across instructions or warps.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
@@ -228,25 +229,28 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
 
 ## 5. Alignment, endianness, access rules
 - Instructions and `BRA` targets are 8-byte aligned; cache lines are 64 bytes.
-- Global 1/2/4/8/16-byte accesses must be naturally aligned (the emulator
-  raises `MISALIGNED_ACCESS`; RTL does not yet check).
+- Global 1/2/4/8/16-byte accesses must be naturally aligned. The emulator
+  raises `MISALIGNED_ACCESS`; the RTL checks 8/16-byte (wide) accesses at
+  decode, while narrow sub-word accesses keep the permissive shift path.
 - 64-bit values use an aligned even/odd register pair, low word in the even
   register and at the lower address.
 - All memory, fetch, descriptors, and MMIO data are little-endian.
-- RTL lacks 64/128-bit global accesses; they fault. Target enables `LDG.64`,
-  `LDG.128`, `STG.64`, `STG.128`.
+- RTL implements 64/128-bit `LDG`/`STG`/`LDS`/`STS` (including the dedicated
+  `LDS.64`/`STS.64` opcodes) as naturally aligned 32-bit word transactions;
+  see [`docs/01-isa.md`](01-isa.md) §6.
 
 ## 6. Current RTL gaps
 `MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
 phase 2; no `LDGSTS`, `LDL`/`STL`. The coalescer (§3.2) only groups 4-byte,
-4-byte-aligned global accesses and serialises same-word store groups; there is
-still one outstanding request per master (`MemArbiter`) with a
-single-outstanding L1/memory path, so a coalesced group is not pipelined.
-There are no misalignment
-checks: a misaligned 4-byte load truncates to the containing word, and the
-per-lane byte/halfword store path double-applies the sub-word byte offset (it
-writes at `addr + addr[1:0]`); both are pre-existing RTL behaviour that the
-coalescer deliberately leaves untouched in its fallback.
+4-byte-aligned global accesses and serialises same-word store groups; 8/16-byte
+accesses are word-split on the serialised lane path. There is still one
+outstanding request per master (`MemArbiter`) with a single-outstanding
+L1/memory path, so a coalesced group is not pipelined. Narrow sub-word
+accesses have no misalignment checks: a misaligned 4-byte load truncates to
+the containing word, and the per-lane byte/halfword store path double-applies
+the sub-word byte offset (it writes at `addr + addr[1:0]`); both are
+pre-existing RTL behaviour that the coalescer deliberately leaves untouched in
+its fallback. Wide (8/16-byte) accesses *are* checked and fault at decode.
 
 See [`docs/02-architecture.md`](02-architecture.md) for the block diagram and
 [`docs/06-verification.md`](06-verification.md) for the tests.
