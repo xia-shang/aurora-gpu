@@ -52,6 +52,11 @@ REQUIRED_STAGES = [
     "mcu-ring2-fence",
     "mcu-ring2-head",
     "mcu-ring2-timestamp",
+    "mcu-dispatch-launch",
+    "mcu-dispatch-output",
+    "mcu-dispatch-head",
+    "mcu-dispatch-status",
+    "mcu-dispatch-fence",
 ]
 
 

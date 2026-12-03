@@ -110,7 +110,8 @@ class TestHostMcpWindow(unittest.TestCase):
         self.assertIn("#define MCU_RAM_BYTES       0x00004000u", text)
         # Required command ABI entries.
         for op in ("MCU_CMD_CTX_CONFIG", "MCU_CMD_DOORBELL",
-                   "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT"):
+                   "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT",
+                   "MCU_CMD_LAUNCH"):
             self.assertIn("#define " + op, text)
 
 
@@ -127,7 +128,8 @@ class TestFirmwareSources(unittest.TestCase):
     def test_firmware_has_scheduler(self):
         main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
         for token in ("program_cp", "context_switch", "do_preempt",
-                      "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO"):
+                      "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO",
+                      "submit_dispatch", "MCU_APERTURE(LAUNCH_DESC_ADDR"):
             self.assertIn(token, main_c)
 
     def test_firmware_consumes_command_before_handling(self):
@@ -156,7 +158,7 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-mem-aperture", "mcu-ctx-config", "mcu-cp-doorbell",
             "mcu-cp-fence", "mcu-cp-head", "mcu-cp-timestamp",
             "mcu-preempt", "mcu-preempt-hook", "mcu-context-restore",
-            "mcu-ring2-fence",
+            "mcu-ring2-fence", "mcu-dispatch-launch", "mcu-dispatch-output",
         ):
             self.assertIn(f'"{stage}"', sim)
 

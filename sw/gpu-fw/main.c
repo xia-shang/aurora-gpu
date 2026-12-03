@@ -115,6 +115,73 @@ static int fence_done(u32 seq_lo, u32 seq_hi)
     return lo >= seq_lo;
 }
 
+/* Build a DISPATCH command in the current ring and submit it to the CP.
+ *
+ * The firmware, not the host, owns the ring layout here: it writes the
+ * 16-byte command header and the 64-byte launch descriptor through the
+ * aperture, programs base/size/tail/fence into the CP shadow, rings the
+ * doorbell and waits for the command's fence.  `flags.bit0` on the header
+ * makes the CP publish the fence on retire (DISPATCH does not enter the
+ * standalone FENCE state).
+ *
+ * Ring/descriptor placement: the descriptor lives at LAUNCH_DESC_ADDR, just
+ * past the 256-byte test ring, so it cannot collide with command headers.
+ */
+#define LAUNCH_DESC_ADDR 0x3100u
+
+static int submit_dispatch(u32 code, u32 cbase, u32 grid, u32 block, u32 seq)
+{
+    u32 base = MCU_MMIO(MCU_REG_CP_RING_BASE);
+    u32 base_hi = MCU_MMIO(MCU_REG_CP_RING_BASE_HI);
+    u32 size = MCU_MMIO(MCU_REG_CP_RING_SIZE);
+    u32 head = MCU_MMIO(MCU_REG_CP_RING_HEAD);
+    struct gpu_ctx lc;
+
+    if (size < 64u || (size & (size - 1u)) != 0)
+        return 0;
+    if (grid == 0u || grid > 65535u || block == 0u || block > 128u)
+        return 0;
+
+    u32 hdr = base + (head & (size - 1u));
+    MCU_APERTURE(hdr + 0u) = 1u;                  /* DISPATCH */
+    MCU_APERTURE(hdr + 4u) = (64u << 16) | 1u;    /* size 64, fence on retire */
+    MCU_APERTURE(hdr + 8u) = LAUNCH_DESC_ADDR;
+    MCU_APERTURE(hdr + 12u) = 0u;
+
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 0u) = code;   /* code_addr */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 4u) = 0u;
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 8u) = 0u;     /* code_size (informational) */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 12u) = 0u;    /* entry_pc */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 16u) = cbase; /* const_addr */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 20u) = 0u;
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 24u) = 0u;    /* const_size */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 28u) = 0u;    /* smem_bytes */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 32u) = grid;  /* grid x */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 36u) = 1u;    /* grid y */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 40u) = 1u;    /* grid z */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 44u) = block; /* block x */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 48u) = 1u;    /* block y */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 52u) = 1u;    /* block z */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 56u) = 0u;    /* num_gprs */
+    MCU_APERTURE(LAUNCH_DESC_ADDR + 60u) = 0u;    /* flags */
+
+    lc.base_lo = base;
+    lc.base_hi = base_hi;
+    lc.size = size;
+    lc.tail = head + 16u;
+    lc.fence_lo = seq;
+    lc.fence_hi = 0u;
+    program_cp(&lc);
+
+    for (u32 i = 0; i < 5000000u; i++) {
+        if (fence_done(seq, 0u) && cp_idle())
+            return 1;
+        if (MCU_MMIO(MCU_REG_CP_STATUS) & CP_STATUS_FAULT)
+            return 0;
+    }
+    return 0;
+}
+
 static void context_switch(u32 target)
 {
     target &= (NUM_CONTEXTS - 1u);
@@ -220,6 +287,26 @@ static void handle_command(u32 ctl)
             respond(0xfffffffeu, 1);
         }
         break;
+
+    case MCU_CMD_LAUNCH: {
+        /* arg = address of a 5-word launch spec:
+         *   [0] code address   [1] constant-bank base
+         *   [2] workgroups     [3] threads/workgroup   [4] fence sequence */
+        u32 spec = arg & 0x0fffffffu;
+        u32 code = MCU_APERTURE(spec + 0u);
+        u32 cbase = MCU_APERTURE(spec + 4u);
+        u32 grid = MCU_APERTURE(spec + 8u);
+        u32 block = MCU_APERTURE(spec + 12u);
+        u32 seq = MCU_APERTURE(spec + 16u);
+
+        if (seq == 0u)
+            seq = 1u;
+        if (submit_dispatch(code, cbase, grid, block, seq))
+            respond(seq, 0);
+        else
+            respond(0xffffffffu, 1);
+        break;
+    }
 
     default:
         respond(0xdead0000u | op, 1);

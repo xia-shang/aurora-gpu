@@ -4,7 +4,8 @@ Status: **RTL-verified control path.** The PicoRV32 submodule is pinned, the
 RV32I firmware image builds, the design elaborates, and the Verilator
 `--mcu-test` runs the complete boot → heartbeat/mailbox → aperture → CP
 ownership → TIMESTAMP+FENCE ring → head/fence readback → preemption → context
-restore → second ring sequence and reports `GPU MCU TEST PASS`. The gem5
+restore → second ring sequence → firmware-built `DISPATCH` of a real `vecadd`
+kernel, and reports `GPU MCU TEST PASS`. The gem5
 overlay models the same host window functionally (it does not execute RV32I);
 the RTL firmware is the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
@@ -167,6 +168,7 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x14` | `CP_HEAD` | 0 | CP ring head |
 | `0x15` | `PREEMPT` | target context | new context id, or `0xffff_fffe` if the CP never goes idle |
 | `0x16` | `CTX_SWITCH` | target context | new context id |
+| `0x17` | `LAUNCH` | address of a 5-word launch spec | fence sequence, or `0xffff_ffff` on timeout/fault |
 
 ### 4.1 Context descriptor
 
@@ -203,6 +205,30 @@ host can also request the same operation through `MCU_PREEMPT`; the firmware
 polls that bit in its scheduler loop and acknowledges through
 `PREEMPT_ACK`.
 
+### 4.3 Firmware-driven launch
+
+`MCU_CMD_LAUNCH` turns the firmware into the submission path, not just a CP
+register proxy. The host supplies only a 5-word launch spec in GPU memory
+(`arg` is its byte address):
+
+| Word | Field |
+|---|---|
+| 0 | kernel code address |
+| 1 | constant-bank base |
+| 2 | workgroups (x) |
+| 3 | threads per workgroup (x) |
+| 4 | fence sequence (0 is coerced to 1) |
+
+The firmware reads the spec through the aperture, checks the ring geometry and
+grid/block limits, writes a 16-byte `DISPATCH` header and the 64-byte
+descriptor into GPU memory through the aperture, programs the current context
+ring (base/size/tail/fence), rings the doorbell and waits for the command's
+fence plus CP idle. The `DISPATCH` header sets `flags.bit0` so the CP publishes
+the fence when the command retires (DISPATCH does not enter the standalone
+FENCE state). The reply is the completed sequence, or `0xffff_ffff` on
+timeout/fault. This path is covered by the real `vecadd` kernel in
+`--mcu-test`; the test checks all 32 output words, the ring head and the fence.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -214,6 +240,8 @@ polls that bit in its scheduler loop and acknowledges through
 6. Host polls `MCU_STATUS.fw_ready`, then uses the mailbox. For ring work it
    sets `MCU_CTL.cp_owner`, writes a context descriptor in GPU memory, sends
    `CTX_CONFIG`, then `DOORBELL`, then `FENCE_WAIT`/`CP_HEAD`/`CP_STATUS`.
+   For a real kernel it writes the 5-word launch spec and sends `LAUNCH`; the
+   firmware builds and submits the `DISPATCH` command itself.
 
 The firmware image is linked at 0 and must stay below `0x4000`; the linker
 script asserts this.
@@ -238,7 +266,12 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   aligned with word selection in the response, matching the CP and CU memory
   protocol.
 - Firmware command set that a real driver could use: configure a context,
-  ring the doorbell, wait for a fence, inspect the CP, switch/preempt.
+  ring the doorbell, wait for a fence, inspect the CP, switch/preempt, and
+  launch a real kernel via `MCU_CMD_LAUNCH`.
+- Firmware-built `DISPATCH` submission: the host supplies a small launch spec;
+  the firmware writes the ring header/descriptor through the aperture,
+  programs the CP, rings the doorbell and waits for launch+fence. The
+  `--mcu-test` `vecadd` verifies all 32 output words.
 - CP `TIMESTAMP` stores are line aligned internally, so timestamps at any
   8-byte-aligned offset within a 64-byte line land in the backing store.
 - gem5 functional representation of the MCU window, boot/heartbeat/mailbox,
@@ -256,6 +289,10 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 - **One context ring per switch.** Hardware currently has one CP ring; the
   firmware time-multiplexes contexts by reprogramming it. Multiple hardware
   rings/queues and doorbell registers are future work.
+- **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
+  grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
+  and submits into the current context ring. Extending the spec to the full
+  DISPATCH descriptor is future work, as is a hardware doorbell per ring.
 - **Mailbox is single-outstanding and polled.** No interrupt handler is
   installed in the bring-up firmware (PicoRV32 enters `0x10`; the stub parks).
   `MCU_IRQ_MASK` can enable an IRQ once a real handler is written. No
@@ -294,24 +331,28 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/mcu2`, based on master `f304f6b`)
-with the serial, memory-capped build flow:
+Verified in this worktree (branch `feature/mcu2`, based on master `055332a`,
+which already contains the MCU control-path commit) with the serial,
+memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 1520 B (16 KiB limit) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2024 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
-| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`) | pass, 408.5 s Verilator walltime (7m19s total, 726 MB allocated) |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 26 named stages, **4189 cycles**, 3.8 s wall |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 26 stages |
+| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`) | pass, 634.7 s Verilator walltime (14m37s total, 1.92 GB allocated) |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 31 named stages, **5363 cycles**, 5.0 s wall |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 31 stages |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu` | pass, 12 tests |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
 Representative per-command latencies from the verbose run (cycles): mailbox
 ping 144, heartbeat query 124, aperture `MEM_READ` 134, `CTX_CONFIG` (7
 descriptor words) 436, doorbell 156, fence wait 182, head read 122, mailbox
-preempt 490, context switch back 470, second doorbell/fence/head 152/182/122.
+preempt 490, context switch back 470, second doorbell/fence/head 152/182/122,
+firmware-built `DISPATCH`+launch+fence 844. The launch executes 32 threads of
+the `vecadd` kernel and the test checks all 32 output words
+(`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`).
 
 ### 9.1 Defects found by the end-to-end test
 

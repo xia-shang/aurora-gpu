@@ -77,6 +77,7 @@ static constexpr uint32_t MCU_CMD_CP_STATUS = 0x13;
 static constexpr uint32_t MCU_CMD_CP_HEAD = 0x14;
 static constexpr uint32_t MCU_CMD_PREEMPT = 0x15;
 static constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
+static constexpr uint32_t MCU_CMD_LAUNCH = 0x17;
 
 // Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
 // Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
@@ -262,6 +263,28 @@ static void put_word(uint64_t addr, uint32_t v) {
 static void put_word64(uint64_t addr, uint64_t v) {
   put_word(addr, (uint32_t)v);
   put_word(addr + 4, (uint32_t)(v >> 32));
+}
+
+// Flat vecadd image used by the firmware-driven DISPATCH test: 32 threads
+// compute C[i] = A[i] + B[i] with A[i]=i and B[i]=100+i, so C[i] = 100+2*i.
+// The AISA v1 words are the same ones tests/make_smoke.py assembles, so the
+// test does not depend on the assembler being built.
+static void stage_dispatch_kernel() {
+  static const uint64_t code[] = {
+    0x4040080000000200ull, 0x09c0082000000200ull, 0x4800100000100000ull,
+    0x4800180000000000ull, 0x0000204080000000ull, 0x4800280000000000ull,
+    0x2000308000000080ull, 0x4800380000110000ull, 0x4800400000000000ull,
+    0x000048e080000000ull, 0x2000592000000080ull, 0x000060c580000000ull,
+    0x4800680000120000ull, 0x4800700000000000ull, 0x000079a080000000ull,
+    0x204001e600000080ull, 0x30c0000000000000ull,
+  };
+  for (size_t i = 0; i < sizeof(code) / sizeof(code[0]); i++)
+    put_word64(8 * i, code[i]);
+  for (int i = 0; i < 32; i++) {
+    put_word(0x1000 + 4 * i, (uint32_t)i);
+    put_word(0x1100 + 4 * i, 100u + (uint32_t)i);
+    put_word(0x1200 + 4 * i, 0);
+  }
 }
 
 // ---------------------------------------------------------------- GPU MCU
@@ -482,6 +505,32 @@ static bool run_mcu_test() {
          report("mcu-ring2-head", st == 0 && v == 0x40u, v, st);
   all &= report("mcu-ring2-timestamp", get_word(0x2408) != 0,
                 get_word(0x2408), 0);
+
+  // Firmware-driven DISPATCH: the host only supplies a 5-word launch spec;
+  // the firmware builds the ring header and descriptor through the aperture,
+  // programs the CP, rings the doorbell and waits for the command's fence.
+  // The kernel writes C[i] = A[i] + B[i] = 100 + 2*i.
+  stage_dispatch_kernel();
+  put_word(0x3200, 0);                    // code address
+  put_word(0x3204, 0x1800);               // constant-bank base (unused)
+  put_word(0x3208, 1);                    // workgroups
+  put_word(0x320c, 32);                   // threads per workgroup
+  put_word(0x3210, 3);                    // fence sequence
+  all &= mcu_cmd(MCU_CMD_LAUNCH, 0x3200u, &v, &st) &&
+         report("mcu-dispatch-launch", st == 0 && v == 3u, v, st);
+  bool dispatch_out = true;
+  for (int i = 0; i < 32; i++) {
+    if (get_word(0x1200 + 4 * i) != 100u + 2u * (uint32_t)i)
+      dispatch_out = false;
+  }
+  all &= report("mcu-dispatch-output", dispatch_out, get_word(0x1200), 0);
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
+         report("mcu-dispatch-head", st == 0 && v == 0x50u, v, st);
+  all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
+         report("mcu-dispatch-status", st == 0 && (v & 0x3u) == 0 &&
+                                        (v & 0x4u) != 0, v, st);
+  all &= report("mcu-dispatch-fence", host_read(0x019c) == 3u,
+                host_read(0x019c), 0);
 
   return all;
 }

@@ -102,6 +102,15 @@
 #define MCU_CMD_CP_HEAD         0x14u  /* return CP ring head */
 #define MCU_CMD_PREEMPT         0x15u  /* arg = target context id */
 #define MCU_CMD_CTX_SWITCH      0x16u  /* arg = target context id */
+#define MCU_CMD_LAUNCH          0x17u  /* arg = 5-word launch spec; builds + submits a DISPATCH */
+
+/* MCU_CMD_LAUNCH spec (5 words in GPU/system memory; arg is the byte address):
+ *   [0] code address        [1] constant-bank base
+ *   [2] workgroups (x)      [3] threads/workgroup (x)
+ *   [4] fence sequence (0 -> 1)
+ * The firmware writes the ring header and 64-byte DISPATCH descriptor through
+ * the aperture, programs the CP, rings the doorbell and waits for the fence. */
+#define MCU_LAUNCH_SPEC_WORDS   5u
 
 /* Context descriptor in GPU memory (MCU_CMD_CTX_CONFIG reads these words
  * through the 0x8000_0000 aperture). */
