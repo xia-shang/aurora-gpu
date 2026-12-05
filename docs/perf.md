@@ -483,6 +483,38 @@ issue/execute. The 4 L1D reads are all cold line fills (0% hit) because this
 kernel touches each line once; the 6 L1D->memory requests move 384 bytes and
 the 2 stores write 128 bytes.
 
+## 6.1 Shared-L2 hit/miss microbenchmark (measured)
+
+`tests/programs/l2_bench.s` reads 512 consecutive 64-byte lines (32 KiB) twice
+with 16 active lanes. The 16 KiB direct-mapped L1D holds 256 lines, so line
+`i` and `i+256` alias and every access misses L1D; the 256 KiB L2 holds all
+512 lines, so pass 1 is cold and pass 2 hits. Command:
+
+```sh
+python3 tests/run_l2_sim.py
+```
+
+Measured on the rebuilt model (one CU, 2 warps, `block=16`):
+
+| Counter | Value |
+|---|---|
+| L2 requests / reads | 1029 / 1028 |
+| Read hits / misses | 512 / 516 |
+| External line fills | 517 |
+| External read bytes | 33,088 (517 x 64 B) |
+| Writebacks | 0 |
+| Cycles, L2 on / bypassed | 74,746 / 73,722 |
+| L2 read hits + misses | 1028 (two passes + code fills) |
+
+The 516 misses are the 512 cold data lines plus ~4 code lines; pass 2 turns all
+512 data reads into hits, and the 517 external fills are exactly one 64-byte
+line per miss. With `--l2 0` the same kernel issues 1028 line reads to the
+harness memory. The measured cycles are slightly *higher* with the L2: this is
+a functional single-outstanding array with no MSHR/banking, so a hit still
+serialises behind the L1 miss and the request/response state machine; the gain
+is in external traffic, not latency. No calibrated bandwidth claim follows
+from this table.
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory

@@ -232,7 +232,18 @@ class L2(c: AuroraConfig) extends Module {
       state := sWriteHitWrite
     }
     is(sWriteHitWrite) {
-      data.write(reqLineIdx, mergeLine(rdata, reqReg.data, reqReg.strb))
+      // Two strobe conventions arrive on this port: full-line writes (the
+      // coalescer, rasterizer fragments, ROP/MCU/CP line accesses) carry a
+      // 64-bit strobe positioned in the line and a line-aligned address; a
+      // per-lane/word store (L1D word path, rasterizer count) carries a 4-bit
+      // strobe at the start of `data` with the word offset in `addr[5:0]`.
+      // Align the second form into the line before merging.
+      val byteOff = reqReg.addr(offBits - 1, 0)
+      val wdata = Mux(byteOff === 0.U, reqReg.data,
+        (reqReg.data << Cat(byteOff, 0.U(3.W)))(c.dataBits - 1, 0))
+      val wstrb = Mux(byteOff === 0.U, reqReg.strb,
+        (reqReg.strb << byteOff)((c.dataBits / 8) - 1, 0))
+      data.write(reqLineIdx, mergeLine(rdata, wdata, wstrb))
       when(!dirty(reqLineIdx)) { dirtyCount := dirtyCount + 1.U }
       dirty(reqLineIdx) := true.B
       valid(reqLineIdx) := true.B

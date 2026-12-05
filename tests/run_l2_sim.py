@@ -52,6 +52,7 @@ CASES = [
     Case("saxpy_f32", 32),
     Case("shared_reduce", 32),
     Case("atomic_sum", 32),
+    Case("l2_wbstore", 32),
     Case("coalesce_contig", 32),
     Case("l2_bench", 16, emulator_size=0x20000),
 ]

@@ -118,10 +118,22 @@ dirty lines, so a host read of the backing store observes the architectural
 result. ECC, MSHRs, banking/slicing, MESI and a full host-coherent fabric are
 not built.
 
+**Store-strobe convention.** Two forms reach the L2. Line-mode writes
+(coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
+send a line-aligned address with a 64-bit strobe positioned in the line. The
+L1D per-lane word path and the rasterizer count word send the byte address and
+a 4-bit strobe relative to that address. The L2 shifts the second form by
+`addr[5:0]` bytes before merging into a cached line; write-through misses keep
+the original address/strobe because the backing store applies them at the
+unaligned address. The triangle test caught an unshifted merge: the fragment
+shader's shaded-color word landed at line bytes 0..3 instead of word 6,
+corrupting the fragment x/y that the ROP reads.
+
 The LSU coalescer (§3.2) also sends *full-line* requests over this path: one
 line read fills L1D once for a group of lanes, and one strobed 512-bit line
-write replaces a group of word stores. The cache behaviour is unchanged:
-write-through, no write-allocate, line fills still transfer one 64-byte line.
+write replaces a group of word stores. L1D remains write-through/no
+write-allocate; a line store that hits a dirty L2 line merges in place, and a
+miss reaches the backing store. Line fills still transfer one 64-byte line.
 
 ### 3.1 Atomics (current RTL)
 
