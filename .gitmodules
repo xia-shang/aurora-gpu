@@ -1,7 +1,7 @@
 [submodule "thirdparty/gem5"]
 	path = thirdparty/gem5
-	url = https://github.com/gem5/gem5.git
+	url = https://github.com/xia-shang/aurora-gem5.git
 	shallow = true
 [submodule "thirdparty/picorv32"]
 	path = thirdparty/picorv32
-	url = https://github.com/YosysHQ/picorv32.git
+	url = https://github.com/xia-shang/aurora-picorv32.git
