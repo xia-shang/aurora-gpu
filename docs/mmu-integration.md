@@ -157,7 +157,10 @@ line containing the PTE (`Cat(pteAddr[39:6], 0)`), then selects
 `resp.data[64*pteAddr[5:3] +: 64]`, i.e. PTEs are packed in little-endian
 order within the line (`PTE0` at line bytes 0..7). The memory system must
 return the line containing the requested address for an aligned read, exactly
-as `L1D`/`L2` already do. A walk needs 1–3 line reads. The page-walk cache
+as `L1D`/`L2` already do. Since the G4 L2 integration the walker master joins
+the same merged arbiter and its line reads allocate in the shared L2, so
+repeated walks over the same page-table line hit there. A walk needs 1–3 line
+reads. The page-walk cache
 (8 entries, fully associative, keyed by the 40-bit PTE address) and the TLB
 (32 entries, fully associative, 4 KiB/2 MiB/1 GiB tags, caching `R/W/X` and
 `A/D`) remove most of them. The TLB re-checks permissions and `A/D` on a hit.
@@ -220,17 +223,19 @@ val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None  // walk lines
 
 ```scala
 val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
-val arb = Module(new MemArbiter(c, cuMasters + 1))
+val arb = Module(new MemArbiter(c, cuMasters + 4))  // + CP, MCU, raster, ROP
 arb.io.in(i)            <> cus(i).io.mem
 arb.io.in(numCU + i)    <> cus(i).io.mmuMem.get   // when useMmu
 arb.io.in(cuMasters)    <> cp.io.mem
+// ... mcu, rasterizer and ROP on the next inputs; arb.io.out feeds the L2
 ```
 
 so the walker traffic shares the existing `io.mem` interface: **no new
-top-level port**. `MemArbiter` enforces one outstanding request per master,
+top-level port**, and since G4 it also shares the L2 with the CUs, CP, MCU and
+graphics blocks. `MemArbiter` enforces one outstanding request per master,
 which is exactly the walker's contract, and its round-robin width bug for
-`n=3` was fixed as part of this integration (the old `(rr + i.U) % n` wrapped
-in the `rr` width and could omit a requester, deadlocking the walker).
+`n=3` was fixed as part of the earlier integration (the old `(rr + i.U) % n`
+wrapped in the `rr` width and could omit a requester, deadlocking the walker).
 
 ### 3.4 What is and is not translated
 

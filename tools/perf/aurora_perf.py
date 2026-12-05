@@ -66,10 +66,13 @@ METRIC_DEFS: dict[str, str] = {
     "smsp__inst_fetch_requests": "L1I fetch requests.",
     "smsp__inst_fetch_hit_rate": "L1I fetch hit rate.",
     "smsp__inst_fetch_mem_requests": "L1I -> memory line fills.",
-    "lts__t_requests": "Top-level GPU memory-port requests (this build has no L2 in the top).",
-    "lts__t_sectors": "Top-level 32-byte sectors moved (bytes/32).",
-    "dram__bytes_read": "Bytes read at the top-level port (full 64-byte lines; 4 for atomics).",
-    "dram__bytes_write": "Strobed bytes written at the top-level port.",
+    "lts__t_requests": "Requests accepted by the shared L2 (external port when the L2 is disabled).",
+    "lts__t_hit_count": "L2 read hits.",
+    "lts__t_miss_count": "L2 read misses.",
+    "lts__t_writebacks": "Dirty L2 lines written back.",
+    "lts__t_sectors": "L2-external 32-byte sectors moved (bytes/32).",
+    "dram__bytes_read": "Bytes read from external memory (full 64-byte fills; 4 for atomics).",
+    "dram__bytes_write": "Strobed write-through bytes and full-line dirty writebacks.",
 }
 
 REQUIRED_TOP = ("meta", "config", "metrics", "cus", "workgroups")
@@ -300,6 +303,17 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
     dram_read = m("dram__bytes_read")
     dram_write = m("dram__bytes_write")
     mem_total = m("lts__t_requests")
+    # Integrated shared L2 (absent from pre-G4 traces and synthetic fixtures).
+    l2 = data.get("l2") or {}
+    l2_enabled = bool(l2.get("enabled", False))
+    l2_requests = l2.get("requests", mem_total)
+    l2_reads = l2.get("reads", 0)
+    l2_read_hits = l2.get("read_hits", m("lts__t_hit_count"))
+    l2_read_misses = l2.get("read_misses", m("lts__t_miss_count"))
+    l2_hit_rate = l2.get("read_hit_rate",
+                        (l2_read_hits / l2_reads) if l2_reads else 0.0)
+    l2_writebacks = l2.get("writebacks", m("lts__t_writebacks"))
+    l2_atomics = l2.get("atomics", m("lts__t_atomics"))
 
     mix = []
     for name, key in INSTRUCTION_MIX:
@@ -419,8 +433,19 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
             "l1_mem_reqs": l1_mem_reqs,
             "l1_bytes": l1_bytes,
             "l1_sectors": l1_bytes / 32.0,
-            "l2_requests": mem_total,
+            "l2_requests": l2_requests,
             "l2_sectors": m("lts__t_sectors"),
+            "l2_enabled": l2_enabled,
+            "l2_lines": l2.get("lines", 0),
+            "l2_line_bytes": l2.get("line_bytes", 0),
+            "l2_read_hits": l2_read_hits,
+            "l2_read_misses": l2_read_misses,
+            "l2_hit_rate": l2_hit_rate,
+            "l2_hit_rate_pct": l2_hit_rate * 100.0,
+            "l2_writebacks": l2_writebacks,
+            "l2_atomics": l2_atomics,
+            "l2_mem_requests": l2.get("mem_requests", mem_total),
+            "l2_flush_cycles": l2.get("flush_cycles", 0),
             "dram_bytes_read": dram_read,
             "dram_bytes_write": dram_write,
             "bytes_per_cycle": (dram_read + dram_write) / elapsed if elapsed > 0 else 0.0,
@@ -512,8 +537,15 @@ def text_summary(d: dict[str, Any]) -> str:
     lines.append(f"  L1D write requests   {_fmt(d['memory']['l1_write_reqs'], 0):>10}")
     lines.append(f"  L1D -> memory        {_fmt(d['memory']['l1_mem_reqs'], 0):>10} requests, "
                  f"{_fmt(d['memory']['l1_bytes'], 0)} bytes")
-    lines.append(f"  Top-level port       {_fmt(d['memory']['l2_requests'], 0):>10} requests, "
-                 f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
+    if d["memory"]["l2_enabled"]:
+        lines.append(f"  L2                   {_fmt(d['memory']['l2_requests'], 0):>10} requests, "
+                     f"hit rate {d['memory']['l2_hit_rate_pct']:.1f}%, "
+                     f"{_fmt(d['memory']['l2_writebacks'], 0)} writebacks")
+        lines.append(f"  External memory      {_fmt(d['memory']['dram_bytes_read'] + d['memory']['dram_bytes_write'], 0):>10} bytes, "
+                     f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
+    else:
+        lines.append(f"  Top-level port       {_fmt(d['memory']['l2_requests'], 0):>10} requests, "
+                     f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
     lines.append(f"  L1I                  {_fmt(d['icache']['requests'], 0):>10} requests, "
                  f"hit rate {d['icache']['hit_rate'] * 100:.1f}%")
     lines.append(f"  Scoreboard pending   {_fmt(d['scoreboard']['pending_cycles'], 0):>10} warp-cycles "
@@ -593,6 +625,11 @@ def text_kernel(d: dict[str, Any]) -> str:
     lines.append(f"L1D hit rate           {d['memory']['l1_hit_rate_pct']:.1f}%")
     lines.append(f"L1D memory traffic     {_fmt(d['memory']['l1_mem_reqs'], 0)} requests, "
                  f"{_fmt(d['memory']['l1_bytes'], 0)} bytes")
+    if d["memory"]["l2_enabled"]:
+        lines.append(f"L2 requests / hits     {_fmt(d['memory']['l2_requests'], 0)} / "
+                     f"{_fmt(d['memory']['l2_read_hits'], 0)} "
+                     f"({d['memory']['l2_hit_rate_pct']:.1f}% read hit)")
+        lines.append(f"L2 writebacks          {_fmt(d['memory']['l2_writebacks'], 0)}")
     lines.append(f"Top-level traffic      {_fmt(d['memory']['l2_requests'], 0)} requests, "
                  f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
     lines.append(f"Bytes read / written   {_fmt(d['memory']['dram_bytes_read'], 0)} / "

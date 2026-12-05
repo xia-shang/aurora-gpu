@@ -35,36 +35,59 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // private SRAM and drives the CP ring through a 16-register host window and
   // an internal CP shadow (see docs/11-gpu-mcu.md).
   val mcu = Module(new GpuMcu(c))
-  // The CP memory master joins the CU request stream on the primary GPU port.
-  // Keeping it on the existing port avoids changing the top-level interface.
-  // Each CU contributes up to two masters: its L1 data/instruction port and,
-  // when `useMmu`, its page-table walk port. Both join this arbiter, so the
-  // walker traffic stays on the existing `io.mem` interface.
+  // Every device master joins one round-robin arbiter and then the shared L2:
+  // each CU contributes its L1 data/instruction port and, when `useMmu`, its
+  // page-table walk port; the CP and the MCU add one each; the rasterizer and
+  // the ROP add the graphics masters. A single stream is enough because all
+  // of them hold at most one request in flight, and it makes the L2 the one
+  // GPU point of coherence (docs/03-memory-model.md §3). The previous
+  // `io.mem2` graphics port is retained for the top-level interface but is
+  // tied off: the rasterizer/ROP traffic now leaves through `io.mem` behind
+  // the L2 (this is also the "L2 off" A/B path, so both configurations route
+  // identically and differ only by the cache).
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
-  val arb = Module(new MemArbiter(c, cuMasters + 2))
+  val arb = Module(new MemArbiter(c, cuMasters + 4))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
   }
   arb.io.in(cuMasters) <> cp.io.mem
   arb.io.in(cuMasters + 1) <> mcu.io.mem
-  io.mem <> arb.io.out
-  // The fixed-function rasterizer and the ROP share the graphics memory
-  // master. In silicon this joins the L2 crossbar; in the Verilator harness it
-  // is the second external port. A 2-input round-robin arbiter is enough
-  // because both blocks hold at most one request in flight, and the ROP only
-  // starts after the rasterizer has finished.
-  val gfxArb = Module(new MemArbiter(c, 2))
-  gfxArb.io.in(0) <> raster.io.mem
-  gfxArb.io.in(1) <> rop.io.mem
-  // Connect fields explicitly: both sides are masters, so <> would fight over
-  // the response-channel directions.
-  io.mem2.req.valid := gfxArb.io.out.req.valid
-  io.mem2.req.bits := gfxArb.io.out.req.bits
-  gfxArb.io.out.req.ready := io.mem2.req.ready
-  io.mem2.resp.ready := gfxArb.io.out.resp.ready
-  gfxArb.io.out.resp.valid := io.mem2.resp.valid
-  gfxArb.io.out.resp.bits := io.mem2.resp.bits
+  arb.io.in(cuMasters + 2) <> raster.io.mem
+  arb.io.in(cuMasters + 3) <> rop.io.mem
+
+  // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
+  // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
+  // one build can run the on/off differential. Toggling is a quiescent-time
+  // operation: the L2 is flushed before it is bypassed and invalidated before
+  // it is re-enabled (see the host write path below).
+  val l2En = RegInit(c.useL2.B)
+  val l2: Option[L2] = if (c.useL2) Some(Module(new L2(c))) else None
+  l2.foreach { m =>
+    m.io.in.req.valid := arb.io.out.req.valid && l2En
+    m.io.in.req.bits := arb.io.out.req.bits
+    m.io.in.resp.ready := arb.io.out.resp.ready
+    m.io.mem.resp.valid := io.mem.resp.valid
+    m.io.mem.resp.bits := io.mem.resp.bits
+
+    io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
+    io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
+    m.io.mem.req.ready := io.mem.req.ready
+    arb.io.out.req.ready := Mux(l2En, m.io.in.req.ready, io.mem.req.ready)
+
+    io.mem.resp.ready := Mux(l2En, m.io.mem.resp.ready, arb.io.out.resp.ready)
+    arb.io.out.resp.valid := Mux(l2En, m.io.in.resp.valid, io.mem.resp.valid)
+    arb.io.out.resp.bits := Mux(l2En, m.io.in.resp.bits, io.mem.resp.bits)
+  }
+  if (!c.useL2) {
+    io.mem <> arb.io.out
+  }
+
+  // The retained graphics port is unused. Drive a quiescent slave interface so
+  // the Verilator/SoC harnesses still see a valid top-level port.
+  io.mem2.req.valid := false.B
+  io.mem2.req.bits := 0.U.asTypeOf(new AuroraMemReq(c))
+  io.mem2.resp.ready := true.B
 
   val cycle = RegInit(0.U(64.W))
   cycle := cycle + 1.U
@@ -198,8 +221,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   cp.io.clearFault := cpClearFault || mcu.io.cp.clearFault
   cp.io.clockCount := cycle
 
+  // The CP retires a fence immediately, but the fence must not become visible
+  // to the host/MCU before the L2 has written its dirty lines back: the CP
+  // TIMESTAMP write and the kernel's output live in the L2. `cpFenceVisible`
+  // is the released view; the release happens on `l2FlushDone` below.
+  val cpFenceVisible = RegInit(0.U(64.W))
+
   mcu.io.cpStatus.ringHead := cp.io.ringHead
-  mcu.io.cpStatus.fenceAck := cp.io.fenceAck
+  mcu.io.cpStatus.fenceAck := cpFenceVisible
   mcu.io.cpStatus.irqStatus := cp.io.irqStatus
   mcu.io.cpStatus.busy := cp.io.busy
   mcu.io.cpStatus.fault := cp.io.fault
@@ -275,6 +304,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val launchBlock = RegInit(32.U(32.W))
   val launchEntry = RegInit(0.U(32.W))
 
+  // ----------------------------------------------------- L2 boundary release
+  // Kernel/grid, raster, ROP and CP-fence completions are architectural
+  // boundaries: the host may read device memory right after them, but a
+  // write-back L2 may still hold dirty lines. The event is latched, a flush is
+  // issued when the L2 is free, and the visible completion is released only
+  // after `l2FlushDone`. With the L2 disabled the event is released
+  // immediately. `l2FlushMask` snapshots which events the running flush
+  // covers, so an event that arrives during the flush stays pending and
+  // triggers a second flush.
+  val l2PendKernel = RegInit(false.B)
+  val l2PendRaster = RegInit(false.B)
+  val l2PendRop = RegInit(false.B)
+  val l2PendFence = RegInit(false.B)
+  val l2InFlight = RegInit(false.B)
+  val l2FlushMask = RegInit(0.U(4.W))
+  val l2FlushDoneSticky = RegInit(false.B)
+  val l2AnyPend = l2PendKernel || l2PendRaster || l2PendRop || l2PendFence
+  val l2Active = c.useL2.B && l2En
+  val l2FlushStart = WireDefault(false.B)
+  val l2HostFlush = WireDefault(false.B)
+  val l2HostInvalidate = WireDefault(false.B)
+  val l2FlushDone = l2.map(_.io.flushDone).getOrElse(false.B)
+
   // MCU host window: a 16-register aperture at 0x02c0..0x02ff. Host traffic is
   // gated into the MCU here; the top's CSR switch never sees these addresses.
   val mcuSel = io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
@@ -325,8 +377,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.CP_RING_HEAD.U(16.W) -> cp.io.ringHead,
       HostRegs.CP_FENCE_SEQ_LO.U(16.W) -> cpFenceSeqSrc(31, 0),
       HostRegs.CP_FENCE_SEQ_HI.U(16.W) -> cpFenceSeqSrc(63, 32),
-      HostRegs.CP_FENCE_ACK_LO.U(16.W) -> cp.io.fenceAck(31, 0),
-      HostRegs.CP_FENCE_ACK_HI.U(16.W) -> cp.io.fenceAck(63, 32),
+      HostRegs.CP_FENCE_ACK_LO.U(16.W) -> cpFenceVisible(31, 0),
+      HostRegs.CP_FENCE_ACK_HI.U(16.W) -> cpFenceVisible(63, 32),
       HostRegs.CP_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cp.io.irqStatus),
       HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpIrqMaskSrc),
       HostRegs.CP_STATUS.U(16.W) -> Cat(0.U(29.W), cpEnableSrc, cp.io.fault, cp.io.busy),
@@ -473,6 +525,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         // One-cycle flush pulse, delivered to every CU's TLB/page-walk cache.
         when(io.host.wdata(0)) { mmuFlush := true.B }
       }
+      is(HostRegs.L2_CTL.U(16.W)) {
+        // Runtime L2 enable for the on/off differential. Flush/invalidate are
+        // one-cycle requests latched by the L2; the host polls L2_STATUS. The
+        // harness only changes `enable` while the device is quiescent
+        // (sim/main.cpp writes it once after reset).
+        when(c.useL2.B) {
+          l2En := io.host.wdata(0)
+          when(io.host.wdata(1)) { l2HostFlush := true.B }
+          when(io.host.wdata(2)) { l2HostInvalidate := true.B }
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -617,14 +680,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val doneNow = PopCount(doneFires)
   when(doneNow =/= 0.U) { doneCnt := doneCnt + doneNow }
 
-  when(!cpEnableSrc && running && (nextWg >= launchGrid) &&
-       (doneCnt + doneNow === launchGrid)) {
-    running := false.B
-    doneReg := true.B
-    fenceAck := fenceSeq
-    perfLastKernelCycles := (cycle - perfGridStart)(31, 0)
-    perfFenceCycles := (cycle - perfGridStart)(31, 0)
-    perfKernelCount := perfKernelCount + 1.U
+  val gridFinished = !cpEnableSrc && running && (nextWg >= launchGrid) &&
+    (doneCnt + doneNow === launchGrid)
+  when(gridFinished && !l2PendKernel && !doneReg) {
+    when(l2Active) {
+      // Hold the grid resident until the L2 has drained its dirty lines.
+      l2PendKernel := true.B
+    }.otherwise {
+      running := false.B
+      doneReg := true.B
+      fenceAck := fenceSeq
+      perfLastKernelCycles := (cycle - perfGridStart)(31, 0)
+      perfFenceCycles := (cycle - perfGridStart)(31, 0)
+      perfKernelCount := perfKernelCount + 1.U
+    }
   }
 
   // Wall-clock cycles with a grid resident (sum over kernels). This is the
@@ -650,8 +719,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   cp.io.raster.fragCount := raster.io.fragCount
   cp.io.raster.fault := raster.io.fault
   when(raster.io.done) {
-    rasterDone := true.B
     when(raster.io.fault =/= 0.U) { rasterFault := raster.io.fault }
+    when(l2Active) { l2PendRaster := true.B }.otherwise { rasterDone := true.B }
   }
 
   rop.io.start := Mux(cpEnableSrc, cp.io.rop.start, ropStart)
@@ -674,10 +743,49 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   cp.io.rop.fault := rop.io.fault
   cp.io.rop.passed := rop.io.passed
   when(rop.io.done) {
-    ropDone := true.B
     ropFault := rop.io.fault
     ropPassed := rop.io.passed
+    when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
   }
+
+  // ------------------------------------------------------ L2 release logic
+  when(cp.io.fenceAck =/= cpFenceVisible && !l2PendFence) {
+    when(l2Active) { l2PendFence := true.B }
+      .otherwise { cpFenceVisible := cp.io.fenceAck }
+  }
+  // Issue one flush for the events currently pending. `l2InFlight` keeps it
+  // single-outstanding; an event arriving during the flush stays pending and
+  // is covered by a second flush.
+  when(l2Active && l2AnyPend && !l2InFlight) {
+    l2FlushStart := true.B
+    l2InFlight := true.B
+    l2FlushMask := Cat(l2PendFence, l2PendRop, l2PendRaster, l2PendKernel)
+  }
+  when(l2FlushDone) {
+    l2FlushDoneSticky := true.B
+    when(l2FlushMask(0)) {
+      running := false.B
+      doneReg := true.B
+      fenceAck := fenceSeq
+      perfLastKernelCycles := (cycle - perfGridStart)(31, 0)
+      perfFenceCycles := (cycle - perfGridStart)(31, 0)
+      perfKernelCount := perfKernelCount + 1.U
+      l2PendKernel := false.B
+    }
+    when(l2FlushMask(1)) { rasterDone := true.B; l2PendRaster := false.B }
+    when(l2FlushMask(2)) { ropDone := true.B; l2PendRop := false.B }
+    when(l2FlushMask(3)) {
+      cpFenceVisible := cp.io.fenceAck
+      l2PendFence := false.B
+    }
+    l2InFlight := false.B
+  }
+  l2.foreach { m =>
+    m.io.perfClear := perfClear
+    m.io.flushStart := l2FlushStart || l2HostFlush
+    m.io.invalidate := l2HostInvalidate
+  }
+  when(l2HostFlush) { l2FlushDoneSticky := false.B }
 
   // ---------------------------------------------------------- perf read mux
   // The whole 0x0200..0x12ff window is served here, outside the dense
@@ -825,8 +933,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       }
     }
   }
+  // Shared-L2 control/status and counter window (0x1300..0x1348). Served
+  // outside the dense HostRegs MuxLookup, like the performance window.
+  val l2InGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_BASE.U &&
+    io.host.addr < (HostRegs.L2_BASE + 0x50).U
+  val l2Rdata = WireDefault(0.U(32.W))
+  l2.foreach { m =>
+    val s = m.io.stats
+    when(l2InGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x00.U) {
+          l2Rdata := Cat(0.U(29.W), l2FlushDoneSticky, m.io.flushBusy, l2En)
+        }
+        is(0x04.U) { l2Rdata := Cat(0.U(29.W), l2FlushDoneSticky, m.io.flushBusy, l2En) }
+        is(0x08.U) { l2Rdata := s.requests }
+        is(0x0c.U) { l2Rdata := s.reads }
+        is(0x10.U) { l2Rdata := s.readHits }
+        is(0x14.U) { l2Rdata := s.readMisses }
+        is(0x18.U) { l2Rdata := s.writes }
+        is(0x1c.U) { l2Rdata := s.writeHits }
+        is(0x20.U) { l2Rdata := s.writeMisses }
+        is(0x24.U) { l2Rdata := s.atomics }
+        is(0x28.U) { l2Rdata := s.writebacks }
+        is(0x2c.U) { l2Rdata := s.memReqs }
+        is(0x30.U) { l2Rdata := s.memReads }
+        is(0x34.U) { l2Rdata := s.memWrites }
+        is(0x38.U) { l2Rdata := s.memReadBytes }
+        is(0x3c.U) { l2Rdata := s.memWriteBytes }
+        is(0x40.U) { l2Rdata := s.flushCycles }
+        is(0x44.U) { l2Rdata := (c.l2Bytes / (c.dataBits / 8)).U(32.W) }
+        is(0x48.U) { l2Rdata := (c.dataBits / 8).U(32.W) }
+      }
+    }
+  }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
-    Mux(perfInGlobal || perfInCu, perfRdata, hostRdata))
+    Mux(perfInGlobal || perfInCu, perfRdata,
+      Mux(l2InGlobal, l2Rdata, hostRdata)))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

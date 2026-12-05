@@ -203,8 +203,9 @@ This table is the verification gate around it.
   that cannot be validated is not evidence.
 - **Use.** A performance statement names workload, configuration, measurement
   method and counters. Without all four it is removed; this is the D13 rule.
-- **Current.** RTL functional counters + per-workgroup trace + `aurora-prof`;
-  no PMU sampling, no calibration, no L2/DRAM counters.
+- **Current.** RTL functional counters + per-workgroup trace + `aurora-prof` +
+  shared-L2 request/hit/miss/writeback/byte counters; no PMU sampling, no
+  calibration, no per-slice/MSHR/DRAM-controller queue counters.
 
 ### 3.5 Long-running soak
 

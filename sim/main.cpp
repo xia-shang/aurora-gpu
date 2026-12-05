@@ -133,6 +133,27 @@ static constexpr uint16_t REG_PERF_KERNEL_ID = 0x02b0;
 static constexpr uint16_t REG_PERF_SB_PENDING_CYCLES = 0x02b4;
 static constexpr uint16_t REG_PERF_SCHED_ELIGIBLE = 0x02b8;
 static constexpr uint16_t REG_PERF_SMEM_BANK_CONFLICTS = 0x02bc;
+// Shared-L2 control/status and counters (docs/perf.md §3.3). The window is
+// present only when the RTL build has AuroraConfig.useL2.
+static constexpr uint16_t REG_L2_CTL = 0x1300;
+static constexpr uint16_t REG_L2_STATUS = 0x1304;
+static constexpr uint16_t REG_L2_REQUESTS = 0x1308;
+static constexpr uint16_t REG_L2_READS = 0x130c;
+static constexpr uint16_t REG_L2_READ_HITS = 0x1310;
+static constexpr uint16_t REG_L2_READ_MISSES = 0x1314;
+static constexpr uint16_t REG_L2_WRITES = 0x1318;
+static constexpr uint16_t REG_L2_WRITE_HITS = 0x131c;
+static constexpr uint16_t REG_L2_WRITE_MISSES = 0x1320;
+static constexpr uint16_t REG_L2_ATOMICS = 0x1324;
+static constexpr uint16_t REG_L2_WRITEBACKS = 0x1328;
+static constexpr uint16_t REG_L2_MEM_REQS = 0x132c;
+static constexpr uint16_t REG_L2_MEM_READS = 0x1330;
+static constexpr uint16_t REG_L2_MEM_WRITES = 0x1334;
+static constexpr uint16_t REG_L2_MEM_READ_BYTES = 0x1338;
+static constexpr uint16_t REG_L2_MEM_WRITE_BYTES = 0x133c;
+static constexpr uint16_t REG_L2_FLUSH_CYCLES = 0x1340;
+static constexpr uint16_t REG_L2_LINES = 0x1344;
+static constexpr uint16_t REG_L2_LINE_BYTES = 0x1348;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -207,6 +228,7 @@ struct Options {
   uint32_t fb_base = 0;
   uint32_t fb_w = 256, fb_h = 256;
   uint32_t coalesce = 1;
+  uint32_t l2 = 1;
   std::string perf_trace;
   std::string gpu_fw;
   bool mcu_test = false;
@@ -271,8 +293,44 @@ static uint32_t get_word(uint64_t addr) {
   return v;
 }
 
-static void put_word(uint64_t addr, uint32_t v) {
+// Backing-store word write without any host/L2 side effects. This is what the
+// memory model itself uses (device writes and atomic RMW); `put_word` below is
+// the *host* path and additionally maintains the L2 coherence contract.
+static void mem_put_word(uint64_t addr, uint32_t v) {
   for (int i = 0; i < 4; i++) mem[(addr + i) % MEM_BYTES] = (v >> (8 * i)) & 0xff;
+}
+
+// The Verilator host owns the backing array and writes device memory out of
+// band (ring staging, test inputs). With the L2 enabled that is a
+// non-coherent I/O write: drain dirty lines to memory first, apply the host
+// write, then invalidate the cached copies. No-ops when the L2 is disabled.
+static bool l2_active() { return dut != nullptr && opt.l2 != 0; }
+
+static void l2_sync() {
+  if (!l2_active()) return;
+  host_write(REG_L2_CTL, 0x1u | 0x2u);  // enable + flush request
+  for (int i = 0; i < 200000; i++) {
+    if ((host_read(REG_L2_STATUS) & 0x2u) == 0) return;
+    if (i > 0 && (i % 50000) == 0) {
+      fprintf(stderr, "[l2] flush still busy after %d polls (status=0x%x, "
+                      "flush_cycles=%u, reqs=%u)\n", i,
+              host_read(REG_L2_STATUS), host_read(REG_L2_FLUSH_CYCLES),
+              host_read(REG_L2_REQUESTS));
+    }
+    step();
+  }
+  fprintf(stderr, "[l2] flush did not complete\n");
+}
+
+static void l2_invalidate() {
+  if (!l2_active()) return;
+  host_write(REG_L2_CTL, 0x1u | 0x4u);  // enable + invalidate request
+}
+
+static void put_word(uint64_t addr, uint32_t v) {
+  l2_sync();
+  mem_put_word(addr, v);
+  l2_invalidate();
 }
 
 static void put_word64(uint64_t addr, uint64_t v) {
@@ -665,7 +723,7 @@ static void step() {
       }
       uint32_t oldv = get_word(addr);
       uint32_t newv = atomic_rmw(atop, oldv, aoperand, acmp, asgn);
-      put_word(addr, newv);
+      mem_put_word(addr, newv);
       sl.data[0] = oldv;
       sl.valid = true;
     } else if (write) {
@@ -1022,6 +1080,27 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_i_hits = host_read(REG_PERF_I_HITS);
   const uint32_t g_i_mem_reqs = host_read(REG_PERF_I_MEM_REQS);
   const uint32_t g_i_mem_bytes = host_read(REG_PERF_I_MEM_BYTES);
+  // Shared-L2 counters (all zero when the build has no L2 or it is disabled).
+  const uint32_t g_l2_ctl = host_read(REG_L2_CTL);
+  const uint32_t g_l2_status = host_read(REG_L2_STATUS);
+  const uint32_t l2_enabled = g_l2_ctl & 1u;
+  const uint32_t g_l2_reqs = host_read(REG_L2_REQUESTS);
+  const uint32_t g_l2_reads = host_read(REG_L2_READS);
+  const uint32_t g_l2_read_hits = host_read(REG_L2_READ_HITS);
+  const uint32_t g_l2_read_misses = host_read(REG_L2_READ_MISSES);
+  const uint32_t g_l2_writes = host_read(REG_L2_WRITES);
+  const uint32_t g_l2_write_hits = host_read(REG_L2_WRITE_HITS);
+  const uint32_t g_l2_write_misses = host_read(REG_L2_WRITE_MISSES);
+  const uint32_t g_l2_atomics = host_read(REG_L2_ATOMICS);
+  const uint32_t g_l2_writebacks = host_read(REG_L2_WRITEBACKS);
+  const uint32_t g_l2_mem_reqs = host_read(REG_L2_MEM_REQS);
+  const uint32_t g_l2_mem_reads = host_read(REG_L2_MEM_READS);
+  const uint32_t g_l2_mem_writes = host_read(REG_L2_MEM_WRITES);
+  const uint32_t g_l2_mem_read_bytes = host_read(REG_L2_MEM_READ_BYTES);
+  const uint32_t g_l2_mem_write_bytes = host_read(REG_L2_MEM_WRITE_BYTES);
+  const uint32_t g_l2_flush_cycles = host_read(REG_L2_FLUSH_CYCLES);
+  const uint32_t g_l2_lines = host_read(REG_L2_LINES);
+  const uint32_t g_l2_line_bytes = host_read(REG_L2_LINE_BYTES);
   const uint32_t g_sb_pending = host_read(REG_PERF_SB_PENDING_CYCLES);
   const uint32_t g_sched_eligible = host_read(REG_PERF_SCHED_ELIGIBLE);
   const uint32_t g_smem_bank_conflicts = host_read(REG_PERF_SMEM_BANK_CONFLICTS);
@@ -1118,15 +1197,16 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint64_t idle = span * num_cu > g_cycles ? span * num_cu - g_cycles : 0;
   const double l1_hit = g_l1_read_reqs ? (double)g_l1_read_hits / g_l1_read_reqs : 0.0;
   const double i_hit = g_i_reqs ? (double)g_i_hits / g_i_reqs : 0.0;
+  const double l2_hit = g_l2_reads ? (double)g_l2_read_hits / g_l2_reads : 0.0;
 
   if (print) {
     fprintf(stderr,
             "perf: sm_active=%llu grid_cycles=%u issued=%u issue_rate=%.3f warps_active=%u "
             "stalls(no_ready=%u mem=%u barrier=%u icache=%u) wgs=%zu "
-            "l1_hit=%.3f mem_read=%uB mem_write=%uB\n",
+            "l1_hit=%.3f l2_hit=%.3f mem_read=%uB mem_write=%uB\n",
             (unsigned long long)g_cycles, g_grid_cycles, g_issued,
             g_cycles ? (double)g_issued / g_cycles : 0.0,
-            g_warp_active, g_sched, g_mem, g_bar, g_fetch, wgs.size(), l1_hit,
+            g_warp_active, g_sched, g_mem, g_bar, g_fetch, wgs.size(), l1_hit, l2_hit,
             g_mem_read_bytes, g_mem_write_bytes);
   }
   if (path.empty()) return true;
@@ -1197,13 +1277,44 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"smsp__inst_fetch_hit_rate\": " << i_hit << ",\n";
   o << "    \"smsp__inst_fetch_mem_requests\": " << g_i_mem_reqs << ",\n";
   o << "    \"smsp__inst_fetch_bytes\": " << g_i_mem_bytes << ",\n";
-  o << "    \"lts__t_requests\": " << g_mem_reqs << ",\n";
-  o << "    \"lts__t_sectors\": " << (uint64_t)(g_mem_read_bytes + g_mem_write_bytes) / 32 << ",\n";
+  // `lts__*` are L2-level metrics; `dram__*` are the external memory port.
+  // With the L2 disabled the two boundaries coincide (pre-G4 semantics).
+  o << "    \"lts__t_requests\": "
+    << (l2_enabled ? g_l2_reqs : g_mem_reqs) << ",\n";
+  o << "    \"lts__t_hit_count\": " << g_l2_read_hits << ",\n";
+  o << "    \"lts__t_miss_count\": " << g_l2_read_misses << ",\n";
+  o << "    \"lts__t_writebacks\": " << g_l2_writebacks << ",\n";
+  o << "    \"lts__t_atomics\": " << g_l2_atomics << ",\n";
+  o << "    \"lts__t_sectors\": "
+    << (uint64_t)(l2_enabled ? g_l2_mem_read_bytes + g_l2_mem_write_bytes
+                             : g_mem_read_bytes + g_mem_write_bytes) / 32 << ",\n";
   o << "    \"dram__bytes_read\": " << g_mem_read_bytes << ",\n";
   o << "    \"dram__bytes_write\": " << g_mem_write_bytes << ",\n";
   o << "    \"smsp__scoreboard_pending_cycles\": " << g_sb_pending << ",\n";
   o << "    \"smsp__scheduler_eligible_warp_cycles\": " << g_sched_eligible << ",\n";
   o << "    \"l1tex__data_bank_conflicts_pipe_lsu\": " << g_smem_bank_conflicts << "\n";
+  o << "  },\n";
+  o << "  \"l2\": {\n";
+  o << "    \"enabled\": " << (l2_enabled ? "true" : "false") << ",\n";
+  o << "    \"lines\": " << g_l2_lines << ",\n";
+  o << "    \"line_bytes\": " << g_l2_line_bytes << ",\n";
+  o << "    \"requests\": " << g_l2_reqs << ",\n";
+  o << "    \"reads\": " << g_l2_reads << ",\n";
+  o << "    \"read_hits\": " << g_l2_read_hits << ",\n";
+  o << "    \"read_misses\": " << g_l2_read_misses << ",\n";
+  o << "    \"read_hit_rate\": " << l2_hit << ",\n";
+  o << "    \"writes\": " << g_l2_writes << ",\n";
+  o << "    \"write_hits\": " << g_l2_write_hits << ",\n";
+  o << "    \"write_misses\": " << g_l2_write_misses << ",\n";
+  o << "    \"atomics\": " << g_l2_atomics << ",\n";
+  o << "    \"writebacks\": " << g_l2_writebacks << ",\n";
+  o << "    \"mem_requests\": " << g_l2_mem_reqs << ",\n";
+  o << "    \"mem_reads\": " << g_l2_mem_reads << ",\n";
+  o << "    \"mem_writes\": " << g_l2_mem_writes << ",\n";
+  o << "    \"mem_read_bytes\": " << g_l2_mem_read_bytes << ",\n";
+  o << "    \"mem_write_bytes\": " << g_l2_mem_write_bytes << ",\n";
+  o << "    \"flush_cycles\": " << g_l2_flush_cycles << ",\n";
+  o << "    \"flush_busy\": " << ((g_l2_status >> 1) & 1u) << "\n";
   o << "  },\n";
   o << "  \"cus\": [\n";
   for (uint32_t cu = 0; cu < num_cu; cu++) {
@@ -1301,6 +1412,10 @@ static bool capture_perf(const std::string &path, bool print) {
 
 int main(int argc, char **argv) {
   Verilated::commandArgs(argc, argv);
+  // Default runtime L2 enable; AURORA_L2=0 runs the same binary with the L2
+  // bypassed, which is how the A/B tests in tests/run_l2_sim.py avoid a
+  // second RTL build. --l2 overrides the environment.
+  if (const char *e = std::getenv("AURORA_L2")) opt.l2 = std::atoi(e) ? 1u : 0u;
   for (int i = 1; i < argc; i++) {
     std::string a = argv[i];
     auto next = [&]() -> std::string { return (i + 1 < argc) ? argv[++i] : ""; };
@@ -1320,6 +1435,7 @@ int main(int argc, char **argv) {
     else if (a == "--fb-width") opt.fb_w = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
+    else if (a == "--l2") opt.l2 = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--perf-trace") opt.perf_trace = next();
     else if (a == "--gpu-fw") opt.gpu_fw = next();
     else if (a == "--mcu-test") opt.mcu_test = true;
@@ -1332,7 +1448,7 @@ int main(int argc, char **argv) {
   }
   if (opt.image.empty() && !opt.mcu_test) {
     std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N] [--block N]\n"
-                 "                  [--coalesce 0|1] [--perf] [--perf-trace out.json]\n"
+                 "                  [--coalesce 0|1] [--l2 0|1] [--perf] [--perf-trace out.json]\n"
                  "                  [--gpu-fw fw.bin] [--mcu-test]\n";
     return 1;
   }
@@ -1362,6 +1478,11 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::cerr << "Aurora GPU online, version 0x" << std::hex << host_read(0x04) << std::dec << "\n";
+
+  // Runtime L2 enable (the RTL default is on; `--l2 0` bypasses it for the
+  // differential). This is the first device traffic after reset, so the L2 is
+  // empty and the switch needs no flush.
+  host_write(REG_L2_CTL, opt.l2 ? 1u : 0u);
 
   // GPU firmware/front-end processor. `--mcu-test` is a self-checking
   // bring-up test of the real control-plane path; `--gpu-fw` alone just boots
@@ -1428,6 +1549,30 @@ int main(int argc, char **argv) {
           host_read(0x00d4) & 1u, host_read(0x00d8), host_read(0x00dc),
           host_read(0x01d4), (unsigned long long)mem_req_count,
           (unsigned long long)mem_write_count);
+  {
+    const uint32_t en = host_read(REG_L2_CTL) & 1u;
+    const uint32_t reqs = host_read(REG_L2_REQUESTS);
+    const uint32_t reads = host_read(REG_L2_READS);
+    const uint32_t rhits = host_read(REG_L2_READ_HITS);
+    const uint32_t rmiss = host_read(REG_L2_READ_MISSES);
+    const uint32_t writes = host_read(REG_L2_WRITES);
+    const uint32_t whits = host_read(REG_L2_WRITE_HITS);
+    const uint32_t wmiss = host_read(REG_L2_WRITE_MISSES);
+    const uint32_t atoms = host_read(REG_L2_ATOMICS);
+    const uint32_t wb = host_read(REG_L2_WRITEBACKS);
+    const uint32_t mreq = host_read(REG_L2_MEM_REQS);
+    const uint32_t mread = host_read(REG_L2_MEM_READS);
+    const uint32_t mwrite = host_read(REG_L2_MEM_WRITES);
+    const uint32_t br = host_read(REG_L2_MEM_READ_BYTES);
+    const uint32_t bw = host_read(REG_L2_MEM_WRITE_BYTES);
+    const uint32_t fcy = host_read(REG_L2_FLUSH_CYCLES);
+    fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
+                    "write=%u whit=%u wmiss=%u atom=%u wb=%u "
+                    "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
+                    "bytes_write=%u flush_cycles=%u\n",
+            en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
+            mreq, mread, mwrite, br, bw, fcy);
+  }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;
   }

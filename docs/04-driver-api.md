@@ -154,8 +154,9 @@ struct aurora_fill_desc {           /* 24 B */
 `DRAW` carries VS/FS code and constant addresses, vertex/index buffers,
 framebuffer/depth bases, dimensions, cull/blend/write-mask state, and primitive
 count; the implemented 128-byte layout is in `docs/cp-abi.md` §5. The CP fetches
-descriptors through its own memory master (the top bypasses the L2), validates
-`size`, and writes `RING_HEAD` only after retirement.
+descriptors through its own memory master (which joins the shared L2 with the
+CU, MMU, MCU and graphics masters), validates `size`, and writes `RING_HEAD`
+only after retirement.
 The implemented command-processor and descriptor ABI is in
 [`docs/cp-abi.md`](cp-abi.md).
 The CP derives the AISA kernel-descriptor fields (`docs/01-isa.md §12`) and the

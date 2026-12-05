@@ -49,7 +49,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` module in `Memory.scala`; **not instantiated in `AuroraTop`**, which bypasses it and goes straight to the two 512-bit memory ports | G4: sliced write-back L2 + memory controller, ECC, device-scope coherence |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port: one shared direct-mapped 256 KiB, 64 B lines, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, cycle counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`) | G4.2: 16+ hashed slices, set-associative, MSHRs, ECC, sectored lines, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
@@ -91,9 +91,12 @@ v1 is a **single-GPU, single-device** coherence domain. There is no host cache
 coherence: the driver uses uncached/write-combined mappings plus explicit
 fences/cache maintenance.
 
-The bring-up target keeps **write-through L1** and an initially write-through
-L2 (no dirty lines to reason about); G4 moves the L2 to write-back with ECC
-once the coherence protocol is verified. Ordering
+The L1 stays **write-through, no write-allocate**; the integrated L2 is
+**write-back** and is the GPU point of coherence for the devices behind it.
+Because the Verilator host writes device memory out of band, `sim/main.cpp`
+models an I/O-coherent writer: it flushes the L2 and then invalidates the
+written lines around each host-side memory write. ECC and the fabric-level
+coherent protocol are still G4.2/G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
 device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
@@ -103,11 +106,17 @@ device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
 Current RTL: L1D is a direct-mapped 64-byte-line cache with 512-bit (64-byte)
 transfers, write-through and no write-allocate: a store hit invalidates and
 sends the strobed write to the memory port; a store miss goes straight to the
-port. The `L2` module is a single shared direct-mapped cache, also write-through
-on stores and allocate-on-read, but `AuroraTop` does not instantiate it: the CU
-and CP traffic leaves through `io.mem` and the rasterizer/ROP traffic through
-`io.mem2` (the target two-slice L2 in `docs/02-architecture.md` is not built).
-There is no dirty writeback, ECC, MESI, snooping, or host coherence.
+port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
+rasterizer and ROP) are merged into one round-robin arbiter and then the
+shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
+The L2 is one shared direct-mapped 256 KiB array of 64-byte lines: a read miss
+fills (writing back a dirty victim first), a write hit merges the byte strobes
+and leaves a dirty line, and a store miss is write-through without allocation.
+Atomics bypass the array. The host-visible boundaries (grid completion,
+rasterizer done, ROP done, CP fence) release only after the L2 has flushed its
+dirty lines, so a host read of the backing store observes the architectural
+result. ECC, MSHRs, banking/slicing, MESI and a full host-coherent fabric are
+not built.
 
 The LSU coalescer (§3.2) also sends *full-line* requests over this path: one
 line read fills L1D once for a group of lanes, and one strobed 512-bit line
@@ -120,7 +129,7 @@ The RTL implements 32-bit atomics on two paths:
 
 | Path | Instruction | Where the RMW happens |
 |---|---|---|
-| Global | `ATOM`, `RED` | backing memory behind L1D (the top bypasses the `L2` module; Verilator `sim/main.cpp`) |
+| Global | `ATOM`, `RED` | backing memory behind the L1D and the shared `L2` (the L2 forwards the RMW; Verilator `sim/main.cpp`) |
 | Shared | `ATOMS` | `SharedMem`'s single-outstanding port |
 
 **Sideband encoding.** `AuroraMemReq` and `L1Req` carry
@@ -132,12 +141,14 @@ The RTL implements 32-bit atomics on two paths:
 the LSU sends `write=1` to the MMU for `ATOM`/`RED` because an RMW needs write
 permission, even when a CAS ultimately fails.
 
-**Cache behaviour.** L1D (and the `L2` module when it is instantiated) treats
-atomics as uncached read-modify-writes: the request bypasses the arrays, the
-matching line (if present) is invalidated, and the response is forwarded to the
-LSU. This prevents a later load from observing a stale line. The request path
-remains single-outstanding, so atomics naturally serialise with all other
-traffic in this design.
+**Cache behaviour.** L1D and the L2 treat atomics as uncached
+read-modify-writes: the request bypasses the arrays, the matching line (if
+present) is invalidated, and the response is forwarded to the LSU. If the
+matching L2 line is dirty it is written back *before* the RMW reaches the
+backing store, so the old value the atomic returns is current. This prevents a
+later load from observing a stale line. The request path remains
+single-outstanding, so atomics naturally serialise with all other traffic in
+this design.
 
 **Ordering.** The standalone Verilator memory model executes each lane's RMW
 in order at the memory port, so 32 lanes issuing `ATOM.ADD` to one address see

@@ -33,7 +33,9 @@ AuroraTop
  │              64-entry PC hotspot table                        (per CU)
  ├─ L1D / L1I ── request/hit/miss and L1->memory byte counters   (per CU)
  ├─ ComputeUnit─ per-workgroup trace ring (start/end/CU/kernel)  (per CU)
- └─ top       ── CU sums, grid/kernel lifetime, top-level memory-port traffic
+ ├─ L2        ── requests, read hits/misses, write hits/misses, atomics,
+ │              writebacks and external-memory bytes              (shared)
+ └─ top       ── CU sums, grid/kernel lifetime, external-port traffic
 ```
 
 * **Cycle-accurate.** Every `cycles`/`inst_executed`/stall/prefetch counter is
@@ -45,12 +47,14 @@ AuroraTop
   executing instruction increments the exact PC's 16-bit count if its tag is
   resident, otherwise it replaces the next round-robin slot. Counts are exact
   for resident PCs and the reporter says so. See §8.
-* **Not measured.** There is no PMU, no clock-domain sampling, no per-instruction
-  traced timestamp, and no L2 slice performance counters (the standalone top
-  bypasses the L2). `lts__*`/`dram__*` below are the top-level harness memory
-  port, which is the closest real boundary available in this build.
+* **Not measured.** There is no PMU, no clock-domain sampling and no
+  per-instruction traced timestamp. The L2 is one monolithic
+  single-outstanding array, so there are no per-slice/bank queue counters
+  (G4.2). `lts__*` are the L2 boundary; `dram__*` are the external harness
+  memory port.
 
-All counters live in the `0x0200..0x12ff` MMIO window, are cleared by
+All counters live in the `0x0200..0x12ff` and `0x1300..0x1348` MMIO windows,
+are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
 aggregate) while the trace still contains every workgroup with its kernel id.
@@ -127,13 +131,20 @@ but are counted as executed.
 | `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy). |
 | `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
 | `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
-| `lts__t_requests` | Top-level GPU memory-port requests (both harness ports, includes raster/ROP). |
-| `lts__t_sectors` | `(dram_bytes_read + dram_bytes_write) / 32`. |
-| `dram__bytes_read` | Bytes read at the top port: full 64-byte lines, 4 bytes for atomics. |
-| `dram__bytes_write` | Strobed bytes written at the top port. |
+| `lts__t_requests` | Requests accepted by the shared L2 from the device masters. With `--l2 0` this degenerates to the external port count (pre-G4 semantics). |
+| `lts__t_hit_count` / `_miss_count` | L2 read hits / read misses. A miss is a line fill; a dirty-victim writeback may add an external write. |
+| `lts__t_writebacks` | Dirty lines written back on eviction, before a dirty-line atomic, or by a boundary flush. |
+| `lts__t_atomics` | Atomic RMWs forwarded by the L2 to the backing store. |
+| `lts__t_sectors` | `(dram_bytes_read + dram_bytes_write) / 32` (external boundary). |
+| `dram__bytes_read` | Bytes read from external memory: full 64-byte fills, 4 bytes for an atomic RMW. |
+| `dram__bytes_write` | Strobed write-through bytes and full 64-byte dirty writebacks. |
 
-There is no L2 in `AuroraTop` in this build; the `lts__*` and `dram__*` names are
-kept for Nsight-compatible tooling but denote the harness memory boundary.
+The JSON also carries an explicit `l2` object (`enabled`, `lines`,
+`line_bytes`, `requests`, `reads`, `read_hits`, `read_misses`,
+`read_hit_rate`, `writes`, `write_hits`, `write_misses`, `atomics`,
+`writebacks`, `mem_requests`, `mem_reads`, `mem_writes`, `mem_read_bytes`,
+`mem_write_bytes`, `flush_cycles`). The analyzer uses it when present and
+falls back to the old top-port numbers for older traces.
 
 ### 2.5 Workgroups and kernels
 
@@ -265,7 +276,39 @@ Nsight PC-sampling replacement.
 
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
-There is no L2 slice window; top-level traffic is in the global window.
+
+### 3.3 Shared-L2 window (`L2_BASE = 0x1300`)
+
+Present when the build has `AuroraConfig.useL2` (the default); reads return
+zero otherwise. The counters reset on `PERF_CTL.clear` and otherwise
+free-run, like the rest of the perf window.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1300` | `L2_CTL` | RW | bit0 enable, bit1 flush (W1P), bit2 invalidate (W1P) |
+| `0x1304` | `L2_STATUS` | RO | bit0 enabled, bit1 flush busy, bit2 flush-done sticky |
+| `0x1308` | `L2_REQUESTS` | RO | accepted device requests |
+| `0x130c` | `L2_READS` | RO | read requests |
+| `0x1310` | `L2_READ_HITS` | RO | read hits |
+| `0x1314` | `L2_READ_MISSES` | RO | read misses (line fills) |
+| `0x1318` | `L2_WRITES` | RO | write requests |
+| `0x131c` | `L2_WRITE_HITS` | RO | writes absorbed by a cached line |
+| `0x1320` | `L2_WRITE_MISSES` | RO | write-through stores |
+| `0x1324` | `L2_ATOMICS` | RO | atomic RMWs forwarded |
+| `0x1328` | `L2_WRITEBACKS` | RO | dirty lines written back |
+| `0x132c` | `L2_MEM_REQS` | RO | external-memory requests |
+| `0x1330` | `L2_MEM_READS` | RO | external reads (fills + atomic RMW) |
+| `0x1334` | `L2_MEM_WRITES` | RO | external writes (write-through + writebacks) |
+| `0x1338` | `L2_MEM_READ_BYTES` | RO | external read bytes |
+| `0x133c` | `L2_MEM_WRITE_BYTES` | RO | external write bytes |
+| `0x1340` | `L2_FLUSH_CYCLES` | RO | cycles spent flushing dirty lines |
+| `0x1344` | `L2_LINES` | RO | line count (4096 for 256 KiB / 64 B) |
+| `0x1348` | `L2_LINE_BYTES` | RO | line size (64) |
+
+`--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
+the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
+with `scripts/build_sim.sh` elaborates the bypass with no L2 state at all.
+See §6.3 for a measured hit/miss report.
 
 ---
 
@@ -381,7 +424,11 @@ inventing spans. Keep the same clock unit for both sides.
 
 ---
 
-## 6. Real demo report: vecadd (measured)
+## 6. Real demo report: vecadd (measured, pre-G4 baseline)
+
+> These numbers were captured before the shared L2 was integrated and are kept
+> as the comparison baseline. The same command with the current RTL reports the
+> additional L2 counters; run it with `--l2 0` to reproduce this baseline.
 
 Command:
 
@@ -436,7 +483,11 @@ issue/execute. The 4 L1D reads are all cold line fills (0% hit) because this
 kernel touches each line once; the 6 L1D->memory requests move 384 bytes and
 the 2 stores write 128 bytes.
 
-## 7. Real demo report: triangle (measured)
+## 7. Real demo report: triangle (measured, pre-G4 baseline)
+
+> Captured before the L2 integration; `--l2 0` reproduces the same memory
+> boundary. See §3.3 and `tests/run_l2_sim.py` for the L2 window and the
+> hit/miss microbenchmark.
 
 Command:
 
@@ -584,8 +635,10 @@ stall categories partition the 1,255 active cycles exactly.
   counter does not measure a saved stall. A multi-lane banked port is G3.6
   follow-up work.
 * Branch resolution is single-cycle; `branch_resolving` is structurally zero.
-* No L2 slice, PMU, clock gating or power counters; `lts__*`/`dram__*` are the
-  top-level memory boundary.
+* The L2 is one monolithic single-outstanding array: there are no per-slice,
+  MSHR, queue-depth or ECC counters, and the flush is a linear scan (up to
+  4096 cycles plus one writeback per dirty line). `lts__*` are the L2 boundary
+  and `dram__*` the external memory boundary.
 * Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
   cycles are simulation numbers, not silicon projections.
 * Trace ring: 512 workgroups per CU, saturating with a sticky overflow flag.
@@ -609,12 +662,15 @@ stall categories partition the 1,255 active cycles exactly.
 |---|---|
 | `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
 | `hw/src/main/scala/aurora/Memory.scala` | L1D/L1I request, hit and byte counters |
+| `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
-| `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, top-level port counters |
+| `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush |
 | `hw/src/main/scala/aurora/Host.scala` | register offsets |
 | `sim/main.cpp` | `--perf`, `--perf-trace`, JSON writer |
 | `tools/perf/aurora_perf.py` | analyzer library + CLI |
 | `tools/perf/aurora-prof` | `aurora-prof` executable |
 | `tests/test_perf.py` | synthetic analyzer unit tests |
 | `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
+| `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
+| `tests/programs/l2_bench.s` | 512-line cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |

@@ -175,7 +175,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | 9 | MMA | INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a 16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; MMA stays gated out of the default Verilator config (G5) |
 | 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is advertised for 16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops; the Vulkan runtime executes the lowering on the RefBackend. The RTL `SimBackend` path, packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain open (G5) |
 | 11 | Atomics/fences | 32-bit only in RTL; the SoC AXI bridge does a best-effort RMW, so device-scope atomicity across masters is phase 2; `MEMBAR` is a no-op (G4) |
-| 12 | L2 integration | The `L2` module exists in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory masters (G4) |
+| 12 | L2 integration | Shared 256 KiB direct-mapped write-back L2 integrated in `AuroraTop` (G4 slice): all device masters merge into one stream, atomics are forwarded, MMU/CP/raster/ROP traffic passes through, dirty lines flush at host-visible boundaries, `L2_*` counters; sliced/set-associative/MSHR/ECC L2 and a memory controller remain G4.2 |
 | 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM; general-purpose system memory (DRAM/UMA), its coherence policy and the SoC interrupt controller are not implemented (G4/G7) |
 | 14 | Verification depth | No Chisel module unit tests, no random ISA differential RTL-vs-emulator, no functional coverage, no formal, no CI (per project direction) (G8) |
 | 15 | Product claims | No Vulkan CTS, benchmark or hardware-FLOPS claim; the perf counters are a functional snapshot, not a PMU (G8) |

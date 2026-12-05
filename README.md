@@ -53,11 +53,11 @@ EXTRAS overlay in [`thirdparty/aurora-gem5/`](thirdparty/aurora-gem5/README.md).
  │       per-CU scheduler            rasterizer → FS → ROP             │
  │       CU0..CU1: SIMT + L1I/L1D + smem, per-CU Sv39 MMU (optional)   │
  │                └──────────┬─────────────┘                           │
- │                    MemArbiter (primary)   MemArbiter (graphics)     │
- └───────────────────────────┼─────────────────────┼───────────────────┘
-                             ▼                     ▼
-              two 512-bit memory masters (no L2 in the top;
-              the L2 module exists but AuroraTop bypasses it)
+ │                    MemArbiter (all device masters)                  │
+ └───────────────────────────┼─────────────────────────────────────────┘
+                             ▼
+              shared write-back L2 (256 KiB, 64 B lines) → 512-bit
+              memory master; io.mem2 retained but tied off
         │
         ▼
    Verilator TB: flat 256 MiB DRAM; AuroraSoC: 4 MiB shared SRAM today,
@@ -194,7 +194,7 @@ the kernels/inputs, launches the GPU via AXI4-Lite MMIO, and polls completion.
 |---|---|
 | AISA v1 spec, assembler, reference emulator | Implemented (bring-up ISA); 227 Python tests pass (5 skipped) |
 | Chisel SIMT core (ALU/FP/MEM/CTRL/MISC subset) | Implemented; vecadd, saxpy, shared-memory reduction and 32-bit atomics pass in Verilator |
-| L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; L2 exists but is bypassed in the top |
+| L1I/L1D/shared memory | Implemented, direct-mapped 64 B lines; shared 256 KiB direct-mapped write-back L2 integrated in `AuroraTop` (G4 slice) with flush/invalidate, atomics forwarding, MMU-walk/CP/raster/ROP traffic and `L2_*` counters; `useL2=false` / `--l2 0` bypasses it |
 | Workgroup launch and barriers | Implemented (1-D grids, ≤128 threads/workgroup) |
 | Graphics (VS + raster + FS + ROP) | Bring-up path works end-to-end (128×128 PPM/PNG); ROP depth test + blending wired into `AuroraTop`, two-triangle depth/blend demo checked pixel-exactly. Production graphics (top-left rule, 2×2 quads, perspective-correct, clipping/culling, early-Z, MSAA, textures, RTL ICD path) is open — G6 |
 | MMU / TLB / page walker | Sv39 per-CU MMU integrated on the global LSU path (`useMmu`), 32-entry TLB + 8-entry walker cache, walker master on the existing top port; MMIO `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT`; SoC vecadd runs mapped pages and faults with ISA code 3. I-fetch translation and ASIDs are planned |

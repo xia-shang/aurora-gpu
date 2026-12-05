@@ -25,9 +25,9 @@
 > bank-conflict counters. The four-scheduler SM shell, banked 256 KiB register
 > file, operand collector, mask stack, MSHRs and L1 v2 remain target.
 >
-> **Not implemented / still target:** an integrated L2 (the `L2` module exists
-> in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory
-> masters), a texture unit, a DMA engine, general-purpose system memory behind
+> **Not implemented / still target:** a sliced/MSHR/ECC L2 and memory
+> controller (the G4 slice has one shared write-back `L2` in `AuroraTop`, see
+> [`03-memory-model.md`](03-memory-model.md) §3), a texture unit, a DMA engine, general-purpose system memory behind
 > the SoC interconnect (UMA; the current SoC uses 4 MiB of on-chip SRAM),
 > Vulkan graphics on the RTL, I-fetch translation and ASIDs, LLM tensor
 > formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async copies,
@@ -108,11 +108,12 @@
 
  AuroraSoC wraps AuroraTop:
   RV32I CPU ── AXI4-Lite ──► BAR0 CSRs
-  4 MiB SRAM ◄── Axi4Ram ×2 ◄── Axi4Master ×2 ◄── io.mem / io.mem2
+ 4 MiB SRAM ◄── Axi4Ram ×2 ◄── Axi4Master ×2 ◄── io.mem (L2) / io.mem2 (tied off)
 ```
 
-The `L2` module is not instantiated in `AuroraTop`; the two `AuroraMemPort`s go
-directly to the Verilator memory model (or the SoC's two AXI4 masters).
+`AuroraTop` merges every device master and drives the shared `L2`; only
+`io.mem` carries traffic to the Verilator memory model (or the SoC's primary
+AXI4 master). `io.mem2` is retained for interface compatibility but tied off.
 
 Single clock domain in v1 (target 500 MHz on a modern process; simulation uses
 an abstract memory latency). The design is fully parameterized by
@@ -171,10 +172,10 @@ transaction for everything else. It is implemented inline in `SIMTCore`
 boundary.
 
 L1D is direct-mapped, 64-byte lines, write-through with no write-allocate.
-The target L2 is shared, two slices interleaved on address bit 6, 64-byte
-lines, and write-through in v1 (write-back is a later optimization). The
-target memory port carries a full 64-byte line per request; the current RTL
-uses one 512-bit line transfer, not 32-byte beats.
+The integrated G4 L2 is one shared direct-mapped 256 KiB cache with 64-byte
+lines and write-back on read allocation; the target is two or more hashed
+slices interleaved on address bit 6. The current memory port carries a full
+64-byte line per request, not 32-byte beats.
 
 ## 3. Graphics pipeline
 

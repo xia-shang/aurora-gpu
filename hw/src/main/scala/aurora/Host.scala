@@ -187,6 +187,31 @@ object HostRegs {
   val PERF_CU_STRIDE = 0x0100
   val PERF_CU_END = 0x1300
 
+  // Shared-L2 control and counters (0x1300..0x1347). This window sits after
+  // the per-CU performance block and is instantiated only when
+  // `AuroraConfig.useL2` is set. The write policy is documented in
+  // docs/03-memory-model.md §3 and the counters in docs/perf.md §3.3.
+  val L2_BASE = 0x1300
+  val L2_CTL = 0x1300            // RW bit0 enable, bit1 flush (W1P), bit2 invalidate (W1P)
+  val L2_STATUS = 0x1304         // RO bit0 enabled, bit1 flush busy, bit2 flush done sticky
+  val L2_REQUESTS = 0x1308       // RO accepted requests from the device masters
+  val L2_READS = 0x130c          // RO read requests
+  val L2_READ_HITS = 0x1310      // RO read hits
+  val L2_READ_MISSES = 0x1314    // RO read misses (line fills + dirty evictions)
+  val L2_WRITES = 0x1318         // RO write requests
+  val L2_WRITE_HITS = 0x131c     // RO writes absorbed by a dirty line
+  val L2_WRITE_MISSES = 0x1320   // RO write-through stores
+  val L2_ATOMICS = 0x1324        // RO atomic RMW requests forwarded to memory
+  val L2_WRITEBACKS = 0x1328     // RO dirty lines written back (evict/atomic/flush)
+  val L2_MEM_REQS = 0x132c       // RO requests to external memory
+  val L2_MEM_READS = 0x1330      // RO external reads (line fills + atomic RMW)
+  val L2_MEM_WRITES = 0x1334     // RO external writes (write-through + writebacks)
+  val L2_MEM_READ_BYTES = 0x1338 // RO external bytes read
+  val L2_MEM_WRITE_BYTES = 0x133c// RO external bytes written
+  val L2_FLUSH_CYCLES = 0x1340   // RO cycles spent flushing dirty lines
+  val L2_LINES = 0x1344          // RO line count
+  val L2_LINE_BYTES = 0x1348     // RO bytes per line
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

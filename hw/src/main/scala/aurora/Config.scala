@@ -24,6 +24,12 @@ case class AuroraConfig(
     dataBits: Int = 512,
     fbWidth: Int = 256,
     fbHeight: Int = 256,
+    /** G4: instantiate the shared [[L2]] between the merged device master
+      * stream (CU L1s, MMU walkers, CP, MCU, rasterizer, ROP) and external
+      * memory. `false` keeps the pre-G4 bypass path for a direct A/B build;
+      * the host can also toggle it at run time through `L2_CTL` for
+      * differential runs (see docs/perf.md §3.3). */
+    useL2: Boolean = true,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
