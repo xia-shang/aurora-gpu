@@ -773,11 +773,16 @@ Grid, rasterizer, ROP and CP-fence boundaries hold the visible completion
 until the flush drains, so the host observes the result through the backing
 store. Atomics are forwarded as uncached RMWs and a matching dirty line is
 cleaned first; MMU page-walk reads allocate in the same L2. Evidence:
-`tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/atomic_sum/coalescer/L2
-microbenchmark, on/off byte-identical plus emulator golden) and the
-`l2:`/`L2_*` counters. Not done: 16+ hashed slices, set-associativity, MSHRs,
-ECC, sector granularity, zero/constant compression and the FR-FCFS controller
-— the L2 is one monolithic single-outstanding array in this slice.
+`tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/atomic_sum/word-store
+merge/coalescer/L2 microbenchmark, L2 on/off byte-identical plus emulator
+golden), `tests/run_atomics_sim.py` (72 atomic RMWs forwarded), the coalescer
+A/B (7/7 kernels on and off), `tests/run_g3_sim.py` on and off, the MCU firmware
+test (35/35 stages, 33,940 cycles on / 7,711 bypassed), the full triangle
+VS/raster/FS/ROP demo (both the single and depth/blend buffers match the
+models with the L2 enabled), and the `l2:`/`L2_*` counters. Not done: 16+
+hashed slices, set-associativity, MSHRs, ECC, sector granularity,
+zero/constant compression and the FR-FCFS controller — the L2 is one
+monolithic single-outstanding array in this slice.
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus
