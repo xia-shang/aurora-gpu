@@ -1035,23 +1035,28 @@ class SIMTCore(c: AuroraConfig) extends Module {
           when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
         }
         if (c.useMmu) {
-          when(!xlValid) {
-            // Global lane access: translate the virtual address first. The MMU
-            // accepts exactly one request; wait for it in sXlate. A whole
-            // 64-byte line lies inside one 4 KiB page, so translating the
-            // group leader covers every member.
-            val req = io.mmuReq.get
-            req.valid := true.B
-            req.bits.vaddr := memVaddr.get(laneIdx)
-            // Atomic RMW accesses need write permission even for a failed CAS.
-            req.bits.write := isStore || isAtomic
-            req.bits.exec := false.B
-            when(req.ready) { memPhase := 1.U }
-          }.otherwise {
-            if (c.coalesce) {
-              when(lineGroup) { issueGlobalLine(xlPaddr) }.otherwise { issueGlobal(xlPaddr) }
-            } else {
-              issueGlobal(xlPaddr)
+          // The memory FSM stays live during translation, so issue/retry only
+          // in the access phase. Re-asserting a translation request while the
+          // MMU is busy would violate its single-outstanding contract.
+          when(memPhase === 0.U) {
+            when(!xlValid) {
+              // Global lane access: translate the virtual address first. The
+              // MMU accepts exactly one request; `memPhase` waits for the
+              // response. A whole 64-byte line lies inside one 4 KiB page, so
+              // translating the group leader covers every member.
+              val req = io.mmuReq.get
+              req.valid := true.B
+              req.bits.vaddr := memVaddr.get(laneIdx)
+              // Atomic RMW accesses need write permission even for a failed CAS.
+              req.bits.write := isStore || isAtomic
+              req.bits.exec := false.B
+              when(req.ready) { memPhase := 1.U }
+            }.otherwise {
+              if (c.coalesce) {
+                when(lineGroup) { issueGlobalLine(xlPaddr) }.otherwise { issueGlobal(xlPaddr) }
+              } else {
+                issueGlobal(xlPaddr)
+              }
             }
           }
         } else {

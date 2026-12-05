@@ -182,10 +182,12 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | `SharedMem` atomic unit TB | `python3 tests/atomics/run_smem.py` | 120/120 requests match the Python model (all eight selectors, 32-lane ADD, signed MIN/MAX, CAS) |
 | G3 scheduler/scoreboard/bank unit benches | `scripts/sbt.sh hw test` | 6/6 pass: RR rotation and sparse masks, GTO oldest-warp pick, scoreboard per-warp blocking/complete/flush, bank probe conflict-free/2-way/32-way/broadcast/64-bit, banked `SharedMem` round-trip |
 | G3 two-warp scoreboard + bank-conflict RTL | `python3 tests/run_g3_sim.py` | `g3_warp_dual` (block 64, 2 warps) 1,018 cycles: C[i]=2i+3, 4 dispatch / 4 complete, max_pending 1, 180 pending warp-cycles, 47 eligible vs 31 grants; `g3_smem_bank` 1,018 cycles: data matches the emulator, 6 warp accesses / 192 lane-word accesses / 70 bank cycles / 64 conflict cycles |
+| G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); the scheduler/scoreboard unit benches already run at 4 warps. Not simulation-regressed at 4 warps. |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 208 grid cycles, 205 SM-active, 16 issued; 65.9% long-scoreboard, 18.5% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write; scoreboard 135 pending warp-cycles, 16 eligible/16 grants, 0 bank conflicts |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 346-test Python suite green |
+| SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
 | Vulkan suite | `ctest --test-dir build/vulkan` | 19 entries (17 core + 2 Python-driven); 3 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

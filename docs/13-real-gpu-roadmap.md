@@ -460,7 +460,8 @@ mapped to the G phase that continues it.
 frozen and relabelled, but the reproducible measurement sweep and the evidence
 manifest are not finished). G4–G7 contain partial foundations only — the Sv39
 global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP and a
-four-context MCU firmware — and none meets its exit gate. G1–G3 and G8 are not
+four-context MCU firmware — and none meets its exit gate. G1 and G2 are in
+progress, G3 has a first partial slice (G3.1/G3.6/G3.7; see §G3) and G8 is not
 started. The only evidence accepted as "current" is the bring-up inventory in
 [verification §9](06-verification.md) and the current-stage table in
 [verification plan §5](14-verification-plan.md).
@@ -696,8 +697,11 @@ overlap G2.
   (`g3_warp_dual.s`, block 64) check the counters and the result. **Not done:**
   four sub-partition schedulers, operand collector, 16-32 resident warps,
   per-warp out-of-order execution. `warpsPerCU=4` elaborates (scheduler and
-  scoreboard unit benches run at 4 warps); the checked-in Verilator model
-  remains 2 warps.
+  scoreboard unit benches run at 4 warps; a 1-CU x 4-warp `AuroraTop`
+  elaboration was run, but the simulation regression stays at 2 warps); the
+  checked-in Verilator model remains 2 warps. Because translation now runs in
+  the background memory FSM, the SoC Sv39 path was re-elaborated and
+  `aurora_soc_sim --mmu` re-run (PASS).
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
