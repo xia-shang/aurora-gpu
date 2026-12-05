@@ -1,10 +1,10 @@
-// Internal interfaces of the LLVM bring-up compiler.
+// Internal interfaces of the LLVM shader compiler.
 //
 // Split so the pipeline is testable in isolation:
 //
-//   spirv_to_llvm()   minimal SPIR-V -> LLVM IR text (sw/vulkan/llvm/)
-//   run_opt()         invoke the external LLVM 18 `opt` binary
-//   llvm_ir_to_aisa() minimal LLVM IR text -> AISA words
+//   spirv_to_llvm()   SPIR-V -> LLVM IR text (sw/vulkan/llvm/)
+//   run_opt()         invoke the external LLVM `opt` binary
+//   llvm_ir_to_aisa() LLVM IR text -> AISA words
 //
 // Only the public `aurora::compile_spirv_llvm` entry point is installed in
 // include/aurora/compiler_llvm.hpp; everything here is private to this
@@ -28,11 +28,14 @@ struct FrontendResult {
     std::vector<BindingSlot> bindings;
     uint32_t local_size[3] = {1, 1, 1};
     std::string entry_name;         // SPIR-V entry point name
+    uint32_t smem_bytes = 0;        // workgroup + cooperative-matrix tiles
+    GraphicsInfo graphics;          // stage/staging layout (graphics only)
 };
 
-// Minimal SPIR-V reader + LLVM IR emitter.  `options.binding_offsets` is
-// honoured (the ICD passes VkPipelineLayout slots); otherwise descriptor slots
-// are assigned in ascending (set, binding) order starting at 0x100.
+// SPIR-V reader + LLVM IR emitter for the documented Aurora shader subset.
+// `options.binding_offsets` is honoured (the ICD passes VkPipelineLayout
+// slots); otherwise descriptor slots are assigned in ascending (set, binding)
+// order starting at 0x100.
 FrontendResult spirv_to_llvm(const uint8_t* data, size_t size,
                              const CompileOptions& options);
 
@@ -58,9 +61,11 @@ struct BackendResult {
     std::string listing;
 };
 
-// Lowers the tiny LLVM IR subset emitted by the front-end to AISA v1.
+// Lowers the LLVM IR emitted by the front-end (after `opt`) to AISA v1.
 BackendResult llvm_ir_to_aisa(const std::string& ir,
-                              const CompileOptions& options);
+                              const CompileOptions& options,
+                              const GraphicsInfo& graphics,
+                              uint32_t smem_bytes);
 
 }  // namespace llvm_backend
 }  // namespace aurora

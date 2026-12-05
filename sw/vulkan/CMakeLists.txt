@@ -355,7 +355,7 @@ if(SPIRV_OPT)
 endif()
 
 add_executable(test_compiler tests/test_compiler.cpp)
-target_link_libraries(test_compiler PRIVATE aurora_compiler aurora_backend)
+target_link_libraries(test_compiler PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}"
   AURORA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -382,9 +382,13 @@ add_executable(test_llvm_compiler tests/test_llvm_compiler.cpp)
 target_link_libraries(test_llvm_compiler PRIVATE aurora_compiler_llvm
   aurora_compiler aurora_backend)
 target_compile_definitions(test_llvm_compiler PRIVATE
-  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}"
+  AURORA_LEGACY_COMPILER=1)
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
-  shader_triangle_vert)
+  shader_shared_rotate shader_llm_features shader_triangle_vert
+  shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
+  shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
+  shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -422,7 +426,7 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 add_executable(test_coopmat tests/test_coopmat.cpp)
-target_link_libraries(test_coopmat PRIVATE aurora_compiler aurora_backend)
+target_link_libraries(test_coopmat PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_coopmat PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_coopmat shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16
@@ -502,7 +506,7 @@ set_tests_properties(demo_vecadd_sim demo_saxpy_sim PROPERTIES
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 add_executable(test_sim_backend tests/test_sim_backend.cpp)
-target_link_libraries(test_sim_backend PRIVATE aurora_compiler aurora_backend)
+target_link_libraries(test_sim_backend PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd)

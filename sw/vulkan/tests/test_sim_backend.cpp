@@ -15,6 +15,7 @@
 
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
+#include "aurora/compiler_llvm.hpp"
 
 namespace {
 
@@ -79,7 +80,7 @@ int main() {
     aurora::CompileOptions opts;
     opts.narrow_addresses = backend->requires_narrow_addresses();
     aurora::CompileResult cr =
-        aurora::compile_spirv(spv.data(), spv.size(), opts);
+        aurora::compile_spirv_active(spv.data(), spv.size(), opts);
     if (!cr.ok) {
         std::fprintf(stderr, "test_sim_backend: compile failed: %s\n",
                      cr.error.c_str());
@@ -196,7 +197,7 @@ int main() {
     // RTL does not implement: reject it up front with a useful diagnostic
     // instead of letting the device fault.
     aurora::CompileOptions wide_opts;
-    aurora::CompileResult wide = aurora::compile_spirv(spv.data(), spv.size(),
+    aurora::CompileResult wide = aurora::compile_spirv_active(spv.data(), spv.size(),
                                                        wide_opts);
     CHECK(wide.ok);
     aurora::Kernel wide_kernel = kernel;

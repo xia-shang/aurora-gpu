@@ -43,6 +43,13 @@ struct LlvmCompileResult {
 LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
                                      const CompileOptions& options = {});
 
+// Selects the compiler through AURORA_VK_COMPILER.  The default (unset or
+// "llvm") is the LLVM pipeline; "legacy" reaches the retired hand-written
+// lowering only for differential/debug runs.  An unknown value is a loud
+// compile error, never a silent fallback.
+CompileResult compile_spirv_active(const uint8_t* data, size_t size,
+                                   const CompileOptions& options = {});
+
 // Resolves the LLVM `opt` binary without running it.  Returns true and sets
 // *opt_path when found; otherwise returns false and sets *error to an
 // actionable message.  `opt_path`/`error` may be null.

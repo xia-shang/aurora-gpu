@@ -1,21 +1,28 @@
-// Minimal LLVM IR -> AISA v1 backend for the G2 bring-up path.
+// LLVM IR -> AISA v1 backend.
 //
-// The input is the textual IR emitted by spirv_to_llvm.cpp after LLVM `opt`
-// has run mem2reg/instcombine/simplifycfg.  It implements the subset of LLVM
-// IR that survives that pipeline for the supported kernels:
+// Consumes the textual IR emitted by spirv_to_llvm.cpp after LLVM `opt` has
+// run mem2reg/instcombine/simplifycfg.  The front-end scalarises vectors and
+// sub-word integers, so this backend emits one AISA GPR (or a 64-bit address
+// pair) per live scalar SSA value.
 //
-//   * i1/i32/i64 scalar values, float values
-//   * add/sub/mul/and/or/xor/shl/lshr/ashr, fadd/fsub/fmul/fdiv/fneg
-//   * icmp/fcmp producing predicates, br/br i1, phi, ret, select (via pred
-//     moves), getelementptr, load/store
-//   * the Aurora intrinsics emitted by the front-end:
-//       @aurora.global_id_{x,y,z}, local_id_*, workgroup_id_*,
-//       num_workgroups_*, @aurora.push_{i32,f32}, @aurora.buffer
+//   * i1/i8/i16/i32/i64 and float scalar values;
+//   * add/sub/mul/and/or/xor/shl/lshr/ashr, fadd/fsub/fmul/fdiv/fneg,
+//     icmp/fcmp, br/br i1, phi, select, getelementptr, load/store;
+//   * conversions (sext/zext/trunc/bitcast/sitofp/uitofp/fptosi/fptoui);
+//   * global (descriptor), workgroup (LDS/STS), graphics staging and
+//     push-constant addressing, including the graphics invocation index;
+//   * the Aurora intrinsics emitted by the front-end: builtins, barriers,
+//     fp16<->fp32 conversion, packed/vector int8 dot products (including the
+//     saturating forms) and VK_KHR_cooperative_matrix tiles.
 //
-// Register allocation is intentionally trivial (one AISA GPR/pair per SSA
-// value, no reuse); the cap is enforced with a diagnostic.  This is the
-// documented G2.4 limitation, not a hidden failure.
+// Register allocation is a real liveness allocator: a value's registers are
+// released at its last use, values live across blocks (and all phi operands)
+// are pinned, and the R1..R23 pool (R1..R15 for cooperative-matrix kernels,
+// which need R16..R29 as MMA fragment/scratch registers) is never
+// over-subscribed silently.  R0 is the hardwired zero register and R24..R31
+// are backend scratch.
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -35,11 +42,19 @@ namespace aurora {
 namespace llvm_backend {
 namespace {
 
-constexpr int kValueRegEnd = 28;   // R0..R27 for SSA values
-constexpr int kConstScratch = 28;  // R28 constant materialisation
-constexpr int kTempScratch = 29;   // R29 helper scratch
-constexpr int kImplScratch0 = 30;  // R30/R31 global-id scratch
+constexpr int kNormalValueEnd = 24;  // R1..R23 for SSA values
+constexpr int kCoopValueEnd = 16;    // R1..R15 (R16..R29 are MMA fragments)
+constexpr int kScratchA = 24;
+constexpr int kScratchB = 25;
+constexpr int kScratchC = 26;
+constexpr int kScratchD = 27;
+constexpr int kScratchE = 28;
+constexpr int kScratchF = 29;
+constexpr int kImplScratch0 = 30;
 constexpr int kImplScratch1 = 31;
+constexpr int kValuePredEnd = 6;  // P6/P7 are reserved for saturating dots
+constexpr uint8_t kPredCmp = 6;
+constexpr uint8_t kPredSelect = 7;
 
 std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -81,6 +96,22 @@ uint32_t type_size(const std::string& ty) {
     return 0;
 }
 
+// Collect the SSA operands (`%name`) referenced by an instruction text.
+std::vector<std::string> ssa_operands(const std::string& text) {
+    std::vector<std::string> out;
+    for (size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '%') continue;
+        size_t j = i + 1;
+        while (j < text.size() &&
+               (std::isalnum(static_cast<unsigned char>(text[j])) ||
+                text[j] == '_' || text[j] == '.' || text[j] == '-'))
+            ++j;
+        if (j > i + 1) out.push_back(text.substr(i, j - i));
+        i = j - 1;
+    }
+    return out;
+}
+
 struct Val {
     enum Kind { None, Reg, Pred, ImmInt, ImmFloat, Ptr } kind = None;
     std::string ty;
@@ -88,19 +119,27 @@ struct Val {
     int nregs = 1;
     int64_t imm = 0;
     double fimm = 0;
-    int const_offset = 0;  // pointers only
-    bool is_ptr() const { return kind == Ptr; }
+    int const_offset = 0;
+    // Pointer address space.  Appended last so the existing aggregate
+    // initialisers keep working.
+    enum class Space { Global, Shared, StageIn, StageOut } space =
+        Space::Global;
 };
 
 class Backend {
 public:
-    Backend(const CompileOptions& options, std::string* error)
-        : opts_(options), error_(error) {}
+    Backend(const CompileOptions& options, const GraphicsInfo& graphics,
+            uint32_t smem_bytes, std::string* error)
+        : opts_(options), graphics_(graphics), smem_bytes_(smem_bytes),
+          error_(error) {
+        graphics_enabled_ = graphics.stage != GraphicsInfo::None;
+    }
 
     bool run(const std::string& ir, std::vector<uint64_t>* code,
              std::string* listing);
 
 private:
+    bool analyze_uses(const std::string& ir);
     bool collect_phis(const std::string& ir);
     bool prepare_phi(const std::string& lhs, const std::string& rest,
                      const std::string& block);
@@ -129,18 +168,40 @@ private:
     void materialize_int(int rd, int64_t v);
     void materialize_float(int rd, double f);
     int alloc_regs(int n);
+    void free_regs(int r, int n);
     int alloc_pred();
+    void free_pred(int p);
     int label_for(const std::string& name);
     bool fail(const std::string& msg);
+
+    bool intrinsic_dot(const std::string& name, const std::string& ret_ty,
+                       const std::vector<Val>& args, const std::string& lhs);
+    bool intrinsic_coop(const std::string& name,
+                        const std::vector<Val>& args);
+    bool coop_fill(int tile, uint32_t bits);
+    bool coop_copy(int dst, int src);
+    bool coop_load(int tile, int slot, int base, int dyn, int stride,
+                   int layout, int ebytes);
+    bool coop_store(int slot, int base, int dyn, int stride, int layout,
+                    int ebytes, int tile);
+    bool coop_muladd(int dst, int a, int b, int c, bool integer);
+    bool add_to_pair(int pair, int reg);
+    void scratch_int(int rd, int64_t v) { materialize_int(rd, v); }
+    void release_operands(const std::vector<std::string>& names);
+    void maybe_release(const std::string& name);
+    void release_if_unused(const std::string& name);
 
     struct Phi {
         std::string name;
         std::string ty;
         int reg = -1;
-        std::vector<std::pair<std::string, std::string>> incoming;  // value,pred
+        std::vector<std::pair<std::string, std::string>> incoming;
     };
 
     CompileOptions opts_;
+    GraphicsInfo graphics_;
+    bool graphics_enabled_ = false;
+    uint32_t smem_bytes_ = 0;
     std::string* error_ = nullptr;
     std::map<std::string, Val> vals_;
     std::map<std::string, Phi> phis_by_result_;
@@ -148,9 +209,13 @@ private:
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;
-    // R0 is hardwired to zero in AISA (docs/01-isa.md); start at R1.
-    int next_reg_ = 1;
+
     int next_pred_ = 0;
+    int value_limit_ = kNormalValueEnd;
+    bool used_regs_[32] = {};
+    bool used_preds_[8] = {};
+    std::map<std::string, int> uses_left_;
+    std::set<std::string> pinned_;
     bool any_error_ = false;
 };
 
@@ -163,24 +228,48 @@ bool Backend::fail(const std::string& msg) {
 }
 
 int Backend::alloc_regs(int n) {
-    if (n == 2) next_reg_ = (next_reg_ + 1) & ~1;
-    const int r = next_reg_;
-    next_reg_ += n;
-    if (next_reg_ > kValueRegEnd) {
-        fail("LLVM backend: register pressure exceeds the bring-up limit of " +
-             std::to_string(kValueRegEnd) +
-             " GPRs (no register allocator yet; see docs/12-llvm-compiler.md)");
-        return -1;
+    if (n <= 0) return -1;
+    if (n == 1) {
+        for (int r = 1; r < value_limit_; ++r) {
+            if (!used_regs_[r]) {
+                used_regs_[r] = true;
+                return r;
+            }
+        }
+    } else if (n == 2) {
+        for (int r = 2; r + 1 < value_limit_; r += 2) {
+            if (!used_regs_[r] && !used_regs_[r + 1]) {
+                used_regs_[r] = used_regs_[r + 1] = true;
+                return r;
+            }
+        }
     }
-    return r;
+    fail("LLVM backend: register pressure exceeds the " +
+         std::to_string(value_limit_ - 1) +
+         " GPR SSA budget (liveness allocation failed; see "
+         "docs/12-llvm-compiler.md)");
+    return -1;
+}
+
+void Backend::free_regs(int r, int n) {
+    if (r < 0) return;
+    for (int i = 0; i < n && r + i < 32; ++i) used_regs_[r + i] = false;
 }
 
 int Backend::alloc_pred() {
-    if (next_pred_ >= aisa::NUM_PREDICATES) {
-        fail("LLVM backend: predicate pressure exceeds 8 predicates");
-        return -1;
+    for (int p = 0; p < kValuePredEnd; ++p) {
+        if (!used_preds_[p]) {
+            used_preds_[p] = true;
+            return p;
+        }
     }
-    return next_pred_++;
+    fail("LLVM backend: predicate pressure exceeds the 6-value predicate "
+         "budget");
+    return -1;
+}
+
+void Backend::free_pred(int p) {
+    if (p >= 0 && p < 8) used_preds_[p] = false;
 }
 
 int Backend::label_for(const std::string& name) {
@@ -213,6 +302,8 @@ bool Backend::resolve(const std::string& value, const std::string& ty,
         auto it = vals_.find(v);
         if (it == vals_.end())
             return fail("LLVM backend: use of undefined SSA value " + v);
+        if (it->second.kind == Val::None)
+            return fail("LLVM backend: use of a released SSA value " + v);
         *out = it->second;
         return true;
     }
@@ -272,9 +363,6 @@ void Backend::materialize_int(int rd, int64_t v) {
     const uint32_t u = static_cast<uint32_t>(v);
     b_.emit(aisa::make_mov_imm(rd, static_cast<int32_t>((u >> 16) & 0xFFFF)));
     b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 16));
-    // R31 is not part of the value range and is only briefly used by
-    // @aurora.global_id_*; it is the low-half scratch here so materialising
-    // into R28/R29 cannot clobber the destination.
     b_.emit(aisa::make_mov_imm(kImplScratch1,
                                static_cast<int32_t>(u & 0xFFFF)));
     b_.emit(aisa::make_alu(aisa::alu::OR, rd, rd, kImplScratch1));
@@ -295,6 +383,8 @@ bool Backend::reg_of(const Val& v, int scratch, int* reg) {
     switch (v.kind) {
         case Val::Reg:
         case Val::Ptr:
+            if (v.reg < 0)
+                return fail("LLVM backend: pointer has no address register");
             *reg = v.reg;
             return true;
         case Val::Pred:
@@ -314,6 +404,111 @@ bool Backend::reg_of(const Val& v, int scratch, int* reg) {
     }
 }
 
+void Backend::release_operands(const std::vector<std::string>& names) {
+    for (const std::string& n : names) maybe_release(n);
+}
+
+void Backend::maybe_release(const std::string& name) {
+    auto it = uses_left_.find(name);
+    if (it == uses_left_.end()) return;
+    if (--it->second > 0) return;
+    if (pinned_.count(name)) return;
+    auto vit = vals_.find(name);
+    if (vit == vals_.end()) return;
+    Val& v = vit->second;
+    if (v.kind == Val::Pred)
+        free_pred(v.reg);
+    else if (v.kind == Val::Reg || v.kind == Val::Ptr)
+        free_regs(v.reg, v.nregs);
+    vit->second.kind = Val::None;
+}
+
+void Backend::release_if_unused(const std::string& name) {
+    auto it = uses_left_.find(name);
+    if (it == uses_left_.end() || it->second > 0) return;
+    if (pinned_.count(name)) return;
+    auto vit = vals_.find(name);
+    if (vit == vals_.end()) return;
+    Val& v = vit->second;
+    if (v.kind == Val::Pred)
+        free_pred(v.reg);
+    else if (v.kind == Val::Reg || v.kind == Val::Ptr)
+        free_regs(v.reg, v.nregs);
+    vit->second.kind = Val::None;
+}
+
+// ---------------------------------------------------------------------------
+// Liveness analysis
+// ---------------------------------------------------------------------------
+
+bool Backend::analyze_uses(const std::string& ir) {
+    struct Line {
+        std::string text;
+        std::string lhs;
+        std::string block;
+    };
+    std::vector<Line> lines;
+    std::map<std::string, std::string> def_block;
+    std::istringstream is(ir);
+    std::string raw;
+    std::string block;
+    bool in_function = false;
+    while (std::getline(is, raw)) {
+        const size_t semi = raw.find(';');
+        if (semi != std::string::npos) raw = raw.substr(0, semi);
+        std::string t = trim(raw);
+        if (t.empty()) continue;
+        if (t.rfind("define ", 0) == 0) {
+            in_function = true;
+            block.clear();
+            continue;
+        }
+        if (t == "}") {
+            in_function = false;
+            continue;
+        }
+        if (!in_function) continue;
+        if (t.size() > 1 && t.back() == ':' &&
+            t.find('=') == std::string::npos) {
+            block = trim(t.substr(0, t.size() - 1));
+            if (!block.empty() && block[0] == '%') block = block.substr(1);
+            continue;
+        }
+        Line ln;
+        ln.block = block;
+        const size_t eq = t.find(" = ");
+        if (eq != std::string::npos) {
+            ln.lhs = trim(t.substr(0, eq));
+            ln.text = trim(t.substr(eq + 3));
+            if (ln.lhs.rfind("%", 0) == 0) def_block[ln.lhs] = block;
+        } else {
+            ln.text = t;
+        }
+        lines.push_back(ln);
+    }
+    // Phi results and phi incoming operands are always pinned: their values
+    // are read on control-flow edges, not at the textual phi position.
+    for (const Line& ln : lines) {
+        if (ln.lhs.empty()) continue;
+        if (ln.text.rfind("phi ", 0) == 0) {
+            pinned_.insert(ln.lhs);
+            for (const std::string& op : ssa_operands(ln.text)) pinned_.insert(op);
+        }
+    }
+    for (const Line& ln : lines) {
+        for (const std::string& op : ssa_operands(ln.text)) {
+            auto dit = def_block.find(op);
+            if (dit == def_block.end()) continue;
+            ++uses_left_[op];
+            if (dit->second != ln.block) pinned_.insert(op);
+        }
+    }
+    for (const auto& kv : def_block) {
+        if (!uses_left_.count(kv.first)) uses_left_[kv.first] = 0;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 // Instruction lowering
 // ---------------------------------------------------------------------------
@@ -326,7 +521,6 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     std::string av, bv;
     if (!parse_typed(parts[0], &ty, &av))
         return fail("LLVM backend: malformed binary operand");
-    // The second operand often has no type prefix.
     std::string bty = ty;
     std::string bval = parts[1];
     {
@@ -336,18 +530,18 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     (void)bty;
     Val a, b;
     if (!resolve(av, ty, &a) || !resolve(bval, ty, &b)) return false;
-    if (ty == "i64")
-        return fail("LLVM backend: 64-bit integer arithmetic is not supported "
-                    "(only 32-bit values and GEP indices)");
-    if (!lhs.empty()) {
-        if (!(lhs[0] == '%')) return fail("LLVM backend: bad result name");
-    }
+    if (ty == "i1")
+        return fail("LLVM backend: i1 arithmetic is not supported");
+    if (ty != "i32" && ty != "float" && ty != "i8" && ty != "i16")
+        return fail("LLVM backend: arithmetic on " + ty +
+                    " is not supported");
+    if (!lhs.empty() && lhs[0] != '%')
+        return fail("LLVM backend: bad result name");
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     if (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv") {
         int ra = -1, rb = -1;
-        if (!reg_of(a, kConstScratch, &ra) ||
-            !reg_of(b, kTempScratch, &rb))
+        if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
             return false;
         uint8_t aop = aisa::fp::FADD;
         if (op == "fsub") aop = aisa::fp::FSUB;
@@ -367,27 +561,25 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
         else if (op == "ashr") aop = aisa::alu::SAR;
         else
             return fail("LLVM backend: unsupported integer op '" + op + "'");
-        if (a.kind == Val::ImmInt && b.kind != Val::ImmInt) {
-            materialize_int(kConstScratch, a.imm);
-            a.kind = Val::Reg;
-            a.reg = kConstScratch;
-        }
         int ra = -1, rb = -1;
-        if (!reg_of(a, kConstScratch, &ra)) return false;
-        if (b.kind == Val::ImmInt) {
-            // Immediate-form ALU only has an 18-bit signed payload.
-            if (b.imm >= -(1LL << 17) && b.imm <= ((1LL << 17) - 1)) {
-                b_.emit(aisa::make_alu_imm(aop, rd, ra,
-                                           static_cast<int32_t>(b.imm),
-                                           ty == "i64" ? aisa::TYP_U64
-                                                       : aisa::TYP_U32));
-                vals_[lhs] = Val{Val::Reg, ty, rd, 1, 0, 0, 0};
-                return true;
-            }
+        if (!reg_of(a, kScratchA, &ra)) return false;
+        if (b.kind == Val::ImmInt && b.imm >= -(1LL << 17) &&
+            b.imm <= ((1LL << 17) - 1)) {
+            b_.emit(aisa::make_alu_imm(aop, rd, ra,
+                                       static_cast<int32_t>(b.imm),
+                                       aisa::TYP_U32));
+            vals_[lhs] = Val{Val::Reg, ty, rd, 1, 0, 0, 0};
+            return true;
         }
-        if (!reg_of(b, kTempScratch, &rb)) return false;
-        b_.emit(aisa::make_alu(aop, rd, ra, rb,
-                               ty == "i64" ? aisa::TYP_U64 : aisa::TYP_U32));
+        if (!reg_of(b, kScratchB, &rb)) return false;
+        b_.emit(aisa::make_alu(aop, rd, ra, rb, aisa::TYP_U32));
+        if (ty == "i8" || ty == "i16") {
+            // LLVM instcombine narrows the front-end's promoted arithmetic
+            // back to the SPIR-V bit width.  Keep the low bits canonical;
+            // sext/zext recover the value's interpretation.
+            materialize_int(kScratchA, ty == "i8" ? 0xFF : 0xFFFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, rd, rd, kScratchA));
+        }
     }
     vals_[lhs] = Val{Val::Reg, ty, rd, 1, 0, 0, 0};
     return true;
@@ -422,7 +614,7 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
     int pred_no = alloc_pred();
     if (pred_no < 0) return false;
     int ra = -1, rb = -1;
-    if (!reg_of(a, kConstScratch, &ra) || !reg_of(b, kTempScratch, &rb))
+    if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
     b_.emit(aisa::make_alu(aop, pred_no, ra, rb, typ));
     vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
@@ -452,7 +644,7 @@ bool Backend::lower_fcmp(const std::string& lhs, const std::string& rest) {
     int pred_no = alloc_pred();
     if (pred_no < 0) return false;
     int ra = -1, rb = -1;
-    if (!reg_of(a, kConstScratch, &ra) || !reg_of(b, kTempScratch, &rb))
+    if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
     b_.emit(aisa::make_fsetp(aop, pred_no, ra, rb));
     vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
@@ -461,68 +653,454 @@ bool Backend::lower_fcmp(const std::string& lhs, const std::string& rest) {
 
 bool Backend::lower_convert(const std::string& lhs, const std::string& op,
                             const std::string& rest) {
-    // sext/zext/trunc i32 %v to i64
     const size_t to_pos = rest.find(" to ");
     if (to_pos == std::string::npos)
         return fail("LLVM backend: malformed " + op);
     const std::string from_part = trim(rest.substr(0, to_pos));
     const std::string to_ty = trim(rest.substr(to_pos + 4));
     const std::vector<std::string> fw = words(from_part);
-    if (fw.size() < 2) return fail("LLVM backend: malformed " + op);
-    const std::string from_ty = fw[0];
+    size_t fi = 0;
+    while (fi < fw.size() && (fw[fi] == "nneg" || fw[fi] == "nuw" ||
+                              fw[fi] == "nsw"))
+        ++fi;
+    if (fw.size() < fi + 2) return fail("LLVM backend: malformed " + op);
+    const std::string from_ty = fw[fi];
     Val v;
-    if (!resolve(fw[1], from_ty, &v)) return false;
+    if (!resolve(fw[fi + 1], from_ty, &v)) return false;
     if (op == "bitcast") {
         if (type_size(from_ty) != type_size(to_ty))
             return fail("LLVM backend: bitcast between different sizes");
-        int rd = alloc_regs(type_size(to_ty) == 8 ? 2 : 1);
+        int n = type_size(to_ty) == 8 ? 2 : 1;
+        int rd = alloc_regs(n);
         if (rd < 0) return false;
-        if (type_size(to_ty) == 8) {
+        int ra = -1;
+        if (!reg_of(v, kScratchA, &ra)) return false;
+        b_.emit(aisa::make_mov(rd, ra));
+        if (n == 2) b_.emit(aisa::make_mov(rd + 1, ra + 1));
+        vals_[lhs] = Val{Val::Reg, to_ty, rd, n, 0, 0, 0};
+        return true;
+    }
+    if (op == "sext" || op == "zext") {
+        if (from_ty == to_ty) {
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
             int ra = -1;
-            if (!reg_of(v, kConstScratch, &ra)) return false;
+            if (!reg_of(v, kScratchA, &ra)) return false;
             b_.emit(aisa::make_mov(rd, ra));
-            b_.emit(aisa::make_mov(rd + 1, ra + 1));
-        } else {
-            int ra = -1;
-            if (!reg_of(v, kConstScratch, &ra)) return false;
-            b_.emit(aisa::make_mov(rd, ra));
+            vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
+            return true;
         }
-        vals_[lhs] = Val{Val::Reg, to_ty, rd,
-                         type_size(to_ty) == 8 ? 2 : 1, 0, 0, 0};
-        return true;
+        if (from_ty == "i32" && to_ty == "i64") {
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_mov(rd, ra));
+            vals_[lhs] = Val{Val::Reg, "i64", rd, 1, 0, 0, 0};
+            return true;
+        }
+        if ((from_ty == "i8" || from_ty == "i16") && to_ty == "i32") {
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            if (op == "zext") {
+                materialize_int(kScratchB, from_ty == "i8" ? 0xFF : 0xFFFF);
+                b_.emit(aisa::make_alu(aisa::alu::AND, rd, ra, kScratchB));
+            } else if (from_ty == "i8") {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, ra, 24));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 24));
+            } else {
+                b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, ra, 16));
+                b_.emit(aisa::make_alu_imm(aisa::alu::SAR, rd, rd, 16));
+            }
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        return fail("LLVM backend: " + op + " from " + from_ty + " to " +
+                    to_ty + " is not supported");
     }
-    if (from_ty == "i32" && to_ty == "i64") {
-        if (op != "sext" && op != "zext")
-            return fail("LLVM backend: only sext/zext i32->i64 are supported");
+    if (op == "trunc") {
+        if (from_ty == "i64" && to_ty == "i32") {
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_mov(rd, ra));
+            vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+            return true;
+        }
+        if (from_ty == "i32" && (to_ty == "i8" || to_ty == "i16")) {
+            int ra = -1;
+            if (!reg_of(v, kScratchA, &ra)) return false;
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_mov(rd, ra));
+            vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
+        return fail("LLVM backend: trunc from " + from_ty + " to " + to_ty +
+                    " is not supported");
+    }
+    if (op == "sitofp" || op == "uitofp") {
         int ra = -1;
-        if (!reg_of(v, kConstScratch, &ra)) return false;
-        // Only the low word is materialised: the documented use of a
-        // sign-extended index is a GEP, whose element index must fit in
-        // signed 32 bits.  A 64-bit arithmetic consumer is rejected rather
-        // than silently using a stale high word.
+        if (!reg_of(v, kScratchA, &ra)) return false;
         int rd = alloc_regs(1);
         if (rd < 0) return false;
-        b_.emit(aisa::make_mov(rd, ra));
-        vals_[lhs] = Val{Val::Reg, "i64", rd, 1, 0, 0, 0};
+        b_.emit(aisa::make_fp1(op == "sitofp" ? aisa::fp::I2F_S32
+                                              : aisa::fp::I2F_U32,
+                               rd, ra));
+        vals_[lhs] = Val{Val::Reg, "float", rd, 1, 0, 0, 0, Val::Space::Global};
         return true;
     }
-    if (from_ty == "i64" && to_ty == "i32") {
-        if (op != "trunc")
-            return fail("LLVM backend: only trunc i64->i32 is supported");
+    if (op == "fptosi" || op == "fptoui") {
+        int ra = -1;
+        if (!reg_of(v, kScratchA, &ra)) return false;
         int rd = alloc_regs(1);
         if (rd < 0) return false;
-        int ra = -1;
-        if (!reg_of(v, kConstScratch, &ra)) return false;
-        b_.emit(aisa::make_mov(rd, ra));
+        b_.emit(aisa::make_fp1(op == "fptosi" ? aisa::fp::F2I_S32
+                                              : aisa::fp::F2I_U32,
+                               rd, ra));
         vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
         return true;
     }
-    return fail("LLVM backend: conversion '" + op + "' from " + from_ty +
-                " to " + to_ty + " is not supported");
+    return fail("LLVM backend: conversion '" + op + "' is not supported");
+}
+
+bool Backend::add_to_pair(int pair, int reg) {
+    if (opts_.narrow_addresses) {
+        b_.emit(aisa::make_alu(aisa::alu::IADD, pair, reg, pair));
+    } else {
+        // kScratchB is free at every add_to_pair call site; kScratchA may hold
+        // the byte offset being added (cooperative-matrix lane addressing).
+        materialize_int(kScratchB, 1);
+        b_.emit(aisa::make_imad_wide(pair, reg, kScratchB, pair));
+    }
+    return true;
+}
+
+bool Backend::intrinsic_dot(const std::string& name,
+                            const std::string& ret_ty,
+                            const std::vector<Val>& args,
+                            const std::string& lhs) {
+    const bool signed_bytes =
+        name.find("_i8") != std::string::npos ||
+        name.find("i8x4") != std::string::npos;
+    const bool vector_form = name.find("x4") != std::string::npos;
+    const bool sat = name.find("_sat") != std::string::npos;
+    const int needed = vector_form ? 8 : (sat ? 3 : 2);
+    if (static_cast<int>(args.size()) != needed)
+        return fail("LLVM backend: " + name + " expects " +
+                    std::to_string(needed) + " arguments");
+    int rd = alloc_regs(1);
+    if (rd < 0) return false;
+    auto arg_reg = [&](int i, int scratch) -> bool {
+        int r = -1;
+        if (!reg_of(args[i], scratch, &r)) return false;
+        return true;
+    };
+    (void)arg_reg;
+    if (vector_form) {
+        b_.emit(aisa::make_mov_imm(rd, 0));
+        for (int k = 0; k < 4; ++k) {
+            int ra = -1, rb = -1;
+            if (!reg_of(args[k], kScratchA, &ra)) return false;
+            if (!reg_of(args[4 + k], kScratchB, &rb)) return false;
+            aisa::Instr m = aisa::make_alu(aisa::alu::IMAD, rd, ra, rb);
+            m.rc = static_cast<uint8_t>(rd);
+            b_.emit(m);
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    int acc = -1;
+    if (sat) {
+        if (!reg_of(args[2], kScratchC, &acc)) return false;
+    }
+    int a_reg = -1, b_reg = -1;
+    if (!reg_of(args[0], kScratchA, &a_reg)) return false;
+    if (!reg_of(args[1], kScratchB, &b_reg)) return false;
+    // Copy packed operands into dedicated scratch registers so the extraction
+    // below cannot clobber a constant/materialisation scratch.
+    b_.emit(aisa::make_mov(kScratchE, a_reg));
+    b_.emit(aisa::make_mov(kScratchF, b_reg));
+    b_.emit(aisa::make_mov_imm(rd, 0));
+    for (int k = 0; k < 4; ++k) {
+        if (signed_bytes) {
+            materialize_int(kScratchA, 24 - 8 * k);
+            b_.emit(aisa::make_alu(aisa::alu::SHL, kScratchA, kScratchE,
+                                   kScratchA));
+            materialize_int(kScratchB, 24);
+            b_.emit(aisa::make_alu(aisa::alu::SAR, kScratchA, kScratchA,
+                                   kScratchB));
+            materialize_int(kScratchB, 24 - 8 * k);
+            b_.emit(aisa::make_alu(aisa::alu::SHL, kScratchB, kScratchF,
+                                   kScratchB));
+            materialize_int(kScratchC, 24);
+            b_.emit(aisa::make_alu(aisa::alu::SAR, kScratchB, kScratchB,
+                                   kScratchC));
+        } else {
+            materialize_int(kScratchA, 8 * k);
+            b_.emit(aisa::make_alu(aisa::alu::SHR, kScratchA, kScratchE,
+                                   kScratchA));
+            materialize_int(kScratchB, 0xFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchA, kScratchA,
+                                   kScratchB));
+            materialize_int(kScratchB, 8 * k);
+            b_.emit(aisa::make_alu(aisa::alu::SHR, kScratchB, kScratchF,
+                                   kScratchB));
+            materialize_int(kScratchC, 0xFF);
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchB, kScratchB,
+                                   kScratchC));
+        }
+        aisa::Instr m =
+            aisa::make_alu(aisa::alu::IMAD, rd, kScratchA, kScratchB);
+        m.rc = static_cast<uint8_t>(rd);
+        b_.emit(m);
+    }
+    if (sat) {
+        b_.emit(aisa::make_mov(kScratchC, rd));       // dot
+        b_.emit(aisa::make_alu(aisa::alu::IADD, rd, rd, acc));
+        if (signed_bytes) {
+            b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchC, rd, kScratchC));
+            b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchD, rd, acc));
+            b_.emit(aisa::make_alu(aisa::alu::AND, kScratchC, kScratchC,
+                                   kScratchD));
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredCmp, kScratchC, 0,
+                                   aisa::TYP_U32));
+            materialize_int(kScratchC, 0x7FFFFFFF);
+            materialize_int(kScratchD, 0x80000000);
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredSelect, acc, 0,
+                                   aisa::TYP_U32));
+            aisa::Instr mov = aisa::make_mov(kScratchC, kScratchD);
+            mov.pe = true;
+            mov.pred = kPredSelect;
+            b_.emit(mov);
+            aisa::Instr clamp = aisa::make_mov(rd, kScratchC);
+            clamp.pe = true;
+            clamp.pred = kPredCmp;
+            b_.emit(clamp);
+        } else {
+            b_.emit(aisa::make_alu(aisa::alu::SETP_LT, kPredCmp, rd,
+                                   kScratchC, aisa::TYP_S32));
+            materialize_int(kScratchC, 0xFFFFFFFF);
+            aisa::Instr clamp = aisa::make_mov(rd, kScratchC);
+            clamp.pe = true;
+            clamp.pred = kPredCmp;
+            b_.emit(clamp);
+        }
+    }
+    vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+    return true;
+}
+
+bool Backend::coop_fill(int tile, uint32_t bits) {
+    b_.emit(aisa::make_s2r(kScratchA, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchA, kScratchA, 2));
+    materialize_int(kScratchB, bits);
+    for (int e = 0; e < 8; ++e)
+        b_.emit(aisa::make_sts(kScratchA, kScratchB,
+                               tile + e * 128));
+    return true;
+}
+
+bool Backend::coop_copy(int dst, int src) {
+    b_.emit(aisa::make_s2r(kScratchA, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchA, kScratchA, 2));
+    for (int e = 0; e < 8; ++e) {
+        b_.emit(aisa::make_lds(kScratchB, kScratchA, src + e * 128));
+        b_.emit(aisa::make_sts(kScratchA, kScratchB, dst + e * 128));
+    }
+    return true;
+}
+
+bool Backend::coop_load(int tile, int slot, int base, int dyn, int stride,
+                        int layout, int ebytes) {
+    if (layout > 1)
+        return fail("LLVM backend: cooperative matrix layout " +
+                    std::to_string(layout) + " is not Row/ColumnMajor");
+    const int64_t stride_bytes =
+        static_cast<int64_t>(stride) * static_cast<int64_t>(ebytes);
+    const bool row_major = layout == 0;
+    const int64_t step = row_major ? 2 * stride_bytes : 2 * ebytes;
+    const int64_t last = base + 7 * step;
+    if (last > ((1 << 17) - 1) || last < -(1 << 17) || step < -(1 << 17) ||
+        step > ((1 << 17) - 1))
+        return fail("LLVM backend: cooperative matrix load element offsets "
+                    "exceed the AISA 18-bit immediate range; reduce the row "
+                    "stride");
+    b_.emit(aisa::make_ldc(kImplScratch0, slot, aisa::TYP_U32));
+    b_.emit(aisa::make_ldc(kImplScratch1, slot + 4, aisa::TYP_U32));
+    if (dyn >= 0) add_to_pair(kImplScratch0, dyn);
+    b_.emit(aisa::make_s2r(kScratchD, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchA, kScratchD, 4));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchB, kScratchD, 15));
+    const int64_t row_factor = row_major ? stride_bytes : ebytes;
+    const int64_t col_factor = row_major ? ebytes : stride_bytes;
+    if (row_factor > ((1 << 17) - 1))
+        return fail("LLVM backend: cooperative matrix row stride exceeds the "
+                    "AISA immediate range");
+    if (row_factor != 1)
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, kScratchA, kScratchA,
+                                   static_cast<int32_t>(row_factor)));
+    if (col_factor == 2)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchB, kScratchB, 1));
+    else if (col_factor == 4)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchB, kScratchB, 2));
+    else if (col_factor != 1) {
+        if (col_factor > ((1 << 17) - 1))
+            return fail("LLVM backend: cooperative matrix column stride "
+                        "exceeds the AISA immediate range");
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, kScratchB, kScratchB,
+                                   static_cast<int32_t>(col_factor)));
+    }
+    b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchA, kScratchA, kScratchB));
+    add_to_pair(kImplScratch0, kScratchA);
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchA, kScratchD, 2));
+    const uint8_t typ = ebytes == 1 ? aisa::TYP_U8
+                                    : (ebytes == 2 ? aisa::TYP_U16
+                                                   : aisa::TYP_U32);
+    for (int e = 0; e < 8; ++e) {
+        b_.emit(aisa::make_ldg(kScratchB, kImplScratch0,
+                               static_cast<int32_t>(base + e * step), typ));
+        b_.emit(aisa::make_sts(kScratchA, kScratchB, tile + e * 128));
+    }
+    return true;
+}
+
+bool Backend::coop_store(int slot, int base, int dyn, int stride, int layout,
+                         int ebytes, int tile) {
+    if (layout > 1)
+        return fail("LLVM backend: cooperative matrix layout " +
+                    std::to_string(layout) + " is not Row/ColumnMajor");
+    if (stride == 0)
+        return fail("LLVM backend: cooperative matrix store Stride must be "
+                    "greater than 0");
+    const int64_t stride_bytes =
+        static_cast<int64_t>(stride) * static_cast<int64_t>(ebytes);
+    const bool row_major = layout == 0;
+    const int64_t step = row_major ? 2 * stride_bytes : 2 * ebytes;
+    const int64_t last = base + 7 * step;
+    if (last > ((1 << 17) - 1) || last < -(1 << 17) || step < -(1 << 17) ||
+        step > ((1 << 17) - 1))
+        return fail("LLVM backend: cooperative matrix store element offsets "
+                    "exceed the AISA 18-bit immediate range; reduce the row "
+                    "stride");
+    b_.emit(aisa::make_ldc(kImplScratch0, slot, aisa::TYP_U32));
+    b_.emit(aisa::make_ldc(kImplScratch1, slot + 4, aisa::TYP_U32));
+    if (dyn >= 0) add_to_pair(kImplScratch0, dyn);
+    b_.emit(aisa::make_s2r(kScratchD, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchA, kScratchD, 4));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchB, kScratchD, 15));
+    const int64_t row_factor = row_major ? stride_bytes : ebytes;
+    const int64_t col_factor = row_major ? ebytes : stride_bytes;
+    if (row_factor > ((1 << 17) - 1))
+        return fail("LLVM backend: cooperative matrix row stride exceeds the "
+                    "AISA immediate range");
+    if (row_factor != 1)
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, kScratchA, kScratchA,
+                                   static_cast<int32_t>(row_factor)));
+    if (col_factor == 2)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchB, kScratchB, 1));
+    else if (col_factor == 4)
+        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchB, kScratchB, 2));
+    else if (col_factor != 1) {
+        if (col_factor > ((1 << 17) - 1))
+            return fail("LLVM backend: cooperative matrix column stride "
+                        "exceeds the AISA immediate range");
+        b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, kScratchB, kScratchB,
+                                   static_cast<int32_t>(col_factor)));
+    }
+    b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchA, kScratchA, kScratchB));
+    add_to_pair(kImplScratch0, kScratchA);
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchA, kScratchD, 2));
+    const uint8_t typ = ebytes == 1 ? aisa::TYP_U8
+                                    : (ebytes == 2 ? aisa::TYP_U16
+                                                   : aisa::TYP_U32);
+    for (int e = 0; e < 8; ++e) {
+        b_.emit(aisa::make_lds(kScratchB, kScratchA, tile + e * 128));
+        b_.emit(aisa::make_stg(kImplScratch0, kScratchB,
+                               static_cast<int32_t>(base + e * step), typ));
+    }
+    return true;
+}
+
+bool Backend::coop_muladd(int dst, int a, int b, int c, bool integer) {
+    // Fragment registers: A R16..R23, B R20..R23, C/D R22..R25.
+    // R27 lane; R28/R29 address scratch.
+    b_.emit(aisa::make_s2r(kScratchD, aisa::SR_LANEID));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchE, kScratchD, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchE, kScratchE, 6));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF, kScratchD, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF, kScratchF, 5));
+    b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchE, kScratchE, kScratchF));
+    if (integer) {
+        for (int w = 0; w < 2; ++w) {
+            b_.emit(aisa::make_mov_imm(16 + w, 0));
+            for (int i = 0; i < 4; ++i) {
+                b_.emit(aisa::make_lds(kScratchF, kScratchE,
+                                       a + (w * 4 + i) * 4));
+                if (i)
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF,
+                                               kScratchF, 8 * i));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 16 + w, 16 + w,
+                                       kScratchF));
+            }
+        }
+    } else {
+        for (int w = 0; w < 4; ++w) {
+            b_.emit(aisa::make_mov_imm(16 + w, 0));
+            for (int h = 0; h < 2; ++h) {
+                b_.emit(aisa::make_lds(kScratchF, kScratchE,
+                                       a + (w * 2 + h) * 4));
+                if (h)
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF,
+                                               kScratchF, 16));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 16 + w, 16 + w,
+                                       kScratchF));
+            }
+        }
+    }
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHR, kScratchE, kScratchD, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchE, kScratchE, 6));
+    b_.emit(aisa::make_alu_imm(aisa::alu::AND, kScratchF, kScratchD, 1));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF, kScratchF, 4));
+    b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchE, kScratchE, kScratchF));
+    for (int t = 0; t < 2; ++t) {
+        if (integer) {
+            b_.emit(aisa::make_mov_imm(20, 0));
+            for (int i = 0; i < 4; ++i) {
+                b_.emit(aisa::make_lds(kScratchF, kScratchE,
+                                       b + t * 32 + i * 4));
+                if (i)
+                    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF,
+                                               kScratchF, 8 * i));
+                b_.emit(aisa::make_alu(aisa::alu::OR, 20, 20, kScratchF));
+            }
+        } else {
+            for (int w = 0; w < 2; ++w) {
+                b_.emit(aisa::make_mov_imm(20 + w, 0));
+                for (int h = 0; h < 2; ++h) {
+                    b_.emit(aisa::make_lds(kScratchF, kScratchE,
+                                           b + t * 32 + (w * 2 + h) * 4));
+                    if (h)
+                        b_.emit(aisa::make_alu_imm(aisa::alu::SHL, kScratchF,
+                                                   kScratchF, 16));
+                    b_.emit(aisa::make_alu(aisa::alu::OR, 20 + w, 20 + w,
+                                           kScratchF));
+                }
+            }
+        }
+        b_.emit(aisa::make_lds(22, kScratchE, c + t * 32, aisa::TYP_128));
+        b_.emit(aisa::make_mma(integer ? aisa::mma::M16N8K16
+                                       : aisa::mma::M16N8K16_F16,
+                               22, 16, 20, 22));
+        b_.emit(aisa::make_sts(kScratchE, 22, dst + t * 32, aisa::TYP_128));
+    }
+    return true;
 }
 
 bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
-    // `call i32 @aurora.global_id_x()`
     const size_t lp = rest.find('(');
     const size_t rp = rest.rfind(')');
     if (lp == std::string::npos || rp == std::string::npos || rp < lp)
@@ -531,20 +1109,28 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
     if (head.size() < 3) return fail("LLVM backend: malformed call head");
     const std::string ret_ty = head[1];
     const std::string name = head[2];
-    const std::vector<std::string> args =
+    const std::vector<std::string> arg_text =
         split_top(rest.substr(lp + 1, rp - lp - 1), ',');
-
-    auto int_arg = [&](size_t i, int64_t* out) -> bool {
-        if (i >= args.size()) return fail("LLVM backend: missing call argument");
+    std::vector<Val> args;
+    for (const std::string& at : arg_text) {
+        if (trim(at).empty()) continue;
         std::string ty, v;
-        if (!parse_typed(args[i], &ty, &v))
+        if (!parse_typed(at, &ty, &v))
             return fail("LLVM backend: malformed call argument");
         Val val;
         if (!resolve(v, ty, &val)) return false;
-        if (val.kind != Val::ImmInt)
+        args.push_back(val);
+    }
+    auto int_arg = [&](size_t i, int64_t* out) -> bool {
+        if (i >= args.size()) return fail("LLVM backend: missing call argument");
+        if (args[i].kind != Val::ImmInt)
             return fail("LLVM backend: intrinsic argument must be a constant");
-        *out = val.imm;
+        *out = args[i].imm;
         return true;
+    };
+    auto reg_arg = [&](size_t i, int scratch, int* out) -> bool {
+        if (i >= args.size()) return fail("LLVM backend: missing call argument");
+        return reg_of(args[i], scratch, out);
     };
 
     if (name == "@aurora.global_id_x" || name == "@aurora.global_id_y" ||
@@ -581,17 +1167,30 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.vertex_index") {
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (!graphics_enabled_) return fail("LLVM backend: vertex_index used "
+                                            "outside a graphics stage");
+        b_.emit(aisa::make_s2r(rd, aisa::SR_TID_X));
+        b_.emit(aisa::make_s2r(kImplScratch0, aisa::SR_NTID_X));
+        b_.emit(aisa::make_s2r(kImplScratch1, aisa::SR_CTAID_X));
+        aisa::Instr imad = aisa::make_alu(aisa::alu::IMAD, rd, kImplScratch1,
+                                          kImplScratch0);
+        imad.rc = static_cast<uint8_t>(rd);
+        b_.emit(imad);
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.push_i32" || name == "@aurora.push_f32") {
         int64_t off = 0;
         if (!int_arg(0, &off)) return false;
-        if (off < 0 || off > 0x800) {
+        if (off < 0 || off > 0x800)
             return fail("LLVM backend: push-constant offset out of range");
-        }
         int rd = alloc_regs(1);
         if (rd < 0) return false;
-        b_.emit(aisa::make_ldc(
-            rd, static_cast<int32_t>(abi::PUSH_CONSTANT + off),
-            aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(abi::PUSH_CONSTANT + off),
+                               aisa::TYP_U32));
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
@@ -610,8 +1209,134 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         v.ty = "ptr";
         v.reg = rd;
         v.nregs = 2;
+        v.space = Val::Space::Global;
         vals_[lhs] = v;
         return true;
+    }
+    if (name == "@aurora.shared") {
+        int64_t off = 0;
+        if (!int_arg(0, &off)) return false;
+        Val v;
+        v.kind = Val::Ptr;
+        v.ty = "ptr";
+        v.reg = 0;  // R0 is the hardwired zero base for LDS/STS
+        v.nregs = 0;
+        v.const_offset = static_cast<int>(off);
+        v.space = Val::Space::Shared;
+        vals_[lhs] = v;
+        return true;
+    }
+    if (name == "@aurora.stage_in" || name == "@aurora.stage_out") {
+        const bool in = name == "@aurora.stage_in";
+        int64_t base = 0;
+        if (!int_arg(0, &base)) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        const uint32_t slot = in ? abi::GRAPHICS_IN_BASE : abi::GRAPHICS_OUT_BASE;
+        const uint32_t stride = in ? graphics_.input_stride
+                                   : graphics_.output_stride;
+        b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(slot), aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(rd + 1, static_cast<int32_t>(slot + 4),
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_s2r(kScratchA, aisa::SR_TID_X));
+        b_.emit(aisa::make_s2r(kScratchB, aisa::SR_NTID_X));
+        b_.emit(aisa::make_s2r(kScratchC, aisa::SR_CTAID_X));
+        // invocation = tid + ctaid * ntid
+        aisa::Instr imad =
+            aisa::make_alu(aisa::alu::IMAD, kScratchB, kScratchC, kScratchB);
+        imad.rc = static_cast<uint8_t>(kScratchA);
+        b_.emit(imad);
+        materialize_int(kScratchA, stride);
+        b_.emit(aisa::make_imad_wide(rd, kScratchB, kScratchA, rd));
+        Val v;
+        v.kind = Val::Ptr;
+        v.ty = "ptr";
+        v.reg = rd;
+        v.nregs = 2;
+        v.const_offset = static_cast<int>(base);
+        v.space = in ? Val::Space::StageIn : Val::Space::StageOut;
+        vals_[lhs] = v;
+        return true;
+    }
+    if (name == "@aurora.barrier") {
+        b_.emit(aisa::make_bar_sync());
+        return true;
+    }
+    if (name == "@aurora.f16_to_f32") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_fp1(aisa::fp::F2F_F32, rd, ra));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.f32_to_f16") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_fp1(aisa::fp::F2F_F16, rd, ra));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.dot_i8" || name == "@aurora.dot_u8" ||
+        name == "@aurora.dot_i8_sat" || name == "@aurora.dot_u8_sat" ||
+        name == "@aurora.dot_i8x4" || name == "@aurora.dot_u8x4")
+        return intrinsic_dot(name, ret_ty, args, lhs);
+    if (name == "@aurora.coop_fill") {
+        int64_t tile = 0, bits = 0;
+        if (!int_arg(0, &tile) || !int_arg(1, &bits)) return false;
+        return coop_fill(static_cast<int>(tile), static_cast<uint32_t>(bits));
+    }
+    if (name == "@aurora.coop_copy") {
+        int64_t dst = 0, src = 0;
+        if (!int_arg(0, &dst) || !int_arg(1, &src)) return false;
+        return coop_copy(static_cast<int>(dst), static_cast<int>(src));
+    }
+    if (name == "@aurora.coop_load") {
+        int64_t tile = 0, slot = 0, base = 0, stride = 0, layout = 0,
+                ebytes = 0;
+        if (!int_arg(0, &tile) || !int_arg(1, &slot) || !int_arg(2, &base) ||
+            !int_arg(4, &stride) || !int_arg(5, &layout) ||
+            !int_arg(6, &ebytes))
+            return false;
+        int dyn = -1;
+        if (args.size() > 3 && args[3].kind != Val::ImmInt) {
+            if (!reg_arg(3, kScratchA, &dyn)) return false;
+        } else if (args.size() > 3 && args[3].imm != 0) {
+            materialize_int(kScratchA, args[3].imm);
+            dyn = kScratchA;
+        }
+        return coop_load(static_cast<int>(tile), static_cast<int>(slot),
+                         static_cast<int>(base), dyn, static_cast<int>(stride),
+                         static_cast<int>(layout), static_cast<int>(ebytes));
+    }
+    if (name == "@aurora.coop_store") {
+        int64_t slot = 0, base = 0, stride = 0, layout = 0, ebytes = 0,
+                tile = 0;
+        if (!int_arg(0, &slot) || !int_arg(1, &base) || !int_arg(3, &stride) ||
+            !int_arg(4, &layout) || !int_arg(5, &ebytes) || !int_arg(6, &tile))
+            return false;
+        int dyn = -1;
+        if (args.size() > 2 && args[2].kind != Val::ImmInt) {
+            if (!reg_arg(2, kScratchA, &dyn)) return false;
+        } else if (args.size() > 2 && args[2].imm != 0) {
+            materialize_int(kScratchA, args[2].imm);
+            dyn = kScratchA;
+        }
+        return coop_store(static_cast<int>(slot), static_cast<int>(base), dyn,
+                          static_cast<int>(stride), static_cast<int>(layout),
+                          static_cast<int>(ebytes), static_cast<int>(tile));
+    }
+    if (name == "@aurora.coop_muladd") {
+        int64_t dst = 0, a = 0, b = 0, c = 0, integer = 0;
+        if (!int_arg(0, &dst) || !int_arg(1, &a) || !int_arg(2, &b) ||
+            !int_arg(3, &c) || !int_arg(4, &integer))
+            return false;
+        return coop_muladd(static_cast<int>(dst), static_cast<int>(a),
+                           static_cast<int>(b), static_cast<int>(c),
+                           integer != 0);
     }
     return fail("LLVM backend: unknown intrinsic '" + name + "'");
 }
@@ -625,7 +1350,7 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
         const std::vector<std::string> hw = words(head);
         if (hw.size() < 2)
             return fail("LLVM backend: malformed getelementptr head");
-        head = hw.back();  // source element type
+        head = hw.back();
     }
     const uint32_t stride_unit = type_size(head);
     if (stride_unit == 0)
@@ -637,9 +1362,29 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
     Val base;
     if (!resolve(bv, bty, &base)) return false;
     if (base.kind != Val::Ptr)
-        return fail("LLVM backend: getelementptr base is not a buffer pointer");
+        return fail("LLVM backend: getelementptr base is not a pointer");
     int reg = base.reg;
+    int nregs = base.nregs;
     int64_t const_off = base.const_offset;
+    Val::Space space = base.space;
+    // Every SSA pointer owns its address registers.  Constant-only GEPs would
+    // otherwise alias the base pointer's pair; the liveness allocator would
+    // then free that pair at the base's last use while the alias is still
+    // live.  Copy the base (R0-based shared pointers need no copy).
+    if (space == Val::Space::Shared) {
+        const int dst = alloc_regs(1);
+        if (dst < 0) return false;
+        b_.emit(aisa::make_mov(dst, reg > 0 ? reg : 0));
+        reg = dst;
+        nregs = 1;
+    } else {
+        const int dst = alloc_regs(2);
+        if (dst < 0) return false;
+        b_.emit(aisa::make_mov(dst, reg));
+        b_.emit(aisa::make_mov(dst + 1, reg + 1));
+        reg = dst;
+        nregs = 2;
+    }
     for (size_t i = 2; i < parts.size(); ++i) {
         std::string ty, v;
         if (!parse_typed(parts[i], &ty, &v))
@@ -647,54 +1392,49 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
         Val idx;
         if (!resolve(v, ty, &idx)) return false;
         if (idx.kind == Val::ImmInt) {
-            const int64_t bytes = idx.imm * static_cast<int64_t>(stride_unit);
-            const_off += bytes;
+            const_off += idx.imm * static_cast<int64_t>(stride_unit);
             if (const_off > (1 << 17) - 1 || const_off < -(1 << 17))
                 return fail("LLVM backend: constant address offset too large");
             continue;
         }
         if (idx.kind != Val::Reg)
             return fail("LLVM backend: unsupported getelementptr index");
-        // instcombine canonicalises GEP indices to i64; the value is a
-        // sign-extended i32 from the front-end, so the low word is the
-        // 32-bit element index AISA's IMAD.WIDE consumes.  Indices are
-        // documented to fit in signed 32 bits.
         if (ty == "i64" && idx.nregs != 1)
             return fail("LLVM backend: i64 GEP index must be the low word of "
                         "a sext/zext i32 value");
-        if (opts_.narrow_addresses) {
-            const int dst = alloc_regs(2);
-            if (dst < 0) return false;
-            b_.emit(aisa::make_mov(dst, reg));
-            b_.emit(aisa::make_mov(dst + 1, reg + 1));
+        if (space == Val::Space::Shared) {
             if (stride_unit == 1) {
-                b_.emit(aisa::make_alu(aisa::alu::IADD, dst, idx.reg, dst));
+                b_.emit(aisa::make_alu(aisa::alu::IADD, reg, idx.reg, reg));
             } else {
-                b_.emit(aisa::make_alu_imm(aisa::alu::IMUL, kTempScratch,
-                                           idx.reg,
-                                           static_cast<int32_t>(stride_unit)));
-                b_.emit(
-                    aisa::make_alu(aisa::alu::IADD, dst, kTempScratch, dst));
+                materialize_int(kScratchA,
+                                static_cast<int64_t>(stride_unit));
+                aisa::Instr imad = aisa::make_alu(aisa::alu::IMAD, reg,
+                                                  idx.reg, kScratchA);
+                imad.rc = static_cast<uint8_t>(reg);
+                b_.emit(imad);
             }
-            reg = dst;
+        } else if (opts_.narrow_addresses) {
+            if (stride_unit != 1) {
+                materialize_int(kScratchA,
+                                static_cast<int64_t>(stride_unit));
+                b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchA, idx.reg,
+                                       kScratchA));
+            }
+            b_.emit(aisa::make_alu(aisa::alu::IADD, reg,
+                                   stride_unit == 1 ? idx.reg : kScratchA,
+                                   reg));
         } else {
-            // SSA address pairs are immutable: materialise a fresh pair for
-            // each dynamic index so a buffer base used in a loop is not
-            // advanced in place.
-            const int dst = alloc_regs(2);
-            if (dst < 0) return false;
-            materialize_int(kConstScratch,
-                            static_cast<int64_t>(stride_unit));
-            b_.emit(aisa::make_imad_wide(dst, idx.reg, kConstScratch, reg));
-            reg = dst;
+            materialize_int(kScratchA, static_cast<int64_t>(stride_unit));
+            b_.emit(aisa::make_imad_wide(reg, idx.reg, kScratchA, reg));
         }
     }
     Val out;
     out.kind = Val::Ptr;
     out.ty = "ptr";
     out.reg = reg;
-    out.nregs = 2;
+    out.nregs = nregs;
     out.const_offset = static_cast<int>(const_off);
+    out.space = space;
     vals_[lhs] = out;
     return true;
 }
@@ -718,8 +1458,18 @@ bool Backend::lower_load(const std::string& lhs, const std::string& rest) {
     const int nregs = size == 8 ? 2 : 1;
     int rd = alloc_regs(nregs);
     if (rd < 0) return false;
-    b_.emit(aisa::make_ldg(rd, p.reg, p.const_offset,
-                           size == 8 ? aisa::TYP_U64 : aisa::TYP_U32));
+    uint8_t typ = aisa::TYP_U32;
+    if (size == 1) typ = aisa::TYP_S8;
+    else if (size == 2) typ = aisa::TYP_U16;
+    else if (size == 8) typ = aisa::TYP_U64;
+    if (p.space == Val::Space::Shared) {
+        if (nregs == 2)
+            return fail("LLVM backend: 64-bit shared-memory loads are not "
+                        "supported");
+        b_.emit(aisa::make_lds(rd, p.reg < 0 ? 0 : p.reg, p.const_offset, typ));
+    } else {
+        b_.emit(aisa::make_ldg(rd, p.reg, p.const_offset, typ));
+    }
     vals_[lhs] = Val{Val::Reg, ty, rd, nregs, 0, 0, 0};
     return true;
 }
@@ -743,9 +1493,19 @@ bool Backend::lower_store(const std::string& rest) {
     if (size == 0 || size > 8)
         return fail("LLVM backend: unsupported store type " + ty);
     int vr = -1;
-    if (!reg_of(val, kConstScratch, &vr)) return false;
-    b_.emit(aisa::make_stg(p.reg, vr, p.const_offset,
-                           size == 8 ? aisa::TYP_U64 : aisa::TYP_U32));
+    if (!reg_of(val, kScratchA, &vr)) return false;
+    uint8_t typ = aisa::TYP_U32;
+    if (size == 1) typ = aisa::TYP_U8;
+    else if (size == 2) typ = aisa::TYP_U16;
+    else if (size == 8) typ = aisa::TYP_U64;
+    if (p.space == Val::Space::Shared) {
+        if (size == 8)
+            return fail("LLVM backend: 64-bit shared-memory stores are not "
+                        "supported");
+        b_.emit(aisa::make_sts(p.reg < 0 ? 0 : p.reg, vr, p.const_offset, typ));
+    } else {
+        b_.emit(aisa::make_stg(p.reg, vr, p.const_offset, typ));
+    }
     return true;
 }
 
@@ -786,9 +1546,6 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
 }
 
 bool Backend::lower_phi(const std::string& lhs, const std::string& rest) {
-    // Phi registers and incoming edges are collected in collect_phis() before
-    // any block is lowered, so entry->header edges are emitted even though the
-    // phi is textually after the branch.
     (void)rest;
     (void)lhs;
     return true;
@@ -840,19 +1597,18 @@ bool Backend::emit_edges(const std::string& pred, const std::string& succ) {
             return fail("LLVM backend: missing phi record");
         const Phi& phi = pit->second;
         const std::pair<std::string, std::string>* edge = nullptr;
-        for (const auto& e : phi.incoming) {
+        for (const auto& e : phi.incoming)
             if (e.second == pred) {
                 edge = &e;
                 break;
             }
-        }
         if (!edge)
             return fail("LLVM backend: phi " + name + " has no incoming value "
                         "for predecessor " + pred);
         Val v;
         if (!resolve(edge->first, phi.ty, &v)) return false;
         int sr = -1;
-        if (!reg_of(v, kTempScratch, &sr)) return false;
+        if (!reg_of(v, kScratchA, &sr)) return false;
         if (sr != phi.reg) b_.emit(aisa::make_mov(phi.reg, sr));
     }
     return true;
@@ -867,7 +1623,6 @@ bool Backend::lower_branch(const std::string& rest) {
         b_.bra(label_for(target));
         return true;
     }
-    // br i1 %cond, label %t, label %f
     const std::vector<std::string> parts = split_top(r, ',');
     if (parts.size() != 3) return fail("LLVM backend: malformed br");
     const std::vector<std::string> head = words(parts[0]);
@@ -915,17 +1670,15 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     int ra = -1, rb = -1;
-    if (!reg_of(a, kConstScratch, &ra) || !reg_of(b, kTempScratch, &rb))
+    if (!reg_of(a, kScratchA, &ra) || !reg_of(b, kScratchB, &rb))
         return false;
     if (ty == "float") {
-        // FSEL selects ra when the predicate is true, rb otherwise.
         aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, rd, ra, rb);
         sel.pred = static_cast<uint8_t>(c.reg);
         b_.emit(sel);
     } else {
-        aisa::Instr mv = aisa::make_mov(rd, rb);
-        b_.emit(mv);
-        mv = aisa::make_mov(rd, ra);
+        b_.emit(aisa::make_mov(rd, rb));
+        aisa::Instr mv = aisa::make_mov(rd, ra);
         mv.pe = true;
         mv.pred = static_cast<uint8_t>(c.reg);
         b_.emit(mv);
@@ -949,13 +1702,14 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
         op == "or" || op == "xor" || op == "shl" || op == "lshr" ||
         op == "ashr" || op == "fadd" || op == "fsub" || op == "fmul" ||
         op == "fdiv") {
-        // Strip flags such as nsw/nuw/exact after the opcode.
         std::string tail = rest.substr(op.size());
         while (!tail.empty() && tail[0] == ' ') tail.erase(0, 1);
         const std::vector<std::string> tw = words(tail);
         size_t skip = 0;
         while (skip < tw.size() &&
-               (tw[skip] == "nsw" || tw[skip] == "nuw" || tw[skip] == "exact"))
+               (tw[skip] == "nsw" || tw[skip] == "nuw" || tw[skip] == "exact" ||
+                tw[skip] == "disjoint" || tw[skip] == "nneg" ||
+                tw[skip] == "samesign"))
             ++skip;
         if (skip) {
             size_t pos = 0;
@@ -987,20 +1741,19 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
         int rd = alloc_regs(1);
         if (rd < 0) return false;
         int ra = -1;
-        if (!reg_of(v, kConstScratch, &ra)) return false;
+        if (!reg_of(v, kScratchA, &ra)) return false;
         b_.emit(aisa::make_fp1(aisa::fp::FNEG, rd, ra));
         vals_[lhs] = Val{Val::Reg, tw[0], rd, 1, 0, 0, 0};
         return true;
     }
     if (op == "alloca")
         return fail("LLVM backend: alloca survived opt (mem2reg did not "
-                    "eliminate it); this is outside the bring-up subset");
-    if (op == "zext" || op == "sext" || op == "trunc" || op == "bitcast")
+                    "eliminate it); this is outside the supported subset");
+    if (op == "zext" || op == "sext" || op == "trunc" || op == "bitcast" ||
+        op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui")
         return lower_convert(lhs, op, rest.substr(op.size()));
-    if (op == "inttoptr" || op == "ptrtoint" || op == "fptosi" ||
-        op == "fptoui" || op == "sitofp" || op == "uitofp")
-        return fail("LLVM backend: conversion '" + op +
-                    "' is not supported by the bring-up backend");
+    if (op == "inttoptr" || op == "ptrtoint")
+        return fail("LLVM backend: pointer/integer casts are not supported");
     return fail("LLVM backend: unsupported LLVM instruction '" + op + "'");
 }
 
@@ -1027,7 +1780,14 @@ bool Backend::lower_line(const std::string& raw) {
         if (!lhs.empty() && lhs[0] != '%')
             return fail("LLVM backend: malformed result name");
     }
-    return lower_instr(lhs, instr);
+    // Release the operands after the instruction consumes them.  A value is
+    // freed when its last textual use has been lowered; cross-block values
+    // and phi operands are pinned by analyze_uses().
+    const std::vector<std::string> operands = ssa_operands(instr);
+    if (!lower_instr(lhs, instr)) return false;
+    release_operands(operands);
+    if (!lhs.empty()) release_if_unused(lhs);
+    return true;
 }
 
 bool Backend::parse_and_lower(const std::string& ir) {
@@ -1052,7 +1812,7 @@ bool Backend::parse_and_lower(const std::string& ir) {
             in_function = false;
             continue;
         }
-        if (!in_function) continue;  // declarations, target, metadata
+        if (!in_function) continue;
         if (t.rfind("declare ", 0) == 0) continue;
         if (!lower_line(t)) return false;
     }
@@ -1064,6 +1824,9 @@ bool Backend::parse_and_lower(const std::string& ir) {
 
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
                   std::string* listing) {
+    if (ir.find("call void @aurora.coop_") != std::string::npos)
+        value_limit_ = kCoopValueEnd;
+    if (!analyze_uses(ir)) return false;
     if (!parse_and_lower(ir)) return false;
     std::string err;
     if (!b_.finish(&err)) return fail("AISA branch layout: " + err);
@@ -1088,10 +1851,12 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
 }  // namespace
 
 BackendResult llvm_ir_to_aisa(const std::string& ir,
-                              const CompileOptions& options) {
+                              const CompileOptions& options,
+                              const GraphicsInfo& graphics,
+                              uint32_t smem_bytes) {
     BackendResult out;
     std::string error;
-    Backend b(options, &error);
+    Backend b(options, graphics, smem_bytes, &error);
     if (!b.run(ir, &out.code, &out.listing)) {
         out.error = error.empty() ? "LLVM backend failed" : error;
         return out;

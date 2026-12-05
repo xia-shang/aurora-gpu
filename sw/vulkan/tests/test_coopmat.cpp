@@ -17,6 +17,7 @@
 #include "aurora/backend.hpp"
 #include "aurora/aisa.hpp"
 #include "aurora/compiler.hpp"
+#include "aurora/compiler_llvm.hpp"
 
 namespace {
 
@@ -52,7 +53,7 @@ aurora::CompileResult compile_file(const std::string& path) {
         r.error = "cannot read " + path;
         return r;
     }
-    return aurora::compile_spirv(blob.data(), blob.size());
+    return aurora::compile_spirv_active(blob.data(), blob.size());
 }
 
 aurora::Kernel make_kernel(

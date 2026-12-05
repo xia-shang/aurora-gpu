@@ -15,6 +15,7 @@
 
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
+#include "aurora/compiler_llvm.hpp"
 
 namespace {
 
@@ -103,7 +104,7 @@ aurora::CompileResult compile_file(const std::string& path,
         r.error = "cannot read " + path;
         return r;
     }
-    return aurora::compile_spirv(blob.data(), blob.size(), opts);
+    return aurora::compile_spirv_active(blob.data(), blob.size(), opts);
 }
 
 void test_vecadd() {
@@ -288,7 +289,7 @@ void test_diagnostics() {
     {
         std::vector<uint8_t> blob(64, 0xAB);
         aurora::CompileResult r =
-            aurora::compile_spirv(blob.data(), blob.size(), {});
+            aurora::compile_spirv_active(blob.data(), blob.size(), {});
         CHECK(!r.ok, "garbage SPIR-V accepted");
         CHECK(!r.error.empty(), "garbage SPIR-V has no diagnostic");
     }
@@ -319,7 +320,7 @@ void test_diagnostics() {
         }
         CHECK(patched, "could not locate OpCapability");
         aurora::CompileResult r =
-            aurora::compile_spirv(blob.data(), blob.size(), {});
+            aurora::compile_spirv_active(blob.data(), blob.size(), {});
         CHECK(!r.ok, "unsupported capability accepted");
         CHECK(r.error.find("capability") != std::string::npos,
               "capability diagnostic");

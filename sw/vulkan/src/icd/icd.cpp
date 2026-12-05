@@ -67,20 +67,16 @@ constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 // `aurora_sim`.  Any other value fails device creation loudly.
 const char* backend_env() { return std::getenv("AURORA_VK_BACKEND"); }
 
-// AURORA_VK_COMPILER selects the shader compiler: unset or "legacy" uses the
-// hand-written SPIR-V->AISA compiler (the default and the reference path);
-// "llvm" uses the opt-in LLVM bring-up path.  A missing LLVM toolchain is a
-// loud compile failure, not a silent fallback, so a run cannot claim LLVM
-// coverage it did not execute.
+// AURORA_VK_COMPILER selects the shader compiler: unset or "llvm" is the LLVM
+// pipeline (SPIR-V -> LLVM IR -> opt -> AISA); "legacy" reaches the retired
+// hand-written compiler for differential runs only.  A missing LLVM toolchain
+// or an unknown value is a loud compile failure, never a silent fallback.
 aurora::CompileResult compile_shader(const uint8_t* data, size_t size,
                                      const aurora::CompileOptions& options) {
-    const char* env = std::getenv("AURORA_VK_COMPILER");
-    if (env && std::strcmp(env, "llvm") == 0)
-        return aurora::compile_spirv_llvm(data, size, options).result;
-    if (env && env[0] && std::strcmp(env, "legacy") != 0)
-        ICD_WARN("AURORA_VK_COMPILER='%s' is not legacy|llvm; using legacy",
-                 env);
-    return aurora::compile_spirv(data, size, options);
+    aurora::CompileResult r = aurora::compile_spirv_active(data, size, options);
+    if (!r.ok && r.error.find("LLVM `opt` was not found") != std::string::npos)
+        ICD_ERROR("shader compiler: %s", r.error.c_str());
+    return r;
 }
 
 bool sim_backend_requested() {
