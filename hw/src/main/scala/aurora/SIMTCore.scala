@@ -54,6 +54,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
       val mmaInsts = UInt(32.W)
       val texInsts = UInt(32.W)
       val sysInsts = UInt(32.W)
+      // G3.1 scoreboard/scheduler and G3.6 shared-memory bank counters.
+      val sbDispatches = UInt(32.W)
+      val sbCompletes = UInt(32.W)
+      val sbPendingCycles = UInt(32.W)
+      val sbMaxPending = UInt(8.W)
+      val schedEligible = UInt(32.W)
+      val schedGrants = UInt(32.W)
+      val smemBankConflicts = UInt(32.W)
+      val smemBankAccesses = UInt(32.W)
+      val smemBankCycles = UInt(32.W)
+      val smemWarpAccesses = UInt(32.W)
       val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
       val pcTag = UInt(32.W)
       val pcCount = UInt(32.W)
@@ -100,7 +111,32 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   val instReg = Reg(UInt(64.W))
   val curWarp = Reg(UInt(log2Ceil(W).W))
-  val rr = RegInit(0.U(log2Ceil(W).W))
+
+  // G3.1: per-warp scoreboard and ready-mask scheduler. The scoreboard is the
+  // single source of truth for "this warp has an outstanding memory access";
+  // the scheduler picks among the warps whose scoreboard bit is clear.
+  val sb = Module(new WarpScoreboard(W))
+  val sched = Module(new WarpScheduler(W,
+    if (c.gto) WarpSchedPolicy.Gto else WarpSchedPolicy.RoundRobin))
+  sb.io.flush := io.launch.fire
+  sb.io.perfClear := io.perfClear
+  sched.io.perfClear := io.perfClear
+
+  // G3.6: shared-memory bank probe. Purely observational; it runs once per
+  // shared-memory instruction on the captured lane addresses.
+  val bankProbe = Module(new SmemBankProbe(L, c.smemBanks, log2Ceil(c.smemBytes)))
+
+  // G3.1 memory pipeline state. `memActive` is the single-outstanding LSU
+  // owner; `memWarp` is the warp whose access is in flight. Instruction issue
+  // proceeds independently unless `backgroundMemory` is disabled.
+  val memActive = RegInit(false.B)
+  val memWarp = Reg(UInt(log2Ceil(W).W))
+  val memPhase = RegInit(0.U(1.W)) // 0 = access, 1 = MMU translate
+  val memInst = Reg(UInt(64.W))
+  val memBankCounted = RegInit(false.B)
+  // Warps parked because they decoded a memory instruction while the LSU was
+  // busy. Cleared when the in-flight access retires.
+  val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
   val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: Nil = Enum(6)
   // NOTE: `sXlate` is appended so the encoding of the original states (and this
@@ -110,15 +146,6 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val retired = RegInit(0.U(32.W))
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
   val instHist = RegInit(VecInit(Seq.fill(8)(0.U(64.W))))
-  when(state === sExec) {
-    retired := retired + 1.U
-    for (i <- 7 to 1 by -1) {
-      pcHist(i) := pcHist(i - 1)
-      instHist(i) := instHist(i - 1)
-    }
-    pcHist(0) := pc(curWarp)
-    instHist(0) := instReg
-  }
 
   // MMU state (only elaborated with translation enabled): one translation is in
   // flight at a time, matching the per-lane serialised LSU.
@@ -140,6 +167,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     faultCodeReg := 0.U
     xlValid := false.B
     mmuFaultValid := false.B
+    memActive := false.B
+    memPhase := 0.U
+    memBankCounted := false.B
+    for (w <- 0 until W) { memBlocked(w) := false.B }
     state := sIdle
     for (w <- 0 until W) {
       pc(w) := io.launch.bits.codeAddr + io.launch.bits.entryPc
@@ -156,25 +187,31 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   val allZero = VecInit((0 until W).map(w => active(w) === 0.U)).asUInt.andR
-  when(started && !doneReg && allZero && !io.launch.fire) { doneReg := true.B }
+  when(started && !doneReg && allZero && !io.launch.fire && !memActive) { doneReg := true.B }
   io.done := doneReg
   io.fault := faultReg
   io.faultCode := faultCodeReg
 
   // Warp selection -----------------------------------------------------------
-  val ready = VecInit((0 until W).map { w =>
-    state === sIdle && started && !doneReg && active(w) =/= 0.U && !barWait(w)
+  // `warpEligible` is the G3.1 ready mask: active, not at a barrier, not
+  // scoreboard-stalled, and not parked behind a busy LSU. The scheduler adds
+  // the round-robin / GTO policy and the pipeline enable.
+  val warpEligible = VecInit((0 until W).map { w =>
+    started && !doneReg && active(w) =/= 0.U && !barWait(w) &&
+      sb.io.ready(w) && !memBlocked(w)
   })
-  val rrVec = VecInit((0 until W).map(i => ready((rr + i.U) % W.U))).asUInt
-  val chosen = (rr + PriorityEncoder(rrVec)) % W.U
-  val anyReady = rrVec.orR
+  sched.io.enable :=
+    (if (c.backgroundMemory) state === sIdle else state === sIdle && !memActive)
+  sched.io.ready := warpEligible.asUInt
+  sched.io.fire := io.ireq.fire
+  val chosen = sched.io.chosen
+  val anyReady = sched.io.valid
 
-  io.ireq.valid := state === sIdle && anyReady
+  io.ireq.valid := anyReady
   io.ireq.bits.pc := pc(chosen)
 
   when(state === sIdle && anyReady && io.ireq.ready) {
     curWarp := chosen
-    rr := Mux(chosen === (W - 1).U, 0.U, chosen + 1.U)
     state := sFetch
   }
 
@@ -194,6 +231,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val predVal = Mux(d.predInv, ~predMask, predMask)
   val execMask = Mux(d.predEn, predVal, allOnes) & activeMask
   val imm32 = d.imm.pad(32).asUInt
+
+  // A memory instruction decoded while the single-outstanding LSU is busy is
+  // parked (the warp is re-fetched when the LSU frees). It does not retire and
+  // is not counted as an executed instruction.
+  val memBusyReject = memActive && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
+  val execValid = state === sExec && !memBusyReject
+  when(execValid) {
+    retired := retired + 1.U
+    for (i <- 7 to 1 by -1) {
+      pcHist(i) := pcHist(i - 1)
+      instHist(i) := instHist(i - 1)
+    }
+    pcHist(0) := pc(curWarp)
+    instHist(0) := instReg
+  }
+
+  val sbDispatch = WireInit(VecInit(Seq.fill(W)(false.B)))
+  val sbComplete = WireInit(VecInit(Seq.fill(W)(false.B)))
+  sb.io.dispatch := sbDispatch
+  sb.io.complete := sbComplete
 
   def srcVal(addr: UInt, uni: Bool, lane: Int): UInt =
     Mux(uni, uregs(w)(addr(3, 0)), Mux(addr === 0.U, 0.U(32.W), regs(w)(lane.U)(addr)))
@@ -552,6 +609,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
             faultThis := true.B
             faultCodeThis := 1.U
           }.otherwise {
+            when(memActive) {
+              // The single-outstanding LSU is busy: park this warp and retry
+              // the instruction once the access in flight retires.
+              memBlocked(w) := true.B
+              state := sIdle
+            }.otherwise {
             val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
               d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
             val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
@@ -600,6 +663,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
             when(badAlign.reduce(_ || _)) {
               faultThis := true.B
               faultCodeThis := 2.U
+            }.otherwise {
+              // Start the background access. The scoreboard marks this warp
+              // (only this warp) not-ready until the response retires.
+              memActive := true.B
+              memWarp := w
+              memPhase := 0.U
+              memInst := instReg
+              memBankCounted := false.B
+              sbDispatch(w) := true.B
             }
             memOp := d.opBase
             memRd := d.rd
@@ -614,7 +686,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
             memWord := 0.U
             memBusy := false.B
             xlValid := false.B
-            state := sMem
+            state := sIdle
+            }
           }
         }.otherwise {
           faultThis := true.B
@@ -717,7 +790,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val dbgLane = memLane(log2Ceil(L) - 1, 0)
     dbgStoreAddr := Mux(io.dreq.bits.line, memAddr(dbgLane), io.dreq.bits.addr)
     dbgStoreData := Mux(io.dreq.bits.line, memStore(dbgLane), io.dreq.bits.data)
-    dbgStoreInst := instReg
+    dbgStoreInst := memInst
   }
   io.dbg.storeAddr := dbgStoreAddr
   io.dbg.storeData := dbgStoreData
@@ -733,7 +806,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // 4-byte, 4-byte-aligned accesses is issued as one full-line L1D request;
   // every other case falls back to the original one-lane-per-request path,
   // which keeps the pre-coalescer RTL behaviour bit-identical.
-  when(state === sMem) {
+  val memDone = WireDefault(false.B)
+  when(memActive) {
+    val mw = memWarp
     val lane = memLane
     val laneIdx = lane(log2Ceil(L) - 1, 0)
     val validLane = lane < L.U
@@ -879,7 +954,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               for (k <- 0 until 4) {
                 val idx = (memRd +& k.U)(4, 0)
                 val src = Mux(memIsConst, memLdW(0)(k), memLdW(l)(k))
-                when(idx =/= 0.U) { regs(w)(l.U)(idx) := src }
+                when(idx =/= 0.U) { regs(mw)(l.U)(idx) := src }
               }
             }
           }
@@ -889,9 +964,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
             when(memExec(l)) {
               val lo = Mux(memIsConst, memLdW(0)(0), memLdW(l)(0))
               val hiSrc = Mux(memIsConst, memLdW(0)(1), memLdW(l)(1))
-              when(memRd =/= 0.U) { regs(w)(l.U)(memRd) := lo }
+              when(memRd =/= 0.U) { regs(mw)(l.U)(memRd) := lo }
               val hi = (memRd +& 1.U)(4, 0)
-              when(hi =/= 0.U) { regs(w)(l.U)(hi) := hiSrc }
+              when(hi =/= 0.U) { regs(mw)(l.U)(hi) := hiSrc }
             }
           }
         }.otherwise {
@@ -909,14 +984,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 Mux(lsize === 2.U,
                   Mux(memTyp === ISA.TYP_S16.U, raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
                   raw))
-              when(memRdUni) { uregs(w)(memRd(3, 0)) := ext }
-                .otherwise { regs(w)(l.U)(memRd) := ext }
+              when(memRdUni) { uregs(mw)(memRd(3, 0)) := ext }
+                .otherwise { regs(mw)(l.U)(memRd) := ext }
             }
           }
         }
       }
-      pc(w) := pc(w) + 8.U
-      state := sIdle
+      pc(mw) := pc(mw) + 8.U
+      memDone := true.B
     }.elsewhen(memIsConst) {
       io.dreq.valid := true.B
       io.dreq.bits.write := false.B
@@ -971,7 +1046,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             // Atomic RMW accesses need write permission even for a failed CAS.
             req.bits.write := isStore || isAtomic
             req.bits.exec := false.B
-            when(req.ready) { state := sXlate }
+            when(req.ready) { memPhase := 1.U }
           }.otherwise {
             if (c.coalesce) {
               when(lineGroup) { issueGlobalLine(xlPaddr) }.otherwise { issueGlobal(xlPaddr) }
@@ -997,7 +1072,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // (code 3), retires every lane of the issuing warp and records the address and
   // access type for the per-CU `MMU_FAULT*` window.
   if (c.useMmu) {
-    when(state === sXlate) {
+    when(memActive && memPhase === 1.U) {
       val laneIdx = memLane(log2Ceil(L) - 1, 0)
       val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
         memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
@@ -1013,13 +1088,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
           mmuFaultCode := resp.bits.faultCode
           mmuFaultAddr := memVaddr.get(laneIdx)
           mmuFaultWrite := isStore
-          active(w) := 0.U
+          active(memWarp) := 0.U
           xlValid := false.B
-          state := sIdle
+          memDone := true.B
         }.otherwise {
           xlPaddr := resp.bits.paddr
           xlValid := true.B
-          state := sMem
+          memPhase := 0.U
         }
       }
     }
@@ -1029,6 +1104,31 @@ class SIMTCore(c: AuroraConfig) extends Module {
       mmuFaultValid := false.B
     }
   }
+
+  // Retire the in-flight access: clear the owner bit, release parked warps and
+  // mark the scoreboard entry complete.
+  when(memDone) {
+    memActive := false.B
+    memPhase := 0.U
+    memBankCounted := false.B
+    sbComplete(memWarp) := true.B
+    for (w <- 0 until W) { memBlocked(w) := false.B }
+  }
+
+  // Shared-memory bank probe: observe the warp address pattern once per
+  // shared-memory instruction. The counters are updated in the perf block.
+  bankProbe.io.valid := memActive && memIsShared && !memBankCounted
+  bankProbe.io.write := memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
+    memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
+    memOp === ISA.Mem.ATOMS.U
+  bankProbe.io.sizeBytes := MuxLookup(memTyp, 4.U(5.W))(
+    Seq(0.U -> 1.U(5.W), 1.U -> 1.U(5.W), 2.U -> 2.U(5.W), 3.U -> 2.U(5.W),
+      4.U -> 4.U(5.W), 5.U -> 4.U(5.W), 6.U -> 8.U(5.W), 7.U -> 16.U(5.W)))
+  bankProbe.io.laneMask := memExec.asUInt
+  bankProbe.io.laneAddr := VecInit((0 until L).map { l =>
+    memAddr(l)(log2Ceil(c.smemBytes) - 1, 0)
+  })
+  when(bankProbe.io.valid) { memBankCounted := true.B }
 
   io.dbg.pc := pc(0)
   io.dbg.state := state
@@ -1079,13 +1179,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val perfMmaInsts = RegInit(0.U(32.W))
   val perfTexInsts = RegInit(0.U(32.W))
   val perfSysInsts = RegInit(0.U(32.W))
+  val perfSmemBankConflicts = RegInit(0.U(32.W))
+  val perfSmemBankAccesses = RegInit(0.U(32.W))
+  val perfSmemBankCycles = RegInit(0.U(32.W))
+  val perfSmemWarpAccesses = RegInit(0.U(32.W))
   val perfWarpIssued = RegInit(VecInit(Seq.fill(W)(0.U(32.W))))
   val perfPcTag = RegInit(VecInit(Seq.fill(PerfPcEntries)(0.U(32.W))))
   val perfPcCount = RegInit(VecInit(Seq.fill(PerfPcEntries)(0.U(16.W))))
   val perfPcRR = RegInit(0.U(6.W))
 
   val perfOn = started && !doneReg && !allZero
-  val perfExec = perfOn && state === sExec
+  // A parked memory decode is not an executed instruction; it is re-fetched
+  // when the LSU frees, so counting it would double-count the instruction mix.
+  val perfExec = perfOn && execValid
   val perfIssueFire = io.ireq.fire
   val activeWarps = PopCount(VecInit((0 until W).map(wb => active(wb) =/= 0.U)))
 
@@ -1107,6 +1213,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     perfMmaInsts := 0.U
     perfTexInsts := 0.U
     perfSysInsts := 0.U
+    perfSmemBankConflicts := 0.U
+    perfSmemBankAccesses := 0.U
+    perfSmemBankCycles := 0.U
+    perfSmemWarpAccesses := 0.U
     for (i <- 0 until W) { perfWarpIssued(i) := 0.U }
     for (i <- 0 until PerfPcEntries) {
       perfPcTag(i) := 0.U
@@ -1126,10 +1236,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       when(state === sFetch) { perfFetchStall := perfFetchStall + 1.U }
       when(state === sExec || state === sMma) { perfExecCycles := perfExecCycles + 1.U }
-      when(state === sMem || state === sXlate) { perfMemStall := perfMemStall + 1.U }
       when(state === sIdle && !anyReady) {
         when(barWait.asUInt.orR) { perfBarStall := perfBarStall + 1.U }
-          .otherwise { perfSchedBubble := perfSchedBubble + 1.U }
+          .elsewhen(sb.io.pending.asUInt.orR) {
+            // Only the scoreboard-stalled warps are left: long-scoreboard.
+            perfMemStall := perfMemStall + 1.U
+          }.otherwise { perfSchedBubble := perfSchedBubble + 1.U }
+      }
+      // Shared-memory bank probe (G3.6): one observation per instruction.
+      when(bankProbe.io.valid) {
+        perfSmemBankConflicts := perfSmemBankConflicts + bankProbe.io.conflicts
+        perfSmemBankAccesses := perfSmemBankAccesses + bankProbe.io.words
+        perfSmemBankCycles := perfSmemBankCycles + bankProbe.io.bankCycles
+        perfSmemWarpAccesses := perfSmemWarpAccesses + 1.U
       }
       when(perfExec) {
         switch(d.cls) {
@@ -1179,6 +1298,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.perf.mmaInsts := perfMmaInsts
   io.perf.texInsts := perfTexInsts
   io.perf.sysInsts := perfSysInsts
+  io.perf.sbDispatches := sb.io.stats.dispatches
+  io.perf.sbCompletes := sb.io.stats.completes
+  io.perf.sbPendingCycles := sb.io.stats.pendingWarpCycles
+  io.perf.sbMaxPending := sb.io.stats.maxPending
+  io.perf.schedEligible := sched.io.stats.eligibleWarpCycles
+  io.perf.schedGrants := sched.io.stats.grants
+  io.perf.smemBankConflicts := perfSmemBankConflicts
+  io.perf.smemBankAccesses := perfSmemBankAccesses
+  io.perf.smemBankCycles := perfSmemBankCycles
+  io.perf.smemWarpAccesses := perfSmemWarpAccesses
   io.perf.warpIssued := perfWarpIssued
   io.perf.pcTag := perfPcTag(io.perfPcIndex)
   io.perf.pcCount := perfPcCount(io.perfPcIndex).pad(32)

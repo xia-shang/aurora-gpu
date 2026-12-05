@@ -1,13 +1,14 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (227 tests, 5 skipped); the Verilator harness runs
+green (346 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 19 CTest entries (17 core + 2 Python-driven; 3 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
 Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
-`SharedMem` atomics, MMU, ROP, the CP and the standalone `MMAUnit`;
-ALU/FPU/LSU/L1/L2/scheduler benches, random ISA differential, formal,
+`SharedMem` atomics, MMU, ROP, the CP, the standalone `MMAUnit`, and the G3
+Chisel benches for the warp scheduler, per-warp scoreboard and shared-memory
+bank probe; ALU/FPU/LSU/L1/L2 benches, random ISA differential, formal,
 coverage and CI are still absent.
 
 This is the **bring-up baseline** verification status. The production
@@ -21,10 +22,10 @@ phase gates are §4. **No layer beyond the table in §9 is claimed.**
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 227, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 346, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
-| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters | Wider ISA differential |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
+| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard and shared-bank kernels (`tests/run_g3_sim.py`) | Wider ISA differential |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
 | Vulkan tests | 19 CTest entries (17 core + 2 Python-driven; 3 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
@@ -45,8 +46,9 @@ phase gates are §4. **No layer beyond the table in §9 is claimed.**
    RTL on the same flat image, compare registers, memory, and fault codes.
    Random streams come from `isa.py` with constrained operands.
 4. **Module testbenches:** Verilator benches for `SharedMem` atomics, MMU, ROP
-   and the CP; Chisel `assert`s plus benches for `ALU`, `FPU`, `L1D`, `L2` and
-   `MemArbiter` remain target.
+   and the CP; Chisel/Verilator benches for the G3 scheduler, scoreboard and
+   shared-memory bank probe (`scripts/sbt.sh hw test`). Chisel `assert`s plus
+   benches for `ALU`, `FPU`, `L1D`, `L2` and `MemArbiter` remain target.
 5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
    `HostBus`, services the 512-bit ports with 4-cycle latency, runs scripted
    launches/raster/ROP, and dumps memory or a PPM. The SoC adds CPU+GPU, CP
@@ -58,7 +60,7 @@ phase gates are §4. **No layer beyond the table in §9 is claimed.**
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 227 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 346 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -66,6 +68,7 @@ PYTHONPATH=sw python3 -m aurora_asm.emu build/vecadd.bin \
     --block 32,1,1 --load build/vecadd.img --dump 0x2000:0x80
 
 scripts/sbt.sh hw compile
+scripts/sbt.sh hw test                                        # G3 module benches
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"       # hw/build/rtl
 scripts/build_sim.sh                                          # build/obj_dir/aurora_sim
 
@@ -81,6 +84,9 @@ python3 tests/run_atomics_sim.py
 
 # Lane coalescer: coalesced vs serialised A/B on one build (emulator differential)
 python3 tests/run_coalesce_sim.py
+
+# G3 first slice: two-warp scoreboard + shared-memory bank-conflict counters
+python3 tests/run_g3_sim.py
 
 # Performance counters + Nsight-style reports (docs/perf.md)
 python3 tests/perf/run_perf_sim.py             # vecadd + triangle, end to end
@@ -168,16 +174,18 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 
 | Test | Command | Result |
 |---|---|---|
-| vecadd (32 lanes) | `aurora_sim --image build/vecadd.img --grid 1 --block 32` | 1,020 cycles, C[0..31]=0..31; 6 L1 data requests (6 line) vs 96 serialised |
-| saxpy loop (32 iterations) | `aurora_sim --image build/saxpy.img --grid 1 --block 1` | 6,140 cycles, y=3.0..80.5; single-lane groups stay per-lane (97 word requests) |
+| vecadd (32 lanes) | `aurora_sim --image build/vecadd.img --grid 1 --block 32` | 1,018 cycles, C[0..31]=0..31; 6 L1 data requests (6 line) vs 96 serialised |
+| saxpy loop (32 iterations) | `aurora_sim --image build/saxpy.img --grid 1 --block 1` | 6,138 cycles, y=3.0..80.5; single-lane groups stay per-lane (97 word requests) |
 | shared reduction + barrier | `aurora_sim --image build/shared_reduce.img --grid 1 --block 32` | 496 at 0x2000 |
 | atomics (`ATOM`/`ATOMS`/`RED`/CAS) | `python3 tests/run_atomics_sim.py` | 3,068 RTL cycles; 1,344/1,344 words match the emulator; ATOM.ADD old values 0..31, CAS success/failure, RED counter 37, shared ATOMS old values 0..31 |
 | lane coalescer (7 kernels) | `python3 tests/run_coalesce_sim.py` | coalesced vs serialised on one build: contiguous 64 → 4 L1 requests and 36 → 6 memory transactions; strided/1-2-byte kernels identical; all dumps byte-identical to each other and the emulator |
 | `SharedMem` atomic unit TB | `python3 tests/atomics/run_smem.py` | 120/120 requests match the Python model (all eight selectors, 32-lane ADD, signed MIN/MAX, CAS) |
+| G3 scheduler/scoreboard/bank unit benches | `scripts/sbt.sh hw test` | 6/6 pass: RR rotation and sparse masks, GTO oldest-warp pick, scoreboard per-warp blocking/complete/flush, bank probe conflict-free/2-way/32-way/broadcast/64-bit, banked `SharedMem` round-trip |
+| G3 two-warp scoreboard + bank-conflict RTL | `python3 tests/run_g3_sim.py` | `g3_warp_dual` (block 64, 2 warps) 1,018 cycles: C[i]=2i+3, 4 dispatch / 4 complete, max_pending 1, 180 pending warp-cycles, 47 eligible vs 31 grants; `g3_smem_bank` 1,018 cycles: data matches the emulator, 6 warp accesses / 192 lane-word accesses / 70 bank cycles / 64 conflict cycles |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
-| perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 202 grid cycles, 199 SM-active, 16 issued; 64.8% long-scoreboard, 19.1% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write |
+| perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 208 grid cycles, 205 SM-active, 16 issued; 65.9% long-scoreboard, 18.5% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write; scoreboard 135 pending warp-cycles, 16 eligible/16 grants, 0 bank conflicts |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
-| perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 227-test Python suite green |
+| perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 346-test Python suite green |
 | Vulkan suite | `ctest --test-dir build/vulkan` | 19 entries (17 core + 2 Python-driven); 3 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

@@ -454,7 +454,17 @@ class L1I(c: AuroraConfig) extends Module {
 
 }
 
-/** 32 KiB banked shared memory. Accesses are single-cycle, one per cycle. */
+/** 32 KiB shared memory, physically split into 32 interleaved 4-byte banks
+  * (G3.6).
+  *
+  * Bank selection is address bits `[6:2]` and the row is the remaining high
+  * address bits, so consecutive words land in consecutive banks — the same
+  * mapping the LSU-side [[SmemBankProbe]] uses. The port is still the v1
+  * single-word `SmemReq` contract (one access per cycle, one-cycle read
+  * latency); consequently a scalar access can never conflict. The bank probe
+  * reports what a warp-wide access would cost. Atomically read-modify-write
+  * semantics are unchanged.
+  */
 class SharedMem(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new SmemReq(c)))
@@ -462,11 +472,17 @@ class SharedMem(c: AuroraConfig) extends Module {
   })
 
   val words = c.smemBytes / 4
-  val mem = SyncReadMem(words, UInt(32.W))
+  val banks = c.smemBanks
+  val bankBits = log2Ceil(banks)
+  val wordsPerBank = words / banks
+  val mem = Seq.fill(banks)(SyncReadMem(wordsPerBank, UInt(32.W)))
   val pend = RegInit(false.B)
   val raddr = Reg(UInt(log2Ceil(words).W))
   val readIdx = Mux(pend, raddr, io.req.bits.addr >> 2)
-  val rdata = mem.read(readIdx)
+  val readBank = readIdx(bankBits - 1, 0)
+  val readRow = readIdx >> bankBits.U
+  val rdataBank = VecInit(mem.map(_.read(readRow)))
+  val rdata = rdataBank(readBank)
 
   // Atomic RMW state. The line/word is read first; the write-back happens one
   // cycle later when `rdata` holds the old word, and the old value is returned
@@ -493,13 +509,22 @@ class SharedMem(c: AuroraConfig) extends Module {
     pendAtomicSigned := io.req.bits.atomicSigned
     atomicWrote := false.B
     when(io.req.bits.write && !io.req.bits.atomic) {
-      mem.write(io.req.bits.addr >> 2, io.req.bits.data)
+      val wordIdx = io.req.bits.addr >> 2
+      val bank = wordIdx(bankBits - 1, 0)
+      val row = wordIdx >> bankBits.U
+      for (b <- 0 until banks) {
+        when(bank === b.U) { mem(b).write(row, io.req.bits.data) }
+      }
     }
   }
   when(pend && pendAtomic && !atomicWrote) {
-    mem.write(raddr,
-      AtomicALU(pendAtomicOp, rdata, pendAtomicData, pendAtomicCmp,
-        pendAtomicSigned))
+    val bank = raddr(bankBits - 1, 0)
+    val row = raddr >> bankBits.U
+    val newData = AtomicALU(pendAtomicOp, rdata, pendAtomicData, pendAtomicCmp,
+      pendAtomicSigned)
+    for (b <- 0 until banks) {
+      when(bank === b.U) { mem(b).write(row, newData) }
+    }
     atomicWrote := true.B
   }
   when(pend && io.resp.ready) { pend := false.B }

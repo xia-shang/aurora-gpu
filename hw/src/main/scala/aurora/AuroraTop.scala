@@ -741,6 +741,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       is(0xa8.U) { perfRdata := perfSum(_.io.perf.texInsts) }
       is(0xac.U) { perfRdata := perfSum(_.io.perf.sysInsts) }
       is(0xb0.U) { perfRdata := kernelSeq.pad(32) }
+      is(0xb4.U) { perfRdata := perfSum(_.io.perf.sbPendingCycles) }
+      is(0xb8.U) { perfRdata := perfSum(_.io.perf.schedEligible) }
+      is(0xbc.U) { perfRdata := perfSum(_.io.perf.smemBankConflicts) }
     }
   }.elsewhen(perfInCu) {
     val perfCuOff = io.host.addr - HostRegs.PERF_CU_BASE.U
@@ -800,6 +803,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         is(HostRegs.PERF_CU_I_HITS.U(8.W)) { perfRdata := cu.iHits }
         is(HostRegs.PERF_CU_I_MEM_REQS.U(8.W)) { perfRdata := cu.iMemReqs }
         is(HostRegs.PERF_CU_I_MEM_BYTES.U(8.W)) { perfRdata := cu.iMemBytes }
+        is(HostRegs.PERF_CU_SB_DISPATCHES.U(8.W)) { perfRdata := cu.sbDispatches }
+        is(HostRegs.PERF_CU_SB_COMPLETES.U(8.W)) { perfRdata := cu.sbCompletes }
+        is(HostRegs.PERF_CU_SB_PENDING.U(8.W)) { perfRdata := cu.sbPendingCycles }
+        is(HostRegs.PERF_CU_SB_MAX_PENDING.U(8.W)) { perfRdata := cu.sbMaxPending.pad(32) }
+        is(HostRegs.PERF_CU_SCHED_ELIGIBLE.U(8.W)) { perfRdata := cu.schedEligible }
+        is(HostRegs.PERF_CU_SCHED_GRANTS.U(8.W)) { perfRdata := cu.schedGrants }
+        is(HostRegs.PERF_CU_SMEM_BANK_CONFLICTS.U(8.W)) { perfRdata := cu.smemBankConflicts }
+        is(HostRegs.PERF_CU_SMEM_BANK_ACCESSES.U(8.W)) { perfRdata := cu.smemBankAccesses }
+        is(HostRegs.PERF_CU_SMEM_BANK_CYCLES.U(8.W)) { perfRdata := cu.smemBankCycles }
+        is(HostRegs.PERF_CU_SMEM_WARP_ACCESSES.U(8.W)) { perfRdata := cu.smemWarpAccesses }
       }
       // The per-warp issue counters are a small array after WG_DONE.
       when(perfCuReg >= HostRegs.PERF_CU_WARP_ISSUED.U(8.W) &&

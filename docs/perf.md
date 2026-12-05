@@ -17,6 +17,12 @@ counter-validation method and V3 calibration gate are in
 [`14-verification-plan.md`](14-verification-plan.md) §3.4 and §V3; no
 performance claim may use this document alone.
 
+**G3 caveat.** The shared-memory bank counters are a *model*: the functional
+path still issues one word per cycle through the scalar `SmemReq` port, so a
+reported conflict cycle is what a 32-bank port would need, not a measured
+saved stall. The scoreboard/scheduler counters are measured RTL state (the
+pending cycles are the real latency the owning warp waits).
+
 ---
 
 ## 1. What is measured, and where
@@ -78,7 +84,7 @@ completed at cycle `end` occupies `end - start + 1` cycles. The GPU window is
 | `smsp__warps_active` | Warp-cycles with a non-exited warp (sum of active warp masks per cycle). |
 | `smsp__warps_launched` | `warps_per_cu * dispatched_workgroups`. |
 | `smsp__warp_issue_stalled_no_ready` | Cycles in the idle state with no ready warp and no barrier waiter. |
-| `smsp__warp_issue_stalled_long_scoreboard` | Cycles in the memory/translation state (`sMem`/`sXlate`) waiting for an LSU request; this RTL is in-order and serialises the whole CU during a memory instruction. |
+| `smsp__warp_issue_stalled_long_scoreboard` | Cycles in the idle state with no ready warp because every remaining eligible warp is blocked by its per-warp memory scoreboard (memory/translation wait). Since G3.1 the LSU runs behind issue, so a memory access by one warp does **not** stall other ready warps. |
 | `smsp__warp_issue_stalled_barrier` | Cycles in the idle state with no ready warp because at least one warp is at `BAR.SYNC`. |
 | `smsp__warp_issue_stalled_icache` | Cycles in `sFetch` waiting for an instruction-cache response. |
 | `smsp__warp_issue_stalled_branch_resolving` | Structurally zero: branches resolve in one execute cycle in this RTL. |
@@ -118,6 +124,9 @@ but are counted as executed.
 | `l1tex__t_sectors_pipe_lsu` | `bytes / 32` (Nsight sector). |
 | `smsp__inst_fetch_requests` / `_hits` / `_hit_rate` | L1I fetch requests, hits and hit rate. |
 | `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
+| `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy). |
+| `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
+| `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
 | `lts__t_requests` | Top-level GPU memory-port requests (both harness ports, includes raster/ROP). |
 | `lts__t_sectors` | `(dram_bytes_read + dram_bytes_write) / 32`. |
 | `dram__bytes_read` | Bytes read at the top port: full 64-byte lines, 4 bytes for atomics. |
@@ -200,6 +209,9 @@ Nsight PC-sampling replacement.
 | `0x02a8` | `PERF_TEX_INSTS` | RO | TEX-class instructions |
 | `0x02ac` | `PERF_SYS_INSTS` | RO | SYS-class instructions |
 | `0x02b0` | `PERF_KERNEL_ID` | RO | current kernel sequence number |
+| `0x02b4` | `PERF_SB_PENDING_CYCLES` | RO | scoreboard pending warp-cycles (all CUs) |
+| `0x02b8` | `PERF_SCHED_ELIGIBLE` | RO | eligible warp-cycles (all CUs) |
+| `0x02bc` | `PERF_SMEM_BANK_CONFLICTS` | RO | shared-memory conflict cycles (all CUs) |
 
 ### 3.2 Per-CU window (`0x0300 + 0x100*cu`, up to 16 CUs)
 
@@ -240,6 +252,16 @@ Nsight PC-sampling replacement.
 | `0x09c` | valid PC entries | RO | |
 | `0x0a0..0x0b4` | L1D counters | RO | read reqs/hits, write reqs, atomics, mem reqs/bytes |
 | `0x0b8..0x0c4` | L1I counters | RO | reqs, hits, mem reqs, mem bytes |
+| `0x0c8` | scoreboard dispatches | RO | memory instructions dispatched |
+| `0x0cc` | scoreboard completes | RO | memory instructions retired |
+| `0x0d0` | scoreboard pending cycles | RO | sum of outstanding instructions per warp-cycle |
+| `0x0d4` | scoreboard max pending | RO | maximum simultaneously pending warps |
+| `0x0d8` | scheduler eligible | RO | eligible warp-cycles (ready-mask popcount) |
+| `0x0dc` | scheduler grants | RO | issue grants (equals issued) |
+| `0x0e0` | smem bank conflicts | RO | conflict cycles from the bank probe |
+| `0x0e4` | smem bank accesses | RO | lane-word accesses observed |
+| `0x0e8` | smem bank cycles | RO | bank cycles the 32-bank array would need |
+| `0x0ec` | smem warp accesses | RO | shared-memory instructions observed |
 
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.
@@ -549,11 +571,18 @@ stall categories partition the 1,255 active cycles exactly.
 
 **Hard limits of the current RTL**
 
-* The core has one in-order issue port and one in-flight memory instruction.
-  While any warp waits in `sMem`, the whole CU cannot issue, so
-  `long_scoreboard` is the dominant measured stall (64.8% vecadd, 83.5%
-  triangle) and `no_ready_warp` is near zero. This is the real behaviour of
-  this RTL, not a counter artifact; it is the main compute-perf finding.
+* The core has one in-order issue port and one in-flight memory instruction
+  (single-outstanding LSU). Since G3.1 only the *owning* warp is
+  scoreboard-blocked; other ready warps can issue ALU/FP/control work while the
+  access is in flight. `long_scoreboard` therefore remains large when a
+  workgroup has only one resident warp (e.g. vecadd block 32: 135 of 205
+  active cycles, 65.9%) and shrinks as more warps are ready; `no_ready_warp`
+  stays near zero. This is the real behaviour of this RTL, not a counter
+  artifact.
+* The shared-memory bank counters are an architectural model (32 banks x 4 B)
+  of the warp address pattern; the scalar port still serialises lanes, so the
+  counter does not measure a saved stall. A multi-lane banked port is G3.6
+  follow-up work.
 * Branch resolution is single-cycle; `branch_resolving` is structurally zero.
 * No L2 slice, PMU, clock gating or power counters; `lts__*`/`dram__*` are the
   top-level memory boundary.

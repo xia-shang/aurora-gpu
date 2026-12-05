@@ -55,6 +55,17 @@ class ComputeUnit(c: AuroraConfig) extends Module {
       val mmaInsts = UInt(32.W)
       val texInsts = UInt(32.W)
       val sysInsts = UInt(32.W)
+      // G3.1/G3.6 counters.
+      val sbDispatches = UInt(32.W)
+      val sbCompletes = UInt(32.W)
+      val sbPendingCycles = UInt(32.W)
+      val sbMaxPending = UInt(8.W)
+      val schedEligible = UInt(32.W)
+      val schedGrants = UInt(32.W)
+      val smemBankConflicts = UInt(32.W)
+      val smemBankAccesses = UInt(32.W)
+      val smemBankCycles = UInt(32.W)
+      val smemWarpAccesses = UInt(32.W)
       val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
       val wgDone = UInt(32.W)
       val traceCount = UInt(16.W)
@@ -207,6 +218,16 @@ class ComputeUnit(c: AuroraConfig) extends Module {
   io.perf.mmaInsts := core.io.perf.mmaInsts
   io.perf.texInsts := core.io.perf.texInsts
   io.perf.sysInsts := core.io.perf.sysInsts
+  io.perf.sbDispatches := core.io.perf.sbDispatches
+  io.perf.sbCompletes := core.io.perf.sbCompletes
+  io.perf.sbPendingCycles := core.io.perf.sbPendingCycles
+  io.perf.sbMaxPending := core.io.perf.sbMaxPending
+  io.perf.schedEligible := core.io.perf.schedEligible
+  io.perf.schedGrants := core.io.perf.schedGrants
+  io.perf.smemBankConflicts := core.io.perf.smemBankConflicts
+  io.perf.smemBankAccesses := core.io.perf.smemBankAccesses
+  io.perf.smemBankCycles := core.io.perf.smemBankCycles
+  io.perf.smemWarpAccesses := core.io.perf.smemWarpAccesses
   io.perf.warpIssued := core.io.perf.warpIssued
   io.perf.wgDone := wgDoneCnt
   io.perf.traceCount := traceCount.pad(16)

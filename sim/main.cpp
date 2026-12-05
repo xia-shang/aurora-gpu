@@ -130,6 +130,9 @@ static constexpr uint16_t REG_PERF_TRACE_OVERFLOW = 0x02a4;
 static constexpr uint16_t REG_PERF_TEX_INSTS = 0x02a8;
 static constexpr uint16_t REG_PERF_SYS_INSTS = 0x02ac;
 static constexpr uint16_t REG_PERF_KERNEL_ID = 0x02b0;
+static constexpr uint16_t REG_PERF_SB_PENDING_CYCLES = 0x02b4;
+static constexpr uint16_t REG_PERF_SCHED_ELIGIBLE = 0x02b8;
+static constexpr uint16_t REG_PERF_SMEM_BANK_CONFLICTS = 0x02bc;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -176,6 +179,16 @@ static constexpr uint16_t PERF_CU_I_REQS = 0x00b8;
 static constexpr uint16_t PERF_CU_I_HITS = 0x00bc;
 static constexpr uint16_t PERF_CU_I_MEM_REQS = 0x00c0;
 static constexpr uint16_t PERF_CU_I_MEM_BYTES = 0x00c4;
+static constexpr uint16_t PERF_CU_SB_DISPATCHES = 0x00c8;
+static constexpr uint16_t PERF_CU_SB_COMPLETES = 0x00cc;
+static constexpr uint16_t PERF_CU_SB_PENDING = 0x00d0;
+static constexpr uint16_t PERF_CU_SB_MAX_PENDING = 0x00d4;
+static constexpr uint16_t PERF_CU_SCHED_ELIGIBLE = 0x00d8;
+static constexpr uint16_t PERF_CU_SCHED_GRANTS = 0x00dc;
+static constexpr uint16_t PERF_CU_SMEM_BANK_CONFLICTS = 0x00e0;
+static constexpr uint16_t PERF_CU_SMEM_BANK_ACCESSES = 0x00e4;
+static constexpr uint16_t PERF_CU_SMEM_BANK_CYCLES = 0x00e8;
+static constexpr uint16_t PERF_CU_SMEM_WARP_ACCESSES = 0x00ec;
 
 struct Options {
   std::string image;
@@ -951,6 +964,10 @@ struct PerfCu {
   uint32_t l1_read_reqs = 0, l1_read_hits = 0, l1_write_reqs = 0;
   uint32_t l1_atomic_reqs = 0, l1_mem_reqs = 0, l1_mem_bytes = 0;
   uint32_t i_reqs = 0, i_hits = 0, i_mem_reqs = 0, i_mem_bytes = 0;
+  uint32_t sb_dispatches = 0, sb_completes = 0, sb_pending = 0, sb_max_pending = 0;
+  uint32_t sched_eligible = 0, sched_grants = 0;
+  uint32_t smem_bank_conflicts = 0, smem_bank_accesses = 0;
+  uint32_t smem_bank_cycles = 0, smem_warp_accesses = 0;
   std::vector<std::pair<uint32_t, uint32_t>> pc_hist;  // (pc, count)
 };
 
@@ -1005,6 +1022,9 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_i_hits = host_read(REG_PERF_I_HITS);
   const uint32_t g_i_mem_reqs = host_read(REG_PERF_I_MEM_REQS);
   const uint32_t g_i_mem_bytes = host_read(REG_PERF_I_MEM_BYTES);
+  const uint32_t g_sb_pending = host_read(REG_PERF_SB_PENDING_CYCLES);
+  const uint32_t g_sched_eligible = host_read(REG_PERF_SCHED_ELIGIBLE);
+  const uint32_t g_smem_bank_conflicts = host_read(REG_PERF_SMEM_BANK_CONFLICTS);
 
   std::vector<PerfCu> cus(num_cu);
   std::vector<PerfWg> wgs;
@@ -1068,6 +1088,16 @@ static bool capture_perf(const std::string &path, bool print) {
     c.i_hits = host_read(base + PERF_CU_I_HITS);
     c.i_mem_reqs = host_read(base + PERF_CU_I_MEM_REQS);
     c.i_mem_bytes = host_read(base + PERF_CU_I_MEM_BYTES);
+    c.sb_dispatches = host_read(base + PERF_CU_SB_DISPATCHES);
+    c.sb_completes = host_read(base + PERF_CU_SB_COMPLETES);
+    c.sb_pending = host_read(base + PERF_CU_SB_PENDING);
+    c.sb_max_pending = host_read(base + PERF_CU_SB_MAX_PENDING);
+    c.sched_eligible = host_read(base + PERF_CU_SCHED_ELIGIBLE);
+    c.sched_grants = host_read(base + PERF_CU_SCHED_GRANTS);
+    c.smem_bank_conflicts = host_read(base + PERF_CU_SMEM_BANK_CONFLICTS);
+    c.smem_bank_accesses = host_read(base + PERF_CU_SMEM_BANK_ACCESSES);
+    c.smem_bank_cycles = host_read(base + PERF_CU_SMEM_BANK_CYCLES);
+    c.smem_warp_accesses = host_read(base + PERF_CU_SMEM_WARP_ACCESSES);
   }
   uint64_t g_cycles = 0;
   for (const PerfCu &c : cus) g_cycles += c.cycles_active;
@@ -1170,7 +1200,10 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"lts__t_requests\": " << g_mem_reqs << ",\n";
   o << "    \"lts__t_sectors\": " << (uint64_t)(g_mem_read_bytes + g_mem_write_bytes) / 32 << ",\n";
   o << "    \"dram__bytes_read\": " << g_mem_read_bytes << ",\n";
-  o << "    \"dram__bytes_write\": " << g_mem_write_bytes << "\n";
+  o << "    \"dram__bytes_write\": " << g_mem_write_bytes << ",\n";
+  o << "    \"smsp__scoreboard_pending_cycles\": " << g_sb_pending << ",\n";
+  o << "    \"smsp__scheduler_eligible_warp_cycles\": " << g_sched_eligible << ",\n";
+  o << "    \"l1tex__data_bank_conflicts_pipe_lsu\": " << g_smem_bank_conflicts << "\n";
   o << "  },\n";
   o << "  \"cus\": [\n";
   for (uint32_t cu = 0; cu < num_cu; cu++) {
@@ -1215,6 +1248,16 @@ static bool capture_perf(const std::string &path, bool print) {
       << ", \"mem_bytes\": " << c.l1_mem_bytes << "}";
     o << ", \"icache\": {\"reqs\": " << c.i_reqs << ", \"hits\": " << c.i_hits
       << ", \"mem_reqs\": " << c.i_mem_reqs << ", \"mem_bytes\": " << c.i_mem_bytes << "}";
+    o << ", \"scoreboard\": {\"dispatches\": " << c.sb_dispatches
+      << ", \"completes\": " << c.sb_completes
+      << ", \"pending_cycles\": " << c.sb_pending
+      << ", \"max_pending\": " << c.sb_max_pending
+      << ", \"sched_eligible\": " << c.sched_eligible
+      << ", \"sched_grants\": " << c.sched_grants << "}";
+    o << ", \"shared_memory\": {\"bank_conflicts\": " << c.smem_bank_conflicts
+      << ", \"bank_accesses\": " << c.smem_bank_accesses
+      << ", \"bank_cycles\": " << c.smem_bank_cycles
+      << ", \"warp_accesses\": " << c.smem_warp_accesses << "}";
     o << ", \"trace\": {\"count\": " << c.trace_count << ", \"capacity\": "
       << c.trace_cap << ", \"overflow\": " << (c.trace_overflow ? "true" : "false")
       << "}}";

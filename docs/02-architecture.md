@@ -19,6 +19,12 @@
 > the Vulkan compute subset runs on the host reference backend and on the RTL
 > through `SimBackend`.
 >
+> **G3 first slice (partial, not a G3 claim):** a ready-mask round-robin/GTO
+> warp scheduler, a per-warp memory scoreboard with a background
+> single-outstanding LSU, a 32-bank shared-memory array and warp-level
+> bank-conflict counters. The four-scheduler SM shell, banked 256 KiB register
+> file, operand collector, mask stack, MSHRs and L1 v2 remain target.
+>
 > **Not implemented / still target:** an integrated L2 (the `L2` module exists
 > in `Memory.scala` but `AuroraTop` bypasses it and exposes two 512-bit memory
 > masters), a texture unit, a DMA engine, general-purpose system memory behind
@@ -123,24 +129,36 @@ A CU is an independent SIMT processor with:
   combinational (the `sublanes` parameter reserves a time-multiplexed datapath
   for area-optimized builds).
 - Functional units: integer ALU, FP32 FMA/div/sqrt, branch unit, LSU, SFU.
-- 32 KiB shared memory (target: 16 banks of 2 KiB; the current RTL is a
-  single-ported 32-bit array — see `docs/ai-kernels.md` §4), workgroup barriers,
-  atomics.
+- 32 KiB shared memory, physically split into 32 interleaved 4-byte banks
+  (`AuroraConfig.smemBanks`); the v1 port is still one word per cycle, so the
+  bank mapping and the warp-level conflict probe (G3.6) are observable but not
+  yet exploited by a multi-lane port. Workgroup barriers and atomics are
+  supported.
 - 16 KiB L1 data cache, 8 KiB L1 instruction cache, both 64-byte lines.
 - TLB (32 entries) and a page-table walker request port to the MMU.
 
 ### 2.1 Scheduling
 
-Warps are scheduled round-robin among *ready* warps. A warp is not ready while:
+Warps are scheduled among *ready* warps by a ready-mask scheduler: round-robin
+by default, with an optional GTO (greedy-then-oldest) policy selected by
+`AuroraConfig.gto`. A warp is not ready while:
 
 - it waits for an instruction-cache fill,
-- it has an outstanding memory operation (v1 is in-order per warp),
+- it has an outstanding memory operation (per-warp scoreboard; only that warp
+  is blocked),
 - it is at a barrier that has not been released,
-- all lanes have exited.
+- it has been parked behind a busy single-outstanding LSU, or all lanes have
+  exited.
 
-The scheduler holds one instruction in flight per warp. Memory latency is hidden
-by switching to other warps. This is deliberately simple; a scoreboarded,
-out-of-order memory pipeline is a roadmap item (see `docs/07-roadmap.md`).
+The scheduler holds one instruction in flight per warp and issues one warp
+instruction per cycle. With `AuroraConfig.backgroundMemory` (default) the LSU
+keeps the in-flight access in a separate state machine, so other ready warps can
+still issue ALU/FP/control instructions while one warp waits; the scoreboard
+records exactly which warp owns the access and the PMU counts long-scoreboard
+stalls. Setting `backgroundMemory=false` restores the original blocking
+behaviour. This is still in-order per warp and single-issue; a
+multi-outstanding LSU and per-warp out-of-order execution remain G3.4/G3.1
+work in `docs/13-real-gpu-roadmap.md`.
 
 ### 2.2 Memory path
 
@@ -299,6 +317,9 @@ gating) are G7 work.
 |---|---|---|
 | `numCU` | 2 | 1–16 |
 | `warpsPerCU` | 4 | power of two |
+| `smemBanks` | 32 | 4-byte banks; must divide `smemBytes/4` |
+| `gto` | false | round-robin default; GTO age-based hook |
+| `backgroundMemory` | true | decouple the single-outstanding LSU from issue |
 | `lanes` | 32 | fixed for AISA v1 |
 | `smemBytes` | 32 KiB | per CU |
 | `l1Bytes` | 16 KiB | per CU |

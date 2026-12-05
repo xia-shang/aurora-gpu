@@ -60,6 +60,9 @@ METRIC_DEFS: dict[str, str] = {
     "l1tex__t_hit_rate_pipe_lsu": "L1D read hit rate (read hits / read requests).",
     "l1tex__t_mem_requests_pipe_lsu": "L1D -> memory requests (fills, write-through, atomics).",
     "l1tex__t_bytes_pipe_lsu": "Bytes moved between L1D and memory.",
+    "smsp__scoreboard_pending_cycles": "Sum of outstanding memory instructions per warp-cycle (per-warp scoreboard occupancy).",
+    "smsp__scheduler_eligible_warp_cycles": "Sum of ready warps per scheduler cycle (eligible warp-cycles).",
+    "l1tex__data_bank_conflicts_pipe_lsu": "Extra shared-memory bank cycles caused by warp-level bank conflicts.",
     "smsp__inst_fetch_requests": "L1I fetch requests.",
     "smsp__inst_fetch_hit_rate": "L1I fetch hit rate.",
     "smsp__inst_fetch_mem_requests": "L1I -> memory line fills.",
@@ -423,6 +426,17 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
             "bytes_per_cycle": (dram_read + dram_write) / elapsed if elapsed > 0 else 0.0,
             "l1_hit_rate_pct": hit_rate * 100.0,
         },
+        "scoreboard": {
+            "pending_cycles": m("smsp__scoreboard_pending_cycles"),
+            "pending_warps_avg": (m("smsp__scoreboard_pending_cycles") / active)
+            if active > 0 else 0.0,
+            "scheduler_eligible_warp_cycles": m("smsp__scheduler_eligible_warp_cycles"),
+            "eligible_warps_avg": (m("smsp__scheduler_eligible_warp_cycles") / active)
+            if active > 0 else 0.0,
+        },
+        "shared_memory": {
+            "bank_conflicts": m("l1tex__data_bank_conflicts_pipe_lsu"),
+        },
         "icache": {
             "requests": m("smsp__inst_fetch_requests"),
             "hits": m("smsp__inst_fetch_hits"),
@@ -502,6 +516,11 @@ def text_summary(d: dict[str, Any]) -> str:
                  f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
     lines.append(f"  L1I                  {_fmt(d['icache']['requests'], 0):>10} requests, "
                  f"hit rate {d['icache']['hit_rate'] * 100:.1f}%")
+    lines.append(f"  Scoreboard pending   {_fmt(d['scoreboard']['pending_cycles'], 0):>10} warp-cycles "
+                 f"({d['scoreboard']['pending_warps_avg']:.2f} avg)")
+    lines.append(f"  Scheduler eligible   {_fmt(d['scoreboard']['scheduler_eligible_warp_cycles'], 0):>10} warp-cycles "
+                 f"({d['scoreboard']['eligible_warps_avg']:.2f} avg)")
+    lines.append(f"  Shared bank conflicts{_fmt(d['shared_memory']['bank_conflicts'], 0):>10} extra cycles")
     lines.append("")
     lines.append("Instruction mix")
     for item in d["instruction_mix"]:
@@ -556,6 +575,10 @@ def text_kernel(d: dict[str, Any]) -> str:
     lines.append(f"Issued instructions    {_fmt(d['issue']['inst_executed'], 0)}")
     lines.append(f"Issue slots available  {_fmt(d['issue']['issue_slots_available'], 0)} cycles with a ready warp")
     lines.append(f"Issue slot utilization {d['issue']['issue_slot_utilization_pct']:.1f}%")
+    lines.append(f"Eligible warp-cycles   {_fmt(d['scoreboard']['scheduler_eligible_warp_cycles'], 0)} "
+                 f"({d['scoreboard']['eligible_warps_avg']:.2f} ready warps/cycle)")
+    lines.append(f"Scoreboard pending     {_fmt(d['scoreboard']['pending_cycles'], 0)} warp-cycles "
+                 f"({d['scoreboard']['pending_warps_avg']:.2f} outstanding/cycle)")
     lines.append("")
     lines.append("Section: Warp State Statistics")
     lines.append("-" * 74)

@@ -500,7 +500,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
 | G1 AISA v2, memory model, reference semantics | in progress (spec + verified 64-bit slice) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (bring-up slice: SPIR-V→LLVM IR→`opt`→AISA for vecadd/SAXPY, opt-in) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
-| G3 Microarchitecture v2 | not started | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
+| G3 Microarchitecture v2 | partial (G3.1/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
@@ -660,10 +660,16 @@ LLVM toolchain for GPU firmware.
 
 ### G3 — Microarchitecture v2
 
-**Status:** not started. The SM issues one warp instruction per cycle with one
-instruction in flight per warp, 32 GPRs/lane, no scoreboard, operand collector
-or MSHRs. The functional PMU counters are a foundation. **Verification:**
-V0/V1/V2 + V3 L1. **Depends on:** G1; may overlap G2.
+**Status:** partial (first microarchitecture slice). The SM still issues one
+warp instruction per cycle, but it now has an explicit ready-mask scheduler
+(round-robin default, GTO/age hook), a per-warp memory scoreboard and a
+decoupled LSU, so only the warp that owns an outstanding access is blocked;
+the shared-memory array is physically banked (32 banks x 4 B) and reports
+warp-level bank conflicts. 32 GPRs/lane, the single issue port, the operand
+collector, MSHRs and the four-scheduler SM shell are still target. The
+functional PMU counters gained scoreboard/scheduler and bank-conflict fields.
+**Verification:** V0/V1/V2 + V3 L1 (V3 not started). **Depends on:** G1; may
+overlap G2.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -675,6 +681,44 @@ V0/V1/V2 + V3 L1. **Depends on:** G1; may overlap G2.
 | G3.6 | Shared memory v2: 32 banks (4 B), swizzle, 64/128-bit per lane, broadcast/multicast, named barriers, conflict counters. | Smem RTL + bank-conflict TB. | A conflict-free matrix access is conflict-free by counter; barrier edge cases pass. |
 | G3.7 | PMU/trace: issue, stall reason, occupancy, sectors, MSHR occupancy, bank conflicts. | Counter RTL + `aurora-prof` fields + docs. | Counters explain a measured cycle count on the microbenchmark suite. |
 | G3.8 | Calibrated model: gem5 L1/L2 model of the new SM, calibration report and area/timing trial. | Model config + report (V3 L1). | The model tracks RTL direction on the fixed suite within the stated budget. |
+
+**Slice status (verified):**
+
+* **G3.1 partial.** `WarpScheduler` (`hw/src/main/scala/aurora/Scheduler.scala`)
+  is a ready-mask picker; the default `RoundRobin` policy reproduces the pre-G3
+  issue order, and `AuroraConfig.gto=true` selects an age-since-last-issue
+  greedy-then-oldest policy (ties: lowest warp index). `WarpScoreboard` counts
+  outstanding memory instructions per warp (two-bit saturating, sized for the
+  future multi-outstanding LSU) and drives issue eligibility. With
+  `backgroundMemory=true` (default) the single-outstanding LSU runs behind
+  issue: another ready warp can issue while one warp waits, and only the owner
+  warp is scoreboard-blocked. Directed Chisel benches and a two-warp RTL kernel
+  (`g3_warp_dual.s`, block 64) check the counters and the result. **Not done:**
+  four sub-partition schedulers, operand collector, 16-32 resident warps,
+  per-warp out-of-order execution. `warpsPerCU=4` elaborates (scheduler and
+  scoreboard unit benches run at 4 warps); the checked-in Verilator model
+  remains 2 warps.
+* **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
+  (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
+  unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
+  shared-memory instruction's warp address pattern and counts lane-word
+  accesses, bank cycles and conflict cycles; loads to one word are treated as
+  a broadcast, stores are serialised. Counters are in the per-CU PMU window.
+  A directed unit bench covers conflict-free, 2-way, 32-way, broadcast and
+  64-bit patterns; `g3_smem_bank.s` checks data and exact counters on the RTL
+  (6 warp accesses, 192 lane-word accesses, 70 bank cycles, 64 conflict
+  cycles). **Not done:** a multi-lane-per-cycle banked port (the v1 LSU still
+  issues one word per cycle, so the counter models the banked array rather than
+  measuring saved stalls), swizzle, named barriers.
+* **G3.7 partial.** New MMIO/`aurora-prof` metrics: scoreboard pending cycles,
+  scheduler eligible warp-cycles/grants, and shared bank conflicts/accesses/
+  cycles. The metrics are documented in [perf](perf.md); no calibrated model.
+* **Still missing for the G3 exit gate:** G3.2 (64+ GPRs, 256 KiB/SM banked
+  RF, uniform file, wide operand reads), G3.3 (mask stack/reconvergence tokens
+  in RTL), G3.4 (multiple outstanding requests, sector masks, store merge,
+  per-sector MSHRs), G3.5 (L1 v2 set-associative/sectored/MSHR), G3.8
+  (calibrated gem5 model, area/timing trial), the four-scheduler SM shell and
+  the unit benches for RF/L1/L2. The G3 claim remains **partial**.
 
 **Deliverables:** SM v2 RTL; block/subsystem TBs; PMU; calibration report;
 area/timing trial. **Exit criteria:** (a) unit benches for scheduler/RF/

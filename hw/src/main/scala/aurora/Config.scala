@@ -12,6 +12,12 @@ case class AuroraConfig(
     uregs: Int = 16,
     preds: Int = 8,
     smemBytes: Int = 32 * 1024,
+    /** G3.6: shared-memory bank count. The array is physically split into
+      * `smemBanks` interleaved 4-byte banks, and the LSU-side bank probe uses
+      * the same mapping to count warp-level conflicts. 32 banks x 4 B is the
+      * G3 target; the value must be a power of two that divides
+      * `smemBytes / 4`. */
+    smemBanks: Int = 32,
     l1Bytes: Int = 16 * 1024,
     l2Bytes: Int = 256 * 1024,
     addrBits: Int = 40,
@@ -27,10 +33,23 @@ case class AuroraConfig(
       * (docs/03-memory-model.md §3.2). When false the LSU keeps the original
       * serialised one-lane-per-L1-request path and none of the line-mode
       * logic is elaborated. */
-    coalesce: Boolean = true
+    coalesce: Boolean = true,
+    /** G3.1: GTO (greedy-then-oldest) warp scheduling. When false the
+      * scheduler is the original round-robin picker, which reproduces the
+      * pre-G3 issue order exactly. GTO keeps a per-warp age counter and grants
+      * the ready warp with the oldest last-issue stamp (ties: lowest index). */
+    gto: Boolean = false,
+    /** G3.1: decouple the single-outstanding LSU from instruction issue. While
+      * one warp's memory instruction is in flight, other ready warps may still
+      * issue ALU/FP/control instructions; the per-warp scoreboard marks only
+      * the owning warp not-ready. `false` restores the original blocking
+      * memory state machine (no other warp issues until the access retires). */
+    backgroundMemory: Boolean = true
 ) {
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)
+  require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
+  require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
   def lanesPerCycle: Int = sublanes
 }
 

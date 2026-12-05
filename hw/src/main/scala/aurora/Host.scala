@@ -138,7 +138,8 @@ object HostRegs {
   val PERF_ISSUED = 0x0208       // RO issued warp instructions, all CUs
   val PERF_ISSUE_SLOTS = 0x020c  // RO cycles a ready warp was available to issue
   val PERF_SCHED_BUBBLE = 0x0210 // RO cycles with no ready warp (not at a barrier)
-  val PERF_MEM_STALL = 0x0214    // RO cycles in sMem/sXlate (long-scoreboard stall)
+  val PERF_MEM_STALL = 0x0214    // RO no-ready cycles where the only eligible warps
+                                 //    are scoreboard-stalled on memory (long scoreboard)
   val PERF_BAR_STALL = 0x0218    // RO cycles with no ready warp because of a barrier
   val PERF_FETCH_STALL = 0x021c  // RO cycles waiting for an instruction-cache response
   val PERF_EXEC_CYCLES = 0x0220  // RO cycles in sExec/sMma
@@ -178,6 +179,10 @@ object HostRegs {
   val PERF_TEX_INSTS = 0x02a8    // RO TEX-class instructions (fault in this RTL)
   val PERF_SYS_INSTS = 0x02ac    // RO SYS-class instructions (fault in this RTL)
   val PERF_KERNEL_ID = 0x02b0    // RO current kernel sequence number
+  // G3.1/G3.6 additions (the last three words before the MCU window).
+  val PERF_SB_PENDING_CYCLES = 0x02b4 // RO sum of outstanding memory instructions per warp-cycle
+  val PERF_SCHED_ELIGIBLE = 0x02b8    // RO eligible warp-cycles (sum of ready-mask popcount)
+  val PERF_SMEM_BANK_CONFLICTS = 0x02bc // RO extra bank cycles from shared-memory conflicts
   val PERF_CU_BASE = 0x0300      // per-CU window base, stride 0x100, up to 16 CUs
   val PERF_CU_STRIDE = 0x0100
   val PERF_CU_END = 0x1300
@@ -255,6 +260,17 @@ object HostRegs {
   val PERF_CU_I_HITS = 0x00bc
   val PERF_CU_I_MEM_REQS = 0x00c0
   val PERF_CU_I_MEM_BYTES = 0x00c4
+  // G3.1 scoreboard / scheduler and G3.6 shared-memory bank counters.
+  val PERF_CU_SB_DISPATCHES = 0x00c8
+  val PERF_CU_SB_COMPLETES = 0x00cc
+  val PERF_CU_SB_PENDING = 0x00d0
+  val PERF_CU_SB_MAX_PENDING = 0x00d4
+  val PERF_CU_SCHED_ELIGIBLE = 0x00d8
+  val PERF_CU_SCHED_GRANTS = 0x00dc
+  val PERF_CU_SMEM_BANK_CONFLICTS = 0x00e0
+  val PERF_CU_SMEM_BANK_ACCESSES = 0x00e4
+  val PERF_CU_SMEM_BANK_CYCLES = 0x00e8
+  val PERF_CU_SMEM_WARP_ACCESSES = 0x00ec
 
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L
