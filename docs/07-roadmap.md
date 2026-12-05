@@ -15,8 +15,8 @@ INT8/FP16 MMA, raster/ROP, four-context MCU firmware) and none meets its exit
 gate. "Implemented" below means the documented bring-up workload runs at a fixed
 configuration; it is not a production claim.
 
-Counts on this revision: **227 Python tests (5 skipped)**, **19 CTest entries**
-(17 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
+Counts on this revision: **227 Python tests (5 skipped)**, **20 CTest entries**
+(18 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
 system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
 Dates are deliberately absent: the plan is ordered by dependency and by the
 architecture gate in §4, not by calendar time.
@@ -30,7 +30,7 @@ architecture gate in §4, not by calendar time.
 - **RTL (`AuroraSoC`):** RV32I core, 4 MiB on-chip SRAM, AXI4-Lite CSR path,
   two AXI4 memory masters, bare-metal firmware for MMIO and ring launches.
 - **Software:** AISA assembler/emulator, `libaurora` (mock + simulator
-  backends), Vulkan ICD with a hand-written SPIR-V→AISA compiler, host
+  backends), Vulkan ICD with an LLVM-based SPIR-V→AISA compiler, host
   reference backend and compute `SimBackend`, `aurora-prof` counter analyzer.
 - **Verification:** Python suite, CTest entries, Verilator system tests
   (vecadd/atomics/coalescer/triangle/cube/MMU/CP/SoC/MCU), standalone module
@@ -52,7 +52,7 @@ explicit deferrals for every phase.
 |---|---|---|---|---|
 | **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
 | **G1** AISA v2, memory model, reference semantics | not started | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
-| **G2** LLVM shader compiler | not started | SPIR-V → LLVM IR → AISA backend; divergence, uniform analysis, RA/scheduling, cooperative-matrix lowering; legacy compiler fallback | Documented shader set passes the same loader/CTest on both compilers; differential; pinned reproducible build | V0 + V5 CTest |
+| **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy, cooperative-matrix lowering; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
 | **G3** Microarchitecture v2 | not started | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
 | **G4** Memory/UMA, MMU/IOMMU, coherence | partial | Sliced write-back L2 + controller + ECC + zero/constant compression; I/O-coherent L2, non-coherent L1; shared GPU MMU + PASID/ASID + I-fetch translation + shootdown; RISC-V IOMMU; 48-bit VA/PA | Litmus on gem5+RTL; IOMMU isolation; UMA boot; I-fetch/shootdown; ECC injection | V1/V2 + formal + V3 L1 |
 | **G5** Compute/tensor + LLM | partial | FP16/BF16/FP8/TF32/INT8/INT4 MMA, FP32 accumulate, `ldmatrix`, TMA-class async copy + `mbarrier`, cooperative matrix on the RTL path, LLM kernels; standard extensions only | Numerics per advertised shape/type; cooperative-matrix CTS subset; LLM kernels on RTL/gem5 with counters; compiler lowers the same shaders | V0/V1/V2 + V5 |
@@ -210,7 +210,7 @@ The explicit failure-mode list is
 [`13-real-gpu-roadmap.md` §6.2](13-real-gpu-roadmap.md#62-what-would-make-it-a-toy):
 scalar-only cooperative matrix, no divergence, no L2/MSHRs, no coherence story,
 no contexts/preemption, host-only graphics, no texture/MSAA, a functional-only
-gem5 model used for performance claims, a hand-written shader emitter as the
+gem5 model used for performance claims, an LLVM-based shader compiler as the
 only compiler, claims without CTS/workload/counters, and no implementation
 target.
 

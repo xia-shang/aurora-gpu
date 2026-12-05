@@ -1,9 +1,9 @@
 # Aurora GPU — Vulkan 1.3 Subset
 Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
-`sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, a SPIR-V→AISA compiler,
+`sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (19 CTest entries with 3 RTL tests skipped when `aurora_sim` is
+Vulkan loader (20 CTest entries with 3 RTL tests skipped when `aurora_sim` is
 absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV + cooperative
 matrix GEMM demos, plus compute on the Verilator RTL model when `aurora_sim` is
 available). The
@@ -52,7 +52,7 @@ mapping, RTL instruction limits and measured cycle counts are in
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, host reference rasterizer + RefBackend shaders | RTL graphics path (G6), blending, MSAA, quads/lines |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| SPIR-V | Structured compute subset with OpPhi, loops, barriers and cooperative matrix; straight-line vertex/fragment subset | Wider SPIR-V 1.3 |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, cooperative matrix; vertex/fragment staging subset | wider SPIR-V 1.3 (images, matrices, helper functions) |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -115,25 +115,30 @@ Tests use `VK_ICD_FILENAMES=/path/to/aurora_icd.json`; the Khronos loader is
 external and not vendored. `vkEnumerateInstanceVersion` returns 1.3.x,
 `apiVersion = 1.3.0`, `deviceType = VK_PHYSICAL_DEVICE_TYPE_OTHER`.
 
-## 4. SPIR-V → AISA lowering plan
-Input is SPIR-V 1.6 validated with an external `spirv-val`. The target compiler
-(`aurora_spirv`) lowers compute first, then vertex and fragment.
+## 4. SPIR-V → LLVM IR → AISA lowering plan
+The compiler is the LLVM pipeline documented in
+[`12-llvm-compiler.md`](12-llvm-compiler.md); there is no other lowering.
 
-1. Parse `OpEntryPoint`, `OpExecutionMode LocalSize`, capabilities, decorations.
-2. Reject capabilities outside the subset at pipeline creation.
-3. Lower types/constants: `Private` → registers/local memory; `Workgroup` →
-   shared; `Uniform`/`StorageBuffer` → constant bank + device pointers;
-   `PushConstant` → constant-bank block; `Input`/`Output` → stage payloads.
-4. Lower the CFG. AISA v1 has no divergence/reconvergence, so structured
-   `if`/`loop` is accepted only when warp-uniform; otherwise pipeline creation
-   fails with `VK_ERROR_FEATURE_NOT_PRESENT`. Straight-line selects lower to
-   predication (`SETP` plus a predicated `MOV`).
-5. Map builtins: `GlobalInvocationId` from `CTAID/TID`, `LocalInvocationId`
-   from `TID`, `WorkgroupId` from `CTAID`, `NumWorkgroups` from `NCTAID`;
-   fragment `FragCoord`/`FrontFacing` and vertex `VertexIndex`/`InstanceIndex`
-   from special registers (`docs/01-isa.md §2.4`).
-6. Emit AISA plus a 64-byte dispatch descriptor; barriers lower to `BAR.SYNC`
-   and `MEMBAR.GPU`.
+1. Parse `OpEntryPoint` (GLCompute/Vertex/Fragment), `OpExecutionMode
+   LocalSize`, capabilities and decorations in the in-tree front-end
+   (`sw/vulkan/llvm/spirv_to_llvm.cpp`).
+2. Reject capabilities/opcodes outside the subset at pipeline creation.
+3. Emit scalarised LLVM IR: `Private`/`Function` → `alloca`; `Workgroup` →
+   `@aurora.shared`; `StorageBuffer` → `@aurora.buffer`; `PushConstant` →
+   `@aurora.push_*`; graphics `Input`/`Output` → `@aurora.stage_in/out` with
+   the canonical staging offsets.  Vectors are split into scalar components
+   because one AISA GPR holds one 32-bit value.
+4. Run LLVM 18 `opt` (`verify,mem2reg,instcombine,simplifycfg`).  AISA v1 has
+   no divergence/reconvergence: structured `if`/`loop` is accepted but a
+   provably non-uniform branch can be rejected with
+   `CompileOptions::reject_non_uniform_branches`; the runtime still faults on a
+   divergent warp branch.
+5. Lower LLVM IR to AISA (`sw/vulkan/llvm/llvm_ir_to_aisa.cpp`): builtins from
+   `TID/CTAID/NTID/NCTAID`, address pairs from the constant bank, `LDS/STS` for
+   workgroup memory, `BAR.SYNC` for barriers, `MMA.M16N8K16` for cooperative
+   matrix, `LDG`/`STG` for staging and buffers.
+6. Emit AISA plus the existing `CompileResult` metadata (bindings, local size,
+   `smem_bytes`, `GraphicsInfo`).
 
 ## 5. Descriptors and pipeline layout
 Descriptor sets flatten into a device-resident table; each binding is

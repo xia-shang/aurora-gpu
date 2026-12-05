@@ -11,7 +11,7 @@ Vulkan app
    │  Vulkan 1.3 API (system loader, libvulkan.so.1)
    ▼
 libvulkan_aurora.so        ← this directory: ICD interface + object model
-   │  SPIR-V → AISA (src/compiler/spirv2aisa.cpp)
+   │  SPIR-V → LLVM IR → AISA (llvm/)
    │  AISA → workgroups/lanes (src/backend/ref_backend.cpp)
    │  triangles → fragments (src/backend/rasterizer.cpp, graphics only)
    │  AISA → RTL (src/backend/sim_backend.cpp, compute only, opt-in)
@@ -20,13 +20,15 @@ AISA RefBackend            ← host interpreter for the emitted subset (default)
 AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
 ```
 
-The shader compiler is selectable with `AURORA_VK_COMPILER`: unset/`legacy`
-uses the hand-written `spirv2aisa` compiler above; `llvm` uses the opt-in G2
-bring-up path (`llvm/`: minimal SPIR-V→LLVM IR front-end, external LLVM 18
-`opt`, then an LLVM-IR→AISA emitter).  The LLVM path currently covers vecadd
-and SAXPY only and is not linked against libLLVM; see
-[docs/12-llvm-compiler.md](../../docs/12-llvm-compiler.md) for the exact subset,
-the pinned toolchain (`scripts/fetch-llvm.sh`) and the differential tests.
+The shader compiler is LLVM-only: a SPIR-V→LLVM IR front-end, an external
+LLVM 18 `opt`, and an LLVM-IR→AISA emitter (`llvm/`).  There is no
+`AURORA_VK_COMPILER` switch and no hand-written fallback; every shipped shader
+category (compute, graphics, LLM fp16/int8/dot, cooperative matrix) compiles
+through this pipeline.  LLVM 18 is required: `scripts/fetch-llvm.sh` installs
+the pinned toolchain under `.tools/llvm`, and configure/runtime fail loudly
+when `opt` is missing.  See
+[docs/12-llvm-compiler.md](../../docs/12-llvm-compiler.md) for the covered
+IR/ops matrix, register allocation and the remaining gaps.
 
 **Status: a real, working compute subset plus a headless graphics subset with
 depth testing (the `cube` demo renders a 3D cube through the loader) —
@@ -734,7 +736,8 @@ Other gaps:
 | `include/aurora/backend.hpp`, `src/backend/ref_backend.cpp` | device memory + backend interface + RefBackend |
 | `src/backend/sim_backend.cpp` | Verilator/RTL SimBackend: image relocation, script generation, `aurora_sim` process, copy-back |
 | `include/aurora/rasterizer.hpp`, `src/backend/rasterizer.cpp` | software rasterizer: clip, perspective divide, edge functions, interpolation |
-| `include/aurora/compiler.hpp`, `src/compiler/spirv2aisa.cpp` | SPIR-V subset compiler |
+| `include/aurora/compiler.hpp`, `include/aurora/compiler_llvm.hpp` | compiler ABI (LLVM pipeline) |
+| `llvm/spirv_to_llvm.cpp`, `llvm/llvm_ir_to_aisa.cpp`, `llvm/compile_llvm.cpp` | SPIR-V→LLVM IR front-end, `opt` driver, LLVM-IR→AISA backend |
 | `tools/spirv2aisa_main.cpp` | compiler CLI |
 | `src/icd/icd.cpp` | Vulkan ICD entry points, object model, extensions, timeline/sync2 |
 | `include/aurora/trace.hpp`, `src/trace.cpp` | `AURORA_VK_TRACE` Chrome Trace Event writer (API + GPU timelines) |

@@ -106,9 +106,8 @@ bool find_opt(std::string* path, std::string* error) {
         }
     }
     return set_error(
-        "LLVM `opt` was not found. The LLVM compiler path is opt-in; the "
-        "legacy compiler is unaffected. Install LLVM 18 (see "
-        "sw/vulkan/scripts/fetch-llvm.sh) and set AURORA_LLVM_DIR to its "
+        "LLVM `opt` was not found. The Vulkan shader compiler requires LLVM "
+        "18 (see sw/vulkan/scripts/fetch-llvm.sh); set AURORA_LLVM_DIR to its "
         "prefix, or set AURORA_LLVM_OPT to the `opt` binary.");
 }
 

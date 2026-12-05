@@ -1,6 +1,4 @@
-// Orchestration for the AURORA_VK_COMPILER=llvm pipeline.
-#include <cstdlib>
-#include <cstring>
+// Orchestration for the LLVM shader compiler pipeline.
 #include <string>
 
 #include "aurora/compiler_llvm.hpp"
@@ -69,17 +67,8 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     return out;
 }
 
-CompileResult compile_spirv_active(const uint8_t* data, size_t size,
-                                   const CompileOptions& options) {
-    const char* env = std::getenv("AURORA_VK_COMPILER");
-    if (env && std::strcmp(env, "legacy") == 0)
-        return compile_spirv(data, size, options);
-    if (env && env[0] && std::strcmp(env, "llvm") != 0) {
-        CompileResult r;
-        r.error = std::string("AURORA_VK_COMPILER='") + env +
-                  "' is not llvm|legacy";
-        return r;
-    }
+CompileResult compile_spirv(const uint8_t* data, size_t size,
+                            const CompileOptions& options) {
     return compile_spirv_llvm(data, size, options).result;
 }
 

@@ -1,10 +1,10 @@
 // LLVM pipeline tests.
 //
 // Proves that every shader category the Vulkan stack ships compiles through
-// SPIR-V -> LLVM IR -> opt -> AISA, that the LLVM and (while it still exists)
-// hand-written compiler agree on executable metadata, and that vecadd/SAXPY
-// execute bit-identically.  Category execution is covered by test_compiler,
-// test_coopmat and test_graphics, which all call the active (LLVM) compiler.
+// SPIR-V -> LLVM IR -> opt -> AISA, that the pipeline artifacts are what the
+// backend expects, and that vecadd/SAXPY execute with the CPU reference result.
+// Category execution is also covered by test_compiler, test_coopmat and
+// test_graphics.
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -169,37 +169,10 @@ aurora::LlvmCompileResult llvm_compile(const std::string& path) {
     return aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
 }
 
-void check_metadata_parity(const std::string& path, const char* label) {
-#ifdef AURORA_LEGACY_COMPILER
-    const std::vector<uint8_t> blob = read_file(path);
-    if (blob.empty()) return;
-    const aurora::CompileResult legacy =
-        aurora::compile_spirv(blob.data(), blob.size());
-    const aurora::LlvmCompileResult llvm = llvm_compile(path);
-    CHECK(llvm.result.ok, (std::string(label) + ": " +
-                           llvm.result.error).c_str());
-    CHECK(legacy.ok, (std::string(label) + " legacy: " + legacy.error).c_str());
-    if (!llvm.result.ok || !legacy.ok) return;
-    CHECK(llvm.result.local_size[0] == legacy.local_size[0],
-          "local size parity");
-    CHECK(llvm.result.local_size[1] == legacy.local_size[1],
-          "local size y parity");
-    CHECK(llvm.result.bindings.size() == legacy.bindings.size(),
-          "binding count parity");
-    for (size_t i = 0; i < legacy.bindings.size() &&
-                       i < llvm.result.bindings.size();
-         ++i) {
-        CHECK(legacy.bindings[i].set == llvm.result.bindings[i].set &&
-                  legacy.bindings[i].binding ==
-                      llvm.result.bindings[i].binding &&
-                  legacy.bindings[i].const_bank_offset ==
-                      llvm.result.bindings[i].const_bank_offset,
-              "binding slot parity");
-    }
-#else
-    (void)path;
-    (void)label;
-#endif
+void check_llvm_ok(const std::string& path, const char* label) {
+    const aurora::LlvmCompileResult lr = llvm_compile(path);
+    CHECK(lr.result.ok, (std::string(label) + ": " +
+                         lr.result.error).c_str());
 }
 
 void test_vecadd() {
@@ -233,7 +206,7 @@ void test_vecadd() {
     }
     CHECK(!lr.result.code.empty(), "vecadd produced code");
     CHECK(!lr.result.warnings.empty(), "LLVM path records a warning");
-    check_metadata_parity(spv, "vecadd");
+    check_llvm_ok(spv, "vecadd");
 
     std::vector<uint8_t> out;
     uint64_t insns = 0;
@@ -262,7 +235,7 @@ void test_saxpy() {
     if (!lr.result.ok) return;
     CHECK(lr.optimized_ir.find("phi") != std::string::npos,
           "mem2reg produced loop phis");
-    check_metadata_parity(spv, "saxpy");
+    check_llvm_ok(spv, "saxpy");
     std::vector<uint8_t> out;
     uint64_t insns = 0;
     CHECK(run_saxpy(lr.result, &out, &insns), "saxpy dispatch");
@@ -288,7 +261,7 @@ void test_shared_memory() {
           "workgroup memory uses @aurora.shared");
     CHECK(lr.spirv_ir.find("@aurora.barrier") != std::string::npos,
           "OpControlBarrier becomes @aurora.barrier");
-    check_metadata_parity(shader("shared_rotate.spv"), "shared_rotate");
+    check_llvm_ok(shader("shared_rotate.spv"), "shared_rotate");
     std::printf("  shared_rotate/LLVM: LDS/STS + BAR.SYNC, %u smem bytes\n",
                 lr.result.smem_bytes);
 }
@@ -300,7 +273,7 @@ void test_llm() {
         aurora::LlvmCompileResult lr = llvm_compile(shader(name));
         CHECK(lr.result.ok, (std::string(name) + ": " +
                              lr.result.error).c_str());
-        check_metadata_parity(shader(name), name);
+        check_llvm_ok(shader(name), name);
     }
     aurora::LlvmCompileResult dot = llvm_compile(shader("llm_features.spv"));
     if (dot.result.ok) {
@@ -340,7 +313,7 @@ void test_graphics() {
         CHECK(lr.result.graphics.has_position == c.has_position,
               "gl_Position metadata");
         CHECK(lr.result.local_size[0] == 64, "graphics block size");
-        check_metadata_parity(shader(c.name), c.name);
+        check_llvm_ok(shader(c.name), c.name);
     }
     aurora::LlvmCompileResult vs = llvm_compile(shader("triangle.vert.spv"));
     if (vs.result.ok) {
@@ -372,7 +345,7 @@ void test_coopmat() {
               "coop load intrinsic emitted");
         CHECK(lr.spirv_ir.find("@aurora.coop_muladd") != std::string::npos,
               "coop muladd intrinsic emitted");
-        check_metadata_parity(shader(name), name);
+        check_llvm_ok(shader(name), name);
     }
 }
 

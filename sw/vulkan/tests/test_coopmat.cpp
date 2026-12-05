@@ -53,7 +53,7 @@ aurora::CompileResult compile_file(const std::string& path) {
         r.error = "cannot read " + path;
         return r;
     }
-    return aurora::compile_spirv_active(blob.data(), blob.size());
+    return aurora::compile_spirv(blob.data(), blob.size());
 }
 
 aurora::Kernel make_kernel(

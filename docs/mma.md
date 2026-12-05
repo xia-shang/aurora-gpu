@@ -478,7 +478,7 @@ The Vulkan runtime still executes the lowering on the reference backend: the
 `SimBackend` (RTL) cooperative-matrix path, including the shared-tile staging
 sequence for a 16×16×16 tile, is the remaining integration item in
 `docs/13-real-gpu-roadmap.md` G5 (stretch).  The cooperative matrix front end is in
-`sw/vulkan/src/compiler/spirv2aisa.cpp` (`lower_coop_muladd`) and the executor
+`sw/vulkan/llvm/llvm_ir_to_aisa.cpp` (`coop_muladd`) and the executor
 is `step_mma` in `sw/vulkan/src/backend/ref_backend.cpp`.
 
 Remaining tensor gaps: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` /

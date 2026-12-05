@@ -41,7 +41,7 @@ phase is complete in this revision.**
 4. **Real GPU front-end** — open RISC-V GSP-class firmware, multiple hardware
    command rings, per-process contexts with ASID/VMID, and bounded preemption.
 5. **A compiler, not an emitter** — LLVM + SPIRV-LLVM-Translator with an AISA
-   backend, with the hand-written compiler kept as a fallback.
+   backend. The shader compiler is LLVM-only; there is no hand-written fallback.
 6. **Verification** — layered V0–V5 evidence: block TBs and formal, subsystem
    and SoC RTL, a calibrated gem5 model, FPGA/emulation and a tracked Vulkan
    CTS subset. No performance or conformance claim without that evidence.

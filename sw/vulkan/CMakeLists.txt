@@ -1,7 +1,9 @@
-# Build the Aurora Vulkan compute stack.
+# Build the Aurora Vulkan compute + graphics stack.
 #
-# Toolchain acquisition (no root required):
+# Toolchain acquisition (no root required); LLVM 18 `opt` is required by the
+# shader compiler:
 #   sw/vulkan/scripts/fetch-vulkan.sh
+#   sw/vulkan/scripts/fetch-llvm.sh
 # then:
 #   cmake -S sw/vulkan -B build/vulkan
 #   cmake --build build/vulkan -j
@@ -80,39 +82,33 @@ add_compile_options(-Wall -Wextra -Wpedantic -Wno-unused-parameter)
 add_library(aurora_aisa STATIC src/aisa.cpp)
 target_include_directories(aurora_aisa PUBLIC include)
 
-add_library(aurora_compiler STATIC src/compiler/spirv2aisa.cpp)
-target_link_libraries(aurora_compiler PUBLIC aurora_aisa)
-target_include_directories(aurora_compiler PUBLIC include)
-
-# ----- LLVM bring-up compiler (G2) -----------------------------------------
-# The opt-in AURORA_VK_COMPILER=llvm path shells out to an LLVM 18 `opt`
-# binary.  No LLVM library is linked and nothing is downloaded at build or test
-# time: when opt is absent the library still builds, the ICD reports a clear
-# diagnostic, and the LLVM CTest cases SKIP (return code 77).
-set(AURORA_LLVM_DIR "" CACHE PATH
-    "LLVM prefix containing bin/opt (optional; AURORA_VK_COMPILER=llvm)")
+# ----- LLVM shader compiler (the only compiler) ----------------------------
+# The pipeline shells out to an LLVM 18 `opt` binary; no LLVM library is
+# linked.  LLVM is required: a missing opt fails configure loudly instead of
+# silently leaving the driver without a compiler.
+set(AURORA_LLVM_DIR "" CACHE PATH "LLVM prefix containing bin/opt")
 find_program(AURORA_LLVM_OPT NAMES opt
   HINTS "${AURORA_LLVM_DIR}/bin" "${AURORA_TOOLS}/llvm/bin"
   NO_DEFAULT_PATH)
 if(NOT AURORA_LLVM_OPT)
   find_program(AURORA_LLVM_OPT NAMES opt)
 endif()
+if(NOT AURORA_LLVM_OPT)
+  message(FATAL_ERROR
+    "LLVM `opt` not found. The Vulkan shader compiler requires LLVM 18. "
+    "Run sw/vulkan/scripts/fetch-llvm.sh and pass "
+    "-DAURORA_LLVM_DIR=<repo>/.tools/llvm, or set AURORA_LLVM_OPT.")
+endif()
+message(STATUS "LLVM opt: ${AURORA_LLVM_OPT}")
 add_library(aurora_compiler_llvm STATIC
   llvm/compile_llvm.cpp
   llvm/spirv_to_llvm.cpp
   llvm/llvm_ir_to_aisa.cpp
   llvm/llvm_toolchain.cpp)
-target_link_libraries(aurora_compiler_llvm PUBLIC aurora_compiler aurora_aisa)
+target_link_libraries(aurora_compiler_llvm PUBLIC aurora_aisa)
 target_include_directories(aurora_compiler_llvm PUBLIC include)
-if(AURORA_LLVM_OPT)
-  target_compile_definitions(aurora_compiler_llvm PRIVATE
-    AURORA_LLVM_OPT_DEFAULT="${AURORA_LLVM_OPT}")
-  message(STATUS "LLVM opt: ${AURORA_LLVM_OPT} "
-                 "(AURORA_VK_COMPILER=llvm available)")
-else()
-  message(STATUS "LLVM opt not found: AURORA_VK_COMPILER=llvm reports at "
-                 "runtime and its CTest cases SKIP")
-endif()
+target_compile_definitions(aurora_compiler_llvm PRIVATE
+  AURORA_LLVM_OPT_DEFAULT="${AURORA_LLVM_OPT}")
 
 option(AURORA_VK_SIM_BACKEND
   "Build the Verilator/RTL simulator backend (AURORA_VK_BACKEND=sim)" ON)
@@ -144,8 +140,8 @@ add_custom_target(aurora_sim_rtl
 add_library(vulkan_aurora SHARED src/icd/icd.cpp src/trace.cpp)
 target_include_directories(vulkan_aurora PRIVATE
   "${VULKAN_INCLUDE_DIR}" include)
-target_link_libraries(vulkan_aurora PRIVATE aurora_compiler aurora_backend
-  aurora_compiler_llvm aurora_aisa)
+target_link_libraries(vulkan_aurora PRIVATE aurora_compiler_llvm aurora_backend
+  aurora_aisa)
 # VKAPI_ATTR is empty on Linux, so hidden visibility would hide the loader
 # entry points too.  -Bsymbolic (below) gives us the important property: the
 # ICD binds its internal vk* references to itself instead of the loader.
@@ -160,7 +156,7 @@ endif()
 
 # ----- compiler CLI ---------------------------------------------------------
 add_executable(spirv2aisa tools/spirv2aisa_main.cpp)
-target_link_libraries(spirv2aisa PRIVATE aurora_compiler)
+target_link_libraries(spirv2aisa PRIVATE aurora_compiler_llvm)
 
 # ----- ICD manifest ---------------------------------------------------------
 set(AURORA_ICD_OUTPUT_NAME "libvulkan_aurora.so")
@@ -355,7 +351,7 @@ if(SPIRV_OPT)
 endif()
 
 add_executable(test_compiler tests/test_compiler.cpp)
-target_link_libraries(test_compiler PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
+target_link_libraries(test_compiler PRIVATE aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}"
   AURORA_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
@@ -377,13 +373,12 @@ add_test(NAME spirv2aisa_rejects_unsupported
 set_tests_properties(spirv2aisa_rejects_unsupported PROPERTIES
   ENVIRONMENT "AURORA_GLSLANG=${AURORA_GLSLANG}")
 
-# ----- LLVM bring-up compiler differential test (G2) -----------------------
+# ----- LLVM compiler coverage + parity test --------------------------------
 add_executable(test_llvm_compiler tests/test_llvm_compiler.cpp)
 target_link_libraries(test_llvm_compiler PRIVATE aurora_compiler_llvm
-  aurora_compiler aurora_backend)
+  aurora_backend)
 target_compile_definitions(test_llvm_compiler PRIVATE
-  AURORA_SPV_DIR="${DEMO_SPV_DIR}"
-  AURORA_LEGACY_COMPILER=1)
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
@@ -426,7 +421,7 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 add_executable(test_coopmat tests/test_coopmat.cpp)
-target_link_libraries(test_coopmat PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
+target_link_libraries(test_coopmat PRIVATE aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_coopmat PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_coopmat shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16
@@ -437,24 +432,6 @@ add_test(NAME coopmat_lowering COMMAND test_coopmat)
 add_test(NAME demo_vecadd COMMAND aurora_vk_demo "${DEMO_SPV_DIR}/vecadd.spv")
 set_tests_properties(demo_vecadd PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
-
-# The same shader through the opt-in LLVM path.  The wrapper returns 77 when
-# no `opt` is available, so a clean checkout without .tools/llvm stays green.
-add_test(NAME demo_vecadd_llvm
-  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_llvm_demo.sh"
-          "$<TARGET_FILE:aurora_vk_demo>" "${DEMO_SPV_DIR}/vecadd.spv"
-          "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json")
-set(AURORA_LLVM_TEST_ENV
-  "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
-if(AURORA_LLVM_OPT)
-  list(APPEND AURORA_LLVM_TEST_ENV "AURORA_LLVM_OPT=${AURORA_LLVM_OPT}")
-endif()
-if(AURORA_LLVM_DIR)
-  list(APPEND AURORA_LLVM_TEST_ENV "AURORA_LLVM_DIR=${AURORA_LLVM_DIR}")
-endif()
-set_tests_properties(demo_vecadd_llvm PROPERTIES
-  SKIP_RETURN_CODE 77
-  ENVIRONMENT "${AURORA_LLVM_TEST_ENV}")
 
 add_test(NAME demo_saxpy COMMAND aurora_vk_demo
          "${DEMO_SPV_DIR}/saxpy.spv" saxpy)
@@ -506,7 +483,7 @@ set_tests_properties(demo_vecadd_sim demo_saxpy_sim PROPERTIES
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 add_executable(test_sim_backend tests/test_sim_backend.cpp)
-target_link_libraries(test_sim_backend PRIVATE aurora_compiler aurora_compiler_llvm aurora_backend)
+target_link_libraries(test_sim_backend PRIVATE aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd)

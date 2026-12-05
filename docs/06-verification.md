@@ -2,7 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (346 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 19 CTest entries (17 core + 2 Python-driven; 3 skip
+the Vulkan suite has 20 CTest entries (18 core + 2 Python-driven; 3 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
 Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
@@ -27,7 +27,7 @@ phase gates are §4. **No layer beyond the table in §9 is claimed.**
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard and shared-bank kernels (`tests/run_g3_sim.py`) | Wider ISA differential |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 19 CTest entries (17 core + 2 Python-driven; 3 skip without `aurora_sim`) | CTS subset |
+| Vulkan tests | 20 CTest entries (18 core + 2 Python-driven; 3 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -188,7 +188,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 346-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
-| Vulkan suite | `ctest --test-dir build/vulkan` | 19 entries (17 core + 2 Python-driven); 3 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 19 entries (18 core + 2 Python-driven); 3 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,

@@ -1,5 +1,5 @@
 {
-  "comment": "Pinned toolchain for the opt-in Aurora Vulkan LLVM bring-up path (G2). Fetched by sw/vulkan/scripts/fetch-llvm.sh; .tools/ is gitignored. No LLVM library is linked: only the opt/llvm tools are executed, and only when AURORA_VK_COMPILER=llvm is requested.",
+  "comment": "Pinned toolchain for the Aurora Vulkan LLVM shader compiler (the only compiler). Fetched by sw/vulkan/scripts/fetch-llvm.sh; .tools/ is gitignored. No LLVM library is linked: only the opt/llvm tools are executed, for every shader compile.",
   "llvm": {
     "version": "18.1.8",
     "release_tag": "llvmorg-18.1.8",
@@ -7,7 +7,9 @@
     "url": "https://github.com/llvm/llvm-project/releases/download/llvmorg-18.1.8/clang+llvm-18.1.8-x86_64-linux-gnu-ubuntu-18.04.tar.xz",
     "sha256": "54ec30358afcc9fb8aa74307db3046f5187f9fb89fb37064cdde906e062ebf36",
     "install_prefix": ".tools/llvm",
-    "tools_used": ["opt"],
+    "tools_used": [
+      "opt"
+    ],
     "opt_passes": "verify,mem2reg,instcombine,simplifycfg"
   },
   "runtime_compat": {
@@ -19,6 +21,6 @@
   },
   "spirv_llvm_translator": {
     "bundled": false,
-    "reason": "Not used in this slice. The front-end is a documented minimal SPIR-V reader for the vecadd/SAXPY subset; see docs/12-llvm-compiler.md."
+    "reason": "Not used. The in-tree front-end scalarises SPIR-V directly to the Aurora LLVM IR ABI; SPIRV-LLVM-Translator output (vector types, SPIR-V address spaces, llvm.spv.* intrinsics) would need a normalisation layer and would link LLVM libraries. Revisit when the shader set grows beyond the documented opcode list."
   }
 }

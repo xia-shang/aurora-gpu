@@ -1,11 +1,10 @@
-// SPIR-V 1.x compute + vertex/fragment subset -> AISA v1 compiler.
+// Shader compiler ABI shared by the LLVM pipeline and the Vulkan ICD.
 //
-// The compiler lowers a defined subset of SPIR-V compute shaders to AISA
-// assembly, plus the straight-line vertex/fragment subset used by the
-// headless graphics pipeline (see GraphicsInfo).  Unsupported constructs fail
-// with an explicit diagnostic; the caller (spirv2aisa CLI or the ICD) must
-// surface that as VK_ERROR_INITIALIZATION_FAILED.  See sw/vulkan/README.md for
-// the matrix.
+// The compiler itself lives in sw/vulkan/llvm/ (SPIR-V -> LLVM IR -> opt ->
+// AISA).  Unsupported constructs fail with an explicit diagnostic; the caller
+// (spirv2aisa CLI or the ICD) must surface that as
+// VK_ERROR_INITIALIZATION_FAILED.  See docs/12-llvm-compiler.md for the
+// supported IR/ops matrix.
 #pragma once
 
 #include <cstddef>
@@ -76,6 +75,8 @@ struct CompileResult {
     std::string listing;          // address / word / disassembly
 };
 
+// Compiles through the LLVM pipeline and returns the AISA image + metadata.
+// Implemented in sw/vulkan/llvm/compile_llvm.cpp; there is no other compiler.
 CompileResult compile_spirv(const uint8_t* data, size_t size,
                             const CompileOptions& options = {});
 

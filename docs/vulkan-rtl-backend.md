@@ -272,7 +272,7 @@ Useful environment knobs:
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
-| Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule). The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule), now enforced by the LLVM front-end. The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 9. Files
 
@@ -281,7 +281,7 @@ Useful environment knobs:
 | `sw/vulkan/src/backend/sim_backend.cpp` | relocation, constant-bank rewriting, script generation, `aurora_sim` process management, copy-back |
 | `sw/vulkan/include/aurora/backend.hpp` | `Memory::regions()`, `DispatchResult::cycles`, backend capability flags, `make_sim_backend` |
 | `sw/vulkan/src/icd/icd.cpp` | `AURORA_VK_BACKEND` selection, physical-device naming, narrow-address compile option, graphics rejection |
-| `sw/vulkan/include/aurora/compiler.hpp`, `src/compiler/spirv2aisa.cpp` | `CompileOptions::narrow_addresses` |
+| `sw/vulkan/include/aurora/compiler.hpp`, `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` | `CompileOptions::narrow_addresses` |
 | `sw/vulkan/tools/spirv2aisa_main.cpp` | `--narrow-addresses` CLI flag |
 | `sw/vulkan/tests/run_sim.sh` | loader-level CTest driver (`demo_vecadd_sim`, `demo_saxpy_sim`) |
 | `sw/vulkan/tests/test_sim_backend.cpp` | direct backend unit test (`sim_backend_unit`) |
