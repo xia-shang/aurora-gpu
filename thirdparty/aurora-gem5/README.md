@@ -30,15 +30,19 @@ thirdparty/
     firmware/                     # RV64 bare-metal driver + test programs
     tests/run_gem5.sh             # smoke test (vecadd/saxpy/ring)
     tests/run_arch_gate.sh        # mandatory ISA/architecture gate
-    tests/run_gem5_timing.sh      # calibrated-timing regression (8 kernels)
-    tests/run_gem5_holdout.sh     # held-out timing validation (5 kernels)
+    tests/run_gem5_timing.sh      # calibrated-timing regression (v1|v2, 8 kernels)
+    tests/run_gem5_holdout.sh     # held-out timing validation (v1|v2, 5 kernels)
+    tests/measure_rtl.py          # run the timing set on aurora_sim --perf
+    tests/fit_timing.py           # reproduce the v2 coefficient fit
     tests/build_gem5.sh           # submodule scons wrapper
     tests/gen_gate_vectors.py     # serialises sw/aurora_asm/golden.py
     tests/gen_timing_vectors.py   # timing-calibration kernel manifest
-    tests/timing_baseline.json    # measured RTL cycles + fitted parameters
+    tests/timing_baseline.json    # v1 measured RTL cycles + fitted parameters
+    tests/timing_baseline_v2.json # v2 current-RTL cycles + fitted parameters
     tests/gen_holdout_vectors.py  # held-out firmware header + RTL images
     tests/holdout_report.py       # PASS/WARN/FAIL error-table reporter
-    tests/holdout_baseline.json   # recorded held-out RTL sm__cycles_active
+    tests/holdout_baseline.json   # v1 recorded held-out RTL counters
+    tests/holdout_baseline_v2.json# v2 current-RTL held-out table
     tests/programs/*.s            # instruction-level gate vectors
 ```
 
@@ -216,21 +220,22 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
 * `thirdparty/aurora-gem5/tests/run_gem5.sh` is the full-system smoke test.
 * `thirdparty/aurora-gem5/tests/run_arch_gate.sh` is the mandatory
   ISA/architecture gate.
-* `thirdparty/aurora-gem5/tests/run_gem5_timing.sh` runs the eight measured
-  calibration kernels in `--gpu-timing calibrated` mode and checks them
-  against the RTL kernel-active counters in `timing_baseline.json`
-  (±10% regression bound on that set only). See
-  [`docs/10-gem5.md` §5.2](../../docs/10-gem5.md#52-calibration-v1-measured-set-only).
-* `thirdparty/aurora-gem5/tests/run_gem5_holdout.sh` runs five kernels that
-  were **not** used to fit the model, measures the RTL
-  `sm__cycles_active` with `aurora_sim --perf`, and grades gem5 against it
-  with PASS/WARN/FAIL bands (10% / 15%). It SKIPs when gem5, the toolchain or
-  the RTL simulator is absent; `--baseline tests/holdout_baseline.json` replays
-  the recorded counters. The primary table uses the same prebuilt RTL
-  snapshot as `timing_baseline.json`; `--sim` can point at a fresh
-  `build/obj_dir/aurora_sim` build, which changes the counters and is recorded
-  separately in `holdout_baseline.json`. See
-  [`docs/10-gem5.md` §5.3](../../docs/10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit).
+* `thirdparty/aurora-gem5/tests/run_gem5_timing.sh --model v1|v2` runs the
+  eight measured calibration kernels in `--gpu-timing calibrated` mode and
+  checks them against the RTL kernel-active counters (±10% regression bound on
+  that set only). `v1` uses `timing_baseline.json` (snapshot); `v2` uses
+  `timing_baseline_v2.json` and, by default, measures the current RTL build
+  live. See [`docs/10-gem5.md` §5.2](../../docs/10-gem5.md#52-calibration-v1-measured-set-only)
+  and [§5.4](../../docs/10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl).
+* `thirdparty/aurora-gem5/tests/run_gem5_holdout.sh --model v1|v2` runs five
+  kernels that were **not** used to fit either model, measures the RTL
+  `sm__cycles_active` with `aurora_sim --perf`, and grades gem5 with
+  PASS/WARN/FAIL bands (10% / 15%). It SKIPs when gem5, the toolchain or the
+  RTL simulator is absent; `--baseline tests/holdout_baseline_v2.json` replays
+  the recorded v2 counters. v2 defaults to a live current-RTL measurement; v1
+  retains its snapshot tables. See
+  [`docs/10-gem5.md` §5.3](../../docs/10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit)
+  and [§5.4](../../docs/10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl).
 
 ## Timing modes
 
@@ -238,10 +243,14 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
 model. `functional` is the default and preserves the original L0 gate
 behavior; `analytical` is the structural issue/class/L1 model; `calibrated`
 uses the RTL-fit coefficients. Parameter overrides are available as
-`--gpu-inst-cost`, `--gpu-global-mem`, `--gpu-global-miss`,
-`--gpu-wide-store-word-milli`, `--gpu-shared-word-milli`, `--gpu-mma-cost`,
-`--gpu-l1-lines`, `--gpu-launch-overhead` and the corresponding SimObject
-params in `AuroraGPU.py`.
+`--gpu-inst-cost`, `--gpu-fetch-cost`, `--gpu-ic-miss-cost`,
+`--gpu-ctrl-cost`, `--gpu-global-mem`, `--gpu-global-miss`,
+`--gpu-global-word-milli`, `--gpu-global-atomic`,
+`--gpu-wide-store-word-milli`, `--gpu-shared-word-milli`,
+`--gpu-shared-bank-milli`, `--gpu-mma-cost`, `--gpu-l1-lines`,
+`--gpu-i-lines`, `--gpu-launch-overhead` and the corresponding SimObject
+params in `AuroraGPU.py`. A whole baseline can be supplied with
+`--gpu-timing-json timing_baseline*.json`.
 
 ## License
 

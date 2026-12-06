@@ -508,12 +508,13 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     specs.append(Spec(
         "v3-calibrated-timing", "V3 calibrated gem5 timing model", ("V3",),
         kind="meta",
-        reason="partial: g8timing-v1 L1 calibration (8 fit kernels) and a "
-               "5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL "
-               "on the fit snapshot; 0 PASS / 1 WARN / 4 FAIL on current "
-               "sources, worst -45.7%); V3 stays open on the +/-15% target, "
-               "the RTL-snapshot refit and the missing icache/MSHR/DRAM model "
-               "(docs/10 sections 5.2-5.3)",
+        reason="partial: g8timing-v2 refit on the current RTL (8 fit "
+               "kernels, worst 7.7%) and a 5-kernel held-out validation "
+               "(4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst -14.2%); v1 "
+               "snapshot tables are retained. V3 stays open on timing "
+               "DMA/MSHR/DRAM, bank-aware shared timing (the RTL probe is "
+               "observational), divergent-branch coverage and the wider "
+               "coverage matrix (docs/10 section 5.4)",
     ))
     specs.append(Spec(
         "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
@@ -1308,11 +1309,12 @@ def main(argv=None) -> int:
     if strict_failures:
         gaps.extend(f"strict: {f}" for f in strict_failures)
     if levels["V3"]["status"] != "PASS":
-        gaps.append("V3: L1 calibration v1 + held-out v1 exist; the fit-"
-                    "snapshot worst is -44.6% and a current-source rebuild "
-                    "gives 4/5 kernels outside +/-15% (worst -45.7%); model "
-                    "v1 is tied to the older RTL snapshot; timing DMA/MSHR/"
-                    "DRAM and direction checks open")
+        gaps.append("V3: L1 calibration v2 is green on the current RTL (8 "
+                    "fit kernels worst 7.7%; held-out 4 PASS / 1 WARN / 0 "
+                    "FAIL, MAPE 6.7%, worst -14.2%); V3 stays open on timing "
+                    "DMA/MSHR/DRAM, bank-aware shared timing (the RTL bank "
+                    "probe is observational), divergent-branch coverage and "
+                    "the wider coverage matrix (docs/10 section 5.4)")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: no FPGA/emulation evidence")
     if levels["V5"]["status"] != "PASS":
