@@ -95,8 +95,11 @@ The L1 stays **write-through, no write-allocate**; the integrated L2 is
 **write-back** and is the GPU point of coherence for the devices behind it.
 Because the Verilator host writes device memory out of band, `sim/main.cpp`
 models an I/O-coherent writer: it flushes the L2 and then invalidates the
-written lines around each host-side memory write. ECC and the fabric-level
-coherent protocol are still G4.2/G4.3 work. Ordering
+written lines around each host-side memory write. The RV32I SoC CPU has no
+cache of its own but also bypasses the GPU L2, so ring publishers there must
+use the same discipline (or append only into a fresh 64-byte line); see
+[`cp-abi.md` §9.2](cp-abi.md#92-caveats). ECC and
+the fabric-level coherent protocol are still G4.2/G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
 device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and

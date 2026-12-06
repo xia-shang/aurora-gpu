@@ -244,6 +244,8 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM):
 | Test | Result |
 |---|---|
 | CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
+| CP multi-context bench (G7) | `CP context test: 0 failure(s), 338 cycles, 2 mem writes, 57 ctx0 active, 252 ctx1 active — PASS` |
+| SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 19,115 cycles; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44 |
 | SoC vecadd, MMIO path (regression) | PASS, `errors=0`, ~11.5k cycles |
 | SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, ~12.7k cycles, `CP_IRQ_STATUS=0x5`, head==tail |
 | SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, ~146k cycles |

@@ -907,16 +907,21 @@ priority and round-robin among equal priorities; a fault or `preempt` request
 stops only its own context, so another ring keeps draining. Context 0 keeps
 the pre-G7 single-ring register meaning. The RTL is verified by
 `tests/cp/cp_tb.cpp` (legacy context-0 ABI), `tests/cp/cp_ctx_tb.cpp`
-(independent heads/fences, priority + boundary preemption, fault/reset
-isolation) and `tests/soc/run_soc.sh --ring-multi` (two contexts submitted by
-RV32I firmware, fault isolation and clear-fault recovery). The `GpuMcu`
+(independent heads/fences, priority + boundary preemption, reset aborting an
+in-flight command of only its own context, fault/reset isolation) and
+`tests/soc/run_soc.sh --ring-multi` (two contexts submitted by RV32I
+firmware, fresh-line publication, fault isolation, L2-invalidate repair at
+the saved head, and post-reset recovery on a new ring base). The `GpuMcu`
 firmware addresses any hardware context through `CP_CTX_SEL`; `--mcu-test`
 submits to two contexts with independent fences/heads.
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), ASID/VMID,
 mid-command or instruction/warp-level preemption, full CU state save/restore,
-per-context hang detection/watchdogs, nested IRQ handling, MCU I-cache/MPU/
-ECC and power/clock gating. **Verification:** V1/V2 + V3 L1 (V3 not started).
-**Depends on:** G3, G4.
+per-context hang detection/watchdog around a wedged command, nested IRQ
+handling, CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC
+and power/clock gating. The RV32I SoC also has no host-coherent ring
+publication path: the host must append into a fresh 64-byte line or
+flush+invalidate the GPU L2 before rewriting a consumed line (cp-abi §9.2).
+**Verification:** V1/V2 + V3 L1 (V3 not started). **Depends on:** G3, G4.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -932,15 +937,17 @@ rings retire at command boundaries, each with its own doorbell, head, fence,
 IRQ status/mask, fault and priority/preempt control. Missing from G7.1: more
 than four queues, per-queue type tags (graphics/compute/copy) and ring-wrap
 stress beyond the directed tests. G7.3 is **partial**: boundary-first
-preemption is implemented and tested in RTL; mid-command/preemption latency
-and hang detection are not. G7.6 is **partial**: per-context reset and fault
-containment are implemented for CP state; CU/raster/ROP state still needs a
-device drain/reset and exact per-context fault records (PC/lane/address).
-G7.2/G7.4/G7.5 remain at their prior foundation/bring-up levels. The
-remaining named work for this phase is: nested MCU IRQ handling, an IOMMU /
-per-process page-table aperture, per-context reset of in-flight CU state,
-context save/restore of RF/shared/scoreboards, and hang detection/watchdog
-around a wedged command.
+preemption is implemented and tested in RTL; `reset(i)` also aborts an
+in-flight CP command without disturbing other contexts (cp_ctx_tb phase 7).
+Mid-command preemption, measured preemption latency and hang detection are
+still missing. G7.6 is **partial**: per-context reset and fault containment
+are implemented for CP state; CU/raster/ROP state still needs a device
+drain/reset and exact per-context fault records (PC/lane/address). G7.2/G7.4/
+G7.5 remain at their prior foundation/bring-up levels. The remaining named
+work for this phase is: nested MCU IRQ handling, an IOMMU / per-process
+page-table aperture, per-context reset/drain of in-flight CU/raster/ROP state,
+context save/restore of RF/shared/scoreboards, hang detection/watchdog around
+a wedged command, and host-coherent (or uncached) ring publication.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

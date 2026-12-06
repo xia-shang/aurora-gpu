@@ -16,7 +16,8 @@ and the firmware selects a context through `CP_CTX_SEL` while keeping the
 four-entry software context table and command-boundary preemption. Production
 front-end work still missing: per-process page tables + IOMMU on the aperture,
 mid-command preemption, full CU state save/restore, nested IRQ handling,
-per-context hang detection, MCU I-cache/MPU/ECC and power/clock gating. It is
+per-context hang detection, CU/raster/ROP drain on reset, host-coherent (or
+uncached) ring publication, MCU I-cache/MPU/ECC and power/clock gating. It is
 defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 its full-system evidence is V1/V2 in
@@ -327,6 +328,14 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 - gem5 functional representation of the MCU window, boot/heartbeat/mailbox,
   context state and CP status.
 
+The **RV32I-host** integration tests cover the parts the MCU cannot: ring
+publication follows the L2 line rule (a command appended to a line the CP
+already fetched stays invisible through the GPU L2, so new commands go into a
+fresh 64-byte line or the host flush+invalidates the L2 first, cp-abi §9.2 —
+`tests/soc/run_soc.sh --ring-multi` exercises both paths), and
+`tests/cp/cp_ctx_tb.cpp` shows `reset(ctx)` aborting an in-flight CP command
+without touching another context.
+
 ## 7. Explicit limitations (bring-up vs production)
 
 - **No instruction cache / no MMU in the MCU.** Firmware executes from local
@@ -336,6 +345,8 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   time and `preempt` takes effect only between commands; there is no
   mid-command abort/drain. A production GPU needs CP command-abort/drain plus
   per-context page tables and isolation (IOMMU/SMMU) on the aperture.
+  `reset(ctx)` aborts the CP's in-flight command, but CU/rasterizer/ROP work
+  already launched for that context is not drained or reset.
 - **Four hardware contexts, but no process isolation yet.** Each context has
   its own ring/fence/IRQ/fault/reset state; there are no ASIDs/VMIDs, no
   per-context page tables and no IOMMU on the MCU aperture. Contexts are a
@@ -362,7 +373,9 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   mode and `IRQ_STATS` returns 0 because the model processes commands
   synchronously. The host MMIO window is unchanged.
 - **No power/clock gating, reset sequencer, watchdog or firmware update
-  protocol** yet.
+  protocol** yet. There is no per-context hang detection around a wedged
+  command; the CP watchdog is a global timeout (`timeoutCycles`) that faults
+  the executing context, not a scheduler-level hang policy.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
   kernel from firmware; it is ignored while the CP is enabled. Production
   firmware uses the CP ring.
@@ -384,33 +397,28 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/mcu2`, based on master `055332a`,
-which already contains the MCU control-path commit) with the serial,
+Verified in this worktree (branch `feature/g7b`, based on master `bb62976`,
+which contains the G7 multi-ring cherry-pick `0206f5f`) with the serial,
 memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2476 B (16 KiB limit) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2792 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
-| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`) | pass, 634.7 s Verilator walltime (14m37s total, 1.92 GB allocated) |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 35 named stages, **7711 cycles**, 19.8 s wall |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 35 stages |
+| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 218.4 s Verilator walltime (1.59 GB allocated); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 48 named stages, **76,383 cycles**, 220 s wall |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 48 stages |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu` | pass, 12 tests |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
-Representative per-command latencies from the verbose run (cycles): mailbox
-ping 144, heartbeat query 124, aperture `MEM_READ` 134, `CTX_CONFIG` (7
-descriptor words) 436, doorbell 156, fence wait 182, head read 122, mailbox
-preempt 490, context switch back 470, second doorbell/fence/head 152/182/122,
-firmware-built `DISPATCH`+launch+fence 898. The launch executes 32 threads of
-the `vecadd` kernel and the test checks all 32 output words
-(`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`).
-
-IRQ mode adds `IRQ_MODE` arm (410 cycles), an interrupt-serviced ping
-(236 cycles), `IRQ_STATS` (372 cycles, count 3) and disarm (374 cycles). The
-higher wall time is the non-nested IRQ handler plus the polled heartbeat loop;
-the cycle count is still deterministic.
+The 48 stages include the G7 two-context group (`ctx1` config/doorbell/fence/
+head/timestamp, `ctx-count`/`ctx-state`, `ctx0` switch/head/fence), the
+firmware-built `DISPATCH` and the IRQ-mode group. The launch executes 32
+threads of the `vecadd` kernel and the test checks all 32 output words
+(`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`). IRQ mode still uses the
+single non-nested PicoRV32 handler described in §7; the wall time is
+dominated by the `-O0` Verilator model, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

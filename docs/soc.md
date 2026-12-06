@@ -216,12 +216,14 @@ and writes `build/soc/triangle32.ppm`/`.png`. The 128×128 variant is
 `tests/soc/run_soc.sh --triangle`; it is functional but too slow for the
 default local test window.
 
-The command-ring variants are built as `soc_ring.bin` (vecadd DISPATCH) and
-`soc_ring_triangle32.bin` (one DRAW command):
+The command-ring variants are built as `soc_ring.bin` (vecadd DISPATCH),
+`soc_ring_triangle32.bin` (one DRAW command) and `soc_ring_multi.bin` (two
+hardware CP contexts with fault isolation and reset):
 
 ```sh
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32
+tests/soc/run_soc.sh --ring-multi
 ```
 
 The Sv39 MMU variant is built as `soc_mmu.bin` (`-DSOC_MMU`) from
@@ -288,6 +290,25 @@ address space.
   CP ring drained, irq_status=0x00000005
   VECADD OK (ring)
   soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12875)
+  ```
+- Two hardware contexts (`--ring-multi`): contexts 0 and 1 drain independent
+  NOP/TIMESTAMP/FENCE rings, context 1 faults on an unknown opcode placed on a
+  fresh 64-byte line while context 0 finishes, the repair flushes+invalidates
+  the L2 before clear-fault (see [cp-abi.md §9.2](cp-abi.md#92-caveats)), and
+  a reset of context 1 leaves context 0 untouched before both restart on new
+  rings. The firmware publishes the observed heads/fences/faults at `0x3100`
+  and the testbench re-checks them through the debug port:
+  ```
+  ring-multi: two rings drained independently
+  ring-multi: ctx0 h=0x00000060 ctx1 h=0x00000040 f=0x00000040 s=0x0000000e
+  ring-multi: context fault isolated, context 0 drained
+  ring-multi: context 1 recovered at the saved head
+  ring-multi: reset isolated, both contexts recovered
+  CP RING MULTI OK
+  soc_tb: PASS (mode=ring-multi exit=0x600d0000 status=0x600d0000
+                iso ctx0 h=0x60 f=0x33 fault=0x0 ctx1 h=0x40 f=0x22 fault=0x40
+                | final ctx0 h=0x80 f=0x55 fault=0x0 ctx1 h=0x20 f=0x44 fault=0x0
+                cycles=19115)
   ```
 - The Sv39 MMU mode passes end to end (translation active, remapped pages,
   and a deliberate fault mapped to ISA code 3):

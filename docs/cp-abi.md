@@ -495,6 +495,17 @@ live hand-over.
 - **Ring constraints.** Power-of-two size, 64-byte base alignment, 16-byte
   pointer alignment. These are checked and fault rather than silently
   misbehaving.
+- **Ring memory publication (SoC).** The CP fetches a 64-byte line for every
+  command header. On the RV32I SoC the host CPU writes the backing SRAM
+  directly while the CP reads through the GPU L2, so a command appended to a
+  line the CP already fetched may stay invisible until that line is evicted.
+  Publish new commands into a **fresh 64-byte line** (never rewrite entries
+  of an already-fetched line), or flush the L2 (`L2_CTL` bit1, poll
+  `L2_STATUS` bit2) and then invalidate it (`L2_CTL` bit2) before ringing
+  `CP_CTX_TAIL`. The same rule applies when repairing a faulted command at
+  its existing head. `tests/cp/cp_ctx_tb.cpp` uses a coherent TB memory
+  model; `tests/soc/run_soc.sh --ring-multi` exercises both the fresh-line
+  append and the explicit-invalidate repair paths.
 - **No COPY/FILL yet.** Opcodes 3 and 4 are reserved and fault with `0x40`.
 - **WAIT is single-producer per context.** See §6.3; a WAIT for a sequence
   this context cannot produce times out. Cross-ring dependencies are the
@@ -606,8 +617,10 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
   head at the faulting command and sets its IRQ fault bit. Others keep
   draining. `clearFault(i)` resumes that context at the same head.
 - `reset(i)` clears context `i`'s head/fence/IRQ/fault/scratch and aborts its
-  in-flight CP command, but does not touch any other context and does not
-  reset the base/size/tail configuration. The host should disable the context
+  in-flight CP command (including the launch the shared `DrawEngine` is
+  waiting on), but does not touch any other context and does not reset the
+  base/size/tail configuration. Already-launched CU/rasterizer/ROP work is
+  **not** cancelled; drain it separately. The host should disable the context
   or set `tail = 0` first if the reset ring should not replay.
 - `preempt(i)` is boundary-first: the current command finishes, the context is
   skipped while `preempt` is set, and clearing it resumes at the saved head.
@@ -652,7 +665,12 @@ priority scheduler, preempts one context exactly at a command boundary and
 resumes it with its head/fence/scratch intact, injects an unknown opcode in
 one context and checks the other drains and the faulted head does not move,
 clears the fault and resumes at the same head, and finally resets one context
-while checking the other is untouched.
+while checking the other is untouched. It also starts a DISPATCH on one
+context that never completes, verifies the other context is blocked behind
+it, then pulses that context's reset: the hung command is aborted without a
+fault, the aborted context's head/fence/IRQ/scratch are cleared, and the
+other context resumes and drains (the context-switch/no-loss coverage is the
+preempt phase that preserves head/fence/scratch across the switch).
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with
@@ -670,8 +688,12 @@ window, rings `CP_RING_TAIL`, and polls `CP_FENCE_ACK_LO`/`CP_IRQ_STATUS`.
 commands; `--ring --triangle32` submits a single DRAW that runs the whole
 VS→raster→FS→ROP pipeline. Both verify results in firmware and the testbench
 re-checks them through the debug port. `--ring-multi` submits NOP/TIMESTAMP/
-FENCE commands on contexts 0 and 1 (both doorbells rung before either is
+FENCE/NOP commands on contexts 0 and 1 (both doorbells rung before either is
 enabled), verifies the two heads/fences independently, then faults context 1
-with an unknown opcode while context 0 finishes, repairs context 1, clears
-the fault and resumes at the same head, and finally resets context 1 to prove
-context 0 is unaffected.
+with an unknown opcode placed on a **fresh 64-byte line** while context 0
+finishes on the same line, repairs context 1 at its faulted head (flush +
+invalidate the L2 first, see the publication rule in §9.2), clears the fault
+and resumes at the saved head, resets context 1 to prove context 0 is
+unaffected, and finally restarts context 1 from a fresh ring base while
+context 0 advances through the rest of its cached line, so both contexts
+recover with independent heads and fences.
