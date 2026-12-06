@@ -52,7 +52,7 @@ Authority for the sources of truth:
 | V0 | Unit/block testbenches | Verilator C++ TBs, Chisel `assert`, Python reference models, formal for small blocks | partial |
 | V1 | Subsystems: CU, L2, MMU/IOMMU, CP, ROP, TMU | Verilator TBs, constrained-random, formal for protocols/arbiters | partial |
 | V2 | SoC full-system RTL | Verilator `AuroraSoC` TB, firmware, fault injection, soak | partial |
-| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 only; V3 not started |
+| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 on 8 measured kernels; no held-out set |
 | V4 | FPGA/emulation | synthesis + FPGA flow, long soak | not started |
 | V5 | Vulkan CTS/conformance + LLM | dEQP-VK subset, loader, validation layers, LLM workloads | not started (CTest only) |
 
@@ -114,7 +114,7 @@ This table is the verification gate around it.
 | Pass criteria | Start with targets of ±15% on kernel cycles and ±10% on memory throughput; tighten only when justified. A held-out benchmark outside budget is a model defect, not an accepted result. |
 | Can validate | Queueing, outstanding requests, cache/MSHR pressure, occupancy, bandwidth, relative effects of architecture changes. |
 | Cannot validate | Exact RTL pipeline hazards, clock frequency, area/power, analog/DRAM protocol details, silicon. |
-| Current status | L0 only: 11 architecture-gate vectors plus smoke (9 at the G0 baseline; the G1 reference slice added `isa_v2_numerics`/`isa_v2_mem64`), recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence) and [`16-aisa-v2.md` §9.3](16-aisa-v2.md#93-evidence). Atomic DMA, fixed per-instruction adders, no L1/MSHR/DRAM timing, no calibration. **No calibrated timing number is claimed.** |
+| Current status | **L0** green (27 architecture-gate vectors plus smoke), recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence) and [`16-aisa-v2.md` §9.3](16-aisa-v2.md#93-evidence). **L1 calibration v1 (`g8timing-v1`)** covers eight measured kernels — vecadd, saxpy, shared_reduce, atomic_sum, gemm_mma_f16/INT8 and coopmat_gemm_f16/INT8 — with worst-case error 8.3% against the RTL `sm__cycles_active` counter (`run_gem5_timing.sh`, [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)). The model has a tag-only L1 on the uncached DMA path, per-warp issue paths and class costs; it still has no timing DMA, MSHRs, queues, DRAM contention, icache model or held-out benchmark, and workgroups on one CU are serialized. **The ±10% bound is a regression bound on the fit set, not a generalization or performance claim.** |
 
 ### V4 — FPGA and emulation
 
@@ -293,7 +293,8 @@ exists.
 | RTL graphics | Triangle 101,374 cycles; depth/blend 5,832 fragments pixel-checked; depth-tested cube and 32×32 SoC triangle 392 fragments | V2 (partial) | Bring-up rasterizer: no top-left rule, quads, perspective-correct, culling, far clip, early-Z |
 | CP ring | CP unit 0 failures, 131 cycles, 8 launches; SoC ring DISPATCH/DRAW pass | V1/V2 (partial) | Single 16-byte ring; no contexts/preemption |
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
-| gem5 architecture gate | 9 vectors + smoke, `docs/10` §10 | V3 **L0 only** | Functional model, atomic DMA, fixed adders; not re-run for this change |
+| gem5 architecture gate | 27 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
+| gem5 calibrated timing | 8 kernels, worst error 8.3%, `docs/10` §5.2 | V3 **L1 (v1)** | Fit on the measured set only; no held-out benchmark, no timing DMA/MSHR/DRAM model, no coherent caches |
 | Vulkan CTest | 22 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
@@ -301,7 +302,9 @@ exists.
 
 - **Full-system RTL**: CPU + GPU + real UMA/DRAM + L2/coherence + IOMMU +
   contexts/preemption on one image.
-- **Calibrated timing**: no L1/L2 gem5 model and no calibration report; no
+- **Calibrated timing beyond v1**: `g8timing-v1` reproduces eight measured
+  kernels within ±8.3% but has no held-out validation, no timing DMA/MSHR/
+  DRAM model, no coherent caches and no per-stall-reason explanation; no
   performance claim is possible.
 - **Random ISA differential RTL-vs-emulator**: absent.
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
@@ -332,7 +335,7 @@ conformance or silicon/tapeout qualification.
 | MV1 | V0 closure for existing blocks + first random ISA differential | Coverage report, fixed seed set, zero mismatches | G0 |
 | MV2 | V1 subsystem closure (CU, L2, MMU, CP, ROP, TMU) | TB + formal results, litmus subset | G3, G4 |
 | MV3 | V2 full-system (UMA, IOMMU, contexts, preemption) | Workload × fault × soak matrix, latency report | G4, G7 |
-| MV4 | V3 calibration v1 | Report `model v1 ↔ RTL commit`, error table, held-out set | G3, G4 |
+| MV4 | V3 calibration v1 | Report `model v1 ↔ RTL commit`, error table, held-out set | G3, G4 — **partial**: `g8timing-v1` report + measured-set error table exist; held-out set open |
 | MV5 | V4 FPGA/emulation trial | Bitstream, frequency/utilization/power estimate, 24 h soak | G8 |
 | MV6 | V5 CTS subset + LLM + release gate | CTS results + expected failures, LLM correctness/perf, release checklist | G2, G5, G6, G8 |
 
@@ -347,8 +350,9 @@ commands, artifacts), not just a passing log in a build directory.
   [`06-verification.md`](06-verification.md).
 - It does not claim full Vulkan CTS conformance, silicon signoff, or
   power/thermal lab measurement.
-- It does not turn the functional gem5 model into evidence for performance; V3
-  is a separate, calibrated model and is not started.
+- It does not turn the L0 model into evidence for performance. V3's first
+  calibrated increment (`g8timing-v1`) reproduces eight measured kernels but
+  is a regression on that set, not a generalization or a performance claim.
 - It does not allow a host reference implementation to stand in for an RTL
   feature: graphics, cooperative matrix and LLM results must name the RTL
   command that produced them.

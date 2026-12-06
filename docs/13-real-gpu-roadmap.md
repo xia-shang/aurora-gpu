@@ -1064,12 +1064,14 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
 (Python 348 tests with 5 documented skips, libaurora 212 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (27 vectors), host Vulkan CTest
-17/17 and the LLVM compiler gate 6/6. The RTL/SoC rows are SKIP because the
+17/17 and the LLVM compiler gate 6/6. The gem5 **L1 calibration v1**
+(`g8timing-v1`) reproduces eight measured RTL kernels within ±8.3% kernel
+cycles; it is a fit on that set, not a held-out or performance claim. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
 [G0 §6.1](15-g0-baseline.md#61-why-the-mcu-row-failed). There is still no
-V0–V5 closure, CTS run, calibrated timing model, FPGA trial or soak.
+V0–V5 closure, CTS run, held-out calibration validation, FPGA trial or soak.
 G8.2–G8.7 remain open.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -1077,7 +1079,7 @@ G8.2–G8.7 remain open.
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | Coverage targets are met and formal properties hold. |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
-| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Held-out benchmarks are within budget; the direction matches RTL. |
+| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v1` (8 measured kernels, worst error 8.3%, `run_gem5_timing.sh`) exists; held-out benchmarks, timing DMA/MSHR/DRAM and direction checks remain. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
 | G8.6 | V5: tracked dEQP-VK CTS subset, expected-failure list, validation-layer errors as failures; LLM end-to-end workloads. | CTS results + expected-failure file + LLM report. | The tracked subset passes with no unexplained failure. |
 | G8.7 | Release gate: re-run every phase gate from a clean tree; release checklist, evidence table, documentation/link check. | Release checklist + evidence bundle. | Every G phase gate is green from clean; no §6.2 toy failure remains on the supported path. |
@@ -1136,9 +1138,12 @@ must beat the previous one on a defined question, and no level may be used to
 claim something it cannot observe.
 
 The verification-level mapping is owned by
-[verification plan V3](14-verification-plan.md): only **L0** exists today;
-L1 and L2 are not started and no calibrated timing number is claimed anywhere
-in this tree.
+[verification plan V3](14-verification-plan.md): **L0** is green and an
+**L1 calibration v1** exists for eight measured kernels (`g8timing-v1`,
+worst error 8.3% against RTL `sm__cycles_active`; [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)).
+That is a fit on the measured set: there is no held-out validation, L1's
+queueing/cache question is not answered, and L2 is not started. No
+performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 

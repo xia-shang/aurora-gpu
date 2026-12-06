@@ -30,8 +30,11 @@ thirdparty/
     firmware/                     # RV64 bare-metal driver + test programs
     tests/run_gem5.sh             # smoke test (vecadd/saxpy/ring)
     tests/run_arch_gate.sh        # mandatory ISA/architecture gate
+    tests/run_gem5_timing.sh      # calibrated-timing regression (8 kernels)
     tests/build_gem5.sh           # submodule scons wrapper
     tests/gen_gate_vectors.py     # serialises sw/aurora_asm/golden.py
+    tests/gen_timing_vectors.py   # timing-calibration kernel manifest
+    tests/timing_baseline.json    # measured RTL cycles + fitted parameters
     tests/programs/*.s            # instruction-level gate vectors
 ```
 
@@ -209,6 +212,22 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
 * `thirdparty/aurora-gem5/tests/run_gem5.sh` is the full-system smoke test.
 * `thirdparty/aurora-gem5/tests/run_arch_gate.sh` is the mandatory
   ISA/architecture gate.
+* `thirdparty/aurora-gem5/tests/run_gem5_timing.sh` runs the eight measured
+  calibration kernels in `--gpu-timing calibrated` mode and checks them
+  against the RTL kernel-active counters in `timing_baseline.json`
+  (±10% regression bound on that set only). See
+  [`docs/10-gem5.md` §5.2](../../docs/10-gem5.md#52-calibration-v1-measured-set-only).
+
+## Timing modes
+
+`--gpu-timing functional|analytical|calibrated` selects the device timing
+model. `functional` is the default and preserves the original L0 gate
+behavior; `analytical` is the structural issue/class/L1 model; `calibrated`
+uses the RTL-fit coefficients. Parameter overrides are available as
+`--gpu-inst-cost`, `--gpu-global-mem`, `--gpu-global-miss`,
+`--gpu-wide-store-word-milli`, `--gpu-shared-word-milli`, `--gpu-mma-cost`,
+`--gpu-l1-lines`, `--gpu-launch-overhead` and the corresponding SimObject
+params in `AuroraGPU.py`.
 
 ## License
 
