@@ -881,11 +881,10 @@ The per-CU Sv39 MMU now has the context-isolation half of MMU v2:
 Evidence: the standalone differential passes 321/321 requests, including
 directed ASID separation with no flush, ASID reuse, flush-by-ASID, global
 TLB/PWC entries, PWC flush-by-ASID, U/S+SUM+MXR faults and A/D faults; the
-reference model's 31 unit tests and the SoC page-table-layout test (42 tests
-with the model) pass; the SoC `--mmu` firmware adds a real two-ASID context
-switch (no flush, then flush-by-ASID) and a U-mode/S-mode+SUM stage on page
-tables in SRAM: `MMU CTX OK`, `soc_tb: PASS`, 185,871 cycles (see
-[mmu-integration](mmu-integration.md) §4).
+31 model unit tests and 11 SoC page-table-layout tests pass; the SoC `--mmu`
+firmware adds a real two-ASID context switch (no flush, then flush-by-ASID)
+and a U-mode/S-mode+SUM stage on page tables in SRAM: `MMU CTX OK`,
+`soc_tb: PASS`, 185,871 cycles (see [mmu-integration](mmu-integration.md) §4).
 
 Deliberately **not** claimed: no shared GPU MMU, per-process PASID, two-stage
 translation, I-fetch translation, hardware A/D updates or remote/device TLB
