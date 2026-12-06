@@ -321,6 +321,56 @@ VECTORS: list[GoldenVector] = [
         gold_base=0x2000,
         gold_words=2,
     ),
+    # Held-out timing kernels.  These are deliberately *not* part of the
+    # g8timing-v1 calibration fit set: they are the independent check of the
+    # calibrated gem5 model in docs/10-gem5.md §5.3.  The gate still runs
+    # them through the emulator-vs-gem5 differential like every other vector.
+    GoldenVector(
+        "holdout_relu",
+        "thirdparty/aurora-gem5/tests/programs/holdout_relu.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0x200 // 4,    # X, 128 x INT32
+        gold_base=0x2000,
+        gold_words=0x200 // 4,    # Y
+    ),
+    GoldenVector(
+        "holdout_strided",
+        "thirdparty/aurora-gem5/tests/programs/holdout_strided.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0x800 // 4,    # scattered X rows, 64-byte stride
+        gold_base=0x2000,
+        gold_words=0x800 // 4,    # scattered Y rows plus their zero gaps
+    ),
+    GoldenVector(
+        "holdout_loop",
+        "thirdparty/aurora-gem5/tests/programs/holdout_loop.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=0x80 // 4,
+    ),
+    GoldenVector(
+        "holdout_two_wg",
+        "thirdparty/aurora-gem5/tests/programs/holdout_two_wg.s",
+        grid=(2, 1, 1),
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0x100 // 4,    # X, 64 x INT32
+        gold_base=0x2000,
+        gold_words=0x100 // 4,    # Y, both workgroups
+    ),
+    GoldenVector(
+        "holdout_smem",
+        "thirdparty/aurora-gem5/tests/programs/holdout_smem.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0,
+        gold_base=0x2000,
+        gold_words=0x80 // 4,     # Y
+    ),
 ]
 
 

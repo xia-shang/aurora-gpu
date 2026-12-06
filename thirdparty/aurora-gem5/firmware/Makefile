@@ -36,13 +36,18 @@ TIMING_HDR := $(BUILD)/timing_vectors.h
 SMOKE_OBJS := $(BUILD)/start.o $(BUILD)/main.o
 GATE_OBJS := $(BUILD)/start.o $(BUILD)/gate_main.o
 TIMING_OBJS := $(BUILD)/start.o $(BUILD)/timing_main.o
+HOLDOUT_DIR := $(BUILD)/holdout
+HOLDOUT_HDR := $(HOLDOUT_DIR)/holdout_vectors.h
+HOLDOUT_OBJS := $(BUILD)/start.o $(BUILD)/holdout_timing_main.o
 SMOKE_ELF := $(BUILD)/aurora_firmware.elf
 GATE_ELF := $(BUILD)/gate_firmware.elf
 TIMING_ELF := $(BUILD)/timing_firmware.elf
+HOLDOUT_ELF := $(BUILD)/holdout_firmware.elf
+HOLDOUT_SRCS := $(wildcard $(AURORA)/tests/programs/holdout_*.s)
 
-.PHONY: all smoke gate timing clean check-toolchain
+.PHONY: all smoke gate timing holdout clean check-toolchain
 
-all: smoke gate timing
+all: smoke gate timing holdout
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -79,6 +84,12 @@ $(GATE_HDR): $(AURORA)/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py
 $(TIMING_HDR): $(AURORA)/tests/gen_timing_vectors.py | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_timing_vectors.py --out $@
 
+$(HOLDOUT_HDR): $(AURORA)/tests/gen_holdout_vectors.py \
+                $(ROOT)/sw/aurora_asm/golden.py $(HOLDOUT_SRCS) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_holdout_vectors.py \
+	    --out $@ --images $(HOLDOUT_DIR)/images --gold $(HOLDOUT_DIR)/gold \
+	    --json $(HOLDOUT_DIR)/vectors.json
+
 $(BUILD)/start.o: start.S | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -90,6 +101,10 @@ $(BUILD)/gate_main.o: gate_main.c aurora_gem5.h $(GATE_HDR) | $(BUILD)
 
 $(BUILD)/timing_main.o: timing_main.c aurora_gem5.h $(TIMING_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -Wno-array-bounds -c $< -o $@
+
+$(BUILD)/holdout_timing_main.o: timing_main.c aurora_gem5.h $(HOLDOUT_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -I$(HOLDOUT_DIR) -Wno-array-bounds \
+	    -DAURORA_VECTOR_HEADER='"holdout_vectors.h"' -c $< -o $@
 
 $(SMOKE_ELF): $(SMOKE_OBJS) link.ld
 	$(CC) $(LDFLAGS) $(SMOKE_OBJS) -o $@
@@ -106,11 +121,18 @@ $(TIMING_ELF): $(TIMING_OBJS) link.ld
 	$(OBJCOPY) -O binary $@ $(BUILD)/timing_firmware.bin
 	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/timing_firmware.lst
 
+$(HOLDOUT_ELF): $(HOLDOUT_OBJS) link.ld
+	$(CC) $(LDFLAGS) $(HOLDOUT_OBJS) -o $@
+	$(OBJCOPY) -O binary $@ $(BUILD)/holdout_firmware.bin
+	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/holdout_firmware.lst
+
 smoke: check-toolchain $(SMOKE_ELF)
 
 gate: check-toolchain $(GATE_ELF)
 
 timing: check-toolchain $(TIMING_ELF)
+
+holdout: check-toolchain $(HOLDOUT_ELF)
 
 clean:
 	rm -rf $(BUILD)

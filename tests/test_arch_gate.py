@@ -34,7 +34,9 @@ class GoldenVectorsTest(unittest.TestCase):
              "isa_v2_subgroup", "isa_v2_capability",
              "litmus_mp", "litmus_sb", "litmus_lb", "litmus_iriw",
              "litmus_wrc", "litmus_rwc", "litmus_mp_relaxed",
-             "litmus_mp_fence"},
+             "litmus_mp_fence",
+             "holdout_relu", "holdout_strided", "holdout_loop",
+             "holdout_two_wg", "holdout_smem"},
         )
 
     def test_each_vector_has_code_and_gold(self) -> None:

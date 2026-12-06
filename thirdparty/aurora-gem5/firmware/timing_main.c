@@ -1,23 +1,30 @@
 /*
- * Aurora gem5 timing-calibration firmware.
+ * Aurora gem5 timing-measurement firmware.
  *
- * Runs the RTL bring-up/differential kernels through the native gem5
- * AuroraGPU model, one legacy launch each, and prints the per-kernel timing
- * diagnostics from the gem5-only MMIO window:
+ * Runs a generated kernel set through the native gem5 AuroraGPU model, one
+ * legacy launch each, and prints the per-kernel timing diagnostics from the
+ * gem5-only MMIO window.  The default include is the calibration fit set
+ * (timing_vectors.h); the held-out validation build compiles the same source
+ * with -DAURORA_VECTOR_HEADER='"holdout_vectors.h"'.
  *
  *   TIMING <name> cycles=N insts=N alu=N fp=N lsu=N ctrl=N mma=N
  *          gmem=N glines=N ghits=N gmisses=N gwords=N gwide=N
  *          smem=N slines=N swords=N barriers=N code_lines=N
  *          mem_stall=N gem5_miss=N rtl_active=N rtl_total=N
  *
- * The calibration script compares ``cycles`` with the RTL kernel-active
- * number in timing_baseline.json.  This firmware is a measurement harness,
- * not a correctness gate: the arch gate owns result-window equality.
+ * The report script compares ``cycles`` with the RTL kernel-active number
+ * (recorded in timing_baseline.json for the fit set, measured live for the
+ * held-out set).  This firmware is a measurement harness, not a correctness
+ * gate: the arch gate owns result-window equality.
  *
  * SPDX-License-Identifier: Apache-2.0
  */
 #include "aurora_gem5.h"
-#include "timing_vectors.h"
+
+#ifndef AURORA_VECTOR_HEADER
+#define AURORA_VECTOR_HEADER "timing_vectors.h"
+#endif
+#include AURORA_VECTOR_HEADER
 
 static int failures;
 

@@ -470,14 +470,14 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             expect_text=("soc_tb: PASS",),
         ))
     specs.append(Spec(
-        "gem5-arch-gate", "gem5 architecture gate L0 (27 golden vectors)",
+        "gem5-arch-gate", "gem5 architecture gate L0 (32 golden vectors)",
         ("V3",),
         cmd='OUTDIR="$OUT/gem5" "$ROOT/thirdparty/aurora-gem5/tests/run_arch_gate.sh"',
         requires=("gem5_opt",),
         tools=("riscv64-unknown-elf-gcc",),
         timeout=3000,
         parse=(("vectors", r"GATE PASS all (0x[0-9a-fA-F]+|\d+) vectors", int_auto),),
-        expect={"vectors": 27},
+        expect={"vectors": 32},
         expect_text=("PASS: gem5 architecture gate",),
     ))
     specs.append(Spec(
@@ -508,8 +508,10 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     specs.append(Spec(
         "v3-calibrated-timing", "V3 calibrated gem5 timing model", ("V3",),
         kind="meta",
-        reason="not started: L0 is functional only; no L1/L2 timing model and no "
-               "calibration report (docs/14 V3, docs/17-release-gate.md)",
+        reason="partial: g8timing-v1 L1 calibration (8 fit kernels) and a "
+               "5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL, "
+               "worst -44.6%); V3 stays open on the +/-15% target and the "
+               "missing icache/MSHR/DRAM model (docs/10 sections 5.2-5.3)",
     ))
     specs.append(Spec(
         "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
@@ -1304,7 +1306,9 @@ def main(argv=None) -> int:
     if strict_failures:
         gaps.extend(f"strict: {f}" for f in strict_failures)
     if levels["V3"]["status"] != "PASS":
-        gaps.append("V3: L0 arch gate only; calibrated timing model not started")
+        gaps.append("V3: L1 calibration v1 + held-out v1 exist; one held-out "
+                    "kernel is -44.6% outside the +/-15% target (no icache "
+                    "model); timing DMA/MSHR/DRAM and direction checks open")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: no FPGA/emulation evidence")
     if levels["V5"]["status"] != "PASS":
