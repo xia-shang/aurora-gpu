@@ -10,6 +10,8 @@
  *   TIMING <name> cycles=N insts=N alu=N fp=N lsu=N ctrl=N mma=N
  *          gmem=N glines=N ghits=N gmisses=N gwords=N gwide=N
  *          smem=N slines=N swords=N barriers=N code_lines=N
+ *          ifetch=N ihits=N imisses=N fetch_cycles=N sbanks=N sconf=N
+ *          gatomic=N greq=N grhit=N grmiss=N grstore=N
  *          mem_stall=N gem5_miss=N rtl_active=N rtl_total=N
  *
  * The report script compares ``cycles`` with the RTL kernel-active number
@@ -116,6 +118,17 @@ static int run_vector(const aurora_timing_vector_t *vec)
     kv("swords", AURORA_REG(0x474));
     kv("barriers", AURORA_REG(0x478));
     kv("code_lines", AURORA_REG(0x47c));
+    kv("ifetch", AURORA_REG(0x49c));
+    kv("ihits", AURORA_REG(0x4a0));
+    kv("imisses", AURORA_REG(0x4a4));
+    kv("fetch_cycles", AURORA_REG(0x4a8));
+    kv("sbanks", AURORA_REG(0x4ac));
+    kv("sconf", AURORA_REG(0x4b0));
+    kv("gatomic", AURORA_REG(0x4b4));
+    kv("greq", AURORA_REG(0x4b8));
+    kv("grhit", AURORA_REG(0x4bc));
+    kv("grmiss", AURORA_REG(0x4c0));
+    kv("grstore", AURORA_REG(0x4c4));
     kv("mem_stall", reg64(R_GEM5_LAST_MEM_STALL_LO));
     kv("gem5_miss", reg64(R_GEM5_LAST_GEM5_MISS_LO));
     kv("rtl_active", vec->rtl_active_cycles);

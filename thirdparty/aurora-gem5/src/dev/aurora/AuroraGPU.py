@@ -76,6 +76,9 @@ class AuroraGPU(DmaDevice):
     timing_global_word = Param.Unsigned(
         0, "Cost per 32-bit lane word of global traffic"
     )
+    timing_global_word_milli = Param.Unsigned(
+        0, "Global lane word cost in thousandths of a cycle"
+    )
     timing_wide_store_word = Param.Unsigned(
         0, "Cost per 32-bit lane word of a 128-bit global store"
     )
@@ -103,4 +106,32 @@ class AuroraGPU(DmaDevice):
     timing_l1_line_bytes = Param.Unsigned(64, "L1 line size in bytes")
     timing_l1_write_allocate = Param.Bool(
         False, "Model write-allocate in the L1 tag model"
+    )
+    timing_fetch_cost = Param.Unsigned(
+        0, "Calibrated: cost per warp-instruction L1I fetch (hit latency)"
+    )
+    timing_ic_miss_cost = Param.Unsigned(
+        0, "Calibrated: extra cost per L1I line miss"
+    )
+    timing_i_lines = Param.Unsigned(
+        128, "Per-CU direct-mapped L1I lines (0 disables the tag model)"
+    )
+    timing_i_line_bytes = Param.Unsigned(64, "L1I line size in bytes")
+    timing_ctrl_cost = Param.Unsigned(
+        0, "Calibrated: extra cost per control-flow warp instruction"
+    )
+    timing_global_atomic = Param.Unsigned(
+        0, "Calibrated: extra cost per uncached global atomic instruction"
+    )
+    timing_global_request_model = Param.Bool(
+        False, "Count RTL-style L1 requests instead of one charge per line"
+    )
+    timing_global_store = Param.Unsigned(
+        0, "Calibrated: extra cost per global store request"
+    )
+    timing_shared_bank_milli = Param.Unsigned(
+        0, "Calibrated: bank-conflict cost per conflict cycle (milli-cycles)"
+    )
+    timing_shared_banks = Param.Unsigned(
+        32, "Shared-memory banks used by the warp bank probe"
     )

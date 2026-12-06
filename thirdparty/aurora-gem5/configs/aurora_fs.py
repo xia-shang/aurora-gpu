@@ -18,6 +18,7 @@ instruction; the process exit code is the firmware's test status.
 """
 
 import argparse
+import json
 import os
 import sys
 
@@ -106,6 +107,8 @@ parser.add_argument("--gpu-global-hit", type=int, default=None,
                     help="calibrated: global L1 hit cost")
 parser.add_argument("--gpu-global-mem", type=int, default=None,
                     help="calibrated: fixed cost per global memory instruction")
+parser.add_argument("--gpu-global-word-milli", type=int, default=None,
+                    help="calibrated: global lane word cost (milli-cycles)")
 parser.add_argument("--gpu-global-word", type=int, default=None,
                     help="calibrated: cost per global lane word")
 parser.add_argument("--gpu-wide-store-word", type=int, default=None,
@@ -122,6 +125,25 @@ parser.add_argument("--gpu-l1-lines", type=int, default=None,
                     help="calibrated: L1 tag lines (0 disables hits)")
 parser.add_argument("--gpu-launch-overhead", type=int, default=None,
                     help="calibrated: fixed per-kernel launch overhead")
+parser.add_argument("--gpu-fetch-cost", type=int, default=None,
+                    help="calibrated: cost per warp-instruction L1I fetch")
+parser.add_argument("--gpu-ic-miss-cost", type=int, default=None,
+                    help="calibrated: extra cost per L1I line miss")
+parser.add_argument("--gpu-ctrl-cost", type=int, default=None,
+                    help="calibrated: extra cost per control-flow instruction")
+parser.add_argument("--gpu-global-atomic", type=int, default=None,
+                    help="calibrated: extra cost per global atomic instruction")
+parser.add_argument("--gpu-global-request-model", action="store_true",
+                    help="calibrated: count RTL-style L1 requests per word/line")
+parser.add_argument("--gpu-global-store", type=int, default=None,
+                    help="calibrated: extra cost per global store request")
+parser.add_argument("--gpu-shared-bank-milli", type=int, default=None,
+                    help="calibrated: shared bank-conflict cost (milli-cycles)")
+parser.add_argument("--gpu-i-lines", type=int, default=None,
+                    help="calibrated: per-CU direct-mapped L1I lines")
+parser.add_argument("--gpu-timing-json", default="",
+                    help="baseline JSON whose timing_* parameters configure "
+                         "the calibrated model (e.g. timing_baseline_v2.json)")
 parser.add_argument("--mem-latency", default="30ns",
                     help="SimpleMemory latency (default: 30ns)")
 parser.add_argument("--gpu-trace", action="store_true",
@@ -207,21 +229,38 @@ else:
     system.cpu.dcache_port = system.membus.cpu_side_ports
 
 timing = {}
+if args.gpu_timing_json:
+    with open(args.gpu_timing_json, encoding="utf-8") as fh:
+        data = json.load(fh)
+    params = data.get("parameters", data)
+    for key, value in params.items():
+        if key.startswith("timing_"):
+            timing[key] = value
 for arg, param in (
         ("gpu_inst_cost", "timing_inst_cost"),
         ("gpu_global_miss", "timing_global_miss"),
         ("gpu_global_hit", "timing_global_hit"),
         ("gpu_global_mem", "timing_global_mem"),
         ("gpu_global_word", "timing_global_word"),
+        ("gpu_global_word_milli", "timing_global_word_milli"),
         ("gpu_wide_store_word", "timing_wide_store_word"),
         ("gpu_wide_store_word_milli", "timing_wide_store_word_milli"),
         ("gpu_shared_line", "timing_shared_line"),
         ("gpu_shared_word_milli", "timing_shared_word_milli"),
         ("gpu_mma_cost", "timing_mma_cost"),
         ("gpu_l1_lines", "timing_l1_lines"),
-        ("gpu_launch_overhead", "timing_launch_overhead")):
+        ("gpu_launch_overhead", "timing_launch_overhead"),
+        ("gpu_fetch_cost", "timing_fetch_cost"),
+        ("gpu_ic_miss_cost", "timing_ic_miss_cost"),
+        ("gpu_ctrl_cost", "timing_ctrl_cost"),
+        ("gpu_global_atomic", "timing_global_atomic"),
+        ("gpu_global_store", "timing_global_store"),
+        ("gpu_shared_bank_milli", "timing_shared_bank_milli"),
+        ("gpu_i_lines", "timing_i_lines")):
     if getattr(args, arg) is not None:
         timing[param] = getattr(args, arg)
+if args.gpu_global_request_model:
+    timing["timing_global_request_model"] = True
 
 system.aurora = AuroraGPU(
     pio_addr=BAR0_BASE,

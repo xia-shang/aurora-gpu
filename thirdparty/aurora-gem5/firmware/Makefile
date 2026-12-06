@@ -32,6 +32,13 @@ SAXPY_HDR := $(BUILD)/saxpy_kernel.h
 SAXPY_DATA_HDR := $(BUILD)/saxpy_data.h
 GATE_HDR := $(GATE_BUILD)/gate_vectors.h
 TIMING_HDR := $(BUILD)/timing_vectors.h
+# Optional model baseline recorded in the calibration header (the v2 workflow
+# passes timing_baseline_v2.json); the same run also emits the RTL images and
+# emulator gold windows used by run_gem5_timing.sh --model v2.
+TIMING_BASELINE ?=
+ifneq ($(TIMING_BASELINE),)
+TIMING_HDR_DEPS += $(TIMING_BASELINE)
+endif
 
 SMOKE_OBJS := $(BUILD)/start.o $(BUILD)/main.o
 GATE_OBJS := $(BUILD)/start.o $(BUILD)/gate_main.o
@@ -81,8 +88,11 @@ $(SAXPY_DATA_HDR): gen_saxpy_data.py | $(BUILD)
 $(GATE_HDR): $(AURORA)/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py | $(GATE_BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_gate_vectors.py --out $@
 
-$(TIMING_HDR): $(AURORA)/tests/gen_timing_vectors.py | $(BUILD)
-	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_timing_vectors.py --out $@
+$(TIMING_HDR): $(AURORA)/tests/gen_timing_vectors.py $(TIMING_HDR_DEPS) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_timing_vectors.py \
+	    --out $@ --images $(BUILD)/timing-set/images \
+	    --gold $(BUILD)/timing-set/gold --json $(BUILD)/timing-set/vectors.json \
+	    $(if $(TIMING_BASELINE),--baseline $(TIMING_BASELINE))
 
 $(HOLDOUT_HDR): $(AURORA)/tests/gen_holdout_vectors.py \
                 $(ROOT)/sw/aurora_asm/golden.py $(HOLDOUT_SRCS) | $(BUILD)

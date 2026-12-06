@@ -450,8 +450,18 @@ Kernel::Kernel(GuestMem &mem, const LaunchConfig &config,
         if (opt.timingL1Lines)
             l1.assign(opt.timingL1Lines, L1Line{});
         curGlobalLines.reserve(256);
+        curGlobalAccesses.reserve(256);
         curSharedLines.reserve(256);
         codeLineCache.reserve(256);
+        if (opt.timingILines) {
+            icacheTags.assign(
+                static_cast<size_t>(opt.numCus) * opt.timingILines, ~0ull);
+            icacheValid.assign(
+                static_cast<size_t>(opt.numCus) * opt.timingILines, 0);
+        }
+        curSharedBanks.assign(opt.timingSharedBanks ? opt.timingSharedBanks
+                                                    : 32, 0);
+        curSharedSeen.reserve(64);
     }
 }
 
@@ -531,6 +541,7 @@ Kernel::noteGlobalAccess(uint64_t addr, unsigned size)
             curGlobalLines.end())
             curGlobalLines.push_back(line);
     }
+    curGlobalAccesses.emplace_back(addr, size);
     const uint32_t words = (size + 3) / 4;
     curGlobalWords += words;
     if (curStore) {
@@ -556,6 +567,54 @@ Kernel::noteSharedAccess(uint64_t addr, unsigned size)
             curSharedLines.push_back(line);
     }
     curSharedWords += (size + 3) / 4;
+
+    // Warp-level bank probe (matches hw/src/main/scala/aurora/SmemBank.scala):
+    // a repeated load address is broadcast once, stores are serialised, and a
+    // 64/128-bit lane access touches two/four consecutive word banks.
+    if (opt.timingSharedBanks == 0)
+        return;
+    const uint64_t banks = opt.timingSharedBanks;
+    for (uint64_t off = 0; off < size; off += 4) {
+        const uint64_t wordAddr = addr + off;
+        if (!curStore) {
+            if (std::find(curSharedSeen.begin(), curSharedSeen.end(),
+                          wordAddr) != curSharedSeen.end())
+                continue;
+            curSharedSeen.push_back(wordAddr);
+        }
+        const uint64_t bank = (wordAddr >> 2) % banks;
+        curSharedBanks[bank]++;
+    }
+}
+
+void
+Kernel::noteInstructionFetch(uint32_t cu, uint32_t pc)
+{
+    uint32_t cost = opt.timingFetchCost;
+    stats.codeFetches++;
+
+    if (opt.timingILines && opt.timingILineBytes) {
+        const uint32_t lines = opt.timingILines;
+        const uint64_t addr =
+            static_cast<uint64_t>(cfg.codeAddr) + pc;
+        const uint64_t line = addr / opt.timingILineBytes;
+        const uint32_t idx = static_cast<uint32_t>(line % lines);
+        const uint64_t tag = line / lines;
+        const size_t slot = static_cast<size_t>(cu) * lines + idx;
+        if (icacheValid[slot] && icacheTags[slot] == tag) {
+            stats.icacheHits++;
+        } else {
+            icacheValid[slot] = 1;
+            icacheTags[slot] = tag;
+            stats.icacheMisses++;
+            cost += opt.timingIcMissCost;
+        }
+    } else {
+        stats.icacheMisses++;
+    }
+
+    curFetchCost = cost;
+    stats.fetchCycles += cost;
 }
 
 uint64_t
@@ -1054,15 +1113,23 @@ uint32_t
 Kernel::step(Warp &w, uint32_t &maskOut)
 {
     curGlobalLines.clear();
+    curGlobalAccesses.clear();
     curSharedLines.clear();
     curGlobalWords = 0;
     curGlobalStoreWords = 0;
     curGlobalWideStoreWords = 0;
     curSharedWords = 0;
+    std::fill(curSharedBanks.begin(), curSharedBanks.end(), 0);
+    curSharedSeen.clear();
     curStore = false;
     curWideStore = false;
     curBarrier = false;
+    curAtomic = false;
+    curMemElemSize = 4;
     lastAccessTicks = 0;
+    curFetchCost = 0;
+    if (opt.timing != TimingMode::Functional)
+        noteInstructionFetch(wg % opt.numCus, w.pc);
 
     const uint32_t pcBefore = w.pc;
     const uint64_t word = fetchWord(w.pc);
@@ -1082,6 +1149,10 @@ Kernel::step(Warp &w, uint32_t &maskOut)
         if (opt.timing != TimingMode::Functional && linst.vcls == kV2LClassMem) {
             curStore = (linst.vop == 1);
             curWideStore = false;
+            curAtomic = false;
+            // v2-L memory instructions are treated as wide: the request model
+            // must not coalesce their per-word accesses into line requests.
+            curMemElemSize = 16;
         }
         const uint32_t execCost = execLong(w, linst, mask);
         if (opt.timing == TimingMode::Functional)
@@ -1105,6 +1176,9 @@ Kernel::step(Warp &w, uint32_t &maskOut)
         curStore = op == 1 || op == 3 || op == 5 || op == 10 || op == 11 ||
                    op == 12 || op == 15 || op == 19;
         curWideStore = curStore && (inst.typ & 7) == 7;
+        curAtomic = op == 10 || op == 11 || op == 12;
+        static constexpr unsigned kElemBytes[8] = {1, 1, 2, 2, 4, 4, 8, 16};
+        curMemElemSize = kElemBytes[inst.typ & 7];
     }
     if (opt.timing != TimingMode::Functional && inst.cls == 3 &&
         inst.opBase() == 4)
@@ -1137,8 +1211,20 @@ Kernel::l1Lookup(uint64_t line, bool store)
         return false;
     // Write-through, no write-allocate: a store always pays the memory path
     // and does not make the line resident (docs/13-real-gpu-roadmap.md, L1).
-    if (store && !opt.timingL1WriteAllocate)
+    if (store && !opt.timingL1WriteAllocate) {
+        // The RTL L1D invalidates a resident line on a write hit (and on an
+        // atomic hit) even though the store itself still goes to memory.
+        // Model that only for the v2 request model so the v1 coefficients
+        // keep their recorded behaviour.
+        if (opt.timingGlobalRequestModel) {
+            const uint64_t index = line % l1.size();
+            const uint64_t tag = line / l1.size();
+            L1Line &entry = l1[index];
+            if (entry.valid && entry.tag == tag)
+                entry.valid = false;
+        }
         return false;
+    }
     const uint64_t index = line % l1.size();
     const uint64_t tag = line / l1.size();
     L1Line &entry = l1[index];
@@ -1156,17 +1242,29 @@ Kernel::calibratedMemCost()
 
     if (!curGlobalLines.empty()) {
         stats.globalMemInsts++;
-        cost += opt.timingGlobalMemCost;
+        if (curAtomic) {
+            stats.globalAtomicInsts++;
+            cost += opt.timingGlobalAtomicCost;
+        }
         if (curStore)
             stats.globalStoreLines += curGlobalLines.size();
         else
             stats.globalLoadLines += curGlobalLines.size();
-        for (uint64_t line : curGlobalLines) {
+
+        auto chargeRequest = [&](uint64_t line) {
+            stats.globalRequests++;
             stats.globalLineOps++;
+            uint32_t requestCost = opt.timingGlobalMemCost;
+            if (curStore) {
+                stats.globalStoreRequests++;
+                requestCost += opt.timingGlobalStoreCost;
+            }
             if (l1Lookup(line, curStore)) {
+                stats.globalRequestHits++;
                 stats.globalLineHits++;
-                cost += opt.timingGlobalHitCost;
+                requestCost += opt.timingGlobalHitCost;
             } else {
+                stats.globalRequestMisses++;
                 stats.globalLineMisses++;
                 uint32_t miss = opt.timingGlobalMissCost;
                 if (miss == 0) {
@@ -1177,13 +1275,88 @@ Kernel::calibratedMemCost()
                         miss = 30;
                     stats.gem5MissCycles += miss;
                 }
-                cost += miss;
+                requestCost += miss;
+            }
+            cost += requestCost;
+        };
+
+        if (opt.timingGlobalRequestModel) {
+            // Reproduce the RTL L1 request stream: 32-bit accesses are
+            // coalesced into one request per 64-byte line (a group of at
+            // least two aligned lanes with unique store words); everything
+            // else is one request per 4-byte lane word.
+            const size_t n = curGlobalAccesses.size();
+            std::vector<bool> served;
+            if (curMemElemSize == 4 && !curAtomic)
+                served.assign(n, false);
+            for (size_t i = 0; i < n; i++) {
+                const auto [addr, size] = curGlobalAccesses[i];
+                if (!served.empty()) {
+                    if (served[i])
+                        continue;
+                    const uint64_t line = addr >> 6;
+                    std::vector<size_t> group;
+                    bool aligned = true;
+                    bool dupWord = false;
+                    for (size_t j = i; j < n; j++) {
+                        if (served[j] ||
+                            (curGlobalAccesses[j].first >> 6) != line)
+                            continue;
+                        group.push_back(j);
+                        if (curGlobalAccesses[j].first & 3)
+                            aligned = false;
+                        if (curStore && j != i) {
+                            for (size_t k : group) {
+                                if (k < j &&
+                                    (curGlobalAccesses[k].first >> 2) ==
+                                        (curGlobalAccesses[j].first >> 2))
+                                    dupWord = true;
+                            }
+                        }
+                    }
+                    if (group.size() >= 2 && aligned &&
+                        (!curStore || !dupWord)) {
+                        chargeRequest(line);
+                        for (size_t j : group)
+                            served[j] = true;
+                        continue;
+                    }
+                    served[i] = true;
+                    chargeRequest(addr >> 6);
+                    continue;
+                }
+                const uint32_t words = std::max<uint32_t>(
+                    1, (size + 3) / 4);
+                for (uint32_t w = 0; w < words; w++)
+                    chargeRequest((addr + 4ull * w) >> 6);
+            }
+        } else {
+            cost += opt.timingGlobalMemCost;
+            for (uint64_t line : curGlobalLines) {
+                stats.globalLineOps++;
+                if (l1Lookup(line, curStore)) {
+                    stats.globalLineHits++;
+                    cost += opt.timingGlobalHitCost;
+                } else {
+                    stats.globalLineMisses++;
+                    uint32_t miss = opt.timingGlobalMissCost;
+                    if (miss == 0) {
+                        const uint64_t ticks = lastAccessTicks;
+                        miss = static_cast<uint32_t>(
+                            (ticks + opt.cycleTicks - 1) / opt.cycleTicks);
+                        if (miss == 0)
+                            miss = 30;
+                        stats.gem5MissCycles += miss;
+                    }
+                    cost += miss;
+                }
             }
         }
         stats.globalLaneWords += curGlobalWords;
         stats.globalStoreLaneWords += curGlobalStoreWords;
         stats.globalWideStoreLaneWords += curGlobalWideStoreWords;
         cost += opt.timingGlobalWordCost * curGlobalWords;
+        cost += (curGlobalWords * opt.timingGlobalWordMilli + 999) / 1000;
         cost += opt.timingWideStoreWordCost * curGlobalWideStoreWords;
         cost += (curGlobalWideStoreWords * opt.timingWideStoreWordMilli +
                  999) / 1000;
@@ -1197,6 +1370,18 @@ Kernel::calibratedMemCost()
                 static_cast<uint32_t>(curSharedLines.size());
         cost += opt.timingSharedWordCost * curSharedWords;
         cost += (curSharedWords * opt.timingSharedWordMilli + 999) / 1000;
+
+        // Bank-aware term: charge the extra cycles a future banked array would
+        // need for this warp pattern.  The v1 scalar RTL port serialises every
+        // lane word and the probe is observational, so the calibrated
+        // coefficient stays at zero (docs/10-gem5.md §5.4).
+        uint32_t bankCycles = 0;
+        for (uint32_t demand : curSharedBanks)
+            bankCycles = std::max(bankCycles, demand);
+        const uint32_t conflicts = bankCycles ? bankCycles - 1 : 0;
+        stats.sharedBankCycles += bankCycles;
+        stats.sharedBankConflicts += conflicts;
+        cost += (conflicts * opt.timingSharedBankMilli + 999) / 1000;
     }
 
     stats.memoryStallCycles += cost;
@@ -1207,6 +1392,7 @@ uint32_t
 Kernel::calibratedInstructionCost(uint8_t cls)
 {
     uint32_t cost = opt.timingInstCost;
+    cost += curFetchCost;
     switch (cls) {
       case 0:
         stats.aluInsts++;
@@ -1220,6 +1406,7 @@ Kernel::calibratedInstructionCost(uint8_t cls)
         break;
       case 3:
         stats.ctrlInsts++;
+        cost += opt.timingCtrlCost;
         if (curBarrier) {
             stats.barrierOps++;
             cost += opt.timingBarrierCost;

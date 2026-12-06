@@ -160,6 +160,17 @@ constexpr uint32_t REG_GEM5_LAST_GEM5_MISS_HI = 0x48c;
 constexpr uint32_t REG_GEM5_LAST_LAUNCH = 0x490;
 constexpr uint32_t REG_GEM5_LAST_GLOAD_LINES = 0x494;
 constexpr uint32_t REG_GEM5_LAST_GSTORE_LINES = 0x498;
+constexpr uint32_t REG_GEM5_LAST_CODE_FETCHES = 0x49c;
+constexpr uint32_t REG_GEM5_LAST_ICACHE_HITS = 0x4a0;
+constexpr uint32_t REG_GEM5_LAST_ICACHE_MISSES = 0x4a4;
+constexpr uint32_t REG_GEM5_LAST_FETCH_CYCLES = 0x4a8;
+constexpr uint32_t REG_GEM5_LAST_SHARED_BANK_CYCLES = 0x4ac;
+constexpr uint32_t REG_GEM5_LAST_SHARED_BANK_CONFLICTS = 0x4b0;
+constexpr uint32_t REG_GEM5_LAST_GLOBAL_ATOMICS = 0x4b4;
+constexpr uint32_t REG_GEM5_LAST_GLOBAL_REQUESTS = 0x4b8;
+constexpr uint32_t REG_GEM5_LAST_GLOBAL_REQUEST_HITS = 0x4bc;
+constexpr uint32_t REG_GEM5_LAST_GLOBAL_REQUEST_MISSES = 0x4c0;
+constexpr uint32_t REG_GEM5_LAST_GLOBAL_STORE_REQUESTS = 0x4c4;
 
 enum CpOpcode : uint32_t
 {
@@ -235,6 +246,7 @@ AuroraGPU::applyTimingOptions(const Params &p)
     kernelOptions.timingGlobalHitCost = p.timing_global_hit;
     kernelOptions.timingGlobalMemCost = p.timing_global_mem;
     kernelOptions.timingGlobalWordCost = p.timing_global_word;
+    kernelOptions.timingGlobalWordMilli = p.timing_global_word_milli;
     kernelOptions.timingWideStoreWordCost = p.timing_wide_store_word;
     kernelOptions.timingWideStoreWordMilli = p.timing_wide_store_word_milli;
     kernelOptions.timingSharedLineCost = p.timing_shared_line;
@@ -245,6 +257,16 @@ AuroraGPU::applyTimingOptions(const Params &p)
     kernelOptions.timingL1Lines = p.timing_l1_lines;
     kernelOptions.timingL1LineBytes = p.timing_l1_line_bytes;
     kernelOptions.timingL1WriteAllocate = p.timing_l1_write_allocate;
+    kernelOptions.timingFetchCost = p.timing_fetch_cost;
+    kernelOptions.timingIcMissCost = p.timing_ic_miss_cost;
+    kernelOptions.timingILines = p.timing_i_lines;
+    kernelOptions.timingILineBytes = p.timing_i_line_bytes;
+    kernelOptions.timingCtrlCost = p.timing_ctrl_cost;
+    kernelOptions.timingGlobalAtomicCost = p.timing_global_atomic;
+    kernelOptions.timingGlobalRequestModel = p.timing_global_request_model;
+    kernelOptions.timingGlobalStoreCost = p.timing_global_store;
+    kernelOptions.timingSharedBankMilli = p.timing_shared_bank_milli;
+    kernelOptions.timingSharedBanks = p.timing_shared_banks;
     kernelOptions.cycleTicks = gpuCycle ? gpuCycle : 1;
 
     if (timingModeName == "calibrated") {
@@ -262,6 +284,7 @@ AuroraGPU::applyTimingOptions(const Params &p)
         kernelOptions.timingGlobalHitCost = 2;
         kernelOptions.timingGlobalMemCost = 0;
         kernelOptions.timingGlobalWordCost = 0;
+        kernelOptions.timingGlobalWordMilli = 0;
         kernelOptions.timingWideStoreWordCost = 0;
         kernelOptions.timingWideStoreWordMilli = 0;
         kernelOptions.timingSharedLineCost = 8;
@@ -272,6 +295,16 @@ AuroraGPU::applyTimingOptions(const Params &p)
         kernelOptions.timingL1Lines = 256;
         kernelOptions.timingL1LineBytes = 64;
         kernelOptions.timingL1WriteAllocate = false;
+        kernelOptions.timingFetchCost = 0;
+        kernelOptions.timingIcMissCost = 0;
+        kernelOptions.timingILines = 128;
+        kernelOptions.timingILineBytes = 64;
+        kernelOptions.timingCtrlCost = 0;
+        kernelOptions.timingGlobalAtomicCost = 0;
+        kernelOptions.timingGlobalRequestModel = false;
+        kernelOptions.timingGlobalStoreCost = 0;
+        kernelOptions.timingSharedBankMilli = 0;
+        kernelOptions.timingSharedBanks = 32;
     } else {
         fatal("AuroraGPU: timing_mode must be functional, analytical or "
               "calibrated (got '%s')", timingModeName);
@@ -598,6 +631,28 @@ AuroraGPU::readReg32(uint32_t offset)
         return static_cast<uint32_t>(lastKernelStats.globalLoadLines);
       case REG_GEM5_LAST_GSTORE_LINES:
         return static_cast<uint32_t>(lastKernelStats.globalStoreLines);
+      case REG_GEM5_LAST_CODE_FETCHES:
+        return static_cast<uint32_t>(lastKernelStats.codeFetches);
+      case REG_GEM5_LAST_ICACHE_HITS:
+        return static_cast<uint32_t>(lastKernelStats.icacheHits);
+      case REG_GEM5_LAST_ICACHE_MISSES:
+        return static_cast<uint32_t>(lastKernelStats.icacheMisses);
+      case REG_GEM5_LAST_FETCH_CYCLES:
+        return static_cast<uint32_t>(lastKernelStats.fetchCycles);
+      case REG_GEM5_LAST_SHARED_BANK_CYCLES:
+        return static_cast<uint32_t>(lastKernelStats.sharedBankCycles);
+      case REG_GEM5_LAST_SHARED_BANK_CONFLICTS:
+        return static_cast<uint32_t>(lastKernelStats.sharedBankConflicts);
+      case REG_GEM5_LAST_GLOBAL_ATOMICS:
+        return static_cast<uint32_t>(lastKernelStats.globalAtomicInsts);
+      case REG_GEM5_LAST_GLOBAL_REQUESTS:
+        return static_cast<uint32_t>(lastKernelStats.globalRequests);
+      case REG_GEM5_LAST_GLOBAL_REQUEST_HITS:
+        return static_cast<uint32_t>(lastKernelStats.globalRequestHits);
+      case REG_GEM5_LAST_GLOBAL_REQUEST_MISSES:
+        return static_cast<uint32_t>(lastKernelStats.globalRequestMisses);
+      case REG_GEM5_LAST_GLOBAL_STORE_REQUESTS:
+        return static_cast<uint32_t>(lastKernelStats.globalStoreRequests);
       default: return 0;
     }
 }

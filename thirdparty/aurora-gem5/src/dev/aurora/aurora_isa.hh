@@ -173,6 +173,8 @@ struct KernelOptions
     uint32_t timingGlobalMemCost = 0;
     /** Cost per 32-bit lane word of global traffic. */
     uint32_t timingGlobalWordCost = 0;
+    /** Same, in thousandths of a cycle (v2 sub-cycle coefficient). */
+    uint32_t timingGlobalWordMilli = 0;
     /** Cost per 32-bit lane word of a 128-bit (16-byte) global store. */
     uint32_t timingWideStoreWordCost = 0;
     /** Same, in thousandths of a cycle (calibrated sub-cycle coefficients). */
@@ -195,6 +197,43 @@ struct KernelOptions
     uint32_t timingL1Lines = 256;
     uint32_t timingL1LineBytes = 64;
     bool timingL1WriteAllocate = false;
+
+    /**
+     * Instruction-fetch model (g8timing-v2).  Every executed warp
+     * instruction is one fetch request to a per-CU direct-mapped L1I; a hit
+     * pays `timingFetchCost` and a line miss pays an extra
+     * `timingIcMissCost`.  The RTL core has no fetch/execute overlap, so the
+     * fetch cost is a real per-instruction term even when the line is
+     * resident.
+     */
+    uint32_t timingFetchCost = 0;
+    uint32_t timingIcMissCost = 0;
+    /** L1I geometry: 128 lines x 64 B (8 KiB) in the RTL SIMTCore. */
+    uint32_t timingILines = 128;
+    uint32_t timingILineBytes = 64;
+    /** Extra cycles charged per control-flow warp instruction. */
+    uint32_t timingCtrlCost = 0;
+    /** Extra cycles per uncached global atomic instruction (ATOM/ATOMS/RED). */
+    uint32_t timingGlobalAtomicCost = 0;
+    /**
+     * g8timing-v2 request model: instead of one charge per global warp
+     * instruction/unique line, count the L1 requests the RTL would issue
+     * (conservative 64-byte-line coalescing for 32-bit accesses, per-word
+     * otherwise) and charge the memory terms per request.  Left disabled for
+     * g8timing-v1 so the v1 coefficients keep their recorded meaning.
+     */
+    bool timingGlobalRequestModel = false;
+    /** Extra cost per global store request in the request model. */
+    uint32_t timingGlobalStoreCost = 0;
+    /**
+     * Extra shared-memory bank-conflict cost, in thousandths of a cycle per
+     * conflict cycle reported by the warp bank probe.  The current RTL
+     * shared port is single-word and does not charge conflicts, so the
+     * calibrated value is expected to be zero; the term keeps the probe
+     * visible for the banked-array G3.6 follow-up.
+     */
+    uint32_t timingSharedBankMilli = 0;
+    uint32_t timingSharedBanks = 32;
 
     /** GPU cycle period in host ticks, used to convert gem5 DMA latency. */
     uint64_t cycleTicks = 1;
@@ -224,6 +263,11 @@ struct KernelStats
     uint64_t mmaInsts = 0;
     uint64_t miscInsts = 0;
     uint64_t globalMemInsts = 0;
+    uint64_t globalAtomicInsts = 0;
+    uint64_t globalRequests = 0;
+    uint64_t globalRequestHits = 0;
+    uint64_t globalRequestMisses = 0;
+    uint64_t globalStoreRequests = 0;
     uint64_t globalLineOps = 0;
     uint64_t globalLineHits = 0;
     uint64_t globalLineMisses = 0;
@@ -237,6 +281,12 @@ struct KernelStats
     uint64_t sharedLaneWords = 0;
     uint64_t barrierOps = 0;
     uint64_t codeLines = 0;
+    uint64_t codeFetches = 0;
+    uint64_t icacheHits = 0;
+    uint64_t icacheMisses = 0;
+    uint64_t fetchCycles = 0;
+    uint64_t sharedBankCycles = 0;
+    uint64_t sharedBankConflicts = 0;
     uint64_t memoryStallCycles = 0;
     uint64_t gem5MissCycles = 0;
     uint64_t launchCycles = 0;
@@ -362,16 +412,24 @@ class Kernel
     std::vector<L1Line> l1;
     std::vector<uint64_t> warpCycles;
     std::vector<uint64_t> curGlobalLines;
+    std::vector<std::pair<uint64_t, uint32_t>> curGlobalAccesses;
     std::vector<uint64_t> curSharedLines;
     std::vector<uint64_t> codeLineCache;
+    std::vector<uint64_t> icacheTags;    // per CU: line tag, ~0 = empty
+    std::vector<uint8_t> icacheValid;    // per CU, per line
+    std::vector<uint32_t> curSharedBanks;
+    std::vector<uint64_t> curSharedSeen;
     uint32_t curGlobalWords = 0;
     uint32_t curGlobalStoreWords = 0;
     uint32_t curGlobalWideStoreWords = 0;
     uint32_t curSharedWords = 0;
+    uint32_t curFetchCost = 0;
+    uint32_t curMemElemSize = 4;
     bool curStore = false;
     bool curWideStore = false;
     bool inCodeFetch = false;
     bool curBarrier = false;
+    bool curAtomic = false;
     uint64_t wgInsts = 0;
     uint64_t wgBarriers = 0;
     uint64_t lastAccessTicks = 0;
@@ -437,6 +495,7 @@ class Kernel
 
     void noteGlobalAccess(uint64_t addr, unsigned size);
     void noteSharedAccess(uint64_t addr, unsigned size);
+    void noteInstructionFetch(uint32_t cu, uint32_t pc);
     bool l1Lookup(uint64_t line, bool store);
     uint32_t calibratedMemCost();
     uint32_t calibratedInstructionCost(uint8_t cls);
