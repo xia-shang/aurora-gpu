@@ -122,10 +122,12 @@ def pte_fields(pte: int) -> dict:
     }
 
 
-def make_satp(root_pa: int, mode: int = 8) -> int:
+def make_satp(root_pa: int, mode: int = 8, asid: int = 0) -> int:
     assert root_pa % PAGE_SIZE == 0, "root must be 4 KiB aligned"
     assert 0 <= root_pa <= PA_MASK
-    return ((mode & 0xF) << 60) | ((root_pa >> PAGE_SHIFT) & ((1 << 44) - 1))
+    assert 0 <= asid < 512, "Sv39 ASID is 9 bits"
+    return (((mode & 0xF) << 60) | ((asid & 0x1FF) << 44) |
+            ((root_pa >> PAGE_SHIFT) & ((1 << 44) - 1)))
 
 
 def canonical_va(va39: int) -> int:
