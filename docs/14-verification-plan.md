@@ -271,7 +271,8 @@ extends that matrix with the release-only Vulkan/LLVM/litmus/G3/L2/gem5 rows,
 checks the expected counts, maps every row to V0–V5 and writes
 `build/release/<UTC timestamp>/manifest.json`; see
 [`17-release-gate.md`](17-release-gate.md). Stale artifacts are SKIPs there,
-not passes. The Vulkan CTS subset policy is
+not passes, and project artifacts from another checkout are not evidence. The
+Vulkan CTS subset policy is
 [`17-conformance.md`](17-conformance.md). No CTS or calibrated-timing result
 exists.
 

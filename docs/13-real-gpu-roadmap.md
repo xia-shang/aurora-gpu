@@ -950,8 +950,9 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 (Python 348 tests with 5 documented skips, libaurora 212 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (27 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The RTL/SoC rows are SKIP because the
-reused artifacts predate the revision; executing the stale MCU image fails on
-the current 48-stage list, which is the artifact gap already recorded in
+worktree has no in-tree simulator/SoC build, and the gate rejects project
+artifacts from another checkout. A diagnostic execution of the shared stale
+MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
 [G0 §6.1](15-g0-baseline.md#61-why-the-mcu-row-failed). There is still no
 V0–V5 closure, CTS run, calibrated timing model, FPGA trial or soak.
 G8.2–G8.7 remain open.

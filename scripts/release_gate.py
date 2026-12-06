@@ -754,6 +754,44 @@ def tool_available(name: str, env: dict) -> bool:
     return bool(shutil.which(name, path=env.get("PATH")))
 
 
+def external_required(spec: Spec, artifacts: dict, allowed: bool) -> list[str]:
+    """Project build artifacts from outside this worktree.
+
+    ``gem5_opt`` is a tool, not a project build artifact, and is handled by
+    its own provenance record.  Everything else (the RTL sim, SoC, firmware,
+    Vulkan ICD, MMA sim) must be produced in this worktree for release
+    evidence; a foreign build directory is smoke evidence only.
+    """
+    if allowed:
+        return []
+    return [
+        key for key in spec.requires
+        if key != "gem5_opt"
+        and artifacts.get(key, {}).get("exists")
+        and artifacts[key].get("external")
+    ]
+
+
+def artifact_fingerprint(artifacts: dict) -> dict:
+    """Small (path, mtime, size) fingerprint used to detect concurrent builds."""
+    fp: dict[str, list] = {}
+    for key, info in artifacts.items():
+        rows = []
+        paths = []
+        if info.get("path"):
+            paths.append(info["path"])
+        for f in info.get("files") or []:
+            if f.get("path"):
+                paths.append(f["path"])
+        for path in dict.fromkeys(paths):
+            p = Path(path)
+            if p.is_file():
+                st = p.stat()
+                rows.append([str(p), st.st_mtime_ns, st.st_size])
+        fp[key] = sorted(rows)
+    return fp
+
+
 def artifact_reason(keys: list[str], artifacts: dict) -> str:
     parts = []
     for key in keys:
@@ -810,6 +848,9 @@ def main(argv=None) -> int:
     ap.add_argument("--run-stale", action="store_true",
                     help="execute rows whose artifacts are stale; they still "
                          "record SKIP with observed_status")
+    ap.add_argument("--allow-external-artifacts", action="store_true",
+                    help="allow project build artifacts from --build-dir to "
+                         "count (smoke evidence only; release runs must not)")
     ap.add_argument("--module-tbs", action="store_true",
                     help="run the standalone module TBs (rebuilds RTL; heavy)")
     ap.add_argument("--build-firmware", action="store_true",
@@ -977,6 +1018,15 @@ def main(argv=None) -> int:
         "source_head": artifacts["gem5_opt"]["source_head"],
     }
 
+    # The MCU test resolves its firmware as ROOT/build/gpu-fw regardless of
+    # --build-dir.  Stage the existing image before fingerprinting so the
+    # concurrent-build guard does not confuse an intentional copy with a
+    # rebuild.
+    mcu_spec = next((s for s in specs if s.id == "rtl-mcu"), None)
+    if mcu_spec is not None:
+        stage_for_external_build(mcu_spec, build_dir)
+    start_fingerprint = artifact_fingerprint(artifacts)
+
     # ---- G0 sub-run or reuse ------------------------------------------------
     g0_dir = out_dir / "g0"
     g0_entries: dict[str, dict] = {}
@@ -991,7 +1041,8 @@ def main(argv=None) -> int:
         if spec.kind == "optional" and not args.module_tbs:
             continue
         missing, stale, missing_tools = freshness(spec, artifacts, env)
-        if missing or missing_tools:
+        external = external_required(spec, artifacts, args.allow_external_artifacts)
+        if missing or missing_tools or external:
             continue
         if stale and not args.run_stale:
             continue
@@ -1018,9 +1069,6 @@ def main(argv=None) -> int:
                     f"{want[:12]}"
                 )
     elif g0_selected:
-        for spec in selected:
-            if spec.g0_key == "rtl-mcu":
-                stage_for_external_build(spec, build_dir)
         g0_dir.mkdir(parents=True, exist_ok=True)
         g0_cmd = [
             sys.executable, str(ROOT / "scripts" / "g0_gate.py"),
@@ -1068,6 +1116,7 @@ def main(argv=None) -> int:
             continue
 
         missing, stale, missing_tools = freshness(spec, artifacts, env)
+        external = external_required(spec, artifacts, args.allow_external_artifacts)
         base_reason = None
         if spec.kind == "slow" and not args.slow:
             base_reason = "slow RTL graphics demo (~15 min each); pass --slow"
@@ -1077,6 +1126,13 @@ def main(argv=None) -> int:
             base_reason = artifact_reason(missing, artifacts)
         elif missing_tools:
             base_reason = "missing tool(s): " + ", ".join(missing_tools)
+        elif external:
+            base_reason = (
+                "project artifact(s) outside this worktree: "
+                + ", ".join(external)
+                + "; rebuild in this tree or pass --allow-external-artifacts "
+                  "for a diagnostic-only run"
+            )
         elif stale and not args.run_stale:
             base_reason = artifact_reason(stale, artifacts) + "; pass --run-stale to execute for diagnosis"
 
@@ -1111,7 +1167,6 @@ def main(argv=None) -> int:
 
         seq += 1
         print(f"[release] running {spec.id}", flush=True)
-        stage_for_external_build(spec, build_dir)
         entry = run_row(spec, env, out_dir, seq)
         entry["observed_status"] = entry["status"]
         text = read_log(entry)
@@ -1148,10 +1203,19 @@ def main(argv=None) -> int:
             strict_failures.append(f"build artifacts are outside this worktree ({build_dir})")
 
     # ---- level mapping ------------------------------------------------------
+    end_fingerprint = artifact_fingerprint(artifacts)
+    skip_change_keys = {"gpu_fw"} if args.build_firmware else set()
+    changed_artifacts = sorted(
+        key for key in start_fingerprint
+        if key not in skip_change_keys
+        and start_fingerprint[key] != end_fingerprint.get(key)
+    )
     passed = sum(1 for e in entries if e["status"] == "PASS")
     failed = sum(1 for e in entries if e["status"] == "FAIL")
     skipped = sum(1 for e in entries if e["status"] == "SKIP")
-    verdict = "FAIL" if (failed or strict_failures or g0_info.get("error")) else "PASS"
+    verdict = "FAIL" if (
+        failed or strict_failures or g0_info.get("error") or changed_artifacts
+    ) else "PASS"
 
     levels: dict = {}
     for level in LEVELS:
@@ -1195,6 +1259,7 @@ def main(argv=None) -> int:
         and sub_skips == 0
         and not external_artifacts
         and not stale_used
+        and not changed_artifacts
         and all(levels[l]["status"] == "PASS" for l in LEVELS)
     )
 
@@ -1224,6 +1289,11 @@ def main(argv=None) -> int:
         gaps.append("submodule(s) not checked out: " + ", ".join(unchecked))
     if revision["dirty"]:
         gaps.append(f"worktree dirty at run time ({len(revision['dirty_files'])} entries)")
+    if changed_artifacts:
+        gaps.append(
+            "artifact(s) changed during the run (concurrent build): "
+            + ", ".join(changed_artifacts)
+        )
     if g0_info.get("error"):
         gaps.append(f"G0 sub-run: {g0_info['error']}")
     if strict_failures:
@@ -1264,6 +1334,7 @@ def main(argv=None) -> int:
         "tools": tools,
         "config": config,
         "artifacts": artifacts,
+        "artifact_changes": changed_artifacts,
         "g0": g0_info,
         "steps": entries,
         "levels": levels,
