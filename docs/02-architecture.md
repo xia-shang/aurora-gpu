@@ -172,10 +172,12 @@ transaction for everything else. It is implemented inline in `SIMTCore`
 boundary.
 
 L1D is direct-mapped, 64-byte lines, write-through with no write-allocate.
-The integrated G4 L2 is one shared direct-mapped 256 KiB cache with 64-byte
-lines and write-back on read allocation; the target is two or more hashed
-slices interleaved on address bit 6. The current memory port carries a full
-64-byte line per request, not 32-byte beats.
+The integrated G4.2 L2 is one shared 256 KiB, 4-way set-associative
+(`l2Ways` 1/2/4) write-back cache with 64-byte lines, exact age-LRU and four
+MSHR fill entries; the device stream is single-outstanding, so the MSHR
+merge/hit-under-miss paths are exercised by `tests/l2/`. The target is two or
+more hashed slices interleaved on address bit 6. The current memory port
+carries a full 64-byte line per request, not 32-byte beats.
 
 ## 3. Graphics pipeline
 

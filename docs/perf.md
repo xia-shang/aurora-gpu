@@ -48,12 +48,13 @@ AuroraTop
   resident, otherwise it replaces the next round-robin slot. Counts are exact
   for resident PCs and the reporter says so. See §8.
 * **Not measured.** There is no PMU, no clock-domain sampling and no
-  per-instruction traced timestamp. The L2 is one monolithic
-  single-outstanding array, so there are no per-slice/bank queue counters
-  (G4.2). `lts__*` are the L2 boundary; `dram__*` are the external harness
-  memory port.
+  per-instruction traced timestamp. The L2 is 4-way set-associative with four
+  MSHRs (G4.2) but has no banking/slicing, so there are no per-slice/bank
+  queue counters; ECC counters are documented zero stubs. `lts__*` are the L2
+  boundary; `dram__*` are the external harness memory port.
 
-All counters live in the `0x0200..0x12ff` and `0x1300..0x1348` MMIO windows,
+All counters live in the `0x0200..0x12ff`, `0x1300..0x1348` and
+`0x13b0..0x13d4` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -304,6 +305,29 @@ free-run, like the rest of the perf window.
 | `0x1340` | `L2_FLUSH_CYCLES` | RO | cycles spent flushing dirty lines |
 | `0x1344` | `L2_LINES` | RO | line count (4096 for 256 KiB / 64 B) |
 | `0x1348` | `L2_LINE_BYTES` | RO | line size (64) |
+| `0x134c` | `L2_SETS` | RO | set count (1024 at 4-way) |
+
+G4.2 associativity/MSHR counters live in a second window (`L2_EXT_BASE =
+0x13b0`, after the G7 CP-context block); the base window above is unchanged.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x13b0` | `L2_WAYS` | RO | ways per set (1/2/4) |
+| `0x13b4` | `L2_MSHR_ENTRIES` | RO | MSHR fill entries (4) |
+| `0x13b8` | `L2_MSHR_ALLOCS` | RO | line-fill MSHR allocations |
+| `0x13bc` | `L2_MSHR_MERGES` | RO | requests merged into an in-flight fill |
+| `0x13c0` | `L2_MSHR_FULL` | RO | cycles a miss waited for a free MSHR entry |
+| `0x13c4` | `L2_HIT_UNDER_MISS` | RO | hits accepted while a fill was outstanding |
+| `0x13c8` | `L2_EVICTIONS` | RO | valid lines evicted by a new fill |
+| `0x13cc` | `L2_ECC_CORRECTED` | RO | stub: ECC not implemented (reads 0) |
+| `0x13d0` | `L2_ECC_UNCORRECTED` | RO | stub: ECC not implemented (reads 0) |
+| `0x13d4` | `L2_BANKS` | RO | slices/banks: 0 (no banking in this slice) |
+
+With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
+`L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a
+second request while a response is outstanding. `tests/l2/` drives the same
+L2 standalone with a pipelined stream and checks non-zero merge/hit-under-miss
+counters.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
@@ -509,11 +533,11 @@ Measured on the rebuilt model (one CU, 2 warps, `block=16`):
 The 516 misses are the 512 cold data lines plus ~4 code lines; pass 2 turns all
 512 data reads into hits, and the 517 external fills are exactly one 64-byte
 line per miss. With `--l2 0` the same kernel issues 1028 line reads to the
-harness memory. The measured cycles are slightly *higher* with the L2: this is
-a functional single-outstanding array with no MSHR/banking, so a hit still
-serialises behind the L1 miss and the request/response state machine; the gain
-is in external traffic, not latency. No calibrated bandwidth claim follows
-from this table.
+harness memory. The measured cycles are slightly *higher* with the L2: the
+integrated device stream is single-outstanding and there is no banking, so a
+hit still serialises behind the L1 miss and the request/response state
+machine; the gain is in external traffic, not latency. No calibrated bandwidth
+claim follows from this table.
 
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
@@ -667,10 +691,11 @@ stall categories partition the 1,255 active cycles exactly.
   counter does not measure a saved stall. A multi-lane banked port is G3.6
   follow-up work.
 * Branch resolution is single-cycle; `branch_resolving` is structurally zero.
-* The L2 is one monolithic single-outstanding array: there are no per-slice,
-  MSHR, queue-depth or ECC counters, and the flush is a linear scan (up to
-  4096 cycles plus one writeback per dirty line). `lts__*` are the L2 boundary
-  and `dram__*` the external memory boundary.
+* The L2 has set/way/MSHR/eviction counters (G4.2) but no banking/slicing, so
+  there are no per-slice or queue-depth counters; the ECC counters are
+  documented zero stubs. The flush is a linear scan (up to `sets * ways`
+  cycles plus one writeback per dirty line). `lts__*` are the L2 boundary and
+  `dram__*` the external memory boundary.
 * Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
   cycles are simulation numbers, not silicon projections.
 * Trace ring: 512 workgroups per CU, saturating with a sticky overflow flag.

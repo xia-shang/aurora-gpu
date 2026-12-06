@@ -314,6 +314,14 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
                         (l2_read_hits / l2_reads) if l2_reads else 0.0)
     l2_writebacks = l2.get("writebacks", m("lts__t_writebacks"))
     l2_atomics = l2.get("atomics", m("lts__t_atomics"))
+    l2_sets = l2.get("sets", 0)
+    l2_ways = l2.get("ways", 0)
+    l2_mshr_entries = l2.get("mshr_entries", 0)
+    l2_evictions = l2.get("evictions", 0)
+    l2_mshr_allocs = l2.get("mshr_allocs", 0)
+    l2_mshr_merges = l2.get("mshr_merges", 0)
+    l2_mshr_full = l2.get("mshr_full", 0)
+    l2_hit_under_miss = l2.get("hit_under_miss", 0)
 
     mix = []
     for name, key in INSTRUCTION_MIX:
@@ -446,6 +454,14 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
             "l2_atomics": l2_atomics,
             "l2_mem_requests": l2.get("mem_requests", mem_total),
             "l2_flush_cycles": l2.get("flush_cycles", 0),
+            "l2_sets": l2_sets,
+            "l2_ways": l2_ways,
+            "l2_mshr_entries": l2_mshr_entries,
+            "l2_evictions": l2_evictions,
+            "l2_mshr_allocs": l2_mshr_allocs,
+            "l2_mshr_merges": l2_mshr_merges,
+            "l2_mshr_full": l2_mshr_full,
+            "l2_hit_under_miss": l2_hit_under_miss,
             "dram_bytes_read": dram_read,
             "dram_bytes_write": dram_write,
             "bytes_per_cycle": (dram_read + dram_write) / elapsed if elapsed > 0 else 0.0,
@@ -540,7 +556,13 @@ def text_summary(d: dict[str, Any]) -> str:
     if d["memory"]["l2_enabled"]:
         lines.append(f"  L2                   {_fmt(d['memory']['l2_requests'], 0):>10} requests, "
                      f"hit rate {d['memory']['l2_hit_rate_pct']:.1f}%, "
-                     f"{_fmt(d['memory']['l2_writebacks'], 0)} writebacks")
+                     f"{_fmt(d['memory']['l2_writebacks'], 0)} writebacks, "
+                     f"{d['memory']['l2_ways']}-way x {d['memory']['l2_sets']} sets")
+        if d["memory"]["l2_mshr_allocs"]:
+            lines.append(f"  L2 MSHR              {_fmt(d['memory']['l2_mshr_allocs'], 0):>10} allocs, "
+                         f"{_fmt(d['memory']['l2_mshr_merges'], 0)} merges, "
+                         f"{_fmt(d['memory']['l2_mshr_full'], 0)} full-stall cycles, "
+                         f"{_fmt(d['memory']['l2_hit_under_miss'], 0)} hit-under-miss")
         lines.append(f"  External memory      {_fmt(d['memory']['dram_bytes_read'] + d['memory']['dram_bytes_write'], 0):>10} bytes, "
                      f"{_fmt(d['memory']['l2_sectors'], 0)} sectors")
     else:

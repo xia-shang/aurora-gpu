@@ -68,7 +68,7 @@ Authority for the sources of truth:
 | Pass criteria | Zero mismatches against the reference over directed + random corpora; fault codes match the ISA/ABI; no timeout; reset returns the block to its documented state. |
 | Can validate | Block function, corner cases, encode/decode, fault codes, local protocols. |
 | Cannot validate | Integration, system deadlock, real timing, area/power, software interaction. |
-| Current status | `SharedMem` atomics, MMU, ROP and the CP have standalone Verilator benches; `MMAUnit` has a standalone bench. MISSING: ALU/FPU, LSU/coalescer (random), L1I/L1D, L2, scheduler/scoreboard/RF, IOMMU, TMU, texture cache. Coverage is disabled (`VM_COVERAGE=0`). |
+| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench. MISSING: ALU/FPU, LSU/coalescer (random), L1I/L1D, scheduler/scoreboard/RF, IOMMU, TU, texture cache. Coverage is disabled (`VM_COVERAGE=0`). |
 
 ### V1 — Subsystem verification
 
@@ -82,7 +82,7 @@ Authority for the sources of truth:
 | Pass criteria | No mismatch or protocol violation over the directed + random corpus; every injected fault produces the documented code and containment; arbitration is fair and starvation-free under the stated bound. |
 | Can validate | Block interaction, arbitration, back-pressure, fault containment, subsystem-level memory ordering (with litmus). |
 | Cannot validate | CPU/firmware interaction at SoC level, boot/reset sequencing, DRAM protocol, board timing. |
-| Current status | CP unit bench passes (131 cycles, 8 launches, 1 raster/1 ROP start). MMU/ROP benches exist. MISSING: CU pipeline, L2, IOMMU, TMU subsystem tests; no constrained-random or formal. |
+| Current status | CP unit bench passes (131 cycles, 8 launches, 1 raster/1 ROP start). MMU/ROP benches exist, and the G4.2 L2 unit bench covers MSHR/merge/hit-under-miss and writeback. MISSING: CU pipeline, IOMMU, TMU subsystem tests; no constrained-random or formal. |
 
 ### V2 — SoC full-system RTL
 

@@ -55,6 +55,9 @@ CASES = [
     Case("l2_wbstore", 32),
     Case("coalesce_contig", 32),
     Case("l2_bench", 16, emulator_size=0x20000),
+    # G4.2: four lines that alias in the old direct-mapped geometry and in
+    # L1D, but fit a 4-way L2 set.
+    Case("l2_assoc", 16, emulator_size=0x2C8000),
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
@@ -62,11 +65,15 @@ L2_RE = re.compile(
     r"l2: enable=(\d+) req=(\d+) read=(\d+) rhit=(\d+) rmiss=(\d+) "
     r"write=(\d+) whit=(\d+) wmiss=(\d+) atom=(\d+) wb=(\d+) "
     r"mem_req=(\d+) mem_read=(\d+) mem_write=(\d+) "
-    r"bytes_read=(\d+) bytes_write=(\d+) flush_cycles=(\d+)")
+    r"bytes_read=(\d+) bytes_write=(\d+) flush_cycles=(\d+) "
+    r"sets=(\d+) ways=(\d+) mshr=(\d+) mshr_alloc=(\d+) "
+    r"mshr_merge=(\d+) mshr_full=(\d+) hit_under_miss=(\d+) evict=(\d+)")
 
 L2_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
            "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
-           "bytes_read", "bytes_write", "flush_cycles")
+           "bytes_read", "bytes_write", "flush_cycles", "sets", "ways",
+           "mshr", "mshr_alloc", "mshr_merge", "mshr_full",
+           "hit_under_miss", "evict")
 
 
 def assemble(src: str, out_hex: str, out_image: str) -> None:
@@ -133,8 +140,8 @@ def main() -> int:
 
     print(f"{'kernel':20s} {'blk':>3s} {'L2 req':>7s} {'read':>6s} "
           f"{'hits':>6s} {'miss':>6s} {'wb':>5s} {'mem':>6s} "
-          f"{'bytes':>8s} {'cycles on/off':>15s}")
-    print("-" * 92)
+          f"{'bytes':>8s} {'mrg':>4s} {'hum':>4s} {'cycles on/off':>15s}")
+    print("-" * 104)
 
     for case in CASES:
         src = os.path.join(ROOT, "tests/programs", case.name + ".s")
@@ -177,7 +184,22 @@ def main() -> int:
         print(f"{case.name:20s} {case.block:3d} {s['req']:7d} {s['read']:6d} "
               f"{s['rhit']:6d} {s['rmiss']:6d} {s['wb']:5d} {s['mem_req']:6d} "
               f"{s['bytes_read'] + s['bytes_write']:8d} "
+              f"{s['mshr_merge']:4d} {s['hit_under_miss']:4d} "
               f"{on['cycles']:7d}/{off['cycles']:<7d}")
+
+        # G4.2 geometry: the default build is 4-way, 1024 sets, 4 MSHRs.
+        check(f"{case.name} geometry", s["ways"] == 4 and s["sets"] == 1024
+              and s["mshr"] == 4,
+              f"{s['ways']}-way, {s['sets']} sets, {s['mshr']} MSHRs")
+        check(f"{case.name} MSHR coverage", s["mshr_alloc"] == s["rmiss"],
+              f"{s['mshr_alloc']} MSHR fills for {s['rmiss']} read misses")
+        # The integrated device stream is single-outstanding, so no request
+        # can overlap a fill here; the L2 unit TB (tests/l2) covers merges
+        # and hit-under-miss directly.
+        check(f"{case.name} single-outstanding stream",
+              s["mshr_merge"] == 0 and s["hit_under_miss"] == 0,
+              f"merge={s['mshr_merge']} hum={s['hit_under_miss']} "
+              f"(expected 0 with one request in flight)")
 
         if case.name == "atomic_sum":
             check("atomic_sum L2 atomics", s["atom"] >= 64,
@@ -201,9 +223,22 @@ def main() -> int:
                   f"{s['bytes_read']} bytes read from external memory")
             check("l2_bench L2 capacity", L2_BYTES // LINE_BYTES == 4096,
                   f"{L2_BYTES // LINE_BYTES} lines x {LINE_BYTES} B")
+        if case.name == "l2_assoc":
+            # Four aliasing lines x 32 passes = 128 data reads. The cold pass
+            # misses; every later pass must hit because all four lines fit
+            # the 4-way set. The old direct-mapped geometry would thrash.
+            check("l2_assoc hit-under-conflict", s["rhit"] >= 100,
+                  f"{s['rhit']} L2 read hits after the cold pass")
+            check("l2_assoc cold misses", s["rmiss"] <= 24,
+                  f"{s['rmiss']} L2 read misses (4 data lines + code)")
+            check("l2_assoc no evictions", s["evict"] == 0,
+                  f"{s['evict']} valid lines evicted; four ways held the set")
+            check("l2_assoc external fills", s["mem_read"] <= 32,
+                  f"{s['mem_read']} external line reads (no conflict thrash)")
 
     print(f"PASS L2 integration: {len(CASES)} kernels, on/off data "
-          f"byte-identical, counters and the hit/miss benchmark as expected")
+          f"byte-identical, counters, 4-way associativity and the hit/miss "
+          f"benchmark as expected")
     return 0
 
 

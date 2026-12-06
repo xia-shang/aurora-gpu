@@ -48,7 +48,7 @@ phase gates are §4. **No layer beyond the table in §9 is claimed.**
 4. **Module testbenches:** Verilator benches for `SharedMem` atomics, MMU, ROP
    and the CP; Chisel/Verilator benches for the G3 scheduler, scoreboard and
    shared-memory bank probe (`scripts/sbt.sh hw test`). Chisel `assert`s plus
-   benches for `ALU`, `FPU`, `L1D`, `L2` and `MemArbiter` remain target.
+   benches for `ALU`, `FPU`, `L1D` and `MemArbiter` remain target (the shared `L2` gained a standalone bench in G4.2: `tests/l2/`).
 5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
    `HostBus`, services the 512-bit ports with 4-cycle latency, runs scripted
    launches/raster/ROP, and dumps memory or a PPM. The SoC adds CPU+GPU, CP

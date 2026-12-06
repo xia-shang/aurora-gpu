@@ -79,7 +79,7 @@ names the shortcut, the production technique, and the tradeoff.
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | 16 KiB direct-mapped, 64 B lines, write-through, no write-allocate, no MSHR, 512-bit transfer | 32–64 KiB per SM, 128 B lines with 32 B sectors, set-associative, MSHRs, write-through or write-back per policy, tag/data banking, hit-under-miss | Direct-mapped, one-outstanding, 64 B-line L1 turns strided/atomics traffic into a serial queue. Sectors reduce over-fetch; MSHRs add replay/merge complexity |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
-| L2 | One shared direct-mapped 256 KiB write-back L2 in `AuroraTop` (64 B lines, one outstanding request, flush/invalidate, counters); `AuroraConfig.useL2=false` / `--l2 0` bypasses it | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface |
+| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
 ### 2.3 Memory, UMA and IOMMU
@@ -747,16 +747,18 @@ global `LDG`/`STG` when `useMmu=true`; the 64/128-bit accesses are serialised
 word transactions. The L2 integration slice is now real: `AuroraTop` merges
 the CU L1, MMU page-walk, CP, MCU, rasterizer and ROP masters into one arbiter
 and places the shared `L2` (`L2.scala`) between that stream and external
-memory. It is a 256 KiB direct-mapped 64-byte-line write-back cache with
-allocate-on-read, write-through on a store miss, a dirty-writeback flush at
-host-visible boundaries, atomics forwarding, explicit flush/invalidate for the
-out-of-band Verilator host, and cycle counters in the `0x1300` MMIO window.
-`AuroraConfig.useL2=false` builds the old bypass and `--l2 0`/`L2_CTL` toggles
-it at run time for A/B evidence. Still missing from G4: banking/sliced/
-set-associative L2 with MSHRs, ECC, sectors, a real memory controller with
-FR-FCFS/QoS, an I/O-coherent fabric, I-fetch translation, ASID/shootdown,
-IOMMU and UMA boot; `MEMBAR` remains a no-op. **Verification:** V1/V2 + formal
-+ V3 L1. **Depends on:** G1, G3.
+memory. G4.2 turned it into a 256 KiB, 64-byte-line, **4-way set-associative**
+write-back cache with exact age-LRU, **four MSHR fill entries** (merging and
+hit-under-miss), allocate-on-read, write-through on a store miss, a
+dirty-writeback flush at host-visible boundaries, atomics forwarding, explicit
+flush/invalidate for the out-of-band Verilator host, and cycle / MSHR /
+eviction counters in the `0x1300` and `0x13b0` MMIO windows.
+`AuroraConfig.useL2=false` builds the old bypass, `--l2 0`/`L2_CTL` toggles it
+at run time, and `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. Still
+missing from G4: hashed slices/banks, ECC, sectors, zero/constant compression,
+a real memory controller with FR-FCFS/QoS, an I/O-coherent fabric, I-fetch
+translation, ASID/shootdown, IOMMU and UMA boot; `MEMBAR` remains a no-op.
+**Verification:** V1/V2 + formal + V3 L1. **Depends on:** G1, G3.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -771,22 +773,30 @@ IOMMU and UMA boot; `MEMBAR` remains a no-op. **Verification:** V1/V2 + formal
 **G4.2 status (this revision).** The L2 is integrated, not bypassed: every
 device master reaches it through one arbiter (`AuroraTop`), so it is the GPU
 point of coherence for the blocks behind it. The implemented policy is
-write-back with allocate-on-read and write-through on a store miss; a dirty
-line is written back on eviction, before a dirty-line atomic and on `flush`.
-Grid, rasterizer, ROP and CP-fence boundaries hold the visible completion
-until the flush drains, so the host observes the result through the backing
-store. Atomics are forwarded as uncached RMWs and a matching dirty line is
-cleaned first; MMU page-walk reads allocate in the same L2. Evidence:
-`tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/atomic_sum/word-store
-merge/coalescer/L2 microbenchmark, L2 on/off byte-identical plus emulator
-golden), `tests/run_atomics_sim.py` (72 atomic RMWs forwarded), the coalescer
-A/B (7/7 kernels on and off), `tests/run_g3_sim.py` on and off, the MCU firmware
-test (35/35 stages, 33,940 cycles on / 7,711 bypassed), the full triangle
-VS/raster/FS/ROP demo (both the single and depth/blend buffers match the
-models with the L2 enabled), and the `l2:`/`L2_*` counters. Not done: 16+
-hashed slices, set-associativity, MSHRs, ECC, sector granularity,
-zero/constant compression and the FR-FCFS controller — the L2 is one
-monolithic single-outstanding array in this slice.
+**4-way set-associative** (`l2Ways` 1/2/4, default 4; 1024 sets at 4-way) with
+exact age-LRU, write-back with allocate-on-read and write-through on a store
+miss; a dirty victim is written back on eviction, before a dirty-line atomic
+and on `flush`. Four MSHR entries track line fills: a second miss to the same
+line merges, and a hit while a fill is outstanding is serviced without waiting
+for it. The top-level device stream still presents one request at a time (the
+masters and `MemArbiter` are single-outstanding); the L2 accepts up to six
+requests internally, which the unit testbench drives with a pipelined stream.
+Grid, rasterizer, ROP and CP-fence boundaries hold the visible completion until
+the flush drains, so the host observes the result through the backing store.
+Atomics are forwarded as uncached RMWs and a matching dirty line is cleaned
+first; MMU page-walk reads allocate in the same L2.
+
+Evidence: the extended `tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/
+atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`, L2 on/off
+byte-identical plus emulator golden, geometry and MSHR-coverage checks);
+`tests/l2/` (standalone 16 KiB 4-way L2: four-tag associativity, MSHR merge and
+full, hit-under-miss ordering, write-hit merge, flush writeback, invalidate
+and atomic RMW); `tests/run_atomics_sim.py`; the coalescer A/B; the MCU
+firmware test; the triangle VS/raster/FS/ROP demo; and the `l2:`/`L2_*`
+counters (sets/ways/evictions/MSHR alloc/merge/full/hit-under-miss). Not done:
+16+ hashed slices/banks, ECC, sector granularity, zero/constant compression and
+the FR-FCFS controller. The ECC and bank counter registers exist only as
+documented zero stubs.
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus

@@ -49,7 +49,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port: one shared direct-mapped 256 KiB, 64 B lines, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, cycle counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`) | G4.2: 16+ hashed slices, set-associative, MSHRs, ECC, sectored lines, memory controller with FR-FCFS/QoS |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model | G4.2 remainder: 16+ hashed slices/banks, ECC, sectored lines, zero/constant compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | None | None in v1; explicit fences only |
@@ -109,14 +109,30 @@ sends the strobed write to the memory port; a store miss goes straight to the
 port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
 rasterizer and ROP) are merged into one round-robin arbiter and then the
 shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
-The L2 is one shared direct-mapped 256 KiB array of 64-byte lines: a read miss
-fills (writing back a dirty victim first), a write hit merges the byte strobes
-and leaves a dirty line, and a store miss is write-through without allocation.
-Atomics bypass the array. The host-visible boundaries (grid completion,
-rasterizer done, ROP done, CP fence) release only after the L2 has flushed its
-dirty lines, so a host read of the backing store observes the architectural
-result. ECC, MSHRs, banking/slicing, MESI and a full host-coherent fabric are
-not built.
+The L2 is one shared **256 KiB, 4-way set-associative** array of 64-byte lines
+(1024 sets; `l2Ways=1/2/4` is a build-time choice). Replacement is exact
+age-based LRU; invalid ways are preferred, and a way reserved by an in-flight
+fill is never chosen as a second victim. A read miss chooses a victim (writing
+back a dirty one first), allocates an MSHR entry and issues one line fill; a
+write hit merges the request's byte strobes and leaves the line dirty; a store
+miss is write-through without allocation. An atomic is an uncached RMW: a
+matching dirty line is written back and invalidated before the RMW reaches the
+backing store. The host-visible boundaries (grid completion, rasterizer done,
+ROP done, CP fence) release only after the L2 has flushed its dirty lines, so
+a host read of the backing store observes the architectural result.
+
+The MSHR table has `AuroraConfig.l2MshrEntries` entries (default 4, max 8). A
+request that misses a line already covered by an entry attaches to it instead
+of issuing a second fill (merging), and a request that hits while a fill is
+outstanding is serviced without waiting for that fill (hit-under-miss). Up to
+`l2MshrEntries + 2` requests are accepted before their responses are returned;
+responses echo the 4-bit request `id` and may be out of order. Every integrated
+device master still holds at most one request in flight and the top-level
+arbiter presents one at a time, so the integrated stream observes
+single-outstanding behaviour; the wider window is exercised by the L2 unit
+testbench (`tests/l2/`) and is there for a future pipelined arbiter. ECC,
+slices/banks, sectors, MESI and a full host-coherent fabric are **not** built:
+the ECC/bank counter registers are documented zero stubs.
 
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths

@@ -1,0 +1,450 @@
+// Verilator unit testbench for the G4.2 shared L2.
+//
+// The bench instantiates the L2 standalone (L2Gen, 16 KiB / 4-way / 4 MSHRs)
+// and drives it with a pipelined request stream that the integrated device
+// stream cannot produce (every Aurora master is single-outstanding). It covers
+// what tests/run_l2_sim.py cannot:
+//
+//   * four aliasing lines coexisting in a 4-way set (associativity);
+//   * two misses to one line merging into a single MSHR fill;
+//   * a read hit serviced while a fill is outstanding (hit-under-miss);
+//   * a fifth miss waiting when the four MSHR entries are busy (mshr_full);
+//   * write-hit merge, dirty writeback on flush, and invalidate;
+//   * an uncached atomic RMW.
+//
+// Build and run with tests/l2/run.sh.
+
+#include "VL2.h"
+#include "verilated.h"
+
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <vector>
+
+static VL2 *dut = nullptr;
+static uint64_t cycles = 0;
+static int failures = 0;
+
+static void check(bool ok, const char *what) {
+  std::printf("%s %s\n", ok ? "ok  " : "FAIL", what);
+  if (!ok) failures++;
+}
+
+// ---------------------------------------------------------------- memory model
+static constexpr uint64_t MEM_BYTES = 1ull << 20;
+static std::map<uint64_t, std::array<uint32_t, 16>> mem;
+
+static std::array<uint32_t, 16> lineOf(uint64_t addr) {
+  auto it = mem.find(addr & ~63ull);
+  if (it == mem.end()) return std::array<uint32_t, 16>{};
+  return it->second;
+}
+static uint32_t wordOf(uint64_t addr) {
+  return lineOf(addr)[(addr & 63) / 4];
+}
+static void putWord(uint64_t addr, uint32_t v) {
+  mem[addr & ~63ull][(addr & 63) / 4] = v;
+}
+static void initLine(uint64_t addr, uint32_t seed) {
+  auto &l = mem[addr & ~63ull];
+  for (int i = 0; i < 16; i++) l[i] = seed + (uint32_t)i;
+}
+
+// ------------------------------------------------------------- request stream
+struct Req {
+  uint32_t id;
+  uint64_t addr;
+  bool write;
+  bool atomic;
+  std::array<uint32_t, 16> data;
+  uint64_t strb;
+  uint32_t op = 0;
+  uint32_t operand = 0;
+  uint32_t size = 2;
+  bool sgn = false;
+};
+
+struct Resp {
+  bool got = false;
+  std::array<uint32_t, 16> data{};
+};
+static std::deque<Req> inQ;
+static std::map<uint32_t, Resp> resp;
+static std::vector<uint32_t> respOrder;
+static std::vector<uint32_t> sentOrder;
+static uint32_t nextId = 1;
+
+// The cache id field is only 4 bits, so each test phase restarts the id
+// sequence after the previous phase has fully drained.
+static void newPhase() {
+  resp.clear();
+  respOrder.clear();
+  sentOrder.clear();
+  nextId = 1;
+}
+
+static uint32_t sendRead(uint64_t addr) {
+  Req r{};
+  r.id = nextId++;
+  r.addr = addr;
+  inQ.push_back(r);
+  return r.id;
+}
+static uint32_t sendWrite(uint64_t addr, const std::array<uint32_t, 16> &data,
+                          uint64_t strb) {
+  Req r{};
+  r.id = nextId++;
+  r.addr = addr;
+  r.write = true;
+  r.data = data;
+  r.strb = strb;
+  inQ.push_back(r);
+  return r.id;
+}
+static uint32_t sendAtomic(uint64_t addr, uint32_t op, uint32_t operand) {
+  Req r{};
+  r.id = nextId++;
+  r.addr = addr;
+  r.atomic = true;
+  r.op = op;
+  r.operand = operand;
+  inQ.push_back(r);
+  return r.id;
+}
+
+// ------------------------------------------------------------- memory pipeline
+static constexpr int MEM_LATENCY = 4;
+static int memLatency = MEM_LATENCY;
+static bool memOutstanding = false;
+static bool memRespValid = false;
+static int memTimer = 0;
+static std::array<uint32_t, 16> memRespWords{};
+
+static void onMemRequest() {
+  const uint64_t addr = dut->io_mem_req_bits_addr;
+  const bool write = dut->io_mem_req_bits_write;
+  const bool atomic = dut->io_mem_req_bits_atomic;
+  const uint64_t strb = dut->io_mem_req_bits_strb;
+  memRespWords = std::array<uint32_t, 16>{};
+  if (atomic) {
+    const uint32_t oldv = wordOf(addr);
+    const uint32_t operand = dut->io_mem_req_bits_atomicData;
+    uint32_t newv = oldv;
+    switch (dut->io_mem_req_bits_atomicOp) {
+      case 0: newv = oldv + operand; break;   // ADD
+      case 3: newv = oldv & operand; break;   // AND
+      case 4: newv = oldv | operand; break;   // OR
+      case 5: newv = oldv ^ operand; break;   // XOR
+      case 6: newv = operand; break;          // EXCH
+      default: break;
+    }
+    putWord(addr, newv);
+    memRespWords[0] = oldv;
+  } else if (write) {
+    if (std::getenv("L2_TB_DEBUG")) {
+      std::printf("[mem-write] addr=0x%llx strb=0x%llx d0=0x%08x d1=0x%08x\n",
+                  (unsigned long long)addr, (unsigned long long)strb,
+                  dut->io_mem_req_bits_data[0],
+                  dut->io_mem_req_bits_data[1]);
+    }
+    for (int i = 0; i < 64; i++) {
+      if (!((strb >> i) & 1ull)) continue;
+      const uint64_t a = addr + i;
+      uint32_t &w = mem[a & ~63ull][(a & 63) / 4];
+      const uint32_t lane = (a & 63) / 4;
+      const uint32_t src = dut->io_mem_req_bits_data[lane];
+      const uint32_t sh = 8 * (a & 3);
+      w = (w & ~(0xffu << sh)) | (((src >> sh) & 0xffu) << sh);
+    }
+  } else {
+    memRespWords = lineOf(addr);
+  }
+  memOutstanding = true;
+  memTimer = memLatency;
+  memRespValid = false;
+}
+
+// --------------------------------------------------------------------- driving
+static bool flushPulse = false;
+static bool invPulse = false;
+
+static void driveInputs() {
+  dut->io_perfClear = 0;
+  dut->io_flushStart = flushPulse ? 1 : 0;
+  dut->io_invalidate = invPulse ? 1 : 0;
+
+  dut->io_in_req_valid = inQ.empty() ? 0 : 1;
+  if (!inQ.empty()) {
+    const Req &r = inQ.front();
+    dut->io_in_req_bits_write = r.write ? 1 : 0;
+    dut->io_in_req_bits_addr = r.addr;
+    for (int i = 0; i < 16; i++) dut->io_in_req_bits_data[i] = r.data[i];
+    dut->io_in_req_bits_strb = r.strb;
+    dut->io_in_req_bits_id = r.id;
+    dut->io_in_req_bits_atomic = r.atomic ? 1 : 0;
+    dut->io_in_req_bits_atomicOp = r.op;
+    dut->io_in_req_bits_atomicSize = r.size;
+    dut->io_in_req_bits_atomicData = r.operand;
+    dut->io_in_req_bits_atomicCmp = 0;
+    dut->io_in_req_bits_atomicSigned = r.sgn ? 1 : 0;
+  }
+  dut->io_in_resp_ready = 1;
+
+  dut->io_mem_req_ready = memOutstanding ? 0 : 1;
+  dut->io_mem_resp_valid = memRespValid ? 1 : 0;
+  for (int i = 0; i < 16; i++)
+    dut->io_mem_resp_bits_data[i] = memRespWords[i];
+  dut->io_mem_resp_bits_id = 0;
+}
+
+static void step() {
+  dut->clock = 0;
+  dut->eval();
+  driveInputs();
+  dut->eval();
+
+  const bool inFire = dut->io_in_req_valid && dut->io_in_req_ready;
+  const bool inRespFire = dut->io_in_resp_valid && dut->io_in_resp_ready;
+  const bool memFire = dut->io_mem_req_valid && dut->io_mem_req_ready;
+  const bool memRespFire = dut->io_mem_resp_valid && dut->io_mem_resp_ready;
+
+  if (inFire) {
+    const Req r = inQ.front();
+    inQ.pop_front();
+    sentOrder.push_back(r.id);
+  }
+  if (inRespFire) {
+    Resp r;
+    r.got = true;
+    for (int i = 0; i < 16; i++) r.data[i] = dut->io_in_resp_bits_data[i];
+    resp[dut->io_in_resp_bits_id] = r;
+    respOrder.push_back(dut->io_in_resp_bits_id);
+  }
+  if (memFire) onMemRequest();
+  if (memRespFire) {
+    memOutstanding = false;
+    memRespValid = false;
+  }
+
+  dut->clock = 1;
+  dut->eval();
+  cycles++;
+
+  if (memOutstanding && !memRespValid) {
+    if (memTimer > 0) memTimer--;
+    if (memTimer == 0) memRespValid = true;
+  }
+  flushPulse = false;
+  invPulse = false;
+}
+
+static void resetDut() {
+  for (int i = 0; i < 6; i++) {
+    dut->clock = 0;
+    dut->eval();
+    dut->reset = 1;
+    driveInputs();
+    dut->eval();
+    dut->clock = 1;
+    dut->eval();
+    cycles++;
+  }
+  dut->reset = 0;
+  dut->eval();
+  for (int i = 0; i < 4; i++) step();
+}
+
+static bool waitFor(const std::vector<uint32_t> &ids, int maxCycles = 20000) {
+  const uint64_t start = cycles;
+  while (cycles - start < (uint64_t)maxCycles) {
+    bool all = inQ.empty();
+    for (uint32_t id : ids)
+      if (!resp.count(id)) all = false;
+    if (all) return true;
+    step();
+  }
+  return false;
+}
+
+static int orderIndex(uint32_t id) {
+  for (size_t i = 0; i < respOrder.size(); i++)
+    if (respOrder[i] == id) return (int)i;
+  return -1;
+}
+
+static void doFlush() {
+  flushPulse = true;
+  step();
+  flushPulse = false;
+  for (int i = 0; i < 200000; i++) {
+    if (dut->io_flushDone) return;
+    step();
+  }
+  check(false, "flush completed");
+}
+
+static void idle(int n = 6) {
+  for (int i = 0; i < n; i++) step();
+}
+
+// ----------------------------------------------------------------------- main
+int main(int argc, char **argv) {
+  Verilated::commandArgs(argc, argv);
+  dut = new VL2;
+  resetDut();
+
+  std::printf("l2: sets=%u ways=%u mshr=%u line_bytes=%u\n",
+              dut->io_stats_sets, dut->io_stats_ways,
+              dut->io_stats_mshrEntries, 64u);
+  check(dut->io_stats_sets == 64 && dut->io_stats_ways == 4 &&
+        dut->io_stats_mshrEntries == 4,
+        "geometry: 64 sets x 4 ways, 4 MSHR entries");
+  check(dut->io_stats_eccCorrected == 0 && dut->io_stats_eccUncorrected == 0 &&
+        dut->io_stats_banks == 0,
+        "ECC/bank stat outputs are documented zero stubs");
+
+  // ---- associativity: four lines, all in set 0 ---------------------------
+  newPhase();
+  std::vector<uint32_t> ids;
+  for (int i = 0; i < 4; i++) {
+    const uint64_t a = 0x1000 + 0x1000ull * i;  // set 0, four tags
+    initLine(a, 0x1000 + 0x100u * i);
+    ids.push_back(sendRead(a + 12));            // lane read of word 3
+  }
+  check(waitFor(ids), "four same-set cold misses complete");
+  bool dataOk = true;
+  for (int i = 0; i < 4; i++) {
+    const Resp &r = resp[ids[i]];
+    const uint32_t want = (0x1000 + 0x100u * i) + 3;
+    if (!r.got || r.data[3] != want || r.data[0] != 0x1000 + 0x100u * i)
+      dataOk = false;
+  }
+  check(dataOk, "associativity: four tags coexist in one 4-way set");
+  const uint32_t fillsAfterCold = dut->io_stats_memReads;
+  check(fillsAfterCold == 4, "one external fill per cold miss");
+
+  const uint32_t hits0 = dut->io_stats_readHits;
+  newPhase();
+  ids.clear();
+  for (int i = 0; i < 4; i++) ids.push_back(sendRead(0x1000 + 0x1000ull * i));
+  check(waitFor(ids), "warm pass completes");
+  check(dut->io_stats_memReads == fillsAfterCold,
+        "warm pass makes no external reads");
+  check(dut->io_stats_readHits >= hits0 + 4, "warm pass returns four hits");
+  check(dut->io_stats_evictions == 0, "warm pass evicts nothing");
+
+  // ---- MSHR merge: two misses to one line --------------------------------
+  newPhase();
+  const uint64_t X = 0x140;  // set 5
+  initLine(X, 0x2000);
+  const uint32_t fillsBefore = dut->io_stats_memReads;
+  const uint32_t merges0 = dut->io_stats_mshrMerges;
+  const uint32_t ma = sendRead(X);
+  const uint32_t mb = sendRead(X);
+  check(waitFor({ma, mb}), "two merged misses complete");
+  check(dut->io_stats_mshrMerges >= merges0 + 1,
+        "second miss merged into the in-flight MSHR");
+  check(dut->io_stats_memReads == fillsBefore + 1,
+        "merged misses issue exactly one external fill");
+  check(resp[ma].data[3] == resp[mb].data[3] && resp[ma].got && resp[mb].got,
+        "merged misses return the same line");
+
+  // ---- hit under miss ----------------------------------------------------
+  newPhase();
+  const uint64_t Z = 0x240;  // set 9
+  initLine(Z, 0x3000);
+  const uint32_t hum0 = dut->io_stats_hitUnderMiss;
+  memLatency = 40;
+  const uint32_t z = sendRead(Z);
+  idle(4);
+  const uint32_t h = sendRead(0x1000);  // already cached
+  check(waitFor({z, h}, 40000), "hit-under-miss requests complete");
+  check(dut->io_stats_hitUnderMiss > hum0,
+        "a hit was serviced while a fill was outstanding");
+  check(orderIndex(h) >= 0 && orderIndex(z) >= 0 && orderIndex(h) < orderIndex(z),
+        "hit response overtakes the pending miss");
+  memLatency = MEM_LATENCY;
+
+  // ---- MSHR full ---------------------------------------------------------
+  newPhase();
+  const uint32_t full0 = dut->io_stats_mshrFull;
+  memLatency = 20;
+  ids.clear();
+  for (int i = 0; i < 5; i++) {
+    const uint64_t a = 0x300 + 0x1000ull * i;  // set 12, five tags
+    initLine(a, 0x4000 + 0x100u * i);
+    ids.push_back(sendRead(a));
+  }
+  check(waitFor(ids, 60000), "five same-set misses complete");
+  check(dut->io_stats_mshrFull > full0,
+        "fifth miss waited for a free MSHR entry");
+  memLatency = MEM_LATENCY;
+
+  // ---- write hit, read-back, flush, invalidate ---------------------------
+  newPhase();
+  std::array<uint32_t, 16> wdata{};
+  for (int i = 0; i < 16; i++) wdata[i] = 0xdead0000u + (uint32_t)i;
+  const uint32_t wid = sendWrite(0x1000, wdata, ~0ull);
+  check(waitFor({wid}), "full-line write completes");
+  check(dut->io_stats_writeHits >= 1, "write hit merged into the cached line");
+  const uint32_t rid = sendRead(0x1000);
+  check(waitFor({rid}), "dirty read-back completes");
+  check(resp[rid].data == wdata, "dirty line returns the merged data");
+
+  const uint32_t wb0 = dut->io_stats_writebacks;
+  doFlush();
+  check(dut->io_stats_writebacks > wb0, "flush writes a dirty line back");
+  if (std::getenv("L2_TB_DEBUG")) {
+    const auto l = lineOf(0x1000);
+    std::printf("[flush] line0=0x%08x want=0x%08x line1=0x%08x want1=0x%08x\n",
+                l[0], wdata[0], l[1], wdata[1]);
+  }
+  check(lineOf(0x1000) == wdata, "flush leaves the merged line in memory");
+
+  const uint32_t mrBefore = dut->io_stats_memReads;
+  invPulse = true;
+  step();
+  invPulse = false;
+  idle(8);
+  newPhase();
+  const uint32_t rid2 = sendRead(0x1000);
+  check(waitFor({rid2}), "read after invalidate completes");
+  check(dut->io_stats_memReads > mrBefore,
+        "invalidate dropped the line; read misses again");
+
+  // ---- uncached atomic ---------------------------------------------------
+  newPhase();
+  const uint64_t A = 0x540;  // set 21
+  initLine(A, 0x7000);
+  const uint32_t oldv = wordOf(A);
+  const uint32_t aid = sendAtomic(A, 0 /*ADD*/, 7);
+  check(waitFor({aid}), "atomic RMW completes");
+  check(resp[aid].got && resp[aid].data[0] == oldv,
+        "atomic returns the old word");
+  check(wordOf(A) == oldv + 7, "atomic updates the backing store");
+
+  std::printf(
+      "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
+      "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u\n",
+      (unsigned long long)cycles, dut->io_stats_reads,
+      dut->io_stats_readHits, dut->io_stats_readMisses,
+      dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
+      dut->io_stats_mshrMerges, dut->io_stats_mshrFull,
+      dut->io_stats_hitUnderMiss, dut->io_stats_evictions,
+      dut->io_stats_atomics);
+
+  if (failures) {
+    std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);
+    delete dut;
+    return 1;
+  }
+  std::printf("PASS l2 unit testbench: associativity, MSHR merge/full, "
+              "hit-under-miss, writeback/flush/invalidate and atomics\n");
+  delete dut;
+  return 0;
+}
