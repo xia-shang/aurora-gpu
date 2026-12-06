@@ -18,6 +18,8 @@
 #include <vector>
 
 static constexpr uint32_t STATUS_WORD_ADDR = 0x00003000u;
+// Firmware-published G7 multi-ring evidence block (sw/soc/main.c).
+static constexpr uint32_t RING_EVIDENCE = 0x00003100u;
 static constexpr uint32_t GPU_A = 0x00010000u;
 static constexpr uint32_t GPU_C = 0x00011000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
@@ -287,6 +289,41 @@ int main(int argc, char **argv) {
 
   uint32_t status = uint32_t(dbg_read_value(STATUS_WORD_ADDR) & 0xffffffffu);
   std::fprintf(stderr, "soc_tb: status word = 0x%08x\n", status);
+
+  if (ring_multi) {
+    // The debug port reaches SRAM only, so the firmware publishes the
+    // per-context heads/fences/faults it observed there. The testbench
+    // re-checks them instead of assuming the vecadd output buffers, and
+    // requires the firmware's own success marker.
+    uint32_t ev[16] = {0};
+    for (uint32_t i = 0; i < 16; i += 2) {
+      uint64_t pair = dbg_read_value(RING_EVIDENCE + i * 4);
+      ev[i] = uint32_t(pair & 0xffffffffu);
+      ev[i + 1] = uint32_t(pair >> 32);
+    }
+    bool ok = got_exit && exit_code == 0x600D0000u &&
+              ((status >> 16) == 0x600Du) &&
+              uart.find("CP RING MULTI OK") != std::string::npos &&
+              ev[0] == 0x47370001u && ev[14] == 0xc0deu &&
+              // fault-isolation snapshot: ctx0 drained, ctx1 stopped at 0x40
+              ev[1] == 0x60u && ev[2] == 0x33u && ev[3] == 0u &&
+              ev[4] == 0x40u && ev[5] == 0x22u && ev[6] == 0x40u &&
+              (ev[7] & 0x2u) != 0u &&
+              // final state: both contexts recovered independently
+              ev[8] == 0x80u && ev[9] == 0x55u && ev[10] == 0u &&
+              ev[11] == 0x20u && ev[12] == 0x44u && ev[13] == 0u;
+    std::printf("soc_tb: %s (mode=ring-multi exit=0x%08x status=0x%08x "
+                "iso ctx0 h=0x%x f=0x%x fault=0x%x ctx1 h=0x%x f=0x%x "
+                "fault=0x%x | final ctx0 h=0x%x f=0x%x fault=0x%x "
+                "ctx1 h=0x%x f=0x%x fault=0x%x cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status,
+                ev[1], ev[2], ev[3], ev[4], ev[5], ev[6],
+                ev[8], ev[9], ev[10], ev[11], ev[12], ev[13],
+                (unsigned long long)cycles);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
 
   if (triangle) {
     uint32_t count = uint32_t(dbg_read_value(TRI_COUNT) & 0xffffffffu);

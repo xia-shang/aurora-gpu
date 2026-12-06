@@ -150,6 +150,10 @@ typedef volatile u32 vu32;
 #define GPU_KERNEL_CODE 0x00040000u
 #define GPU_FAULT_CODE 0x00041000u
 #define STATUS_WORD_ADDR 0x00003000u
+/* G7 multi-ring result block read by the Verilator testbench through the debug
+ * port. The debug port reaches SRAM directly, so the firmware publishes the
+ * heads/fences/faults it observed instead of the TB peeking at GPU CSRs. */
+#define RING_EVIDENCE_ADDR 0x00003100u
 
 #define UART_TX (*(vu32 *)0xF0000000u)
 #define SIM_EXIT (*(vu32 *)0xF0000004u)
@@ -326,13 +330,48 @@ static void cp_ctx_wait_fence(u32 id, u32 seq, u32 tail, u32 limit) {
 #define CP1_TS 0x00032140u
 #define CP0_FENCE 0x11u
 #define CP1_FENCE 0x22u
+#define CP1_RING2 0x00032400u
+
+/* L2 control/status (docs/03-memory-model.md, docs/perf.md 3.3). */
+#define R_L2_CTL 0x1300u
+#define R_L2_STATUS 0x1304u
+
+/* The RV32I host publishes ring memory through the SoC SRAM, while the CP
+ * reads it through the GPU L2. A ring line the CP already fetched therefore
+ * hides a later host rewrite until the L2 is flushed and invalidated. The
+ * fence release already wrote dirty lines back, so this is a clean
+ * invalidation; the invalidate has no completion bit, so the bounded read
+ * loop below gives it time to retire on an otherwise idle L2. */
+static void l2_publish_ring(void) {
+    u32 i;
+
+    GPU_REG(R_L2_CTL) = 0x3u; /* enable + flush */
+    for (i = 0; i < 4000000u; ++i) {
+        u32 st = GPU_REG(R_L2_STATUS);
+        if ((st & 0x1u) != 0u && (st & 0x2u) == 0u && (st & 0x4u) != 0u) {
+            break;
+        }
+    }
+    if (i >= 4000000u) {
+        fail(0x61u, GPU_REG(R_L2_STATUS));
+    }
+    GPU_REG(R_L2_CTL) = 0x5u; /* enable + invalidate */
+    for (i = 0; i < 64u; ++i) {
+        (void)GPU_REG(R_CP_CTX_STATUS);
+    }
+}
 
 /* G7 multi-ring SoC test: two hardware contexts with independent rings,
  * doorbells, heads and fences, then a fault in context 1 while context 0
- * keeps draining, followed by clear-fault recovery and an isolated reset. */
+ * keeps draining, followed by clear-fault recovery and an isolated reset.
+ *
+ * Appended commands are always published into a 64-byte line the CP has not
+ * fetched yet: a ring fetch is line-granular and the L2 can otherwise serve
+ * the stale copy. The one rewrite of an already-fetched line (repairing
+ * context 1 at its faulting head) explicitly flushes and invalidates the L2
+ * first, which is the SoC ring-coherency rule documented in docs/cp-abi.md. */
 static void run_ring_multi(void) {
     u32 i;
-    u32 fence;
     u32 count = GPU_REG(R_CP_CTX_COUNT);
 
     if (count != 4u) {
@@ -340,39 +379,42 @@ static void run_ring_multi(void) {
     }
     uart_puts("ring-multi: 4 contexts, configuring 0 and 1\n");
 
-    /* Context 0: NOP, TIMESTAMP, FENCE 0x11. */
+    /* Context 0: NOP, TIMESTAMP, FENCE 0x11, and a trailing NOP so the first
+     * two rings end on a 64-byte line boundary (head 0x40). */
     cp_ctx_config(0u, CP0_RING, CP0_FENCE);
     cp_cmd(CP0_RING, 0x00u, 0u, 0u, 0u, 0u, 0u);
     cp_cmd(CP0_RING, 0x10u, 7u, 0u, 0u, CP0_TS, 0u);
     cp_cmd(CP0_RING, 0x20u, 5u, 0u, 0u, CP0_FENCE, 0u);
+    cp_cmd(CP0_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
     *(vu32 *)CP0_TS = 0u;
     *((vu32 *)CP0_TS + 1) = 0u;
 
-    /* Context 1: NOP, TIMESTAMP, FENCE 0x22. */
+    /* Context 1: NOP, TIMESTAMP, FENCE 0x22, trailing NOP. */
     cp_ctx_config(1u, CP1_RING, CP1_FENCE);
     cp_cmd(CP1_RING, 0x00u, 0u, 0u, 0u, 0u, 0u);
     cp_cmd(CP1_RING, 0x10u, 7u, 0u, 0u, CP1_TS, 0u);
     cp_cmd(CP1_RING, 0x20u, 5u, 0u, 0u, CP1_FENCE, 0u);
+    cp_cmd(CP1_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
     *(vu32 *)CP1_TS = 0u;
     *((vu32 *)CP1_TS + 1) = 0u;
 
     /* Ring both doorbells, then enable both contexts so the scheduler really
      * interleaves two runnable rings at command boundaries. */
-    cp_ctx_doorbell(0u, 0x30u);
-    cp_ctx_doorbell(1u, 0x30u);
+    cp_ctx_doorbell(0u, 0x40u);
+    cp_ctx_doorbell(1u, 0x40u);
     cp_ctx_enable(0u, 1u);
     cp_ctx_enable(1u, 1u);
     uart_puts("ring-multi: both doorbells rung\n");
 
-    cp_ctx_wait_fence(0u, CP0_FENCE, 0x30u, 4000000u);
-    cp_ctx_wait_fence(1u, CP1_FENCE, 0x30u, 4000000u);
+    cp_ctx_wait_fence(0u, CP0_FENCE, 0x40u, 4000000u);
+    cp_ctx_wait_fence(1u, CP1_FENCE, 0x40u, 4000000u);
 
     cp_ctx_select(0u);
-    if (GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x40u) {
         fail(0x56u, GPU_REG(R_CP_CTX_HEAD));
     }
     cp_ctx_select(1u);
-    if (GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x40u) {
         fail(0x57u, GPU_REG(R_CP_CTX_HEAD));
     }
     if ((*(vu32 *)CP0_TS == 0u && *((vu32 *)CP0_TS + 1) == 0u) ||
@@ -381,20 +423,25 @@ static void run_ring_multi(void) {
     }
     uart_puts("ring-multi: two rings drained independently\n");
 
-    /* Fault isolation: context 1 hits an unknown opcode at 0x30; context 0
-     * still retires its next NOP+FENCE pair. */
-    cp_cmd(CP1_RING, 0x30u, 0xEEu, 0u, 0u, 0u, 0u);
-    cp_cmd(CP0_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
-    cp_cmd(CP0_RING, 0x40u, 5u, 0u, 0u, 0x33u, 0u);
-    cp_ctx_doorbell(0u, 0x50u);
-    cp_ctx_doorbell(1u, 0x40u);
+    /* Fault isolation: context 1 hits an unknown opcode on the fresh 0x40 line
+     * (0x40..0x7f, never fetched before); context 0 still retires its next
+     * NOP+FENCE pair written on the same line. The 0x60/0x70 commands are
+     * pre-published in that line but only rung after the fault phase, so they
+     * test the line staying visible across the context's fault recovery. */
+    cp_cmd(CP1_RING, 0x40u, 0xEEu, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x40u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x50u, 5u, 0u, 0u, 0x33u, 0u);
+    cp_cmd(CP0_RING, 0x60u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x70u, 5u, 0u, 0u, 0x55u, 0u);
+    cp_ctx_doorbell(0u, 0x60u);
+    cp_ctx_doorbell(1u, 0x50u);
 
     for (i = 0; i < 4000000u; ++i) {
         cp_ctx_select(0u);
         if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
             fail(0x59u, GPU_REG(R_CP_CTX_FAULT));
         }
-        if (GPU_REG(R_CP_CTX_HEAD) == 0x50u &&
+        if (GPU_REG(R_CP_CTX_HEAD) == 0x60u &&
             GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= 0x33u) {
             break;
         }
@@ -426,23 +473,41 @@ static void run_ring_multi(void) {
     cp_ctx_select(1u);
     if (GPU_REG(R_CP_CTX_FAULT) == 0u ||
         GPU_REG(R_CP_CTX_FAULT) != 0x40u ||
-        GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+        GPU_REG(R_CP_CTX_HEAD) != 0x40u) {
         fail(0x5cu, GPU_REG(R_CP_CTX_FAULT));
     }
     cp_ctx_select(0u);
-    if (GPU_REG(R_CP_CTX_HEAD) != 0x50u ||
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x60u ||
         GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0x33u) {
         fail(0x5du, GPU_REG(R_CP_CTX_HEAD));
     }
     uart_puts("ring-multi: context fault isolated, context 0 drained\n");
 
-    /* Repair context 1 at the faulting entry and resume from the same head. */
-    cp_cmd(CP1_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
+    /* Publish the isolation snapshot for the external testbench. */
+    {
+        vu32 *ev = (vu32 *)RING_EVIDENCE_ADDR;
+        cp_ctx_select(0u);
+        ev[0] = 0x47370001u; /* magic/version */
+        ev[1] = GPU_REG(R_CP_CTX_HEAD);
+        ev[2] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[3] = GPU_REG(R_CP_CTX_FAULT);
+        cp_ctx_select(1u);
+        ev[4] = GPU_REG(R_CP_CTX_HEAD);
+        ev[5] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[6] = GPU_REG(R_CP_CTX_FAULT);
+        ev[7] = GPU_REG(R_CP_CTX_STATUS);
+    }
+
+    /* Repair context 1 at the faulting entry. This rewrites a line the CP
+     * already fetched, so flush+invalidate the L2 before clear-fault makes
+     * the repaired NOP visible; the context then resumes at the saved head. */
+    cp_cmd(CP1_RING, 0x40u, 0u, 0u, 0u, 0u, 0u);
+    l2_publish_ring();
     cp_ctx_select(1u);
     GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
     for (i = 0; i < 4000000u; ++i) {
         cp_ctx_select(1u);
-        if (GPU_REG(R_CP_CTX_HEAD) == 0x40u) {
+        if (GPU_REG(R_CP_CTX_HEAD) == 0x50u) {
             break;
         }
     }
@@ -451,7 +516,8 @@ static void run_ring_multi(void) {
     }
     uart_puts("ring-multi: context 1 recovered at the saved head\n");
 
-    /* reset(ctx1) clears only context 1 runtime state. */
+    /* reset(ctx1) clears only context 1 runtime state; context 0's head,
+     * fence and fault state must survive. */
     cp_ctx_enable(1u, 0u);
     cp_ctx_select(1u);
     GPU_REG(R_CP_CTX_RESET) = 1u;
@@ -460,11 +526,47 @@ static void run_ring_multi(void) {
         fail(0x5fu, GPU_REG(R_CP_CTX_HEAD));
     }
     cp_ctx_select(0u);
-    if (GPU_REG(R_CP_CTX_HEAD) != 0x50u || GPU_REG(R_CP_CTX_FAULT) != 0u) {
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x60u || GPU_REG(R_CP_CTX_FAULT) != 0u) {
         fail(0x60u, GPU_REG(R_CP_CTX_HEAD));
     }
-    fence = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
-    (void)fence;
+
+    /* Post-reset recovery: context 0 advances through the rest of its cached
+     * line (NOP+FENCE 0x55) while context 1 restarts from a brand-new,
+     * never-fetched ring base. Both drain with independent heads/fences. */
+    cp_ctx_doorbell(0u, 0x80u);
+    cp_ctx_config(1u, CP1_RING2, 0x44u);
+    cp_cmd(CP1_RING2, 0x00u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP1_RING2, 0x10u, 5u, 0u, 0u, 0x44u, 0u);
+    cp_ctx_doorbell(1u, 0x20u);
+    cp_ctx_enable(1u, 1u);
+    cp_ctx_wait_fence(0u, 0x55u, 0x80u, 4000000u);
+    cp_ctx_wait_fence(1u, 0x44u, 0x20u, 4000000u);
+    cp_ctx_select(0u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x80u ||
+        GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0x55u) {
+        fail(0x62u, GPU_REG(R_CP_CTX_HEAD));
+    }
+    cp_ctx_select(1u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x20u ||
+        GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0x44u ||
+        GPU_REG(R_CP_CTX_FAULT) != 0u) {
+        fail(0x63u, GPU_REG(R_CP_CTX_HEAD));
+    }
+    uart_puts("ring-multi: reset isolated, both contexts recovered\n");
+
+    /* Publish the final per-context state and a completion marker. */
+    {
+        vu32 *ev = (vu32 *)RING_EVIDENCE_ADDR;
+        cp_ctx_select(0u);
+        ev[8] = GPU_REG(R_CP_CTX_HEAD);
+        ev[9] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[10] = GPU_REG(R_CP_CTX_FAULT);
+        cp_ctx_select(1u);
+        ev[11] = GPU_REG(R_CP_CTX_HEAD);
+        ev[12] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[13] = GPU_REG(R_CP_CTX_FAULT);
+        ev[14] = 0xc0deu;
+    }
     uart_puts("CP RING MULTI OK\n");
 }
 #endif /* SOC_CP_RING_MULTI */
