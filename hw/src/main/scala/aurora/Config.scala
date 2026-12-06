@@ -30,6 +30,15 @@ case class AuroraConfig(
       * the host can also toggle it at run time through `L2_CTL` for
       * differential runs (see docs/perf.md §3.3). */
     useL2: Boolean = true,
+    /** G4.2: ways per L2 set. 4 (the default) is the first set-associative
+      * target; 1 reproduces the old direct-mapped geometry for an A/B build
+      * (`AURORA_L2_WAYS=1 scripts/build_sim.sh`). 2 is the middle point.
+      * The line stays 64 B and the capacity stays `l2Bytes`. */
+    l2Ways: Int = 4,
+    /** G4.2: MSHR (miss-status holding register) fill entries. Missing
+      * requests to a line already being filled merge into the existing entry;
+      * requests that hit while a fill is outstanding are hit-under-miss. */
+    l2MshrEntries: Int = 4,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -65,6 +74,10 @@ case class AuroraConfig(
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
   require(cpContexts > 0 && (cpContexts & (cpContexts - 1)) == 0,
     "cpContexts must be a power of two")
+  require(l2Ways == 1 || l2Ways == 2 || l2Ways == 4, "l2Ways must be 1, 2 or 4")
+  require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
+  require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
+    "l2MshrEntries must be between 1 and 8")
   def lanesPerCycle: Int = sublanes
 }
 

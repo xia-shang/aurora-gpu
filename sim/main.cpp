@@ -154,6 +154,18 @@ static constexpr uint16_t REG_L2_MEM_WRITE_BYTES = 0x133c;
 static constexpr uint16_t REG_L2_FLUSH_CYCLES = 0x1340;
 static constexpr uint16_t REG_L2_LINES = 0x1344;
 static constexpr uint16_t REG_L2_LINE_BYTES = 0x1348;
+static constexpr uint16_t REG_L2_SETS = 0x134c;
+// G4.2 associativity/MSHR extension window (docs/perf.md §3.3).
+static constexpr uint16_t REG_L2_WAYS = 0x13b0;
+static constexpr uint16_t REG_L2_MSHR_ENTRIES = 0x13b4;
+static constexpr uint16_t REG_L2_MSHR_ALLOCS = 0x13b8;
+static constexpr uint16_t REG_L2_MSHR_MERGES = 0x13bc;
+static constexpr uint16_t REG_L2_MSHR_FULL = 0x13c0;
+static constexpr uint16_t REG_L2_HIT_UNDER_MISS = 0x13c4;
+static constexpr uint16_t REG_L2_EVICTIONS = 0x13c8;
+static constexpr uint16_t REG_L2_ECC_CORRECTED = 0x13cc;
+static constexpr uint16_t REG_L2_ECC_UNCORRECTED = 0x13d0;
+static constexpr uint16_t REG_L2_BANKS = 0x13d4;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -1163,6 +1175,14 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_l2_flush_cycles = host_read(REG_L2_FLUSH_CYCLES);
   const uint32_t g_l2_lines = host_read(REG_L2_LINES);
   const uint32_t g_l2_line_bytes = host_read(REG_L2_LINE_BYTES);
+  const uint32_t g_l2_sets = host_read(REG_L2_SETS);
+  const uint32_t g_l2_ways = host_read(REG_L2_WAYS);
+  const uint32_t g_l2_mshr = host_read(REG_L2_MSHR_ENTRIES);
+  const uint32_t g_l2_mshr_allocs = host_read(REG_L2_MSHR_ALLOCS);
+  const uint32_t g_l2_mshr_merges = host_read(REG_L2_MSHR_MERGES);
+  const uint32_t g_l2_mshr_full = host_read(REG_L2_MSHR_FULL);
+  const uint32_t g_l2_hum = host_read(REG_L2_HIT_UNDER_MISS);
+  const uint32_t g_l2_evictions = host_read(REG_L2_EVICTIONS);
   const uint32_t g_sb_pending = host_read(REG_PERF_SB_PENDING_CYCLES);
   const uint32_t g_sched_eligible = host_read(REG_PERF_SCHED_ELIGIBLE);
   const uint32_t g_smem_bank_conflicts = host_read(REG_PERF_SMEM_BANK_CONFLICTS);
@@ -1360,6 +1380,14 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"enabled\": " << (l2_enabled ? "true" : "false") << ",\n";
   o << "    \"lines\": " << g_l2_lines << ",\n";
   o << "    \"line_bytes\": " << g_l2_line_bytes << ",\n";
+  o << "    \"sets\": " << g_l2_sets << ",\n";
+  o << "    \"ways\": " << g_l2_ways << ",\n";
+  o << "    \"mshr_entries\": " << g_l2_mshr << ",\n";
+  o << "    \"mshr_allocs\": " << g_l2_mshr_allocs << ",\n";
+  o << "    \"mshr_merges\": " << g_l2_mshr_merges << ",\n";
+  o << "    \"mshr_full\": " << g_l2_mshr_full << ",\n";
+  o << "    \"hit_under_miss\": " << g_l2_hum << ",\n";
+  o << "    \"evictions\": " << g_l2_evictions << ",\n";
   o << "    \"requests\": " << g_l2_reqs << ",\n";
   o << "    \"reads\": " << g_l2_reads << ",\n";
   o << "    \"read_hits\": " << g_l2_read_hits << ",\n";
@@ -1628,12 +1656,23 @@ int main(int argc, char **argv) {
     const uint32_t br = host_read(REG_L2_MEM_READ_BYTES);
     const uint32_t bw = host_read(REG_L2_MEM_WRITE_BYTES);
     const uint32_t fcy = host_read(REG_L2_FLUSH_CYCLES);
+    const uint32_t setc = host_read(REG_L2_SETS);
+    const uint32_t wayc = host_read(REG_L2_WAYS);
+    const uint32_t mshr = host_read(REG_L2_MSHR_ENTRIES);
+    const uint32_t mall = host_read(REG_L2_MSHR_ALLOCS);
+    const uint32_t mmer = host_read(REG_L2_MSHR_MERGES);
+    const uint32_t mful = host_read(REG_L2_MSHR_FULL);
+    const uint32_t hum = host_read(REG_L2_HIT_UNDER_MISS);
+    const uint32_t evic = host_read(REG_L2_EVICTIONS);
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
-                    "bytes_write=%u flush_cycles=%u\n",
+                    "bytes_write=%u flush_cycles=%u "
+                    "sets=%u ways=%u mshr=%u mshr_alloc=%u mshr_merge=%u "
+                    "mshr_full=%u hit_under_miss=%u evict=%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
-            mreq, mread, mwrite, br, bw, fcy);
+            mreq, mread, mwrite, br, bw, fcy,
+            setc, wayc, mshr, mall, mmer, mful, hum, evic);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;

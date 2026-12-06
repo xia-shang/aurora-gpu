@@ -1032,6 +1032,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // outside the dense HostRegs MuxLookup, like the performance window.
   val l2InGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_BASE.U &&
     io.host.addr < (HostRegs.L2_BASE + 0x50).U
+  // G4.2 associativity/MSHR counters. They live in a second window directly
+  // after the G7 CP-context block so the original 0x1300..0x1348 ABI is
+  // untouched.
+  val l2ExtInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_EXT_BASE.U &&
+    io.host.addr < (HostRegs.L2_EXT_BASE + 0x28).U
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
@@ -1058,12 +1063,27 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         is(0x40.U) { l2Rdata := s.flushCycles }
         is(0x44.U) { l2Rdata := (c.l2Bytes / (c.dataBits / 8)).U(32.W) }
         is(0x48.U) { l2Rdata := (c.dataBits / 8).U(32.W) }
+        is(0x4c.U) { l2Rdata := s.sets }
+      }
+    }
+    when(l2ExtInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0xb0.U) { l2Rdata := s.ways }
+        is(0xb4.U) { l2Rdata := s.mshrEntries }
+        is(0xb8.U) { l2Rdata := s.mshrAllocs }
+        is(0xbc.U) { l2Rdata := s.mshrMerges }
+        is(0xc0.U) { l2Rdata := s.mshrFull }
+        is(0xc4.U) { l2Rdata := s.hitUnderMiss }
+        is(0xc8.U) { l2Rdata := s.evictions }
+        is(0xcc.U) { l2Rdata := s.eccCorrected }
+        is(0xd0.U) { l2Rdata := s.eccUncorrected }
+        is(0xd4.U) { l2Rdata := s.banks }
       }
     }
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
-      Mux(l2InGlobal, l2Rdata, hostRdata)))
+      Mux(l2InGlobal || l2ExtInGlobal, l2Rdata, hostRdata)))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

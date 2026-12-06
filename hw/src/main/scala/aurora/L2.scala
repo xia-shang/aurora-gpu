@@ -3,31 +3,50 @@ package aurora
 import chisel3._
 import chisel3.util._
 
-/** Shared GPU L2 cache: one direct-mapped array of 64-byte lines, write-back
-  * with write-allocate-on-read and write-through on a store miss.
+/** Shared GPU L2 cache (G4.2): set-associative, write-back, with a small
+  * miss-status holding register (MSHR) table and hit-under-miss.
   *
-  * This is the G4 integration slice: `AuroraTop` places it between the merged
-  * CU/CP/MCU/MMU/rasterizer/ROP master stream and the external memory port, so
-  * every device master observes one point of coherence. The policy is:
+  * Geometry and policy:
   *
-  *  - a read miss allocates the line, evicting a dirty victim with a full-line
-  *    writeback first;
-  *  - a write hit merges the request's byte strobes into the line, marks it
-  *    dirty and completes without touching memory;
-  *  - a write miss is write-through and does not allocate (the existing L1D is
-  *    write-through/no-write-allocate, so this keeps store traffic simple);
-  *  - an atomic is an uncached read-modify-write forwarded to the backing
-  *    store; a matching line is invalidated first, and a dirty matching line
-  *    is written back before the RMW so the backing store sees the latest copy;
-  *  - `flush` walks the array and writes dirty lines back (used at kernel,
-  *    raster, ROP and CP-fence boundaries so the host sees the data);
-  *  - `invalidate` drops all lines (the Verilator host writes device memory
-  *    out of band; `sim/main.cpp` flushes then invalidates around such a
-  *    write).
+  *  - `AuroraConfig.l2Ways` (default 4, 1/2/4 supported) ways per set, 64-byte
+  *    lines, `l2Bytes / (lineBytes * ways)` sets. `ways = 1` reproduces the
+  *    old direct-mapped geometry (for an A/B build).
+  *  - Exact age-based LRU: `age(w)` is 0 for the most-recently-used way and
+  *    `ways - 1` for the least-recently-used one. A victim is the unreserved
+  *    way with the largest age; invalid ways are preferred. Age state is a
+  *    heuristic only and never affects functional results.
+  *  - Write-back with allocate-on-read; a write that hits a line merges its
+  *    byte strobes and marks the line dirty. A store miss is write-through and
+  *    does not allocate, exactly like the G4 slice this replaces.
+  *  - Atomics are uncached read-modify-writes forwarded to the backing store;
+  *    a matching dirty line is written back and invalidated first. Atomics are
+  *    serialised with respect to the rest of the request stream.
+  *  - `flush` walks the array and writes dirty lines back before pulsing
+  *    `flushDone`; `invalidate` drops every line (used by the out-of-band
+  *    Verilator host after it has flushed).
   *
-  * One request is outstanding at a time, matching the single-outstanding
-  * `AuroraMemPort` masters and the [[MemArbiter]] in front of it. MSHRs,
-  * banking/slicing, ECC and multi-way replacement are G4.2 follow-up work.
+  * MSHRs and concurrency:
+  *
+  *  - `AuroraConfig.l2MshrEntries` (default 4) fill slots track in-flight line
+  *    fills. A request that misses a line already covered by an MSHR attaches
+  *    to that entry instead of issuing a second fill (merging); a request that
+  *    hits while any fill is outstanding is a hit-under-miss.
+  *  - Up to `l2MshrEntries + 2` requests are accepted before their responses
+  *    are returned. Responses carry the original 4-bit `id` and may be
+  *    returned out of request order; every device master (and the
+  *    [[MemArbiter]]) holds a single request in flight, so the integrated
+  *    stream still observes one request at a time. The wider acceptance
+  *    window exists so the MSHR logic is useful and testable
+  *    (`tests/l2/`), and so a future pipelined arbiter can use it without
+  *    changing the cache.
+  *  - Outstanding memory transactions (fills, writebacks, write-through
+  *    stores, atomics) are issued one at a time through a single in-order
+  *    queue. In-order issue keeps same-address writeback/fill and store/fill
+  *    pairs correct.
+  *
+  * Slices/banking, ECC and sectors are deliberately **not** implemented here.
+  * The `eccCorrected`/`eccUncorrected`/`banks` stat outputs are documented
+  * stubs that read zero; there is no fake ECC or bank logic behind them.
   */
 class L2(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
@@ -58,251 +77,605 @@ class L2(c: AuroraConfig) extends Module {
       val memReadBytes = UInt(32.W)
       val memWriteBytes = UInt(32.W)
       val flushCycles = UInt(32.W)
+      // G4.2 geometry and cache-structure counters.
+      val sets = UInt(32.W)
+      val ways = UInt(32.W)
+      val mshrEntries = UInt(32.W)
+      val evictions = UInt(32.W)
+      val mshrAllocs = UInt(32.W)
+      val mshrMerges = UInt(32.W)
+      val mshrFull = UInt(32.W)
+      val hitUnderMiss = UInt(32.W)
+      // Documented stubs: no ECC and no banking in this slice.
+      val eccCorrected = UInt(32.W)
+      val eccUncorrected = UInt(32.W)
+      val banks = UInt(32.W)
     })
   })
 
+  // ------------------------------------------------------------ geometry
   val lineBytes = c.dataBits / 8
   val words = lineBytes / 4
-  val lines = c.l2Bytes / lineBytes
-  require(c.l2Bytes >= lineBytes && c.l2Bytes % lineBytes == 0,
-    "l2Bytes must be a positive multiple of the line size")
-  require((lines & (lines - 1)) == 0,
-    "l2Bytes / lineBytes must be a power of two")
-  require(c.l2Bytes % lineBytes == 0)
-  val idxBits = log2Ceil(lines)
+  val ways = c.l2Ways
+  require(ways == 1 || ways == 2 || ways == 4,
+    "l2Ways must be 1, 2 or 4 in this slice")
+  require(c.l2Bytes >= lineBytes * ways && c.l2Bytes % (lineBytes * ways) == 0,
+    "l2Bytes must be a positive multiple of lineBytes * l2Ways")
+  val sets = c.l2Bytes / (lineBytes * ways)
+  require(sets >= 2 && (sets & (sets - 1)) == 0,
+    "l2Bytes / (lineBytes * l2Ways) must be a power of two >= 2")
   val offBits = log2Ceil(lineBytes)
-  val tagBits = c.addrBits - offBits - idxBits
-  require(tagBits > 0)
+  val setBits = log2Ceil(sets)
+  val idxBits = log2Ceil(sets * ways)
+  val tagBits = c.addrBits - offBits - setBits
+  require(tagBits > 0, "address is too small for the L2 tag")
+  val wayBits = math.max(log2Ceil(ways), 1)
+  val logWays = log2Ceil(ways)
+  val ageBits = math.max(log2Ceil(ways), 1)
+  val totalLines = sets * ways
 
-  val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
-  val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
-  val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val dirty = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  // Number of dirty lines, so an empty flush is two cycles instead of a
-  // 4096-line scan. The scan itself is kept for the non-empty case; a dirty
-  // bitmap/FIFO is G4.2 work.
-  val dirtyCount = RegInit(0.U(log2Ceil(lines + 1).W))
+  val mshrEntries = c.l2MshrEntries
+  require(mshrEntries >= 1 && mshrEntries <= 8,
+    "l2MshrEntries must be between 1 and 8")
+  val mshrBits = math.max(log2Ceil(mshrEntries), 1)
+  // A couple of request slots beyond the MSHR table let a miss that finds the
+  // table full wait in a slot instead of blocking the whole port, and give the
+  // hit-under-miss path something to do.
+  val slots = mshrEntries + 2
+  val slotBits = log2Ceil(slots)
 
-  val sIdle :: sReadHit :: sFill :: sWriteMiss :: sWriteHitRead :: sWriteHitWrite :: sAtomicWbRead :: sAtomicWbWrite :: sAtomic :: sEvictRead :: sEvictWrite :: sResp :: sFlushScan :: sFlushRead :: sFlushWrite :: Nil = Enum(15)
+  // ------------------------------------------------------------- arrays
+  // One read/write array indexed by `set * ways + way`; tags/valid/dirty/age
+  // are small register arrays (1024 x 4 x 24 bits by default).
+  val data = SyncReadMem(totalLines, Vec(words, UInt(32.W)))
+  val tags = RegInit(VecInit(Seq.fill(sets)(
+    VecInit(Seq.fill(ways)(0.U(tagBits.W))))))
+  val valid = RegInit(VecInit(Seq.fill(sets)(
+    VecInit(Seq.fill(ways)(false.B)))))
+  val dirty = RegInit(VecInit(Seq.fill(sets)(
+    VecInit(Seq.fill(ways)(false.B)))))
+  val age = RegInit(VecInit(Seq.fill(sets)(
+    VecInit(Seq.fill(ways)(0.U(ageBits.W))))))
+  val dirtyCount = RegInit(0.U(log2Ceil(totalLines + 1).W))
 
-  val state = RegInit(sIdle)
-  val reqReg = Reg(new AuroraMemReq(c))
-  val reqLineIdx = Reg(UInt(idxBits.W))
-  val reqTag = Reg(UInt(tagBits.W))
-  val respData = Reg(UInt(c.dataBits.W))
-
-  val flushPend = RegInit(false.B)
-  val invPend = RegInit(false.B)
-  val flushIdx = RegInit(0.U(idxBits.W))
-  val flushCount = RegInit(0.U(log2Ceil(lines + 1).W))
-  val flushDonePulse = WireDefault(false.B)
-
-  // Latch the edge-triggered requests even while a transaction is in flight;
-  // the state machine services them from idle. This matters for the top-level
-  // auto-flush, which pulses once and then waits for `flushDone`.
-  when(io.flushStart) { flushPend := true.B }
-  when(io.invalidate) { invPend := true.B }
-
-  def lineOf(a: UInt): UInt = a(offBits + idxBits - 1, offBits)
-  def tagOf(a: UInt): UInt = a(c.addrBits - 1, offBits + idxBits)
-  def aligned(a: UInt): UInt = Cat(a(c.addrBits - 1, offBits), 0.U(offBits.W))
-
-  val inLineIdx = lineOf(io.in.req.bits.addr)
-  val inTag = tagOf(io.in.req.bits.addr)
-  val inHit = valid(inLineIdx) && tags(inLineIdx) === inTag
-
-  val isFlushState = state === sFlushScan || state === sFlushRead || state === sFlushWrite
-  val readIdx = Mux(state === sIdle, inLineIdx,
-    Mux(isFlushState, flushIdx, reqLineIdx))
-  val rdata = data.read(readIdx)
-
-  val flushReq = io.flushStart || flushPend
-  val invReq = io.invalidate || invPend
-
-  io.in.req.ready := state === sIdle && !flushReq && !invReq
-  io.in.resp.valid := state === sResp
-  io.in.resp.bits.data := respData
-  io.in.resp.bits.id := reqReg.id
-  io.flushBusy := flushPend || isFlushState
-  io.flushDone := flushDonePulse
-
-  val allOnesStrb = Fill(c.dataBits / 8, 1.U(1.W))
-
-  io.mem.req.valid := state === sFill || state === sWriteMiss ||
-    state === sEvictWrite || state === sAtomic || state === sFlushWrite ||
-    state === sAtomicWbWrite
-  io.mem.req.bits.write := state === sWriteMiss || state === sEvictWrite ||
-    state === sFlushWrite || state === sAtomicWbWrite
-  io.mem.req.bits.addr := Mux(state === sFill, aligned(reqReg.addr),
-    Mux(state === sEvictWrite, Cat(tags(reqLineIdx), reqLineIdx, 0.U(offBits.W)),
-    Mux(state === sAtomicWbWrite, aligned(reqReg.addr),
-    Mux(state === sFlushWrite, Cat(tags(flushIdx), flushIdx, 0.U(offBits.W)),
-      reqReg.addr))))
-  io.mem.req.bits.data := Mux(
-    state === sEvictWrite || state === sFlushWrite || state === sAtomicWbWrite,
-    rdata.asUInt, reqReg.data)
-  io.mem.req.bits.strb := Mux(state === sWriteMiss, reqReg.strb, allOnesStrb)
-  io.mem.req.bits.id := Mux(
-    state === sFill || state === sWriteMiss || state === sAtomic, reqReg.id, 0.U)
-  io.mem.req.bits.atomic := state === sAtomic
-  io.mem.req.bits.atomicOp := Mux(state === sAtomic, reqReg.atomicOp, 0.U)
-  io.mem.req.bits.atomicSize := Mux(state === sAtomic, reqReg.atomicSize, 0.U)
-  io.mem.req.bits.atomicData := Mux(state === sAtomic, reqReg.atomicData, 0.U)
-  io.mem.req.bits.atomicCmp := Mux(state === sAtomic, reqReg.atomicCmp, 0.U)
-  io.mem.req.bits.atomicSigned := state === sAtomic && reqReg.atomicSigned
-  io.mem.resp.ready := state === sFill || state === sWriteMiss ||
-    state === sEvictWrite || state === sAtomic || state === sFlushWrite ||
-    state === sAtomicWbWrite
-
-  val fillWords = VecInit(Seq.tabulate(words)(i =>
-    io.mem.resp.bits.data(32 * i + 31, 32 * i)))
-
-  // Merge a strobed store into a cached line (byte granularity).
-  def mergeLine(old: Vec[UInt], wdata: UInt, strb: UInt): Vec[UInt] = {
-    VecInit(Seq.tabulate(words) { w =>
-      Cat(Seq.tabulate(4) { b =>
-        val i = w * 4 + b
-        Mux(strb(i), wdata(8 * i + 7, 8 * i), old(w)(8 * b + 7, 8 * b))
-      }.reverse)
+  // ------------------------------------------------------- address helpers
+  def setOf(a: UInt): UInt = a(offBits + setBits - 1, offBits)
+  def tagOf(a: UInt): UInt = a(c.addrBits - 1, offBits + setBits)
+  def lineBase(a: UInt): UInt = Cat(a(c.addrBits - 1, offBits), 0.U(offBits.W))
+  def lineIndex(set: UInt, way: UInt): UInt =
+    (set * ways.U + way)(idxBits - 1, 0)
+  def ageTouch(old: Vec[UInt], way: UInt): Vec[UInt] =
+    VecInit(Seq.tabulate(ways) { w =>
+      Mux(way === w.U, 0.U(ageBits.W),
+        Mux(old(w) === (ways - 1).U(ageBits.W), (ways - 1).U(ageBits.W),
+          old(w) + 1.U))
     })
+
+  // --------------------------------------------------------- request slots
+  /** One in-flight device request. `state` drives the slot engine. */
+  class L2Slot extends Bundle {
+    val valid = Bool()
+    val id = UInt(4.W)
+    val addr = UInt(c.addrBits.W)
+    val write = Bool()
+    val atomic = Bool()
+    val data = UInt(c.dataBits.W)
+    val strb = UInt((c.dataBits / 8).W)
+    val atomicOp = UInt(3.W)
+    val atomicSize = UInt(2.W)
+    val atomicData = UInt(32.W)
+    val atomicCmp = UInt(32.W)
+    val atomicSigned = Bool()
+    val state = UInt(4.W)
+    val way = UInt(wayBits.W)
+    val mshr = UInt(mshrBits.W)
+    val victimDirty = Bool()
+    val rdata = UInt(c.dataBits.W)
+    val respData = UInt(c.dataBits.W)
+  }
+  val slotT = new L2Slot
+  val sl = RegInit(VecInit(Seq.fill(slots)(0.U.asTypeOf(slotT))))
+
+  val (qIdle :: qLookup :: qReadWait :: qReadHit :: qReadVictim :: qEmitFill ::
+    qWaitMshr :: qNeedMshr :: qNeedWay :: qAtomicIssue :: qWaitMem :: qResp ::
+    Nil) = Enum(12)
+
+  // --------------------------------------------------------------- MSHRs
+  val mshrValid = RegInit(VecInit(Seq.fill(mshrEntries)(false.B)))
+  val mshrSet = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(setBits.W))))
+  val mshrTag = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(tagBits.W))))
+  val mshrWay = RegInit(VecInit(Seq.fill(mshrEntries)(0.U(wayBits.W))))
+
+  def mshrMatches(set: UInt, tag: UInt): Vec[Bool] =
+    VecInit(Seq.tabulate(mshrEntries)(i =>
+      mshrValid(i) && mshrSet(i) === set && mshrTag(i) === tag))
+  def wayReserved(set: UInt, way: UInt): Bool =
+    VecInit(Seq.tabulate(mshrEntries)(i =>
+      mshrValid(i) && mshrSet(i) === set && mshrWay(i) === way))
+      .asUInt.orR
+
+  /** Pick a victim way for `set`: free ways first (not reserved by an MSHR),
+    * then the unreserved way with the oldest age. Returns `(hasVictim, way)`.
+    */
+  def pickVictim(set: UInt): (Bool, UInt) = {
+    val free = VecInit(Seq.tabulate(ways)(w =>
+      !valid(set)(w) && !wayReserved(set, w.U)))
+    val validNotReserved = VecInit(Seq.tabulate(ways)(w =>
+      valid(set)(w) && !wayReserved(set, w.U)))
+    val maxAge = VecInit(Seq.tabulate(ways)(w =>
+      Mux(validNotReserved(w), age(set)(w), 0.U(ageBits.W)))).reduce((a, b) =>
+      Mux(a >= b, a, b))
+    val lru = VecInit(Seq.tabulate(ways)(w =>
+      validNotReserved(w) && age(set)(w) === maxAge))
+    val has = free.asUInt.orR || lru.asUInt.orR
+    val way = Mux(free.asUInt.orR, PriorityEncoder(free).pad(wayBits), PriorityEncoder(lru).pad(wayBits))
+    (has, way)
   }
 
-  switch(state) {
-    is(sIdle) {
-      when(invReq) {
-        // Host/IOMMU-visible write: the backing store is authoritative.
-        valid := VecInit(Seq.fill(lines)(false.B))
-        dirty := VecInit(Seq.fill(lines)(false.B))
-        dirtyCount := 0.U
-        invPend := false.B
-        flushPend := false.B
-      }.elsewhen(flushReq) {
-        flushPend := true.B
-        flushIdx := 0.U
-        // Nothing dirty: the done branch in sFlushScan still takes one cycle,
-        // which lets the top latch its flush mask before it releases events.
-        flushCount := Mux(dirtyCount === 0.U, lines.U, 0.U)
-        state := sFlushScan
-      }.elsewhen(io.in.req.valid) {
-        reqReg := io.in.req.bits
-        reqLineIdx := inLineIdx
-        reqTag := inTag
-        when(io.in.req.bits.atomic) {
-          when(inHit) {
-            when(dirty(inLineIdx)) {
-              state := sAtomicWbRead
-            }.otherwise {
-              valid(inLineIdx) := false.B
-              state := sAtomic
+  // ---------------------------------------------------- memory transaction
+  // kind: 0 fill, 1 writeback, 2 write-through store, 3 atomic RMW.
+  val kFill = 0.U(2.W)
+  val kWriteback = 1.U(2.W)
+  val kWriteThrough = 2.U(2.W)
+  val kAtomic = 3.U(2.W)
+
+  class L2MemTxn extends Bundle {
+    val kind = UInt(2.W)
+    val addr = UInt(c.addrBits.W)
+    val data = UInt(c.dataBits.W)
+    val strb = UInt((c.dataBits / 8).W)
+    val id = UInt(4.W)
+    val mshr = UInt(mshrBits.W)
+    val slot = UInt(slotBits.W)
+    val atomicOp = UInt(3.W)
+    val atomicSize = UInt(2.W)
+    val atomicData = UInt(32.W)
+    val atomicCmp = UInt(32.W)
+    val atomicSigned = Bool()
+  }
+  val txnT = new L2MemTxn
+  val memQ = Module(new Queue(txnT, 8))
+  val enqValid = WireDefault(false.B)
+  val enqBits = WireDefault(0.U.asTypeOf(txnT))
+  memQ.io.enq.valid := enqValid
+  memQ.io.enq.bits := enqBits
+  memQ.io.deq.ready := false.B
+
+  val memWait = RegInit(false.B)   // request fired, waiting for the response
+  val memPend = Reg(txnT)
+  io.mem.req.valid := memQ.io.deq.valid && !memWait
+  io.mem.req.bits.write := memQ.io.deq.bits.kind === kWriteback ||
+    memQ.io.deq.bits.kind === kWriteThrough
+  io.mem.req.bits.addr := Mux(memQ.io.deq.bits.kind === kFill,
+    lineBase(memQ.io.deq.bits.addr), memQ.io.deq.bits.addr)
+  io.mem.req.bits.data := memQ.io.deq.bits.data
+  io.mem.req.bits.strb := Mux(memQ.io.deq.bits.kind === kFill ||
+    memQ.io.deq.bits.kind === kWriteback,
+    Fill(c.dataBits / 8, 1.U(1.W)), memQ.io.deq.bits.strb)
+  io.mem.req.bits.id := memQ.io.deq.bits.id
+  io.mem.req.bits.atomic := memQ.io.deq.bits.kind === kAtomic
+  io.mem.req.bits.atomicOp := Mux(memQ.io.deq.bits.kind === kAtomic,
+    memQ.io.deq.bits.atomicOp, 0.U)
+  io.mem.req.bits.atomicSize := Mux(memQ.io.deq.bits.kind === kAtomic,
+    memQ.io.deq.bits.atomicSize, 0.U)
+  io.mem.req.bits.atomicData := Mux(memQ.io.deq.bits.kind === kAtomic,
+    memQ.io.deq.bits.atomicData, 0.U)
+  io.mem.req.bits.atomicCmp := Mux(memQ.io.deq.bits.kind === kAtomic,
+    memQ.io.deq.bits.atomicCmp, 0.U)
+  io.mem.req.bits.atomicSigned := memQ.io.deq.bits.kind === kAtomic &&
+    memQ.io.deq.bits.atomicSigned
+  io.mem.resp.ready := memWait
+
+  when(memQ.io.deq.valid && !memWait && io.mem.req.ready) {
+    memWait := true.B
+    memPend := memQ.io.deq.bits
+    memQ.io.deq.ready := true.B
+  }
+
+  // ------------------------------------------------------- tag lookup wires
+  val inSet = setOf(io.in.req.bits.addr)
+  val inTag = tagOf(io.in.req.bits.addr)
+  val inHitVec = VecInit(Seq.tabulate(ways)(w =>
+    valid(inSet)(w) && tags(inSet)(w) === inTag))
+  val inHit = inHitVec.asUInt.orR
+  val inHitWay = PriorityEncoder(inHitVec).pad(wayBits)
+
+  val atomicVec = VecInit(sl.map(s => s.valid && s.atomic))
+  val atomicAny = atomicVec.asUInt.orR
+  val atomicIdx = PriorityEncoder(atomicVec).pad(slotBits)
+
+  // ------------------------------------------------------------ flush FSM
+  val fsIdle :: fsStart :: fsScan :: fsRead :: fsWrite :: fsDrain :: Nil = Enum(6)
+  val fsm = RegInit(fsIdle)
+  val flushPend = RegInit(false.B)
+  val invPend = RegInit(false.B)
+  val flushIdx = RegInit(0.U(log2Ceil(totalLines + 1).W))
+  val flushRdata = RegInit(0.U(c.dataBits.W))
+  val flushRdPend = RegInit(false.B)
+  val flushDonePulse = WireDefault(false.B)
+  val flushReq = io.flushStart || flushPend
+  val invReq = io.invalidate || invPend
+  val flushBusy = flushPend || fsm =/= fsIdle
+
+  // Shared synchronous-read port: one tag-directed line read per cycle.
+  val readAddr = WireDefault(0.U(idxBits.W))
+  val rdataLine = data.read(readAddr).asUInt
+  val rdPend = RegInit(false.B)
+  val rdSlot = RegInit(0.U(slotBits.W))
+  val rdNext = RegInit(qIdle)
+  when(rdPend) {
+    sl(rdSlot).rdata := rdataLine
+    sl(rdSlot).state := rdNext
+    rdPend := false.B
+  }
+  when(flushRdPend) {
+    flushRdata := rdataLine
+    flushRdPend := false.B
+  }
+
+  // ------------------------------------------------------------ accept path
+  val freeSlotVec = VecInit(sl.map(s => !s.valid))
+  val freeSlotIdx = PriorityEncoder(freeSlotVec).pad(slotBits)
+  val canAccept = fsm === fsIdle && !flushReq && !invReq && !atomicAny &&
+    freeSlotVec.asUInt.orR
+  io.in.req.ready := canAccept
+  val acceptFire = canAccept && io.in.req.valid
+  when(acceptFire) {
+    sl(freeSlotIdx).valid := true.B
+    sl(freeSlotIdx).id := io.in.req.bits.id
+    sl(freeSlotIdx).addr := io.in.req.bits.addr
+    sl(freeSlotIdx).write := io.in.req.bits.write
+    sl(freeSlotIdx).atomic := io.in.req.bits.atomic
+    sl(freeSlotIdx).data := io.in.req.bits.data
+    sl(freeSlotIdx).strb := io.in.req.bits.strb
+    sl(freeSlotIdx).atomicOp := io.in.req.bits.atomicOp
+    sl(freeSlotIdx).atomicSize := io.in.req.bits.atomicSize
+    sl(freeSlotIdx).atomicData := io.in.req.bits.atomicData
+    sl(freeSlotIdx).atomicCmp := io.in.req.bits.atomicCmp
+    sl(freeSlotIdx).atomicSigned := io.in.req.bits.atomicSigned
+    sl(freeSlotIdx).state := qLookup
+    sl(freeSlotIdx).victimDirty := false.B
+  }
+
+  // -------------------------------------------------------- response path
+  val respVec = VecInit(sl.map(s => s.valid && s.state === qResp))
+  val respIdx = PriorityEncoder(respVec).pad(slotBits)
+  io.in.resp.valid := respVec.asUInt.orR
+  io.in.resp.bits.data := sl(respIdx).respData
+  io.in.resp.bits.id := sl(respIdx).id
+  when(io.in.resp.valid && io.in.resp.ready) {
+    sl(respIdx).valid := false.B
+    sl(respIdx).state := qIdle
+  }
+
+  // ------------------------------------------------------- slot engine
+  // One slot action per cycle. The action list is mutually exclusive per slot
+  // state; later assignments below (fill completion, response, invalidate)
+  // take priority over this block.
+  def actionable(s: UInt): Bool =
+    s === qLookup || s === qNeedMshr || s === qNeedWay || s === qReadHit ||
+      s === qReadVictim || s === qEmitFill || s === qAtomicIssue
+  val selVec = VecInit(Seq.tabulate(slots)(i =>
+    sl(i).valid && actionable(sl(i).state) &&
+      (!atomicAny || atomicIdx === i.U)))
+  val selAny = selVec.asUInt.orR
+  val sel = PriorityEncoder(selVec).pad(slotBits)
+  // Fill completion writes the array/tags, so do not run a slot action then.
+  val fillResp = memWait && io.mem.resp.valid && memPend.kind === kFill
+  val selValid = selAny && !fillResp && fsm === fsIdle
+
+  val mshrAllocInc = WireDefault(false.B)
+  val mshrMergeInc = WireDefault(false.B)
+  val mshrFullInc = WireDefault(false.B)
+  val evictInc = WireDefault(false.B)
+
+  when(selValid) {
+    val set = setOf(sl(sel).addr)
+    val tag = tagOf(sl(sel).addr)
+    switch(sl(sel).state) {
+      is(qLookup) {
+        val hv = VecInit(Seq.tabulate(ways)(w =>
+          valid(set)(w) && tags(set)(w) === tag))
+        val hit = hv.asUInt.orR
+        when(hit) {
+          val hw = PriorityEncoder(hv).pad(wayBits)
+          when(!rdPend) {
+            readAddr := lineIndex(set, hw)
+            rdPend := true.B
+            rdSlot := sel
+            rdNext := qReadHit
+            sl(sel).way := hw
+            sl(sel).state := qReadWait
+          }
+        }.otherwise {
+          val mv = mshrMatches(set, tag)
+          when(mv.asUInt.orR) {
+            sl(sel).mshr := PriorityEncoder(mv).pad(mshrBits)
+            sl(sel).state := qWaitMshr
+            mshrMergeInc := true.B
+          }.elsewhen(sl(sel).atomic) {
+            // Uncached RMW: forward straight to the backing store. Any
+            // earlier fill/store to the same line is already earlier in the
+            // in-order transaction queue.
+            when(memQ.io.enq.ready) {
+              enqValid := true.B
+              enqBits.kind := kAtomic
+              enqBits.addr := sl(sel).addr
+              enqBits.id := sl(sel).id
+              enqBits.slot := sel
+              enqBits.atomicOp := sl(sel).atomicOp
+              enqBits.atomicSize := sl(sel).atomicSize
+              enqBits.atomicData := sl(sel).atomicData
+              enqBits.atomicCmp := sl(sel).atomicCmp
+              enqBits.atomicSigned := sl(sel).atomicSigned
+              sl(sel).state := qWaitMem
             }
           }.otherwise {
-            state := sAtomic
-          }
-        }.elsewhen(io.in.req.bits.write) {
-          when(inHit) { state := sWriteHitRead }.otherwise { state := sWriteMiss }
-        }.otherwise {
-          when(inHit) {
-            state := sReadHit
-          }.elsewhen(valid(inLineIdx) && dirty(inLineIdx)) {
-            state := sEvictRead
-          }.otherwise {
-            state := sFill
+            when(sl(sel).write) {
+              // Store miss: write-through, no allocate.
+              when(memQ.io.enq.ready) {
+                enqValid := true.B
+                enqBits.kind := kWriteThrough
+                enqBits.addr := sl(sel).addr
+                enqBits.data := sl(sel).data
+                enqBits.strb := sl(sel).strb
+                enqBits.id := sl(sel).id
+                enqBits.slot := sel
+                sl(sel).state := qWaitMem
+              }
+            }.elsewhen(!mshrValid.asUInt.andR) {
+              val mi = PriorityEncoder(VecInit(mshrValid.map(!_))).pad(mshrBits)
+              val (hasWay, victim) = pickVictim(set)
+              when(hasWay) {
+                mshrValid(mi) := true.B
+                mshrSet(mi) := set
+                mshrTag(mi) := tag
+                mshrWay(mi) := victim
+                mshrAllocInc := true.B
+                // Snapshot the victim state *before* clearing it: a register
+                // read of `sl(sel).victimDirty` in this same cycle would see
+                // the accepted request's reset value, not this assignment.
+                val victimDirtyNow = valid(set)(victim) && dirty(set)(victim)
+                sl(sel).victimDirty := victimDirtyNow
+                when(valid(set)(victim)) { evictInc := true.B }
+                when(victimDirtyNow) { dirtyCount := dirtyCount - 1.U }
+                // Invalidate the victim now: the line data is still in the
+                // array and is read below when it must be written back, but
+                // no later request may hit the evicted tag.
+                valid(set)(victim) := false.B
+                dirty(set)(victim) := false.B
+                sl(sel).mshr := mi
+                sl(sel).way := victim
+                when(victimDirtyNow) {
+                  readAddr := lineIndex(set, victim)
+                  rdPend := true.B
+                  rdSlot := sel
+                  rdNext := qReadVictim
+                  sl(sel).state := qReadWait
+                }.otherwise {
+                  sl(sel).state := qEmitFill
+                }
+              }.otherwise {
+                sl(sel).state := qNeedWay
+              }
+            }.otherwise {
+              sl(sel).state := qNeedMshr
+              mshrFullInc := true.B
+            }
           }
         }
       }
-    }
-    is(sReadHit) {
-      respData := rdata.asUInt
-      state := sResp
-    }
-    is(sFill) {
-      when(io.mem.resp.valid) {
-        data.write(reqLineIdx, fillWords)
-        tags(reqLineIdx) := reqTag
-        valid(reqLineIdx) := true.B
-        dirty(reqLineIdx) := false.B
-        respData := io.mem.resp.bits.data
-        state := sResp
+      is(qNeedMshr) {
+        // Retry once an entry frees; a fill may also have completed since the
+        // last lookup, so just redo the full lookup.
+        sl(sel).state := qLookup
+      }
+      is(qNeedWay) {
+        sl(sel).state := qLookup
+      }
+      is(qReadVictim) {
+        // The victim line data is in `sl(sel).rdata`.
+        when(sl(sel).victimDirty) {
+          when(memQ.io.enq.ready) {
+            enqValid := true.B
+            enqBits.kind := kWriteback
+            enqBits.addr := Cat(tags(set)(sl(sel).way), set, 0.U(offBits.W))
+            enqBits.data := sl(sel).rdata
+            enqBits.mshr := sl(sel).mshr
+            sl(sel).state := qEmitFill
+          }
+        }.otherwise {
+          sl(sel).state := qEmitFill
+        }
+      }
+      is(qEmitFill) {
+        when(memQ.io.enq.ready) {
+          enqValid := true.B
+          enqBits.kind := kFill
+          enqBits.addr := lineBase(sl(sel).addr)
+          enqBits.id := sl(sel).id
+          enqBits.mshr := sl(sel).mshr
+          enqBits.slot := sel
+          sl(sel).state := qWaitMshr
+        }
+      }
+      is(qReadHit) {
+        val hw = sl(sel).way
+        when(sl(sel).atomic) {
+          // The line is valid: clean it out before the RMW so the backing
+          // store is the only copy. Serialised with other slot actions.
+          when(dirty(set)(hw) && memQ.io.enq.ready) {
+            enqValid := true.B
+            enqBits.kind := kWriteback
+            enqBits.addr := Cat(tags(set)(hw), set, 0.U(offBits.W))
+            enqBits.data := sl(sel).rdata
+            valid(set)(hw) := false.B
+            dirty(set)(hw) := false.B
+            dirtyCount := dirtyCount - 1.U
+            sl(sel).state := qAtomicIssue
+          }.elsewhen(memQ.io.enq.ready) {
+            valid(set)(hw) := false.B
+            dirty(set)(hw) := false.B
+            enqValid := true.B
+            enqBits.kind := kAtomic
+            enqBits.addr := sl(sel).addr
+            enqBits.id := sl(sel).id
+            enqBits.slot := sel
+            enqBits.atomicOp := sl(sel).atomicOp
+            enqBits.atomicSize := sl(sel).atomicSize
+            enqBits.atomicData := sl(sel).atomicData
+            enqBits.atomicCmp := sl(sel).atomicCmp
+            enqBits.atomicSigned := sl(sel).atomicSigned
+            sl(sel).state := qWaitMem
+          }
+        }.elsewhen(sl(sel).write) {
+          // Merge the request's byte strobes into the line. Two strobe
+          // conventions arrive here (see docs/03-memory-model.md §3): a
+          // full-line strobe at a line-aligned address, or a 4-bit word
+          // strobe at a byte address.
+          val byteOff = sl(sel).addr(offBits - 1, 0)
+          val wdata = Mux(byteOff === 0.U, sl(sel).data,
+            (sl(sel).data << Cat(byteOff, 0.U(3.W)))(c.dataBits - 1, 0))
+          val wstrb = Mux(byteOff === 0.U, sl(sel).strb,
+            (sl(sel).strb << byteOff)((c.dataBits / 8) - 1, 0))
+          val merged = VecInit(Seq.tabulate(words) { w =>
+            Cat(Seq.tabulate(4) { b =>
+              val i = w * 4 + b
+              Mux(wstrb(i), wdata(8 * i + 7, 8 * i),
+                sl(sel).rdata(8 * i + 7, 8 * i))
+            }.reverse)
+          })
+          data.write(lineIndex(set, hw), merged)
+          when(!dirty(set)(hw)) { dirtyCount := dirtyCount + 1.U }
+          valid(set)(hw) := true.B
+          dirty(set)(hw) := true.B
+          age(set) := ageTouch(age(set), hw)
+          sl(sel).respData := merged.asUInt
+          sl(sel).state := qResp
+        }.otherwise {
+          age(set) := ageTouch(age(set), hw)
+          sl(sel).respData := sl(sel).rdata
+          sl(sel).state := qResp
+        }
+      }
+      is(qAtomicIssue) {
+        when(memQ.io.enq.ready) {
+          enqValid := true.B
+          enqBits.kind := kAtomic
+          enqBits.addr := sl(sel).addr
+          enqBits.id := sl(sel).id
+          enqBits.slot := sel
+          enqBits.atomicOp := sl(sel).atomicOp
+          enqBits.atomicSize := sl(sel).atomicSize
+          enqBits.atomicData := sl(sel).atomicData
+          enqBits.atomicCmp := sl(sel).atomicCmp
+          enqBits.atomicSigned := sl(sel).atomicSigned
+          sl(sel).state := qWaitMem
+        }
       }
     }
-    is(sWriteMiss) {
-      when(io.mem.resp.valid) { state := sResp }
+  }
+
+  // ------------------------------------------------- memory responses
+  when(memWait && io.mem.resp.valid) {
+    memWait := false.B
+    when(memPend.kind === kFill) {
+      val mi = memPend.mshr
+      val fset = mshrSet(mi)
+      val fway = mshrWay(mi)
+      val fillWords = VecInit(Seq.tabulate(words)(i =>
+        io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+      data.write(lineIndex(fset, fway), fillWords)
+      tags(fset)(fway) := mshrTag(mi)
+      valid(fset)(fway) := true.B
+      dirty(fset)(fway) := false.B
+      age(fset) := ageTouch(age(fset), fway)
+      mshrValid(mi) := false.B
+      for (i <- 0 until slots) {
+        when(sl(i).valid && sl(i).state === qWaitMshr && sl(i).mshr === mi) {
+          sl(i).state := qLookup
+        }
+      }
+    }.elsewhen(memPend.kind === kWriteThrough) {
+      sl(memPend.slot).respData := 0.U
+      sl(memPend.slot).state := qResp
+    }.elsewhen(memPend.kind === kAtomic) {
+      // The backing store returns the old 32-bit word in the low lane.
+      sl(memPend.slot).respData := io.mem.resp.bits.data
+      sl(memPend.slot).state := qResp
     }
-    is(sWriteHitRead) {
-      state := sWriteHitWrite
+  }
+
+  // ------------------------------------------------------- flush/invalidate
+  val idleNoWork = !rdPend && !memQ.io.deq.valid && !memWait &&
+    !mshrValid.asUInt.orR && !sl.map(_.valid).reduce(_ || _)
+  // Latch the edge-triggered host pulses before the FSM so the FSM's
+  // "serviced" clear (later assignment) wins in the same cycle.
+  when(io.flushStart) { flushPend := true.B }
+  when(io.invalidate) { invPend := true.B }
+  io.flushBusy := flushBusy
+  io.flushDone := flushDonePulse
+
+  switch(fsm) {
+    is(fsIdle) {
+      when(invPend && idleNoWork) {
+        valid := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
+        dirty := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
+        dirtyCount := 0.U
+        invPend := false.B
+        flushPend := false.B
+      }.elsewhen(flushReq && idleNoWork) {
+        flushPend := true.B
+        flushIdx := 0.U
+        fsm := fsStart
+      }
     }
-    is(sWriteHitWrite) {
-      // Two strobe conventions arrive on this port: full-line writes (the
-      // coalescer, rasterizer fragments, ROP/MCU/CP line accesses) carry a
-      // 64-bit strobe positioned in the line and a line-aligned address; a
-      // per-lane/word store (L1D word path, rasterizer count) carries a 4-bit
-      // strobe at the start of `data` with the word offset in `addr[5:0]`.
-      // Align the second form into the line before merging.
-      val byteOff = reqReg.addr(offBits - 1, 0)
-      val wdata = Mux(byteOff === 0.U, reqReg.data,
-        (reqReg.data << Cat(byteOff, 0.U(3.W)))(c.dataBits - 1, 0))
-      val wstrb = Mux(byteOff === 0.U, reqReg.strb,
-        (reqReg.strb << byteOff)((c.dataBits / 8) - 1, 0))
-      data.write(reqLineIdx, mergeLine(rdata, wdata, wstrb))
-      when(!dirty(reqLineIdx)) { dirtyCount := dirtyCount + 1.U }
-      dirty(reqLineIdx) := true.B
-      valid(reqLineIdx) := true.B
-      state := sResp
+    is(fsStart) {
+      // One settle cycle, matching the old L2's flush handshake.
+      fsm := fsScan
     }
-    is(sAtomicWbRead) {
-      state := sAtomicWbWrite
+    is(fsScan) {
+      when(dirtyCount === 0.U || flushIdx === totalLines.U) {
+        // Nothing dirty: skip the linear scan (the old L2 had the same
+        // fast path; an empty flush is a few cycles, not 4096).
+        fsm := fsDrain
+      }.elsewhen(!flushRdPend) {
+        val w = if (logWays > 0) flushIdx(logWays - 1, 0) else 0.U(wayBits.W)
+        val s = if (logWays > 0) (flushIdx >> logWays)(setBits - 1, 0)
+          else flushIdx(setBits - 1, 0)
+        when(valid(s)(w) && dirty(s)(w)) {
+          readAddr := lineIndex(s, w)
+          flushRdPend := true.B
+          fsm := fsRead
+        }.otherwise {
+          flushIdx := flushIdx + 1.U
+        }
+      }
     }
-    is(sAtomicWbWrite) {
-      when(io.mem.resp.valid) {
-        valid(reqLineIdx) := false.B
+    is(fsRead) {
+      // The capture in the shared read-wait block lands this cycle.
+      fsm := fsWrite
+    }
+    is(fsWrite) {
+      val w = if (logWays > 0) flushIdx(logWays - 1, 0) else 0.U(wayBits.W)
+      val s = if (logWays > 0) (flushIdx >> logWays)(setBits - 1, 0)
+        else flushIdx(setBits - 1, 0)
+      when(memQ.io.enq.ready) {
+        enqValid := true.B
+        enqBits.kind := kWriteback
+        enqBits.addr := Cat(tags(s)(w), s, 0.U(offBits.W))
+        enqBits.data := flushRdata
+        dirty(s)(w) := false.B
         dirtyCount := dirtyCount - 1.U
-        dirty(reqLineIdx) := false.B
-        state := sAtomic
+        flushIdx := flushIdx + 1.U
+        fsm := fsScan
       }
     }
-    is(sAtomic) {
-      when(io.mem.resp.valid) {
-        // The backing store returns the old 32-bit word in the low lane.
-        respData := io.mem.resp.bits.data
-        state := sResp
-      }
-    }
-    is(sEvictRead) {
-      state := sEvictWrite
-    }
-    is(sEvictWrite) {
-      when(io.mem.resp.valid) {
-        valid(reqLineIdx) := false.B
-        dirtyCount := dirtyCount - 1.U
-        dirty(reqLineIdx) := false.B
-        state := sFill
-      }
-    }
-    is(sResp) {
-      when(io.in.resp.ready) { state := sIdle }
-    }
-    is(sFlushScan) {
-      when(flushCount === lines.U) {
+    is(fsDrain) {
+      when(!memQ.io.deq.valid && !memWait) {
         flushPend := false.B
         flushDonePulse := true.B
-        state := sIdle
-      }.elsewhen(valid(flushIdx) && dirty(flushIdx)) {
-        state := sFlushRead
-      }.otherwise {
-        flushIdx := flushIdx + 1.U
-        flushCount := flushCount + 1.U
-      }
-    }
-    is(sFlushRead) {
-      state := sFlushWrite
-    }
-    is(sFlushWrite) {
-      when(io.mem.resp.valid) {
-        dirtyCount := dirtyCount - 1.U
-        dirty(flushIdx) := false.B
-        flushIdx := flushIdx + 1.U
-        flushCount := flushCount + 1.U
-        state := sFlushScan
+        fsm := fsIdle
       }
     }
   }
@@ -323,6 +696,29 @@ class L2(c: AuroraConfig) extends Module {
   val stMemReadBytes = RegInit(0.U(32.W))
   val stMemWriteBytes = RegInit(0.U(32.W))
   val stFlushCycles = RegInit(0.U(32.W))
+  val stEvictions = RegInit(0.U(32.W))
+  val stMshrAllocs = RegInit(0.U(32.W))
+  val stMshrMerges = RegInit(0.U(32.W))
+  val stMshrFull = RegInit(0.U(32.W))
+  val stHitUnderMiss = RegInit(0.U(32.W))
+
+  val incEvictions = evictInc.asUInt
+  val incMshrAllocs = mshrAllocInc.asUInt
+  val incMshrMerges = mshrMergeInc.asUInt
+  val incMshrFull = mshrFullInc.asUInt
+  val incHitUnderMiss = (acceptFire && inHit && mshrValid.asUInt.orR).asUInt
+
+  val memFire = io.mem.req.valid && io.mem.req.ready
+  val mt = memQ.io.deq.bits
+  val incMemReads = (memFire && (mt.kind === kFill || mt.kind === kAtomic)).asUInt
+  val incMemWrites = (memFire && (mt.kind === kWriteback ||
+    mt.kind === kWriteThrough)).asUInt
+  val incMemReadBytes = Mux(memFire && mt.kind === kFill, lineBytes.U(32.W),
+    Mux(memFire && mt.kind === kAtomic, 4.U(32.W), 0.U(32.W)))
+  val incMemWriteBytes = Mux(memFire && mt.kind === kWriteback,
+    lineBytes.U(32.W),
+    Mux(memFire && mt.kind === kWriteThrough, PopCount(mt.strb).pad(32),
+      0.U(32.W)))
 
   when(io.perfClear) {
     stRequests := 0.U
@@ -340,8 +736,13 @@ class L2(c: AuroraConfig) extends Module {
     stMemReadBytes := 0.U
     stMemWriteBytes := 0.U
     stFlushCycles := 0.U
+    stEvictions := 0.U
+    stMshrAllocs := 0.U
+    stMshrMerges := 0.U
+    stMshrFull := 0.U
+    stHitUnderMiss := 0.U
   }.otherwise {
-    when(io.in.req.fire) {
+    when(acceptFire) {
       stRequests := stRequests + 1.U
       when(io.in.req.bits.atomic) {
         stAtomics := stAtomics + 1.U
@@ -355,26 +756,20 @@ class L2(c: AuroraConfig) extends Module {
           .otherwise { stReadMisses := stReadMisses + 1.U }
       }
     }
-    when(io.mem.req.fire) {
+    when(memFire) {
       stMemReqs := stMemReqs + 1.U
-      when(state === sFill) {
-        stMemReads := stMemReads + 1.U
-        stMemReadBytes := stMemReadBytes + lineBytes.U(32.W)
-      }.elsewhen(state === sWriteMiss) {
-        stMemWrites := stMemWrites + 1.U
-        stMemWriteBytes := stMemWriteBytes + PopCount(reqReg.strb).pad(32)
-      }.elsewhen(state === sEvictWrite || state === sFlushWrite ||
-                 state === sAtomicWbWrite) {
-        stMemWrites := stMemWrites + 1.U
-        stMemWriteBytes := stMemWriteBytes + lineBytes.U(32.W)
-        stWritebacks := stWritebacks + 1.U
-      }.elsewhen(state === sAtomic) {
-        // RMW: one external transaction that reads and writes 4 bytes.
-        stMemReads := stMemReads + 1.U
-        stMemReadBytes := stMemReadBytes + 4.U(32.W)
-      }
+      when(mt.kind === kWriteback) { stWritebacks := stWritebacks + 1.U }
     }
-    when(io.flushBusy) { stFlushCycles := stFlushCycles + 1.U }
+    stMemReads := stMemReads + incMemReads
+    stMemWrites := stMemWrites + incMemWrites
+    stMemReadBytes := stMemReadBytes + incMemReadBytes
+    stMemWriteBytes := stMemWriteBytes + incMemWriteBytes
+    when(flushBusy) { stFlushCycles := stFlushCycles + 1.U }
+    stEvictions := stEvictions + incEvictions
+    stMshrAllocs := stMshrAllocs + incMshrAllocs
+    stMshrMerges := stMshrMerges + incMshrMerges
+    stMshrFull := stMshrFull + incMshrFull
+    stHitUnderMiss := stHitUnderMiss + incHitUnderMiss
   }
 
   io.stats.requests := stRequests
@@ -392,4 +787,15 @@ class L2(c: AuroraConfig) extends Module {
   io.stats.memReadBytes := stMemReadBytes
   io.stats.memWriteBytes := stMemWriteBytes
   io.stats.flushCycles := stFlushCycles
+  io.stats.sets := sets.U(32.W)
+  io.stats.ways := ways.U(32.W)
+  io.stats.mshrEntries := mshrEntries.U(32.W)
+  io.stats.evictions := stEvictions
+  io.stats.mshrAllocs := stMshrAllocs
+  io.stats.mshrMerges := stMshrMerges
+  io.stats.mshrFull := stMshrFull
+  io.stats.hitUnderMiss := stHitUnderMiss
+  io.stats.eccCorrected := 0.U
+  io.stats.eccUncorrected := 0.U
+  io.stats.banks := 0.U
 }

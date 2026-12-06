@@ -209,8 +209,24 @@ object HostRegs {
   val L2_MEM_READ_BYTES = 0x1338 // RO external bytes read
   val L2_MEM_WRITE_BYTES = 0x133c// RO external bytes written
   val L2_FLUSH_CYCLES = 0x1340   // RO cycles spent flushing dirty lines
-  val L2_LINES = 0x1344          // RO line count
+  val L2_LINES = 0x1344          // RO line count (sets * ways)
   val L2_LINE_BYTES = 0x1348     // RO bytes per line
+  val L2_SETS = 0x134c           // RO set count (G4.2 set-associative geometry)
+
+  // G4.2 extension window (0x13b0..0x13d7), after the G7 per-context CP block.
+  // The base window above was full; these registers expose the associativity/
+  // MSHR counters without moving the existing L2 ABI.
+  val L2_EXT_BASE = 0x13b0
+  val L2_WAYS = 0x13b0           // RO ways per set (1/2/4)
+  val L2_MSHR_ENTRIES = 0x13b4   // RO MSHR fill entries
+  val L2_MSHR_ALLOCS = 0x13b8    // RO MSHR allocations
+  val L2_MSHR_MERGES = 0x13bc    // RO requests merged into an in-flight fill
+  val L2_MSHR_FULL = 0x13c0      // RO cycles a miss waited for a free MSHR
+  val L2_HIT_UNDER_MISS = 0x13c4 // RO hits serviced while a fill was in flight
+  val L2_EVICTIONS = 0x13c8      // RO valid lines evicted by a fill
+  val L2_ECC_CORRECTED = 0x13cc  // RO stub: ECC is not implemented (reads 0)
+  val L2_ECC_UNCORRECTED = 0x13d0// RO stub: ECC is not implemented (reads 0)
+  val L2_BANKS = 0x13d4          // RO slices/banks: 0, no banking in this slice
 
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any

@@ -27,11 +27,16 @@ object Generator extends App {
   // bypass path, for area/behaviour comparison. The Verilator model also has a
   // runtime bypass (`--l2 0`), so this is only needed for an RTL A/B build.
   val simL2 = sys.env.get("AURORA_L2").forall(v => v == "1" || v == "true")
+  // G4.2 associativity A/B: `AURORA_L2_WAYS=1` elaborates the direct-mapped
+  // geometry, 2/4 select the set-associative build (default 4).
+  val simL2Ways = sys.env.get("AURORA_L2_WAYS").map(_.toInt).getOrElse(4)
   val simConfig = AuroraConfig.default.copy(
-    numCU = 1, warpsPerCU = simWarps, useMMA = simMma, gto = simGto, useL2 = simL2)
+    numCU = 1, warpsPerCU = simWarps, useMMA = simMma, gto = simGto,
+    useL2 = simL2, l2Ways = simL2Ways)
   println(s"[aurora] config: numCU=${simConfig.numCU} warpsPerCU=${simConfig.warpsPerCU} " +
     s"gto=${simConfig.gto} backgroundMemory=${simConfig.backgroundMemory} " +
     s"smemBanks=${simConfig.smemBanks} useL2=${simConfig.useL2} " +
+    s"l2Ways=${simConfig.l2Ways} l2Mshr=${simConfig.l2MshrEntries} " +
     s"useMMA=${simConfig.useMMA}")
   ChiselStage.emitSystemVerilogFile(new AuroraTop(simConfig), Array("--target-dir", out))
 }
