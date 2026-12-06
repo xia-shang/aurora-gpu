@@ -1,0 +1,125 @@
+{
+  "model_version": "g8timing-v1",
+  "calibrated_on": "2026-12-06",
+  "rtl_revision": "master ce45c67 (RTL snapshot used by the G5/G8 evidence)",
+  "rtl_binaries": [
+    "build/obj_dir/aurora_sim",
+    "build/obj_dir_mma/aurora_sim_mma (MMA-enabled opt-in build)"
+  ],
+  "method": "The calibrated model is fit to the RTL perf-counter kernel-active cycles (sm__cycles_active), not to the host-visible cycles= line. cycles= additionally contains launch/host overhead and, for saxpy, the post-kernel L2 flush (4,103 cycles).",
+  "rtl_commands": {
+    "vecadd": "build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 --perf",
+    "saxpy": "build/obj_dir/aurora_sim --image build/saxpy.img --grid 1 --block 1 --perf",
+    "shared_reduce": "build/obj_dir/aurora_sim --image build/shared_reduce.img --grid 1 --block 32 --perf",
+    "atomic_sum": "build/obj_dir/aurora_sim --image build/atomic_sum.img --grid 1 --block 32 --perf",
+    "gemm_mma_f16": "build/obj_dir_mma/aurora_sim_mma --image build/gemm_mma_f16.img --grid 1 --block 32 --perf",
+    "gemm_mma": "build/obj_dir_mma/aurora_sim_mma --image build/gemm_mma.img --grid 1 --block 32 --perf",
+    "coopmat_gemm_f16": "build/obj_dir_mma/aurora_sim_mma --image build/coopmat_gemm_f16.img --grid 1 --block 32 --perf",
+    "coopmat_gemm_int8": "build/obj_dir_mma/aurora_sim_mma --image build/coopmat_gemm_int8.img --grid 1 --block 32 --perf"
+  },
+  "parameters": {
+    "timing_inst_cost": 2,
+    "timing_global_mem": 47,
+    "timing_global_miss": 7,
+    "timing_global_hit": 0,
+    "timing_wide_store_word_milli": 8630,
+    "timing_shared_word_milli": 2520,
+    "timing_shared_line": 0,
+    "timing_mma_cost": 16,
+    "timing_barrier_cost": 20,
+    "timing_l1_lines": 256,
+    "timing_l1_line_bytes": 64,
+    "timing_l1_write_allocate": false,
+    "timing_launch_overhead": 0
+  },
+  "kernels": [
+    {
+      "name": "vecadd",
+      "source": "tests/programs/vecadd.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 221,
+      "rtl_grid_cycles": 226,
+      "rtl_total_cycles": 1016,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/06 records 1,018 total cycles for an earlier RTL snapshot; the kernel-active comparison uses the perf counter."
+    },
+    {
+      "name": "saxpy",
+      "source": "tests/programs/saxpy.s",
+      "grid": 1,
+      "block": 1,
+      "rtl_active_cycles": 5712,
+      "rtl_grid_cycles": 9819,
+      "rtl_total_cycles": 10232,
+      "rtl_l2_flush_cycles": 4103,
+      "note": "docs/06 records 6,138 total cycles before the L2 was added; 10,232 - 4,103 = 6,129 matches it within 0.2%."
+    },
+    {
+      "name": "shared_reduce",
+      "source": "tests/programs/shared_reduce.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 3017,
+      "rtl_grid_cycles": 3022,
+      "rtl_total_cycles": 3064,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/06 records the functional result (496) but not a cycle count."
+    },
+    {
+      "name": "atomic_sum",
+      "source": "tests/programs/atomic_sum.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 2416,
+      "rtl_grid_cycles": 2421,
+      "rtl_total_cycles": 3064,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/06 records 3,068 total cycles for an earlier RTL snapshot; 3,064 current."
+    },
+    {
+      "name": "gemm_mma_f16",
+      "source": "thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 4151,
+      "rtl_grid_cycles": 4156,
+      "rtl_total_cycles": 5112,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/mma.md records 5,112 total cycles; this is the MMA opt-in build."
+    },
+    {
+      "name": "gemm_mma",
+      "source": "tests/programs/gemm_mma.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 2280,
+      "rtl_grid_cycles": 2285,
+      "rtl_total_cycles": 3064,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/mma.md records 3,064 total cycles; this is the MMA opt-in build."
+    },
+    {
+      "name": "coopmat_gemm_f16",
+      "source": "tests/programs/coopmat_gemm_f16.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 6875,
+      "rtl_grid_cycles": 6880,
+      "rtl_total_cycles": 7160,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/mma.md records 7,160 total cycles; this is the MMA opt-in build."
+    },
+    {
+      "name": "coopmat_gemm_int8",
+      "source": "tests/programs/coopmat_gemm_int8.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 6799,
+      "rtl_grid_cycles": 6804,
+      "rtl_total_cycles": 7160,
+      "rtl_l2_flush_cycles": 1,
+      "note": "docs/mma.md records 7,160 total cycles; this is the MMA opt-in build."
+    }
+  ]
+}
