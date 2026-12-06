@@ -381,6 +381,12 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
     val dbgMemBridgeBeat = Output(UInt(3.W))
     val dbgMemRamState = Output(UInt(4.W))
     val dbgMemRamBeat = Output(UInt(8.W))
+    // G4.3 coherent host-write aperture debug.
+    val dbgCohPend = Output(Bool())
+    val dbgCohDoneSeen = Output(Bool())
+    val dbgCohStoreIssued = Output(Bool())
+    val dbgCohDone = Output(Bool())
+    val dbgCohState = Output(UInt(3.W))
   })
 
   val cpu = Module(new Rv32iCore)
@@ -488,12 +494,21 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
   when(!io.run) { cohPend := false.B }
   gpu.io.coh.valid := cohPend
   gpu.io.coh.addr := cohAddrReg.pad(c.addrBits)
+  io.dbgCohPend := cohPend
+  io.dbgCohDoneSeen := cohDoneSeen
+  io.dbgCohStoreIssued := cohStoreIssued
+  io.dbgCohDone := gpu.io.coh.done
+  io.dbgCohState := gpu.io.dbgCohState
 
   // SRAM path.
   val sramReq = Wire(Decoupled(new SramReq))
   val hiHalf = addr(2)
+  // A store may only be issued once *this* store's coherence operation has
+  // completed. Requiring `cohPend` as well as `cohDoneSeen` closes the
+  // first-cycle window in which the previous store's `cohDoneSeen` would still
+  // be high: the store must capture its own request and see its own `done`.
   sramReq.valid := cpuReq.valid && isSram &&
-    (!cpuReq.bits.write || cohDoneSeen)
+    (!cpuReq.bits.write || (cohPend && cohDoneSeen))
   sramReq.bits.write := cpuReq.bits.write
   sramReq.bits.word := addr(SoCParams.byteBits - 1, 3)
   sramReq.bits.wdata := Mux(

@@ -151,6 +151,12 @@ diagnostic fallback. See
 for the protocol and the remaining gaps (no CPU cache, no coherent fabric,
 no IOMMU, no UMA).
 
+For testbench diagnosis `AuroraSoC` also exposes the aperture internals as
+top-level debug outputs: `dbgCohPend`, `dbgCohDoneSeen`,
+`dbgCohStoreIssued`, `dbgCohDone` and `dbgCohState` (the 7-state L2
+host-coherence FSM, 0 = idle). `soc_tb` prints them on its periodic progress
+and timeout lines; they are not part of the architectural ABI.
+
 ## 5. Firmware (`sw/soc/`)
 
 | File | Purpose |

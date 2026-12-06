@@ -24,6 +24,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     val host = Flipped(new HostBus)
     /** Coherent host-write aperture (G4.3). See [[HostCohPort]]. */
     val coh = Flipped(new HostCohPort(c))
+    /** G4.3 host-coherence FSM state (0 = idle), for integration debug. */
+    val dbgCohState = Output(UInt(3.W))
     val mem = new AuroraMemPort(c)
     val mem2 = new AuroraMemPort(c)
     val irq = Output(Bool())
@@ -90,8 +92,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // write has no cached copy to clean and the aperture completes immediately.
   if (c.useL2) {
     io.coh.done := Mux(l2En, l2.get.io.coh.done, true.B)
+    io.dbgCohState := Mux(l2En, l2.get.io.dbgCohState, 0.U)
   } else {
     io.coh.done := true.B
+    io.dbgCohState := 0.U
   }
 
   // The retained graphics port is unused. Drive a quiescent slave interface so

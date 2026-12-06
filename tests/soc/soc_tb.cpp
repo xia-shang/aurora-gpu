@@ -251,7 +251,7 @@ int main(int argc, char **argv) {
       std::fprintf(stderr,
                    "soc_tb: %llu cycles (%.1f s, %.0f cyc/s) pc=0x%08x irq=%d "
                    "arb(b=%d p=%d o=%u s=%u) mb(st=%u awd=%d beat=%u) "
-                   "mr(st=%u beat=%u)\n",
+                   "mr(st=%u beat=%u) coh(p=%d ds=%d si=%d d=%d st=%u)\n",
                    (unsigned long long)cycles, secs,
                    secs > 0 ? double(cycles) / secs : 0.0,
                    dut->io_dbgPc, int(dut->io_gpuIrq),
@@ -259,7 +259,10 @@ int main(int argc, char **argv) {
                    unsigned(dut->io_dbgArbOwner), unsigned(dut->io_dbgArbSel),
                    unsigned(dut->io_dbgMemBridgeState), int(dut->io_dbgMemBridgeAwDone),
                    unsigned(dut->io_dbgMemBridgeBeat), unsigned(dut->io_dbgMemRamState),
-                   unsigned(dut->io_dbgMemRamBeat));
+                   unsigned(dut->io_dbgMemRamBeat),
+                   int(dut->io_dbgCohPend), int(dut->io_dbgCohDoneSeen),
+                   int(dut->io_dbgCohStoreIssued), int(dut->io_dbgCohDone),
+                   unsigned(dut->io_dbgCohState));
     }
     step();
   }
@@ -274,6 +277,11 @@ int main(int argc, char **argv) {
                  unsigned(dut->io_dbgArbSel), unsigned(dut->io_dbgMemBridgeState),
                  int(dut->io_dbgMemBridgeAwDone), unsigned(dut->io_dbgMemBridgeBeat),
                  unsigned(dut->io_dbgMemRamState), unsigned(dut->io_dbgMemRamBeat));
+    std::fprintf(stderr,
+                 "soc_tb: coh p=%d doneSeen=%d storeIssued=%d done=%d l2state=%u\n",
+                 int(dut->io_dbgCohPend), int(dut->io_dbgCohDoneSeen),
+                 int(dut->io_dbgCohStoreIssued), int(dut->io_dbgCohDone),
+                 unsigned(dut->io_dbgCohState));
     return 1;
   }
 

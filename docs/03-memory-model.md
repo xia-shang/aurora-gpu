@@ -338,7 +338,10 @@ context, and `L2_COH_*` counts the host-write operations.
 bit4 is `done`; the counters below are free-running since reset. The explicit
 `L2_CTL` bit1 flush / bit2 invalidate path is unchanged and remains the
 fallback for debug and for hosts that do not implement the aperture
-(`sim/main.cpp --host-coh 0`).
+(`sim/main.cpp --host-coh 0`). The L2 also exposes `dbgCohState` (0 = idle,
+then lookup/read/clean/write-back-wait/invalidate/done) and `AuroraSoC`
+surfaces it with the four SoC-side aperture flags as top-level debug outputs
+for the testbench.
 
 | Register | Offset | Meaning |
 |---|---|---|

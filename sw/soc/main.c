@@ -137,6 +137,7 @@ typedef volatile u32 vu32;
 #define R_CP_CTX_PUBLISHED 0x13acu
 
 /* G4.3 coherent host-write aperture counters (L2 extension window). */
+#define R_L2_STATUS 0x1304u
 #define R_L2_COH_WRITES 0x13d8u
 #define R_L2_COH_HITS 0x13dcu
 #define R_L2_COH_WRITEBACKS 0x13e0u
@@ -970,21 +971,6 @@ static void run_workload(void) {
             }
             ++polls;
             ++printAt;
-            if (printAt == 1000u) {
-                uart_puts("dbg st=");
-                uart_hex(status);
-                uart_puts(" irq=");
-                uart_hex(GPU_REG(R_IRQ_STATUS));
-                uart_puts(" pc=");
-                uart_hex(GPU_REG(0x0060u));
-                uart_puts(" cu=");
-                uart_hex(GPU_REG(0x0064u));
-                uart_puts(" s1=");
-                uart_hex(GPU_REG(0x00a4u));
-                uart_puts(" ret=");
-                uart_hex(GPU_REG(0x00b8u));
-                uart_puts("\n");
-            }
             if (printAt == 5000u) {
                 printAt = 0;
                 uart_puts("poll status=");

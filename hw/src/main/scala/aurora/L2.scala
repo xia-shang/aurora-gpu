@@ -66,6 +66,8 @@ class L2(c: AuroraConfig) extends Module {
       * cycle `valid` rises until it falls, so a fill cannot race the host
       * store into the same line. */
     val coh = Flipped(new HostCohPort(c))
+    /** G4.3 host-coherence FSM state, for integration debug/tests. */
+    val dbgCohState = Output(UInt(3.W))
     /** Cycle-accurate counters for the perf window (docs/perf.md). */
     val stats = Output(new Bundle {
       val requests = UInt(32.W)
@@ -344,13 +346,22 @@ class L2(c: AuroraConfig) extends Module {
   val cohRdata = RegInit(0.U(c.dataBits.W))
   val cohRdPend = RegInit(false.B)
   val cohDone = RegInit(false.B)
+  // Edge-triggered request latch: one coherence operation per rising edge of
+  // `io.coh.valid`. This keeps back-to-back host stores independent even if a
+  // new `valid` arrives before the previous `done` level has fallen.
+  val cohPrevValid = RegInit(false.B)
+  val cohReqPend = RegInit(false.B)
   when(cohRdPend) {
     cohRdata := rdataLine
     cohRdPend := false.B
   }
   val cohBusy = cohState =/= cIdle
   val cohActive = io.coh.valid || cohBusy
-  io.coh.done := cohDone
+  // `done` is a handshake level for the *current* request, not a stale latch:
+  // while a request is still latched and waiting to start/execute, mask it so
+  // the host cannot mistake the previous operation's completion for this one.
+  io.coh.done := cohDone && !cohReqPend
+  io.dbgCohState := cohState
 
   // ------------------------------------------------------------ accept path
   val freeSlotVec = VecInit(sl.map(s => !s.valid))
@@ -729,14 +740,27 @@ class L2(c: AuroraConfig) extends Module {
   val cohHitNow = cohHitVec.asUInt.orR
   val cohWayNow = PriorityEncoder(cohHitVec).pad(wayBits)
   val cohDirtyNow = cohHitNow && dirty(cohSet)(cohWayNow)
-  val cohStart = io.coh.valid && !cohDone && cohState === cIdle &&
+  val cohStart = cohReqPend && cohState === cIdle &&
     fsm === fsIdle && !flushReq && !invReq && idleNoWork
 
-  when(cohState === cIdle && !io.coh.valid) { cohDone := false.B }
-  when(cohStart) {
+  cohPrevValid := io.coh.valid
+  when(io.coh.valid && !cohPrevValid) {
+    // Latch the address at the request edge; it is stable while `valid` is
+    // held (the host commits only after `done`).
     cohAddrReg := io.coh.addr
     cohSet := setOf(io.coh.addr)
     cohTag := tagOf(io.coh.addr)
+    cohReqPend := true.B
+    // Kill any stale `done` level from the previous operation immediately, so
+    // the host can never mistake it for this request's completion.
+    cohDone := false.B
+  }
+  when(cohState === cIdle && !io.coh.valid) {
+    cohDone := false.B
+    cohReqPend := false.B
+  }
+  when(cohStart) {
+    cohReqPend := false.B
     cohDone := false.B
     cohState := cLookup
   }
