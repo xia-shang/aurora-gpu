@@ -139,8 +139,10 @@ def iso(t: dt.datetime) -> str:
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def sha256(path: Path) -> str | None:
-    if not path.is_file() or path.stat().st_size > 128 * 1024 * 1024:
+def sha256(path: Path, max_size: int | None = 128 * 1024 * 1024) -> str | None:
+    if not path.is_file():
+        return None
+    if max_size is not None and path.stat().st_size > max_size:
         return None
     try:
         h = hashlib.sha256()
@@ -265,8 +267,11 @@ def gem5_artifact(opt: Path | None, commit_ts: int) -> dict:
         st = opt.stat()
         info["size_bytes"] = st.st_size
         info["mtime_utc"] = iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
-        info["sha256"] = sha256(opt)
+        # gem5.opt is ~1.1 GiB; hash it anyway so the external tool is
+        # identified by content, not only by mtime/size.
+        info["sha256"] = sha256(opt, max_size=None)
         info["files"] = [file_meta(opt, commit_ts)]
+        info["files"][0]["sha256"] = info["sha256"]
         info["stale"] = st.st_mtime < commit_ts
         info["stale_against"] = {
             "sha": g0_gate.git("log", "-1", "--format=%H", "--", "thirdparty/gem5"),
