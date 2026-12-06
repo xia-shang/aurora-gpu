@@ -243,6 +243,12 @@ configured Vulkan build to run); the RTL, SoC, MCU and gem5 numbers below are
 **recorded evidence** from the cited documents, not re-run for this docs
 change. Re-running them on the G0 manifest is G0.2 work.
 
+The numbers in this section are the G0-era baseline snapshot. The current
+executable matrix — 348 Python tests (5 skipped), 20 CTest entries, 27 gem5
+vectors — is recorded by the release gate in
+[`17-release-gate.md` §5](17-release-gate.md#5-current-matrix). The old table
+is kept as the historical seed of the G0 manifest, not as today's count.
+
 ### 5.0 Baseline manifest (G0 input)
 
 | Item | Value on this revision |
