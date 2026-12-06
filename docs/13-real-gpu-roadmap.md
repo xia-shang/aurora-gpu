@@ -787,16 +787,23 @@ Atomics are forwarded as uncached RMWs and a matching dirty line is cleaned
 first; MMU page-walk reads allocate in the same L2.
 
 Evidence: the extended `tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/
-atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`, L2 on/off
-byte-identical plus emulator golden, geometry and MSHR-coverage checks);
-`tests/l2/` (standalone 16 KiB 4-way L2: four-tag associativity, MSHR merge and
-full, hit-under-miss ordering, write-hit merge, flush writeback, invalidate
-and atomic RMW); `tests/run_atomics_sim.py`; the coalescer A/B; the MCU
-firmware test; the triangle VS/raster/FS/ROP demo; and the `l2:`/`L2_*`
-counters (sets/ways/evictions/MSHR alloc/merge/full/hit-under-miss). Not done:
-16+ hashed slices/banks, ECC, sector granularity, zero/constant compression and
-the FR-FCFS controller. The ECC and bank counter registers exist only as
-documented zero stubs.
+atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`, 8 kernels,
+L2 on/off byte-identical plus emulator golden, geometry and MSHR-coverage
+checks; `l2_bench` 512 warm hits / 516 fills, `l2_assoc` 124 hits / 9 misses /
+0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2: 29/29 checks
+for four-tag associativity, MSHR merge and full, hit-under-miss ordering,
+write-hit merge, flush writeback, invalidate and atomic RMW); the atomics test
+(1344 words, 72 forwarded RMWs), the coalescer A/B (7/7 kernels), the MCU
+firmware test (48 stages), and the `l2:`/`L2_*` counters (sets/ways/evictions/
+MSHR alloc/merge/full/hit-under-miss). A bounded triangle run completed the VS
+kernel and the hardware rasterizer (5832 fragments) through the G4.2 L2; the
+full ROP pass was not re-measured under G4.2 because the `-O0` Verilator model
+exceeded the practical runtime budget, so the previous slice's full-triangle
+result is **not** re-claimed here. The ROP/MCU/CP RTL is unchanged; their
+line-read/line-write/atomic paths are covered by the L2 integration tests.
+Not done: 16+ hashed slices/banks, ECC, sector granularity, zero/constant
+compression and the FR-FCFS controller. The ECC and bank counter registers
+exist only as documented zero stubs.
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus

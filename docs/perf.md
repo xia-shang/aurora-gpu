@@ -554,7 +554,7 @@ The old direct-mapped 4096-line L2 also aliased all four on line index 500; the
 | L2 reads / hits / misses | 133 / 124 / 9 |
 | MSHR allocations | 9 (one per miss) |
 | Evictions | 0 |
-| External line fills | 10 (4 data + code) |
+| External line fills / requests | 9 / 10 (4 data + code, plus one output store) |
 | Cycles, L2 on / bypassed | 8,186 / 8,186 |
 
 A direct-mapped L2 would have evicted on each of the 124 later visits, turning
@@ -572,6 +572,13 @@ MSHR, and a hit response overtaking a pending fill. Measured summary:
 `AURORA_L2_WAYS=1 scripts/build_sim.sh` elaborates the direct-mapped A/B model
 from the same source; the default build is 4-way, which is what
 `tests/run_l2_sim.py` asserts.
+
+Build-cost note: the G4.2 top elaborates to ~80 MB of SystemVerilog (67 MB of
+Verilator sources); the serial `scripts/build_sim.sh` took ~38 min for the
+Verilator conversion (171 MB of generated C++ in 60 files). The `-O0` Verilator model is
+correspondingly slower than the pre-G4.2 one, which is why the full triangle
+ROP pass is not re-run in this revision (the bounded run reached the hardware
+rasterizer: 5832 fragments in 48,115 cycles).
 
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
