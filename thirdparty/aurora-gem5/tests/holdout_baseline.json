@@ -67,7 +67,7 @@
     "config": "numCU=1 warpsPerCU=2 backgroundMemory=true smemBanks=32 useL2=true l2Ways=4 l2Mshr=4 useMMA=false",
     "note": "Revision-drift check, not the primary held-out comparison. The fresh RTL has the G4.2 4-way L2/MSHR and later changes; the prebuilt fit-set binary predates them. The model coefficients were fit on the older snapshot, so this table measures model-v1-vs-current-RTL drift as well as the held-out kernel error.",
     "commands": {
-      "build": "SKIP_RTL=1 AURORA_RTL_DIR=build/rtl-fresh AURORA_OBJ_DIR=build/obj_dir-fresh AURORA_SIM_NAME=aurora_sim_fresh JOBS=2 scripts/build_sim.sh",
+      "build": "AURORA_RTL_DIR=build/rtl-fresh AURORA_OBJ_DIR=build/obj_dir-fresh AURORA_SIM_NAME=aurora_sim_fresh JOBS=2 scripts/build_sim.sh (the run in this worktree re-ran the Verilator step with SKIP_RTL=1 after linking thirdparty/picorv32 from the primary checkout)",
       "holdout": "thirdparty/aurora-gem5/tests/run_gem5_holdout.sh --sim build/obj_dir-fresh/aurora_sim_fresh"
     },
     "kernels": {
