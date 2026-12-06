@@ -31,15 +31,18 @@ VECADD_HDR := $(BUILD)/vecadd_kernel.h
 SAXPY_HDR := $(BUILD)/saxpy_kernel.h
 SAXPY_DATA_HDR := $(BUILD)/saxpy_data.h
 GATE_HDR := $(GATE_BUILD)/gate_vectors.h
+TIMING_HDR := $(BUILD)/timing_vectors.h
 
 SMOKE_OBJS := $(BUILD)/start.o $(BUILD)/main.o
 GATE_OBJS := $(BUILD)/start.o $(BUILD)/gate_main.o
+TIMING_OBJS := $(BUILD)/start.o $(BUILD)/timing_main.o
 SMOKE_ELF := $(BUILD)/aurora_firmware.elf
 GATE_ELF := $(BUILD)/gate_firmware.elf
+TIMING_ELF := $(BUILD)/timing_firmware.elf
 
-.PHONY: all smoke gate clean check-toolchain
+.PHONY: all smoke gate timing clean check-toolchain
 
-all: smoke gate
+all: smoke gate timing
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -73,6 +76,9 @@ $(SAXPY_DATA_HDR): gen_saxpy_data.py | $(BUILD)
 $(GATE_HDR): $(AURORA)/tests/gen_gate_vectors.py $(ROOT)/sw/aurora_asm/golden.py | $(GATE_BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_gate_vectors.py --out $@
 
+$(TIMING_HDR): $(AURORA)/tests/gen_timing_vectors.py | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) $(AURORA)/tests/gen_timing_vectors.py --out $@
+
 $(BUILD)/start.o: start.S | $(BUILD)
 	$(CC) $(CFLAGS) -c $< -o $@
 
@@ -81,6 +87,9 @@ $(BUILD)/main.o: main.c aurora_gem5.h $(VECADD_HDR) $(SAXPY_HDR) $(SAXPY_DATA_HD
 
 $(BUILD)/gate_main.o: gate_main.c aurora_gem5.h $(GATE_HDR) | $(BUILD)
 	$(CC) $(CFLAGS) -I$(GATE_BUILD) -c $< -o $@
+
+$(BUILD)/timing_main.o: timing_main.c aurora_gem5.h $(TIMING_HDR) | $(BUILD)
+	$(CC) $(CFLAGS) -Wno-array-bounds -c $< -o $@
 
 $(SMOKE_ELF): $(SMOKE_OBJS) link.ld
 	$(CC) $(LDFLAGS) $(SMOKE_OBJS) -o $@
@@ -92,9 +101,16 @@ $(GATE_ELF): $(GATE_OBJS) link.ld
 	$(OBJCOPY) -O binary $@ $(BUILD)/gate_firmware.bin
 	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/gate_firmware.lst
 
+$(TIMING_ELF): $(TIMING_OBJS) link.ld
+	$(CC) $(LDFLAGS) $(TIMING_OBJS) -o $@
+	$(OBJCOPY) -O binary $@ $(BUILD)/timing_firmware.bin
+	$(RISCV)/riscv64-unknown-elf-objdump -d $@ > $(BUILD)/timing_firmware.lst
+
 smoke: check-toolchain $(SMOKE_ELF)
 
 gate: check-toolchain $(GATE_ELF)
+
+timing: check-toolchain $(TIMING_ELF)
 
 clean:
 	rm -rf $(BUILD)

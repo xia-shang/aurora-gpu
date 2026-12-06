@@ -130,6 +130,37 @@ constexpr uint32_t REG_GEM5_DMA_WRITES = 0x41c;
 constexpr uint32_t REG_GEM5_LANE_INSTS_LO = 0x420;
 constexpr uint32_t REG_GEM5_LANE_INSTS_HI = 0x424;
 
+// Last-kernel timing-model diagnostics (docs/10-gem5.md §5).
+constexpr uint32_t REG_GEM5_TIMING_MODE = 0x428;
+constexpr uint32_t REG_GEM5_LAST_CYCLES_LO = 0x42c;
+constexpr uint32_t REG_GEM5_LAST_CYCLES_HI = 0x430;
+constexpr uint32_t REG_GEM5_LAST_INSTS_LO = 0x434;
+constexpr uint32_t REG_GEM5_LAST_INSTS_HI = 0x438;
+constexpr uint32_t REG_GEM5_LAST_ALU = 0x43c;
+constexpr uint32_t REG_GEM5_LAST_FP = 0x440;
+constexpr uint32_t REG_GEM5_LAST_LSU = 0x444;
+constexpr uint32_t REG_GEM5_LAST_CTRL = 0x448;
+constexpr uint32_t REG_GEM5_LAST_MMA = 0x44c;
+constexpr uint32_t REG_GEM5_LAST_GMEM_INSTS = 0x450;
+constexpr uint32_t REG_GEM5_LAST_GLINES = 0x454;
+constexpr uint32_t REG_GEM5_LAST_GHITS = 0x458;
+constexpr uint32_t REG_GEM5_LAST_GMISSES = 0x45c;
+constexpr uint32_t REG_GEM5_LAST_GWORDS = 0x460;
+constexpr uint32_t REG_GEM5_LAST_GSTORE_WORDS = 0x464;
+constexpr uint32_t REG_GEM5_LAST_GWIDE_STORE_WORDS = 0x468;
+constexpr uint32_t REG_GEM5_LAST_SMEM_INSTS = 0x46c;
+constexpr uint32_t REG_GEM5_LAST_SLINES = 0x470;
+constexpr uint32_t REG_GEM5_LAST_SWORDS = 0x474;
+constexpr uint32_t REG_GEM5_LAST_BARRIERS = 0x478;
+constexpr uint32_t REG_GEM5_LAST_CODE_LINES = 0x47c;
+constexpr uint32_t REG_GEM5_LAST_MEM_STALL_LO = 0x480;
+constexpr uint32_t REG_GEM5_LAST_MEM_STALL_HI = 0x484;
+constexpr uint32_t REG_GEM5_LAST_GEM5_MISS_LO = 0x488;
+constexpr uint32_t REG_GEM5_LAST_GEM5_MISS_HI = 0x48c;
+constexpr uint32_t REG_GEM5_LAST_LAUNCH = 0x490;
+constexpr uint32_t REG_GEM5_LAST_GLOAD_LINES = 0x494;
+constexpr uint32_t REG_GEM5_LAST_GSTORE_LINES = 0x498;
+
 enum CpOpcode : uint32_t
 {
     CP_NOP = 0,
@@ -178,11 +209,73 @@ AuroraGPU::AuroraGPU(const Params &p)
     kernelOptions.branchCost = p.branch_cost;
     kernelOptions.barrierCost = p.barrier_cost;
 
+    applyTimingOptions(p);
+
     // Statistics are registered by AuroraGPUStats' constructor.
 
     if (pioSize < 0x500)
         fatal("AuroraGPU BAR0 must be at least 0x500 bytes (got 0x%x)",
               pioSize);
+}
+
+void
+AuroraGPU::applyTimingOptions(const Params &p)
+{
+    timingModeName = p.timing_mode;
+    if (timingModeName == "functional") {
+        kernelOptions.timing = aurora::TimingMode::Functional;
+        return;
+    }
+
+    kernelOptions.timing = aurora::TimingMode::Analytical;
+    kernelOptions.timingInstCost = p.timing_inst_cost;
+    kernelOptions.timingMmaCost = p.timing_mma_cost;
+    kernelOptions.timingBarrierCost = p.timing_barrier_cost;
+    kernelOptions.timingGlobalMissCost = p.timing_global_miss;
+    kernelOptions.timingGlobalHitCost = p.timing_global_hit;
+    kernelOptions.timingGlobalMemCost = p.timing_global_mem;
+    kernelOptions.timingGlobalWordCost = p.timing_global_word;
+    kernelOptions.timingWideStoreWordCost = p.timing_wide_store_word;
+    kernelOptions.timingWideStoreWordMilli = p.timing_wide_store_word_milli;
+    kernelOptions.timingSharedLineCost = p.timing_shared_line;
+    kernelOptions.timingSharedWordCost = p.timing_shared_word;
+    kernelOptions.timingSharedWordMilli = p.timing_shared_word_milli;
+    kernelOptions.timingLaunchOverhead = p.timing_launch_overhead;
+    kernelOptions.timingIssueSlotCost = p.timing_issue_slot_cost;
+    kernelOptions.timingL1Lines = p.timing_l1_lines;
+    kernelOptions.timingL1LineBytes = p.timing_l1_line_bytes;
+    kernelOptions.timingL1WriteAllocate = p.timing_l1_write_allocate;
+    kernelOptions.cycleTicks = gpuCycle ? gpuCycle : 1;
+
+    if (timingModeName == "calibrated") {
+        kernelOptions.timing = aurora::TimingMode::Calibrated;
+    } else if (timingModeName == "analytical") {
+        // First-principles defaults: one issue+execute cycle pair per warp
+        // instruction, the gem5 DMA latency for a miss, and a cheap
+        // conflict-free shared-memory line.  Calibrated mode uses the
+        // SimObject parameters instead (docs/10-gem5.md §5).
+        kernelOptions.timing = aurora::TimingMode::Analytical;
+        kernelOptions.timingInstCost = 2;
+        kernelOptions.timingMmaCost = 8;
+        kernelOptions.timingBarrierCost = 20;
+        kernelOptions.timingGlobalMissCost = 0;
+        kernelOptions.timingGlobalHitCost = 2;
+        kernelOptions.timingGlobalMemCost = 0;
+        kernelOptions.timingGlobalWordCost = 0;
+        kernelOptions.timingWideStoreWordCost = 0;
+        kernelOptions.timingWideStoreWordMilli = 0;
+        kernelOptions.timingSharedLineCost = 8;
+        kernelOptions.timingSharedWordCost = 0;
+        kernelOptions.timingSharedWordMilli = 0;
+        kernelOptions.timingLaunchOverhead = 0;
+        kernelOptions.timingIssueSlotCost = 1;
+        kernelOptions.timingL1Lines = 256;
+        kernelOptions.timingL1LineBytes = 64;
+        kernelOptions.timingL1WriteAllocate = false;
+    } else {
+        fatal("AuroraGPU: timing_mode must be functional, analytical or "
+              "calibrated (got '%s')", timingModeName);
+    }
 }
 
 AuroraGPU::AuroraGPUStats::AuroraGPUStats(AuroraGPU *parent)
@@ -212,7 +305,41 @@ AuroraGPU::AuroraGPUStats::AuroraGPUStats(AuroraGPU *parent)
       ADD_STAT(dmaLatency, statistics::units::Tick::get(),
                "Cumulative atomic DMA latency observed"),
       ADD_STAT(cpCommands, statistics::units::Count::get(),
-               "Command-processor ring commands retired")
+               "Command-processor ring commands retired"),
+      ADD_STAT(aluInstructions, statistics::units::Count::get(),
+               "Timing model: ALU warp instructions"),
+      ADD_STAT(fpInstructions, statistics::units::Count::get(),
+               "Timing model: FP warp instructions"),
+      ADD_STAT(lsuInstructions, statistics::units::Count::get(),
+               "Timing model: LSU warp instructions"),
+      ADD_STAT(ctrlInstructions, statistics::units::Count::get(),
+               "Timing model: control-flow warp instructions"),
+      ADD_STAT(mmaInstructions, statistics::units::Count::get(),
+               "Timing model: MMA warp instructions"),
+      ADD_STAT(globalMemInstructions, statistics::units::Count::get(),
+               "Timing model: global-memory warp instructions"),
+      ADD_STAT(globalLineOps, statistics::units::Count::get(),
+               "Timing model: unique global L1 lines touched"),
+      ADD_STAT(globalLineHits, statistics::units::Count::get(),
+               "Timing model: global L1 line hits"),
+      ADD_STAT(globalLineMisses, statistics::units::Count::get(),
+               "Timing model: global L1 line misses"),
+      ADD_STAT(globalWideStoreWords, statistics::units::Count::get(),
+               "Timing model: 32-bit words in 128-bit global stores"),
+      ADD_STAT(sharedMemInstructions, statistics::units::Count::get(),
+               "Timing model: shared-memory warp instructions"),
+      ADD_STAT(sharedLineOps, statistics::units::Count::get(),
+               "Timing model: unique shared-memory lines touched"),
+      ADD_STAT(barrierOps, statistics::units::Count::get(),
+               "Timing model: BAR.SYNC operations"),
+      ADD_STAT(codeLines, statistics::units::Count::get(),
+               "Timing model: unique instruction-cache lines fetched"),
+      ADD_STAT(memoryStallCycles, statistics::units::Tick::get(),
+               "Timing model: memory stall cycles attributed"),
+      ADD_STAT(gem5MissCycles, statistics::units::Tick::get(),
+               "Timing model: miss cycles taken from gem5 DMA latency"),
+      ADD_STAT(launchCycles, statistics::units::Tick::get(),
+               "Timing model: fixed launch overhead attributed")
 {
 }
 
@@ -252,6 +379,7 @@ AuroraGPU::read(uint64_t addr, unsigned size, void *data)
     const bool ok = !pkt->isError();
     delete pkt;
 
+    lastDmaAccessTicks = static_cast<uint64_t>(latency);
     dmaReadsTotal++;
     dmaReadBytesTotal += size;
     dmaLatencyTicks += latency;
@@ -271,6 +399,7 @@ AuroraGPU::write(uint64_t addr, unsigned size, const void *data)
     const bool ok = !pkt->isError();
     delete pkt;
 
+    lastDmaAccessTicks = static_cast<uint64_t>(latency);
     dmaWritesTotal++;
     dmaWriteBytesTotal += size;
     dmaLatencyTicks += latency;
@@ -425,6 +554,50 @@ AuroraGPU::readReg32(uint32_t offset)
       case REG_GEM5_FAULT: return lastFaultCode;
       case REG_GEM5_DMA_READS: return static_cast<uint32_t>(dmaReadsTotal);
       case REG_GEM5_DMA_WRITES: return static_cast<uint32_t>(dmaWritesTotal);
+
+      case REG_GEM5_TIMING_MODE:
+        return static_cast<uint32_t>(kernelOptions.timing);
+      case REG_GEM5_LAST_CYCLES_LO:
+        return static_cast<uint32_t>(lastKernelStats.cycles);
+      case REG_GEM5_LAST_CYCLES_HI:
+        return static_cast<uint32_t>(lastKernelStats.cycles >> 32);
+      case REG_GEM5_LAST_INSTS_LO:
+        return static_cast<uint32_t>(lastKernelStats.instructions);
+      case REG_GEM5_LAST_INSTS_HI:
+        return static_cast<uint32_t>(lastKernelStats.instructions >> 32);
+      case REG_GEM5_LAST_ALU: return lastKernelStats.aluInsts;
+      case REG_GEM5_LAST_FP: return lastKernelStats.fpInsts;
+      case REG_GEM5_LAST_LSU: return lastKernelStats.lsuInsts;
+      case REG_GEM5_LAST_CTRL: return lastKernelStats.ctrlInsts;
+      case REG_GEM5_LAST_MMA: return lastKernelStats.mmaInsts;
+      case REG_GEM5_LAST_GMEM_INSTS: return lastKernelStats.globalMemInsts;
+      case REG_GEM5_LAST_GLINES: return lastKernelStats.globalLineOps;
+      case REG_GEM5_LAST_GHITS: return lastKernelStats.globalLineHits;
+      case REG_GEM5_LAST_GMISSES: return lastKernelStats.globalLineMisses;
+      case REG_GEM5_LAST_GWORDS: return lastKernelStats.globalLaneWords;
+      case REG_GEM5_LAST_GSTORE_WORDS:
+        return lastKernelStats.globalStoreLaneWords;
+      case REG_GEM5_LAST_GWIDE_STORE_WORDS:
+        return lastKernelStats.globalWideStoreLaneWords;
+      case REG_GEM5_LAST_SMEM_INSTS: return lastKernelStats.sharedMemInsts;
+      case REG_GEM5_LAST_SLINES: return lastKernelStats.sharedLineOps;
+      case REG_GEM5_LAST_SWORDS: return lastKernelStats.sharedLaneWords;
+      case REG_GEM5_LAST_BARRIERS: return lastKernelStats.barrierOps;
+      case REG_GEM5_LAST_CODE_LINES: return lastKernelStats.codeLines;
+      case REG_GEM5_LAST_MEM_STALL_LO:
+        return static_cast<uint32_t>(lastKernelStats.memoryStallCycles);
+      case REG_GEM5_LAST_MEM_STALL_HI:
+        return static_cast<uint32_t>(lastKernelStats.memoryStallCycles >> 32);
+      case REG_GEM5_LAST_GEM5_MISS_LO:
+        return static_cast<uint32_t>(lastKernelStats.gem5MissCycles);
+      case REG_GEM5_LAST_GEM5_MISS_HI:
+        return static_cast<uint32_t>(lastKernelStats.gem5MissCycles >> 32);
+      case REG_GEM5_LAST_LAUNCH:
+        return static_cast<uint32_t>(lastKernelStats.launchCycles);
+      case REG_GEM5_LAST_GLOAD_LINES:
+        return static_cast<uint32_t>(lastKernelStats.globalLoadLines);
+      case REG_GEM5_LAST_GSTORE_LINES:
+        return static_cast<uint32_t>(lastKernelStats.globalStoreLines);
       default: return 0;
     }
 }
@@ -773,6 +946,7 @@ AuroraGPU::runKernel(const aurora::LaunchConfig &config)
 void
 AuroraGPU::recordKernel(const aurora::KernelStats &ks)
 {
+    lastKernelStats = ks;
     stats.launches++;
     stats.workgroups += ks.workgroups;
     stats.warpInstructions += ks.instructions;
@@ -784,6 +958,24 @@ AuroraGPU::recordKernel(const aurora::KernelStats &ks)
     stats.dmaReadBytes = dmaReadBytesTotal;
     stats.dmaWriteBytes = dmaWriteBytesTotal;
     stats.dmaLatency = dmaLatencyTicks;
+
+    stats.aluInstructions += ks.aluInsts;
+    stats.fpInstructions += ks.fpInsts;
+    stats.lsuInstructions += ks.lsuInsts;
+    stats.ctrlInstructions += ks.ctrlInsts;
+    stats.mmaInstructions += ks.mmaInsts;
+    stats.globalMemInstructions += ks.globalMemInsts;
+    stats.globalLineOps += ks.globalLineOps;
+    stats.globalLineHits += ks.globalLineHits;
+    stats.globalLineMisses += ks.globalLineMisses;
+    stats.globalWideStoreWords += ks.globalWideStoreLaneWords;
+    stats.sharedMemInstructions += ks.sharedMemInsts;
+    stats.sharedLineOps += ks.sharedLineOps;
+    stats.barrierOps += ks.barrierOps;
+    stats.codeLines += ks.codeLines;
+    stats.memoryStallCycles += ks.memoryStallCycles;
+    stats.gem5MissCycles += ks.gem5MissCycles;
+    stats.launchCycles += ks.launchCycles;
 
     gpuCyclesTotal += ks.cycles;
     gpuInstructionsTotal += ks.instructions;

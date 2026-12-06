@@ -52,3 +52,55 @@ class AuroraGPU(DmaDevice):
         128, "Maximum threads per workgroup (ABI limit)"
     )
     trace_launches = Param.Bool(False, "Print one line per launch to stderr")
+
+    # ------------------------------------------------------------ timing model
+    # Selector (docs/10-gem5.md §5):
+    #   functional  legacy L0 model: semantics plus the fixed adders above.
+    #   analytical  structural issue/class/memory model with defaults.
+    #   calibrated  same model with the RTL-calibrated parameters below.
+    timing_mode = Param.String(
+        "functional", "functional | analytical | calibrated"
+    )
+    timing_inst_cost = Param.Unsigned(
+        2, "Kernel cycles per warp instruction (issue + execute)"
+    )
+    timing_mma_cost = Param.Unsigned(16, "Extra cycles per MMA instruction")
+    timing_barrier_cost = Param.Unsigned(20, "Extra cycles per BAR.SYNC")
+    timing_global_miss = Param.Unsigned(
+        7, "Global-memory line miss cost; 0 uses the gem5 DMA latency"
+    )
+    timing_global_hit = Param.Unsigned(0, "Global-memory L1 hit cost")
+    timing_global_mem = Param.Unsigned(
+        47, "Fixed cost per global-memory instruction"
+    )
+    timing_global_word = Param.Unsigned(
+        0, "Cost per 32-bit lane word of global traffic"
+    )
+    timing_wide_store_word = Param.Unsigned(
+        0, "Cost per 32-bit lane word of a 128-bit global store"
+    )
+    timing_wide_store_word_milli = Param.Unsigned(
+        8630, "128-bit store word cost in thousandths of a cycle"
+    )
+    timing_shared_line = Param.Unsigned(
+        0, "Cost per unique 64-byte shared-memory line"
+    )
+    timing_shared_word = Param.Unsigned(
+        0, "Cost per 32-bit lane word of shared-memory traffic"
+    )
+    timing_shared_word_milli = Param.Unsigned(
+        2520, "Shared-memory lane word cost in thousandths of a cycle"
+    )
+    timing_launch_overhead = Param.Unsigned(
+        0, "Fixed per-kernel launch overhead in GPU cycles"
+    )
+    timing_issue_slot_cost = Param.Unsigned(
+        1, "Issue slots consumed per warp instruction"
+    )
+    timing_l1_lines = Param.Unsigned(
+        256, "Per-CU direct-mapped L1 tag lines (0 disables hits)"
+    )
+    timing_l1_line_bytes = Param.Unsigned(64, "L1 line size in bytes")
+    timing_l1_write_allocate = Param.Bool(
+        False, "Model write-allocate in the L1 tag model"
+    )

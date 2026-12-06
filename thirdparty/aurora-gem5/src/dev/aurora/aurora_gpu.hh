@@ -39,6 +39,7 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     bool read(uint64_t addr, unsigned size, void *data) override;
     bool write(uint64_t addr, unsigned size, const void *data) override;
     bool contains(uint64_t addr, unsigned size) const override;
+    uint64_t lastAccessTicks() const override { return lastDmaAccessTicks; }
 
   private:
     // ---------------------------------------------------------------- state
@@ -49,8 +50,13 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     const int interruptId;
     RequestorID requestorId = 0;
 
+    // Latency of the most recent atomic-DMA access, in host ticks.  The
+    // calibrated timing model converts this to GPU cycles for memory stalls.
+    uint64_t lastDmaAccessTicks = 0;
+
     // Model knobs.
     aurora::KernelOptions kernelOptions;
+    std::string timingModeName;
 
     // Legacy host register file.
     uint32_t status = 0;          // bit0 busy, bit1 done, bit2 fault
@@ -141,6 +147,7 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     uint64_t dmaLatencyTicks = 0;
     uint32_t lastFaultCode = 0;
     uint32_t lastFaultPc = 0;
+    aurora::KernelStats lastKernelStats;
 
     EventFunctionWrapper launchEvent;
     EventFunctionWrapper doneEvent;
@@ -162,6 +169,7 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
     void processDone();
 
     void recordKernel(const aurora::KernelStats &stats);
+    void applyTimingOptions(const Params &p);
     void raiseInterrupt();
     void clearLegacyStatus(uint32_t bits);
     void setLegacyDone();
@@ -193,6 +201,25 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
         statistics::Scalar dmaWriteBytes;
         statistics::Scalar dmaLatency;
         statistics::Scalar cpCommands;
+
+        // Timing-model counters (docs/10-gem5.md §5).
+        statistics::Scalar aluInstructions;
+        statistics::Scalar fpInstructions;
+        statistics::Scalar lsuInstructions;
+        statistics::Scalar ctrlInstructions;
+        statistics::Scalar mmaInstructions;
+        statistics::Scalar globalMemInstructions;
+        statistics::Scalar globalLineOps;
+        statistics::Scalar globalLineHits;
+        statistics::Scalar globalLineMisses;
+        statistics::Scalar globalWideStoreWords;
+        statistics::Scalar sharedMemInstructions;
+        statistics::Scalar sharedLineOps;
+        statistics::Scalar barrierOps;
+        statistics::Scalar codeLines;
+        statistics::Scalar memoryStallCycles;
+        statistics::Scalar gem5MissCycles;
+        statistics::Scalar launchCycles;
     };
 
     AuroraGPUStats stats;

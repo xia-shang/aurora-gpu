@@ -442,6 +442,17 @@ Kernel::Kernel(GuestMem &mem, const LaunchConfig &config,
     if (cfg.smemBytes == 0)
         cfg.smemBytes = opt.smemBytes;
     stats.threads = cfg.totalWorkgroups() * cfg.totalThreads();
+    if (opt.timing != TimingMode::Functional) {
+        if (opt.timingInstCost == 0)
+            opt.timingInstCost = 1;
+        if (opt.timingL1LineBytes < 32)
+            opt.timingL1LineBytes = 32;
+        if (opt.timingL1Lines)
+            l1.assign(opt.timingL1Lines, L1Line{});
+        curGlobalLines.reserve(256);
+        curSharedLines.reserve(256);
+        codeLineCache.reserve(256);
+    }
 }
 
 uint64_t
@@ -482,8 +493,12 @@ Kernel::guestRead(uint64_t addr, unsigned size, uint8_t *out)
 {
     if (!mem.read(addr, size, out))
         return false;
+    if (mem.lastAccessTicks() > lastAccessTicks)
+        lastAccessTicks = mem.lastAccessTicks();
     stats.memReads++;
     stats.memReadBytes += size;
+    if (!inCodeFetch)
+        noteGlobalAccess(addr, size);
     return true;
 }
 
@@ -492,9 +507,55 @@ Kernel::guestWrite(uint64_t addr, unsigned size, const uint8_t *in)
 {
     if (!mem.write(addr, size, in))
         return false;
+    if (mem.lastAccessTicks() > lastAccessTicks)
+        lastAccessTicks = mem.lastAccessTicks();
     stats.memWrites++;
     stats.memWriteBytes += size;
+    if (!inCodeFetch)
+        noteGlobalAccess(addr, size);
     return true;
+}
+
+void
+Kernel::noteGlobalAccess(uint64_t addr, unsigned size)
+{
+    if (opt.timing == TimingMode::Functional)
+        return;
+    if (size == 0)
+        return;
+    const uint64_t lineBytes = opt.timingL1LineBytes;
+    const uint64_t first = addr / lineBytes;
+    const uint64_t last = (addr + size - 1) / lineBytes;
+    for (uint64_t line = first; line <= last; line++) {
+        if (std::find(curGlobalLines.begin(), curGlobalLines.end(), line) ==
+            curGlobalLines.end())
+            curGlobalLines.push_back(line);
+    }
+    const uint32_t words = (size + 3) / 4;
+    curGlobalWords += words;
+    if (curStore) {
+        curGlobalStoreWords += words;
+        if (curWideStore)
+            curGlobalWideStoreWords += words;
+    }
+}
+
+void
+Kernel::noteSharedAccess(uint64_t addr, unsigned size)
+{
+    if (opt.timing == TimingMode::Functional)
+        return;
+    if (size == 0)
+        return;
+    const uint64_t lineBytes = opt.timingL1LineBytes;
+    const uint64_t first = addr / lineBytes;
+    const uint64_t last = (addr + size - 1) / lineBytes;
+    for (uint64_t line = first; line <= last; line++) {
+        if (std::find(curSharedLines.begin(), curSharedLines.end(), line) ==
+            curSharedLines.end())
+            curSharedLines.push_back(line);
+    }
+    curSharedWords += (size + 3) / 4;
 }
 
 uint64_t
@@ -556,9 +617,19 @@ Kernel::fetchWord(uint32_t pc)
     if (it != codeCache.end())
         return it->second;
     uint8_t buf[8];
+    inCodeFetch = true;
     if (!guestRead(cfg.codeAddr + pc, 8, buf))
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "instruction fetch outside device memory");
+    inCodeFetch = false;
+    if (opt.timing != TimingMode::Functional) {
+        const uint64_t line = (cfg.codeAddr + pc) / opt.timingL1LineBytes;
+        if (std::find(codeLineCache.begin(), codeLineCache.end(), line) ==
+            codeLineCache.end()) {
+            codeLineCache.push_back(line);
+            stats.codeLines++;
+        }
+    }
     uint64_t word = 0;
     for (int i = 0; i < 8; i++)
         word |= static_cast<uint64_t>(buf[i]) << (8 * i);
@@ -849,6 +920,11 @@ Kernel::resetWorkgroup(uint32_t wgId)
     shared.assign(cfg.smemBytes, 0);
     arrived.clear();
     waiting.clear();
+    warpCycles.assign(nwarps, 0);
+    wgInsts = 0;
+    wgBarriers = 0;
+    for (L1Line &line : l1)
+        line = L1Line{};
     curWarp = -1;
     curLane = -1;
     curPc = 0;
@@ -905,7 +981,12 @@ Kernel::runWorkgroup(uint32_t wgId)
                 fault(FaultCode::WATCHDOG_TIMEOUT, "max steps exceeded");
             curWarp = static_cast<int>(w.warpId);
             uint32_t mask = 0;
-            wgCycles += step(w, mask);
+            const uint32_t cost = step(w, mask);
+            if (opt.timing == TimingMode::Functional)
+                wgCycles += cost;
+            else
+                warpCycles[w.warpId] += cost;
+            wgInsts++;
             steps++;
             progressed = true;
             releaseBarrier();
@@ -918,6 +999,13 @@ Kernel::runWorkgroup(uint32_t wgId)
         if (!progressed)
             fault(FaultCode::BARRIER_DEADLOCK,
                   "all warps are blocked at a barrier");
+    }
+    if (opt.timing != TimingMode::Functional) {
+        uint64_t maxWarp = 0;
+        for (uint64_t cycles : warpCycles)
+            maxWarp = std::max(maxWarp, cycles);
+        const uint64_t issueCycles = wgInsts * opt.timingIssueSlotCost;
+        wgCycles = std::max(maxWarp, issueCycles);
     }
     cuCycles[cu] += wgCycles;
     stats.workgroups++;
@@ -949,6 +1037,10 @@ Kernel::run()
                 stats.cycles = std::max(stats.cycles, cuCycles[i]);
                 stats.busyCycles += cuCycles[i];
             }
+            if (opt.timing != TimingMode::Functional) {
+                stats.launchCycles = opt.timingLaunchOverhead;
+                stats.cycles += stats.launchCycles;
+            }
             stats.instructions = steps;
         }
     } catch (const Fault &f) {
@@ -961,6 +1053,17 @@ Kernel::run()
 uint32_t
 Kernel::step(Warp &w, uint32_t &maskOut)
 {
+    curGlobalLines.clear();
+    curSharedLines.clear();
+    curGlobalWords = 0;
+    curGlobalStoreWords = 0;
+    curGlobalWideStoreWords = 0;
+    curSharedWords = 0;
+    curStore = false;
+    curWideStore = false;
+    curBarrier = false;
+    lastAccessTicks = 0;
+
     const uint32_t pcBefore = w.pc;
     const uint64_t word = fetchWord(w.pc);
     curWord = static_cast<uint32_t>(word);
@@ -976,7 +1079,18 @@ Kernel::step(Warp &w, uint32_t &maskOut)
         w.pc += 16;
         w.vmcnt++;
         stats.laneInstructions += popcount32(mask);
-        return execLong(w, linst, mask);
+        if (opt.timing != TimingMode::Functional && linst.vcls == kV2LClassMem) {
+            curStore = (linst.vop == 1);
+            curWideStore = false;
+        }
+        const uint32_t execCost = execLong(w, linst, mask);
+        if (opt.timing == TimingMode::Functional)
+            return execCost;
+        const uint8_t cls = (linst.vcls == kV2LClassMem) ? 2
+                            : (linst.vcls == kV2LClassAlu ||
+                               linst.vcls == kV2LClassVector) ? 0
+                                                             : 4;
+        return calibratedInstructionCost(cls);
     }
     const Inst inst = decode(word);
     const bool predWriter = isPredWriter(inst);
@@ -986,19 +1100,141 @@ Kernel::step(Warp &w, uint32_t &maskOut)
     w.vmcnt++;
     stats.laneInstructions += popcount32(mask);
 
-    uint32_t cost = opt.issueCost;
+    if (opt.timing != TimingMode::Functional && inst.cls == 2) {
+        const uint8_t op = inst.opBase();
+        curStore = op == 1 || op == 3 || op == 5 || op == 10 || op == 11 ||
+                   op == 12 || op == 15 || op == 19;
+        curWideStore = curStore && (inst.typ & 7) == 7;
+    }
+    if (opt.timing != TimingMode::Functional && inst.cls == 3 &&
+        inst.opBase() == 4)
+        curBarrier = true;
+
+    uint32_t execCost = opt.issueCost;
     switch (inst.cls) {
-      case 0: cost += execAlu(w, inst, mask) - opt.issueCost; break;
-      case 1: cost += execFp(w, inst, mask) - opt.issueCost; break;
-      case 2: cost += execMem(w, inst, mask) - opt.issueCost; break;
-      case 3: cost += execCtrl(w, inst, mask, pcBefore) - opt.issueCost; break;
-      case 4: cost += execMisc(w, inst, mask) - opt.issueCost; break;
-      case 6: cost += execMma(w, inst, mask) - opt.issueCost; break;
-      case 7: cost += execSys(w, inst, mask) - opt.issueCost; break;
+      case 0: execCost += execAlu(w, inst, mask) - opt.issueCost; break;
+      case 1: execCost += execFp(w, inst, mask) - opt.issueCost; break;
+      case 2: execCost += execMem(w, inst, mask) - opt.issueCost; break;
+      case 3: execCost += execCtrl(w, inst, mask, pcBefore) - opt.issueCost;
+              break;
+      case 4: execCost += execMisc(w, inst, mask) - opt.issueCost; break;
+      case 6: execCost += execMma(w, inst, mask) - opt.issueCost; break;
+      case 7: execCost += execSys(w, inst, mask) - opt.issueCost; break;
       default:
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "instruction class " + std::to_string(inst.cls) +
               " is not supported");
+    }
+    if (opt.timing == TimingMode::Functional)
+        return execCost;
+    return calibratedInstructionCost(inst.cls);
+}
+
+bool
+Kernel::l1Lookup(uint64_t line, bool store)
+{
+    if (l1.empty())
+        return false;
+    // Write-through, no write-allocate: a store always pays the memory path
+    // and does not make the line resident (docs/13-real-gpu-roadmap.md, L1).
+    if (store && !opt.timingL1WriteAllocate)
+        return false;
+    const uint64_t index = line % l1.size();
+    const uint64_t tag = line / l1.size();
+    L1Line &entry = l1[index];
+    if (entry.valid && entry.tag == tag)
+        return true;
+    entry.valid = true;
+    entry.tag = tag;
+    return false;
+}
+
+uint32_t
+Kernel::calibratedMemCost()
+{
+    uint32_t cost = 0;
+
+    if (!curGlobalLines.empty()) {
+        stats.globalMemInsts++;
+        cost += opt.timingGlobalMemCost;
+        if (curStore)
+            stats.globalStoreLines += curGlobalLines.size();
+        else
+            stats.globalLoadLines += curGlobalLines.size();
+        for (uint64_t line : curGlobalLines) {
+            stats.globalLineOps++;
+            if (l1Lookup(line, curStore)) {
+                stats.globalLineHits++;
+                cost += opt.timingGlobalHitCost;
+            } else {
+                stats.globalLineMisses++;
+                uint32_t miss = opt.timingGlobalMissCost;
+                if (miss == 0) {
+                    const uint64_t ticks = lastAccessTicks;
+                    miss = static_cast<uint32_t>(
+                        (ticks + opt.cycleTicks - 1) / opt.cycleTicks);
+                    if (miss == 0)
+                        miss = 30;
+                    stats.gem5MissCycles += miss;
+                }
+                cost += miss;
+            }
+        }
+        stats.globalLaneWords += curGlobalWords;
+        stats.globalStoreLaneWords += curGlobalStoreWords;
+        stats.globalWideStoreLaneWords += curGlobalWideStoreWords;
+        cost += opt.timingGlobalWordCost * curGlobalWords;
+        cost += opt.timingWideStoreWordCost * curGlobalWideStoreWords;
+        cost += (curGlobalWideStoreWords * opt.timingWideStoreWordMilli +
+                 999) / 1000;
+    }
+
+    if (!curSharedLines.empty()) {
+        stats.sharedMemInsts++;
+        stats.sharedLineOps += curSharedLines.size();
+        stats.sharedLaneWords += curSharedWords;
+        cost += opt.timingSharedLineCost *
+                static_cast<uint32_t>(curSharedLines.size());
+        cost += opt.timingSharedWordCost * curSharedWords;
+        cost += (curSharedWords * opt.timingSharedWordMilli + 999) / 1000;
+    }
+
+    stats.memoryStallCycles += cost;
+    return cost;
+}
+
+uint32_t
+Kernel::calibratedInstructionCost(uint8_t cls)
+{
+    uint32_t cost = opt.timingInstCost;
+    switch (cls) {
+      case 0:
+        stats.aluInsts++;
+        break;
+      case 1:
+        stats.fpInsts++;
+        break;
+      case 2:
+        stats.lsuInsts++;
+        cost += calibratedMemCost();
+        break;
+      case 3:
+        stats.ctrlInsts++;
+        if (curBarrier) {
+            stats.barrierOps++;
+            cost += opt.timingBarrierCost;
+        }
+        break;
+      case 4:
+        stats.miscInsts++;
+        break;
+      case 6:
+        stats.mmaInsts++;
+        cost += opt.timingMmaCost;
+        break;
+      default:
+        stats.miscInsts++;
+        break;
     }
     return cost;
 }
@@ -1386,6 +1622,7 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
     // §6, docs/16-aisa-v2.md §5.2); it must not alias guest physical memory.
     auto loadShared = [&](uint64_t addr, unsigned n,
                           bool signExtend_) -> uint64_t {
+        noteSharedAccess(addr, n);
         uint64_t value = 0;
         for (unsigned i = 0; i < n; i++)
             value |= static_cast<uint64_t>(shared[addr + i]) << (8 * i);
@@ -1394,6 +1631,7 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
         return value;
     };
     auto storeShared = [&](uint64_t addr, unsigned n, uint64_t value) {
+        noteSharedAccess(addr, n);
         for (unsigned i = 0; i < n; i++)
             shared[addr + i] = static_cast<uint8_t>(value >> (8 * i));
     };

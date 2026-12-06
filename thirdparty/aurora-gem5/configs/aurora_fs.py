@@ -94,6 +94,36 @@ parser.add_argument("--gpu-cycle", default="1ns")
 parser.add_argument("--gpu-mem-cost", type=int, default=24)
 parser.add_argument("--gpu-smem-cost", type=int, default=8)
 parser.add_argument("--gpu-fp-cost", type=int, default=4)
+parser.add_argument("--gpu-timing",
+                    choices=["functional", "analytical", "calibrated"],
+                    default="functional",
+                    help="GPU timing model (default: functional)")
+parser.add_argument("--gpu-inst-cost", type=int, default=None,
+                    help="calibrated: cycles per warp instruction")
+parser.add_argument("--gpu-global-miss", type=int, default=None,
+                    help="calibrated: global line miss cost (0 = gem5 DMA)")
+parser.add_argument("--gpu-global-hit", type=int, default=None,
+                    help="calibrated: global L1 hit cost")
+parser.add_argument("--gpu-global-mem", type=int, default=None,
+                    help="calibrated: fixed cost per global memory instruction")
+parser.add_argument("--gpu-global-word", type=int, default=None,
+                    help="calibrated: cost per global lane word")
+parser.add_argument("--gpu-wide-store-word", type=int, default=None,
+                    help="calibrated: cost per word of a 128-bit store")
+parser.add_argument("--gpu-wide-store-word-milli", type=int, default=None,
+                    help="calibrated: 128-bit store word cost (milli-cycles)")
+parser.add_argument("--gpu-shared-line", type=int, default=None,
+                    help="calibrated: cost per shared-memory line")
+parser.add_argument("--gpu-shared-word-milli", type=int, default=None,
+                    help="calibrated: shared lane word cost (milli-cycles)")
+parser.add_argument("--gpu-mma-cost", type=int, default=None,
+                    help="calibrated: extra cost per MMA instruction")
+parser.add_argument("--gpu-l1-lines", type=int, default=None,
+                    help="calibrated: L1 tag lines (0 disables hits)")
+parser.add_argument("--gpu-launch-overhead", type=int, default=None,
+                    help="calibrated: fixed per-kernel launch overhead")
+parser.add_argument("--mem-latency", default="30ns",
+                    help="SimpleMemory latency (default: 30ns)")
 parser.add_argument("--gpu-trace", action="store_true",
                     help="print one line per kernel launch")
 parser.add_argument("--interrupt-id", type=int, default=11,
@@ -176,6 +206,23 @@ else:
     system.cpu.icache_port = system.membus.cpu_side_ports
     system.cpu.dcache_port = system.membus.cpu_side_ports
 
+timing = {}
+for arg, param in (
+        ("gpu_inst_cost", "timing_inst_cost"),
+        ("gpu_global_miss", "timing_global_miss"),
+        ("gpu_global_hit", "timing_global_hit"),
+        ("gpu_global_mem", "timing_global_mem"),
+        ("gpu_global_word", "timing_global_word"),
+        ("gpu_wide_store_word", "timing_wide_store_word"),
+        ("gpu_wide_store_word_milli", "timing_wide_store_word_milli"),
+        ("gpu_shared_line", "timing_shared_line"),
+        ("gpu_shared_word_milli", "timing_shared_word_milli"),
+        ("gpu_mma_cost", "timing_mma_cost"),
+        ("gpu_l1_lines", "timing_l1_lines"),
+        ("gpu_launch_overhead", "timing_launch_overhead")):
+    if getattr(args, arg) is not None:
+        timing[param] = getattr(args, arg)
+
 system.aurora = AuroraGPU(
     pio_addr=BAR0_BASE,
     pio_size=BAR0_SIZE,
@@ -187,7 +234,9 @@ system.aurora = AuroraGPU(
     mem_cost=args.gpu_mem_cost,
     smem_cost=args.gpu_smem_cost,
     fp_cost=args.gpu_fp_cost,
+    timing_mode=args.gpu_timing,
     trace_launches=args.gpu_trace,
+    **timing,
 )
 system.aurora.pio = system.iobus.mem_side_ports
 system.aurora.dma = system.membus.cpu_side_ports
@@ -205,7 +254,8 @@ uncacheable = (
 system.cpu.mmu.pma_checker = PMAChecker(uncacheable=uncacheable)
 
 system.mem_ctrl = SimpleMemory(
-    range=system.mem_ranges[0], latency="30ns", bandwidth="0GiB/s"
+    range=system.mem_ranges[0], latency=args.mem_latency,
+    bandwidth="0GiB/s"
 )
 system.mem_ctrl.port = system.membus.mem_side_ports
 

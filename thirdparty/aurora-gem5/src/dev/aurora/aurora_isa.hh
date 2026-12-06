@@ -56,6 +56,21 @@ enum class FaultCode : uint8_t
 
 const char *faultName(FaultCode code);
 
+/**
+ * Timing-model selector (docs/10-gem5.md §5).
+ *
+ * Functional keeps the original L0 behavior byte-for-byte (semantics plus the
+ * coarse fixed adders) so the architecture gate remains reproducible.
+ * Analytical is the structural issue/class/memory model, and Calibrated is the
+ * same model with the RTL-calibrated parameter set.
+ */
+enum class TimingMode : uint8_t
+{
+    Functional = 0,
+    Analytical = 1,
+    Calibrated = 2,
+};
+
 /** Device memory interface used by the interpreter. */
 class GuestMem
 {
@@ -70,6 +85,14 @@ class GuestMem
 
     /** Address range accepted by the device, used for diagnostics. */
     virtual bool contains(uint64_t addr, unsigned size) const = 0;
+
+    /**
+     * Latency of the most recent device access in host ticks.  The gem5
+     * device returns the atomic-DMA latency reported by the memory system;
+     * standalone users return 0 and the interpreter then falls back to its
+     * configured latency.
+     */
+    virtual uint64_t lastAccessTicks() const { return 0; }
 };
 
 struct Fault
@@ -123,6 +146,58 @@ struct KernelOptions
     uint32_t barrierCost = 20;
     /** Base for the S2R clock registers. */
     uint64_t clockBase = 0;
+
+    // ------------------------------------------------------ timing selector
+    TimingMode timing = TimingMode::Functional;
+
+    /**
+     * Kernel cycles per warp instruction for the analytical/calibrated model.
+     * The measured RTL retires one warp instruction in two SM cycles
+     * (issue + execute), so the calibrated default is 2.
+     */
+    uint32_t timingInstCost = 2;
+
+    /** Extra cycles per MMA instruction (MMA unit stall). */
+    uint32_t timingMmaCost = 16;
+
+    /** Extra cycles per BAR.SYNC in the workgroup (charged once). */
+    uint32_t timingBarrierCost = 20;
+
+    /**
+     * Global-memory line cost in GPU cycles.  A value of 0 makes the model use
+     * the latency returned by the gem5 memory system for a miss.
+     */
+    uint32_t timingGlobalMissCost = 0;
+    uint32_t timingGlobalHitCost = 4;
+    /** Fixed cost per global-memory instruction (LSU/scoreboard pipeline). */
+    uint32_t timingGlobalMemCost = 0;
+    /** Cost per 32-bit lane word of global traffic. */
+    uint32_t timingGlobalWordCost = 0;
+    /** Cost per 32-bit lane word of a 128-bit (16-byte) global store. */
+    uint32_t timingWideStoreWordCost = 0;
+    /** Same, in thousandths of a cycle (calibrated sub-cycle coefficients). */
+    uint32_t timingWideStoreWordMilli = 0;
+
+    /** Cost per unique 64-byte shared-memory line touched by an instruction. */
+    uint32_t timingSharedLineCost = 40;
+    /** Cost per 32-bit lane word of shared-memory traffic. */
+    uint32_t timingSharedWordCost = 0;
+    /** Same, in thousandths of a cycle. */
+    uint32_t timingSharedWordMilli = 0;
+
+    /** Fixed launch overhead added once per kernel (0 = kernel only). */
+    uint32_t timingLaunchOverhead = 0;
+
+    /** Issue slots consumed by one warp instruction in the per-CU model. */
+    uint32_t timingIssueSlotCost = 1;
+
+    /** Per-CU direct-mapped L1 tag model (0 lines disables hit modeling). */
+    uint32_t timingL1Lines = 256;
+    uint32_t timingL1LineBytes = 64;
+    bool timingL1WriteAllocate = false;
+
+    /** GPU cycle period in host ticks, used to convert gem5 DMA latency. */
+    uint64_t cycleTicks = 1;
 };
 
 struct KernelStats
@@ -140,6 +215,31 @@ struct KernelStats
     uint64_t memReadBytes = 0;
     uint64_t memWriteBytes = 0;
     uint64_t sharedOps = 0;
+
+    // ---- timing-model counters (also exposed through the gem5 device) ----
+    uint64_t aluInsts = 0;
+    uint64_t fpInsts = 0;
+    uint64_t lsuInsts = 0;
+    uint64_t ctrlInsts = 0;
+    uint64_t mmaInsts = 0;
+    uint64_t miscInsts = 0;
+    uint64_t globalMemInsts = 0;
+    uint64_t globalLineOps = 0;
+    uint64_t globalLineHits = 0;
+    uint64_t globalLineMisses = 0;
+    uint64_t globalLoadLines = 0;
+    uint64_t globalStoreLines = 0;
+    uint64_t globalLaneWords = 0;
+    uint64_t globalStoreLaneWords = 0;
+    uint64_t globalWideStoreLaneWords = 0;
+    uint64_t sharedMemInsts = 0;
+    uint64_t sharedLineOps = 0;
+    uint64_t sharedLaneWords = 0;
+    uint64_t barrierOps = 0;
+    uint64_t codeLines = 0;
+    uint64_t memoryStallCycles = 0;
+    uint64_t gem5MissCycles = 0;
+    uint64_t launchCycles = 0;
 
     std::string summary() const;
 };
@@ -253,6 +353,29 @@ class Kernel
     KernelStats stats;
     std::vector<uint32_t> pcHistogram;
 
+    // Timing-model state (docs/10-gem5.md §5).
+    struct L1Line
+    {
+        uint64_t tag = ~0ull;
+        bool valid = false;
+    };
+    std::vector<L1Line> l1;
+    std::vector<uint64_t> warpCycles;
+    std::vector<uint64_t> curGlobalLines;
+    std::vector<uint64_t> curSharedLines;
+    std::vector<uint64_t> codeLineCache;
+    uint32_t curGlobalWords = 0;
+    uint32_t curGlobalStoreWords = 0;
+    uint32_t curGlobalWideStoreWords = 0;
+    uint32_t curSharedWords = 0;
+    bool curStore = false;
+    bool curWideStore = false;
+    bool inCodeFetch = false;
+    bool curBarrier = false;
+    uint64_t wgInsts = 0;
+    uint64_t wgBarriers = 0;
+    uint64_t lastAccessTicks = 0;
+
     // Fault context.
     int curWarp = -1;
     int curLane = -1;
@@ -311,6 +434,12 @@ class Kernel
     uint32_t execCtrl(Warp &w, const Inst &inst, uint32_t mask,
                       uint32_t pcBefore);
     uint32_t execMisc(Warp &w, const Inst &inst, uint32_t mask);
+
+    void noteGlobalAccess(uint64_t addr, unsigned size);
+    void noteSharedAccess(uint64_t addr, unsigned size);
+    bool l1Lookup(uint64_t line, bool store);
+    uint32_t calibratedMemCost();
+    uint32_t calibratedInstructionCost(uint8_t cls);
 
     void releaseBarrier();
     void runWorkgroup(uint32_t wgId);
