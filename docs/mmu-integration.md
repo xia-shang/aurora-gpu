@@ -1,7 +1,10 @@
 # Aurora GPU — MMU Integration
 
 Status: the Sv39-compatible MMU/TLB/page walker is implemented, unit-tested
-standalone, and **integrated on the SIMT global data path**. Every
+standalone, and **integrated on the SIMT global data path**. The **first
+MMU v2 (G4.4) increment** adds 9-bit ASIDs, global entries and flush-by-ASID
+shootdown, U/S privilege enforcement with SUM/MXR, and an explicit hardware
+A/D policy. Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
 `AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
 virtual addresses before the L1D request, and the page walker reaches memory
@@ -20,10 +23,10 @@ Verification status (this branch):
 |---|---|---|
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
-| Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 286/286 requests pass |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 227 tests, 5 skipped, OK |
+| Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 321/321 requests pass |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 359 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` |
-| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 72,638 SoC cycles |
+| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 185,871 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS (unchanged behaviour through the bypass) |
 
 ## 1. Module and interface
@@ -33,6 +36,7 @@ class MmuReq extends Bundle {
   val vaddr = UInt(64.W)
   val write = Bool()
   val exec  = Bool()
+  val user  = Bool()          // 1 = U-mode, 0 = S-mode
 }
 class MmuResp extends Bundle {
   val paddr    = UInt(40.W)
@@ -47,6 +51,10 @@ class MMU(c: AuroraConfig) extends Module {
     val satp  = Input(UInt(64.W))
     val enable = Input(Bool())
     val flush = Input(Bool())
+    val flushAsid = Input(Bool())
+    val flushAsidVal = Input(UInt(9.W))
+    val sum = Input(Bool())
+    val mxr = Input(Bool())
   })
 }
 ```
@@ -56,7 +64,10 @@ output, and `io.mem` is an `AuroraMemPort` master for PTE line reads. The
 walker keeps at most one request active and one PTE line read outstanding.
 `resp` is valid exactly once per accepted `req`; a fault is a normal response
 (`fault=1`), not a hang. `io.req.ready` is low while a translation or a
-response is pending, and during the `io.flush` cycle.
+response is pending, and during a `flush`/`flushAsid` cycle. `flush` drops
+every TLB/PWC entry; `flushAsid` drops the non-global entries of
+`flushAsidVal`. `sum`/`mxr` are the `sstatus.SUM`/`sstatus.MXR` bits; `user`
+on the request selects the requester's privilege.
 
 `MMU` requires `c.addrBits == 40` and `c.dataBits == 512` (one 64-byte line
 holds eight PTEs).
@@ -81,7 +92,7 @@ holds eight PTEs).
 
 ```
 satp[63:60] MODE      8 = Sv39; 0 = bare; other values fault
-satp[59:44] ASID      ignored in v1 (TLB is ASID-less)
+satp[59:44] ASID      9-bit address-space ID; tags the TLB/PWC (MMU v2)
 satp[43:0]  root PPN  root PA = PPN << 12
 ```
 
@@ -89,7 +100,11 @@ The implemented physical width is 40 bits, so only root PPN bits `[27:0]` are
 used and `satp[43:28]` must be zero; otherwise every request faults. The root
 table must be 4 KiB aligned (it is, by construction). Bare mode
 (`MODE=0`) and `io.enable=0` return `PA = VA[39:0]`; no canonical check is made
-in bypass.
+in bypass. The ASID does not change a translation by itself — the root PPN
+selects the page tables — but it separates TLB/PWC entries, so switching to
+another ASID does not alias another address space even without a flush. Reusing
+an ASID for a *different* address space requires `MMU_FLUSH_ASID` (or a
+flush-all) after the page-table update.
 
 ### 2.3 PTE format
 
@@ -99,8 +114,8 @@ in bypass.
 | 1 | R | readable leaf |
 | 2 | W | writable leaf (`W=1,R=0` is reserved and faults) |
 | 3 | X | executable leaf |
-| 4 | U | user (parsed; v1 request interface has no privilege input) |
-| 5 | G | global (parsed; ASID-less v1) |
+| 4 | U | user page; enforced against `MmuReq.user` (see 2.4) |
+| 5 | G | global mapping: matches every ASID and survives flush-by-ASID |
 | 6 | A | accessed; required for every access |
 | 7 | D | dirty; required for writes |
 | 9:8 | RSW | ignored |
@@ -108,10 +123,13 @@ in bypass.
 | 63:54 | — | ignored (N/PBMT/reserved) |
 
 A PTE with `R=X=0` is a non-leaf pointer (`V=1` required). A PTE with `R=1`
-or `X=1` is a leaf. `A`/`D` are checked but **not updated by hardware**: the
-software page-table manager must pre-set them, or take the fault and set them
-before retrying. `U`/`G` are parsed for future privilege/ASID support but do
-not affect v1 translation.
+or `X=1` is a leaf. `A`/`D` follow the implemented **fault-and-software-manage
+policy**: they are checked but **not updated by hardware**. A missing `A`, or a
+missing `D` on a write, faults with code 7; the software page-table manager
+sets the bit, shoots the ASID down (`MMU_FLUSH_ASID`) and retries. The RTL and
+the reference model (`tests/test_mmu_model.py`) implement exactly this policy;
+there is no PTE write path in the walker. `U` is enforced against the requester
+and `G` makes the mapping global (see 2.4/2.6).
 
 ### 2.4 Walk and leaf rules
 
@@ -121,8 +139,12 @@ Start at `a = satp PPN << 12`; for `i = 2,1,0` read the 8-byte PTE at
 1. `V=0` → invalid PTE.
 2. `W=1,R=0` → reserved.
 3. `pte[53:38] != 0` → reserved (physical address out of range).
-4. Leaf (`R|X`): check the access rights, then `A`/`D`, then form the PA; the
-   TLB is filled and the response returned.
+4. Leaf (`R|X`): check the privilege (`U`) first, then the access rights,
+   then `A`/`D`, then form the PA; the TLB is filled and the response
+   returned. Privilege: U-mode may only use U pages (`!U` is
+   `FAULT_PRIVILEGE`); S-mode may only execute S pages and may load/store a U
+   page only when `sstatus.SUM=1`. An execute-only page is readable by a load
+   only when `sstatus.MXR=1`.
    - level 1 (2 MiB): `pte[18:10]` must be zero.
    - level 2 (1 GiB): `pte[27:10]` must be zero.
    - violation → misaligned-superpage fault.
@@ -149,6 +171,7 @@ verification/debug on `MMU_FAULT`.
 | 5 | misaligned superpage | 2/1 GiB leaf with low PPN bits set |
 | 6 | bad satp | unsupported MODE, or root PPN outside the 40-bit PA |
 | 7 | A/D | `A=0`, or `D=0` on a write |
+| 8 | privilege | U-mode on a supervisor page, or S-mode on a U page without SUM (exec of a U page always faults in S-mode) |
 
 ### 2.6 Memory port behaviour for walks
 
@@ -160,17 +183,34 @@ return the line containing the requested address for an aligned read, exactly
 as `L1D`/`L2` already do. Since the G4 L2 integration the walker master joins
 the same merged arbiter and its line reads allocate in the shared L2, so
 repeated walks over the same page-table line hit there. A walk needs 1–3 line
-reads. The page-walk cache
-(8 entries, fully associative, keyed by the 40-bit PTE address) and the TLB
-(32 entries, fully associative, 4 KiB/2 MiB/1 GiB tags, caching `R/W/X` and
-`A/D`) remove most of them. The TLB re-checks permissions and `A/D` on a hit.
+reads. The page-walk cache (8 entries, fully associative, keyed by
+`(ASID, 40-bit PTE address)`; a global PTE matches every ASID) and the TLB
+(32 entries, fully associative, 4 KiB/2 MiB/1 GiB tags, caching `ASID`, `G`,
+`U`, `R/W/X` and `A/D`) remove most of them. The TLB re-checks privilege,
+permissions and `A/D` on a hit.
 
-`io.flush` clears both arrays in one cycle. It is intended to be asserted
-when the MMU is quiescent (no accepted request in flight); an in-flight walk
-completes and may refill the TLB. Asserting `flush` blocks `req.ready` for
-that cycle, so no lookup races the clear. The CU integration pulses `flush`
-from `MMU_FLUSH` and requires the firmware to write it only while the GPU is
-idle (after a fence).
+Shootdown semantics and ordering (MMU v2):
+
+- `MMU_FLUSH` (`io.flush`) clears **every** TLB/PWC entry, including global
+  ones. Use it for an address-space teardown or when in doubt.
+- `MMU_FLUSH_ASID` (`io.flushAsid` + `io.flushAsidVal`) clears only the
+  **non-global** entries of that ASID (SFENCE.VMA-with-`rs2` semantics).
+  Global mappings from other ASIDs stay resident.
+- Both pulses increment an internal flush epoch. A walk accepted before the
+  flush does not refill either array afterwards, so a shootdown cannot be
+  undone by a late fill. The response of that in-flight walk still carries the
+  pre-flush translation, so the CU must be quiescent (or the translation
+  discarded) across a mapping change. `io.req.ready` is held low during the
+  flush cycle, so no lookup races the clear.
+- Software order for a mapping change: (1) write the new PTE, (2) make the
+  write visible to the walker (a device/L2 fence at the boundary),
+  (3) `MMU_FLUSH_ASID` for the owning ASID, (4) resume work. For a `satp`
+  change, write `SATP_LO`/`SATP_HI` (the ASID is in `SATP_HI[27:12]`) only
+  while the GPU is idle, then either rely on the ASID tag (new address space)
+  or flush.
+- The CU integration pulses `flush` from `MMU_FLUSH` and `flushAsid` from
+  `MMU_FLUSH_ASID`; both require a quiescent GPU (after a fence). `MMU_FLUSH`
+  also clears the sticky `MMU_FAULT.VALID`.
 
 ## 3. Integration into the CU/L1 path (implemented)
 
@@ -255,22 +295,26 @@ ISA fault 3.
 
 ### 3.5 MMU CSR window (`AuroraTop`)
 
-Broadcast to all CUs, 32-bit little-endian registers at 0x01e0..0x01f8:
+Broadcast to all CUs; 32-bit little-endian registers. The v2 additions are
+`MMU_PRIV` at the free slot 0x01dc and `MMU_FLUSH_ASID` at 0x01fc.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
+| 0x01dc | `MMU_PRIV` | RW | bit0 user (1 = U-mode), bit1 `sstatus.SUM`, bit2 `sstatus.MXR` |
 | 0x01e0 | `MMU_ENABLE` | RW | bit0: 1 = translation active; `SATP.MODE` selects Sv39/bare |
 | 0x01e4 | `SATP_LO` | RW | `satp[31:0]` (root PPN in `[27:0]`) |
-| 0x01e8 | `SATP_HI` | RW | `satp[63:32]`; MODE is bits `[31:28]` (8 = Sv39) |
+| 0x01e8 | `SATP_HI` | RW | `satp[63:32]`; MODE is bits `[31:28]` (8 = Sv39), ASID is bits `[27:12]` (`satp[59:44]`) |
 | 0x01ec | `MMU_FLUSH` | W1P | one-cycle flush to every CU's TLB/PWC; also clears `MMU_FAULT.VALID` and the per-CU fault record |
 | 0x01f0 | `MMU_FAULT` | RO | bit0 VALID; bits `[15:8]` detailed MMU code; bit16 access was a write; bits `[31:24]` ISA fault code reported on `WgDone` (3 for a page fault) |
 | 0x01f4 | `MMU_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
 | 0x01f8 | `MMU_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+| 0x01fc | `MMU_FLUSH_ASID` | W | flush the non-global TLB/PWC entries of `wdata[8:0]` (global entries stay) |
 
 The first page fault after a flush is latched; `MMU_FLUSH` clears `VALID` (the
 code/address registers keep the last fault for post-mortem inspection). The
-host must program `SATP`/`MMU_ENABLE` and pulse `MMU_FLUSH` while the CUs are
-quiescent; changing `satp` while a kernel is running is not supported in v1.
+host must program `SATP`/`MMU_ENABLE`/`MMU_PRIV` and pulse `MMU_FLUSH` or
+`MMU_FLUSH_ASID` while the CUs are quiescent. `MMU_PRIV` is a per-CU execution
+mode, not a per-warp field; a kernel runs entirely in one mode.
 
 ## 4. SoC firmware test (`SOC_MMU`)
 
@@ -293,31 +337,66 @@ quiescent; changing `satp` while a kernel is running is not supported in v1.
    checks `STATUS.FAULT`, `MMU_FAULT = 0x0300_0201`
    (ISA 3, invalid PTE 2, read, valid), the faulting address
    `0x4000_2000`, and that `MMU_FLUSH` clears `MMU_FAULT.VALID`.
+6. MMU v2 stage (`MMU CTX OK`): builds a second context B at
+   `0x0005_3000..0x0005_5000` (`root_b[0]` identity 1 GiB leaf,
+   `root_b[1] → l1_b → l0_b`) whose `VA 0x4000_0000/0x4000_1000` leaves point
+   at PA `0x0001_2000`/`0x0001_3000`. With context A (ASID 0) warm, it
+   switches `SATP_HI/LO` to ASID 1/root B **without flushing** and re-runs
+   vecadd: an ASID-blind TLB would keep A's translations and leave context
+   B's C page at its sentinel. It switches back to ASID 0 without a flush and
+   re-runs, then repoints context B's A leaf at `0x0001_4000`, issues
+   `MMU_FLUSH_ASID=1`, and re-runs to show the new mapping is observed (a
+   stale ASID-1 entry would still read the old page).
+7. Sets `U` on the identity leaf and the two remapped leaves, sets
+   `MMU_PRIV.USER`, and runs vecadd in U-mode (passes). It then clears USER
+   (S-mode, SUM=0) and expects `STATUS.FAULT` with
+   `MMU_FAULT = 0x0300_0801` (ISA 3, privilege 8, read, valid) and a faulting
+   VA in the A page. With `MMU_PRIV.SUM=1` the same U pages become accessible
+   again. The final PTE words are restored to the supervisor-only base layout
+   for the TB check.
 
 `tests/soc/soc_tb.cpp --mmu` additionally reads the root/L1/L0 PTE words back
 through the debug port and checks them, and `tests/test_soc_mmu_layout.py`
 rebuilds the same image with the independent Python reference model and checks
 every translation.
 
-## 5. Deliberate v1 limitations
+## 5. Deliberate limitations of this increment
 
 - Instruction fetch is not translated (phase 2); kernels must execute from an
-  identity-mapped region.
-- `U` and `G` are parsed but not enforced: `MmuReq` has no privilege bit and
-  the TLB has no ASID. Every request is treated as supervisor-level. Any
-  address-space switch must flush.
-- `A`/`D` are checked but not updated in hardware; the firmware pre-sets them.
+  identity-mapped region. The standalone MMU checks `X` and privilege for
+  `exec` requests, but the integrated CU never issues one yet.
+- The ASID is a 9-bit cache tag, not a PASID: there is no per-warp/per-process
+  PASID field, no two-stage translation and no shared GPU MMU. Each CU keeps
+  its own TLB/PWC, so a shootdown is broadcast to every CU in the SoC but
+  there is no remote/device TLB protocol.
+- `A`/`D` use the fault-and-software-manage policy: the walker never writes a
+  PTE. The full `MMU_FAULT` detail (code 7) lets a kernel set the bit and
+  retry after `MMU_FLUSH_ASID`; the RTL and the reference model agree.
+- `MMU_PRIV` (U/S, SUM, MXR) is a per-CU global mode programmed while the GPU
+  is quiescent, not a per-dispatch field. A kernel runs entirely in one mode.
+- The page-walk cache is per-MMU (per CU), not shared across CUs.
+- `satp`/`enable` are global CSRs, not per-dispatch descriptor fields; a
+  context switch between kernels is only safe while quiescent.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
   LSU, so they are not translated.
 - Global `ATOM`/`RED` now issue the MMU request with `write=1` (an RMW needs
   write permission, even when a CAS fails) and use the translated physical
   address for the atomic request. Shared `ATOMS` is not translated.
   `LDGSTS`/`LDL`/`STL` do not exist in the CU yet.
-- The page-walk cache is per-MMU (per CU), not shared across CUs.
-- `satp`/`enable` are global CSRs, not per-dispatch descriptor fields; a
-  context switch between kernels is only safe while quiescent.
 - The SoC SRAM is 4 MiB, so the 1 GiB identity leaf effectively wraps above
   the implemented memory; the test only uses the first 4 MiB.
+
+### 5.1 gem5 / emulator consistency
+
+This increment changes GPU-MMU RTL and the `satp`/MMU MMIO ABI, not the AISA
+instruction set or the golden-vector gate output. The gem5 Aurora model and
+the reference AISA emulator do not model GPU page tables at all (no `satp`,
+TLB or walker code), so there is no gem5/emulator page-table path to update or
+to keep in sync. The A/D policy is therefore made consistent between the two
+things that *do* model translation: the RTL (`MMU.scala`) and
+`tests/test_mmu_model.py`, both fault-and-software-manage. Because no AISA
+instruction or golden vector changes, this slice is outside the mandatory
+gem5 arch gate; the gate was not run for it and no gem5 evidence is claimed.
 
 ## 6. Verification commands
 
@@ -328,9 +407,10 @@ scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"
 python3 tests/mmu/run_mmu.py            # builds the Verilator TB if needed
 python3 tests/mmu/run_mmu.py --rebuild  # force RTL + Verilator rebuild
+PYTHONPATH=sw:tests python3 -m unittest tests.test_mmu_model tests.test_soc_mmu_layout
 PYTHONPATH=sw python3 -m unittest discover -s tests
 scripts/build_soc.sh
-tests/soc/run_soc.sh --mmu              # Sv39 vecadd + fault test
+tests/soc/run_soc.sh --mmu              # Sv39 vecadd + fault + ASID/privilege stages
 tests/soc/run_soc.sh                    # legacy physical/MMU-bypass vecadd
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32
@@ -340,7 +420,7 @@ Measured SoC cycles (including firmware load and CPU polling):
 
 | Mode | Cycles | Result |
 |---|---|---|
-| `--mmu` (Sv39 vecadd + fault test) | 72,638 | `VECADD OK (mmu)`, `MMU FAULT OK` |
+| `--mmu` (Sv39 vecadd + fault + ASID/privilege) | 185,871 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK` |
 | default vecadd (bypass) | 11,783 | `VECADD OK` |
 | `--ring` vecadd (bypass) | 12,875 | `VECADD OK (ring)` |
 | `--triangle32` (bypass) | 150,191 | `TRIANGLE OK` |

@@ -175,8 +175,8 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | # | Gap | State / consequence |
 |---|---|---|
 | 1 | Divergence/reconvergence | `BRA.P` faults on divergence; `BSSY`/`BSYNC` are reserved with no semantics. Shaders must be warp-uniform (G1/G3) |
-| 2 | I-fetch MMU | Global `LDG`/`STG` translate under `useMmu`; instruction fetch, shared and constant accesses stay physical. No ASIDs or privilege checks (G4) |
-| 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work, but no ASIDs, privilege checks, hardware A/D or remote shootdown; Sv39 only (39 translated bits of the 48-bit container) (G4) |
+| 2 | I-fetch MMU | Global `LDG`/`STG` translate under `useMmu`; instruction fetch, shared and constant accesses stay physical. The MMU checks `X` and privilege for exec requests, but the CU does not issue fetch translations yet (G4) |
+| 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work; the G4.4 first increment adds ASIDs, global entries, flush-by-ASID and U/S+SUM/MXR checks. Hardware A/D updates and remote/device shootdown remain; Sv39 only (39 translated bits of the 48-bit container) (G4) |
 | 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |
 | 5 | 64-bit/128-bit memory | `LDG`/`STG`/`LDS`/`STS`/`LDC` with `typ=6/7` are aligned 32-bit word transactions on the serialised lane path (no line coalescing). `LDGSTS`, `LDL`, `STL`, `LDSM` remain unimplemented (G3/G5) |
 | 6 | Textures / MSAA | `TEX`/`TXL`/`TLD` fault with illegal instruction; no sampler, texture cache or multisampling (G6) |

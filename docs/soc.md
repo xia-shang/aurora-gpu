@@ -348,7 +348,8 @@ address space.
                 cycles=20075)
   ```
 - The Sv39 MMU mode passes end to end (translation active, remapped pages,
-  and a deliberate fault mapped to ISA code 3):
+  a deliberate fault mapped to ISA code 3, and the G4.4 ASID/context-switch +
+  U/S stage):
   ```
   mmu: satp hi=0x80000000 lo=0x00000050 enabled
   mmu: GPU launched with virtual A/C
@@ -356,8 +357,9 @@ address space.
   VECADD OK (mmu)
   mmu: fault status=0x00000006 fault=0x03000201 va=0x00000000:0x40002000
   MMU FAULT OK
+  MMU CTX OK
   soc_tb: PASS (mode=mmu exit=0x600d0000 status=0x600d0000 errors=0
-                ab_errors=0 ptes_ok=1 cycles=72638)
+                ab_errors=0 ptes_ok=1 cycles=185871)
   ```
 - One ring DRAW command runs the whole 32×32 pipeline. The CP reports 392
   rasterized fragments and 392 ROP-passed fragments, and the framebuffer is

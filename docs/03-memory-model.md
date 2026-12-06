@@ -38,7 +38,9 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 > + a Python reference model), and is now integrated on the SIMT global data
 > path whenever `AuroraConfig.useMmu=true` (the RV32I SoC build). Global
 > `LDG`/`STG` are translated before the L1D request; shared (`LDS`/`STS`) and
-> constant (`LDC`) accesses and instruction fetch stay physical. See
+> constant (`LDC`) accesses and instruction fetch stay physical. The G4.4
+> first increment adds 9-bit ASIDs, global entries, flush-by-ASID shootdown,
+> U/S + SUM/MXR enforcement and the fault-and-software-manage A/D policy. See
 > `docs/mmu-integration.md` for the page-table ABI, the CSR window and the
 > remaining phase-2 items.
 
@@ -46,7 +48,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
 | Translation | Sv39 on global LSU accesses when `useMmu=true`; I-fetch/shared/constant physical | 48-bit VA container, 40-bit PA |
-| MMU / TLB | Per-CU 32-entry TLB + 8-entry page-walk cache + walker on a separate CU master | Per-CU TLB + shared page-walk cache + walker |
+| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment) | Shared GPU MMU + per-process PASID, two-stage translation, I-fetch translation, hardware A/D, remote shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model | G4.2 remainder: 16+ hashed slices/banks, ECC, sectored lines, zero/constant compression, memory controller with FR-FCFS/QoS |
@@ -76,15 +78,20 @@ is 48 bits; v1 translates 39.
 | Pages | 4 KiB leaf at level 0; 2 MiB leaf at level 1 |
 | 1 GiB leaf | Supported at level 2; `pte[27:10]` must be zero (misaligned superpage otherwise) |
 | PTE | 64-bit with `V R W X U G A D RSW PPN[39:12]`, page-aligned root |
-| `satp`-equivalent | `MMU_ROOT` (PA of level-2 table) + `MMU_MODE` |
-| TLB | Per-CU 32 entries, 4-way, 8 sets, 4 KiB/2 MiB/1 GiB |
-| Page-walk cache | Target: shared 64 entries keyed by `(root, VPN[2:1])`; current RTL: per-CU 8-entry cache |
-| Shootdown | `MMU_FLUSH` (write-1-pulse) flushes the per-CU TLB/PWC; no remote shootdown |
+| `satp`-equivalent | Sv39 `satp`: MODE, 9-bit ASID (`satp[59:44]`) and root PPN (`MMU_SATP_LO/HI`) |
+| TLB | Per-CU 32 entries, **fully associative**, 4 KiB/2 MiB/1 GiB, tagged by ASID and global; caches `U`, `R/W/X`, `A/D` |
+| Page-walk cache | Target: shared 64 entries keyed by `(root, VPN[2:1])`; current RTL: per-CU 8-entry fully associative cache keyed by `(ASID, PTE PA)`, global PTEs match every ASID |
+| Shootdown | `MMU_FLUSH` clears every entry; `MMU_FLUSH_ASID` clears the non-global entries of one ASID (global entries stay). Flush epoch stops an in-flight walk refilling; no remote/device shootdown |
 
-The walker checks `V`, `R/W/X`, user/supervisor, and `A/D`; `W=1,R=0` is
-reserved. Faults set `STATUS.fault` with ISA fault code 3. On a TLB miss the
-warp stalls while other warps continue. `MMU_ENABLE=0` is the current bypass
-mode.
+The walker checks `V`, `R/W/X`, privilege (`U`), `SUM`/`MXR`, and `A/D`;
+`W=1,R=0` is reserved. U-mode may only use U pages; S-mode may only execute S
+pages and may load/store U pages only with `sstatus.SUM=1`; `MXR=1` lets a
+load read an X-only page. Privilege mismatches are detailed MMU fault 8
+(`FAULT_PRIVILEGE`); R/W/X mismatches are 3 and A/D is 7. `A`/`D` follow the
+implemented **fault-and-software-manage** policy: hardware checks but never
+writes a PTE; software sets the bit, shoots the ASID down and retries. Faults
+set `STATUS.fault` with ISA fault code 3. On a TLB miss the warp stalls while
+other warps continue. `MMU_ENABLE=0` is the current bypass mode.
 
 ## 3. Caches and coherence
 v1 is a **single-GPU, single-device** coherence domain. There is no host cache

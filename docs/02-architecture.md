@@ -259,8 +259,10 @@ Implemented:
   firmware sets `MMU_ENABLE`; instruction fetch, shared and constant accesses
   remain physical.
 - Per-CU 32-entry TLB and per-CU 8-entry page-walk cache; 4 KiB, 2 MiB and
-  1 GiB leaves. No ASIDs, no privilege checks, no hardware A/D updates, no
-  remote shootdown.
+  1 GiB leaves. The G4.4 first increment adds 9-bit ASIDs and global entries
+  to both arrays, `MMU_FLUSH_ASID` flush-by-ASID shootdown, U/S + SUM/MXR
+  enforcement, and an explicit fault-and-software-manage A/D policy. No shared
+  GPU MMU/PASID, two-stage translation or remote/device shootdown yet.
 - The SoC build (`useMmu=true`) runs vecadd through real page tables; the
   standalone Verilator build defaults to `useMmu=false` (`PA = VA[39:0]`).
   Details and the CSR window are in `docs/mmu-integration.md`.

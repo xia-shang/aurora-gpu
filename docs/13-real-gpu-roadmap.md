@@ -88,7 +88,7 @@ names the shortcut, the production technique, and the tradeoff.
 |---|---|---|---|
 | Memory system | One merged 512-bit master stream through a shared write-back L2 to a flat 256 MiB Verilator array; 4 MiB SRAM SoC; `io.mem2` retained but tied off | Sliced L2 + memory controller + DRAM scheduling (FR-FCFS), ECC, refresh, QoS, address hashing; UMA over the SoC interconnect | A flat array with a fixed latency cannot answer bandwidth or contention questions. A real controller is a block with its own verification and calibration |
 | Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
-| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` only; no ASIDs, no privilege checks, no A/D updates, no remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, I-fetch translation, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
+| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` only; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; still no I-fetch translation, two-stage translation or remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, I-fetch translation, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
 | Atomics | 32-bit, best-effort SoC RMW; `MEMBAR` no-op | Device-scope SC atomics (32/64-bit, min/max/bitwise/CAS), red/atom in L2, memory-scope fences, forward-progress guarantees | A best-effort RMW silently loses updates. L2 atomics need serialisation per line and interaction with the coherence protocol |
 | Compression | None | Framebuffer/color/depth compression (AFBC/DCC-class), zero/constant lossless compression in L2; no lossy general compression in v2 | Compression saves UMA bandwidth but adds metadata, clears, and format-specific correctness cases |
 | Security | None | IOMMU isolation, firmware authentication (optional), fault containment, hang detection, per-context reset | An unprotected GPU can DMA over the CPU. Security is a gate, not a later feature, once contexts exist |
@@ -855,6 +855,45 @@ implemented. The GPU L1D/L1I stay non-coherent/write-through; there is no
 coherent page walk, IOMMU/ATS, UMA boot or weak-model acquire/release
 (`MEMBAR` remains a no-op). Host *reads* are not announced; they rely on the
 kernel/raster/ROP/CP-fence boundary flush.
+
+**G4.4 status (first increment: ASIDs, privilege, A/D policy, shootdown).**
+The per-CU Sv39 MMU now has the context-isolation half of MMU v2:
+
+- A 9-bit ASID from `satp[59:44]` tags both the 32-entry fully associative TLB
+  and the 8-entry page-walk cache. A leaf's `G` bit (or `G` on any non-leaf
+  ancestor) makes the entry global: it matches every ASID and survives
+  flush-by-ASID. `MMU_FLUSH_ASID` (0x01fc) implements SFENCE.VMA-with-ASID;
+  `MMU_FLUSH` still clears everything. A flush epoch stops a walk accepted
+  before the flush from refilling either array with a stale translation.
+- `MmuReq.user` plus `MMU_PRIV` (0x01dc: U/S, SUM, MXR) enforce the PTE `U`
+  bit. U-mode may only use U pages; S-mode may only execute S pages and needs
+  SUM for U-page loads/stores (SUM never permits execution); MXR permits a
+  load from an execute-only page. A privilege mismatch returns detailed code
+  8; the CU still maps any non-zero code to ISA page fault 3.
+- The A/D policy is explicit **fault-and-software-manage**: the walker never
+  writes a PTE, `A=0` (any access) or `D=0` (write) faults with code 7, and
+  software sets the bit, shoots the ASID down and retries. `MMU.scala` and
+  `tests/test_mmu_model.py` implement exactly the same rule.
+- The `satp` MMIO ABI exposes the ASID through `SATP_HI[27:12]`
+  (`satp[59:44]`); the MMU window gains `MMU_PRIV` (0x01dc) and
+  `MMU_FLUSH_ASID` (0x01fc).
+
+Evidence: the standalone differential passes 321/321 requests, including
+directed ASID separation with no flush, ASID reuse, flush-by-ASID, global
+TLB/PWC entries, PWC flush-by-ASID, U/S+SUM+MXR faults and A/D faults; the
+reference model's 31 unit tests and the SoC page-table-layout test (42 tests
+with the model) pass; the SoC `--mmu` firmware adds a real two-ASID context
+switch (no flush, then flush-by-ASID) and a U-mode/S-mode+SUM stage on page
+tables in SRAM: `MMU CTX OK`, `soc_tb: PASS`, 185,871 cycles (see
+[mmu-integration](mmu-integration.md) §4).
+
+Deliberately **not** claimed: no shared GPU MMU, per-process PASID, two-stage
+translation, I-fetch translation, hardware A/D updates or remote/device TLB
+shootdown; each CU still keeps its own TLB/PWC. IOMMU/ATS (G4.5), UMA boot
+(G4.6) and the I/O-coherent fabric (G4.3 remainder) remain. This slice
+changes GPU-MMU RTL and the MMIO/satp ABI, not AISA instructions or golden
+vectors; gem5 and the AISA emulator have no GPU page-table model, so the gem5
+arch gate does not apply and no gem5 evidence is claimed.
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus
