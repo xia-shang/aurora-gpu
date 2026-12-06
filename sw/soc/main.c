@@ -145,6 +145,7 @@ typedef volatile u32 vu32;
 #define R_L2_COH_WAIT_CYCLES 0x13e8u
 
 /* Sv39 MMU control/status window (docs/mmu-integration.md 3.5). */
+#define R_MMU_PRIV 0x01dcu
 #define R_MMU_ENABLE 0x01e0u
 #define R_MMU_SATP_LO 0x01e4u
 #define R_MMU_SATP_HI 0x01e8u
@@ -152,6 +153,7 @@ typedef volatile u32 vu32;
 #define R_MMU_FAULT 0x01f0u
 #define R_MMU_FAULT_ADDR_LO 0x01f4u
 #define R_MMU_FAULT_ADDR_HI 0x01f8u
+#define R_MMU_FLUSH_ASID 0x01fcu
 
 #define STATUS_DONE (1u << 1)
 #define STATUS_FAULT (1u << 2)
@@ -643,11 +645,21 @@ static u32 wait_gpu_done(u32 limit) {
 #define MMU_ROOT 0x00050000u
 #define MMU_L1 0x00051000u
 #define MMU_L0 0x00052000u
+/* Context B tables for the ASID/context-switch test (MMU v2). */
+#define MMU_ROOT_B 0x00053000u
+#define MMU_L1_B 0x00054000u
+#define MMU_L0_B 0x00055000u
+
+/* Extra physical pages used by the context-switch test. */
+#define GPU_A2 0x00012000u
+#define GPU_C2 0x00013000u
+#define GPU_A3 0x00014000u
 
 #define PTE_V 0x001u
 #define PTE_R 0x002u
 #define PTE_W 0x004u
 #define PTE_X 0x008u
+#define PTE_U 0x010u
 #define PTE_A 0x040u
 #define PTE_D 0x080u
 
@@ -689,13 +701,243 @@ static void mmu_build_tables(void) {
     mmu_set_pte(l0, 1u, ((GPU_C >> 12) << 10) | rw);
 }
 
-/* Program satp = (MODE=8) << 60 | root PPN, enable translation, then flush the
- * per-CU TLB/page-walk cache. All writes happen while the GPU is quiescent. */
-static void mmu_enable(void) {
-    GPU_REG(R_MMU_SATP_HI) = 8u << 28; /* satp[63:32], MODE in [31:28] */
-    GPU_REG(R_MMU_SATP_LO) = MMU_ROOT >> 12;
+/* Program satp = (MODE=8) << 60 | ASID << 44 | root PPN, enable translation,
+ * then optionally flush the per-CU TLB/page-walk cache. All writes happen
+ * while the GPU is quiescent. */
+static void mmu_set_satp(u32 root, u32 asid, u32 flush) {
+    /* satp[63:32]: MODE in [31:28], ASID in [27:12]; root PPN[43:32] is zero
+     * for every table in this test. */
+    GPU_REG(R_MMU_SATP_HI) = (8u << 28) | ((asid & 0x1ffu) << 12);
+    GPU_REG(R_MMU_SATP_LO) = root >> 12;
     GPU_REG(R_MMU_ENABLE) = 1u;
+    if (flush != 0u) {
+        GPU_REG(R_MMU_FLUSH) = 1u;
+    }
+}
+
+static void mmu_enable(void) {
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+}
+
+/* Build context B: the same identity 1 GiB leaf, but the remapped A/C pages
+ * point at different physical pages (A2/C2). */
+static void mmu_build_tables_b(void) {
+    vu32 *root = (vu32 *)MMU_ROOT_B;
+    vu32 *l1 = (vu32 *)MMU_L1_B;
+    vu32 *l0 = (vu32 *)MMU_L0_B;
+    u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+
+    mmu_zero_page(root);
+    mmu_zero_page(l1);
+    mmu_zero_page(l0);
+
+    mmu_set_pte(root, 0u, (0u << 10) | (rw | PTE_X));
+    mmu_set_pte(root, 1u, ((MMU_L1_B >> 12) << 10) | PTE_V);
+    mmu_set_pte(l1, 0u, ((MMU_L0_B >> 12) << 10) | PTE_V);
+    mmu_set_pte(l0, 0u, ((GPU_A2 >> 12) << 10) | rw);
+    mmu_set_pte(l0, 1u, ((GPU_C2 >> 12) << 10) | rw);
+}
+
+/* Add/remove U on every leaf the vecadd_mmu kernel touches: the identity
+ * 1 GiB leaf (the B input) and the two remapped 4 KiB pages (A and C). */
+static void mmu_make_user(u32 on) {
+    u32 u = (on != 0u) ? PTE_U : 0u;
+    u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D | u;
+
+    mmu_set_pte((vu32 *)MMU_ROOT, 0u, (0u << 10) | (rw | PTE_X));
+    mmu_set_pte((vu32 *)MMU_L0, 0u, ((GPU_A >> 12) << 10) | rw);
+    mmu_set_pte((vu32 *)MMU_L0, 1u, ((GPU_C >> 12) << 10) | rw);
+}
+
+static void mmu_launch_vecadd(u32 fence) {
+    GPU_REG(R_CODE_ADDR) = GPU_KERNEL_CODE;
+    GPU_REG(R_CONST_ADDR) = 0u;
+    GPU_REG(R_GRID) = 1u;
+    GPU_REG(R_BLOCK) = 32u;
+    GPU_REG(R_ENTRY) = 0u;
+    GPU_REG(R_FENCE_SEQ) = fence;
+    GPU_REG(R_CONTROL) = 0x3u;
+}
+
+static u32 mmu_wait_done(u32 limit) {
+    u32 i;
+    for (i = 0;; ++i) {
+        u32 status = GPU_REG(R_STATUS);
+        if ((status & (STATUS_DONE | STATUS_FAULT)) != 0u) {
+            return status;
+        }
+        if (i > limit) {
+            return 0xffffffffu;
+        }
+    }
+}
+
+static u32 mmu_verify_c_a(vu32 *C) {
+    u32 i;
+    u32 errors = 0;
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        if (C[i] != ((i << 2) + 7u)) {
+            ++errors;
+        }
+    }
+    return errors;
+}
+
+static u32 mmu_verify_c_b(vu32 *C, u32 a_base) {
+    u32 i;
+    u32 errors = 0;
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        if (C[i] != (a_base + (i << 1) + 7u)) {
+            ++errors;
+        }
+    }
+    return errors;
+}
+
+/* G4.4 MMU v2 SoC evidence: ASID isolation with no flush, flush-by-ASID
+ * shootdown, and U/S + sstatus.SUM enforcement on real page tables. Runs after
+ * the base vecadd and deliberate-page-fault stages. */
+static void run_mmu_v2_tests(void) {
+    vu32 *A2 = (vu32 *)GPU_A2;
+    vu32 *A3 = (vu32 *)GPU_A3;
+    vu32 *C = (vu32 *)GPU_C;
+    vu32 *C2 = (vu32 *)GPU_C2;
+    u32 i;
+    u32 status;
+
+    mmu_build_tables_b();
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        A2[i] = 0x100u + i;
+        A3[i] = 0x200u + i;
+        C2[i] = 0xdeadbeefu;
+    }
+
+    /* 1. Warm context A (ASID 0); its TLB entries must survive the switches. */
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    mmu_launch_vecadd(3u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x49u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x4au, status);
+    }
+
+    /* 2. Switch to ASID 1 / context B without flushing. An ASID-blind TLB
+     * would hit context A's entries and leave C2 at its sentinel. */
+    mmu_set_satp(MMU_ROOT_B, 1u, 0u);
+    mmu_launch_vecadd(4u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x4bu, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_b(C2, 0x100u) != 0u) {
+        fail(0x4cu, status);
+    }
+
+    /* 3. Switch back to ASID 0 without a flush: sentinel C proves the
+     * context-A translation is still resident and correct. */
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C[i] = 0xdeadbeefu;
+    }
+    mmu_set_satp(MMU_ROOT, 0u, 0u);
+    mmu_launch_vecadd(5u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x4du, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x4eu, status);
+    }
+
+    /* 4. Repoint context B's A page at A3, flush only ASID 1, re-run. A stale
+     * ASID-1 entry would still read A2, so the C2 values would differ. */
+    mmu_set_pte((vu32 *)MMU_L0_B, 0u,
+                ((GPU_A3 >> 12) << 10) |
+                    (PTE_V | PTE_R | PTE_W | PTE_A | PTE_D));
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C2[i] = 0xdeadbeefu;
+    }
+    mmu_set_satp(MMU_ROOT_B, 1u, 0u);
+    GPU_REG(R_MMU_FLUSH_ASID) = 1u;
+    mmu_launch_vecadd(6u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x4fu, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_b(C2, 0x200u) != 0u) {
+        fail(0x50u, status);
+    }
+
+    /* 5. Flush-by-ASID 1 must not have dropped ASID 0: context A still runs
+     * through its resident translation. */
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C[i] = 0xdeadbeefu;
+    }
+    mmu_set_satp(MMU_ROOT, 0u, 0u);
+    mmu_launch_vecadd(7u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x51u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x52u, status);
+    }
+
+    /* 6. U/S: mark the three data leaves U, run in user mode (works), then
+     * S-mode without SUM (privilege fault, detailed code 8), then with SUM. */
+    mmu_make_user(1u);
+    GPU_REG(R_MMU_PRIV) = 1u; /* U-mode */
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C[i] = 0xdeadbeefu;
+    }
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    mmu_launch_vecadd(8u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x53u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x54u, status);
+    }
+
+    GPU_REG(R_MMU_PRIV) = 0u; /* S-mode, SUM=0: the U leaves now fault */
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    mmu_launch_vecadd(9u);
+    status = mmu_wait_done(400000u);
+    if (status == 0xffffffffu) {
+        fail(0x55u, status);
+    }
+    if ((status & STATUS_FAULT) == 0u) {
+        fail(0x56u, status);
+    }
+    if (GPU_REG(R_MMU_FAULT) != 0x03000801u) {
+        fail(0x57u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((GPU_REG(R_MMU_FAULT_ADDR_LO) & 0xfffff000u) != 0x40000000u) {
+        fail(0x58u, GPU_REG(R_MMU_FAULT_ADDR_LO));
+    }
     GPU_REG(R_MMU_FLUSH) = 1u;
+
+    GPU_REG(R_MMU_PRIV) = 2u; /* S-mode with SUM: U data pages are allowed */
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C[i] = 0xdeadbeefu;
+    }
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    mmu_launch_vecadd(10u);
+    status = mmu_wait_done(400000u);
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x59u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x5au, status);
+    }
+
+    /* Restore the supervisor-only base layout for the TB's PTE-word check. */
+    mmu_make_user(0u);
+    GPU_REG(R_MMU_PRIV) = 0u;
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    uart_puts("MMU CTX OK\n");
 }
 
 static void run_vecadd_mmu(void) {
@@ -844,6 +1086,8 @@ static void run_vecadd_mmu(void) {
         }
         uart_puts("MMU FAULT OK\n");
     }
+
+    run_mmu_v2_tests();
 }
 #endif /* SOC_MMU */
 

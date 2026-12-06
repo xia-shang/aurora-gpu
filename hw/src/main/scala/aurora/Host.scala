@@ -139,13 +139,17 @@ object HostRegs {
   // MMU control and fault window (0x01e0..0x01f8). The MMU is instantiated in
   // every CU when the build sets `useMmu`; these registers are broadcast to all
   // CUs. See docs/mmu-integration.md §3.5.
+  // MMU v2 additionally uses the free slot 0x01dc (before the window) for the
+  // privilege/SUM/MXR mode and 0x01fc (the last slot) for flush-by-ASID.
+  val MMU_PRIV = 0x01dc         // RW bit0 user, bit1 SUM, bit2 MXR
   val MMU_ENABLE = 0x01e0       // RW bit0: 1 = translation active (SATP MODE selects Sv39/bare)
   val MMU_SATP_LO = 0x01e4      // RW satp[31:0] (root PPN)
-  val MMU_SATP_HI = 0x01e8      // RW satp[63:32] (MODE in [31:28])
+  val MMU_SATP_HI = 0x01e8      // RW satp[63:32] (MODE in [31:28], ASID in [27:12])
   val MMU_FLUSH = 0x01ec        // W1P: pulses a TLB/PWC flush to all CUs; also clears MMU_FAULT
   val MMU_FAULT = 0x01f0        // RO bit0 valid, bit16 write, [15:8] MMU detail, [31:24] ISA fault code
   val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
   val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
+  val MMU_FLUSH_ASID = 0x01fc   // W: flush the non-global TLB/PWC entries of wdata[8:0]
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

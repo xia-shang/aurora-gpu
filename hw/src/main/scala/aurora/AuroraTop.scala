@@ -280,6 +280,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val mmuFlush = RegInit(false.B)
   mmuFlush := false.B
   val mmuSatp = Cat(mmuSatpHi, mmuSatpLo)
+  // MMU v2 privilege/SUM/MXR mode and address-space shootdown (docs §3.5).
+  val mmuPriv = RegInit(0.U(3.W))
+  val mmuFlushAsid = RegInit(false.B)
+  mmuFlushAsid := false.B
+  val mmuFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
 
   // Sticky first page fault (cleared by MMU_FLUSH).
   val mmuFaultValid = RegInit(false.B)
@@ -311,6 +316,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       cfg.enable := mmuEnable
       cfg.satp := mmuSatp
       cfg.flush := mmuFlush
+      cfg.user := mmuPriv(0)
+      cfg.sum := mmuPriv(1)
+      cfg.mxr := mmuPriv(2)
+      cfg.flushAsid := mmuFlushAsid
+      cfg.flushAsidVal := mmuFlushAsidVal
     }
   }
 
@@ -450,6 +460,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.CP_CTX_ACTIVE.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cp.io.activeCtx),
       HostRegs.CP_CTX_COUNT.U(16.W) -> nCpCtx.U(32.W),
       HostRegs.CP_CTX_PUBLISHED.U(16.W) -> cpPublished(cpCtxSel),
+      HostRegs.MMU_PRIV.U(16.W) -> Cat(0.U(29.W), mmuPriv),
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
       HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,
       HostRegs.MMU_SATP_HI.U(16.W) -> mmuSatpHi,
@@ -458,6 +469,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         Cat(faultCode, 0.U(7.W), mmuFaultWrite, mmuFaultCode, 0.U(7.W), mmuFaultValid),
       HostRegs.MMU_FAULT_ADDR_LO.U(16.W) -> mmuFaultAddr(31, 0),
       HostRegs.MMU_FAULT_ADDR_HI.U(16.W) -> mmuFaultAddr(63, 32),
+      HostRegs.MMU_FLUSH_ASID.U(16.W) -> 0.U(32.W),
       HostRegs.SCRATCH0.U(16.W) -> scratch(0),
       (HostRegs.SCRATCH0 + 4).U(16.W) -> scratch(1),
       (HostRegs.SCRATCH0 + 8).U(16.W) -> scratch(2),
@@ -642,6 +654,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       is(HostRegs.MMU_FLUSH.U(16.W)) {
         // One-cycle flush pulse, delivered to every CU's TLB/page-walk cache.
         when(io.host.wdata(0)) { mmuFlush := true.B }
+      }
+      is(HostRegs.MMU_PRIV.U(16.W)) { mmuPriv := io.host.wdata(2, 0) }
+      is(HostRegs.MMU_FLUSH_ASID.U(16.W)) {
+        // Flush only the non-global TLB/PWC entries of this ASID (SFENCE.VMA
+        // with an ASID). The ASID itself lives in SATP_HI bits [27:12].
+        mmuFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
+        mmuFlushAsid := true.B
       }
       is(HostRegs.L2_CTL.U(16.W)) {
         // Runtime L2 enable for the on/off differential. Flush/invalidate are

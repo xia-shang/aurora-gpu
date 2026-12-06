@@ -24,6 +24,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val mmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
     val mmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
     val mmuFlush = if (c.useMmu) Some(Input(Bool())) else None
+    /** Requester privilege for the translation: 1 = U-mode, 0 = S-mode. */
+    val mmuUser = if (c.useMmu) Some(Input(Bool())) else None
     val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
 
     val clockCount = Input(UInt(64.W))
@@ -444,6 +446,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     io.mmuReq.get.bits.vaddr := 0.U
     io.mmuReq.get.bits.write := false.B
     io.mmuReq.get.bits.exec := false.B
+    io.mmuReq.get.bits.user := false.B
     io.mmuResp.get.ready := false.B
   }
   io.mmuFault.foreach { f =>
@@ -1050,6 +1053,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
               // Atomic RMW accesses need write permission even for a failed CAS.
               req.bits.write := isStore || isAtomic
               req.bits.exec := false.B
+              req.bits.user := io.mmuUser.get
               when(req.ready) { memPhase := 1.U }
             }.otherwise {
               if (c.coalesce) {

@@ -53,7 +53,8 @@ PTE_RW = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
 
 def firmware_defines(path: str) -> dict[str, int]:
     """Extract the integer ``#define``s used to place the firmware page tables."""
-    wanted = {"MMU_ROOT", "MMU_L1", "MMU_L0", "GPU_A", "GPU_C"}
+    wanted = {"MMU_ROOT", "MMU_L1", "MMU_L0", "GPU_A", "GPU_C",
+              "MMU_ROOT_B", "MMU_L1_B", "MMU_L0_B", "GPU_A2", "GPU_C2"}
     found: dict[str, int] = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -74,6 +75,11 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         self.l0 = self.defs["MMU_L0"]
         self.gpu_a = self.defs["GPU_A"]
         self.gpu_c = self.defs["GPU_C"]
+        self.root_b = self.defs["MMU_ROOT_B"]
+        self.l1_b = self.defs["MMU_L1_B"]
+        self.l0_b = self.defs["MMU_L0_B"]
+        self.gpu_a2 = self.defs["GPU_A2"]
+        self.gpu_c2 = self.defs["GPU_C2"]
         # 4 MiB SoC SRAM (SoCParams.memBytes); enough for the tables and the
         # GPU code/data windows used by the firmware.
         self.mem = bytearray(4 * 1024 * 1024)
@@ -93,6 +99,18 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
                   ((self.gpu_a >> PAGE_SHIFT) << 10) | PTE_RW)
         write_pte(self.mem, self.l0 + 1 * 8,
                   ((self.gpu_c >> PAGE_SHIFT) << 10) | PTE_RW)
+        # Context B (MMU v2 ASID test): same identity leaf, different A/C pages.
+        for pa in (self.root_b, self.l1_b, self.l0_b):
+            self.mem[pa:pa + 4096] = b"\x00" * 4096
+        write_pte(self.mem, self.root_b + 0 * 8, (0 << 10) | (PTE_RW | PTE_X))
+        write_pte(self.mem, self.root_b + 1 * 8,
+                  ((self.l1_b >> PAGE_SHIFT) << 10) | PTE_V)
+        write_pte(self.mem, self.l1_b + 0 * 8,
+                  ((self.l0_b >> PAGE_SHIFT) << 10) | PTE_V)
+        write_pte(self.mem, self.l0_b + 0 * 8,
+                  ((self.gpu_a2 >> PAGE_SHIFT) << 10) | PTE_RW)
+        write_pte(self.mem, self.l0_b + 1 * 8,
+                  ((self.gpu_c2 >> PAGE_SHIFT) << 10) | PTE_RW)
 
     def check(self, vaddr: int, paddr=None, fault=0, code=FAULT_NONE,
               write: bool = False) -> None:
@@ -157,6 +175,37 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
             paddr, _, _ = translate(self.mem, self.satp, True, va)
             self.assertEqual(paddr, va & PA_MASK)
             self.assertLess(paddr, 1 << 40)
+
+    # -- MMU v2 context B (ASID 1) ------------------------------------------
+    def test_context_b_pte_words(self) -> None:
+        self.assertEqual(read_pte(self.mem, self.root_b + 0), 0x000000CF)
+        self.assertEqual(read_pte(self.mem, self.root_b + 8),
+                         ((self.l1_b >> PAGE_SHIFT) << 10) | PTE_V)
+        self.assertEqual(read_pte(self.mem, self.l1_b),
+                         ((self.l0_b >> PAGE_SHIFT) << 10) | PTE_V)
+        self.assertEqual(read_pte(self.mem, self.l0_b + 0),
+                         ((self.gpu_a2 >> PAGE_SHIFT) << 10) | PTE_RW)
+        self.assertEqual(read_pte(self.mem, self.l0_b + 8),
+                         ((self.gpu_c2 >> PAGE_SHIFT) << 10) | PTE_RW)
+
+    def test_context_b_mappings(self) -> None:
+        satp_b = make_satp(self.root_b, asid=1)
+        self.assertEqual(translate(self.mem, satp_b, True, 0x40000000),
+                         (self.gpu_a2, 0, FAULT_NONE))
+        self.assertEqual(translate(self.mem, satp_b, True, 0x40001000,
+                                   write=True),
+                         (self.gpu_c2, 0, FAULT_NONE))
+        # The identity 1 GiB leaf is shared by both contexts.
+        self.assertEqual(translate(self.mem, satp_b, True, 0x10080),
+                         (0x10080, 0, FAULT_NONE))
+
+    def test_contexts_alias_the_same_va(self) -> None:
+        # Same VA, two roots/ASIDs -> different PAs. The ASID is a cache tag,
+        # not a translation input: the root PPN selects the address space.
+        satp_b = make_satp(self.root_b, asid=1)
+        self.assertNotEqual(
+            translate(self.mem, self.satp, True, 0x40000000),
+            translate(self.mem, satp_b, True, 0x40000000))
 
 
 if __name__ == "__main__":

@@ -24,6 +24,13 @@ class ComputeUnit(c: AuroraConfig) extends Module {
       val enable = Input(Bool())
       val satp = Input(UInt(64.W))
       val flush = Input(Bool())
+      /** MMU v2: U/S mode (bit0), sstatus.SUM (bit1) and MXR (bit2). */
+      val user = Input(Bool())
+      val sum = Input(Bool())
+      val mxr = Input(Bool())
+      /** SFENCE.VMA-with-ASID style flush, pulsed for one cycle. */
+      val flushAsid = Input(Bool())
+      val flushAsidVal = Input(UInt(MMU.ASID_BITS.W))
     }) else None
     val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
     val clockCount = Input(UInt(64.W))
@@ -258,7 +265,12 @@ class ComputeUnit(c: AuroraConfig) extends Module {
     mmu.io.satp := cfg.satp
     mmu.io.enable := cfg.enable
     mmu.io.flush := cfg.flush
+    mmu.io.flushAsid := cfg.flushAsid
+    mmu.io.flushAsidVal := cfg.flushAsidVal
+    mmu.io.sum := cfg.sum
+    mmu.io.mxr := cfg.mxr
     core.io.mmuFlush.get := cfg.flush
+    core.io.mmuUser.get := cfg.user
 
     // LSU translation channel.
     core.io.mmuReq.get <> mmu.io.req
