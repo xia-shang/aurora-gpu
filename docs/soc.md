@@ -302,7 +302,7 @@ address space.
   GPU launched
   GPU done, fence_ack=0x00000001
   VECADD OK
-  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=11481)
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=10697)
   ```
 - The triangle firmware reaches `VS done`; the rasterizer/FS stages are
   implemented, and the 32×32 variant passes end-to-end:
@@ -322,7 +322,7 @@ address space.
   ring: doorbell rung
   CP ring drained, irq_status=0x00000005
   VECADD OK (ring)
-  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12875)
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=11999)
   ```
 - Two hardware contexts (`--ring-multi`): contexts 0 and 1 drain independent
   NOP/TIMESTAMP/FENCE rings, context 1 faults on an unknown opcode while
@@ -344,7 +344,8 @@ address space.
   soc_tb: PASS (mode=ring-multi exit=0x600d0000 status=0x600d0000
                 iso ctx0 h=0x60 f=0x33 fault=0x0 ctx1 h=0x40 f=0x22 fault=0x40
                 | final ctx0 h=0x80 f=0x55 fault=0x0 ctx1 h=0x20 f=0x44 fault=0x0
-                cycles=19115)
+                | coh w=100 hit=2 wb=0 inv=2 wait=432 pub0=3 pub1=3
+                cycles=20075)
   ```
 - The Sv39 MMU mode passes end to end (translation active, remapped pages,
   and a deliberate fault mapped to ISA code 3):

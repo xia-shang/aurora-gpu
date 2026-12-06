@@ -822,16 +822,30 @@ flush. `sim/main.cpp` uses the same aperture for its out-of-band device
 memory writes; `--host-coh 0` keeps the old flush/invalidate path as a
 diagnostic fallback.
 
-Evidence: `tests/l2/` now includes clean-line and dirty-line host-write cases
-(invalidate then refetch with host data; dirty writeback before the host
-store) in addition to the 29/29 G4.2 checks. `tests/soc/run_soc.sh
---ring-multi` repairs a faulted context by rewriting the ring line the CP
-already fetched and appends `0x60`/`0x70` NOP+FENCE to an already-cached
-context-0 line, requiring the CP to resume/observe them with **no** explicit
-flush or invalidate; it re-checks `L2_COH_*` and `CP_CTX_PUBLISHED` evidence
-and still exercises the explicit flush/invalidate registers once as a
-fallback/diagnostic. The `vecadd`, `--ring`, `--triangle32`, `--mmu`, MCU and
-L2 tests are unchanged in behaviour.
+One ordering rule is part of the contract and is easy to get wrong: a host
+store must be issued only after **its own** coherence operation reports
+`done`. Reusing the previous operation's completion lets a store slip through
+while its window is pending; the aperture then never releases and the device
+stream stalls. `AuroraSoC` enforces this per store (`cohPend` and
+`cohDoneSeen` for the same request) and the L2 clears any stale `done` level
+on the request edge. `AuroraSoC` exposes `dbgCohPend`/`dbgCohDoneSeen`/
+`dbgCohStoreIssued`/`dbgCohDone`/`dbgCohState` so the testbench can see it.
+
+Evidence (serial, `JOBS=2`, Verilator `-O0`): `tests/l2/` passes 44 checks,
+including clean-line invalidate/refetch with host data and dirty writeback
+before the host store, in addition to the G4.2 checks. On the SoC,
+`soc_ring_multi` passes in `20075` cycles with `coh w=100 hit=2 inv=2
+wait=432 pub0=3 pub1=3`: it repairs a faulted context by rewriting the ring
+line the CP already fetched and appends `0x60`/`0x70` NOP+FENCE to an
+already-cached context-0 line, and the CP observes both with **no** explicit
+flush or invalidate; it re-checks `L2_COH_*`/`CP_CTX_PUBLISHED` evidence and
+still exercises the explicit flush/invalidate registers once as a
+fallback/diagnostic. `vecadd` (10697 cycles), `--ring` (11999), `--mmu`
+(90199) and `--ring --triangle32` (104722, `TRIANGLE OK (ring)`, 392
+fragments/pixels) pass unchanged. The standalone sim's MCU test passes all 48
+stages both on the aperture (`50992` cycles) and on the legacy
+flush/invalidate fallback (`--host-coh 0`, `76383` cycles), and
+`tests/run_l2_sim.py` passes its 8-kernel L2 on/off differential.
 
 Deliberately **not** claimed: this is invalidate-on-host-write, not a MESI
 protocol. Device-device coherence still relies on one single-outstanding L2
