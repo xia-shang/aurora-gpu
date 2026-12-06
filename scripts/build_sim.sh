@@ -8,17 +8,47 @@ ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 cd "$ROOT"
-if [[ "${SKIP_RTL:-0}" != "1" ]]; then
-  "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator build/rtl"
+
+# Default system model: 1 CU x 2 warps, MMA-free. `AURORA_MMA_SIM=1` selects
+# the opt-in MMA-enabled model (1 CU x 2 warps; the G3 scheduler needs >= 2).
+# The MMA datapath
+# expands the flattened C++ a lot, so the opt-in path defaults to one compile
+# job, a much smaller Verilator output split and -O0. Keep the default build
+# byte-for-byte what every other test expects (build/obj_dir/aurora_sim).
+case "${AURORA_MMA_SIM:-0}" in
+  1|true|TRUE|yes|YES) MMA_SIM=1 ;;
+  *) MMA_SIM=0 ;;
+esac
+
+if [[ "$MMA_SIM" == 1 ]]; then
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-mma}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_mma}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_mma}"
+  JOBS="${JOBS:-1}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+else
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 fi
-mkdir -p build
-verilator --cc --exe --build -O1 -j "${JOBS:-2}" \
-  --output-split 20000 --output-split-cfuncs 20000 \
-  -CFLAGS -O0 \
+
+if [[ "${SKIP_RTL:-0}" != "1" ]]; then
+  "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR"
+fi
+mkdir -p "$OBJ_DIR"
+echo "[build_sim] mma=$MMA_SIM rtl=$RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
+     "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" >&2
+verilator --cc --exe --build -O1 -j "$JOBS" \
+  --output-split "$OUTPUT_SPLIT" --output-split-cfuncs "$OUTPUT_SPLIT" \
+  -CFLAGS "$CFLAGS_OPT" \
   --top-module AuroraTop \
-  -Mdir build/obj_dir \
-  -o aurora_sim \
+  -Mdir "$OBJ_DIR" \
+  -o "$SIM_NAME" \
   -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
   -Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN -Wno-INFINITELOOP \
-  hw/build/rtl/AuroraTop.sv sim/main.cpp \
+  "hw/$RTL_DIR/AuroraTop.sv" sim/main.cpp \
   thirdparty/picorv32/picorv32.v

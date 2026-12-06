@@ -71,6 +71,12 @@ def _mat_i32(memory: bytearray, addr: int, rows: int, cols: int):
              for c in range(cols)] for r in range(rows)]
 
 
+def _mat_f16_bits(memory: bytearray, addr: int, rows: int, cols: int):
+    return [[int.from_bytes(memory[addr + 2 * (r * cols + c):
+                                   addr + 2 * (r * cols + c) + 2], "little")
+             for c in range(cols)] for r in range(rows)]
+
+
 def _patch_i8(memory: bytearray, addr: int, matrix) -> None:
     flat = [int(v) for row in matrix for v in row]
     for i, value in enumerate(flat):
@@ -607,12 +613,60 @@ class TestGemmMmaKernel(unittest.TestCase):
 
 
 # ---------------------------------------------------------------------------
+# Emulator: cooperative-matrix staging shape (Vulkan RefBackend layout)
+# ---------------------------------------------------------------------------
+
+
+class TestCoopmatStagingKernels(unittest.TestCase):
+    """The 1 KiB row-major slot tiles of the VK_KHR_cooperative_matrix path."""
+
+    BLOCK = (32, 1, 1)
+
+    def test_int8(self) -> None:
+        program = assembler.assemble_file(
+            PROGRAMS / "coopmat_gemm_int8.s")
+        memory = bytearray(MEM_SIZE)
+        result = _run(program, block=self.BLOCK, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        A = _mat_i8(memory, program.labels["A"], 16, 16)
+        B = _mat_i8(memory, program.labels["B"], 16, 16)
+        expected = [[sum(A[r][k] * B[k][j] for k in range(16))
+                     for j in range(16)] for r in range(16)]
+        got = _mat_i32(memory, program.labels["C"], 16, 16)
+        self.assertEqual(got, expected)
+        self.assertEqual(got[0][0], -43)
+        _assert_guards(self, memory, program)
+        self.assertLess(result.instructions, 200)
+
+    def test_f16(self) -> None:
+        program = assembler.assemble_file(
+            PROGRAMS / "coopmat_gemm_f16.s")
+        memory = bytearray(MEM_SIZE)
+        result = _run(program, block=self.BLOCK, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        A = _mat_f16_bits(memory, program.labels["A"], 16, 16)
+        B = _mat_f16_bits(memory, program.labels["B"], 16, 16)
+        zero = [[0] * 8 for _ in range(16)]
+        lo = mma.reference_f16(A, [row[:8] for row in B], zero)
+        hi = mma.reference_f16(A, [row[8:] for row in B], zero)
+        expected = [[lo[r][j] if j < 8 else hi[r][j - 8]
+                     for j in range(16)] for r in range(16)]
+        got = [[_u32(memory, program.labels["C"] + 4 * (16 * r + j))
+                for j in range(16)] for r in range(16)]
+        self.assertEqual(got, expected)
+        _assert_guards(self, memory, program)
+        self.assertLess(result.instructions, 200)
+
+
+# ---------------------------------------------------------------------------
 # Standalone RTL bench (Verilator)
 # ---------------------------------------------------------------------------
 
 def _find_mma_sim() -> Path | None:
     override = os.environ.get("AURORA_MMA_SIM")
-    if override:
+    # `AURORA_MMA_SIM=1` is the system-build opt-in consumed by
+    # scripts/build_sim.sh, not a path override for the standalone bench.
+    if override and override not in ("1", "true", "TRUE", "yes", "YES"):
         return Path(override)
     for rel in ("build/mma_sim", "build/mma_obj/mma_sim"):
         candidate = ROOT / rel
