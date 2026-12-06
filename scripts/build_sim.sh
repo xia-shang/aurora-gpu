@@ -42,7 +42,11 @@ fi
 mkdir -p "$OBJ_DIR"
 echo "[build_sim] mma=$MMA_SIM rtl=$RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" >&2
-verilator --cc --exe --build -O1 -j "$JOBS" \
+# Verilator 5.032's -O1 optimizer stalls on the default 4-way-L2 model (no
+# output after several minutes); -O0 emits it quickly and only changes build
+# time, not behaviour. Override with VERILATOR_OPT=-O1 to reproduce.
+VERILATOR_OPT="${VERILATOR_OPT:--O0}"
+verilator --cc --exe --build "$VERILATOR_OPT" -j "$JOBS" \
   --output-split "$OUTPUT_SPLIT" --output-split-cfuncs "$OUTPUT_SPLIT" \
   -CFLAGS "$CFLAGS_OPT" \
   --top-module AuroraTop \

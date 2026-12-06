@@ -378,7 +378,7 @@ elaboration 255 s and a 121 MB `AuroraTop.sv` (default: 74 MB); Verilator
 `aurora_sim_mma`; peak observed RSS for the build process tree 9.6 GiB;
 `build/obj_dir_mma` 553 MB. The MMA tree still produces one 152 MB root
 translation unit, which is what `--output-split 2000` cannot break up; `-O0`
-is what makes it compile inside the cap (the default `-O1`/split-20000 path
+is what makes it compile inside the cap (the older `-O1`/split-20000 path
 previously exceeded it). `tests/run_g5_mma_system.sh` runs the nine simulator
 launches in about 86 s.
 

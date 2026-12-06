@@ -15,8 +15,13 @@ echo "[soc] elaborating AuroraSoC"
 "$ROOT/scripts/sbt.sh" hw "runMain aurora.SoCGen build/rtl-soc"
 
 echo "[soc] building Verilator model"
+# The 4-way-L2 SoC model defeats Verilator 5.032's -O1 optimizer: the pass does
+# not finish in 5+ minutes with no output, while -O0 emits the same model in
+# well under a minute. -O0 only affects model-build time, not behaviour.
+# Override with VERILATOR_OPT=-O1 when investigating that optimizer.
+VERILATOR_OPT="${VERILATOR_OPT:--O0}"
 mkdir -p "$ROOT/build"
-verilator --cc --exe --build -O1 -j "${JOBS:-8}" \
+verilator --cc --exe --build "$VERILATOR_OPT" -j "${JOBS:-8}" \
   --top-module AuroraSoC \
   -Mdir "$ROOT/build/soc_obj" \
   -o aurora_soc_sim \

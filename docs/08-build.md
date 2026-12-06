@@ -61,9 +61,12 @@ scripts/build_sim.sh
 SKIP_RTL=1 scripts/build_sim.sh        # reuse hw/build/rtl/AuroraTop.sv
 ```
 
-`scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O1 -j 8`,
-top module `AuroraTop`, output directory `build/obj_dir`, and several width/
-latch warnings disabled. It links `sim/main.cpp` and the pinned
+`scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 8`
+(override with `VERILATOR_OPT`), top module `AuroraTop`, output directory
+`build/obj_dir`, and several width/latch warnings disabled. `-O0` is the
+default because Verilator 5.032's `-O1` pass does not converge on the
+4-way-L2 model; it affects build time only. The script links `sim/main.cpp`
+and the pinned
 `thirdparty/picorv32/picorv32.v` core. The PicoRV32 submodule must be
 initialized (`git submodule update --init thirdparty/picorv32`); the core is a
 gitlink, never vendored.
