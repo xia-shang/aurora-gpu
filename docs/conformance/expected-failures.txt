@@ -1,0 +1,16 @@
+# Aurora dEQP-VK expected-failure list.
+#
+# Status: EMPTY because no CTS run exists.  An empty list is not a claim that
+# the subset passes, and it must not be filled by guessing.
+#
+# Format (one entry per line):
+#   <case pattern> | <reason> | <upstream issue / decision id> | <expiry: commit or release tag>
+#
+# Rules:
+#   - every entry needs a reproducible failure, a filed issue and an expiry;
+#   - an unlisted failure is a gate failure;
+#   - an expected failure that passes must be removed in the same change;
+#   - wildcards may not hide an unbounded set of tests;
+#   - a non-advertised feature is removed from the subset, not listed here.
+#
+# See docs/17-conformance.md section 3.

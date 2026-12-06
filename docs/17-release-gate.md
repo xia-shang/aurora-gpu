@@ -1,0 +1,278 @@
+# 17 — Release and verification gate (G8.1 first increment)
+
+Status: **first G8 increment implemented and run.** The gate executes the
+available evidence, records what is stale or missing as `SKIP`, and maps each
+row to V0–V5. It is **not** a release: V1–V5 are open, the reused build
+artifacts are older than the checked-out revision, and there is no CTS,
+calibrated timing model or FPGA evidence. Nothing in this document turns a
+skip into a pass.
+
+The companion Vulkan subset plan is
+[`17-conformance.md`](17-conformance.md). The level definitions and evidence
+rules are owned by [`14-verification-plan.md`](14-verification-plan.md); the
+phase plan is [`13-real-gpu-roadmap.md` §4](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan).
+The G0 harness this gate extends is [`15-g0-baseline.md`](15-g0-baseline.md).
+
+## 1. What the gate does
+
+`scripts/run_release_gate.sh` (Python driver `scripts/release_gate.py`) is the
+command-level form of the G8.1 row. On every run it:
+
+1. records the revision (`git rev-parse HEAD`, branch, dirty files, submodule
+   SHAs), the host, the tool versions (including `ctest` and LLVM `opt`) and
+   the RTL/sim configuration;
+2. fingerprints the expected artifacts (path, mtime, size, SHA-256, symlink)
+   **and their primary binaries**, and marks an artifact stale when it
+   predates the last commit touching the sources it was built from;
+3. runs the G0 matrix through `scripts/g0_gate.py` for the rows whose
+   artifacts are usable (or reuses a G0 manifest with `--g0-manifest`);
+4. adds the release-only rows: the split host/RTL Vulkan CTest runs, the
+   explicit LLVM-compiler CTest gate, the emulator litmus outcome-set gate,
+   the G3 and L2 RTL differentials, the gem5 L0 architecture gate and the
+   V3/V4/V5 level meta rows;
+5. checks a fixed **count contract** per row (for example Python `348` tests,
+   CTest `17` host + `3` RTL, `6` compiler tests, gem5 `27` vectors, `48` MCU
+   stages), so a silently shrunken suite is a failure, not a smaller pass;
+6. writes `build/release/<UTC timestamp>/manifest.json` with per-row
+   PASS/FAIL/SKIP, the observed status for skipped stale rows, the V0–V5
+   mapping, artifact provenance and gaps; exits `0` only when the verdict is
+   `PASS`.
+
+The default run **never builds**. The G0 build steps are not invoked, the two
+~15 min RTL graphics demos are skipped unless `--slow` is passed, the module
+testbenches are skipped unless `--module-tbs` is passed, and the GPU firmware
+is treated as an artifact rather than rebuilt.
+
+## 2. Running it
+
+### 2.1 Prerequisites
+
+- built artifacts under `build/` **or** another checkout's `build/` via
+  `--build-dir` (the manifest records that the artifacts are external);
+- the pinned submodules for a complete run (`git submodule update --init
+  --recursive`); the Python PicoRV32 checks fail without `thirdparty/picorv32`;
+- system `ctest`, `make`, `gcc`; LLVM `opt` for the compiler tests (the path is
+  baked into the CTest binaries at configure time);
+- a built `gem5.opt` and RISC-V bare-metal GCC for the V3 L0 row. The gate
+  accepts an external pinned binary with `--gem5-opt` and `--riscv-bin`; it
+  records the binary's SHA-256 and the submodule gitlink, but it cannot prove
+  which revision produced an external binary.
+
+### 2.2 Commands
+
+```bash
+# Default: existing artifacts, no builds, stale artifacts are SKIPs.
+scripts/run_release_gate.sh --build-dir build
+
+# Diagnostic run: execute stale rows for regression signal.  The rows still
+# record SKIP with observed_status; stale evidence is never a release pass.
+scripts/run_release_gate.sh --build-dir build --run-stale
+
+# Full release policy: all slow rows, no SKIP tolerated.  This needs a fresh
+# in-tree build and the checked-out submodules.
+scripts/run_release_gate.sh --build-dir build --strict --slow
+
+# Reuse an existing G0 manifest (the G0 revision must match HEAD).
+scripts/run_release_gate.sh --build-dir build \
+    --g0-manifest build/g0/<timestamp>/manifest.json
+
+# Worktree without its own .tools, using the main checkout's built gem5 and
+# RISC-V toolchain; the artifacts are still marked external.
+scripts/run_release_gate.sh \
+    --build-dir /path/to/main/build \
+    --gem5-opt /path/to/main/thirdparty/gem5/build/RISCV/gem5.opt \
+    --riscv-bin /path/to/main/.tools/riscv/usr/bin
+
+# Optional heavy rows.
+scripts/run_release_gate.sh --module-tbs   # standalone Verilator TBs
+scripts/run_release_gate.sh --slow         # triangle + cube (~15 min each)
+
+# Inspect the matrix without running it.
+scripts/run_release_gate.sh --list
+```
+
+### 2.3 Modes
+
+| Flag | Effect |
+|---|---|
+| *(none)* | No build. Rows with missing/stale artifacts are SKIPs. Slow and optional rows are SKIPs. |
+| `--build-dir DIR` | Use artifacts from another directory. External artifacts force `complete=false` and are reported as a gap. |
+| `--run-stale` | Execute rows whose artifacts are stale, for diagnosis. The final status remains SKIP with `observed_status` and the stale artifact named. |
+| `--slow` | Run `rtl-triangle` and `rtl-cube`. |
+| `--module-tbs` | Run the standalone SharedMem/MMU/ROP/CP/CP-context TBs. They rebuild RTL; this is the one opt-in heavy row. |
+| `--build-firmware` | Let the MCU test rebuild `build/gpu-fw` instead of using the existing image. Requires RISC-V GCC on `PATH`. |
+| `--strict` | Any SKIP (row, in-suite test, meta or optional row) fails the run. Also fails on a dirty tree, external artifacts, or an unchecked-out `thirdparty/gem5`. |
+| `--g0-manifest PATH` | Reuse a G0 manifest instead of running the G0 matrix. A revision mismatch is a gate error. |
+| `--only a,b` | Run only the named release rows; everything else is a SKIP. Useful for one-row diagnosis. |
+| `--gem5-opt`, `--riscv-bin`, `--tools-dir` | External tool locations; recorded in the manifest. |
+
+## 3. Gate policy
+
+### 3.1 Freshness and provenance
+
+The release gate is stricter than G0 about stale artifacts:
+
+| Situation | Default | `--run-stale` | `--strict` |
+|---|---|---|---|
+| Artifact newer than its source commit | run | run | run |
+| Artifact older than its source commit | **SKIP** with path/mtime/commit | run, but final status **SKIP**; `observed_status` recorded | **FAIL** (skip) |
+| Artifact missing | SKIP | SKIP | FAIL |
+| Build directory outside this worktree | run, `complete=false`, gap | same | FAIL |
+| `thirdparty/gem5` not checked out | run external `gem5.opt`, gap | same | FAIL |
+| Worktree dirty | run, `complete=false`, gap | same | FAIL |
+| Python suite has skipped tests | PASS if within the documented allowance | same | FAIL (a skip is not a pass) |
+
+`complete` is `true` only for a PASS with no SKIPs, no in-suite skips, no stale
+or external artifact, a clean tree, all submodules checked out and every level
+PASS. A `PASS` verdict with `complete=false` means "the rows that could produce
+evidence passed"; it is not a release.
+
+### 3.2 Count contract
+
+These counts are part of the gate. A change that shrinks the suite, drops a
+CTest entry or changes the goldens updates this table **and** the gate in the
+same change.
+
+| Row | Expected |
+|---|---|
+| `python-suite` | 348 tests, `OK`, at most 5 documented skips (standalone MMA bench not built) |
+| `libaurora-unit` | 212 checks |
+| `libaurora-integration` | 109 checks |
+| `litmus-emulator` | 54 variants, only permitted outcomes |
+| `vulkan-ctest-host` | 17/17 host/API entries, 100% |
+| `vulkan-ctest-rtl` | 3/3 RTL SimBackend entries, 100% |
+| `llvm-compiler` | 6/6 compiler entries, 100%, `llvm_compiler` not skipped |
+| `rtl-vecadd` | 32/32 words |
+| `rtl-atomics` | 1,344/1,344 words |
+| `rtl-coalesce` | 7 kernels |
+| `rtl-mcu` | 48 named stages |
+| `g3-rtl` | `g3_warp_dual` + `g3_smem_bank` PASS |
+| `l2-rtl` | 7 kernels |
+| `rtl-triangle` / `rtl-cube` | 16,384 RGB pixels each |
+| `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
+| `gem5-arch-gate` | 27 golden vectors (`0x1b`) |
+
+### 3.3 What a skip means
+
+`SKIP(reason)` is an explicit statement that the gate did not produce evidence,
+not that the feature is absent. Typical reasons are a stale artifact, a
+missing tool, a slow row not requested, a missing optional build, or an
+unstarted level. The level table in the manifest keeps those rows visible; the
+strict mode turns every one of them into a failure.
+
+## 4. The manifest
+
+Schema `aurora-release-manifest/1`, written to
+`build/release/<UTC timestamp>/manifest.json` (git-ignored; commit the
+summary/hash, not the bulky log tree).
+
+| Field | Content |
+|---|---|
+| `verdict` | `PASS` iff no scored row failed and no gate/provenance error occurred |
+| `complete` | PASS with no skips, no in-suite skips, clean tree, in-tree fresh artifacts, submodules checked out, all levels PASS |
+| `mode` | flags, build/out directory, tools, selected G0 rows |
+| `revision` | SHA, branch, dirty files, submodule states/SHAs |
+| `host`, `tools`, `config` | host, tool versions (including `ctest`, LLVM `opt`, gem5), RTL configuration |
+| `artifacts` | per artifact: primary path, files, mtime, size, SHA-256, stale/stale-against, external flag |
+| `g0` | G0 manifest path, verdict, summary, reuse/error state |
+| `steps` | per row: levels, status, `observed_status`, command, requires, counts, `count_check`, log, reason, copied artifacts |
+| `levels` | per V-level: `status`, scored rows, informational rows, scope, `closure: open`, missing evidence |
+| `summary` | PASS/FAIL/SKIP counts, in-suite skips, level statuses |
+| `gaps` | human-readable list: failures, skips, stale/external artifacts, unchecked submodules, dirty tree, unstarted levels |
+
+## 5. Current matrix
+
+Latest recorded run: a no-rebuild diagnostic run (`--run-stale`) against the
+main checkout's `build/` tree on the commit that contains this document. The
+manifest records the exact revision and timestamp. Summary: **6 PASS, 0 FAIL,
+18 SKIP, 5 in-suite skips**, `verdict: PASS`, `complete: false`.
+
+The "observed" column is the result of executing a stale row for diagnosis;
+the row's release status is still **SKIP** because the binary predates the
+checked-out revision.
+
+| ID | Levels | Release status | Observed | Evidence / reason |
+|---|---|---|---|---|
+| `python-suite` | V0 | **PASS** | — | 348 tests, 5 skipped, `OK`; the 5 skips are the standalone MMA RTL bench |
+| `libaurora-unit` | V0 | **PASS** | — | 212 mock checks |
+| `litmus-emulator` | V1 | **PASS** | — | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
+| `vulkan-ctest-host` | V5 | **PASS** | — | 17/17 host/API CTest entries |
+| `vulkan-ctest-rtl` | V5 | SKIP (stale `sim`) | PASS | 3/3 RTL SimBackend entries |
+| `llvm-compiler` | V5 | **PASS** | — | 6/6 compiler entries, `llvm_compiler` passed (LLVM 18 `opt`) |
+| `libaurora-integration` | V2 | SKIP (stale `sim`) | PASS | 109 checks; raster subtest SKIPs by design |
+| `rtl-vecadd` | V2 | SKIP (stale `sim`) | PASS | 32/32 words, 1,018 cycles |
+| `rtl-atomics` | V1/V2 | SKIP (stale `sim`) | PASS | 1,344/1,344 words, 3,066 cycles |
+| `rtl-coalesce` | V1/V2 | SKIP (stale `sim`) | PASS | 7 kernels, byte-identical A/B |
+| `rtl-mcu` | V1/V2 | SKIP (stale `sim`, `gpu_fw`) | **FAIL** | stale simulator does not contain the current 48-stage test; artifact gap, not an RTL regression |
+| `g3-rtl` | V2 | SKIP (stale `sim`) | PASS | `g3_warp_dual` 1,016 cycles, `g3_smem_bank` 1,016 cycles |
+| `l2-rtl` | V2 | SKIP (stale `sim`) | PASS | 7 kernels, on/off data byte-identical, counters as expected |
+| `rtl-triangle` | V2 | SKIP (slow + stale) | — | not executed; pass `--slow` after a rebuild |
+| `rtl-cube` | V2 | SKIP (slow + stale) | — | not executed; pass `--slow` after a rebuild |
+| `soc-default` | V2 | SKIP (stale `soc_sim`/`soc_fw`) | PASS | `soc_tb: PASS`, 9,838 cycles |
+| `soc-ring` | V2 | SKIP (stale `soc_sim`/`soc_ring`) | PASS | `soc_tb: PASS`, 11,052 cycles |
+| `soc-mmu` | V2 | SKIP (stale `soc_sim`/`soc_mmu`) | PASS | `soc_tb: PASS` incl. page tables/fault, 70,826 cycles |
+| `gem5-arch-gate` | V3 | **PASS** | — | 27/27 golden vectors; external `gem5.opt`, SHA-256 recorded, build revision not provable here |
+| `module-tbs` | V1 | SKIP (opt-in) | — | SharedMem/MMU/ROP/CP/CP-context TBs rebuild RTL; pass `--module-tbs` |
+| `g5-mma-system` | V2/V5 | SKIP (no MMA build) | — | `build/obj_dir_mma/aurora_sim_mma` absent |
+| `v3-calibrated-timing` | V3 | SKIP (not started) | — | L0 is functional only; no L1/L2 model or calibration report |
+| `fpga-emulation` | V4 | SKIP (not started) | — | no synthesis/FPGA/board evidence |
+| `deqp-vk` | V5 | SKIP (not available) | — | no dEQP-VK binary or result; see [`17-conformance.md`](17-conformance.md) |
+
+### 5.1 Level status
+
+| Level | Gate status | What is actually established |
+|---|---|---|
+| V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
+| V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP rows are stale or opt-in; no RTL memory-model claim |
+| V2 | SKIP | SoC/RTL rows execute on stale binaries; the release rows are not valid evidence until rebuilt at HEAD |
+| V3 | SKIP | gem5 **L0** passes 27 vectors; calibrated timing (L1/L2) is not started, so V3 is not met |
+| V4 | SKIP | no FPGA/emulation work |
+| V5 | SKIP | host CTest 17/17 and LLVM compiler 6/6 pass; RTL CTest is stale; **no CTS run** and no LLM-on-RTL performance claim |
+
+`V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
+closure: the missing list in the manifest (`levels.V0.missing`) is the
+authority.
+
+### 5.2 Gaps recorded by this run
+
+- Reused artifacts are stale: `sim`, `soc_sim`, `soc_fw`, `soc_ring`,
+  `soc_mmu`, `gpu_fw` predate commit `0206f5f`; the RTL rows are SKIPs even
+  where the stale binary still passes.
+- The artifacts live in the main checkout (`/home/aq/ws/gpu/build`), not in
+  this worktree; `complete=false`.
+- `thirdparty/gem5` is not checked out in this worktree; `gem5.opt` is an
+  external binary, recorded by SHA-256 but not built here.
+- 5 Python tests are skipped (standalone MMA bench); a skip is not a pass.
+- V3 calibrated timing, V4 FPGA and V5 CTS are absent.
+- `rtl-mcu` executed against the stale simulator and failed on the current
+  48-stage list. This is the same artifact gap documented in
+  [`15-g0-baseline.md` §6.1](15-g0-baseline.md#61-why-the-mcu-row-failed),
+  not a new RTL regression; a rebuild is required before it can be scored.
+
+## 6. What remains for G8
+
+### 6.1 To make a release run possible
+
+1. Check out the pinned submodules (`picorv32`, `gem5`).
+2. Rebuild at the frozen revision: `scripts/build_sim.sh`,
+   `scripts/build_soc.sh`, `scripts/build_gpu_fw.sh`,
+   `cmake --build build/vulkan`, and build `gem5.opt` with
+   `thirdparty/aurora-gem5/tests/build_gem5.sh`.
+3. Run `scripts/run_release_gate.sh --strict --slow` and require
+   `verdict: PASS`, `complete: true`, zero skips and no gaps.
+4. Only then attach the manifest, CTS result and calibration/FPGA reports to
+   the release checklist.
+
+### 6.2 Remaining V2–V5 work
+
+| Level | Remaining work before G8 exit |
+|---|---|
+| V0 | Module TBs in the default gate, formal properties, coverage, ALU/FPU/L1/L2/scheduler benches, random ISA differential (RTL vs emulator) |
+| V1 | CU pipeline, L2 and IOMMU/TMU subsystem TBs, constrained-random, formal arbiters/MMU/ring invariants, RTL litmus (MEMBAR is a no-op today) |
+| V2 | Full-system UMA/DRAM, IOMMU, contexts/preemption, fault matrix (AXI/ECC/IOMMU/hang), 24 h soak; the current SoC is 4 MiB on-chip SRAM and a bring-up rasterizer |
+| V3 | L1/L2 timing model, calibration report `model vN ↔ RTL commit`, held-out benchmark error table; no performance claim is possible from L0 |
+| V4 | Synthesis target, FPGA flow, bitstream, frequency/utilization/power estimate, 24 h board soak |
+| V5 | Tracked dEQP-VK subset with expected-failure file, validation-layer run (errors as failures), LLM correctness/perf on the RTL path, cooperative matrix on the RTL `SimBackend` |
+
+G8.2–G8.7 remain open. This increment only makes the current evidence
+executable, count-checked, provenance-checked and honest about its gaps.

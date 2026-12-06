@@ -266,6 +266,15 @@ see [`15-g0-baseline.md`](15-g0-baseline.md). A no-rebuild run is **partial**
 by construction (stale artifacts, gem5 not built); a complete G0.2 run needs
 `--build --strict` on the frozen revision.
 
+The release gate [`scripts/run_release_gate.sh`](../scripts/run_release_gate.sh)
+extends that matrix with the release-only Vulkan/LLVM/litmus/G3/L2/gem5 rows,
+checks the expected counts, maps every row to V0–V5 and writes
+`build/release/<UTC timestamp>/manifest.json`; see
+[`17-release-gate.md`](17-release-gate.md). Stale artifacts are SKIPs there,
+not passes. The Vulkan CTS subset policy is
+[`17-conformance.md`](17-conformance.md). No CTS or calibrated-timing result
+exists.
+
 ### 5.1 Partially verified today
 
 | Area | Evidence | Level | Honest limits |

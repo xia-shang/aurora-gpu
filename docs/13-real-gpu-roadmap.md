@@ -465,11 +465,12 @@ mapped to the G phase that continues it.
 `build/g0/20261203T160702Z/manifest.json`). No other G phase is complete; the baseline is
 frozen and relabelled, but the reproducible measurement sweep and the evidence
 manifest are not finished). G4–G7 contain partial foundations only — the Sv39
-global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP (now driven by
-the ICD for the G6 triangle/cube slice) and a four-context MCU firmware — and
-none meets its exit gate. G1 and G2 are in
-progress, G3 has a first partial slice (G3.1/G3.6/G3.7; see §G3) and G8 is not
-started. The only evidence accepted as "current" is the bring-up inventory in
+global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP and a
+four-context MCU firmware — and none meets its exit gate. G1 and G2 are in
+progress, G3 has a first partial slice (G3.1/G3.6/G3.7; see §G3), and G8 has
+its first increment (G8.1 release gate + conformance plan) but no exit
+criterion is met. The only evidence accepted as "current" is the bring-up
+inventory in
 [verification §9](06-verification.md) and the current-stage table in
 [verification plan §5](14-verification-plan.md).
 
@@ -513,7 +514,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube slice landed) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
-| G8 Validation, performance, conformance, release | not started | G0–G7 | G0–G7 | V0–V5 + release gate |
+| G8 Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan; V0 gate rows pass, V1–V5 open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
 phase's scope is complete.
@@ -936,13 +937,28 @@ instruction-level preemption, SR-IOV/multi-GPU, PCIe/DRM.
 
 ### G8 — Validation, performance, conformance and release
 
-**Status:** not started. There is no UVM/formal, coverage, random ISA
-differential, calibrated timing model, CTS run or FPGA trial. **Verification:**
-all of V0–V5 plus the release gate. **Depends on:** G0–G7.
+**Status:** partial (G8.1 first increment). The release gate
+[`scripts/run_release_gate.sh`](../scripts/run_release_gate.sh) executes the
+G0 matrix plus the release-only rows, checks expected counts and artifact
+provenance, and writes a V0–V5 manifest; see
+[`17-release-gate.md`](17-release-gate.md). The V5 subset and
+expected-failure policy is [`17-conformance.md`](17-conformance.md); no CTS
+result exists. **Verification:** all of V0–V5 plus the release gate.
+**Depends on:** G0–G7.
+
+**Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
+(Python 348 tests with 5 documented skips, libaurora 212 checks; V0 closure is
+open), **V1–V5 SKIP**, with gem5 **L0** PASS (27 vectors), host Vulkan CTest
+17/17 and the LLVM compiler gate 6/6. The RTL/SoC rows are SKIP because the
+reused artifacts predate the revision; executing the stale MCU image fails on
+the current 48-stage list, which is the artifact gap already recorded in
+[G0 §6.1](15-g0-baseline.md#61-why-the-mcu-row-failed). There is still no
+V0–V5 closure, CTS run, calibrated timing model, FPGA trial or soak.
+G8.2–G8.7 remain open.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
-| G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Every layer has entry/exit gates and a recorded status. |
+| G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | Coverage targets are met and formal properties hold. |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
 | G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Held-out benchmarks are within budget; the direction matches RTL. |

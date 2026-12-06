@@ -1,0 +1,27 @@
+# Aurora dEQP-VK candidate subset (pinned dEQP build required).
+#
+# Status: CANDIDATE ONLY. No run exists. Patterns are resolved against the
+# pinned dEQP build's case list before a run; a pattern does not assert that
+# every matching case exists in every dEQP revision.
+#
+# Tier A: host/API.  Backend: RefBackend (AURORA_VK_BACKEND unset/default).
+dEQP-VK.api.info.*
+dEQP-VK.api.version_check.*
+dEQP-VK.api.object_management.*
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer
+dEQP-VK.api.smoke.*
+dEQP-VK.compute.basic.*
+dEQP-VK.ssbo.*
+dEQP-VK.pipeline.*.compute.*
+dEQP-VK.synchronization.*
+#
+# Tier B: advertised compute/LLM features on the RTL SimBackend.
+# Backend: AURORA_VK_BACKEND=sim; compute only (no graphics RTL claim).
+dEQP-VK.compute.basic.*
+dEQP-VK.ssbo.*
+#
+# Excluded until the compiler/ICD implements the prerequisite:
+#   images, samplers, GLSL.std.450, matrices, OpSwitch, helper functions,
+#   64-bit ALU, atomics, specialization constants, descriptor indexing,
+#   buffer device address, swapchain/WSI, sparse, multiview, tessellation,
+#   geometry, ray tracing, video, robustness/stress.

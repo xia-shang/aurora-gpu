@@ -9,14 +9,17 @@ rules, current-stage table). The older M0–M6 and P0–P8 milestones are kept o
 as clearly-labelled bring-up history and mapping.
 
 **G0 is complete on revision `73bf4e2`** (strict gate 14/14 PASS, manifest
-`build/g0/20261203T160702Z/manifest.json`). G1, G2, G3 and G8 are not started;
-G4–G7 have bring-up foundations only (Sv39 data-path MMU,
-INT8/FP16 MMA, raster/ROP, four-context MCU firmware) and none meets its exit
-gate. "Implemented" below means the documented bring-up workload runs at a fixed
-configuration; it is not a production claim.
+`build/g0/20261203T160702Z/manifest.json`). G1 is in progress, G2 is done for
+the shipped shader set, G3 has a first partial slice, and G8 has its first
+increment (release gate + conformance plan); G4–G7 have bring-up foundations
+only (Sv39 data-path MMU, INT8/FP16 MMA, raster/ROP, four-context MCU
+firmware) and none meets its exit gate. "Implemented" below means the
+documented bring-up workload runs at a fixed configuration; it is not a
+production claim. The normative G8 status is
+[roadmap §G8](13-real-gpu-roadmap.md#g8--validation-performance-conformance-and-release).
 
-Counts on this revision: **227 Python tests (5 skipped)**, **22 CTest entries**
-(5 skip without `aurora_sim`), plus the Verilator
+Counts on this revision: **348 Python tests (5 skipped)**, **22 CTest entries**
+(18 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
 system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
 Dates are deliberately absent: the plan is ordered by dependency and by the
 architecture gate in §4, not by calendar time.
@@ -51,21 +54,28 @@ explicit deferrals for every phase.
 | Phase | Status | Focus | Exit gate | V-levels |
 |---|---|---|---|---|
 | **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
-| **G1** AISA v2, memory model, reference semantics | not started | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
+| **G1** AISA v2, memory model, reference semantics | in progress | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
 | **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy, cooperative-matrix lowering; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
-| **G3** Microarchitecture v2 | not started | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
+| **G3** Microarchitecture v2 | partial (first slice) | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
 | **G4** Memory/UMA, MMU/IOMMU, coherence | partial | Sliced write-back L2 + controller + ECC + zero/constant compression; I/O-coherent L2, non-coherent L1; shared GPU MMU + PASID/ASID + I-fetch translation + shootdown; RISC-V IOMMU; 48-bit VA/PA | Litmus on gem5+RTL; IOMMU isolation; UMA boot; I-fetch/shootdown; ECC injection | V1/V2 + formal + V3 L1 |
 | **G5** Compute/tensor + LLM | partial | FP16/BF16/FP8/TF32/INT8/INT4 MMA, FP32 accumulate, `ldmatrix`, TMA-class async copy + `mbarrier`, cooperative matrix on the RTL path, LLM kernels; standard extensions only | Numerics per advertised shape/type; cooperative-matrix CTS subset; LLM kernels on RTL/gem5 with counters; compiler lowers the same shaders | V0/V1/V2 + V5 |
 | **G6** Graphics v2 on the RTL path | partial | Primitive assembly/clip/cull, top-left + 2×2 quads + perspective-correct, early-Z/Hi-Z, 4× MSAA, ROP resolve/compression, real TMUs/texture cache, geometry staging; graphics on the RTL ICD | Pixel-exact triangle/cube/textured/MSAA on RTL; graphics CTS subset; no host-only graphics claim | V1/V2 + V5 |
 | **G7** Front-end, contexts, preemption, firmware | partial | RISC-V GSP firmware, multi-ring CP, per-process contexts/ASID/VMID, doorbells, boundary-first preemption, save/restore, per-context reset, power/clock gating | Multi-context isolation; bounded preemption latency; save/restore correct; reset recovers a hang; gem5 full-system context test | V1/V2 + V3 L1 |
-| **G8** Validation, performance, conformance, release | not started | UVM/random/formal, random ISA differential RTL-vs-emulator, coverage, PMU/perf tooling, tracked dEQP-VK CTS subset, stress/soak, release criteria; **consumes [`14-verification-plan.md`](14-verification-plan.md)** | V0–V5 green for the release config; every earlier gate re-runs from clean; CTS expected-failure list; release evidence bundle | V0–V5 + release gate |
+| **G8** Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan) | UVM/random/formal, random ISA differential RTL-vs-emulator, coverage, PMU/perf tooling, tracked dEQP-VK CTS subset, stress/soak, release criteria; **consumes [`14-verification-plan.md`](14-verification-plan.md)** | V0–V5 green for the release config; every earlier gate re-runs from clean; CTS expected-failure list; release evidence bundle | V0–V5 + release gate |
 
 G0 now has a runnable evidence harness: `scripts/run_g0_gate.sh` writes a
 manifest with revision, tool versions, artifact hashes and per-step results.
 The current no-rebuild run is **partial** (the MCU row fails on a stale
 prebuilt simulator and gem5 L0 is not built); see
-[`15-g0-baseline.md`](15-g0-baseline.md). G0 is complete for the frozen baseline; see
-frozen-SHA rebuild run is green.
+[`15-g0-baseline.md`](15-g0-baseline.md). G0 is complete for the frozen
+baseline; the frozen-SHA rebuild run is green.
+
+G8.1 adds a release gate: `scripts/run_release_gate.sh` reuses the G0 matrix,
+adds the Vulkan/LLVM/litmus/G3/L2/gem5 rows, checks expected counts and
+artifact provenance, and writes a V0–V5 manifest with explicit SKIPs for stale
+or missing evidence. See [`17-release-gate.md`](17-release-gate.md) and the
+Vulkan subset plan [`17-conformance.md`](17-conformance.md). No CTS result or
+calibrated timing number exists.
 
 Ordering: G1 freezes the ISA before RTL/compiler ABI work; G2 may start on
 AISA v1 and finish on v2; G3 may overlap G2; G5 and G6 need G2+G3+G4; G7 needs
