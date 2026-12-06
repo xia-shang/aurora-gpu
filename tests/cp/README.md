@@ -35,7 +35,11 @@ contexts and checks:
   head at the faulting command and lets context 0 finish; `clearFault(1)`
   resumes context 1 at the same head after repair,
 - `reset(0)` clears only context 0's head/fence/IRQ/scratch,
-- equal-priority round-robin drains both rings.
+- equal-priority round-robin drains both rings,
+- `reset(1)` while context 1 has a DISPATCH stuck waiting for `wgDone`:
+  the in-flight command is aborted without a fault, context 1's state is
+  cleared, and the queued context 0 ring then drains. (A hung command holds
+  the whole CP, so the reset is what unblocks the other context.)
 
 ## Run
 

@@ -437,8 +437,10 @@ int main(int argc, char **argv) {
   check(!fault(1), "ctx0 reset did not touch ctx1 fault state");
 
   // ---- phase 6: equal priority round-robin drains both rings -------------
-  // Rebuild both rings with a short command pair and equal priority.
-  cfg[0].enable = true;
+  // Rebuild both rings with a short command pair and equal priority. Keep
+  // both contexts disabled until every ring line is published: the CP fetches
+  // a line per command, so enabling early can observe a half-written ring.
+  cfg[0].enable = false;
   cfg[0].tail = 0x20;
   cfg[0].fenceSeq = 0x55;
   // Context 1 is enabled with an old head at 0x60; reset it while disabled so
@@ -448,11 +450,12 @@ int main(int argc, char **argv) {
   cfg[1].priority = 0;
   cfg[1].tail = 0x20;
   cfg[1].fenceSeq = 0x66;
-  putCmd(B0, 0x00, 0, 0, 0, 0);
+  putCmd(B0, 0x00, 8, 0, 0, (uint64_t(3) << 32) | 0xC5u);
   putCmd(B0, 0x10, 5, 0, 0, 0x21);
   putCmd(B1, 0x00, 0, 0, 0, 0);
   putCmd(B1, 0x10, 5, 0, 0, 0x31);
   cfg[1].enable = true;
+  cfg[0].enable = true;
 
   const uint64_t beforeActive0 = activeCycles[0];
   const uint64_t beforeActive1 = activeCycles[1];
@@ -460,8 +463,66 @@ int main(int argc, char **argv) {
     step();
   check(head(0) == 0x20 && head(1) == 0x20, "round-robin drained both rings");
   check(fenceAck(0) == 0x21 && fenceAck(1) == 0x31, "round-robin fences are per context");
+  check(scratch(0, 3) == 0xC5, "ctx0 scratch rewritten after its reset");
   check(activeCycles[0] > beforeActive0, "ctx0 received scheduler cycles");
   check(activeCycles[1] > beforeActive1, "ctx1 received scheduler cycles");
+
+  // ---- phase 7: reset aborts an in-flight command of only that context ---
+  // ctx1 starts a DISPATCH that never completes (no wgDone), with ctx0's
+  // NOP+FENCE queued behind it. The CP executes one command at a time, so
+  // ctx0 must not advance while ctx1's launch hangs. reset(ctx1) aborts that
+  // command without a fault and lets ctx0 drain; ctx1 keeps head 0 and does
+  // not replay because its doorbell is lowered at the same time.
+  putCmd(B0, 0x20, 0, 0, 0, 0);
+  putCmd(B0, 0x30, 5, 0, 0, 0x45);
+  putCmd(B1, 0x20, 1, 0, 64, 0x5000); // DISPATCH, descriptor line at 0x5000
+  // DISPATCH descriptor: code/const/entry, grid 1x1x1, block 32x1x1.
+  put32(0x5000, 0x100);
+  put64(0x5008, 0);
+  put32(0x5020, 1);
+  put32(0x5024, 1);
+  put32(0x5028, 1);
+  put32(0x502c, 32);
+  put32(0x5030, 1);
+  put32(0x5034, 1);
+  cfg[0].tail = 0x40;
+  cfg[0].fenceSeq = 0x45;
+  cfg[0].priority = 0;
+  cfg[0].enable = true;
+  cfg[1].tail = 0x30;
+  cfg[1].priority = 3; // ctx1's hung DISPATCH must win the scheduler
+  cfg[1].enable = true;
+
+  bool ctx1Started = false;
+  for (uint64_t i = 0; i < 40000 && !ctx1Started; i++) {
+    step();
+    ctx1Started = dut->io_ringStatus_1_busy;
+  }
+  check(ctx1Started, "ctx1 DISPATCH started and waits for wgDone");
+  check(dut->io_activeCtx == 1, "ctx1 owns the in-flight command");
+  // A hung command holds the whole CP, so the queued ctx0 ring is stuck.
+  for (int i = 0; i < 200; i++) step();
+  check(head(0) == 0x20, "ctx0 is blocked behind ctx1's in-flight command");
+  check(head(1) == 0x20, "ctx1 head is still at its DISPATCH");
+
+  // Host lowers the doorbell and resets ctx1 while the command is in flight.
+  cfg[1].tail = 0;
+  pulseReset(1);
+  check(head(1) == 0, "reset aborted ctx1 and cleared its head");
+  check(fenceAck(1) == 0, "reset cleared ctx1 fence ack");
+  check(irqStatus(1) == 0, "reset cleared ctx1 IRQ status");
+  check(scratch(1, 3) == 0, "reset cleared ctx1 scratch");
+  check(!fault(1), "reset aborted ctx1 without latching a fault");
+  check(head(0) == 0x20, "reset did not touch ctx0 state");
+  check(scratch(0, 3) == 0xC5, "reset did not touch ctx0 scratch");
+
+  // The aborted context is out of the runnable set, so ctx0 now drains.
+  for (uint64_t i = 0; i < 40000 && head(0) != 0x40; i++) step();
+  check(head(0) == 0x40, "ctx0 continued and drained after ctx1's reset");
+  check(fenceAck(0) == 0x45, "ctx0 fence advanced after ctx1's reset");
+  check(!fault(0), "ctx0 did not fault during ctx1's reset");
+  check(head(1) == 0, "ctx1 stayed idle at the cleared head");
+  check(!dut->io_ringStatus_1_busy, "reset left no ctx1 command in flight");
 
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
               "%llu ctx0 active, %llu ctx1 active\n",
