@@ -31,10 +31,14 @@ thirdparty/
     tests/run_gem5.sh             # smoke test (vecadd/saxpy/ring)
     tests/run_arch_gate.sh        # mandatory ISA/architecture gate
     tests/run_gem5_timing.sh      # calibrated-timing regression (8 kernels)
+    tests/run_gem5_holdout.sh     # held-out timing validation (5 kernels)
     tests/build_gem5.sh           # submodule scons wrapper
     tests/gen_gate_vectors.py     # serialises sw/aurora_asm/golden.py
     tests/gen_timing_vectors.py   # timing-calibration kernel manifest
     tests/timing_baseline.json    # measured RTL cycles + fitted parameters
+    tests/gen_holdout_vectors.py  # held-out firmware header + RTL images
+    tests/holdout_report.py       # PASS/WARN/FAIL error-table reporter
+    tests/holdout_baseline.json   # recorded held-out RTL sm__cycles_active
     tests/programs/*.s            # instruction-level gate vectors
 ```
 
@@ -217,6 +221,13 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
   against the RTL kernel-active counters in `timing_baseline.json`
   (±10% regression bound on that set only). See
   [`docs/10-gem5.md` §5.2](../../docs/10-gem5.md#52-calibration-v1-measured-set-only).
+* `thirdparty/aurora-gem5/tests/run_gem5_holdout.sh` runs five kernels that
+  were **not** used to fit the model, measures the RTL
+  `sm__cycles_active` with `aurora_sim --perf`, and grades gem5 against it
+  with PASS/WARN/FAIL bands (10% / 15%). It SKIPs when gem5, the toolchain or
+  the RTL simulator is absent; `--baseline tests/holdout_baseline.json` replays
+  the recorded RTL counters. See
+  [`docs/10-gem5.md` §5.3](../../docs/10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit).
 
 ## Timing modes
 

@@ -673,7 +673,8 @@ the shared-memory array is physically banked (32 banks x 4 B) and reports
 warp-level bank conflicts. 32 GPRs/lane, the single issue port, the operand
 collector, MSHRs and the four-scheduler SM shell are still target. The
 functional PMU counters gained scoreboard/scheduler and bank-conflict fields.
-**Verification:** V0/V1/V2 + V3 L1 (V3 not started). **Depends on:** G1; may
+**Verification:** V0/V1/V2 + V3 L1 (calibration v1 + held-out v1; V3 open).
+**Depends on:** G1; may
 overlap G2.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -1063,15 +1064,19 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
 (Python 348 tests with 5 documented skips, libaurora 212 checks; V0 closure is
-open), **V1–V5 SKIP**, with gem5 **L0** PASS (27 vectors), host Vulkan CTest
+open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The gem5 **L1 calibration v1**
 (`g8timing-v1`) reproduces eight measured RTL kernels within ±8.3% kernel
-cycles; it is a fit on that set, not a held-out or performance claim. The RTL/SoC rows are SKIP because the
+cycles; it is a fit on that set, not a general or performance claim. The
+**held-out v1** set (five kernels not used to fit, `run_gem5_holdout.sh`) gives
+2 PASS / 2 WARN / 1 FAIL, worst −44.6% (`holdout_loop`, no icache model), mean
+absolute error 15.9%, so the ±15% V3 target is not yet met. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
 [G0 §6.1](15-g0-baseline.md#61-why-the-mcu-row-failed). There is still no
-V0–V5 closure, CTS run, held-out calibration validation, FPGA trial or soak.
+V0–V5 closure, CTS run, FPGA trial or soak, and V3 remains open on the
+held-out timing budget.
 G8.2–G8.7 remain open.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -1079,7 +1084,7 @@ G8.2–G8.7 remain open.
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | Coverage targets are met and formal properties hold. |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
-| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v1` (8 measured kernels, worst error 8.3%, `run_gem5_timing.sh`) exists; held-out benchmarks, timing DMA/MSHR/DRAM and direction checks remain. |
+| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v1` (8 fit kernels, worst error 8.3%, `run_gem5_timing.sh`) and held-out v1 (5 unseen kernels, 2 PASS / 2 WARN / 1 FAIL, worst −44.6%, `run_gem5_holdout.sh`) exist; an icache/shared-bank refit validated on a fresh held-out set, timing DMA/MSHR/DRAM and direction checks remain. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
 | G8.6 | V5: tracked dEQP-VK CTS subset, expected-failure list, validation-layer errors as failures; LLM end-to-end workloads. | CTS results + expected-failure file + LLM report. | The tracked subset passes with no unexplained failure. |
 | G8.7 | Release gate: re-run every phase gate from a clean tree; release checklist, evidence table, documentation/link check. | Release checklist + evidence bundle. | Every G phase gate is green from clean; no §6.2 toy failure remains on the supported path. |
@@ -1141,9 +1146,11 @@ The verification-level mapping is owned by
 [verification plan V3](14-verification-plan.md): **L0** is green and an
 **L1 calibration v1** exists for eight measured kernels (`g8timing-v1`,
 worst error 8.3% against RTL `sm__cycles_active`; [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)).
-That is a fit on the measured set: there is no held-out validation, L1's
-queueing/cache question is not answered, and L2 is not started. No
-performance claim rests on the model.
+A first **held-out v1** validation (five kernels not used to fit; [`10-gem5.md`
+§5.3](10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit)) gives
+2 PASS / 2 WARN / 1 FAIL (worst −44.6%, mean absolute 15.9%): the missing
+icache term dominates the failure. So L1's queueing/cache question is still
+not answered, L2 is not started, and no performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 

@@ -1044,7 +1044,8 @@ tests/litmus/run_litmus.sh --check-programs
 
 # host-side C++ interpreter vs the same golden vectors (pre-check)
 thirdparty/aurora-gem5/tests/run_isa_test.sh
-# -> PASS: AISA interpreter matched all 27 golden vectors
+# -> PASS: AISA interpreter matched all golden vectors (32 after the held-out
+#    timing increment appended five holdout_* vectors to the 27 v2-era set)
 
 # rebuild the shared gem5 binary with the Aurora EXTRAS overlay (the rootless
 # toolchain PATH/LD_LIBRARY_PATH selects the uv Python)
@@ -1065,14 +1066,14 @@ cpython-3.13.18-linux-x86_64-gnu/lib:$LD_LIBRARY_PATH \
 # command.  The interpreter change forced a full rebuild there
 # (SCONS_EXIT=0, then one incremental relink after the final edit).
 
-# mandatory gate: native gem5 L0, all 27 vectors, strict
+# mandatory gate: native gem5 L0, all 32 vectors, strict
 GEM5_OPT=/home/aq/ws/gpu/thirdparty/gem5/build/RISCV/gem5.opt \
 RISCV=/home/aq/ws/gpu/.tools/riscv/usr/bin \
 LD_LIBRARY_PATH=/home/aq/ws/gpu/.worktrees/gem5/.tools/uv-python/cpython-3.13.18-linux-x86_64-gnu/lib \
 thirdparty/aurora-gem5/tests/run_arch_gate.sh --strict
-# -> GATE PASS all 0x1b vectors (9 v1 + 10 v2-slice vectors, including
+# -> GATE PASS all 0x20 vectors (9 v1 + 10 v2-slice vectors, including
 #    isa_v2_vecreg, isa_v2_r64, isa_v2_subgroup and isa_v2_capability,
-#    + 8 litmus vectors)
+#    + 8 litmus + 5 holdout timing vectors)
 #    gate log: build/gem5/gate-run/run.log
 ```
 
@@ -1309,7 +1310,7 @@ selectors, signed `MIN`/`MAX`, the divergence fault, raw-word reserved-field
 faults, the `S2R` constants, note round-trip/rejection and the CLI outputs.
 The golden vectors `isa_v2_subgroup` and `isa_v2_capability` are in §9.2;
 the emulator generates their expected windows, the standalone C++ interpreter
-matches all 27 vectors, and the native gem5 L0 gate runs them with
+matches all 32 vectors, and the native gem5 L0 gate runs them with
 `--strict` (§9.3).  No RTL was changed or is claimed.
 
 ## 10. Non-goals and explicitly deferred items

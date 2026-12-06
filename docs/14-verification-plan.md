@@ -52,7 +52,7 @@ Authority for the sources of truth:
 | V0 | Unit/block testbenches | Verilator C++ TBs, Chisel `assert`, Python reference models, formal for small blocks | partial |
 | V1 | Subsystems: CU, L2, MMU/IOMMU, CP, ROP, TMU | Verilator TBs, constrained-random, formal for protocols/arbiters | partial |
 | V2 | SoC full-system RTL | Verilator `AuroraSoC` TB, firmware, fault injection, soak | partial |
-| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 on 8 measured kernels; no held-out set |
+| V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 (8 fit kernels) + held-out v1 (5 kernels: 2 PASS / 2 WARN / 1 FAIL); open on the ±15% target |
 | V4 | FPGA/emulation | synthesis + FPGA flow, long soak | not started |
 | V5 | Vulkan CTS/conformance + LLM | dEQP-VK subset, loader, validation layers, LLM workloads | not started (CTest only) |
 
@@ -114,7 +114,7 @@ This table is the verification gate around it.
 | Pass criteria | Start with targets of ±15% on kernel cycles and ±10% on memory throughput; tighten only when justified. A held-out benchmark outside budget is a model defect, not an accepted result. |
 | Can validate | Queueing, outstanding requests, cache/MSHR pressure, occupancy, bandwidth, relative effects of architecture changes. |
 | Cannot validate | Exact RTL pipeline hazards, clock frequency, area/power, analog/DRAM protocol details, silicon. |
-| Current status | **L0** green (27 architecture-gate vectors plus smoke), recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence) and [`16-aisa-v2.md` §9.3](16-aisa-v2.md#93-evidence). **L1 calibration v1 (`g8timing-v1`)** covers eight measured kernels — vecadd, saxpy, shared_reduce, atomic_sum, gemm_mma_f16/INT8 and coopmat_gemm_f16/INT8 — with worst-case error 8.3% against the RTL `sm__cycles_active` counter (`run_gem5_timing.sh`, [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)). The model has a tag-only L1 on the uncached DMA path, per-warp issue paths and class costs; it still has no timing DMA, MSHRs, queues, DRAM contention, icache model or held-out benchmark, and workgroups on one CU are serialized. **The ±10% bound is a regression bound on the fit set, not a generalization or performance claim.** |
+| Current status | **L0** green (32 architecture-gate vectors plus smoke), recorded in [`10-gem5.md` §10](10-gem5.md#10-recorded-evidence) and [`16-aisa-v2.md` §9.3](16-aisa-v2.md#93-evidence). **L1 calibration v1 (`g8timing-v1`)** covers eight measured kernels — vecadd, saxpy, shared_reduce, atomic_sum, gemm_mma_f16/INT8 and coopmat_gemm_f16/INT8 — with worst-case error 8.3% against the RTL `sm__cycles_active` counter (`run_gem5_timing.sh`, [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)). **Held-out validation v1** adds five kernels that were not fit (`holdout_relu/strided/loop/two_wg/smem`, `run_gem5_holdout.sh`, [`10-gem5.md` §5.3](10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit)): 2 PASS, 2 WARN, 1 FAIL; worst −44.6% (`holdout_loop`, missing icache model), mean absolute error 15.9%. The model has a tag-only L1 on the uncached DMA path, per-warp issue paths and class costs; it still has no timing DMA, MSHRs, queues, DRAM contention or icache model, and workgroups on one CU are serialized. **The ±10% bound is a regression bound on the fit set; held-out validation is a separate check, not a generalization or performance claim, and V3 stays open until the held-out worst case is inside ±15%.** |
 
 ### V4 — FPGA and emulation
 
@@ -244,7 +244,7 @@ configured Vulkan build to run); the RTL, SoC, MCU and gem5 numbers below are
 change. Re-running them on the G0 manifest is G0.2 work.
 
 The numbers in this section are the G0-era baseline snapshot. The current
-executable matrix — 348 Python tests (5 skipped), 20 CTest entries, 27 gem5
+executable matrix — 348 Python tests (5 skipped), 20 CTest entries, 32 gem5
 vectors — is recorded by the release gate in
 [`17-release-gate.md` §5](17-release-gate.md#5-current-matrix). The old table
 is kept as the historical seed of the G0 manifest, not as today's count.
@@ -293,8 +293,8 @@ exists.
 | RTL graphics | Triangle 101,374 cycles; depth/blend 5,832 fragments pixel-checked; depth-tested cube and 32×32 SoC triangle 392 fragments | V2 (partial) | Bring-up rasterizer: no top-left rule, quads, perspective-correct, culling, far clip, early-Z |
 | CP ring | CP unit 0 failures, 131 cycles, 8 launches; SoC ring DISPATCH/DRAW pass | V1/V2 (partial) | Single 16-byte ring; no contexts/preemption |
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
-| gem5 architecture gate | 27 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
-| gem5 calibrated timing | 8 kernels, worst error 8.3%, `docs/10` §5.2 | V3 **L1 (v1)** | Fit on the measured set only; no held-out benchmark, no timing DMA/MSHR/DRAM model, no coherent caches |
+| gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
+| gem5 calibrated timing | 8 fit kernels worst 8.3% (`docs/10` §5.2); 5 held-out kernels 2 PASS/2 WARN/1 FAIL, worst −44.6% (`docs/10` §5.3) | V3 **L1 (v1)** | Fit set is a regression bound; held-out worst case is outside the ±15% target; no timing DMA/MSHR/DRAM/icache model, no coherent caches |
 | Vulkan CTest | 22 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
@@ -302,9 +302,11 @@ exists.
 
 - **Full-system RTL**: CPU + GPU + real UMA/DRAM + L2/coherence + IOMMU +
   contexts/preemption on one image.
-- **Calibrated timing beyond v1**: `g8timing-v1` reproduces eight measured
-  kernels within ±8.3% but has no held-out validation, no timing DMA/MSHR/
-  DRAM model, no coherent caches and no per-stall-reason explanation; no
+- **Calibrated timing beyond v1**: `g8timing-v1` reproduces eight fit kernels
+  within ±8.3% and a first held-out set gives 2 PASS / 2 WARN / 1 FAIL (worst
+  −44.6%, missing icache model). It still has no timing DMA/MSHR/DRAM model,
+  no coherent caches, no bank-aware shared-memory model and no
+  per-stall-reason explanation; V3 cannot close on this evidence and no
   performance claim is possible.
 - **Random ISA differential RTL-vs-emulator**: absent.
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
@@ -335,7 +337,7 @@ conformance or silicon/tapeout qualification.
 | MV1 | V0 closure for existing blocks + first random ISA differential | Coverage report, fixed seed set, zero mismatches | G0 |
 | MV2 | V1 subsystem closure (CU, L2, MMU, CP, ROP, TMU) | TB + formal results, litmus subset | G3, G4 |
 | MV3 | V2 full-system (UMA, IOMMU, contexts, preemption) | Workload × fault × soak matrix, latency report | G4, G7 |
-| MV4 | V3 calibration v1 | Report `model v1 ↔ RTL commit`, error table, held-out set | G3, G4 — **partial**: `g8timing-v1` report + measured-set error table exist; held-out set open |
+| MV4 | V3 calibration v1 | Report `model v1 ↔ RTL commit`, error table, held-out set | G3, G4 — **partial**: `g8timing-v1` report + measured-set error table exist; held-out v1 exists (2 PASS / 2 WARN / 1 FAIL, worst −44.6%); an icache/shared-bank refit validated on a fresh held-out set is open |
 | MV5 | V4 FPGA/emulation trial | Bitstream, frequency/utilization/power estimate, 24 h soak | G8 |
 | MV6 | V5 CTS subset + LLM + release gate | CTS results + expected failures, LLM correctness/perf, release checklist | G2, G5, G6, G8 |
 
@@ -352,7 +354,10 @@ commands, artifacts), not just a passing log in a build directory.
   power/thermal lab measurement.
 - It does not turn the L0 model into evidence for performance. V3's first
   calibrated increment (`g8timing-v1`) reproduces eight measured kernels but
-  is a regression on that set, not a generalization or a performance claim.
+  is a regression on that set; the held-out v1 check (five unseen kernels)
+  has one kernel at −44.6% because the model has no icache term and does not
+  validate the model as a general predictor. Neither result is a performance
+  claim.
 - It does not allow a host reference implementation to stand in for an RTL
   feature: graphics, cooperative matrix and LLM results must name the RTL
   command that produced them.
