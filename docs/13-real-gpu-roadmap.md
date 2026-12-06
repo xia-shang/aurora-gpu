@@ -119,7 +119,7 @@ names the shortcut, the production technique, and the tradeoff.
 
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
-| Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); MMA stays gated out of the default Verilator system config | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
+| Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the default Verilator system config stays MMA-free, with an opt-in MMA system model that builds inside the 28 GB cap | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; no async copy | `cp.async`/TMA-class bulk copies with `mbarrier`, multi-stage shared-memory pipeline, prefetch, async group commit/wait | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
 | Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
 | Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA and cooperative-matrix lowering | LLVM + SPIRV-LLVM-Translator with an AISA backend; divergence/reconvergence, uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images/matrices/64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category |
@@ -578,7 +578,7 @@ subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
 `REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
 `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
 `.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
-assembler.  They pass the emulator corpus (346 tests, 5 skipped), the host
+assembler.  They pass the emulator corpus (348 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -799,16 +799,21 @@ L1s, write-back L1, lossy general compression.
 
 ### G5 — Compute/tensor and LLM
 
-**Status:** partial (foundation only). INT8 and FP16 `MMA.M16N8K16` execute in
-the assembler, reference emulator, native gem5 interpreter and an RTL
-`MMAUnit`; the FP16 RTL datapath is a 16-step binary32 chain. The 64/128-bit
-shared-memory staging widths (`LDS.64`/`STS.64`, `typ=6/7`) are implemented as
-aligned 32-bit word transactions. `tests/run_mma_f16_sim.py` passes the
-default-build `smem_wide` case and four wide misalignment/window fault cases
-word-exactly; the MMA-enabled full-top Verilator build exceeds the current host
-memory budget (one g++ TU >15 GB), so the executed FP16 RTL evidence is the
-standalone `MMAUnit` bench. MMA stays gated out of the default Verilator
-system config. **Verification:** V0/V1/V2 + V5. **Depends on:** G1–G4.
+**Status:** partial (foundation plus a verified 16×16×16 system path). INT8 and
+FP16 `MMA.M16N8K16` execute in the assembler, reference emulator, native gem5
+interpreter and an RTL `MMAUnit`; the FP16 RTL datapath is a 16-step binary32
+chain. The 64/128-bit shared-memory staging widths (`LDS.64`/`STS.64`,
+`typ=6/7`) are implemented as aligned 32-bit word transactions. The opt-in
+MMA-enabled Verilator system model (`AURORA_MMA_SIM=1`, 1 CU × 2 warps,
+`--output-split 2000`, one job, 28 GB cap) elaborates in 4.25 min and builds
+the Verilator model in 18 min at 9.6 GiB peak RSS, then runs the INT8/FP16
+GEMM kernels plus the Vulkan RefBackend
+cooperative-matrix staging shape word-exactly against the emulator
+(`tests/run_g5_mma_system.sh`; 3,064–7,160 RTL cycles, two MMA ops per GEMM).
+The default Verilator config stays MMA-free. Still open: FP8/BF16/TF32/INT4,
+`ldmatrix`/swizzle, async copies, multi-warp `MMA.SYNC`, and the full
+ICD/`SimBackend` cooperative-matrix launch path. **Verification:** V0/V1/V2 +
+V5. **Depends on:** G1–G4.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -818,7 +823,7 @@ system config. **Verification:** V0/V1/V2 + V5. **Depends on:** G1–G4.
 | G5.4 | `MMA.SYNC` multi-warp and async-group commit/wait; scoreboard integration. | Core changes + tests. | Multi-warp tiles execute; no lost wakeups. |
 | G5.5 | Vulkan lowering: `VK_KHR_cooperative_matrix` on the RTL `SimBackend` path, defined shapes/types, subgroup ops; scalar fallback never advertised. | ICD + lowering + extension tests. | Cooperative-matrix tests run on the RTL path, not only the RefBackend. |
 | G5.6 | LLM kernels: GEMV/GEMM/attention with INT8/FP8 quantization (defined scales), tiling chosen by the compiler (G2). | Kernels + correctness + counters. | Kernels run on RTL and gem5 with counters and defined tolerances. |
-| G5.7 | Build: MMA-enabled target config within the host budget, or a documented elaboration cap and a split build. | Build script/config. | The target config is reproducible; the default config stays MMA-free. |
+| G5.7 | Build: MMA-enabled target config within the host budget, or a documented elaboration cap and a split build. | Build script/config. | **Done for the 16×16×16 system model:** `AURORA_MMA_SIM=1` builds 1 CU × 2 warps under the 28 GB cap (4.25 min elaboration + 18 min Verilator, 9.6 GiB peak, split 2000, one job); the default config stays MMA-free. |
 
 **Deliverables:** MMA v2; async/`ldmatrix` data path; RTL cooperative-matrix
 path; LLM kernels; target build. **Exit criteria:** (a) a numerics suite for

@@ -1,15 +1,18 @@
 # Aurora warp MMA (`MMA.M16N8K16`)
 
-Status: **implemented and tested at the block/emulator level** for both K=16
+Status: **implemented and system-verified at the 16×16×16 K=16 level** for both
 forms — INT8 → INT32 and FP16 → FP32: assembler, disassembler, reference
 emulator, the native gem5 AISA interpreter, and a synthesizable RTL `MMAUnit`
 integrated into `SIMTCore`. The FP16 RTL datapath is a 16-step binary32
 accumulator chain (§6/§7), and the 128/64-bit shared-memory staging widths
-used by cooperative-matrix lowering are implemented in the LSU (§7.1). This is
-the **G5 foundation, not the complete G5 tensor architecture**: BF16/FP8/TF32/
-INT4, `ldmatrix`/swizzle, async copies and multi-warp `MMA.SYNC` are open, and
-MMA is gated out of the default Verilator system config (the full-top MMA
-build exceeds the current host memory budget). See
+used by cooperative-matrix lowering are implemented in the LSU (§7.1). The
+opt-in MMA-enabled Verilator system model (`AURORA_MMA_SIM=1`, 1 CU × 2 warps,
+`--output-split 2000`, one compile job) builds under the 28 GB cap and now runs
+the INT8/FP16 GEMM kernels and the cooperative-matrix staging shape against
+the emulator word-for-word (§8). The default Verilator config stays MMA-free.
+This is the **G5 foundation, not the complete G5 tensor architecture**:
+BF16/FP8/TF32/INT4, `ldmatrix`/swizzle, async copies and multi-warp
+`MMA.SYNC` are open. See
 [`13-real-gpu-roadmap.md` G5](13-real-gpu-roadmap.md#g5--computetensor-and-llm)
 and [`14-verification-plan.md`](14-verification-plan.md).
 
@@ -22,13 +25,14 @@ and [`14-verification-plan.md`](14-verification-plan.md).
 | `SIMTCore` integration | yes (`ra/rb/rc/rd` bases) | yes (same fragment ABI) |
 | Kernel test | `tests/programs/gemm_mma.s` | `.../tests/programs/gemm_mma_f16.s` |
 | RTL test | standalone Verilator bench + random vectors | directed + random vectors |
-| System test | — | `tests/run_mma_f16_sim.py` (RTL vs emulator) |
+| System test | `gemm_mma.s` + `coopmat_gemm_int8.s` (RTL vs emulator) | `gemm_mma_f16.s` + `coopmat_gemm_f16.s` (RTL vs emulator) |
 
-The "system test" row means the runner is provided: in the default build the
-`smem_wide` case and four wide fault cases execute, while the FP16 GEMM
-system case requires the opt-in MMA-enabled full top, whose Verilator build
-currently exceeds the host memory budget. The executed FP16 RTL evidence today
-is the standalone `MMAUnit` bench; do not quote the GEMM system case as run.
+The system-test rows execute on the opt-in MMA-enabled full top
+(`AURORA_MMA_SIM=1`) through `tests/run_mma_f16_sim.py --mma` and
+`tests/run_g5_mma_system.sh`: the `smem_wide` case, the four wide fault cases,
+the plain fragment-ABI GEMMs and the Vulkan RefBackend cooperative-matrix
+staging shape. The default build still runs `smem_wide` and the fault cases
+and reports the MMA cases as SKIP, so the default C++ build stays bounded.
 
 The opcodes are AISA class 6 (`CLS_MMA`), op 0 and op 1, as reserved in
 `docs/01-isa.md` §10.  The single source of truth for the layout is
@@ -357,30 +361,62 @@ scripts/sbt.sh hw "runMain aurora.Generator build/rtl"    # hw/build/rtl
 scripts/build_sim.sh                                       # build/obj_dir/aurora_sim
 ```
 
+MMA-enabled system model (opt-in, serial, 28 GB cap). The default build is
+unchanged and MMA-free:
+
+```sh
+# 1 CU x 2 warps, build/rtl-mma + build/obj_dir_mma/aurora_sim_mma,
+# --output-split 2000, -O0, JOBS=1 (the G3 scheduler requires >= 2 warps,
+# so 2 is the smallest MMA-enabled system model; the kernels use one warp)
+AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh
+tests/run_g5_mma_system.sh
+```
+
+Measured on this host (30 GB RAM, 28 GB address-space cap, one compile job):
+elaboration 255 s and a 121 MB `AuroraTop.sv` (default: 74 MB); Verilator
+1080 s to emit 241 MB of C++ in 372 files and link a 29.8 MB
+`aurora_sim_mma`; peak observed RSS for the build process tree 9.6 GiB;
+`build/obj_dir_mma` 553 MB. The MMA tree still produces one 152 MB root
+translation unit, which is what `--output-split 2000` cannot break up; `-O0`
+is what makes it compile inside the cap (the default `-O1`/split-20000 path
+previously exceeded it). `tests/run_g5_mma_system.sh` runs the nine simulator
+launches in about 86 s.
+
 RTL/emulator system differential (`tests/run_mma_f16_sim.py`): it assembles
 `tests/programs/smem_wide.s` (pure 128/64-bit shared staging with cross-lane
 rotation reads) and, with `--mma`, `gemm_mma_f16.s` (FP16 MMA + 128/64-bit
-global→shared staging), runs the reference emulator and `aurora_sim` on the
-same flat image, and requires the 0x1000..0x25ff region to match word for
-word.  It also runs four negative `tests/programs/wide_*.s` kernels (a
-misaligned 128-bit global load, a misaligned 64-bit shared load, and a
-128-bit load/store register-window overflow) and requires the RTL fault code
-to equal the emulator's:
+global→shared staging), `gemm_mma.s` (INT8 MMA), and the two
+`coopmat_gemm_*.s` cooperative-matrix staging kernels. It runs the reference
+emulator and `aurora_sim` on the same flat image and requires the
+0x1000..0x25ff region to match word for word; the cooperative-matrix golden
+checks also re-derive the result from the A/B data with `aurora_asm.mma`. It
+also runs four negative `tests/programs/wide_*.s` kernels (a misaligned
+128-bit global load, a misaligned 64-bit shared load, and a 128-bit
+load/store register-window overflow) and requires the RTL fault code to equal
+the emulator's:
 
 ```sh
 python3 tests/run_mma_f16_sim.py          # wide-staging case on the default build
 python3 tests/run_mma_f16_sim.py --mma    # needs an opt-in MMA-enabled top
 ```
 
-The default `Generator` sim config keeps `useMMA=false` to bound the
-Verilator C++ build; the MMA-enabled full top exceeds this host's memory
-budget (the earlier attempt saw one g++ translation unit reach 15.4 GB on a
-30 GB host under `-j2`), so the GEMM system case is opt-in and was **not**
-executed here.  The default model itself also needs `scripts/build_sim.sh`'s
+Executed evidence on the opt-in MMA-enabled model (`tests/run_g5_mma_system.sh`,
+1 CU × 2 warps, all 0x1000..0x25ff dumps word-exact against the emulator):
+
+| Kernel | RTL cycles | Emulator cycles | RTL issued | RTL MMA ops |
+|---|---|---|---|---|
+| `gemm_mma_f16.s` (FP16, `LDG/STS/LDS.128`, `STG.128`) | 5,112 | 40 | 40 | 2 |
+| `gemm_mma.s` (INT8, 32-bit staging) | 3,064 | 53 | 53 | 2 |
+| `coopmat_gemm_f16.s` (FP16, 1 KiB slot tiles, `LDS.128`/`STS.128`) | 7,160 | 144 | 144 | 2 |
+| `coopmat_gemm_int8.s` (INT8, 1 KiB slot tiles, `LDS.128`/`STS.128`) | 7,160 | 143 | 143 | 2 |
+
+The cycle counts are functional bring-up measurements for one 16×16×16 tile,
+not throughput or FLOPS claims; the RTL stalls the core for the whole MMA
+(1 cycle INT8, 16 cycles FP16) and the emulator is functional. The default
+`Generator` sim config still keeps `useMMA=false`; `AURORA_MMA_SIM=1` is the
+only opt-in. The default model also needs `scripts/build_sim.sh`'s
 `--output-split`/`-CFLAGS -O0` flags: without them a single root translation
-unit grew past 21.6 GB and was killed under the 28 GB cap.  The executed RTL
-evidence for FP16 MMA is the standalone `MMAUnit` bench; the gem5 gate
-covers the ISA semantics.
+unit grew past 21.6 GB and was killed under the 28 GB cap.
 
 The default-build wide differential passes: `smem_wide.s` matches the
 emulator word for word (C at 0x2000 and D at 0x2400, lane rotations
@@ -441,7 +477,10 @@ restores combinational narrow-store data.
 | Standalone RTL FP16 subnormal-input + Inf propagation (exact conversion, no NaN sign comparison) | `TestRtlStandalone` | pass |
 | RTL system: `smem_wide.s` vs emulator, word-exact (default build) | `tests/run_mma_f16_sim.py` | **PASS** (1408 words, C 0x2000 and D 0x2400) |
 | RTL system: wide fault codes vs emulator (4 misaligned/window kernels) | `tests/run_mma_f16_sim.py` | **PASS** (codes 2/2/1/1) |
-| RTL system: `gemm_mma_f16.s` vs emulator, word-exact (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | not run: the MMA-enabled top exceeds the host Verilator budget |
+| RTL system: `gemm_mma_f16.s` vs emulator, word-exact (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | **PASS** (5,112 cycles, 2 MMA ops, 40 issued) |
+| RTL system: `gemm_mma.s` INT8 vs emulator (opt-in `--mma`) | `tests/run_mma_f16_sim.py --mma` | **PASS** (3,064 cycles, 2 MMA ops, 53 issued) |
+| RTL system: cooperative-matrix INT8/FP16 staging shape vs emulator + CPU reference | `tests/run_mma_f16_sim.py --mma` | **PASS** (7,160 cycles each, 2 MMA ops) |
+| MMA-enabled system build inside the 28 GB cap | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh` | **PASS** (4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS; default stays MMA-free) |
 | Emulator 128-bit `LDS.128`/`STS.128` round-trip and wide misalignment/window faults | `TestEmulatorCore` | pass |
 | Emulator 64-bit shared load/store (`STS.64`/`LDS.64`) | `TestEmulatorCore` | pass |
 | `smem_wide.s` lane-rotation formulas (128/64-bit cross-lane) | `TestEmulatorCore` | emulator and RTL pass |
@@ -475,12 +514,18 @@ Only Subgroup scope with a 32-invocation workgroup is supported, matching the
 warp-wide instruction.  Both mappings now lower to instructions the RTL and
 gem5 implement, and the 128/64-bit staging widths they need exist (§7.1).
 The Vulkan runtime still executes the lowering on the reference backend: the
-`SimBackend` (RTL) cooperative-matrix path, including the shared-tile staging
-sequence for a 16×16×16 tile, is the remaining integration item in
-`docs/13-real-gpu-roadmap.md` G5 (stretch).  The cooperative matrix front end is in
+`SimBackend` (RTL) cooperative-matrix path is not wired to the ICD/loader yet.
+The AISA-level staging shape of that path (1 KiB row-major 32-bit-slot tiles,
+the `coop_muladd` pack sequence, `LDS.128` for C and `STS.128` for D) now runs
+on the RTL system in `tests/programs/coopmat_gemm_int8.s` /
+`coopmat_gemm_f16.s` and matches both the emulator and the shared CPU
+reference. A direct host-to-`aurora_sim` launch path for a compiled shader
+module, device-buffer mapping and the ICD dispatch/discovery plumbing remain.
+The cooperative matrix front end is in
 `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` (`coop_muladd`) and the executor
-is `step_mma` in `sw/vulkan/src/backend/ref_backend.cpp`.
+is `step_mma` in `sw/vulkan/src/backend/ref_backend.cpp`;
+`build/vulkan/test_coopmat` still covers the RefBackend 64×64×64 lowering.
 
 Remaining tensor gaps: FP8/BF16/TF32/INT4 shapes and scaling, `ldmatrix` /
-shared-memory swizzle, async copies, multi-warp `MMA.SYNC`, and the RTL
-`SimBackend` cooperative-matrix pipeline.
+shared-memory swizzle, async copies, multi-warp `MMA.SYNC`, and the full RTL
+`SimBackend` cooperative-matrix pipeline (ICD/loader/buffer mapping).

@@ -1029,7 +1029,7 @@ Commands and results (recorded for the G1 status update):
 ```
 # unit + golden-vector corpus (V0, reference semantics)
 PYTHONPATH=sw python3 -m unittest discover -s tests
-# -> Ran 346 tests, OK (skipped=5)
+# -> Ran 348 tests, OK (skipped=5)
 #    (the isolated build worktree needed the pinned picorv32 submodule
 #     checked out for the two test_gpu_mcu checks; no source test changed)
 #    The slice's own modules:
