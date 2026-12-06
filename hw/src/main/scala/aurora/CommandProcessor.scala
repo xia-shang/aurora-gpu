@@ -40,40 +40,75 @@ object CpIrq {
   val Fence = 0x4
 }
 
+/** One hardware command-ring context (`docs/cp-abi.md` §9.4).
+  *
+  * The ring geometry/doorbell/fence/IRQ state is per context. `reset`,
+  * `clearFault` and `irqClear` are one-cycle (or held) requests: they clear
+  * only that context's runtime state, never another context's. `preempt` is a
+  * boundary-first request: the CP lets the current command finish and then
+  * stops scheduling this context until `preempt` is cleared. `priority` is a
+  * 2-bit strict priority (3 highest); ties are resolved round-robin.
+  */
+class CpRingConfig(c: AuroraConfig) extends Bundle {
+  val enable = Bool()
+  val base = UInt(c.addrBits.W)
+  val size = UInt(32.W)
+  val tail = UInt(32.W)
+  val fenceSeq = UInt(64.W)
+  val irqMask = UInt(4.W)
+  val priority = UInt(2.W)
+  val preempt = Bool()
+  val reset = Bool()
+  val clearFault = Bool()
+  val irqClear = Bool()
+}
+
+/** Per-context status observed by the host, MCU and the scheduler. */
+class CpRingStatus extends Bundle {
+  val head = UInt(32.W)
+  val fenceAck = UInt(64.W)
+  val irqStatus = UInt(4.W)
+  /** A command from this context is executing right now. */
+  val busy = Bool()
+  /** Sticky per-context fault; the context is removed from the runnable set. */
+  val fault = Bool()
+  val faultCode = UInt(8.W)
+  /** Echo of the configuration enable bit. */
+  val enable = Bool()
+  /** Producer doorbell: `head != tail` (independent of enable/fault). */
+  val pending = Bool()
+  /** Scheduler owns this context in the current command. */
+  val active = Bool()
+}
+
 /** Host-visible configuration and data ports of the command processor.
   *
   * There is intentionally no AXI/MMIO bus here: an integrator maps these
   * ports onto its BAR0 register file (see `docs/cp-abi.md`), and connects
   * `launch`/`wgDone` to the workgroup scheduler, `raster` to the fixed-function
   * rasterizer, and `mem` to the L2/aperture.
+  *
+  * `Context 0 is the legacy ring`: mapping its configuration and status onto
+  * the pre-G7 `CP_*` register window preserves the single-ring ABI. Contexts
+  * 1..N-1 are selected through the per-context CSR bank.
   */
 class CommandProcessorIO(c: AuroraConfig) extends Bundle {
-  // Ring configuration and doorbell. Head is the device writeback pointer.
-  val ringBase = Input(UInt(c.addrBits.W))
-  val ringSize = Input(UInt(32.W))
-  val ringTail = Input(UInt(32.W))
-  val ringHead = Output(UInt(32.W))
-  val enable = Input(Bool())
-
-  // Fences and interrupts.
-  val fenceSeq = Input(UInt(64.W))
-  val fenceAck = Output(UInt(64.W))
-  val irq = Output(Bool())
-  val irqStatus = Output(UInt(4.W))
-  val irqMask = Input(UInt(4.W))
-  val irqClear = Input(Bool())
-
-  // Status / recovery.
+  /** Per-context ring configuration and doorbells. */
+  val rings = Input(Vec(c.cpContexts, new CpRingConfig(c)))
+  /** Per-context status (head/fence/IRQ/fault/active). */
+  val ringStatus = Output(Vec(c.cpContexts, new CpRingStatus))
+  /** Per-context interrupt, `(irqStatus & irqMask) != 0`. */
+  val irq = Output(Vec(c.cpContexts, Bool()))
+  /** Any context is executing a command. */
   val busy = Output(Bool())
-  val fault = Output(Bool())
-  val faultCode = Output(UInt(8.W))
-  val clearFault = Input(Bool())
+  /** Context that owns the in-flight command (diagnostics). */
+  val activeCtx = Output(UInt(log2Ceil(c.cpContexts).W))
 
   // Timestamp source (device cycle counter or nanoseconds).
   val clockCount = Input(UInt(64.W))
 
-  // Debug registers writable by the WRITE_REG command.
-  val scratch = Output(Vec(8, UInt(32.W)))
+  // Debug registers writable by the WRITE_REG command, per context.
+  val scratch = Output(Vec(c.cpContexts, Vec(8, UInt(32.W))))
 
   // Memory master: command headers, descriptors, TIMESTAMP stores.
   val mem = new AuroraMemPort(c)
@@ -90,24 +125,47 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val ropPassed = Output(UInt(32.W))
 }
 
-/** Hardware command processor for the Aurora command ring.
+/** Hardware command processor for the Aurora command rings.
   *
-  * The CP owns the ring pointer, fetches 16-byte command headers through a
+  * G7 turns the bring-up single-ring CP into a per-context front end. Each of
+  * `c.cpContexts` (default 4) contexts owns an independent ring base/size,
+  * head/tail, fence sequence/ack, IRQ status/mask, fault latch and debug
+  * scratch. A command is executed to completion for one context; at every
+  * command boundary the scheduler selects the next runnable ring: strict
+  * 2-bit priority first, round-robin among equal priorities. Because head,
+  * fence and fault live in per-context registers, switching contexts loses no
+  * ring state.
+  *
+  * Isolation rules:
+  *  - a fault latches only the active context, leaves its head at the faulting
+  *    command and removes that context from the runnable set; other contexts
+  *    keep draining;
+  *  - `clearFault(ctx)` resumes that context at the same head;
+  *  - `reset(ctx)` clears only that context's head/fence/IRQ/fault/scratch
+  *    (and aborts its in-flight command if it is the active one);
+  *  - `preempt(ctx)` is boundary-first: the current command finishes, then the
+  *    context is skipped until the request is released.
+  *
+  * The CP owns a ring pointer, fetches 16-byte command headers through a
   * single-outstanding 64-byte-line memory port, validates and loads the
   * descriptors, and drives a [[DrawEngine]] for DISPATCH and DRAW work. FENCE,
   * WAIT, TIMESTAMP, WRITE_REG and NOP are handled locally.
   *
   * All waits are bounded by `timeoutCycles`; a stalled descriptor fetch, launch
   * or rasterizer raises a fault instead of hanging the command stream. On a
-  * fault the head pointer is not advanced, the fault is latched, and processing
-  * stops until `clearFault`; the command can then be retried after the ring
-  * entry (or descriptor) is repaired.
+  * fault the head pointer is not advanced, the fault is latched for that
+  * context, and only that context stops until `clearFault`.
   */
 class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
                        timeoutCycles: Int = 1 << 24) extends Module {
   require(timeoutCycles > 0, "timeoutCycles must be positive")
   require(c.addrBits >= 32 && c.addrBits < 64, "address width must fit a 32-bit code address")
   require(c.dataBits == 512, "CommandProcessor expects 64-byte command/descriptor lines")
+  require(c.cpContexts >= 2 && (c.cpContexts & (c.cpContexts - 1)) == 0,
+    "cpContexts must be a power of two >= 2")
+
+  val nCtx = c.cpContexts
+  val ctxBits = log2Ceil(nCtx)
 
   val io = IO(new CommandProcessorIO(c))
   val engine = Module(new DrawEngine(c))
@@ -152,7 +210,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(15)
+  val states = Enum(14)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -167,12 +225,24 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sTimestamp = states(11)
   val sTimestampWait = states(12)
   val sRetire = states(13)
-  val sFault = states(14)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
 
-  val head = RegInit(0.U(32.W))
+  // Scheduler state: the context that owns the in-flight command and the
+  // round-robin pointer used for priority ties.
+  val curCtx = RegInit(0.U(ctxBits.W))
+  val lastServed = RegInit((nCtx - 1).U(ctxBits.W))
+
+  // Per-context ring state. This is the G7 isolation boundary: a head, fence,
+  // IRQ status, fault or scratch write for one context never touches another.
+  val heads = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val fenceAckReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(64.W))))
+  val irqStatusReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(4.W))))
+  val faultReg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val faultCodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(8.W))))
+  val scratchReg = RegInit(VecInit(Seq.fill(nCtx)(VecInit(Seq.fill(8)(0.U(32.W))))))
+
   val curOpcode = RegInit(0.U(32.W))
   val curFlags = RegInit(0.U(16.W))
   val curSize = RegInit(0.U(16.W))
@@ -184,26 +254,23 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val chunkIdx = RegInit(0.U(8.W))
   val reqReg = Reg(new DrawRequest(c))
 
-  val fenceAckReg = RegInit(0.U(64.W))
-  val irqStatusReg = RegInit(0.U(4.W))
-  val faultReg = RegInit(false.B)
-  val faultCodeReg = RegInit(0.U(8.W))
-  val scratchReg = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
   val watchdog = RegInit(0.U(32.W))
 
-  val faultReq = WireDefault(false.B)
+  val faultNow = WireDefault(false.B)
   val faultCodeReq = WireDefault(0.U(8.W))
+  // The context a fault belongs to. It is the executing context except in the
+  // idle ring-configuration check, where it is the newly selected context.
+  val faultCtx = WireDefault(curCtx)
   val irqSet = WireDefault(0.U(4.W))
-  val fenceAckNext = WireDefault(fenceAckReg)
-  val engineAbort = WireDefault(false.B)
+  val fenceAckNext = WireDefault(fenceAckReg(curCtx))
 
   // ---------------------------------------------------------------- helpers
   def fail(code: Int): Unit = {
-    faultReq := true.B
+    faultNow := true.B
     faultCodeReq := code.U(8.W)
   }
   def fail(code: UInt): Unit = {
-    faultReq := true.B
+    faultNow := true.B
     faultCodeReq := code
   }
   def fitsAddr(v: UInt): Bool = v(63, c.addrBits) === 0.U
@@ -233,29 +300,65 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.mem.req.bits.atomicSigned := false.B
   io.mem.resp.ready := true.B
 
-  // Ring addressing. The ring is a power-of-two byte ring; head/tail are
-  // free-running byte indices and only the low bits index into the ring.
-  val ringMask = io.ringSize - 1.U
-  val ringOff = head & ringMask
+  // Ring addressing for the executing context. The ring is a power-of-two
+  // byte ring; head/tail are free-running byte indices and only the low bits
+  // index into the ring.
+  val ringMask = io.rings(curCtx).size - 1.U
+  val ringOff = heads(curCtx) & ringMask
   val ringLineOff = Cat(ringOff(31, 6), 0.U(6.W))
-  val headerAddr = (io.ringBase + ringLineOff.pad(c.addrBits))(c.addrBits - 1, 0)
+  val headerAddr = (io.rings(curCtx).base + ringLineOff.pad(c.addrBits))(c.addrBits - 1, 0)
   val headerShift = Cat(ringOff(5, 0), 0.U(3.W))
 
   val descChunkAddr = (descAddr + (chunkIdx << 5).asUInt.pad(c.addrBits))(c.addrBits - 1, 0)
   val descLineAddr = Cat(descChunkAddr(c.addrBits - 1, 6), 0.U(6.W))
 
+  // ------------------------------------------------------- context scheduler
+  // A context is runnable when it is enabled, not faulted, not preempted or
+  // being reset, and its producer has advanced the doorbell. The CP does not
+  // inspect the ring geometry here: a runnable context with bad geometry
+  // faults below so the reason is visible.
+  val runnable = VecInit((0 until nCtx).map { i =>
+    io.rings(i).enable && !faultReg(i) && !io.rings(i).preempt &&
+      !io.rings(i).reset && (heads(i) =/= io.rings(i).tail)
+  })
+  val anyRunnable = runnable.asUInt.orR
+
+  // Strict priority first; equal priorities are served round-robin from the
+  // context after `lastServed`.
+  val bestPrio = (0 until nCtx).map { i =>
+    Mux(runnable(i), io.rings(i).priority, 0.U(2.W))
+  }.reduce((a, b) => Mux(a > b, a, b))
+
+  // Circular order after `lastServed`; PriorityEncoder picks the first entry
+  // in that order. Keeping this a pure expression (no combinational feedback
+  // through a `found` wire) avoids a FIRRTL cycle.
+  val servedOrder = VecInit((1 to nCtx).map { k =>
+    val idx = (lastServed + k.U)(ctxBits - 1, 0)
+    runnable(idx) && io.rings(idx).priority === bestPrio
+  })
+  val schedFound = servedOrder.asUInt.orR
+  val orderPick = PriorityEncoder(servedOrder)
+  val schedSel = ((lastServed +& 1.U +& orderPick) & (nCtx - 1).U)(ctxBits - 1, 0)
+
   // ------------------------------------------------------------------- FSM
   switch(state) {
     is(sIdle) {
-      when(io.enable && head =/= io.ringTail) {
-        when(!isPow2(io.ringSize) || io.ringSize < 64.U ||
-             io.ringBase(5, 0) =/= 0.U ||
-             head(3, 0) =/= 0.U || io.ringTail(3, 0) =/= 0.U ||
-             (io.ringTail - head) > io.ringSize) {
+      when(anyRunnable) {
+        val r = io.rings(schedSel)
+        val h = heads(schedSel)
+        when(!isPow2(r.size) || r.size < 64.U ||
+             r.base(5, 0) =/= 0.U ||
+             h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U ||
+             (r.tail - h) > r.size) {
+          // A malformed ring faults only its own context; the scheduler can
+          // keep serving the other rings.
+          faultCtx := schedSel
           fail(CpFault.BadConfig)
         }.otherwise {
           stateNextRaw := sFetchHdr
         }
+        curCtx := schedSel
+        lastServed := schedSel
       }
     }
 
@@ -303,7 +406,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         .otherwise { stateNextRaw := sFence }
       }.elsewhen(curOpcode === CpOpcode.WAIT.U) {
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
-        .elsewhen(fenceAckReg >= curPayload) { stateNextRaw := sRetire }
+        .elsewhen(fenceAckReg(curCtx) >= curPayload) { stateNextRaw := sRetire }
         .otherwise { stateNextRaw := sWaitCmd }
       }.elsewhen(curOpcode === CpOpcode.TIMESTAMP.U) {
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
@@ -314,7 +417,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
         .otherwise {
           when(curPayload(63, 32) < 8.U) {
-            scratchReg(curPayload(34, 32)) := curPayload(31, 0)
+            scratchReg(curCtx)(curPayload(34, 32)) := curPayload(31, 0)
           }
           stateNextRaw := sRetire
         }
@@ -472,14 +575,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sFence) {
-      val seq = Mux(curOpcode === CpOpcode.FENCE.U, curPayload, io.fenceSeq)
-      fenceAckNext := Mux(seq > fenceAckReg, seq, fenceAckReg)
+      val seq = Mux(curOpcode === CpOpcode.FENCE.U, curPayload, io.rings(curCtx).fenceSeq)
+      fenceAckNext := Mux(seq > fenceAckReg(curCtx), seq, fenceAckReg(curCtx))
       irqSet := CpIrq.Fence.U(4.W)
       stateNextRaw := sRetire
     }
 
     is(sWaitCmd) {
-      when(fenceAckReg >= curPayload) { stateNextRaw := sRetire }
+      when(fenceAckReg(curCtx) >= curPayload) { stateNextRaw := sRetire }
     }
 
     is(sTimestamp) {
@@ -504,25 +607,22 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sRetire) {
-      head := head + 16.U
+      heads(curCtx) := heads(curCtx) + 16.U
       when(curFlags(0)) {
-        fenceAckNext := Mux(io.fenceSeq > fenceAckReg, io.fenceSeq, fenceAckReg)
+        fenceAckNext := Mux(io.rings(curCtx).fenceSeq > fenceAckReg(curCtx),
+                            io.rings(curCtx).fenceSeq, fenceAckReg(curCtx))
       }
       irqSet := Mux(curFlags(0), CpIrq.Fence.U(4.W), 0.U(4.W)) |
                 Mux(curFlags(1), CpIrq.Done.U(4.W), 0.U(4.W))
       stateNextRaw := sIdle
     }
-
-    is(sFault) {
-      // Wait for the host to clear the fault; the head pointer is unchanged.
-    }
   }
 
   // Watchdog: a state that does not advance for timeoutCycles is a fault.
-  // timedOut depends only on the raw transition, never on the override below,
-  // so no combinational loop is created.
+  // timedOut depends only on the raw transition, so no combinational loop is
+  // created with the engine handshake.
   val timedOut = WireDefault(false.B)
-  when(state =/= sIdle && state =/= sFault && stateNextRaw === state &&
+  when(state =/= sIdle && stateNextRaw === state &&
        watchdog === (timeoutCycles - 1).U(32.W)) {
     timedOut := true.B
     fail(Mux(state === sWaitCmd,
@@ -531,18 +631,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   }
 
   val stateNext = WireDefault(stateNextRaw)
-  when(timedOut) { stateNext := sFault }
-
-  when(io.clearFault) {
-    faultReg := false.B
-    faultCodeReg := 0.U
-    when(state === sFault) { stateNext := sIdle }
-  }
-  when(faultReq) {
-    faultReg := true.B
-    faultCodeReg := faultCodeReq
-    stateNext := sFault
-  }
+  // A fault is contained to its context: the CP returns to idle so the other
+  // rings can run, and the faulted context is excluded by `runnable`.
+  when(faultNow) { stateNext := sIdle }
+  // A context reset of the active command aborts at a boundary without
+  // advancing the head. A reset of another context is state-only.
+  when(state =/= sIdle && io.rings(curCtx).reset) { stateNext := sIdle }
 
   state := stateNext
   when(state === sIdle || stateNext =/= state) {
@@ -551,31 +645,64 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     watchdog := watchdog + 1.U
   }
 
+  // ------------------------------------------------- per-context fault/IRQ
+  // `irqSet` belongs to the executing context; a fault belongs to `faultCtx`.
+  for (i <- 0 until nCtx) {
+    when(io.rings(i).irqClear) {
+      irqStatusReg(i) := 0.U
+    }.otherwise {
+      irqStatusReg(i) := irqStatusReg(i) |
+        Mux(curCtx === i.U, irqSet, 0.U(4.W)) |
+        Mux(faultCtx === i.U && faultNow, CpIrq.Fault.U(4.W), 0.U(4.W))
+    }
+    when(io.rings(i).clearFault) {
+      faultReg(i) := false.B
+      faultCodeReg(i) := 0.U
+    }
+  }
+  when(faultNow) {
+    faultReg(faultCtx) := true.B
+    faultCodeReg(faultCtx) := faultCodeReq
+  }
+  fenceAckReg(curCtx) := fenceAckNext
+
+  // ------------------------------------------------ per-context reset (last)
+  // Reset wins over the normal update above: it is an explicit recovery
+  // action. It clears runtime state only, not the programmed base/size/tail.
+  for (i <- 0 until nCtx) {
+    when(io.rings(i).reset) {
+      heads(i) := 0.U
+      fenceAckReg(i) := 0.U
+      irqStatusReg(i) := 0.U
+      faultReg(i) := false.B
+      faultCodeReg(i) := 0.U
+      scratchReg(i) := VecInit(Seq.fill(8)(0.U(32.W)))
+    }
+  }
+
   // ------------------------------------------------------------------ outputs
-  io.ringHead := head
-  io.fenceAck := fenceAckReg
-  io.irqStatus := irqStatusReg
-  io.irq := (irqStatusReg & io.irqMask).orR
-  io.busy := state =/= sIdle && state =/= sFault
-  io.fault := faultReg
-  io.faultCode := faultCodeReg
-  io.scratch := scratchReg
+  io.busy := state =/= sIdle
+  io.activeCtx := curCtx
+  for (i <- 0 until nCtx) {
+    io.ringStatus(i).head := heads(i)
+    io.ringStatus(i).fenceAck := fenceAckReg(i)
+    io.ringStatus(i).irqStatus := irqStatusReg(i)
+    io.ringStatus(i).busy := state =/= sIdle && curCtx === i.U
+    io.ringStatus(i).fault := faultReg(i)
+    io.ringStatus(i).faultCode := faultCodeReg(i)
+    io.ringStatus(i).enable := io.rings(i).enable
+    io.ringStatus(i).pending := heads(i) =/= io.rings(i).tail
+    io.ringStatus(i).active := state =/= sIdle && curCtx === i.U
+    io.irq(i) := (irqStatusReg(i) & io.rings(i).irqMask).orR
+    io.scratch(i) := scratchReg(i)
+  }
 
   // ------------------------------------------------------------------ engine
   engine.io.req.valid := state === sExecReq
   engine.io.req.bits := reqReg
-  // Use the registered fault flag, not the combinational fault request: the
-  // engine's ready signal feeds back into the raw state transition, so an
-  // abort that depended on that transition would form a combinational loop.
-  engineAbort := faultReg || (io.clearFault && state === sFault)
-  engine.io.abort := engineAbort
-
-  // --------------------------------------------------------------- fence/irq
-  when(io.irqClear) {
-    irqStatusReg := 0.U
-  }.otherwise {
-    irqStatusReg := irqStatusReg | irqSet |
-      Mux(faultReq, CpIrq.Fault.U(4.W), 0.U(4.W))
-  }
-  fenceAckReg := fenceAckNext
+  // Abort only the context that faulted (or was reset), never a healthy
+  // context that happens to share the device. Registered state avoids the
+  // combinational loop through the engine's ready/done handshake.
+  engine.io.abort := faultReg(curCtx) ||
+    (state =/= sIdle && io.rings(curCtx).reset)
 }

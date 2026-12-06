@@ -189,51 +189,65 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val ropPassed = RegInit(0.U(32.W))
 
   // Command-processor configuration and status (CP MMIO window 0x0180..).
-  val cpEnable = RegInit(false.B)
-  val cpRingBase = RegInit(0.U(c.addrBits.W))
-  val cpRingSize = RegInit(256.U(32.W))
-  val cpRingTail = RegInit(0.U(32.W))
-  val cpFenceSeq = RegInit(0.U(64.W))
-  val cpIrqMask = RegInit(0.U(4.W))
-  val cpIrqClear = RegInit(false.B)
-  cpIrqClear := false.B
-  val cpClearFault = RegInit(false.B)
-  cpClearFault := false.B
+  // G7: the legacy registers address context 0; the per-context CSR bank at
+  // 0x1350.. selects any hardware context and leaves context 0 untouched.
+  val nCpCtx = c.cpContexts
+  val cpCtxBits = log2Ceil(nCpCtx)
+  val cpEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpRingBase = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(c.addrBits.W))))
+  val cpRingSize = RegInit(VecInit(Seq.fill(nCpCtx)(256.U(32.W))))
+  val cpRingTail = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
+  val cpFenceSeq = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
+  val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
+  val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
+  val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpIrqClear = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpClearFault = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpCtxReset = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpCtxSel = RegInit(0.U(cpCtxBits.W))
+  for (i <- 0 until nCpCtx) {
+    cpIrqClear(i) := false.B
+    cpClearFault(i) := false.B
+    cpCtxReset(i) := false.B
+  }
 
   // The MCU can own the CP configuration (context/scheduler handover). The
   // host keeps the shadow registers and can take ownership back at any time;
   // CP status/head/fence-ack/IRQ/fault always come from the live CP.
   val mcuOwnsCp = mcu.io.cpOwner
-  val cpEnableSrc = Mux(mcuOwnsCp, mcu.io.cp.enable, cpEnable)
-  val cpRingBaseSrc = Mux(mcuOwnsCp, mcu.io.cp.ringBase, cpRingBase)
-  val cpRingSizeSrc = Mux(mcuOwnsCp, mcu.io.cp.ringSize, cpRingSize)
-  val cpRingTailSrc = Mux(mcuOwnsCp, mcu.io.cp.ringTail, cpRingTail)
-  val cpFenceSeqSrc = Mux(mcuOwnsCp, mcu.io.cp.fenceSeq, cpFenceSeq)
-  val cpIrqMaskSrc = Mux(mcuOwnsCp, mcu.io.cp.irqMask, cpIrqMask)
-
-  cp.io.ringBase := cpRingBaseSrc
-  cp.io.ringSize := cpRingSizeSrc
-  cp.io.ringTail := cpRingTailSrc
-  cp.io.enable := cpEnableSrc
-  cp.io.fenceSeq := cpFenceSeqSrc
-  cp.io.irqMask := cpIrqMaskSrc
-  cp.io.irqClear := cpIrqClear || mcu.io.cp.irqClear
-  cp.io.clearFault := cpClearFault || mcu.io.cp.clearFault
+  for (i <- 0 until nCpCtx) {
+    cp.io.rings(i).enable := Mux(mcuOwnsCp, mcu.io.cp.rings(i).enable, cpEnable(i))
+    cp.io.rings(i).base := Mux(mcuOwnsCp, mcu.io.cp.rings(i).base, cpRingBase(i))
+    cp.io.rings(i).size := Mux(mcuOwnsCp, mcu.io.cp.rings(i).size, cpRingSize(i))
+    cp.io.rings(i).tail := Mux(mcuOwnsCp, mcu.io.cp.rings(i).tail, cpRingTail(i))
+    cp.io.rings(i).fenceSeq := Mux(mcuOwnsCp, mcu.io.cp.rings(i).fenceSeq, cpFenceSeq(i))
+    cp.io.rings(i).irqMask := Mux(mcuOwnsCp, mcu.io.cp.rings(i).irqMask, cpIrqMask(i))
+    cp.io.rings(i).priority := Mux(mcuOwnsCp, mcu.io.cp.rings(i).priority, cpPriority(i))
+    cp.io.rings(i).preempt := Mux(mcuOwnsCp, mcu.io.cp.rings(i).preempt, cpPreempt(i))
+    cp.io.rings(i).irqClear :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).irqClear, cpIrqClear(i))
+    cp.io.rings(i).clearFault :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).clearFault, cpClearFault(i))
+    cp.io.rings(i).reset := Mux(mcuOwnsCp, mcu.io.cp.rings(i).reset, cpCtxReset(i))
+  }
+  // The ring path owns launch/raster/ROP when any hardware context is
+  // enabled; with all contexts disabled the legacy host path is selected,
+  // exactly as CP_ENABLE=0 did in the single-ring build.
+  val cpEnableSrc = cp.io.rings.map(_.enable).reduce(_ || _)
   cp.io.clockCount := cycle
 
   // The CP retires a fence immediately, but the fence must not become visible
   // to the host/MCU before the L2 has written its dirty lines back: the CP
   // TIMESTAMP write and the kernel's output live in the L2. `cpFenceVisible`
-  // is the released view; the release happens on `l2FlushDone` below.
-  val cpFenceVisible = RegInit(0.U(64.W))
+  // is the released per-context view; the release happens on `l2FlushDone`.
+  val cpFenceVisible = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
 
-  mcu.io.cpStatus.ringHead := cp.io.ringHead
-  mcu.io.cpStatus.fenceAck := cpFenceVisible
-  mcu.io.cpStatus.irqStatus := cp.io.irqStatus
-  mcu.io.cpStatus.busy := cp.io.busy
-  mcu.io.cpStatus.fault := cp.io.fault
-  mcu.io.cpStatus.faultCode := cp.io.faultCode
+  for (i <- 0 until nCpCtx) {
+    mcu.io.cpStatus.rings(i) := cp.io.ringStatus(i)
+    mcu.io.cpStatus.rings(i).fenceAck := cpFenceVisible(i)
+  }
   mcu.io.cpStatus.ropPassed := cp.io.ropPassed
+  mcu.io.cpStatus.activeCtx := cp.io.activeCtx
 
   // MMU configuration (MMIO window 0x01e0..0x01f8), broadcast to every CU's
   // MMU and fault record. The host must only write these while the GPU is
@@ -316,11 +330,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val l2PendKernel = RegInit(false.B)
   val l2PendRaster = RegInit(false.B)
   val l2PendRop = RegInit(false.B)
-  val l2PendFence = RegInit(false.B)
+  val l2PendFence = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val l2InFlight = RegInit(false.B)
   val l2FlushMask = RegInit(0.U(4.W))
+  val l2FenceMask = RegInit(0.U(nCpCtx.W))
   val l2FlushDoneSticky = RegInit(false.B)
-  val l2AnyPend = l2PendKernel || l2PendRaster || l2PendRop || l2PendFence
+  val l2AnyPend = l2PendKernel || l2PendRaster || l2PendRop ||
+    l2PendFence.asUInt.orR
   val l2Active = c.useL2.B && l2En
   val l2FlushStart = WireDefault(false.B)
   val l2HostFlush = WireDefault(false.B)
@@ -336,6 +352,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   mcu.io.host.addr := io.host.addr
   mcu.io.host.wdata := io.host.wdata
 
+  // Legacy CP reads address context 0; the G7 bank reads the selected context.
+  val cp0Status = cp.io.ringStatus(0)
+  val cpSelRing = cp.io.rings(cpCtxSel)
+  val cpSelStatus = cp.io.ringStatus(cpCtxSel)
+  val cpPendingMask = VecInit((0 until nCpCtx).map(i =>
+    cp.io.ringStatus(i).pending)).asUInt
   // Host register read mux.
   val hostRdata = MuxLookup(io.host.addr, 0.U(32.W))(
     Seq(
@@ -370,20 +392,42 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
       HostRegs.ROP_PASSED.U(16.W) -> ropPassed,
       HostRegs.ROP_FAULT.U(16.W) -> Cat(0.U(24.W), ropFault),
-      HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cpEnableSrc),
-      HostRegs.CP_RING_BASE.U(16.W) -> cpRingBaseSrc(31, 0),
-      HostRegs.CP_RING_SIZE.U(16.W) -> cpRingSizeSrc,
-      HostRegs.CP_RING_TAIL.U(16.W) -> cpRingTailSrc,
-      HostRegs.CP_RING_HEAD.U(16.W) -> cp.io.ringHead,
-      HostRegs.CP_FENCE_SEQ_LO.U(16.W) -> cpFenceSeqSrc(31, 0),
-      HostRegs.CP_FENCE_SEQ_HI.U(16.W) -> cpFenceSeqSrc(63, 32),
-      HostRegs.CP_FENCE_ACK_LO.U(16.W) -> cpFenceVisible(31, 0),
-      HostRegs.CP_FENCE_ACK_HI.U(16.W) -> cpFenceVisible(63, 32),
-      HostRegs.CP_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cp.io.irqStatus),
-      HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpIrqMaskSrc),
-      HostRegs.CP_STATUS.U(16.W) -> Cat(0.U(29.W), cpEnableSrc, cp.io.fault, cp.io.busy),
-      HostRegs.CP_FAULT.U(16.W) -> Cat(0.U(24.W), cp.io.faultCode),
+      HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
+      HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
+      HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
+      HostRegs.CP_RING_TAIL.U(16.W) -> cp.io.rings(0).tail,
+      HostRegs.CP_RING_HEAD.U(16.W) -> cp0Status.head,
+      HostRegs.CP_FENCE_SEQ_LO.U(16.W) -> cp.io.rings(0).fenceSeq(31, 0),
+      HostRegs.CP_FENCE_SEQ_HI.U(16.W) -> cp.io.rings(0).fenceSeq(63, 32),
+      HostRegs.CP_FENCE_ACK_LO.U(16.W) -> cpFenceVisible(0)(31, 0),
+      HostRegs.CP_FENCE_ACK_HI.U(16.W) -> cpFenceVisible(0)(63, 32),
+      HostRegs.CP_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cp0Status.irqStatus),
+      HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cp.io.rings(0).irqMask),
+      HostRegs.CP_STATUS.U(16.W) ->
+        Cat(0.U(29.W), cp0Status.enable, cp0Status.fault, cp0Status.busy),
+      HostRegs.CP_FAULT.U(16.W) -> Cat(0.U(24.W), cp0Status.faultCode),
       HostRegs.CP_ROP_PASSED.U(16.W) -> cp.io.ropPassed,
+      HostRegs.CP_CTX_SEL.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
+      HostRegs.CP_CTX_ENABLE.U(16.W) -> Cat(0.U(31.W), cpSelRing.enable),
+      HostRegs.CP_CTX_BASE_LO.U(16.W) -> cpSelRing.base(31, 0),
+      HostRegs.CP_CTX_BASE_HI.U(16.W) ->
+        Cat(0.U((32 - (c.addrBits - 32)).W), cpSelRing.base(c.addrBits - 1, 32)),
+      HostRegs.CP_CTX_SIZE.U(16.W) -> cpSelRing.size,
+      HostRegs.CP_CTX_TAIL.U(16.W) -> cpSelRing.tail,
+      HostRegs.CP_CTX_HEAD.U(16.W) -> cpSelStatus.head,
+      HostRegs.CP_CTX_FENCE_SEQ_LO.U(16.W) -> cpSelRing.fenceSeq(31, 0),
+      HostRegs.CP_CTX_FENCE_SEQ_HI.U(16.W) -> cpSelRing.fenceSeq(63, 32),
+      HostRegs.CP_CTX_FENCE_ACK_LO.U(16.W) -> cpFenceVisible(cpCtxSel)(31, 0),
+      HostRegs.CP_CTX_FENCE_ACK_HI.U(16.W) -> cpFenceVisible(cpCtxSel)(63, 32),
+      HostRegs.CP_CTX_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
+      HostRegs.CP_CTX_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpSelRing.irqMask),
+      HostRegs.CP_CTX_FAULT.U(16.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
+      HostRegs.CP_CTX_STATUS.U(16.W) ->
+        Cat(0.U(28.W), cpSelStatus.pending, cpSelStatus.enable,
+            cpSelStatus.fault, cpSelStatus.busy),
+      HostRegs.CP_CTX_PENDING.U(16.W) -> cpPendingMask,
+      HostRegs.CP_CTX_ACTIVE.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cp.io.activeCtx),
+      HostRegs.CP_CTX_COUNT.U(16.W) -> nCpCtx.U(32.W),
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
       HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,
       HostRegs.MMU_SATP_HI.U(16.W) -> mmuSatpHi,
@@ -499,24 +543,70 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
           ropFault := 0.U
         }
       }
-      is(HostRegs.CP_ENABLE.U(16.W)) { cpEnable := io.host.wdata(0) }
-      is(HostRegs.CP_RING_BASE.U(16.W)) {
-        cpRingBase := Cat(0.U((c.addrBits - 32).W), io.host.wdata)
+      is(HostRegs.CP_ENABLE.U(16.W)) {
+        // Legacy register: always context 0, independent of CP_CTX_SEL.
+        cpEnable(0) := io.host.wdata(0)
       }
-      is(HostRegs.CP_RING_SIZE.U(16.W)) { cpRingSize := io.host.wdata }
-      is(HostRegs.CP_RING_TAIL.U(16.W)) { cpRingTail := io.host.wdata }
+      is(HostRegs.CP_RING_BASE.U(16.W)) {
+        cpRingBase(0) := Cat(0.U((c.addrBits - 32).W), io.host.wdata)
+      }
+      is(HostRegs.CP_RING_SIZE.U(16.W)) { cpRingSize(0) := io.host.wdata }
+      is(HostRegs.CP_RING_TAIL.U(16.W)) { cpRingTail(0) := io.host.wdata }
       is(HostRegs.CP_FENCE_SEQ_LO.U(16.W)) {
-        cpFenceSeq := Cat(cpFenceSeq(63, 32), io.host.wdata)
+        cpFenceSeq(0) := Cat(cpFenceSeq(0)(63, 32), io.host.wdata)
       }
       is(HostRegs.CP_FENCE_SEQ_HI.U(16.W)) {
-        cpFenceSeq := Cat(io.host.wdata, cpFenceSeq(31, 0))
+        cpFenceSeq(0) := Cat(io.host.wdata, cpFenceSeq(0)(31, 0))
       }
-      is(HostRegs.CP_IRQ_MASK.U(16.W)) { cpIrqMask := io.host.wdata(3, 0) }
+      is(HostRegs.CP_IRQ_MASK.U(16.W)) { cpIrqMask(0) := io.host.wdata(3, 0) }
       is(HostRegs.CP_IRQ_CLEAR.U(16.W)) {
-        when(io.host.wdata(0)) { cpIrqClear := true.B }
+        when(io.host.wdata(0)) { cpIrqClear(0) := true.B }
       }
       is(HostRegs.CP_CLEAR_FAULT.U(16.W)) {
-        when(io.host.wdata(0)) { cpClearFault := true.B }
+        when(io.host.wdata(0)) { cpClearFault(0) := true.B }
+      }
+      // G7 per-context CSR bank (0x1350..). The selector is shared by the
+      // whole bank and defaults to context 0.
+      is(HostRegs.CP_CTX_SEL.U(16.W)) {
+        when(io.host.wdata(cpCtxBits - 1, 0) <= (nCpCtx - 1).U) {
+          cpCtxSel := io.host.wdata(cpCtxBits - 1, 0)
+        }
+      }
+      is(HostRegs.CP_CTX_ENABLE.U(16.W)) { cpEnable(cpCtxSel) := io.host.wdata(0) }
+      is(HostRegs.CP_CTX_BASE_LO.U(16.W)) {
+        cpRingBase(cpCtxSel) := Cat(0.U((c.addrBits - 32).W), io.host.wdata)
+      }
+      is(HostRegs.CP_CTX_BASE_HI.U(16.W)) {
+        cpRingBase(cpCtxSel) :=
+          Cat(io.host.wdata(c.addrBits - 33, 0), cpRingBase(cpCtxSel)(31, 0))
+      }
+      is(HostRegs.CP_CTX_SIZE.U(16.W)) { cpRingSize(cpCtxSel) := io.host.wdata }
+      is(HostRegs.CP_CTX_TAIL.U(16.W)) { cpRingTail(cpCtxSel) := io.host.wdata }
+      is(HostRegs.CP_CTX_FENCE_SEQ_LO.U(16.W)) {
+        cpFenceSeq(cpCtxSel) :=
+          Cat(cpFenceSeq(cpCtxSel)(63, 32), io.host.wdata)
+      }
+      is(HostRegs.CP_CTX_FENCE_SEQ_HI.U(16.W)) {
+        cpFenceSeq(cpCtxSel) :=
+          Cat(io.host.wdata, cpFenceSeq(cpCtxSel)(31, 0))
+      }
+      is(HostRegs.CP_CTX_IRQ_MASK.U(16.W)) {
+        cpIrqMask(cpCtxSel) := io.host.wdata(3, 0)
+      }
+      is(HostRegs.CP_CTX_CLEAR_FAULT.U(16.W)) {
+        when(io.host.wdata(0)) { cpClearFault(cpCtxSel) := true.B }
+      }
+      is(HostRegs.CP_CTX_IRQ_CLEAR.U(16.W)) {
+        when(io.host.wdata(0)) { cpIrqClear(cpCtxSel) := true.B }
+      }
+      is(HostRegs.CP_CTX_RESET.U(16.W)) {
+        when(io.host.wdata(0)) { cpCtxReset(cpCtxSel) := true.B }
+      }
+      is(HostRegs.CP_CTX_PRIORITY.U(16.W)) {
+        cpPriority(cpCtxSel) := io.host.wdata(1, 0)
+      }
+      is(HostRegs.CP_CTX_PREEMPT.U(16.W)) {
+        cpPreempt(cpCtxSel) := io.host.wdata(0)
       }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }
@@ -749,9 +839,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   }
 
   // ------------------------------------------------------ L2 release logic
-  when(cp.io.fenceAck =/= cpFenceVisible && !l2PendFence) {
-    when(l2Active) { l2PendFence := true.B }
-      .otherwise { cpFenceVisible := cp.io.fenceAck }
+  for (i <- 0 until nCpCtx) {
+    when(cp.io.ringStatus(i).fenceAck =/= cpFenceVisible(i) && !l2PendFence(i)) {
+      when(l2Active) { l2PendFence(i) := true.B }
+        .otherwise { cpFenceVisible(i) := cp.io.ringStatus(i).fenceAck }
+    }
   }
   // Issue one flush for the events currently pending. `l2InFlight` keeps it
   // single-outstanding; an event arriving during the flush stays pending and
@@ -759,7 +851,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   when(l2Active && l2AnyPend && !l2InFlight) {
     l2FlushStart := true.B
     l2InFlight := true.B
-    l2FlushMask := Cat(l2PendFence, l2PendRop, l2PendRaster, l2PendKernel)
+    l2FlushMask := Cat(l2PendFence.asUInt.orR, l2PendRop, l2PendRaster, l2PendKernel)
+    l2FenceMask := l2PendFence.asUInt
   }
   when(l2FlushDone) {
     l2FlushDoneSticky := true.B
@@ -774,9 +867,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     }
     when(l2FlushMask(1)) { rasterDone := true.B; l2PendRaster := false.B }
     when(l2FlushMask(2)) { ropDone := true.B; l2PendRop := false.B }
-    when(l2FlushMask(3)) {
-      cpFenceVisible := cp.io.fenceAck
-      l2PendFence := false.B
+    for (i <- 0 until nCpCtx) {
+      when(l2FlushMask(3) && l2FenceMask(i)) {
+        cpFenceVisible(i) := cp.io.ringStatus(i).fenceAck
+        l2PendFence(i) := false.B
+      }
     }
     l2InFlight := false.B
   }
@@ -976,5 +1071,5 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   mcu.io.gpuStatus := Cat(0.U(29.W), faultReg, doneReg, running)
 
   io.irq := (irqEnable && (doneReg || faultReg || rasterDone || ropDone)) ||
-            (cpEnableSrc && cp.io.irq) || mcu.io.irq
+            cp.io.irq.asUInt.orR || mcu.io.irq
 }

@@ -229,10 +229,13 @@ the rasterizer and the ROP, and the CP reports fences/IRQs/faults.
 # CP unit bench: ring, descriptor decode, launch/raster/ROP sequencing
 scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
 tests/cp/run.sh
+# G7 multi-context bench: 4 hardware rings, per-context fences/faults/reset
+tests/cp/run_ctx.sh
 
 # Full RV32I SoC integration through the ring
 scripts/build_soc.sh
 tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring-multi
 tests/soc/run_soc.sh --ring --triangle32
 ```
 

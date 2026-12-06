@@ -579,6 +579,68 @@ static bool run_mcu_test() {
   all &= report("mcu-ring2-timestamp", get_word(0x2408) != 0,
                 get_word(0x2408), 0);
 
+  // G7: two hardware ring contexts run concurrently. Context 0 is given a
+  // second command pair and its doorbell is rung; context 1 is then
+  // configured and rung. The CP interleaves both rings at command boundaries
+  // and the firmware/host observe independent heads and fences.
+  put_word(0x2410, 0);
+  put_word(0x3040, 7);                    // TIMESTAMP
+  put_word(0x3044, 0);
+  put_word64(0x3048, 0x2410);
+  put_word(0x3050, 5);                    // FENCE seq 4
+  put_word(0x3054, 0);
+  put_word64(0x3058, 4);
+  all &= mcu_cmd(MCU_CMD_DOORBELL, 0x60u, &v, &st) &&
+         report("mcu-ctx0-ring-doorbell", st == 0 && v == 0x60u, v, st);
+
+  put_word(0x2420, 0);
+  put_word(0x3400, 7);                    // TIMESTAMP
+  put_word(0x3404, 0);
+  put_word64(0x3408, 0x2420);
+  put_word(0x3410, 5);                    // FENCE seq 1
+  put_word(0x3414, 0);
+  put_word64(0x3418, 1);
+  put_word(0x3820, 0x3400u);              // ctx1 ring base lo
+  put_word(0x3824, 0x100u);               // ring size
+  put_word(0x3828, 0x0u);                 // initial tail
+  put_word(0x382c, 0x1u);                 // fence seq lo
+  put_word(0x3830, 0x1u);                 // context id 1
+  put_word(0x3834, 0x0u);                 // ring base hi
+  put_word(0x3838, 0x0u);                 // fence seq hi
+  all &= mcu_cmd(MCU_CMD_CTX_CONFIG, 0x3820u, &v, &st) &&
+         report("mcu-ctx1-config", st == 0 && v == 0, v, st);
+  all &= mcu_cmd(MCU_CMD_DOORBELL, 0x20u, &v, &st) &&
+         report("mcu-ctx1-doorbell", st == 0 && v == 0x20u, v, st);
+  all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 1u, &v, &st) &&
+         report("mcu-ctx1-fence", st == 0 && v == 1u, v, st);
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
+         report("mcu-ctx1-head", st == 0 && v == 0x20u, v, st);
+  all &= report("mcu-ctx1-timestamp", get_word(0x2420) != 0,
+                get_word(0x2420), 0);
+  all &= report("mcu-ctx0-timestamp", get_word(0x2410) != 0,
+                get_word(0x2410), 0);
+
+  // The host-side per-context CP bank reads the live hardware state while the
+  // MCU owns the configuration: context 0 stopped at its own tail/fence and
+  // context 1 at its own.
+  host_write(0x1350u, 0u);                // CP_CTX_SEL = 0
+  all &= report("mcu-ctx-state-0",
+                host_read(0x1368u) == 0x60u && host_read(0x1374u) == 4u,
+                host_read(0x1368u), host_read(0x1374u));
+  host_write(0x1350u, 1u);                // CP_CTX_SEL = 1
+  all &= report("mcu-ctx-state-1",
+                host_read(0x1368u) == 0x20u && host_read(0x1374u) == 1u,
+                host_read(0x1368u), host_read(0x1374u));
+  all &= report("mcu-ctx-count", host_read(0x13a8u) == 4u,
+                host_read(0x13a8u), 0);
+
+  all &= mcu_cmd(MCU_CMD_CTX_SWITCH, 0u, &v, &st) &&
+         report("mcu-ctx0-switch", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
+         report("mcu-ctx0-head", st == 0 && v == 0x60u, v, st);
+  all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 4u, &v, &st) &&
+         report("mcu-ctx0-fence", st == 0 && v == 4u, v, st);
+
   // Firmware-driven DISPATCH: the host only supplies a 5-word launch spec;
   // the firmware builds the ring header and descriptor through the aperture,
   // programs the CP, rings the doorbell and waits for the command's fence.
@@ -588,9 +650,9 @@ static bool run_mcu_test() {
   put_word(0x3204, 0x1800);               // constant-bank base (unused)
   put_word(0x3208, 1);                    // workgroups
   put_word(0x320c, 32);                   // threads per workgroup
-  put_word(0x3210, 3);                    // fence sequence
+  put_word(0x3210, 5);                    // fence sequence
   all &= mcu_cmd(MCU_CMD_LAUNCH, 0x3200u, &v, &st) &&
-         report("mcu-dispatch-launch", st == 0 && v == 3u, v, st);
+         report("mcu-dispatch-launch", st == 0 && v == 5u, v, st);
   bool dispatch_out = true;
   for (int i = 0; i < 32; i++) {
     if (get_word(0x1200 + 4 * i) != 100u + 2u * (uint32_t)i)
@@ -598,11 +660,11 @@ static bool run_mcu_test() {
   }
   all &= report("mcu-dispatch-output", dispatch_out, get_word(0x1200), 0);
   all &= mcu_cmd(MCU_CMD_CP_HEAD, 0, &v, &st) &&
-         report("mcu-dispatch-head", st == 0 && v == 0x50u, v, st);
+         report("mcu-dispatch-head", st == 0 && v == 0x70u, v, st);
   all &= mcu_cmd(MCU_CMD_CP_STATUS, 0, &v, &st) &&
          report("mcu-dispatch-status", st == 0 && (v & 0x3u) == 0 &&
                                         (v & 0x4u) != 0, v, st);
-  all &= report("mcu-dispatch-fence", host_read(0x019c) == 3u,
+  all &= report("mcu-dispatch-fence", host_read(0x019c) == 5u,
                 host_read(0x019c), 0);
 
   // Interrupt-driven mailbox: the host enables the command IRQ, the firmware

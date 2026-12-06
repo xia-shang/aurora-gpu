@@ -48,6 +48,15 @@ object McuMmio {
   val CP_ROP_PASSED = 0x84   // RO: fragments passed by the last CP ROP job
   val CP_OWNER = 0x88        // RO: bit0 = MCU owns the CP configuration
   val SCHED_STATE = 0x8c     // RW: firmware scheduler state (software)
+  // G7: per-context CP window. The existing CP_RING_*/FENCE_*/STATUS/FAULT
+  // registers above operate on the context selected here. Context 0 is the
+  // reset default, so a firmware that never writes the selector keeps the
+  // single-ring ABI.
+  val CP_CTX_SEL = 0x90      // RW: selected context index (0..cpContexts-1)
+  val CP_CTX_PRIORITY = 0x94 // RW: 2-bit scheduler priority of the selection
+  val CP_CTX_PREEMPT = 0x98  // RW: bit0 boundary-first preempt of the selection
+  val CP_CTX_RESET = 0x9c    // W1P: reset the selected context's runtime state
+  val CP_CTX_COUNT = 0xa0    // RO: number of hardware ring contexts
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -88,7 +97,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     /** CP configuration shadow (used when `cpOwner` is set). */
     val cp = Output(new McuCpCtrl(c))
     /** CP status observed by the firmware. */
-    val cpStatus = Input(new McuCpStatus)
+    val cpStatus = Input(new McuCpStatus(c))
     /** MCU is the CP configuration owner. */
     val cpOwner = Output(Bool())
     /** Interrupt to the host (mailbox reply / trap; gated by IRQ_MASK). */
@@ -124,16 +133,23 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val contextId = RegInit(0.U(16.W))
   val contextSwitches = RegInit(0.U(16.W))
 
-  // CP shadow registers. They mirror the host CP CSR window; the firmware
-  // programs them through the MCU MMIO window above.
-  val cpEnable = RegInit(false.B)
-  val cpRingBase = RegInit(0.U(c.addrBits.W))
-  val cpRingSize = RegInit(0.U(32.W))
-  val cpRingTail = RegInit(0.U(32.W))
-  val cpFenceSeq = RegInit(0.U(64.W))
-  val cpIrqMask = RegInit(0.U(4.W))
-  val cpIrqClearPulse = RegInit(false.B)
-  val cpClearFaultPulse = RegInit(false.B)
+  // CP shadow registers. They mirror the host CP CSR window per hardware
+  // context; the firmware selects a context with `CP_CTX_SEL` and programs
+  // the same register names as before (context 0 by default).
+  val nCpCtx = c.cpContexts
+  val cpCtxBits = log2Ceil(nCpCtx)
+  val cpCtxSel = RegInit(0.U(cpCtxBits.W))
+  val cpEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpRingBase = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(c.addrBits.W))))
+  val cpRingSize = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
+  val cpRingTail = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
+  val cpFenceSeq = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
+  val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
+  val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
+  val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpIrqClearPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpClearFaultPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpResetPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val gpuLaunchPulse = RegInit(false.B)
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
@@ -151,8 +167,11 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   core.io.irq := Cat(mboxInValid && irqMask(0), 0.U(31.W))
 
   trapSeen := trapSeen || core.io.trap
-  cpIrqClearPulse := false.B
-  cpClearFaultPulse := false.B
+  for (i <- 0 until nCpCtx) {
+    cpIrqClearPulse(i) := false.B
+    cpClearFaultPulse(i) := false.B
+    cpResetPulse(i) := false.B
+  }
   gpuLaunchPulse := false.B
 
   // ------------------------------------------------------------- host decode
@@ -272,6 +291,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
 
   // ------------------------------------------------------------ MCU MMIO
   val mmioOff = memAddr(7, 0)
+  val cpSelStatus = io.cpStatus.rings(cpCtxSel)
+  val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
   val mmioRdata = MuxLookup(mmioOff, 0.U(32.W))(Seq(
     McuMmio.STATUS.U(8.W) ->
       Cat(0.U(26.W), cpOwner, preemptReq, trapSeen, mboxOutValid,
@@ -289,25 +310,33 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     McuMmio.CONTEXT_ID.U(8.W) -> Cat(0.U(16.W), contextId),
     McuMmio.CONTEXT_SWITCHES.U(8.W) -> Cat(0.U(16.W), contextSwitches),
     McuMmio.PREEMPT.U(8.W) -> Cat(0.U(31.W), preemptReq),
-    McuMmio.CP_ENABLE.U(8.W) -> Cat(0.U(31.W), cpEnable),
-    McuMmio.CP_RING_BASE.U(8.W) -> cpRingBase(31, 0),
+    McuMmio.CP_ENABLE.U(8.W) -> Cat(0.U(31.W), cpEnable(cpCtxSel)),
+    McuMmio.CP_RING_BASE.U(8.W) -> cpRingBase(cpCtxSel)(31, 0),
     McuMmio.CP_RING_BASE_HI.U(8.W) ->
-      Cat(0.U((32 - hiBaseBits).W), cpRingBase(c.addrBits - 1, 32)),
-    McuMmio.CP_RING_SIZE.U(8.W) -> cpRingSize,
-    McuMmio.CP_RING_TAIL.U(8.W) -> cpRingTail,
-    McuMmio.CP_RING_HEAD.U(8.W) -> io.cpStatus.ringHead,
-    McuMmio.CP_FENCE_SEQ_LO.U(8.W) -> cpFenceSeq(31, 0),
-    McuMmio.CP_FENCE_SEQ_HI.U(8.W) -> cpFenceSeq(63, 32),
-    McuMmio.CP_FENCE_ACK_LO.U(8.W) -> io.cpStatus.fenceAck(31, 0),
-    McuMmio.CP_FENCE_ACK_HI.U(8.W) -> io.cpStatus.fenceAck(63, 32),
-    McuMmio.CP_IRQ_STATUS.U(8.W) -> Cat(0.U(28.W), io.cpStatus.irqStatus),
-    McuMmio.CP_IRQ_MASK.U(8.W) -> Cat(0.U(28.W), cpIrqMask),
+      Cat(0.U((32 - hiBaseBits).W), cpRingBase(cpCtxSel)(c.addrBits - 1, 32)),
+    McuMmio.CP_RING_SIZE.U(8.W) -> cpRingSize(cpCtxSel),
+    McuMmio.CP_RING_TAIL.U(8.W) -> cpRingTail(cpCtxSel),
+    McuMmio.CP_RING_HEAD.U(8.W) -> cpSelStatus.head,
+    McuMmio.CP_FENCE_SEQ_LO.U(8.W) -> cpFenceSeq(cpCtxSel)(31, 0),
+    McuMmio.CP_FENCE_SEQ_HI.U(8.W) -> cpFenceSeq(cpCtxSel)(63, 32),
+    McuMmio.CP_FENCE_ACK_LO.U(8.W) -> cpSelStatus.fenceAck(31, 0),
+    McuMmio.CP_FENCE_ACK_HI.U(8.W) -> cpSelStatus.fenceAck(63, 32),
+    McuMmio.CP_IRQ_STATUS.U(8.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
+    McuMmio.CP_IRQ_MASK.U(8.W) -> Cat(0.U(28.W), cpIrqMask(cpCtxSel)),
     McuMmio.CP_STATUS.U(8.W) ->
-      Cat(0.U(29.W), cpEnable, io.cpStatus.fault, io.cpStatus.busy),
-    McuMmio.CP_FAULT.U(8.W) -> Cat(0.U(24.W), io.cpStatus.faultCode),
+      Cat(0.U(28.W), cpSelStatus.pending, cpSelStatus.enable,
+          cpSelStatus.fault, anyCpBusy),
+    McuMmio.CP_FAULT.U(8.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
     McuMmio.CP_ROP_PASSED.U(8.W) -> io.cpStatus.ropPassed,
     McuMmio.CP_OWNER.U(8.W) -> Cat(0.U(31.W), cpOwner),
-    McuMmio.SCHED_STATE.U(8.W) -> 0.U(32.W)
+    McuMmio.SCHED_STATE.U(8.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_SEL.U(8.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
+    McuMmio.CP_CTX_PRIORITY.U(8.W) ->
+      Cat(0.U(30.W), cpPriority(cpCtxSel)),
+    McuMmio.CP_CTX_PREEMPT.U(8.W) ->
+      Cat(0.U(31.W), cpPreempt(cpCtxSel)),
+    McuMmio.CP_CTX_RESET.U(8.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_COUNT.U(8.W) -> nCpCtx.U(32.W)
   ))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
@@ -351,29 +380,47 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
           preemptAck := true.B
         }
       }
-      is(McuMmio.CP_ENABLE.U(8.W)) { cpEnable := core.io.mem_wdata(0) }
+      is(McuMmio.CP_ENABLE.U(8.W)) { cpEnable(cpCtxSel) := core.io.mem_wdata(0) }
       is(McuMmio.CP_RING_BASE.U(8.W)) {
-        cpRingBase := Cat(cpRingBase(c.addrBits - 1, 32), core.io.mem_wdata)
+        cpRingBase(cpCtxSel) :=
+          Cat(cpRingBase(cpCtxSel)(c.addrBits - 1, 32), core.io.mem_wdata)
       }
       is(McuMmio.CP_RING_BASE_HI.U(8.W)) {
-        cpRingBase := Cat(core.io.mem_wdata(hiBaseBits - 1, 0), cpRingBase(31, 0))
+        cpRingBase(cpCtxSel) :=
+          Cat(core.io.mem_wdata(hiBaseBits - 1, 0), cpRingBase(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_RING_SIZE.U(8.W)) { cpRingSize := core.io.mem_wdata }
-      is(McuMmio.CP_RING_TAIL.U(8.W)) { cpRingTail := core.io.mem_wdata }
+      is(McuMmio.CP_RING_SIZE.U(8.W)) { cpRingSize(cpCtxSel) := core.io.mem_wdata }
+      is(McuMmio.CP_RING_TAIL.U(8.W)) { cpRingTail(cpCtxSel) := core.io.mem_wdata }
       is(McuMmio.CP_FENCE_SEQ_LO.U(8.W)) {
-        cpFenceSeq := Cat(cpFenceSeq(63, 32), core.io.mem_wdata)
+        cpFenceSeq(cpCtxSel) :=
+          Cat(cpFenceSeq(cpCtxSel)(63, 32), core.io.mem_wdata)
       }
       is(McuMmio.CP_FENCE_SEQ_HI.U(8.W)) {
-        cpFenceSeq := Cat(core.io.mem_wdata, cpFenceSeq(31, 0))
+        cpFenceSeq(cpCtxSel) :=
+          Cat(core.io.mem_wdata, cpFenceSeq(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_IRQ_MASK.U(8.W)) { cpIrqMask := core.io.mem_wdata(3, 0) }
+      is(McuMmio.CP_IRQ_MASK.U(8.W)) { cpIrqMask(cpCtxSel) := core.io.mem_wdata(3, 0) }
       is(McuMmio.CP_IRQ_CLEAR.U(8.W)) {
-        when(core.io.mem_wdata(0)) { cpIrqClearPulse := true.B }
+        when(core.io.mem_wdata(0)) { cpIrqClearPulse(cpCtxSel) := true.B }
       }
       is(McuMmio.CP_CLEAR_FAULT.U(8.W)) {
-        when(core.io.mem_wdata(0)) { cpClearFaultPulse := true.B }
+        when(core.io.mem_wdata(0)) { cpClearFaultPulse(cpCtxSel) := true.B }
       }
       is(McuMmio.SCHED_STATE.U(8.W)) { /* software scratch; no hardware state */ }
+      is(McuMmio.CP_CTX_SEL.U(8.W)) {
+        when(core.io.mem_wdata(cpCtxBits - 1, 0) <= (nCpCtx - 1).U) {
+          cpCtxSel := core.io.mem_wdata(cpCtxBits - 1, 0)
+        }
+      }
+      is(McuMmio.CP_CTX_PRIORITY.U(8.W)) {
+        cpPriority(cpCtxSel) := core.io.mem_wdata(1, 0)
+      }
+      is(McuMmio.CP_CTX_PREEMPT.U(8.W)) {
+        cpPreempt(cpCtxSel) := core.io.mem_wdata(0)
+      }
+      is(McuMmio.CP_CTX_RESET.U(8.W)) {
+        when(core.io.mem_wdata(0)) { cpResetPulse(cpCtxSel) := true.B }
+      }
     }
   }
 
@@ -462,14 +509,20 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   core.io.mem_ready := (memValid && (isLocal || isMmio || isUnknown)) || extRespNow
 
   // ---------------------------------------------------------- status / CP wiring
-  io.cp.enable := cpEnable
-  io.cp.ringBase := cpRingBase
-  io.cp.ringSize := cpRingSize
-  io.cp.ringTail := cpRingTail
-  io.cp.fenceSeq := cpFenceSeq
-  io.cp.irqMask := cpIrqMask
-  io.cp.irqClear := cpIrqClearPulse
-  io.cp.clearFault := cpClearFaultPulse
+  for (i <- 0 until nCpCtx) {
+    io.cp.rings(i).enable := cpEnable(i)
+    io.cp.rings(i).base := cpRingBase(i)
+    io.cp.rings(i).size := cpRingSize(i)
+    io.cp.rings(i).tail := cpRingTail(i)
+    io.cp.rings(i).fenceSeq := cpFenceSeq(i)
+    io.cp.rings(i).irqMask := cpIrqMask(i)
+    io.cp.rings(i).priority := cpPriority(i)
+    io.cp.rings(i).preempt := cpPreempt(i)
+    io.cp.rings(i).reset := cpResetPulse(i)
+    io.cp.rings(i).clearFault := cpClearFaultPulse(i)
+    io.cp.rings(i).irqClear := cpIrqClearPulse(i)
+  }
+  io.cp.ctxSel := cpCtxSel
   io.cpOwner := cpOwner
   io.gpuLaunch := gpuLaunchPulse
   io.dbgTrap := core.io.trap

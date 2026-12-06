@@ -1,6 +1,7 @@
 package aurora
 
 import chisel3._
+import chisel3.util._
 import chisel3.experimental.{IntParam, Param}
 
 /** PicoRV32 as a Chisel BlackBox.
@@ -91,27 +92,21 @@ class PicoRV32Core extends BlackBox(Map(
 
 /** CP configuration owned by the MCU while `MCU_CTL.cp_owner` is set.
   *
-  * The signal names match the host-visible CP MMIO window so the firmware can
-  * use one ABI for both the GPU control processor and the host.
+  * G7 exposes all hardware ring contexts to firmware. The MCU programs one
+  * context at a time through its existing CP register shadow plus
+  * `CP_CTX_SEL`; `rings` carries the complete per-context configuration to
+  * `AuroraTop`, which muxes it with the host's per-context CSR bank.
   */
 class McuCpCtrl(c: AuroraConfig) extends Bundle {
-  val enable = Bool()
-  val ringBase = UInt(c.addrBits.W)
-  val ringSize = UInt(32.W)
-  val ringTail = UInt(32.W)
-  val fenceSeq = UInt(64.W)
-  val irqMask = UInt(4.W)
-  val irqClear = Bool()
-  val clearFault = Bool()
+  val rings = Vec(c.cpContexts, new CpRingConfig(c))
+  /** Context selected by the firmware CP shadow window. */
+  val ctxSel = UInt(log2Ceil(c.cpContexts).W)
 }
 
 /** Read-only CP status observed by the MCU scheduler/firmware. */
-class McuCpStatus extends Bundle {
-  val ringHead = UInt(32.W)
-  val fenceAck = UInt(64.W)
-  val irqStatus = UInt(4.W)
-  val busy = Bool()
-  val fault = Bool()
-  val faultCode = UInt(8.W)
+class McuCpStatus(c: AuroraConfig) extends Bundle {
+  val rings = Vec(c.cpContexts, new CpRingStatus)
   val ropPassed = UInt(32.W)
+  /** Context currently executing a command (diagnostics). */
+  val activeCtx = UInt(log2Ceil(c.cpContexts).W)
 }

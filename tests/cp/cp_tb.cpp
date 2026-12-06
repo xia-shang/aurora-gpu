@@ -198,17 +198,54 @@ static void buildImage() {
 }
 
 static void driveInputs() {
-  dut->io_ringBase = RING_BASE;
-  dut->io_ringSize = RING_SIZE;
-  dut->io_ringTail = ringTail;
-  dut->io_enable = 1;
-
-  dut->io_fenceSeq = HOST_FENCE;
-  dut->io_irqMask = 0xF;
-  dut->io_irqClear = 0;
+  // Context 0 carries the legacy single-ring test; contexts 1..3 are disabled
+  // and quiescent so the test is also a regression for the context-0 ABI.
+  dut->io_rings_0_enable = 1;
+  dut->io_rings_0_base = RING_BASE;
+  dut->io_rings_0_size = RING_SIZE;
+  dut->io_rings_0_tail = ringTail;
+  dut->io_rings_0_fenceSeq = HOST_FENCE;
+  dut->io_rings_0_irqMask = 0xF;
+  dut->io_rings_0_priority = 0;
+  dut->io_rings_0_preempt = 0;
+  dut->io_rings_0_reset = 0;
+  dut->io_rings_0_clearFault = 0;
+  dut->io_rings_0_irqClear = 0;
+  dut->io_rings_1_enable = 0;
+  dut->io_rings_1_base = 0;
+  dut->io_rings_1_size = 0;
+  dut->io_rings_1_tail = 0;
+  dut->io_rings_1_fenceSeq = 0;
+  dut->io_rings_1_irqMask = 0;
+  dut->io_rings_1_priority = 0;
+  dut->io_rings_1_preempt = 0;
+  dut->io_rings_1_reset = 0;
+  dut->io_rings_1_clearFault = 0;
+  dut->io_rings_1_irqClear = 0;
+  dut->io_rings_2_enable = 0;
+  dut->io_rings_2_base = 0;
+  dut->io_rings_2_size = 0;
+  dut->io_rings_2_tail = 0;
+  dut->io_rings_2_fenceSeq = 0;
+  dut->io_rings_2_irqMask = 0;
+  dut->io_rings_2_priority = 0;
+  dut->io_rings_2_preempt = 0;
+  dut->io_rings_2_reset = 0;
+  dut->io_rings_2_clearFault = 0;
+  dut->io_rings_2_irqClear = 0;
+  dut->io_rings_3_enable = 0;
+  dut->io_rings_3_base = 0;
+  dut->io_rings_3_size = 0;
+  dut->io_rings_3_tail = 0;
+  dut->io_rings_3_fenceSeq = 0;
+  dut->io_rings_3_irqMask = 0;
+  dut->io_rings_3_priority = 0;
+  dut->io_rings_3_preempt = 0;
+  dut->io_rings_3_reset = 0;
+  dut->io_rings_3_clearFault = 0;
+  dut->io_rings_3_irqClear = 0;
 
   dut->io_clockCount = cycles;
-  dut->io_clearFault = 0;
 
   dut->io_mem_req_ready = memBusy ? 0 : 1;
   dut->io_mem_resp_valid = memRespValid ? 1 : 0;
@@ -235,9 +272,9 @@ static void driveInputs() {
 
 static void recordAck() {
   static uint64_t last = 0;
-  if (dut->io_fenceAck != last) {
-    ackHistory.push_back({cycles, dut->io_fenceAck});
-    last = dut->io_fenceAck;
+  if (dut->io_ringStatus_0_fenceAck != last) {
+    ackHistory.push_back({cycles, dut->io_ringStatus_0_fenceAck});
+    last = dut->io_ringStatus_0_fenceAck;
   }
 }
 
@@ -412,16 +449,16 @@ int main(int argc, char **argv) {
   const uint64_t MaxCycles = 200000;
   while (cycles < MaxCycles) {
     step();
-    if (dut->io_fault) break;
-    if (dut->io_ringHead == ringTail && !dut->io_busy) break;
+    if (dut->io_ringStatus_0_fault) break;
+    if (dut->io_ringStatus_0_head == ringTail && !dut->io_busy) break;
   }
 
-  check(!dut->io_fault, "CP raised a fault");
-  if (dut->io_fault)
+  check(!dut->io_ringStatus_0_fault, "CP raised a fault");
+  if (dut->io_ringStatus_0_fault)
     std::fprintf(stderr, "  faultCode=0x%02x head=0x%x\n",
-                 dut->io_faultCode, dut->io_ringHead);
-  check(dut->io_ringHead == ringTail,
-        "ring head retired to tail (got " + std::string(hex(dut->io_ringHead)) + ")");
+                 dut->io_ringStatus_0_faultCode, dut->io_ringStatus_0_head);
+  check(dut->io_ringStatus_0_head == ringTail,
+        "ring head retired to tail (got " + std::string(hex(dut->io_ringStatus_0_head)) + ")");
   check(!dut->io_busy, "CP went idle after the ring drained");
 
   // Launch sequence: 3 dispatch WGs, 2 VS WGs, 3 FS WGs for 70 fragments.
@@ -491,11 +528,11 @@ int main(int argc, char **argv) {
     check(ackHistory[1].second == 0x77, "DRAW completion ack uses host fence");
     check(ackHistory[2].second == 0x88, "second FENCE command ack");
   }
-  check(dut->io_fenceAck == 0x88, "final fence ack");
-  check((dut->io_irqStatus & 0x4) != 0, "IRQ_STATUS.fence is set");
-  check(dut->io_irq == 1, "IRQ output asserted through mask");
+  check(dut->io_ringStatus_0_fenceAck == 0x88, "final fence ack");
+  check((dut->io_ringStatus_0_irqStatus & 0x4) != 0, "IRQ_STATUS.fence is set");
+  check(dut->io_irq_0 == 1, "IRQ output asserted through mask");
 
-  check(dut->io_scratch_2 == 0xCAFE, "WRITE_REG wrote scratch[2]");
+  check(dut->io_scratch_0_2 == 0xCAFE, "WRITE_REG wrote scratch[2]");
   check(get64(0xC100) != 0, "TIMESTAMP wrote a non-zero 64-bit value");
   check(memWrites >= 1, "memory write path exercised");
   check(memRequests > 0, "memory read path exercised");
@@ -507,10 +544,10 @@ int main(int argc, char **argv) {
   putCmd(0x70, 2, 0, 128, 0x2200);
   ringTail = 0x80;
   const uint64_t faultStart = cycles;
-  while (cycles - faultStart < 2000 && !dut->io_fault) step();
-  check(dut->io_fault, "bad DRAW descriptor raised a fault");
-  check(dut->io_faultCode == 0x41, "bad DRAW descriptor fault code is BadDescriptor");
-  check(dut->io_ringHead == 0x70, "faulted command did not advance the head");
+  while (cycles - faultStart < 2000 && !dut->io_ringStatus_0_fault) step();
+  check(dut->io_ringStatus_0_fault, "bad DRAW descriptor raised a fault");
+  check(dut->io_ringStatus_0_faultCode == 0x41, "bad DRAW descriptor fault code is BadDescriptor");
+  check(dut->io_ringStatus_0_head == 0x70, "faulted command did not advance the head");
   check(launches.size() == 8, "bad descriptor did not launch work");
   check(rasterStarts.size() == 1, "bad descriptor did not start the rasterizer");
   check(ropStarts.size() == 1, "bad descriptor did not start the ROP");

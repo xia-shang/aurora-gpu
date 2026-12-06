@@ -1,4 +1,4 @@
-# Command-processor unit testbench
+# Command-processor unit testbenches
 
 `cp_tb.cpp` is a Verilator bench for
 [`CommandProcessor`](../../hw/src/main/scala/aurora/CommandProcessor.scala). It
@@ -20,20 +20,47 @@ The submitted ring exercises `NOP`, `DISPATCH`, `FENCE`, `DRAW`, `WRITE_REG` and
   `FENCE 0x88`), IRQ status and the IRQ output,
 - `WRITE_REG` into the scratch register file and the 64-bit `TIMESTAMP` store.
 
+The bench drives **context 0** and therefore doubles as the regression for the
+pre-G7 single-ring ABI; the other three contexts are held disabled.
+
+`cp_ctx_tb.cpp` is the G7 multi-context bench. It drives all four hardware
+contexts and checks:
+
+- two rings with independent heads, fences, IRQ status and `TIMESTAMP`
+  destinations, plus per-context `WRITE_REG` scratch isolation,
+- strict-priority scheduling and a boundary-first `preempt`: context 1 stops
+  exactly at a command boundary while context 0 drains, then resumes at its
+  saved head with its scratch/fence intact,
+- fault isolation: an unknown opcode in context 1 latches `0x40`, leaves its
+  head at the faulting command and lets context 0 finish; `clearFault(1)`
+  resumes context 1 at the same head after repair,
+- `reset(0)` clears only context 0's head/fence/IRQ/scratch,
+- equal-priority round-robin drains both rings.
+
 ## Run
 
 From the repository root, with the toolchain and Chisel cache in place:
 
 ```sh
 tests/cp/run.sh
+tests/cp/run_ctx.sh
 ```
 
 The script elaborates `hw/build/rtl-cp/CommandProcessor.sv` through
 `aurora.CommandProcessorGen` unless `SKIP_RTL=1` is set and the file already
-exists, then builds `build/cp_obj_dir/cp_tb` with Verilator and runs it. A
-passing run prints:
+exists, then builds`build/cp_obj_dir/cp_tb` (or
+`build/cp_ctx_obj_dir/cp_ctx_tb` for `run_ctx.sh`) with Verilator and runs it.
+Both scripts default to `JOBS=2`; export `JOBS` to change the Verilator
+compile parallelism. A passing run prints:
 
 ```
 CP unit test: 0 failure(s), ... cycles, ... mem reqs, 8 launches, 1 raster starts
+PASS
+```
+
+or for the multi-context bench:
+
+```
+CP context test: 0 failure(s), ... cycles, ... mem writes, ... ctx0 active, ... ctx1 active
 PASS
 ```

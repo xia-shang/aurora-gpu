@@ -5,23 +5,35 @@ Verilator**. This document is normative for `CommandProcessor`, `DrawEngine`,
 the command ring and the descriptors. `AuroraTop` instantiates the CP and the
 RV32I firmware drives it through BAR0; see §9 for the MMIO map and wiring.
 
-This is the **bring-up single-ring CP**. Multiple hardware rings, per-process
-contexts and mid-command preemption are G7 in
-[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
-the firmware/MCU verification path is in
-[`11-gpu-mcu.md`](11-gpu-mcu.md) and
-[`14-verification-plan.md`](14-verification-plan.md).
+**G7 multi-ring slice.** The CP now holds four hardware ring contexts
+(`AuroraConfig.cpContexts = 4`). Each context owns its own ring
+base/size/head/tail, doorbell tail, fence sequence/ack, IRQ status/mask,
+fault latch and debug scratch. A scheduler picks a runnable context at every
+command boundary: strict 2-bit priority first, round-robin among equal
+priorities. Context 0 keeps the pre-G7 single-ring register meaning, so the
+bring-up driver/firmware ABI is unchanged. Contexts 1..3 are reached through
+the per-context CSR bank in §9.4 (host) or `CP_CTX_SEL` (MCU, §10 of
+[`11-gpu-mcu.md`](11-gpu-mcu.md)).
+
+Still G7 target, not in this slice: per-process GPU page tables/ASIDs, an
+IOMMU in front of the aperture, mid-command (instruction/warp/triangle)
+preemption, nested IRQ handling, per-context hang detection/watchdogs and
+full context save/restore of RF/shared/scores. The policy and remaining work
+are in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
 
 - `hw/src/main/scala/aurora/CommandProcessor.scala` — ring, command decode,
-  descriptors, fences, IRQ, timestamp, watchdog, memory master.
+  per-context ring/scheduler state, descriptors, fences, IRQ, timestamp,
+  watchdog, memory master.
 - `hw/src/main/scala/aurora/DrawEngine.scala` — DISPATCH and
   VS→raster→FS→ROP sequencing.
 - `hw/src/main/scala/aurora/CommandProcessorGen.scala` — elaboration to
   `CommandProcessor.sv`.
-- `tests/cp/cp_tb.cpp` — Verilator bench with a 64 KiB memory model, a fake
-  launch/CU backend, a fake rasterizer and a fake ROP.
+- `tests/cp/cp_tb.cpp` — legacy single-ring Verilator bench on context 0
+  (64 KiB memory model, fake launch/CU, rasterizer and ROP).
+- `tests/cp/cp_ctx_tb.cpp` — G7 multi-context Verilator bench: independent
+  heads/fences, priority/preemption, per-context fault isolation/reset.
 
 The CP assumes **physical device addresses**. There is no MMU/TLB in this
 block; a future IOMMU/page-table front end must translate before the memory
@@ -34,25 +46,36 @@ the following ports.
 
 ### 1.1 Host-visible configuration and status
 
+The `rings` port is a `Vec(cpContexts)` of `CpRingConfig`; every row below is
+instantiated once per context and has no cross-context side effect.
+
 | Port | Dir | Width | Meaning |
 |---|---|---|---|
-| `ringBase` | in | `addrBits` (40) | Byte address of the ring; must be 64-byte aligned |
-| `ringSize` | in | 32 | Ring size in bytes; power of two, at least 64 |
-| `ringTail` | in | 32 | Doorbell / producer byte offset; 16-byte aligned, free-running |
-| `ringHead` | out | 32 | Consumer byte offset written back by the CP; free-running |
-| `enable` | in | 1 | Gate for starting new commands; in-flight commands finish |
-| `fenceSeq` | in | 64 | Host fence sequence; sampled into `fenceAck` on DRAW and on `flags.fence-after` |
-| `fenceAck` | out | 64 | Monotonic completed-fence sequence |
-| `irq` | out | 1 | `(irqStatus & irqMask) != 0` |
-| `irqStatus` | out | 4 | Sticky IRQ status, see §7 |
-| `irqMask` | in | 4 | Per-bit IRQ mask |
-| `irqClear` | in | 1 | Clear `irqStatus` (one-cycle pulse or level) |
-| `busy` | out | 1 | The CP is executing a command (not idle or faulted) |
-| `fault` | out | 1 | Sticky fault; processing is halted |
-| `faultCode` | out | 8 | Fault code, see §7 |
-| `clearFault` | in | 1 | Clear `fault`/`faultCode` and return to idle at the same head |
+| `rings[i].enable` | in | 1 | Gate for starting new commands from context `i`; in-flight commands finish |
+| `rings[i].base` | in | `addrBits` (40) | Byte address of the ring; must be 64-byte aligned |
+| `rings[i].size` | in | 32 | Ring size in bytes; power of two, at least 64 |
+| `rings[i].tail` | in | 32 | Per-context doorbell / producer byte offset; 16-byte aligned |
+| `rings[i].fenceSeq` | in | 64 | Host fence sequence for context `i`; sampled on DRAW and `flags.fence-after` |
+| `rings[i].irqMask` | in | 4 | Per-bit IRQ mask for context `i` |
+| `rings[i].priority` | in | 2 | Strict scheduler priority, 3 highest; ties are round-robin |
+| `rings[i].preempt` | in | 1 | Boundary-first preempt: finish the current command, then do not schedule until cleared |
+| `rings[i].reset` | in | 1 | Clear context `i`'s head/fence/IRQ/fault/scratch (and abort its in-flight command) |
+| `rings[i].clearFault` | in | 1 | Clear context `i`'s fault and resume it at the saved head |
+| `rings[i].irqClear` | in | 1 | Clear context `i`'s sticky `irqStatus` (one-cycle pulse or level) |
+| `ringStatus[i].head` | out | 32 | Consumer byte offset written back for context `i`; free-running |
+| `ringStatus[i].fenceAck` | out | 64 | Monotonic completed-fence sequence for context `i` |
+| `ringStatus[i].irqStatus` | out | 4 | Sticky IRQ status for context `i`, see §7 |
+| `ringStatus[i].busy` | out | 1 | Context `i` is executing a command right now |
+| `ringStatus[i].fault` | out | 1 | Sticky fault for context `i`; only that context stops |
+| `ringStatus[i].faultCode` | out | 8 | Fault code for context `i`, see §7 |
+| `ringStatus[i].enable` | out | 1 | Echo of the configuration enable bit |
+| `ringStatus[i].pending` | out | 1 | `head != tail` (producer doorbell) |
+| `ringStatus[i].active` | out | 1 | The scheduler owns context `i` for the current command |
+| `irq[i]` | out | 1 | `(irqStatus[i] & irqMask[i]) != 0` |
+| `busy` | out | 1 | Any context is executing a command |
+| `activeCtx` | out | `log2(cpContexts)` | Context that owns the in-flight command (diagnostics) |
 | `clockCount` | in | 64 | Timestamp source for the `TIMESTAMP` command |
-| `scratch` | out | 8 × 32 | Debug registers writable by `WRITE_REG` |
+| `scratch[i]` | out | 8 × 32 | Per-context debug registers writable by `WRITE_REG` |
 
 There is intentionally **no AXI/MMIO bus** here. An integrator maps these
 ports onto its existing 32-bit host register file (or a simple
@@ -169,6 +192,8 @@ struct AuroraCmd {           /* 16 bytes, 16-byte aligned */
 
 Ring rules:
 
+- Every rule below applies **per context**; from the CP's point of view a
+  context is one independent producer/consumer ring.
 - `ringBase` is 64-byte aligned; `ringSize` is a power of two and at least 64.
 - `ringHead` and `ringTail` are free-running 32-bit **byte offsets**. Only the
   low `log2(ringSize)` bits index into the ring.
@@ -176,15 +201,17 @@ Ring rules:
   bytes after retirement.
 - A command header is read from the 64-byte line containing it; 16-byte
   alignment guarantees that a header never crosses a 64-byte line.
-- The host writes `RING_TAIL` to submit; the doorbell is the `head != tail`
-  condition. The CP writes `ringHead` back only after successful retirement.
+- The host writes context `i`'s tail register to submit; the doorbell is the
+  `head[i] != tail[i]` condition. Writing one context's tail never wakes
+  another context. The CP writes `head[i]` back only after successful
+  retirement of context `i`'s command.
 - The host must not overwrite ring entries between `head` and `tail`.
   `(tail - head) > ringSize` is treated as an overrun and faults (`0x42`).
 - Descriptors are **not** inline. `payload` is the device address of a
   descriptor; `size` is its byte length. Descriptor addresses are 32-byte
   aligned.
-- On a fault the head is not advanced; the same command is retried after
-  `clearFault`.
+- On a fault only that context's head is not advanced and only that context
+  stops; the same command is retried after `clearFault(ctx)`.
 
 ## 3. Commands
 
@@ -336,14 +363,16 @@ launch/raster/FS register sets.
 
 ### 6.3 FENCE and WAIT
 
-`FENCE seq` sets `fenceAck = max(fenceAck, seq)` and sets the fence IRQ. It
-retires immediately because all preceding commands are synchronous.
+`FENCE seq` sets `fenceAck[ctx] = max(fenceAck[ctx], seq)` and sets that
+context's fence IRQ. It retires immediately because all preceding commands in
+that context are synchronous.
 
-`WAIT seq` stalls until `fenceAck >= seq`. Because a single CP owns the only
-producer of `fenceAck`, a WAIT for a future sequence would otherwise deadlock;
-the watchdog therefore faults it with `0x44` after `timeoutCycles`. WAIT is
-useful for checking that an earlier fence has completed, or for a future
-multi-ring integration that supplies the acknowledgement from another queue.
+`WAIT seq` stalls until the *same context's* `fenceAck >= seq`. A context
+cannot wait on another context's fence; producer-side ordering between rings
+is the host/MCU scheduler's responsibility (program the dependent context's
+tail only after observing the other fence). Because one context owns the only
+producer of its `fenceAck`, a WAIT for a future sequence would deadlock; the
+watchdog faults it with `0x44` after `timeoutCycles`.
 
 ### 6.4 TIMESTAMP and WRITE_REG
 
@@ -358,7 +387,8 @@ not a general CSR write path; it cannot corrupt the CP configuration.
 
 ## 7. Fences, interrupts and faults
 
-`fenceAck` is monotonic; it never decreases.
+`fenceAck[i]` is monotonic per context; it never decreases. Contexts have
+independent fence sequences and IRQ status.
 
 `IRQ_STATUS` bits:
 
@@ -369,8 +399,8 @@ not a general CSR write path; it cannot corrupt the CP configuration.
 | 2 | fence | `FENCE`, `DRAW` completion, or `flags.bit0` |
 | 3 | reserved | 0 |
 
-`irq = (irqStatus & irqMask) != 0`. `irqClear` clears the sticky status bits;
-it does not clear `fault` or the head pointer.
+`irq[i] = (irqStatus[i] & irqMask[i]) != 0`. `irqClear(i)` clears that
+context's sticky status bits; it does not clear `fault` or the head pointer.
 
 Fault codes:
 
@@ -389,12 +419,17 @@ Fault codes:
 
 On a fault:
 
-- `fault`/`faultCode` latch, `IRQ_STATUS.fault` is set, `busy` drops;
-- the engine is aborted and the head pointer is **not** advanced;
-- no further commands are fetched until `clearFault`;
+- `fault[i]`/`faultCode[i]` latch for the active context,
+  `IRQ_STATUS[i].fault` is set and `ringStatus[i].busy` drops;
+- the engine is aborted and that context's head pointer is **not** advanced;
+- the faulted context is removed from the runnable set, but the CP returns to
+  idle and keeps serving the other contexts;
+- no further commands are fetched from the faulted context until
+  `clearFault(i)`; the other contexts are unaffected;
 - the CU/rasterizer may still be busy (the CP only aborts its own engine), so
   a clean recovery should reset or drain the launch/raster blocks before
-  clearing the CP fault.
+  clearing the CP fault. `reset(i)` clears the context's runtime state
+  (head, fence ack, IRQ status, fault, scratch) without touching the others.
 
 Every wait — memory response, launch acceptance, `WgDone`, raster completion
 and `WAIT` — is bounded by the `timeoutCycles` constructor parameter
@@ -461,10 +496,14 @@ live hand-over.
   pointer alignment. These are checked and fault rather than silently
   misbehaving.
 - **No COPY/FILL yet.** Opcodes 3 and 4 are reserved and fault with `0x40`.
-- **WAIT is single-producer.** See §6.3; a WAIT for a sequence this CP cannot
-  produce times out.
-- **Fault recovery.** `clearFault` only clears the CP. In-flight CU work is
-  not cancelled; reset/drain it first if a clean restart is required.
+- **WAIT is single-producer per context.** See §6.3; a WAIT for a sequence
+  this context cannot produce times out. Cross-ring dependencies are the
+  scheduler's job.
+- **Fault recovery.** `clearFault(i)` only clears context `i`'s CP state.
+  In-flight CU work for that context is not cancelled; reset/drain it first if
+  a clean restart is required. `reset(i)` clears the same CP runtime state
+  and aborts its in-flight CP command, but still does not cancel launches that
+  the CUs/rasterizer/ROP may be executing.
 - **No MMU.** All addresses are physical device addresses. Translation must
   happen in front of the memory master.
 - **No memory error response.** `AuroraMemPort` has no error channel; a
@@ -475,8 +514,16 @@ live hand-over.
 - **Host-path coexistence.** The legacy MMIO launch/raster/ROP registers still
   work while `CP_ENABLE` is clear, but they are not usable concurrently with
   the ring. Use one source at a time (the `CP_ENABLE` bit enforces the mux).
-- **`busy` semantics.** `busy` is high while a command is executing; it drops
-  when the CP enters the fault state.
+- **`busy` semantics.** `ringStatus[i].busy` is high while that context's
+  command is executing and drops between commands and in the fault state.
+  `busy` is the OR over contexts. Between two commands of the same context
+  the CP is idle for at least one cycle; a scheduler that waits for `busy`
+  rather than the head falling should step one more cycle before concluding
+  the ring drained.
+- **Boundary-first preemption.** `rings[i].preempt` is sampled by the
+  scheduler at a command boundary. The CP cannot abort a command in flight,
+  so a long DISPATCH/DRAW finishes before the context yields. Clearing
+  `preempt` resumes the context at its saved head.
 
 ### 9.3 BAR0 register map (RV32I SoC)
 
@@ -510,17 +557,75 @@ transiently acknowledge a fence the host has not yet finished preparing (the
 CP samples `fenceSeq` when a fence retires, so programming both halves before
 ringing `RING_TAIL` is sufficient).
 
+### 9.4 Per-context BAR0 register bank (`0x1350..0x13a8`)
+
+The legacy window above always addresses **context 0**. The G7 bank selects
+any hardware context with `CP_CTX_SEL`; `CP_CTX_SEL` resets to 0, so a
+single-ring driver that never touches the bank is unaffected. Out-of-range
+selector writes are ignored (the field is `log2(cpContexts)` bits).
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1350` | `CP_CTX_SEL` | R/W | selected context index (0..3) |
+| `0x1354` | `CP_CTX_ENABLE` | R/W | bit0 enable of the selected context |
+| `0x1358` | `CP_CTX_BASE_LO` | R/W | ring base `[31:0]`, 64-byte aligned |
+| `0x135c` | `CP_CTX_BASE_HI` | R/W | ring base `[39:32]` |
+| `0x1360` | `CP_CTX_SIZE` | R/W | ring bytes, power of two, >= 64 |
+| `0x1364` | `CP_CTX_TAIL` | R/W | per-context doorbell, 16-byte aligned |
+| `0x1368` | `CP_CTX_HEAD` | RO | consumer byte offset for the selection |
+| `0x136c` | `CP_CTX_FENCE_SEQ_LO` | R/W | host fence sequence, low 32 bits |
+| `0x1370` | `CP_CTX_FENCE_SEQ_HI` | R/W | host fence sequence, high 32 bits |
+| `0x1374` | `CP_CTX_FENCE_ACK_LO` | RO | completed fence, low 32 bits |
+| `0x1378` | `CP_CTX_FENCE_ACK_HI` | RO | completed fence, high 32 bits |
+| `0x137c` | `CP_CTX_IRQ_STATUS` | RO | bit0 done, bit1 fault, bit2 fence |
+| `0x1380` | `CP_CTX_IRQ_MASK` | R/W | per-bit interrupt mask |
+| `0x1384` | `CP_CTX_FAULT` | RO | 8-bit fault code (§7) |
+| `0x1388` | `CP_CTX_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable, bit3 pending |
+| `0x138c` | `CP_CTX_CLEAR_FAULT` | W1P | clear the selected context's fault and resume at its head |
+| `0x1390` | `CP_CTX_IRQ_CLEAR` | W1P | clear the selected context's sticky IRQ status |
+| `0x1394` | `CP_CTX_RESET` | W1P | reset the selected context's head/fence/IRQ/fault/scratch |
+| `0x1398` | `CP_CTX_PRIORITY` | R/W | 2-bit scheduler priority, 3 highest |
+| `0x139c` | `CP_CTX_PREEMPT` | R/W | bit0 boundary-first preempt request |
+| `0x13a0` | `CP_CTX_PENDING` | RO | bitmask of contexts with `head != tail` |
+| `0x13a4` | `CP_CTX_ACTIVE` | RO | context executing a command (stale when idle) |
+| `0x13a8` | `CP_CTX_COUNT` | RO | number of hardware contexts (4) |
+
+### 9.5 Context scheduler, isolation and preemption
+
+- A context is **runnable** when `enable=1`, `fault=0`, `preempt=0`,
+  `reset=0` and `head != tail`.
+- Every command is executed to completion for one context; the scheduler runs
+  only at the command boundary. It picks the highest `priority` among the
+  runnable contexts and, among equal priorities, the next context after the
+  last served one (round-robin). With the default priority 0 this is plain
+  round-robin; priority 3 can starve lower priorities.
+- Head, fence ack, IRQ status, fault latch/status and scratch are per-context
+  registers, so a context switch never loses ring state; a YIELD only needs
+  the scheduler to choose another runnable context.
+- A fault removes only the active context from the runnable set, leaves its
+  head at the faulting command and sets its IRQ fault bit. Others keep
+  draining. `clearFault(i)` resumes that context at the same head.
+- `reset(i)` clears context `i`'s head/fence/IRQ/fault/scratch and aborts its
+  in-flight CP command, but does not touch any other context and does not
+  reset the base/size/tail configuration. The host should disable the context
+  or set `tail = 0` first if the reset ring should not replay.
+- `preempt(i)` is boundary-first: the current command finishes, the context is
+  skipped while `preempt` is set, and clearing it resumes at the saved head.
+  This is a software-scheduling tool; it cannot abort a long DISPATCH/DRAW.
+
 ## 10. Build and verification
 
 ```sh
 # Repository root, toolchain under .tools/.
 scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
-tests/cp/run.sh
+JOBS=2 tests/cp/run.sh          # legacy single-ring (context 0) bench
+JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh
 tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring-multi
 tests/soc/run_soc.sh --ring --triangle32
 ```
 
@@ -532,6 +637,22 @@ tests/soc/run_soc.sh --ring --triangle32
 CP unit test: 0 failure(s), ... cycles, ... mem reqs, 8 launches, 1 raster starts, 1 ROP starts
 PASS
 ```
+
+`tests/cp/run_ctx.sh` does the same for `build/cp_ctx_obj_dir/cp_ctx_tb` and
+prints:
+
+```
+CP context test: 0 failure(s), ... cycles, ... mem writes, ... ctx0 active, ... ctx1 active
+PASS
+```
+
+The multi-context bench runs two rings with independent fences and
+timestamp destinations, checks per-context scratch isolation, verifies the
+priority scheduler, preempts one context exactly at a command boundary and
+resumes it with its head/fence/scratch intact, injects an unknown opcode in
+one context and checks the other drains and the faulted head does not move,
+clears the fault and resumes at the same head, and finally resets one context
+while checking the other is untouched.
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with
@@ -548,4 +669,9 @@ window, rings `CP_RING_TAIL`, and polls `CP_FENCE_ACK_LO`/`CP_IRQ_STATUS`.
 `--ring` submits a DISPATCH for the vecadd kernel plus TIMESTAMP and FENCE
 commands; `--ring --triangle32` submits a single DRAW that runs the whole
 VS→raster→FS→ROP pipeline. Both verify results in firmware and the testbench
-re-checks them through the debug port.
+re-checks them through the debug port. `--ring-multi` submits NOP/TIMESTAMP/
+FENCE commands on contexts 0 and 1 (both doorbells rung before either is
+enabled), verifies the two heads/fences independently, then faults context 1
+with an unknown opcode while context 0 finishes, repairs context 1, clears
+the fault and resumes at the same head, and finally resets context 1 to prove
+context 0 is unaffected.

@@ -872,14 +872,24 @@ compression.
 
 ### G7 — Front-end, contexts, preemption and firmware
 
-**Status:** partial (foundation only). The `GpuMcu` PicoRV32 firmware processor
-is RTL-verified end to end by `--mcu-test`: 26 named stages, 4,189 cycles, boot/
-heartbeat/mailbox, 256 MiB aperture, CP ownership, TIMESTAMP+FENCE ring,
-four-context table, command-boundary preemption, context restore and a second
-ring. Missing: per-process page tables/IOMMU on the aperture, multiple hardware
-rings, mid-command preemption, an interrupt handler, MCU I-cache/MPU/ECC,
-power/clock gating, watchdog and firmware update. **Verification:** V1/V2 +
-V3 L1. **Depends on:** G3, G4.
+**Status:** partial (hardware multi-ring slice). The `CommandProcessor` now
+has four hardware ring contexts: per-context base/size/head/tail, doorbell,
+fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
+priority/preempt controls. A command-boundary scheduler applies strict 2-bit
+priority and round-robin among equal priorities; a fault or `preempt` request
+stops only its own context, so another ring keeps draining. Context 0 keeps
+the pre-G7 single-ring register meaning. The RTL is verified by
+`tests/cp/cp_tb.cpp` (legacy context-0 ABI), `tests/cp/cp_ctx_tb.cpp`
+(independent heads/fences, priority + boundary preemption, fault/reset
+isolation) and `tests/soc/run_soc.sh --ring-multi` (two contexts submitted by
+RV32I firmware, fault isolation and clear-fault recovery). The `GpuMcu`
+firmware addresses any hardware context through `CP_CTX_SEL`; `--mcu-test`
+submits to two contexts with independent fences/heads.
+Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), ASID/VMID,
+mid-command or instruction/warp-level preemption, full CU state save/restore,
+per-context hang detection/watchdogs, nested IRQ handling, MCU I-cache/MPU/
+ECC and power/clock gating. **Verification:** V1/V2 + V3 L1 (V3 not started).
+**Depends on:** G3, G4.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
@@ -889,6 +899,21 @@ V3 L1. **Depends on:** G3, G4.
 | G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
+
+**Slice status (verified).** G7.1 is **partial**: four independent hardware
+rings retire at command boundaries, each with its own doorbell, head, fence,
+IRQ status/mask, fault and priority/preempt control. Missing from G7.1: more
+than four queues, per-queue type tags (graphics/compute/copy) and ring-wrap
+stress beyond the directed tests. G7.3 is **partial**: boundary-first
+preemption is implemented and tested in RTL; mid-command/preemption latency
+and hang detection are not. G7.6 is **partial**: per-context reset and fault
+containment are implemented for CP state; CU/raster/ROP state still needs a
+device drain/reset and exact per-context fault records (PC/lane/address).
+G7.2/G7.4/G7.5 remain at their prior foundation/bring-up levels. The
+remaining named work for this phase is: nested MCU IRQ handling, an IOMMU /
+per-process page-table aperture, per-context reset of in-flight CU state,
+context save/restore of RF/shared/scoreboards, and hang detection/watchdog
+around a wedged command.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

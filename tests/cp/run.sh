@@ -14,7 +14,7 @@ if [[ "${SKIP_RTL:-0}" != "1" || ! -f "$RTL" ]]; then
 fi
 
 mkdir -p "$ROOT/build"
-verilator --cc --exe --build -O1 -j 8 \
+verilator --cc --exe --build -O1 -j "${JOBS:-2}" \
   --top-module CommandProcessor \
   -Mdir "$ROOT/build/cp_obj_dir" \
   -o cp_tb \

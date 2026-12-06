@@ -19,6 +19,12 @@ typedef unsigned int u32;
 typedef unsigned long long u64;
 typedef volatile u32 vu32;
 
+#ifdef SOC_CP_RING_MULTI
+#ifndef SOC_CP_RING
+#define SOC_CP_RING
+#endif
+#endif
+
 #ifdef SOC_TRIANGLE
 #include "triangle_vs_kernel.h"
 #ifdef SOC_TRIANGLE_SMALL
@@ -103,6 +109,32 @@ typedef volatile u32 vu32;
 #define R_CP_CLEAR_FAULT 0x01b8u
 #define R_CP_ROP_PASSED 0x01bcu
 
+/* G7 per-context CP window. The legacy registers above always address context
+ * 0; this bank addresses the context selected by R_CP_CTX_SEL. */
+#define R_CP_CTX_SEL 0x1350u
+#define R_CP_CTX_ENABLE 0x1354u
+#define R_CP_CTX_BASE_LO 0x1358u
+#define R_CP_CTX_BASE_HI 0x135cu
+#define R_CP_CTX_SIZE 0x1360u
+#define R_CP_CTX_TAIL 0x1364u
+#define R_CP_CTX_HEAD 0x1368u
+#define R_CP_CTX_FENCE_SEQ_LO 0x136cu
+#define R_CP_CTX_FENCE_SEQ_HI 0x1370u
+#define R_CP_CTX_FENCE_ACK_LO 0x1374u
+#define R_CP_CTX_FENCE_ACK_HI 0x1378u
+#define R_CP_CTX_IRQ_STATUS 0x137cu
+#define R_CP_CTX_IRQ_MASK 0x1380u
+#define R_CP_CTX_FAULT 0x1384u
+#define R_CP_CTX_STATUS 0x1388u
+#define R_CP_CTX_CLEAR_FAULT 0x138cu
+#define R_CP_CTX_IRQ_CLEAR 0x1390u
+#define R_CP_CTX_RESET 0x1394u
+#define R_CP_CTX_PRIORITY 0x1398u
+#define R_CP_CTX_PREEMPT 0x139cu
+#define R_CP_CTX_PENDING 0x13a0u
+#define R_CP_CTX_ACTIVE 0x13a4u
+#define R_CP_CTX_COUNT 0x13a8u
+
 /* Sv39 MMU control/status window (docs/mmu-integration.md 3.5). */
 #define R_MMU_ENABLE 0x01e0u
 #define R_MMU_SATP_LO 0x01e4u
@@ -164,6 +196,7 @@ static void fail(u32 code, u32 detail) {
 #define CP_DESC 0x00030100u
 #define CP_FENCE 0x31u
 
+#ifndef SOC_CP_RING_MULTI
 /* Write one 16-byte ring header. `off` is the byte offset within the ring. */
 static void cp_ring_cmd(u32 off, u32 opcode, u32 flags, u32 size, u32 lo,
                         u32 hi) {
@@ -224,6 +257,217 @@ static void cp_wait_fence(u32 seq, u32 tail, u32 limit) {
     uart_hex(st);
     uart_puts("\n");
 }
+#endif /* SOC_CP_RING_MULTI */
+
+#ifdef SOC_CP_RING_MULTI
+/* Write one 16-byte header into an arbitrary ring base. */
+static void cp_cmd(u32 base, u32 off, u32 opcode, u32 flags, u32 size, u32 lo,
+                   u32 hi) {
+    vu32 *p = (vu32 *)(base + off);
+    p[0] = opcode;
+    p[1] = flags | (size << 16);
+    p[2] = lo;
+    p[3] = hi;
+}
+
+static void cp_ctx_select(u32 id) {
+    GPU_REG(R_CP_CTX_SEL) = id;
+}
+
+/* Program one hardware context without ringing its doorbell. */
+static void cp_ctx_config(u32 id, u32 base, u32 seq) {
+    cp_ctx_select(id);
+    GPU_REG(R_CP_CTX_ENABLE) = 0u;
+    GPU_REG(R_CP_CTX_BASE_LO) = base;
+    GPU_REG(R_CP_CTX_BASE_HI) = 0u;
+    GPU_REG(R_CP_CTX_SIZE) = CP_RING_SIZE;
+    GPU_REG(R_CP_CTX_FENCE_SEQ_LO) = seq;
+    GPU_REG(R_CP_CTX_FENCE_SEQ_HI) = 0u;
+    GPU_REG(R_CP_CTX_IRQ_MASK) = 7u;
+    GPU_REG(R_CP_CTX_IRQ_CLEAR) = 1u;
+    GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
+    GPU_REG(R_CP_CTX_PRIORITY) = 0u;
+    GPU_REG(R_CP_CTX_PREEMPT) = 0u;
+}
+
+static void cp_ctx_doorbell(u32 id, u32 tail) {
+    cp_ctx_select(id);
+    GPU_REG(R_CP_CTX_TAIL) = tail;
+}
+
+static void cp_ctx_enable(u32 id, u32 en) {
+    cp_ctx_select(id);
+    GPU_REG(R_CP_CTX_ENABLE) = en;
+}
+
+static void cp_ctx_wait_fence(u32 id, u32 seq, u32 tail, u32 limit) {
+    u32 i;
+    for (i = 0;; ++i) {
+        cp_ctx_select(id);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+            fail(0x50u, (id << 16) | GPU_REG(R_CP_CTX_FAULT));
+        }
+        if ((GPU_REG(R_CP_CTX_IRQ_STATUS) & 0x2u) != 0u) {
+            fail(0x51u, id);
+        }
+        if (GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= seq &&
+            GPU_REG(R_CP_CTX_HEAD) == tail) {
+            break;
+        }
+        if (i > limit) {
+            fail(0x52u, id);
+        }
+    }
+}
+
+#define CP0_RING 0x00030000u
+#define CP1_RING 0x00032000u
+#define CP0_TS 0x00030140u
+#define CP1_TS 0x00032140u
+#define CP0_FENCE 0x11u
+#define CP1_FENCE 0x22u
+
+/* G7 multi-ring SoC test: two hardware contexts with independent rings,
+ * doorbells, heads and fences, then a fault in context 1 while context 0
+ * keeps draining, followed by clear-fault recovery and an isolated reset. */
+static void run_ring_multi(void) {
+    u32 i;
+    u32 fence;
+    u32 count = GPU_REG(R_CP_CTX_COUNT);
+
+    if (count != 4u) {
+        fail(0x55u, count);
+    }
+    uart_puts("ring-multi: 4 contexts, configuring 0 and 1\n");
+
+    /* Context 0: NOP, TIMESTAMP, FENCE 0x11. */
+    cp_ctx_config(0u, CP0_RING, CP0_FENCE);
+    cp_cmd(CP0_RING, 0x00u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x10u, 7u, 0u, 0u, CP0_TS, 0u);
+    cp_cmd(CP0_RING, 0x20u, 5u, 0u, 0u, CP0_FENCE, 0u);
+    *(vu32 *)CP0_TS = 0u;
+    *((vu32 *)CP0_TS + 1) = 0u;
+
+    /* Context 1: NOP, TIMESTAMP, FENCE 0x22. */
+    cp_ctx_config(1u, CP1_RING, CP1_FENCE);
+    cp_cmd(CP1_RING, 0x00u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP1_RING, 0x10u, 7u, 0u, 0u, CP1_TS, 0u);
+    cp_cmd(CP1_RING, 0x20u, 5u, 0u, 0u, CP1_FENCE, 0u);
+    *(vu32 *)CP1_TS = 0u;
+    *((vu32 *)CP1_TS + 1) = 0u;
+
+    /* Ring both doorbells, then enable both contexts so the scheduler really
+     * interleaves two runnable rings at command boundaries. */
+    cp_ctx_doorbell(0u, 0x30u);
+    cp_ctx_doorbell(1u, 0x30u);
+    cp_ctx_enable(0u, 1u);
+    cp_ctx_enable(1u, 1u);
+    uart_puts("ring-multi: both doorbells rung\n");
+
+    cp_ctx_wait_fence(0u, CP0_FENCE, 0x30u, 4000000u);
+    cp_ctx_wait_fence(1u, CP1_FENCE, 0x30u, 4000000u);
+
+    cp_ctx_select(0u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+        fail(0x56u, GPU_REG(R_CP_CTX_HEAD));
+    }
+    cp_ctx_select(1u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+        fail(0x57u, GPU_REG(R_CP_CTX_HEAD));
+    }
+    if ((*(vu32 *)CP0_TS == 0u && *((vu32 *)CP0_TS + 1) == 0u) ||
+        (*(vu32 *)CP1_TS == 0u && *((vu32 *)CP1_TS + 1) == 0u)) {
+        fail(0x58u, 0u);
+    }
+    uart_puts("ring-multi: two rings drained independently\n");
+
+    /* Fault isolation: context 1 hits an unknown opcode at 0x30; context 0
+     * still retires its next NOP+FENCE pair. */
+    cp_cmd(CP1_RING, 0x30u, 0xEEu, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x40u, 5u, 0u, 0u, 0x33u, 0u);
+    cp_ctx_doorbell(0u, 0x50u);
+    cp_ctx_doorbell(1u, 0x40u);
+
+    for (i = 0; i < 4000000u; ++i) {
+        cp_ctx_select(0u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+            fail(0x59u, GPU_REG(R_CP_CTX_FAULT));
+        }
+        if (GPU_REG(R_CP_CTX_HEAD) == 0x50u &&
+            GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= 0x33u) {
+            break;
+        }
+    }
+    if (i >= 4000000u) {
+        fail(0x5au, 0u);
+    }
+    cp_ctx_select(0u);
+    uart_puts("ring-multi: ctx0 h=");
+    uart_hex(GPU_REG(R_CP_CTX_HEAD));
+    cp_ctx_select(1u);
+    uart_puts(" ctx1 h=");
+    uart_hex(GPU_REG(R_CP_CTX_HEAD));
+    uart_puts(" f=");
+    uart_hex(GPU_REG(R_CP_CTX_FAULT));
+    uart_puts(" s=");
+    uart_hex(GPU_REG(R_CP_CTX_STATUS));
+    uart_puts("\n");
+    /* Wait for context 1 to reach (and fault on) its bad command. */
+    for (i = 0; i < 500000u; ++i) {
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+            break;
+        }
+    }
+    if (i >= 500000u) {
+        fail(0x5bu, GPU_REG(R_CP_CTX_STATUS));
+    }
+    cp_ctx_select(1u);
+    if (GPU_REG(R_CP_CTX_FAULT) == 0u ||
+        GPU_REG(R_CP_CTX_FAULT) != 0x40u ||
+        GPU_REG(R_CP_CTX_HEAD) != 0x30u) {
+        fail(0x5cu, GPU_REG(R_CP_CTX_FAULT));
+    }
+    cp_ctx_select(0u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x50u ||
+        GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0x33u) {
+        fail(0x5du, GPU_REG(R_CP_CTX_HEAD));
+    }
+    uart_puts("ring-multi: context fault isolated, context 0 drained\n");
+
+    /* Repair context 1 at the faulting entry and resume from the same head. */
+    cp_cmd(CP1_RING, 0x30u, 0u, 0u, 0u, 0u, 0u);
+    cp_ctx_select(1u);
+    GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
+    for (i = 0; i < 4000000u; ++i) {
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_HEAD) == 0x40u) {
+            break;
+        }
+    }
+    if (i >= 4000000u) {
+        fail(0x5eu, GPU_REG(R_CP_CTX_HEAD));
+    }
+    uart_puts("ring-multi: context 1 recovered at the saved head\n");
+
+    /* reset(ctx1) clears only context 1 runtime state. */
+    cp_ctx_enable(1u, 0u);
+    cp_ctx_select(1u);
+    GPU_REG(R_CP_CTX_RESET) = 1u;
+    cp_ctx_select(1u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0u || GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0u) {
+        fail(0x5fu, GPU_REG(R_CP_CTX_HEAD));
+    }
+    cp_ctx_select(0u);
+    if (GPU_REG(R_CP_CTX_HEAD) != 0x50u || GPU_REG(R_CP_CTX_FAULT) != 0u) {
+        fail(0x60u, GPU_REG(R_CP_CTX_HEAD));
+    }
+    fence = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+    (void)fence;
+    uart_puts("CP RING MULTI OK\n");
+}
+#endif /* SOC_CP_RING_MULTI */
 #endif /* SOC_CP_RING */
 
 #if defined(SOC_TRIANGLE) && !defined(SOC_CP_RING)
@@ -476,6 +720,7 @@ static void run_vecadd_mmu(void) {
 #ifdef SOC_CP_RING
 #define CP_TS 0x00030140u
 
+#ifndef SOC_CP_RING_MULTI
 static void cp_dispatch_desc(u32 addr, u32 code, u32 cst, u32 grid,
                              u32 block) {
     vu32 *d = (vu32 *)addr;
@@ -496,7 +741,9 @@ static void cp_dispatch_desc(u32 addr, u32 code, u32 cst, u32 grid,
     d[14] = 32u; /* num_gprs */
     d[15] = 0u; /* flags */
 }
+#endif /* SOC_CP_RING_MULTI */
 
+#ifndef SOC_CP_RING_MULTI
 /* Same vecadd workload as the MMIO path, submitted through the command ring:
  * DISPATCH (fence+IRQ) -> TIMESTAMP -> FENCE. */
 static void run_vecadd_ring(void) {
@@ -543,11 +790,14 @@ static void run_vecadd_ring(void) {
     }
     uart_puts("VECADD OK (ring)\n");
 }
+#endif /* SOC_CP_RING_MULTI */
 #endif /* SOC_CP_RING */
 
 static void run_workload(void) {
 #ifdef SOC_MMU
     run_vecadd_mmu();
+#elif defined(SOC_CP_RING_MULTI)
+    run_ring_multi();
 #elif defined(SOC_CP_RING)
     run_vecadd_ring();
 #else

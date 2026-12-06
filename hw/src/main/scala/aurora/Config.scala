@@ -50,12 +50,21 @@ case class AuroraConfig(
       * issue ALU/FP/control instructions; the per-warp scoreboard marks only
       * the owning warp not-ready. `false` restores the original blocking
       * memory state machine (no other warp issues until the access retires). */
-    backgroundMemory: Boolean = true
+    backgroundMemory: Boolean = true,
+    /** G7: number of hardware command-ring contexts in the command
+      * processor. Each context owns its own base/size/head/tail, fence
+      * sequence/ack, IRQ status/mask, fault and debug scratch; the scheduler
+      * picks a runnable context at command boundaries. Must be a power of two
+      * (the host/MCU context selectors are bit fields). Context 0 keeps the
+      * pre-G7 single-ring register meaning. */
+    cpContexts: Int = 4
 ) {
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)
   require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
+  require(cpContexts > 0 && (cpContexts & (cpContexts - 1)) == 0,
+    "cpContexts must be a power of two")
   def lanesPerCycle: Int = sublanes
 }
 

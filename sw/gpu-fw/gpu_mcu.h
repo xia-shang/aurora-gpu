@@ -60,6 +60,14 @@
 #define MCU_REG_CP_ROP_PASSED   0x84u
 #define MCU_REG_CP_OWNER        0x88u
 #define MCU_REG_SCHED_STATE     0x8cu
+/* G7: the CP ring/fence/status/fault registers above address the context
+ * selected here. The reset default is context 0, preserving the single-ring
+ * firmware ABI. */
+#define MCU_REG_CP_CTX_SEL      0x90u
+#define MCU_REG_CP_CTX_PRIORITY 0x94u
+#define MCU_REG_CP_CTX_PREEMPT  0x98u
+#define MCU_REG_CP_CTX_RESET    0x9cu
+#define MCU_REG_CP_CTX_COUNT    0xa0u
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u

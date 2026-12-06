@@ -10,11 +10,14 @@ overlay models the same host window functionally (it does not execute RV32I);
 the RTL firmware is the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **G7 foundation**: four software-multiplexed contexts
-and command-boundary preemption on a single CP ring. Production front-end work
-(multiple hardware rings, per-process page tables + IOMMU on the aperture,
-mid-command preemption, interrupt-driven firmware, MCU I-cache/MPU/ECC,
-power/clock gating) is defined in
+**Scope.** This is the **G7 hardware multi-ring slice**: the CP now exposes
+four hardware ring contexts with independent heads/tails/fences/IRQs/faults,
+and the firmware selects a context through `CP_CTX_SEL` while keeping the
+four-entry software context table and command-boundary preemption. Production
+front-end work still missing: per-process page tables + IOMMU on the aperture,
+mid-command preemption, full CU state save/restore, nested IRQ handling,
+per-context hang detection, MCU I-cache/MPU/ECC and power/clock gating. It is
+defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 its full-system evidence is V1/V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
@@ -60,7 +63,7 @@ its ISC license; the Aurora wrapper/sub-system remains Apache-2.0.
  │      │                                                   │           │
  │  context table / scheduler / preemption hook             │           │
  │      │                                                   ▼           │
- │      └── CP shadow (enable/ring base/size/tail/fence/IRQ)     MemArbiter
+ │      └── CP shadow, 4 contexts (selected by CP_CTX_SEL)       MemArbiter
  └───────────────┬───────────────────────────────────────────────┬────┘
                  │ CP config / doorbell / fence                  │ GPU/system
                  ▼                                               ▼ memory
@@ -139,6 +142,17 @@ the same UMA path as every other GPU master.
 | `0x4084` | `CP_ROP_PASSED` | RO | last ROP pass count |
 | `0x4088` | `CP_OWNER` | RO | MCU currently owns CP config |
 | `0x408c` | `SCHED_STATE` | RW | firmware scratch |
+| `0x4090` | `CP_CTX_SEL` | RW | hardware CP context addressed by the `CP_*` shadow above |
+| `0x4094` | `CP_CTX_PRIORITY` | RW | 2-bit scheduler priority of `CP_CTX_SEL` |
+| `0x4098` | `CP_CTX_PREEMPT` | RW | bit0 boundary-first preempt of `CP_CTX_SEL` |
+| `0x409c` | `CP_CTX_RESET` | W1P | reset `CP_CTX_SEL`'s runtime state only |
+| `0x40a0` | `CP_CTX_COUNT` | RO | number of hardware CP contexts (4) |
+
+The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
+pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
+registers then address context 0 exactly as before. `CP_STATUS` bit0 is the
+global "any context busy" flag (used by the firmware's command-boundary
+preemption wait), while bits1..3 describe the selected context.
 
 ## 4. Firmware ABI (mailbox)
 
@@ -186,26 +200,35 @@ back-to-back mailbox commands in `--mcu-test`).
 | 5 | ring base `[39:32]` |
 | 6 | fence sequence `[63:32]` |
 
-`program_cp()` disables the CP, clears a stale fault, updates ring base/size,
-tail, fence sequence and IRQ mask, then re-enables it when the descriptor has a
-non-zero ring size. A context with no ring (size 0) leaves the CP disabled:
-the CP keeps its head pointer across disable/enable, so enabling an empty
-context against a stale head would trip the ring-config check. Context
-descriptors in firmware SRAM are the authoritative copy; the live CP shadow is
-saved back into the old context on every switch. The host must set
+`program_cp()` first selects the descriptor's hardware context with
+`CP_CTX_SEL`, disables that context, clears its stale fault, updates ring
+base/size/tail/fence sequence and IRQ mask, then re-enables it when the
+descriptor has a non-zero ring size. A context with no ring (size 0) is left
+disabled. Context descriptors in firmware SRAM are the authoritative copy;
+the selected context's shadow is saved back into the old context on every
+switch. Because the CP holds the head/fence/fault state per hardware context,
+a switch preserves the ring even if firmware's software copy is stale. The host must set
 `MCU_CTL.cp_owner` (bit3) before the MCU's CP shadow is used by `AuroraTop`;
 otherwise the host CP registers remain authoritative.
 
 ### 4.2 Scheduling / context state
 
 The firmware keeps four context descriptors in its private SRAM
-(`struct gpu_ctx`: base, size, tail, fence sequence, plus current id and switch
-count). `PREEMPT` waits for the CP to become idle (command-boundary
-preemption), saves the live CP shadow into the old context, programs the target
-context, increments `CONTEXT_SWITCHES`, and reports the new context id. The
-host can also request the same operation through `MCU_PREEMPT`; the firmware
-polls that bit in its scheduler loop and acknowledges through
-`PREEMPT_ACK`.
+(`struct gpu_ctx`: id, base, size, tail, fence sequence, plus current id and
+switch count). `CTX_CONFIG` sets `CP_CTX_SEL` and programs that hardware
+context; `DOORBELL`, `CP_HEAD`, `CP_STATUS` and `FENCE_WAIT` address the
+current context's shadow. `PREEMPT` waits for the CP to become globally idle
+(command-boundary preemption), saves the selected shadow into the old context,
+programs the target context, increments `CONTEXT_SWITCHES`, and reports the
+new context id. The host can also request the same operation through
+`MCU_PREEMPT`; the firmware polls that bit in its scheduler loop and
+acknowledges through `PREEMPT_ACK`.
+
+Two hardware contexts can be enabled and rung at the same time. The CP
+scheduler then interleaves their commands (priority then round-robin) and
+each context's head/fence advances independently; `CP_STATUS` bit0 stays high
+while either is executing, which is exactly the boundary the firmware waits
+for before a preemption.
 
 ### 4.3 Firmware-driven launch
 
@@ -275,14 +298,17 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 - Real open-source RV32I core executing firmware from private SRAM.
 - Host boot/RAM-download, reset, heartbeat, single-outstanding mailbox with
   explicit valid/error/status bits and a race-free ack-before-process order.
-- Four-entry GPU context table, context switching, preemption at command
-  boundaries, context/switch counters visible to the host. Both the mailbox
-  `PREEMPT`/`CTX_SWITCH` commands and the hardware `MCU_PREEMPT` hook are
-  exercised; a restored context runs a second doorbell/fence pair.
-- MCU exclusively owns/reprograms the CP ring (base/size/doorbell/fence/IRQ)
-  with an ownership handover bit; CP status/head/fence-ack/fault/ROP counters
-  feed back to the firmware. The host CP CSR view is checked against the
-  firmware's view in the same test.
+- Four-entry GPU context table and four hardware CP contexts, context
+  switching, preemption at command boundaries, context/switch counters
+  visible to the host. Both the mailbox `PREEMPT`/`CTX_SWITCH` commands and
+  the hardware `MCU_PREEMPT` hook are exercised; a restored context runs a
+  second doorbell/fence pair, and two contexts run concurrently with
+  independent heads/fences.
+- MCU owns/reprograms any CP context through `CP_CTX_SEL` (base/size/
+  doorbell/fence/IRQ/priority/reset) with an ownership handover bit; CP
+  status/head/fence-ack/fault/ROP counters feed back to the firmware per
+  selected context. The host CP CSR view is checked against the firmware's
+  view in the same test.
 - MCU memory master on the existing top arbiter with a 256 MiB aperture, and
   `MEM_READ`/descriptor fetch through it. Aperture requests are 64-byte line
   aligned with word selection in the response, matching the CP and CU memory
@@ -306,13 +332,14 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 - **No instruction cache / no MMU in the MCU.** Firmware executes from local
   SRAM; external instruction fetch works through the aperture but is slow and
   untested. No user/kernel isolation, no MPU/PMEM, no ECC on the SRAM.
-- **Preemption is at command boundaries.** The CP is single-outstanding and
-  has no mid-command abort; the firmware waits for `CP_STATUS.busy == 0`.
-  A production GPU needs CP command-abort/drain plus per-context page tables,
-  doorbells in hardware and isolation (IOMMU/SMMU) on the aperture.
-- **One context ring per switch.** Hardware currently has one CP ring; the
-  firmware time-multiplexes contexts by reprogramming it. Multiple hardware
-  rings/queues and doorbell registers are future work.
+- **Preemption is at command boundaries.** The CP executes one command at a
+  time and `preempt` takes effect only between commands; there is no
+  mid-command abort/drain. A production GPU needs CP command-abort/drain plus
+  per-context page tables and isolation (IOMMU/SMMU) on the aperture.
+- **Four hardware contexts, but no process isolation yet.** Each context has
+  its own ring/fence/IRQ/fault/reset state; there are no ASIDs/VMIDs, no
+  per-context page tables and no IOMMU on the MCU aperture. Contexts are a
+  scheduling/isolation foundation, not a security boundary.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full

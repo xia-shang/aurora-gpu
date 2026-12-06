@@ -1,0 +1,475 @@
+// Verilator unit testbench for the G7 multi-context command processor.
+//
+// Unlike tests/cp/cp_tb.cpp (which exercises the legacy single-ring ABI on
+// context 0), this bench drives all four hardware contexts and checks:
+//
+//   * two rings drain independently with per-context heads, fences and IRQs;
+//   * per-context WRITE_REG scratch and TIMESTAMP destinations do not alias;
+//   * priority scheduling and boundary-first preemption stop a context at a
+//     command boundary without losing its head/fence/scratch state;
+//   * a fault in one context latches only that context, leaves its head at the
+//     faulting command, and lets the other ring finish; clearFault resumes it
+//     at the same head;
+//   * reset(ctx) clears only that context's runtime state.
+//
+// Build/run with tests/cp/run_ctx.sh (which elaborates
+// hw/build/rtl-cp/CommandProcessor.sv first).
+
+#include "VCommandProcessor.h"
+#include "verilated.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <string>
+#include <vector>
+
+static constexpr uint64_t MEM_BYTES = 64ull * 1024;
+static constexpr uint32_t CFG_COUNT = 4;
+static constexpr int MEM_LATENCY = 2;
+
+struct RingCfg {
+  uint32_t base = 0;
+  uint32_t size = 0;
+  uint32_t tail = 0;
+  uint64_t fenceSeq = 0;
+  uint32_t irqMask = 0;
+  uint32_t priority = 0;
+  bool enable = false;
+  bool preempt = false;
+  bool reset = false;
+  bool clearFault = false;
+  bool irqClear = false;
+};
+
+static VCommandProcessor *dut;
+static uint64_t cycles = 0;
+static int failures = 0;
+static RingCfg cfg[CFG_COUNT];
+static std::vector<uint8_t> mem(MEM_BYTES, 0);
+
+// Memory model (one outstanding line request).
+static bool memBusy = false;
+static int memTimer = 0;
+static bool memRespValid = false;
+static uint32_t memRespWords[16] = {0};
+static int memWrites = 0;
+
+// Per-context activity counters for scheduler checks.
+static uint64_t activeCycles[CFG_COUNT] = {0};
+static int activeSwitches = 0;
+static int lastActive = -1;
+
+static void check(bool cond, const std::string &what) {
+  if (!cond) {
+    std::fprintf(stderr, "FAIL: %s\n", what.c_str());
+    failures++;
+  }
+}
+
+static uint32_t get32(uint64_t addr) {
+  uint32_t v = 0;
+  for (int i = 0; i < 4; i++)
+    v |= uint32_t(mem[(addr + i) % MEM_BYTES]) << (8 * i);
+  return v;
+}
+
+static uint64_t get64(uint64_t addr) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; i++)
+    v |= uint64_t(mem[(addr + i) % MEM_BYTES]) << (8 * i);
+  return v;
+}
+
+static void put32(uint64_t addr, uint32_t v) {
+  for (int i = 0; i < 4; i++)
+    mem[(addr + i) % MEM_BYTES] = uint8_t((v >> (8 * i)) & 0xff);
+}
+
+static void put64(uint64_t addr, uint64_t v) {
+  for (int i = 0; i < 8; i++)
+    mem[(addr + i) % MEM_BYTES] = uint8_t((v >> (8 * i)) & 0xff);
+}
+
+static void putCmd(uint32_t base, uint32_t off, uint32_t opcode, uint16_t flags,
+                   uint16_t size, uint64_t payload) {
+  const uint64_t a = base + off;
+  put32(a + 0, opcode);
+  put32(a + 4, uint32_t(flags) | (uint32_t(size) << 16));
+  put64(a + 8, payload);
+}
+
+static void driveInputs() {
+  dut->io_rings_0_enable = cfg[0].enable;
+  dut->io_rings_0_base = cfg[0].base;
+  dut->io_rings_0_size = cfg[0].size;
+  dut->io_rings_0_tail = cfg[0].tail;
+  dut->io_rings_0_fenceSeq = cfg[0].fenceSeq;
+  dut->io_rings_0_irqMask = cfg[0].irqMask;
+  dut->io_rings_0_priority = cfg[0].priority;
+  dut->io_rings_0_preempt = cfg[0].preempt;
+  dut->io_rings_0_reset = cfg[0].reset;
+  dut->io_rings_0_clearFault = cfg[0].clearFault;
+  dut->io_rings_0_irqClear = cfg[0].irqClear;
+
+  dut->io_rings_1_enable = cfg[1].enable;
+  dut->io_rings_1_base = cfg[1].base;
+  dut->io_rings_1_size = cfg[1].size;
+  dut->io_rings_1_tail = cfg[1].tail;
+  dut->io_rings_1_fenceSeq = cfg[1].fenceSeq;
+  dut->io_rings_1_irqMask = cfg[1].irqMask;
+  dut->io_rings_1_priority = cfg[1].priority;
+  dut->io_rings_1_preempt = cfg[1].preempt;
+  dut->io_rings_1_reset = cfg[1].reset;
+  dut->io_rings_1_clearFault = cfg[1].clearFault;
+  dut->io_rings_1_irqClear = cfg[1].irqClear;
+
+  dut->io_rings_2_enable = cfg[2].enable;
+  dut->io_rings_2_base = cfg[2].base;
+  dut->io_rings_2_size = cfg[2].size;
+  dut->io_rings_2_tail = cfg[2].tail;
+  dut->io_rings_2_fenceSeq = cfg[2].fenceSeq;
+  dut->io_rings_2_irqMask = cfg[2].irqMask;
+  dut->io_rings_2_priority = cfg[2].priority;
+  dut->io_rings_2_preempt = cfg[2].preempt;
+  dut->io_rings_2_reset = cfg[2].reset;
+  dut->io_rings_2_clearFault = cfg[2].clearFault;
+  dut->io_rings_2_irqClear = cfg[2].irqClear;
+
+  dut->io_rings_3_enable = cfg[3].enable;
+  dut->io_rings_3_base = cfg[3].base;
+  dut->io_rings_3_size = cfg[3].size;
+  dut->io_rings_3_tail = cfg[3].tail;
+  dut->io_rings_3_fenceSeq = cfg[3].fenceSeq;
+  dut->io_rings_3_irqMask = cfg[3].irqMask;
+  dut->io_rings_3_priority = cfg[3].priority;
+  dut->io_rings_3_preempt = cfg[3].preempt;
+  dut->io_rings_3_reset = cfg[3].reset;
+  dut->io_rings_3_clearFault = cfg[3].clearFault;
+  dut->io_rings_3_irqClear = cfg[3].irqClear;
+
+  dut->io_clockCount = cycles;
+
+  dut->io_mem_req_ready = memBusy ? 0 : 1;
+  dut->io_mem_resp_valid = memRespValid ? 1 : 0;
+  for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = memRespWords[i];
+  dut->io_mem_resp_bits_id = 0;
+
+  dut->io_launch_ready = 1;
+  dut->io_wgDone_valid = 0;
+  dut->io_wgDone_bits_wgId = 0;
+  dut->io_wgDone_bits_fault = 0;
+  dut->io_wgDone_bits_faultCode = 0;
+
+  dut->io_raster_busy = 0;
+  dut->io_raster_done = 0;
+  dut->io_raster_fragCount = 0;
+  dut->io_raster_fault = 0;
+
+  dut->io_rop_busy = 0;
+  dut->io_rop_done = 0;
+  dut->io_rop_fault = 0;
+  dut->io_rop_passed = 0;
+}
+
+static void onMemoryRequest() {
+  const uint64_t addr = dut->io_mem_req_bits_addr;
+  const bool write = dut->io_mem_req_bits_write;
+  const uint64_t strb = dut->io_mem_req_bits_strb;
+  if (write) {
+    memWrites++;
+    for (int i = 0; i < 64; i++) {
+      if (strb & (uint64_t(1) << i)) {
+        const uint32_t w = dut->io_mem_req_bits_data[i / 4];
+        mem[(addr + i) % MEM_BYTES] = uint8_t((w >> (8 * (i % 4))) & 0xff);
+      }
+    }
+    for (int i = 0; i < 16; i++) memRespWords[i] = 0;
+  } else {
+    for (int i = 0; i < 16; i++) memRespWords[i] = get32(addr + 4 * i);
+  }
+  memBusy = true;
+  memTimer = MEM_LATENCY;
+  memRespValid = false;
+}
+
+static void step() {
+  dut->clock = 0;
+  dut->eval();
+  driveInputs();
+  dut->eval();
+
+  const bool memFire = dut->io_mem_req_valid && dut->io_mem_req_ready;
+  const bool memRespFire = dut->io_mem_resp_valid && dut->io_mem_resp_ready;
+  if (memFire) onMemoryRequest();
+
+  const int active = dut->io_busy ? int(dut->io_activeCtx) : -1;
+  if (active >= 0) activeCycles[active]++;
+  if (active >= 0 && active != lastActive) {
+    activeSwitches++;
+    lastActive = active;
+  }
+
+  dut->clock = 1;
+  dut->eval();
+  cycles++;
+
+  if (memRespFire) {
+    memBusy = false;
+    memRespValid = false;
+    memTimer = 0;
+  } else if (memBusy && !memRespValid) {
+    if (memTimer > 0) memTimer--;
+    if (memTimer == 0) memRespValid = true;
+  }
+}
+
+static void resetDut() {
+  for (int i = 0; i < 4; i++) {
+    dut->clock = 0;
+    dut->eval();
+    dut->reset = 1;
+    driveInputs();
+    dut->eval();
+    dut->clock = 1;
+    dut->eval();
+    cycles++;
+  }
+  dut->reset = 0;
+  dut->eval();
+}
+
+static uint32_t head(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_head;
+  case 1: return dut->io_ringStatus_1_head;
+  case 2: return dut->io_ringStatus_2_head;
+  default: return dut->io_ringStatus_3_head;
+  }
+}
+static bool fault(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_fault;
+  case 1: return dut->io_ringStatus_1_fault;
+  case 2: return dut->io_ringStatus_2_fault;
+  default: return dut->io_ringStatus_3_fault;
+  }
+}
+static uint32_t faultCode(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_faultCode;
+  case 1: return dut->io_ringStatus_1_faultCode;
+  case 2: return dut->io_ringStatus_2_faultCode;
+  default: return dut->io_ringStatus_3_faultCode;
+  }
+}
+static uint64_t fenceAck(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_fenceAck;
+  case 1: return dut->io_ringStatus_1_fenceAck;
+  case 2: return dut->io_ringStatus_2_fenceAck;
+  default: return dut->io_ringStatus_3_fenceAck;
+  }
+}
+static uint32_t irqStatus(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_irqStatus;
+  case 1: return dut->io_ringStatus_1_irqStatus;
+  case 2: return dut->io_ringStatus_2_irqStatus;
+  default: return dut->io_ringStatus_3_irqStatus;
+  }
+}
+static bool irq(int c) {
+  switch (c) {
+  case 0: return dut->io_irq_0;
+  case 1: return dut->io_irq_1;
+  case 2: return dut->io_irq_2;
+  default: return dut->io_irq_3;
+  }
+}
+static uint32_t scratch(int c, int i) {
+  switch (c * 8 + i) {
+  case 0: return dut->io_scratch_0_0;
+  case 1: return dut->io_scratch_0_1;
+  case 2: return dut->io_scratch_0_2;
+  case 3: return dut->io_scratch_0_3;
+  case 8: return dut->io_scratch_1_0;
+  case 10: return dut->io_scratch_1_2;
+  case 11: return dut->io_scratch_1_3;
+  case 16: return dut->io_scratch_2_0;
+  case 19: return dut->io_scratch_2_3;
+  case 24: return dut->io_scratch_3_0;
+  case 27: return dut->io_scratch_3_3;
+  default: return 0;
+  }
+}
+
+static void pulseClearFault(int c) {
+  cfg[c].clearFault = true;
+  step();
+  cfg[c].clearFault = false;
+  step();
+}
+
+static void pulseReset(int c) {
+  cfg[c].reset = true;
+  step();
+  cfg[c].reset = false;
+  step();
+}
+
+static bool drained(int c) {
+  return head(c) == cfg[c].tail && !dut->io_busy;
+}
+
+int main(int argc, char **argv) {
+  Verilated::commandArgs(argc, argv);
+  dut = new VCommandProcessor;
+
+  // ---- ring images -------------------------------------------------------
+  const uint32_t B0 = 0x1000, B1 = 0x2000, B2 = 0x3000;
+  const uint64_t TS0 = 0x4000, TS1 = 0x4100;
+
+  // Context 0: NOP, FENCE 0x11, WRITE_REG scratch[3]=0xC0, TIMESTAMP.
+  putCmd(B0, 0x00, 0, 0, 0, 0);
+  putCmd(B0, 0x10, 5, 0, 0, 0x11);
+  putCmd(B0, 0x20, 8, 0, 0, (uint64_t(3) << 32) | 0xC0u);
+  putCmd(B0, 0x30, 7, 0, 0, TS0);
+
+  // Context 1: WRITE_REG scratch[3]=0xC1, FENCE 0xAA, TIMESTAMP, FENCE 0xBB.
+  putCmd(B1, 0x00, 8, 0, 0, (uint64_t(3) << 32) | 0xC1u);
+  putCmd(B1, 0x10, 5, 0, 0, 0xAA);
+  putCmd(B1, 0x20, 7, 0, 0, TS1);
+  putCmd(B1, 0x30, 5, 0, 0, 0xBB);
+
+  // Context 2 is configured but its doorbell stays down (never scheduled).
+  putCmd(B2, 0x00, 0, 0, 0, 0);
+
+  cfg[0].base = B0; cfg[0].size = 0x100; cfg[0].tail = 0x40;
+  cfg[0].fenceSeq = 0x77; cfg[0].irqMask = 0xF; cfg[0].enable = true;
+  cfg[1].base = B1; cfg[1].size = 0x100; cfg[1].tail = 0x40;
+  cfg[1].fenceSeq = 0x88; cfg[1].irqMask = 0xF; cfg[1].enable = true;
+  cfg[1].priority = 3; // context 1 wins priority ties
+  cfg[2].base = B2; cfg[2].size = 0x100; cfg[2].tail = 0x00;
+  cfg[2].irqMask = 0xF; cfg[2].enable = true;
+
+  resetDut();
+
+  // ---- phase 1: priority schedules ctx1, preempt at a command boundary ---
+  bool preempted = false;
+  for (uint64_t i = 0; i < 20000 && !preempted; i++) {
+    step();
+    if (!fault(0) && !fault(1) && head(1) == 0x10) {
+      cfg[1].preempt = true; // boundary-first: the current command finished
+      preempted = true;
+    }
+  }
+  check(preempted, "ctx1 reached its first command boundary");
+  // Let ctx0 drain while ctx1 is held out of the runnable set. The CP is idle
+  // for one cycle between commands, so wait on the head, not on `busy`.
+  for (uint64_t i = 0; i < 40000 && head(0) != cfg[0].tail; i++) step();
+
+  check(!fault(0), "ctx0 did not fault while ctx1 was preempted");
+  check(!fault(1), "ctx1 did not fault on preemption");
+  check(head(0) == 0x40, "ctx0 drained to its tail");
+  check(head(1) == 0x10, "ctx1 stopped exactly at the command boundary");
+  check(fenceAck(0) == 0x11, "ctx0 fence ack is its own sequence");
+  check(fenceAck(1) == 0x00, "ctx1 fence ack unaffected by ctx0");
+  check(scratch(0, 3) == 0xC0, "ctx0 WRITE_REG scratch[3]");
+  check(scratch(1, 3) == 0xC1, "ctx1 WRITE_REG scratch[3] (executed before the boundary)");
+  check(activeSwitches >= 2, "scheduler switched between contexts");
+
+  // ---- phase 2: resume ctx1; state was preserved across the switch -------
+  cfg[1].preempt = false;
+  for (uint64_t i = 0; i < 40000 && !(drained(0) && drained(1)); i++) step();
+  check(head(0) == 0x40, "ctx0 still at its tail after resuming ctx1");
+  check(head(1) == 0x40, "ctx1 drained after preemption cleared");
+  check(fenceAck(1) == 0xBB, "ctx1 resumed at its saved head and reached its last fence");
+  check(fenceAck(0) == 0x11, "ctx0 fence ack stayed independent");
+  check(scratch(1, 3) == 0xC1, "ctx1 scratch survived the context switch");
+  check(get64(TS0) != 0, "ctx0 TIMESTAMP wrote");
+  check(get64(TS1) != 0, "ctx1 TIMESTAMP wrote");
+  check(irqStatus(0) & 0x4, "ctx0 fence IRQ set");
+  check(irqStatus(1) & 0x4, "ctx1 fence IRQ set");
+  check(irq(0) && irq(1), "per-context IRQ outputs asserted");
+
+  // ---- phase 3: fault in ctx1 is contained; ctx0 keeps draining ----------
+  // ctx0: NOP + FENCE 0x12; ctx1: bad opcode -> fault, then NOP.
+  putCmd(B0, 0x40, 0, 0, 0, 0);
+  putCmd(B0, 0x50, 5, 0, 0, 0x12);
+  putCmd(B1, 0x40, 0xEE, 0, 0, 0); // unknown opcode, size 0
+  putCmd(B1, 0x50, 0, 0, 0, 0);
+  cfg[0].tail = 0x60;
+  cfg[1].tail = 0x60;
+  for (uint64_t i = 0; i < 40000 && !drained(0); i++) step();
+  // The faulted context is removed from the runnable set, so the CP goes idle.
+  for (uint64_t i = 0; i < 2000 && dut->io_busy; i++) step();
+
+  check(head(0) == 0x60, "ctx0 drained despite ctx1's fault");
+  check(fenceAck(0) == 0x12, "ctx0 fence advanced after ctx1 fault");
+  check(fault(1), "ctx1 fault latched");
+  check(faultCode(1) == 0x40, "ctx1 fault code is BadCommand");
+  check(head(1) == 0x40, "ctx1 head did not advance past the faulting command");
+  check(!fault(0), "ctx0 fault latch is isolated");
+  check(!fault(2) && !fault(3), "inactive contexts did not fault");
+  check(head(2) == 0 && head(3) == 0, "inactive contexts never ran");
+  check(scratch(0, 3) == 0xC0, "ctx1 fault did not corrupt ctx0 scratch");
+
+  // ---- phase 4: repair ctx1 and resume at the same head ------------------
+  putCmd(B1, 0x40, 0, 0, 0, 0);
+  putCmd(B1, 0x50, 5, 0, 0, 0xCC);
+  pulseClearFault(1);
+  for (uint64_t i = 0; i < 40000 && !drained(1); i++) step();
+  check(!fault(1), "ctx1 fault cleared");
+  check(head(1) == 0x60, "ctx1 resumed at the saved head and drained");
+  check(fenceAck(1) == 0xCC, "ctx1 resumed with a new fence sequence");
+  check(head(0) == 0x60 && fenceAck(0) == 0x12, "ctx0 state untouched by ctx1 recovery");
+
+  // ---- phase 5: reset(ctx0) clears only ctx0 -----------------------------
+  cfg[0].enable = false; // keep the reset ring from replaying
+  pulseReset(0);
+  check(head(0) == 0, "ctx0 reset cleared its head");
+  check(fenceAck(0) == 0, "ctx0 reset cleared its fence ack");
+  check(irqStatus(0) == 0, "ctx0 reset cleared its IRQ status");
+  check(scratch(0, 3) == 0, "ctx0 reset cleared its scratch");
+  check(head(1) == 0x60, "ctx0 reset did not touch ctx1 head");
+  check(fenceAck(1) == 0xCC, "ctx0 reset did not touch ctx1 fence");
+  check(scratch(1, 3) == 0xC1, "ctx0 reset did not touch ctx1 scratch");
+  check(!fault(1), "ctx0 reset did not touch ctx1 fault state");
+
+  // ---- phase 6: equal priority round-robin drains both rings -------------
+  // Rebuild both rings with a short command pair and equal priority.
+  cfg[0].enable = true;
+  cfg[0].tail = 0x20;
+  cfg[0].fenceSeq = 0x55;
+  // Context 1 is enabled with an old head at 0x60; reset it while disabled so
+  // the new short ring starts at offset 0.
+  cfg[1].enable = false;
+  pulseReset(1);
+  cfg[1].priority = 0;
+  cfg[1].tail = 0x20;
+  cfg[1].fenceSeq = 0x66;
+  putCmd(B0, 0x00, 0, 0, 0, 0);
+  putCmd(B0, 0x10, 5, 0, 0, 0x21);
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 5, 0, 0, 0x31);
+  cfg[1].enable = true;
+
+  const uint64_t beforeActive0 = activeCycles[0];
+  const uint64_t beforeActive1 = activeCycles[1];
+  for (uint64_t i = 0; i < 40000 && !(head(0) == 0x20 && head(1) == 0x20 && !dut->io_busy); i++)
+    step();
+  check(head(0) == 0x20 && head(1) == 0x20, "round-robin drained both rings");
+  check(fenceAck(0) == 0x21 && fenceAck(1) == 0x31, "round-robin fences are per context");
+  check(activeCycles[0] > beforeActive0, "ctx0 received scheduler cycles");
+  check(activeCycles[1] > beforeActive1, "ctx1 received scheduler cycles");
+
+  std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
+              "%llu ctx0 active, %llu ctx1 active\n",
+              failures, (unsigned long long)cycles, memWrites,
+              (unsigned long long)activeCycles[0],
+              (unsigned long long)activeCycles[1]);
+  if (failures == 0) std::printf("PASS\n");
+
+  delete dut;
+  return failures == 0 ? 0 : 1;
+}

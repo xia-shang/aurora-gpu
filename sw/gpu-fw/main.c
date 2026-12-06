@@ -28,6 +28,7 @@ typedef unsigned int u32;
 #define CP_STATUS_ENABLE 0x4u
 
 struct gpu_ctx {
+    u32 id;
     u32 base_lo;
     u32 base_hi;
     u32 size;
@@ -61,6 +62,13 @@ static void put_heartbeat(void)
     MCU_MMIO(MCU_REG_HEARTBEAT) = heartbeat;
 }
 
+/* Select the hardware CP context that the legacy CP_RING_* shadow registers
+ * address. Context 0 is the reset default. */
+static void select_ctx(u32 id)
+{
+    MCU_MMIO(MCU_REG_CP_CTX_SEL) = id & (NUM_CONTEXTS - 1u);
+}
+
 static void respond(u32 value, u32 status)
 {
     MCU_MMIO(MCU_REG_MBOX_OUT) = value;
@@ -72,6 +80,7 @@ static void respond(u32 value, u32 status)
 
 static void save_cp_to_ctx(struct gpu_ctx *c)
 {
+    select_ctx(c->id);
     c->base_lo = MCU_MMIO(MCU_REG_CP_RING_BASE);
     c->base_hi = MCU_MMIO(MCU_REG_CP_RING_BASE_HI);
     c->size = MCU_MMIO(MCU_REG_CP_RING_SIZE);
@@ -87,6 +96,7 @@ static void save_cp_to_ctx(struct gpu_ctx *c)
  * empty context should not consume ring commands. */
 static void program_cp(const struct gpu_ctx *c)
 {
+    select_ctx(c->id);
     MCU_MMIO(MCU_REG_CP_ENABLE) = 0;
     MCU_MMIO(MCU_REG_CP_CLEAR_FAULT) = 1;
     MCU_MMIO(MCU_REG_CP_RING_BASE) = c->base_lo;
@@ -103,6 +113,7 @@ static void program_cp(const struct gpu_ctx *c)
 
 static int cp_idle(void)
 {
+    select_ctx(current_ctx);
     return (MCU_MMIO(MCU_REG_CP_STATUS) & CP_STATUS_BUSY) == 0;
 }
 
@@ -117,6 +128,7 @@ static int wait_cp_idle(u32 iterations)
 
 static int fence_done(u32 seq_lo, u32 seq_hi)
 {
+    select_ctx(current_ctx);
     u32 lo = MCU_MMIO(MCU_REG_CP_FENCE_ACK_LO);
     u32 hi = MCU_MMIO(MCU_REG_CP_FENCE_ACK_HI);
     if (hi != seq_hi)
@@ -140,6 +152,7 @@ static int fence_done(u32 seq_lo, u32 seq_hi)
 
 static int submit_dispatch(u32 code, u32 cbase, u32 grid, u32 block, u32 seq)
 {
+    select_ctx(current_ctx);
     u32 base = MCU_MMIO(MCU_REG_CP_RING_BASE);
     u32 base_hi = MCU_MMIO(MCU_REG_CP_RING_BASE_HI);
     u32 size = MCU_MMIO(MCU_REG_CP_RING_SIZE);
@@ -180,6 +193,7 @@ static int submit_dispatch(u32 code, u32 cbase, u32 grid, u32 block, u32 seq)
     lc.tail = head + 16u;
     lc.fence_lo = seq;
     lc.fence_hi = 0u;
+    lc.id = current_ctx;
     program_cp(&lc);
 
     for (u32 i = 0; i < 5000000u; i++) {
@@ -239,6 +253,7 @@ static void handle_command(u32 ctl)
         u32 id = MCU_APERTURE(desc + 4u * MCU_CTX_DESC_CONTEXT_ID) &
                  (NUM_CONTEXTS - 1u);
         struct gpu_ctx *c = &ctx[id];
+        c->id = id;
         c->base_lo = MCU_APERTURE(desc + 4u * MCU_CTX_DESC_RING_BASE_LO);
         c->size = MCU_APERTURE(desc + 4u * MCU_CTX_DESC_RING_SIZE);
         c->tail = MCU_APERTURE(desc + 4u * MCU_CTX_DESC_TAIL);
@@ -255,6 +270,7 @@ static void handle_command(u32 ctl)
     case MCU_CMD_DOORBELL: {
         u32 tail = arg & 0xfffffff0u;
         ctx[current_ctx].tail = tail;
+        select_ctx(current_ctx);
         MCU_MMIO(MCU_REG_CP_RING_TAIL) = tail;
         respond(tail, 0);
         break;
@@ -276,6 +292,7 @@ static void handle_command(u32 ctl)
     }
 
     case MCU_CMD_CP_STATUS: {
+        select_ctx(current_ctx);
         u32 st = MCU_MMIO(MCU_REG_CP_STATUS);
         u32 fault = MCU_MMIO(MCU_REG_CP_FAULT);
         u32 head = MCU_MMIO(MCU_REG_CP_RING_HEAD);
@@ -284,6 +301,7 @@ static void handle_command(u32 ctl)
     }
 
     case MCU_CMD_CP_HEAD:
+        select_ctx(current_ctx);
         respond(MCU_MMIO(MCU_REG_CP_RING_HEAD), 0);
         break;
 
@@ -349,6 +367,8 @@ void irq_handler(void)
 
 int main(void)
 {
+    for (u32 i = 0; i < NUM_CONTEXTS; i++)
+        ctx[i].id = i;
     current_ctx = 0;
     ctx_switches = 0;
     heartbeat = 0x1000u;

@@ -212,6 +212,35 @@ object HostRegs {
   val L2_LINES = 0x1344          // RO line count
   val L2_LINE_BYTES = 0x1348     // RO bytes per line
 
+  // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
+  // window at 0x0180 always addresses context 0; this bank selects any
+  // hardware context with CP_CTX_SEL. The context index is a small bit field,
+  // so an out-of-range write is ignored and reads return a zero/neutral
+  // value. See docs/cp-abi.md §9.4.
+  val CP_CTX_SEL = 0x1350        // RW: selected context index (0..cpContexts-1)
+  val CP_CTX_ENABLE = 0x1354     // RW: bit0 enable of the selected context
+  val CP_CTX_BASE_LO = 0x1358    // RW: ring base [31:0]
+  val CP_CTX_BASE_HI = 0x135c    // RW: ring base [39:32]
+  val CP_CTX_SIZE = 0x1360       // RW: ring size in bytes
+  val CP_CTX_TAIL = 0x1364       // RW: doorbell / producer byte offset
+  val CP_CTX_HEAD = 0x1368       // RO: consumer byte offset
+  val CP_CTX_FENCE_SEQ_LO = 0x136c // RW: host fence sequence, low 32 bits
+  val CP_CTX_FENCE_SEQ_HI = 0x1370 // RW: host fence sequence, high 32 bits
+  val CP_CTX_FENCE_ACK_LO = 0x1374 // RO: completed fence, low 32 bits
+  val CP_CTX_FENCE_ACK_HI = 0x1378 // RO: completed fence, high 32 bits
+  val CP_CTX_IRQ_STATUS = 0x137c // RO: bit0 done, bit1 fault, bit2 fence
+  val CP_CTX_IRQ_MASK = 0x1380   // RW: per-bit interrupt mask
+  val CP_CTX_FAULT = 0x1384      // RO: 8-bit fault code
+  val CP_CTX_STATUS = 0x1388     // RO: bit0 busy, bit1 fault, bit2 enable, bit3 pending
+  val CP_CTX_CLEAR_FAULT = 0x138c // W1P: clear the selected context's fault
+  val CP_CTX_IRQ_CLEAR = 0x1390  // W1P: clear the selected context's sticky IRQ
+  val CP_CTX_RESET = 0x1394      // W1P: reset the selected context's runtime state
+  val CP_CTX_PRIORITY = 0x1398   // RW: 2-bit scheduler priority (3 highest)
+  val CP_CTX_PREEMPT = 0x139c    // RW: bit0 boundary-first preempt request
+  val CP_CTX_PENDING = 0x13a0    // RO: bitmask of contexts with head != tail
+  val CP_CTX_ACTIVE = 0x13a4     // RO: context executing a command (or 0 idle)
+  val CP_CTX_COUNT = 0x13a8      // RO: number of hardware contexts
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

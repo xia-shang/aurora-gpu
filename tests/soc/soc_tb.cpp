@@ -133,6 +133,7 @@ int main(int argc, char **argv) {
   bool triangle = false;
   bool triangle32 = false;
   bool ring = false;
+  bool ring_multi = false;
   bool mmu = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -149,6 +150,9 @@ int main(int argc, char **argv) {
       triangle32 = true;
     } else if (a == "--ring") {
       ring = true;
+    } else if (a == "--ring-multi") {
+      ring = true;
+      ring_multi = true;
     } else if (a == "--mmu") {
       mmu = true;
     }
@@ -163,6 +167,8 @@ int main(int argc, char **argv) {
           ? (ring ? "build/soc/soc_ring_triangle32.bin"
                   : "build/soc/soc_triangle32.bin")
           : "build/soc/soc_triangle.bin";
+    } else if (ring_multi) {
+      firmware = "build/soc/soc_ring_multi.bin";
     } else if (ring) {
       firmware = "build/soc/soc_ring.bin";
     } else if (mmu) {
