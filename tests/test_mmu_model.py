@@ -17,10 +17,18 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/MMU.scala`` and
   D RSW PPN``. A leaf at level 2 is 1 GiB, at level 1 2 MiB, at level 0
   4 KiB. Superpage leaves need their low PPN bits zero (PTE[18:10] for 2 MiB,
   PTE[27:10] for 1 GiB). A non-leaf at level 0 is reserved.
-* ``W=1,R=0`` is reserved; ``U``/``G`` are parsed but do not affect
-  translation in v1 (the hardware request has no privilege/ASID input).
-* ``A`` is required for every access and ``D`` for writes. Hardware does not
-  update them; software must.
+* ``W=1,R=0`` is reserved.
+* ``satp[59:44]`` is the 9-bit ASID. Translation itself does not depend on it
+  (the root PPN selects the address space); the RTL uses it to tag the TLB and
+  page-walk cache and to implement flush-by-ASID. A leaf with ``G=1`` (or a
+  leaf below a non-leaf with ``G=1``) is global and matches every ASID.
+* ``U`` is enforced against the requester's privilege: U-mode (``user=True``)
+  may only use U pages; S-mode may only execute S pages and may load/store U
+  pages only when ``sum=True``. ``mxr=True`` lets a load read an X-only page.
+* ``A`` is required for every access and ``D`` for writes. The implemented
+  hardware policy is **fault and software-manage**: the walker never writes a
+  PTE, it faults with code 7; software sets A/D, shoots the ASID down and
+  retries. The RTL and this model agree on that policy.
 * Translation is active when ``enable`` is set and ``satp`` MODE (bits
   63:60) is 8. MODE 0 and ``enable=0`` bypass with ``PA = VA[39:0]``. Other
   modes fault; MODE 8 with ``satp[43:28] != 0`` (root PPN outside the
@@ -29,7 +37,7 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/MMU.scala`` and
 Fault codes (``MmuResp.faultCode``; integration maps any non-zero code to the
 ISA-level page fault 3)::
 
-    0 none            4 reserved encoding
+    0 none            4 reserved encoding       8 privilege (U/S mismatch)
     1 non-canonical   5 misaligned superpage
     2 invalid PTE     6 bad/unsupported satp
     3 permission      7 A/D bit not set
@@ -53,6 +61,8 @@ PAGE_SHIFT = 12
 PAGE_SIZE = 1 << PAGE_SHIFT
 VPN_BITS = 27
 PPN_BITS = 28
+ASID_BITS = 9
+ASID_MASK = (1 << ASID_BITS) - 1
 PPN_MASK = (1 << PPN_BITS) - 1
 PA_MASK = (1 << PA_BITS) - 1
 VA_MASK = (1 << VA_BITS) - 1
@@ -72,6 +82,7 @@ FAULT_RESERVED = 4
 FAULT_MISALIGNED = 5
 FAULT_BAD_SATP = 6
 FAULT_AD = 7
+FAULT_PRIVILEGE = 8
 
 FAULT_NAMES = {
     FAULT_NONE: "none",
@@ -82,6 +93,7 @@ FAULT_NAMES = {
     FAULT_MISALIGNED: "misaligned superpage",
     FAULT_BAD_SATP: "bad satp",
     FAULT_AD: "A/D bit not set",
+    FAULT_PRIVILEGE: "privilege",
 }
 
 
@@ -125,8 +137,8 @@ def pte_fields(pte: int) -> dict:
 def make_satp(root_pa: int, mode: int = 8, asid: int = 0) -> int:
     assert root_pa % PAGE_SIZE == 0, "root must be 4 KiB aligned"
     assert 0 <= root_pa <= PA_MASK
-    assert 0 <= asid < 512, "Sv39 ASID is 9 bits"
-    return (((mode & 0xF) << 60) | ((asid & 0x1FF) << 44) |
+    assert 0 <= asid <= ASID_MASK, "ASID is 9 bits"
+    return (((mode & 0xF) << 60) | ((asid & ASID_MASK) << 44) |
             ((root_pa >> PAGE_SHIFT) & ((1 << 44) - 1)))
 
 
@@ -164,10 +176,15 @@ def write_pte(mem, addr: int, pte: int) -> None:
 # ---------------------------------------------------------------------------
 
 def translate(mem, satp: int, enable: bool, vaddr: int,
-              write: bool = False, exec_: bool = False):
+              write: bool = False, exec_: bool = False, user: bool = False,
+              sum: bool = False, mxr: bool = False):
     """Translate one access.
 
     Returns ``(paddr, fault, fault_code)``. ``paddr`` is zero on a fault.
+
+    ``user`` selects U-mode (True) or S-mode (False); ``sum``/``mxr`` are the
+    ``sstatus.SUM``/``sstatus.MXR`` bits. A/D are **not** updated: the policy
+    is fault-and-software-manage, matching the RTL.
     """
     vaddr &= (1 << 64) - 1
     if not enable:
@@ -200,11 +217,19 @@ def translate(mem, satp: int, enable: bool, vaddr: int,
                 return 0, 1, FAULT_MISALIGNED
             if level == 2 and ((pte >> 10) & 0x3FFFF):
                 return 0, 1, FAULT_MISALIGNED
+            # Privilege: U-mode may only use U pages; S-mode may only execute
+            # S pages and may only load/store U pages with SUM set.
+            if user:
+                if not f["u"]:
+                    return 0, 1, FAULT_PRIVILEGE
+            elif f["u"] and (exec_ or not sum):
+                return 0, 1, FAULT_PRIVILEGE
+            load_ok = f["r"] or (mxr and f["x"])
             if exec_ and not f["x"]:
                 return 0, 1, FAULT_PERMISSION
             if write and not f["w"]:
                 return 0, 1, FAULT_PERMISSION
-            if not write and not exec_ and not f["r"]:
+            if not write and not exec_ and not load_ok:
                 return 0, 1, FAULT_PERMISSION
             if not f["a"]:
                 return 0, 1, FAULT_AD
@@ -310,8 +335,9 @@ class MmuModelTestBase(unittest.TestCase):
         self.satp = make_satp(self.root)
 
     def check(self, vaddr, paddr=None, fault=0, code=FAULT_NONE,
-              write=False, exec_=False):
-        got = translate(self.mem, self.satp, True, vaddr, write=write, exec_=exec_)
+              write=False, exec_=False, user=False, sum=False, mxr=False):
+        got = translate(self.mem, self.satp, True, vaddr, write=write,
+                        exec_=exec_, user=user, sum=sum, mxr=mxr)
         if fault:
             self.assertEqual(got[1], 1, f"expected fault {code}, got {got}")
             self.assertEqual(got[2], code, f"expected code {code}, got {got}")
@@ -337,6 +363,11 @@ class PteEncodingTests(unittest.TestCase):
     def test_satp_layout(self):
         satp = make_satp(0x12345000)
         self.assertEqual((satp >> 60) & 0xF, 8)
+        self.assertEqual(satp & ((1 << 44) - 1), 0x12345)
+        self.assertEqual((satp >> 44) & ASID_MASK, 0)
+        satp = make_satp(0x12345000, asid=0x1AB)
+        self.assertEqual((satp >> 60) & 0xF, 8)
+        self.assertEqual((satp >> 44) & ASID_MASK, 0x1AB)
         self.assertEqual(satp & ((1 << 44) - 1), 0x12345)
 
     def test_canonical_sign_extension(self):
@@ -468,6 +499,85 @@ class TranslationTests(MmuModelTestBase):
         self.check(0x4012_3456, paddr=0x0032_3456)
         self.check(0x4040_0000, paddr=0x0040_0000)
         self.check(0x4040_0ABC, paddr=0x0040_0ABC)
+
+
+class PrivilegeTests(MmuModelTestBase):
+    """U/S privilege enforcement (MMU v2) plus the software-managed A/D policy."""
+
+    def test_user_mode_supervisor_page(self):
+        self.builder.map(0x5000, 0xB000, 4096, u=False)
+        self.check(0x5000, user=True, fault=1, code=FAULT_PRIVILEGE)
+        self.check(0x5000, write=True, user=True, fault=1, code=FAULT_PRIVILEGE)
+        self.check(0x5000, exec_=True, user=True, fault=1, code=FAULT_PRIVILEGE)
+        # Same page is fine in supervisor mode.
+        self.check(0x5000, paddr=0xB000)
+        self.check(0x5000, write=True, paddr=0xB000)
+
+    def test_supervisor_user_page_without_sum(self):
+        self.builder.map(0x6000, 0xC000, 4096, u=True)
+        self.check(0x6000, fault=1, code=FAULT_PRIVILEGE)
+        self.check(0x6000, write=True, fault=1, code=FAULT_PRIVILEGE)
+        self.check(0x6000, exec_=True, fault=1, code=FAULT_PRIVILEGE)
+        # SUM permits S-mode loads/stores but never execution of a U page.
+        self.check(0x6000, paddr=0xC000, sum=True)
+        self.check(0x6000, write=True, paddr=0xC000, sum=True)
+        self.check(0x6000, exec_=True, sum=True, fault=1, code=FAULT_PRIVILEGE)
+
+    def test_user_mode_permission_bits(self):
+        self.builder.map(0x7000, 0xD000, 4096, r=True, w=False, x=False, u=True)
+        self.check(0x7000, paddr=0xD000, user=True)
+        self.check(0x7000, write=True, user=True, fault=1, code=FAULT_PERMISSION)
+        self.check(0x7000, exec_=True, user=True, fault=1, code=FAULT_PERMISSION)
+
+        self.builder.map(0x8000, 0xE000, 4096, r=False, w=False, x=True, u=True)
+        self.check(0x8000, exec_=True, user=True, paddr=0xE000)
+        self.check(0x8000, user=True, fault=1, code=FAULT_PERMISSION)
+        # MXR lets a load read an execute-only page.
+        self.check(0x8000, user=True, mxr=True, paddr=0xE000)
+
+    def test_mxr_supervisor(self):
+        self.builder.map(0xA000, 0x12000, 4096, r=False, w=False, x=True, u=True)
+        self.check(0xA000, sum=True, fault=1, code=FAULT_PERMISSION)
+        self.check(0xA000, sum=True, mxr=True, paddr=0x12000)
+        self.check(0xA000, sum=True, mxr=True, write=True,
+                   fault=1, code=FAULT_PERMISSION)
+
+    def test_privilege_takes_precedence(self):
+        # A U-page privilege mismatch is reported even when the access type
+        # also mismatches R/W/X (S-mode load of an X-only U page, SUM=0).
+        self.builder.map(0xB000, 0x13000, 4096, r=False, w=False, x=True, u=True)
+        self.check(0xB000, fault=1, code=FAULT_PRIVILEGE)
+
+    def test_ad_is_software_managed(self):
+        # The implemented policy: the walker faults on A=0 (read) or D=0
+        # (write) and never touches the PTE; software sets the bit and retries.
+        addr = self.builder.map(0xC000, 0x14000, 4096, a=False, u=True)
+        self.check(0xC000, user=True, fault=1, code=FAULT_AD)
+        self.assertEqual(read_pte(self.mem, addr) & 0x40, 0)  # hardware wrote nothing
+        write_pte(self.mem, addr, read_pte(self.mem, addr) | 0x40)
+        self.check(0xC000, user=True, paddr=0x14000)
+
+        addr = self.builder.map(0xD000, 0x15000, 4096, d=False, u=True)
+        self.check(0xD000, user=True, paddr=0x15000)  # A=1, D=0 read is fine
+        self.check(0xD000, write=True, user=True, fault=1, code=FAULT_AD)
+        write_pte(self.mem, addr, read_pte(self.mem, addr) | 0x80)
+        self.check(0xD000, write=True, user=True, paddr=0x15000)
+
+
+class AsidTests(MmuModelTestBase):
+    def test_asid_does_not_change_translation(self):
+        # The root PPN selects the tables; the ASID only tags the RTL caches.
+        self.builder.map(0x4000, 0x9000, 4096, u=True)
+        for asid in (0, 1, 0x1AB, ASID_MASK):
+            satp = make_satp(self.root, asid=asid)
+            got = translate(self.mem, satp, True, 0x4000, user=True)
+            self.assertEqual(got, (0x9000, 0, FAULT_NONE))
+
+    def test_global_bit_encoding(self):
+        pte = make_pte(0x123, g=True)
+        self.assertEqual(pte_fields(pte)["g"], 1)
+        pte = make_pte(0x123, g=False)
+        self.assertEqual(pte_fields(pte)["g"], 0)
 
 
 if __name__ == "__main__":
