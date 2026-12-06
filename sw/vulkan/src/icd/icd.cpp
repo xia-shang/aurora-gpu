@@ -1415,9 +1415,10 @@ struct ScratchAllocation {
             memory->release(base, &err);
         }
     }
-    bool alloc(aurora::Memory* m, size_t bytes, std::string* error) {
+    bool alloc(aurora::Memory* m, size_t bytes, std::string* error,
+               size_t alignment = 16) {
         memory = m;
-        base = m->allocate(bytes, 16, error);
+        base = m->allocate(bytes, alignment, error);
         return base != 0;
     }
 };
@@ -1546,6 +1547,656 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
     return VK_SUCCESS;
 }
 
+// ---------------------------------------------------------------------------
+// RTL graphics path: the A20 fixed-function rasterizer and ROP driven by
+// aurora_sim, with both shader stages lowered to AISA and executed on the RTL.
+//
+// The host performs the fixed-function work the A20 does not implement: the
+// input assembler, the clip/viewport transform, primitive culling, near-plane
+// rejection, varying interpolation (the A20 rasterizer forwards only v0) and
+// the scissor test (the A20 rasterizer/ROP have no scissor).  Coverage,
+// fragment shading, depth test/write and the colour write mask all execute on
+// the RTL.
+// ---------------------------------------------------------------------------
+
+// A bring-up limit, not an architectural one: the harness moves a 256 MiB
+// image per stage and a fragment record is 64 bytes.
+constexpr uint32_t kRtlMaxDimension = 128;
+constexpr uint32_t kRtlFragStride = 64;
+constexpr uint32_t kRtlRasterBlock = 32;
+
+struct RtlVertex {
+    double sx = 0.0;
+    double sy = 0.0;
+    double ndc_z = 0.0;
+    double invw = 1.0;
+    std::vector<double> vary;  // 4 doubles per fragment input location
+};
+
+struct RtlTriangle {
+    RtlVertex v[3];
+};
+
+float u32_as_float(uint32_t bits) {
+    float value = 0.0f;
+    std::memcpy(&value, &bits, 4);
+    return value;
+}
+
+int32_t fixed16_16(double pixels) {
+    if (!(pixels == pixels)) return 0;  // NaN
+    const double scaled = std::floor(pixels * 65536.0 + 0.5);
+    if (scaled >= 2147483647.0) return 2147483647;
+    if (scaled <= -2147483648.0) return -2147483647 - 1;
+    return static_cast<int32_t>(scaled);
+}
+
+uint32_t depth24_from_float(float depth) {
+    double d = depth;
+    if (!(d == d)) d = 0.0;  // NaN
+    if (d < 0.0) d = 0.0;
+    if (d > 1.0) d = 1.0;
+    return static_cast<uint32_t>(std::floor(d * 16777215.0 + 0.5));
+}
+
+float depth_from_24(uint32_t depth) {
+    return static_cast<float>(static_cast<double>(depth & 0xFFFFFFu) /
+                              16777215.0);
+}
+
+double viewport_depth(const VkViewport& vp, double ndc_z) {
+    return static_cast<double>(vp.minDepth) +
+           (static_cast<double>(vp.maxDepth) -
+            static_cast<double>(vp.minDepth)) *
+               ndc_z;
+}
+
+// Maps a Vulkan compare op to the RTL 2-bit depth function.
+bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
+    switch (op) {
+        case VK_COMPARE_OP_NEVER:
+            *out = 3;
+            return true;
+        case VK_COMPARE_OP_LESS:
+            *out = 0;
+            return true;
+        case VK_COMPARE_OP_LESS_OR_EQUAL:
+            *out = 1;
+            return true;
+        case VK_COMPARE_OP_ALWAYS:
+            *out = 2;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Fixed-function input assembler shared by the host and RTL graphics paths:
+// fetches every vertex's attributes into the canonical 16-byte-per-location
+// staging record the vertex shader reads.
+VkResult fetch_vertex_input(VkDevice_T* device, VkPipeline_T* p,
+                            const Cmd& cmd, uint32_t vcount, uint32_t vpadded,
+                            uint32_t in_stride, std::vector<uint8_t>* fetched,
+                            std::string* error) {
+    fetched->clear();
+    if (in_stride == 0) return VK_SUCCESS;
+    fetched->assign(static_cast<size_t>(vpadded) * in_stride, 0);
+    std::string err;
+    for (uint32_t i = 0; i < vcount; ++i) {
+        const uint32_t vertex_index = cmd.first_vertex + i;
+        uint8_t* rec = fetched->data() + static_cast<size_t>(i) * in_stride;
+        for (const VkVertexInputAttributeDescription& ad :
+             p->graphics.attributes) {
+            const VkVertexInputBindingDescription* bd = nullptr;
+            for (const VkVertexInputBindingDescription& cand :
+                 p->graphics.bindings)
+                if (cand.binding == ad.binding) bd = &cand;
+            if (!bd) {
+                *error = "vkCmdDraw: attribute refers to an unbound "
+                         "vertex binding";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            auto vit = cmd.vertex_buffers.find(ad.binding);
+            if (vit == cmd.vertex_buffers.end()) {
+                *error = "vkCmdDraw: vertex binding " +
+                         std::to_string(ad.binding) +
+                         " was not bound with vkCmdBindVertexBuffers";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkBuffer_T* buf = vit->second.first;
+            const VkDeviceSize base_offset = vit->second.second;
+            const uint32_t comps = vertex_format_components(ad.format);
+            if (comps == 0) {
+                *error = "vkCmdDraw: unsupported vertex attribute format";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t element_offset =
+                static_cast<uint64_t>(vertex_index) * bd->stride + ad.offset;
+            if (element_offset + comps * 4ull > buf->size) {
+                *error = "vkCmdDraw: vertex " +
+                         std::to_string(vertex_index) + " attribute " +
+                         std::to_string(ad.location) +
+                         " is outside the bound vertex buffer";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const void* src = device->memory.host_pointer(
+                buf->device_address + base_offset + element_offset,
+                comps * 4ull, &err);
+            if (!src) {
+                *error = "vkCmdDraw: vertex fetch: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
+        }
+    }
+    return VK_SUCCESS;
+}
+
+// vkCmdDraw on the RTL: vertex shader on the RTL, rasterizer on the RTL,
+// fragment shader on the RTL, ROP on the RTL.  The host moves data between the
+// stages because the A20 rasterizer forwards only v0 (no interpolation) and
+// has no scissor; every pixel decision that the hardware owns stays in the
+// hardware.
+VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
+                          std::string* error) {
+    VkPipeline_T* p = cmd.pipeline;
+    if (!p || p->kind != PipelineKind::Graphics) {
+        *error = "vkCmdDraw without a bound graphics pipeline";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkFramebuffer_T* fb = cmd.framebuffer;
+    if (!fb || !is_obj(&fb->h, ObjType::Framebuffer)) {
+        *error = "vkCmdDraw: invalid framebuffer";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkImage_T* image = fb->color_view ? fb->color_view->image : nullptr;
+    if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound) {
+        *error = "vkCmdDraw: framebuffer attachment image is not bound";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint32_t width = image->info.extent.width;
+    const uint32_t height = image->info.extent.height;
+    if (width == 0 || height == 0 || width > kRtlMaxDimension ||
+        height > kRtlMaxDimension) {
+        *error = "vkCmdDraw: the RTL graphics backend is limited to " +
+                 std::to_string(kRtlMaxDimension) + "x" +
+                 std::to_string(kRtlMaxDimension) +
+                 " framebuffers (got " + std::to_string(width) + "x" +
+                 std::to_string(height) +
+                 "); use AURORA_VK_BACKEND=ref for larger targets";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkImage_T* depth_image = nullptr;
+    if (fb->render_pass && fb->render_pass->has_depth) {
+        depth_image = fb->depth_view ? fb->depth_view->image : nullptr;
+        if (!depth_image || !is_obj(&depth_image->h, ObjType::Image) ||
+            !depth_image->bound) {
+            *error = "vkCmdDraw: framebuffer has no bound depth attachment";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
+    if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
+        !depth_image) {
+        *error = "vkCmdDraw: the pipeline enables depth testing but the "
+                 "render pass has no depth attachment";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cmd.vertex_count == 0) return VK_SUCCESS;
+    const aurora::GraphicsInfo& vi = p->vertex_info;
+    const aurora::GraphicsInfo& fi = p->fragment_info;
+    if (vi.stage != aurora::GraphicsInfo::Vertex ||
+        fi.stage != aurora::GraphicsInfo::Fragment) {
+        *error = "vkCmdDraw: pipeline stage metadata is missing";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (fi.input_stride < 16 || (fi.input_stride % 16) != 0 || !vi.has_position) {
+        *error = "vkCmdDraw: the RTL graphics backend needs a vertex shader "
+                 "writing gl_Position and a 16-byte-aligned fragment input "
+                 "record";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    std::string err;
+    const uint32_t vcount = cmd.vertex_count;
+    const uint32_t vblock = p->vertex_kernel.launch.block[0]
+                                ? p->vertex_kernel.launch.block[0]
+                                : kRtlRasterBlock;
+    const uint32_t vpadded = ((vcount + vblock - 1) / vblock) * vblock;
+    const uint32_t in_stride = vi.input_stride;
+    const uint32_t out_stride = vi.output_stride;
+
+    // ---- fixed-function input assembler ----
+    std::vector<uint8_t> fetched;
+    VkResult vr = fetch_vertex_input(device, p, cmd, vcount, vpadded, in_stride,
+                                     &fetched, error);
+    if (vr != VK_SUCCESS) return vr;
+
+    // ---- vertex stage on the RTL ----
+    ScratchAllocation vin, vout;
+    if (in_stride != 0) {
+        if (!vin.alloc(&device->memory, fetched.size(), &err)) {
+            *error = "RTL vertex input staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        if (!device->memory.write(vin.base, fetched.data(), fetched.size(),
+                                  &err)) {
+            *error = "RTL vertex input staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    }
+    const size_t vout_bytes = static_cast<size_t>(vpadded) * out_stride;
+    if (!vout.alloc(&device->memory, vout_bytes, &err)) {
+        *error = "RTL vertex output staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const aurora::DispatchResult vs_result = [&]() {
+        aurora::Kernel kernel = p->vertex_kernel;
+        kernel.launch.block[0] = vblock;
+        kernel.launch.block[1] = 1;
+        kernel.launch.block[2] = 1;
+        kernel.launch.grid[0] = (vpadded + vblock - 1) / vblock;
+        kernel.launch.grid[1] = 1;
+        kernel.launch.grid[2] = 1;
+        kernel.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        auto put32 = [&](uint32_t off, uint32_t v) {
+            std::memcpy(kernel.constants.data() + off, &v, 4);
+        };
+        auto put64 = [&](uint32_t off, uint64_t v) {
+            std::memcpy(kernel.constants.data() + off, &v, 8);
+        };
+        put64(aurora::abi::GRAPHICS_IN_BASE, in_stride ? vin.base : 0);
+        put32(aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
+        put64(aurora::abi::GRAPHICS_OUT_BASE, vout.base);
+        put32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
+        const uint32_t push_bytes = p->layout ? p->layout->push_size : 0;
+        if (push_bytes) {
+            std::memcpy(kernel.constants.data() + aurora::abi::PUSH_CONSTANT,
+                        cmd.push,
+                        push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES
+                            ? aurora::abi::PUSH_CONSTANT_MAX_BYTES
+                            : push_bytes);
+        }
+        return device->backend->dispatch(kernel, device->memory);
+    }();
+    if (!vs_result.ok) {
+        *error = "RTL vertex shader: " + vs_result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    std::vector<uint8_t> vdata(vout_bytes);
+    if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
+        *error = "RTL vertex output readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- primitive assembly: clip -> screen, cull, pack the RTL records ----
+    const VkViewport& vp = p->graphics.viewport;
+    const VkRect2D& sc = p->graphics.scissor;
+    const bool cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
+    const bool cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
+    const bool front_ccw =
+        p->graphics.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    const double eps = 1e-7;
+    const std::vector<uint32_t>& frag_locs = fi.input_locations;
+    std::vector<RtlTriangle> tris;
+    const uint32_t input_tris = vcount / 3;
+    tris.reserve(input_tris);
+    for (uint32_t t = 0; t < input_tris; ++t) {
+        RtlTriangle tri;
+        bool usable = true;
+        for (int k = 0; k < 3; ++k) {
+            const uint8_t* rec =
+                vdata.data() + static_cast<size_t>(3 * t + k) * out_stride;
+            float clip[4];
+            std::memcpy(clip, rec, 16);
+            if (!(std::isfinite(clip[0]) && std::isfinite(clip[1]) &&
+                  std::isfinite(clip[2]) && std::isfinite(clip[3]))) {
+                usable = false;
+                break;
+            }
+            const double w = clip[3];
+            // No guard-band/near-plane clipping in this slice: a primitive
+            // touching or crossing the near plane is dropped.
+            if (!(w >= eps)) {
+                usable = false;
+                break;
+            }
+            const double invw = 1.0 / w;
+            RtlVertex& v = tri.v[k];
+            v.sx = static_cast<double>(vp.x) +
+                   (static_cast<double>(clip[0]) * invw * 0.5 + 0.5) *
+                       static_cast<double>(vp.width);
+            v.sy = static_cast<double>(vp.y) +
+                   (static_cast<double>(clip[1]) * invw * 0.5 + 0.5) *
+                       static_cast<double>(vp.height);
+            v.ndc_z = static_cast<double>(clip[2]) * invw;
+            v.invw = invw;
+            v.vary.assign(4 * frag_locs.size(), 0.0);
+            for (size_t li = 0; li < frag_locs.size(); ++li) {
+                const uint32_t loc = frag_locs[li];
+                const bool produced =
+                    std::find(vi.output_locations.begin(),
+                              vi.output_locations.end(),
+                              loc) != vi.output_locations.end();
+                if (!produced) {
+                    *error = "vkCmdDraw: fragment input location " +
+                             std::to_string(loc) +
+                             " is not written by the vertex stage";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint8_t* src = rec + 16 + 16 * loc;
+                for (int c = 0; c < 4; ++c) {
+                    float value = 0.0f;
+                    std::memcpy(&value, src + 4 * c, 4);
+                    v.vary[4 * li + c] = value;
+                }
+            }
+        }
+        if (!usable) continue;
+        const double area2 =
+            (tri.v[1].sx - tri.v[0].sx) * (tri.v[2].sy - tri.v[0].sy) -
+            (tri.v[1].sy - tri.v[0].sy) * (tri.v[2].sx - tri.v[0].sx);
+        const bool front = front_ccw ? (area2 < 0.0) : (area2 > 0.0);
+        if ((!front && cull_back) || (front && cull_front)) continue;
+        if (!(std::fabs(area2) >= 1e-12)) continue;
+        tris.push_back(std::move(tri));
+    }
+
+    // ---- packed 128-byte-stride triangle records for the RTL rasterizer ----
+    std::vector<uint8_t> tri_data(tris.size() * 128, 0);
+    for (size_t t = 0; t < tris.size(); ++t) {
+        for (int k = 0; k < 3; ++k) {
+            const RtlVertex& v = tris[t].v[k];
+            const int32_t sx = fixed16_16(v.sx);
+            const int32_t sy = fixed16_16(v.sy);
+            const uint32_t depth = depth24_from_float(
+                static_cast<float>(viewport_depth(vp, v.ndc_z)));
+            const int32_t invw = fixed16_16(v.invw);
+            const uint32_t words[8] = {static_cast<uint32_t>(sx),
+                                       static_cast<uint32_t>(sy), depth,
+                                       static_cast<uint32_t>(invw), 0, 0, 0,
+                                       0};
+            std::memcpy(tri_data.data() + t * 128 + k * 32, words, 32);
+        }
+    }
+
+    if (tris.empty()) return VK_SUCCESS;
+
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    uint64_t frag_cap =
+        std::min<uint64_t>(1u << 20, static_cast<uint64_t>(tris.size()) * pixels);
+    if (frag_cap == 0) frag_cap = 1;
+    const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
+                               kRtlRasterBlock) * kRtlRasterBlock;
+    const uint64_t fs_stride = fi.input_stride;
+    const bool depth_used =
+        (p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
+        depth_image != nullptr;
+    uint32_t depth_func = 2;  // ALWAYS
+    if (p->graphics.depth_test_enable &&
+        !rtl_depth_function(p->graphics.depth_compare_op, &depth_func)) {
+        *error = "vkCmdDraw: the RTL ROP supports only LESS, LESS_OR_EQUAL, "
+                 "ALWAYS and NEVER depth comparisons";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+
+    ScratchAllocation tri_buf, frag_buf, count_buf, fin, depth_scratch;
+    if (!tri_buf.alloc(&device->memory, tri_data.size(), &err, 64) ||
+        !frag_buf.alloc(&device->memory, frag_cap * kRtlFragStride, &err, 64) ||
+        !count_buf.alloc(&device->memory, 4, &err) ||
+        !fin.alloc(&device->memory, fs_slots * fs_stride, &err)) {
+        *error = "RTL graphics staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    if (!device->memory.write(tri_buf.base, tri_data.data(), tri_data.size(),
+                              &err)) {
+        *error = "RTL triangle staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    const uint32_t zero = 0;
+    if (!device->memory.write(count_buf.base, &zero, 4, &err)) {
+        *error = "RTL fragment count staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- fixed-function rasterizer on the RTL ----
+    aurora::RasterJob rj;
+    rj.vertex_base = tri_buf.base;
+    rj.triangle_count = static_cast<uint32_t>(tris.size());
+    rj.fragment_base = frag_buf.base;
+    rj.count_addr = count_buf.base;
+    rj.width = width;
+    rj.height = height;
+    const aurora::DispatchResult raster_result =
+        device->backend->rasterize(rj, device->memory);
+    if (!raster_result.ok) {
+        *error = "RTL rasterizer: " + raster_result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint32_t produced = 0;
+    if (!device->memory.read(count_buf.base, &produced, 4, &err)) {
+        *error = "RTL fragment count readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (produced > frag_cap) {
+        *error = "RTL rasterizer produced " + std::to_string(produced) +
+                 " fragments but the staging buffer holds " +
+                 std::to_string(frag_cap);
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (produced == 0) return VK_SUCCESS;
+    std::vector<uint8_t> frags(static_cast<size_t>(produced) * kRtlFragStride);
+    if (!device->memory.read(frag_buf.base, frags.data(), frags.size(), &err)) {
+        *error = "RTL fragment readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- host glue: scissor, interpolated depth and varyings, compaction ----
+    const int64_t sx0 = std::max<int64_t>(sc.offset.x, 0);
+    const int64_t sy0 = std::max<int64_t>(sc.offset.y, 0);
+    const int64_t sx1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.x) + sc.extent.width, width);
+    const int64_t sy1 = std::min<int64_t>(
+        static_cast<int64_t>(sc.offset.y) + sc.extent.height, height);
+    std::vector<uint8_t> kept(static_cast<size_t>(produced) * kRtlFragStride);
+    std::vector<uint8_t> fin_data(static_cast<size_t>(fs_slots) * fs_stride, 0);
+    uint32_t kept_count = 0;
+    for (uint32_t i = 0; i < produced; ++i) {
+        const uint8_t* rec = frags.data() + static_cast<size_t>(i) * kRtlFragStride;
+        uint32_t x = 0, y = 0, tri_index = 0;
+        std::memcpy(&x, rec + 0, 4);
+        std::memcpy(&y, rec + 4, 4);
+        std::memcpy(&tri_index, rec + 12, 4);
+        if (x >= width || y >= height) continue;
+        if (static_cast<int64_t>(x) < sx0 || static_cast<int64_t>(x) >= sx1 ||
+            static_cast<int64_t>(y) < sy0 || static_cast<int64_t>(y) >= sy1)
+            continue;  // scissor: the A20 rasterizer/ROP have none
+        if (tri_index >= tris.size()) {
+            *error = "RTL rasterizer emitted fragment with invalid triangle "
+                     "index " +
+                     std::to_string(tri_index);
+            return VK_ERROR_DEVICE_LOST;
+        }
+        const RtlTriangle& tri = tris[tri_index];
+        const double px = static_cast<double>(x) + 0.5;
+        const double py = static_cast<double>(y) + 0.5;
+        auto edge = [](double ax, double ay, double bx, double by, double qx,
+                       double qy) {
+            return (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+        };
+        const double area2 =
+            edge(tri.v[0].sx, tri.v[0].sy, tri.v[1].sx, tri.v[1].sy, tri.v[2].sx,
+                 tri.v[2].sy);
+        if (!(std::fabs(area2) >= 1e-12)) continue;
+        const double l0 =
+            edge(tri.v[1].sx, tri.v[1].sy, tri.v[2].sx, tri.v[2].sy, px, py) /
+            area2;
+        const double l1 =
+            edge(tri.v[2].sx, tri.v[2].sy, tri.v[0].sx, tri.v[0].sy, px, py) /
+            area2;
+        const double l2 = 1.0 - l0 - l1;
+        const double denom =
+            l0 * tri.v[0].invw + l1 * tri.v[1].invw + l2 * tri.v[2].invw;
+        if (!(std::fabs(denom) >= 1e-12)) continue;
+        const double ndc_z =
+            l0 * tri.v[0].ndc_z + l1 * tri.v[1].ndc_z + l2 * tri.v[2].ndc_z;
+        const double depth = viewport_depth(vp, ndc_z);
+        // The host reference rejects fragments outside the [0, 1] depth
+        // range when depth is used; mirror that so the RTL depth test sees
+        // the same fragment stream.
+        if (depth_used && (depth < 0.0 || depth > 1.0)) continue;
+
+        uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * kRtlFragStride;
+        std::memcpy(out, rec, kRtlFragStride);
+        const uint32_t d24 = depth24_from_float(static_cast<float>(depth));
+        std::memcpy(out + 8, &d24, 4);
+        std::memset(out + 24, 0, 16);  // fragment shader writes the colour
+
+        uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
+        std::memcpy(fin_rec + 0, &x, 4);
+        std::memcpy(fin_rec + 4, &y, 4);
+        for (size_t li = 0; li < frag_locs.size(); ++li) {
+            float value[4];
+            for (int c = 0; c < 4; ++c) {
+                const double a = l0 * tri.v[0].invw * tri.v[0].vary[4 * li + c];
+                const double b = l1 * tri.v[1].invw * tri.v[1].vary[4 * li + c];
+                const double d = l2 * tri.v[2].invw * tri.v[2].vary[4 * li + c];
+                value[c] = static_cast<float>((a + b + d) / denom);
+            }
+            std::memcpy(fin_rec + 16 + 16 * frag_locs[li], value, 16);
+        }
+        ++kept_count;
+    }
+
+    if (kept_count == 0) return VK_SUCCESS;
+    // Compact the surviving fragment records so the ROP sees exactly them.
+    if (!device->memory.write(frag_buf.base, kept.data(),
+                              static_cast<size_t>(kept_count) * kRtlFragStride,
+                              &err) ||
+        !device->memory.write(count_buf.base, &kept_count, 4, &err) ||
+        !device->memory.write(fin.base, fin_data.data(), fin_data.size(),
+                              &err)) {
+        *error = "RTL fragment staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- RTL depth staging: the A20 ROP compares 24-bit integers ----
+    if (depth_used) {
+        std::vector<uint32_t> d24(static_cast<size_t>(pixels));
+        const float* src = reinterpret_cast<const float*>(
+            image_pixels(device, depth_image, &err));
+        if (!src) {
+            *error = "RTL depth staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        for (size_t i = 0; i < d24.size(); ++i)
+            d24[i] = depth24_from_float(src[i]);
+        if (!depth_scratch.alloc(&device->memory, d24.size() * 4, &err) ||
+            !device->memory.write(depth_scratch.base, d24.data(),
+                                  d24.size() * 4, &err)) {
+            *error = "RTL depth staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+    }
+
+    // ---- fragment shader on the RTL ----
+    const uint32_t invocations =
+        ((kept_count + kRtlRasterBlock - 1) / kRtlRasterBlock) * kRtlRasterBlock;
+    ScratchAllocation color_out;
+    if (!color_out.alloc(&device->memory,
+                         static_cast<size_t>(invocations) * 16, &err)) {
+        *error = "RTL fragment colour staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    aurora::ShadeJob sj;
+    sj.fragment = p->fragment_kernel;
+    sj.in_base = fin.base;
+    sj.in_stride = static_cast<uint32_t>(fs_stride);
+    sj.out_base = color_out.base;
+    sj.out_stride = 16;
+    sj.invocations = invocations;
+    sj.block = kRtlRasterBlock;
+    const aurora::DispatchResult shade_result =
+        device->backend->shade(sj, device->memory);
+    if (!shade_result.ok) {
+        *error = "RTL fragment shader: " + shade_result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- pack the float fragment colours into the ROP's RGBA8 word 6 ----
+    std::vector<uint8_t> colors(static_cast<size_t>(invocations) * 16);
+    if (!device->memory.read(color_out.base, colors.data(), colors.size(),
+                             &err)) {
+        *error = "RTL fragment colour readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    for (uint32_t i = 0; i < kept_count; ++i) {
+        float color[4];
+        std::memcpy(color, colors.data() + static_cast<size_t>(i) * 16, 16);
+        const uint32_t packed =
+            static_cast<uint32_t>(unorm8(color[0])) |
+            (static_cast<uint32_t>(unorm8(color[1])) << 8) |
+            (static_cast<uint32_t>(unorm8(color[2])) << 16) |
+            (static_cast<uint32_t>(unorm8(color[3])) << 24);
+        std::memcpy(kept.data() + static_cast<size_t>(i) * kRtlFragStride + 24,
+                    &packed, 4);
+    }
+    if (!device->memory.write(frag_buf.base, kept.data(),
+                              static_cast<size_t>(kept_count) * kRtlFragStride,
+                              &err)) {
+        *error = "RTL fragment colour staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- ROP on the RTL: depth test/write and the colour write mask ----
+    aurora::RopJob rj2;
+    rj2.fragment_base = frag_buf.base;
+    rj2.count_addr = count_buf.base;
+    rj2.color_base = image->device_address;
+    rj2.depth_base = depth_used ? depth_scratch.base : 0;
+    rj2.width = width;
+    rj2.height = height;
+    rj2.depth_enable = depth_used;
+    rj2.depth_write = depth_used && p->graphics.depth_write_enable;
+    rj2.depth_func = depth_func;
+    rj2.write_mask = p->graphics.color_write_mask;
+    const aurora::DispatchResult rop_result =
+        device->backend->rop(rj2, device->memory);
+    if (!rop_result.ok) {
+        *error = "RTL ROP: " + rop_result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+
+    // ---- dequantise the RTL depth buffer back into the float attachment ----
+    if (depth_used && p->graphics.depth_write_enable) {
+        std::vector<uint32_t> d24(static_cast<size_t>(pixels));
+        if (!device->memory.read(depth_scratch.base, d24.data(),
+                                 d24.size() * 4, &err)) {
+            *error = "RTL depth readback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        float* dst =
+            reinterpret_cast<float*>(image_pixels(device, depth_image, &err));
+        if (!dst) {
+            *error = "RTL depth writeback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        for (size_t i = 0; i < d24.size(); ++i)
+            dst[i] = depth_from_24(d24[i]);
+    }
+
+    std::fprintf(stderr,
+                 "aurora-gfx-rtl: draw %u vertices, %zu/%u triangles, "
+                 "%u fragments (%llu passed), vs=%llu raster=%llu "
+                 "fs=%llu rop=%llu cycles\n",
+                 vcount, tris.size(), input_tris, kept_count,
+                 static_cast<unsigned long long>(rop_result.passed),
+                 static_cast<unsigned long long>(vs_result.cycles),
+                 static_cast<unsigned long long>(raster_result.cycles),
+                 static_cast<unsigned long long>(shade_result.cycles),
+                 static_cast<unsigned long long>(rop_result.cycles));
+    return VK_SUCCESS;
+}
+
 VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                                    VkBuffer_T* buffer,
                                    const VkBufferImageCopy& r,
@@ -1585,6 +2236,10 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
 }
 
 VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
+    // The RTL backend drives the same vkCmdDraw through the A20 rasterizer and
+    // ROP; there is no silent fallback to the host rasterizer.
+    if (device->backend->rtl_graphics())
+        return execute_rtl_draw(device, cmd, error);
     VkPipeline_T* p = cmd.pipeline;
     if (!p || p->kind != PipelineKind::Graphics) {
         *error = "vkCmdDraw without a bound graphics pipeline";
@@ -1634,56 +2289,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
 
     // ---- fixed-function input assembler: attr[] -> canonical vec4 record ----
     std::vector<uint8_t> fetched;
-    if (in_stride != 0) {
-        fetched.assign(static_cast<size_t>(vpadded) * in_stride, 0);
-        for (uint32_t i = 0; i < vcount; ++i) {
-            const uint32_t vertex_index = cmd.first_vertex + i;
-            uint8_t* rec = fetched.data() + static_cast<size_t>(i) * in_stride;
-            for (const VkVertexInputAttributeDescription& ad :
-                 p->graphics.attributes) {
-                const VkVertexInputBindingDescription* bd = nullptr;
-                for (const VkVertexInputBindingDescription& cand :
-                     p->graphics.bindings)
-                    if (cand.binding == ad.binding) bd = &cand;
-                if (!bd) {
-                    *error = "vkCmdDraw: attribute refers to an unbound "
-                             "vertex binding";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                auto vit = cmd.vertex_buffers.find(ad.binding);
-                if (vit == cmd.vertex_buffers.end()) {
-                    *error = "vkCmdDraw: vertex binding " +
-                             std::to_string(ad.binding) +
-                             " was not bound with vkCmdBindVertexBuffers";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                VkBuffer_T* buf = vit->second.first;
-                const VkDeviceSize base_offset = vit->second.second;
-                const uint32_t comps = vertex_format_components(ad.format);
-                if (comps == 0) {
-                    *error = "vkCmdDraw: unsupported vertex attribute format";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const uint64_t element_offset =
-                    static_cast<uint64_t>(vertex_index) * bd->stride + ad.offset;
-                if (element_offset + comps * 4ull > buf->size) {
-                    *error = "vkCmdDraw: vertex " +
-                             std::to_string(vertex_index) + " attribute " +
-                             std::to_string(ad.location) +
-                             " is outside the bound vertex buffer";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const void* src = device->memory.host_pointer(
-                    buf->device_address + base_offset + element_offset,
-                    comps * 4ull, &err);
-                if (!src) {
-                    *error = "vkCmdDraw: vertex fetch: " + err;
-                    return VK_ERROR_DEVICE_LOST;
-                }
-                std::memcpy(rec + 16ull * ad.location, src, comps * 4ull);
-            }
-        }
-    }
+    VkResult fetch_result = fetch_vertex_input(device, p, cmd, vcount, vpadded,
+                                               in_stride, &fetched, error);
+    if (fetch_result != VK_SUCCESS) return fetch_result;
 
     // ---- vertex stage on RefBackend ----
     ScratchAllocation vin, vout;
@@ -4851,6 +5459,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
+        // The A20 ROP implements exactly four depth functions.  Reject the
+        // rest here rather than silently changing the comparison at draw time.
+        if (d->backend->rtl_graphics() && ci.pDepthStencilState &&
+            ci.pDepthStencilState->depthTestEnable != VK_FALSE) {
+            const VkCompareOp op = ci.pDepthStencilState->depthCompareOp;
+            if (op != VK_COMPARE_OP_NEVER && op != VK_COMPARE_OP_LESS &&
+                op != VK_COMPARE_OP_LESS_OR_EQUAL &&
+                op != VK_COMPARE_OP_ALWAYS) {
+                ICD_ERROR(
+                    "vkCreateGraphicsPipelines: depthCompareOp %d is not "
+                    "implemented by the RTL ROP (LESS, LESS_OR_EQUAL, ALWAYS "
+                    "or NEVER)",
+                    static_cast<int>(op));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+        }
         const VkPipelineColorBlendStateCreateInfo& cbs = *ci.pColorBlendState;
         if (cbs.logicOpEnable != VK_FALSE || cbs.attachmentCount != 1 ||
             !cbs.pAttachments) {
@@ -4867,9 +5492,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
 
-        // Compile both stages through the SPIR-V -> AISA compiler.
+        // Compile both stages through the SPIR-V -> AISA compiler.  The RTL
+        // graphics path runs both stages as 32-thread blocks (the fragment
+        // launch and the ROP share the rasterizer's fragment stream) and needs
+        // the narrow-address codegen; the host reference keeps 64.
         aurora::CompileOptions opts;
-        opts.graphics_block = 64;
+        opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
+        opts.narrow_addresses = d->backend->requires_narrow_addresses();
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =

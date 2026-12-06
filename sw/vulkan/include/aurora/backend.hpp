@@ -147,10 +147,63 @@ struct DispatchResult {
     uint64_t instructions = 0;  // RefBackend: instructions retired
     uint64_t cycles = 0;        // SimBackend: RTL cycles for the GridLaunch
     uint32_t workgroups = 0;
+    // Graphics jobs only: fragments produced by the RTL rasterizer and
+    // fragments that survived the RTL ROP depth test.
+    uint64_t fragments = 0;
+    uint64_t passed = 0;
     Fault fault;
 
     static DispatchResult success(uint64_t instructions, uint32_t workgroups);
     static DispatchResult failure(const Fault& fault);
+};
+
+// ---------------------------------------------------------------------------
+// RTL graphics jobs
+// ---------------------------------------------------------------------------
+
+// One RTL rasterizer job.  `vertex_base` points at `triangle_count` packed
+// 128-byte triangle records (three 32-byte vertex records: 16.16 screen x/y,
+// 24-bit depth from v0, 16.16 invw, RGBA8 colour); the rasterizer writes one
+// 64-byte fragment record per covered pixel at `fragment_base` and a u32
+// fragment count at `count_addr`.  This is the A20 rasterizer ABI shared with
+// tests/graphics/run_triangle.py.
+struct RasterJob {
+    uint64_t vertex_base = 0;
+    uint32_t triangle_count = 0;
+    uint64_t fragment_base = 0;
+    uint64_t count_addr = 0;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
+// One RTL fragment-shader job.  The shader is launched like a compute grid
+// (one invocation per fragment record); it reads its canonical fragment input
+// from `in_base` (stride `in_stride`) and writes one vec4 colour to `out_base`
+// (stride `out_stride`).  The AISA fragment ABI stores float colour; the ICD
+// packs it into the RGBA8 word the RTL ROP consumes.
+struct ShadeJob {
+    Kernel fragment;              // compiled AISA fragment shader
+    uint64_t in_base = 0;         // canonical fragment input staging
+    uint32_t in_stride = 0;
+    uint64_t out_base = 0;        // vec4 float colour target
+    uint32_t out_stride = 0;
+    uint32_t invocations = 0;     // padded to a whole number of blocks
+    uint32_t block = 32;
+};
+
+// One RTL ROP job: depth test/write and the colour write mask over
+// `width * height` u32 pixels, sourced from the 64-byte fragment records.
+struct RopJob {
+    uint64_t fragment_base = 0;   // 64-byte records read by the ROP
+    uint64_t count_addr = 0;      // u32 counted by the ROP
+    uint64_t color_base = 0;      // u32 RGBA8 pixels, row pitch = width * 4
+    uint64_t depth_base = 0;      // u32 24-bit depth pixels
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool depth_enable = false;    // read the depth buffer and test
+    bool depth_write = false;     // write passing fragments' depth
+    uint32_t depth_func = 0;      // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER
+    uint32_t write_mask = 0xF;    // bit0 R, bit1 G, bit2 B, bit3 A
 };
 
 struct AuroraBackend {
@@ -160,12 +213,21 @@ struct AuroraBackend {
     // subset has no 64-bit ALU ops: the compiler must then emit 32-bit
     // address arithmetic (all simulator image addresses fit in 32 bits).
     virtual bool requires_narrow_addresses() const { return false; }
-    // The RTL build has no rasterizer/ROP, so only compute is dispatchable.
+    // True when vkCmdDraw lowers to the RTL rasterizer/ROP through the
+    // simulator instead of the host software rasterizer.
+    virtual bool rtl_graphics() const { return false; }
     virtual bool supports_graphics() const { return true; }
     // Executes all workgroups synchronously.  On failure the fault describes
     // the first illegal access/instruction; partial memory mutations are not
     // rolled back (matching a real device).
     virtual DispatchResult dispatch(const Kernel& kernel, Memory& memory) = 0;
+    // RTL graphics path: run the fixed-function rasterizer, the fragment
+    // shader and the ROP.  Each executes synchronously and copies every live
+    // device allocation back, exactly like dispatch().  Backends that do not
+    // own the RTL graphics pipeline return a descriptive failure.
+    virtual DispatchResult rasterize(const RasterJob& job, Memory& memory);
+    virtual DispatchResult shade(const ShadeJob& job, Memory& memory);
+    virtual DispatchResult rop(const RopJob& job, Memory& memory);
 };
 
 std::unique_ptr<AuroraBackend> make_ref_backend();

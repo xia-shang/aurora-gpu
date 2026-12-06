@@ -332,6 +332,36 @@ DispatchResult DispatchResult::failure(const Fault& f) {
     return r;
 }
 
+DispatchResult AuroraBackend::rasterize(const RasterJob&, Memory&) {
+    Fault f;
+    f.code = FaultCode::IllegalInstruction;
+    f.message =
+        std::string(name()) +
+        " does not drive the RTL rasterizer; graphics runs through the host "
+        "software rasterizer on this backend";
+    return DispatchResult::failure(f);
+}
+
+DispatchResult AuroraBackend::shade(const ShadeJob&, Memory&) {
+    Fault f;
+    f.code = FaultCode::IllegalInstruction;
+    f.message =
+        std::string(name()) +
+        " does not drive the RTL fragment shader; graphics runs through the "
+        "host software rasterizer on this backend";
+    return DispatchResult::failure(f);
+}
+
+DispatchResult AuroraBackend::rop(const RopJob&, Memory&) {
+    Fault f;
+    f.code = FaultCode::IllegalInstruction;
+    f.message =
+        std::string(name()) +
+        " does not drive the RTL ROP; graphics runs through the host software "
+        "rasterizer on this backend";
+    return DispatchResult::failure(f);
+}
+
 const char* fault_name(FaultCode code) {
     switch (code) {
         case FaultCode::None:

@@ -69,7 +69,9 @@ constexpr uint64_t kCodeBase = 0x00100000ull;       // 1 MiB
 constexpr uint64_t kConstBase = 0x00180000ull;      // 1.5 MiB, 64 KiB bank
 constexpr uint64_t kCodeLimit = kConstBase;         // code region ends here
 constexpr uint64_t kBufferBase = 0x00200000ull;     // 2 MiB
-constexpr uint64_t kAllocAlign = 16;
+// 64-byte placement: the RTL rasterizer/ROP address 64-byte lines, so their
+// staging buffers must stay 64-byte aligned after relocation.
+constexpr uint64_t kAllocAlign = 64;
 constexpr uint32_t kMaxThreads = 128;   // warpsPerCU * lanes in the RTL config
 constexpr uint32_t kMaxGrid = 65535;    // GRID register low 16 bits
 constexpr uint64_t kMaxSmemBytes = 32ull * 1024ull;
@@ -382,6 +384,18 @@ bool last_status(const std::string& text, uint32_t* out) {
 // Backend
 // ---------------------------------------------------------------------------
 
+struct Placement {
+    uint64_t image_offset = 0;
+    size_t size = 0;
+};
+
+// Snapshot of the live device allocations placed in the simulator image.
+// Device base -> placement, sorted by device address (a std::map).
+struct Relocated {
+    std::vector<uint8_t> image;
+    std::map<uint64_t, Placement> placements;
+};
+
 class SimBackendImpl : public AuroraBackend {
 public:
     explicit SimBackendImpl(SimPaths paths) : p_(std::move(paths)) {}
@@ -397,20 +411,34 @@ public:
 
     const char* name() const override { return "AISA SimBackend (Verilator RTL)"; }
     bool requires_narrow_addresses() const override { return true; }
-    bool supports_graphics() const override { return false; }
+    bool rtl_graphics() const override { return true; }
+    bool supports_graphics() const override { return true; }
 
     DispatchResult dispatch(const Kernel& kernel, Memory& memory) override;
+    DispatchResult rasterize(const RasterJob& job, Memory& memory) override;
+    DispatchResult shade(const ShadeJob& job, Memory& memory) override;
+    DispatchResult rop(const RopJob& job, Memory& memory) override;
 
 private:
-    struct Placement {
-        uint64_t image_offset = 0;
-        size_t size = 0;
-    };
-
     DispatchResult failure(FaultCode code, const std::string& msg) const;
     // Rejects programs the RTL will fault on, before paying for a simulator
     // run.  Mirrors the unimplemented cases in SIMTCore.scala.
     bool validate_program(const Kernel& kernel, std::string* why) const;
+    // Relocates every live allocation (and only those) into a fresh image.
+    bool build_relocated(Memory& memory, Relocated* rel,
+                         std::string* error) const;
+    // Translates a device address range to its image address.
+    bool map_address(const Relocated& rel, uint64_t addr, uint64_t len,
+                     uint64_t* image_addr, std::string* error) const;
+    // Rewrites descriptor-table entries and the graphics staging bases in a
+    // constant bank from device addresses to image addresses.
+    bool relocate_constant_addresses(std::vector<uint8_t>* constants,
+                                     const Relocated& rel,
+                                     std::string* error) const;
+    // Writes image + script, runs the simulator, checks the completion status
+    // and copies every live allocation back into device memory.
+    bool run_script(Memory& memory, Relocated* rel, const std::string& script,
+                    FaultCode* code, std::string* log, std::string* error);
 
     SimPaths p_;
 };
@@ -463,6 +491,231 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                 break;
         }
     }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Relocation, script execution and write-back (shared by compute and the RTL
+// graphics jobs)
+// ---------------------------------------------------------------------------
+
+bool SimBackendImpl::build_relocated(Memory& memory, Relocated* rel,
+                                     std::string* error) const {
+    rel->image.clear();
+    rel->placements.clear();
+    const std::vector<Memory::RegionInfo> live = memory.regions();
+    uint64_t cursor = kBufferBase;
+    for (const Memory::RegionInfo& r : live) {
+        cursor = (cursor + (kAllocAlign - 1)) & ~(kAllocAlign - 1);
+        Placement p;
+        p.image_offset = cursor;
+        p.size = r.size;
+        rel->placements[r.base] = p;
+        cursor += r.size;
+        if (cursor > kImageBytes) {
+            if (error)
+                *error = "device memory does not fit in the 256 MiB simulator "
+                         "image (" +
+                         std::to_string(live.size()) + " allocations)";
+            return false;
+        }
+    }
+    uint64_t extent = kConstBase + abi::CONST_BANK_BYTES;
+    if (cursor > extent) extent = cursor;
+    if (extent > kImageBytes) {
+        if (error) *error = "simulator image extent exceeds 256 MiB";
+        return false;
+    }
+    rel->image.assign(static_cast<size_t>(extent), 0);
+    for (const Memory::RegionInfo& r : live) {
+        std::string host_err;
+        void* host = memory.host_pointer(r.base, r.size, &host_err);
+        if (!host) {
+            if (error)
+                *error = "cannot read device allocation " + hex64(r.base) +
+                         ": " + host_err;
+            return false;
+        }
+        std::memcpy(rel->image.data() + rel->placements[r.base].image_offset,
+                    host, r.size);
+    }
+    return true;
+}
+
+bool SimBackendImpl::map_address(const Relocated& rel, uint64_t addr,
+                                 uint64_t len, uint64_t* image_addr,
+                                 std::string* error) const {
+    auto it = rel.placements.upper_bound(addr);
+    if (it == rel.placements.begin()) {
+        if (error)
+            *error = "address " + hex64(addr) +
+                     " is not a live device allocation";
+        return false;
+    }
+    --it;
+    const uint64_t base = it->first;
+    const uint64_t alloc = it->second.size;
+    const uint64_t within = addr - base;
+    if (within > alloc || len > alloc - within) {
+        if (error)
+            *error = "range " + hex64(addr) + "+" + std::to_string(len) +
+                     " is outside allocation " + hex64(base) + "+" +
+                     std::to_string(alloc);
+        return false;
+    }
+    *image_addr = it->second.image_offset + within;
+    return true;
+}
+
+bool SimBackendImpl::relocate_constant_addresses(
+    std::vector<uint8_t>* constants, const Relocated& rel,
+    std::string* error) const {
+    for (uint32_t slot = 0; slot < abi::DESCRIPTOR_MAX_SLOTS; ++slot) {
+        const uint32_t off =
+            abi::DESCRIPTOR_TABLE + slot * abi::DESCRIPTOR_SLOT_BYTES;
+        if (off + abi::DESCRIPTOR_SLOT_BYTES > abi::GRAPHICS_ABI) break;
+        uint64_t addr = 0, range = 0;
+        std::memcpy(&addr, constants->data() + off, 8);
+        std::memcpy(&range, constants->data() + off + 8, 8);
+        if (addr == 0) continue;  // slot not written by the ICD
+        uint64_t mapped = 0;
+        if (!map_address(rel, addr, range, &mapped, error)) {
+            if (error)
+                *error = "descriptor slot " + std::to_string(slot) + ": " +
+                         *error;
+            return false;
+        }
+        std::memcpy(constants->data() + off, &mapped, 8);
+    }
+    // Graphics stages carry the staging bases in the constant bank; they are
+    // device addresses for the ICD and image addresses for the RTL.
+    const uint32_t graphics_bases[2] = {abi::GRAPHICS_IN_BASE,
+                                        abi::GRAPHICS_OUT_BASE};
+    for (uint32_t off : graphics_bases) {
+        uint64_t addr = 0;
+        std::memcpy(&addr, constants->data() + off, 8);
+        if (addr == 0) continue;
+        uint64_t mapped = 0;
+        if (!map_address(rel, addr, 1, &mapped, error)) {
+            if (error)
+                *error = "graphics staging base at constant offset " +
+                         std::to_string(off) + ": " + *error;
+            return false;
+        }
+        std::memcpy(constants->data() + off, &mapped, 8);
+    }
+    return true;
+}
+
+bool SimBackendImpl::run_script(Memory& memory, Relocated* rel,
+                                const std::string& script, FaultCode* code,
+                                std::string* log, std::string* error) {
+    *code = FaultCode::Trap;
+    if (!write_file(p_.image, rel->image.data(), rel->image.size(), error))
+        return false;
+    if (!write_file(p_.script, script.data(), script.size(), error))
+        return false;
+
+    std::vector<std::string> args = {p_.sim, "--image", p_.image,
+                                     "--script", p_.script,
+                                     "--save", p_.device};
+    if (const char* max_cycles = std::getenv("AURORA_SIM_MAX_CYCLES")) {
+        if (max_cycles[0] != '\0') {
+            args.push_back("--max-cycles");
+            args.push_back(max_cycles);
+        }
+    }
+
+    int exit_code = -1;
+    int term_signal = 0;
+    // Never trust a device.bin left over from a previous dispatch.
+    (void)unlink(p_.device.c_str());
+    const int run = run_process(args, p_.log, sim_timeout_ms(), &exit_code,
+                                &term_signal, error);
+
+    log->clear();
+    (void)read_file(p_.log, log, nullptr);
+    if (const char* verbose = std::getenv("AURORA_SIM_VERBOSE")) {
+        if (verbose[0] != '\0' && verbose[0] != '0' && !log->empty())
+            std::fprintf(stderr, "--- aurora_sim log ---\n%s\n", log->c_str());
+    }
+
+    if (run < 0) {
+        *error = "cannot run the simulator: " + *error;
+        return false;
+    }
+    if (run > 0) {
+        p_.keep = true;
+        *code = FaultCode::WatchdogTimeout;
+        *error = "simulator exceeded " + std::to_string(sim_timeout_ms()) +
+                 " ms (AURORA_SIM_TIMEOUT_MS); log " + p_.log + ": " +
+                 one_line_tail(*log, 800);
+        return false;
+    }
+    if (term_signal != 0) {
+        p_.keep = true;
+        *error = "simulator killed by signal " + std::to_string(term_signal) +
+                 ": " + one_line_tail(*log, 800);
+        return false;
+    }
+
+    uint32_t status = 0;
+    const bool have_status = last_status(*log, &status);
+    if (exit_code != 0 || !have_status || (status & 0x2u) == 0 ||
+        (status & 0x4u) != 0) {
+        p_.keep = true;
+        if (exit_code == 2 || log->find("TIMEOUT") != std::string::npos)
+            *code = FaultCode::WatchdogTimeout;
+        std::string what = "simulator script failed (exit " +
+                           std::to_string(exit_code) + ")";
+        if (term_signal == 0 && have_status)
+            what += ", status=" + hex64(status);
+        *error = what + ": " + one_line_tail(*log, 800);
+        return false;
+    }
+
+    // ---- Reload --save device.bin and copy allocations back -----------------
+    const int fd = open(p_.device.c_str(), O_RDONLY);
+    if (fd < 0) {
+        *error = "the simulator did not write '" + p_.device +
+                 "' (does it implement --save?)";
+        return false;
+    }
+    struct stat sb;
+    if (fstat(fd, &sb) != 0 || sb.st_size < 0 ||
+        static_cast<uint64_t>(sb.st_size) != kImageBytes) {
+        close(fd);
+        *error = "'" + p_.device + "' is not a full 256 MiB image";
+        return false;
+    }
+    void* mapping = mmap(nullptr, static_cast<size_t>(kImageBytes), PROT_READ,
+                         MAP_PRIVATE, fd, 0);
+    close(fd);
+    if (mapping == MAP_FAILED) {
+        *error = "cannot map the saved simulator image: " +
+                 std::string(std::strerror(errno));
+        return false;
+    }
+    const uint8_t* saved = static_cast<const uint8_t*>(mapping);
+    for (const Memory::RegionInfo& r : memory.regions()) {
+        auto placement = rel->placements.find(r.base);
+        if (placement == rel->placements.end()) {
+            munmap(mapping, static_cast<size_t>(kImageBytes));
+            *error = "allocation " + hex64(r.base) +
+                     " was released during the simulator run";
+            return false;
+        }
+        std::string host_err;
+        void* host = memory.host_pointer(r.base, r.size, &host_err);
+        if (!host) {
+            munmap(mapping, static_cast<size_t>(kImageBytes));
+            *error = "cannot write back device allocation " + hex64(r.base) +
+                     ": " + host_err;
+            return false;
+        }
+        std::memcpy(host, saved + placement->second.image_offset, r.size);
+    }
+    munmap(mapping, static_cast<size_t>(kImageBytes));
     return true;
 }
 
@@ -529,156 +782,29 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
                            " exceeds the RTL 16-bit GRID register");
     }
     // ---- Relocate every live allocation into the simulator image -----------
-    const std::vector<Memory::RegionInfo> live = memory.regions();
-    std::map<uint64_t, Placement> placements;  // device base -> image placement
-    uint64_t cursor = kBufferBase;
-    for (const Memory::RegionInfo& r : live) {
-        cursor = (cursor + (kAllocAlign - 1)) & ~(kAllocAlign - 1);
-        Placement p;
-        p.image_offset = cursor;
-        p.size = r.size;
-        placements[r.base] = p;
-        cursor += r.size;
-        if (cursor > kImageBytes) {
-            return failure(FaultCode::PageFault,
-                           "device memory does not fit in the 256 MiB "
-                           "simulator image (" +
-                               std::to_string(live.size()) + " allocations)");
-        }
-    }
-    uint64_t extent = kConstBase + abi::CONST_BANK_BYTES;
-    if (cursor > extent) extent = cursor;
-    if (extent > kImageBytes)
-        return failure(FaultCode::PageFault,
-                       "simulator image extent exceeds 256 MiB");
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err))
+        return failure(FaultCode::PageFault, err);
 
-    std::vector<uint8_t> image(static_cast<size_t>(extent), 0);
-
-    // Copy the host contents of every live allocation into the image and
-    // rewrite the descriptor table to image addresses.
     std::vector<uint8_t> constants = kernel.constants;
     if (constants.size() < abi::CONST_BANK_BYTES)
         constants.resize(abi::CONST_BANK_BYTES, 0);
-
-    for (const Memory::RegionInfo& r : live) {
-        std::string err;
-        void* host = memory.host_pointer(r.base, r.size, &err);
-        if (!host) {
-            return failure(FaultCode::PageFault,
-                           "cannot read device allocation " + hex64(r.base) +
-                               ": " + err);
-        }
-        std::memcpy(image.data() + placements[r.base].image_offset, host,
-                    r.size);
-    }
-
-    for (uint32_t slot = 0; slot < abi::DESCRIPTOR_MAX_SLOTS; ++slot) {
-        const uint32_t off =
-            abi::DESCRIPTOR_TABLE + slot * abi::DESCRIPTOR_SLOT_BYTES;
-        if (off + abi::DESCRIPTOR_SLOT_BYTES > abi::GRAPHICS_ABI) break;
-        uint64_t addr = 0, range = 0;
-        std::memcpy(&addr, constants.data() + off, 8);
-        std::memcpy(&range, constants.data() + off + 8, 8);
-        if (addr == 0) continue;  // slot not written by the ICD
-        auto it = placements.upper_bound(addr);
-        if (it == placements.begin()) {
-            return failure(FaultCode::PageFault,
-                           "descriptor slot " + std::to_string(slot) +
-                               " address " + hex64(addr) +
-                               " is not a live device allocation");
-        }
-        --it;
-        const uint64_t base = it->first;
-        const uint64_t alloc = it->second.size;
-        const uint64_t within = addr - base;
-        if (within > alloc || range > alloc - within) {
-            return failure(FaultCode::PageFault,
-                           "descriptor slot " + std::to_string(slot) +
-                               " range " + hex64(addr) + "+" +
-                               std::to_string(range) +
-                               " is outside allocation " + hex64(base) + "+" +
-                               std::to_string(alloc));
-        }
-        const uint64_t mapped = it->second.image_offset + within;
-        std::memcpy(constants.data() + off, &mapped, 8);
-    }
-
-    std::memcpy(image.data() + kConstBase, constants.data(),
+    if (!relocate_constant_addresses(&constants, rel, &err))
+        return failure(FaultCode::PageFault, err);
+    std::memcpy(rel.image.data() + kConstBase, constants.data(),
                 abi::CONST_BANK_BYTES);
-    std::memcpy(image.data() + kCodeBase, kernel.code.data(),
+    std::memcpy(rel.image.data() + kCodeBase, kernel.code.data(),
                 static_cast<size_t>(code_bytes));
 
-    // ---- Write the image and the one-line simulator script -----------------
-    std::string err;
-    if (!write_file(p_.image, image.data(), image.size(), &err))
-        return failure(FaultCode::PageFault, err);
-
-    std::string script = "L " + hex64(kCodeBase) + " " +
-                         std::to_string(grid[0]) + " " +
-                         std::to_string(block[0]) + " " + hex64(kConstBase) +
-                         " " + std::to_string(kernel.entry_pc) + "\n";
-    if (!write_file(p_.script, script.data(), script.size(), &err))
-        return failure(FaultCode::PageFault, err);
-
-    std::vector<std::string> args = {p_.sim, "--image", p_.image,
-                                     "--script", p_.script,
-                                     "--save", p_.device};
-    if (const char* max_cycles = std::getenv("AURORA_SIM_MAX_CYCLES")) {
-        if (max_cycles[0] != '\0') {
-            args.push_back("--max-cycles");
-            args.push_back(max_cycles);
-        }
-    }
-
-    int exit_code = -1;
-    int term_signal = 0;
-    // Never trust a device.bin left over from a previous dispatch.
-    (void)unlink(p_.device.c_str());
-    const int run = run_process(args, p_.log, sim_timeout_ms(), &exit_code,
-                                &term_signal, &err);
-
+    const std::string script = "L " + hex64(kCodeBase) + " " +
+                               std::to_string(grid[0]) + " " +
+                               std::to_string(block[0]) + " " + hex64(kConstBase) +
+                               " " + std::to_string(kernel.entry_pc) + "\n";
+    FaultCode run_code = FaultCode::Trap;
     std::string log;
-    (void)read_file(p_.log, &log, nullptr);
-    if (const char* verbose = std::getenv("AURORA_SIM_VERBOSE")) {
-        if (verbose[0] != '\0' && verbose[0] != '0' && !log.empty())
-            std::fprintf(stderr, "--- aurora_sim log ---\n%s\n", log.c_str());
-    }
-
-    if (run < 0)
-        return failure(FaultCode::Trap,
-                       "cannot run the simulator: " + err);
-    // Keep image/script/log on any failure so the reported log path is useful.
-    // AURORA_SIM_KEEP=1 additionally keeps them for successful runs.
-    if (run > 0) {
-        p_.keep = true;
-        return failure(FaultCode::WatchdogTimeout,
-                       "simulator exceeded " +
-                           std::to_string(sim_timeout_ms()) +
-                           " ms (AURORA_SIM_TIMEOUT_MS); log " + p_.log +
-                           ": " + one_line_tail(log, 800));
-    }
-    if (term_signal != 0) {
-        p_.keep = true;
-        return failure(FaultCode::Trap,
-                       "simulator killed by signal " +
-                           std::to_string(term_signal) + ": " +
-                           one_line_tail(log, 800));
-    }
-
-    uint32_t status = 0;
-    const bool have_status = last_status(log, &status);
-    if (exit_code != 0 || !have_status || (status & 0x2u) == 0 ||
-        (status & 0x4u) != 0) {
-        p_.keep = true;
-        FaultCode code = FaultCode::Trap;
-        if (exit_code == 2 || log.find("TIMEOUT") != std::string::npos)
-            code = FaultCode::WatchdogTimeout;
-        std::string what = "simulator script failed (exit " +
-                           std::to_string(exit_code) + ")";
-        if (term_signal == 0 && have_status)
-            what += ", status=" + hex64(status);
-        return failure(code, what + ": " + one_line_tail(log, 800));
-    }
+    if (!run_script(memory, &rel, script, &run_code, &log, &err))
+        return failure(run_code, err);
 
     uint64_t cycles = 0;
     if (!find_u64_after(log, "script: kernel done in ", &cycles)) {
@@ -686,51 +812,228 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
         if (find_u64_after(log, "cycles=", &total)) cycles = total;
     }
 
-    // ---- Reload --save device.bin and copy allocations back -----------------
-    const int fd = open(p_.device.c_str(), O_RDONLY);
-    if (fd < 0) {
-        return failure(FaultCode::PageFault,
-                       "the simulator did not write '" + p_.device +
-                           "' (does it implement --save?)");
-    }
-    struct stat sb;
-    if (fstat(fd, &sb) != 0 || sb.st_size < 0 ||
-        static_cast<uint64_t>(sb.st_size) != kImageBytes) {
-        close(fd);
-        return failure(FaultCode::PageFault,
-                       "'" + p_.device + "' is not a full 256 MiB image");
-    }
-    void* mapping = mmap(nullptr, static_cast<size_t>(kImageBytes), PROT_READ,
-                         MAP_PRIVATE, fd, 0);
-    close(fd);
-    if (mapping == MAP_FAILED) {
-        return failure(FaultCode::PageFault,
-                       "cannot map the saved simulator image: " +
-                           std::string(std::strerror(errno)));
-    }
-    const uint8_t* saved = static_cast<const uint8_t*>(mapping);
-    for (const Memory::RegionInfo& r : live) {
-        std::string host_err;
-        void* host = memory.host_pointer(r.base, r.size, &host_err);
-        if (!host) {
-            munmap(mapping, static_cast<size_t>(kImageBytes));
-            return failure(FaultCode::PageFault,
-                           "cannot write back device allocation " +
-                               hex64(r.base) + ": " + host_err);
-        }
-        std::memcpy(host, saved + placements[r.base].image_offset, r.size);
-    }
-    munmap(mapping, static_cast<size_t>(kImageBytes));
-
     std::fprintf(stderr,
                  "aurora-sim: kernel '%s': %u workgroup(s) x %u thread(s), "
                  "cycles=%llu, image=%zu bytes\n",
                  kernel.name.empty() ? "<unnamed>" : kernel.name.c_str(),
                  grid[0], block[0], static_cast<unsigned long long>(cycles),
-                 image.size());
+                 rel.image.size());
 
     DispatchResult result = DispatchResult::success(cycles, grid[0]);
     result.cycles = cycles;
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// RTL graphics: fixed-function rasterizer, fragment shader and ROP
+// ---------------------------------------------------------------------------
+
+DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
+    if (job.triangle_count == 0) return DispatchResult::success(0, 0);
+    if (job.width == 0 || job.height == 0 || job.width > 4096 ||
+        job.height > 4096) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL rasterizer accepts 1..4096 pixel targets");
+    }
+    std::string err;
+    Relocated rel;
+    if (!build_relocated(memory, &rel, &err))
+        return failure(FaultCode::PageFault, err);
+    uint64_t vb = 0, frag = 0, count = 0;
+    if (!map_address(rel, job.vertex_base,
+                     static_cast<uint64_t>(job.triangle_count) * 128u, &vb,
+                     &err)) {
+        return failure(FaultCode::PageFault, "raster vertex buffer: " + err);
+    }
+    if (!map_address(rel, job.fragment_base, 64, &frag, &err))
+        return failure(FaultCode::PageFault, "raster fragment buffer: " + err);
+    if (!map_address(rel, job.count_addr, 4, &count, &err))
+        return failure(FaultCode::PageFault, "raster count word: " + err);
+
+    // A script that launches no kernel never sets STATUS.done and the harness
+    // then exits non-zero.  Prime the status with a one-word EXIT kernel so a
+    // raster-only job is an ordinary successful script.
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+
+    const std::string script =
+        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
+        "R " + hex64(vb) + " " + std::to_string(job.triangle_count) + " " +
+        hex64(frag) + " " + hex64(count) + " " + std::to_string(job.width) +
+        " " + std::to_string(job.height) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err))
+        return failure(run_code, err);
+
+    uint64_t cycles = 0, frags = 0;
+    (void)find_u64_after(log, "raster done in ", &cycles);
+    (void)find_u64_after(log, "frags=", &frags);
+    std::fprintf(stderr,
+                 "aurora-rtl: raster %u triangle(s) %ux%u: %llu fragment(s), "
+                 "%llu cycles\n",
+                 job.triangle_count, job.width, job.height,
+                 static_cast<unsigned long long>(frags),
+                 static_cast<unsigned long long>(cycles));
+    DispatchResult result = DispatchResult::success(cycles, 1);
+    result.cycles = cycles;
+    result.fragments = frags;
+    return result;
+}
+
+DispatchResult SimBackendImpl::shade(const ShadeJob& job, Memory& memory) {
+    if (job.invocations == 0) return DispatchResult::success(0, 0);
+    if (job.fragment.code.empty())
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment shader has no code");
+    if (job.block == 0 || job.block > kMaxThreads) {
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment shader block size " +
+                           std::to_string(job.block) +
+                           " outside the RTL 1.." +
+                           std::to_string(kMaxThreads) + " thread range");
+    }
+    const uint64_t code_bytes = job.fragment.code.size() * sizeof(uint64_t);
+    if (code_bytes > kCodeLimit - kCodeBase) {
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment shader code does not fit the 512 KiB code "
+                       "region at 1 MiB");
+    }
+    if (job.fragment.entry_pc % 8 != 0 ||
+        static_cast<uint64_t>(job.fragment.entry_pc) >= code_bytes) {
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment shader entry_pc is outside the code (8-byte "
+                       "aligned entries only)");
+    }
+    std::string isa_error;
+    if (!validate_program(job.fragment, &isa_error))
+        return failure(FaultCode::IllegalInstruction, isa_error);
+    if (job.in_stride == 0 || job.out_stride == 0) {
+        return failure(FaultCode::IllegalInstruction,
+                       "graphics staging strides must be non-zero");
+    }
+    const uint32_t grid = (job.invocations + job.block - 1) / job.block;
+    if (grid > kMaxGrid) {
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment shader grid " + std::to_string(grid) +
+                           " exceeds the RTL 16-bit GRID register");
+    }
+
+    std::vector<uint8_t> constants(abi::CONST_BANK_BYTES, 0);
+    auto put32 = [&](uint32_t off, uint32_t v) {
+        std::memcpy(constants.data() + off, &v, 4);
+    };
+    auto put64 = [&](uint32_t off, uint64_t v) {
+        std::memcpy(constants.data() + off, &v, 8);
+    };
+    put64(abi::GRAPHICS_IN_BASE, job.in_base);
+    put32(abi::GRAPHICS_IN_STRIDE, job.in_stride);
+    put64(abi::GRAPHICS_OUT_BASE, job.out_base);
+    put32(abi::GRAPHICS_OUT_STRIDE, job.out_stride);
+
+    std::string err;
+    Relocated rel;
+    if (!build_relocated(memory, &rel, &err))
+        return failure(FaultCode::PageFault, err);
+    if (!relocate_constant_addresses(&constants, rel, &err))
+        return failure(FaultCode::PageFault, err);
+    std::memcpy(rel.image.data() + kConstBase, constants.data(),
+                abi::CONST_BANK_BYTES);
+    std::memcpy(rel.image.data() + kCodeBase, job.fragment.code.data(),
+                static_cast<size_t>(code_bytes));
+
+    uint64_t in_img = 0, out_img = 0;
+    if (!map_address(rel, job.in_base,
+                     static_cast<uint64_t>(job.invocations) * job.in_stride,
+                     &in_img, &err)) {
+        return failure(FaultCode::PageFault, "fragment input staging: " + err);
+    }
+    if (!map_address(rel, job.out_base,
+                     static_cast<uint64_t>(job.invocations) * job.out_stride,
+                     &out_img, &err)) {
+        return failure(FaultCode::PageFault, "fragment output staging: " + err);
+    }
+
+    const std::string script =
+        "L " + hex64(kCodeBase) + " " + std::to_string(grid) + " " +
+        std::to_string(job.block) + " " + hex64(kConstBase) + " " +
+        std::to_string(job.fragment.entry_pc) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err))
+        return failure(run_code, err);
+
+    uint64_t cycles = 0;
+    (void)find_u64_after(log, "kernel done in ", &cycles);
+    std::fprintf(stderr,
+                 "aurora-rtl: shade %u invocation(s), %llu cycles\n",
+                 job.invocations, static_cast<unsigned long long>(cycles));
+    DispatchResult result = DispatchResult::success(cycles, grid);
+    result.cycles = cycles;
+    return result;
+}
+
+DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
+    if (job.width == 0 || job.height == 0 || job.width > 4096 ||
+        job.height > 4096) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL ROP accepts 1..4096 pixel targets");
+    }
+    std::string err;
+    Relocated rel;
+    if (!build_relocated(memory, &rel, &err))
+        return failure(FaultCode::PageFault, err);
+
+    const uint64_t pixels = static_cast<uint64_t>(job.width) * job.height;
+    uint64_t frag_img = 0, count_img = 0, color_img = 0, depth_img = 0;
+    if (!map_address(rel, job.fragment_base, 64, &frag_img, &err))
+        return failure(FaultCode::PageFault, "fragment records: " + err);
+    if (!map_address(rel, job.count_addr, 4, &count_img, &err))
+        return failure(FaultCode::PageFault, "fragment count word: " + err);
+    if (!map_address(rel, job.color_base, pixels * 4, &color_img, &err))
+        return failure(FaultCode::PageFault, "colour attachment: " + err);
+    if (job.depth_enable && !map_address(rel, job.depth_base, pixels * 4,
+                                         &depth_img, &err))
+        return failure(FaultCode::PageFault, "depth attachment: " + err);
+
+    // The ROP has no completion status of its own and the harness exits with
+    // the kernel STATUS; prime it with a one-word EXIT kernel.
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+
+    const std::string script =
+        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
+        "O " + hex64(frag_img) + " " + hex64(color_img) + " " +
+        hex64(depth_img) + " " + hex64(count_img) + " " +
+        std::to_string(job.width) + " " + std::to_string(job.height) + " " +
+        (job.depth_enable ? "1" : "0") + " " + (job.depth_write ? "1" : "0") +
+        " " + std::to_string(job.depth_func & 3u) + " 0 " +
+        std::to_string(job.write_mask & 0xFu) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err))
+        return failure(run_code, err);
+
+    uint64_t cycles = 0, passed = 0, total = 0;
+    (void)find_u64_after(log, "rop done in ", &cycles);
+    {
+        const size_t at = log.rfind("passed=");
+        if (at != std::string::npos) {
+            const char* p = log.c_str() + at + 7;
+            char* end = nullptr;
+            passed = std::strtoull(p, &end, 10);
+            if (end && *end == '/') total = std::strtoull(end + 1, nullptr, 10);
+        }
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: rop %llu fragment(s), passed=%llu, %llu cycles\n",
+                 static_cast<unsigned long long>(total),
+                 static_cast<unsigned long long>(passed),
+                 static_cast<unsigned long long>(cycles));
+    DispatchResult result = DispatchResult::success(cycles, 1);
+    result.cycles = cycles;
+    result.fragments = total;
+    result.passed = passed;
     return result;
 }
 
