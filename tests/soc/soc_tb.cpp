@@ -295,8 +295,8 @@ int main(int argc, char **argv) {
     // per-context heads/fences/faults it observed there. The testbench
     // re-checks them instead of assuming the vecadd output buffers, and
     // requires the firmware's own success marker.
-    uint32_t ev[16] = {0};
-    for (uint32_t i = 0; i < 16; i += 2) {
+    uint32_t ev[24] = {0};
+    for (uint32_t i = 0; i < 24; i += 2) {
       uint64_t pair = dbg_read_value(RING_EVIDENCE + i * 4);
       ev[i] = uint32_t(pair & 0xffffffffu);
       ev[i + 1] = uint32_t(pair >> 32);
@@ -311,14 +311,21 @@ int main(int argc, char **argv) {
               (ev[7] & 0x2u) != 0u &&
               // final state: both contexts recovered independently
               ev[8] == 0x80u && ev[9] == 0x55u && ev[10] == 0u &&
-              ev[11] == 0x20u && ev[12] == 0x44u && ev[13] == 0u;
+              ev[11] == 0x20u && ev[12] == 0x44u && ev[13] == 0u &&
+              // G4.3: coherent host writes happened, at least one rewrote a
+              // cached ring line, and each context's doorbell was published.
+              ev[15] != 0u && ev[16] != 0u && ev[18] != 0u &&
+              ev[19] != 0u && ev[20] == 3u && ev[21] == 3u &&
+              ev[23] == 0xfa11u;
     std::printf("soc_tb: %s (mode=ring-multi exit=0x%08x status=0x%08x "
                 "iso ctx0 h=0x%x f=0x%x fault=0x%x ctx1 h=0x%x f=0x%x "
                 "fault=0x%x | final ctx0 h=0x%x f=0x%x fault=0x%x "
-                "ctx1 h=0x%x f=0x%x fault=0x%x cycles=%llu)\n",
+                "ctx1 h=0x%x f=0x%x fault=0x%x | coh w=%u hit=%u wb=%u "
+                "inv=%u wait=%u pub0=%u pub1=%u cycles=%llu)\n",
                 ok ? "PASS" : "FAIL", exit_code, status,
                 ev[1], ev[2], ev[3], ev[4], ev[5], ev[6],
                 ev[8], ev[9], ev[10], ev[11], ev[12], ev[13],
+                ev[15], ev[16], ev[17], ev[18], ev[19], ev[20], ev[21],
                 (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;

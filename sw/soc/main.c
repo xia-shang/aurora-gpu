@@ -134,6 +134,14 @@ typedef volatile u32 vu32;
 #define R_CP_CTX_PENDING 0x13a0u
 #define R_CP_CTX_ACTIVE 0x13a4u
 #define R_CP_CTX_COUNT 0x13a8u
+#define R_CP_CTX_PUBLISHED 0x13acu
+
+/* G4.3 coherent host-write aperture counters (L2 extension window). */
+#define R_L2_COH_WRITES 0x13d8u
+#define R_L2_COH_HITS 0x13dcu
+#define R_L2_COH_WRITEBACKS 0x13e0u
+#define R_L2_COH_INVALIDATIONS 0x13e4u
+#define R_L2_COH_WAIT_CYCLES 0x13e8u
 
 /* Sv39 MMU control/status window (docs/mmu-integration.md 3.5). */
 #define R_MMU_ENABLE 0x01e0u
@@ -365,11 +373,13 @@ static void l2_publish_ring(void) {
  * doorbells, heads and fences, then a fault in context 1 while context 0
  * keeps draining, followed by clear-fault recovery and an isolated reset.
  *
- * Appended commands are always published into a 64-byte line the CP has not
- * fetched yet: a ring fetch is line-granular and the L2 can otherwise serve
- * the stale copy. The one rewrite of an already-fetched line (repairing
- * context 1 at its faulting head) explicitly flushes and invalidates the L2
- * first, which is the SoC ring-coherency rule documented in docs/cp-abi.md. */
+ * G4.3: every CPU store is published through the GPU's coherent host-write
+ * aperture before it commits, so the firmware appends commands to lines the
+ * CP has already fetched without any manual flush/invalidate. The repair of
+ * context 1 at its faulting head and the final context-0 commands at 0x60/0x70
+ * deliberately rewrite an already-cached 64-byte line; the CP must observe
+ * them (command/fence) after the doorbell. The explicit flush+invalidate path
+ * is still exercised once at the end as a diagnostic. */
 static void run_ring_multi(void) {
     u32 i;
     u32 count = GPU_REG(R_CP_CTX_COUNT);
@@ -425,14 +435,10 @@ static void run_ring_multi(void) {
 
     /* Fault isolation: context 1 hits an unknown opcode on the fresh 0x40 line
      * (0x40..0x7f, never fetched before); context 0 still retires its next
-     * NOP+FENCE pair written on the same line. The 0x60/0x70 commands are
-     * pre-published in that line but only rung after the fault phase, so they
-     * test the line staying visible across the context's fault recovery. */
+     * NOP+FENCE pair written on the same line. */
     cp_cmd(CP1_RING, 0x40u, 0xEEu, 0u, 0u, 0u, 0u);
     cp_cmd(CP0_RING, 0x40u, 0u, 0u, 0u, 0u, 0u);
     cp_cmd(CP0_RING, 0x50u, 5u, 0u, 0u, 0x33u, 0u);
-    cp_cmd(CP0_RING, 0x60u, 0u, 0u, 0u, 0u, 0u);
-    cp_cmd(CP0_RING, 0x70u, 5u, 0u, 0u, 0x55u, 0u);
     cp_ctx_doorbell(0u, 0x60u);
     cp_ctx_doorbell(1u, 0x50u);
 
@@ -499,10 +505,10 @@ static void run_ring_multi(void) {
     }
 
     /* Repair context 1 at the faulting entry. This rewrites a line the CP
-     * already fetched, so flush+invalidate the L2 before clear-fault makes
-     * the repaired NOP visible; the context then resumes at the saved head. */
+     * already fetched; the coherent host-write path invalidates the cached
+     * copy per store, so no manual flush/invalidate is needed and the context
+     * resumes at the saved head observing the repaired NOP. */
     cp_cmd(CP1_RING, 0x40u, 0u, 0u, 0u, 0u, 0u);
-    l2_publish_ring();
     cp_ctx_select(1u);
     GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
     for (i = 0; i < 4000000u; ++i) {
@@ -530,9 +536,13 @@ static void run_ring_multi(void) {
         fail(0x60u, GPU_REG(R_CP_CTX_HEAD));
     }
 
-    /* Post-reset recovery: context 0 advances through the rest of its cached
-     * line (NOP+FENCE 0x55) while context 1 restarts from a brand-new,
-     * never-fetched ring base. Both drain with independent heads/fences. */
+    /* Post-reset recovery: context 0 appends NOP+FENCE 0x55 at 0x60/0x70 into
+     * the 0x40 line the CP fetched (and has cached) long ago, then rings the
+     * doorbell. This is the cached-line publication test: the coherence path
+     * must make the new commands visible without a manual flush. Context 1
+     * restarts from a brand-new, never-fetched ring base. */
+    cp_cmd(CP0_RING, 0x60u, 0u, 0u, 0u, 0u, 0u);
+    cp_cmd(CP0_RING, 0x70u, 5u, 0u, 0u, 0x55u, 0u);
     cp_ctx_doorbell(0u, 0x80u);
     cp_ctx_config(1u, CP1_RING2, 0x44u);
     cp_cmd(CP1_RING2, 0x00u, 0u, 0u, 0u, 0u, 0u);
@@ -566,6 +576,23 @@ static void run_ring_multi(void) {
         ev[12] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
         ev[13] = GPU_REG(R_CP_CTX_FAULT);
         ev[14] = 0xc0deu;
+        /* G4.3 evidence: host-coherence counters and per-context doorbell
+         * publication count. A nonzero hit count proves that at least one
+         * host store rewrote an already-cached ring line. */
+        ev[15] = GPU_REG(R_L2_COH_WRITES);
+        ev[16] = GPU_REG(R_L2_COH_HITS);
+        ev[17] = GPU_REG(R_L2_COH_WRITEBACKS);
+        ev[18] = GPU_REG(R_L2_COH_INVALIDATIONS);
+        ev[19] = GPU_REG(R_L2_COH_WAIT_CYCLES);
+        cp_ctx_select(0u);
+        ev[20] = GPU_REG(R_CP_CTX_PUBLISHED);
+        cp_ctx_select(1u);
+        ev[21] = GPU_REG(R_CP_CTX_PUBLISHED);
+        ev[22] = GPU_REG(R_L2_STATUS);
+        /* Fallback/diagnostic: the explicit flush+invalidate path still works.
+         * Nothing is in flight here, so this exercises the registers only. */
+        l2_publish_ring();
+        ev[23] = 0xfa11u;
     }
     uart_puts("CP RING MULTI OK\n");
 }
@@ -943,6 +970,21 @@ static void run_workload(void) {
             }
             ++polls;
             ++printAt;
+            if (printAt == 1000u) {
+                uart_puts("dbg st=");
+                uart_hex(status);
+                uart_puts(" irq=");
+                uart_hex(GPU_REG(R_IRQ_STATUS));
+                uart_puts(" pc=");
+                uart_hex(GPU_REG(0x0060u));
+                uart_puts(" cu=");
+                uart_hex(GPU_REG(0x0064u));
+                uart_puts(" s1=");
+                uart_hex(GPU_REG(0x00a4u));
+                uart_puts(" ret=");
+                uart_hex(GPU_REG(0x00b8u));
+                uart_puts("\n");
+            }
             if (printAt == 5000u) {
                 printAt = 0;
                 uart_puts("poll status=");

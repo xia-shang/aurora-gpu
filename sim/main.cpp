@@ -241,6 +241,9 @@ struct Options {
   uint32_t fb_w = 256, fb_h = 256;
   uint32_t coalesce = 1;
   uint32_t l2 = 1;
+  // G4.3: host memory writes use the RTL coherent host-write aperture. Set to
+  // 0 to use the legacy explicit flush+invalidate fallback (diagnostic A/B).
+  uint32_t host_coh = 1;
   std::string perf_trace;
   std::string gpu_fw;
   bool mcu_test = false;
@@ -313,9 +316,12 @@ static void mem_put_word(uint64_t addr, uint32_t v) {
 }
 
 // The Verilator host owns the backing array and writes device memory out of
-// band (ring staging, test inputs). With the L2 enabled that is a
-// non-coherent I/O write: drain dirty lines to memory first, apply the host
-// write, then invalidate the cached copies. No-ops when the L2 is disabled.
+// band (ring staging, test inputs, descriptors). `put_word` uses the RTL
+// coherent host-write aperture (`HostCohPort`): the GPU cleans and invalidates
+// the matching L2 line and quiesces the device stream, the testbench applies
+// the store to the backing array, then releases the aperture. With
+// `--host-coh 0` the legacy explicit flush+invalidate sequence is used, which
+// is kept as a fallback/diagnostic path.
 static bool l2_active() { return dut != nullptr && opt.l2 != 0; }
 
 static void l2_sync() {
@@ -339,7 +345,35 @@ static void l2_invalidate() {
   host_write(REG_L2_CTL, 0x1u | 0x4u);  // enable + invalidate request
 }
 
+// Drive the coherent host-write aperture for one 4-byte store. The store is
+// applied to the backing array only after the GPU reports `done`, and the
+// aperture stays open until after the store, so no device request can refill
+// the line in between.
+static void coh_put_word(uint64_t addr, uint32_t v) {
+  dut->io_coh_valid = 1;
+  dut->io_coh_addr = addr;
+  dut->eval();
+  uint64_t guard = 0;
+  while (!dut->io_coh_done) {
+    if (++guard > 2000000ull) {
+      std::fprintf(stderr, "[coh] aperture did not complete (addr=0x%llx)\n",
+                   (unsigned long long)addr);
+      std::exit(1);
+    }
+    tick();
+  }
+  mem_put_word(addr, v);
+  dut->io_coh_valid = 0;
+  dut->io_coh_addr = 0;
+  dut->eval();
+  tick();
+}
+
 static void put_word(uint64_t addr, uint32_t v) {
+  if (l2_active() && opt.host_coh) {
+    coh_put_word(addr, v);
+    return;
+  }
   l2_sync();
   mem_put_word(addr, v);
   l2_invalidate();
@@ -1526,6 +1560,7 @@ int main(int argc, char **argv) {
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--l2") opt.l2 = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
+    else if (a == "--host-coh") opt.host_coh = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--perf-trace") opt.perf_trace = next();
     else if (a == "--gpu-fw") opt.gpu_fw = next();
     else if (a == "--mcu-test") opt.mcu_test = true;
@@ -1539,7 +1574,7 @@ int main(int argc, char **argv) {
   if (opt.image.empty() && !opt.mcu_test) {
     std::cerr << "usage: aurora_sim --image img.bin [--script path] [--grid N] [--block N]\n"
                  "                  [--coalesce 0|1] [--l2 0|1] [--perf] [--perf-trace out.json]\n"
-                 "                  [--gpu-fw fw.bin] [--mcu-test]\n";
+                 "                  [--host-coh 0|1] [--gpu-fw fw.bin] [--mcu-test]\n";
     return 1;
   }
 
@@ -1552,6 +1587,8 @@ int main(int argc, char **argv) {
   dut->io_host_write = 0;
   dut->io_host_addr = 0;
   dut->io_host_wdata = 0;
+  dut->io_coh_valid = 0;
+  dut->io_coh_addr = 0;
   dut->io_mem_req_ready = 1;
   dut->io_mem_resp_valid = 0;
   dut->io_mem_resp_bits_id = 0;

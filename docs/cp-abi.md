@@ -497,15 +497,24 @@ live hand-over.
   misbehaving.
 - **Ring memory publication (SoC).** The CP fetches a 64-byte line for every
   command header. On the RV32I SoC the host CPU writes the backing SRAM
-  directly while the CP reads through the GPU L2, so a command appended to a
-  line the CP already fetched may stay invisible until that line is evicted.
-  Publish new commands into a **fresh 64-byte line** (never rewrite entries
-  of an already-fetched line), or flush the L2 (`L2_CTL` bit1, poll
-  `L2_STATUS` bit2) and then invalidate it (`L2_CTL` bit2) before ringing
-  `CP_CTX_TAIL`. The same rule applies when repairing a faulted command at
-  its existing head. `tests/cp/cp_ctx_tb.cpp` uses a coherent TB memory
-  model; `tests/soc/run_soc.sh --ring-multi` exercises both the fresh-line
-  append and the explicit-invalidate repair paths.
+  directly while the CP reads through the GPU L2. Since G4.3 every CPU store
+  to SRAM is announced on the GPU's coherent host-write aperture: the L2
+  writes back a dirty ring line, invalidates it, and quiesces device requests
+  until the store has committed (see
+  [`03-memory-model.md` §3.3](03-memory-model.md#33-coherent-host-write-aperture-g43-first-increment)).
+  A command appended to a line the CP already fetched is therefore visible on
+  the next ring fetch, with no host-side maintenance. The per-context rule is:
+  **all ring stores below the new `CP_CTX_TAIL` complete before the doorbell
+  MMIO store is issued**, so the doorbell is a release-like publication point
+  for that context; `CP_CTX_PUBLISHED` counts rung doorbells and the L2
+  `L2_COH_*` counters report the coherence work.
+  The explicit fallback is still available for diagnostics and for hosts
+  without the aperture: publish into a fresh 64-byte line, or flush the L2
+  (`L2_CTL` bit1, poll `L2_STATUS` bit2), invalidate it (`L2_CTL` bit2), then
+  ring `CP_CTX_TAIL`. `tests/cp/cp_ctx_tb.cpp` uses a coherent TB memory
+  model; `tests/soc/run_soc.sh --ring-multi` rewrites already-fetched ring
+  lines (fault repair at `0x40`, final `0x60`/`0x70` commands) and checks that
+  the CP observes them without the flush/invalidate sequence.
 - **No COPY/FILL yet.** Opcodes 3 and 4 are reserved and fault with `0x40`.
 - **WAIT is single-producer per context.** See §6.3; a WAIT for a sequence
   this context cannot produce times out. Cross-ring dependencies are the
@@ -568,7 +577,7 @@ transiently acknowledge a fence the host has not yet finished preparing (the
 CP samples `fenceSeq` when a fence retires, so programming both halves before
 ringing `RING_TAIL` is sufficient).
 
-### 9.4 Per-context BAR0 register bank (`0x1350..0x13a8`)
+### 9.4 Per-context BAR0 register bank (`0x1350..0x13ac`)
 
 The legacy window above always addresses **context 0**. The G7 bank selects
 any hardware context with `CP_CTX_SEL`; `CP_CTX_SEL` resets to 0, so a
@@ -600,6 +609,7 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13a0` | `CP_CTX_PENDING` | RO | bitmask of contexts with `head != tail` |
 | `0x13a4` | `CP_CTX_ACTIVE` | RO | context executing a command (stale when idle) |
 | `0x13a8` | `CP_CTX_COUNT` | RO | number of hardware contexts (4) |
+| `0x13ac` | `CP_CTX_PUBLISHED` | RO | doorbells rung for the selected context (G4.3 publication evidence) |
 
 ### 9.5 Context scheduler, isolation and preemption
 
@@ -690,10 +700,13 @@ VS→raster→FS→ROP pipeline. Both verify results in firmware and the testben
 re-checks them through the debug port. `--ring-multi` submits NOP/TIMESTAMP/
 FENCE/NOP commands on contexts 0 and 1 (both doorbells rung before either is
 enabled), verifies the two heads/fences independently, then faults context 1
-with an unknown opcode placed on a **fresh 64-byte line** while context 0
-finishes on the same line, repairs context 1 at its faulted head (flush +
-invalidate the L2 first, see the publication rule in §9.2), clears the fault
-and resumes at the saved head, resets context 1 to prove context 0 is
-unaffected, and finally restarts context 1 from a fresh ring base while
-context 0 advances through the rest of its cached line, so both contexts
-recover with independent heads and fences.
+with an unknown opcode while context 0 finishes on the same line, repairs
+context 1 by rewriting the **already-fetched** ring line at its faulted head
+(G4.3 coherent host write, no manual flush; see §9.2), clears the fault and
+resumes at the saved head, resets context 1 to prove context 0 is unaffected,
+and finally appends the NOP+FENCE `0x55` pair to the same already-cached
+context-0 line at `0x60`/`0x70` and rings the doorbell, while context 1
+restarts from a fresh ring base. Both contexts recover with independent
+heads/fences. The firmware also reads the `L2_COH_*` and `CP_CTX_PUBLISHED`
+counters into its evidence block and exercises the explicit flush+invalidate
+registers once as a diagnostic.

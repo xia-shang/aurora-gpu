@@ -1,0 +1,9 @@
+soc_tb: loaded 1736 bytes of firmware at 0x0 (654 cycles)
+Aurora SoC boot: RV32I + GPU
+GPU magic=0x4155524f version=0x00010000
+kernel copied, buffers filled
+GPU launched
+soc_tb: 50000 cycles (151.5 s, 330 cyc/s) pc=0x0000033c irq=0 arb(b=0 p=0 o=0 s=0) mb(st=0 awd=0 beat=0) mr(st=0 beat=0)
+soc_tb: 100000 cycles (307.2 s, 326 cyc/s) pc=0x00000324 irq=0 arb(b=0 p=0 o=0 s=0) mb(st=0 awd=0 beat=0) mr(st=0 beat=0)
+soc_tb: 150000 cycles (437.9 s, 343 cyc/s) pc=0x00000330 irq=0 arb(b=0 p=0 o=0 s=0) mb(st=0 awd=0 beat=0) mr(st=0 beat=0)
+soc_tb: 200000 cycles (564.3 s, 354 cyc/s) pc=0x0000031c irq=0 arb(b=0 p=0 o=0 s=0) mb(st=0 awd=0 beat=0) mr(st=0 beat=0)

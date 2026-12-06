@@ -22,6 +22,8 @@ import chisel3.util._
 class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val io = IO(new Bundle {
     val host = Flipped(new HostBus)
+    /** Coherent host-write aperture (G4.3). See [[HostCohPort]]. */
+    val coh = Flipped(new HostCohPort(c))
     val mem = new AuroraMemPort(c)
     val mem2 = new AuroraMemPort(c)
     val irq = Output(Bool())
@@ -69,6 +71,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
     m.io.in.resp.ready := arb.io.out.resp.ready
     m.io.mem.resp.valid := io.mem.resp.valid
     m.io.mem.resp.bits := io.mem.resp.bits
+    m.io.coh.valid := io.coh.valid && l2En
+    m.io.coh.addr := io.coh.addr
 
     io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
     io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
@@ -81,6 +85,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   }
   if (!c.useL2) {
     io.mem <> arb.io.out
+  }
+  // With the L2 bypassed the backing store is already authoritative, so a host
+  // write has no cached copy to clean and the aperture completes immediately.
+  if (c.useL2) {
+    io.coh.done := Mux(l2En, l2.get.io.coh.done, true.B)
+  } else {
+    io.coh.done := true.B
   }
 
   // The retained graphics port is unused. Drive a quiescent slave interface so
@@ -197,6 +208,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   val cpRingBase = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(c.addrBits.W))))
   val cpRingSize = RegInit(VecInit(Seq.fill(nCpCtx)(256.U(32.W))))
   val cpRingTail = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
+  // G4.3: number of doorbells rung for each context. A doorbell write is the
+  // producer's publication point: the coherent host-write aperture (see
+  // `io.coh`) has already committed every ring word below the new tail to the
+  // backing store by the time the MMIO store retires, so the CP's next ring
+  // fetch observes them. This counter exposes the semantic for tests.
+  val cpPublished = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
   val cpFenceSeq = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
   val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
   val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
@@ -428,6 +445,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
       HostRegs.CP_CTX_PENDING.U(16.W) -> cpPendingMask,
       HostRegs.CP_CTX_ACTIVE.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cp.io.activeCtx),
       HostRegs.CP_CTX_COUNT.U(16.W) -> nCpCtx.U(32.W),
+      HostRegs.CP_CTX_PUBLISHED.U(16.W) -> cpPublished(cpCtxSel),
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
       HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,
       HostRegs.MMU_SATP_HI.U(16.W) -> mmuSatpHi,
@@ -551,7 +569,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         cpRingBase(0) := Cat(0.U((c.addrBits - 32).W), io.host.wdata)
       }
       is(HostRegs.CP_RING_SIZE.U(16.W)) { cpRingSize(0) := io.host.wdata }
-      is(HostRegs.CP_RING_TAIL.U(16.W)) { cpRingTail(0) := io.host.wdata }
+      is(HostRegs.CP_RING_TAIL.U(16.W)) {
+        cpRingTail(0) := io.host.wdata
+        cpPublished(0) := cpPublished(0) + 1.U
+      }
       is(HostRegs.CP_FENCE_SEQ_LO.U(16.W)) {
         cpFenceSeq(0) := Cat(cpFenceSeq(0)(63, 32), io.host.wdata)
       }
@@ -581,7 +602,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
           Cat(io.host.wdata(c.addrBits - 33, 0), cpRingBase(cpCtxSel)(31, 0))
       }
       is(HostRegs.CP_CTX_SIZE.U(16.W)) { cpRingSize(cpCtxSel) := io.host.wdata }
-      is(HostRegs.CP_CTX_TAIL.U(16.W)) { cpRingTail(cpCtxSel) := io.host.wdata }
+      is(HostRegs.CP_CTX_TAIL.U(16.W)) {
+        cpRingTail(cpCtxSel) := io.host.wdata
+        cpPublished(cpCtxSel) := cpPublished(cpCtxSel) + 1.U
+      }
       is(HostRegs.CP_CTX_FENCE_SEQ_LO.U(16.W)) {
         cpFenceSeq(cpCtxSel) :=
           Cat(cpFenceSeq(cpCtxSel)(63, 32), io.host.wdata)
@@ -1036,16 +1060,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // after the G7 CP-context block so the original 0x1300..0x1348 ABI is
   // untouched.
   val l2ExtInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_EXT_BASE.U &&
-    io.host.addr < (HostRegs.L2_EXT_BASE + 0x28).U
+    io.host.addr < (HostRegs.L2_EXT_BASE + 0x40).U
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
     when(l2InGlobal) {
       switch(io.host.addr(7, 0)) {
         is(0x00.U) {
-          l2Rdata := Cat(0.U(29.W), l2FlushDoneSticky, m.io.flushBusy, l2En)
+          l2Rdata := Cat(0.U(27.W), m.io.coh.done, m.io.coh.valid,
+            l2FlushDoneSticky, m.io.flushBusy, l2En)
         }
-        is(0x04.U) { l2Rdata := Cat(0.U(29.W), l2FlushDoneSticky, m.io.flushBusy, l2En) }
+        is(0x04.U) {
+          l2Rdata := Cat(0.U(27.W), m.io.coh.done, m.io.coh.valid,
+            l2FlushDoneSticky, m.io.flushBusy, l2En)
+        }
         is(0x08.U) { l2Rdata := s.requests }
         is(0x0c.U) { l2Rdata := s.reads }
         is(0x10.U) { l2Rdata := s.readHits }
@@ -1078,6 +1106,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
         is(0xcc.U) { l2Rdata := s.eccCorrected }
         is(0xd0.U) { l2Rdata := s.eccUncorrected }
         is(0xd4.U) { l2Rdata := s.banks }
+        is(0xd8.U) { l2Rdata := s.cohWrites }
+        is(0xdc.U) { l2Rdata := s.cohHits }
+        is(0xe0.U) { l2Rdata := s.cohWritebacks }
+        is(0xe4.U) { l2Rdata := s.cohInvalidations }
+        is(0xe8.U) { l2Rdata := s.cohWaitCycles }
       }
     }
   }

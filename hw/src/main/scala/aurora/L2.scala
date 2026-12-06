@@ -60,6 +60,12 @@ class L2(c: AuroraConfig) extends Module {
     val invalidate = Input(Bool())
     val flushBusy = Output(Bool())
     val flushDone = Output(Bool())
+    /** G4.3 coherent host-write aperture: the host holds `valid`/`addr` while
+      * the L2 writes back a dirty line (if any) and invalidates the matching
+      * line, then asserts `done`. Device requests are not accepted from the
+      * cycle `valid` rises until it falls, so a fill cannot race the host
+      * store into the same line. */
+    val coh = Flipped(new HostCohPort(c))
     /** Cycle-accurate counters for the perf window (docs/perf.md). */
     val stats = Output(new Bundle {
       val requests = UInt(32.W)
@@ -90,6 +96,12 @@ class L2(c: AuroraConfig) extends Module {
       val eccCorrected = UInt(32.W)
       val eccUncorrected = UInt(32.W)
       val banks = UInt(32.W)
+      // G4.3 host-coherence counters.
+      val cohWrites = UInt(32.W)
+      val cohHits = UInt(32.W)
+      val cohWritebacks = UInt(32.W)
+      val cohInvalidations = UInt(32.W)
+      val cohWaitCycles = UInt(32.W)
     })
   })
 
@@ -313,11 +325,38 @@ class L2(c: AuroraConfig) extends Module {
     flushRdPend := false.B
   }
 
+  // ------------------------------------------------- host-coherence FSM
+  // This is the G4.3 coherent host aperture. A host write to device memory is
+  // announced before it commits: the L2 waits until the device stream is
+  // completely idle, writes back a dirty copy of the line, invalidates it, and
+  // pulses `done`. While either `io.coh.valid` or the FSM is active, no new
+  // device request is accepted, so a device line fill cannot install a stale
+  // line between the host invalidate and the host store.
+  val cIdle :: cLookup :: cRead :: cClean :: cWaitClean :: cInv :: cDone :: Nil =
+    Enum(7)
+  val cohState = RegInit(cIdle)
+  val cohAddrReg = Reg(UInt(c.addrBits.W))
+  val cohSet = Reg(UInt(setBits.W))
+  val cohTag = Reg(UInt(tagBits.W))
+  val cohWay = Reg(UInt(wayBits.W))
+  val cohHitReg = RegInit(false.B)
+  val cohDirtyReg = RegInit(false.B)
+  val cohRdata = RegInit(0.U(c.dataBits.W))
+  val cohRdPend = RegInit(false.B)
+  val cohDone = RegInit(false.B)
+  when(cohRdPend) {
+    cohRdata := rdataLine
+    cohRdPend := false.B
+  }
+  val cohBusy = cohState =/= cIdle
+  val cohActive = io.coh.valid || cohBusy
+  io.coh.done := cohDone
+
   // ------------------------------------------------------------ accept path
   val freeSlotVec = VecInit(sl.map(s => !s.valid))
   val freeSlotIdx = PriorityEncoder(freeSlotVec).pad(slotBits)
   val canAccept = fsm === fsIdle && !flushReq && !invReq && !atomicAny &&
-    freeSlotVec.asUInt.orR
+    !cohActive && freeSlotVec.asUInt.orR
   io.in.req.ready := canAccept
   val acceptFire = canAccept && io.in.req.valid
   when(acceptFire) {
@@ -618,13 +657,13 @@ class L2(c: AuroraConfig) extends Module {
 
   switch(fsm) {
     is(fsIdle) {
-      when(invPend && idleNoWork) {
+      when(invPend && idleNoWork && !cohBusy) {
         valid := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
         dirty := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
         dirtyCount := 0.U
         invPend := false.B
         flushPend := false.B
-      }.elsewhen(flushReq && idleNoWork) {
+      }.elsewhen(flushReq && idleNoWork && !cohBusy) {
         flushPend := true.B
         flushIdx := 0.U
         fsm := fsStart
@@ -680,6 +719,74 @@ class L2(c: AuroraConfig) extends Module {
     }
   }
 
+  // ----------------------------------------------- host-coherence sequencer
+  // A host write starts the sequence only when every other L2 state machine is
+  // idle. Because `io.coh.valid` already gates the accept path, no request can
+  // enter after the host asserts it, and `idleNoWork` guarantees that no fill,
+  // writeback, atomic or slot action can still be in flight for the line.
+  val cohHitVec = VecInit(Seq.tabulate(ways)(w =>
+    valid(cohSet)(w) && tags(cohSet)(w) === cohTag))
+  val cohHitNow = cohHitVec.asUInt.orR
+  val cohWayNow = PriorityEncoder(cohHitVec).pad(wayBits)
+  val cohDirtyNow = cohHitNow && dirty(cohSet)(cohWayNow)
+  val cohStart = io.coh.valid && !cohDone && cohState === cIdle &&
+    fsm === fsIdle && !flushReq && !invReq && idleNoWork
+
+  when(cohState === cIdle && !io.coh.valid) { cohDone := false.B }
+  when(cohStart) {
+    cohAddrReg := io.coh.addr
+    cohSet := setOf(io.coh.addr)
+    cohTag := tagOf(io.coh.addr)
+    cohDone := false.B
+    cohState := cLookup
+  }
+  switch(cohState) {
+    is(cIdle) {}
+    is(cLookup) {
+      cohHitReg := cohHitNow
+      cohWay := cohWayNow
+      cohDirtyReg := cohDirtyNow
+      when(cohHitNow && cohDirtyNow) {
+        // Read the dirty line and write it back before the host store lands,
+        // so the host write only replaces its own bytes.
+        readAddr := lineIndex(cohSet, cohWayNow)
+        cohRdPend := true.B
+        cohState := cRead
+      }.otherwise {
+        cohState := Mux(cohHitNow, cInv, cDone)
+      }
+    }
+    is(cRead) {
+      when(!cohRdPend) { cohState := cClean }
+    }
+    is(cClean) {
+      when(memQ.io.enq.ready) {
+        enqValid := true.B
+        enqBits.kind := kWriteback
+        enqBits.addr := lineBase(cohAddrReg)
+        enqBits.data := cohRdata
+        cohState := cWaitClean
+      }
+    }
+    is(cWaitClean) {
+      // Nothing else is in the L2 at this point, so an empty queue with no
+      // outstanding memory request means the clean writeback has completed.
+      when(!memQ.io.deq.valid && !memWait) { cohState := cInv }
+    }
+    is(cInv) {
+      when(cohHitReg) {
+        valid(cohSet)(cohWay) := false.B
+        dirty(cohSet)(cohWay) := false.B
+        when(cohDirtyReg) { dirtyCount := dirtyCount - 1.U }
+      }
+      cohState := cDone
+    }
+    is(cDone) {
+      cohDone := true.B
+      cohState := cIdle
+    }
+  }
+
   // -------------------------------------------------------------- counters
   val stRequests = RegInit(0.U(32.W))
   val stReads = RegInit(0.U(32.W))
@@ -701,6 +808,11 @@ class L2(c: AuroraConfig) extends Module {
   val stMshrMerges = RegInit(0.U(32.W))
   val stMshrFull = RegInit(0.U(32.W))
   val stHitUnderMiss = RegInit(0.U(32.W))
+  val stCohWrites = RegInit(0.U(32.W))
+  val stCohHits = RegInit(0.U(32.W))
+  val stCohWritebacks = RegInit(0.U(32.W))
+  val stCohInvalidations = RegInit(0.U(32.W))
+  val stCohWaitCycles = RegInit(0.U(32.W))
 
   val incEvictions = evictInc.asUInt
   val incMshrAllocs = mshrAllocInc.asUInt
@@ -741,6 +853,11 @@ class L2(c: AuroraConfig) extends Module {
     stMshrMerges := 0.U
     stMshrFull := 0.U
     stHitUnderMiss := 0.U
+    stCohWrites := 0.U
+    stCohHits := 0.U
+    stCohWritebacks := 0.U
+    stCohInvalidations := 0.U
+    stCohWaitCycles := 0.U
   }.otherwise {
     when(acceptFire) {
       stRequests := stRequests + 1.U
@@ -770,6 +887,14 @@ class L2(c: AuroraConfig) extends Module {
     stMshrMerges := stMshrMerges + incMshrMerges
     stMshrFull := stMshrFull + incMshrFull
     stHitUnderMiss := stHitUnderMiss + incHitUnderMiss
+    when(cohStart) { stCohWrites := stCohWrites + 1.U }
+    when(cohState === cInv) {
+      when(cohHitReg) { stCohHits := stCohHits + 1.U }
+      when(cohDirtyReg) { stCohWritebacks := stCohWritebacks + 1.U }
+      stCohInvalidations := stCohInvalidations +
+        Mux(cohHitReg, 1.U, 0.U)
+    }
+    when(io.coh.valid && !cohDone) { stCohWaitCycles := stCohWaitCycles + 1.U }
   }
 
   io.stats.requests := stRequests
@@ -798,4 +923,9 @@ class L2(c: AuroraConfig) extends Module {
   io.stats.eccCorrected := 0.U
   io.stats.eccUncorrected := 0.U
   io.stats.banks := 0.U
+  io.stats.cohWrites := stCohWrites
+  io.stats.cohHits := stCohHits
+  io.stats.cohWritebacks := stCohWritebacks
+  io.stats.cohInvalidations := stCohInvalidations
+  io.stats.cohWaitCycles := stCohWaitCycles
 }

@@ -758,6 +758,9 @@ at run time, and `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. Still
 missing from G4: hashed slices/banks, ECC, sectors, zero/constant compression,
 a real memory controller with FR-FCFS/QoS, an I/O-coherent fabric, I-fetch
 translation, ASID/shootdown, IOMMU and UMA boot; `MEMBAR` remains a no-op.
+The **first G4.3 increment** is now in place: a coherent host-write aperture
+removes the "fresh 64-byte line + explicit L2 flush/invalidate" workaround for
+command-ring and doorbell publication (see the G4.3 status below).
 **Verification:** V1/V2 + formal + V3 L1. **Depends on:** G1, G3.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -804,6 +807,40 @@ line-read/line-write/atomic paths are covered by the L2 integration tests.
 Not done: 16+ hashed slices/banks, ECC, sector granularity, zero/constant
 compression and the FR-FCFS controller. The ECC and bank counter registers
 exist only as documented zero stubs.
+
+**G4.3 status (first increment: coherent host-write aperture).** The GPU now
+has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,
+`L2.io.coh`). An out-of-band host writer announces a store; the L2 stops
+accepting device requests, drains to idle, writes back a dirty copy of the
+matching line, invalidates it, and asserts `done`; the host commits the store
+while the aperture is still open, then releases it. The next device fetch
+misses and observes the host data. `AuroraSoC` wires this to every RV32I store
+into shared SRAM (the CPU request is held until the L2 is done and the SRAM
+write has completed), so `sw/soc` can append commands to an already-fetched
+command-ring line and publish them with `CP_CTX_TAIL` without any manual
+flush. `sim/main.cpp` uses the same aperture for its out-of-band device
+memory writes; `--host-coh 0` keeps the old flush/invalidate path as a
+diagnostic fallback.
+
+Evidence: `tests/l2/` now includes clean-line and dirty-line host-write cases
+(invalidate then refetch with host data; dirty writeback before the host
+store) in addition to the 29/29 G4.2 checks. `tests/soc/run_soc.sh
+--ring-multi` repairs a faulted context by rewriting the ring line the CP
+already fetched and appends `0x60`/`0x70` NOP+FENCE to an already-cached
+context-0 line, requiring the CP to resume/observe them with **no** explicit
+flush or invalidate; it re-checks `L2_COH_*` and `CP_CTX_PUBLISHED` evidence
+and still exercises the explicit flush/invalidate registers once as a
+fallback/diagnostic. The `vecadd`, `--ring`, `--triangle32`, `--mmu`, MCU and
+L2 tests are unchanged in behaviour.
+
+Deliberately **not** claimed: this is invalidate-on-host-write, not a MESI
+protocol. Device-device coherence still relies on one single-outstanding L2
+being the only GPU point of coherence; there are no hashed slices or peer
+devices. The SoC CPU has no data cache, so no CPU-cache coherence is needed or
+implemented. The GPU L1D/L1I stay non-coherent/write-through; there is no
+coherent page walk, IOMMU/ATS, UMA boot or weak-model acquire/release
+(`MEMBAR` remains a no-op). Host *reads* are not announced; they rely on the
+kernel/raster/ROP/CP-fence boundary flush.
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus
@@ -918,9 +955,11 @@ Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), ASID/VMID,
 mid-command or instruction/warp-level preemption, full CU state save/restore,
 per-context hang detection/watchdog around a wedged command, nested IRQ
 handling, CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC
-and power/clock gating. The RV32I SoC also has no host-coherent ring
-publication path: the host must append into a fresh 64-byte line or
-flush+invalidate the GPU L2 before rewriting a consumed line (cp-abi §9.2).
+and power/clock gating. The RV32I SoC ring publication path is now coherent
+for host *stores* (the G4.3 host-write aperture): the host can rewrite a
+consumed ring line and ring the doorbell without a manual flush. This is not a
+full CPU/GPU coherent fabric (no CPU cache, no IOMMU, no peer-device
+coherence); see cp-abi §9.2.
 **Verification:** V1/V2 + V3 L1 (V3 not started). **Depends on:** G3, G4.
 
 | # | Work package (ordered) | Deliverable | Done when |

@@ -52,7 +52,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model | G4.2 remainder: 16+ hashed slices/banks, ECC, sectored lines, zero/constant compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
-| Host coherence | None | None in v1; explicit fences only |
+| Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
 AISA addresses in register pairs are 64-bit containers. Aurora defines a
@@ -93,13 +93,15 @@ fences/cache maintenance.
 
 The L1 stays **write-through, no write-allocate**; the integrated L2 is
 **write-back** and is the GPU point of coherence for the devices behind it.
-Because the Verilator host writes device memory out of band, `sim/main.cpp`
-models an I/O-coherent writer: it flushes the L2 and then invalidates the
-written lines around each host-side memory write. The RV32I SoC CPU has no
-cache of its own but also bypasses the GPU L2, so ring publishers there must
-use the same discipline (or append only into a fresh 64-byte line); see
-[`cp-abi.md` §9.2](cp-abi.md#92-caveats). ECC and
-the fabric-level coherent protocol are still G4.2/G4.3 work. Ordering
+The Verilator host and the RV32I SoC CPU write device memory out of band, so
+both drive the G4.3 coherent host-write aperture: around each host store the
+L2 drains, writes back a dirty copy of the line, invalidates it, and keeps
+device requests out until the store commits (§3.3 below; `sim/main.cpp`
+`--host-coh 0` keeps the old flush/invalidate sequence as a diagnostic
+fallback). Ring publishers can therefore append to an already-fetched line
+without maintenance; see [`cp-abi.md` §9.2](cp-abi.md#92-caveats). ECC and
+the fabric-level coherent protocol (CPU caches, peer devices,
+ACE-Lite/CHI-class) are still G4.2/G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
 device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
@@ -123,6 +125,16 @@ matching dirty line is written back and invalidated before the RMW reaches the
 backing store. The host-visible boundaries (grid completion, rasterizer done,
 ROP done, CP fence) release only after the L2 has flushed its dirty lines, so
 a host read of the backing store observes the architectural result.
+
+Host *stores* into device memory are coherent as of G4.3 (§3.3): an
+out-of-band host writer (the RV32I SoC CPU or the Verilator backing-store
+owner) announces the store on a coherent host-write aperture. The L2 stops
+accepting device requests, drains, writes a dirty copy of the matching line
+back to the backing store, invalidates the line, and only then lets the host
+store commit. The next device fetch therefore misses and observes the host
+data. The old discipline in `sim/main.cpp` (flush the L2, apply the host
+store, invalidate everything) is kept only as the `--host-coh 0` diagnostic
+fallback.
 
 The MSHR table has `AuroraConfig.l2MshrEntries` entries (default 4, max 8). A
 request that misses a line already covered by an entry attaches to it instead
@@ -267,6 +279,98 @@ serialised lane path (`LDG.64`/`LDG.128` are implemented, but not
 line-coalesced); the LSU is still single-outstanding, so a group costs a full
 L1 round trip; group masks are evaluated combinationally per lane; and
 requests are never merged across instructions or warps.
+
+### 3.3 Coherent host-write aperture (G4.3, first increment)
+
+The SoC CPU and the Verilator host both write device memory out of band, i.e.
+they do not drive the GPU's `AuroraMemPort`/AXI masters. Without help, a host
+store to a line already resident in the write-back L2 is invisible to the GPU
+until that line is evicted, and the bring-up workaround was "write only into a
+fresh 64-byte line, or flush + invalidate the L2 first". The command ring paid
+that cost on every rewrite of an already-fetched ring line.
+
+G4.3 replaces the workaround with a coherent host-write aperture. The module
+is `HostCohPort` (`Host.scala`), instantiated on `AuroraTop` and wired to
+`L2.io.coh`:
+
+| Signal | Direction (host view) | Meaning |
+|---|---|---|
+| `valid` | out | a host store to `addr` is about to commit; held until `done` |
+| `addr` | out | 40-bit device byte address of the store |
+| `done` | in | the L2 has cleaned and invalidated the matching line |
+
+Protocol and ordering:
+
+1. The host asserts `valid`/`addr` and holds them.
+2. From the cycle `valid` rises the L2 stops accepting device requests. Any
+   request already in flight drains; the L2 reaches a fully idle state (no
+   slots, MSHRs, queue entries or outstanding memory transaction).
+3. The L2 looks up the line. On a clean hit it invalidates it; on a dirty hit
+   it reads the line, writes it back through the normal write-back path, and
+   only then invalidates it; on a miss there is nothing to drop. A line whose
+   fill is in flight is included in the drain, so no stale fill can be
+   installed after the invalidate.
+4. The L2 asserts `done` and the host commits the store to the backing store.
+   `valid` stays high while the store commits, so no device request can refill
+   the line between the invalidate and the store.
+5. The host drops `valid`; the L2 resumes accepting device requests. The next
+   fetch of that line misses and returns the host data.
+
+This is a simple "invalidate on host write, with clean" protocol, not a MESI
+fabric. It is enough for the command-ring and doorbell publication model
+because the ring consumer (the CP) has no private cache: the L2 is the only
+GPU-side copy, so invalidating it makes the SRAM copy authoritative. Device
+traffic keeps the normal write-back L2 policy; the host path only pays the
+drain/clean cost on host stores.
+
+**SoC wiring.** `AuroraSoC` announces every CPU store into SRAM on the
+aperture and holds the store (the RV32I core stays in `sMemReq`) until
+`done`; the SRAM write is issued while the L2 is still quiesced and the
+aperture is released only after the SRAM transaction completes. MMIO stores
+(`CP_CTX_TAIL`, `L2_CTL`, ...) are not device memory and go straight to the
+BAR0 path. Because the RV32I core is in-order and single-outstanding, a
+doorbell MMIO store is only issued after all preceding ring stores have
+completed their coherent commit; that is the **per-context doorbell
+publication** rule. `CP_CTX_PUBLISHED` counts doorbells rung for the selected
+context, and `L2_COH_*` counts the host-write operations.
+
+**Diagnostics.** `L2_STATUS` bit3 is the aperture `valid` (busy) level and
+bit4 is `done`; the counters below are free-running since reset. The explicit
+`L2_CTL` bit1 flush / bit2 invalidate path is unchanged and remains the
+fallback for debug and for hosts that do not implement the aperture
+(`sim/main.cpp --host-coh 0`).
+
+| Register | Offset | Meaning |
+|---|---|---|
+| `L2_COH_WRITES` | `0x13d8` | host coherent writes accepted |
+| `L2_COH_HITS` | `0x13dc` | of those, stores that hit a cached line |
+| `L2_COH_WRITEBACKS` | `0x13e0` | dirty lines cleaned before the host store |
+| `L2_COH_INVALIDATIONS` | `0x13e4` | cached lines invalidated for the host |
+| `L2_COH_WAIT_CYCLES` | `0x13e8` | cycles host stores waited for the drain |
+| `CP_CTX_PUBLISHED` | `0x13ac` | doorbells rung for the selected context |
+
+**Verification.** `tests/l2/` drives the aperture directly: a cached clean
+line is invalidated and the next device read refetches the host data; a dirty
+line is written back before the host store and no stale dirty copy survives.
+`tests/soc/run_soc.sh --ring-multi` appends commands to the 64-byte ring line
+the CP already fetched (the fault repair at `0x40` and the final
+`0x60`/`0x70` NOP+FENCE pair), rings the doorbell, and requires the CP to
+observe them with **no** flush/invalidate; it also reads the `L2_COH_*` and
+`CP_CTX_PUBLISHED` evidence words. `sim/main.cpp` uses the aperture for all
+out-of-band host stores in the standalone GPU/MCU tests.
+
+**Remaining coherence gaps (not claimed by this increment).** Device-to-device
+traffic behind the L2 is coherent only because one L2 is the single GPU point
+of coherence and every GPU master is single-outstanding; there is no protocol
+for multiple L2 slices or peer devices. The CPU has no data cache in this SoC,
+so "host coherent" means "host store invalidates the GPU L2", not a CPU/GPU
+coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
+is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
+there is no IOMMU/ATS, no UMA/system-memory boot, and no acquire/release or
+litmus-observable weak model (`MEMBAR` is still a no-op). Host reads are not
+announced; host-visible boundaries still flush dirty L2 lines, so a host read
+after a kernel/raster/ROP/CP fence is correct, while a host read of a dirty
+device line *without* such a boundary is not part of the model.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

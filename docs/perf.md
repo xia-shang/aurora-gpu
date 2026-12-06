@@ -54,7 +54,7 @@ AuroraTop
   boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348` and
-`0x13b0..0x13d4` MMIO windows,
+`0x13b0..0x13e8` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -309,6 +309,7 @@ free-run, like the rest of the perf window.
 
 G4.2 associativity/MSHR counters live in a second window (`L2_EXT_BASE =
 0x13b0`, after the G7 CP-context block); the base window above is unchanged.
+G4.3 host-coherence counters continue that window at `0x13d8`.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
@@ -322,6 +323,11 @@ G4.2 associativity/MSHR counters live in a second window (`L2_EXT_BASE =
 | `0x13cc` | `L2_ECC_CORRECTED` | RO | stub: ECC not implemented (reads 0) |
 | `0x13d0` | `L2_ECC_UNCORRECTED` | RO | stub: ECC not implemented (reads 0) |
 | `0x13d4` | `L2_BANKS` | RO | slices/banks: 0 (no banking in this slice) |
+| `0x13d8` | `L2_COH_WRITES` | RO | coherent host writes accepted (G4.3) |
+| `0x13dc` | `L2_COH_HITS` | RO | host writes that hit a cached line |
+| `0x13e0` | `L2_COH_WRITEBACKS` | RO | dirty lines cleaned before the host store |
+| `0x13e4` | `L2_COH_INVALIDATIONS` | RO | cached lines invalidated for the host |
+| `0x13e8` | `L2_COH_WAIT_CYCLES` | RO | cycles host stores waited for the L2 drain |
 
 With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
 `L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a

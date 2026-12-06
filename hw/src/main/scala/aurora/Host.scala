@@ -13,6 +13,30 @@ class HostBus extends Bundle {
   val ready = Input(Bool())
 }
 
+/** Coherent host-write aperture (G4.3).
+  *
+  * An out-of-band host writer (the RV32I SRAM masters in the SoC, or the
+  * Verilator backing-store owner) announces a device-memory write here before
+  * it commits. The GPU cleans and invalidates the matching L2 line and keeps
+  * new device requests out of the L2 while `valid` is high, so a device line
+  * fetch can never race a host store into the same 64-byte line.
+  *
+  * Protocol:
+  *   1. the host drives `valid`/`addr` and holds them;
+  *   2. the GPU asserts `done` after the line is clean (dirty data written
+  *      back) and invalidated;
+  *   3. the host commits the store to the backing store;
+  *   4. the host drops `valid`; the GPU may accept device requests again.
+  *
+  * `valid` must stay high until `done` is observed, and no device request can
+  * observe the line between step 2 and step 3.
+  */
+class HostCohPort(c: AuroraConfig) extends Bundle {
+  val valid = Output(Bool())
+  val addr = Output(UInt(c.addrBits.W))
+  val done = Input(Bool())
+}
+
 object HostRegs {
   val MAGIC = 0x0000
   val VERSION = 0x0004
@@ -228,6 +252,16 @@ object HostRegs {
   val L2_ECC_UNCORRECTED = 0x13d0// RO stub: ECC is not implemented (reads 0)
   val L2_BANKS = 0x13d4          // RO slices/banks: 0, no banking in this slice
 
+  // G4.3 coherent host-write aperture counters (0x13d8..0x13e8). The counters
+  // are free-running since reset. `L2_STATUS` bits 3/4 report the aperture
+  // busy/done state. See docs/03-memory-model.md §3.3.
+  val L2_COH_BASE = 0x13d8
+  val L2_COH_WRITES = 0x13d8        // RO host coherent writes accepted
+  val L2_COH_HITS = 0x13dc          // RO of those, host writes that hit a cached line
+  val L2_COH_WRITEBACKS = 0x13e0    // RO dirty lines written back before the host write
+  val L2_COH_INVALIDATIONS = 0x13e4 // RO cached lines invalidated for the host
+  val L2_COH_WAIT_CYCLES = 0x13e8   // RO cycles host writes waited for the L2 to drain
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,
@@ -256,6 +290,7 @@ object HostRegs {
   val CP_CTX_PENDING = 0x13a0    // RO: bitmask of contexts with head != tail
   val CP_CTX_ACTIVE = 0x13a4     // RO: context executing a command (or 0 idle)
   val CP_CTX_COUNT = 0x13a8      // RO: number of hardware contexts
+  val CP_CTX_PUBLISHED = 0x13ac  // RO: doorbells rung for the selected context
 
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM

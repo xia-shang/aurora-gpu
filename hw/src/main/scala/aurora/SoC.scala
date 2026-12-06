@@ -456,10 +456,44 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
     when(route === 3.U) { badPending := true.B }
   }
 
+  // ------------------------------------------------- G4.3 host coherence
+  // The CPU writes the shared SRAM directly while every GPU master reads it
+  // through the L2. A CPU store can therefore be hidden behind an already
+  // cached line (the command ring is the important case). Announce each SRAM
+  // store on the GPU's coherent host-write aperture and hold the store until
+  // the L2 has cleaned and invalidated the matching line; the store then
+  // commits to SRAM while the L2 is still quiesced, and the aperture is
+  // released only after the SRAM transaction has completed. The next GPU line
+  // fetch therefore always misses and observes the host data.
+  val cpuSramWrite = cpuReq.valid && isSram && cpuReq.bits.write
+  val cohPend = RegInit(false.B)
+  val cohAddrReg = RegInit(0.U(32.W))
+  val cohDoneSeen = RegInit(false.B)
+  val cohStoreIssued = RegInit(false.B)
+  when(cpuSramWrite && !cohPend) {
+    cohPend := true.B
+    cohAddrReg := cpuReq.bits.addr
+    cohDoneSeen := false.B
+    cohStoreIssued := false.B
+  }
+  when(cohPend && gpu.io.coh.done) { cohDoneSeen := true.B }
+  when(cohPend && cpuReq.fire && isSram && cpuReq.bits.write) {
+    cohStoreIssued := true.B
+  }
+  when(cohPend && cohStoreIssued && cpuResp.fire && routeReg === 0.U) {
+    cohPend := false.B
+  }
+  // The testbench parks the CPU after firmware exit; do not leave the GPU
+  // aperture open in that state.
+  when(!io.run) { cohPend := false.B }
+  gpu.io.coh.valid := cohPend
+  gpu.io.coh.addr := cohAddrReg.pad(c.addrBits)
+
   // SRAM path.
   val sramReq = Wire(Decoupled(new SramReq))
   val hiHalf = addr(2)
-  sramReq.valid := cpuReq.valid && isSram
+  sramReq.valid := cpuReq.valid && isSram &&
+    (!cpuReq.bits.write || cohDoneSeen)
   sramReq.bits.write := cpuReq.bits.write
   sramReq.bits.word := addr(SoCParams.byteBits - 1, 3)
   sramReq.bits.wdata := Mux(

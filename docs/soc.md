@@ -124,6 +124,33 @@ Not implemented in the RV32I CPU core (deliberate, documented gaps):
   `AuroraMemPort`s exactly as before. The SoC wraps them; no RTL edits to the
   GPU were needed.
 
+### 4.1 Host coherence (G4.3)
+
+The CPU writes the shared SRAM through the `SramArbiter` while every GPU
+master reads it through the L2, so a plain CPU store to a cached line would be
+invisible to the GPU. Since G4.3 every CPU store into SRAM is announced on
+`AuroraTop.coh` (`HostCohPort`) before it commits:
+
+- the SoC raises `coh.valid` with the store address and holds the RV32I core
+  in `sMemReq` (the store is not issued to the arbiter yet);
+- `L2` stops accepting device requests, drains to idle, writes back a dirty
+  copy of the matching line, invalidates it, and asserts `coh.done`;
+- the SoC issues the SRAM store and only then drops `coh.valid`, so the next
+  GPU line fetch misses and reads the host data from SRAM.
+
+MMIO stores (including `CP_CTX_TAIL`) bypass the aperture; because the RV32I
+core is in-order and single-outstanding, a doorbell is issued after all
+preceding coherent ring stores have committed. This is what lets the command
+ring append to an already-fetched line without the old
+"fresh-line or flush+invalidate" workaround. `L2_STATUS` bits 3/4 report the
+aperture busy/done state; `L2_COH_WRITES/HITS/WRITEBACKS/INVALIDATIONS/
+WAIT_CYCLES` (`0x13d8..0x13e8`) and `CP_CTX_PUBLISHED` (`0x13ac`) are the
+evidence counters. The explicit `L2_CTL` flush/invalidate path stays as a
+diagnostic fallback. See
+[`03-memory-model.md` §3.3](03-memory-model.md#33-coherent-host-write-aperture-g43-first-increment)
+for the protocol and the remaining gaps (no CPU cache, no coherent fabric,
+no IOMMU, no UMA).
+
 ## 5. Firmware (`sw/soc/`)
 
 | File | Purpose |
@@ -292,12 +319,15 @@ address space.
   soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12875)
   ```
 - Two hardware contexts (`--ring-multi`): contexts 0 and 1 drain independent
-  NOP/TIMESTAMP/FENCE rings, context 1 faults on an unknown opcode placed on a
-  fresh 64-byte line while context 0 finishes, the repair flushes+invalidates
-  the L2 before clear-fault (see [cp-abi.md §9.2](cp-abi.md#92-caveats)), and
-  a reset of context 1 leaves context 0 untouched before both restart on new
-  rings. The firmware publishes the observed heads/fences/faults at `0x3100`
-  and the testbench re-checks them through the debug port:
+  NOP/TIMESTAMP/FENCE rings, context 1 faults on an unknown opcode while
+  context 0 finishes, the repair rewrites the **already-fetched** ring line
+  and resumes through the G4.3 coherent host write with no manual flush (see
+  [cp-abi.md §9.2](cp-abi.md#92-caveats)), and a reset of context 1 leaves
+  context 0 untouched before context 0 appends `0x60`/`0x70` to its cached
+  line and context 1 restarts on a new ring. The firmware publishes the
+  observed heads/fences/faults, the `L2_COH_*` counters and the per-context
+  `CP_CTX_PUBLISHED` counts at `0x3100`, and the testbench re-checks them
+  through the debug port:
   ```
   ring-multi: two rings drained independently
   ring-multi: ctx0 h=0x00000060 ctx1 h=0x00000040 f=0x00000040 s=0x0000000e

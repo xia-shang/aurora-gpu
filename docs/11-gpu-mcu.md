@@ -329,10 +329,11 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   context state and CP status.
 
 The **RV32I-host** integration tests cover the parts the MCU cannot: ring
-publication follows the L2 line rule (a command appended to a line the CP
-already fetched stays invisible through the GPU L2, so new commands go into a
-fresh 64-byte line or the host flush+invalidates the L2 first, cp-abi §9.2 —
-`tests/soc/run_soc.sh --ring-multi` exercises both paths), and
+publication is host-coherent since G4.3 (each CPU store into SRAM cleans and
+invalidates the matching GPU L2 line before it commits, so a command appended
+to a line the CP already fetched is visible without a manual
+flush+invalidate, cp-abi §9.2 — `tests/soc/run_soc.sh --ring-multi` rewrites
+already-fetched lines and also exercises the explicit fallback), and
 `tests/cp/cp_ctx_tb.cpp` shows `reset(ctx)` aborting an in-flight CP command
 without touching another context.
 

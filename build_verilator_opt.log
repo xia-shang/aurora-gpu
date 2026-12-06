@@ -1,0 +1,296 @@
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:58:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+   58 | module Rv32iCore(  
+      |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+                       ... For warning description see https://verilator.org/warn/TIMESCALEMOD?v=5.032
+                       ... Use "/* verilator lint_off TIMESCALEMOD */" and lint_on around source to disable this message.
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:629:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+  629 | module mem_524288x64(  
+      |        ^~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:690:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+  690 | module SramArbiter(  
+      |        ^~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:855:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+  855 | module WarpScoreboard(  
+      |        ^~~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:965:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+  965 | module WarpScheduler(  
+      |        ^~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1033:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+ 1033 | module SmemBankProbe(  
+      |        ^~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14268:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14268 | module ALU(  
+      |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14531:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14531 | module FP32Add(  
+      |        ^~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14653:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14653 | module FP32Mul(  
+      |        ^~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14697:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14697 | module FP32ToInt(  
+      |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14718:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14718 | module FP32ToInt_1(  
+      |        ^~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14737:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14737 | module IntToFP32(  
+      |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14828:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14828 | module IntToFP32_1(  
+      |        ^~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:14919:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+14919 | module FPU(  
+      |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:15038:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+15038 | module SIMTCore(  
+      |        ^~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:644166:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+644166 | module data_256x512(  
+       |        ^~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:644213:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+644213 | module L1D(  
+       |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:649536:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+649536 | module data_128x512(  
+       |        ^~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:649583:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+649583 | module L1I(  
+       |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:651681:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+651681 | module mem_256x32(  
+       |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:651732:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+651732 | module SharedMem(  
+       |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:652346:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+652346 | module MemArbiter(  
+       |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:652484:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+652484 | module MMU(  
+       |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:655282:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+655282 | module ComputeUnit(  
+       |        ^~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:675846:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+675846 | module Rasterizer(  
+       |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:676333:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+676333 | module ROP(  
+       |        ^~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:676881:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+676881 | module DrawEngine(  
+       |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:677258:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+677258 | module CommandProcessor(  
+       |        ^~~~~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:678807:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+678807 | module ram_4096x8(  
+       |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:678838:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+678838 | module GpuMcu(  
+       |        ^~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:680105:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+680105 | module MemArbiter_1(  
+       |        ^~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:680416:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+680416 | module ram_8x691(  
+       |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:680449:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+680449 | module Queue8_L2MemTxn(  
+       |        ^~~~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:680559:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+680559 | module data_4096x512(  
+       |        ^~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:680612:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+680612 | module L2(  
+       |        ^~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1006354:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1006354 | module AuroraTop(  
+        |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1009847:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1009847 | module Axi4Master(  
+        |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1010263:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1010263 | module Axi4Ram(  
+        |        ^~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1010475:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1010475 | module Axi4LiteMaster(  
+        |        ^~~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1010583:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1010583 | module Axi4LiteSlave(  
+        |        ^~~~~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1010737:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1010737 | module SimpleMmio(  
+        |        ^~~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+%Warning-TIMESCALEMOD: hw/build/rtl-soc/AuroraSoC.sv:1010807:8: Timescale missing on this module as other modules have it (IEEE 1800-2023 3.14.2.3)
+1010807 | module AuroraSoC(  
+        |        ^~~~~~~~~
+                       thirdparty/picorv32/picorv32.v:62:8: ... Location of module with timescale
+   62 | module picorv32 #(
+      |        ^~~~~~~~
+-Info: Command Line disabled gate optimization with -fno-gate.  This may cause ordering problems.
+make: Entering directory '/home/aq/ws/gpu/.worktrees/g4c/build/soc_obj_opt'
+g++  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -Os  -c -o soc_tb.o ../../tests/soc/soc_tb.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -c -o verilated.o /home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/verilated.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -c -o verilated_threads.o /home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/verilated_threads.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -x c++-header VAuroraSoC__pch.h -o VAuroraSoC__pch.h.fast.gch
+g++   -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -x c++-header VAuroraSoC__pch.h -o VAuroraSoC__pch.h.slow.gch
+echo "" > VAuroraSoC__ALL.verilator_deplist.tmp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC.o VAuroraSoC.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC___024root__DepSet_h406fde53__0.o VAuroraSoC___024root__DepSet_h406fde53__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC___024root__DepSet_h6b1da54a__0.o VAuroraSoC___024root__DepSet_h6b1da54a__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_AuroraSoC__DepSet_h87dfe1e6__0.o VAuroraSoC_AuroraSoC__DepSet_h87dfe1e6__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Rv32iCore__DepSet_h789b3203__0.o VAuroraSoC_Rv32iCore__DepSet_h789b3203__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_SramArbiter__DepSet_h20965b99__0.o VAuroraSoC_SramArbiter__DepSet_h20965b99__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_SramArbiter__DepSet_h6df99e38__0.o VAuroraSoC_SramArbiter__DepSet_h6df99e38__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_AuroraTop__DepSet_h443387ca__0.o VAuroraSoC_AuroraTop__DepSet_h443387ca__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_AuroraTop__DepSet_h79919b27__0.o VAuroraSoC_AuroraTop__DepSet_h79919b27__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Axi4Master__DepSet_h4afb2512__0.o VAuroraSoC_Axi4Master__DepSet_h4afb2512__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Axi4Ram__DepSet_h9080503b__0.o VAuroraSoC_Axi4Ram__DepSet_h9080503b__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Axi4LiteMaster__DepSet_h242b0f47__0.o VAuroraSoC_Axi4LiteMaster__DepSet_h242b0f47__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Axi4LiteSlave__DepSet_hcfdd798c__0.o VAuroraSoC_Axi4LiteSlave__DepSet_hcfdd798c__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_SimpleMmio__DepSet_hbdebac53__0.o VAuroraSoC_SimpleMmio__DepSet_hbdebac53__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_mem_524288x64__DepSet_h79035abc__0.o VAuroraSoC_mem_524288x64__DepSet_h79035abc__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__0.o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__1.o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__1.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__2.o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__2.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__3.o VAuroraSoC_ComputeUnit__DepSet_hdb3def43__3.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ComputeUnit__DepSet_hfec37a48__0.o VAuroraSoC_ComputeUnit__DepSet_hfec37a48__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_Rasterizer__DepSet_h400d7126__0.o VAuroraSoC_Rasterizer__DepSet_h400d7126__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_ROP__DepSet_hda5680bf__0.o VAuroraSoC_ROP__DepSet_hda5680bf__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_CommandProcessor__DepSet_h30541326__0.o VAuroraSoC_CommandProcessor__DepSet_h30541326__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_CommandProcessor__DepSet_h709905e2__0.o VAuroraSoC_CommandProcessor__DepSet_h709905e2__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_GpuMcu__DepSet_h00f3a406__0.o VAuroraSoC_GpuMcu__DepSet_h00f3a406__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_GpuMcu__DepSet_h5c2a96fa__0.o VAuroraSoC_GpuMcu__DepSet_h5c2a96fa__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_MemArbiter_1__DepSet_hde673bfc__0.o VAuroraSoC_MemArbiter_1__DepSet_hde673bfc__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__0.o VAuroraSoC_L2__DepSet_h677992de__0.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__1.o VAuroraSoC_L2__DepSet_h677992de__1.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__2.o VAuroraSoC_L2__DepSet_h677992de__2.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__3.o VAuroraSoC_L2__DepSet_h677992de__3.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__4.o VAuroraSoC_L2__DepSet_h677992de__4.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__5.o VAuroraSoC_L2__DepSet_h677992de__5.cpp
+g++ -Os  -I.  -MMD -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include -I/home/aq/ws/gpu/.worktrees/g4c/.tools/root/usr/share/verilator/include/vltstd -DVM_COVERAGE=0 -DVM_SC=0 -DVM_TIMING=0 -DVM_TRACE=0 -DVM_TRACE_FST=0 -DVM_TRACE_VCD=0 -faligned-new -fcf-protection=none -Wno-bool-operation -Wno-shadow -Wno-sign-compare -Wno-tautological-compare -Wno-uninitialized -Wno-unused-but-set-parameter -Wno-unused-but-set-variable -Wno-unused-parameter -Wno-unused-variable    -O2   -include VAuroraSoC__pch.h.fast -c -o VAuroraSoC_L2__DepSet_h677992de__6.o VAuroraSoC_L2__DepSet_h677992de__6.cpp

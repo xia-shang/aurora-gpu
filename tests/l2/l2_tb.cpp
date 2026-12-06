@@ -172,11 +172,16 @@ static void onMemRequest() {
 // --------------------------------------------------------------------- driving
 static bool flushPulse = false;
 static bool invPulse = false;
+// G4.3 coherent host-write aperture.
+static bool cohValid = false;
+static uint64_t cohAddr = 0;
 
 static void driveInputs() {
   dut->io_perfClear = 0;
   dut->io_flushStart = flushPulse ? 1 : 0;
   dut->io_invalidate = invPulse ? 1 : 0;
+  dut->io_coh_valid = cohValid ? 1 : 0;
+  dut->io_coh_addr = cohAddr;
 
   dut->io_in_req_valid = inQ.empty() ? 0 : 1;
   if (!inQ.empty()) {
@@ -290,6 +295,33 @@ static void doFlush() {
 
 static void idle(int n = 6) {
   for (int i = 0; i < n; i++) step();
+}
+
+// Announce a host write of a full line through the coherent aperture. The
+// backing-store update is applied only after `done`, while the aperture is
+// still open, exactly like the SoC CPU host path.
+static bool cohWriteLine(uint64_t addr,
+                         const std::array<uint32_t, 16> &line,
+                         int maxCycles = 100000) {
+  cohValid = true;
+  cohAddr = addr;
+  const uint64_t start = cycles;
+  bool done = false;
+  while (cycles - start < (uint64_t)maxCycles) {
+    if (dut->io_coh_done) {
+      done = true;
+      break;
+    }
+    step();
+  }
+  if (!done) {
+    cohValid = false;
+    return false;
+  }
+  mem[addr & ~63ull] = line;
+  cohValid = false;
+  step();
+  return true;
 }
 
 // ----------------------------------------------------------------------- main
@@ -417,6 +449,61 @@ int main(int argc, char **argv) {
   check(dut->io_stats_memReads > mrBefore,
         "invalidate dropped the line; read misses again");
 
+  // ---- G4.3 coherent host write through the aperture --------------------
+  // The device has cached a clean line; a host store to that line must
+  // invalidate it and be visible to the next device read without any explicit
+  // flush/invalidate from the host.
+  newPhase();
+  const uint64_t H = 0x680;  // set 26
+  initLine(H, 0xc000);
+  const uint32_t hw0 = dut->io_stats_cohWrites;
+  const uint32_t hh0 = dut->io_stats_cohHits;
+  const uint32_t hi0 = dut->io_stats_cohInvalidations;
+  const uint32_t hwb0 = dut->io_stats_cohWritebacks;
+  const uint32_t hmr0 = dut->io_stats_memReads;
+  const uint32_t hid = sendRead(H);
+  check(waitFor({hid}), "coherence: device caches the line");
+  std::array<uint32_t, 16> hostLine{};
+  for (int i = 0; i < 16; i++) hostLine[i] = 0xbeef0000u + (uint32_t)i;
+  check(cohWriteLine(H, hostLine), "coherence: host write completes");
+  check(dut->io_stats_cohWrites == hw0 + 1, "coherence: write counted");
+  check(dut->io_stats_cohHits == hh0 + 1, "coherence: cached-line hit detected");
+  check(dut->io_stats_cohInvalidations == hi0 + 1,
+        "coherence: cached line invalidated");
+  check(dut->io_stats_cohWritebacks == hwb0,
+        "coherence: clean line needs no writeback");
+  newPhase();
+  const uint32_t hid2 = sendRead(H);
+  check(waitFor({hid2}), "coherence: read after host write completes");
+  check(dut->io_stats_memReads > hmr0,
+        "coherence: invalidated line is refetched from memory");
+  check(resp[hid2].data == hostLine,
+        "coherence: device observes the host-written data");
+
+  // A dirty device line must be written back before the host store lands, so
+  // the host write does not silently drop the device's bytes (and no stale
+  // dirty line survives to overwrite the host data later).
+  newPhase();
+  const uint64_t D = 0x6c0;  // set 27
+  initLine(D, 0xd000);
+  const uint32_t did = sendRead(D);
+  check(waitFor({did}), "coherence: device caches the dirty-test line");
+  std::array<uint32_t, 16> devLine{};
+  for (int i = 0; i < 16; i++) devLine[i] = 0xdead0000u + (uint32_t)i;
+  const uint32_t dw = sendWrite(D, devLine, ~0ull);
+  check(waitFor({dw}), "coherence: device dirties the line");
+  const uint32_t hwb1 = dut->io_stats_cohWritebacks;
+  std::array<uint32_t, 16> hostLine2{};
+  for (int i = 0; i < 16; i++) hostLine2[i] = 0xf00d0000u + (uint32_t)i;
+  check(cohWriteLine(D, hostLine2), "coherence: host write over a dirty line completes");
+  check(dut->io_stats_cohWritebacks == hwb1 + 1,
+        "coherence: dirty line written back before the host store");
+  newPhase();
+  const uint32_t did2 = sendRead(D);
+  check(waitFor({did2}), "coherence: read after dirty host write completes");
+  check(resp[did2].data == hostLine2,
+        "coherence: host data survives the dirty-line writeback");
+
   // ---- uncached atomic ---------------------------------------------------
   newPhase();
   const uint64_t A = 0x540;  // set 21
@@ -430,13 +517,16 @@ int main(int argc, char **argv) {
 
   std::printf(
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
-      "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u\n",
+      "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u "
+      "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
       dut->io_stats_mshrMerges, dut->io_stats_mshrFull,
       dut->io_stats_hitUnderMiss, dut->io_stats_evictions,
-      dut->io_stats_atomics);
+      dut->io_stats_atomics, dut->io_stats_cohWrites,
+      dut->io_stats_cohHits, dut->io_stats_cohWritebacks,
+      dut->io_stats_cohInvalidations);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);
@@ -444,7 +534,8 @@ int main(int argc, char **argv) {
     return 1;
   }
   std::printf("PASS l2 unit testbench: associativity, MSHR merge/full, "
-              "hit-under-miss, writeback/flush/invalidate and atomics\n");
+              "hit-under-miss, writeback/flush/invalidate, coherent host "
+              "writes and atomics\n");
   delete dut;
   return 0;
 }
