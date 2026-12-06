@@ -524,20 +524,54 @@ Measured on the rebuilt model (one CU, 2 warps, `block=16`):
 |---|---|
 | L2 requests / reads | 1029 / 1028 |
 | Read hits / misses | 512 / 516 |
-| External line fills | 517 |
-| External read bytes | 33,088 (517 x 64 B) |
+| External line fills | 516 |
+| External read bytes | 33,024 (516 x 64 B) |
+| External requests / write bytes | 517 / 64 |
 | Writebacks | 0 |
-| Cycles, L2 on / bypassed | 74,746 / 73,722 |
+| MSHR fills (allocations) | 516 (one per miss) |
+| Cycles, L2 on / bypassed | 78,842 / 73,722 |
 | L2 read hits + misses | 1028 (two passes + code fills) |
 
 The 516 misses are the 512 cold data lines plus ~4 code lines; pass 2 turns all
-512 data reads into hits, and the 517 external fills are exactly one 64-byte
-line per miss. With `--l2 0` the same kernel issues 1028 line reads to the
-harness memory. The measured cycles are slightly *higher* with the L2: the
-integrated device stream is single-outstanding and there is no banking, so a
-hit still serialises behind the L1 miss and the request/response state
-machine; the gain is in external traffic, not latency. No calibrated bandwidth
-claim follows from this table.
+512 data reads into hits, and the 517 external *requests* are 516 64-byte line
+fills plus one 64-byte output store. With `--l2 0` the same kernel issues 1028
+line reads to the harness memory. The measured cycles are *higher* with the
+L2 (about +5.1k, ~5 cycles per request): the integrated device stream is
+single-outstanding and there is no banking, and the G4.2 slot/MSHR engine adds
+a pipeline stage per access; the gain is in external traffic, not latency. No
+calibrated bandwidth claim follows from this table.
+
+### 6.2 G4.2 associativity and MSHR evidence (measured)
+
+`tests/programs/l2_assoc.s` reads four lines at `0x207D00 + k*0x40000` 32
+times with 16 active lanes. All four map to L2 set 500 and to L1D line 244, so
+the direct-mapped L1D misses on every access and the L2 sees every request.
+The old direct-mapped 4096-line L2 also aliased all four on line index 500; the
+4-way geometry holds them together.
+
+| Counter | Value |
+|---|---|
+| L2 reads / hits / misses | 133 / 124 / 9 |
+| MSHR allocations | 9 (one per miss) |
+| Evictions | 0 |
+| External line fills | 10 (4 data + code) |
+| Cycles, L2 on / bypassed | 8,186 / 8,186 |
+
+A direct-mapped L2 would have evicted on each of the 124 later visits, turning
+the warm accesses into misses; `run_l2_sim.py` asserts the 124-hit / 9-miss /
+0-eviction split and the 4-way geometry registers.
+
+The integrated stream is single outstanding, so MSHR merges and
+hit-under-miss cannot occur at the top level (the runner pins those counters at
+zero). `tests/l2/` elaborates the same L2 standalone (16 KiB, 4-way, 4 MSHRs)
+and drives a pipelined stream: 29/29 checks pass in 275 cycles, including a
+four-tag set, two misses merging into one fill, a fifth miss waiting for a free
+MSHR, and a hit response overtaking a pending fill. Measured summary:
+`reads=19 hits=6 misses=13 wb=1 mshr_alloc=12 merge=1 mshr_full=7 hum=1 evict=1 atom=1`.
+
+`AURORA_L2_WAYS=1 scripts/build_sim.sh` elaborates the direct-mapped A/B model
+from the same source; the default build is 4-way, which is what
+`tests/run_l2_sim.py` asserts.
 
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 

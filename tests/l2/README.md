@@ -22,7 +22,7 @@ tests/l2/run.sh              # elaborate, build and run
 SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
 ```
 
-Last run: all 27 checks pass, 526 cycles, summary:
+Last run: all 29 checks pass, 275 cycles, summary:
 
 ```text
 l2-tb summary: cycles=275 reads=19 hits=6 misses=13 wb=1 mshr_alloc=12
