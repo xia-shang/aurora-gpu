@@ -22,3 +22,8 @@ thirdparty/gem5/build/
 thirdparty/gem5/.sconsign.dblite
 thirdparty/gem5/**/__pycache__/
 thirdparty/gem5/**/*.pyc
+
+# Local SoC/Verilator logs and test outputs
+build_*.log
+soc_*.out
+ring_multi.out
