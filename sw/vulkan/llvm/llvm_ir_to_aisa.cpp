@@ -1247,7 +1247,15 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         imad.rc = static_cast<uint8_t>(kScratchA);
         b_.emit(imad);
         materialize_int(kScratchA, stride);
-        b_.emit(aisa::make_imad_wide(rd, kScratchB, kScratchA, rd));
+        if (opts_.narrow_addresses) {
+            // The RTL has no IMAD.WIDE; the graphics staging aperture is
+            // 32-bit, so add the byte offset into the low word.
+            b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchA, kScratchB,
+                                   kScratchA));
+            b_.emit(aisa::make_alu(aisa::alu::IADD, rd, kScratchA, rd));
+        } else {
+            b_.emit(aisa::make_imad_wide(rd, kScratchB, kScratchA, rd));
+        }
         Val v;
         v.kind = Val::Ptr;
         v.ty = "ptr";
