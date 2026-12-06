@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Aurora gem5 calibrated-timing held-out validation.
 #
-# Runs the held-out kernels (holdout_* in sw/aurora_asm/golden.py, not used
-# to fit g8timing-v1) through:
+# Runs the held-out kernels (holdout_* in sw/aurora_asm/golden.py; never used
+# to fit g8timing-v1 or g8timing-v2) through:
 #
 #   1. the reference emulator, via the architecture-gate golden source;
 #   2. the native gem5 model with --gpu-timing calibrated, for modeled cycles;
@@ -13,9 +13,13 @@
 # default bands are +/-10% (regression band) and +/-15% (V3 exit target).
 # A kernel above the V3 target is a model defect and is reported as FAIL.
 #
-# The default RTL binary is the prebuilt snapshot used by timing_baseline.json.
-# A fresh build from the current sources changes sm__cycles_active; pass
-# --sim PATH to measure it (the drift is recorded in holdout_baseline.json).
+# Model selection (--model):
+#   v1  g8timing-v1 parameters from timing_baseline.json.  The default RTL
+#       reference is the prebuilt snapshot binary used to record the v1 fit
+#       table; pass --baseline to replay the recorded numbers instead.
+#   v2  g8timing-v2 parameters from timing_baseline_v2.json.  The default is a
+#       live measurement on the current RTL build (build/obj_dir/aurora_sim);
+#       pass --baseline to replay a recorded v2 table.
 #
 # Missing binaries:
 #   * gem5 / RISC-V toolchain absent -> SKIP (STRICT=1 turns it into FAIL);
@@ -25,11 +29,14 @@
 #   thirdparty/aurora-gem5/tests/run_gem5_holdout.sh [options]
 #
 # Options:
+#   --model v1|v2       timing model (default v1)
 #   --strict            turn SKIP into a failure
 #   --pass N            PASS band in percent (default 10)
 #   --warn N            WARN/FAIL boundary in percent (default 15)
-#   --sim PATH          RTL simulator (default $ROOT/build/obj_dir/aurora_sim)
+#   --sim PATH          RTL simulator (default build/obj_dir/aurora_sim)
 #   --baseline FILE     use a recorded RTL JSON instead of running the sim
+#   --timing-json FILE  gem5 calibrated parameters (default: the model's
+#                       timing_baseline*.json)
 #   --no-json           do not write report.json
 #
 # Environment:
@@ -40,12 +47,16 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=./common.sh
 source "$HERE/common.sh"
 
+MODEL=v1
 PASS_BOUND=10.0
 WARN_BOUND=15.0
 BASELINE=""
+TIMING_JSON=""
 WRITE_JSON=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --model) MODEL="$2"; shift ;;
+        --model=*) MODEL="${1#*=}" ;;
         --strict|-s) STRICT=1 ;;
         --pass) PASS_BOUND="$2"; shift ;;
         --pass=*) PASS_BOUND="${1#*=}" ;;
@@ -55,11 +66,29 @@ while [[ $# -gt 0 ]]; do
         --sim=*) AURORA_SIM="${1#*=}" ;;
         --baseline) BASELINE="$2"; shift ;;
         --baseline=*) BASELINE="${1#*=}" ;;
+        --timing-json) TIMING_JSON="$2"; shift ;;
+        --timing-json=*) TIMING_JSON="${1#*=}" ;;
         --no-json) WRITE_JSON=0 ;;
         *) echo "error: unknown argument $1" >&2; exit 2 ;;
     esac
     shift
 done
+
+case "$MODEL" in
+    v1)
+        TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline.json}"
+        WARPS=4
+        ;;
+    v2)
+        TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline_v2.json}"
+        WARPS=2
+        ;;
+    *) echo "error: --model must be v1 or v2 (got '$MODEL')" >&2; exit 2 ;;
+esac
+if [[ ! -f "$TIMING_JSON" ]]; then
+    echo "error: model parameters not found: $TIMING_JSON" >&2
+    exit 2
+fi
 
 require_gem5
 require_toolchain
@@ -73,7 +102,7 @@ else
 fi
 
 mkdir -p "$OUTDIR"
-echo "== building gem5 held-out timing firmware =="
+echo "== building gem5 held-out timing firmware (model $MODEL) =="
 make -C "$AURORA/firmware" holdout RISCV="$RISCV"
 
 HOLDOUT_DIR="$ROOT/build/gem5/holdout"
@@ -81,15 +110,16 @@ OUT="$OUTDIR/holdout-run"
 rm -rf "$OUT"
 mkdir -p "$OUT"
 
-echo "== running gem5: calibrated timing on the held-out set =="
+echo "== running gem5: calibrated timing ($MODEL) on the held-out set =="
 set +e
 timeout 1800 "$GEM5_OPT" --outdir="$OUT" \
     "$AURORA/configs/aurora_fs.py" \
     --firmware "$ROOT/build/gem5/holdout_firmware.elf" \
     --cpu timing --caches \
-    --gpu-cus 1 --gpu-warps 4 \
+    --gpu-cus 1 --gpu-warps "$WARPS" \
     --gpu-cycle 1ns \
     --gpu-timing calibrated \
+    --gpu-timing-json "$TIMING_JSON" \
     --stats \
     --max-ticks 20000000000 \
     2>&1 | tee "$OUT/run.log"
@@ -111,81 +141,14 @@ if [[ -n "$BASELINE" ]]; then
     echo "== RTL reference: recorded baseline $BASELINE =="
 else
     echo "== measuring RTL sm__cycles_active with $AURORA_SIM =="
-    : > "$OUT/rtl.tsv"
-    while IFS=$'\t' read -r name grid block gold_base gold_bytes; do
-        [[ -z "$name" ]] && continue
-        img="$HOLDOUT_DIR/images/$name.img"
-        gold="$HOLDOUT_DIR/gold/$name.gold"
-        if [[ ! -f "$img" ]]; then
-            echo "FAIL: missing RTL image $img" >&2
-            exit 1
-        fi
-        if [[ ! -f "$gold" ]]; then
-            echo "FAIL: missing emulator gold $gold" >&2
-            exit 1
-        fi
-        set +e
-        timeout 900 "$AURORA_SIM" --image "$img" --grid "$grid" \
-            --block "$block" --perf \
-            --dump "$OUT/rtl-$name.dump" --dump-addr "$gold_base" \
-            --dump-size "$gold_bytes" > "$OUT/rtl-$name.log" 2>&1
-        rtl_rc=$?
-        set -e
-        if [[ $rtl_rc -ne 0 ]]; then
-            echo "FAIL: aurora_sim exited $rtl_rc for $name " \
-                 "(see $OUT/rtl-$name.log)" >&2
-            exit 1
-        fi
-        if ! grep -Eq 'status=0x2([^0-9a-fA-F]|$)' "$OUT/rtl-$name.log"; then
-            echo "FAIL: $name did not complete (see $OUT/rtl-$name.log)" >&2
-            exit 1
-        fi
-        if ! cmp -s "$OUT/rtl-$name.dump" "$gold"; then
-            echo "FAIL: $name result window differs from the emulator gold" >&2
-            exit 1
-        fi
-        active=$(sed -nE 's/.*perf:.*sm_active=([0-9]+).*/\1/p' \
-                 "$OUT/rtl-$name.log" | head -1)
-        grid_cycles=$(sed -nE 's/.*perf:.*grid_cycles=([0-9]+).*/\1/p' \
-                      "$OUT/rtl-$name.log" | head -1)
-        total=$(sed -nE 's/^cycles=([0-9]+).*/\1/p' \
-                "$OUT/rtl-$name.log" | head -1)
-        if [[ -z "$active" || -z "$grid_cycles" || -z "$total" ]]; then
-            echo "FAIL: could not parse RTL counters for $name" >&2
-            exit 1
-        fi
-        printf '%s\t%s\t%s\t%s\n' "$name" "$active" "$grid_cycles" "$total" \
-            >> "$OUT/rtl.tsv"
-        echo "  $name sm_active=$active grid_cycles=$grid_cycles cycles=$total"
-    done < <(python3 - "$HOLDOUT_DIR/vectors.json" <<'PY'
-import json
-import sys
-
-data = json.load(open(sys.argv[1], encoding="utf-8"))
-for kernel in data["kernels"]:
-    print("%s\t%d\t%d\t%d\t%d" % (
-        kernel["name"], kernel["grid"], kernel["block"],
-        kernel["gold_base"], kernel["gold_bytes"]))
-PY
-)
+    python3 "$AURORA/tests/measure_rtl.py" \
+        --vectors "$HOLDOUT_DIR/vectors.json" \
+        --images "$HOLDOUT_DIR/images" \
+        --gold "$HOLDOUT_DIR/gold" \
+        --sim "$AURORA_SIM" \
+        --outdir "$OUT/rtl" \
+        --out "$OUT/rtl.json"
     RTL_JSON="$OUT/rtl.json"
-    python3 - "$OUT/rtl.tsv" "$RTL_JSON" "$AURORA_SIM" <<'PY'
-import json
-import sys
-
-tsv, out, sim = sys.argv[1:4]
-kernels = {}
-for line in open(tsv, encoding="utf-8"):
-    name, active, grid, total = line.rstrip("\n").split("\t")
-    kernels[name] = {
-        "rtl_active_cycles": int(active),
-        "rtl_grid_cycles": int(grid),
-        "rtl_total_cycles": int(total),
-    }
-json.dump({"sim": sim, "counter": "sm__cycles_active",
-           "kernels": kernels}, open(out, "w", encoding="utf-8"), indent=2)
-open(out, "a", encoding="utf-8").write("\n")
-PY
 fi
 
 echo "== held-out validation table =="

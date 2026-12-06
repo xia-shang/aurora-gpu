@@ -1,0 +1,83 @@
+{
+  "model_version": "g8timing-v2",
+  "set": "holdout",
+  "measured_on": "2026-12-07",
+  "rtl_revision": "master c6ce681, current-RTL Verilator build (1 CU x 2 warps)",
+  "rtl_sim": "build/obj_dir/aurora_sim",
+  "counter": "sm__cycles_active (perf: sm_active), not the host cycles= line",
+  "note": "Current-RTL held-out table for g8timing-v2. These five kernels were not used to fit v2; the v2 coefficients are those of timing_baseline_v2.json. Measured live with measure_rtl.py after the fit was frozen.",
+  "parameters_file": "thirdparty/aurora-gem5/tests/timing_baseline_v2.json",
+  "rtl_commands": {
+    "holdout_relu": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_relu.img --grid 1 --block 32 --perf",
+    "holdout_strided": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_strided.img --grid 1 --block 32 --perf",
+    "holdout_loop": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_loop.img --grid 1 --block 32 --perf",
+    "holdout_two_wg": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_two_wg.img --grid 2 --block 32 --perf",
+    "holdout_smem": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_smem.img --grid 1 --block 32 --perf"
+  },
+  "kernels": {
+    "holdout_relu": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_relu.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 1716,
+      "rtl_grid_cycles": 1723,
+      "rtl_total_cycles": 2040,
+      "modeled_cycles": 1602,
+      "error_pct": -6.6,
+      "status": "PASS"
+    },
+    "holdout_strided": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_strided.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 774,
+      "rtl_grid_cycles": 781,
+      "rtl_total_cycles": 1016,
+      "modeled_cycles": 664,
+      "error_pct": -14.2,
+      "status": "WARN"
+    },
+    "holdout_loop": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_loop.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 595,
+      "rtl_grid_cycles": 602,
+      "rtl_total_cycles": 1016,
+      "modeled_cycles": 602,
+      "error_pct": 1.2,
+      "status": "PASS"
+    },
+    "holdout_two_wg": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_two_wg.s",
+      "grid": 2,
+      "block": 32,
+      "rtl_active_cycles": 360,
+      "rtl_grid_cycles": 370,
+      "rtl_total_cycles": 1016,
+      "modeled_cycles": 372,
+      "error_pct": 3.3,
+      "status": "PASS"
+    },
+    "holdout_smem": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_smem.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 604,
+      "rtl_grid_cycles": 611,
+      "rtl_total_cycles": 1016,
+      "modeled_cycles": 653,
+      "error_pct": 8.1,
+      "status": "PASS"
+    }
+  },
+  "summary": {
+    "pass": 4,
+    "warn": 1,
+    "fail": 0,
+    "mean_error_pct": -1.6,
+    "mean_absolute_error_pct": 6.7,
+    "worst_error_pct": -14.2,
+    "worst_kernel": "holdout_strided"
+  }
+}

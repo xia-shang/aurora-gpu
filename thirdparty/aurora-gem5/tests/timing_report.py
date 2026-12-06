@@ -11,7 +11,12 @@ Usage::
     python3 thirdparty/aurora-gem5/tests/timing_report.py \
         build/gem5/timing/run.log \
         [--baseline thirdparty/aurora-gem5/tests/timing_baseline.json] \
+        [--rtl build/gem5/timing/rtl.json] \
         [--bound 10]
+
+``--rtl`` overlays a live RTL measurement (the ``measure_rtl.py`` output)
+onto the baseline's kernel table, so the same report checks model v2 against
+the current RTL build instead of the recorded snapshot.
 """
 
 from __future__ import annotations
@@ -48,6 +53,9 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("log", help="gem5 run log with TIMING lines")
     ap.add_argument("--baseline", default=str(DEFAULT_BASELINE))
+    ap.add_argument("--rtl", default="",
+                    help="JSON with live rtl_active_cycles per kernel "
+                         "(overrides the baseline's recorded values)")
     ap.add_argument("--bound", type=float, default=10.0,
                     help="maximum absolute relative error in percent")
     args = ap.parse_args(argv)
@@ -55,10 +63,22 @@ def main(argv: list[str] | None = None) -> int:
     text = Path(args.log).read_text(encoding="utf-8", errors="replace")
     model = parse_log(text)
     baseline = json.loads(Path(args.baseline).read_text(encoding="utf-8"))
-    kernels = baseline["kernels"]
+    kernels = list(baseline["kernels"])
+    if args.rtl:
+        live = json.loads(Path(args.rtl).read_text(encoding="utf-8"))
+        live_kernels = live.get("kernels", live)
+        for kernel in kernels:
+            entry = live_kernels.get(kernel["name"])
+            if entry is None:
+                continue
+            kernel["rtl_active_cycles"] = int(entry["rtl_active_cycles"])
+            if "rtl_total_cycles" in entry and entry["rtl_total_cycles"]:
+                kernel["rtl_total_cycles"] = int(entry["rtl_total_cycles"])
 
     print(f"model: {baseline['model_version']}  "
           f"RTL: {baseline['rtl_revision']}")
+    if args.rtl:
+        print(f"RTL source: live measurement {args.rtl}")
     print("parameters: "
           + ", ".join(f"{k}={v}" for k, v in
                       sorted(baseline["parameters"].items())))
