@@ -31,8 +31,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define W 512
-#define H 512
+#define DEFAULT_W 512
+#define DEFAULT_H 512
+// `AURORA_VK_GRAPHICS_SIZE=<n>` overrides both dimensions (16..1024);
+// the RTL tests use 64 to bound the Verilator run.
+static int g_width = DEFAULT_W;
+static int g_height = DEFAULT_H;
+
+static void read_graphics_size_env(void) {
+    const char* env = getenv("AURORA_VK_GRAPHICS_SIZE");
+    if (!env || env[0] == '\0') return;
+    char* end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end && *end == '\0' && v >= 16 && v <= 1024) {
+        g_width = (int)v;
+        g_height = (int)v;
+    }
+}
 #ifndef AURORA_CUBE_OUTPUT_DIR
 #define AURORA_CUBE_OUTPUT_DIR "build/vulkan"
 #endif
@@ -463,7 +478,7 @@ static int create_image(VkFormat format, VkImageUsageFlags usage,
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = format;
-    ii.extent = (VkExtent3D){W, H, 1};
+    ii.extent = (VkExtent3D){g_width, g_height, 1};
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -522,7 +537,7 @@ static int create_readback_buffer(void) {
     VkBufferCreateInfo bi;
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size = (VkDeviceSize)W * H * 4;
+    bi.size = (VkDeviceSize)g_width * g_height * 4;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     CHECK(vkCreateBuffer(g_device, &bi, NULL, &g_readback));
@@ -592,8 +607,8 @@ static int create_render_pass(void) {
     fbi.renderPass = g_render_pass;
     fbi.attachmentCount = 2;
     fbi.pAttachments = views;
-    fbi.width = W;
-    fbi.height = H;
+    fbi.width = g_width;
+    fbi.height = g_height;
     fbi.layers = 1;
     CHECK(vkCreateFramebuffer(g_device, &fbi, NULL, &g_framebuffer));
     return 0;
@@ -654,8 +669,8 @@ static int create_pipeline(void) {
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
-    VkViewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
-    VkRect2D sc = {{0, 0}, {W, H}};
+    VkViewport vp = {0.0f, 0.0f, (float)g_width, (float)g_height, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {g_width, g_height}};
     VkPipelineViewportStateCreateInfo vps;
     memset(&vps, 0, sizeof vps);
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -728,8 +743,8 @@ static void project(const Mat4* mvp, const float pos[3], double* sx,
     const double ndc_x = (double)clip[0] * invw;
     const double ndc_y = (double)clip[1] * invw;
     const double ndc_z = (double)clip[2] * invw;
-    *sx = (ndc_x * 0.5 + 0.5) * (double)W;
-    *sy = (ndc_y * 0.5 + 0.5) * (double)H;
+    *sx = (ndc_x * 0.5 + 0.5) * (double)g_width;
+    *sy = (ndc_y * 0.5 + 0.5) * (double)g_height;
     *z = ndc_z;
 }
 
@@ -747,7 +762,7 @@ static uint8_t unorm8(float value) {
 // Renders kVertices (36) with the same order and depth rule as the GPU.
 static void cpu_reference(const Mat4* mvp, uint8_t* rgb, float* depth,
                           int8_t* face_id, uint32_t* covered) {
-    for (int i = 0; i < W * H; ++i) {
+    for (int i = 0; i < g_width * g_height; ++i) {
         depth[i] = 1.0f;
         face_id[i] = -1;
         rgb[3 * i + 0] = 0;
@@ -774,8 +789,8 @@ static void cpu_reference(const Mat4* mvp, uint8_t* rgb, float* depth,
         int by0 = (int)floor(miny), by1 = (int)ceil(maxy);
         if (bx0 < 0) bx0 = 0;
         if (by0 < 0) by0 = 0;
-        if (bx1 >= W) bx1 = W - 1;
-        if (by1 >= H) by1 = H - 1;
+        if (bx1 >= g_width) bx1 = g_width - 1;
+        if (by1 >= g_height) by1 = g_height - 1;
         // Vertex-buffer face order: +X, +Y, +Z (visible) then -X, -Y, -Z.
         // kVertices stores one colour per face group in that same order.
         const int color_index = (t < 6) ? (t / 2) : 3 + (t - 6) / 2;
@@ -801,7 +816,7 @@ static void cpu_reference(const Mat4* mvp, uint8_t* rgb, float* depth,
                 const double l1 = e1 / area2;
                 const double l2 = e2 / area2;
                 const double frag_z = l0 * z[0] + l1 * z[1] + l2 * z[2];
-                const int idx = py * W + px;
+                const int idx = py * g_width + px;
                 if (frag_z < (double)depth[idx]) {
                     if (face_id[idx] < 0) ++*covered;
                     depth[idx] = (float)frag_z;
@@ -816,6 +831,7 @@ static void cpu_reference(const Mat4* mvp, uint8_t* rgb, float* depth,
 }
 
 int main(int argc, char** argv) {
+    read_graphics_size_env();
     char png_path[1024];
     char ppm_path[1024];
     if (argc > 1) {
@@ -910,7 +926,7 @@ int main(int argc, char** argv) {
     const float target[3] = {0.0f, 0.0f, 0.0f};
     const float up[3] = {0.0f, 1.0f, 0.0f};
     const float fovy = 40.0f * 3.14159265358979323846f / 180.0f;
-    const float aspect = (float)W / (float)H;
+    const float aspect = (float)g_width / (float)g_height;
     const float znear = 1.0f, zfar = 20.0f;
     Mat4 proj = mat_perspective(fovy, aspect, znear, zfar);
     Mat4 view = mat_look_at(eye, target, up);
@@ -920,7 +936,7 @@ int main(int argc, char** argv) {
         for (int c = 0; c < 4; ++c) push[4 * r + c] = mvp.m[r][c];
 
     printf("cube: %dx%d, 36 vertices / 12 triangles, depth VK_FORMAT_D32_SFLOAT\n",
-           W, H);
+           g_width, g_height);
     // Analytic face visibility: a face is front-facing when the vector from
     // its centre to the camera points along its outward normal.
     int visible[6] = {0, 0, 0, 0, 0, 0};
@@ -963,7 +979,7 @@ int main(int argc, char** argv) {
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = g_render_pass;
     rbi.framebuffer = g_framebuffer;
-    rbi.renderArea = (VkRect2D){{0, 0}, {W, H}};
+    rbi.renderArea = (VkRect2D){{0, 0}, {g_width, g_height}};
     rbi.clearValueCount = 2;
     rbi.pClearValues = clears;
     vkCmdBeginRenderPass(g_cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -981,7 +997,7 @@ int main(int argc, char** argv) {
     region.imageSubresource = (VkImageSubresourceLayers){
         VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageOffset = (VkOffset3D){0, 0, 0};
-    region.imageExtent = (VkExtent3D){W, H, 1};
+    region.imageExtent = (VkExtent3D){g_width, g_height, 1};
     vkCmdCopyImageToBuffer(g_cb, g_color_image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_readback, 1,
                            &region);
@@ -1001,9 +1017,9 @@ int main(int argc, char** argv) {
     CHECK(vkMapMemory(g_device, g_readback_memory, 0, VK_WHOLE_SIZE, 0, &rb));
     const uint8_t* gpu = (const uint8_t*)rb;
 
-    uint8_t* cpu_rgb = (uint8_t*)malloc((size_t)W * H * 3);
-    float* cpu_depth = (float*)malloc((size_t)W * H * sizeof(float));
-    int8_t* cpu_face = (int8_t*)malloc((size_t)W * H);
+    uint8_t* cpu_rgb = (uint8_t*)malloc((size_t)g_width * g_height * 3);
+    float* cpu_depth = (float*)malloc((size_t)g_width * g_height * sizeof(float));
+    int8_t* cpu_face = (int8_t*)malloc((size_t)g_width * g_height);
     if (!cpu_rgb || !cpu_depth || !cpu_face) {
         fprintf(stderr, "FAIL: out of host memory for the reference buffers\n");
         cleanup();
@@ -1018,7 +1034,7 @@ int main(int argc, char** argv) {
     uint32_t gpu_covered = 0;
     uint32_t mismatch = 0;
     uint32_t hidden_color_pixels = 0;
-    for (int i = 0; i < W * H; ++i) {
+    for (int i = 0; i < g_width * g_height; ++i) {
         const uint8_t* p = gpu + 4 * i;
         const bool is_bg = p[0] == bg[0] && p[1] == bg[1] && p[2] == bg[2];
         if (!is_bg) ++gpu_covered;
@@ -1045,8 +1061,8 @@ int main(int argc, char** argv) {
                                           : cpu_covered - gpu_covered) <=
                    cpu_covered / 100 + 16,
            "GPU coverage matches the CPU reference");
-    EXPECT(cpu_covered > (uint32_t)(0.20 * W * H) &&
-               cpu_covered < (uint32_t)(0.85 * W * H),
+    EXPECT(cpu_covered > (uint32_t)(0.20 * g_width * g_height) &&
+               cpu_covered < (uint32_t)(0.85 * g_width * g_height),
            "cube covers a sensible fraction of the framebuffer");
     EXPECT(mismatch <= cpu_covered / 200 + 500,
            "GPU image matches the CPU reference rasterizer");
@@ -1054,8 +1070,8 @@ int main(int argc, char** argv) {
            "no hidden-face colour wins a pixel (depth test removes back faces)");
     printf("cube: coverage gpu=%u cpu=%u (%.1f%% of %d pixels), background %u\n",
            gpu_covered, cpu_covered,
-           100.0 * (double)gpu_covered / (double)(W * H), W * H,
-           (uint32_t)(W * H) - gpu_covered);
+           100.0 * (double)gpu_covered / (double)(g_width * g_height), g_width * g_height,
+           (uint32_t)(g_width * g_height) - gpu_covered);
     printf("cube: reference mismatches %u / %u covered (%.3f%%)\n", mismatch,
            cpu_covered,
            100.0 * (double)mismatch / (double)(cpu_covered ? cpu_covered : 1));
@@ -1079,13 +1095,13 @@ int main(int argc, char** argv) {
                 for (int dx = -radius; dx <= radius && !found; dx += 2) {
                     const int x = (int)cx + dx;
                     const int y = (int)cy + dy;
-                    if (x < 1 || y < 1 || x >= W - 1 || y >= H - 1) continue;
-                    const int i = y * W + x;
+                    if (x < 1 || y < 1 || x >= g_width - 1 || y >= g_height - 1) continue;
+                    const int i = y * g_width + x;
                     if (cpu_face[i] != f) continue;
                     bool interior = true;
                     for (int oy = -1; oy <= 1 && interior; ++oy)
                         for (int ox = -1; ox <= 1; ++ox)
-                            if (cpu_face[(y + oy) * W + x + ox] != f)
+                            if (cpu_face[(y + oy) * g_width + x + ox] != f)
                                 interior = false;
                     if (!interior) continue;
                     const uint8_t* p = gpu + 4 * i;
@@ -1112,20 +1128,20 @@ int main(int argc, char** argv) {
     CHECK(vkMapMemory(g_device, g_depth_memory, 0, VK_WHOLE_SIZE, 0, &dm));
     const float* dv = (const float*)dm;
     uint32_t depth_written = 0;
-    for (int i = 0; i < W * H; ++i)
+    for (int i = 0; i < g_width * g_height; ++i)
         if (dv[i] < 1.0f) ++depth_written;
     EXPECT(fabsf(dv[0] - 1.0f) < 1e-6f,
            "depth buffer was cleared to 1.0 outside the cube");
-    EXPECT(dv[(H / 2) * W + W / 2] < 1.0f,
+    EXPECT(dv[(g_height / 2) * g_width + g_width / 2] < 1.0f,
            "depth buffer was written where the cube is");
     EXPECT(depth_written <= cpu_covered + cpu_covered / 100 + 16 &&
                depth_written + 16 >= cpu_covered,
            "depth writes match the covered pixel count");
     uint32_t depth_checked = 0;
     uint32_t depth_mismatch = 0;
-    for (int y = 0; y < H; y += 7) {
-        for (int x = 0; x < W; x += 7) {
-            const int i = y * W + x;
+    for (int y = 0; y < g_height; y += 7) {
+        for (int x = 0; x < g_width; x += 7) {
+            const int i = y * g_width + x;
             if (cpu_face[i] < 0) continue;
             const uint8_t* p = gpu + 4 * i;
             const uint8_t* e = cpu_rgb + 3 * i;
@@ -1134,22 +1150,24 @@ int main(int argc, char** argv) {
             if (fabsf(dv[i] - cpu_depth[i]) > 1e-4f) ++depth_mismatch;
         }
     }
-    EXPECT(depth_checked > 1000, "sampled enough GPU pixels for depth checks");
+    EXPECT(depth_checked > (uint32_t)(g_width * g_height) / 250,
+           "sampled enough GPU pixels for depth checks");
     EXPECT(depth_mismatch == 0,
            "GPU depth matches the CPU reference at sampled pixels");
-    printf("cube: depth buffer 512x512, centre z=%.6f, corner z=%.6f, "
+    printf("cube: depth buffer %dx%d, centre z=%.6f, corner z=%.6f, "
            "written=%u, sampled=%u mismatches=%u\n",
-           dv[(H / 2) * W + W / 2], dv[0], depth_written, depth_checked,
+           g_width, g_height,
+           dv[(g_height / 2) * g_width + g_width / 2], dv[0], depth_written, depth_checked,
            depth_mismatch);
     vkUnmapMemory(g_device, g_depth_memory);
     vkUnmapMemory(g_device, g_readback_memory);
 
-    if (!write_png(png_path, gpu, W, H)) {
+    if (!write_png(png_path, gpu, g_width, g_height)) {
         fprintf(stderr, "FAIL: cannot write '%s'\n", png_path);
         cleanup();
         return 1;
     }
-    if (!write_ppm(ppm_path, gpu, W, H)) {
+    if (!write_ppm(ppm_path, gpu, g_width, g_height)) {
         fprintf(stderr, "FAIL: cannot write '%s'\n", ppm_path);
         cleanup();
         return 1;
@@ -1160,7 +1178,8 @@ int main(int argc, char** argv) {
         cleanup();
         return 1;
     }
-    EXPECT(pw == W && ph == H, "written PNG has the expected dimensions");
+    EXPECT((int)pw == g_width && (int)ph == g_height,
+           "written PNG has the expected dimensions");
     printf("wrote %s (%ux%u PNG)\n", png_path, pw, ph);
     printf("wrote %s (P6 PPM)\n", ppm_path);
 

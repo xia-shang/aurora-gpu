@@ -22,8 +22,23 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define W 256
-#define H 256
+#define DEFAULT_W 256
+#define DEFAULT_H 256
+// `AURORA_VK_GRAPHICS_SIZE=<n>` overrides both dimensions (16..1024);
+// the RTL tests use 64 to bound the Verilator run.
+static int g_width = DEFAULT_W;
+static int g_height = DEFAULT_H;
+
+static void read_graphics_size_env(void) {
+    const char* env = getenv("AURORA_VK_GRAPHICS_SIZE");
+    if (!env || env[0] == '\0') return;
+    char* end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end && *end == '\0' && v >= 16 && v <= 1024) {
+        g_width = (int)v;
+        g_height = (int)v;
+    }
+}
 #define CHECK(expr)                                                          \
     do {                                                                     \
         VkResult _r = (expr);                                                \
@@ -281,7 +296,7 @@ static int create_readback_buffer(void) {
     VkBufferCreateInfo bi;
     memset(&bi, 0, sizeof bi);
     bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-    bi.size = (VkDeviceSize)W * H * 4;
+    bi.size = (VkDeviceSize)g_width * g_height * 4;
     bi.usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
     CHECK(vkCreateBuffer(g_device, &bi, NULL, &g_readback));
@@ -303,7 +318,7 @@ static int create_image(void) {
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
     ii.format = VK_FORMAT_R8G8B8A8_UNORM;
-    ii.extent = (VkExtent3D){W, H, 1};
+    ii.extent = (VkExtent3D){g_width, g_height, 1};
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
@@ -378,8 +393,8 @@ static int create_render_pass(void) {
     fbi.renderPass = g_render_pass;
     fbi.attachmentCount = 1;
     fbi.pAttachments = &g_view;
-    fbi.width = W;
-    fbi.height = H;
+    fbi.width = g_width;
+    fbi.height = g_height;
     fbi.layers = 1;
     CHECK(vkCreateFramebuffer(g_device, &fbi, NULL, &g_framebuffer));
     return 0;
@@ -433,8 +448,8 @@ static int create_pipeline(void) {
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
-    VkViewport vp = {0.0f, 0.0f, (float)W, (float)H, 0.0f, 1.0f};
-    VkRect2D sc = {{0, 0}, {W, H}};
+    VkViewport vp = {0.0f, 0.0f, (float)g_width, (float)g_height, 0.0f, 1.0f};
+    VkRect2D sc = {{0, 0}, {g_width, g_height}};
     VkPipelineViewportStateCreateInfo vps;
     memset(&vps, 0, sizeof vps);
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
@@ -519,7 +534,7 @@ static int render(void) {
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = g_render_pass;
     rbi.framebuffer = g_framebuffer;
-    rbi.renderArea = (VkRect2D){{0, 0}, {W, H}};
+    rbi.renderArea = (VkRect2D){{0, 0}, {g_width, g_height}};
     rbi.clearValueCount = 1;
     rbi.pClearValues = &clear;
     vkCmdBeginRenderPass(g_cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -533,7 +548,7 @@ static int render(void) {
     memset(&region, 0, sizeof region);
     region.imageSubresource = (VkImageSubresourceLayers){
         VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = (VkExtent3D){W, H, 1};
+    region.imageExtent = (VkExtent3D){g_width, g_height, 1};
     vkCmdCopyImageToBuffer(g_cb, g_image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, g_readback, 1,
                            &region);
@@ -550,8 +565,8 @@ static int render(void) {
 }
 
 static void sample_point(int vertex, int* px, int* py) {
-    const float vx[3] = {25.6f, 230.4f, 128.0f};
-    const float vy[3] = {25.6f, 25.6f, 230.4f};
+    const float vx[3] = {0.1f * g_width, 0.9f * g_width, 0.5f * g_width};
+    const float vy[3] = {0.1f * g_height, 0.1f * g_height, 0.9f * g_height};
     const float cx = (vx[0] + vx[1] + vx[2]) / 3.0f;
     const float cy = (vy[0] + vy[1] + vy[2]) / 3.0f;
     *px = (int)(vx[vertex] + 0.15f * (cx - vx[vertex]) + 0.5f);
@@ -559,6 +574,7 @@ static void sample_point(int vertex, int* px, int* py) {
 }
 
 int main(int argc, char** argv) {
+    read_graphics_size_env();
     const char* out_path = argc > 1 ? argv[1] : "triangle.png";
 
     VkApplicationInfo app;
@@ -626,14 +642,14 @@ int main(int argc, char** argv) {
     const uint8_t* px = (const uint8_t*)mapped;
 
     uint32_t nonblack = 0;
-    for (uint32_t y = 0; y < H; ++y)
-        for (uint32_t x = 0; x < W; ++x) {
-            const size_t i = ((size_t)y * W + x) * 4;
+    for (int y = 0; y < g_height; ++y)
+        for (int x = 0; x < g_width; ++x) {
+            const size_t i = ((size_t)y * g_width + x) * 4;
             if (px[i] || px[i + 1] || px[i + 2]) ++nonblack;
         }
     printf("triangle: %u non-black pixels\n", nonblack);
-    if (nonblack < 5000) {
-        fprintf(stderr, "FAIL: expected at least 5000 covered pixels\n");
+    if (nonblack < (uint32_t)(0.05 * g_width * g_height)) {
+        fprintf(stderr, "FAIL: expected at least 5%% covered pixels\n");
         vkUnmapMemory(g_device, g_readback_memory);
         cleanup();
         return 1;
@@ -645,7 +661,7 @@ int main(int argc, char** argv) {
     for (int v = 0; v < 3; ++v) {
         int x = 0, y = 0;
         sample_point(v, &x, &y);
-        const size_t i = ((size_t)y * W + x) * 4;
+        const size_t i = ((size_t)y * g_width + x) * 4;
         const int c = channel[v];
         const int o0 = (c + 1) % 3, o1 = (c + 2) % 3;
         const int dominant = px[i + c] > 150 && px[i + c] > px[i + o0] * 2 &&
@@ -656,15 +672,15 @@ int main(int argc, char** argv) {
     }
 
     // Copy the framebuffer out before unmapping.
-    uint8_t* bgra = (uint8_t*)malloc((size_t)W * H * 4);
+    uint8_t* bgra = (uint8_t*)malloc((size_t)g_width * g_height * 4);
     if (!bgra) {
         vkUnmapMemory(g_device, g_readback_memory);
         cleanup();
         return 1;
     }
-    memcpy(bgra, px, (size_t)W * H * 4);
+    memcpy(bgra, px, (size_t)g_width * g_height * 4);
     vkUnmapMemory(g_device, g_readback_memory);
-    if (!write_png(out_path, bgra, W, H)) {
+    if (!write_png(out_path, bgra, g_width, g_height)) {
         free(bgra);
         fprintf(stderr, "FAIL: could not write %s\n", out_path);
         cleanup();

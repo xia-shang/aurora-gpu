@@ -519,4 +519,26 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(demo_cube PROPERTIES
     ENVIRONMENT "VK_LOADER_DEBUG=error")
+
+  # ----- RTL graphics (G6) ------------------------------------------------
+  # The same 64x64 demos with vkCmdDraw lowered to the A20 rasterizer, AISA
+  # vertex/fragment stages and ROP inside aurora_sim.  The driver runs the
+  # host reference first and compares the RTL image against it pixel for
+  # pixel.  Both tests exit 77 when AURORA_SIM is not available.
+  add_test(NAME demo_triangle_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_graphics_rtl.py"
+            "$<TARGET_FILE:aurora_vk_triangle>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}" triangle)
+  add_test(NAME demo_cube_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_graphics_rtl.py"
+            "$<TARGET_FILE:aurora_vk_cube>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}" cube)
+  set_tests_properties(demo_triangle_rtl demo_cube_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 endif()
