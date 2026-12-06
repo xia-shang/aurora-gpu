@@ -37,7 +37,12 @@ class TestPicoRV32Pin(unittest.TestCase):
             text,
         )
         self.assertIsNotNone(m, "thirdparty/picorv32 submodule missing")
-        self.assertEqual(m.group(1), "https://github.com/YosysHQ/picorv32.git")
+        # The G0 baseline pins the private full-history mirror; accept the
+        # upstream URL too so a checkout that predates the mirror pin passes.
+        self.assertIn(m.group(1), (
+            "https://github.com/YosysHQ/picorv32.git",
+            "https://github.com/xia-shang/aurora-picorv32.git",
+        ))
 
     def test_no_vendored_core(self):
         if not os.path.isdir(PICO_DIR):
