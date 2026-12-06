@@ -509,9 +509,11 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         "v3-calibrated-timing", "V3 calibrated gem5 timing model", ("V3",),
         kind="meta",
         reason="partial: g8timing-v1 L1 calibration (8 fit kernels) and a "
-               "5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL, "
-               "worst -44.6%); V3 stays open on the +/-15% target and the "
-               "missing icache/MSHR/DRAM model (docs/10 sections 5.2-5.3)",
+               "5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL "
+               "on the fit snapshot; 0 PASS / 1 WARN / 4 FAIL on current "
+               "sources, worst -45.7%); V3 stays open on the +/-15% target, "
+               "the RTL-snapshot refit and the missing icache/MSHR/DRAM model "
+               "(docs/10 sections 5.2-5.3)",
     ))
     specs.append(Spec(
         "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
@@ -1306,9 +1308,11 @@ def main(argv=None) -> int:
     if strict_failures:
         gaps.extend(f"strict: {f}" for f in strict_failures)
     if levels["V3"]["status"] != "PASS":
-        gaps.append("V3: L1 calibration v1 + held-out v1 exist; one held-out "
-                    "kernel is -44.6% outside the +/-15% target (no icache "
-                    "model); timing DMA/MSHR/DRAM and direction checks open")
+        gaps.append("V3: L1 calibration v1 + held-out v1 exist; the fit-"
+                    "snapshot worst is -44.6% and a current-source rebuild "
+                    "gives 4/5 kernels outside +/-15% (worst -45.7%); model "
+                    "v1 is tied to the older RTL snapshot; timing DMA/MSHR/"
+                    "DRAM and direction checks open")
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: no FPGA/emulation evidence")
     if levels["V5"]["status"] != "PASS":

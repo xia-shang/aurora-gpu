@@ -13,6 +13,10 @@
 # default bands are +/-10% (regression band) and +/-15% (V3 exit target).
 # A kernel above the V3 target is a model defect and is reported as FAIL.
 #
+# The default RTL binary is the prebuilt snapshot used by timing_baseline.json.
+# A fresh build from the current sources changes sm__cycles_active; pass
+# --sim PATH to measure it (the drift is recorded in holdout_baseline.json).
+#
 # Missing binaries:
 #   * gem5 / RISC-V toolchain absent -> SKIP (STRICT=1 turns it into FAIL);
 #   * RTL simulator absent          -> SKIP unless --baseline is given.

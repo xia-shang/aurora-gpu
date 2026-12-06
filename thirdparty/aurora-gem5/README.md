@@ -226,7 +226,10 @@ absent (useful for laptops/CI-disabled trees).  Add `--strict` (or
   `sm__cycles_active` with `aurora_sim --perf`, and grades gem5 against it
   with PASS/WARN/FAIL bands (10% / 15%). It SKIPs when gem5, the toolchain or
   the RTL simulator is absent; `--baseline tests/holdout_baseline.json` replays
-  the recorded RTL counters. See
+  the recorded counters. The primary table uses the same prebuilt RTL
+  snapshot as `timing_baseline.json`; `--sim` can point at a fresh
+  `build/obj_dir/aurora_sim` build, which changes the counters and is recorded
+  separately in `holdout_baseline.json`. See
   [`docs/10-gem5.md` §5.3](../../docs/10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit).
 
 ## Timing modes

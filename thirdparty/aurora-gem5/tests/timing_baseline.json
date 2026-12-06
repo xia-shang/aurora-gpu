@@ -6,6 +6,7 @@
     "build/obj_dir/aurora_sim",
     "build/obj_dir_mma/aurora_sim_mma (MMA-enabled opt-in build)"
   ],
+  "rtl_snapshot_note": "These values were recorded with the prebuilt build/obj_dir/aurora_sim binary. A fresh Verilator build of the current sources changes sm__cycles_active (for example vecadd 253, saxpy 5849, shared_reduce 3033, atomic_sum 2606), so this file is a snapshot regression baseline, not a current-RTL measurement. See holdout_baseline.json current_source_build and docs/10-gem5.md section 5.3.",
   "method": "The calibrated model is fit to the RTL perf-counter kernel-active cycles (sm__cycles_active), not to the host-visible cycles= line. cycles= additionally contains launch/host overhead and, for saxpy, the post-kernel L2 flush (4,103 cycles).",
   "rtl_commands": {
     "vecadd": "build/obj_dir/aurora_sim --image build/vecadd.img --grid 1 --block 32 --perf",

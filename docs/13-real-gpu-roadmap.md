@@ -1069,8 +1069,11 @@ open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 (`g8timing-v1`) reproduces eight measured RTL kernels within ±8.3% kernel
 cycles; it is a fit on that set, not a general or performance claim. The
 **held-out v1** set (five kernels not used to fit, `run_gem5_holdout.sh`) gives
-2 PASS / 2 WARN / 1 FAIL, worst −44.6% (`holdout_loop`, no icache model), mean
-absolute error 15.9%, so the ±15% V3 target is not yet met. The RTL/SoC rows are SKIP because the
+2 PASS / 2 WARN / 1 FAIL on the fit-set RTL snapshot (worst −44.6%,
+`holdout_loop`, no icache model; mean absolute 15.9%), and 0 PASS / 1 WARN /
+4 FAIL on a fresh build of the current sources (worst −45.7%, mean absolute
+24.0%; vecadd/atomic_sum move to −15.0%), so the ±15% V3 target is not met and
+model v1 needs a refit/version bump for the current RTL. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
@@ -1084,7 +1087,7 @@ G8.2–G8.7 remain open.
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | Coverage targets are met and formal properties hold. |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
-| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v1` (8 fit kernels, worst error 8.3%, `run_gem5_timing.sh`) and held-out v1 (5 unseen kernels, 2 PASS / 2 WARN / 1 FAIL, worst −44.6%, `run_gem5_holdout.sh`) exist; an icache/shared-bank refit validated on a fresh held-out set, timing DMA/MSHR/DRAM and direction checks remain. |
+| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v1` (8 fit kernels, worst error 8.3%, `run_gem5_timing.sh`) and held-out v1 (5 unseen kernels: 2 PASS / 2 WARN / 1 FAIL on the fit snapshot; 0 PASS / 1 WARN / 4 FAIL on current sources, worst −45.7%; `run_gem5_holdout.sh`) exist; an icache/shared-bank refit validated on a fresh held-out set, timing DMA/MSHR/DRAM and direction checks remain. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
 | G8.6 | V5: tracked dEQP-VK CTS subset, expected-failure list, validation-layer errors as failures; LLM end-to-end workloads. | CTS results + expected-failure file + LLM report. | The tracked subset passes with no unexplained failure. |
 | G8.7 | Release gate: re-run every phase gate from a clean tree; release checklist, evidence table, documentation/link check. | Release checklist + evidence bundle. | Every G phase gate is green from clean; no §6.2 toy failure remains on the supported path. |
@@ -1148,9 +1151,12 @@ The verification-level mapping is owned by
 worst error 8.3% against RTL `sm__cycles_active`; [`10-gem5.md` §5.2](10-gem5.md#52-calibration-v1-measured-set-only)).
 A first **held-out v1** validation (five kernels not used to fit; [`10-gem5.md`
 §5.3](10-gem5.md#53-held-out-validation-v1-five-kernels-not-used-to-fit)) gives
-2 PASS / 2 WARN / 1 FAIL (worst −44.6%, mean absolute 15.9%): the missing
-icache term dominates the failure. So L1's queueing/cache question is still
-not answered, L2 is not started, and no performance claim rests on the model.
+2 PASS / 2 WARN / 1 FAIL on the fit snapshot (worst −44.6%, mean absolute
+15.9%) and 0 PASS / 1 WARN / 4 FAIL on a current-source rebuild (worst
+−45.7%, mean absolute 24.0%). The missing icache term dominates, and the
+frozen v1 coefficients are tied to the older prebuilt RTL snapshot. So L1's
+queueing/cache question is still not answered, L2 is not started, and no
+performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 

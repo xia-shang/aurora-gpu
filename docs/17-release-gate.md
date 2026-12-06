@@ -224,7 +224,7 @@ not release evidence (see §5.2).
 | `gem5-arch-gate` | V3 | **PASS** | — | 32/32 golden vectors; external `gem5.opt` tool, SHA-256 recorded, build revision not provable here |
 | `module-tbs` | V1 | SKIP (opt-in) | — | SharedMem/MMU/ROP/CP/CP-context TBs rebuild RTL; pass `--module-tbs` |
 | `g5-mma-system` | V2/V5 | SKIP (no MMA build) | — | `build/obj_dir_mma/aurora_sim_mma` absent |
-| `v3-calibrated-timing` | V3 | SKIP (partial) | — | L1 `g8timing-v1` (8 fit kernels, worst 8.3%) and held-out v1 (5 kernels, 2 PASS/2 WARN/1 FAIL, worst −44.6%) exist; no icache/MSHR/DRAM model and the ±15% target is not met |
+| `v3-calibrated-timing` | V3 | SKIP (partial) | — | L1 `g8timing-v1` (8 fit kernels, worst 8.3%) and held-out v1 exist (2 PASS/2 WARN/1 FAIL on the fit snapshot; 0 PASS/1 WARN/4 FAIL on current sources, worst −45.7%); model v1 is tied to the older RTL snapshot, no icache/MSHR/DRAM model, and the ±15% target is not met |
 | `fpga-emulation` | V4 | SKIP (not started) | — | no synthesis/FPGA/board evidence |
 | `deqp-vk` | V5 | SKIP (not available) | — | no dEQP-VK binary or result; see [`17-conformance.md`](17-conformance.md) |
 
@@ -235,7 +235,7 @@ not release evidence (see §5.2).
 | V0 | **PASS** (partial, closure open) | Python ISA suite and libaurora pass; module TBs/formal/coverage are not in the default run |
 | V1 | SKIP | litmus passes on the emulator; RTL atomics/coalescer/CP rows are SKIPs without an in-tree simulator; no RTL memory-model claim |
 | V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL rows need a rebuild at this revision |
-| V3 | SKIP | gem5 **L0** passes 32 vectors; L1 calibration v1 and a 5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL, worst −44.6%), so the ±15% target is not yet met |
+| V3 | SKIP | gem5 **L0** passes 32 vectors; L1 calibration v1 and a 5-kernel held-out validation exist (2 PASS / 2 WARN / 1 FAIL on the fit snapshot; 0 PASS / 1 WARN / 4 FAIL on current sources, worst −45.7%), so the ±15% target is not met and model v1 needs a refit |
 | V4 | SKIP | no FPGA/emulation work |
 | V5 | SKIP | in-tree host CTest 17/17 and LLVM compiler 6/6 pass; RTL CTest and CTS are SKIPs; no LLM-on-RTL performance claim |
 
