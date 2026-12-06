@@ -1,0 +1,1302 @@
+#!/usr/bin/env python3
+"""Aurora G8.1 release/verification gate driver.
+
+This is the implementation behind ``scripts/run_release_gate.sh``.  It does
+three things:
+
+1. runs the G0 matrix (or reuses an existing G0 manifest) with
+   ``scripts/g0_gate.py``;
+2. adds the release-only rows that G0 does not own: the split host/RTL Vulkan
+   CTest runs, the explicit LLVM-compiler gate, the litmus outcome-set gate,
+   the G3/L2 RTL slices, the gem5 L0 architecture gate and the level meta rows
+   for V3/V4/V5;
+3. writes ``build/release/<UTC timestamp>/manifest.json`` with a V0–V5 level
+   mapping, per-row PASS/FAIL/SKIP, expected-count checks and artifact
+   provenance.
+
+The default run is deliberately non-destructive and never rebuilds:
+
+* no build steps run; the GPU firmware is treated as an artifact (the MCU row
+  uses ``--skip-build`` unless ``--build-firmware`` is passed);
+* stale artifacts are **not** counted as evidence.  The row is a SKIP with the
+  stale path, its mtime and the commit it predates.  ``--run-stale`` executes
+  such rows for diagnosis but still records them as SKIP;
+* the two ~15 min RTL graphics demos are SKIP unless ``--slow`` is passed;
+* the standalone module testbenches rebuild RTL and are SKIP unless
+  ``--module-tbs`` is passed;
+* no dEQP-VK binary is downloaded or executed.  The CTS row is a SKIP that
+  points at ``docs/17-conformance.md``; a SKIP is never a pass.
+
+``--strict`` turns every SKIP (including in-suite skipped Python tests, the
+optional rows and the meta rows) into a failure.  A strict release run
+therefore needs fresh in-tree artifacts, the pinned submodules, ``--slow`` and
+a system that can build the optional rows.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "scripts"))
+
+import g0_gate  # noqa: E402  (same tree; reuses the G0 artifact/tool helpers)
+
+SCHEMA = "aurora-release-manifest/1"
+LEVELS = ("V0", "V1", "V2", "V3", "V4", "V5")
+
+# G0 rows that the release gate replaces with a more precise row.
+G0_REPLACED = {"vulkan-ctest", "gem5-arch-gate"}
+
+LEVEL_SCOPE = {
+    "V0": "unit/block testbenches: Python ISA suite, libaurora, module TBs",
+    "V1": "subsystems: CU/L2/MMU/IOMMU/CP/ROP/TMU interaction and ordering",
+    "V2": "SoC full-system RTL: CPU+GPU+firmware workload/fault matrix",
+    "V3": "calibrated gem5 timing model (L0 architecture gate is not V3)",
+    "V4": "FPGA/emulation: synthesis, timing, board soak",
+    "V5": "Vulkan CTS subset, validation layers, LLM end-to-end workloads",
+}
+
+LEVEL_MISSING = {
+    "V0": [
+        "module-level Verilator TBs are opt-in (--module-tbs) and not part of "
+        "the default release run",
+        "no formal properties checked in",
+        "coverage disabled (VM_COVERAGE=0)",
+        "ALU/FPU, LSU/coalescer random, L1I/L1D, L2 and scheduler/RF benches",
+    ],
+    "V1": [
+        "CU pipeline, L2 and IOMMU/TMU subsystem TBs",
+        "constrained-random and formal",
+        "RTL memory-model litmus (MEMBAR is a no-op in RTL)",
+    ],
+    "V2": [
+        "full-system UMA/DRAM and IOMMU",
+        "contexts/preemption in the full SoC workload matrix",
+        "AXI/ECC/IOMMU/hang fault injection",
+        "24 h soak",
+    ],
+    "V3": [
+        "L1/L2 timing model",
+        "calibration report model vN <-> RTL commit and a held-out error table",
+        "no calibrated timing number is claimed",
+    ],
+    "V4": [
+        "synthesis target, FPGA flow, bitstream, frequency/utilization/power",
+        "24 h board soak",
+    ],
+    "V5": [
+        "tracked dEQP-VK subset with an expected-failure list",
+        "validation-layer run (errors as failures)",
+        "LLM correctness/perf report on the RTL path; cooperative matrix still "
+        "runs on the RefBackend",
+    ],
+}
+
+# Extra per-artifact files whose mtime is checked in addition to the primary
+# marker file.  A fresh CTestTestfile with a stale library is still stale.
+ARTIFACT_FILES = {
+    "sim": ["obj_dir/aurora_sim"],
+    "vulkan": [
+        "vulkan/libvulkan_aurora.so",
+        "vulkan/test_llvm_compiler",
+    ],
+    "soc_sim": ["soc_obj/aurora_soc_sim"],
+    "soc_fw": ["soc/soc_firmware.bin"],
+    "soc_ring": ["soc/soc_ring.bin"],
+    "soc_mmu": ["soc/soc_mmu.bin"],
+    "gpu_fw": ["gpu-fw/gpu_fw.bin"],
+    "mma_sim": ["obj_dir_mma/aurora_sim_mma"],
+}
+
+ARTIFACT_SOURCES = {
+    **{k: v["sources"] for k, v in g0_gate.ARTIFACTS.items()},
+    "mma_sim": ["hw", "sim", "thirdparty/picorv32"],
+}
+
+
+# ---------------------------------------------------------------------------
+# small helpers
+
+
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def iso(t: dt.datetime) -> str:
+    return t.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def sha256(path: Path) -> str | None:
+    if not path.is_file() or path.stat().st_size > 128 * 1024 * 1024:
+        return None
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def int_auto(text: str) -> int:
+    return int(text, 0)
+
+
+def commit_ts_for(sources: list[str]) -> int | None:
+    out = g0_gate.git("log", "-1", "--format=%ct", "--", *sources)
+    return int(out) if out else None
+
+
+def file_meta(path: Path, commit_ts: int | None) -> dict:
+    info = {
+        "path": str(path),
+        "exists": path.is_file(),
+        "size_bytes": None,
+        "mtime_utc": None,
+        "sha256": None,
+        "stale": False,
+    }
+    if path.is_file():
+        st = path.stat()
+        info["size_bytes"] = st.st_size
+        info["mtime_utc"] = iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
+        info["sha256"] = sha256(path)
+        if commit_ts is not None:
+            info["stale"] = st.st_mtime < commit_ts
+    return info
+
+
+def artifact_meta(build_dir: Path, key: str, commit_ts: int) -> dict:
+    if key == "mma_sim":
+        path = build_dir / "obj_dir_mma" / "aurora_sim_mma"
+        info = {
+            "key": key,
+            "path": str(path),
+            "exists": path.is_file(),
+            "size_bytes": None,
+            "mtime_utc": None,
+            "symlink": None,
+            "resolved": str(path),
+            "sha256": None,
+            "stale": False,
+            "stale_against": None,
+            "external": not path.is_relative_to(ROOT),
+            "files": [],
+        }
+        if info["exists"]:
+            st = path.stat()
+            info["size_bytes"] = st.st_size
+            info["mtime_utc"] = iso(
+                dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
+            )
+            info["sha256"] = sha256(path)
+        cts = commit_ts_for(ARTIFACT_SOURCES[key])
+        if cts is not None and info["exists"]:
+            info["stale_against"] = {
+                "sha": g0_gate.git("log", "-1", "--format=%H", "--", *ARTIFACT_SOURCES[key]),
+                "commit_mtime_utc": iso(
+                    dt.datetime.fromtimestamp(cts, dt.timezone.utc)
+                ),
+            }
+            info["stale"] = path.stat().st_mtime < cts
+        info["files"] = [file_meta(path, cts)] if info["exists"] else []
+        return info
+
+    info = g0_gate.artifact_meta(build_dir, key, commit_ts, {})
+    cts = commit_ts_for(ARTIFACT_SOURCES[key])
+    extra = []
+    stale = info["stale"]
+    for rel in ARTIFACT_FILES.get(key, []):
+        meta = file_meta(build_dir / rel, cts)
+        extra.append(meta)
+        stale = stale or bool(meta["stale"])
+    if info["path"]:
+        p = Path(info["path"])
+        p = p if p.is_absolute() else ROOT / p
+        info["external"] = not p.resolve().is_relative_to(ROOT)
+    else:
+        info["external"] = False
+    info["files"] = extra
+    info["stale"] = stale
+    return info
+
+
+def gem5_artifact(opt: Path | None, commit_ts: int) -> dict:
+    sub_path = g0_gate.git("ls-tree", "HEAD", "thirdparty/gem5")
+    sub_sha = None
+    if sub_path:
+        parts = sub_path.split()
+        if len(parts) >= 3:
+            sub_sha = parts[2]
+    src_head = None
+    src = ROOT / "thirdparty" / "gem5"
+    if (src / ".git").exists():
+        src_head = g0_gate.git("-C", str(src), "rev-parse", "HEAD")
+    info = {
+        "key": "gem5_opt",
+        "path": str(opt) if opt else None,
+        "exists": bool(opt and opt.is_file()),
+        "size_bytes": None,
+        "mtime_utc": None,
+        "sha256": None,
+        "stale": False,
+        "stale_against": None,
+        "external": bool(opt and not opt.is_relative_to(ROOT)),
+        "submodule_sha": sub_sha,
+        "submodule_checked_out": src_head is not None,
+        "source_head": src_head,
+        "files": [],
+    }
+    if opt and opt.is_file():
+        st = opt.stat()
+        info["size_bytes"] = st.st_size
+        info["mtime_utc"] = iso(dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc))
+        info["sha256"] = sha256(opt)
+        info["files"] = [file_meta(opt, commit_ts)]
+        info["stale"] = st.st_mtime < commit_ts
+        info["stale_against"] = {
+            "sha": g0_gate.git("log", "-1", "--format=%H", "--", "thirdparty/gem5"),
+            "commit_mtime_utc": iso(
+                dt.datetime.fromtimestamp(commit_ts, dt.timezone.utc)
+            ),
+        }
+    return info
+
+
+# ---------------------------------------------------------------------------
+# rows
+
+
+@dataclass
+class Spec:
+    id: str
+    title: str
+    levels: tuple[str, ...]
+    cmd: str | None = None
+    g0_key: str | None = None
+    requires: tuple[str, ...] = ()
+    tools: tuple[str, ...] = ()
+    timeout: int = 900
+    kind: str = "core"  # core | slow | optional | meta
+    parse: tuple = ()
+    collect: tuple = ()
+    note: tuple = ()
+    skip_markers: tuple = ()
+    expect: dict = field(default_factory=dict)
+    expect_min: dict = field(default_factory=dict)
+    expect_text: tuple[str, ...] = ()
+    expect_regex: tuple[tuple[str, str], ...] = ()
+    forbid_regex: tuple[tuple[str, str], ...] = ()
+    allow_skips: int | None = None
+    sub_skips_note: str | None = None
+    informational: bool = False
+    reason: str | None = None
+
+
+def spec_from_g0(base: dict, key: str, levels: tuple[str, ...], **overrides) -> Spec:
+    s = base[key]
+    values = dict(
+        title=s.title,
+        cmd=s.cmd,
+        g0_key=key,
+        requires=tuple(s.requires),
+        tools=tuple(s.tools),
+        timeout=s.timeout,
+        kind=s.kind,
+        parse=tuple(s.parse or ()),
+        collect=tuple(s.collect or ()),
+        note=tuple(s.note or ()),
+        skip_markers=tuple(s.skip_markers or ()),
+    )
+    values.update(overrides)
+    return Spec(key, levels=levels, **values)
+
+
+def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
+    base = {s.key: s for s in g0_gate.build_steps(False)}
+    py = '"$G0_PYTHON"'
+    specs: list[Spec] = []
+
+    specs.append(spec_from_g0(
+        base, "python-suite", ("V0",),
+        expect={"tests": 348},
+        expect_text=("OK",),
+        allow_skips=5,
+        sub_skips_note="5 in-suite skips: standalone RTL MMA bench not built "
+                       "(build/mma_obj/mma_sim; docs/mma.md section 8)",
+    ))
+    specs.append(spec_from_g0(
+        base, "libaurora-unit", ("V0",),
+        expect={"checks": 212},
+    ))
+    specs.append(Spec(
+        "litmus-emulator", "Litmus outcome-set gate on the reference emulator",
+        ("V1",),
+        cmd="tests/litmus/run_litmus.sh",
+        timeout=600,
+        parse=(("variants", r"PASS: (\d+) litmus variants", int),),
+        expect={"variants": 54},
+        note=(("scope", r"(PASS: \d+ litmus variants[^\n]*)"),),
+    ))
+    specs.append(Spec(
+        "vulkan-ctest-host",
+        "Vulkan CTest: host/API entries (17; excludes the 3 RTL-backed entries)",
+        ("V5",),
+        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -E '
+            '"^(demo_vecadd_sim|demo_saxpy_sim|sim_backend_unit)$"',
+        requires=("vulkan",),
+        tools=("ctest",),
+        timeout=900,
+        parse=(
+            ("total", r"out of (\d+)\n", int),
+            ("percent_passed", r"(\d+)% tests passed", int),
+        ),
+        expect={"total": 17, "percent_passed": 100},
+        expect_text=("100% tests passed",),
+    ))
+    specs.append(Spec(
+        "vulkan-ctest-rtl",
+        "Vulkan CTest: the 3 RTL SimBackend entries",
+        ("V5",),
+        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
+            '"^(demo_vecadd_sim|demo_saxpy_sim|sim_backend_unit)$"',
+        requires=("vulkan", "sim"),
+        tools=("ctest",),
+        timeout=1800,
+        parse=(
+            ("total", r"out of (\d+)\n", int),
+            ("percent_passed", r"(\d+)% tests passed", int),
+        ),
+        expect={"total": 3, "percent_passed": 100},
+        expect_text=("100% tests passed",),
+    ))
+    specs.append(Spec(
+        "llvm-compiler",
+        "LLVM-only compiler CTest gate (6 tests; a skipped llvm_compiler is not a pass)",
+        ("V5",),
+        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
+            '"^(llvm_compiler|spirv_compiler|spirv2aisa_cli|'
+            'spirv2aisa_rejects_unsupported|coopmat_lowering|graphics_pipeline)$"',
+        requires=("vulkan",),
+        tools=("ctest",),
+        timeout=900,
+        parse=(
+            ("total", r"out of (\d+)\n", int),
+            ("percent_passed", r"(\d+)% tests passed", int),
+        ),
+        expect={"total": 6, "percent_passed": 100},
+        expect_text=("100% tests passed",),
+        expect_regex=(("llvm_compiler_passed", r"llvm_compiler\s+\.*\s*Passed"),),
+        forbid_regex=(("llvm_compiler_skipped", r"llvm_compiler.*Skipped"),),
+    ))
+    specs.append(spec_from_g0(
+        base, "libaurora-integration", ("V2",),
+        expect={"checks": 109},
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-vecadd", ("V2",),
+        expect={"words": 32},
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-atomics", ("V1", "V2"),
+        expect={"words": 1344},
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-coalesce", ("V1", "V2"),
+        expect={"kernels": 7},
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-mcu", ("V1", "V2"),
+        tools=("riscv64-unknown-elf-gcc",) if args.build_firmware else (),
+        expect={"stages": 48},
+        cmd=(
+            f'{py} tests/run_gpu_mcu_sim.py --sim "$SIM"'
+            + ("" if args.build_firmware else " --skip-build")
+        ),
+    ))
+    specs.append(Spec(
+        "g3-rtl", "G3 two-warp scoreboard + shared-bank RTL slice",
+        ("V2",),
+        cmd=f'{py} tests/run_g3_sim.py --sim "$SIM"',
+        requires=("sim",),
+        timeout=1200,
+        parse=(
+            ("cycles_dual", r"g3_warp_dual \((\d+) cycles\)", int),
+            ("cycles_bank", r"g3_smem_bank \((\d+) cycles\)", int),
+        ),
+        expect_text=("PASS G3 RTL slice",),
+    ))
+    specs.append(Spec(
+        "l2-rtl", "G4/L2 integration RTL differential",
+        ("V2",),
+        cmd=f'{py} tests/run_l2_sim.py --sim "$SIM"',
+        requires=("sim",),
+        timeout=1200,
+        parse=(("kernels", r"PASS L2 integration: (\d+) kernels", int),),
+        expect={"kernels": 7},
+        expect_text=("PASS L2 integration",),
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-triangle", ("V2",),
+        expect={"pixels": 16384},
+    ))
+    specs.append(spec_from_g0(
+        base, "rtl-cube", ("V2",),
+        expect={"pixels": 16384},
+    ))
+    for key in ("soc-default", "soc-ring", "soc-mmu"):
+        specs.append(spec_from_g0(
+            base, key, ("V2",),
+            expect_min={"cycles": 1},
+            expect_text=("soc_tb: PASS",),
+        ))
+    specs.append(Spec(
+        "gem5-arch-gate", "gem5 architecture gate L0 (27 golden vectors)",
+        ("V3",),
+        cmd='OUTDIR="$OUT/gem5" "$ROOT/thirdparty/aurora-gem5/tests/run_arch_gate.sh"',
+        requires=("gem5_opt",),
+        tools=("riscv64-unknown-elf-gcc",),
+        timeout=3000,
+        parse=(("vectors", r"GATE PASS all (0x[0-9a-fA-F]+|\d+) vectors", int_auto),),
+        expect={"vectors": 27},
+        expect_text=("PASS: gem5 architecture gate",),
+    ))
+    specs.append(Spec(
+        "module-tbs",
+        "Standalone module Verilator TBs (SharedMem, MMU, ROP, CP, CP contexts); "
+        "opt-in, rebuilds RTL",
+        ("V1",),
+        cmd="python3 tests/atomics/run_smem.py && "
+            "python3 tests/mmu/run_mmu.py && "
+            "python3 tests/rop/run_rop.py && "
+            "tests/cp/run.sh && tests/cp/run_ctx.sh",
+        tools=("sbt", "verilator"),
+        timeout=5400,
+        kind="optional",
+        expect_text=("PASS",),
+        informational=True,
+        reason="module TBs rebuild RTL; pass --module-tbs to include them",
+    ))
+    specs.append(Spec(
+        "g5-mma-system", "G5 MMA-enabled system differential (opt-in build)",
+        ("V2", "V5"),
+        cmd='AURORA_MMA_SYSTEM_SIM="$SIM_MMA" tests/run_g5_mma_system.sh',
+        requires=("mma_sim",),
+        timeout=2400,
+        skip_markers=("SKIP g5 MMA system differential",),
+        expect_text=("PASS",),
+    ))
+    specs.append(Spec(
+        "v3-calibrated-timing", "V3 calibrated gem5 timing model", ("V3",),
+        kind="meta",
+        reason="not started: L0 is functional only; no L1/L2 timing model and no "
+               "calibration report (docs/14 V3, docs/17-release-gate.md)",
+    ))
+    specs.append(Spec(
+        "fpga-emulation", "V4 FPGA/emulation evidence", ("V4",),
+        kind="meta",
+        reason="not started: no synthesis target, bitstream, timing report or "
+               "board soak",
+    ))
+    specs.append(Spec(
+        "deqp-vk", "V5 dEQP-VK CTS subset", ("V5",),
+        kind="meta",
+        reason="dEQP-VK is not present in this tree and is not downloaded by the "
+               "gate; no CTS result is claimed (docs/17-conformance.md)",
+    ))
+    return specs, base
+
+
+# ---------------------------------------------------------------------------
+# runner
+
+
+def run_row(spec: Spec, env: dict, out_dir: Path, seq: int) -> dict:
+    logs = out_dir / "logs"
+    logs.mkdir(parents=True, exist_ok=True)
+    log_path = logs / f"{seq:02d}-{spec.id}.log"
+    entry = {
+        "id": spec.id,
+        "title": spec.title,
+        "levels": list(spec.levels),
+        "kind": spec.kind,
+        "informational": spec.informational,
+        "status": "SKIP",
+        "observed_status": None,
+        "command": spec.cmd,
+        "requires": list(spec.requires),
+        "timeout_s": spec.timeout,
+        "started_utc": None,
+        "finished_utc": None,
+        "duration_s": None,
+        "exit_code": None,
+        "log": str(log_path),
+        "counts": {},
+        "notes": [],
+        "reason": None,
+        "artifacts": [],
+        "count_check": None,
+        "sub_skips": 0,
+    }
+    started = utc_now()
+    entry["started_utc"] = iso(started)
+    t0 = time.monotonic()
+    with open(log_path, "w", encoding="utf-8") as log:
+        log.write(f"# step: {spec.id}\n# command: {spec.cmd}\n")
+        log.write(f"# cwd: {ROOT}\n# timeout_s: {spec.timeout}\n")
+        log.write(f"# started: {entry['started_utc']}\n\n")
+        log.flush()
+        proc = subprocess.Popen(
+            ["bash", "-c", "set -o pipefail\n" + (spec.cmd or "")],
+            cwd=str(ROOT), env=env, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True, text=True,
+        )
+        timed_out = False
+        try:
+            rc = proc.wait(timeout=spec.timeout)
+        except subprocess.TimeoutExpired:
+            timed_out = True
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            rc = proc.wait()
+            log.write(f"\n[release] TIMEOUT after {spec.timeout}s; process group killed\n")
+        duration = round(time.monotonic() - t0, 2)
+        log.write(f"\n[release] exit={rc} duration={duration}s\n")
+
+    entry["duration_s"] = duration
+    entry["finished_utc"] = iso(utc_now())
+    entry["exit_code"] = rc
+    text = log_path.read_text(errors="replace")[-2_000_000:]
+    entry["counts"] = g0_gate.parse_counts(spec.parse, text)
+    if spec.note:
+        for name, pattern in spec.note:
+            m = re.search(pattern, text)
+            if m:
+                entry["notes"].append(f"{name}={m.group(1)}")
+
+    artifact_dir = out_dir / "artifacts"
+    for pattern in spec.collect:
+        for src in sorted(ROOT.glob(pattern)):
+            if not src.is_file():
+                continue
+            artifact_dir.mkdir(parents=True, exist_ok=True)
+            dst = artifact_dir / src.name
+            try:
+                shutil.copy2(src, dst)
+                entry["artifacts"].append(str(dst.relative_to(out_dir)))
+            except OSError:
+                pass
+
+    entry["status"] = "SKIP" if timed_out else ("PASS" if rc == 0 else "FAIL")
+    if timed_out:
+        entry["reason"] = f"timeout after {spec.timeout}s"
+    elif rc != 0:
+        entry["reason"] = f"exit code {rc}"
+    else:
+        marker = next((m for m in spec.skip_markers if m in text), None)
+        if marker:
+            entry["status"] = "SKIP"
+            reason_lines = [line.strip() for line in text.splitlines()
+                            if marker in line]
+            entry["reason"] = reason_lines[-1] if reason_lines else marker
+    return entry
+
+
+def skip_entry(spec: Spec, reason: str) -> dict:
+    return {
+        "id": spec.id,
+        "title": spec.title,
+        "levels": list(spec.levels),
+        "kind": spec.kind,
+        "informational": spec.informational,
+        "status": "SKIP",
+        "observed_status": None,
+        "command": spec.cmd,
+        "requires": list(spec.requires),
+        "timeout_s": spec.timeout,
+        "started_utc": None,
+        "finished_utc": None,
+        "duration_s": None,
+        "exit_code": None,
+        "log": None,
+        "counts": {},
+        "notes": [],
+        "reason": reason,
+        "artifacts": [],
+        "count_check": None,
+        "sub_skips": 0,
+    }
+
+
+def convert_g0(spec: Spec, g0_entry: dict, g0_dir: Path) -> dict:
+    log = g0_entry.get("log")
+    log_path = str((g0_dir / log).resolve()) if log else None
+    return {
+        "id": spec.id,
+        "title": spec.title,
+        "levels": list(spec.levels),
+        "kind": spec.kind,
+        "informational": spec.informational,
+        "status": g0_entry.get("status", "SKIP"),
+        "observed_status": None,
+        "command": g0_entry.get("command", spec.cmd),
+        "requires": list(spec.requires),
+        "timeout_s": g0_entry.get("timeout_s"),
+        "started_utc": g0_entry.get("started_utc"),
+        "finished_utc": g0_entry.get("finished_utc"),
+        "duration_s": g0_entry.get("duration_s"),
+        "exit_code": g0_entry.get("exit_code"),
+        "log": log_path,
+        "counts": dict(g0_entry.get("counts") or {}),
+        "notes": list(g0_entry.get("notes") or []),
+        "reason": g0_entry.get("reason"),
+        "artifacts": list(g0_entry.get("artifacts") or []),
+        "source": "g0",
+        "g0_id": g0_entry.get("id"),
+        "count_check": None,
+        "sub_skips": 0,
+    }
+
+
+# ---------------------------------------------------------------------------
+# checks
+
+
+def read_log(entry: dict) -> str:
+    path = entry.get("log")
+    if not path:
+        return ""
+    try:
+        return Path(path).read_text(errors="replace")[-2_000_000:]
+    except OSError:
+        return ""
+
+
+def apply_checks(spec: Spec, entry: dict, text: str) -> None:
+    counts = entry.get("counts") or {}
+    issues: list[str] = []
+    notes: list[str] = []
+    for key, value in spec.expect.items():
+        got = counts.get(key)
+        if got != value:
+            issues.append(f"{key}={got!r} (expected {value!r})")
+    for key, value in spec.expect_min.items():
+        got = counts.get(key)
+        if not isinstance(got, int) or got < value:
+            issues.append(f"{key}={got!r} (expected >= {value})")
+    if spec.allow_skips is not None:
+        skipped = counts.get("skipped")
+        if isinstance(skipped, int) and skipped > spec.allow_skips:
+            issues.append(f"skipped={skipped} (allowed <= {spec.allow_skips})")
+        if isinstance(skipped, int) and skipped > 0:
+            notes.append(f"{skipped} in-suite skip(s)")
+    for marker in spec.expect_text:
+        if marker not in text:
+            issues.append(f"missing expected text {marker!r}")
+    for name, pattern in spec.expect_regex:
+        if not re.search(pattern, text):
+            issues.append(f"missing expected pattern {name}")
+    for name, pattern in spec.forbid_regex:
+        if re.search(pattern, text):
+            issues.append(f"forbidden pattern present: {name}")
+
+    if isinstance(counts.get("skipped"), int):
+        entry["sub_skips"] = counts["skipped"]
+    elif isinstance(counts.get("tests_skipped"), int):
+        entry["sub_skips"] = counts["tests_skipped"]
+
+    entry["count_check"] = {
+        "ok": not issues,
+        "expected": dict(spec.expect),
+        "expected_min": dict(spec.expect_min),
+        "issues": issues,
+        "notes": notes,
+    }
+    if issues:
+        if entry["status"] == "PASS":
+            entry["status"] = "FAIL"
+            entry["reason"] = "count contract: " + "; ".join(issues)
+        else:
+            entry["reason"] = (
+                (entry.get("reason") + "; ") if entry.get("reason") else ""
+            ) + "count contract: " + "; ".join(issues)
+
+
+def freshness(spec: Spec, artifacts: dict, env: dict) -> tuple[list[str], list[str], list[str]]:
+    missing = [k for k in spec.requires if not artifacts.get(k, {}).get("exists")]
+    stale = [k for k in spec.requires
+             if artifacts.get(k, {}).get("exists") and artifacts[k].get("stale")]
+    missing_tools = [t for t in spec.tools if not tool_available(t, env)]
+    return missing, stale, missing_tools
+
+
+def tool_available(name: str, env: dict) -> bool:
+    if name == "riscv64-unknown-elf-gcc" and env.get("RISCV"):
+        exe = Path(env["RISCV"]) / name
+        if exe.is_file() and os.access(exe, os.X_OK):
+            return True
+    return bool(shutil.which(name, path=env.get("PATH")))
+
+
+def artifact_reason(keys: list[str], artifacts: dict) -> str:
+    parts = []
+    for key in keys:
+        info = artifacts.get(key, {})
+        if not info.get("exists"):
+            parts.append(f"missing artifact {key} ({info.get('path')})")
+        else:
+            against = info.get("stale_against") or {}
+            parts.append(
+                f"stale artifact {key} ({info.get('path')}, mtime {info.get('mtime_utc')}) "
+                f"predates commit {str(against.get('sha'))[:12]} "
+                f"({against.get('commit_mtime_utc')})"
+            )
+    return "; ".join(parts)
+
+
+def stage_for_external_build(spec: Spec, build_dir: Path) -> None:
+    """Stage artifacts whose test runner hard-codes ROOT/build.
+
+    ``tests/run_gpu_mcu_sim.py`` resolves the firmware as ROOT/build/gpu-fw,
+    so a release run against another checkout's build directory needs the
+    image staged under this worktree.  build/ is git-ignored.
+    """
+    if spec.id != "rtl-mcu":
+        return
+    src = build_dir / "gpu-fw" / "gpu_fw.bin"
+    dst = ROOT / "build" / "gpu-fw" / "gpu_fw.bin"
+    if not src.is_file() or src.resolve() == dst.resolve():
+        return
+    try:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(src, dst)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# main
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(
+        description="Run the Aurora G8 release/verification gate and write a manifest.",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    ap.add_argument("--build-dir", default=str(ROOT / "build"),
+                    help="directory containing the built artifacts")
+    ap.add_argument("--out-dir", default=None,
+                    help="output directory (default build/release/<UTC timestamp>)")
+    ap.add_argument("--strict", action="store_true",
+                    help="any SKIP (row, in-suite, meta or optional) fails the run")
+    ap.add_argument("--slow", action="store_true",
+                    help="run the two ~15 min RTL graphics demos")
+    ap.add_argument("--run-stale", action="store_true",
+                    help="execute rows whose artifacts are stale; they still "
+                         "record SKIP with observed_status")
+    ap.add_argument("--module-tbs", action="store_true",
+                    help="run the standalone module TBs (rebuilds RTL; heavy)")
+    ap.add_argument("--build-firmware", action="store_true",
+                    help="let the MCU row rebuild build/gpu-fw instead of using "
+                         "the existing image")
+    ap.add_argument("--tools-dir", default=None,
+                    help="pinned toolchain root (for example the main checkout's "
+                         ".tools) to prepend to PATH/JAVA_HOME/VERILATOR_ROOT")
+    ap.add_argument("--gem5-opt", default=None,
+                    help="path to gem5.opt (default <root>/thirdparty/gem5/build/"
+                         "RISCV/gem5.opt)")
+    ap.add_argument("--riscv-bin", default=None,
+                    help="directory containing riscv64-unknown-elf-gcc (default "
+                         "<root>/.tools/riscv/usr/bin when present)")
+    ap.add_argument("--g0-manifest", default=None,
+                    help="reuse this G0 manifest instead of running the G0 matrix")
+    ap.add_argument("--only", default=None,
+                    help="comma-separated release row ids to run")
+    ap.add_argument("--list", action="store_true",
+                    help="list the release rows and exit")
+    args = ap.parse_args(argv)
+
+    build_dir = Path(args.build_dir).resolve()
+    stamp = utc_now().strftime("%Y%m%dT%H%M%SZ")
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else ROOT / "build" / "release" / stamp
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    env = g0_gate.base_env(build_dir, out_dir)
+    env["JOBS"] = "2"
+    env["AURORA_VMEM_KB"] = "28000000"
+
+    tools_dir = Path(args.tools_dir).resolve() if args.tools_dir else None
+    if tools_dir is None and (ROOT / ".tools").is_dir():
+        tools_dir = ROOT / ".tools"
+    lib_dirs: list[str] = []
+    if tools_dir:
+        candidates = [
+            tools_dir / "llvm" / "bin",
+            tools_dir / "root" / "usr" / "bin",
+            tools_dir / "root" / "usr" / "share" / "verilator" / "bin",
+            tools_dir / "sbt" / "bin",
+            tools_dir / "bazel",
+        ]
+        path = [str(p) for p in candidates if p.is_dir()]
+        if path:
+            env["PATH"] = ":".join(path + [env.get("PATH", "")])
+        java_home = tools_dir / "root" / "usr" / "lib" / "jvm" / "java-21-openjdk-amd64"
+        if (java_home / "bin" / "java").exists():
+            env["JAVA_HOME"] = str(java_home)
+        verilator_root = tools_dir / "root" / "usr" / "share" / "verilator"
+        if verilator_root.is_dir():
+            env["VERILATOR_ROOT"] = str(verilator_root)
+        lib_dirs.extend(str(p) for p in (tools_dir / "llvm" / "lib").glob("**")
+                        if p.is_dir())
+        for uv in sorted((tools_dir / "uv-python").glob("*/lib")):
+            if uv.is_dir():
+                lib_dirs.append(str(uv))
+    gem5_opt = Path(args.gem5_opt).resolve() if args.gem5_opt else (
+        ROOT / "thirdparty" / "gem5" / "build" / "RISCV" / "gem5.opt")
+    gem5_commit_ts = commit_ts_for(["thirdparty/gem5"]) or 0
+    if gem5_opt.is_file():
+        env["GEM5_OPT"] = str(gem5_opt)
+        src = gem5_opt.parent.parent.parent
+        if (src / "configs").is_dir():
+            env["GEM5_SRC"] = str(src)
+        else:
+            env.setdefault("GEM5_SRC", str(ROOT / "thirdparty" / "gem5"))
+        # A gem5 binary from another checkout usually needs that checkout's
+        # rootless uv Python.  Record it in LD_LIBRARY_PATH without making the
+        # whole external toolchain visible to the G0 sub-run.
+        repo_root = gem5_opt.parents[4] if len(gem5_opt.parents) > 4 else ROOT
+        for base in (repo_root, ROOT):
+            for uv in sorted((base / ".tools" / "uv-python").glob("*/lib")):
+                if uv.is_dir():
+                    lib_dirs.append(str(uv))
+            llvm = base / ".tools" / "llvm" / "lib"
+            if llvm.is_dir():
+                lib_dirs.append(str(llvm))
+
+    ld = ([d for d in lib_dirs if d]
+          + ([env["LD_LIBRARY_PATH"]] if env.get("LD_LIBRARY_PATH") else []))
+    if ld:
+        env["LD_LIBRARY_PATH"] = ":".join(dict.fromkeys(ld))
+
+    riscv_bin = None
+    if args.riscv_bin:
+        riscv_bin = Path(args.riscv_bin).resolve()
+    elif (ROOT / ".tools" / "riscv" / "usr" / "bin").is_dir():
+        riscv_bin = ROOT / ".tools" / "riscv" / "usr" / "bin"
+    elif tools_dir and (tools_dir / "riscv" / "usr" / "bin").is_dir():
+        riscv_bin = tools_dir / "riscv" / "usr" / "bin"
+    if riscv_bin:
+        env["RISCV"] = str(riscv_bin)
+        if args.build_firmware:
+            env["PATH"] = f"{riscv_bin}:{env.get('PATH', '')}"
+
+    # The LLVM opt binary is normally baked into the CTest binaries; resolve a
+    # path for the manifest from the environment, the in-tree toolchain, an
+    # external gem5 checkout's toolchain, or PATH.
+    llvm_candidates = [env.get("AURORA_LLVM_OPT"), str(ROOT / ".tools" / "llvm" / "bin" / "opt")]
+    if gem5_opt.is_file() and len(gem5_opt.parents) > 4:
+        llvm_candidates.append(str(gem5_opt.parents[4] / ".tools" / "llvm" / "bin" / "opt"))
+    llvm_candidates.append(shutil.which("opt", path=env.get("PATH")) or "")
+    resolved_opt = next((c for c in llvm_candidates if c and Path(c).is_file()), None)
+    if resolved_opt:
+        env["AURORA_LLVM_OPT"] = resolved_opt
+
+    env["SIM_MMA"] = str(build_dir / "obj_dir_mma" / "aurora_sim_mma")
+
+    specs, _ = build_specs(args)
+    if args.list:
+        for spec in specs:
+            print(f"{spec.id:24s} {'/'.join(spec.levels):9s} {spec.kind:9s} "
+                  f"{(spec.cmd or spec.reason or '')[:110]}")
+        return 0
+
+    only = {s.strip() for s in args.only.split(",")} if args.only else None
+    selected = [s for s in specs if only is None or s.id in only]
+
+    started = utc_now()
+    revision = g0_gate.collect_revision()
+    host = g0_gate.collect_host()
+    config = g0_gate.collect_config()
+    tools = g0_gate.collect_tools(env)
+    tools["ctest"] = {
+        "command": "ctest --version",
+        "path": shutil.which("ctest", path=env["PATH"]),
+        "version": g0_gate.first_line(
+            g0_gate.run(["ctest", "--version"], env=env).stdout or ""
+        ),
+    }
+    llvm_opt = env.get("AURORA_LLVM_OPT")
+    llvm_path = Path(llvm_opt) if llvm_opt else None
+    tools["llvm"] = {
+        "opt": str(llvm_path) if llvm_path else None,
+        "available": bool(llvm_path and llvm_path.is_file()),
+        "version": g0_gate.first_line(
+            g0_gate.run([str(llvm_path), "--version"], env=env).stdout or ""
+        ) if llvm_path and llvm_path.is_file() else None,
+    }
+    tools["riscv_gcc"] = {
+        "path": str(Path(env["RISCV"]) / "riscv64-unknown-elf-gcc")
+        if env.get("RISCV") else None,
+        "available": tool_available("riscv64-unknown-elf-gcc", env),
+        "version": g0_gate.first_line(
+            g0_gate.run([str(Path(env["RISCV"]) / "riscv64-unknown-elf-gcc"),
+                         "--version"], env=env).stdout or ""
+        ) if env.get("RISCV") and tool_available("riscv64-unknown-elf-gcc", env) else None,
+    }
+
+    artifacts = {
+        key: artifact_meta(build_dir, key, revision["head_commit_ts"])
+        for key in g0_gate.ARTIFACTS
+    }
+    artifacts["gem5_opt"] = gem5_artifact(
+        gem5_opt if gem5_opt.is_file() else None, gem5_commit_ts
+    )
+    artifacts["mma_sim"] = artifact_meta(build_dir, "mma_sim", revision["head_commit_ts"])
+    tools["gem5"] = {
+        "opt": str(gem5_opt),
+        "available": gem5_opt.is_file(),
+        "sha256": artifacts["gem5_opt"]["sha256"],
+        "external": artifacts["gem5_opt"]["external"],
+        "submodule_sha": artifacts["gem5_opt"]["submodule_sha"],
+        "source_head": artifacts["gem5_opt"]["source_head"],
+    }
+
+    # ---- G0 sub-run or reuse ------------------------------------------------
+    g0_dir = out_dir / "g0"
+    g0_entries: dict[str, dict] = {}
+    g0_info: dict = {"reused": bool(args.g0_manifest), "manifest": None,
+                     "verdict": None, "summary": None, "error": None}
+    g0_selected: list[str] = []
+    for spec in selected:
+        if not spec.g0_key or spec.g0_key in G0_REPLACED:
+            continue
+        if spec.kind == "slow" and not args.slow:
+            continue
+        if spec.kind == "optional" and not args.module_tbs:
+            continue
+        missing, stale, missing_tools = freshness(spec, artifacts, env)
+        if missing or missing_tools:
+            continue
+        if stale and not args.run_stale:
+            continue
+        g0_selected.append(spec.g0_key)
+
+    if args.g0_manifest:
+        g0_manifest_path = Path(args.g0_manifest).resolve()
+        try:
+            manifest = json.loads(g0_manifest_path.read_text())
+        except (OSError, json.JSONDecodeError) as exc:
+            g0_info["error"] = f"cannot read G0 manifest: {exc}"
+            manifest = None
+        if manifest:
+            g0_info["manifest"] = str(g0_manifest_path)
+            g0_info["verdict"] = manifest.get("verdict")
+            g0_info["summary"] = manifest.get("summary")
+            g0_entries = {e["id"]: e for e in manifest.get("steps", [])}
+            g0_dir = g0_manifest_path.parent
+            want = revision["sha"]
+            have = (manifest.get("revision") or {}).get("sha")
+            if have != want:
+                g0_info["error"] = (
+                    f"G0 manifest revision {str(have)[:12]} != current HEAD "
+                    f"{want[:12]}"
+                )
+    elif g0_selected:
+        for spec in selected:
+            if spec.g0_key == "rtl-mcu":
+                stage_for_external_build(spec, build_dir)
+        g0_dir.mkdir(parents=True, exist_ok=True)
+        g0_cmd = [
+            sys.executable, str(ROOT / "scripts" / "g0_gate.py"),
+            "--build-dir", str(build_dir),
+            "--out-dir", str(g0_dir),
+            "--allow-missing-heavy",
+            "--only", ",".join(sorted(set(g0_selected))),
+        ]
+        if not args.slow:
+            g0_cmd.append("--skip-slow")
+        print(f"[release] running G0 matrix: {' '.join(g0_cmd[2:])}", flush=True)
+        g0_log = out_dir / "g0-run.log"
+        try:
+            with open(g0_log, "w", encoding="utf-8") as log:
+                proc = subprocess.run(g0_cmd, cwd=str(ROOT), env=env,
+                                      stdout=log, stderr=subprocess.STDOUT,
+                                      timeout=7200)
+            g0_rc = proc.returncode
+        except subprocess.TimeoutExpired:
+            g0_info["error"] = "G0 driver timed out after 7200s"
+            g0_rc = 124
+        manifest_path = g0_dir / "manifest.json"
+        try:
+            manifest = json.loads(manifest_path.read_text())
+            g0_info["manifest"] = str(manifest_path)
+            g0_info["verdict"] = manifest.get("verdict")
+            g0_info["summary"] = manifest.get("summary")
+            g0_entries = {e["id"]: e for e in manifest.get("steps", [])}
+        except (OSError, json.JSONDecodeError) as exc:
+            g0_info["error"] = f"G0 driver produced no usable manifest: {exc}"
+            manifest = None
+        if g0_rc != 0 and g0_info["error"] is None:
+            g0_info["driver_exit"] = g0_rc
+
+    # ---- release rows -------------------------------------------------------
+    entries: list[dict] = []
+    seq = 0
+    for spec in specs:
+        if only is not None and spec.id not in only:
+            entries.append(skip_entry(spec, "not selected by --only"))
+            continue
+        if spec.kind == "meta":
+            entry = skip_entry(spec, spec.reason or "no evidence")
+            entries.append(entry)
+            continue
+
+        missing, stale, missing_tools = freshness(spec, artifacts, env)
+        base_reason = None
+        if spec.kind == "slow" and not args.slow:
+            base_reason = "slow RTL graphics demo (~15 min each); pass --slow"
+        elif spec.kind == "optional" and not args.module_tbs:
+            base_reason = "opt-in heavy row; pass --module-tbs"
+        elif missing:
+            base_reason = artifact_reason(missing, artifacts)
+        elif missing_tools:
+            base_reason = "missing tool(s): " + ", ".join(missing_tools)
+        elif stale and not args.run_stale:
+            base_reason = artifact_reason(stale, artifacts) + "; pass --run-stale to execute for diagnosis"
+
+        # Rows covered by the G0 run/reuse.
+        if spec.g0_key and spec.g0_key not in G0_REPLACED:
+            if spec.g0_key in g0_entries and spec.g0_key in g0_selected:
+                entry = convert_g0(spec, g0_entries[spec.g0_key], g0_dir)
+            elif spec.g0_key in g0_entries and args.g0_manifest:
+                entry = convert_g0(spec, g0_entries[spec.g0_key], g0_dir)
+            else:
+                entry = skip_entry(spec, base_reason or "not included in the G0 sub-run")
+                entries.append(entry)
+                continue
+            text = read_log(entry)
+            entry["observed_status"] = entry["status"]
+            apply_checks(spec, entry, text)
+            entry["observed_status"] = entry["status"]
+            if stale:
+                entry["status"] = "SKIP"
+                entry["reason"] = artifact_reason(stale, artifacts) + \
+                    f"; observed {entry['observed_status']}"
+            elif base_reason:
+                entry["status"] = "SKIP"
+                entry["reason"] = base_reason + f"; observed {entry['observed_status']}"
+            entries.append(entry)
+            continue
+
+        if base_reason:
+            entry = skip_entry(spec, base_reason)
+            entries.append(entry)
+            continue
+
+        seq += 1
+        print(f"[release] running {spec.id}", flush=True)
+        stage_for_external_build(spec, build_dir)
+        entry = run_row(spec, env, out_dir, seq)
+        entry["observed_status"] = entry["status"]
+        text = read_log(entry)
+        apply_checks(spec, entry, text)
+        entry["observed_status"] = entry["status"]
+        if stale:
+            entry["status"] = "SKIP"
+            entry["reason"] = artifact_reason(stale, artifacts) + \
+                f"; observed {entry['observed_status']}"
+        entries.append(entry)
+        print(f"[release]   {entry['status']} ({entry['duration_s']}s"
+              + (f", {entry['reason']})" if entry["reason"] else ")"), flush=True)
+
+    # ---- strict policy ------------------------------------------------------
+    strict_failures: list[str] = []
+    if args.strict:
+        for entry in entries:
+            if entry["status"] == "SKIP":
+                entry["status"] = "FAIL"
+                entry["reason"] = "strict: " + (entry.get("reason") or "step skipped")
+            elif entry["status"] == "PASS" and entry.get("sub_skips", 0) > 0:
+                entry["status"] = "FAIL"
+                entry["reason"] = (
+                    f"strict: {entry['sub_skips']} in-suite skipped test(s) "
+                    "(a skip is not a pass)"
+                )
+        if revision["dirty"]:
+            strict_failures.append("worktree is dirty at run time")
+        if artifacts["gem5_opt"].get("external"):
+            strict_failures.append("gem5.opt is outside this worktree")
+        if not artifacts["gem5_opt"].get("submodule_checked_out"):
+            strict_failures.append("thirdparty/gem5 submodule is not checked out")
+        if Path(build_dir).resolve() != (ROOT / "build").resolve():
+            strict_failures.append(f"build artifacts are outside this worktree ({build_dir})")
+
+    # ---- level mapping ------------------------------------------------------
+    passed = sum(1 for e in entries if e["status"] == "PASS")
+    failed = sum(1 for e in entries if e["status"] == "FAIL")
+    skipped = sum(1 for e in entries if e["status"] == "SKIP")
+    verdict = "FAIL" if (failed or strict_failures or g0_info.get("error")) else "PASS"
+
+    levels: dict = {}
+    for level in LEVELS:
+        rows = [e for e in entries
+                if level in e["levels"] and not e.get("informational")]
+        info_rows = [e for e in entries
+                     if level in e["levels"] and e.get("informational")]
+        if any(e["status"] == "FAIL" for e in rows):
+            status = "FAIL"
+        elif any(e["status"] == "SKIP" for e in rows):
+            status = "SKIP"
+        else:
+            status = "PASS"
+        levels[level] = {
+            "status": status,
+            "rows": [e["id"] for e in rows],
+            "informational_rows": [e["id"] for e in info_rows],
+            "scope": LEVEL_SCOPE[level],
+            "closure": "open",
+            "missing": LEVEL_MISSING[level],
+        }
+
+    used_artifacts = sorted({k for spec in specs for k in spec.requires})
+    stale_used = [artifacts[k] for k in used_artifacts
+                  if artifacts.get(k, {}).get("exists") and artifacts[k].get("stale")]
+    unchecked = [s["path"] for s in revision["submodules"] if not s["checked_out"]]
+    sub_skips = sum(e.get("sub_skips", 0) for e in entries)
+    external_artifacts = sorted(
+        k for k in used_artifacts
+        if artifacts.get(k, {}).get("exists")
+        and artifacts[k].get("external")
+    )
+
+    complete = (
+        verdict == "PASS"
+        and skipped == 0
+        and failed == 0
+        and not g0_info.get("error")
+        and not revision["dirty"]
+        and not unchecked
+        and sub_skips == 0
+        and not external_artifacts
+        and not stale_used
+        and all(levels[l]["status"] == "PASS" for l in LEVELS)
+    )
+
+    gaps: list[str] = []
+    if failed:
+        gaps.append(f"{failed} row(s) failed")
+    if skipped:
+        gaps.append(f"{skipped} row(s) skipped; see per-row reasons")
+    if sub_skips:
+        gaps.append(f"{sub_skips} in-suite skipped test(s); a skip is not a pass")
+    if stale_used:
+        gaps.append(
+            "stale artifacts in the build directory: "
+            + ", ".join(f"{a['key']} (mtime {a.get('mtime_utc')})" for a in stale_used)
+        )
+    if external_artifacts:
+        gaps.append(
+            "artifact(s) reused from outside this worktree: "
+            + ", ".join(external_artifacts)
+        )
+    if artifacts["gem5_opt"].get("external"):
+        gaps.append(
+            "gem5.opt was reused from outside this worktree; the binary is "
+            "recorded by SHA-256 but its build revision cannot be proven here"
+        )
+    if unchecked:
+        gaps.append("submodule(s) not checked out: " + ", ".join(unchecked))
+    if revision["dirty"]:
+        gaps.append(f"worktree dirty at run time ({len(revision['dirty_files'])} entries)")
+    if g0_info.get("error"):
+        gaps.append(f"G0 sub-run: {g0_info['error']}")
+    if strict_failures:
+        gaps.extend(f"strict: {f}" for f in strict_failures)
+    if levels["V3"]["status"] != "PASS":
+        gaps.append("V3: L0 arch gate only; calibrated timing model not started")
+    if levels["V4"]["status"] != "PASS":
+        gaps.append("V4: no FPGA/emulation evidence")
+    if levels["V5"]["status"] != "PASS":
+        gaps.append("V5: no dEQP-VK CTS result; see docs/17-conformance.md")
+
+    manifest = {
+        "schema": SCHEMA,
+        "tool": "scripts/run_release_gate.sh",
+        "driver": "scripts/release_gate.py",
+        "started_utc": iso(started),
+        "finished_utc": iso(utc_now()),
+        "duration_s": round((utc_now() - started).total_seconds(), 2),
+        "verdict": verdict,
+        "complete": complete,
+        "mode": {
+            "strict": args.strict,
+            "slow": args.slow,
+            "run_stale": args.run_stale,
+            "module_tbs": args.module_tbs,
+            "build_firmware": args.build_firmware,
+            "build_dir": str(build_dir),
+            "out_dir": str(out_dir),
+            "tools_dir": str(tools_dir) if tools_dir else None,
+            "gem5_opt": str(gem5_opt) if gem5_opt.is_file() else None,
+            "riscv_bin": str(riscv_bin) if riscv_bin else None,
+            "only": sorted(only) if only else None,
+            "g0_reused": bool(args.g0_manifest),
+            "g0_selected": sorted(set(g0_selected)),
+        },
+        "revision": revision,
+        "host": host,
+        "tools": tools,
+        "config": config,
+        "artifacts": artifacts,
+        "g0": g0_info,
+        "steps": entries,
+        "levels": levels,
+        "summary": {
+            "pass": passed, "fail": failed, "skip": skipped, "total": len(entries),
+            "in_suite_skips": sub_skips,
+            "level_statuses": {l: levels[l]["status"] for l in LEVELS},
+        },
+        "gaps": gaps,
+    }
+    manifest_path = out_dir / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n")
+
+    print()
+    print(f"revision  : {revision['short_sha']} ({revision['branch']}, "
+          f"dirty={'yes' if revision['dirty'] else 'no'})")
+    for e in entries:
+        extra = f"  [{e['reason']}]" if e["reason"] else ""
+        obs = ""
+        if e.get("observed_status") and e["status"] != e["observed_status"]:
+            obs = f" (observed {e['observed_status']})"
+        print(f"{e['status']:4s} {e['id']:24s} {str(e['duration_s'] or '-'):>8s}s{obs}{extra}")
+    print(f"summary   : pass={passed} fail={failed} skip={skipped} total={len(entries)}"
+          f" in_suite_skips={sub_skips}")
+    print(f"levels    : " + " ".join(f"{l}={levels[l]['status']}" for l in LEVELS))
+    print(f"verdict   : {verdict} (complete={str(complete).lower()})")
+    print(f"manifest  : {manifest_path}")
+    if gaps:
+        print("gaps:")
+        for gap in gaps:
+            print(f"  - {gap}")
+    return 0 if verdict == "PASS" else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
