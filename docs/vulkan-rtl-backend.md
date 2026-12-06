@@ -1,14 +1,15 @@
 # Vulkan on the Aurora RTL simulator (`SimBackend`)
 
-Status: **implemented and verified for the compute subset** (a bring-up
-fragment, not a production backend).  The existing Vulkan ICD
-(`sw/vulkan`) can execute the compute subset on the Verilator RTL model
-(`build/obj_dir/aurora_sim`) instead of the host `RefBackend`.  The `vecadd`
-and `saxpy` demos run end-to-end through the system Vulkan loader and verify
-1024/1024 elements on the RTL.  `SimBackend` is **compute-only**: Vulkan
-graphics stays on the host `RefBackend` (the RTL top does contain a rasterizer
-and ROP, but the ICD graphics path is not lowered to it; the non-ICD
-`tests/graphics/` demos drive the RTL stages directly).  The LLM feature set
+Status: **implemented and verified for the compute subset and, since G6, for a
+64×64 triangle/cube graphics slice** (a bring-up fragment, not a production
+backend).  The existing Vulkan ICD (`sw/vulkan`) can execute both subsets on
+the Verilator RTL model (`build/obj_dir/aurora_sim`) instead of the host
+`RefBackend`.  The `vecadd` and `saxpy` demos run end-to-end through the system
+Vulkan loader and verify 1024/1024 elements on the RTL.  `vkCmdDraw` now
+lowers to the A20 rasterizer, the AISA vertex/fragment stages and the ROP
+(§5); a draw outside the documented subset fails loudly instead of silently
+falling back to the host rasterizer.  The non-ICD `tests/graphics/` demos still
+drive the raw stage scripts directly.  The LLM feature set
 (FP16, 16/8-bit storage, INT8 dot) is **not** part of the RTL test matrix: the
 RTL AISA build has no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV
 path is RefBackend-only; run the LLM demo and feature tests with the default
@@ -19,8 +20,9 @@ implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`, and the 128/64-bit
 reference backend remains the executor until that lowering lands (stretch
 item, docs/mma.md §11).
 
-The production backend gates (graphics/cooperative matrix on the RTL, CTS) are
-G5/G6 in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
+The remaining production backend gates (textures, MSAA, geometry, early-Z and
+cooperative matrix on the RTL, CTS) are G5/G6 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and V5 in [`14-verification-plan.md`](14-verification-plan.md). This document
 does not claim them.
 
@@ -30,6 +32,8 @@ Vulkan app
    ▼
 libvulkan_aurora.so                     ← unchanged ICD object model
    │  SPIR-V → AISA (narrow 32-bit addressing for the RTL)
+   │  graphics: host input assembler / clip / interpolation, then
+   │            VS → R → FS → O scripts (see §5)
    ▼
 SimBackend                              ← src/backend/sim_backend.cpp
    │  relocate device memory → image.bin, emit script.sim
@@ -46,7 +50,7 @@ The host interpreter is still the default.  Opt in per process:
 
 ```sh
 export AURORA_VK_BACKEND=sim
-export AURORA_SIM=/path/to/build/obj_dir/aurora_sim   # optional, see §5
+export AURORA_SIM=/path/to/build/obj_dir/aurora_sim   # optional, see §6
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_demo build/vulkan/shaders/vecadd.spv
 ```
@@ -73,14 +77,16 @@ device memory into the image:
 |---|---|
 | `0x00100000` | kernel AISA code (max 512 KiB) |
 | `0x00180000` | 64 KiB constant bank (headers, descriptor table, push constants) |
-| `0x00200000 …` | every live allocation, sorted by device address, 16-byte aligned |
+| `0x00200000 …` | every live allocation, sorted by device address, 64-byte aligned |
 
 The relocation order is deterministic for a given set of allocations, so all
 image addresses stay below 2 MiB + allocation bytes and therefore below 2^32.
 Descriptor-table entries (`0x100 + 16·slot`) are rewritten from host address to
 image address; every other constant-bank byte (grid/block headers, shared
 memory size and the 256-byte push-constant block) is copied verbatim.  The
-shader code is untouched.
+graphics staging bases (`GRAPHICS_IN_BASE`/`GRAPHICS_OUT_BASE`) are relocated
+the same way, but their strides are copied unchanged.  The shader code is
+untouched.
 
 After a successful run, `device.bin` (a full 256 MiB image) is mapped and each
 live allocation is copied back to host memory, so `vkMapMemory` observes GPU
@@ -90,7 +96,7 @@ writes.  Consequences:
   start of every dispatch, and every dispatch writes results back.
 - **Per-dispatch full-image copy**: the simulator's only reliable result path
   is `--save`, so every dispatch writes and reads 256 MiB.  This dominates the
-  runtime of small kernels (see §7).
+  runtime of small kernels (see §8).
 - **Device addresses stored inside buffers are not rewritten.**  The ICD does
   not expose buffer device addresses (no `VK_KHR_buffer_device_address`), and
   the compiler subset has no pointer loads/stores, so this only affects apps
@@ -105,11 +111,19 @@ memory widths (`TYP_U64`, `TYP_128`).  The SPIR-V compiler previously emitted
 `IMAD.WIDE` for every dynamically indexed storage-buffer access, so stock
 `vecadd` faulted with status bit 2 set.
 
-`aurora::CompileOptions::narrow_addresses` switches those two lowering sites to
-a 32-bit `IADD` on the address low word.  It is safe because every simulator
+`aurora::CompileOptions::narrow_addresses` switches those lowering sites to a
+32-bit `IADD` on the address low word.  It is safe because every simulator
 image address fits in 32 bits (the relocation above), so the add cannot carry
 into the high word.  The ICD sets this automatically when the device uses
 `SimBackend`; the compiler CLI exposes it as `--narrow-addresses`.
+
+The graphics stages use the same mode.  Their staging pointer is
+`base + invocation × stride`, where both the base and the stride come from
+the constant bank (`GRAPHICS_IN/OUT_BASE`, `GRAPHICS_IN/OUT_STRIDE`); in
+narrow mode that is an `IMAD` on 32-bit words instead of `IMAD.WIDE`.  Reading
+the stride at run time keeps the record layout a launch-time choice (the RTL
+path uses 16-byte float fragment colours and packs the ROP's RGBA8 source word
+on the host).
 
 Everything else the compiler emits for the compute subset (`S2R`, `LDC`,
 `LDG.U32`/`STG.U32`, `IADD`, `IMAD`, `SETP`, `BRA`, `BRA.P`, `EXIT`, FP
@@ -143,7 +157,194 @@ TEX/MMA/SYS instructions with a diagnostic naming the offending
 Failures are reported as `VK_ERROR_DEVICE_LOST` with the AISA fault code and
 the tail of `sim.log`.  The image/script/log are kept on failure for debugging.
 
-## 5. Build and simulator discovery
+## 5. Graphics on the RTL (G6)
+
+Status: **implemented and verified for the triangle/cube subset at 64×64**
+(`demo_triangle_rtl`, `demo_cube_rtl`).  With `AURORA_VK_BACKEND=sim`,
+`vkCmdDraw` no longer runs the host software rasterizer: both shader stages,
+the A20 fixed-function rasterizer and the ROP execute on the RTL model.  The
+subset is bounded by what the A20 RTL actually implements; a draw outside it
+fails loudly (see §5.4) and nothing is silently re-rendered on the host.
+
+### 5.1 What runs where
+
+| Stage | Executes on | Notes |
+|---|---|---|
+| Input assembler | host | attributes → canonical 16-byte-per-location record |
+| Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
+| Clip → screen 16.16, culling, near-plane reject | host | the A20 rasterizer consumes packed fixed point and does not cull |
+| Rasterization (coverage) | **RTL** | `R`; 128-byte triangle records → 64-byte fragment records |
+| Varying interpolation, scissor | host | the A20 rasterizer forwards only v0 and has no scissor |
+| Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
+| float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
+| Depth test/write, colour mask | **RTL** | `O`; 24-bit unsigned depth, four compare functions |
+| D32 float ↔ 24-bit depth | host | the RTL ROP works on 24-bit words |
+
+The A20 rasterizer's v1 contract is unchanged (`hw/src/main/scala/aurora/
+Rasterizer.scala`): no top-left fill rule, both windings accepted, no
+culling, no interpolation, depth/invw/colour forwarded from v0.  The backend
+compensates on the host for the parts Vulkan requires (cull, scissor,
+perspective-correct varyings, per-fragment depth).  The RTL still owns every
+pixel decision it implements: coverage, fragment shading, depth comparison/
+write and the colour write mask.
+
+### 5.2 One draw, four simulator passes
+
+```
+pass 1  L <VS code> <grid> <block> <const> <entry>       vertex shader
+pass 2  L <EXIT> 1 1 <const> 0
+        R <vertex base> <tri count> <frag base> <count addr> <w> <h>
+pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
+pass 4  L <EXIT> 1 1 <const> 0
+        O <frag base> <color base> <depth base> <count addr> <w> <h>
+          <depth enable> <depth write> <depth func> 0 <write mask>
+```
+
+(`R` and `O` are the existing `aurora_sim` script commands used by
+`tests/graphics/run_triangle.py`; the fragment `L` replaces the `LF`
+convenience command because the host compacts the scissor-filtered fragment
+list first.)
+
+Between passes the ICD relocates device memory into the image, runs
+`aurora_sim --save`, and copies every live allocation back — exactly the
+compute dispatch path.  The host work between passes is: clip→screen and
+triangle record packing (after pass 1), scissor filtering, interpolation and
+fragment-depth patching (after pass 2), and float→RGBA8 packing (after
+pass 3).  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
+rasterizer and ROP have no completion status of their own; the harness exits
+non-zero for a script that launches no kernel.
+
+The A20 rasterizer and ROP address 64-byte lines, so the simulator now
+relocates every live allocation on a 64-byte boundary (`kAllocAlign`).
+`GRAPHICS_IN_STRIDE`/`GRAPHICS_OUT_STRIDE` are read from the constant bank at
+run time (the graphics ABI already documented them); this lets the fragment
+shader write 16-byte float colours in pass 3 while the host packs the ROP's
+RGBA8 source word for pass 4.
+
+### 5.3 Supported subset (exact)
+
+- topology `TRIANGLE_LIST`, one static viewport and scissor, `FILL`,
+  `lineWidth = 1`, no depth bias/clamp/discard;
+- cull `NONE`/`FRONT`/`BACK` and both front-face windings (host-side, exact);
+- colour: one linear `R8G8B8A8_UNORM` attachment, replace blend (no blending),
+  any `colorWriteMask`;
+- depth: `D32_SFLOAT` attachment, no stencil, test and/or write, compare
+  `LESS` / `LESS_OR_EQUAL` / `ALWAYS` / `NEVER` (the A20 ROP has exactly these
+  four); stored precision is 24-bit;
+- render pass: `loadOp` `CLEAR` or `LOAD`, `storeOp` `STORE`; depth store is
+  not consulted (the attachment is always written back);
+- framebuffer **1..128 × 1..128 pixels** (a bring-up bound: four simulator
+  passes and 64-byte fragment records per draw);
+- shaders: any vertex/fragment pair the compiler accepts that writes
+  `gl_Position` and uses the canonical 16-byte staging layout; no textures,
+  atomics, MMA or 64/128-bit memory operations;
+- push constants: the 256-byte block, as on the host path.
+
+### 5.4 Loud failures (no host fallback)
+
+| Rejected | Reported as |
+|---|---|
+| framebuffer larger than 128×128 | `VK_ERROR_FEATURE_NOT_PRESENT`, message names the limit |
+| `depthCompareOp` `EQUAL`/`NOT_EQUAL`/`GREATER`/`GREATER_OR_EQUAL` | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
+| ISA the RTL cannot execute (texture, MMA, 64/128-bit) | `VK_ERROR_DEVICE_LOST` naming the code word |
+| device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
+| more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
+
+`AURORA_VK_BACKEND=ref` remains the only path for anything outside the subset
+(including framebuffers larger than 128×128).  Nothing re-renders a rejected
+draw on the host.
+
+### 5.5 Commands and observed output
+
+```sh
+cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
+cmake --build build/vulkan -j2
+ctest --test-dir build/vulkan -R 'demo_triangle_rtl|demo_cube_rtl' \
+      --output-on-failure
+```
+
+Manual run at 64×64 (`AURORA_VK_GRAPHICS_SIZE` overrides both dimensions;
+the demos default to 256×256 and 512×512):
+
+```sh
+export AURORA_VK_BACKEND=sim AURORA_VK_GRAPHICS_SIZE=64
+export AURORA_SIM=$PWD/build/obj_dir/aurora_sim
+export VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json
+build/vulkan/aurora_vk_triangle build/triangle_rtl.png
+build/vulkan/aurora_vk_cube     build/cube_rtl.png
+```
+
+Observed triangle output (cycles are RTL properties and change with `hw/`):
+
+```
+physical device: Aurora GPU (AISA SimBackend)
+aurora-rtl: raster 1 triangle(s) 64x64: 1352 fragment(s), 10227 cycles
+aurora-rtl: shade 1376 invocation(s), 38889 cycles
+aurora-rtl: rop 1352 fragment(s), passed=1352, 28649 cycles
+aurora-gfx-rtl: draw 3 vertices, 1/1 triangles, 1352 fragments (1352 passed),
+                vs=2025 raster=10227 fs=38889 rop=28649 cycles
+triangle: PASS
+```
+
+The cube draws twice (six camera-facing triangles, then six hidden ones) and
+produces 1,663 covered pixels per draw:
+
+```
+aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (1663 passed),
+                vs=4073 raster=12275 fs=47081 rop=51177 cycles
+aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (0 passed),
+                vs=4073 raster=13299 fs=47081 rop=20457 cycles
+cube: depth buffer 64x64, centre z=0.803939, corner z=1.000000,
+      written=1663, sampled=33 mismatches=0
+cube: PASS
+```
+
+The second draw's `passed=0` is the depth test rejecting every hidden-face
+fragment; the PNG stays equal to the host reference.
+
+| RTL triangle (64×64) | RTL cube (64×64, depth-tested) |
+|---|---|
+| ![RTL triangle](images/g6-triangle-rtl-64.png) | ![RTL cube](images/g6-cube-rtl-64.png) |
+
+Both images are bit-identical to the `AURORA_VK_BACKEND=ref` render of the same
+scene.
+
+### 5.6 Tests
+
+`demo_triangle_rtl` and `demo_cube_rtl` (`sw/vulkan/tests/run_graphics_rtl.py`)
+run the same demo twice through the loader — `AURORA_VK_BACKEND=ref` first,
+then `sim` — require the SimBackend device name and one `raster`/`shade`/`rop`
+stage run per draw, and compare the two 64×64 PNGs pixel for pixel (1%
+mismatch budget; sampled points must match exactly).  The demo itself asserts
+its internal consistency: the triangle checks the three corner colours, the
+cube checks CPU-reference coverage, face colours, hidden-face rejection and
+the depth buffer against its CPU model.  Measured on the reference host with
+the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
+(four passes per draw, each moving the 256 MiB `--save` image).  Both exit 77
+(CTest skip) when `AURORA_SIM` is absent and have a 3600 s timeout.
+
+### 5.7 Limitations
+
+- Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
+  `--save` per pass.  This is a functional validation path, not a throughput
+  path (use `AURORA_VK_BACKEND=ref` for iteration).
+- No MSAA, textures, geometry/tessellation, blending beyond replace, early-Z,
+  guard-band or far-plane clipping.  A primitive with a vertex at or behind
+  the near plane is dropped (documented, not clipped).
+- No top-left fill rule: shared edges can be produced twice.  With a depth
+  test the strict compare rejects the duplicate; without one the replace
+  writes are identical, so the image matches, but a conformant rasterizer may
+  assign an edge pixel differently.
+- Depth is quantised to 24 bits; a depth-writing draw rewrites the whole
+  `D32_SFLOAT` attachment from the 24-bit buffer (`q / 16777215`).
+- Scissor and varying interpolation are host-side post/pre-raster passes, as
+  stated in §5.1.  The colour write mask and depth test/write are RTL.
+- The fragment shader is launched as 32-thread blocks (one warp per block),
+  because the ROP walks the same fragment stream; the host reference uses 64.
+- `vkCmdDrawIndexed`, strips/fans, multiple colour attachments and dynamic
+  state remain unsupported by the graphics subset itself.
+
+## 6. Build and simulator discovery
 
 The backend is built by default:
 
@@ -176,7 +377,7 @@ To build the simulator from a clean checkout:
 make sim          # scripts/env.sh + scripts/build_sim.sh → build/obj_dir/aurora_sim
 ```
 
-## 6. Tests
+## 7. Tests
 
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
@@ -190,8 +391,10 @@ ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|sim_backend_uni
 | `demo_vecadd_sim` | runs `aurora_vk_demo vecadd.spv` through the **system loader** with `AURORA_VK_BACKEND=sim`; checks the SimBackend device name, `phase 1 vecadd: PASS (1024 elements`, `demo: PASS`, and reports the RTL cycle count |
 | `demo_saxpy_sim` | same for `saxpy.spv` (4-iteration shader loop) |
 | `sim_backend_unit` | links the ICD libraries directly: compiles `vecadd.spv`, builds the constant bank, dispatches twice through `SimBackend`, verifies 1024/1024 results each time (host-visible updates + new push constants), and checks that oversized blocks / 2-D grids are rejected |
+| `demo_triangle_rtl` | renders the triangle at 64×64 twice (`ref`, then `sim`), requires the SimBackend device and one `raster`/`shade`/`rop` stage run, and compares the images pixel for pixel (§5) |
+| `demo_cube_rtl` | same at 64×64 for the depth-tested cube (two draws, culling and the ROP depth test); the cube demo also checks its CPU reference, hidden faces and depth buffer |
 
-All three exit 77 (CTest "skipped") when no simulator is available, so a Vulkan
+All five exit 77 (CTest "skipped") when no simulator is available, so a Vulkan
 build without the RTL still passes `ctest`.  Expected output on the default RTL
 configuration:
 
@@ -228,24 +431,28 @@ demo: PASS
 The `test_sim_backend` unit test can also be run directly with
 `AURORA_SIM=… build/vulkan/test_sim_backend`.
 
-## 7. Performance expectations
+## 8. Performance expectations
 
-`aurora_sim` is a Verilator model of two compute units (4 warps × 32 lanes
-each) and is roughly **10^4 RTL cycles per second** of wall time.  Measurements
-on the default RTL configuration (one dispatch, including the 256 MiB image
-round trip):
+`aurora_sim` is a Verilator model of the RTL top; its wall-clock cost is
+dominated by the simulated cycle count and by the 256 MiB `--save` image
+moved on every pass.  Wall time depends strongly on the Verilator/CFLAGS
+optimsation of the build: the reference `-O0` build measured here is roughly
+**1.5–2 × 10^3 RTL cycles per second**, while an optimised local build is
+much faster.  Always report the build when quoting a number.  Measured on the
+reference `-O0` build in this tree:
 
-| Kernel | RTL cycles | Wall time |
-|---|---|---|
-| `vecadd`, 16 workgroups × 64 threads | 19,437 | ≈1.4–2.0 s |
-| `saxpy`, 16 workgroups × 64 threads (4-iteration loop) | 46,061 | ≈3–4.5 s |
+| Workload | RTL cycles | Passes | Wall time |
+|---|---|---|---|
+| `vecadd`, 16 workgroups × 64 threads | 19,437 | 1 | ≈13 s |
+| `saxpy`, 16 workgroups × 64 threads (4-iteration loop) | 46,061 | 1 | ≈28 s |
+| `demo_triangle_rtl`, 64×64 | 79,790 | 4 | ≈164 s |
+| `demo_cube_rtl`, 64×64 (two draws) | ≈300,000 | 8 | ≈394 s |
 
-Rough model: `wall ≈ cycles / 10,000` seconds plus ≈0.2–0.5 s for writing and
-reloading the 256 MiB device image.  A 10^6-cycle kernel therefore takes a
-couple of minutes; a 10^7-cycle kernel hits the simulator's default 20M-cycle
-budget and is impractical.  This backend is for functional validation on the
-RTL, **not** a performance path: use `RefBackend` for fast iteration and the
-`tests/` Python model/`aurora_run` for ISA-level checks.
+A 10^6-cycle kernel therefore takes several minutes; a 10^7-cycle kernel hits
+the simulator's default 20M-cycle budget and is impractical.  This backend is
+for functional validation on the RTL, **not** a performance path: use
+`RefBackend` for fast iteration and the `tests/` Python model/`aurora_run` for
+ISA-level checks.
 
 Useful environment knobs:
 
@@ -258,11 +465,11 @@ Useful environment knobs:
 | `AURORA_SIM_TIMEOUT_MS` | wall-clock limit per dispatch (default 300000) |
 | `AURORA_SIM_MAX_CYCLES` | forwarded to `aurora_sim --max-cycles` (default 20,000,000) |
 
-## 8. Limitations and known gaps
+## 9. Limitations and known gaps
 
 | Area | Limit |
 |---|---|
-| Graphics | `vkCreateGraphicsPipelines` returns `VK_ERROR_FEATURE_NOT_PRESENT` on `SimBackend`: the backend implements compute only. The RTL top's rasterizer/ROP is reached by the non-ICD `tests/graphics/` demos, not by the ICD. The `aurora_vk_triangle` demo does not expect pipeline-creation failure and aborts after reporting the error. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, cull, framebuffers up to 128×128. No MSAA, textures, geometry, early-Z, far-plane clipping, top-left fill rule or blending; primitives crossing the near plane are dropped. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
@@ -274,17 +481,19 @@ Useful environment knobs:
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
 | Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule), now enforced by the LLVM front-end. The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
-## 9. Files
+## 10. Files
 
 | Path | Purpose |
 |---|---|
-| `sw/vulkan/src/backend/sim_backend.cpp` | relocation, constant-bank rewriting, script generation, `aurora_sim` process management, copy-back |
-| `sw/vulkan/include/aurora/backend.hpp` | `Memory::regions()`, `DispatchResult::cycles`, backend capability flags, `make_sim_backend` |
-| `sw/vulkan/src/icd/icd.cpp` | `AURORA_VK_BACKEND` selection, physical-device naming, narrow-address compile option, graphics rejection |
+| `sw/vulkan/src/backend/sim_backend.cpp` | relocation, constant-bank rewriting, script generation (`L`/`R`/`O`), `aurora_sim` process management, copy-back, RTL raster/shade/ROP jobs |
+| `sw/vulkan/include/aurora/backend.hpp` | `Memory::regions()`, `DispatchResult`, `RasterJob`/`ShadeJob`/`RopJob`, backend capability flags, `make_sim_backend` |
+| `sw/vulkan/src/icd/icd.cpp` | `AURORA_VK_BACKEND` selection, physical-device naming, narrow-address compile option, graphics pipeline gates, `execute_rtl_draw` |
 | `sw/vulkan/include/aurora/compiler.hpp`, `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` | `CompileOptions::narrow_addresses` |
 | `sw/vulkan/tools/spirv2aisa_main.cpp` | `--narrow-addresses` CLI flag |
 | `sw/vulkan/tests/run_sim.sh` | loader-level CTest driver (`demo_vecadd_sim`, `demo_saxpy_sim`) |
 | `sw/vulkan/tests/test_sim_backend.cpp` | direct backend unit test (`sim_backend_unit`) |
+| `sw/vulkan/tests/run_graphics_rtl.py` | loader-level RTL graphics CTest driver (`demo_triangle_rtl`, `demo_cube_rtl`) |
+| `sw/vulkan/demos/triangle`, `sw/vulkan/demos/cube` | `AURORA_VK_GRAPHICS_SIZE` (16..1024) selects the render size; the RTL tests use 64 |
 
 Related docs: [`05-vulkan.md`](05-vulkan.md), [`04-driver-api.md`](04-driver-api.md),
 [`08-build.md`](08-build.md), and [`../sw/vulkan/README.md`](../sw/vulkan/README.md).

@@ -14,7 +14,7 @@ libvulkan_aurora.so        ← this directory: ICD interface + object model
    │  SPIR-V → LLVM IR → AISA (llvm/)
    │  AISA → workgroups/lanes (src/backend/ref_backend.cpp)
    │  triangles → fragments (src/backend/rasterizer.cpp, graphics only)
-   │  AISA → RTL (src/backend/sim_backend.cpp, compute only, opt-in)
+   │  AISA → RTL (src/backend/sim_backend.cpp, compute + G6 graphics, opt-in)
    ▼
 AISA RefBackend            ← host interpreter for the emitted subset (default)
 AISA SimBackend            ← Verilator `aurora_sim`, via AURORA_VK_BACKEND=sim
@@ -31,8 +31,9 @@ when `opt` is missing.  See
 IR/ops matrix, register allocation and the remaining gaps.
 
 **Status: a real, working compute subset plus a headless graphics subset with
-depth testing (the `cube` demo renders a 3D cube through the loader) —
-not a conformant Vulkan driver.**  The demos and tests run through
+depth testing (the `cube` demo renders a 3D cube through the loader), and a
+64×64 RTL graphics slice (`AURORA_VK_BACKEND=sim`) — not a conformant Vulkan
+driver.**  The demos and tests run through
 `/usr/bin`'s Vulkan loader with
 `VK_ICD_FILENAMES`.  On top of the original compute subset it now provides
 LLM-oriented shader features (FP16 arithmetic, 16/8-bit storage, packed INT8
@@ -61,11 +62,11 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-6 `MMA.M16N8K16` (INT8) and `MMA.M16N8K16.F16` units, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour and `VK_FORMAT_D32_SFLOAT` depth images, memory binding, views, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions |
 | Render passes | one colour attachment plus an optional D32 depth attachment (clear/load, store/dont-care, single subpass), framebuffers with colour+depth views, begin/end, clear at pass start |
-| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write with `LESS` and the other 7 compare ops, replace-blend color write mask, push constants |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`, software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth), host depth-test/write ROP |
+| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth) + host ROP; RTL path: A20 rasterizer + AISA VS/FS + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube subset) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
-| RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines on `build/obj_dir/aurora_sim` (compute only; see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
+| RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
 
 ## Build (no root required)
 
@@ -109,28 +110,31 @@ works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (19 tests):
+Expected (22 tests):
 
 ```
- 1/19 Test #1: aisa_encoding .................... Passed
- 2/19 Test #2: spirv_compiler ................... Passed
- 3/19 Test #3: spirv2aisa_cli ................... Passed
- 4/19 Test #4: spirv2aisa_rejects_unsupported ... Passed
- 5/19 Test #5: icd_lifetime ..................... Passed
- 6/19 Test #6: llm_extensions ................... Passed
- 7/19 Test #7: loader_enumeration ............... Passed
- 8/19 Test #8: graphics_pipeline ................ Passed
- 9/19 Test #9: coopmat_lowering ................. Passed
-10/19 Test #10: demo_vecadd ..................... Passed
-11/19 Test #11: demo_saxpy ...................... Passed
-12/19 Test #12: demo_llm ........................ Passed
-13/19 Test #13: demo_coopmat .................... Passed
-14/19 Test #14: demo_triangle ................... Passed
-15/19 Test #15: demo_vecadd_sim ................. Passed   (Skipped without aurora_sim)
-16/19 Test #16: demo_saxpy_sim .................. Passed   (Skipped without aurora_sim)
-17/19 Test #17: sim_backend_unit ................ Passed   (Skipped without aurora_sim)
-18/19 Test #18: api_trace ....................... Passed
-19/19 Test #19: demo_cube ....................... Passed
+1/22 Test  #1: aisa_encoding                    Passed
+2/22 Test  #2: spirv_compiler                   Passed
+3/22 Test  #3: spirv2aisa_cli                   Passed
+4/22 Test  #4: spirv2aisa_rejects_unsupported   Passed
+5/22 Test  #5: llvm_compiler                    Passed
+6/22 Test  #6: icd_lifetime                     Passed
+7/22 Test  #7: llm_extensions                   Passed
+8/22 Test  #8: loader_enumeration               Passed
+9/22 Test  #9: graphics_pipeline                Passed
+10/22 Test  #10: coopmat_lowering                 Passed
+11/22 Test  #11: demo_vecadd                      Passed
+12/22 Test  #12: demo_saxpy                       Passed
+13/22 Test  #13: demo_llm                         Passed
+14/22 Test  #14: demo_coopmat                     Passed
+15/22 Test  #15: demo_triangle                    Passed
+16/22 Test  #16: demo_vecadd_sim                  Passed   (Skipped without aurora_sim)
+17/22 Test  #17: demo_saxpy_sim                   Passed   (Skipped without aurora_sim)
+18/22 Test  #18: sim_backend_unit                 Passed   (Skipped without aurora_sim)
+19/22 Test  #19: api_trace                        Passed
+20/22 Test  #20: demo_cube                        Passed
+21/22 Test  #21: demo_triangle_rtl                Passed   (Skipped without aurora_sim)
+22/22 Test  #22: demo_cube_rtl                    Passed   (Skipped without aurora_sim)
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -199,6 +203,11 @@ Expected (19 tests):
   dispatches twice through `SimBackend` (host-visible updates and new push
   constants), verifies 1024/1024 results and the rejection of oversized
   blocks / 2-D grids.  Also skipped without a simulator.
+- `demo_triangle_rtl`, `demo_cube_rtl` — run the triangle and cube at 64×64
+  through the loader twice (`AURORA_VK_BACKEND=ref`, then `sim`), require the
+  SimBackend and one RTL raster/shade/ROP stage run per draw, and compare the
+  PNGs pixel for pixel (`tests/run_graphics_rtl.py`).  The set size comes from
+  `AURORA_VK_GRAPHICS_SIZE`.  Both skip without a simulator.
 
 The generated manifest is `build/vulkan/aurora_icd.x86_64.json`; it contains
 the absolute path of the built `libvulkan_aurora.so`.
@@ -357,7 +366,7 @@ emulation* (see the extension matrix).  See [§MMA lowering](#mma-lowering-vk_kh
 The demos do not link the ICD: they use the normal loader entry points, and
 the loader discovers the ICD through the manifest.
 
-The same demos run on the Verilator RTL model (compute only):
+The same compute demos (and the 64×64 graphics demos) run on the Verilator RTL model:
 
 ```sh
 AURORA_VK_BACKEND=sim \
@@ -650,23 +659,32 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
                              (+ code + constant bank)       (full 256 MiB)
 ```
 
-- Allocations are copied into the image at 2 MiB and up (sorted, 16-byte
-  aligned); the kernel is placed at 1 MiB and the 64 KiB constant bank at
-  1.5 MiB.  Descriptor-table entries are rewritten to image addresses, push
-  constants are copied verbatim.
+- Allocations are copied into the image at 2 MiB and up (sorted, 64-byte
+  aligned — the A20 rasterizer/ROP address 64-byte lines); the kernel is
+  placed at 1 MiB and the 64 KiB constant bank at 1.5 MiB.  Descriptor-table
+  entries and the graphics staging bases are rewritten to image addresses,
+  push constants and the staging strides are copied verbatim.
 - The RTL AISA subset has no 64-bit ALU ops, so kernels compiled for this
   backend set `CompileOptions::narrow_addresses`: dynamically indexed storage
-  accesses use a 32-bit `IADD` instead of `IMAD.WIDE`.  All simulator addresses
-  fit in 32 bits, so this is exact for the image.
-- Compute only.  `vkCreateGraphicsPipelines` returns
-  `VK_ERROR_FEATURE_NOT_PRESENT` because this backend implements compute only
-  (the RTL top does have a rasterizer/ROP, exercised by the non-ICD
-  `tests/graphics/` demos, but the ICD graphics path is not lowered to it).
+  accesses and the vertex/fragment staging pointers use 32-bit arithmetic
+  instead of `IMAD.WIDE`.  All simulator addresses fit in 32 bits, so this is
+  exact for the image.
+- Graphics (G6): `vkCmdDraw` for the triangle/cube subset runs the vertex
+  shader, A20 rasterizer, fragment shader and ROP on the RTL (four simulator
+  passes).  The host does only the fixed-function work the A20 lacks (input
+  assembly, clip→screen, culling, scissor, varying interpolation, float→RGBA8,
+  D32↔24-bit depth).  Supported: one RGB8A8 colour attachment, `D32_SFLOAT`
+  depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, write
+  mask, static viewport/scissor, cull, 1..128 × 1..128 framebuffers.  Anything
+  outside that fails loudly — there is no host-rasterizer fallback.  See
+  [`docs/vulkan-rtl-backend.md §5`](../../docs/vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 - 1-D dispatch only (`grid = gx × 1 × 1`, `block = n × 1 × 1`), n ≤ 128
   threads, ≤65535 workgroups, ≤32 KiB shared memory, no 64/128-bit memory
   accesses and no per-access bounds checking.
-- Slow by design: ≈10^4 RTL cycles/s plus a 256 MiB image round trip per
-  dispatch (vecadd ≈19.4k cycles / ≈2 s, saxpy ≈46k cycles / ≈4 s).
+- Slow by design: ≈1.5–2 × 10^3 RTL cycles/s on the reference `-O0` build
+  plus a 256 MiB image round trip per pass (vecadd ≈19.4k cycles / ≈13 s,
+  saxpy ≈46k cycles / ≈28 s, 64×64 triangle ≈80k cycles over 4 passes / ≈164 s,
+  64×64 cube ≈394 s in one CTest run).  The wall time is build-dependent.
 - The LLM extensions are **not** validated on this backend: the RTL build has
   no `F2F.F16`/`FADD.F16`/`FMUL.F16` units, so the FP16 GEMV path is
   RefBackend-only.  The INT8 dot path lowers to shifts/`IMAD` and may run, but
@@ -747,6 +765,6 @@ Other gaps:
 | `demos/cube/` | depth-tested 3D cube GLSL + C host demo, CPU reference rasterizer, PNG/PPM writer |
 | `demos/llm/` | INT8 and FP16 GEMV shaders + demo, and the cooperative-matrix INT8/FP16 64×64×64 GEMM shaders + demo (`gemm_demo.cpp`) with CPU reference, latency and Gop/s report |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
-| `tests/` | C++ tests (including `test_graphics.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory and LLM-feature kernels, `test_api_trace.py`, negative-case script, `run_sim.sh` RTL driver |
+| `tests/` | C++ tests (including `test_graphics.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory and LLM-feature kernels, `test_api_trace.py`, `run_graphics_rtl.py`, negative-case script, `run_sim.sh` RTL driver |
 | `scripts/fetch-vulkan.sh` | pinned toolchain acquisition |
 | `../../docs/vulkan-rtl-backend.md` | RTL backend mapping, limits, performance and tests |

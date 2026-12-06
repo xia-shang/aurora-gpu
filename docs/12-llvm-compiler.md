@@ -27,7 +27,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Images/samplers, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
 
-CTest: **20/20 pass** (`ctest --test-dir build/vulkan --output-on-failure`,
+CTest: **22/22 pass** (`ctest --test-dir build/vulkan --output-on-failure`,
 RTL simulator tests included when `aurora_sim` is available).
 
 ## Toolchain and build integration
@@ -222,7 +222,7 @@ current, bounded opcode list (images/samplers/matrices/64-bit ALU).
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 20/20
+ctest --test-dir build/vulkan --output-on-failure        # 22/22
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -263,7 +263,7 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 20/20, including
+- Existing Vulkan loader/CTest suite stays green (verified: 22/22, including
   the three RTL-simulator tests when `aurora_sim` is available).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see

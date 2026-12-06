@@ -15,8 +15,8 @@ INT8/FP16 MMA, raster/ROP, four-context MCU firmware) and none meets its exit
 gate. "Implemented" below means the documented bring-up workload runs at a fixed
 configuration; it is not a production claim.
 
-Counts on this revision: **227 Python tests (5 skipped)**, **20 CTest entries**
-(18 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
+Counts on this revision: **227 Python tests (5 skipped)**, **22 CTest entries**
+(5 skip without `aurora_sim`), plus the Verilator
 system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
 Dates are deliberately absent: the plan is ordered by dependency and by the
 architecture gate in §4, not by calendar time.
@@ -170,7 +170,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |
 | 5 | 64-bit/128-bit memory | `LDG`/`STG`/`LDS`/`STS`/`LDC` with `typ=6/7` are aligned 32-bit word transactions on the serialised lane path (no line coalescing). `LDGSTS`, `LDL`, `STL`, `LDSM` remain unimplemented (G3/G5) |
 | 6 | Textures / MSAA | `TEX`/`TXL`/`TLD` fault with illegal instruction; no sampler, texture cache or multisampling (G6) |
-| 7 | Vulkan graphics on RTL | `SimBackend` is compute-only; graphics pipelines are rejected. The RTL rasterizer/ROP is exercised by the non-ICD `tests/graphics/` demos (G6) |
+| 7 | Vulkan graphics on RTL | **Landed for the triangle/cube subset (G6):** `vkCmdDraw` on `AURORA_VK_BACKEND=sim` drives the A20 rasterizer, AISA VS/FS and RTL ROP (64×64 demos, pixel-checked). Textures, MSAA, geometry and early-Z remain; the non-ICD `tests/graphics/` demos still exercise the raw stage scripts |
 | 8 | Rasterizer features | No top-left fill rule, back-face culling, perspective-correct interpolation, far-plane clip or early-Z; depth is copied from v0 and tested in the ROP (G6) |
 | 9 | MMA | INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a 16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; MMA stays gated out of the default Verilator config (G5) |
 | 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is advertised for 16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops; the Vulkan runtime executes the lowering on the RefBackend. The RTL `SimBackend` path, packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain open (G5) |

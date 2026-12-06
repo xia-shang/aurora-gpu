@@ -142,7 +142,7 @@ This table is the verification gate around it.
 | Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id); every LLM kernel has a correctness gate and a stated measurement method. |
 | Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the LLM path. |
 | Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-model performance, display/swapchain behaviour. |
-| Current status | No CTS. 20 CTest entries (18 core + 2 Python-driven; 3 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer; cooperative matrix executes on the RefBackend, not the RTL `SimBackend`; no LLM performance claim. |
+| Current status | No CTS. 22 CTest entries (5 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); cooperative matrix executes on the RefBackend, not the RTL `SimBackend`; no LLM performance claim. |
 
 ## 3. Cross-cutting methods
 
@@ -252,7 +252,7 @@ change. Re-running them on the G0 manifest is G0.2 work.
 | Toolchain | JDK 21, sbt 1.10.7, Chisel 6.7.0, Verilator 5.032, g++ 15.2, Python 3.12+ (`docs/08-build.md` §1) |
 | Verilator config | `numCU=1`, `warpsPerCU=2`, `useMMA=false`; SoC adds `useMmu=true`; 256 MiB flat image, 512-bit ports, 4-cycle abstract latency |
 | Python suite | 227 tests, 5 skipped, `OK` |
-| Vulkan CTest | 19 entries (18 core + 2 Python-driven), 3 skip without `aurora_sim` |
+| Vulkan CTest | 22 entries, 5 skip without `aurora_sim` |
 | gem5 gate | L0, 9 vectors, `run_arch_gate.sh`; recorded result in `10-gem5.md` §10 |
 | Claim status | **partial verification only**; no performance, conformance or total-system claim |
 
@@ -278,7 +278,7 @@ by construction (stale artifacts, gem5 not built); a complete G0.2 run needs
 | CP ring | CP unit 0 failures, 131 cycles, 8 launches; SoC ring DISPATCH/DRAW pass | V1/V2 (partial) | Single 16-byte ring; no contexts/preemption |
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
 | gem5 architecture gate | 9 vectors + smoke, `docs/10` §10 | V3 **L0 only** | Functional model, atomic DMA, fixed adders; not re-run for this change |
-| Vulkan CTest | 19 entries (18 core + 2 Python-driven), 3 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend; not CTS |
+| Vulkan CTest | 22 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
 ### 5.2 Not verified today

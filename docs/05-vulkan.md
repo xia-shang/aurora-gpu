@@ -3,14 +3,13 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (20 CTest entries with 3 RTL tests skipped when `aurora_sim` is
+Vulkan loader (22 CTest entries with 5 RTL tests skipped when `aurora_sim` is
 absent; vecadd + saxpy + triangle + depth-tested cube + LLM GEMV + cooperative
-matrix GEMM demos, plus compute on the Verilator RTL model when `aurora_sim` is
-available). The
-graphics subset is one linear RGBA8 colour attachment plus an optional linear
-D32_SFLOAT depth attachment, triangle list, replace blend, depth test/write;
-samplers, storage images, blending beyond replace, multisampling and conformance
-remain open.
+matrix GEMM demos, plus compute **and a 64×64 triangle/cube graphics slice** on
+the Verilator RTL model when `aurora_sim` is available). The graphics subset is
+one linear RGBA8 colour attachment plus an optional linear D32_SFLOAT depth
+attachment, triangle list, replace blend, depth test/write; samplers, storage
+images, blending beyond replace, multisampling and conformance remain open.
 
 The LLM-oriented subset is implemented and advertised only where it executes:
 FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
@@ -37,11 +36,13 @@ the CTS, validation-layer and end-to-end evidence required for them is V5 in
 
 `AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
 (`build/obj_dir/aurora_sim`) through the same ICD instead of the host
-`RefBackend`; Vulkan graphics remains on the host reference rasterizer/ROP.
-The RTL top does contain the rasterizer and ROP, exercised by the non-ICD
-`tests/graphics/` demos, but `SimBackend` does not yet drive them.  The memory
-mapping, RTL instruction limits and measured cycle counts are in
-[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md).
+`RefBackend`.  Since G6 the same backend also lowers `vkCmdDraw` to the A20
+rasterizer, AISA vertex/fragment stages and the ROP for a documented
+triangle/cube subset (64×64 demos, depth test, culling, static viewport/
+scissor); anything outside that subset fails loudly rather than falling back
+to the host rasterizer.  The memory mapping, RTL instruction limits, the exact
+graphics subset and measured cycle counts are in
+[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) (§5).
 
 ## 1. Status
 | Area | Current | Target |
@@ -50,7 +51,7 @@ mapping, RTL instruction limits and measured cycle counts are in
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state) | Full subset below |
-| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, host reference rasterizer + RefBackend shaders | RTL graphics path (G6), blending, MSAA, quads/lines |
+| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | blending, MSAA, quads/lines, textures, early-Z |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, cooperative matrix; vertex/fragment staging subset | wider SPIR-V 1.3 (images, matrices, helper functions) |
 | CTS | Not started | No conformance claim |
@@ -175,7 +176,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer/sample, device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, MSAA |
 | Render pass | 1 colour attachment + optional D32 depth attachment (index 1), `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write with all 8 compare ops, push constants (offset 0), replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, mapped image memory | image↔image copies, blits |
 
@@ -194,13 +195,26 @@ rasterization, FS, ROP), with the deviations stated above: the current ICD
 rasterizer has no top-left rule, no early-Z (the ROP tests after shading) and
 no far-plane clip. MSAA is later; v1 render passes use `sampleCount = 1`.
 
-The cube is also reproducible on the A20 RTL graphics path (no ICD) with
-`PYTHONPATH=sw python3 tests/graphics/run_cube.py --sim build/obj_dir/aurora_sim`,
-which renders 128×128 `build/rtl_cube.png` through the Verilator
-VS→raster→FS→ROP pipeline and compares every pixel against the rasterizer/ROP
-models.  That path uses painter's ordering because the A20 rasterizer forwards
-only the first vertex's depth for a whole triangle (no per-fragment depth
-interpolation); the Vulkan ICD path above performs the real depth test.
+### RTL graphics path (G6)
+
+With `AURORA_VK_BACKEND=sim`, `vkCmdDraw` for the subset above runs the vertex
+shader, the A20 rasterizer, the fragment shader and the ROP on the RTL model.
+The host performs only the fixed-function work the A20 does not implement
+(input assembly, clip→screen 16.16, culling, scissor, perspective-correct
+varying interpolation, float colour packing, D32↔24-bit depth).  The
+`demo_triangle_rtl` and `demo_cube_rtl` CTests run each demo through the loader
+at 64×64 with both backends and compare the images pixel for pixel; the cube
+demo additionally checks its CPU reference coverage, face colours, hidden-face
+rejection and depth buffer.  The exact subset, the four simulator passes per
+draw, the loud-failure table, measured cycles and the limitations (no MSAA,
+textures, geometry, early-Z, far-plane clip or top-left rule; 128×128 maximum
+framebuffer; 24-bit RTL depth) are in
+[`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
+
+The raw A20 pipeline (no ICD) remains available for stage-level checks:
+`PYTHONPATH=sw python3 tests/graphics/run_triangle.py --sim build/obj_dir/aurora_sim`
+and `run_cube.py` emit their own scripts, compare every pixel against the
+rasterizer/ROP models and exercise the RTL ABI directly.
 
 ## 7. Synchronization mapping
 | Vulkan | Aurora |
@@ -250,10 +264,11 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 3. Headless triangle: VS + raster + FS + ROP — **done** for the reference
    backend (`demo_triangle`, vertex-colour corners, PNG output); depth-tested
    3D cube — **done** (`demo_cube`: D32 depth attachment, `LESS` depth test,
-   512×512 PNG/PPM, CPU reference rasterizer with zero pixel mismatches). The
-   non-ICD RTL cube path compares every pixel against the rasterizer/ROP models
-   (`tests/graphics/run_cube.py`); a Vulkan-rendered image compared
-   pixel-exactly against the RTL pipeline for the same scene remains open.
+   512×512 PNG/PPM, CPU reference rasterizer with zero pixel mismatches).
+   **G6:** the same Vulkan triangle and cube render on the RTL pipeline at
+   64×64 (`demo_triangle_rtl`, `demo_cube_rtl`) with zero pixel mismatches
+   against the reference backend; the non-ICD stage-level scripts remain
+   (`tests/graphics/run_triangle.py`, `run_cube.py`).
 4. Synchronization, timeline semaphores, queries, negative paths.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
