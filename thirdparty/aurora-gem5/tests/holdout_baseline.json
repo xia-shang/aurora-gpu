@@ -1,0 +1,63 @@
+{
+  "model_version": "g8timing-v1",
+  "set": "holdout",
+  "measured_on": "2026-12-06",
+  "rtl_revision": "master 94a386d (RTL sources unchanged since ce45c67)",
+  "rtl_sim": "build/obj_dir/aurora_sim (1 CU x 2 warps)",
+  "counter": "sm__cycles_active (perf: sm_active), not the host cycles= line",
+  "note": "These kernels are not part of the g8timing-v1 fit set. The suite deliberately includes one kernel (holdout_loop) that is expected to exceed the +/-15% V3 target because the model has no instruction-cache model; seeing that failure is the point of the held-out set. Do not refit the coefficient set on these numbers.",
+  "rtl_commands": {
+    "holdout_relu": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_relu.img --grid 1 --block 32 --perf",
+    "holdout_strided": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_strided.img --grid 1 --block 32 --perf",
+    "holdout_loop": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_loop.img --grid 1 --block 32 --perf",
+    "holdout_two_wg": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_two_wg.img --grid 2 --block 32 --perf",
+    "holdout_smem": "build/obj_dir/aurora_sim --image build/gem5/holdout/images/holdout_smem.img --grid 1 --block 32 --perf"
+  },
+  "kernels": {
+    "holdout_relu": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_relu.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 1533,
+      "rtl_grid_cycles": 1538,
+      "rtl_total_cycles": 2040,
+      "emulator_reference_cycles": 17
+    },
+    "holdout_strided": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_strided.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 572,
+      "rtl_grid_cycles": 577,
+      "rtl_total_cycles": 1016,
+      "emulator_reference_cycles": 12
+    },
+    "holdout_loop": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_loop.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 583,
+      "rtl_grid_cycles": 588,
+      "rtl_total_cycles": 1016,
+      "emulator_reference_cycles": 131
+    },
+    "holdout_two_wg": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_two_wg.s",
+      "grid": 2,
+      "block": 32,
+      "rtl_active_cycles": 326,
+      "rtl_grid_cycles": 334,
+      "rtl_total_cycles": 1016,
+      "emulator_reference_cycles": 30
+    },
+    "holdout_smem": {
+      "source": "thirdparty/aurora-gem5/tests/programs/holdout_smem.s",
+      "grid": 1,
+      "block": 32,
+      "rtl_active_cycles": 582,
+      "rtl_grid_cycles": 587,
+      "rtl_total_cycles": 1016,
+      "emulator_reference_cycles": 30
+    }
+  }
+}

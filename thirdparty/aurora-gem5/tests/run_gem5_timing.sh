@@ -9,7 +9,8 @@
 #
 # This is a regression bound on the measured set, not a generalization claim:
 # the calibrated coefficients were fit on these kernels.  See docs/10-gem5.md
-# §5 and docs/14-verification-plan.md (V3).
+# §5.2 and docs/14-verification-plan.md (V3).  Held-out kernels are a
+# separate check: thirdparty/aurora-gem5/tests/run_gem5_holdout.sh.
 #
 # Usage:
 #   thirdparty/aurora-gem5/tests/run_gem5_timing.sh [--strict] [--bound N]
@@ -80,4 +81,5 @@ grep -E "auroraGPU\.(launches|workgroups|warpInstructions|modeledCycles|memorySt
     "$OUT/stats.txt" || true
 
 echo "PASS: gem5 calibrated timing within +/-${BOUND}% on the measured set"
+echo "      held-out validation: thirdparty/aurora-gem5/tests/run_gem5_holdout.sh"
 echo "      log: $OUT/run.log  stats: $OUT/stats.txt"

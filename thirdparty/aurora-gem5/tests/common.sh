@@ -17,6 +17,7 @@ GEM5_SRC="${GEM5_SRC:-$ROOT/thirdparty/gem5}"           # gem5 submodule
 
 GEM5_OPT="${GEM5_OPT:-$GEM5_SRC/build/RISCV/gem5.opt}"
 RISCV="${RISCV:-$ROOT/.tools/riscv/usr/bin}"
+AURORA_SIM="${AURORA_SIM:-$ROOT/build/obj_dir/aurora_sim}"
 OUTDIR="${OUTDIR:-$ROOT/build/gem5}"
 
 find_libpython_dir() {
@@ -58,6 +59,13 @@ require_gem5() {
 require_toolchain() {
     if [[ ! -x "$RISCV/riscv64-unknown-elf-gcc" ]]; then
         skip_or_fail "RISC-V bare-metal GCC not found at $RISCV (set RISCV=/path/to/bin)" || exit 1
+        exit 0
+    fi
+}
+
+require_sim() {
+    if [[ ! -x "$AURORA_SIM" ]]; then
+        skip_or_fail "RTL simulator not built at $AURORA_SIM (run scripts/build_sim.sh; set AURORA_SIM=/path/to/aurora_sim)" || exit 1
         exit 0
     fi
 }
