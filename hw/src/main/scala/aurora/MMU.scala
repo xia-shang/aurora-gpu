@@ -18,13 +18,31 @@ import chisel3.util._
   *  - A leaf may only appear at level 2 (1 GiB), level 1 (2 MiB) or level 0
   *    (4 KiB). A leaf at level 1 needs `pte[18:10]==0`; at level 2 it needs
   *    `pte[27:10]==0` (superpage alignment). A non-leaf PTE at level 0 faults.
-  *  - `W=1,R=0` is reserved. `U` and `G` are parsed (the v1 request interface
-  *    carries no privilege or ASID, so they do not affect translation), and
-  *    `A`/`D` are checked: a missing `A`, or a missing `D` on a write, faults.
-  *    TLB entries cache `R/W/X` and `A/D`, so the check also applies on a TLB
-  *    hit (a read of a D=0 page followed by a write still faults).
-  *    Hardware does not update A/D; software must set them (or take the fault
-  *    and set them).
+  *  - `W=1,R=0` is reserved.
+  *
+  * Address-space and privilege support (MMU v2, first increment):
+  *
+  *  - `satp[59:44]` is the 9-bit ASID. The TLB and page-walk cache are tagged
+  *    with it, so changing `satp` to another ASID does not alias another
+  *    address space even without a flush. A leaf whose `G` bit is set (or
+  *    that descends from a non-leaf with `G=1`) is cached as a global entry
+  *    and matches every ASID.
+  *  - `io.flush` invalidates every TLB/PWC entry, including global ones.
+  *    `io.flushAsid` invalidates the non-global entries of `io.flushAsidVal`
+  *    only (SFENCE.VMA-with-ASID semantics). Both pulse a flush epoch so a
+  *    walk that was in flight when the flush arrived cannot refill the arrays
+  *    with a pre-flush translation. The response of that in-flight walk is
+  *    still returned; software must quiesce the CUs before switching `satp`.
+  *  - `MmuReq.user` selects U-mode (`1`) or S-mode (`0`). The U bit is
+  *    enforced: U-mode may only use U pages, S-mode may only execute S pages
+  *    and may only load/store U pages when `io.sum` is set. Loads may use an
+  *    execute-only page when `io.mxr` is set (RISC-V MXR). A privilege
+  *    mismatch is `FAULT_PRIVILEGE`; an R/W/X mismatch is `FAULT_PERMISSION`.
+  *  - `A`/`D` are checked but **not** updated: the implemented hardware A/D
+  *    policy is fault-and-software-manage. A missing `A`, or a missing `D` on
+  *    a write, faults with `FAULT_AD`; the software page-table manager sets
+  *    the bit, shoots the ASID down and retries. TLB entries cache `R/W/X`,
+  *    `U`, `A` and `D`, so the checks also apply on a TLB hit.
   *
   * Translation is active when `io.enable` is high and `satp.MODE==8`
   * (Sv39). `satp[63:60]` is MODE, `satp[43:0]` is the root PPN; the root PA
@@ -40,10 +58,11 @@ import chisel3.util._
   *
   * The TLB is fully associative with 32 entries and caches 4 KiB, 2 MiB and
   * 1 GiB translations. The page-walk cache is fully associative with 8
-  * entries and is keyed by the 40-bit physical PTE address. Both are
-  * ASID-less: assert `io.flush` (when quiescent) after changing `satp` or a
-  * mapping. `io.flush` clears both arrays in one cycle and blocks new
-  * requests for that cycle; it does not abort an in-flight walk.
+  * entries and is keyed by `(ASID, 40-bit physical PTE address)` (global PTEs
+  * match any ASID). Both arrays are tagged by ASID; `io.flush` clears both in
+  * one cycle and `io.flushAsid` clears one address space. Both block new
+  * requests for that cycle; they do not abort an in-flight walk, but the
+  * flush epoch prevents that walk from refilling the arrays.
   */
 object MMU {
   val PA_BITS = 40
@@ -51,6 +70,7 @@ object MMU {
   val PAGE_SHIFT = 12
   val VPN_BITS = 27
   val PPN_BITS = 28
+  val ASID_BITS = 9
 
   val TLB_ENTRIES = 32
   val PWC_ENTRIES = 8
@@ -65,6 +85,7 @@ object MMU {
   val FAULT_MISALIGNED = 5
   val FAULT_BAD_SATP = 6
   val FAULT_AD = 7
+  val FAULT_PRIVILEGE = 8
 
   // TLB page-size encoding (equal to the leaf level).
   val SIZE_4K = 0
@@ -73,11 +94,14 @@ object MMU {
 }
 
 /** One virtual-address translation request. `write` and `exec` are mutually
-  * exclusive access-type selectors; a request with neither is a load. */
+  * exclusive access-type selectors; a request with neither is a load.
+  * `user` is the privilege of the requester: `true` = U-mode, `false` =
+  * S-mode (the GPU has no M-mode). */
 class MmuReq extends Bundle {
   val vaddr = UInt(64.W)
   val write = Bool()
   val exec = Bool()
+  val user = Bool()
 }
 
 /** Translation result. `paddr` is valid only when `fault` is low. */
@@ -109,7 +133,16 @@ class MMU(c: AuroraConfig) extends Module {
     val mem = new AuroraMemPort(c)
     val satp = Input(UInt(64.W))
     val enable = Input(Bool())
+    /** Flush every TLB/PWC entry, including global mappings. */
     val flush = Input(Bool())
+    /** Flush the non-global TLB/PWC entries of `flushAsidVal` (SFENCE.VMA
+      * with an ASID). Ignored when `flush` is asserted in the same cycle. */
+    val flushAsid = Input(Bool())
+    val flushAsidVal = Input(UInt(ASID_BITS.W))
+    /** sstatus.SUM: S-mode may load/store U pages. */
+    val sum = Input(Bool())
+    /** sstatus.MXR: a load may read an execute-only page. */
+    val mxr = Input(Bool())
   })
 
   // ---------------------------------------------------------------- TLB state
@@ -117,6 +150,9 @@ class MMU(c: AuroraConfig) extends Module {
   val tlbVpn = Reg(Vec(TLB_ENTRIES, UInt(VPN_BITS.W)))
   val tlbPpn = Reg(Vec(TLB_ENTRIES, UInt(PPN_BITS.W)))
   val tlbSize = Reg(Vec(TLB_ENTRIES, UInt(2.W)))
+  val tlbAsid = Reg(Vec(TLB_ENTRIES, UInt(ASID_BITS.W)))
+  val tlbGlobal = Reg(Vec(TLB_ENTRIES, Bool()))
+  val tlbU = Reg(Vec(TLB_ENTRIES, Bool()))
   val tlbR = Reg(Vec(TLB_ENTRIES, Bool()))
   val tlbW = Reg(Vec(TLB_ENTRIES, Bool()))
   val tlbX = Reg(Vec(TLB_ENTRIES, Bool()))
@@ -128,6 +164,8 @@ class MMU(c: AuroraConfig) extends Module {
   val pwcValid = RegInit(VecInit(Seq.fill(PWC_ENTRIES)(false.B)))
   val pwcAddr = Reg(Vec(PWC_ENTRIES, UInt(PA_BITS.W)))
   val pwcPte = Reg(Vec(PWC_ENTRIES, UInt(64.W)))
+  val pwcAsid = Reg(Vec(PWC_ENTRIES, UInt(ASID_BITS.W)))
+  val pwcGlobal = Reg(Vec(PWC_ENTRIES, Bool()))
   val pwcRr = RegInit(0.U(log2Ceil(PWC_ENTRIES).W))
 
   // ------------------------------------------------------------ walker state
@@ -141,8 +179,21 @@ class MMU(c: AuroraConfig) extends Module {
   val vpn = RegInit(0.U(VPN_BITS.W))
   val pteReg = RegInit(0.U(64.W))
   val pteAddrReg = RegInit(0.U(PA_BITS.W))
+  // ASID of the request being walked; latched at acceptance so a `satp` write
+  // during the walk cannot retag the fill.
+  val reqAsid = RegInit(0.U(ASID_BITS.W))
+  // `G` accumulates down the walk: a non-leaf PTE with G=1 makes every mapping
+  // beneath it global.
+  val gWalkGlobal = RegInit(false.B)
+  // Flush epoch: every flush-all/flush-asid increments it. A walk only refills
+  // the TLB/PWC if its epoch still matches, so an in-flight pre-flush walk
+  // cannot resurrect a stale entry.
+  val flushEpoch = RegInit(0.U(8.W))
+  val reqEpoch = RegInit(0.U(8.W))
 
   // ------------------------------------------------------------ TLB lookup
+  val satpAsid = io.satp(59, 44)
+
   def vpnMask(size: UInt): UInt =
     Mux(size === SIZE_4K.U, "h7ffffff".U,
       Mux(size === SIZE_2M.U, "h7fffe00".U, "h7fc0000".U))
@@ -150,7 +201,8 @@ class MMU(c: AuroraConfig) extends Module {
   val reqVpn = io.req.bits.vaddr(38, 12)
   val tlbMatch = VecInit((0 until TLB_ENTRIES).map { i =>
     val m = vpnMask(tlbSize(i))
-    tlbValid(i) && ((tlbVpn(i) & m) === (reqVpn & m))
+    tlbValid(i) && (tlbGlobal(i) || tlbAsid(i) === satpAsid) &&
+      ((tlbVpn(i) & m) === (reqVpn & m))
   }).asUInt
   val tlbHit = tlbMatch.orR
   val tlbHitIdx = PriorityEncoder(tlbMatch)
@@ -168,7 +220,8 @@ class MMU(c: AuroraConfig) extends Module {
   val walkLineAddr = Cat(walkPteAddr(39, 6), 0.U(6.W))
 
   val pwcMatch = VecInit((0 until PWC_ENTRIES).map { i =>
-    pwcValid(i) && pwcAddr(i) === walkPteAddr
+    pwcValid(i) && (pwcGlobal(i) || pwcAsid(i) === reqAsid) &&
+      pwcAddr(i) === walkPteAddr
   }).asUInt
   val pwcHit = pwcMatch.orR
   val pwcHitIdx = PriorityEncoder(pwcMatch)
@@ -177,7 +230,8 @@ class MMU(c: AuroraConfig) extends Module {
   val pwcFillIdx = Mux(pwcHasFree, PriorityEncoder(~pwcValid.asUInt), pwcRr)
 
   // ------------------------------------------------------------- output wiring
-  io.req.ready := (state === sIdle) && !io.flush
+  val flushAny = io.flush || io.flushAsid
+  io.req.ready := (state === sIdle) && !flushAny
   io.resp.valid := state === sResp
   io.resp.bits := respReg
 
@@ -214,6 +268,10 @@ class MMU(c: AuroraConfig) extends Module {
       Mux(leafLevel === SIZE_2M.U, Cat(ppn(27, 9), vaddr(20, 0)),
         Cat(ppn(27, 18), vaddr(29, 0))))
 
+  // Privilege check for one leaf's U bit, independent of R/W/X.
+  def privilegeFault(user: Bool, pU: Bool, exec: Bool, sum: Bool): Bool =
+    Mux(user, !pU, pU && (exec || !sum))
+
   // -------------------------------------------------------------- request path
   val mode = io.satp(63, 60)
   val sv39 = io.enable && (mode === 8.U)
@@ -223,14 +281,19 @@ class MMU(c: AuroraConfig) extends Module {
     (io.req.bits.vaddr(63, 39) === ((BigInt(1) << 25) - 1).U)
 
   val hitPaddr = leafPaddr(tlbPpn(tlbHitIdx), io.req.bits.vaddr, tlbSize(tlbHitIdx))
+  val hitLoadOk = tlbR(tlbHitIdx) || (io.mxr && tlbX(tlbHitIdx))
   val hitPermOk =
     (!io.req.bits.exec || tlbX(tlbHitIdx)) &&
       (!io.req.bits.write || tlbW(tlbHitIdx)) &&
-      (io.req.bits.exec || io.req.bits.write || tlbR(tlbHitIdx))
+      (io.req.bits.exec || io.req.bits.write || hitLoadOk)
+  val hitPrivFault =
+    privilegeFault(io.req.bits.user, tlbU(tlbHitIdx), io.req.bits.exec, io.sum)
   val hitAdOk = tlbA(tlbHitIdx) && (!io.req.bits.write || tlbD(tlbHitIdx))
 
   when(state === sIdle && io.req.fire) {
     reqReg := io.req.bits
+    reqAsid := satpAsid
+    reqEpoch := flushEpoch
     when(!io.enable) {
       // Bring-up bypass: PA = VA[39:0].
       respondPaddr(io.req.bits.vaddr(39, 0))
@@ -242,7 +305,9 @@ class MMU(c: AuroraConfig) extends Module {
     }.elsewhen(!canonical) {
       respondFault(FAULT_NONCANONICAL)
     }.elsewhen(tlbHit) {
-      when(!hitPermOk) {
+      when(hitPrivFault) {
+        respondFault(FAULT_PRIVILEGE)
+      }.elsewhen(!hitPermOk) {
         respondFault(FAULT_PERMISSION)
       }.elsewhen(!hitAdOk) {
         respondFault(FAULT_AD)
@@ -253,6 +318,7 @@ class MMU(c: AuroraConfig) extends Module {
       vpn := reqVpn
       level := 2.U
       tableBase := Cat(io.satp(27, 0), 0.U(12.W))
+      gWalkGlobal := false.B
       state := sWalk
     }
   }
@@ -276,10 +342,14 @@ class MMU(c: AuroraConfig) extends Module {
       (0 until 8).map(i => i.U -> io.mem.resp.bits.data(64 * i + 63, 64 * i))
     )
     pteReg := pteSel
-    when(!io.flush) {
+    when(!flushAny && reqEpoch === flushEpoch) {
       pwcValid(pwcFillIdx) := true.B
       pwcAddr(pwcFillIdx) := pteAddrReg
       pwcPte(pwcFillIdx) := pteSel
+      pwcAsid(pwcFillIdx) := reqAsid
+      // A global PTE may be shared between address spaces; tag it so and the
+      // cache ignores the ASID on lookup. Non-global entries stay ASID-tagged.
+      pwcGlobal(pwcFillIdx) := pteSel(5)
       pwcRr := Mux(pwcFillIdx === (PWC_ENTRIES - 1).U, 0.U, pwcFillIdx + 1.U)
     }
     state := sCheck
@@ -291,6 +361,8 @@ class MMU(c: AuroraConfig) extends Module {
     val pR = pte(1)
     val pW = pte(2)
     val pX = pte(3)
+    val pU = pte(4)
+    val pG = pte(5)
     val pA = pte(6)
     val pD = pte(7)
     val leaf = pR || pX
@@ -298,11 +370,14 @@ class MMU(c: AuroraConfig) extends Module {
     val ppnOutOfRange = pte(53, 38).orR
     val misaligned = Mux(level === 1.U, pte(18, 10).orR,
       Mux(level === 2.U, pte(27, 10).orR, false.B))
+    val privFault = privilegeFault(reqReg.user, pU, reqReg.exec, io.sum)
+    val loadOk = pR || (io.mxr && pX)
     val permFault =
       (reqReg.exec && !pX) ||
         (reqReg.write && !pW) ||
-        (!reqReg.exec && !reqReg.write && !pR)
+        (!reqReg.exec && !reqReg.write && !loadOk)
     val adFault = !pA || (reqReg.write && !pD)
+    val entryGlobal = gWalkGlobal || pG
 
     when(!pV) {
       respondFault(FAULT_INVALID_PTE)
@@ -313,16 +388,21 @@ class MMU(c: AuroraConfig) extends Module {
     }.elsewhen(leaf) {
       when(misaligned) {
         respondFault(FAULT_MISALIGNED)
+      }.elsewhen(privFault) {
+        respondFault(FAULT_PRIVILEGE)
       }.elsewhen(permFault) {
         respondFault(FAULT_PERMISSION)
       }.elsewhen(adFault) {
         respondFault(FAULT_AD)
       }.otherwise {
-        when(!io.flush) {
+        when(!flushAny && reqEpoch === flushEpoch) {
           tlbValid(tlbFillIdx) := true.B
           tlbVpn(tlbFillIdx) := vpn
           tlbPpn(tlbFillIdx) := ppn
           tlbSize(tlbFillIdx) := level
+          tlbAsid(tlbFillIdx) := reqAsid
+          tlbGlobal(tlbFillIdx) := entryGlobal
+          tlbU(tlbFillIdx) := pU
           tlbR(tlbFillIdx) := pR
           tlbW(tlbFillIdx) := pW
           tlbX(tlbFillIdx) := pX
@@ -337,6 +417,7 @@ class MMU(c: AuroraConfig) extends Module {
       when(level === 0.U) {
         respondFault(FAULT_RESERVED)
       }.otherwise {
+        gWalkGlobal := entryGlobal
         level := level - 1.U
         tableBase := Cat(ppn, 0.U(12.W))
         state := sWalk
@@ -348,10 +429,22 @@ class MMU(c: AuroraConfig) extends Module {
     state := sIdle
   }
 
-  // Invalidate both caches. Last connect wins over a simultaneous fill, and
-  // io.req.ready is gated so no lookup can race the flush.
+  // Invalidate the caches. Flush-all clears everything (global included).
+  // Flush-by-ASID follows SFENCE.VMA-with-ASID: only the non-global entries of
+  // that address space are dropped. Both bump the epoch so a walk accepted
+  // before the flush cannot refill the arrays with a stale translation. The
+  // clear is the last connect and wins over a simultaneous fill.
   when(io.flush) {
     for (i <- 0 until TLB_ENTRIES) { tlbValid(i) := false.B }
     for (i <- 0 until PWC_ENTRIES) { pwcValid(i) := false.B }
+    flushEpoch := flushEpoch + 1.U
+  }.elsewhen(io.flushAsid) {
+    for (i <- 0 until TLB_ENTRIES) {
+      when(!tlbGlobal(i) && tlbAsid(i) === io.flushAsidVal) { tlbValid(i) := false.B }
+    }
+    for (i <- 0 until PWC_ENTRIES) {
+      when(!pwcGlobal(i) && pwcAsid(i) === io.flushAsidVal) { pwcValid(i) := false.B }
+    }
+    flushEpoch := flushEpoch + 1.U
   }
 }
