@@ -39,6 +39,7 @@ from test_mmu_model import (  # noqa: E402
     FAULT_NONE,
     FAULT_NONCANONICAL,
     FAULT_PERMISSION,
+    FAULT_PRIVILEGE,
     FAULT_RESERVED,
     PageTableBuilder,
     canonical_va,
@@ -66,6 +67,9 @@ class Request:
     exec_: bool
     satp: int
     enable: bool
+    user: bool = False
+    sum: bool = False
+    mxr: bool = False
     label: str = ""
     memreads: Optional[int] = None
     result: Optional[tuple] = None
@@ -81,6 +85,8 @@ class Scenario:
         self.requests: list[Request] = []
         self.satp = 0
         self.enable = False
+        self.sum = False
+        self.mxr = False
         self.builder: Optional[PageTableBuilder] = None
 
     # -- page-table groups --------------------------------------------------
@@ -103,12 +109,27 @@ class Scenario:
     def flush(self) -> None:
         self.cmds.append(("flush",))
 
-    def set_satp(self, root: int, mode: int = 8, enable: bool = True) -> None:
-        self.cmds.append(("flush",))
-        self.satp = make_satp(root, mode)
+    def flush_asid(self, asid: int) -> None:
+        """SFENCE.VMA-with-ASID: drop the non-global entries of one ASID."""
+        assert 0 <= asid < 512
+        self.cmds.append(("flush-asid", asid))
+
+    def set_satp(self, root: int, mode: int = 8, enable: bool = True,
+                 asid: int = 0, flush: bool = True) -> None:
+        if flush:
+            self.cmds.append(("flush",))
+        self.satp = make_satp(root, mode, asid=asid)
         self.cmds.append(("satp", self.satp))
         self.enable = enable
         self.cmds.append(("enable", 1 if enable else 0))
+
+    def set_sum(self, value: bool) -> None:
+        self.sum = value
+        self.cmds.append(("sum", 1 if value else 0))
+
+    def set_mxr(self, value: bool) -> None:
+        self.mxr = value
+        self.cmds.append(("mxr", 1 if value else 0))
 
     def set_enable(self, enable: bool) -> None:
         self.cmds.append(("flush",))
@@ -117,18 +138,20 @@ class Scenario:
 
     # -- requests -----------------------------------------------------------
     def req(self, vaddr: int, write: bool = False, exec_: bool = False,
-            memreads: Optional[int] = None, label: str = "") -> None:
+            user: bool = False, memreads: Optional[int] = None,
+            label: str = "") -> None:
         self.cmds.append(("req", len(self.requests)))
         self.requests.append(Request(
             vaddr=vaddr & ((1 << 64) - 1), write=write, exec_=exec_,
-            satp=self.satp, enable=self.enable, label=label,
-            memreads=memreads,
+            satp=self.satp, enable=self.enable, user=user, sum=self.sum,
+            mxr=self.mxr, label=label, memreads=memreads,
         ))
 
     def finalize(self) -> None:
         for r in self.requests:
             r.result = translate(self.image, r.satp, r.enable, r.vaddr,
-                                 write=r.write, exec_=r.exec_)
+                                 write=r.write, exec_=r.exec_, user=r.user,
+                                 sum=r.sum, mxr=r.mxr)
 
     # -- output -------------------------------------------------------------
     def write_files(self) -> None:
@@ -137,13 +160,16 @@ class Scenario:
             f.write(self.image)
         lines = [f"image {IMAGE}"]
         for cmd in self.cmds:
-            if cmd[0] in ("satp", "enable"):
+            if cmd[0] in ("satp", "enable", "sum", "mxr"):
                 lines.append(f"{cmd[0]} {cmd[1]}")
             elif cmd[0] == "flush":
                 lines.append("flush")
+            elif cmd[0] == "flush-asid":
+                lines.append(f"flush-asid {cmd[1]}")
             elif cmd[0] == "req":
                 r = self.requests[cmd[1]]
-                lines.append(f"req 0x{r.vaddr:016x} {int(r.write)} {int(r.exec_)}")
+                lines.append(f"req 0x{r.vaddr:016x} {int(r.write)} "
+                             f"{int(r.exec_)} {int(r.user)}")
             else:
                 raise AssertionError(cmd)
         with open(SCENARIO, "w") as f:
@@ -293,6 +319,131 @@ def build_directed(sc: Scenario) -> None:
         sc.req(va + 0x10, label=f"replacement page {i}")
     sc.req(pages[0] + 0x10, label="replacement oldest page")
 
+    # -- ASIDs: separation without a flush, reuse, flush-by-ASID -----------
+    a_ctx = sc.new_group()
+    a_ctx.map(0x4000_0000, 0x0010_0000, 4096, r=True, w=True)
+    sc.seal_group()
+    b_ctx = sc.new_group()
+    b_ctx.map(0x4000_0000, 0x0020_0000, 4096, r=True, w=True)
+    sc.seal_group()
+
+    sc.set_satp(a_ctx.root, asid=0x005)
+    sc.req(0x4000_0010, memreads=3, label="ASID 5 cold walk")
+    sc.req(0x4000_0010, memreads=0, label="ASID 5 TLB hit")
+    # Switch address space without a flush: the ASID tag must stop the TLB
+    # from returning ASID 5's translation.
+    sc.set_satp(b_ctx.root, asid=0x006, flush=False)
+    sc.req(0x4000_0010, memreads=3, label="ASID 6 separation without flush")
+    sc.req(0x4000_0010, memreads=0, label="ASID 6 TLB hit")
+    # Switch back: ASID 5's entry is still resident and still correct.
+    sc.set_satp(a_ctx.root, asid=0x005, flush=False)
+    sc.req(0x4000_0010, memreads=0, label="ASID 5 reuse without flush")
+    # Flush only ASID 6, then verify only it re-walks.
+    sc.set_satp(b_ctx.root, asid=0x006, flush=False)
+    sc.flush_asid(0x006)
+    sc.req(0x4000_0010, memreads=3, label="ASID 6 after flush-asid")
+    sc.set_satp(a_ctx.root, asid=0x005, flush=False)
+    sc.req(0x4000_0010, memreads=0, label="ASID 5 kept by flush-asid 6")
+    sc.flush()
+    sc.req(0x4000_0010, memreads=3, label="ASID 5 after flush-all")
+
+    # -- global entries: cross-ASID match, survive flush-by-ASID ------------
+    g_a = sc.new_group()
+    g_a.map(0x5000_0000, 0x0020_0000, 2 * 1024 * 1024, r=True, w=True, g=True)
+    sc.seal_group()
+    g_b = sc.new_group()
+    g_b.map(0x5000_0000, 0x0020_0000, 2 * 1024 * 1024, r=True, w=True, g=True)
+    sc.seal_group()
+    sc.set_satp(g_a.root, asid=0x007)
+    sc.req(0x5000_1234, memreads=2, label="global 2M cold walk")
+    sc.set_satp(g_b.root, asid=0x008, flush=False)
+    sc.req(0x5000_1234, memreads=0, label="global entry crosses ASID")
+    sc.flush_asid(0x007)
+    sc.req(0x5000_1234, memreads=0, label="global entry survives flush-asid")
+    sc.flush()
+    sc.req(0x5000_1234, memreads=2, label="global entry cleared by flush-all")
+
+    # -- G propagates from a non-leaf: the leaf itself has G=0 --------------
+    g_n = sc.new_group()
+    g_n.map(0x5800_0000, 0x0040_0000, 2 * 1024 * 1024, r=True, w=True, g=False)
+    root_idx = (0x5800_0000 >> 30) & 0x1FF
+    root_pte = g_n.root + root_idx * 8
+    write_pte(sc.image, root_pte, read_pte(sc.image, root_pte) | (1 << 5))
+    sc.seal_group()
+    g_n2 = sc.new_group()
+    g_n2.map(0x5800_0000, 0x0040_0000, 2 * 1024 * 1024, r=True, w=True, g=False)
+    root_pte = g_n2.root + root_idx * 8
+    write_pte(sc.image, root_pte, read_pte(sc.image, root_pte) | (1 << 5))
+    sc.seal_group()
+    sc.set_satp(g_n.root, asid=0x009)
+    sc.req(0x5800_1234, memreads=2, label="global from non-leaf G=1 cold")
+    sc.set_satp(g_n2.root, asid=0x00A, flush=False)
+    sc.req(0x5800_1234, memreads=0, label="non-leaf G makes the leaf global")
+
+    # -- page-walk cache is ASID-tagged and flush-by-ASID clears it ---------
+    p = sc.new_group()
+    for i in range(4):
+        p.map(0x6000_0000 + i * 0x1000, 0x0060_0000 + i * 0x1000, 4096)
+    sc.seal_group()
+    sc.set_satp(p.root, asid=0x00B)
+    sc.req(0x6000_0010, memreads=3, label="PWC ASID 11 cold")
+    sc.req(0x6000_1010, memreads=1, label="PWC ASID 11 hit")
+    sc.flush_asid(0x00B)
+    sc.req(0x6000_2010, memreads=3, label="PWC cleared by flush-asid")
+    sc.flush_asid(0x00C)
+    sc.req(0x6000_3010, memreads=1,
+           label="PWC kept by another ASID's flush")
+
+    # -- U/S privilege, SUM and MXR -----------------------------------------
+    u = sc.new_group()
+    u.map(0x7000_0000, 0x0070_0000, 4096, r=True, w=True, x=False, u=True)
+    u.map(0x7000_1000, 0x0070_1000, 4096, r=False, w=False, x=True, u=True)
+    u.map(0x7000_2000, 0x0070_2000, 4096, r=True, w=True, x=False, u=False)
+    sc.seal_group()
+    sc.set_satp(u.root, asid=0x00D)
+    sc.req(0x7000_0010, user=True, memreads=3, label="U load on U page")
+    sc.req(0x7000_0010, write=True, user=True, memreads=0,
+           label="U store on U page")
+    # The root/level-1 PTEs are already in the page-walk cache from the first
+    # 4 KiB walk; only this leaf's level-0 PTE is fetched (1 read).
+    sc.req(0x7000_1000, exec_=True, user=True, memreads=1,
+           label="U exec on U X leaf")
+    sc.req(0x7000_0010, exec_=True, user=True, memreads=0,
+           label="U exec on U R page permission fault")
+    sc.req(0x7000_0010, memreads=0, label="S load on U page without SUM")
+    sc.set_sum(True)
+    sc.req(0x7000_0010, memreads=0, label="S load on U page with SUM")
+    sc.req(0x7000_0010, write=True, memreads=0, label="S store on U page with SUM")
+    sc.req(0x7000_1000, exec_=True, memreads=0,
+           label="S exec on U page faults even with SUM")
+    sc.set_sum(False)
+    sc.req(0x7000_2010, user=True, memreads=1,
+           label="U load on S page privilege fault")
+    sc.req(0x7000_2010, memreads=0, label="S load on S page")
+    sc.req(0x7000_2000, exec_=True, memreads=0,
+           label="S exec on S R page permission fault")
+    sc.set_sum(True)
+    sc.set_mxr(True)
+    sc.req(0x7000_1000, memreads=0,
+           label="S load X-only U page with SUM+MXR")
+    sc.set_mxr(False)
+    sc.req(0x7000_1000, memreads=0,
+           label="S load X-only U page with SUM only")
+
+    # -- A/D policy: fault, never update; TLB hits re-check ------------------
+    ad = sc.new_group()
+    ad.map(0x8000_0000, 0x0080_0000, 4096, r=True, w=True, x=True, a=False)
+    ad.map(0x8000_1000, 0x0080_1000, 4096, r=True, w=True, x=True, d=False)
+    sc.seal_group()
+    sc.set_satp(ad.root, asid=0x00E)
+    sc.req(0x8000_0010, memreads=3, label="A=0 read faults")
+    # The faulting read still caches the raw PTEs in the page-walk cache, so
+    # the retry walks entirely from the PWC (0 reads) and faults again.
+    sc.req(0x8000_0010, exec_=True, memreads=0, label="A=0 exec faults")
+    sc.req(0x8000_1010, memreads=1, label="D=0 read fills the TLB")
+    sc.req(0x8000_1010, write=True, memreads=0,
+           label="D=0 write on a TLB hit faults")
+
 
 # ---------------------------------------------------------------------------
 # Random differential
@@ -402,7 +553,8 @@ def elaborate() -> None:
 def build_sim() -> None:
     print("[mmu] building Verilator model")
     cmd = (
-        "source scripts/env.sh && exec verilator --cc --exe --build -O1 -j 8 "
+        "source scripts/env.sh && exec verilator --cc --exe --build -O1 "
+        "-j ${JOBS:-2} "
         "--top-module MMU -Mdir hw/build/mmu/obj_dir -o mmu_sim "
         "-Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE "
         "-Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN "

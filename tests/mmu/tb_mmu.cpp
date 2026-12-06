@@ -10,7 +10,9 @@
 //   satp <value>            drive io_satp (MODE in bits 63:60, root PPN below)
 //   enable <0|1>            drive io_enable
 //   flush                   pulse io_flush for one cycle (no request active)
-//   req <vaddr> <write> <exec>
+//   flush-asid <asid>       pulse io_flushAsid with io_flushAsidVal
+//   sum <0|1>, mxr <0|1>    drive the sstatus.SUM / MXR privilege bits
+//   req <vaddr> <write> <exec> [user]
 //
 // For each req the TB prints:
 //   req <index> paddr=0x<10 hex> fault=<0|1> code=<0..7> memreads=<n> cycles=<n>
@@ -149,6 +151,7 @@ static void reset_dut() {
   dut->io_req_bits_vaddr = 0;
   dut->io_req_bits_write = 0;
   dut->io_req_bits_exec = 0;
+  dut->io_req_bits_user = 0;
   dut->io_resp_ready = 0;
   dut->io_mem_req_ready = 1;
   dut->io_mem_resp_valid = 0;
@@ -157,6 +160,10 @@ static void reset_dut() {
   dut->io_satp = 0;
   dut->io_enable = 0;
   dut->io_flush = 0;
+  dut->io_flushAsid = 0;
+  dut->io_flushAsidVal = 0;
+  dut->io_sum = 0;
+  dut->io_mxr = 0;
   for (int i = 0; i < 5; i++) tick();
   dut->reset = 0;
   tick();
@@ -172,7 +179,7 @@ struct Result {
   uint64_t cycles = 0;
 };
 
-static Result do_translate(uint64_t vaddr, int write, int exec_) {
+static Result do_translate(uint64_t vaddr, int write, int exec_, int user) {
   Result r;
   const uint64_t start = cycle_count;
 
@@ -180,6 +187,7 @@ static Result do_translate(uint64_t vaddr, int write, int exec_) {
   dut->io_req_bits_vaddr = vaddr;
   dut->io_req_bits_write = write;
   dut->io_req_bits_exec = exec_;
+  dut->io_req_bits_user = user;
   dut->io_resp_ready = 1;
 
   uint64_t guard = 0;
@@ -278,19 +286,36 @@ int main(int argc, char **argv) {
       int v = 0;
       if (!(ss >> v)) return 2;
       dut->io_enable = v ? 1 : 0;
+    } else if (cmd == "sum") {
+      int v = 0;
+      if (!(ss >> v)) return 2;
+      dut->io_sum = v ? 1 : 0;
+    } else if (cmd == "mxr") {
+      int v = 0;
+      if (!(ss >> v)) return 2;
+      dut->io_mxr = v ? 1 : 0;
     } else if (cmd == "flush") {
       dut->io_flush = 1;
       tick();
       dut->io_flush = 0;
       tick();
+    } else if (cmd == "flush-asid") {
+      std::string v;
+      if (!(ss >> v)) return 2;
+      dut->io_flushAsidVal = parse_u64(v) & 0x1ff;
+      dut->io_flushAsid = 1;
+      tick();
+      dut->io_flushAsid = 0;
+      tick();
     } else if (cmd == "req") {
       std::string va;
-      int write = 0, exec_ = 0;
+      int write = 0, exec_ = 0, user = 0;
       if (!(ss >> va >> write >> exec_)) {
         std::fprintf(stderr, "tb_mmu:%d: bad req\n", lineno);
         return 2;
       }
-      Result r = do_translate(parse_u64(va), write, exec_);
+      if (!(ss >> user)) user = 0;  // older three-field scenarios default S-mode
+      Result r = do_translate(parse_u64(va), write, exec_, user);
       std::printf("req %llu paddr=0x%010llx fault=%d code=%d memreads=%llu cycles=%llu\n",
                   (unsigned long long)req_index,
                   (unsigned long long)r.paddr, r.fault, r.code,
