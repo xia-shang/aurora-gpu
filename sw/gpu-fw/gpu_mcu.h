@@ -68,6 +68,21 @@
 #define MCU_REG_CP_CTX_PREEMPT  0x98u
 #define MCU_REG_CP_CTX_RESET    0x9cu
 #define MCU_REG_CP_CTX_COUNT    0xa0u
+/* G4.5 device IOMMU for the MCU aperture. See docs/11-gpu-mcu.md §3.4 and
+ * docs/mmu-integration.md §7. The aperture IOVA is MEM_BASE + offset. */
+#define MCU_REG_IOMMU_CTL            0xa4u  /* RW bit0 enable */
+#define MCU_REG_IOMMU_PASID          0xa8u  /* RW bits[2:0] aperture PASID */
+#define MCU_REG_IOMMU_TABLE_BASE_LO  0xacu  /* RW PASID table base [31:0] */
+#define MCU_REG_IOMMU_TABLE_BASE_HI  0xb0u  /* RW PASID table base [39:32] */
+#define MCU_REG_IOMMU_TABLE_SIZE     0xb4u  /* RW entries (0..8) */
+#define MCU_REG_IOMMU_TABLE_LOAD     0xb8u  /* W1P: load the 64-byte line */
+#define MCU_REG_IOMMU_FLUSH          0xbcu  /* W1P: flush all translations */
+#define MCU_REG_IOMMU_FLUSH_PASID    0xc0u  /* W1P: flush the current PASID */
+#define MCU_REG_IOMMU_STATUS         0xc4u  /* RO enable/loaded/fault/code/pasid */
+#define MCU_REG_IOMMU_FAULT_ADDR_LO  0xc8u  /* RO faulting IOVA [31:0] */
+#define MCU_REG_IOMMU_FAULT_ADDR_HI  0xccu  /* RO faulting IOVA [39:32] */
+#define MCU_REG_IOMMU_FAULT_CLEAR    0xd0u  /* W1P: clear the sticky fault */
+#define MCU_REG_IOMMU_TEST_RESULT    0xd4u  /* RW firmware self-test bitmap */
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -122,6 +137,8 @@
 
 #define MCU_CMD_IRQ_MODE        0x18u  /* arg bit0: 1 = handle mailbox in IRQ, 0 = poll */
 #define MCU_CMD_IRQ_STATS       0x19u  /* return the IRQ handler entry count */
+#define MCU_CMD_IOMMU_REG       0x1au  /* arg = IOMMU MMIO offset (0xa4..0xd4); return it */
+#define MCU_CMD_IOMMU_CLEAR     0x1bu  /* clear the sticky IOMMU fault */
 
 /* Context descriptor in GPU memory (MCU_CMD_CTX_CONFIG reads these words
  * through the 0x8000_0000 aperture). */

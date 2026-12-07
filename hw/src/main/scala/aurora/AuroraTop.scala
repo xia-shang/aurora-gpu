@@ -50,7 +50,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // the L2 (this is also the "L2 off" A/B path, so both configurations route
   // identically and differ only by the cache).
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
-  val arb = Module(new MemArbiter(c, cuMasters + 4))
+  // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
+  // loader master (the aperture data itself still leaves on `mcu.io.mem`).
+  val arb = Module(new MemArbiter(c, cuMasters + 6))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -59,6 +61,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   arb.io.in(cuMasters + 1) <> mcu.io.mem
   arb.io.in(cuMasters + 2) <> raster.io.mem
   arb.io.in(cuMasters + 3) <> rop.io.mem
+  arb.io.in(cuMasters + 4) <> mcu.io.iommuMem
+  arb.io.in(cuMasters + 5) <> mcu.io.iommuPtMem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so

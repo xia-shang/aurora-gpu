@@ -27,6 +27,37 @@ typedef unsigned int u32;
 #define CP_STATUS_FAULT 0x2u
 #define CP_STATUS_ENABLE 0x4u
 
+/* G4.5 device-IOMMU self-test (boot time, before fw_ready). The page tables
+ * live in the low 2 MiB, which the root leaves identity-map so the rest of
+ * the firmware and the host tests keep working unchanged. IOVA 0x4000_0000 is
+ * the remapped window: PASID 0 maps it to PA 0x2_0000/0x2_1000, PASID 1 maps
+ * it to PA 0x2_2000. */
+#define IOMMU_PT_ROOT0   0x4000u
+#define IOMMU_PT_L1_0    0x5000u
+#define IOMMU_PT_L0_0    0x6000u
+#define IOMMU_PT_ROOT1   0x7000u
+#define IOMMU_PT_L1_1    0x8000u
+#define IOMMU_PT_L0_1    0x9000u
+#define IOMMU_TABLE_PA   0x3c00u
+
+#define IOMMU_REMAP_BASE 0x40000000u
+#define IOMMU_PAGE0_PA   0x20000u
+#define IOMMU_PAGE1_PA   0x21000u
+#define IOMMU_PAGE1B_PA  0x23000u
+#define IOMMU_PAGE2_PA   0x22000u
+
+#define IOMMU_MAGIC0     0x10910000u
+#define IOMMU_MAGIC1     0x10912000u
+
+/* Sv39 leaf/pointer helpers: page-aligned PA -> PTE. */
+#define PTE_RW           0x000000c7u  /* V R W A D */
+#define PTE_RO           0x000000c3u  /* V R A D */
+#define PTE_LEAF(pa, f)  (((pa) >> 2) | (f))
+#define PTE_PTR(pa)      (((pa) >> 2) | 1u)
+
+#define IOMMU_STATUS_LOADED 0x2u
+#define IOMMU_STATUS_FAULT  0x4u
+
 struct gpu_ctx {
     u32 id;
     u32 base_lo;
@@ -60,6 +91,164 @@ static void delay(u32 n)
 static void put_heartbeat(void)
 {
     MCU_MMIO(MCU_REG_HEARTBEAT) = heartbeat;
+}
+
+/* ---------------------------------------------------------------- G4.5 IOMMU
+ * Write one 8-byte Sv39 PTE (the upper word is reserved/zero here).
+ * The aperture adapter turns a 32-bit store into a strobed line beat, so two
+ * stores update the two halves atomically enough for the single-threaded
+ * firmware (no walker is using the table while it is built). */
+static void pte_write(u32 addr, u32 lo)
+{
+    MCU_APERTURE(addr) = lo;
+    MCU_APERTURE(addr + 4u) = 0u;
+}
+
+static void iommu_set_base(u32 base)
+{
+    MCU_MMIO(MCU_REG_MEM_BASE_LO) = base;
+    MCU_MMIO(MCU_REG_MEM_BASE_HI) = 0u;
+}
+
+/* Check the sticky fault record against an expected access. */
+static int iommu_fault_is(u32 status, u32 code, u32 pasid, u32 write, u32 addr)
+{
+    u32 lo = MCU_MMIO(MCU_REG_IOMMU_FAULT_ADDR_LO);
+    u32 hi = MCU_MMIO(MCU_REG_IOMMU_FAULT_ADDR_HI) & 0xffu;
+    return (status & IOMMU_STATUS_FAULT) != 0u &&
+           ((status >> 8) & 0xffu) == code &&
+           ((status >> 16) & 0x7u) == pasid &&
+           ((status >> 3) & 1u) == write &&
+           lo == addr && hi == 0u;
+}
+
+/* Build one identity + remapped page table per PASID and a 64-byte PASID
+ * table. The low 2 MiB is one 2 MiB identity leaf, which covers firmware code,
+ * the existing ring/descriptor buffers and these tables. */
+static void iommu_build_tables(void)
+{
+    pte_write(IOMMU_PT_ROOT0 + 0u, PTE_LEAF(0x00000000u, PTE_RW));
+    pte_write(IOMMU_PT_ROOT0 + 8u, PTE_PTR(IOMMU_PT_L1_0));
+    pte_write(IOMMU_PT_L1_0 + 0u, PTE_PTR(IOMMU_PT_L0_0));
+    pte_write(IOMMU_PT_L0_0 + 0u, PTE_LEAF(IOMMU_PAGE0_PA, PTE_RW));
+    pte_write(IOMMU_PT_L0_0 + 8u, PTE_LEAF(IOMMU_PAGE1_PA, PTE_RO));
+    pte_write(IOMMU_PT_L0_0 + 16u, 0u);   /* invalid level-0 entry */
+
+    pte_write(IOMMU_PT_ROOT1 + 0u, PTE_LEAF(0x00000000u, PTE_RW));
+    pte_write(IOMMU_PT_ROOT1 + 8u, PTE_PTR(IOMMU_PT_L1_1));
+    pte_write(IOMMU_PT_L1_1 + 0u, PTE_PTR(IOMMU_PT_L0_1));
+    pte_write(IOMMU_PT_L0_1 + 0u, PTE_LEAF(IOMMU_PAGE2_PA, PTE_RW));
+
+    pte_write(IOMMU_TABLE_PA + 0u, 0x80000000u | (IOMMU_PT_ROOT0 >> 12));
+    pte_write(IOMMU_TABLE_PA + 8u, 0x80000000u | (IOMMU_PT_ROOT1 >> 12));
+    for (u32 i = 2u; i < 8u; i++)
+        pte_write(IOMMU_TABLE_PA + 8u * i, 0u);
+}
+
+static int iommu_setup(void)
+{
+    iommu_build_tables();
+    iommu_set_base(0u);
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 0u;
+    MCU_MMIO(MCU_REG_IOMMU_TABLE_BASE_LO) = IOMMU_TABLE_PA;
+    MCU_MMIO(MCU_REG_IOMMU_TABLE_BASE_HI) = 0u;
+    MCU_MMIO(MCU_REG_IOMMU_TABLE_SIZE) = 8u;
+    MCU_MMIO(MCU_REG_IOMMU_TABLE_LOAD) = 1u;
+    for (u32 i = 0; i < 100000u; i++) {
+        if (MCU_MMIO(MCU_REG_IOMMU_STATUS) & IOMMU_STATUS_LOADED)
+            break;
+    }
+    if (!(MCU_MMIO(MCU_REG_IOMMU_STATUS) & IOMMU_STATUS_LOADED))
+        return 0;
+    MCU_MMIO(MCU_REG_IOMMU_CTL) = 1u;
+    MCU_MMIO(MCU_REG_IOMMU_FLUSH) = 1u;
+    return 1;
+}
+
+/* Run the directed aperture tests through IOVA and return a one-bit-per-stage
+ * bitmap (0xff = all pass). Called before fw_ready, so every later host
+ * command already exercises the translated path. The testbench preloads the
+ * remapped pages with IOMMU_MAGIC0/IOMMU_MAGIC1. */
+static u32 iommu_selftest(void)
+{
+    u32 bits = 0u;
+    u32 status;
+    u32 value;
+
+    iommu_set_base(0u);
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 0u;
+
+    /* Identity mapping: a scratch word round-trips through the aperture. */
+    MCU_APERTURE(0x2c00u) = 0xa5a50001u;
+    if (MCU_APERTURE(0x2c00u) == 0xa5a50001u)
+        bits |= 1u;
+
+    /* Remapped read: IOVA 0x4000_0000 -> PA 0x2_0000. */
+    iommu_set_base(IOMMU_REMAP_BASE);
+    if (MCU_APERTURE(0u) == IOMMU_MAGIC0)
+        bits |= 2u;
+
+    /* Remapped write lands at PA 0x2_0004, visible under identity. */
+    MCU_APERTURE(4u) = 0x5a5a0002u;
+    iommu_set_base(0u);
+    if (MCU_APERTURE(IOMMU_PAGE0_PA + 4u) == 0x5a5a0002u)
+        bits |= 4u;
+
+    /* A read-only leaf rejects a write: precise permission fault. */
+    iommu_set_base(IOMMU_REMAP_BASE);
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    MCU_APERTURE(0x1000u) = 0xdeadbeefu;
+    status = MCU_MMIO(MCU_REG_IOMMU_STATUS);
+    if (iommu_fault_is(status, 3u, 0u, 1u, IOMMU_REMAP_BASE + 0x1000u))
+        bits |= 8u;
+
+    /* The invalid level-0 entry is contained: read returns all ones. */
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    value = MCU_APERTURE(0x2000u);
+    status = MCU_MMIO(MCU_REG_IOMMU_STATUS);
+    if (value == 0xffffffffu &&
+        iommu_fault_is(status, 2u, 0u, 0u, IOMMU_REMAP_BASE + 0x2000u))
+        bits |= 16u;
+
+    /* PASID 1 has a different root: the same IOVA maps elsewhere. */
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 1u;
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    if (MCU_APERTURE(0u) == IOMMU_MAGIC1)
+        bits |= 32u;
+
+    /* PASID 7 has no valid table entry: missing-context fault. */
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 7u;
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    value = MCU_APERTURE(0u);
+    status = MCU_MMIO(MCU_REG_IOMMU_STATUS);
+    if (value == 0xffffffffu &&
+        iommu_fault_is(status, 9u, 7u, 0u, IOMMU_REMAP_BASE))
+        bits |= 64u;
+
+    /* Flush-by-PASID is observable: warm the read-only translation, repoint
+     * the leaf at a writable page, shoot PASID 0 down and retry the store. */
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 0u;
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    (void)MCU_APERTURE(0x1000u);
+    /* The PTE edit itself must use the identity window (MEM_BASE=0); the
+     * firmware only switches MEM_BASE back to the remapped window for the
+     * device accesses. */
+    iommu_set_base(0u);
+    pte_write(IOMMU_PT_L0_0 + 8u, PTE_LEAF(IOMMU_PAGE1B_PA, PTE_RW));
+    MCU_MMIO(MCU_REG_IOMMU_FLUSH_PASID) = 1u;
+    iommu_set_base(IOMMU_REMAP_BASE);
+    MCU_APERTURE(0x1000u) = 0x12345678u;
+    iommu_set_base(0u);
+    if (MCU_APERTURE(IOMMU_PAGE1B_PA) == 0x12345678u)
+        bits |= 128u;
+
+    /* Restore the read-only leaf for the post-boot host tests. */
+    pte_write(IOMMU_PT_L0_0 + 8u, PTE_LEAF(IOMMU_PAGE1_PA, PTE_RO));
+    MCU_MMIO(MCU_REG_IOMMU_FLUSH_PASID) = 1u;
+    MCU_MMIO(MCU_REG_IOMMU_PASID) = 0u;
+    MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1u;
+    iommu_set_base(0u);
+    return bits;
 }
 
 /* Select the hardware CP context that the legacy CP_RING_* shadow registers
@@ -346,6 +535,20 @@ static void handle_command(u32 ctl)
         respond(irq_count, 0);
         break;
 
+    case MCU_CMD_IOMMU_REG: {
+        u32 off = arg & 0xffu;
+        if (off >= MCU_REG_IOMMU_CTL && off <= MCU_REG_IOMMU_TEST_RESULT)
+            respond(MCU_MMIO(off), 0);
+        else
+            respond(0xffffffffu, 1);
+        break;
+    }
+
+    case MCU_CMD_IOMMU_CLEAR:
+        MCU_MMIO(MCU_REG_IOMMU_FAULT_CLEAR) = 1;
+        respond(0, 0);
+        break;
+
     default:
         respond(0xdead0000u | op, 1);
         break;
@@ -372,6 +575,16 @@ int main(void)
     current_ctx = 0;
     ctx_switches = 0;
     heartbeat = 0x1000u;
+
+    /* G4.5: bring the device IOMMU up before advertising ready. The result
+     * bitmap is readable through MCU_CMD_IOMMU_REG so the host can prove the
+     * translated path, isolation and faults. Even if setup fails, the
+     * aperture falls back to the bypass path and the rest of the firmware
+     * still boots. */
+    u32 iommu_bits = 0u;
+    if (iommu_setup())
+        iommu_bits = iommu_selftest();
+    MCU_MMIO(MCU_REG_IOMMU_TEST_RESULT) = iommu_bits;
 
     /* Publish the first heartbeat before telling the host we are ready, so a
      * host that polls STATUS cannot observe READY with a zero heartbeat. */

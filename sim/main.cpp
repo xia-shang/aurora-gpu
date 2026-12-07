@@ -80,6 +80,16 @@ static constexpr uint32_t MCU_CMD_CTX_SWITCH = 0x16;
 static constexpr uint32_t MCU_CMD_LAUNCH = 0x17;
 static constexpr uint32_t MCU_CMD_IRQ_MODE = 0x18;
 static constexpr uint32_t MCU_CMD_IRQ_STATS = 0x19;
+static constexpr uint32_t MCU_CMD_IOMMU_REG = 0x1a;
+static constexpr uint32_t MCU_CMD_IOMMU_CLEAR = 0x1b;
+
+// G4.5 MCU-internal device-IOMMU register offsets (sw/gpu-fw/gpu_mcu.h).
+static constexpr uint32_t MCU_IOMMU_STATUS = 0x00c4;
+static constexpr uint32_t MCU_IOMMU_FAULT_ADDR_LO = 0x00c8;
+static constexpr uint32_t MCU_IOMMU_TEST_RESULT = 0x00d4;
+static constexpr uint32_t MCU_IOMMU_MAGIC0 = 0x10910000;
+static constexpr uint32_t MCU_IOMMU_MAGIC1 = 0x10911000;
+static constexpr uint32_t MCU_IOMMU_MAGIC2 = 0x10912000;
 
 // Performance window (keep in sync with hw/src/main/scala/aurora/Host.scala).
 // Global counters and grid lifetime live in 0x0200..0x02bf; each CU has a
@@ -533,6 +543,38 @@ static bool run_mcu_test() {
   put_word(0x2000, 0xCAFEBABEu);
   all &= mcu_cmd(MCU_CMD_MEM_READ, 0x2000u, &v, &st) &&
          report("mcu-mem-aperture", st == 0 && v == 0xCAFEBABEu, v, st);
+
+  // G4.5 device IOMMU: the firmware programmed a PASID table, an identity +
+  // remapped aperture page table, enabled translation and ran its own directed
+  // self-test at boot. `mcu-mem-aperture` above therefore already went through
+  // the IOMMU (identity leaf). These stages read the self-test bitmap and the
+  // live status, then exercise the translated path from the host: a remapped
+  // IOVA, a read-only IOVA, and a contained invalid-PTE fault.
+  all &= mcu_cmd(MCU_CMD_IOMMU_REG, MCU_IOMMU_TEST_RESULT, &v, &st) &&
+         report("mcu-iommu-selftest", st == 0 && v == 0xffu, v, st);
+  all &= mcu_cmd(MCU_CMD_IOMMU_REG, MCU_IOMMU_STATUS, &v, &st) &&
+         report("mcu-iommu-status", st == 0 && (v & 0x3u) == 0x3u, v, st);
+  host_write(REG_MCU_MEM_BASE_LO, 0x40000000u);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, 0x0u, &v, &st) &&
+         report("mcu-iommu-remap", st == 0 && v == MCU_IOMMU_MAGIC0, v, st);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, 0x1000u, &v, &st) &&
+         report("mcu-iommu-remap-ro",
+                st == 0 && v == MCU_IOMMU_MAGIC1, v, st);
+  all &= mcu_cmd(MCU_CMD_MEM_READ, 0x2000u, &v, &st) &&
+         report("mcu-iommu-fault-read",
+                st == 0 && v == 0xffffffffu, v, st);
+  all &= mcu_cmd(MCU_CMD_IOMMU_REG, MCU_IOMMU_STATUS, &v, &st) &&
+         report("mcu-iommu-fault-status",
+                st == 0 && (v & 0x4u) != 0 && ((v >> 8) & 0xffu) == 2u &&
+                    ((v >> 16) & 0x7u) == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_IOMMU_REG, MCU_IOMMU_FAULT_ADDR_LO, &v, &st) &&
+         report("mcu-iommu-fault-addr",
+                st == 0 && v == 0x40002000u, v, st);
+  all &= mcu_cmd(MCU_CMD_IOMMU_CLEAR, 0u, &v, &st) &&
+         report("mcu-iommu-clear", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_IOMMU_REG, MCU_IOMMU_STATUS, &v, &st) &&
+         report("mcu-iommu-cleared", st == 0 && (v & 0x4u) == 0u, v, st);
+  host_write(REG_MCU_MEM_BASE_LO, 0u);
 
   // Give the MCU CP ownership and stage a tiny ring: TIMESTAMP then FENCE.
   host_write(REG_MCU_CTL, 1u | 0x8u);
@@ -1614,6 +1656,13 @@ int main(int argc, char **argv) {
   // GPU firmware/front-end processor. `--mcu-test` is a self-checking
   // bring-up test of the real control-plane path; `--gpu-fw` alone just boots
   // the firmware so a script can drive it through the MCU MMIO window.
+  // The boot-time G4.5 IOMMU self-test expects the remapped pages to carry
+  // these sentinels; the host writes them before the firmware starts.
+  if (opt.mcu_test) {
+    put_word(0x20000, MCU_IOMMU_MAGIC0);
+    put_word(0x21000, MCU_IOMMU_MAGIC1);
+    put_word(0x22000, MCU_IOMMU_MAGIC2);
+  }
   if (!opt.gpu_fw.empty()) {
     if (!load_gpu_fw(opt.gpu_fw)) return 5;
   }

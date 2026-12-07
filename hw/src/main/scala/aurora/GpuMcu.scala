@@ -57,6 +57,26 @@ object McuMmio {
   val CP_CTX_PREEMPT = 0x98  // RW: bit0 boundary-first preempt of the selection
   val CP_CTX_RESET = 0x9c    // W1P: reset the selected context's runtime state
   val CP_CTX_COUNT = 0xa0    // RO: number of hardware ring contexts
+
+  // G4.5 device IOMMU for the MCU aperture (docs/11-gpu-mcu.md §3.4 and
+  // docs/mmu-integration.md §7). The aperture IOVA is `MEM_BASE + offset`;
+  // when the IOMMU is enabled it is translated per the selected PASID before
+  // the line request reaches the top-level arbiter.
+  val IOMMU_CTL = 0xa4            // RW bit0: global IOMMU enable
+  val IOMMU_PASID = 0xa8          // RW bits[2:0]: PASID used by the aperture
+  val IOMMU_TABLE_BASE_LO = 0xac  // RW PASID-table physical base [31:0]
+  val IOMMU_TABLE_BASE_HI = 0xb0  // RW PASID-table physical base [39:32]
+  val IOMMU_TABLE_SIZE = 0xb4     // RW number of table entries (0..8)
+  val IOMMU_TABLE_LOAD = 0xb8     // W1P: load the 64-byte table line
+  val IOMMU_FLUSH = 0xbc          // W1P: flush every cached translation
+  val IOMMU_FLUSH_PASID = 0xc0    // W1P: flush the current PASID's entries
+  val IOMMU_STATUS = 0xc4         // RO bit0 enable, bit1 loaded, bit2 fault,
+                                  //    bit3 fault.write, [7:4] table size,
+                                  //    [15:8] fault code, [18:16] fault PASID
+  val IOMMU_FAULT_ADDR_LO = 0xc8  // RO faulting IOVA [31:0]
+  val IOMMU_FAULT_ADDR_HI = 0xcc  // RO faulting IOVA [39:32]
+  val IOMMU_FAULT_CLEAR = 0xd0    // W1P: clear the sticky fault valid bit
+  val IOMMU_TEST_RESULT = 0xd4    // RW firmware self-test bitmap (G4.5 test)
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -94,6 +114,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     val host = Flipped(new HostBus)
     /** Aperture into GPU/system memory, joined to the top-level arbiter. */
     val mem = new AuroraMemPort(c)
+    /** Device-IOMMU page walker (one extra top-level master). */
+    val iommuMem = new AuroraMemPort(c)
+    /** Device-IOMMU PASID-table loader (one extra top-level master). */
+    val iommuPtMem = new AuroraMemPort(c)
     /** CP configuration shadow (used when `cpOwner` is set). */
     val cp = Output(new McuCpCtrl(c))
     /** CP status observed by the firmware. */
@@ -132,6 +156,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val preemptAck = RegInit(false.B)
   val contextId = RegInit(0.U(16.W))
   val contextSwitches = RegInit(0.U(16.W))
+
+  // G4.5 device IOMMU programming. The table base is a physical address; the
+  // IOMMU loader reads the 64-byte line and caches the eight entries.
+  val iommuEnable = RegInit(false.B)
+  val iommuPasid = RegInit(0.U(DeviceIommu.PASID_BITS.W))
+  val iommuTableBase = RegInit(0.U(c.addrBits.W))
+  val iommuTableSize = RegInit(0.U(4.W))
+  val iommuTestResult = RegInit(0.U(32.W))
+  val iommuLoadPulse = RegInit(false.B)
+  val iommuFlushPulse = RegInit(false.B)
+  val iommuFlushPasidPulse = RegInit(false.B)
+  val iommuFaultClearPulse = RegInit(false.B)
 
   // CP shadow registers. They mirror the host CP CSR window per hardware
   // context; the firmware selects a context with `CP_CTX_SEL` and programs
@@ -173,6 +209,40 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     cpResetPulse(i) := false.B
   }
   gpuLaunchPulse := false.B
+  iommuLoadPulse := false.B
+  iommuFlushPulse := false.B
+  iommuFlushPasidPulse := false.B
+  iommuFaultClearPulse := false.B
+
+  // ------------------------------------------------------------ device IOMMU
+  // The aperture data path goes through this block (G4.5 first increment). The
+  // two extra masters below are the walker and PASID-table loader; the top
+  // level joins them into the existing arbiter, so no MCU-visible memory port
+  // changes shape and the SoC path still uses `io.mem`.
+  val iommu = Module(new DeviceIommu(c))
+  iommu.io.enable := iommuEnable
+  iommu.io.flush := iommuFlushPulse
+  iommu.io.flushPasid := iommuFlushPasidPulse
+  iommu.io.flushPasidVal := iommuPasid
+  iommu.io.tableBase := iommuTableBase
+  iommu.io.tableSize := iommuTableSize
+  iommu.io.tableLoad := iommuLoadPulse
+  iommu.io.faultClear := iommuFaultClearPulse
+
+  // Both sides are masters, so connect field by field.
+  io.iommuMem.req.valid := iommu.io.mem.req.valid
+  io.iommuMem.req.bits := iommu.io.mem.req.bits
+  iommu.io.mem.req.ready := io.iommuMem.req.ready
+  iommu.io.mem.resp.valid := io.iommuMem.resp.valid
+  iommu.io.mem.resp.bits := io.iommuMem.resp.bits
+  io.iommuMem.resp.ready := iommu.io.mem.resp.ready
+
+  io.iommuPtMem.req.valid := iommu.io.ptMem.req.valid
+  io.iommuPtMem.req.bits := iommu.io.ptMem.req.bits
+  iommu.io.ptMem.req.ready := io.iommuPtMem.req.ready
+  iommu.io.ptMem.resp.valid := io.iommuPtMem.resp.valid
+  iommu.io.ptMem.resp.bits := io.iommuPtMem.resp.bits
+  io.iommuPtMem.resp.ready := iommu.io.ptMem.resp.ready
 
   // ------------------------------------------------------------- host decode
   val hostSel = io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
@@ -293,6 +363,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val mmioOff = memAddr(7, 0)
   val cpSelStatus = io.cpStatus.rings(cpCtxSel)
   val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
+  val iommuStatus = Cat(0.U(13.W), iommu.io.fault.pasid, iommu.io.fault.code,
+    iommuTableSize, iommu.io.fault.write, iommu.io.fault.valid,
+    iommu.io.tableLoaded, iommuEnable)
   val mmioRdata = MuxLookup(mmioOff, 0.U(32.W))(Seq(
     McuMmio.STATUS.U(8.W) ->
       Cat(0.U(26.W), cpOwner, preemptReq, trapSeen, mboxOutValid,
@@ -336,7 +409,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     McuMmio.CP_CTX_PREEMPT.U(8.W) ->
       Cat(0.U(31.W), cpPreempt(cpCtxSel)),
     McuMmio.CP_CTX_RESET.U(8.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_COUNT.U(8.W) -> nCpCtx.U(32.W)
+    McuMmio.CP_CTX_COUNT.U(8.W) -> nCpCtx.U(32.W),
+    McuMmio.IOMMU_CTL.U(8.W) -> Cat(0.U(31.W), iommuEnable),
+    McuMmio.IOMMU_PASID.U(8.W) -> Cat(0.U(29.W), iommuPasid),
+    McuMmio.IOMMU_TABLE_BASE_LO.U(8.W) -> iommuTableBase(31, 0),
+    McuMmio.IOMMU_TABLE_BASE_HI.U(8.W) ->
+      Cat(0.U((32 - hiBaseBits).W), iommuTableBase(c.addrBits - 1, 32)),
+    McuMmio.IOMMU_TABLE_SIZE.U(8.W) -> Cat(0.U(28.W), iommuTableSize),
+    McuMmio.IOMMU_TABLE_LOAD.U(8.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH.U(8.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH_PASID.U(8.W) -> 0.U(32.W),
+    McuMmio.IOMMU_STATUS.U(8.W) -> iommuStatus,
+    McuMmio.IOMMU_FAULT_ADDR_LO.U(8.W) -> iommu.io.fault.addr(31, 0),
+    McuMmio.IOMMU_FAULT_ADDR_HI.U(8.W) ->
+      Cat(0.U((32 - hiBaseBits).W), iommu.io.fault.addr(c.addrBits - 1, 32)),
+    McuMmio.IOMMU_FAULT_CLEAR.U(8.W) -> 0.U(32.W),
+    McuMmio.IOMMU_TEST_RESULT.U(8.W) -> iommuTestResult
   ))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
@@ -421,6 +509,34 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
       is(McuMmio.CP_CTX_RESET.U(8.W)) {
         when(core.io.mem_wdata(0)) { cpResetPulse(cpCtxSel) := true.B }
       }
+      is(McuMmio.IOMMU_CTL.U(8.W)) { iommuEnable := core.io.mem_wdata(0) }
+      is(McuMmio.IOMMU_PASID.U(8.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
+      is(McuMmio.IOMMU_TABLE_BASE_LO.U(8.W)) {
+        iommuTableBase :=
+          Cat(iommuTableBase(c.addrBits - 1, 32), core.io.mem_wdata)
+      }
+      is(McuMmio.IOMMU_TABLE_BASE_HI.U(8.W)) {
+        iommuTableBase :=
+          Cat(core.io.mem_wdata(hiBaseBits - 1, 0), iommuTableBase(31, 0))
+      }
+      is(McuMmio.IOMMU_TABLE_SIZE.U(8.W)) {
+        iommuTableSize := core.io.mem_wdata(3, 0)
+      }
+      is(McuMmio.IOMMU_TABLE_LOAD.U(8.W)) {
+        when(core.io.mem_wdata(0)) { iommuLoadPulse := true.B }
+      }
+      is(McuMmio.IOMMU_FLUSH.U(8.W)) {
+        when(core.io.mem_wdata(0)) { iommuFlushPulse := true.B }
+      }
+      is(McuMmio.IOMMU_FLUSH_PASID.U(8.W)) {
+        when(core.io.mem_wdata(0)) { iommuFlushPasidPulse := true.B }
+      }
+      is(McuMmio.IOMMU_FAULT_CLEAR.U(8.W)) {
+        when(core.io.mem_wdata(0)) { iommuFaultClearPulse := true.B }
+      }
+      is(McuMmio.IOMMU_TEST_RESULT.U(8.W)) {
+        iommuTestResult := core.io.mem_wdata
+      }
     }
   }
 
@@ -442,8 +558,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   // One outstanding line request.  Reads fetch a 64-byte line and return the
   // selected 32-bit word; writes emit a strobed 64-byte beat with only the
   // target word's bytes enabled.  The aperture offset is 28 bits (256 MiB)
-  // added to MCU_MEM_BASE.
-  val eIdle :: eReq :: eWait :: Nil = Enum(3)
+  // added to MCU_MEM_BASE, which forms the IOVA that the G4.5 device IOMMU
+  // translates (the low word bits are preserved so the fault address is the
+  // exact IOVA, not the line base).
+  val eIdle :: eTReq :: eTWait :: eMemReq :: eMemWait :: Nil = Enum(5)
   val extState = RegInit(eIdle)
   val extAddr = Reg(UInt(32.W))
   val extWord = Reg(UInt(4.W))
@@ -451,20 +569,25 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val extWstrb = Reg(UInt(4.W))
   val extWdata = Reg(UInt(32.W))
   val extRdata = Reg(UInt(32.W))
+  val extPaddr = Reg(UInt(c.addrBits.W))
 
-  // Requests on the Aurora memory port are 64-byte lines: align the line
-  // address down and use `extWord` to select the requested word out of the
-  // response.  (Passing the unaligned word address made every access whose
-  // offset in the line was non-zero return a different word, e.g. a descriptor
-  // read at +4 returned the word at +8.)
-  val extLineOff = Cat(extAddr(27, 6), 0.U(6.W))
-  val extAddr40 = (memBase + Cat(0.U(12.W), extLineOff))(c.addrBits - 1, 0)
+  // Exact IOVA handed to the IOMMU. `extWord` selects the word from the
+  // returned 64-byte line; the physical line sent to the arbiter is aligned
+  // down in `extPaddrLine`.
+  val extIova = (memBase + Cat(0.U(4.W), extAddr(27, 0)))(c.addrBits - 1, 0)
+  val extPaddrLine = Cat(extPaddr(c.addrBits - 1, 6), 0.U(6.W))
   val extWdata512 = VecInit((0 until 16).map(i =>
     Mux(extWord === i.U, extWdata, 0.U(32.W)))).asUInt
   val extStrb64 = VecInit((0 until 16).map(i =>
     Mux(extWord === i.U, extWstrb, 0.U(4.W)))).asUInt
   val extRespWord = VecInit((0 until 16).map(i =>
     io.mem.resp.bits.data(32 * i + 31, 32 * i)))(extWord)
+
+  iommu.io.req.valid := extState === eTReq
+  iommu.io.req.bits.addr := extIova
+  iommu.io.req.bits.write := extWrite
+  iommu.io.req.bits.pasid := iommuPasid
+  iommu.io.resp.ready := extState === eTWait
 
   switch(extState) {
     is(eIdle) {
@@ -474,13 +597,29 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
         extWrite := core.io.mem_wstrb =/= 0.U
         extWstrb := core.io.mem_wstrb
         extWdata := core.io.mem_wdata
-        extState := eReq
+        extState := eTReq
       }
     }
-    is(eReq) {
-      when(io.mem.req.ready) { extState := eWait }
+    is(eTReq) {
+      when(iommu.io.req.ready) { extState := eTWait }
     }
-    is(eWait) {
+    is(eTWait) {
+      when(iommu.io.resp.valid) {
+        when(iommu.io.resp.bits.fault) {
+          // Contained fault: the core sees an all-ones read / a dropped write
+          // and the sticky IOMMU fault record keeps the code/address/PASID.
+          extRdata := "hffffffff".U
+          extState := eIdle
+        }.otherwise {
+          extPaddr := iommu.io.resp.bits.paddr
+          extState := eMemReq
+        }
+      }
+    }
+    is(eMemReq) {
+      when(io.mem.req.ready) { extState := eMemWait }
+    }
+    is(eMemWait) {
       when(io.mem.resp.valid) {
         extRdata := extRespWord
         extState := eIdle
@@ -488,9 +627,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
     }
   }
 
-  io.mem.req.valid := extState === eReq
+  io.mem.req.valid := extState === eMemReq
   io.mem.req.bits.write := extWrite
-  io.mem.req.bits.addr := extAddr40
+  io.mem.req.bits.addr := extPaddrLine
   io.mem.req.bits.data := extWdata512
   io.mem.req.bits.strb := extStrb64
   io.mem.req.bits.id := 0.U
@@ -500,13 +639,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   io.mem.req.bits.atomicData := 0.U
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
-  io.mem.resp.ready := extState === eWait
+  io.mem.resp.ready := extState === eMemWait
 
-  val extRespNow = (extState === eWait) && io.mem.resp.valid
+  val extRespNow = (extState === eMemWait) && io.mem.resp.valid
+  val extFaultNow = (extState === eTWait) && iommu.io.resp.valid &&
+    iommu.io.resp.bits.fault
   core.io.mem_rdata := Mux(isLocal, ramRdata,
     Mux(isMmio, mmioRdata,
-      Mux(extRespNow, extRespWord, Mux(isUnknown, 0.U(32.W), extRdata))))
-  core.io.mem_ready := (memValid && (isLocal || isMmio || isUnknown)) || extRespNow
+      Mux(extRespNow, extRespWord,
+        Mux(extFaultNow, "hffffffff".U,
+          Mux(isUnknown, 0.U(32.W), extRdata)))))
+  core.io.mem_ready := (memValid && (isLocal || isMmio || isUnknown)) ||
+    extRespNow || extFaultNow
 
   // ---------------------------------------------------------- status / CP wiring
   for (i <- 0 until nCpCtx) {

@@ -151,23 +151,62 @@ class TestFirmwareSources(unittest.TestCase):
         self.assertLess(ack, handle, "firmware must ack the command before handling it")
 
     def test_aperture_requests_are_line_aligned(self):
-        """The MCU aperture must issue 64-byte line addresses, not word addrs."""
+        """The aperture must translate the exact IOVA but issue a line address.
+
+        The IOMMU fault address is the word IOVA, so the request handed to the
+        IOMMU must keep the low offset bits; the physical request that reaches
+        the arbiter must be aligned down to the 64-byte line.
+        """
         text = read(GPU_MCU)
-        self.assertIn("extAddr(27, 6)", text)
-        self.assertIn("extLineOff", text)
+        self.assertIn("extAddr(27, 0)", text)
+        self.assertIn("extPaddr(c.addrBits - 1, 6)", text)
+        self.assertIn("extPaddrLine", text)
 
     def test_mcu_test_is_complete(self):
         sim = read(SIM)
         self.assertNotIn("CP/context stages WIP", sim)
         for stage in (
             "mcu-mailbox-echo", "mcu-mailbox-heartbeat",
-            "mcu-mem-aperture", "mcu-ctx-config", "mcu-cp-doorbell",
+            "mcu-mem-aperture", "mcu-iommu-selftest", "mcu-iommu-status",
+            "mcu-iommu-remap", "mcu-iommu-remap-ro",
+            "mcu-iommu-fault-read", "mcu-iommu-fault-status",
+            "mcu-iommu-fault-addr", "mcu-iommu-clear", "mcu-iommu-cleared",
+            "mcu-ctx-config", "mcu-cp-doorbell",
             "mcu-cp-fence", "mcu-cp-head", "mcu-cp-timestamp",
             "mcu-preempt", "mcu-preempt-hook", "mcu-context-restore",
             "mcu-ring2-fence", "mcu-dispatch-launch", "mcu-dispatch-output",
             "mcu-irq-armed", "mcu-irq-ping", "mcu-irq-count",
         ):
             self.assertIn(f'"{stage}"', sim)
+
+    def test_iommu_offsets(self):
+        """The MCU IOMMU MMIO map agrees between RTL and firmware ABI."""
+        rtl = read(GPU_MCU)
+        rtl_values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (IOMMU_\w+) = (0x[0-9a-fA-F]+)", rtl
+            )
+        }
+        hdr = read(FW_HEADER)
+        hdr_values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"#define\s+(MCU_REG_IOMMU_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        self.assertTrue(rtl_values, "GpuMcu has no IOMMU MMIO registers")
+        for name, value in rtl_values.items():
+            key = "MCU_REG_" + name
+            self.assertIn(key, hdr_values, f"{key} missing from gpu_mcu.h")
+            self.assertEqual(hdr_values[key], value, f"{key} offset mismatch")
+        # The block is contiguous, 4 bytes per register.
+        offsets = sorted(rtl_values.values())
+        self.assertEqual(offsets[0], 0xA4)
+        self.assertEqual(offsets, [0xA4 + 4 * i for i in range(len(offsets))])
+        # The two firmware commands are part of the same ABI.
+        for op in ("MCU_CMD_IOMMU_REG", "MCU_CMD_IOMMU_CLEAR"):
+            self.assertIn("#define " + op, hdr)
 
     def test_doc_present(self):
         self.assertTrue(os.path.isfile(DOC))
