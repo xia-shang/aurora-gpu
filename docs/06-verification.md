@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (348 tests, 5 skipped); the Verilator harness runs
+green (381 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 22 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
@@ -19,10 +19,13 @@ subset) in [`14-verification-plan.md`](14-verification-plan.md); the technique
 decision is [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) §3 D13 and the
 phase gates are §4. **No layer beyond the table in §9 is claimed.**
 
+The runnable non-LLM/non-MMA simulator regression (tiers, feature matrix and
+known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
+
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 348, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 381, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard and shared-bank kernels (`tests/run_g3_sim.py`) | Wider ISA differential |
