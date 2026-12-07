@@ -16,11 +16,12 @@ Checks:
    port connections are exactly the block module's port set;
 3. when `--monolithic TOP` is given, every port the monolithic top's `L2`/
    `GpuMcu` module has is present in the block module with the same direction
-   and width. The block module may have *extra* ports: firtool drops unused
-   ports from the internal monolithic instance, while a standalone block is a
-   public top whose full port list is kept (the top connects all of them; the
-   unused outputs are left open). Extra ports with a different shape are
-   reported, missing/changed ones fail.
+   and width. The block module may have *extra* ports: firtool drops ports
+   from the internal monolithic instance when they are unused or optimised
+   away in context, while a standalone block is a public top whose full port
+   list is kept (the top connects all of them; outputs the top does not
+   consume are left open). Extra ports with a different shape are reported,
+   missing/changed ones fail.
 
 Usage::
 
@@ -173,9 +174,9 @@ def check(top_path: str, block_paths: list[str], mono_path: str | None) -> int:
                     f"only-monolithic={only_mono[:6]} "
                     f"changed={changed[:6]}")
             if only_block:
-                print(f"[abi] {block_name}: {len(only_block)} unused port(s) "
+                print(f"[abi] {block_name}: {len(only_block)} extra port(s) "
                       f"retained by the standalone block but dropped from the "
-                      f"monolithic instance "
+                      f"monolithic instance (unused/optimised in context) "
                       f"(e.g. {only_block[:4]})")
         mono_ok = (block_name in mono_modules and not only_mono and not changed)
         print(f"[abi] {block_name}: {len(ports)} ports, "

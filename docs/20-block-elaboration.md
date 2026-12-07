@@ -138,12 +138,12 @@ python3 scripts/check_block_abi.py \
 
 Result on the measured revision: `L2: 76 ports, GpuMcu: 147 ports`, both
 instances complete, monolithic tables match, no duplicate module definitions.
-The standalone blocks keep 9 (L2) and 38 (GpuMcu) **output** ports that firtool
-drops from the monolithic instance as unused; the top leaves those blackbox
-outputs open (`/* unused */`). That is the expected consequence of a block
-being a public top module rather than an internal instance, and it is the only
-documented ABI difference from the monolithic build. Inputs/widths never
-differ.
+The standalone blocks keep 9 (L2) and 38 (GpuMcu) ports that firtool drops
+from the monolithic instance (unused or optimised away in context); the top
+connects all of them, leaving open the outputs it does not consume
+(`/* unused */`). That is the expected consequence of a block being a public
+top module rather than an internal instance, and it is the only documented ABI
+difference from the monolithic build. Inputs/widths never differ.
 
 ## 3. Commands
 
@@ -264,7 +264,7 @@ passed with the `L2`/`GpuMcu` modules coming from the block files
 (`L2.sv`, `GpuMcu.sv`) and `picorv32.v` for the MCU's firmware core.
 
 The monolithic Verilator build was not re-run: the block file list is 7.7 MB
-*larger* than the monolithic one (standalone blocks keep unused ports), so no
+*larger* than the monolithic one (standalone blocks keep extra ports), so no
 Verilator wall-time improvement is claimed. The win is in elaboration and in
 skipping block regeneration, not in Verilator.
 
