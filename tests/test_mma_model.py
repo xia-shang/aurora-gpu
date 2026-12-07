@@ -77,6 +77,10 @@ def _mat_f16_bits(memory: bytearray, addr: int, rows: int, cols: int):
              for c in range(cols)] for r in range(rows)]
 
 
+#: BF16 elements are the same 16-bit little-endian stream as FP16 elements.
+_mat_bf16_bits = _mat_f16_bits
+
+
 def _patch_i8(memory: bytearray, addr: int, matrix) -> None:
     flat = [int(v) for row in matrix for v in row]
     for i, value in enumerate(flat):
@@ -96,6 +100,11 @@ def _f16_bits(value: float) -> int:
     return struct.unpack("<H", struct.pack("<e", value))[0]
 
 
+def _bf16_bits(value: float) -> int:
+    """Truncate a binary32 value to its bfloat16 high half (a valid pattern)."""
+    return struct.unpack("<I", struct.pack("<f", value))[0] >> 16
+
+
 def _random_i8_matrix(rng: random.Random, rows: int, cols: int,
                       low: int = -128, high: int = 128):
     return [[rng.randrange(low, high) for _ in range(cols)] for _ in range(rows)]
@@ -103,6 +112,11 @@ def _random_i8_matrix(rng: random.Random, rows: int, cols: int,
 
 def _random_f16_matrix(rng: random.Random, rows: int, cols: int):
     return [[_f16_bits(rng.uniform(-8.0, 8.0)) for _ in range(cols)]
+            for _ in range(rows)]
+
+
+def _random_bf16_matrix(rng: random.Random, rows: int, cols: int):
+    return [[_bf16_bits(rng.uniform(-8.0, 8.0)) for _ in range(cols)]
             for _ in range(rows)]
 
 
@@ -258,6 +272,26 @@ def _run_single_f16(a_matrix, b_matrix, c_bits):
     return result, program, memory
 
 
+_BF16_SOURCE = _F16_SOURCE.replace(
+    "MMA.M16N8K16.F16 R20, R4, R12, R20",
+    "MMA.M16N8K16.BF16 R20, R4, R12, R20").replace(
+    ".kernel mma_one_f16", ".kernel mma_one_bf16")
+
+
+def _run_single_bf16(a_matrix, b_matrix, c_bits):
+    program = assembler.assemble(_BF16_SOURCE)
+    memory = bytearray(MEM_SIZE)
+    program.write_image(memory)
+    _patch_words(memory, program.labels["A"],
+                 _frag_words(mma.pack_bf16_a(a_matrix)))
+    _patch_words(memory, program.labels["B"],
+                 _frag_words(mma.pack_bf16_b(b_matrix)))
+    _patch_words(memory, program.labels["C"],
+                 _frag_words(mma.pack_int32_d(c_bits)))
+    result = _run(program, memory=memory, load_image=False)
+    return result, program, memory
+
+
 # ---------------------------------------------------------------------------
 # Fragment layout
 # ---------------------------------------------------------------------------
@@ -274,6 +308,10 @@ class TestFragmentLayout(unittest.TestCase):
                          (isa.MMA_INT8_A_REGS, isa.MMA_INT8_B_REGS))
         self.assertEqual((mma.F16_A_REGS, mma.F16_B_REGS),
                          (isa.MMA_F16_A_REGS, isa.MMA_F16_B_REGS))
+        self.assertEqual((mma.BF16_A_REGS, mma.BF16_B_REGS),
+                         (isa.MMA_BF16_A_REGS, isa.MMA_BF16_B_REGS))
+        self.assertEqual(mma.BF16_A_REGS, mma.F16_A_REGS)
+        self.assertEqual(mma.BF16_B_REGS, mma.F16_B_REGS)
 
     def test_int8_roundtrip(self) -> None:
         rng = random.Random(7)
@@ -290,6 +328,24 @@ class TestFragmentLayout(unittest.TestCase):
         B = _random_f16_matrix(rng, 16, 8)
         self.assertEqual(mma.unpack_f16_a(mma.pack_f16_a(A)), A)
         self.assertEqual(mma.unpack_f16_b(mma.pack_f16_b(B)), B)
+
+    def test_bf16_roundtrip(self) -> None:
+        rng = random.Random(9)
+        A = _random_bf16_matrix(rng, 16, 16)
+        B = _random_bf16_matrix(rng, 16, 8)
+        self.assertEqual(mma.unpack_bf16_a(mma.pack_bf16_a(A)), A)
+        self.assertEqual(mma.unpack_bf16_b(mma.pack_bf16_b(B)), B)
+
+    def test_bf16_shares_the_f16_lane_abi(self) -> None:
+        # BF16 and FP16 pack the same 16-bit lane stream; only the numeric
+        # interpretation of the patterns differs (docs/mma.md section 6).
+        rng = random.Random(10)
+        A = _random_bf16_matrix(rng, 16, 16)
+        B = _random_bf16_matrix(rng, 16, 8)
+        self.assertEqual(mma.pack_bf16_a(A), mma.pack_f16_a(A))
+        self.assertEqual(mma.pack_bf16_b(B), mma.pack_f16_b(B))
+        self.assertEqual(mma.unpack_bf16_a(mma.pack_bf16_a(A)),
+                         mma.unpack_f16_a(mma.pack_f16_a(A)))
 
     def test_int8_directed_words(self) -> None:
         """Lock the ABI with a hand-checkable 0..255 byte stream."""
@@ -376,6 +432,41 @@ class TestArithmeticModel(unittest.TestCase):
                              [list(map(lambda v: _s32(v), row))
                               for row in mma.reference_f16(A, B, C)])
 
+    def test_random_bf16(self) -> None:
+        rng = random.Random(100)
+        for _ in range(25):
+            A = _random_bf16_matrix(rng, 16, 16)
+            B = _random_bf16_matrix(rng, 16, 8)
+            C = _random_f32_matrix(rng, 16, 8)
+            got = mma.bf16_mma(mma.pack_bf16_a(A), mma.pack_bf16_b(B),
+                               mma.pack_int32_d(C))
+            self.assertEqual(mma.unpack_int32_d(got),
+                             [list(map(lambda v: _s32(v), row))
+                              for row in mma.reference_bf16(A, B, C)])
+
+    def test_directed_bf16(self) -> None:
+        # Identity A selects B; bf16 values widen exactly, so D = B.
+        identity = [[_bf16_bits(1.0 if i == j else 0.0) for j in range(16)]
+                    for i in range(16)]
+        B = [[_bf16_bits((k - 8) * 0.5) for _ in range(8)] for k in range(16)]
+        zeros = [[0] * 8 for _ in range(16)]
+        got = mma.unpack_int32_d(
+            mma.bf16_mma(mma.pack_bf16_a(identity), mma.pack_bf16_b(B),
+                         mma.pack_int32_d(zeros)))
+        for r in range(16):
+            for j in range(8):
+                expect = struct.unpack("<I", struct.pack("<f",
+                                          (r - 8) * 0.5))[0]
+                self.assertEqual(got[r][j], _s32(expect))
+        # 16 products of 1.0 * 0.25 accumulate to exactly 4.0.
+        ones = [[_bf16_bits(1.0)] * 16 for _ in range(16)]
+        quarters = [[_bf16_bits(0.25)] * 8 for _ in range(16)]
+        got = mma.unpack_int32_d(
+            mma.bf16_mma(mma.pack_bf16_a(ones), mma.pack_bf16_b(quarters),
+                         mma.pack_int32_d(zeros)))
+        expected = struct.unpack("<I", struct.pack("<f", 4.0))[0]
+        self.assertEqual(got, [[_s32(expected)] * 8 for _ in range(16)])
+
     def test_directed_f16(self) -> None:
         # Identity A selects B; the stored result is exactly B.
         identity = [[_f16_bits(1.0 if i == j else 0.0) for j in range(16)]
@@ -408,7 +499,8 @@ class TestArithmeticModel(unittest.TestCase):
 class TestMmaEncoding(unittest.TestCase):
     def test_encode_decode_disasm(self) -> None:
         for text in ("MMA.M16N8K16 R20, R4, R12, R20",
-                     "MMA.M16N8K16.F16 R24, R4, R12, R24"):
+                     "MMA.M16N8K16.F16 R24, R4, R12, R24",
+                     "MMA.M16N8K16.BF16 R24, R4, R12, R24"):
             with self.subTest(text=text):
                 word = assembler.assemble(text).text_words[0]
                 inst = isa.decode(word)
@@ -422,9 +514,13 @@ class TestMmaEncoding(unittest.TestCase):
             "MMA.M16N8K16 R20, R4, R12, R20").text_words[0])
         f16 = isa.decode(assembler.assemble(
             "MMA.M16N8K16.F16 R20, R4, R12, R20").text_words[0])
+        bf16 = isa.decode(assembler.assemble(
+            "MMA.M16N8K16.BF16 R20, R4, R12, R20").text_words[0])
         self.assertEqual(int8.op_base, isa.MMA_OPS_INT8)
         self.assertEqual(f16.op_base, isa.MMA_OPS_F16)
+        self.assertEqual(bf16.op_base, isa.MMA_OPS_BF16)
         self.assertEqual(f16.typ, isa.TYP_F16)
+        self.assertEqual(bf16.typ, isa.TYP_BF16)
         self.assertEqual((int8.ra, int8.rb, int8.rc, int8.rd), (4, 12, 20, 20))
 
     def test_opinfo_metadata(self) -> None:
@@ -434,6 +530,10 @@ class TestMmaEncoding(unittest.TestCase):
         self.assertEqual([o.role for o in info.operands],
                          ["rd", "ra", "rb", "rc"])
         self.assertIsNotNone(isa.lookup_mnemonic("mma.m16n8k16.f16"))
+        bf16 = isa.lookup_mnemonic("mma.m16n8k16.bf16")
+        self.assertIsNotNone(bf16)
+        self.assertEqual((bf16.cls, bf16.op), (isa.CLS_MMA, 2))
+        self.assertEqual(bf16.default_typ, isa.TYP_BF16)
 
     def test_opinfo_for_decoded_word(self) -> None:
         word = assembler.assemble(
@@ -488,6 +588,26 @@ class TestEmulatorSingleMma(unittest.TestCase):
                    for i in range(128)]
             self.assertEqual(got, _frag_words(expected))
 
+    def test_bf16_directed_and_random(self) -> None:
+        rng = random.Random(556)
+        identity = [[_bf16_bits(1.0 if i == j else 0.0) for j in range(16)]
+                    for i in range(16)]
+        zeros_b = [[0] * 8 for _ in range(16)]
+        zeros_c = [[0] * 8 for _ in range(16)]
+        B = [[_bf16_bits((k - 8) * 0.5) for _ in range(8)] for k in range(16)]
+        cases = [(identity, B, zeros_c)]
+        for _ in range(4):
+            cases.append((_random_bf16_matrix(rng, 16, 16),
+                          _random_bf16_matrix(rng, 16, 8),
+                          _random_f32_matrix(rng, 16, 8)))
+        for A, B, C in cases:
+            result, program, memory = _run_single_bf16(A, B, C)
+            self.assertTrue(result.ok, result.fault)
+            expected = mma.pack_int32_d(mma.reference_bf16(A, B, C))
+            got = [_u32(memory, program.labels["D"] + 4 * i)
+                   for i in range(128)]
+            self.assertEqual(got, _frag_words(expected))
+
     def test_predicated_mma_writes_only_active_lanes(self) -> None:
         # R0 is the hardwired zero register, so SETP.NE P0, R0, R0 is false
         # for every lane: a predicated MMA must leave all D words untouched.
@@ -506,7 +626,8 @@ class TestEmulatorSingleMma(unittest.TestCase):
                           for i in range(128)], [0] * 128)
 
     def test_unsupported_mma_op_faults(self) -> None:
-        raw = isa.encode(isa.Instruction(cls=isa.CLS_MMA, op=2,
+        # Op 3 is MMA.SYNC: decoded by the class-6 table, not implemented.
+        raw = isa.encode(isa.Instruction(cls=isa.CLS_MMA, op=3,
                                          rd=20, ra=4, rb=12, rc=20))
         source = f"""
             .text
@@ -610,6 +731,46 @@ class TestGemmMmaKernel(unittest.TestCase):
                       load_image=False)
         self.assertTrue(result.ok, result.fault)
         self._check(memory, program, A, B)
+
+
+# ---------------------------------------------------------------------------
+# Emulator: the BF16 gem5-gate kernel (shared with the RTL system run)
+# ---------------------------------------------------------------------------
+
+
+class TestGemmMmaBf16Kernel(unittest.TestCase):
+    """``thirdparty/aurora-gem5/tests/programs/gemm_mma_bf16.s``."""
+
+    BLOCK = (32, 1, 1)
+    PROGRAM = ROOT / "thirdparty/aurora-gem5/tests/programs/gemm_mma_bf16.s"
+
+    def test_default_image(self) -> None:
+        program = assembler.assemble_file(self.PROGRAM)
+        self.assertEqual(program.labels["A"], 0x1000)
+        self.assertEqual(program.labels["B"], 0x1200)
+        self.assertEqual(program.labels["C"], 0x2000)
+        self.assertEqual(program.labels["GUARD0"], 0x1400)
+        memory = bytearray(MEM_SIZE)
+        result = _run(program, block=self.BLOCK, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        A = _mat_bf16_bits(memory, program.labels["A"], 16, 16)
+        B = _mat_bf16_bits(memory, program.labels["B"], 16, 16)
+        zero = [[0] * 8 for _ in range(16)]
+        lo = mma.reference_bf16(A, [row[:8] for row in B], zero)
+        hi = mma.reference_bf16(A, [row[8:] for row in B], zero)
+        expected = [[lo[r][j] if j < 8 else hi[r][j - 8]
+                     for j in range(16)] for r in range(16)]
+        got = [[_u32(memory, program.labels["C"] + 4 * (16 * r + j))
+                for j in range(16)] for r in range(16)]
+        self.assertEqual(got, expected)
+        # Same rational grid as gemm_mma_f16.s: identical documented values.
+        f = lambda bits: struct.unpack("<f", struct.pack("<I", bits))[0]
+        self.assertEqual(f(got[0][0]), -0.75)
+        self.assertEqual(f(got[0][1]), -0.375)
+        self.assertEqual(f(got[15][15]), -3.5)
+        self.assertEqual(sum(f(v) for row in got for v in row), 5.125)
+        _assert_guards(self, memory, program)
+        self.assertLess(result.instructions, 100)
 
 
 # ---------------------------------------------------------------------------
@@ -803,6 +964,125 @@ class TestRtlStandalone(unittest.TestCase):
         self.assertEqual(result[0][:2], (1, 1))
         self.assertEqual(result[0][2], _frag_words(mma.pack_int32_d(
             mma.reference_f16(A, B, C))))
+
+    def test_bf16_directed(self) -> None:
+        # A = I makes D = B exactly; every value is a bf16 so the binary32
+        # result is exact.
+        identity = [[_bf16_bits(1.0) if i == j else 0 for j in range(16)]
+                    for i in range(16)]
+        B = [[_bf16_bits(((k * 8 + j) % 13 - 6) * 0.5) for j in range(8)]
+             for k in range(16)]
+        C = [[0] * 8 for _ in range(16)]
+        vectors = [(2,
+                    self._pads(mma.pack_bf16_a(identity), mma.A_BLOCK),
+                    self._pads(mma.pack_bf16_b(B), mma.B_BLOCK),
+                    self._pads(mma.pack_int32_d(C), mma.D_BLOCK))]
+        result = _rtl_run(vectors)
+        self.assertEqual(result[0][:2], (1, 1))
+        self.assertEqual(result[0][2], _frag_words(mma.pack_int32_d(
+            mma.reference_bf16(identity, B, C))))
+
+    def test_bf16_random(self) -> None:
+        # BF16 inputs, binary32 accumulator with a non-zero C block.  The
+        # reference rounds every k-step add to binary32 (docs/mma.md §6).
+        rng = random.Random(4243)
+        vectors = []
+        expected = []
+        for _ in range(12):
+            A = _random_bf16_matrix(rng, 16, 16)
+            B = _random_bf16_matrix(rng, 16, 8)
+            C = _random_f32_matrix(rng, 16, 8)
+            vectors.append((2,
+                            self._pads(mma.pack_bf16_a(A), mma.A_BLOCK),
+                            self._pads(mma.pack_bf16_b(B), mma.B_BLOCK),
+                            self._pads(mma.pack_int32_d(C), mma.D_BLOCK)))
+            expected.append(_frag_words(mma.pack_int32_d(
+                mma.reference_bf16(A, B, C))))
+        result = _rtl_run(vectors)
+        for i, (supported, done, d) in enumerate(result):
+            self.assertEqual((supported, done), (1, 1), f"vector {i}")
+            self.assertEqual(d, expected[i], f"vector {i}")
+
+    def test_bf16_subnormal_inf_nan_inputs(self) -> None:
+        # The bf16 -> binary32 widening is exact for subnormals (0x0001..0x007f)
+        # and infinities; NaN results are canonicalised to 0x7fc00000 by the
+        # RTL, which is the documented contract (docs/mma.md section 6).
+        subn = [0x0001, 0x0002, 0x007F, 0x0040, 0x0003, 0x0020, 0x0004,
+                0x0005, 0x0006, 0x0007, 0x0008, 0x0009, 0x000A, 0x000B,
+                0x000C, 0x000D]
+        A = [[subn[(r * 16 + k) % 16] for k in range(16)] for r in range(16)]
+        A[0][0] = 0x7FC0        # qNaN
+        A[1][0] = 0xFFC0        # negative qNaN
+        A[2][0] = 0x7F80        # +Inf
+        A[3][0] = 0xFF80        # -Inf
+        B = [[_bf16_bits(0.5) for _ in range(8)] for _ in range(16)]
+        C = [[0] * 8 for _ in range(16)]
+        vectors = [(2,
+                    self._pads(mma.pack_bf16_a(A), mma.A_BLOCK),
+                    self._pads(mma.pack_bf16_b(B), mma.B_BLOCK),
+                    self._pads(mma.pack_int32_d(C), mma.D_BLOCK))]
+        # A second vector puts the specials in B: subnormal B products and an
+        # infinite column (A = 1.0 so no NaN can arise).
+        B2 = [[subn[(k * 8 + j) % 16] for j in range(8)] for k in range(16)]
+        B2[15][0] = 0x7F80
+        A2 = [[_bf16_bits(1.0) for _ in range(16)] for _ in range(16)]
+        vectors.append((2,
+                        self._pads(mma.pack_bf16_a(A2), mma.A_BLOCK),
+                        self._pads(mma.pack_bf16_b(B2), mma.B_BLOCK),
+                        self._pads(mma.pack_int32_d(C), mma.D_BLOCK)))
+        result = _rtl_run(vectors)
+        self.assertEqual(result[0][:2], (1, 1))
+        self.assertEqual(result[1][:2], (1, 1))
+
+        # Rows 0 and 1 contain a NaN product: canonical quiet NaN for every
+        # column, whatever the source NaN payload or sign was.
+        for row in (0, 1):
+            for j in range(8):
+                lane = 2 * row + j // 4
+                self.assertEqual(result[0][2][4 * lane + j % 4], 0x7FC00000,
+                                 f"NaN row {row} column {j}")
+        # Rows 2..15 are finite/Inf and must match the reference bit for bit.
+        full = result[0][2]
+        expected = _frag_words(mma.pack_int32_d(mma.reference_bf16(A, B, C)))
+        for r in range(2, 16):
+            for j in range(8):
+                lane = 2 * r + j // 4
+                idx = 4 * lane + j % 4
+                self.assertEqual(full[idx], expected[idx],
+                                 f"row {r} column {j}")
+        # The B-side vector (subnormals and +Inf) is fully bit-exact.
+        self.assertEqual(result[1][2],
+                         _frag_words(mma.pack_int32_d(
+                             mma.reference_bf16(A2, B2, C))))
+
+    def test_bf16_random_subnormal_operands_and_products(self) -> None:
+        # Tiny normal and subnormal bfloat16 operands: products and partial
+        # sums land in the binary32 subnormal range, exercising FP32Mul's
+        # normalization and FP32Add's subnormal path.
+        rng = random.Random(4244)
+
+        def small():
+            if rng.random() < 0.3:
+                return rng.randrange(0x0001, 0x0080)          # bf16 subnormal
+            sign = rng.randrange(0, 2) << 15
+            return sign | (rng.randrange(1, 13) << 7) | rng.randrange(0, 128)
+
+        vectors = []
+        expected = []
+        for _ in range(12):
+            A = [[small() for _ in range(16)] for _ in range(16)]
+            B = [[small() for _ in range(8)] for _ in range(16)]
+            C = [[0] * 8 for _ in range(16)]
+            vectors.append((2,
+                            self._pads(mma.pack_bf16_a(A), mma.A_BLOCK),
+                            self._pads(mma.pack_bf16_b(B), mma.B_BLOCK),
+                            self._pads(mma.pack_int32_d(C), mma.D_BLOCK)))
+            expected.append(_frag_words(mma.pack_int32_d(
+                mma.reference_bf16(A, B, C))))
+        result = _rtl_run(vectors)
+        for i, (supported, done, d) in enumerate(result):
+            self.assertEqual((supported, done), (1, 1), f"vector {i}")
+            self.assertEqual(d, expected[i], f"vector {i}")
 
 
 if __name__ == "__main__":  # pragma: no cover

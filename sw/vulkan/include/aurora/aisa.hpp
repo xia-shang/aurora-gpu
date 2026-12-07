@@ -196,6 +196,7 @@ namespace mma {
 enum : uint8_t {
     M16N8K16 = 0,      // INT8 A/B -> INT32 C/D
     M16N8K16_F16 = 1,  // FP16 A/B -> FP32 C/D
+    M16N8K16_BF16 = 2, // BF16 A/B -> FP32 C/D (RTL/emulator; not in Vulkan)
 };
 }  // namespace mma
 
