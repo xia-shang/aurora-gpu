@@ -370,7 +370,7 @@ PYTHONPATH=sw python3 -m aurora_asm.emu build/matmul_i8.bin \
 
 ---
 
-## 7. Mapping to the MMA unit (INT8 and FP16 implemented, 16×8×16)
+## 7. Mapping to the MMA unit (INT8, FP16 and BF16 implemented, 16×8×16)
 
 AISA v1 already reserves class 6:
 
@@ -378,14 +378,15 @@ AISA v1 already reserves class 6:
 |---|---|---|
 | 0 | `MMA.M16N8K16` | INT8 → INT32 |
 | 1 | `MMA.M16N8K16.F16` | FP16 → FP32 |
-| 2 | `MMA.M16N8K8.TF32` | TF32 → FP32 |
+| 2 | `MMA.M16N8K16.BF16` | BF16 → FP32 |
 | 3 | `MMA.SYNC` | warp-synchronous variant |
 | 4 | `WMMA.LOAD` | load matrix fragments from shared |
 | 5 | `WMMA.STORE` | store accumulator fragments |
 
 Fragment layout per lane: A = 8 regs, B = 4 regs, C/D = 4 regs (FP32) or 2
-(INT32 packed). The K=16 INT8 form and the FP16 form are implemented by the
-assembler and emulator; the RTL implements the INT8 form. The actual
+(INT32 packed). The K=16 INT8, FP16 and BF16 forms are implemented by the
+assembler, emulator, gem5 interpreter and RTL (BF16 shares the FP16 fragment
+geometry). The actual
 implemented ABI is **lane-linear**, not the row/col layout sketched here:
 `ra`/`rb` hold consecutive row-major words per lane and D is 4 × INT32 (no
 packed 2-register output). See [`docs/mma.md`](mma.md) §3 for the authoritative

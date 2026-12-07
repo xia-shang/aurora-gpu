@@ -62,8 +62,8 @@ names the shortcut, the production technique, and the tradeoff.
 | Execution model | One 32-lane warp per instruction, warp-uniform control flow only; `BRA.P` on divergence is a fault | Warp/SIMT execution with explicit divergence and reconvergence (`BSSY`/`BSYNC`/`PBREAK`, mask stack), plus subgroup/warp ops | Without divergence, any real shader with a data-dependent `if` or `while` is rejected. A mask stack is cheaper than per-thread PCs but constrains unstructured control flow |
 | Uniform datapath | 16 uniform registers, `*_uni` operand bit; mostly a scalar side-channel | Separate uniform/scalar datapath (AMD SALU, NVIDIA uniform registers) with its own issue and register file, so address/loop/descriptor arithmetic does not consume vector RF bandwidth | A uniform side-channel that shares vector issue slots gives back much of the benefit; a real scalar unit is extra area and another scheduler client |
 | Predication | 8 predicates/lane, per-instruction predicate enable/invert | Same idea, but with predicate definition/use tracking and predicate register allocation by the compiler | 8 predicates is adequate for shaders; the missing piece is compiler support and divergence correctness, not more predicate bits |
-| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 MMA now in RTL and gem5 (FP32 accumulate); BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
-| Integer/tensor | INT8 and FP16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16 is a 16-step binary32 chain) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
+| FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 and BF16 MMA now in RTL and gem5 (FP32 accumulate); FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
+| Integer/tensor | INT8, FP16 and BF16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16/BF16 are 16-step binary32 chains) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
 | Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only and no I-fetch translation blocks large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
 | Memory model | `MEMBAR` is a no-op; atomics 32-bit and best-effort across the SoC bridge; no acquire/release semantics | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A no-op fence is a correctness bug in any multi-warp program. A real model needs protocol support in L1/L2 and a litmus suite; it cannot be bolted on by the compiler alone |
 | ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for ELF/ABI, debug and tooling; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
@@ -964,18 +964,22 @@ L1s, write-back L1, lossy general compression.
 
 ### G5 — Compute/tensor and LLM
 
-**Status:** partial (foundation plus a verified 16×16×16 system path). INT8 and
-FP16 `MMA.M16N8K16` execute in the assembler, reference emulator, native gem5
-interpreter and an RTL `MMAUnit`; the FP16 RTL datapath is a 16-step binary32
-chain. The 64/128-bit shared-memory staging widths (`LDS.64`/`STS.64`,
-`typ=6/7`) are implemented as aligned 32-bit word transactions. The opt-in
-MMA-enabled Verilator system model (`AURORA_MMA_SIM=1`, 1 CU × 2 warps,
-`--output-split 2000`, one job, 28 GB cap) elaborates in 4.25 min and builds
-the Verilator model in 18 min at 9.6 GiB peak RSS, then runs the INT8/FP16
-GEMM kernels plus the Vulkan RefBackend
-cooperative-matrix staging shape word-exactly against the emulator
-(`tests/run_g5_mma_system.sh`; 3,064–7,160 RTL cycles, two MMA ops per GEMM).
-The default Verilator config stays MMA-free. Still open: FP8/BF16/TF32/INT4,
+**Status:** partial (foundation plus a verified 16×16×16 system path). INT8,
+FP16 and BF16 `MMA.M16N8K16` execute in the assembler, reference emulator and
+native gem5 interpreter, and all three run on the RTL `MMAUnit`; the FP16 and
+BF16 RTL datapaths are 16-step binary32 chains and BF16 widens to binary32 by
+bit placement (exact, rounding-free). The mandatory gem5-first gate covers
+INT8/FP16/BF16 with the `mma_f16` and `mma_bf16` golden vectors and passes
+(`GATE PASS all 0x21 vectors`, 33 vectors) before the RTL is accepted. The 64/128-bit
+shared-memory staging widths (`LDS.64`/`STS.64`, `typ=6/7`) are implemented as
+aligned 32-bit word transactions. The opt-in MMA-enabled Verilator system
+model (`AURORA_MMA_SIM=1`, 1 CU × 2 warps, `--output-split 2000`, one job,
+28 GB cap) elaborates and builds the Verilator model inside the cap, then runs
+the INT8/FP16/BF16 GEMM kernels plus the Vulkan RefBackend cooperative-matrix
+staging shape word-exactly against the emulator
+(`tests/run_g5_mma_system.sh`; 3,064–7,160 RTL cycles, two MMA ops per GEMM;
+the BF16 kernel takes the same 5,112 cycles as FP16).
+The default Verilator config stays MMA-free. Still open: FP8/TF32/INT4,
 `ldmatrix`/swizzle, async copies, multi-warp `MMA.SYNC`, and the full
 ICD/`SimBackend` cooperative-matrix launch path. **Verification:** V0/V1/V2 +
 V5. **Depends on:** G1–G4.
