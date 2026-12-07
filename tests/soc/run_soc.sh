@@ -11,7 +11,9 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
-"$ROOT/scripts/build_soc.sh"
+if [[ "${SKIP_BUILD:-0}" != "1" ]]; then
+  "$ROOT/scripts/build_soc.sh"
+fi
 
 set +e
 "$ROOT/build/soc_obj/aurora_soc_sim" \
