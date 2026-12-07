@@ -19,6 +19,10 @@ match word for word:
   uses ``LDG.128``/``STS.128`` for A and B, one ``LDS.128`` for the A
   fragment, one ``LDS.64`` per B N-tile fragment and ``STG.128`` for the two
   FP32 result blocks.
+* ``thirdparty/aurora-gem5/tests/programs/gemm_mma_bf16.s`` (``--mma`` only)
+  -- the same 16x16x16 GEMM and staging shape with two
+  ``MMA.M16N8K16.BF16`` instructions; the committed data is exactly
+  representable in bfloat16 and produces the same documented results.
 * ``tests/programs/gemm_mma.s`` (``--mma`` only) -- the INT8 16x16x16 GEMM
   with two ``MMA.M16N8K16`` instructions.
 * ``tests/programs/coopmat_gemm_int8.s`` / ``coopmat_gemm_f16.s``
@@ -96,6 +100,28 @@ def check_gemm_golden(memory) -> None:
                 f"expected {value!r}")
     if _u32(memory, 0x1400) != 0xDEADBEEF or _u32(memory, 0x1404) != 0xCAFEBABE:
         raise SystemExit("FAIL gemm_mma_f16 input guards were overwritten")
+
+
+def check_gemm_bf16_golden(memory) -> None:
+    """Documented results of gemm_mma_bf16.s (docs/mma.md section 6.1)."""
+    check_gemm_golden(memory)
+    if _u32(memory, 0x1400) != 0xDEADBEEF or _u32(memory, 0x1404) != 0xCAFEBABE:
+        raise SystemExit("FAIL gemm_mma_bf16 input guards were overwritten")
+    A = [[_u16(memory, 0x1000 + 32 * r + 2 * k) for k in range(16)]
+         for r in range(16)]
+    B = [[_u16(memory, 0x1200 + 32 * k + 2 * j) for j in range(16)]
+         for k in range(16)]
+    zero = [[0] * 8 for _ in range(16)]
+    lo = mma.reference_bf16(A, [row[:8] for row in B], zero)
+    hi = mma.reference_bf16(A, [row[8:] for row in B], zero)
+    for r in range(16):
+        for j in range(16):
+            want = lo[r][j] if j < 8 else hi[r][j - 8]
+            got = _u32(memory, 0x2000 + 4 * (16 * r + j))
+            if got != want:
+                raise SystemExit(
+                    f"FAIL gemm_mma_bf16 CPU reference C[{r}][{j}]: "
+                    f"got 0x{got:08x}, expected 0x{want:08x}")
 
 
 def check_gemm_int8_golden(memory) -> None:
@@ -310,6 +336,10 @@ def main() -> int:
         run_case(args.sim, os.path.join(
                      ROOT, "thirdparty/aurora-gem5/tests/programs/gemm_mma_f16.s"),
                  "gemm_mma_f16", check_gemm_golden, args.max_cycles,
+                 perf=args.perf)
+        run_case(args.sim, os.path.join(
+                     ROOT, "thirdparty/aurora-gem5/tests/programs/gemm_mma_bf16.s"),
+                 "gemm_mma_bf16", check_gemm_bf16_golden, args.max_cycles,
                  perf=args.perf)
         run_case(args.sim, os.path.join(ROOT, "tests/programs/gemm_mma.s"),
                  "gemm_mma", check_gemm_int8_golden, args.max_cycles,
