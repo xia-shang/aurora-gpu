@@ -78,13 +78,18 @@ int main() {
         {"BRA.P !P1,+4", make_branch_pred(1, true, 4),
          0x3052000000000400ull},
         // Class-6 MMA references come from sw/aurora_asm/isa.py (op 0 =
-        // INT8, op 1 = FP16); the fragment ABI is docs/mma.md.
+        // INT8, op 1 = FP16, op 2 = BF16); the fragment ABI is docs/mma.md.
         {"MMA.M16N8K16 R22,R16,R20,R22",
          make_mma(mma::M16N8K16, 22, 16, 20, 22),
-         0x6000b20a58000000ull},
+        0x6000b20a58000000ull},
         {"MMA.M16N8K16.F16 R22,R16,R20,R22",
          make_mma(mma::M16N8K16_F16, 22, 16, 20, 22),
-         0x6040b20a58000000ull},
+        0x6040b20a58000000ull},
+        // make_mma leaves the informational typ field at 0; the assembler
+        // encodes TYP_BF16 (bit 6), which is the same instruction.
+        {"MMA.M16N8K16.BF16 R22,R16,R20,R22",
+         make_mma(mma::M16N8K16_BF16, 22, 16, 20, 22),
+         0x6080b20a58000000ull},
     };
 
     for (const Ref& r : refs) {

@@ -123,7 +123,7 @@ const char* mem_name(uint8_t op) {
 
 const char* mma_name(uint8_t op) {
     static const char* n[] = {"MMA.M16N8K16", "MMA.M16N8K16.F16",
-                              "MMA.M16N8K8.TF32", "MMA.SYNC", "WMMA.LOAD",
+                              "MMA.M16N8K16.BF16", "MMA.SYNC", "WMMA.LOAD",
                               "WMMA.STORE"};
     return op < 6 ? n[op] : "MMA.?";
 }

@@ -89,7 +89,8 @@ __all__ = [
     # class-6 MMA fragment geometry (see docs/mma.md and aurora_asm.mma)
     "MMA_M", "MMA_N", "MMA_K", "MMA_A_BLOCK", "MMA_B_BLOCK", "MMA_D_BLOCK",
     "MMA_INT8_A_REGS", "MMA_INT8_B_REGS", "MMA_F16_A_REGS", "MMA_F16_B_REGS",
-    "MMA_OPS_INT8", "MMA_OPS_F16",
+    "MMA_BF16_A_REGS", "MMA_BF16_B_REGS",
+    "MMA_OPS_INT8", "MMA_OPS_F16", "MMA_OPS_BF16",
 ]
 
 # ---------------------------------------------------------------------------
@@ -1249,19 +1250,21 @@ SUBGROUP_MISC_OPS: dict[str, int] = {
 }
 
 #: Opcode tables for the instruction classes.  TEX is still decode-only; the
-#: class-6 MMA ops below are implemented by the emulator and (INT8) by the RTL.
+#: class-6 MMA ops below are implemented by the emulator and the RTL for ops
+#: 0 (INT8), 1 (FP16) and 2 (BF16).
 TEX_OPS: dict[int, str] = {
     0: "TEX", 1: "TXL", 2: "TXB", 3: "TLD", 4: "TXQ", 5: "TEX.1D",
     6: "TEX.GRAD", 7: "SUQ", 8: "TXG", 9: "TEX.CUBE",
 }
 
 MMA_OPS: dict[int, str] = {
-    0: "MMA.M16N8K16", 1: "MMA.M16N8K16.F16", 2: "MMA.M16N8K8.TF32",
+    0: "MMA.M16N8K16", 1: "MMA.M16N8K16.F16", 2: "MMA.M16N8K16.BF16",
     3: "MMA.SYNC", 4: "WMMA.LOAD", 5: "WMMA.STORE",
 }
 
 MMA_OPS_INT8 = 0
 MMA_OPS_F16 = 1
+MMA_OPS_BF16 = 2
 
 # Warp MMA fragment geometry (mirrors hw/src/main/scala/aurora/MMA.scala and
 # sw/aurora_asm/mma.py).  A = 16x16, B = 16x8, C/D = 16x8.
@@ -1280,6 +1283,10 @@ MMA_INT8_B_REGS = 1
 MMA_F16_A_REGS = 4
 MMA_F16_B_REGS = 2
 
+#: BF16 shares the FP16 fragment geometry (four A words, two B words).
+MMA_BF16_A_REGS = 4
+MMA_BF16_B_REGS = 2
+
 _MMA_INFOS: list[OpInfo] = [
     OpInfo(
         "MMA.M16N8K16", CLS_MMA, 0, (RD, RA, RB, RC),
@@ -1290,7 +1297,17 @@ _MMA_INFOS: list[OpInfo] = [
         default_typ=TYP_F16,
         notes="warp MMA: A 16x16 f16, B 16x8 f16, C/D 16x8 f32; "
               "ra=A base (4 regs), rb=B base (2), rc=C base (4), rd=D base (4)"),
+    OpInfo(
+        "MMA.M16N8K16.BF16", CLS_MMA, 2, (RD, RA, RB, RC),
+        default_typ=TYP_BF16,
+        notes="warp MMA: A 16x16 bf16, B 16x8 bf16, C/D 16x8 f32; "
+              "same fragment ABI as .F16: ra=A base (4 regs), rb=B base (2), "
+              "rc=C base (4), rd=D base (4)"),
 ]
+
+# The TF32 shape (``MMA.M16N8K8.TF32`` in earlier ISA revisions) has no
+# assigned opcode: op 2 now carries BF16.  TF32 remains an unimplemented
+# future tensor format (docs/mma.md section 9).
 
 #: AISA v2 64-bit compatibility-class instructions (class 7 = SYS).
 #:

@@ -30,7 +30,7 @@
 > [`03-memory-model.md`](03-memory-model.md) §3), a texture unit, a DMA engine, general-purpose system memory behind
 > the SoC interconnect (UMA; the current SoC uses 4 MiB of on-chip SRAM),
 > Vulkan graphics on the RTL, I-fetch translation and ASIDs, LLM tensor
-> formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async copies,
+> formats beyond INT8/FP16/BF16 MMA (FP8/TF32/INT4), `ldmatrix`/async copies,
 > and full primitive assembly beyond the rasterizer's per-triangle setup.
 > INT8/FP16 MMA and 64/128-bit global/shared accesses are implemented in the
 > bring-up configuration (MMA is gated out of the default Verilator top; wide

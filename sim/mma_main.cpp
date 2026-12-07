@@ -9,7 +9,7 @@
 //
 // Input (stdin), whitespace separated:
 //   n                                   number of vectors
-//   per vector: op(0=int8, 1=f16)
+//   per vector: op(0=int8, 1=f16, 2=bf16)
 //               32*8 A words, 32*4 B words, 32*4 C words (hex)
 // Output (stdout):
 //   per vector: "<supported> <done>" then 32*4 D words (hex)
@@ -219,14 +219,15 @@ int main(int argc, char **argv) {
 
     dut->io_op = op & 3;
     // The caller only starts supported ops, exactly like SIMTCore.
-    // Ops 0 (INT8) and 1 (FP16 MMA) are supported.  INT8 completes on the
-    // cycle after `start`; FP16 walks K=16 accumulator steps, so poll done.
-    bool supported = (op == 0 || op == 1);
+    // Ops 0 (INT8), 1 (FP16) and 2 (BF16) are supported.  INT8 completes on
+    // the cycle after `start`; FP16/BF16 walk K=16 accumulator steps, so
+    // poll done.
+    bool supported = (op == 0 || op == 1 || op == 2);
     dut->io_start = supported ? 1 : 0;
     tick();
     bool done = dut->io_done != 0;
     // `start` must be a one-cycle pulse: deassert it before polling so the
-    // FP16 sequencer does not restart.
+    // FP16/BF16 sequencer does not restart.
     dut->io_start = 0;
     for (int cycle = 0; cycle < 64 && !done; ++cycle) {
       tick();

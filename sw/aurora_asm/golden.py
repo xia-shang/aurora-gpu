@@ -146,6 +146,15 @@ VECTORS: list[GoldenVector] = [
         gold_words=0x400 // 4,    # C (0x2000..0x23ff)
     ),
     GoldenVector(
+        "mma_bf16",
+        "thirdparty/aurora-gem5/tests/programs/gemm_mma_bf16.s",
+        block=(32, 1, 1),
+        data_base=0x1000,
+        data_words=0x408 // 4,    # A, B and the guards
+        gold_base=0x2000,
+        gold_words=0x400 // 4,    # C (0x2000..0x23ff)
+    ),
+    GoldenVector(
         "isa_v2_numerics",
         "thirdparty/aurora-gem5/tests/programs/isa_v2_numerics.s",
         block=(1, 1, 1),

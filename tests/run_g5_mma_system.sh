@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # G5 MMA-enabled RTL system differential.
 #
-# Runs the INT8 and FP16 MMA 16x16x16 GEMM kernels (plain fragment ABI and the
-# Vulkan cooperative-matrix staging shape) on the opt-in MMA-enabled Verilator
-# system model and compares them word-for-word with the reference emulator.
+# Runs the INT8, FP16 and BF16 MMA 16x16x16 GEMM kernels (plain fragment ABI
+# and the Vulkan cooperative-matrix staging shape) on the opt-in MMA-enabled
+# Verilator system model and compares them word-for-word with the reference
+# emulator.
 #
 # The MMA-enabled model is not the default build. Build it serially first:
 #

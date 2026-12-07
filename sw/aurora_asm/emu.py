@@ -1678,10 +1678,13 @@ class _Sim:
         elif op == isa.MMA_OPS_F16:
             a_regs = mma.F16_A_REGS
             b_regs = mma.F16_B_REGS
+        elif op == isa.MMA_OPS_BF16:
+            a_regs = mma.BF16_A_REGS
+            b_regs = mma.BF16_B_REGS
         else:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"MMA opcode {op} is not supported "
-                         "(only MMA.M16N8K16 and .F16)")
+                         "(only MMA.M16N8K16, .F16 and .BF16)")
         if warp.nlanes != 32:
             raise _Fault(
                 FaultCode.ILLEGAL_INSTRUCTION,
@@ -1708,8 +1711,10 @@ class _Sim:
                   for lane in range(32)]
         if op == isa.MMA_OPS_INT8:
             d_frag = mma.int8_mma(a_frag, b_frag, c_frag)
-        else:
+        elif op == isa.MMA_OPS_F16:
             d_frag = mma.f16_mma(a_frag, b_frag, c_frag)
+        else:
+            d_frag = mma.bf16_mma(a_frag, b_frag, c_frag)
         for lane in _lanes(mask):
             for w in range(mma.D_BLOCK):
                 self._write_reg(warp, lane, inst.rd + w, d_frag[lane][w])

@@ -24,7 +24,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 | Capability | `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, `e_flags`/`.note.aurora.isa` | verified in toolchain + models; no loader consumes it |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
 | Memory model | scoped acquire/release (`.cta`/`.gpu`/`.sys`), scoped atomics | reference slice verified in an SC model; weak model spec-only |
-| Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; MMA use spec-only |
+| Formats | FP16, BF16, FP8 E4M3/E5M2, TF32, INT8, INT4 (packed) | conversion/pack slice verified; FP16/BF16 K=16 MMA verified; FP8/TF32/INT4 MMA spec-only |
 | Encoding | 64-bit v2-C extension + 128-bit v2-L | v2-C + v2-L verified |
 
 ## 1. Scope and non-goals
@@ -595,8 +595,10 @@ FP16 and BF16 use the same narrow-format algorithm with the table's
 parameters. FP16 arithmetic (`FADD.F16`, `FMUL.F16`) computes the exact result
 in binary32 and rounds once to FP16; addition and multiplication of two FP16
 values are exact in binary32, so no double rounding occurs. BF16 has no
-arithmetic in v2.0: widen with `BF162F` (or the equivalent 16-bit left shift)
-and use FP32. `BF162F` is exact, including bfloat16 subnormals, which widen
+scalar arithmetic in v2.0: widen with `BF162F` (or the equivalent 16-bit left
+shift) and use FP32.  The class-6 BF16 MMA (`MMA.M16N8K16.BF16`, op 2) is the
+exception: it widens each operand exactly and accumulates in binary32
+(docs/mma.md §6.1). `BF162F` is exact, including bfloat16 subnormals, which widen
 below binary32's minimum normal and become binary32 subnormals.
 
 The v1 conversion ops (`F2F.F16`, `F2F.F32`, `F2F.BF16`, `FADD.F16`,
@@ -666,9 +668,10 @@ packing (see [`mma.md`](mma.md)) and extends it with formats:
 
 | MMA | K | A regs/lane | B regs/lane | C/D regs/lane | Status |
 |---|---|---|---|---|---|
-| `MMA.M16N8K16.S8` | 16 | 2 | 1 | 4 (INT32) | v1 implemented |
-| `MMA.M16N8K16.F16` | 16 | 4 | 2 | 4 (FP32) | v1 emulator only |
-| `MMA.M16N8K8.TF32` | 8 | 4 | 2 | 4 (FP32) | spec-only |
+| `MMA.M16N8K16.S8` | 16 | 2 | 1 | 4 (INT32) | v1 implemented (assembler, emulator, gem5, RTL) |
+| `MMA.M16N8K16.F16` | 16 | 4 | 2 | 4 (FP32) | v1 implemented (assembler, emulator, gem5, RTL) |
+| `MMA.M16N8K16.BF16` | 16 | 4 | 2 | 4 (FP32) | op 2; assembler, emulator, gem5, RTL verified |
+| `MMA.M16N8K8.TF32` | 8 | 4 | 2 | 4 (FP32) | no assigned opcode; unimplemented |
 | `MMA.M16N8K32.E4M3/E5M2` | 32 | 4 | 2 | 4 (FP32) | spec-only |
 | `MMA.M16N8K32.S4/U4` | 32 | 2 | 1 | 4 (INT32) | spec-only |
 

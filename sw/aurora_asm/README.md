@@ -9,7 +9,7 @@ Dependency-free Python 3.12+ tools for the Aurora GPU ISA (`docs/01-isa.md`):
 | `asm.py` | CLI alias: `python3 -m aurora_asm.asm`. |
 | `emu.py` | Reference SIMT simulator (golden model) and its CLI. |
 | `capability.py` | AISA capability descriptor: `.note.aurora.isa` ELF note build/parse and the `isa_version`/`isa_features`/`e_flags` contract (`S2R %isa_version`/`%isa_features`). |
-| `mma.py` | Warp-MMA fragment layout (`MMA.M16N8K16`, `.F16`) and reference arithmetic model used by the assembler, emulator and tests. |
+| `mma.py` | Warp-MMA fragment layout (`MMA.M16N8K16`, `.F16`, `.BF16`) and reference arithmetic model used by the assembler, emulator and tests. |
 | `__init__.py` | Lazy public API (`assemble`, `run`, `Result`, `Fault`, `isa`, …). |
 
 The encoder is defined only in `isa.py`; the assembler and simulator both import
@@ -484,10 +484,11 @@ listing.
 
 ## Known limitations / deviations
 
-* ALU/FP/MEM/CTRL/MISC and the two K=16 MMA ops (`MMA.M16N8K16`,
-  `MMA.M16N8K16.F16`) are implemented in the assembler and simulator; see
-  `docs/mma.md` for the fragment ABI. The TEX/SYS tables and the other class-6
-  opcodes (`TF32`, `MMA.SYNC`, `WMMA.*`) are present in `isa.py` for reference
+* ALU/FP/MEM/CTRL/MISC and the three K=16 MMA ops (`MMA.M16N8K16`,
+  `MMA.M16N8K16.F16`, `MMA.M16N8K16.BF16`) are implemented in the assembler
+  and simulator; see `docs/mma.md` for the fragment ABI. The TEX/SYS tables
+  and the other class-6 opcodes (`MMA.SYNC`, `WMMA.*`; TF32 has no assigned
+  opcode) are present in `isa.py` for reference
   but are not assembled; executing them raises `ILLEGAL_INSTRUCTION`.
 * Not simulated (assembling them works, executing raises
   `ILLEGAL_INSTRUCTION`): `LDGSTS`, `LDSM`, `LDL`, `STL`, `CALL`, `SWITCH`,
