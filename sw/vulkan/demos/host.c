@@ -3,7 +3,8 @@
 // Runs a real SPIR-V compute shader through the system Vulkan loader on the
 // Aurora ICD:
 //
-//   phase 1: vecadd over 1024 floats using three SSBOs + push constants
+//   phase 1: vecadd over 1024 floats using three SSBOs + push constants, or
+//            a plain 16x16x16 FP32 GEMM (C = A*B) with the same SSBOs
 //   phase 2: vkCmdFillBuffer / vkCmdUpdateBuffer / vkCmdCopyBuffer round trip
 //
 // Build: cmake (see sw/vulkan/README.md)
@@ -368,6 +369,67 @@ static int run_saxpy(void) {
     return 0;
 }
 
+// Plain 16x16x16 FP32 GEMM: C = A * B.  The shader uses no cooperative-matrix
+// extension; it is the generic Vulkan compute shader path.
+#define GEMM_N 16
+#define GEMM_ELEMS (GEMM_N * GEMM_N)
+
+static int run_matmul(void) {
+    // Small integer-valued inputs make every product and partial sum exactly
+    // representable in binary32, so the comparison is exact.
+    float* a = (float*)map_memory(g_memories[0], BUF_BYTES);
+    float* b = (float*)map_memory(g_memories[1], BUF_BYTES);
+    float* c = (float*)map_memory(g_memories[2], BUF_BYTES);
+    for (uint32_t i = 0; i < GEMM_ELEMS; ++i) {
+        a[i] = (float)((int)(i % 7) - 3);
+        b[i] = (float)((int)(i % 5) - 2);
+        c[i] = 0.0f;
+    }
+    vkUnmapMemory(g_device, g_memories[0]);
+    vkUnmapMemory(g_device, g_memories[1]);
+    vkUnmapMemory(g_device, g_memories[2]);
+
+    VkCommandBufferBeginInfo bi;
+    memset(&bi, 0, sizeof bi);
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    CHECK(vkBeginCommandBuffer(g_cbuf, &bi));
+    vkCmdBindPipeline(g_cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipeline);
+    vkCmdBindDescriptorSets(g_cbuf, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl, 0, 1,
+                            &g_dset, 0, NULL);
+    vkCmdDispatch(g_cbuf, GEMM_ELEMS / 64, 1, 1);
+    CHECK(vkEndCommandBuffer(g_cbuf));
+    CHECK(submit_and_wait());
+
+    const float* out = (const float*)map_memory(g_memories[2], BUF_BYTES);
+    int failures = 0;
+    for (uint32_t i = 0; i < GEMM_N; ++i) {
+        for (uint32_t j = 0; j < GEMM_N; ++j) {
+            float expect = 0.0f;
+            for (uint32_t k = 0; k < GEMM_N; ++k) {
+                const float av = (float)((int)((i * GEMM_N + k) % 7) - 3);
+                const float bv = (float)((int)((k * GEMM_N + j) % 5) - 2);
+                expect += av * bv;
+            }
+            if (out[i * GEMM_N + j] != expect) {
+                if (failures < 5)
+                    fprintf(stderr,
+                            "matmul mismatch at C[%u][%u]: got %f expected %f\n",
+                            i, j, out[i * GEMM_N + j], expect);
+                ++failures;
+            }
+        }
+    }
+    vkUnmapMemory(g_device, g_memories[2]);
+    if (failures) {
+        fprintf(stderr, "FAIL: matmul: %d/%d elements wrong\n", failures,
+                GEMM_ELEMS);
+        return 1;
+    }
+    printf("phase 1 matmul: PASS (%d elements, C = A*B %dx%dx%d)\n",
+           GEMM_ELEMS, GEMM_N, GEMM_N, GEMM_N);
+    return 0;
+}
+
 static int run_transfer(void) {
     const uint32_t pattern[4] = {0x3F800000u, 0x40000000u, 0x40400000u,
                                  0x40800000u};  // 1.0, 2.0, 3.0, 4.0
@@ -409,6 +471,7 @@ static int run_transfer(void) {
 int main(int argc, char** argv) {
     const char* shader = argc > 1 ? argv[1] : "shaders/vecadd.spv";
     const int saxpy_mode = argc > 2 && strcmp(argv[2], "saxpy") == 0;
+    const int matmul_mode = argc > 2 && strcmp(argv[2], "matmul") == 0;
 
     VkApplicationInfo app;
     memset(&app, 0, sizeof app);
@@ -447,6 +510,8 @@ int main(int argc, char** argv) {
     int rc = 0;
     if (saxpy_mode) {
         if (run_saxpy()) rc = 1;
+    } else if (matmul_mode) {
+        if (run_matmul()) rc = 1;
     } else if (run_vecadd()) {
         rc = 1;
     }

@@ -65,7 +65,7 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth) + host ROP; RTL path: A20 rasterizer + AISA VS/FS + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube subset) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
-| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
+| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 GEMM, no cooperative matrix), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
 
 ## Build (no root required)
@@ -110,31 +110,33 @@ works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (22 tests):
+Expected (24 tests):
 
 ```
-1/22 Test  #1: aisa_encoding                    Passed
-2/22 Test  #2: spirv_compiler                   Passed
-3/22 Test  #3: spirv2aisa_cli                   Passed
-4/22 Test  #4: spirv2aisa_rejects_unsupported   Passed
-5/22 Test  #5: llvm_compiler                    Passed
-6/22 Test  #6: icd_lifetime                     Passed
-7/22 Test  #7: llm_extensions                   Passed
-8/22 Test  #8: loader_enumeration               Passed
-9/22 Test  #9: graphics_pipeline                Passed
-10/22 Test  #10: coopmat_lowering                 Passed
-11/22 Test  #11: demo_vecadd                      Passed
-12/22 Test  #12: demo_saxpy                       Passed
-13/22 Test  #13: demo_llm                         Passed
-14/22 Test  #14: demo_coopmat                     Passed
-15/22 Test  #15: demo_triangle                    Passed
-16/22 Test  #16: demo_vecadd_sim                  Passed   (Skipped without aurora_sim)
-17/22 Test  #17: demo_saxpy_sim                   Passed   (Skipped without aurora_sim)
-18/22 Test  #18: sim_backend_unit                 Passed   (Skipped without aurora_sim)
-19/22 Test  #19: api_trace                        Passed
-20/22 Test  #20: demo_cube                        Passed
-21/22 Test  #21: demo_triangle_rtl                Passed   (Skipped without aurora_sim)
-22/22 Test  #22: demo_cube_rtl                    Passed   (Skipped without aurora_sim)
+1/24 Test  #1: aisa_encoding                    Passed
+2/24 Test  #2: spirv_compiler                   Passed
+3/24 Test  #3: spirv2aisa_cli                   Passed
+4/24 Test  #4: spirv2aisa_rejects_unsupported   Passed
+5/24 Test  #5: llvm_compiler                    Passed
+6/24 Test  #6: icd_lifetime                     Passed
+7/24 Test  #7: llm_extensions                   Passed
+8/24 Test  #8: loader_enumeration               Passed
+9/24 Test  #9: graphics_pipeline                Passed
+10/24 Test  #10: coopmat_lowering                 Passed
+11/24 Test  #11: demo_vecadd                      Passed
+12/24 Test  #12: demo_saxpy                       Passed
+13/24 Test  #13: demo_matmul                      Passed
+14/24 Test  #14: demo_llm                         Passed
+15/24 Test  #15: demo_coopmat                     Passed
+16/24 Test  #16: demo_triangle                    Passed
+17/24 Test  #17: demo_vecadd_sim                  Passed   (Skipped without aurora_sim)
+18/24 Test  #18: demo_saxpy_sim                   Passed   (Skipped without aurora_sim)
+19/24 Test  #19: demo_matmul_sim                  Passed   (Skipped without aurora_sim)
+20/24 Test  #20: sim_backend_unit                 Passed   (Skipped without aurora_sim)
+21/24 Test  #21: api_trace                        Passed
+22/24 Test  #22: demo_cube                        Passed
+23/24 Test  #23: demo_triangle_rtl                Passed   (Skipped without aurora_sim)
+24/24 Test  #24: demo_cube_rtl                    Passed   (Skipped without aurora_sim)
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -161,9 +163,11 @@ Expected (22 tests):
   `MMA.M16N8K16` and `MMA.M16N8K16.F16` directly against the documented
   fragment golden model, and checks that 32×32 shapes, non-Subgroup workgroup
   sizes, FP32 components and over-large strides are rejected with diagnostics.
-- `loader_enumeration`, `demo_vecadd`, `demo_saxpy`, `demo_llm`, `demo_coopmat`
-  — run through
+- `loader_enumeration`, `demo_vecadd`, `demo_saxpy`, `demo_matmul`, `demo_llm`,
+  `demo_coopmat` — run through
   the **system Vulkan loader** with `VK_ICD_FILENAMES=build/vulkan/aurora_icd.x86_64.json`.
+  `demo_matmul` is ordinary SPIR-V compute: it multiplies two 16×16 FP32
+  matrices and checks all 256 outputs, with no cooperative-matrix extension.
 - `graphics_pipeline` — links the ICD directly: linear RGBA8 image creation /
   binding / view, `vkCmdClearColorImage`, render-pass clear, a full graphics
   pipeline + rasterizer + `vkCmdDraw` + `vkCmdCopyImageToBuffer` readback with
@@ -195,9 +199,10 @@ Expected (22 tests):
   Chrome Trace Event JSON structure and runs the perf summariser, asserting a
   nonzero dispatch duration, nonzero timeline gaps and the expected command
   counts.
-- `demo_vecadd_sim`, `demo_saxpy_sim` — run the same demos through the loader
-  with `AURORA_VK_BACKEND=sim` on the Verilator RTL model, verify 1024/1024
-  elements and report the RTL cycle count.  Skipped when `AURORA_SIM`/the
+- `demo_vecadd_sim`, `demo_saxpy_sim`, `demo_matmul_sim` — run the same demos
+  through the loader with `AURORA_VK_BACKEND=sim` on the Verilator RTL model,
+  verify every element (1024, 1024 and 256 respectively) and report the RTL
+  cycle count.  Skipped when `AURORA_SIM`/the
   default `build/obj_dir/aurora_sim` is absent.
 - `sim_backend_unit` — links the backend directly, compiles `vecadd.spv`,
   dispatches twice through `SimBackend` (host-visible updates and new push
