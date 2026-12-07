@@ -2025,12 +2025,15 @@ Kernel::execMem(Warp &w, const Inst &inst, uint32_t mask)
 //
 //   op 0  MMA.M16N8K16       A 16x16 int8,  B 16x8 int8,  C/D 16x8 int32
 //   op 1  MMA.M16N8K16.F16   A 16x16 f16,   B 16x8 f16,   C/D 16x8 f32
+//   op 2  MMA.M16N8K16.BF16  A 16x16 bf16,  B 16x8 bf16,  C/D 16x8 f32
 //
 // A/B/C/D are per-lane register *blocks* starting at ra/rb/rc/rd; K=16
-// consumes four A words and two B words for FP16.  The dot product is
+// consumes four A words and two B words for FP16/BF16.  The dot product is
 // accumulated in binary32 in k order, exactly like the reference emulator
-// (each FP16xFP16 product is exact in binary32, so mul-then-add reproduces
-// the emulator's binary64 intermediate followed by a binary32 round).
+// (each FP16xFP16 or BF16xBF16 product is exact in binary32, so mul-then-add
+// reproduces the emulator's binary64 intermediate followed by a binary32
+// round).  BF16 widens to binary32 exactly by taking the 16-bit pattern as
+// the high half of the word, so no input rounding happens.
 uint32_t
 Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
 {
@@ -2039,10 +2042,10 @@ Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
     constexpr uint32_t kM = 16, kN = 8, kK = 16;
     const uint8_t op = inst.opBase();
 
-    if (op != 0 && op != 1)
+    if (op != 0 && op != 1 && op != 2)
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "MMA opcode " + std::to_string(op) +
-              " is not supported (only MMA.M16N8K16 and .F16)");
+              " is not supported (only MMA.M16N8K16, .F16 and .BF16)");
     if (w.nlanes != 32)
         fault(FaultCode::ILLEGAL_INSTRUCTION,
               "MMA needs a full 32-lane warp (this warp has " +
@@ -2093,17 +2096,29 @@ Kernel::execMma(Warp &w, const Inst &inst, uint32_t mask)
                 }
                 d = acc;
             } else {
+                const bool bf16 = (op == 2);
                 float acc = f32(w.gpr[dLane][inst.rc + dWord]);
                 for (uint32_t k = 0; k < kK; k++) {
                     const uint16_t ah = static_cast<uint16_t>(
                         aWord(aLane(r, k), k) >> (16 * (k % 2)));
                     const uint16_t bh = static_cast<uint16_t>(
                         bWord(bLane(k, j), j) >> (16 * (j % 2)));
-                    const float a = f32(halfToFloatBits(ah));
-                    const float b = f32(halfToFloatBits(bh));
-                    acc = static_cast<float>(static_cast<double>(acc) +
-                                             static_cast<double>(a) *
-                                                 static_cast<double>(b));
+                    const float a = f32(bf16 ? bf16ToF32Bits(ah)
+                                             : halfToFloatBits(ah));
+                    const float b = f32(bf16 ? bf16ToF32Bits(bh)
+                                             : halfToFloatBits(bh));
+                    if (bf16) {
+                        // BF16 contract: round the product to binary32 first
+                        // (a bf16 product can underflow binary32), then add
+                        // and round again.  The volatile keeps the compiler
+                        // from contracting the pair into an FMA.
+                        volatile float prod = a * b;
+                        acc = acc + prod;
+                    } else {
+                        acc = static_cast<float>(static_cast<double>(acc) +
+                                                 static_cast<double>(a) *
+                                                     static_cast<double>(b));
+                    }
                 }
                 d = f32bits(acc);
             }

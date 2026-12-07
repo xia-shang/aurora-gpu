@@ -27,7 +27,7 @@ class GoldenVectorsTest(unittest.TestCase):
         self.assertEqual(
             set(self.results),
             {"vecadd", "saxpy_f32", "relu", "shared_reduce", "atomic_sum",
-             "isa_alu", "isa_fp", "isa_misc", "mma_f16",
+             "isa_alu", "isa_fp", "isa_misc", "mma_f16", "mma_bf16",
              "isa_v2_numerics", "isa_v2_numeric2", "isa_v2_mem64",
              "isa_v2_divergence", "isa_v2_loop_break", "isa_v2_scoped_mem",
              "isa_v2_vecreg", "isa_v2_r64",
@@ -79,6 +79,18 @@ class GoldenVectorsTest(unittest.TestCase):
         # The guards below the transformed windows are untouched.  (The
         # 0x2400 guard is not part of the checked window because the gem5
         # gate firmware clears all of 0x1000..0x2fff before preloading.)
+        self.assertEqual(_u32(result.data, 0x400), 0xDEADBEEF)
+        self.assertEqual(_u32(result.data, 0x404), 0xCAFEBABE)
+
+    def test_mma_bf16_golden(self) -> None:
+        # BF16 MMA gate vector: C = A @ B with a binary32 accumulator.
+        # The committed data is the same rational grid as gemm_mma_f16.s, so
+        # the independent expected values are identical (docs/mma.md §6.1).
+        result = self.results["mma_bf16"]
+        self.assertEqual(len(result.code), 40)
+        self.assertEqual(_u32(result.gold, 0x000), 0xBF400000)   # -0.75
+        self.assertEqual(_u32(result.gold, 0x004), 0xBEC00000)   # -0.375
+        self.assertEqual(_u32(result.gold, 0x3FC), 0xC0600000)   # -3.5
         self.assertEqual(_u32(result.data, 0x400), 0xDEADBEEF)
         self.assertEqual(_u32(result.data, 0x404), 0xCAFEBABE)
 
