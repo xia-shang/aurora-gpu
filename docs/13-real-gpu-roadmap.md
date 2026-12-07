@@ -89,6 +89,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Memory system | One merged 512-bit master stream through a shared write-back L2 to a flat 256 MiB Verilator array; 4 MiB SRAM SoC; `io.mem2` retained but tied off | Sliced L2 + memory controller + DRAM scheduling (FR-FCFS), ECC, refresh, QoS, address hashing; UMA over the SoC interconnect | A flat array with a fixed latency cannot answer bandwidth or contention questions. A real controller is a block with its own verification and calibration |
 | Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
 | MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` only; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; still no I-fetch translation, two-stage translation or remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, I-fetch translation, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
+| Device IOMMU | G4.5 first increment: `DeviceIommu` translates the GPU MCU aperture with 8 PASID contexts, a 64-byte memory PASID table, Sv39 via the same walker/TLB, flush-by-PASID and a sticky exact-IOVA fault record; the CP and other device engines are still physical | One shared RISC-V IOMMU for every GPU engine (CP, MCU, copy/DMA, display), two-stage translation, ATS/PRI, device-TLB shootdown, 48-bit IOVA | Device DMA must be isolated per process; the MCU aperture moves first because it already has a single-outstanding line port and firmware to own the tables |
 | Atomics | 32-bit, best-effort SoC RMW; `MEMBAR` no-op | Device-scope SC atomics (32/64-bit, min/max/bitwise/CAS), red/atom in L2, memory-scope fences, forward-progress guarantees | A best-effort RMW silently loses updates. L2 atomics need serialisation per line and interaction with the coherence protocol |
 | Compression | None | Framebuffer/color/depth compression (AFBC/DCC-class), zero/constant lossless compression in L2; no lossy general compression in v2 | Compression saves UMA bandwidth but adds metadata, clears, and format-specific correctness cases |
 | Security | None | IOMMU isolation, firmware authentication (optional), fault containment, hang detection, per-context reset | An unprotected GPU can DMA over the CPU. Security is a gate, not a later feature, once contexts exist |
@@ -894,6 +895,61 @@ shootdown; each CU still keeps its own TLB/PWC. IOMMU/ATS (G4.5), UMA boot
 changes GPU-MMU RTL and the MMIO/satp ABI, not AISA instructions or golden
 vectors; gem5 and the AISA emulator have no GPU page-table model, so the gem5
 arch gate does not apply and no gem5 evidence is claimed.
+
+**G4.5 status (first increment: device IOMMU on the MCU aperture).** The
+GPU MCU aperture is now translated by a small per-PASID device IOMMU
+(`DeviceIommu.scala`), so firmware can run its GPU-memory accesses through
+IOVA instead of raw system physical addresses:
+
+- Eight PASID contexts are described by a 64-byte memory PASID table (entry
+  `i`: `word0[27:0] = root PPN`, `word0[31] = valid`). Firmware loads the line
+  explicitly (`IOMMU_TABLE_LOAD`); the hardware caches the entries in
+  registers, so a translation never pays a table walk. Reloading pulses a
+  flush-all.
+- Each request carries an exact 40-bit IOVA and a 3-bit PASID. The PASID
+  becomes the ASID of a synthetic Sv39 `satp` (`MODE=8`) handed to one
+  existing [`MMU`](../hw/src/main/scala/aurora/MMU.scala) instance; PTE
+  layout, permissions, A/D policy, the 32-entry IOTLB and the 8-entry
+  page-walk cache are the MMU v2 implementation, not a copy. Device requests
+  are S-mode with `SUM=MXR=1`, so user pages are usable but `R/W/X` and A/D
+  are still checked.
+- A PASID outside the programmed table / with `valid=0` faults with code 9;
+  all other faults use the MMU v2 codes. Faults are contained: the aperture
+  read returns `0xffff_ffff` (writes are dropped) and the sticky record keeps
+  the exact IOVA, PASID and access type. `IOMMU_FLUSH` and
+  `IOMMU_FLUSH_PASID` map to the MMU flush/flush-by-ASID and give the device
+  IOTLB SFENCE.VMA-with-ASID semantics.
+- The MCU MMIO window (0x40a4..0x40d4) programs the table base/size, enable,
+  current PASID, flushes, fault status/address and a firmware self-test
+  register; mailbox commands `IOMMU_REG` (read one register) and
+  `IOMMU_CLEAR` let the host verify it. Firmware builds two roots (identity
+  2 MiB leaf + a remapped 4 KiB window), runs a directed boot self-test
+  (identity, remap, permission and invalid-PTE faults, PASID isolation,
+  invalid PASID, flush-by-PASID shootdown), then leaves translation enabled;
+  the existing MCU stages still pass because their addresses are
+  identity-mapped and the dispatch kernel/ring path is unchanged.
+
+Evidence: the standalone differential passes 150/150 requests (table load,
+bypass, 4K/2M/1G leaves, permission/A-D/invalid faults, PASID isolation,
+global entries, selective flushes, exact fault records and 120 seeded random
+requests); `--mcu-test` adds nine `mcu-iommu-*` stages and the full
+`tests/run_gpu_mcu_sim.py` run passes (see
+[mmu-integration](mmu-integration.md) §7 and
+[11-gpu-mcu](11-gpu-mcu.md) §9). The unchanged MMU v2 differential still
+passes 321/321, the SoC `--mmu` mode still passes (185,871 cycles,
+`MMU FAULT OK`/`MMU CTX OK`) and all four legacy SoC modes still pass, so the
+device path did not disturb the CU MMU or the physical bypass.
+
+Deliberately **not** claimed: the CP, rasterizer/ROP or any future copy/DMA
+engine is *not* translated yet (the CP still reads rings/descriptors by
+physical address); there is no two-stage (stage-1 + stage-2) translation, no
+ATS/PRI or device-TLB invalidation protocol, no memory-resident PASID-table
+walk per request, no 48-bit IOVA, and no shared SMMU. The MCU aperture is a
+single PASID at a time because it has one outstanding request. The device
+IOMMU is a host/device MMIO/RTL ABI change, not an AISA instruction or golden
+vector change: the gem5 MCU model and the AISA emulator do not execute this
+path, so no gem5 model update or arch-gate evidence is claimed. Full G4 is
+still open (two-stage/ATS/shared IOMMU, coherent fabric, UMA boot, ECC).
 
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus

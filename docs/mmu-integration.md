@@ -24,10 +24,21 @@ Verification status (this branch):
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
 | Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 321/321 requests pass |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 359 tests, 5 skipped, OK |
-| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` |
+| Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
+| Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
+| Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
+| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 381 tests, 5 skipped, OK |
+| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (260.2 s Verilator walltime, 1.67 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 185,871 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` |
-| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS (unchanged behaviour through the bypass) |
+| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 11,999 (`VECADD OK (ring)`), `--triangle32` 107,258 (`TRIANGLE OK`), `--ring --triangle32` 104,722 (`TRIANGLE OK (ring)`) |
+
+The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
+aperture (see §7). The MCU aperture is the first device DMA path to leave the
+physical-address world; the CP and the other engines are still physical. The
+standalone device-IOMMU differential passes 150/150 requests, and the
+`--mcu-test` firmware boot self-test plus the host-side translated-aperture
+stages pass (see §7.6).
 
 ## 1. Module and interface
 
@@ -421,7 +432,225 @@ Measured SoC cycles (including firmware load and CPU polling):
 | Mode | Cycles | Result |
 |---|---|---|
 | `--mmu` (Sv39 vecadd + fault + ASID/privilege) | 185,871 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK` |
-| default vecadd (bypass) | 11,783 | `VECADD OK` |
-| `--ring` vecadd (bypass) | 12,875 | `VECADD OK (ring)` |
-| `--triangle32` (bypass) | 150,191 | `TRIANGLE OK` |
-| `--ring --triangle32` (bypass) | 145,873 | `TRIANGLE OK (ring)` |
+| default vecadd (bypass) | 10,697 | `VECADD OK` |
+| `--ring` vecadd (bypass) | 11,999 | `VECADD OK (ring)` |
+| `--triangle32` (bypass) | 107,258 | `TRIANGLE OK` |
+| `--ring --triangle32` (bypass) | 104,722 | `TRIANGLE OK (ring)` |
+
+## 7. Device IOMMU (G4.5 first increment)
+
+Status: **RTL-verified on the GPU MCU aperture.** The CU MMU v2 in §1–§5
+translates SIMT global loads/stores, but every other GPU master (the MCU
+aperture, the CP, the rasterizer/ROP and any future copy engine) still DMAed
+with physical addresses. This increment puts a small per-PASID device IOMMU in
+front of the MCU aperture and reuses the same walker/TLB instead of writing a
+second Sv39 implementation. The CP, rasterizer/ROP and any future DMA engine
+are **not** translated yet; they are the remaining G4.5 integration.
+
+### 7.1 Module and interface
+
+```scala
+class DevIommuReq extends Bundle {
+  val addr  = UInt(40.W)      // exact IOVA (preserved into the fault record)
+  val write = Bool()
+  val pasid = UInt(3.W)       // 8 contexts
+}
+class DevIommuResp extends Bundle {
+  val paddr = UInt(40.W)
+  val fault = Bool()
+  val faultCode = UInt(8.W)
+}
+class DeviceIommu(c: AuroraConfig) extends Module {
+  val io = IO(new Bundle {
+    val req  = Flipped(Decoupled(new DevIommuReq))
+    val resp = Decoupled(new DevIommuResp)
+    val mem   = new AuroraMemPort(c)  // Sv39 page-table line reads
+    val ptMem = new AuroraMemPort(c)  // 64-byte PASID-table line read
+    val enable = Input(Bool())
+    val flush = Input(Bool())
+    val flushPasid = Input(Bool())
+    val flushPasidVal = Input(UInt(3.W))
+    val tableBase = Input(UInt(40.W))
+    val tableSize = Input(UInt(4.W))
+    val tableLoad = Input(Bool())
+    val tableLoaded = Output(Bool())
+    val tableBusy = Output(Bool())
+    val fault = Output(new DevIommuFault)  // valid, code, addr, pasid, write
+    val faultClear = Input(Bool())
+  })
+}
+```
+
+`req`/`resp` are one-outstanding: the block accepts a request only when nothing
+is in flight and returns exactly one response, including on a fault. The two
+memory masters are the walker and the PASID-table loader; `AuroraTop` adds both
+to the same `MemArbiter` as the CU walkers, CP, MCU data port and graphics
+masters, so no top-level memory port is added. `c.addrBits` must be 40 and the
+port is 512-bit (eight PTEs per line), exactly like the MMU.
+
+### 7.2 PASID table ABI
+
+The table is a **memory-resident 64-byte line** with eight 8-byte entries
+(little-endian), entry `i` at `tableBase + 8*i`:
+
+| Bits | Field |
+|---|---|
+| 27:0 | root PPN (root PA = PPN << 12, 4 KiB aligned) |
+| 30:28 | reserved (ignored) |
+| 31 | valid |
+| 63:32 | reserved (ignored) |
+
+`tableBase` must be 64-byte aligned; `tableSize` is the number of visible
+entries (0..8; a 4-bit register, values above eight behave as eight).
+`IOMMU_TABLE_LOAD` reads that one line on `ptMem` and caches all eight entries
+in registers; translation never pays a PASID-table walk. While `tableLoaded`
+is low (before the first load, or while a reload is in flight) an enabled
+request faults with code 9. A completed reload pulses a flush-all, so the
+previous table's cached translations cannot survive.
+
+### 7.3 Translation semantics
+
+- `enable=0` is the bring-up bypass: `PA = IOVA[39:0]`. The MCU aperture is
+  in this state out of reset and until firmware enables the IOMMU, so SoC
+  builds and firmware that never writes `IOMMU_CTL` keep the old behaviour.
+- `enable=1`: the request PASID must be `< tableSize` and its entry valid;
+  otherwise the response is an immediate fault with code 9. The root PPN
+  becomes a synthetic Sv39 `satp`:
+
+  ```
+  satp[63:60] = 8 (Sv39)     satp[59:44] = zero-extended PASID (ASID)
+  satp[43:28] = 0             satp[27:0]  = PASID-table root PPN
+  ```
+
+  That `satp` drives one ordinary `MMU` instance. PTE layout, superpage rules,
+  the leaf walk order, permission checks, the fault-and-software-manage A/D
+  policy, the 32-entry fully associative TLB (the IOTLB) and the 8-entry
+  page-walk cache are therefore the MMU v2 implementation, not a copy. The
+  `G` bit and flush-by-ASID semantics also carry over: a global leaf matches
+  every PASID, and `IOMMU_FLUSH_PASID` drops only the non-global entries of
+  the current PASID.
+- A device request is issued as an S-mode access with `SUM=1` and `MXR=1`
+  (`MmuReq.user=0, exec=0`): a device may read a U page, an S page and an
+  execute-only page, but R/W/X permissions and A/D are still enforced. A
+  protection violation and a missing A/D bit return the corresponding MMU
+  codes (3 and 7); the device engine sees a contained fault, not a hang.
+- The 40-bit IOVA is zero-extended into the MMU's 64-bit VA container. Sv39
+  uses `vaddr[38:0]`, so a 39-bit IOVA is translated normally and an IOVA with
+  bit 39 set is non-canonical (code 1). The MCU aperture base plus its 28-bit
+  offset must therefore stay below 512 GiB when translation is enabled.
+- `flush` and `flushPasid` map to the MMU's `flush`/`flushAsid`, including the
+  flush-epoch protection against an in-flight walk refilling after the
+  shootdown. A table load ORs a flush-all into the same path.
+
+### 7.4 Fault record and codes
+
+The first fault since the last `faultClear` (or since reset) is latched in a
+sticky record independent of the response channel:
+
+| Field | Meaning |
+|---|---|
+| `valid` | a fault has occurred and was not cleared |
+| `code` | 0..8 = MMU v2 detail (§2.5), 9 = missing/invalid/not-loaded PASID context |
+| `addr` | the exact faulting IOVA (word address, not the 64-byte line) |
+| `pasid` | the faulting PASID |
+| `write` | the access was a store |
+
+A later *successful* request does not clear `valid`; `faultClear` does. The
+code/address/PASID fields retain their last value after the clear (post-mortem
+style, matching `MMU_FLUSH`'s handling of `MMU_FAULT`). The MCU aperture maps
+a fault to a read of `0xffff_ffff` (a faulting store is dropped) and completes
+the core bus cycle, so faulty device DMA is contained.
+
+### 7.5 MCU aperture integration and MMIO
+
+`GpuMcu.scala` instantiates one `DeviceIommu` between the aperture FSM and the
+top arbiter. The aperture IOVA is the exact word address
+`MEM_BASE + (offset & 0x0fff_ffff)`; the IOMMU translates it, and the
+physical line request sent to the arbiter is `paddr[39:6] << 6` with the
+original word selected from the returned line. Keeping the low IOVA bits in
+the request is what makes the fault address exact. The aperture is
+single-outstanding, so the current `IOMMU_PASID` is stable for the whole
+access; firmware changes it only while quiescent.
+
+The firmware-visible MMIO map and the mailbox commands (`IOMMU_REG`,
+`IOMMU_CLEAR`) are in [docs/11-gpu-mcu.md](11-gpu-mcu.md) §3.4/§4. The host
+can therefore read the armed/enabled state, the loaded table, the sticky
+fault (code/address/PASID/write) and the firmware self-test bitmap without a
+second host register window.
+
+### 7.6 Firmware self-test and host verification
+
+Firmware builds two Sv39 roots and the PASID table at boot, loads the table,
+enables translation and runs a directed self-test before `fw_ready`
+(docs/11 §4.5). Both roots identity-map the low 2 MiB with a 2 MiB leaf, so
+firmware code/data, the existing ring/descriptor buffers and the page tables
+themselves keep their original addresses; the remapped window is
+`IOVA 0x4000_0000`/`0x4000_1000` → `PA 0x2_0000`/`0x2_1000` (the next L0
+entry is deliberately invalid), with the PASID-1 root pointing the first page
+at `PA 0x2_2000`. The stages cover:
+
+1. identity write/read;
+2. remapped read (sentinel `0x1091_0000`);
+3. remapped write observed at the identity PA;
+4. a read-only leaf rejecting a store (code 3, exact IOVA);
+5. an invalid level-0 PTE (code 2, read returns `0xffff_ffff`);
+6. PASID 1 reading a different PA for the same IOVA (isolation);
+7. PASID 7 (not in the table) faulting with code 9;
+8. flushing PASID 0 after repointing its read-only leaf, then observing the
+   store at the new PA (shootdown).
+
+The result bitmap is readable by the host (`MCU_CMD_IOMMU_REG(0xd4)`, expect
+`0xff`); the host then sets `MEM_BASE=0x4000_0000` and re-reads the remapped
+and read-only IOVAs through `MCU_CMD_MEM_READ`, triggers the invalid-PTE fault,
+checks the fault code/address and clears it. Because every existing MCU host
+stage uses an identity-mapped address, `--mcu-test`'s old stages keep passing
+with translation enabled, and they now also exercise the translated path.
+
+### 7.7 What is and is not claimed
+
+Implemented and verified:
+
+- 8 PASIDs with a memory PASID table, explicit load and per-PASID roots;
+- Sv39 translation, permissions, superpages, A/D policy, global leaves and
+  the 32-entry IOTLB/page-walk cache reused from MMU v2;
+- flush-all and flush-by-PASID (including table reload) with the flush epoch;
+- precise, contained faults with code, exact IOVA, PASID and access type;
+- MCU aperture integration, firmware boot self-test, host-visible MMIO/mailbox
+  status, and host-side translated-aperture/fault stages;
+- a standalone Verilator differential (`tests/iommu/`) with an independent
+  Python model, directed coverage and a seeded random sequence.
+
+Not claimed (remaining G4.5 / G4):
+
+- **CP and other engines are not translated.** The CP still reads rings and
+  descriptors with physical addresses; there is no VMID/PASID field on the CP
+  context ABI and no second IOMMU port. A future CP attachment should carry a
+  per-context PASID and share this block (or a small number of instances).
+- **No two-stage translation**, no stage-2 IPA→PA, no nested page tables, no
+  ATS/PRI, no device-TLB invalidation protocol and no PASID capability
+  discovery; no 48-bit IOVA/PA.
+- **No shared SMMU** across engines; the MCU's IOTLB is private and a CP
+  attachment would need its own TLB or a shared, coherent one.
+- The PASID table is a single 64-byte line loaded on demand, not a
+  RISC-V-IOMMU device-directory/PASID-table walk per request and not
+  extensible past eight contexts.
+- Aperture faults return all-ones for reads; there is no per-access error
+  status the core can branch on, and no IOVA in the core's own trap record.
+- Hardware A/D updates are still not performed (fault-and-software-manage).
+- The gem5 MCU model and the AISA emulator are unchanged: this is a
+  host/device MMIO/RTL ABI, not an AISA instruction or golden-vector change,
+  so no gem5 arch-gate evidence is claimed or required.
+
+### 7.8 Verification commands
+
+From the repository root:
+
+```bash
+scripts/sbt.sh hw compile
+python3 tests/iommu/run_iommu.py              # elaborate + Verilator + differential
+PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model
+scripts/build_gpu_fw.sh
+JOBS=2 scripts/build_sim.sh
+python3 tests/run_gpu_mcu_sim.py
+PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu
+```

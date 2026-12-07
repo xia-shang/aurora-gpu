@@ -43,12 +43,20 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 > U/S + SUM/MXR enforcement and the fault-and-software-manage A/D policy. See
 > `docs/mmu-integration.md` for the page-table ABI, the CSR window and the
 > remaining phase-2 items.
+>
+> The **G4.5 first increment** adds a per-PASID device IOMMU
+> (`DeviceIommu.scala`) on the GPU MCU aperture. It reuses the MMU walker/TLB
+> with a synthetic Sv39 `satp` per PASID, an 8-entry PASID table, an IOTLB
+> flush-by-PASID, and a sticky fault record. The CP and the other device
+> engines are still physical; they are the remaining G4.5 integration work
+> (`docs/mmu-integration.md` §7).
 
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
 | Translation | Sv39 on global LSU accesses when `useMmu=true`; I-fetch/shared/constant physical | 48-bit VA container, 40-bit PA |
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment) | Shared GPU MMU + per-process PASID, two-stage translation, I-fetch translation, hardware A/D, remote shootdown |
+| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model | G4.2 remainder: 16+ hashed slices/banks, ECC, sectored lines, zero/constant compression, memory controller with FR-FCFS/QoS |
@@ -376,8 +384,10 @@ for multiple L2 slices or peer devices. The CPU has no data cache in this SoC,
 so "host coherent" means "host store invalidates the GPU L2", not a CPU/GPU
 coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
 is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
-there is no IOMMU/ATS, no UMA/system-memory boot, and no acquire/release or
-litmus-observable weak model (`MEMBAR` is still a no-op). Host reads are not
+the G4.5 device IOMMU translates the MCU aperture only (no CU/CP/ATS path,
+no two-stage translation), there is no UMA/system-memory boot, and no
+acquire/release or litmus-observable weak model (`MEMBAR` is still a no-op).
+Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read
 after a kernel/raster/ROP/CP fence is correct, while a host read of a dirty
 device line *without* such a boundary is not part of the model.

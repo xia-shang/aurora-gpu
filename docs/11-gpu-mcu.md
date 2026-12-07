@@ -5,7 +5,11 @@ RV32I firmware image builds, the design elaborates, and the Verilator
 `--mcu-test` runs the complete boot → heartbeat/mailbox → aperture → CP
 ownership → TIMESTAMP+FENCE ring → head/fence readback → preemption → context
 restore → second ring sequence → firmware-built `DISPATCH` of a real `vecadd`
-kernel, and reports `GPU MCU TEST PASS`. The gem5
+kernel, and reports `GPU MCU TEST PASS`. The **G4.5 first increment** moves
+the MCU aperture under a per-PASID device IOMMU (identity + remapped page
+tables, PASID isolation, precise faults, flush-by-PASID); the firmware sets it
+up and self-tests it at boot, and the host verifies it through new mailbox
+commands. The gem5
 overlay models the same host window functionally (it does not execute RV32I);
 the RTL firmware is the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
@@ -14,10 +18,11 @@ the RTL firmware is the end-to-end implementation. See
 four hardware ring contexts with independent heads/tails/fences/IRQs/faults,
 and the firmware selects a context through `CP_CTX_SEL` while keeping the
 four-entry software context table and command-boundary preemption. Production
-front-end work still missing: per-process page tables + IOMMU on the aperture,
-mid-command preemption, full CU state save/restore, nested IRQ handling,
-per-context hang detection, CU/raster/ROP drain on reset, host-coherent (or
-uncached) ring publication, MCU I-cache/MPU/ECC and power/clock gating. It is
+front-end work still missing: IOMMU coverage of the CP/DMA paths (the MCU
+aperture is translated since G4.5), two-stage/ATS translation, mid-command
+preemption, full CU state save/restore, nested IRQ handling, per-context hang
+detection, CU/raster/ROP drain on reset, host-coherent (or uncached) ring
+publication, MCU I-cache/MPU/ECC and power/clock gating. It is
 defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 its full-system evidence is V1/V2 in
@@ -103,7 +108,7 @@ The window lives in the free 0x02c0..0x02ff slot between the global perf block
 |---|---|---|
 | `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x3f00` |
 | `0x0000_4000..0x0000_40ff` | 256 B | MCU control/status + CP shadow (table below) |
-| `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; physical = `MCU_MEM_BASE + (addr & 0x0fff_ffff)` |
+| `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; IOVA = `MCU_MEM_BASE + (addr & 0x0fff_ffff)`. When the G4.5 IOMMU is enabled the IOVA is translated through the selected PASID; otherwise it bypasses to `PA = IOVA` |
 
 The aperture is **not** a separate memory: the MCU memory master joins the
 existing top-level `MemArbiter` next to the CUs and CP, so MCU loads/stores use
@@ -155,6 +160,36 @@ registers then address context 0 exactly as before. `CP_STATUS` bit0 is the
 global "any context busy" flag (used by the firmware's command-boundary
 preemption wait), while bits1..3 describe the selected context.
 
+### 3.4 Device IOMMU (G4.5)
+
+The aperture data path goes through a per-PASID device IOMMU
+(`DeviceIommu.scala`; the full module/PTE contract is in
+[`mmu-integration.md` §7](mmu-integration.md#7-device-iommu-g45-first-increment)).
+The firmware owns it: it builds the page tables and the PASID table in system
+memory, loads the table, enables translation and runs a directed self-test.
+The MMIO registers are at `0x40a4..0x40d4` in the MCU window:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x40a4` | `IOMMU_CTL` | RW | bit0: global enable (0 = bypass, `PA = IOVA`) |
+| `0x40a8` | `IOMMU_PASID` | RW | bits[2:0]: PASID used by the aperture |
+| `0x40ac`/`0x40b0` | `IOMMU_TABLE_BASE_LO/HI` | RW | PASID-table physical base (64-byte aligned) |
+| `0x40b4` | `IOMMU_TABLE_SIZE` | RW | number of valid table entries (0..8) |
+| `0x40b8` | `IOMMU_TABLE_LOAD` | W1P | load the table's 64-byte line; pulses a flush-all |
+| `0x40bc` | `IOMMU_FLUSH` | W1P | flush every PASID's IOTLB/page-walk entries |
+| `0x40c0` | `IOMMU_FLUSH_PASID` | W1P | flush the current `IOMMU_PASID`'s non-global entries |
+| `0x40c4` | `IOMMU_STATUS` | RO | bit0 enable, bit1 table loaded, bit2 fault valid, bit3 fault was a write, `[7:4]` table size, `[15:8]` fault code, `[18:16]` fault PASID |
+| `0x40c8`/`0x40cc` | `IOMMU_FAULT_ADDR_LO/HI` | RO | exact faulting IOVA (40 bits) |
+| `0x40d0` | `IOMMU_FAULT_CLEAR` | W1P | clear the sticky fault `VALID` |
+| `0x40d4` | `IOMMU_TEST_RESULT` | RW | firmware self-test bitmap (`0xff` = all stages pass) |
+
+The aperture is single-outstanding, so one PASID is in flight at a time; the
+firmware changes `IOMMU_PASID` only while quiescent. A fault is contained: the
+faulting aperture read returns `0xffff_ffff`, a faulting write is dropped, and
+the fault record keeps the code, exact IOVA, PASID and access type. The CP and
+its ring/descriptor fetches are **not** translated in this increment; they
+still use physical addresses.
+
 ## 4. Firmware ABI (mailbox)
 
 The mailbox is single-outstanding: the host writes `MBOX_IN`, then writes
@@ -186,6 +221,8 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x17` | `LAUNCH` | address of a 5-word launch spec | fence sequence, or `0xffff_ffff` on timeout/fault |
 | `0x18` | `IRQ_MODE` | bit0: 1 = handle the mailbox in IRQ, 0 = poll | new mode |
 | `0x19` | `IRQ_STATS` | 0 | IRQ handler entry count |
+| `0x1a` | `IOMMU_REG` | MCU IOMMU MMIO offset (`0xa4..0xd4`) | the 32-bit IOMMU register, or `0xffff_ffff`/error for an out-of-range offset |
+| `0x1b` | `IOMMU_CLEAR` | 0 | 0, after clearing the sticky IOMMU fault record |
 
 ### 4.1 Context descriptor
 
@@ -273,6 +310,31 @@ mailbox to the interrupt path:
 command was serviced by the interrupt path rather than the poll loop. There is
 one non-nested handler and no per-command latency bound yet.
 
+### 4.5 Device-IOMMU boot self-test
+
+Before setting `fw_ready`, the firmware builds and enables the device IOMMU
+and stores a one-bit-per-stage result in `IOMMU_TEST_RESULT`; the host reads
+it with `IOMMU_REG(0xd4)` and expects `0xff`. The stages are:
+
+| Bit | Stage |
+|---|---|
+| 0 | identity aperture write/read (2 MiB identity leaf) |
+| 1 | remapped 4 KiB read (IOVA `0x4000_0000` → PA `0x2_0000`) |
+| 2 | remapped write observed at PA `0x2_0004` under identity |
+| 3 | read-only leaf write faults with code 3 and the exact IOVA |
+| 4 | invalid level-0 PTE read returns `0xffff_ffff` and faults with code 2 |
+| 5 | PASID 1 maps the same IOVA to PA `0x2_2000` (isolation) |
+| 6 | PASID 7 (not in the table) faults with code 9 |
+| 7 | after repointing the read-only leaf and flushing PASID 0, the write succeeds (shootdown observed) |
+
+The page tables live in the low 2 MiB, which the PASID roots identity-map, so
+the rest of the firmware and every existing MCU host stage keep using their
+original addresses; the only behavioural change is that the aperture now
+translates them. The testbench preloads the remapped pages with sentinels
+(`0x1091_0000`, `0x1091_1000`, `0x1091_2000`); the self-test restores the
+read-only leaf and leaves PASID 0 selected, translation enabled and the fault
+record clear.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -314,6 +376,12 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
   `MEM_READ`/descriptor fetch through it. Aperture requests are 64-byte line
   aligned with word selection in the response, matching the CP and CU memory
   protocol.
+- G4.5 device IOMMU on that aperture: 8 PASID contexts loaded from a 64-byte
+  memory table, Sv39 through the MMU v2 walker/TLB, per-PASID IOTLB flush,
+  exact-IOVA contained faults (code 9 for a missing PASID context) and a
+  firmware boot self-test that the host reads back. The existing MCU stages
+  run through identity leaves; a remapped IOVA and a deliberate fault prove
+  the translated path and isolation.
 - Firmware command set that a real driver could use: configure a context,
   ring the doorbell, wait for a fence, inspect the CP, switch/preempt, and
   launch a real kernel via `MCU_CMD_LAUNCH`.
@@ -339,19 +407,23 @@ without touching another context.
 
 ## 7. Explicit limitations (bring-up vs production)
 
-- **No instruction cache / no MMU in the MCU.** Firmware executes from local
+- **No instruction cache / no MCU-local MMU.** Firmware executes from local
   SRAM; external instruction fetch works through the aperture but is slow and
-  untested. No user/kernel isolation, no MPU/PMEM, no ECC on the SRAM.
+  untested. The G4.5 IOMMU translates only the MCU aperture's *data* path, not
+  instruction fetches or the SRAM bus. No user/kernel isolation, no MPU/PMEM,
+  no ECC on the SRAM.
 - **Preemption is at command boundaries.** The CP executes one command at a
   time and `preempt` takes effect only between commands; there is no
   mid-command abort/drain. A production GPU needs CP command-abort/drain plus
-  per-context page tables and isolation (IOMMU/SMMU) on the aperture.
+  per-context page tables and isolation (IOMMU/SMMU) on every engine's DMA
+  path; only the MCU aperture has that so far.
   `reset(ctx)` aborts the CP's in-flight command, but CU/rasterizer/ROP work
   already launched for that context is not drained or reset.
-- **Four hardware contexts, but no process isolation yet.** Each context has
-  its own ring/fence/IRQ/fault/reset state; there are no ASIDs/VMIDs, no
-  per-context page tables and no IOMMU on the MCU aperture. Contexts are a
-  scheduling/isolation foundation, not a security boundary.
+- **Four hardware contexts, but no CP process isolation yet.** Each context
+  has its own ring/fence/IRQ/fault/reset state. The G4.5 device IOMMU gives
+  the MCU aperture PASID isolation, but the CP still fetches rings and
+  descriptors by physical address and has no VMID/PASID field, so contexts
+  remain a scheduling foundation, not a security boundary for CP traffic.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
@@ -388,43 +460,49 @@ without touching another context.
 | `thirdparty/picorv32/` | pinned PicoRV32 submodule (ISC) |
 | `hw/src/main/scala/aurora/PicoRV32.scala` | BlackBox, `McuCpCtrl`, `McuCpStatus` |
 | `hw/src/main/scala/aurora/GpuMcu.scala` | SRAM, decoder, mailbox, CP shadow, aperture adapter |
+| `hw/src/main/scala/aurora/DeviceIommu.scala` | G4.5 per-PASID device IOMMU (PASID table, Sv39 wrapper, IOTLB flush, fault record) |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MCU integration, arbiter port, CP ownership mux |
 | `hw/src/main/scala/aurora/Host.scala` | host MCU window constants |
-| `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` |
+| `sw/gpu-fw/` | `link.ld`, `start.S`, `main.c`, `gpu_mcu.h` (IOMMU self-test in `main.c`) |
 | `scripts/build_gpu_fw.sh` | RV32I firmware build |
 | `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
 | `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
+| `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
+| `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/g7b`, based on master `bb62976`,
-which contains the G7 multi-ring cherry-pick `0206f5f`) with the serial,
-memory-capped build flow:
+Verified in this worktree (branch `feature/g4e`, based on master `e9ea75d`)
+with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 2792 B (16 KiB limit) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 3944 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
-| Verilator model (`scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 218.4 s Verilator walltime (1.59 GB allocated); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 48 named stages, **76,383 cycles**, 220 s wall |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 48 stages |
-| `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu` | pass, 12 tests |
+| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 258.6 s Verilator walltime (1.66 GB allocated); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 57 named stages, **55,977 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 57 stages |
+| `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
+| `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass, 25 tests |
+| SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | **PASS**: `--mmu` 185,871 cycles (`MMU FAULT OK`/`MMU CTX OK`), default 10,697, `--ring` 11,999, `--triangle32` 107,258, `--ring --triangle32` 104,722 |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
-The 48 stages include the G7 two-context group (`ctx1` config/doorbell/fence/
-head/timestamp, `ctx-count`/`ctx-state`, `ctx0` switch/head/fence), the
-firmware-built `DISPATCH` and the IRQ-mode group. The launch executes 32
-threads of the `vecadd` kernel and the test checks all 32 output words
+The 57 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+bitmap, live status, remapped/read-only IOVA reads, contained fault
+code/address, clear), the G7 two-context group (`ctx1`
+config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
+switch/head/fence), the firmware-built `DISPATCH` and the IRQ-mode group. The
+launch executes 32 threads of the `vecadd` kernel and the test checks all 32 output words
 (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`). IRQ mode still uses the
 single non-nested PicoRV32 handler described in §7; the wall time is
 dominated by the `-O0` Verilator model, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 
-All three were real control-path bugs, found by enabling the full sequence
-rather than stopping at the heartbeat:
+These are real control-path bugs, found by enabling the full sequence rather
+than stopping at the heartbeat:
 
 1. **Mailbox ack/reply race.** The firmware acknowledged `MBOX_IN` *after*
    `respond()`. The host could see the reply, post its next command, and then
@@ -436,11 +514,20 @@ rather than stopping at the heartbeat:
    the response. Reads at +4/+12 of a descriptor line returned the word at
    +8/+16, so the ring size and fence sequence read as zero and the CP faulted
    with `0x42` (`BadConfig`). Fix: align the line address down and select the
-   requested word from the line (`extLineOff`).
+   requested word from the line (`extPaddrLine` + `extWord`).
 3. **CP TIMESTAMP line write.** `TIMESTAMP` also sent the unaligned payload
    address with in-line strobes, so a timestamp at `+8` landed at `+16` in the
    backing store. This was caught by the second ring's timestamp at `0x2408`.
    Fix: issue the 64-byte-aligned line address in `CommandProcessor.sTimestamp`.
+4. **IOMMU self-test PTE edit while MEM_BASE was remapped.** The flush-by-PASID
+   stage warmed the read-only translation, then wrote the new leaf PTE through
+   the aperture while `MEM_BASE` was still `0x4000_0000`, so the PTE store
+   targeted the (unmapped) `0x4000_6008` and was dropped; the retried store
+   still hit the old read-only TLB entry. The self-test bitmap came back
+   `0x7f` instead of `0xff`. Fix: switch `MEM_BASE` back to 0 for the PTE edit
+   (and to the remapped window only for the device accesses), then flush and
+   retry. This is exactly the kind of table-update ordering the shootdown test
+   is meant to catch.
 
 Commands used (one heavy build at a time; `build_sim.sh` applies the memory
 cap):
