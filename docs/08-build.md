@@ -49,21 +49,30 @@ From the repository root:
 source scripts/env.sh
 
 # Chisel compile and SystemVerilog emission.
-# The output path is relative to hw/ because scripts/sbt.sh cd's there:
-#   hw/build/rtl/AuroraTop.sv
+# The output path is relative to hw/ because scripts/sbt.sh cd's there.
 scripts/sbt.sh hw compile
-scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
+
+# Block-level elaboration (docs/20-block-elaboration.md): the real L2/GpuMcu
+# bodies are generated separately and the top references them as blackboxes.
+scripts/build_blocks.sh                     # hw/build/rtl-blocks/{L2,GpuMcu}.sv
+scripts/sbt.sh hw "runMain aurora.Generator build/rtl"   # hw/build/rtl/AuroraTop.sv
 
 # Verilator build: re-elaborates unless SKIP_RTL=1.
 scripts/build_sim.sh
 # result: build/obj_dir/aurora_sim
 
-SKIP_RTL=1 scripts/build_sim.sh        # reuse hw/build/rtl/AuroraTop.sv
+SKIP_RTL=1 scripts/build_sim.sh        # reuse the three existing .sv files
+
+# Fallback / A/B: the pre-pilot monolithic top (L2 and MCU elaborated inside).
+scripts/sbt.sh hw "runMain aurora.Generator build/rtl-monolithic --monolithic"
+AURORA_MONOLITHIC=1 scripts/build_sim.sh
 ```
 
 `scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 8`
 (override with `VERILATOR_OPT`), top module `AuroraTop`, output directory
-`build/obj_dir`, and several width/latch warnings disabled. `-O0` is the
+`build/obj_dir`, and several width/latch warnings disabled. In the default
+flow it compiles `AuroraTop.sv`, `L2.sv`, `GpuMcu.sv`; `AURORA_MONOLITHIC=1`
+compiles only the self-contained top. `-O0` is the
 default because Verilator 5.032's `-O1` pass does not converge on the
 4-way-L2 model; it affects build time only. The script links `sim/main.cpp`
 and the pinned
