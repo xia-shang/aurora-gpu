@@ -166,7 +166,7 @@ configure_file(demos/aurora_icd.x86_64.json.in
 # ----- demo shaders ---------------------------------------------------------
 set(DEMO_SPV_DIR "${CMAKE_CURRENT_BINARY_DIR}/shaders")
 file(MAKE_DIRECTORY "${DEMO_SPV_DIR}")
-set(DEMO_SHADERS vecadd saxpy)
+set(DEMO_SHADERS vecadd saxpy matmul)
 foreach(shader IN LISTS DEMO_SHADERS)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
@@ -305,6 +305,7 @@ target_link_libraries(aurora_vk_demo PRIVATE "${VULKAN_LOADER_LIBRARY}")
 target_compile_definitions(aurora_vk_demo PRIVATE
   AURORA_DEMO_SHADER_DIR="${DEMO_SPV_DIR}")
 add_dependencies(aurora_vk_demo shader_vecadd shader_saxpy)
+add_dependencies(aurora_vk_demo shader_matmul)
 
 add_executable(aurora_vk_triangle demos/triangle/triangle.c)
 target_include_directories(aurora_vk_triangle PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -438,6 +439,11 @@ add_test(NAME demo_saxpy COMMAND aurora_vk_demo
 set_tests_properties(demo_saxpy PROPERTIES
   ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 
+add_test(NAME demo_matmul COMMAND aurora_vk_demo
+         "${DEMO_SPV_DIR}/matmul.spv" matmul)
+set_tests_properties(demo_matmul PROPERTIES
+  ENVIRONMENT "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
+
 add_test(NAME demo_llm COMMAND aurora_vk_llm
          "${DEMO_SPV_DIR}/gemv_int8.spv" "${DEMO_SPV_DIR}/gemv_fp16.spv")
 set_tests_properties(demo_llm PROPERTIES
@@ -473,12 +479,18 @@ add_test(NAME demo_saxpy_sim
           "${DEMO_SPV_DIR}/saxpy.spv"
           "${CMAKE_CURRENT_BINARY_DIR}"
           "${AURORA_ROOT}" saxpy)
+add_test(NAME demo_matmul_sim
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
+          "$<TARGET_FILE:aurora_vk_demo>"
+          "${DEMO_SPV_DIR}/matmul.spv"
+          "${CMAKE_CURRENT_BINARY_DIR}"
+          "${AURORA_ROOT}" matmul)
 set(AURORA_SIM_TEST_ENV
   "VK_ICD_FILENAMES=${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json;VK_LOADER_DEBUG=error")
 if(AURORA_SIM)
   list(APPEND AURORA_SIM_TEST_ENV "AURORA_SIM=${AURORA_SIM}")
 endif()
-set_tests_properties(demo_vecadd_sim demo_saxpy_sim PROPERTIES
+set_tests_properties(demo_vecadd_sim demo_saxpy_sim demo_matmul_sim PROPERTIES
   SKIP_RETURN_CODE 77
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 

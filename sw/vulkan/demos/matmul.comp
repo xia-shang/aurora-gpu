@@ -1,0 +1,29 @@
+// Aurora Vulkan demo: plain 16x16x16 FP32 GEMM, C = A * B.
+//
+// This is an ordinary Vulkan compute shader (no cooperative matrix, no
+// tensor-core extension).  It exercises the generic SPIR-V -> LLVM -> AISA
+// compute path with three storage buffers and a uniform loop nest, and runs
+// unchanged on the CPU reference backend and the RTL SimBackend.
+//
+// Dimensions are compile-time constants so the shader needs no push
+// constants.  The wide DWORD multiply/add selects are avoided: the index is
+// formed with shifts and the accumulation is plain FP32 FFMA.
+#version 450
+layout(local_size_x = 64) in;
+
+layout(std430, binding = 0) buffer A { float a[]; };
+layout(std430, binding = 1) buffer B { float b[]; };
+layout(std430, binding = 2) buffer C { float c[]; };
+
+const uint N = 16;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint i = gid >> 4;        // row, 0..15
+    uint j = gid & 15u;       // column, 0..15
+    float acc = 0.0;
+    for (uint k = 0; k < N; ++k) {
+        acc += a[i * N + k] * b[k * N + j];
+    }
+    c[i * N + j] = acc;
+}

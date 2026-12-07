@@ -4,8 +4,9 @@ Status: **implemented and verified for the compute subset and, since G6, for a
 64×64 triangle/cube graphics slice** (a bring-up fragment, not a production
 backend).  The existing Vulkan ICD (`sw/vulkan`) can execute both subsets on
 the Verilator RTL model (`build/obj_dir/aurora_sim`) instead of the host
-`RefBackend`.  The `vecadd` and `saxpy` demos run end-to-end through the system
-Vulkan loader and verify 1024/1024 elements on the RTL.  `vkCmdDraw` now
+`RefBackend`.  The `vecadd`, `saxpy` and plain `matmul` demos run end-to-end
+through the system Vulkan loader and verify 1024/1024/256 elements on the RTL.
+`vkCmdDraw` now
 lowers to the A20 rasterizer, the AISA vertex/fragment stages and the ROP
 (§5); a draw outside the documented subset fails loudly instead of silently
 falling back to the host rasterizer.  The non-ICD `tests/graphics/` demos still
@@ -382,7 +383,7 @@ make sim          # scripts/env.sh + scripts/build_sim.sh → build/obj_dir/auro
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
 cmake --build build/vulkan -j"$(nproc)"
-ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|sim_backend_unit' \
+ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|demo_matmul_sim|sim_backend_unit' \
       --output-on-failure
 ```
 
@@ -390,11 +391,12 @@ ctest --test-dir build/vulkan -R 'demo_vecadd_sim|demo_saxpy_sim|sim_backend_uni
 |---|---|
 | `demo_vecadd_sim` | runs `aurora_vk_demo vecadd.spv` through the **system loader** with `AURORA_VK_BACKEND=sim`; checks the SimBackend device name, `phase 1 vecadd: PASS (1024 elements`, `demo: PASS`, and reports the RTL cycle count |
 | `demo_saxpy_sim` | same for `saxpy.spv` (4-iteration shader loop) |
+| `demo_matmul_sim` | same for `matmul.spv`, an ordinary 16×16×16 FP32 GEMM (no cooperative matrix): checks all 256 outputs |
 | `sim_backend_unit` | links the ICD libraries directly: compiles `vecadd.spv`, builds the constant bank, dispatches twice through `SimBackend`, verifies 1024/1024 results each time (host-visible updates + new push constants), and checks that oversized blocks / 2-D grids are rejected |
 | `demo_triangle_rtl` | renders the triangle at 64×64 twice (`ref`, then `sim`), requires the SimBackend device and one `raster`/`shade`/`rop` stage run, and compares the images pixel for pixel (§5) |
 | `demo_cube_rtl` | same at 64×64 for the depth-tested cube (two draws, culling and the ROP depth test); the cube demo also checks its CPU reference, hidden faces and depth buffer |
 
-All five exit 77 (CTest "skipped") when no simulator is available, so a Vulkan
+All six exit 77 (CTest "skipped") when no simulator is available, so a Vulkan
 build without the RTL still passes `ctest`.  Expected output on the default RTL
 configuration:
 
@@ -490,7 +492,7 @@ Useful environment knobs:
 | `sw/vulkan/src/icd/icd.cpp` | `AURORA_VK_BACKEND` selection, physical-device naming, narrow-address compile option, graphics pipeline gates, `execute_rtl_draw` |
 | `sw/vulkan/include/aurora/compiler.hpp`, `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` | `CompileOptions::narrow_addresses` |
 | `sw/vulkan/tools/spirv2aisa_main.cpp` | `--narrow-addresses` CLI flag |
-| `sw/vulkan/tests/run_sim.sh` | loader-level CTest driver (`demo_vecadd_sim`, `demo_saxpy_sim`) |
+| `sw/vulkan/tests/run_sim.sh` | loader-level CTest driver (`demo_vecadd_sim`, `demo_saxpy_sim`, `demo_matmul_sim`) |
 | `sw/vulkan/tests/test_sim_backend.cpp` | direct backend unit test (`sim_backend_unit`) |
 | `sw/vulkan/tests/run_graphics_rtl.py` | loader-level RTL graphics CTest driver (`demo_triangle_rtl`, `demo_cube_rtl`) |
 | `sw/vulkan/demos/triangle`, `sw/vulkan/demos/cube` | `AURORA_VK_GRAPHICS_SIZE` (16..1024) selects the render size; the RTL tests use 64 |

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Run one Vulkan compute demo through the loader on the Verilator/RTL backend.
 #
-#   run_sim.sh <demo-binary> <shader.spv> <build-dir> <repo-root> <vecadd|saxpy>
+#   run_sim.sh <demo-binary> <shader.spv> <build-dir> <repo-root> <vecadd|saxpy|matmul>
 #
 # Exits 0 on PASS, 1 on failure, and 77 (CTest SKIP_RETURN_CODE) when no
 # simulator is available, so a plain `cmake --build` + `ctest` without an RTL
@@ -10,7 +10,7 @@
 set -uo pipefail
 
 if [ "$#" -ne 5 ]; then
-    echo "usage: $0 <demo-binary> <shader.spv> <build-dir> <repo-root> <vecadd|saxpy>" >&2
+    echo "usage: $0 <demo-binary> <shader.spv> <build-dir> <repo-root> <vecadd|saxpy|matmul>" >&2
     exit 2
 fi
 
@@ -54,6 +54,8 @@ LOG="$BUILD/sim-${MODE}.log"
 ARGS=("$SHADER")
 if [ "$MODE" = "saxpy" ]; then
     ARGS+=("saxpy")
+elif [ "$MODE" = "matmul" ]; then
+    ARGS+=("matmul")
 fi
 
 echo "== Vulkan ${MODE} on the RTL simulator =="
@@ -77,6 +79,8 @@ fi
 
 if [ "$MODE" = "saxpy" ]; then
     EXPECT="phase 1 saxpy loop: PASS (1024 elements"
+elif [ "$MODE" = "matmul" ]; then
+    EXPECT="phase 1 matmul: PASS (256 elements"
 else
     EXPECT="phase 1 vecadd: PASS (1024 elements"
 fi
