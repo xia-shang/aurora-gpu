@@ -707,10 +707,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
             d.rc <= (31 - MMA.D_BLOCK + 1).U &&
             d.rd <= (31 - MMA.D_BLOCK + 1).U &&
             !d.raUni && !d.rbUni && !d.rdUni
-          // Both K=16 shapes share the fragment ABI; the unit selects the
-          // INT8 or FP16 datapath from the opcode (docs/mma.md).
+          // All K=16 shapes share the fragment ABI; the unit selects the
+          // INT8, FP16 or BF16 datapath from the opcode (docs/mma.md).
           val supportedOp = d.opBase === ISA.Mma.M16N8K16.U ||
-            d.opBase === ISA.Mma.M16N8K16_F16.U
+            d.opBase === ISA.Mma.M16N8K16_F16.U ||
+            d.opBase === ISA.Mma.M16N8K16_BF16.U
           when(!supportedOp) {
             faultThis := true.B
             faultCodeThis := 1.U

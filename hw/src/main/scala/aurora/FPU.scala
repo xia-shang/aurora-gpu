@@ -101,6 +101,9 @@ class FP32Add extends Module {
   val bothInfOpposite = infA && infB && (sa =/= sb)
   val nanRes = nanA || nanB || bothInfOpposite
   val infRes = infA || infB
+  // (+0) + (-0) and an exact cancellation are +0 in RNE; (-0) + (-0) keeps
+  // the sign.  (A zero result can also be a subnormal cancelled exactly.)
+  val zeroSign = Mux(sa === sb, sa, false.B)
 
   io.out := Mux(
     nanRes,
@@ -110,7 +113,7 @@ class FP32Add extends Module {
       FPUtil.inf(bigSign),
       Mux(
         isZeroRes,
-        0.U(32.W),
+        Cat(zeroSign, 0.U(31.W)),
         Mux(overflow, FPUtil.inf(bigSign), normalOut)
       )
     )
@@ -146,12 +149,20 @@ class FP32Mul extends Module {
 
   val prod = sigA * sigB
   val expSum = expA.zext + expB.zext - 127.S
-  val msb = PriorityEncoder(Reverse(prod))
-  // Product of two 24-bit normalized significands lies in [2^46, 2^48).
-  val needShift = prod(47)
-  val prodN = Mux(needShift, prod >> 1, prod)
-  val expN0 = expSum + needShift.zext
-  val stickyShift = needShift && prod(0)
+  // Product of two 24-bit *normalized* significands lies in [2^46, 2^48),
+  // but a subnormal operand contributes a non-normalized significand (its
+  // implicit bit is zero), so the product's MSB can sit below bit 46.
+  // Normalize it with a left shift and subtract the shift from the exponent.
+  // BF16 MMA needs this: bfloat16 subnormals widen to binary32 subnormals.
+  // PriorityEncoder(Reverse(x)) counts from the top, so convert to a bit
+  // index (as FP32Add does): index = width - 1 - encoded.
+  val msbIdx = 47.U - PriorityEncoder(Reverse(prod))
+  val leftN = Mux(msbIdx < 46.U, (46.U - msbIdx)(5, 0), 0.U(6.W))
+  val prodL = (prod << leftN)(47, 0)
+  val needShift = prodL(47)
+  val prodN = Mux(needShift, prodL >> 1, prodL)
+  val expN0 = expSum + needShift.zext - leftN.zext
+  val stickyShift = needShift && prodL(0)
 
   val subnormal = expN0 < 1.S
   val extraRight = Mux(subnormal, 1.S - expN0, 0.S)

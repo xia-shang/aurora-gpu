@@ -169,7 +169,8 @@ object ISA {
   object Mma {
     val M16N8K16 = 0
     val M16N8K16_F16 = 1
-    val M16N8K8_TF32 = 2
+    // Op 2 carries BF16; the TF32 shape has no assigned opcode (docs/mma.md).
+    val M16N8K16_BF16 = 2
     val MMA_SYNC = 3
     val WMMA_LOAD = 4
     val WMMA_STORE = 5
