@@ -1,5 +1,19 @@
 #!/usr/bin/env bash
 # Elaborate the Chisel design and build the Verilator simulator.
+#
+# Default flow (block-level elaboration, docs/20-block-elaboration.md):
+#   1. scripts/build_blocks.sh generates hw/build/rtl-blocks/{L2,GpuMcu}.sv
+#      (only the stale block is regenerated);
+#   2. aurora.Generator emits hw/build/rtl/AuroraTop.sv with blackbox
+#      references to `L2`/`GpuMcu`;
+#   3. Verilator compiles the top, the two block files and picorv32.
+#
+# AURORA_MONOLITHIC=1 restores the pre-pilot flow (all blocks elaborated inside
+# `AuroraTop`; one SV file), for A/B testing or as a fallback.
+#
+#   scripts/build_sim.sh                    # incremental block flow
+#   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
+#   AURORA_MONOLITHIC=1 scripts/build_sim.sh
 set -euo pipefail
 
 # Guard the host against a runaway firtool: a global OOM at >29 GB froze the
@@ -36,12 +50,40 @@ else
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
 fi
 
+# Block-elaboration pilot (docs/20-block-elaboration.md).
+BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
+MONOLITHIC="${AURORA_MONOLITHIC:-0}"
+case "$MONOLITHIC" in
+  1|true|TRUE|yes|YES) MONOLITHIC=1 ;;
+  *) MONOLITHIC=0 ;;
+esac
+
+# RTL paths are relative to the repository root; sbt runs from hw/.
+rtl_path() { case "$1" in /*) printf '%s' "$1" ;; *) printf 'hw/%s' "$1" ;; esac; }
+
 if [[ "${SKIP_RTL:-0}" != "1" ]]; then
-  "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR"
+  if [[ "$MONOLITHIC" == 1 ]]; then
+    "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR --monolithic"
+  else
+    "$ROOT/scripts/build_blocks.sh"
+    "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR"
+  fi
 fi
 mkdir -p "$OBJ_DIR"
-echo "[build_sim] mma=$MMA_SIM rtl=$RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
+echo "[build_sim] mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+     "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" >&2
+
+RTL_SOURCES=("$(rtl_path "$RTL_DIR")/AuroraTop.sv")
+if [[ "$MONOLITHIC" == 0 ]]; then
+  # The top only references these modules; their bodies come from GenBlocks.
+  RTL_SOURCES=(
+    "$(rtl_path "$BLOCK_RTL_DIR")/L2.sv"
+    "$(rtl_path "$BLOCK_RTL_DIR")/GpuMcu.sv"
+    "${RTL_SOURCES[@]}"
+  )
+fi
+
 # Verilator 5.032's -O1 optimizer stalls on the default 4-way-L2 model (no
 # output after several minutes); -O0 emits it quickly and only changes build
 # time, not behaviour. Override with VERILATOR_OPT=-O1 to reproduce.
@@ -54,5 +96,5 @@ verilator --cc --exe --build "$VERILATOR_OPT" -j "$JOBS" \
   -o "$SIM_NAME" \
   -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
   -Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN -Wno-INFINITELOOP \
-  "hw/$RTL_DIR/AuroraTop.sv" sim/main.cpp \
+  "${RTL_SOURCES[@]}" sim/main.cpp \
   thirdparty/picorv32/picorv32.v
