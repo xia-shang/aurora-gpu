@@ -19,7 +19,15 @@ import chisel3.util._
   * set the CP owns launch, raster and ROP control, and the host-visible CP
   * registers report ring/fence/IRQ/fault state.
   */
-class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
+/** `monolithic = false` (the default) instantiates the [[L2BlackBox]] and
+  * [[GpuMcuBlackBox]] stubs, which the top elaborates against without
+  * elaborating those blocks; the real modules are generated separately by
+  * [[GenBlocks]] and linked into simulation/synthesis by the build scripts
+  * (docs/20-block-elaboration.md). `monolithic = true` restores the original
+  * fully-elaborated top for an A/B build or a fallback.
+  */
+class AuroraTop(c: AuroraConfig = AuroraConfig.default,
+                monolithic: Boolean = false) extends Module {
   val io = IO(new Bundle {
     val host = Flipped(new HostBus)
     /** Coherent host-write aperture (G4.3). See [[HostCohPort]]. */
@@ -38,7 +46,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // GPU firmware/front-end processor. It executes its own firmware from a
   // private SRAM and drives the CP ring through a 16-register host window and
   // an internal CP shadow (see docs/11-gpu-mcu.md).
-  val mcu = Module(new GpuMcu(c))
+  // Block-elaboration pilot: by default the MCU is a blackbox stub whose
+  // separately generated `GpuMcu.sv` provides the real module. `--monolithic`
+  // (AURORA_MONOLITHIC=1) swaps the real module back in.
+  val mcu: GpuMcuPorts =
+    if (monolithic) {
+      Module(new GpuMcu(c))
+    } else {
+      // An ExtModule has no implicit clock/reset, so the stub declares and we
+      // connect them explicitly; the real Module above is clocked implicitly.
+      val m = Module(new GpuMcuBlackBox(c))
+      m.clock := clock
+      m.reset := reset.asBool
+      m
+    }
   // Every device master joins one round-robin arbiter and then the shared L2:
   // each CU contributes its L1 data/instruction port and, when `useMmu`, its
   // page-table walk port; the CP and the MCU add one each; the rasterizer and
@@ -70,7 +91,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default) extends Module {
   // operation: the L2 is flushed before it is bypassed and invalidated before
   // it is re-enabled (see the host write path below).
   val l2En = RegInit(c.useL2.B)
-  val l2: Option[L2] = if (c.useL2) Some(Module(new L2(c))) else None
+  // Same block-elaboration contract for the L2 (see mcu above and
+  // docs/20-block-elaboration.md). The separately generated `L2.sv` supplies
+  // the real cache in the default flow.
+  val l2: Option[L2Ports] =
+    if (!c.useL2) None
+    else if (monolithic) Some(Module(new L2(c)))
+    else Some {
+      val m = Module(new L2BlackBox(c))
+      m.clock := clock
+      m.reset := reset.asBool
+      m
+    }
   l2.foreach { m =>
     m.io.in.req.valid := arb.io.out.req.valid && l2En
     m.io.in.req.bits := arb.io.out.req.bits

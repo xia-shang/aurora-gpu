@@ -99,7 +99,8 @@ object McuMmio {
   * MCU shadow registers instead of the host CP MMIO registers.  The host can
   * take ownership back at any time; the MCU keeps its shadow state.
   */
-class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
+class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
+    extends Module with GpuMcuPorts {
   require(ramBytes >= 4096 && (ramBytes & (ramBytes - 1)) == 0,
     "firmware SRAM must be a power of two and at least 4 KiB")
   require(c.addrBits >= 32 && c.addrBits <= 64)
@@ -109,30 +110,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024) extends Module {
   val hiBaseBits = c.addrBits - 32
   val ramBytesU = ramBytes.U(32.W)
 
-  val io = IO(new Bundle {
-    /** Host CSR window (top gates it to the MCU address range). */
-    val host = Flipped(new HostBus)
-    /** Aperture into GPU/system memory, joined to the top-level arbiter. */
-    val mem = new AuroraMemPort(c)
-    /** Device-IOMMU page walker (one extra top-level master). */
-    val iommuMem = new AuroraMemPort(c)
-    /** Device-IOMMU PASID-table loader (one extra top-level master). */
-    val iommuPtMem = new AuroraMemPort(c)
-    /** CP configuration shadow (used when `cpOwner` is set). */
-    val cp = Output(new McuCpCtrl(c))
-    /** CP status observed by the firmware. */
-    val cpStatus = Input(new McuCpStatus(c))
-    /** MCU is the CP configuration owner. */
-    val cpOwner = Output(Bool())
-    /** Interrupt to the host (mailbox reply / trap; gated by IRQ_MASK). */
-    val irq = Output(Bool())
-    /** One-cycle legacy direct-launch doorbell (bring-up path). */
-    val gpuLaunch = Output(Bool())
-    /** AuroraTop legacy STATUS register (busy/done/fault). */
-    val gpuStatus = Input(UInt(32.W))
-    /** Sticky trap for debug visibility. */
-    val dbgTrap = Output(Bool())
-  })
+  // The named IO is shared with the block-elaboration blackbox (BlockIO.scala);
+  // see docs/20-block-elaboration.md for the port ABI.
+  val io = IO(new GpuMcuIO(c))
 
   // ---------------------------------------------------------- host-visible state
   val enabled = RegInit(false.B)

@@ -48,64 +48,10 @@ import chisel3.util._
   * The `eccCorrected`/`eccUncorrected`/`banks` stat outputs are documented
   * stubs that read zero; there is no fake ECC or bank logic behind them.
   */
-class L2(c: AuroraConfig) extends Module {
-  val io = IO(new Bundle {
-    val in = Flipped(new AuroraMemPort(c))
-    val mem = new AuroraMemPort(c)
-    /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
-    val perfClear = Input(Bool())
-    /** Pulse: write dirty lines back, then assert `flushDone`. */
-    val flushStart = Input(Bool())
-    /** Pulse: drop every cached line (dirty data is discarded). */
-    val invalidate = Input(Bool())
-    val flushBusy = Output(Bool())
-    val flushDone = Output(Bool())
-    /** G4.3 coherent host-write aperture: the host holds `valid`/`addr` while
-      * the L2 writes back a dirty line (if any) and invalidates the matching
-      * line, then asserts `done`. Device requests are not accepted from the
-      * cycle `valid` rises until it falls, so a fill cannot race the host
-      * store into the same line. */
-    val coh = Flipped(new HostCohPort(c))
-    /** G4.3 host-coherence FSM state, for integration debug/tests. */
-    val dbgCohState = Output(UInt(3.W))
-    /** Cycle-accurate counters for the perf window (docs/perf.md). */
-    val stats = Output(new Bundle {
-      val requests = UInt(32.W)
-      val reads = UInt(32.W)
-      val readHits = UInt(32.W)
-      val readMisses = UInt(32.W)
-      val writes = UInt(32.W)
-      val writeHits = UInt(32.W)
-      val writeMisses = UInt(32.W)
-      val atomics = UInt(32.W)
-      val writebacks = UInt(32.W)
-      val memReqs = UInt(32.W)
-      val memReads = UInt(32.W)
-      val memWrites = UInt(32.W)
-      val memReadBytes = UInt(32.W)
-      val memWriteBytes = UInt(32.W)
-      val flushCycles = UInt(32.W)
-      // G4.2 geometry and cache-structure counters.
-      val sets = UInt(32.W)
-      val ways = UInt(32.W)
-      val mshrEntries = UInt(32.W)
-      val evictions = UInt(32.W)
-      val mshrAllocs = UInt(32.W)
-      val mshrMerges = UInt(32.W)
-      val mshrFull = UInt(32.W)
-      val hitUnderMiss = UInt(32.W)
-      // Documented stubs: no ECC and no banking in this slice.
-      val eccCorrected = UInt(32.W)
-      val eccUncorrected = UInt(32.W)
-      val banks = UInt(32.W)
-      // G4.3 host-coherence counters.
-      val cohWrites = UInt(32.W)
-      val cohHits = UInt(32.W)
-      val cohWritebacks = UInt(32.W)
-      val cohInvalidations = UInt(32.W)
-      val cohWaitCycles = UInt(32.W)
-    })
-  })
+class L2(c: AuroraConfig) extends Module with L2Ports {
+  // The named IO is shared with the block-elaboration blackbox (BlockIO.scala);
+  // see docs/20-block-elaboration.md for the port ABI.
+  val io = IO(new L2IO(c))
 
   // ------------------------------------------------------------ geometry
   val lineBytes = c.dataBits / 8

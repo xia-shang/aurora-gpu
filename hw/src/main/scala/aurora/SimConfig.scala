@@ -1,0 +1,44 @@
+package aurora
+
+/** The Verilator system-model configuration, shared by [[Generator]],
+  * [[GenBlocks]] and any other simulation generator.
+  *
+  * Both the top-level generator and the block-level generator must elaborate
+  * every block with the *same* [[AuroraConfig]], because the block IO widths
+  * (address/data bits, CP context count, ...) are part of the blackbox ABI.
+  * Keeping the environment parsing here is what makes that guarantee
+  * mechanical instead of a comment.
+  *
+  * The default is the checked-in one-CU/two-warp MMA-free model that every
+  * system test uses; the `AURORA_*` switches are build shaping for opt-in
+  * experiments (MMA system model, 4-warp scheduler experiments, L2 A/B).
+  */
+object SimConfig {
+  /** Default system model: 1 CU x 2 warps, MMA-free. `AURORA_MMA_SIM=1`
+    * selects the opt-in MMA-enabled model (1 CU x 2 warps; the G3 scheduler
+    * needs >= 2). The MMA datapath expands the flattened C++ a lot, so the
+    * opt-in path defaults to one compile job, a much smaller Verilator output
+    * split and -O0. Keep the default build byte-for-byte what every other test
+    * expects (build/obj_dir/aurora_sim). */
+  def apply(): AuroraConfig = {
+    // `AURORA_WARPS` and `AURORA_GTO` exist only for directed G3 experiments
+    // (e.g. a 4-warp elaboration or an age-based scheduler build); the default
+    // stays the checked-in one-CU/two-warp configuration used by every test.
+    val simMma = sys.env.get("AURORA_MMA_SIM")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt).getOrElse(2)
+    val simGto = sys.env.get("AURORA_GTO").exists(v => v == "1" || v == "true")
+    // G4: build with the shared L2 instantiated (default) or with the pre-G4
+    // bypass path, for area/behaviour comparison. The Verilator model also has
+    // a runtime bypass (`--l2 0`), so this is only needed for an RTL A/B build.
+    val simL2 = sys.env.get("AURORA_L2").forall(v => v == "1" || v == "true")
+    // G4.2 associativity A/B: `AURORA_L2_WAYS=1` elaborates the direct-mapped
+    // geometry, 2/4 select the set-associative build (default 4).
+    val simL2Ways = sys.env.get("AURORA_L2_WAYS").map(_.toInt).getOrElse(4)
+    // The synthesis default is 2 CUs x 4 warps; the simulation model is
+    // pinned to one CU so the Verilator C++ stays inside the host budget.
+    AuroraConfig.default.copy(
+      numCU = 1, warpsPerCU = simWarps, useMMA = simMma, gto = simGto,
+      useL2 = simL2, l2Ways = simL2Ways)
+  }
+}
