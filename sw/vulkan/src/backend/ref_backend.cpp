@@ -1,11 +1,13 @@
-// RefBackend: a compact AISA v1 interpreter for the Vulkan compute subset.
+// RefBackend: a compact AISA v1 interpreter for the Vulkan compute + graphics
+// subset.
 //
 // Scope (documented in sw/vulkan/README.md): ALU/FP/MEM/CTRL/MISC instructions
-// emitted by the spirv2aisa subset, warp-synchronous execution, per-workgroup
-// shared memory and barriers.  It is *not* a cycle model: no caches, no
-// coalescing, no latency, no divergence (divergent branches fault exactly like
-// AISA v1 hardware).  The Python emulator (sw/aurora_asm/emu.py) remains the
-// golden model; this interpreter is the ICD's executable backend.
+// emitted by the spirv2aisa subset plus the class-5 TEX/TLD host texture unit
+// and class-6 MMA, warp-synchronous execution, per-workgroup shared memory and
+// barriers.  It is *not* a cycle model: no caches, no coalescing, no latency,
+// no divergence (divergent branches fault exactly like AISA v1 hardware).  The
+// Python emulator (sw/aurora_asm/emu.py) remains the golden model; this
+// interpreter is the ICD's executable backend.
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

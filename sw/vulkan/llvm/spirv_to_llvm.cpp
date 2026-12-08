@@ -7,6 +7,9 @@
 //     buffers, push constants, workgroup memory, barriers and integer dot
 //     products (SPV_KHR_integer_dot_product);
 //   * vertex/fragment graphics stages with the canonical Aurora staging ABI;
+//   * sampled 2D RGBA8 images (combined sampler2D / texture2D) with
+//     OpImageSampleImplicitLod, Lod-0 explicit sampling and OpImageFetch,
+//     lowered to the class-5 TEX/TLD host texture unit;
 //   * VK_KHR_cooperative_matrix load/store/mul-add tiles.
 //
 // Vectors and 8/16-bit integers are scalarised: one AISA GPR holds one 32-bit

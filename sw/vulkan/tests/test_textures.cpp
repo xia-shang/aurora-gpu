@@ -793,6 +793,7 @@ int main() {
     VkSampler nearest_clamp = VK_NULL_HANDLE;
     VkSampler nearest_repeat = VK_NULL_HANDLE;
     VkSampler linear_clamp = VK_NULL_HANDLE;
+    VkSampler linear_repeat = VK_NULL_HANDLE;
     ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               &nearest_clamp);
@@ -802,6 +803,9 @@ int main() {
     ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               &linear_clamp);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                              &linear_repeat);
     if (ok) {
         std::vector<uint8_t> got, want;
         uint32_t mismatches = 0;
@@ -860,7 +864,19 @@ int main() {
             std::printf("ok   CLAMP_TO_EDGE address mode (uv*3-1): %u/%u "
                         "pixels match\n", kW * kH, kW * kH);
 
-        // 5. Texel fetch (OpImageFetch -> TLD), no filtering.
+        // 5. Linear filtering with REPEAT (the wrapped bilinear path).
+        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                           linear_repeat, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(1, true, true);
+        ok = compare_images(got, want, 1, "linear/repeat", &mismatches) && ok;
+        EXPECT(mismatches == 0,
+               "linear/repeat matches the CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   linear REPEAT (uv*3-1): %u/%u pixels match\n",
+                        kW * kH, kW * kH);
+
+        // 6. Texel fetch (OpImageFetch -> TLD), no filtering.
         ok = draw_textured(ctx, &fetch_pipe, rp, fb, target, tex,
                            nearest_clamp, vb, rb, rb_mem, &got) &&
              ok;
@@ -871,7 +887,7 @@ int main() {
             std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u pixels "
                         "match\n", kW * kH, kW * kH);
 
-        // 6. Sampler validation.
+        // 7. Sampler validation.
         {
             VkSamplerCreateInfo si{};
             si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
@@ -897,7 +913,7 @@ int main() {
                    "mismatched mag/min filters rejected");
         }
 
-        // 7. An image that was never transitioned to SHADER_READ_ONLY must
+        // 8. An image that was never transitioned to SHADER_READ_ONLY must
         // fail at draw time instead of sampling stale memory.
         {
             VkResult submit = VK_SUCCESS;
@@ -912,7 +928,7 @@ int main() {
                             static_cast<int>(submit));
         }
 
-        // 8. A combined-image-sampler write with no sampler must leave the
+        // 9. A combined-image-sampler write with no sampler must leave the
         // binding invalid, so the draw fails.
         {
             VkResult submit = VK_SUCCESS;
@@ -931,6 +947,7 @@ int main() {
     if (nearest_clamp) vkDestroySampler(ctx.device, nearest_clamp, nullptr);
     if (nearest_repeat) vkDestroySampler(ctx.device, nearest_repeat, nullptr);
     if (linear_clamp) vkDestroySampler(ctx.device, linear_clamp, nullptr);
+    if (linear_repeat) vkDestroySampler(ctx.device, linear_repeat, nullptr);
     destroy_pipeline(ctx, &sample_pipe);
     destroy_pipeline(ctx, &wrap_pipe);
     destroy_pipeline(ctx, &fetch_pipe);

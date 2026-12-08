@@ -186,10 +186,10 @@ Expected (26 tests):
   image, uploads it with `vkCmdCopyBufferToImage`, transitions it to
   `SHADER_READ_ONLY_OPTIMAL`, binds a combined image sampler and draws a
   full-screen quad with four fragment shaders.  Verifies nearest/clamp,
-  linear/clamp (bilinear), out-of-range UV with REPEAT and CLAMP_TO_EDGE, and
-  `texelFetch`/`OpImageFetch` against a CPU reference that reproduces the
-  RefBackend TEX math (all 4096 pixels exact; linear differs from nearest over
-  the image; REPEAT differs from CLAMP).  Also checks sampler validation
+  linear/clamp and linear/repeat (bilinear), out-of-range UV with REPEAT and
+  CLAMP_TO_EDGE, and `texelFetch`/`OpImageFetch` against a CPU reference that
+  reproduces the RefBackend TEX math (all 4096 pixels exact; linear differs
+  from nearest over the image; REPEAT differs from CLAMP).  Also checks sampler validation
   (anisotropy, MIRRORED_REPEAT, mismatched filters) and that sampling an image
   left in `UNDEFINED` layout, or a combined sampler with no sampler, fails
   loudly at submit time.

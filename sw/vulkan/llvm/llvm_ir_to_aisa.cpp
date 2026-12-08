@@ -13,7 +13,8 @@
 //     push-constant addressing, including the graphics invocation index;
 //   * the Aurora intrinsics emitted by the front-end: builtins, barriers,
 //     fp16<->fp32 conversion, packed/vector int8 dot products (including the
-//     saturating forms) and VK_KHR_cooperative_matrix tiles.
+//     saturating forms), sampler2D/fetch (class-5 TEX/TLD) and
+//     VK_KHR_cooperative_matrix tiles.
 //
 // Register allocation is a real liveness allocator: a value's registers are
 // released at its last use, values live across blocks (and all phi operands)

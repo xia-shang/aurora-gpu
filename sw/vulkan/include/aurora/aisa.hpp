@@ -1,13 +1,15 @@
 // AISA v1 encoding/decoding for the Aurora Vulkan software stack.
 //
 // This is a C++17 port of the field layout and opcode numbering defined by
-// `sw/aurora_asm/isa.py` (the single source of truth).  It deliberately
-// implements only the instruction classes the Vulkan compute path emits and
-// executes (ALU, FP, MEM, CTRL, MISC); TEX/MMA/SYS remain unimplemented.
+// `sw/aurora_asm/isa.py` (the single source of truth).  It implements the
+// instruction classes the Vulkan compiler emits and the RefBackend executes:
+// ALU, FP, MEM, CTRL, MISC, class-5 TEX/TLD and class-6 MMA.  The remaining
+// class-5/class-6 encodings and SYS decode/disassemble but fault.
 //
 // The encoder is used by the SPIR-V compiler; the decoder is used by the
-// reference backend.  `tests/test_aisa_encoding.cpp` cross-checks words
-// against the Python assembler so the two cannot drift silently.
+// reference backend.  `tests/test_aisa.cpp` cross-checks words against the
+// Python assembler so the two cannot drift silently (class-5 TEX/TLD, which
+// the Python assembler cannot emit, are round-tripped in C++ instead).
 #pragma once
 
 #include <cstdint>

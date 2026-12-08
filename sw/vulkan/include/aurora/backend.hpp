@@ -105,8 +105,9 @@ constexpr uint32_t DESCRIPTOR_MAX_SLOTS = 96;     // 0x100..0x700
 constexpr uint32_t PUSH_CONSTANT = 0x800;         // up to 256 bytes
 constexpr uint32_t PUSH_CONSTANT_MAX_BYTES = 256;
 
-// Graphics-stage ABI (vertex/fragment shaders only; no descriptor slots are
-// used by the graphics subset).  The ICD fills these before each stage launch:
+// Graphics-stage ABI (vertex/fragment shaders).  Descriptor slots live in the
+// normal table at DESCRIPTOR_TABLE and are filled for both stages.  The ICD
+// fills these before each stage launch:
 //   IN_BASE   + invocation * IN_STRIDE   staging record read by the shader
 //   OUT_BASE  + invocation * OUT_STRIDE  staging record written by the shader
 // The invocation index is the 1-D global invocation id (block N x 1 x 1).
