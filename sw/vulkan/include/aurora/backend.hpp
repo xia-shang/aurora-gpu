@@ -115,6 +115,35 @@ constexpr uint32_t GRAPHICS_IN_BASE = GRAPHICS_ABI + 0x00;    // u64
 constexpr uint32_t GRAPHICS_IN_STRIDE = GRAPHICS_ABI + 0x08;  // u32
 constexpr uint32_t GRAPHICS_OUT_BASE = GRAPHICS_ABI + 0x10;   // u64
 constexpr uint32_t GRAPHICS_OUT_STRIDE = GRAPHICS_ABI + 0x18; // u32
+
+// Sampled-image descriptor (class-5 TEX/TLD), filled by the ICD from a
+// VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER / SAMPLED_IMAGE binding.  The
+// shader materialises the descriptor's **constant-bank byte offset** into the
+// TEX `rb` operand.  One descriptor per descriptor-table slot:
+//   TEXTURE_DESCRIPTOR_TABLE + slot_index * TEXTURE_DESCRIPTOR_BYTES
+// where slot_index = (const_bank_offset - DESCRIPTOR_TABLE) /
+// DESCRIPTOR_SLOT_BYTES.  That keeps the compiler and the ICD in agreement
+// without a second slot map.  Only RGBA8_UNORM, one mip level, linear host
+// memory and the CLAMP_TO_EDGE/REPEAT address modes are represented.
+constexpr uint32_t TEXTURE_DESCRIPTOR_TABLE = 0x900;
+constexpr uint32_t TEXTURE_DESCRIPTOR_BYTES = 48;
+constexpr uint32_t TEXTURE_DESCRIPTOR_MAX = 32;
+constexpr uint32_t TEXTURE_TEXEL_BASE = 0x00;   // u64 device address
+constexpr uint32_t TEXTURE_WIDTH = 0x08;        // u32
+constexpr uint32_t TEXTURE_HEIGHT = 0x0c;       // u32
+constexpr uint32_t TEXTURE_ROW_PITCH = 0x10;    // u32 bytes per row
+constexpr uint32_t TEXTURE_FILTER = 0x14;       // u32 0 nearest, 1 linear
+constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 0 clamp, 1 repeat
+constexpr uint32_t TEXTURE_ADDRESS_V = 0x1c;    // u32 0 clamp, 1 repeat
+constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 = RGBA8_UNORM
+
+// Descriptor offset for the sampled-image binding at descriptor-table slot
+// `const_bank_offset` (the value returned in CompileResult::bindings).
+inline uint32_t texture_descriptor_offset(uint32_t const_bank_offset) {
+    const uint32_t slot =
+        (const_bank_offset - DESCRIPTOR_TABLE) / DESCRIPTOR_SLOT_BYTES;
+    return TEXTURE_DESCRIPTOR_TABLE + slot * TEXTURE_DESCRIPTOR_BYTES;
+}
 }  // namespace abi
 
 enum class FaultCode : uint32_t {

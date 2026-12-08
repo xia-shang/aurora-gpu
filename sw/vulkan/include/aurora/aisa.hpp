@@ -199,6 +199,27 @@ enum : uint8_t {
 };
 }  // namespace mma
 
+// Class-5 texture ops (`docs/01-isa.md` §9).  Only TEX (filtered 2D sample)
+// and TLD (unfiltered 2D texel fetch) are executable by the RefBackend; the
+// remaining encodings decode and disassemble but fault.  Register convention:
+//   ra/ra+1 = (u,v) as F32 bits (TEX) or integer x/y (TLD)
+//   rb      = 32-bit descriptor offset in the constant bank
+//   rd..rd+3 = RGBA as F32 bits
+namespace tex {
+enum : uint8_t {
+    TEX = 0,       // filtered 2D sample (nearest/linear per descriptor)
+    TXL = 1,       // sample with explicit LOD
+    TXB = 2,       // sample with bias
+    TLD = 3,       // texel fetch (integer coords, no filter)
+    TXQ = 4,       // query size/levels
+    TEX_1D = 5,    // 1-D sample
+    TEX_GRAD = 6,  // sample with gradients
+    SUQ = 7,       // surface query
+    TXG = 8,       // gather 4 texels
+    TEX_CUBE = 9,  // cube-map sample
+};
+}  // namespace tex
+
 // Special register numbers (`S2R` immediate).
 enum SpecialReg : uint32_t {
     SR_LANEID = 0,
@@ -281,6 +302,10 @@ Instr make_membar(uint32_t scope);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
 Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc);
 Instr make_fsetp(uint8_t op, int pred, int ra, int rb);
+// Class-5 texture instruction (TEX/TLD subset).  `make_tex` is the general
+// builder; `make_tld` is the unfiltered texel-fetch convenience form.
+Instr make_tex(uint8_t op, int rd, int ra, int rb, uint8_t typ = TYP_F32);
+Instr make_tld(int rd, int ra, int rb);
 
 // A tiny assembly emitter with labels and BRA patching, used by the SPIR-V
 // compiler.  Instructions are 8 bytes so every instruction index is a legal

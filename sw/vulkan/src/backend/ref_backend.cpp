@@ -170,6 +170,8 @@ private:
                   uint32_t pc);
     bool step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                   uint32_t pc);
+    bool step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                  uint32_t pc);
     bool step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                    uint32_t pc);
     bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
@@ -596,6 +598,8 @@ bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
             return step_mma(ctx, w, instr, mask, pc);
         case aisa::CLS_MEM:
             return step_mem(ctx, w, instr, mask, pc);
+        case aisa::CLS_TEX:
+            return step_tex(ctx, w, instr, mask, pc);
         case aisa::CLS_CTRL:
             return step_ctrl(ctx, w, instr, mask, pc);
         case aisa::CLS_MISC:
@@ -1141,6 +1145,164 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                              "unsupported MEM opcode " + std::to_string(op) +
                                  ": " + i.disasm(pc));
         }
+    }
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// TEX (the host texture unit)
+// ---------------------------------------------------------------------------
+//
+// Class-5 TEX/TLD read a 48-byte descriptor from the kernel constant bank at
+// the byte offset held in `rb`.  The ICD fills it from a combined image
+// sampler descriptor: a linear RGBA8_UNORM image plus its sampler state.
+// TEX performs normalized nearest/linear filtering with CLAMP_TO_EDGE or
+// REPEAT addressing (LOD 0); TLD performs an unfiltered integer texel fetch.
+// The lookup itself is the "texture unit": the fragment stage only supplies
+// perspective-corrected (u,v), exactly like a hardware TMU.
+bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                              uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    if (op != aisa::tex::TEX && op != aisa::tex::TLD) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "texture op " + i.disasm(pc) +
+                         " is not implemented (TEX/TLD only)");
+    }
+    const std::vector<uint8_t>& bank = ctx.kernel->constants;
+    auto bank_u32 = [&](uint32_t off) -> uint32_t {
+        uint32_t v = 0;
+        std::memcpy(&v, bank.data() + off, 4);
+        return v;
+    };
+
+    // The descriptor offset is uniform across the warp; a per-lane descriptor
+    // is not representable in the AISA v1 TEX operand.
+    uint32_t desc_off = 0;
+    bool have_desc = false;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(w.active & (1u << lane))) continue;
+        const uint32_t off = w.r[i.rb][lane];
+        if (!have_desc) {
+            desc_off = off;
+            have_desc = true;
+        } else if (off != desc_off) {
+            return fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                         "TEX sampler descriptor offset must be warp-uniform");
+        }
+    }
+    if (!have_desc) return true;
+    if (static_cast<uint64_t>(desc_off) + abi::TEXTURE_DESCRIPTOR_BYTES >
+        bank.size()) {
+        return fault(ctx, w, pc, FaultCode::PageFault, 0,
+                     "TEX sampler descriptor offset " + std::to_string(desc_off) +
+                         " is outside the constant bank");
+    }
+
+    uint64_t base = 0;
+    std::memcpy(&base, bank.data() + desc_off + abi::TEXTURE_TEXEL_BASE, 8);
+    const uint32_t width = bank_u32(desc_off + abi::TEXTURE_WIDTH);
+    const uint32_t height = bank_u32(desc_off + abi::TEXTURE_HEIGHT);
+    const uint32_t row_pitch = bank_u32(desc_off + abi::TEXTURE_ROW_PITCH);
+    const uint32_t filter = bank_u32(desc_off + abi::TEXTURE_FILTER);
+    const uint32_t wrap_u = bank_u32(desc_off + abi::TEXTURE_ADDRESS_U);
+    const uint32_t wrap_v = bank_u32(desc_off + abi::TEXTURE_ADDRESS_V);
+    const uint32_t format = bank_u32(desc_off + abi::TEXTURE_FORMAT);
+    if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
+        row_pitch < width * 4 || filter > 1 || wrap_u > 1 || wrap_v > 1 ||
+        format != 0) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX descriptor is invalid (RGBA8, 1..4096, filter 0/1, "
+                     "wrap 0/1)");
+    }
+
+    // Wrap one normalized coordinate: repeat uses the fractional part, clamp
+    // pins to [0,1] (edge texels are then selected by the index clamp).
+    auto wrap_coord = [](float x, uint32_t mode) -> float {
+        if (!(x == x)) return 0.0f;  // NaN -> 0
+        if (mode == 1) return x - std::floor(x);
+        if (x < 0.0f) return 0.0f;
+        if (x > 1.0f) return 1.0f;
+        return x;
+    };
+    auto texel = [&](uint32_t x, uint32_t y, uint32_t lane, uint32_t* out) {
+        const uint64_t addr = base + static_cast<uint64_t>(y) * row_pitch +
+                              static_cast<uint64_t>(x) * 4ull;
+        uint8_t rgba[4] = {0, 0, 0, 0};
+        std::string err;
+        if (!ctx.memory->read(addr, rgba, sizeof rgba, &err)) {
+            fault(ctx, w, pc, FaultCode::PageFault, lane,
+                  "TEX texel read: " + err);
+            return false;
+        }
+        out[0] = as_bits(static_cast<float>(rgba[0]) / 255.0f);
+        out[1] = as_bits(static_cast<float>(rgba[1]) / 255.0f);
+        out[2] = as_bits(static_cast<float>(rgba[2]) / 255.0f);
+        out[3] = as_bits(static_cast<float>(rgba[3]) / 255.0f);
+        return true;
+    };
+    auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        if (!(mask & (1u << lane))) continue;
+        uint32_t r[4] = {0, 0, 0, 0};
+        if (op == aisa::tex::TLD) {
+            const int32_t x = static_cast<int32_t>(w.r[i.ra][lane]);
+            const int32_t y = static_cast<int32_t>(w.r[(i.ra + 1) & 31][lane]);
+            if (x < 0 || y < 0 || static_cast<uint32_t>(x) >= width ||
+                static_cast<uint32_t>(y) >= height) {
+                return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                             "TLD texel (" + std::to_string(x) + "," +
+                                 std::to_string(y) + ") outside " +
+                                 std::to_string(width) + "x" +
+                                 std::to_string(height));
+            }
+            if (!texel(static_cast<uint32_t>(x), static_cast<uint32_t>(y),
+                       lane, r))
+                return false;
+        } else {
+            const float u = wrap_coord(
+                as_float(w.r[i.ra][lane]), wrap_u);
+            const float v = wrap_coord(
+                as_float(w.r[(i.ra + 1) & 31][lane]), wrap_v);
+            auto clamp_index = [](float f, uint32_t n) -> uint32_t {
+                int64_t i = static_cast<int64_t>(std::floor(f));
+                if (i < 0) i = 0;
+                if (static_cast<uint64_t>(i) >= n) i = n - 1;
+                return static_cast<uint32_t>(i);
+            };
+            if (filter == 0) {
+                const uint32_t x =
+                    clamp_index(u * static_cast<float>(width), width);
+                const uint32_t y =
+                    clamp_index(v * static_cast<float>(height), height);
+                if (!texel(x, y, lane, r)) return false;
+            } else {
+                const float fx = u * static_cast<float>(width) - 0.5f;
+                const float fy = v * static_cast<float>(height) - 0.5f;
+                const float x0f = std::floor(fx);
+                const float y0f = std::floor(fy);
+                const float tx = fx - x0f;
+                const float ty = fy - y0f;
+                const uint32_t x0 = clamp_index(x0f, width);
+                const uint32_t x1 = clamp_index(x0f + 1.0f, width);
+                const uint32_t y0 = clamp_index(y0f, height);
+                const uint32_t y1 = clamp_index(y0f + 1.0f, height);
+                uint32_t c00[4], c10[4], c01[4], c11[4];
+                if (!texel(x0, y0, lane, c00) ||
+                    !texel(x1, y0, lane, c10) ||
+                    !texel(x0, y1, lane, c01) ||
+                    !texel(x1, y1, lane, c11))
+                    return false;
+                for (int c = 0; c < 4; ++c) {
+                    const float top = lerp(as_float(c00[c]),
+                                           as_float(c10[c]), tx);
+                    const float bot = lerp(as_float(c01[c]),
+                                           as_float(c11[c]), tx);
+                    r[c] = as_bits(lerp(top, bot, ty));
+                }
+            }
+        }
+        for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
     }
     return true;
 }
