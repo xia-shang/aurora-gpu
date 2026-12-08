@@ -331,6 +331,43 @@ void test_graphics() {
     std::printf("  graphics/LLVM: 6 vertex/fragment stages, staging ABI\n");
 }
 
+void test_textures() {
+    struct Case {
+        const char* name;
+        uint32_t stage;
+        const char* intrinsic;
+        const char* opcode;
+    } cases[] = {
+        {"texture.vert.spv", aurora::GraphicsInfo::Vertex, nullptr, nullptr},
+        {"texture_sample.frag.spv", aurora::GraphicsInfo::Fragment,
+         "@aurora.texture_sample", "TEX"},
+        {"texture_fetch.frag.spv", aurora::GraphicsInfo::Fragment,
+         "@aurora.texture_fetch", "TLD"},
+    };
+    for (const Case& c : cases) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.name));
+        CHECK(lr.result.ok, (std::string(c.name) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(static_cast<uint32_t>(lr.result.graphics.stage) == c.stage,
+              "texture stage metadata");
+        if (!c.intrinsic) continue;
+        CHECK(lr.result.bindings.size() == 1, "texture has one binding");
+        if (lr.result.bindings.size() == 1) {
+            CHECK(lr.result.bindings[0].set == 0 &&
+                      lr.result.bindings[0].binding == 0,
+                  "texture binding is set 0 binding 0");
+            CHECK(lr.result.bindings[0].const_bank_offset == 0x100,
+                  "texture descriptor slot is 0x100");
+        }
+        CHECK(lr.spirv_ir.find(c.intrinsic) != std::string::npos,
+              "texture intrinsic emitted");
+        CHECK(lr.result.listing.find(c.opcode) != std::string::npos,
+              "texture opcode emitted");
+    }
+    std::printf("  textures/LLVM: sampler2D sample + texelFetch -> TEX/TLD\n");
+}
+
 void test_coopmat() {
     for (const char* name : {"coopmat_gemm_int8.spv",
                              "coopmat_gemm_fp16.spv"}) {
@@ -408,6 +445,7 @@ int main() {
     test_shared_memory();
     test_llm();
     test_graphics();
+    test_textures();
     test_coopmat();
     test_diagnostics();
     test_sparse_layout();
