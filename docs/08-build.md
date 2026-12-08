@@ -78,8 +78,9 @@ Per-block/per-top elaboration cost can be measured with
 `VERILATOR_OPT`), top module `AuroraTop`, output directory
 `build/obj_dir`, and several width/latch warnings disabled. In the default
 flow it compiles `AuroraTop.sv` plus the five block files (`L2.sv`,
-`GpuMcu.sv`, `CP.sv`, `ROP.sv`, `CU.sv`); `AURORA_MONOLITHIC=1`
-compiles only the self-contained top. `-O0` is the
+`GpuMcu.sv`, `CP.sv`, `ROP.sv`, `CU.sv`) and the checked-in L2 set-state
+macro model `hw/rtl/l2_state_array.sv`; `AURORA_MONOLITHIC=1` compiles the
+self-contained top plus the same macro model (docs/20 §4.3). `-O0` is the
 default because Verilator 5.032's `-O1` pass does not converge on the
 4-way-L2 model; it affects build time only. The script links `sim/main.cpp`
 and the pinned

@@ -140,14 +140,20 @@ def main() -> int:
 
     print(f"{'kernel':20s} {'blk':>3s} {'L2 req':>7s} {'read':>6s} "
           f"{'hits':>6s} {'miss':>6s} {'wb':>5s} {'mem':>6s} "
-          f"{'bytes':>8s} {'mrg':>4s} {'hum':>4s} {'cycles on/off':>15s}")
-    print("-" * 104)
+          f"{'bytes':>8s} {'mrg':>4s} {'hum':>4s} {'cycles on/off':>15s}",
+          flush=True)
+    print("-" * 104, flush=True)
 
     for case in CASES:
         src = os.path.join(ROOT, "tests/programs", case.name + ".s")
         hex_path = os.path.join(build, case.name + ".l2.hex")
         img_path = os.path.join(build, case.name + ".l2.img")
         assemble(src, hex_path, img_path)
+        # Flush per case: a kernel that runs to --max-cycles (e.g. l2_bench's
+        # 78k cycles) takes minutes on the -O0 model, and a killed run must
+        # still show which kernel was in flight.
+        print(f"== {case.name}: L2 on/off (up to {args.max_cycles} cycles) ==",
+              flush=True)
 
         on = run_sim(args.sim, img_path, case.block, True,
                      os.path.join(build, case.name + ".l2on.out"),
@@ -185,7 +191,7 @@ def main() -> int:
               f"{s['rhit']:6d} {s['rmiss']:6d} {s['wb']:5d} {s['mem_req']:6d} "
               f"{s['bytes_read'] + s['bytes_write']:8d} "
               f"{s['mshr_merge']:4d} {s['hit_under_miss']:4d} "
-              f"{on['cycles']:7d}/{off['cycles']:<7d}")
+              f"{on['cycles']:7d}/{off['cycles']:<7d}", flush=True)
 
         # G4.2 geometry: the default build is 4-way, 1024 sets, 4 MSHRs.
         check(f"{case.name} geometry", s["ways"] == 4 and s["sets"] == 1024

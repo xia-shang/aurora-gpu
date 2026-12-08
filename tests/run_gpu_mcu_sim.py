@@ -23,6 +23,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_SIM = os.path.join(ROOT, "build", "obj_dir", "aurora_sim")
 FW_BIN = os.path.join(ROOT, "build", "gpu-fw", "gpu_fw.bin")
+FW_SRC = os.path.join(ROOT, "sw", "gpu-fw")
 
 # Every stage printed by run_mcu_test() in sim/main.cpp.  Keep in sync.
 REQUIRED_STAGES = [
@@ -92,6 +93,24 @@ def build_firmware():
     subprocess.run(["bash", script], check=True, cwd=ROOT)
 
 
+def firmware_is_stale() -> bool:
+    """True when `gpu_fw.bin` is missing or older than any firmware source.
+
+    An older image boots a firmware without the IOMMU/context stages this test
+    checks, which looks exactly like an RTL regression. That misdiagnosis once
+    caused the L2 set-state macro to be reverted, so never trust the binary
+    without checking its inputs.
+    """
+    if not os.path.exists(FW_BIN):
+        return True
+    bin_mtime = os.path.getmtime(FW_BIN)
+    for dirpath, _dirnames, filenames in os.walk(FW_SRC):
+        for name in filenames:
+            if os.path.getmtime(os.path.join(dirpath, name)) > bin_mtime:
+                return True
+    return False
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--sim", default=DEFAULT_SIM)
@@ -106,9 +125,16 @@ def main():
 
     if not args.skip_build:
         build_firmware()
+    elif firmware_is_stale():
+        # `--skip-build` still must not run a binary older than its sources:
+        # the missing IOMMU/ctx1 stages would be reported as RTL failures.
+        print("== firmware image is older than sw/gpu-fw; rebuilding ==")
+        build_firmware()
     if not os.path.exists(FW_BIN):
         print(f"SKIP: firmware image missing at {FW_BIN}")
         return 0
+    print(f"== firmware image: {os.path.getsize(FW_BIN)} bytes",
+          flush=True)
 
     cmd = [args.sim, "--gpu-fw", FW_BIN, "--mcu-test",
            "--max-cycles", args.max_cycles]
