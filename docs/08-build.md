@@ -248,3 +248,19 @@ Requirements and limits:
   (integrity hashes are still verified).
 * Vulkan headers are host-discovered, `glslangValidator` is external, the
   Vulkan loader/demos stay on CMake, and gem5 is never built by Bazel.
+
+## Optional sccache for Vulkan C/C++
+
+When `sccache` is installed, the Vulkan CMake build enables it automatically
+through `scripts/sccache-wrapper.sh` (cache under `.tools/sccache`):
+
+```sh
+cmake -S sw/vulkan -B build/vulkan
+cmake --build build/vulkan -j
+```
+
+Set `AURORA_NO_SCCACHE=1` or an explicit `CMAKE_*_COMPILER_LAUNCHER` to opt
+out. A clean rebuild with a warm cache takes seconds (`sccache --show-stats`).
+The Verilator C++ flow is intentionally not wrapped: Verilator 5.032 uses a
+precompiled header (`-x c++-header`) that sccache does not support; the
+generated-model build keeps using plain `g++`.

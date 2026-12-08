@@ -15,6 +15,22 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+# Automatically use sccache for C/C++ objects when installed. This only
+# caches host compiler output; shaders/LLVM are unaffected. `AURORA_NO_SCCACHE`
+# opts out, and an explicitly set CMAKE_*_COMPILER_LAUNCHER wins.
+if(NOT DEFINED AURORA_NO_SCCACHE AND NOT CMAKE_C_COMPILER_LAUNCHER AND NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  find_program(AURORA_SCCACHE sccache)
+  if(AURORA_SCCACHE)
+    set(AURORA_SCCACHE_WRAPPER "${CMAKE_CURRENT_SOURCE_DIR}/../../scripts/sccache-wrapper.sh")
+    if(EXISTS "${AURORA_SCCACHE_WRAPPER}")
+      set(AURORA_SCCACHE "${AURORA_SCCACHE_WRAPPER}")
+    endif()
+    set(CMAKE_C_COMPILER_LAUNCHER "${AURORA_SCCACHE}")
+    set(CMAKE_CXX_COMPILER_LAUNCHER "${AURORA_SCCACHE}")
+    message(STATUS "Using sccache: ${AURORA_SCCACHE}")
+  endif()
+endif()
 if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE RelWithDebInfo)
 endif()
