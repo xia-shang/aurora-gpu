@@ -52,26 +52,33 @@ source scripts/env.sh
 # The output path is relative to hw/ because scripts/sbt.sh cd's there.
 scripts/sbt.sh hw compile
 
-# Block-level elaboration (docs/20-block-elaboration.md): the real L2/GpuMcu
-# bodies are generated separately and the top references them as blackboxes.
-scripts/build_blocks.sh                     # hw/build/rtl-blocks/{L2,GpuMcu}.sv
+# Block-level elaboration (docs/20-block-elaboration.md): the real L2, GpuMcu,
+# CP, ROP and CU bodies are generated separately and the top references them as
+# blackboxes. Only stale blocks are regenerated: `build_blocks.sh [l2|mcu|cp|
+# rop|cu ...] [--force|--check|--list]`.
+scripts/build_blocks.sh            # hw/build/rtl-blocks/{L2,GpuMcu,CP,ROP,CU}.sv
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"   # hw/build/rtl/AuroraTop.sv
 
 # Verilator build: re-elaborates unless SKIP_RTL=1.
 scripts/build_sim.sh
 # result: build/obj_dir/aurora_sim
 
-SKIP_RTL=1 scripts/build_sim.sh        # reuse the three existing .sv files
+SKIP_RTL=1 scripts/build_sim.sh        # reuse the six existing .sv files
 
-# Fallback / A/B: the pre-pilot monolithic top (L2 and MCU elaborated inside).
+# Fallback / A/B: the pre-pilot monolithic top (every block elaborated inside).
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl-monolithic --monolithic"
 AURORA_MONOLITHIC=1 scripts/build_sim.sh
 ```
 
-`scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 8`
-(override with `VERILATOR_OPT`), top module `AuroraTop`, output directory
+Per-block/per-top elaboration cost can be measured with
+`scripts/firtool-time.sh` on `CHISEL_FIRTOOL_PATH` (docs/20 §4.2).
+
+`scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 2`
+(override the job count with `JOBS`, the optimization level with
+`VERILATOR_OPT`), top module `AuroraTop`, output directory
 `build/obj_dir`, and several width/latch warnings disabled. In the default
-flow it compiles `AuroraTop.sv`, `L2.sv`, `GpuMcu.sv`; `AURORA_MONOLITHIC=1`
+flow it compiles `AuroraTop.sv` plus the five block files (`L2.sv`,
+`GpuMcu.sv`, `CP.sv`, `ROP.sv`, `CU.sv`); `AURORA_MONOLITHIC=1`
 compiles only the self-contained top. `-O0` is the
 default because Verilator 5.032's `-O1` pass does not converge on the
 4-way-L2 model; it affects build time only. The script links `sim/main.cpp`
