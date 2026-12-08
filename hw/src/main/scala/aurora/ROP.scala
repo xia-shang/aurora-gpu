@@ -87,18 +87,12 @@ class RopConfig(c: AuroraConfig) extends Record {
   *
   * `fragCount == 0` completes with `passed = 0`, `fault = 0`.
   */
-class ROP(c: AuroraConfig) extends Module {
+class ROP(c: AuroraConfig) extends Module with ROPPorts {
   require(c.dataBits == 512, "ROP expects a 512-bit (64-byte line) memory port")
 
-  val io = IO(new Bundle {
-    val start = Input(Bool())
-    val cfg = Input(new RopConfig(c))
-    val busy = Output(Bool())
-    val done = Output(Bool())          // one-cycle pulse
-    val passed = Output(UInt(32.W))
-    val fault = Output(UInt(8.W))      // 0 none, 1 bad cfg, 2 out-of-range fragment
-    val mem = new AuroraMemPort(c)
-  })
+  // Named IO (BlockIO.scala): the ExtModule stub `ROPBlackBox` declares the
+  // same bundle, so `ROP.sv` and the blackbox instance cannot drift.
+  val io = IO(new ROPIO(c))
 
   val MaxDim = 4096
 

@@ -2,6 +2,7 @@ package aurora
 
 import chisel3._
 import chisel3.experimental.ExtModule
+import chisel3.util.Decoupled
 
 /** Named IO of the shared [[L2]] cache.
   *
@@ -134,4 +135,218 @@ class GpuMcuBlackBox(c: AuroraConfig) extends ExtModule with GpuMcuPorts {
   val clock = IO(Input(Clock()))
   val reset = IO(Input(Bool()))
   val io = IO(new GpuMcuIO(c))
+}
+
+// ===========================================================================
+// Block elaboration, phase 2: the same contract for the CP, the ROP and the CU.
+//
+// The three blocks below follow the L2/GpuMcu pattern exactly: the real module
+// and its ExtModule stub declare one named IO bundle, the top is generic over
+// the port trait, and `--monolithic` swaps the real module back in. See
+// docs/20-block-elaboration.md §2 and §7.
+// ===========================================================================
+
+/** Named IO of the fixed-function [[ROP]].
+  *
+  * `ROP` itself declares `IO(new ROPIO(c))`; [[ROPBlackBox]] declares the same
+  * bundle. `cfg` is a `Record` (see [[RopConfig]]) whose hardware port names
+  * are `fragBase`/`width`/`height`/... so the flattened port list is
+  * `io_cfg_fragBase`, `io_cfg_width`, `io_cfg_height`, ...
+  */
+class ROPIO(c: AuroraConfig) extends Bundle {
+  val start = Input(Bool())
+  val cfg = Input(new RopConfig(c))
+  val busy = Output(Bool())
+  /** One-cycle completion pulse. */
+  val done = Output(Bool())
+  val passed = Output(UInt(32.W))
+  /** 0 none, 1 bad config, 2 out-of-range fragment. */
+  val fault = Output(UInt(8.W))
+  val mem = new AuroraMemPort(c)
+}
+
+/** Per-CU MMU configuration, broadcast from `AuroraTop`'s MMU CSR window.
+  *
+  * Only present when `c.useMmu`; the stub and the real CU both instantiate it
+  * from the same config so the port list cannot drift.
+  */
+class CuMmuConfig extends Bundle {
+  val enable = Input(Bool())
+  val satp = Input(UInt(64.W))
+  val flush = Input(Bool())
+  /** MMU v2: U/S mode (bit0), sstatus.SUM (bit1) and MXR (bit2). */
+  val user = Input(Bool())
+  val sum = Input(Bool())
+  val mxr = Input(Bool())
+  /** SFENCE.VMA-with-ASID style flush, pulsed for one cycle. */
+  val flushAsid = Input(Bool())
+  val flushAsidVal = Input(UInt(MMU.ASID_BITS.W))
+}
+
+/** Per-CU cycle counters for the perf window (`docs/perf.md`). */
+class CuPerfCounters(c: AuroraConfig) extends Bundle {
+  val cyclesActive = UInt(32.W)
+  val warpsActiveCycles = UInt(32.W)
+  val issued = UInt(32.W)
+  val issueSlots = UInt(32.W)
+  val schedBubble = UInt(32.W)
+  val memStall = UInt(32.W)
+  val barStall = UInt(32.W)
+  val fetchStall = UInt(32.W)
+  val execCycles = UInt(32.W)
+  val aluInsts = UInt(32.W)
+  val fpInsts = UInt(32.W)
+  val memInsts = UInt(32.W)
+  val ctrlInsts = UInt(32.W)
+  val miscInsts = UInt(32.W)
+  val mmaInsts = UInt(32.W)
+  val texInsts = UInt(32.W)
+  val sysInsts = UInt(32.W)
+  // G3.1/G3.6 counters.
+  val sbDispatches = UInt(32.W)
+  val sbCompletes = UInt(32.W)
+  val sbPendingCycles = UInt(32.W)
+  val sbMaxPending = UInt(8.W)
+  val schedEligible = UInt(32.W)
+  val schedGrants = UInt(32.W)
+  val smemBankConflicts = UInt(32.W)
+  val smemBankAccesses = UInt(32.W)
+  val smemBankCycles = UInt(32.W)
+  val smemWarpAccesses = UInt(32.W)
+  val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
+  val wgDone = UInt(32.W)
+  val traceCount = UInt(16.W)
+  val traceCap = UInt(16.W)
+  val traceOverflow = Bool()
+  val traceWg = UInt(32.W)
+  val traceKernel = UInt(8.W)
+  val traceFlags = UInt(8.W)
+  val traceStart = UInt(48.W)
+  val traceEnd = UInt(48.W)
+  val pcTag = UInt(32.W)
+  val pcCount = UInt(32.W)
+  val pcEntries = UInt(8.W)
+  val l1ReadReqs = UInt(32.W)
+  val l1ReadHits = UInt(32.W)
+  val l1WriteReqs = UInt(32.W)
+  val l1AtomicReqs = UInt(32.W)
+  val l1MemReqs = UInt(32.W)
+  val l1MemBytes = UInt(32.W)
+  val iReqs = UInt(32.W)
+  val iHits = UInt(32.W)
+  val iMemReqs = UInt(32.W)
+  val iMemBytes = UInt(32.W)
+}
+
+/** Per-CU post-mortem/debug registers (`DBG_*` host window). */
+class CuDebug extends Bundle {
+  val pc = UInt(32.W)
+  val state = UInt(3.W)
+  val inst = UInt(64.W)
+  val active = UInt(32.W)
+  val flags = UInt(8.W)
+  val gpr1 = UInt(32.W)
+  val gpr2 = UInt(32.W)
+  val gpr8 = UInt(32.W)
+  val gpr10 = UInt(32.W)
+  val retired = UInt(32.W)
+  val storeAddr = UInt(40.W)
+  val storeData = UInt(32.W)
+  val storeInst = UInt(64.W)
+  val pcHist = Vec(8, UInt(32.W))
+  val instHist = Vec(8, UInt(64.W))
+}
+
+/** Named IO of the [[ComputeUnit]].
+  *
+  * One CU is one top-level block: it contains `SIMTCore` (scheduler, ALU, FPU,
+  * MMA), the L1D/L1I caches, the shared memory and its own two-input
+  * `MemArbiter`. Those submodules are emitted inside `CU.sv`, never in the
+  * top, and are named so they cannot collide with a top-level module of the
+  * same class (the top has its own, wider `MemArbiter`).
+  *
+  * `mmuMem`/`mmuCfg`/`mmuFault` exist only with `c.useMmu`: then `CU.sv`
+  * contains an `MMU` instance and `GpuMcu.sv` contains another one, which
+  * Verilator rejects as a duplicate definition. The block flow is therefore
+  * restricted to `useMmu = false` (the Verilator system model); a SoC block
+  * flow must emit `MMU` once (docs/20-block-elaboration.md §7).
+  */
+class ComputeUnitIO(c: AuroraConfig) extends Bundle {
+  val launch = Flipped(Decoupled(new KernelLaunch(c)))
+  val done = Decoupled(new WgDone)
+  val mem = new AuroraMemPort(c)
+  // Page-table walk port (only with c.useMmu): one more single-outstanding
+  // master, joined into the top-level arbiter so no top-level port is added.
+  val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None
+  val mmuCfg = if (c.useMmu) Some(new CuMmuConfig) else None
+  val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
+  val clockCount = Input(UInt(64.W))
+  /** Lane-coalescer enable, broadcast from the host CSR file. */
+  val coalesceEn = Input(Bool())
+  /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
+  val perfClear = Input(Bool())
+  /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
+  val kernelId = Input(UInt(8.W))
+  /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */
+  val perfTraceIndex = Input(UInt(9.W))
+  /** PC-hotspot read index selected by `PERF_CU_PC_INDEX`. */
+  val perfPcIndex = Input(UInt(6.W))
+  val perf = Output(new CuPerfCounters(c))
+  /** Coalescer diagnostics: L1D data requests, of which line requests, and
+    * the L1D -> L2 memory requests they produced (free-running counters). */
+  val l1Req = Output(UInt(32.W))
+  val l1Line = Output(UInt(32.W))
+  val l1Mem = Output(UInt(32.W))
+  val dbg = Output(new CuDebug)
+}
+
+/** Common port surface of the real [[CommandProcessor]] and its stub. */
+trait CommandProcessorPorts {
+  def io: CommandProcessorIO
+}
+
+/** Common port surface of the real [[ROP]] and its stub. */
+trait ROPPorts {
+  def io: ROPIO
+}
+
+/** Common port surface of the real [[ComputeUnit]] and its stub. */
+trait ComputeUnitPorts {
+  def io: ComputeUnitIO
+}
+
+/** Separately elaborated [[CommandProcessor]] stub (`CP.sv`).
+  *
+  * The block module is named `CP` (not `CommandProcessor`) so its file name
+  * matches the module name, like `L2.sv`/`GpuMcu.sv`. [[GenBlocks]] emits the
+  * real body through the `CPBlock` subclass, which only overrides
+  * `desiredName`; the monolithic build keeps emitting `CommandProcessor`.
+  */
+class CommandProcessorBlackBox(c: AuroraConfig)
+    extends ExtModule with CommandProcessorPorts {
+  override def desiredName = "CP"
+  val clock = IO(Input(Clock()))
+  val reset = IO(Input(Bool()))
+  val io = IO(new CommandProcessorIO(c))
+}
+
+/** Separately elaborated [[ROP]] stub (`ROP.sv`). */
+class ROPBlackBox(c: AuroraConfig) extends ExtModule with ROPPorts {
+  override def desiredName = "ROP"
+  val clock = IO(Input(Clock()))
+  val reset = IO(Input(Bool()))
+  val io = IO(new ROPIO(c))
+}
+
+/** Separately elaborated [[ComputeUnit]] stub (`CU.sv`).
+  *
+  * The module is named `CU` so the file name matches; the monolithic build
+  * keeps emitting `ComputeUnit`.
+  */
+class ComputeUnitBlackBox(c: AuroraConfig)
+    extends ExtModule with ComputeUnitPorts {
+  override def desiredName = "CU"
+  val clock = IO(Input(Clock()))
+  val reset = IO(Input(Bool()))
+  val io = IO(new ComputeUnitIO(c))
 }

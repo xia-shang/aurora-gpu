@@ -19,8 +19,9 @@ import chisel3.util._
   * set the CP owns launch, raster and ROP control, and the host-visible CP
   * registers report ring/fence/IRQ/fault state.
   */
-/** `monolithic = false` (the default) instantiates the [[L2BlackBox]] and
-  * [[GpuMcuBlackBox]] stubs, which the top elaborates against without
+/** `monolithic = false` (the default) instantiates the [[L2BlackBox]],
+  * [[GpuMcuBlackBox]], [[ComputeUnitBlackBox]], [[CommandProcessorBlackBox]]
+  * and [[ROPBlackBox]] stubs, which the top elaborates against without
   * elaborating those blocks; the real modules are generated separately by
   * [[GenBlocks]] and linked into simulation/synthesis by the build scripts
   * (docs/20-block-elaboration.md). `monolithic = true` restores the original
@@ -39,10 +40,41 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     val irq = Output(Bool())
   })
 
-  val cus = Seq.fill(c.numCU)(Module(new ComputeUnit(c)))
+  // Block-elaboration (docs/20-block-elaboration.md): the CU, the CP and the
+  // ROP are blackbox stubs by default; `GenBlocks` emits their real bodies
+  // into `CU.sv`, `CP.sv` and `ROP.sv`. `--monolithic` swaps the real modules
+  // back in — the top is generic over the port traits, so the wiring below is
+  // identical in both flows. The stubs declare `clock`/`reset` explicitly (an
+  // ExtModule has no implicit clock), hence the two connections.
+  val cus: Seq[ComputeUnitPorts] = Seq.tabulate(c.numCU) { _ =>
+    if (monolithic) {
+      Module(new ComputeUnit(c))
+    } else {
+      val cu = Module(new ComputeUnitBlackBox(c))
+      cu.clock := clock
+      cu.reset := reset.asBool
+      cu
+    }
+  }
   val raster = Module(new Rasterizer(c))
-  val rop = Module(new ROP(c))
-  val cp = Module(new CommandProcessor(c))
+  val rop: ROPPorts =
+    if (monolithic) {
+      Module(new ROP(c))
+    } else {
+      val ropStub = Module(new ROPBlackBox(c))
+      ropStub.clock := clock
+      ropStub.reset := reset.asBool
+      ropStub
+    }
+  val cp: CommandProcessorPorts =
+    if (monolithic) {
+      Module(new CommandProcessor(c))
+    } else {
+      val cpStub = Module(new CommandProcessorBlackBox(c))
+      cpStub.clock := clock
+      cpStub.reset := reset.asBool
+      cpStub
+    }
   // GPU firmware/front-end processor. It executes its own firmware from a
   // private SRAM and drives the CP ring through a 16-register host window and
   // an internal CP shadow (see docs/11-gpu-mcu.md).
@@ -55,10 +87,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     } else {
       // An ExtModule has no implicit clock/reset, so the stub declares and we
       // connect them explicitly; the real Module above is clocked implicitly.
-      val m = Module(new GpuMcuBlackBox(c))
-      m.clock := clock
-      m.reset := reset.asBool
-      m
+      val mcuStub = Module(new GpuMcuBlackBox(c))
+      mcuStub.clock := clock
+      mcuStub.reset := reset.asBool
+      mcuStub
     }
   // Every device master joins one round-robin arbiter and then the shared L2:
   // each CU contributes its L1 data/instruction port and, when `useMmu`, its
@@ -98,10 +130,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     if (!c.useL2) None
     else if (monolithic) Some(Module(new L2(c)))
     else Some {
-      val m = Module(new L2BlackBox(c))
-      m.clock := clock
-      m.reset := reset.asBool
-      m
+      val l2Stub = Module(new L2BlackBox(c))
+      l2Stub.clock := clock
+      l2Stub.reset := reset.asBool
+      l2Stub
     }
   l2.foreach { m =>
     m.io.in.req.valid := arb.io.out.req.valid && l2En
@@ -968,7 +1000,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // ---------------------------------------------------------- perf read mux
   // The whole 0x0200..0x12ff window is served here, outside the dense
   // HostRegs MuxLookup, so adding counters does not grow that lookup.
-  def perfSum(f: ComputeUnit => UInt): UInt = {
+  def perfSum(f: ComputeUnitPorts => UInt): UInt = {
     // Truncate each add to 32 bits so narrow inputs (e.g. a 16-bit trace
     // count) are widened first and the final result is always a DW.
     cus.map(f).map(_.pad(32)).reduce((a, b) => (a +& b)(31, 0))

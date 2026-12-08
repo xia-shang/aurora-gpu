@@ -12,120 +12,19 @@ import chisel3.util._
   * window; the first page fault is exported on `io.mmuFault` and also reported
   * as ISA fault code 3 through `WgDone`.
   */
-class ComputeUnit(c: AuroraConfig) extends Module {
-  val io = IO(new Bundle {
-    val launch = Flipped(Decoupled(new KernelLaunch(c)))
-    val done = Decoupled(new WgDone)
-    val mem = new AuroraMemPort(c)
-    // Page-table walk port (only with c.useMmu): one more single-outstanding
-    // master, joined into the top-level arbiter so no top-level port is added.
-    val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None
-    val mmuCfg = if (c.useMmu) Some(new Bundle {
-      val enable = Input(Bool())
-      val satp = Input(UInt(64.W))
-      val flush = Input(Bool())
-      /** MMU v2: U/S mode (bit0), sstatus.SUM (bit1) and MXR (bit2). */
-      val user = Input(Bool())
-      val sum = Input(Bool())
-      val mxr = Input(Bool())
-      /** SFENCE.VMA-with-ASID style flush, pulsed for one cycle. */
-      val flushAsid = Input(Bool())
-      val flushAsidVal = Input(UInt(MMU.ASID_BITS.W))
-    }) else None
-    val mmuFault = if (c.useMmu) Some(Output(new MmuFault)) else None
-    val clockCount = Input(UInt(64.W))
-    /** Lane-coalescer enable, broadcast from the host CSR file. */
-    val coalesceEn = Input(Bool())
-    /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
-    val perfClear = Input(Bool())
-    /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
-    val kernelId = Input(UInt(8.W))
-    /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */
-    val perfTraceIndex = Input(UInt(9.W))
-    /** PC-hotspot read index selected by `PERF_CU_PC_INDEX`. */
-    val perfPcIndex = Input(UInt(6.W))
-    val perf = Output(new Bundle {
-      val cyclesActive = UInt(32.W)
-      val warpsActiveCycles = UInt(32.W)
-      val issued = UInt(32.W)
-      val issueSlots = UInt(32.W)
-      val schedBubble = UInt(32.W)
-      val memStall = UInt(32.W)
-      val barStall = UInt(32.W)
-      val fetchStall = UInt(32.W)
-      val execCycles = UInt(32.W)
-      val aluInsts = UInt(32.W)
-      val fpInsts = UInt(32.W)
-      val memInsts = UInt(32.W)
-      val ctrlInsts = UInt(32.W)
-      val miscInsts = UInt(32.W)
-      val mmaInsts = UInt(32.W)
-      val texInsts = UInt(32.W)
-      val sysInsts = UInt(32.W)
-      // G3.1/G3.6 counters.
-      val sbDispatches = UInt(32.W)
-      val sbCompletes = UInt(32.W)
-      val sbPendingCycles = UInt(32.W)
-      val sbMaxPending = UInt(8.W)
-      val schedEligible = UInt(32.W)
-      val schedGrants = UInt(32.W)
-      val smemBankConflicts = UInt(32.W)
-      val smemBankAccesses = UInt(32.W)
-      val smemBankCycles = UInt(32.W)
-      val smemWarpAccesses = UInt(32.W)
-      val warpIssued = Vec(c.warpsPerCU, UInt(32.W))
-      val wgDone = UInt(32.W)
-      val traceCount = UInt(16.W)
-      val traceCap = UInt(16.W)
-      val traceOverflow = Bool()
-      val traceWg = UInt(32.W)
-      val traceKernel = UInt(8.W)
-      val traceFlags = UInt(8.W)
-      val traceStart = UInt(48.W)
-      val traceEnd = UInt(48.W)
-      val pcTag = UInt(32.W)
-      val pcCount = UInt(32.W)
-      val pcEntries = UInt(8.W)
-      val l1ReadReqs = UInt(32.W)
-      val l1ReadHits = UInt(32.W)
-      val l1WriteReqs = UInt(32.W)
-      val l1AtomicReqs = UInt(32.W)
-      val l1MemReqs = UInt(32.W)
-      val l1MemBytes = UInt(32.W)
-      val iReqs = UInt(32.W)
-      val iHits = UInt(32.W)
-      val iMemReqs = UInt(32.W)
-      val iMemBytes = UInt(32.W)
-    })
-    /** Coalescer diagnostics: L1D data requests, of which line requests, and
-      * the L1D -> L2 memory requests they produced (free-running counters). */
-    val l1Req = Output(UInt(32.W))
-    val l1Line = Output(UInt(32.W))
-    val l1Mem = Output(UInt(32.W))
-    val dbg = Output(new Bundle {
-      val pc = UInt(32.W)
-      val state = UInt(3.W)
-      val inst = UInt(64.W)
-      val active = UInt(32.W)
-      val flags = UInt(8.W)
-      val gpr1 = UInt(32.W)
-      val gpr2 = UInt(32.W)
-      val gpr8 = UInt(32.W)
-      val gpr10 = UInt(32.W)
-      val retired = UInt(32.W)
-      val storeAddr = UInt(40.W)
-      val storeData = UInt(32.W)
-      val storeInst = UInt(64.W)
-      val pcHist = Vec(8, UInt(32.W))
-      val instHist = Vec(8, UInt(64.W))
-    })
-  })
+class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
+  // Named IO (BlockIO.scala): the same bundle is the ExtModule stub's port
+  // list, so the separately elaborated `CU.sv` and the blackbox instance in
+  // `AuroraTop` cannot drift (docs/20-block-elaboration.md).
+  val io = IO(new ComputeUnitIO(c))
 
   val core = Module(new SIMTCore(c))
   val l1d = Module(new L1D(c))
   val l1i = Module(new L1I(c))
   val smem = Module(new SharedMem(c))
-  val arb = Module(new MemArbiter(c, 2))
+  // Renamed module so `CU.sv` does not define a second `MemArbiter`
+  // (the top has its own); see Memory.scala.
+  val arb = Module(new CuMemArbiter(c))
 
   core.io.launch <> io.launch
   core.io.clockCount := io.clockCount

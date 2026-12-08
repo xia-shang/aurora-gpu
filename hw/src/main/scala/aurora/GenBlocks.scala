@@ -1,52 +1,89 @@
 package aurora
 
+import chisel3.RawModule
 import circt.stage.ChiselStage
 
-/** Elaborate the block-level pilot blocks (`L2`, `GpuMcu`) on their own.
+/** Elaborate one block at a time for the block-elaboration flow.
   *
-  * This is the other half of the block-elaboration flow described in
+  * This is the other half of the flow described in
   * docs/20-block-elaboration.md: [[Generator]] emits an `AuroraTop.sv` whose
-  * `L2`/`GpuMcu` instances are blackbox references, and this app emits the
-  * real module bodies into `{out}/{L2,GpuMcu}.sv`. Simulation and synthesis
-  * consume all three files (plus `thirdparty/picorv32/picorv32.v` for the MCU
-  * firmware processor).
+  * `L2`, `GpuMcu`, `CP`, `ROP` and `CU` instances are blackbox references, and
+  * this app emits the real module bodies into `{out}/{L2,GpuMcu,CP,ROP,CU}.sv`.
+  * Simulation and synthesis consume all of them (plus
+  * `thirdparty/picorv32/picorv32.v` for the MCU firmware processor).
   *
-  * The blocks are elaborated with [[SimConfig]], the same configuration the
+  * Every block is elaborated with [[SimConfig]], the same configuration the
   * top uses, so the port widths of the block SV match the blackbox instance.
   *
   * Usage:
-  *   runMain aurora.GenBlocks [outDir] [all|l2|mcu]
+  *   runMain aurora.GenBlocks [outDir] [all|l2|mcu|cp|rop|cu[,..]]
   *
-  * `l2`/`mcu` regenerate a single block, which is the incremental path: a
-  * changed L2 only needs `GenBlocks <dir> l2` plus the cheap blackbox top,
-  * not a re-elaboration of the whole GPU.
+  * `l2`, `mcu`, `cp`, `rop` and `cu` regenerate a single block, which is the
+  * incremental path: a changed CP only needs `GenBlocks <dir> cp`, not a
+  * re-elaboration of the whole GPU.
+  *
+  * Module names: `L2`, `GpuMcu` and `ROP` already carry the block name. `CP`
+  * and `CU` do not (the Chisel classes are `CommandProcessor` and
+  * `ComputeUnit`), so [[CPBlock]]/[[CUBlock]] only override `desiredName`,
+  * which keeps `CP.sv`/`CU.sv` named after their module like the other blocks
+  * while leaving the monolithic build and `CommandProcessorGen` untouched.
   */
 object GenBlocks extends App {
   val positional = args.filterNot(_.startsWith("--"))
   val out = positional.headOption.getOrElse("build/rtl-blocks")
   val which = positional.drop(1).headOption.getOrElse("all")
   val config = SimConfig()
-  println(s"[aurora] elaborating blocks ($which) -> $out")
+  val known = Seq("l2", "mcu", "cp", "rop", "cu")
+  val requested =
+    if (which == "all") known
+    else which.split(",").map(_.trim).filter(_.nonEmpty).toSeq
+  val unknown = requested.filterNot(known.contains)
+  if (unknown.nonEmpty || requested.isEmpty) {
+    sys.error(s"GenBlocks: unknown block '${unknown.mkString(",")}' " +
+      s"(expected all or a comma list of ${known.mkString("/")})")
+  }
+  println(s"[aurora] elaborating blocks (${requested.mkString(",")}) -> $out")
   println(s"[aurora] block config: numCU=${config.numCU} " +
     s"warpsPerCU=${config.warpsPerCU} useL2=${config.useL2} " +
     s"l2Ways=${config.l2Ways} l2Mshr=${config.l2MshrEntries} " +
-    s"addrBits=${config.addrBits} dataBits=${config.dataBits}")
+    s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +
+    s"addrBits=${config.addrBits} dataBits=${config.dataBits} " +
+    s"cpContexts=${config.cpContexts}")
 
-  val emitL2 = which == "all" || which == "l2"
-  val emitMcu = which == "all" || which == "mcu"
-  if (!emitL2 && !emitMcu) {
-    sys.error(s"GenBlocks: unknown block '$which' (expected all, l2 or mcu)")
-  }
-  if (emitL2) {
+  /** Elaborate one block to `$out/$name.sv`, printing its wall time.
+    *
+    * The time covers JVM-side Chisel/FIRRTL work plus the firtool run; with
+    * `CHISEL_FIRTOOL_PATH` pointing at a timing wrapper (docs/20 §4.2) the
+    * firtool-only split is available separately.
+    */
+  def emit(name: String)(body: => RawModule): Unit = {
     val t0 = System.nanoTime()
-    ChiselStage.emitSystemVerilogFile(new L2(config), Array("--target-dir", out))
+    ChiselStage.emitSystemVerilogFile(body, Array("--target-dir", out))
     val ms = (System.nanoTime() - t0) / 1000000
-    println(s"[aurora] L2 -> $out/L2.sv (${ms} ms)")
+    println(s"[aurora] $name -> $out/$name.sv ($ms ms)")
   }
-  if (emitMcu) {
-    val t0 = System.nanoTime()
-    ChiselStage.emitSystemVerilogFile(new GpuMcu(config), Array("--target-dir", out))
-    val ms = (System.nanoTime() - t0) / 1000000
-    println(s"[aurora] GpuMcu -> $out/GpuMcu.sv (${ms} ms)")
+
+  for (name <- requested) name match {
+    case "l2"  => emit("L2")(new L2(config))
+    case "mcu" => emit("GpuMcu")(new GpuMcu(config))
+    case "cp"  => emit("CP")(new CPBlock(config))
+    case "rop" => emit("ROP")(new ROP(config))
+    case "cu" =>
+      if (config.useMmu) {
+        println("[aurora] WARNING: CU blocks contain MMU instances; the " +
+          "GpuMcu block contains another one. useMmu=true needs MMU emitted " +
+          "once (docs/20-block-elaboration.md §7).")
+      }
+      emit("CU")(new CUBlock(config))
   }
+}
+
+/** [[CommandProcessor]] under the block-flow module name `CP`. */
+class CPBlock(c: AuroraConfig) extends CommandProcessor(c) {
+  override def desiredName = "CP"
+}
+
+/** [[ComputeUnit]] under the block-flow module name `CU`. */
+class CUBlock(c: AuroraConfig) extends ComputeUnit(c) {
+  override def desiredName = "CU"
 }

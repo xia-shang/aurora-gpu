@@ -3,6 +3,21 @@ package aurora
 import chisel3._
 import chisel3.util._
 
+/** The two-input arbiter inside a [[ComputeUnit]], emitted under its own module
+  * name.
+  *
+  * In the monolithic build firtool names the first-elaborated two-input
+  * arbiter `MemArbiter` and the top's wider one `MemArbiter_1`. In the block
+  * flow the top and `CU.sv` are separate firtool runs, so each would define a
+  * module called `MemArbiter` and Verilator would reject the duplicate
+  * definition. Overriding `desiredName` renames only the module symbol
+  * (function, ports and hierarchy are unchanged); the top keeps `MemArbiter`
+  * for its own arbiter. See docs/20-block-elaboration.md §7.
+  */
+class CuMemArbiter(c: AuroraConfig) extends MemArbiter(c, 2) {
+  override def desiredName = "CuMemArbiter"
+}
+
 /** Round-robin arbiter for N single-outstanding memory masters. */
 class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   val io = IO(new Bundle {

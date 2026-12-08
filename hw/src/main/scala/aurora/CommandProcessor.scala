@@ -157,7 +157,8 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   * context, and only that context stops until `clearFault`.
   */
 class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
-                       timeoutCycles: Int = 1 << 24) extends Module {
+                       timeoutCycles: Int = 1 << 24)
+    extends Module with CommandProcessorPorts {
   require(timeoutCycles > 0, "timeoutCycles must be positive")
   require(c.addrBits >= 32 && c.addrBits < 64, "address width must fit a 32-bit code address")
   require(c.dataBits == 512, "CommandProcessor expects 64-byte command/descriptor lines")
@@ -167,6 +168,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val nCtx = c.cpContexts
   val ctxBits = log2Ceil(nCtx)
 
+  // Named IO: the ExtModule stub `CommandProcessorBlackBox` (module `CP`)
+  // declares the same bundle, so `CP.sv` and the blackbox instance cannot
+  // drift (docs/20-block-elaboration.md §2.1).
   val io = IO(new CommandProcessorIO(c))
   val engine = Module(new DrawEngine(c))
 
