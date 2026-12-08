@@ -22,6 +22,6 @@ verilator --cc --exe --build -O1 -j "${JOBS:-2}" \
   -o l2_tb \
   -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
   -Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN -Wno-INFINITELOOP \
-  "$RTL" "$ROOT/hw/rtl/l2_state_array.sv" "$ROOT/tests/l2/l2_tb.cpp"
+  "$RTL" "$ROOT/tests/l2/l2_tb.cpp"
 
 "$ROOT/build/l2_obj_dir/l2_tb" "$@"
