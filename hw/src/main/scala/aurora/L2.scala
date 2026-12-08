@@ -85,18 +85,59 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   val slotBits = log2Ceil(slots)
 
   // ------------------------------------------------------------- arrays
-  // One read/write array indexed by `set * ways + way`; tags/valid/dirty/age
-  // are small register arrays (1024 x 4 x 24 bits by default).
+  // The 64-byte line data is a synchronous-read SRAM indexed by
+  // `set * ways + way`. The per-set replacement state (tags/valid/dirty/age)
+  // lives in an external macro with one wide state word per set, two
+  // combinational read ports and one clocked write port, so firtool no longer
+  // elaborates the 16 569-register array (see L2Array.scala and
+  // docs/20-block-elaboration.md §4.3).
   val data = SyncReadMem(totalLines, Vec(words, UInt(32.W)))
-  val tags = RegInit(VecInit(Seq.fill(sets)(
-    VecInit(Seq.fill(ways)(0.U(tagBits.W))))))
-  val valid = RegInit(VecInit(Seq.fill(sets)(
-    VecInit(Seq.fill(ways)(false.B)))))
-  val dirty = RegInit(VecInit(Seq.fill(sets)(
-    VecInit(Seq.fill(ways)(false.B)))))
-  val age = RegInit(VecInit(Seq.fill(sets)(
-    VecInit(Seq.fill(ways)(0.U(ageBits.W))))))
+  val wayStateBits = tagBits + 2 + ageBits
+  val setStateBits = ways * wayStateBits
+  val state = Module(new L2StateArray(sets, ways, tagBits, ageBits))
+  state.io.clock := clock
+  state.io.reset := reset.asBool
+  state.io.we := false.B
+  state.io.waddr := 0.U(setBits.W)
+  state.io.wdata := 0.U(setStateBits.W)
+  state.io.clear := false.B
   val dirtyCount = RegInit(0.U(log2Ceil(totalLines + 1).W))
+
+  // A set word packs one {tag, valid, dirty, age} record per way, way 0 in
+  // the low bits (the Verilog model writes way `w` at `w * wayStateBits`).
+  def setWay(word: UInt, w: Int): UInt =
+    word((w + 1) * wayStateBits - 1, w * wayStateBits)
+  def wayAt(word: UInt, w: UInt): UInt =
+    VecInit(Seq.tabulate(ways)(i => setWay(word, i)))(w)
+  def wayTag(ws: UInt): UInt = ws(tagBits - 1, 0)
+  def wayValid(ws: UInt): Bool = ws(tagBits)
+  def wayDirty(ws: UInt): Bool = ws(tagBits + 1)
+  def wayAge(ws: UInt): UInt = ws(tagBits + ageBits + 1, tagBits + 2)
+  def packWay(tag: UInt, valid: Bool, dirty: Bool, age: UInt): UInt =
+    Cat(age, dirty, valid, tag)
+  /** Rewrite one way, leaving every other way (and this way's age) alone. */
+  def updateWay(word: UInt, way: UInt, tag: UInt, valid: Bool,
+                dirty: Bool): UInt =
+    VecInit(Seq.tabulate(ways) { w =>
+      Mux(way === w.U,
+        packWay(tag, valid, dirty, wayAge(setWay(word, w))),
+        setWay(word, w))
+    }).asUInt
+  /** Rewrite one way and age-touch the whole set: the accessed way becomes
+    * MRU (age 0) and every other way ages by one (saturating at ways - 1).
+    */
+  def touchWay(word: UInt, way: UInt, tag: UInt, valid: Bool,
+               dirty: Bool): UInt = {
+    val maxAge = (ways - 1).U(ageBits.W)
+    VecInit(Seq.tabulate(ways) { w =>
+      val ws = setWay(word, w)
+      val oldAge = wayAge(ws)
+      val newAge = Mux(way === w.U, 0.U(ageBits.W),
+        Mux(oldAge === maxAge, maxAge, oldAge + 1.U))
+      Mux(way === w.U, packWay(tag, valid, dirty, newAge),
+        packWay(wayTag(ws), wayValid(ws), wayDirty(ws), newAge))
+    }).asUInt
+  }
 
   // ------------------------------------------------------- address helpers
   def setOf(a: UInt): UInt = a(offBits + setBits - 1, offBits)
@@ -104,12 +145,6 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   def lineBase(a: UInt): UInt = Cat(a(c.addrBits - 1, offBits), 0.U(offBits.W))
   def lineIndex(set: UInt, way: UInt): UInt =
     (set * ways.U + way)(idxBits - 1, 0)
-  def ageTouch(old: Vec[UInt], way: UInt): Vec[UInt] =
-    VecInit(Seq.tabulate(ways) { w =>
-      Mux(way === w.U, 0.U(ageBits.W),
-        Mux(old(w) === (ways - 1).U(ageBits.W), (ways - 1).U(ageBits.W),
-          old(w) + 1.U))
-    })
 
   // --------------------------------------------------------- request slots
   /** One in-flight device request. `state` drives the slot engine. */
@@ -154,19 +189,20 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
       mshrValid(i) && mshrSet(i) === set && mshrWay(i) === way))
       .asUInt.orR
 
-  /** Pick a victim way for `set`: free ways first (not reserved by an MSHR),
-    * then the unreserved way with the oldest age. Returns `(hasVictim, way)`.
+  /** Pick a victim way for `set` (whose state word is `word`): free ways
+    * first (not reserved by an MSHR), then the unreserved way with the oldest
+    * age. Returns `(hasVictim, way)`.
     */
-  def pickVictim(set: UInt): (Bool, UInt) = {
+  def pickVictim(set: UInt, word: UInt): (Bool, UInt) = {
     val free = VecInit(Seq.tabulate(ways)(w =>
-      !valid(set)(w) && !wayReserved(set, w.U)))
+      !wayValid(setWay(word, w)) && !wayReserved(set, w.U)))
     val validNotReserved = VecInit(Seq.tabulate(ways)(w =>
-      valid(set)(w) && !wayReserved(set, w.U)))
+      wayValid(setWay(word, w)) && !wayReserved(set, w.U)))
     val maxAge = VecInit(Seq.tabulate(ways)(w =>
-      Mux(validNotReserved(w), age(set)(w), 0.U(ageBits.W)))).reduce((a, b) =>
-      Mux(a >= b, a, b))
+      Mux(validNotReserved(w), wayAge(setWay(word, w)), 0.U(ageBits.W))))
+      .reduce((a, b) => Mux(a >= b, a, b))
     val lru = VecInit(Seq.tabulate(ways)(w =>
-      validNotReserved(w) && age(set)(w) === maxAge))
+      validNotReserved(w) && wayAge(setWay(word, w)) === maxAge))
     val has = free.asUInt.orR || lru.asUInt.orR
     val way = Mux(free.asUInt.orR, PriorityEncoder(free).pad(wayBits), PriorityEncoder(lru).pad(wayBits))
     (has, way)
@@ -235,8 +271,10 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   // ------------------------------------------------------- tag lookup wires
   val inSet = setOf(io.in.req.bits.addr)
   val inTag = tagOf(io.in.req.bits.addr)
+  state.io.r0_addr := inSet
+  val inSetWord = state.io.r0_data
   val inHitVec = VecInit(Seq.tabulate(ways)(w =>
-    valid(inSet)(w) && tags(inSet)(w) === inTag))
+    wayValid(setWay(inSetWord, w)) && wayTag(setWay(inSetWord, w)) === inTag))
   val inHit = inHitVec.asUInt.orR
   val inHitWay = PriorityEncoder(inHitVec).pad(wayBits)
 
@@ -360,6 +398,17 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   val fillResp = memWait && io.mem.resp.valid && memPend.kind === kFill
   val selValid = selAny && !fillResp && fsm === fsIdle
 
+  // The single state-word read port is shared by the engine that owns the
+  // cycle: a fill completion, the flush scanner, the coherence sequencer or
+  // the selected slot action (only one of these can be active per cycle).
+  val flushSet = if (logWays > 0) (flushIdx >> logWays)(setBits - 1, 0)
+    else flushIdx(setBits - 1, 0)
+  state.io.r1_addr := setOf(sl(sel).addr)
+  when(cohBusy) { state.io.r1_addr := cohSet }
+  when(fsm =/= fsIdle) { state.io.r1_addr := flushSet }
+  when(fillResp) { state.io.r1_addr := mshrSet(memPend.mshr) }
+  val setWordR1 = state.io.r1_data
+
   val mshrAllocInc = WireDefault(false.B)
   val mshrMergeInc = WireDefault(false.B)
   val mshrFullInc = WireDefault(false.B)
@@ -371,7 +420,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     switch(sl(sel).state) {
       is(qLookup) {
         val hv = VecInit(Seq.tabulate(ways)(w =>
-          valid(set)(w) && tags(set)(w) === tag))
+          wayValid(setWay(setWordR1, w)) &&
+            wayTag(setWay(setWordR1, w)) === tag))
         val hit = hv.asUInt.orR
         when(hit) {
           val hw = PriorityEncoder(hv).pad(wayBits)
@@ -421,7 +471,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
               }
             }.elsewhen(!mshrValid.asUInt.andR) {
               val mi = PriorityEncoder(VecInit(mshrValid.map(!_))).pad(mshrBits)
-              val (hasWay, victim) = pickVictim(set)
+              val (hasWay, victim) = pickVictim(set, setWordR1)
               when(hasWay) {
                 mshrValid(mi) := true.B
                 mshrSet(mi) := set
@@ -431,15 +481,19 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
                 // Snapshot the victim state *before* clearing it: a register
                 // read of `sl(sel).victimDirty` in this same cycle would see
                 // the accepted request's reset value, not this assignment.
-                val victimDirtyNow = valid(set)(victim) && dirty(set)(victim)
+                val victimWord = wayAt(setWordR1, victim)
+                val victimDirtyNow = wayValid(victimWord) &&
+                  wayDirty(victimWord)
                 sl(sel).victimDirty := victimDirtyNow
-                when(valid(set)(victim)) { evictInc := true.B }
+                when(wayValid(victimWord)) { evictInc := true.B }
                 when(victimDirtyNow) { dirtyCount := dirtyCount - 1.U }
                 // Invalidate the victim now: the line data is still in the
                 // array and is read below when it must be written back, but
                 // no later request may hit the evicted tag.
-                valid(set)(victim) := false.B
-                dirty(set)(victim) := false.B
+                state.io.we := true.B
+                state.io.waddr := set
+                state.io.wdata := updateWay(setWordR1, victim,
+                  wayTag(victimWord), false.B, false.B)
                 sl(sel).mshr := mi
                 sl(sel).way := victim
                 when(victimDirtyNow) {
@@ -475,7 +529,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
           when(memQ.io.enq.ready) {
             enqValid := true.B
             enqBits.kind := kWriteback
-            enqBits.addr := Cat(tags(set)(sl(sel).way), set, 0.U(offBits.W))
+            enqBits.addr := Cat(wayTag(wayAt(setWordR1, sl(sel).way)), set,
+              0.U(offBits.W))
             enqBits.data := sl(sel).rdata
             enqBits.mshr := sl(sel).mshr
             sl(sel).state := qEmitFill
@@ -497,21 +552,28 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
       }
       is(qReadHit) {
         val hw = sl(sel).way
+        val hitWord = wayAt(setWordR1, hw)
+        val hitTag = wayTag(hitWord)
+        val hitDirty = wayDirty(hitWord)
         when(sl(sel).atomic) {
           // The line is valid: clean it out before the RMW so the backing
           // store is the only copy. Serialised with other slot actions.
-          when(dirty(set)(hw) && memQ.io.enq.ready) {
+          when(hitDirty && memQ.io.enq.ready) {
             enqValid := true.B
             enqBits.kind := kWriteback
-            enqBits.addr := Cat(tags(set)(hw), set, 0.U(offBits.W))
+            enqBits.addr := Cat(hitTag, set, 0.U(offBits.W))
             enqBits.data := sl(sel).rdata
-            valid(set)(hw) := false.B
-            dirty(set)(hw) := false.B
+            state.io.we := true.B
+            state.io.waddr := set
+            state.io.wdata := updateWay(setWordR1, hw, hitTag, false.B,
+              false.B)
             dirtyCount := dirtyCount - 1.U
             sl(sel).state := qAtomicIssue
           }.elsewhen(memQ.io.enq.ready) {
-            valid(set)(hw) := false.B
-            dirty(set)(hw) := false.B
+            state.io.we := true.B
+            state.io.waddr := set
+            state.io.wdata := updateWay(setWordR1, hw, hitTag, false.B,
+              false.B)
             enqValid := true.B
             enqBits.kind := kAtomic
             enqBits.addr := sl(sel).addr
@@ -542,14 +604,17 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
             }.reverse)
           })
           data.write(lineIndex(set, hw), merged)
-          when(!dirty(set)(hw)) { dirtyCount := dirtyCount + 1.U }
-          valid(set)(hw) := true.B
-          dirty(set)(hw) := true.B
-          age(set) := ageTouch(age(set), hw)
+          when(!hitDirty) { dirtyCount := dirtyCount + 1.U }
+          state.io.we := true.B
+          state.io.waddr := set
+          state.io.wdata := touchWay(setWordR1, hw, hitTag, true.B, true.B)
           sl(sel).respData := merged.asUInt
           sl(sel).state := qResp
         }.otherwise {
-          age(set) := ageTouch(age(set), hw)
+          state.io.we := true.B
+          state.io.waddr := set
+          state.io.wdata := touchWay(setWordR1, hw, hitTag,
+            wayValid(hitWord), hitDirty)
           sl(sel).respData := sl(sel).rdata
           sl(sel).state := qResp
         }
@@ -582,10 +647,10 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
       val fillWords = VecInit(Seq.tabulate(words)(i =>
         io.mem.resp.bits.data(32 * i + 31, 32 * i)))
       data.write(lineIndex(fset, fway), fillWords)
-      tags(fset)(fway) := mshrTag(mi)
-      valid(fset)(fway) := true.B
-      dirty(fset)(fway) := false.B
-      age(fset) := ageTouch(age(fset), fway)
+      state.io.we := true.B
+      state.io.waddr := fset
+      state.io.wdata := touchWay(setWordR1, fway, mshrTag(mi), true.B,
+        false.B)
       mshrValid(mi) := false.B
       for (i <- 0 until slots) {
         when(sl(i).valid && sl(i).state === qWaitMshr && sl(i).mshr === mi) {
@@ -615,8 +680,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   switch(fsm) {
     is(fsIdle) {
       when(invPend && idleNoWork && !cohBusy) {
-        valid := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
-        dirty := VecInit(Seq.fill(sets)(VecInit(Seq.fill(ways)(false.B))))
+        state.io.clear := true.B
         dirtyCount := 0.U
         invPend := false.B
         flushPend := false.B
@@ -639,7 +703,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
         val w = if (logWays > 0) flushIdx(logWays - 1, 0) else 0.U(wayBits.W)
         val s = if (logWays > 0) (flushIdx >> logWays)(setBits - 1, 0)
           else flushIdx(setBits - 1, 0)
-        when(valid(s)(w) && dirty(s)(w)) {
+        val fw = wayAt(setWordR1, w)
+        when(wayValid(fw) && wayDirty(fw)) {
           readAddr := lineIndex(s, w)
           flushRdPend := true.B
           fsm := fsRead
@@ -657,11 +722,15 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
       val s = if (logWays > 0) (flushIdx >> logWays)(setBits - 1, 0)
         else flushIdx(setBits - 1, 0)
       when(memQ.io.enq.ready) {
+        val fw = wayAt(setWordR1, w)
         enqValid := true.B
         enqBits.kind := kWriteback
-        enqBits.addr := Cat(tags(s)(w), s, 0.U(offBits.W))
+        enqBits.addr := Cat(wayTag(fw), s, 0.U(offBits.W))
         enqBits.data := flushRdata
-        dirty(s)(w) := false.B
+        state.io.we := true.B
+        state.io.waddr := s
+        state.io.wdata := updateWay(setWordR1, w, wayTag(fw), wayValid(fw),
+          false.B)
         dirtyCount := dirtyCount - 1.U
         flushIdx := flushIdx + 1.U
         fsm := fsScan
@@ -682,10 +751,11 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   // enter after the host asserts it, and `idleNoWork` guarantees that no fill,
   // writeback, atomic or slot action can still be in flight for the line.
   val cohHitVec = VecInit(Seq.tabulate(ways)(w =>
-    valid(cohSet)(w) && tags(cohSet)(w) === cohTag))
+    wayValid(setWay(setWordR1, w)) &&
+      wayTag(setWay(setWordR1, w)) === cohTag))
   val cohHitNow = cohHitVec.asUInt.orR
   val cohWayNow = PriorityEncoder(cohHitVec).pad(wayBits)
-  val cohDirtyNow = cohHitNow && dirty(cohSet)(cohWayNow)
+  val cohDirtyNow = cohHitNow && wayDirty(wayAt(setWordR1, cohWayNow))
   val cohStart = cohReqPend && cohState === cIdle &&
     fsm === fsIdle && !flushReq && !invReq && idleNoWork
 
@@ -745,8 +815,10 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     }
     is(cInv) {
       when(cohHitReg) {
-        valid(cohSet)(cohWay) := false.B
-        dirty(cohSet)(cohWay) := false.B
+        state.io.we := true.B
+        state.io.waddr := cohSet
+        state.io.wdata := updateWay(setWordR1, cohWay,
+          wayTag(wayAt(setWordR1, cohWay)), false.B, false.B)
         when(cohDirtyReg) { dirtyCount := dirtyCount - 1.U }
       }
       cohState := cDone
