@@ -57,10 +57,12 @@ scripts/sbt.sh hw compile
 # blackboxes. Only stale blocks are regenerated: `build_blocks.sh [l2|mcu|cp|
 # rop|cu ...] [--force|--check|--list]`.
 scripts/build_blocks.sh            # hw/build/rtl-blocks/{L2,GpuMcu,CP,ROP,CU}.sv
+scripts/build_blocks.sh --parallel 4   # stale blocks in up to 4 JVMs
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"   # hw/build/rtl/AuroraTop.sv
 
 # Verilator build: re-elaborates unless SKIP_RTL=1.
 scripts/build_sim.sh
+BLOCK_JOBS=4 scripts/build_sim.sh      # parallel block generation + Verilator
 # result: build/obj_dir/aurora_sim
 
 SKIP_RTL=1 scripts/build_sim.sh        # reuse the six existing .sv files
@@ -72,6 +74,16 @@ AURORA_MONOLITHIC=1 scripts/build_sim.sh
 
 Per-block/per-top elaboration cost can be measured with
 `scripts/firtool-time.sh` on `CHISEL_FIRTOOL_PATH` (docs/20 §4.2).
+
+`scripts/build_blocks.sh --parallel [N]` (or `BLOCK_JOBS=N`, `auto` = one JVM
+per stale block) elaborates stale blocks in separate JVMs after one sbt
+classpath export; `scripts/build_sim.sh` forwards both forms. Each block writes
+its own `.sv`, logs to `hw/build/rtl-blocks/.logs/`, and `build_sim.sh` still
+runs the block ABI check before Verilator. On the current L2 macro the CU is
+92–96 % of the block time, so the measured gain is small (block-only, 28-core
+host: 141.7 s serial → 132.4 s at `--parallel 8`/5 JVMs); on the pre-macro L2 it
+was 504.3 s → 351.4 s at `--parallel 2`. See docs/20 §4.4 for the table and the
+cheap-block caveat.
 
 `scripts/build_sim.sh` runs Verilator with `--cc --exe --build -O0 -j 2`
 (override the job count with `JOBS`, the optimization level with

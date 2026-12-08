@@ -197,10 +197,14 @@ scripts/build_blocks.sh cp               # one block
 scripts/build_blocks.sh cu rop --force   # several, unconditional
 scripts/build_blocks.sh --check          # staleness report, exit 3 if stale
 scripts/build_blocks.sh --list           # blocks and their dependency sets
+scripts/build_blocks.sh --parallel 4     # stale blocks in up to 4 JVMs (§4.4)
+BLOCK_JOBS=auto scripts/build_blocks.sh  # one JVM per stale block
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl"
 
 # 3. Build the Verilator model from the six SV files.
 SKIP_RTL=1 scripts/build_sim.sh          # or without SKIP_RTL to do 1+2 first
+BLOCK_JOBS=4 scripts/build_sim.sh        # same, with parallel block generation
+scripts/build_sim.sh --parallel 4
 
 # 4. Fallback / A/B: the original fully-elaborated top.
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl-monolithic --monolithic"
@@ -444,6 +448,78 @@ Limits, kept deliberately explicit:
   SRAM macro would pipeline or serialise it).
 * The read is combinational, so the tag lookup keeps its current cycle. A
   synchronous-read model would add a cycle and change the L2's timing.
+
+### 4.4 Parallel block elaboration
+
+The blocks are independent top-level firtool runs, so `build_blocks.sh` can
+elaborate them in separate JVMs instead of serially inside one sbt `runMain`:
+
+```sh
+scripts/build_blocks.sh --parallel 4     # stale blocks, at most 4 JVMs
+scripts/build_blocks.sh --parallel       # one JVM per stale block
+BLOCK_JOBS=auto scripts/build_blocks.sh  # same through the environment
+BLOCK_JOBS=4 scripts/build_sim.sh        # plumbed through the full build
+scripts/build_sim.sh --parallel 4
+```
+
+Mechanics:
+
+* one `sbt export Compile/fullClasspath` run compiles if needed and prints the
+  runtime classpath;
+* each stale block then runs
+  `java -Xmx6G -Xss16M -cp <classpath> aurora.GenBlocks <out> <block>` from
+  `hw/`, up to N at a time (N defaults to the number of stale blocks and is
+  capped by it);
+* there is no shared Chisel state and no `hw/target` lock contention: every
+  block writes exactly its own `{L2,GpuMcu,CP,ROP,CU}.sv`. The top is still
+  generated afterwards by one `Generator` run;
+* per-block logs go to `hw/build/rtl-blocks/.logs/<block>.log`; a failed JVM's
+  output file is removed so the staleness check cannot accept a partial file,
+  and the script exits non-zero;
+* a single stale block keeps the pre-existing single-sbt-JVM path (there is
+  nothing to parallelise and the classpath export would only add startup cost);
+* `build_sim.sh` runs `check_block_abi.py` after generation for both the serial
+  and the parallel path, so a duplicated module or a mis-connected port still
+  fails before Verilator.
+
+Measured on the same host (28 cores, 30 GiB; `all --force`; block generation
+only — the top is not included; each parallel row includes the ~5 s classpath
+export, each serial row the sbt/JVM startup):
+
+| Jobs | Wall | Speedup | Longest block in that run |
+|---|---|---|---|
+| serial, one JVM | 141.7 s | 1.00× | `CU` 129.9 s |
+| `--parallel 2` | 136.8 s | 1.04× | `CU` 125.4 s |
+| `--parallel 4` | 135.6 s | 1.05× | `CU` 127.0 s |
+| `--parallel 8` (5 blocks → 5 JVMs) | 132.4 s | 1.07× | `CU` 126.9 s |
+
+With the §4.3 L2 macro in place the CU is 92–96 % of the serial block time, so
+parallelism can only overlap the L2 and the three sub-second blocks with it:
+the structural saving is the ~9 s between 141.7 s and 132.4 s, and the
+run-to-run spread (host load, CU firtool 125–130 s) is of the same order. Jobs
+beyond 2 change almost nothing because only the CU is heavy. A single block JVM
+costs ~2 s more than its serial share (L2 3.9 s → 3.3–3.4 s, CP 0.75 s → 2.5–2.9 s),
+so for a set of cheap stale blocks the serial path is still the right choice.
+
+The feature was added for the **pre-macro** L2, where the overlap was large
+(branch base `55a4c04`, same host; block generation only):
+
+| Jobs | Wall | Speedup | `L2` | `CU` |
+|---|---|---|---|---|
+| serial, one JVM | 504.3 s | 1.00× | 403.1 s | 93.0 s |
+| `--parallel 2` | 351.4 s | 1.43× | 345.6 s | 107.3 s |
+| `--parallel 4` | 375.2 s | 1.34× | 370.1 s | 85.6 s |
+| `--parallel 8` (5 JVMs) | 400.1 s | 1.26× | 394.3 s | 93.9 s |
+
+There the L2's 400 s firtool run and the CU's 90–125 s run overlap almost
+completely and the ~125 s CU is removed from the critical path; the spread
+between 2/4/8 jobs is L2 run-to-run variance (345–394 s), not a job-count
+effect. This is the configuration in which `BLOCK_JOBS` is worth setting; with
+an L2 this cheap the remaining lever is splitting the CU itself (§6).
+
+Memory: each JVM runs with `-Xmx6G` and its firtool child peaks at 26 MiB (L2)
+to ~865 MiB (CU); five concurrent blocks are far below the host's 30 GiB, and
+the `AURORA_VMEM_KB` address-space `ulimit` still applies to every child.
 
 ## 5. Functional verification
 
