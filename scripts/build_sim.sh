@@ -87,6 +87,9 @@ if [[ "$MONOLITHIC" == 0 ]]; then
   done
 fi
 RTL_SOURCES+=("$(rtl_path "$RTL_DIR")/AuroraTop.sv")
+# The L2 set-state array is an external macro in both flows (block and
+# monolithic): hw/rtl/l2_state_array.sv is its behavioural simulation model.
+RTL_SOURCES+=("$ROOT/hw/rtl/l2_state_array.sv")
 
 # Verilator 5.032's -O1 optimizer stalls on the default 4-way-L2 model (no
 # output after several minutes); -O0 emits it quickly and only changes build

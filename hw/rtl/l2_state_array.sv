@@ -1,0 +1,65 @@
+// Behavioral simulation model for the L2 set-state macro (see
+// hw/src/main/scala/aurora/L2Array.scala and docs/20-block-elaboration.md).
+//
+// The shared L2 keeps one {tag, valid, dirty, age} record per way, four ways
+// per set. This module stores the whole set in one wide word so a single
+// combinational read returns every way; the L2 has two such read ports and one
+// clocked write port that updates a whole set word per cycle. `clear` is the
+// L2.invalidate path: it drops valid/dirty on every line in one cycle and
+// leaves tags and ages untouched, which is behaviourally identical to the
+// former `Reg(Vec(...))` array clear. `reset` matches the old `RegInit(0)`.
+//
+// This file is the simulation stand-in for the synthesis macro. The port list
+// is the SRAM/register-file contract: SETS x SETW storage with 2R1W and a
+// bulk valid/dirty clear. docs/20-block-elaboration.md §4.3 documents the
+// ASIC/FPGA mapping.
+//
+// Word layout, way w occupying bits [w*WAYW +: WAYW]:
+//   [TAGW-1:0]                     tag
+//   [TAGW]                         valid
+//   [TAGW+1]                       dirty
+//   [TAGW+AGEW+1:TAGW+2]           age
+module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
+                     we, waddr, wdata, clear);
+  parameter SETS = 1024;            // sets (power of two)
+  parameter WAYS = 4;               // ways per set
+  parameter TAGW = 24;              // tag width
+  parameter AGEW = 2;               // age width
+  parameter SETW = WAYS * (TAGW + AGEW + 2);
+  parameter SETB = 10;              // set index width
+
+  localparam WAYW = TAGW + AGEW + 2;
+
+  input clock;
+  input reset;
+  input [SETB-1:0] r0_addr;
+  output [SETW-1:0] r0_data;
+  input [SETB-1:0] r1_addr;
+  output [SETW-1:0] r1_data;
+  input we;
+  input [SETB-1:0] waddr;
+  input [SETW-1:0] wdata;
+  input clear;
+
+  reg [SETW-1:0] mem [0:SETS-1];
+  integer i;
+  integer w;
+
+  assign r0_data = mem[r0_addr];
+  assign r1_data = mem[r1_addr];
+
+  always @(posedge clock) begin
+    if (reset) begin
+      for (i = 0; i < SETS; i = i + 1)
+        mem[i] <= {SETW{1'b0}};
+    end else if (clear) begin
+      for (i = 0; i < SETS; i = i + 1)
+        for (w = 0; w < WAYS; w = w + 1) begin
+          mem[i][w*WAYW+TAGW]   <= 1'b0;  // valid
+          mem[i][w*WAYW+TAGW+1] <= 1'b0;  // dirty
+        end
+    end else if (we) begin
+      mem[waddr] <= wdata;
+    end
+  end
+endmodule
