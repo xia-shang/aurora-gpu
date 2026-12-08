@@ -7,7 +7,8 @@
 #      regenerated);
 #   2. aurora.Generator emits hw/build/rtl/AuroraTop.sv with blackbox
 #      references to `L2`/`GpuMcu`/`CP`/`ROP`/`CU`;
-#   3. Verilator compiles the top, the five block files and picorv32.
+#   3. scripts/check_block_abi.py checks the port ABI (AURORA_ABI_CHECK=0 skips);
+#   4. Verilator compiles the top, the five block files and picorv32.
 #
 # AURORA_MONOLITHIC=1 restores the pre-pilot flow (all blocks elaborated inside
 # `AuroraTop`; one SV file), for A/B testing or as a fallback.
@@ -15,6 +16,13 @@
 #   scripts/build_sim.sh                    # incremental block flow
 #   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
 #   AURORA_MONOLITHIC=1 scripts/build_sim.sh
+#   BLOCK_JOBS=5 scripts/build_sim.sh       # stale blocks in parallel JVMs
+#   scripts/build_sim.sh --parallel 5       # same thing
+#
+# BLOCK_JOBS=N (or --parallel N) runs up to N *stale* blocks in separate JVMs
+# after one sbt classpath export; see docs/20 §4.4. The one-stale-block path
+# stays the pre-existing single sbt run (nothing to parallelise). The switch
+# changes neither the generated RTL nor the default object directory.
 set -euo pipefail
 
 # Guard the host against a runaway firtool: a global OOM at >29 GB froze the
@@ -24,6 +32,39 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 cd "$ROOT"
 
+usage() {
+  sed -n '2,25p' "$0" | sed 's/^# \{0,1\}//'
+}
+
+# ---- options ---------------------------------------------------------------
+# BLOCK_JOBS: 0/unset = sequential single-JVM elaboration (default); N >= 1 =
+# up to N parallel block JVMs; `auto` = one JVM per stale block.
+BLOCK_JOBS="${BLOCK_JOBS:-0}"
+PARALLEL=0
+BLOCK_JOB_LIMIT=0
+case "$BLOCK_JOBS" in
+  0) ;;
+  auto|AUTO) PARALLEL=1 ;;
+  *[!0-9]*|'') echo "build_sim.sh: BLOCK_JOBS must be 0, N or auto" >&2; exit 2 ;;
+  *) PARALLEL=1; BLOCK_JOB_LIMIT="$BLOCK_JOBS" ;;
+esac
+
+while (( $# )); do
+  case "$1" in
+    --parallel)
+      PARALLEL=1
+      if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        BLOCK_JOB_LIMIT="$2"; shift
+      fi ;;
+    --parallel=*)
+      PARALLEL=1; BLOCK_JOB_LIMIT="${1#*=}"
+      [[ "$BLOCK_JOB_LIMIT" =~ ^[0-9]+$ ]] || {
+        echo "build_sim.sh: --parallel wants a number" >&2; exit 2; } ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "build_sim.sh: unknown argument '$1' (see --help)" >&2; exit 2 ;;
+  esac
+  shift
+done
 # Default system model: 1 CU x 2 warps, MMA-free. `AURORA_MMA_SIM=1` selects
 # the opt-in MMA-enabled model (1 CU x 2 warps; the G3 scheduler needs >= 2).
 # The MMA datapath
@@ -62,18 +103,57 @@ esac
 # RTL paths are relative to the repository root; sbt runs from hw/.
 rtl_path() { case "$1" in /*) printf '%s' "$1" ;; *) printf 'hw/%s' "$1" ;; esac; }
 
+# ---- RTL generation --------------------------------------------------------
+BLOCK_ARGS=()
+if [[ "$PARALLEL" == 1 ]]; then
+  if (( BLOCK_JOB_LIMIT > 0 )); then
+    BLOCK_ARGS+=(--parallel "$BLOCK_JOB_LIMIT")
+  else
+    BLOCK_ARGS+=(--parallel)
+  fi
+fi
+
 if [[ "${SKIP_RTL:-0}" != "1" ]]; then
   if [[ "$MONOLITHIC" == 1 ]]; then
     "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR --monolithic"
   else
-    "$ROOT/scripts/build_blocks.sh"
+    "$ROOT/scripts/build_blocks.sh" "${BLOCK_ARGS[@]}"
     "$ROOT/scripts/sbt.sh" hw "runMain aurora.Generator $RTL_DIR"
   fi
 fi
+
+# ---- port ABI check --------------------------------------------------------
+# Parallel block generation is only safe if no module is emitted twice and the
+# top connects exactly the block ports; check that before Verilator spends
+# minutes on a build that would fail (or, worse, silently bind a stale module).
+# AURORA_ABI_CHECK=0 skips it; it is skipped for the monolithic flow, which
+# does not consume the block files.
+if [[ "$MONOLITHIC" == 0 && "${AURORA_ABI_CHECK:-1}" != "0" ]]; then
+  TOP_SV="$(rtl_path "$RTL_DIR")/AuroraTop.sv"
+  ABI_ARGS=(--top "$TOP_SV")
+  ABI_OK=1
+  for blk in L2 GpuMcu CP ROP CU; do
+    sv="$(rtl_path "$BLOCK_RTL_DIR")/$blk.sv"
+    if [[ ! -f "$sv" ]]; then
+      ABI_OK=0
+      break
+    fi
+    ABI_ARGS+=(--block "$sv")
+  done
+  if [[ -f "$TOP_SV" && "$ABI_OK" == 1 ]]; then
+    python3 "$ROOT/scripts/check_block_abi.py" "${ABI_ARGS[@]}"
+  else
+    echo "[build_sim] ABI check skipped (missing generated SV; Verilator will" \
+         "report the unresolved module)" >&2
+  fi
+fi
+
 mkdir -p "$OBJ_DIR"
+
 echo "[build_sim] mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
-     "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" >&2
+     "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
+     "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2
 
 RTL_SOURCES=()
 if [[ "$MONOLITHIC" == 0 ]]; then
