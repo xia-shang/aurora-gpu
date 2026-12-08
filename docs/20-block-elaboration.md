@@ -40,6 +40,7 @@ firtool runs:
                                   |
                                   v
                 verilator: the five block .sv + AuroraTop.sv + sim/main.cpp
+                           + hw/rtl/l2_state_array.sv (L2 set-state model)
                            + thirdparty/picorv32/picorv32.v
 ```
 
@@ -269,18 +270,29 @@ comparable; absolute times are host-load dependent.
 | `AuroraTop` firtool wall | 467.3 s | 0.79 s (**591× faster**) |
 | `AuroraTop` firtool peak RSS | 1.54 GiB | 30.3 MiB |
 | `AuroraTop.sv` size | 84.8 MB (34 modules) | 428 KB (3 modules) |
-| Cold total (top + all blocks) | 480.0 s | 612 s |
-| Cold Verilator build (5 blocks) | not re-run | 258.3 s |
+| Cold total (top + all blocks) | 480.0 s | ~151 s |
+| Cold Verilator build (5 blocks) | not re-run | 186.8 s |
+
+The **monolithic column is the pre-macro pilot batch**, kept as the A/B
+baseline for the split. The §4.3 macro applies to the monolithic flow too and
+cuts its firtool from 467.3 s to ~98 s (branch measurement), so the current
+monolithic cost is well below 480 s; the block flow is the default and its
+numbers above are the macro build.
 
 Block generation (one JVM, serial, same batch):
 
 | Block | End-to-end | firtool | firtool peak RSS | `.sv` size | Lines | Modules |
 |---|---|---|---|---|---|---|
-| `L2` | 462.0 s | 459.3 s | 752 MiB | 25.9 MB | 326 037 | 4 |
+| `L2` | 3.0 s | 0.80 s | 26.1 MiB | 419 KB | 5 497 | 4 |
 | `GpuMcu` | 1.18 s | 0.57 s | 27 MiB | 0.43 MB | 5 503 | 4 |
 | `CP` | 0.70 s | 0.34 s | 22 MiB | 0.23 MB | 2 375 | 2 |
 | `ROP` | 0.32 s | 0.10 s | 17 MiB | 0.04 MB | 615 | 1 |
 | `CU` | 124.7 s | 120.8 s | 887 MiB | 57.9 MB | 671 979 | 20 |
+
+The `L2` row is the §4.3 set-state macro. Before it the L2 was 462.0 s /
+459.3 s firtool / 752 MiB / 25.9 MB / 326 037 lines, i.e. the one block the
+block split did not speed up; §4.3 removes that outlier. The other rows are
+unchanged measurements from the same batch.
 
 The module partition is exact: the monolithic file's 34 modules are 3 (top:
 `AuroraTop`, `Rasterizer`, `MemArbiter`) + 4 (`L2`) + 4 (`GpuMcu` region) +
@@ -300,14 +312,12 @@ The important numbers are the incremental ones, not the cold total:
   38 KiB, so the expensive top-level scheduling never sees them.
 * **GpuMcu edit:** 22.5 s end-to-end (21×); the `DeviceIommu`/`MMU`/`picorv32`
   path is elaborated once, outside the top.
-* **L2 edit:** **not faster.** The standalone L2 emission is 462 s, i.e.
-  essentially all of the monolithic top's 480 s, because the L2's tag/valid/
-  dirty/age arrays are emitted as one very large `always @(posedge)` block and
-  firtool's per-module work on that block dominates either flow. Removing the
-  L2 from the top helps every *other* edit but not an L2 edit. §6 lists the
-  follow-ups (the cheapest is reusing `AuroraTop.sv` when the block ABI is
-  unchanged, which brings an L2-internal edit to parity with the monolithic
-  build and removes the top rebuild from the L2 path).
+* **L2 edit:** **fixed by §4.3.** The standalone L2 used to be 462 s / 25.9 MB
+  because its 16 569-register tag/valid/dirty/age array became one 274 888-
+  line `always @(posedge)` block. That state now lives behind the external
+  `L2StateArray` macro: `L2.sv` emission is 0.80 s of firtool (3.0 s
+  end-to-end) and 419 KB, and the top file does not change for an L2-internal
+  edit. The L2 is no longer the block-flow outlier.
 
 ### 4.1 Verilator
 
@@ -319,25 +329,22 @@ SKIP_RTL=1 JOBS=2 scripts/build_sim.sh
 
 Verilator 5.032, `-O0`, `--output-split 20000`, top module `AuroraTop`: the
 file list is `L2.sv` + `GpuMcu.sv` + `CP.sv` + `ROP.sv` + `CU.sv` +
-`AuroraTop.sv` + `sim/main.cpp` + `picorv32.v` (85.1 MB, 1 011 223 lines of
-design SV). Verilator reported 150.278 MB of sources in 43 modules becoming
-145.90 MB in 175 C++ files; wall time **258.3 s** (elaborate 7.7 s, convert
-18.9 s, build 220.3 s, 2 threads), Verilator alloc 1.66 GB, process peak RSS
-4.21 GB. The build passed with the five block modules coming from the block
-files and `picorv32.v` for the MCU's firmware core. A rebuild from the final
-block files (after restoring the ROP's `require` guard, which only shifts
-firtool's source-line comments) measured 210.2 s with identical Verilator
-statistics and an identically sized binary; the difference is host load.
+`AuroraTop.sv` + `hw/rtl/l2_state_array.sv` + `sim/main.cpp` +
+`picorv32.v` (~57.6 MB, 690 763 lines of design SV). The macro model is a
+required source in both the block and monolithic flows; a missing one is an
+unresolved-module error, not a silently smaller L2. Verilator reported
+**97.189 MB of sources in 44 modules becoming 96.977 MB in 167 C++ files**
+(alloc 1.05 GB); wall time **186.8 s** (elaborate 3.7 s, convert 9.6 s, build
+167.1 s, 2 threads) from an empty `build/obj_dir`.
 
-The C++ output is the same size and the same file/module count as the pilot's
-block-flow build (175 files, 43 modules, 145.9 MB), which is the expected
-result: the split changes which file a module lives in, not the module set. The
-pilot measured 231.6 s; the difference is host load, not design size, so no
-Verilator wall-time improvement is claimed. The win is in elaboration and in
-skipping block regeneration. Because `CU.sv` (55.3 MiB) is now a separate
-file, a CU edit re-runs Verilator on the same amount of SV as before; the file
-list is no longer larger than the monolithic one (it is ~equal: 85.1 MB of
-inputs vs the monolithic 84.8 MB single file).
+For comparison, the reverted register-array build was 150.270 MB of sources in
+43 modules, 145.90 MB in 175 C++ files, 248.9 s (`build/logs/sim_l2revert.log`).
+The macro build is one module more (the `L2StateArray` instance) but 35 % less
+input, 33 % smaller C++ and ~25 % faster to build, because the 25.5 MB
+`always` block that used to implement the L2 set state is no longer part of
+Verilator's input. A CU edit still re-runs Verilator over `CU.sv` (55.3 MiB,
+the remaining heavyweight block), but the design input is now ~57.6 MB instead
+of ~85.1 MB.
 
 ### 4.2 firtool-only split
 
@@ -370,19 +377,90 @@ case (visible as end-to-end minus firtool), i.e. now larger than the top's own
 firtool time — which is why §6 lists a persistent elaboration server as the
 next lever for top-only edits.
 
+### 4.3 L2 set-state macro (the one block-internal RTL change)
+
+`L2StateArray` (`hw/src/main/scala/aurora/L2Array.scala`) is the only functional
+RTL change in this increment: the L2's four-way `{tag, valid, dirty, age}`
+state is no longer 16 569 individual Chisel registers. Each set is one
+`SETW = ways * (tag + age + 2)`-bit word in an external macro:
+
+| Port | Direction | Meaning |
+|---|---|---|
+| `clock`, `reset` | in | synchronous active-high reset clears every word |
+| `r0_addr`/`r0_data` | in/out | combinational read, accept-path tag lookup (L2 hit counters) |
+| `r1_addr`/`r1_data` | in/out | combinational read for the slot / flush / coherence / fill engine |
+| `we`/`waddr`/`wdata` | in | one whole set word per cycle |
+| `clear` | in | drop valid+dirty of every line in one cycle (`L2.invalidate`) |
+
+The word layout (way `w` at `[w*WAYW +: WAYW]`) is `{age, dirty, valid, tag}`,
+matching `L2.scala`'s `packWay`/`setWay` helpers. Behaviour is the former
+register array's exactly: a read in the cycle of a write returns the *old*
+word, `we` updates at the clock edge, `clear` has priority over `we` (the L2
+only asserts it in `idleNoWork`), and reset clears every set to zero. The L2
+builds each next word from the current read, so the tag-hit path, the flush
+scanner, the G4.3 coherence FSM and the fill path keep their cycle counts. The
+L2 unit TB is cycle-for-cycle identical (44 checks, 349 cycles) and `tests/l2`
+covers the single-write-port arbitration.
+
+The behavioural model is `hw/rtl/l2_state_array.sv`; firtool treats it as an
+opaque `external module`, so the L2 block's firtool run is **459.3 s → 0.80 s
+(~575×; the branch's earlier run measured 414.2 s → 0.80 s, 518×)** and its
+output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines.
+
+#### Why it was briefly reverted, and why it is kept
+
+Master reverted the macro in `55a4c04` with "IOMMU page-table reads and L2
+regression fail". Re-verifying the same tree on a clean build shows that
+neither failure belongs to the macro:
+
+* **MCU/IOMMU/ctx1.** The failing run (`build/logs/mcu_revert.log`) booted a
+  **2476-byte** `build/gpu-fw/gpu_fw.bin`, an image older than the
+  `sw/gpu-fw` sources (the current image is 3944 bytes). That image predates
+  `0761d21` ("route the MCU aperture through the device IOMMU"), so the
+  `mcu-iommu-*` and ctx1 stages were simply not in the firmware. After
+  rebuilding the image, the same RTL passes all **57 stages / 55 977 cycles**
+  — and the failing log was taken *after* the revert, i.e. on the reverted
+  build. `tests/run_gpu_mcu_sim.py` now rebuilds an image that is older than
+  its sources even when `--skip-build` is passed, and prints its size.
+* **`run_l2_sim.py` "hang".** The default model is `-O0` and runs at roughly
+  1.5 ms per cycle; `l2_bench` alone is 78 842 cycles (~2 min per on/off side),
+  so the full 8-kernel on/off matrix is ~5 min. A run killed inside `l2_bench`
+  is a timeout, not a hang: the post-revert `build/logs/l2_revert.log` stops
+  after the seventh `assembled …` line and `l2_revert2.log` later completed
+  the same build. The macro build is strictly smaller and ~25 % faster to
+  build than the register-array one, so it cannot be the cause of a slowdown.
+  `run_l2_sim.py` now flushes a per-kernel progress line so a killed run
+  identifies the slow kernel.
+
+Limits, kept deliberately explicit:
+
+* This file is a **simulation** model. Synthesis must bind `L2StateArray` to a
+  2R1W register file, or to a 1R1W synchronous SRAM (which costs one tag-lookup
+  cycle and needs the L2 FSM re-timed). The port list is the contract.
+* One clocked write port assumes at most one state engine writes per cycle.
+  Slot, flush, coherence and fill are mutually exclusive today; a future
+  engine must share the port rather than add a second one.
+* `clear` is one-cycle bulk over all 1024 sets (fine at simulation scale; an
+  SRAM macro would pipeline or serialise it).
+* The read is combinational, so the tag lookup keeps its current cycle. A
+  synchronous-read model would add a cycle and change the L2's timing.
+
 ## 5. Functional verification
 
-No functional RTL changed: the block sources are the same Chisel classes with
-the same configuration, only elicited through separate top-level firtool runs
-(the only symbol change is `MemArbiter` → `CuMemArbiter` for the CU-internal
-arbiter, §2.1). Evidence on the block-flow build:
+The block split itself changes no functional RTL: the block sources are the
+same Chisel classes with the same configuration, only elicited through separate
+top-level firtool runs (the only symbol change is `MemArbiter` →
+`CuMemArbiter` for the CU-internal arbiter, §2.1). The one functional change is
+the L2 set-state macro (§4.3), covered by the L2 differential and the L2 unit
+bench below. Evidence on the block-flow build:
 
 | Check | Command | Result |
 |---|---|---|
 | Chisel compile | `scripts/sbt.sh hw compile` | pass |
 | Module partition / port ABI | `python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv --block …/L2.sv --block …/GpuMcu.sv --block …/CP.sv --block …/ROP.sv --block …/CU.sv --monolithic hw/build/rtl-monolithic/AuroraTop.sv` | pass: 76/147/179/35/121 ports, every instance fully name-connected, no duplicate modules, all five monolithic tables match |
-| Verilator build | `SKIP_RTL=1 JOBS=2 scripts/build_sim.sh` | pass, `build/obj_dir/aurora_sim` (258.3 s) |
+| Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (186.8 s, 44 modules) |
 | L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 8 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark as expected |
+| L2 unit bench (MSHRs, hit-under-miss, flush/invalidate, coherence, atomics) | `tests/l2/run.sh` | **PASS**: 44 checks, cycle-identical 349 cycles |
 | Atomics | `python3 tests/run_atomics_sim.py` | **PASS**: 1 344 words match the emulator (RTL 3 066 cycles) |
 | Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 7 kernels, coalesced vs serialised byte-identical |
 | Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/7 162/3 066 cycles |
@@ -421,10 +499,10 @@ scope (see the MMU limitation below).
   measure this; the pilot accepts the loss because the blocks are already
   module-boundary-separated by design.
 * **All files are mandatory.** Simulation, lint and synthesis must be given
-  `AuroraTop.sv` + all five block `.sv` + `picorv32.v`. A missing block file is
-  an unresolved-module error, not a silently smaller design. This file list is
-  encoded in `scripts/build_sim.sh`; any other Verilator/ASIC flow must copy
-  it.
+  `AuroraTop.sv` + all five block `.sv` + `hw/rtl/l2_state_array.sv` (the L2
+  set-state model) + `picorv32.v`. A missing file is an unresolved-module
+  error, not a silently smaller design. This file list is encoded in
+  `scripts/build_sim.sh`; any other Verilator/ASIC flow must copy it.
 * **Config coupling.** A block `.sv` embeds its parameterisation (widths, L2
   geometry, CP context count, warp count, MMA/MMU presence). Changing
   `AuroraConfig` or the environment requires regenerating every block;
@@ -449,15 +527,15 @@ scope (see the MMU limitation below).
   The monolithic build uses `cus_0`/`rop`/`cp`/`mcu`/`l2`. No harness depends
   on those names (`sim/main.cpp` drives top-level ports), but hierarchy/index
   names in waveforms differ.
-* **L2 elaboration cost (main open item).** `L2.sv` is 25.9 MB / 326 k lines
-  because the L2 array state is 16 569 individual registers. Options, in
-  expected-value order: (a) reuse the existing `AuroraTop.sv` when the block
-  ABI is unchanged, so an L2-internal edit costs only the block emission;
-  (b) restructure the tag/valid/dirty/age arrays into `SyncReadMem`-backed
-  structures (functional RTL change, needs the L2 differential); (c) split the
-  L2 into per-set/sub-array sub-blocks so each firtool run is smaller. (a) is
-  cheap and does not change RTL; (b)/(c) are RTL changes and were out of the
-  pilot's "no functional RTL change" scope.
+* **L2 set-state macro (§4.3).** The former 25.9 MB / 326 k-line `L2.sv` is now
+  419 KB / 5 497 lines with 0.80 s of firtool, because the 16 569-register
+  tag/valid/dirty/age array is the external `L2StateArray`. The model
+  `hw/rtl/l2_state_array.sv` is a required Verilator source in both flows and
+  is a **simulation** model: synthesis must bind it to a 2R1W register file
+  (or a 1R1W SRAM plus one tag-lookup cycle). The single write port is a real
+  constraint (one state engine writes per cycle). The L2 `data` array and all
+  policy (MSHR, writeback, atomics, flush, coherence, age-LRU) are unchanged,
+  and `tests/l2` + `run_l2_sim.py` cover the macro build.
 * **CU elaboration cost.** At 120.8 s, `CU.sv` is the second-largest firtool
   run and the reason a CU edit is still 3.3× rather than 100× cheaper. The
   same options apply (reuse the top; or split the CU into core/L1/shared-memory
