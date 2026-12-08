@@ -255,6 +255,48 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
 
+# ----- sampled-image shaders (texture_sampling test) ------------------------
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/texture.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/texture.vert"
+          -o "${DEMO_SPV_DIR}/texture.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/texture.vert"
+  COMMENT "glslangValidator texture.vert (vertex)"
+  VERBATIM)
+add_custom_target(shader_texture_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
+foreach(shader texture_sample texture_wrap texture_fetch)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+            -o "${DEMO_SPV_DIR}/${shader}.frag.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.frag"
+    COMMENT "glslangValidator ${shader}.frag (fragment)"
+    VERBATIM)
+  add_custom_target(shader_${shader}_frag ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.frag.spv")
+endforeach()
+
+# ----- textured cube demo shaders -----------------------------------------
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/textured_cube.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/demos/textured_cube/textured_cube.${ext}"
+            -o "${DEMO_SPV_DIR}/textured_cube.${ext}.spv"
+    DEPENDS
+      "${CMAKE_CURRENT_SOURCE_DIR}/demos/textured_cube/textured_cube.${ext}"
+    COMMENT "glslangValidator textured_cube.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_textured_cube_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/textured_cube.${ext}.spv")
+endforeach()
+
 # ----- LLM GEMV shaders -----------------------------------------------------
 foreach(shader gemv_int8 gemv_fp16)
   add_custom_command(
@@ -323,6 +365,16 @@ target_compile_definitions(aurora_vk_cube PRIVATE
   AURORA_CUBE_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(aurora_vk_cube shader_cube_vert shader_cube_frag)
 
+add_executable(aurora_vk_textured_cube demos/textured_cube/textured_cube.c)
+target_include_directories(aurora_vk_textured_cube PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_textured_cube PRIVATE
+  "${VULKAN_LOADER_LIBRARY}" m)
+target_compile_definitions(aurora_vk_textured_cube PRIVATE
+  AURORA_SHADER_DIR="${DEMO_SPV_DIR}")
+add_dependencies(aurora_vk_textured_cube shader_textured_cube_vert
+  shader_textured_cube_frag)
+
 add_executable(aurora_vk_llm demos/llm/llm_demo.cpp)
 target_include_directories(aurora_vk_llm PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(aurora_vk_llm PRIVATE "${VULKAN_LOADER_LIBRARY}")
@@ -384,7 +436,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
-  shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16)
+  shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
+  shader_texture_sample_frag shader_texture_wrap_frag
+  shader_texture_fetch_frag)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -420,6 +474,15 @@ target_compile_definitions(test_graphics PRIVATE
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
+
+add_executable(test_textures tests/test_textures.cpp)
+target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_textures PRIVATE vulkan_aurora)
+target_compile_definitions(test_textures PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
+  shader_texture_wrap_frag shader_texture_fetch_frag)
+add_test(NAME texture_sampling COMMAND test_textures)
 
 add_executable(test_coopmat tests/test_coopmat.cpp)
 target_link_libraries(test_coopmat PRIVATE aurora_compiler_llvm aurora_backend)
@@ -530,6 +593,17 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(demo_cube PROPERTIES
+    ENVIRONMENT "VK_LOADER_DEBUG=error")
+
+  # Runs the textured cube through the loader, checks the PNG it writes and
+  # validates the checker pattern (nearest/linear sampling through TEX).
+  add_test(NAME demo_textured_cube
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_textured_cube.py"
+            "$<TARGET_FILE:aurora_vk_textured_cube>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(demo_textured_cube PROPERTIES
     ENVIRONMENT "VK_LOADER_DEBUG=error")
 
   # ----- RTL graphics (G6) ------------------------------------------------

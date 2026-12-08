@@ -111,6 +111,27 @@ int main() {
         }
     }
 
+    // Class-5 TEX/TLD: the Python assembler is decode-only for class 5, so
+    // check the C++ encoder round-trip and the register convention directly
+    // (ra/ra+1 = coordinates, rb = descriptor offset, rd..rd+3 = RGBA).
+    {
+        const Instr t = make_tex(tex::TEX, 8, 6, 5);
+        const Instr d = Instr::decode(t.encode());
+        if (d.cls != CLS_TEX || d.op_base() != tex::TEX || d.rd != 8 ||
+            d.ra != 6 || d.rb != 5) {
+            std::fprintf(stderr, "FAIL: TEX encode/decode\n");
+            ++g_failures;
+        }
+        check(d.disasm(), "TEX R8..R11, [R6], R5", "disasm TEX");
+        const Instr f = Instr::decode(make_tld(3, 20, 21).encode());
+        if (f.cls != CLS_TEX || f.op_base() != tex::TLD || f.rd != 3 ||
+            f.ra != 20 || f.rb != 21) {
+            std::fprintf(stderr, "FAIL: TLD encode/decode\n");
+            ++g_failures;
+        }
+        check(f.disasm(), "TLD R3..R6, [R20], R21", "disasm TLD");
+    }
+
     // Builder label patching: BRA at word 1 targeting word 2 => delta 0
     {
         Builder b;

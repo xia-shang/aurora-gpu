@@ -128,6 +128,13 @@ const char* mma_name(uint8_t op) {
     return op < 6 ? n[op] : "MMA.?";
 }
 
+const char* tex_name(uint8_t op) {
+    static const char* n[] = {"TEX",   "TXL",     "TXB",    "TLD",
+                              "TXQ",   "TEX.1D",  "TEX.GRAD", "SUQ",
+                              "TXG",   "TEX.CUBE"};
+    return op < 10 ? n[op] : "TEX.?";
+}
+
 const char* typ_suffix_mem(uint8_t typ) {
     static const char* n[] = {".U8", ".S8", ".U16", ".S16", ".U32", ".S32",
                               ".U64", ".128"};
@@ -284,6 +291,14 @@ std::string Instr::disasm(uint64_t pc) const {
         case CLS_MMA: {
             std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u, R%u",
                           mma_name(base), rd, ra, rb, rc);
+            out = buf;
+            break;
+        }
+        case CLS_TEX: {
+            // rd..rd+3 is implicit in the encoding, so disassemble the whole
+            // destination tuple to keep listings unambiguous.
+            std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u",
+                          tex_name(base), rd, (rd + 3) & 31, ra, rb);
             out = buf;
             break;
         }
@@ -481,6 +496,21 @@ Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc) {
     i.rb = static_cast<uint8_t>(rb);
     i.rc = static_cast<uint8_t>(rc);
     return i;
+}
+
+Instr make_tex(uint8_t op, int rd, int ra, int rb, uint8_t typ) {
+    Instr i;
+    i.cls = CLS_TEX;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.typ = typ;
+    return i;
+}
+
+Instr make_tld(int rd, int ra, int rb) {
+    return make_tex(tex::TLD, rd, ra, rb, TYP_U32);
 }
 
 Instr make_imad_wide(int rd, int ra, int rb, int rc) {

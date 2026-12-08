@@ -13,7 +13,8 @@
 //     push-constant addressing, including the graphics invocation index;
 //   * the Aurora intrinsics emitted by the front-end: builtins, barriers,
 //     fp16<->fp32 conversion, packed/vector int8 dot products (including the
-//     saturating forms) and VK_KHR_cooperative_matrix tiles.
+//     saturating forms), sampler2D/fetch (class-5 TEX/TLD) and
+//     VK_KHR_cooperative_matrix tiles.
 //
 // Register allocation is a real liveness allocator: a value's registers are
 // released at its last use, values live across blocks (and all phi operands)
@@ -240,6 +241,16 @@ int Backend::alloc_regs(int n) {
         for (int r = 2; r + 1 < value_limit_; r += 2) {
             if (!used_regs_[r] && !used_regs_[r + 1]) {
                 used_regs_[r] = used_regs_[r + 1] = true;
+                return r;
+            }
+        }
+    } else if (n == 4) {
+        // Four consecutive GPRs for the TEX/TLD RGBA destination tuple.
+        for (int r = 1; r + 3 < value_limit_; ++r) {
+            if (!used_regs_[r] && !used_regs_[r + 1] && !used_regs_[r + 2] &&
+                !used_regs_[r + 3]) {
+                used_regs_[r] = used_regs_[r + 1] = used_regs_[r + 2] =
+                    used_regs_[r + 3] = true;
                 return r;
             }
         }
@@ -1345,6 +1356,53 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return coop_muladd(static_cast<int>(dst), static_cast<int>(a),
                            static_cast<int>(b), static_cast<int>(c),
                            integer != 0);
+    }
+    if (name == "@aurora.texture_sample" ||
+        name == "@aurora.texture_fetch") {
+        const bool sample = name == "@aurora.texture_sample";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc) || !int_arg(3, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TEX descriptor offset out of range");
+        if (comp < 0 || comp > 3)
+            return fail("LLVM backend: TEX component out of range");
+        int a = -1, b = -1;
+        if (!reg_arg(1, kScratchA, &a) || !reg_arg(2, kScratchB, &b))
+            return false;
+        // ra/ra+1 hold (u,v) or (x,y); rd..rd+3 receive RGBA as F32 bits.
+        const int uv = alloc_regs(2);
+        if (uv < 0) return false;
+        b_.emit(aisa::make_mov(uv, a));
+        b_.emit(aisa::make_mov(uv + 1, b));
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) {
+            free_regs(uv, 2);
+            return false;
+        }
+        materialize_int(desc_reg, desc);
+        const int rd = alloc_regs(4);
+        if (rd < 0) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, 2);
+            return false;
+        }
+        b_.emit(sample
+                    ? aisa::make_tex(aisa::tex::TEX, rd, uv, desc_reg,
+                                     aisa::TYP_F32)
+                    : aisa::make_tld(rd, uv, desc_reg));
+        const int out = alloc_regs(1);
+        if (out < 0) {
+            free_regs(rd, 4);
+            free_regs(desc_reg, 1);
+            free_regs(uv, 2);
+            return false;
+        }
+        b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
+        free_regs(rd, 4);
+        free_regs(desc_reg, 1);
+        free_regs(uv, 2);
+        vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
     }
     return fail("LLVM backend: unknown intrinsic '" + name + "'");
 }

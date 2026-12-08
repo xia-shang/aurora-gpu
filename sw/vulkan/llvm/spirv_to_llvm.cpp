@@ -7,6 +7,9 @@
 //     buffers, push constants, workgroup memory, barriers and integer dot
 //     products (SPV_KHR_integer_dot_product);
 //   * vertex/fragment graphics stages with the canonical Aurora staging ABI;
+//   * sampled 2D RGBA8 images (combined sampler2D / texture2D) with
+//     OpImageSampleImplicitLod, Lod-0 explicit sampling and OpImageFetch,
+//     lowered to the class-5 TEX/TLD host texture unit;
 //   * VK_KHR_cooperative_matrix load/store/mul-add tiles.
 //
 // Vectors and 8/16-bit integers are scalarised: one AISA GPR holds one 32-bit
@@ -24,6 +27,7 @@
 #include <string>
 #include <vector>
 
+#include "aurora/backend.hpp"
 #include "llvm_backend.hpp"
 
 namespace aurora {
@@ -82,6 +86,11 @@ enum SpvOp : uint16_t {
     OpStore = 62,
     OpAccessChain = 65,
     OpInBoundsAccessChain = 66,
+    OpSampledImage = 86,
+    OpImageSampleImplicitLod = 87,
+    OpImageSampleExplicitLod = 88,
+    OpImageFetch = 95,
+    OpImage = 100,
     OpDecorate = 71,
     OpMemberDecorate = 72,
     OpVectorShuffle = 79,
@@ -140,6 +149,7 @@ enum SpvOp : uint16_t {
     OpBitwiseXor = 198,
     OpBitwiseAnd = 199,
     OpNot = 200,
+    OpVectorTimesScalar = 142,
     OpControlBarrier = 224,
     OpMemoryBarrier = 225,
     OpPhi = 245,
@@ -192,6 +202,7 @@ enum SpvBuiltIn : uint32_t {
 };
 
 enum SpvStorage : uint32_t {
+    StorageUniformConstant = 0,
     StorageInput = 1,
     StorageUniform = 2,
     StorageOutput = 3,
@@ -221,6 +232,9 @@ struct Type {
         Pointer,
         Function,
         Coop,
+        Image,
+        Sampler,
+        SampledImage,
     } kind = Void;
     uint32_t width = 0;
     bool is_signed = false;
@@ -236,6 +250,12 @@ struct Type {
     uint32_t coop_rows = 0;
     uint32_t coop_cols = 0;
     uint32_t coop_use = 0;
+    // OpTypeImage attributes (the sampled-image subset only).
+    uint32_t image_dim = 0;
+    uint32_t image_depth = 0;
+    uint32_t image_arrayed = 0;
+    uint32_t image_ms = 0;
+    uint32_t image_sampled = 0;
 };
 
 struct Constant {
@@ -286,6 +306,12 @@ struct Emitted {
     bool coop = false;
     uint32_t coop_tile = 0;
     uint32_t coop_type = 0;
+    // Opaque sampled-image handle (a loaded sampler2D / texture2D variable).
+    // `tex_desc` is the constant-bank offset of the TEX descriptor the ICD
+    // fills; it is emitted as an immediate into the texture intrinsics.
+    bool sampled_image = false;
+    bool image_only = false;  // OpTypeImage (texelFetch) instead of sampler2D
+    uint32_t tex_desc = 0;
     std::vector<Emitted> comps;
 
     bool is_vector() const { return !comps.empty(); }
@@ -311,6 +337,7 @@ struct Ptr {
         StageOut,
         InputBuiltin,
         Coop,
+        SampledImage,
     } space = Space::Function;
     uint32_t cur_type = 0;
     uint32_t storage = 0;
@@ -321,6 +348,7 @@ struct Ptr {
     uint32_t builtin = 0;
     uint32_t component = 0;
     uint32_t coop_tile = 0;
+    uint32_t tex_desc = 0;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -494,13 +522,16 @@ private:
             case OpTypeCooperativeMatrixKHR:
                 return handle_type(op, a, error);
             case OpTypeMatrix:
+                return fail(error,
+                            "matrix types are not supported (copy the rows "
+                            "as vectors, like the cube demo)");
             case OpTypeImage:
             case OpTypeSampler:
             case OpTypeSampledImage:
+                return handle_type(op, a, error);
             case OpTypeOpaque:
                 return fail(error,
-                            "SPIR-V type is not supported (no matrices, "
-                            "images or samplers in the Aurora subset)");
+                            "opaque SPIR-V types are not supported");
             case OpConstant:
             case OpConstantTrue:
             case OpConstantFalse:
@@ -626,6 +657,25 @@ private:
             case OpTypeFunction:
                 t.kind = Type::Function;
                 t.elem = a.size() > 1 ? a[1] : 0;
+                break;
+            case OpTypeImage:
+                if (a.size() < 7) return fail(error, "malformed OpTypeImage");
+                t.kind = Type::Image;
+                t.elem = a[1];
+                t.image_dim = a[2];
+                t.image_depth = a[3];
+                t.image_arrayed = a[4];
+                t.image_ms = a[5];
+                t.image_sampled = a[6];
+                break;
+            case OpTypeSampler:
+                t.kind = Type::Sampler;
+                break;
+            case OpTypeSampledImage:
+                if (a.size() < 2)
+                    return fail(error, "malformed OpTypeSampledImage");
+                t.kind = Type::SampledImage;
+                t.elem = a[1];
                 break;
             case OpTypeCooperativeMatrixKHR:
                 if (a.size() < 6)
@@ -878,6 +928,46 @@ private:
                     return fail(error,
                                 "uniform blocks are not supported; use a "
                                 "storage buffer");
+                case StorageUniformConstant: {
+                    if (pt->kind == Type::Sampler)
+                        return fail(error,
+                                    "separate sampler objects are not "
+                                    "supported; declare a combined "
+                                    "`sampler2D`");
+                    if (pt->kind != Type::SampledImage &&
+                        pt->kind != Type::Image)
+                        return fail(error, "UniformConstant variable '" +
+                                               label +
+                                               "' is not a sampled image");
+                    if (pt->kind == Type::Image) {
+                        if (pt->image_dim != 1 || pt->image_depth != 0 ||
+                            pt->image_arrayed != 0 || pt->image_ms != 0 ||
+                            pt->image_sampled != 1)
+                            return fail(error,
+                                        "image '" + label +
+                                            "' is outside the sampled 2D "
+                                            "RGBA8 subset");
+                    } else {
+                        const Type* it = type_of(pt->elem);
+                        if (!it || it->kind != Type::Image)
+                            return fail(error,
+                                        "sampled image '" + label +
+                                            "' has a bad image type");
+                        if (it->image_dim != 1 || it->image_depth != 0 ||
+                            it->image_arrayed != 0 || it->image_ms != 0 ||
+                            it->image_sampled != 1)
+                            return fail(error,
+                                        "sampled image '" + label +
+                                            "' is outside the sampled 2D "
+                                            "RGBA8 subset");
+                    }
+                    if (texture_slots_.find(kv.first) ==
+                        texture_slots_.end())
+                        return fail(error, "sampled image '" + label +
+                                               "' is missing a descriptor "
+                                               "slot");
+                    break;
+                }
                 case StoragePushConstant: {
                     if (push_var_ != 0)
                         return fail(error, "multiple push-constant blocks");
@@ -1011,19 +1101,40 @@ private:
     }
 
     bool assign_bindings(std::string* error) {
-        struct D { uint32_t set, binding, id; };
+        struct D { uint32_t set, binding, id; bool texture; };
         std::vector<D> descs;
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
-            if (v.storage != StorageStorageBuffer &&
-                v.storage != StorageUniform)
+            bool texture = false;
+            if (v.storage == StorageUniformConstant) {
+                const Type* vt = type_of(v.type);
+                const Type* pt =
+                    vt && vt->kind == Type::Pointer ? type_of(vt->elem)
+                                                    : nullptr;
+                if (!pt)
+                    return fail(error, "sampled-image variable has a bad "
+                                       "type");
+                if (pt->kind == Type::Sampler)
+                    return fail(error,
+                                "separate sampler objects are not supported; "
+                                "declare a combined `sampler2D`");
+                if (pt->kind != Type::SampledImage &&
+                    pt->kind != Type::Image)
+                    return fail(error,
+                                "UniformConstant variable is not a sampled "
+                                "image");
+                texture = true;
+            } else if (v.storage != StorageStorageBuffer &&
+                       v.storage != StorageUniform) {
                 continue;
+            }
             auto dit = decorations_.find(kv.first);
             if (dit == decorations_.end() || !dit->second.has_binding ||
                 !dit->second.has_set)
-                return fail(error, "storage buffer variable '" + v.name +
+                return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
-            descs.push_back({dit->second.set, dit->second.binding, kv.first});
+            descs.push_back({dit->second.set, dit->second.binding, kv.first,
+                             texture});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1050,7 +1161,11 @@ private:
                 slot.const_bank_offset + 16 > 0x800)
                 return fail(error, "descriptor slot offset out of range");
             bindings_.push_back(slot);
-            buffer_slots_[descs[i].id] = slot.const_bank_offset;
+            if (descs[i].texture)
+                texture_slots_[descs[i].id] = abi::texture_descriptor_offset(
+                    slot.const_bank_offset);
+            else
+                buffer_slots_[descs[i].id] = slot.const_bank_offset;
         }
         return true;
     }
@@ -1210,6 +1325,8 @@ private:
                  "declare void @aurora.coop_load(i32, i32, i32, i32, i32, i32, i32)",
                  "declare void @aurora.coop_store(i32, i32, i32, i32, i32, i32, i32)",
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
+                 "declare float @aurora.texture_sample(i32, float, float, i32)",
+                 "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
              }) {
             os_ << decl << "\n";
         }
@@ -1288,6 +1405,12 @@ private:
                     // so long straight-line shaders with many buffers do not
                     // keep every 64-bit descriptor pair live at once.
                     p.space = Ptr::Space::Storage;
+                    break;
+                case StorageUniformConstant:
+                    // The sampler/image handle is not a memory pointer: it is
+                    // the TEX-descriptor offset resolved at OpLoad.
+                    p.space = Ptr::Space::SampledImage;
+                    p.tex_desc = texture_slots_.at(kv.first);
                     break;
                 case StorageWorkgroup:
                     p.space = Ptr::Space::Shared;
@@ -1704,6 +1827,19 @@ private:
             e.coop_tile = p.coop_tile;
             e.coop_type = result_type;
             e.uniform = false;
+            values_[result_id] = e;
+            return true;
+        }
+        if (p.space == Ptr::Space::SampledImage) {
+            if (rt->kind != Type::SampledImage && rt->kind != Type::Image)
+                return fail(error,
+                            "OpLoad of a sampled image must produce an image "
+                            "type");
+            Emitted e;
+            e.sampled_image = true;
+            e.image_only = rt->kind == Type::Image;
+            e.tex_desc = p.tex_desc;
+            e.uniform = true;
             values_[result_id] = e;
             return true;
         }
@@ -2510,6 +2646,186 @@ private:
         return true;
     }
 
+    // ----- sampled images (class-5 TEX/TLD) --------------------------------
+    //
+    // The front-end keeps the image/sampler opaque: a loaded sampler2D is
+    // just the constant-bank offset of the 48-byte TEX descriptor the ICD
+    // fills.  Each vec4 component becomes one `aurora.texture_*` intrinsic
+    // call, which the AISA emitter lowers to one TEX/TLD instruction.
+    bool image_result_type(uint32_t type_id, const char* what,
+                           std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Vector || t->count != 4)
+            return fail(error, std::string(what) +
+                                   " result must be a 4-component vector");
+        const Type* e = type_of(t->elem);
+        if (!e || e->kind != Type::Float || e->width != 32)
+            return fail(error, std::string(what) +
+                                   " result must have 32-bit float components");
+        return true;
+    }
+
+    bool image_sample(const Insn& ins, bool explicit_lod, std::string* error) {
+        const char* what =
+            explicit_lod ? "OpImageSampleExplicitLod"
+                         : "OpImageSampleImplicitLod";
+        if (ins.args.size() < 4)
+            return fail(error, std::string("malformed ") + what);
+        if (!image_result_type(ins.args[0], what, error))
+            return false;
+        const uint32_t result_id = ins.args[1];
+        Emitted image, coord;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error))
+            return false;
+        if (!image.sampled_image || image.image_only)
+            return fail(error,
+                        "OpImageSampleImplicitLod requires a loaded combined "
+                        "`sampler2D`");
+        if (explicit_lod) {
+            // Compute shaders have no derivatives, so glslang emits
+            // `texture()` as OpImageSampleExplicitLod with `Lod 0`.  Accept
+            // exactly that form; mip selection is not implemented.
+            if (ins.args.size() < 6 || ins.args[4] != 2) {
+                *error = std::string(what) +
+                         " requires an explicit Lod operand (no derivatives "
+                         "or mipmaps)";
+                return false;
+            }
+            uint32_t lod = 0;
+            if (!constant_u32(ins.args[5], &lod) || lod != 0)
+                return fail(error,
+                            "explicit-LOD sampling is not supported (no "
+                            "mipmaps); only Lod 0 is implemented");
+        } else if (ins.args.size() > 4) {
+            const uint32_t mask = ins.args[4];
+            if (mask != 0)
+                return fail(error,
+                            "OpImageSampleImplicitLod image operands (bias, "
+                            "gradients, offsets) are not supported");
+        }
+        if (!coord.is_vector() || coord.count() < 2)
+            return fail(error,
+                        "OpImageSampleImplicitLod coordinate must be a vec2");
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        for (uint32_t c = 0; c < 4; ++c) {
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = false;
+            ce.text = tmp_expr(
+                "call float @aurora.texture_sample(i32 " +
+                std::to_string(image.tex_desc) + ", float " +
+                coord.comp(0).text + ", float " + coord.comp(1).text +
+                ", i32 " + std::to_string(c) + ")");
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool image_fetch(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4) return fail(error, "malformed OpImageFetch");
+        if (!image_result_type(ins.args[0], "OpImageFetch", error)) return false;
+        const uint32_t result_id = ins.args[1];
+        Emitted image, coord;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error))
+            return false;
+        if (!image.sampled_image || !image.image_only)
+            return fail(error,
+                        "OpImageFetch requires a loaded 2D image "
+                        "(`uniform texture2D`)");
+        // glslang emits `Lod 0` for texelFetch(..., 0) even though the fetch
+        // is unfiltered; accept that exact form and reject anything that
+        // would need mip levels, offsets or a sample index.
+        if (ins.args.size() > 4) {
+            const uint32_t mask = ins.args[4];
+            if (mask == 2 && ins.args.size() > 5) {
+                uint32_t lod = 0;
+                if (!constant_u32(ins.args[5], &lod) || lod != 0)
+                    return fail(error,
+                                "OpImageFetch supports only Lod 0");
+            } else if (mask != 0) {
+                return fail(error,
+                            "OpImageFetch image operands (lod, offsets) are "
+                            "not supported");
+            }
+        }
+        if (!coord.is_vector() || coord.count() < 2)
+            return fail(error, "OpImageFetch coordinate must be an ivec2");
+        for (uint32_t c = 0; c < 2; ++c)
+            if (coord.comp(c).ty != "i32")
+                return fail(error,
+                            "OpImageFetch coordinate must be 32-bit integer");
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        for (uint32_t c = 0; c < 4; ++c) {
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = false;
+            ce.text = tmp_expr(
+                "call float @aurora.texture_fetch(i32 " +
+                std::to_string(image.tex_desc) + ", i32 " +
+                coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                ", i32 " + std::to_string(c) + ")");
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    // OpImage extracts the image from a combined sampled image; glslang
+    // emits it before OpImageFetch for texelFetch(sampler2D, ...).
+    bool image_extract(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3) return fail(error, "malformed OpImage");
+        Emitted s;
+        if (!operand(ins.args[2], &s, error)) return false;
+        if (!s.sampled_image)
+            return fail(error, "OpImage operand is not a sampled image");
+        Emitted e = s;
+        e.image_only = true;
+        values_[ins.args[1]] = e;
+        return true;
+    }
+
+    // OpVectorTimesScalar: GLSL `vec * float`, needed by texture-coordinate
+    // expressions such as vUV * 3.0 - 1.0.
+    bool vector_times_scalar(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4)
+            return fail(error, "malformed OpVectorTimesScalar");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Vector)
+            return fail(error,
+                        "OpVectorTimesScalar result must be a vector");
+        Emitted v, s;
+        if (!operand(ins.args[2], &v, error) ||
+            !operand(ins.args[3], &s, error))
+            return false;
+        if (!v.is_vector() || v.count() != rt->count)
+            return fail(error,
+                        "OpVectorTimesScalar vector width mismatch");
+        if (s.is_vector() || s.ty != "float")
+            return fail(error,
+                        "OpVectorTimesScalar scalar must be a 32-bit float");
+        Emitted out;
+        out.ty = "float";
+        out.uniform = v.uniform && s.uniform;
+        for (uint32_t c = 0; c < rt->count; ++c) {
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = out.uniform;
+            ce.text = tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
         switch (ins.op) {
@@ -2620,6 +2936,20 @@ private:
                 return coop_muladd(ins, error);
             case OpCooperativeMatrixLengthKHR:
                 return coop_length(ins, error);
+            case OpImageSampleImplicitLod:
+                return image_sample(ins, false, error);
+            case OpImageSampleExplicitLod:
+                return image_sample(ins, true, error);
+            case OpImageFetch:
+                return image_fetch(ins, error);
+            case OpImage:
+                return image_extract(ins, error);
+            case OpVectorTimesScalar:
+                return vector_times_scalar(ins, error);
+            case OpSampledImage:
+                return fail(error,
+                            "separate image/sampler objects are not supported; "
+                            "declare a combined `sampler2D`");
             case OpControlBarrier:
             case OpMemoryBarrier:
                 emit_line("call void @aurora.barrier()");
@@ -2719,6 +3049,7 @@ private:
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
     std::map<uint32_t, uint32_t> buffer_slots_;
+    std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;
     std::set<uint32_t> interface_;

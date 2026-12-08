@@ -329,9 +329,12 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
 - Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
-- No MSAA, textures, geometry/tessellation, blending beyond replace, early-Z,
-  guard-band or far-plane clipping.  A primitive with a vertex at or behind
-  the near plane is dropped (documented, not clipped).
+- No MSAA, RTL textures, geometry/tessellation, blending beyond replace,
+  early-Z, guard-band or far-plane clipping.  The host `RefBackend` supports
+  one sampled RGBA8 texture (`TEX`/`TLD`); a graphics pipeline that binds a
+  sampled image is rejected on this backend at `vkCreateGraphicsPipelines`.  A
+  primitive with a vertex at or behind the near plane is dropped (documented,
+  not clipped).
 - No top-left fill rule: shared edges can be produced twice.  With a depth
   test the strict compare rejects the duplicate; without one the replace
   writes are identical, so the image matches, but a conformant rasterizer may
@@ -471,7 +474,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, cull, framebuffers up to 128×128. No MSAA, textures, geometry, early-Z, far-plane clipping, top-left fill rule or blending; primitives crossing the near plane are dropped. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, cull, framebuffers up to 128×128. No MSAA, RTL textures, geometry, early-Z, far-plane clipping, top-left fill rule or blending; primitives crossing the near plane are dropped. Larger framebuffers and other depth comparisons fail loudly (no host fallback). The host RefBackend texture path (`TEX`/`TLD`, one sampled RGBA8 image) is not available here. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
@@ -481,7 +484,7 @@ Useful environment knobs:
 | Concurrency | Every dispatch is a synchronous `fork`/`exec` of `aurora_sim`; no queue overlap, no async compute. |
 | Memory scale | 254 MiB usable (2 MiB reserved); every dispatch moves the full 256 MiB image. |
 | Relocation | Device addresses embedded in buffer *contents* are stale after relocation.  Not observable through the supported Vulkan subset. |
-| Compiler subset | Unchanged: no images/samplers, atomics, 64-bit integers, function calls, or divergent control flow (AISA v1 uniform-control-flow rule), now enforced by the LLVM front-end. The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
+| Compiler subset | The compiler accepts one sampled 2D RGBA8 image (LOD 0), but the RTL has no TMU: the ICD rejects a sampled-image graphics pipeline on this backend. Atomics, 64-bit integers, function calls and divergent control flow remain unsupported (AISA v1 uniform-control-flow rule), enforced by the LLVM front-end. The RTL's 32-bit atomics are reachable from hand-written AISA kernels and `tests/run_atomics_sim.py`. |
 
 ## 10. Files
 

@@ -22,13 +22,14 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
 | Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC), LLM GEMV/dot kernels |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI |
+| Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Cooperative matrix | **Working** | 16x16x16 INT8→INT32 and FP16→FP32 GEMM on `MMA.M16N8K16` |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
-| Images/samplers, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
+| Storage images, mipmapped/explicit-LOD sampling, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
 
-CTest: **22/22 pass** (`ctest --test-dir build/vulkan --output-on-failure`,
-RTL simulator tests included when `aurora_sim` is available).
+CTest: **26 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+20 pass + 6 RTL simulator skips without `aurora_sim`).
 
 ## Toolchain and build integration
 
@@ -190,15 +191,21 @@ Executed and tested (all through the LLVM path):
 - vertex and fragment stages: location attributes/varyings (0–15), `gl_Position`
   via `gl_PerVertex`, push constants, 64-invocation staging blocks; depth-tested
   cube and triangle demos;
+- `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS,
+  sampled=1), `UniformConstant` loads, `OpImageSampleImplicitLod`,
+  `OpImageSampleExplicitLod` with Lod 0, `OpImageFetch`/`OpImage`,
+  `OpVectorTimesScalar`; the `sampler2D` handle is the constant-bank offset of
+  the 48-byte TEX descriptor the ICD fills;
 - `FragCoord`, `FrontFacing`, `InstanceIndex`, clip/cull distance, images,
-  samplers, `OpMatrix`, `OpSwitch`, function calls, atomics, `discard` and
-  64-bit ALU remain **rejected** with a diagnostic.
+  storage images, mipmaps/explicit LOD ≠ 0, `OpMatrix`, `OpSwitch`, function
+  calls, atomics, `discard` and 64-bit ALU remain **rejected** with a
+  diagnostic.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
 - GLSL.std.450 extended instructions, specialization constants, matrices,
-  images/samplers, `OpSwitch`, function calls/parameters;
+  storage images, mipmapped sampling, `OpSwitch`, function calls/parameters;
 - divergent (provably non-uniform) branches when
   `CompileOptions::reject_non_uniform_branches` is set; AISA v1 requires uniform
   control flow and the runtime still faults on a divergent warp branch;
@@ -215,14 +222,15 @@ intrinsics), which the AISA backend would then have to normalise back to a
 scalar Aurora ABI anyway.  The in-tree front-end emits that scalar ABI
 directly, keeps the pipeline to a single external `opt` binary, and is covered
 by the category tests above.  Revisit this when the shader set grows beyond the
-current, bounded opcode list (images/samplers/matrices/64-bit ALU).
+current, bounded opcode list (storage images/mipmapped sampling/matrices/
+64-bit ALU).
 
 ## Tests and evidence
 
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 22/22
+ctest --test-dir build/vulkan --output-on-failure        # 26 entries (RTL skips)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -249,9 +257,9 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Remaining gaps
 
-1. **Front-end breadth:** images/samplers, `GLSL.std.450`, matrices,
-   `OpSwitch`, helper functions, 64-bit ALU, atomics, specialization constants.
-   These are rejected rather than miscompiled.
+1. **Front-end breadth:** storage images, mipmaps/LOD selection, `GLSL.std.450`,
+   matrices, `OpSwitch`, helper functions, 64-bit ALU, atomics, specialization
+   constants.  These are rejected rather than miscompiled.
 2. **Graphics v2:** `FragCoord`, `FrontFacing`, flat/integer varyings,
    clip/cull distance; the subset stores only float varyings.
 3. **Backend:** no instruction scheduler/occupancy model, no spill; the
@@ -263,8 +271,8 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 22/22, including
-  the three RTL-simulator tests when `aurora_sim` is available).
+- Existing Vulkan loader/CTest suite stays green (verified: 26 entries; the
+  six RTL-simulator tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see
   [`10-gem5.md`](10-gem5.md)).  This work reuses existing AISA v1 encodings and

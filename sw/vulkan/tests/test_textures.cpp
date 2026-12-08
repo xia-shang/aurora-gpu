@@ -1,0 +1,971 @@
+// Sampled-image (texture) tests for the Aurora ICD, linked directly against
+// libvulkan_aurora.so.
+//
+// Covers the G6 software/Vulkan texture increment:
+//   * VK_IMAGE_USAGE_SAMPLED_BIT image + view + VkSampler (nearest/linear,
+//     clamp/repeat) and vkCmdCopyBufferToImage upload;
+//   * a graphics pipeline with a combined image sampler descriptor set that
+//     binds the sampler2D used by the fragment SPIR-V;
+//   * OpImageSampleImplicitLod nearest/linear and OpImageFetch (TLD) through
+//     the software rasterizer + RefBackend texture unit, with a CPU reference
+//     that reproduces the TEX math;
+//   * loud rejection of unsupported sampler state and of sampling an image
+//     that was never transitioned to SHADER_READ_ONLY_OPTIMAL.
+#include <vulkan/vulkan.h>
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+
+extern "C" int aurora_icd_live_objects(void);
+
+namespace {
+
+int g_failures = 0;
+
+#define EXPECT(cond, msg)                                                    \
+    do {                                                                     \
+        if (!(cond)) {                                                       \
+            std::fprintf(stderr, "FAIL: %s (%s:%d)\n", msg, __FILE__,         \
+                         __LINE__);                                          \
+            ++g_failures;                                                    \
+        }                                                                    \
+    } while (0)
+
+#define VK_CHECK(expr)                                                       \
+    do {                                                                     \
+        VkResult _r = (expr);                                                \
+        if (_r != VK_SUCCESS) {                                              \
+            std::fprintf(stderr, "FAIL: %s -> %d (%s:%d)\n", #expr,          \
+                         static_cast<int>(_r), __FILE__, __LINE__);          \
+            ++g_failures;                                                    \
+            return false;                                                    \
+        }                                                                    \
+    } while (0)
+
+constexpr uint32_t kW = 64;
+constexpr uint32_t kH = 64;
+constexpr uint32_t kTex = 8;
+
+std::vector<uint8_t> read_file(const std::string& path) {
+    std::ifstream f(path, std::ios::binary);
+    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)),
+                                std::istreambuf_iterator<char>());
+}
+
+struct Ctx {
+    VkInstance instance = VK_NULL_HANDLE;
+    VkPhysicalDevice phys = VK_NULL_HANDLE;
+    VkDevice device = VK_NULL_HANDLE;
+    VkQueue queue = VK_NULL_HANDLE;
+    VkCommandPool pool = VK_NULL_HANDLE;
+    VkCommandBuffer cb = VK_NULL_HANDLE;
+
+    bool init() {
+        EXPECT(aurora_icd_live_objects() == 0,
+               "ICD starts with live objects");
+        VkApplicationInfo app{};
+        app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
+        app.apiVersion = VK_API_VERSION_1_3;
+        VkInstanceCreateInfo ici{};
+        ici.sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO;
+        ici.pApplicationInfo = &app;
+        VK_CHECK(vkCreateInstance(&ici, nullptr, &instance));
+        uint32_t count = 1;
+        VK_CHECK(vkEnumeratePhysicalDevices(instance, &count, &phys));
+        EXPECT(count == 1, "exactly one physical device");
+        float prio = 1.0f;
+        VkDeviceQueueCreateInfo qci{};
+        qci.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO;
+        qci.queueFamilyIndex = 0;
+        qci.queueCount = 1;
+        qci.pQueuePriorities = &prio;
+        VkDeviceCreateInfo dci{};
+        dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
+        dci.queueCreateInfoCount = 1;
+        dci.pQueueCreateInfos = &qci;
+        VK_CHECK(vkCreateDevice(phys, &dci, nullptr, &device));
+        vkGetDeviceQueue(device, 0, 0, &queue);
+        VkCommandPoolCreateInfo pci{};
+        pci.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO;
+        pci.queueFamilyIndex = 0;
+        VK_CHECK(vkCreateCommandPool(device, &pci, nullptr, &pool));
+        VkCommandBufferAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO;
+        ai.commandPool = pool;
+        ai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+        ai.commandBufferCount = 1;
+        VK_CHECK(vkAllocateCommandBuffers(device, &ai, &cb));
+        return true;
+    }
+    void destroy() {
+        if (pool) vkDestroyCommandPool(device, pool, nullptr);
+        if (device) vkDestroyDevice(device, nullptr);
+        if (instance) vkDestroyInstance(instance, nullptr);
+    }
+};
+
+struct Image {
+    VkImage image = VK_NULL_HANDLE;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    VkImageView view = VK_NULL_HANDLE;
+};
+
+bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
+                         VkImageUsageFlags usage) {
+    VkImageCreateInfo ii{};
+    ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+    ii.imageType = VK_IMAGE_TYPE_2D;
+    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.extent = {w, h, 1};
+    ii.mipLevels = 1;
+    ii.arrayLayers = 1;
+    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.tiling = VK_IMAGE_TILING_LINEAR;
+    ii.usage = usage;
+    ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    VK_CHECK(vkCreateImage(ctx.device, &ii, nullptr, &out->image));
+    VkMemoryRequirements req{};
+    vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+    VkMemoryAllocateInfo mai{};
+    mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    mai.allocationSize = req.size;
+    mai.memoryTypeIndex = 0;
+    VK_CHECK(vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory));
+    VK_CHECK(vkBindImageMemory(ctx.device, out->image, out->memory, 0));
+    VkImageViewCreateInfo vi{};
+    vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+    vi.image = out->image;
+    vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    vi.format = ii.format;
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
+    return true;
+}
+
+void destroy_image(Ctx& ctx, Image* img) {
+    if (img->view) vkDestroyImageView(ctx.device, img->view, nullptr);
+    if (img->image) vkDestroyImage(ctx.device, img->image, nullptr);
+    if (img->memory) vkFreeMemory(ctx.device, img->memory, nullptr);
+    *img = Image{};
+}
+
+VkBuffer make_buffer(Ctx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
+                     VkDeviceMemory* mem) {
+    VkBufferCreateInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+    bi.size = size;
+    bi.usage = usage;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VkBuffer buf = VK_NULL_HANDLE;
+    if (vkCreateBuffer(ctx.device, &bi, nullptr, &buf) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    VkMemoryRequirements req{};
+    vkGetBufferMemoryRequirements(ctx.device, buf, &req);
+    VkMemoryAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+    ai.allocationSize = req.size;
+    ai.memoryTypeIndex = 0;
+    if (vkAllocateMemory(ctx.device, &ai, nullptr, mem) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    if (vkBindBufferMemory(ctx.device, buf, *mem, 0) != VK_SUCCESS)
+        return VK_NULL_HANDLE;
+    return buf;
+}
+
+void destroy_buffer(Ctx& ctx, VkBuffer b, VkDeviceMemory m) {
+    if (b) vkDestroyBuffer(ctx.device, b, nullptr);
+    if (m) vkFreeMemory(ctx.device, m, nullptr);
+}
+
+VkShaderModule make_module(Ctx& ctx, const std::string& path) {
+    std::vector<uint8_t> blob = read_file(path);
+    EXPECT(!blob.empty(), ("read shader " + path).c_str());
+    if (blob.empty()) return VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    si.codeSize = blob.size();
+    si.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule m = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx.device, &si, nullptr, &m) != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateShaderModule('%s') failed\n",
+                     path.c_str());
+        ++g_failures;
+        return VK_NULL_HANDLE;
+    }
+    return m;
+}
+
+bool create_render_pass(Ctx& ctx, VkRenderPass* out) {
+    VkAttachmentDescription att{};
+    att.format = VK_FORMAT_R8G8B8A8_UNORM;
+    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    VkAttachmentReference ref{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 1;
+    sub.pColorAttachments = &ref;
+    VkSubpassDependency dep{};
+    dep.srcSubpass = VK_SUBPASS_EXTERNAL;
+    dep.dstSubpass = 0;
+    dep.srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+    dep.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 1;
+    rpi.pAttachments = &att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    rpi.dependencyCount = 1;
+    rpi.pDependencies = &dep;
+    VK_CHECK(vkCreateRenderPass(ctx.device, &rpi, nullptr, out));
+    return true;
+}
+
+bool create_framebuffer(Ctx& ctx, VkRenderPass rp, const Image& img,
+                        VkFramebuffer* out) {
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 1;
+    fbi.pAttachments = &img.view;
+    fbi.width = kW;
+    fbi.height = kH;
+    fbi.layers = 1;
+    VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, out));
+    return true;
+}
+
+struct Vertex {
+    float pos[2];
+    float uv[2];
+};
+
+// Full-screen quad, two CCW triangles; uv = (pos + 1) / 2.
+const Vertex kQuad[6] = {
+    {{-1.0f, -1.0f}, {0.0f, 0.0f}}, {{1.0f, -1.0f}, {1.0f, 0.0f}},
+    {{1.0f, 1.0f}, {1.0f, 1.0f}},   {{-1.0f, -1.0f}, {0.0f, 0.0f}},
+    {{1.0f, 1.0f}, {1.0f, 1.0f}},   {{-1.0f, 1.0f}, {0.0f, 1.0f}},
+};
+
+struct Pipeline {
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkDescriptorPool desc_pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkShaderModule vs = VK_NULL_HANDLE;
+    VkShaderModule fs = VK_NULL_HANDLE;
+};
+
+bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
+                             const std::string& frag_name, Pipeline* out) {
+    out->vs = make_module(ctx,
+                          std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
+    out->fs = make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
+                                   frag_name + ".frag.spv");
+    if (!out->vs || !out->fs) return false;
+
+    VkDescriptorSetLayoutBinding b{};
+    b.binding = 0;
+    b.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    b.descriptorCount = 1;
+    b.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 1;
+    sli.pBindings = &b;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &out->set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &out->layout));
+    VkDescriptorPoolSize ps{};
+    ps.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    ps.descriptorCount = 4;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 4;
+    dpi.poolSizeCount = 1;
+    dpi.pPoolSizes = &ps;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr,
+                                    &out->desc_pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = out->desc_pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &out->set_layout;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &out->set));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = out->vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = out->fs;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{0, sizeof(Vertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, uv))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = out->layout;
+    ci.renderPass = rp;
+    VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                       nullptr, &out->pipeline));
+    return true;
+}
+
+void destroy_pipeline(Ctx& ctx, Pipeline* p) {
+    if (p->desc_pool) vkDestroyDescriptorPool(ctx.device, p->desc_pool, nullptr);
+    if (p->layout) vkDestroyPipelineLayout(ctx.device, p->layout, nullptr);
+    if (p->set_layout)
+        vkDestroyDescriptorSetLayout(ctx.device, p->set_layout, nullptr);
+    if (p->pipeline) vkDestroyPipeline(ctx.device, p->pipeline, nullptr);
+    if (p->vs) vkDestroyShaderModule(ctx.device, p->vs, nullptr);
+    if (p->fs) vkDestroyShaderModule(ctx.device, p->fs, nullptr);
+    *p = Pipeline{};
+}
+
+bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
+                    VkSampler* out) {
+    VkSamplerCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = filter;
+    si.minFilter = filter;
+    si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    si.addressModeU = wrap;
+    si.addressModeV = wrap;
+    si.addressModeW = wrap;
+    si.maxLod = 0.0f;
+    VK_CHECK(vkCreateSampler(ctx.device, &si, nullptr, out));
+    return true;
+}
+
+// 8x8 test image: a distinct texel per (x, y) so nearest as well as linear
+// results are unambiguous.
+uint8_t texel_pattern(uint32_t x, uint32_t y, uint32_t c) {
+    switch (c) {
+        case 0: return static_cast<uint8_t>(10 + 28 * x);
+        case 1: return static_cast<uint8_t>(10 + 28 * y);
+        case 2: return static_cast<uint8_t>(60 + 24 * ((x + y) & 1));
+        default: return 255;
+    }
+}
+
+bool upload_texture(Ctx& ctx, const Image& tex) {
+    std::vector<uint8_t> pixels(kTex * kTex * 4);
+    for (uint32_t y = 0; y < kTex; ++y)
+        for (uint32_t x = 0; x < kTex; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                pixels[(y * kTex + x) * 4 + c] = texel_pattern(x, y, c);
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    VkBuffer staging = make_buffer(ctx, pixels.size(),
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   &staging_mem);
+    if (!staging) return false;
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, staging_mem, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, pixels.data(), pixels.size());
+    vkUnmapMemory(ctx.device, staging_mem);
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kTex, kTex, 1};
+    vkCmdCopyBufferToImage(ctx.cb, staging, tex.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.image = tex.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &barrier);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    destroy_buffer(ctx, staging, staging_mem);
+    return true;
+}
+
+// Draws the full-screen quad with the given sampler bound to the texture.
+// `submit_result` receives the vkQueueSubmit result so negative tests can
+// check the expected failure without treating it as a harness failure.
+bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
+                   const Image& target, const Image& tex, VkSampler sampler,
+                   VkBuffer vb, VkBuffer readback,
+                   VkDeviceMemory readback_mem, std::vector<uint8_t>* out,
+                   VkResult* submit_result = nullptr) {
+    VkDescriptorImageInfo ii{};
+    ii.imageView = tex.view;
+    ii.sampler = sampler;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkWriteDescriptorSet w{};
+    w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w.dstSet = p->set;
+    w.dstBinding = 0;
+    w.descriptorCount = 1;
+    w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w.pImageInfo = &ii;
+    vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    VkClearValue clear{};
+    clear.color = {{0.05f, 0.10f, 0.15f, 1.0f}};
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, p->layout,
+                            0, 1, &p->set, 0, nullptr);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, target.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1,
+                           &region);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+    if (submit_result) *submit_result = r;
+    if (r != VK_SUCCESS) return true;
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, readback_mem, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    out->assign(static_cast<const uint8_t*>(mapped),
+                static_cast<const uint8_t*>(mapped) + kW * kH * 4ull);
+    vkUnmapMemory(ctx.device, readback_mem);
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// CPU reference: the same double-precision barycentrics the software
+// rasterizer uses, then the same float TEX math the RefBackend uses.
+// ---------------------------------------------------------------------------
+
+struct UV {
+    float u;
+    float v;
+};
+
+bool edge_inside(double e0, double e1, double e2, bool positive) {
+    return positive ? (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                    : (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+}
+
+bool interp_uv_for_tri(uint32_t tri, uint32_t px, uint32_t py, UV* out) {
+    double sx[3], sy[3];
+    for (int k = 0; k < 3; ++k) {
+        const Vertex& vert = kQuad[tri * 3 + static_cast<uint32_t>(k)];
+        sx[k] = (static_cast<double>(vert.pos[0]) * 0.5 + 0.5) * kW;
+        sy[k] = (static_cast<double>(vert.pos[1]) * 0.5 + 0.5) * kH;
+    }
+    const double dx = static_cast<double>(px) + 0.5;
+    const double dy = static_cast<double>(py) + 0.5;
+    const double area2 =
+        (sx[1] - sx[0]) * (sy[2] - sy[0]) -
+        (sy[1] - sy[0]) * (sx[2] - sx[0]);
+    if (std::fabs(area2) < 1e-12) return false;
+    const double e0 =
+        (sx[2] - sx[1]) * (dy - sy[1]) - (sy[2] - sy[1]) * (dx - sx[1]);
+    const double e1 =
+        (sx[0] - sx[2]) * (dy - sy[2]) - (sy[0] - sy[2]) * (dx - sx[2]);
+    const double e2 =
+        (sx[1] - sx[0]) * (dy - sy[0]) - (sy[1] - sy[0]) * (dx - sx[0]);
+    if (!edge_inside(e0, e1, e2, area2 > 0.0)) return false;
+    const double l0 = e0 / area2;
+    const double l1 = e1 / area2;
+    const double l2 = e2 / area2;
+    const double denom = l0 + l1 + l2;
+    if (std::fabs(denom) < 1e-12) return false;
+    out->u = static_cast<float>(
+        (l0 * kQuad[tri * 3 + 0].uv[0] + l1 * kQuad[tri * 3 + 1].uv[0] +
+         l2 * kQuad[tri * 3 + 2].uv[0]) /
+        denom);
+    out->v = static_cast<float>(
+        (l0 * kQuad[tri * 3 + 0].uv[1] + l1 * kQuad[tri * 3 + 1].uv[1] +
+         l2 * kQuad[tri * 3 + 2].uv[1]) /
+        denom);
+    return true;
+}
+
+UV interp_uv(uint32_t px, uint32_t py) {
+    UV uv{0.0f, 0.0f};
+    // The rasterizer covers the two triangles independently; the shared
+    // diagonal is written twice, with triangle 1 last.
+    if (interp_uv_for_tri(0, px, py, &uv)) {
+        UV second{};
+        if (interp_uv_for_tri(1, px, py, &second)) uv = second;
+        return uv;
+    }
+    if (interp_uv_for_tri(1, px, py, &uv)) return uv;
+    return uv;
+}
+
+float wrap_coord(float x, bool repeat) {
+    if (!(x == x)) return 0.0f;
+    if (repeat) return x - std::floor(x);
+    if (x < 0.0f) return 0.0f;
+    if (x > 1.0f) return 1.0f;
+    return x;
+}
+
+uint32_t clamp_index(float f, uint32_t n) {
+    int64_t i = static_cast<int64_t>(std::floor(f));
+    if (i < 0) i = 0;
+    if (static_cast<uint64_t>(i) >= n) i = n - 1;
+    return static_cast<uint32_t>(i);
+}
+
+void cpu_texel(uint32_t x, uint32_t y, uint8_t out[4]) {
+    for (int c = 0; c < 4; ++c) out[c] = texel_pattern(x, y, c);
+}
+
+float lerp(float a, float b, float t) { return a + (b - a) * t; }
+
+// Nearest/linear TEX sampling; `wrap_scale` reproduces the wrap.frag shader's
+// vUV*3-1 remap when it is 3 with offset -1.
+void cpu_sample(float u, float v, bool linear, bool repeat, uint8_t out[4]) {
+    u = wrap_coord(u, repeat);
+    v = wrap_coord(v, repeat);
+    if (!linear) {
+        const uint32_t x = clamp_index(u * static_cast<float>(kTex), kTex);
+        const uint32_t y = clamp_index(v * static_cast<float>(kTex), kTex);
+        cpu_texel(x, y, out);
+        return;
+    }
+    const float fx = u * static_cast<float>(kTex) - 0.5f;
+    const float fy = v * static_cast<float>(kTex) - 0.5f;
+    const float x0f = std::floor(fx);
+    const float y0f = std::floor(fy);
+    const float tx = fx - x0f;
+    const float ty = fy - y0f;
+    const uint32_t x0 = clamp_index(x0f, kTex);
+    const uint32_t x1 = clamp_index(x0f + 1.0f, kTex);
+    const uint32_t y0 = clamp_index(y0f, kTex);
+    const uint32_t y1 = clamp_index(y0f + 1.0f, kTex);
+    uint8_t c00[4], c10[4], c01[4], c11[4];
+    cpu_texel(x0, y0, c00);
+    cpu_texel(x1, y0, c10);
+    cpu_texel(x0, y1, c01);
+    cpu_texel(x1, y1, c11);
+    for (int c = 0; c < 4; ++c) {
+        const float top = lerp(c00[c] / 255.0f, c10[c] / 255.0f, tx);
+        const float bot = lerp(c01[c] / 255.0f, c11[c] / 255.0f, tx);
+        const float value = lerp(top, bot, ty);
+        float scaled = value * 255.0f;
+        if (!(scaled > 0.0f)) scaled = 0.0f;
+        if (scaled > 255.0f) scaled = 255.0f;
+        out[c] = static_cast<uint8_t>(std::lround(scaled));
+    }
+}
+
+void cpu_fetch(float u, float v, uint8_t out[4]) {
+    const int32_t x = static_cast<int32_t>(u * static_cast<float>(kTex));
+    const int32_t y = static_cast<int32_t>(v * static_cast<float>(kTex));
+    EXPECT(x >= 0 && x < static_cast<int32_t>(kTex) && y >= 0 &&
+               y < static_cast<int32_t>(kTex),
+           "fetch coordinate inside the texture");
+    cpu_texel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), out);
+}
+
+std::vector<uint8_t> cpu_reference(uint32_t frag_kind, bool linear,
+                                   bool repeat) {
+    std::vector<uint8_t> out(kW * kH * 4, 0);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const UV uv = interp_uv(x, y);
+            uint8_t rgba[4] = {0, 0, 0, 0};
+            if (frag_kind == 0) {
+                cpu_sample(uv.u, uv.v, linear, repeat, rgba);
+            } else if (frag_kind == 1) {
+                cpu_sample(uv.u * 3.0f - 1.0f, uv.v * 3.0f - 1.0f, linear,
+                           repeat, rgba);
+            } else {
+                cpu_fetch(uv.u, uv.v, rgba);
+            }
+            std::memcpy(out.data() + (static_cast<size_t>(y) * kW + x) * 4,
+                        rgba, 4);
+        }
+    }
+    return out;
+}
+
+bool compare_images(const std::vector<uint8_t>& got,
+                    const std::vector<uint8_t>& want, int tolerance,
+                    const char* what, uint32_t* mismatches) {
+    *mismatches = 0;
+    if (got.size() != want.size()) {
+        *mismatches = 1;
+        EXPECT(false, "image size mismatch");
+        return false;
+    }
+    for (size_t i = 0; i < got.size(); i += 4) {
+        int worst = 0;
+        for (int c = 0; c < 4; ++c) {
+            const int delta = std::abs(static_cast<int>(got[i + c]) -
+                                       static_cast<int>(want[i + c]));
+            if (delta > worst) worst = delta;
+        }
+        if (worst > tolerance) {
+            if (*mismatches < 5)
+                std::fprintf(stderr,
+                             "  %s mismatch at (%zu,%zu): got %u,%u,%u,%u "
+                             "want %u,%u,%u,%u deltas=%d\n",
+                             what, (i / 4) % kW, (i / 4) / kW, got[i],
+                             got[i + 1], got[i + 2], got[i + 3], want[i],
+                             want[i + 1], want[i + 2], want[i + 3], worst);
+            ++*mismatches;
+        }
+    }
+    return *mismatches == 0;
+}
+
+uint32_t image_difference(const std::vector<uint8_t>& a,
+                          const std::vector<uint8_t>& b) {
+    uint32_t diff = 0;
+    for (size_t i = 0; i < a.size(); i += 4)
+        if (a[i] != b[i] || a[i + 1] != b[i + 1] || a[i + 2] != b[i + 2])
+            ++diff;
+    return diff;
+}
+
+}  // namespace
+
+int main() {
+    Ctx ctx;
+    if (!ctx.init()) {
+        std::fprintf(stderr, "test_textures: setup failed\n");
+        return 1;
+    }
+
+    // Format properties must advertise sampled + linear filtering.
+    VkFormatProperties fp{};
+    vkGetPhysicalDeviceFormatProperties(ctx.phys, VK_FORMAT_R8G8B8A8_UNORM,
+                                        &fp);
+    EXPECT((fp.linearTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0,
+           "RGBA8 linear tiling advertises sampled-image support");
+    EXPECT((fp.linearTilingFeatures &
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) != 0,
+           "RGBA8 linear tiling advertises linear filtering");
+
+    bool ok = true;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    ok = ok && create_render_pass(ctx, &rp);
+    Image target, tex, uninit_tex;
+    ok = ok && create_image_format(ctx, &target, kW, kH,
+                                   VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+    ok = ok && create_image_format(ctx, &tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    ok = ok && create_image_format(ctx, &uninit_tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    ok = ok && create_framebuffer(ctx, rp, target, &fb);
+    ok = ok && upload_texture(ctx, tex);
+    if (!ok) {
+        ctx.destroy();
+        return 1;
+    }
+
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof kQuad, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vb_mem);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, kW * kH * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    EXPECT(vb != VK_NULL_HANDLE && rb != VK_NULL_HANDLE,
+           "vertex/readback buffers created");
+    if (vb && vb_mem) {
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+            VK_SUCCESS) {
+            std::memcpy(mapped, kQuad, sizeof kQuad);
+            vkUnmapMemory(ctx.device, vb_mem);
+        }
+    }
+
+    Pipeline sample_pipe, wrap_pipe, fetch_pipe;
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_sample",
+                                       &sample_pipe);
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_wrap", &wrap_pipe);
+    ok = ok && create_texture_pipeline(ctx, rp, "texture_fetch", &fetch_pipe);
+
+    VkSampler nearest_clamp = VK_NULL_HANDLE;
+    VkSampler nearest_repeat = VK_NULL_HANDLE;
+    VkSampler linear_clamp = VK_NULL_HANDLE;
+    VkSampler linear_repeat = VK_NULL_HANDLE;
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &nearest_clamp);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                              &nearest_repeat);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &linear_clamp);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_REPEAT,
+                              &linear_repeat);
+    if (ok) {
+        std::vector<uint8_t> got, want;
+        uint32_t mismatches = 0;
+
+        // 1. Nearest + clamp.
+        ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                           nearest_clamp, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(0, false, false);
+        ok = compare_images(got, want, 0, "nearest/clamp", &mismatches) && ok;
+        EXPECT(mismatches == 0, "nearest/clamp matches the CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   nearest sample (8x8, CLAMP_TO_EDGE): %u/%u "
+                        "pixels match\n", kW * kH, kW * kH);
+
+        // 2. Linear + clamp.
+        ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                           linear_clamp, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(0, true, false);
+        ok = compare_images(got, want, 1, "linear/clamp", &mismatches) && ok;
+        EXPECT(mismatches == 0, "linear/clamp matches the CPU reference");
+        {
+            const std::vector<uint8_t> nearest_ref = cpu_reference(0, false,
+                                                                   false);
+            EXPECT(image_difference(want, nearest_ref) > 1000,
+                   "linear filtering differs from nearest over the image");
+        }
+        if (mismatches == 0)
+            std::printf("ok   linear sample (8x8, CLAMP_TO_EDGE): %u/%u "
+                        "pixels match\n", kW * kH, kW * kH);
+
+        // 3/4. Out-of-range UV with REPEAT and CLAMP_TO_EDGE.
+        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                           nearest_repeat, vb, rb, rb_mem, &got) &&
+             ok;
+        std::vector<uint8_t> repeat_img = got;
+        want = cpu_reference(1, false, true);
+        ok = compare_images(got, want, 0, "nearest/repeat", &mismatches) && ok;
+        EXPECT(mismatches == 0, "nearest/repeat matches the CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   REPEAT address mode (uv*3-1): %u/%u pixels "
+                        "match\n", kW * kH, kW * kH);
+
+        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                           nearest_clamp, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(1, false, false);
+        ok = compare_images(got, want, 0, "nearest/clamp-wrap", &mismatches) &&
+             ok;
+        EXPECT(mismatches == 0,
+               "nearest/clamp with out-of-range UV matches the reference");
+        EXPECT(image_difference(repeat_img, got) > 1000,
+               "REPEAT and CLAMP_TO_EDGE produce different images");
+        if (mismatches == 0)
+            std::printf("ok   CLAMP_TO_EDGE address mode (uv*3-1): %u/%u "
+                        "pixels match\n", kW * kH, kW * kH);
+
+        // 5. Linear filtering with REPEAT (the wrapped bilinear path).
+        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                           linear_repeat, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(1, true, true);
+        ok = compare_images(got, want, 1, "linear/repeat", &mismatches) && ok;
+        EXPECT(mismatches == 0,
+               "linear/repeat matches the CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   linear REPEAT (uv*3-1): %u/%u pixels match\n",
+                        kW * kH, kW * kH);
+
+        // 6. Texel fetch (OpImageFetch -> TLD), no filtering.
+        ok = draw_textured(ctx, &fetch_pipe, rp, fb, target, tex,
+                           nearest_clamp, vb, rb, rb_mem, &got) &&
+             ok;
+        want = cpu_reference(2, false, false);
+        ok = compare_images(got, want, 0, "texelFetch", &mismatches) && ok;
+        EXPECT(mismatches == 0, "texelFetch matches the CPU reference");
+        if (mismatches == 0)
+            std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u pixels "
+                        "match\n", kW * kH, kW * kH);
+
+        // 7. Sampler validation.
+        {
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            VkSampler s = VK_NULL_HANDLE;
+            si.anisotropyEnable = VK_TRUE;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "anisotropic sampling rejected");
+            si.anisotropyEnable = VK_FALSE;
+            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "MIRRORED_REPEAT address mode rejected");
+            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.magFilter = VK_FILTER_NEAREST;
+            si.minFilter = VK_FILTER_LINEAR;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "mismatched mag/min filters rejected");
+        }
+
+        // 8. An image that was never transitioned to SHADER_READ_ONLY must
+        // fail at draw time instead of sampling stale memory.
+        {
+            VkResult submit = VK_SUCCESS;
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, uninit_tex,
+                               nearest_clamp, vb, rb, rb_mem, &got, &submit) &&
+                 ok;
+            EXPECT(submit != VK_SUCCESS,
+                   "sampling an un-transitioned texture fails loudly");
+            if (submit != VK_SUCCESS)
+                std::printf("ok   sampling a texture in UNDEFINED layout "
+                            "rejected (VkResult %d)\n",
+                            static_cast<int>(submit));
+        }
+
+        // 9. A combined-image-sampler write with no sampler must leave the
+        // binding invalid, so the draw fails.
+        {
+            VkResult submit = VK_SUCCESS;
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                               VK_NULL_HANDLE, vb, rb, rb_mem, &got,
+                               &submit) &&
+                 ok;
+            EXPECT(submit != VK_SUCCESS,
+                   "a combined image sampler without a sampler fails loudly");
+            if (submit != VK_SUCCESS)
+                std::printf("ok   missing sampler rejected (VkResult %d)\n",
+                            static_cast<int>(submit));
+        }
+    }
+
+    if (nearest_clamp) vkDestroySampler(ctx.device, nearest_clamp, nullptr);
+    if (nearest_repeat) vkDestroySampler(ctx.device, nearest_repeat, nullptr);
+    if (linear_clamp) vkDestroySampler(ctx.device, linear_clamp, nullptr);
+    if (linear_repeat) vkDestroySampler(ctx.device, linear_repeat, nullptr);
+    destroy_pipeline(ctx, &sample_pipe);
+    destroy_pipeline(ctx, &wrap_pipe);
+    destroy_pipeline(ctx, &fetch_pipe);
+    destroy_buffer(ctx, vb, vb_mem);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &uninit_tex);
+    destroy_image(ctx, &tex);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    ctx.destroy();
+
+    EXPECT(aurora_icd_live_objects() == 0,
+           "all ICD objects released (no leaks)");
+    if (!ok || g_failures) {
+        std::fprintf(stderr, "test_textures: %d failure(s)\n", g_failures);
+        return 1;
+    }
+    std::printf("test_textures: PASS\n");
+    return 0;
+}

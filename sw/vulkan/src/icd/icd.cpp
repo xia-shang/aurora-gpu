@@ -250,6 +250,21 @@ struct VkFramebuffer_T {
 struct VkSampler_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
+    VkFilter filter = VK_FILTER_NEAREST;
+    VkSamplerAddressMode address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    VkSamplerAddressMode address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    float min_lod = 0.0f;
+    float max_lod = 0.0f;
+};
+
+// One resolved image-sampler descriptor binding.  The TEX unit only supports
+// one sampled RGBA8 view at a time, so the binding stores the view/sampler
+// pair (not a copy of the pixels).
+struct AuroraImageDesc {
+    VkImageView_T* view = nullptr;
+    VkSampler_T* sampler = nullptr;
+    VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
+    bool valid = false;
 };
 
 struct VkBufferView_T {
@@ -298,6 +313,7 @@ struct VkDescriptorSet_T {
     VkDescriptorPool_T* pool = nullptr;
     VkDescriptorSetLayout_T* layout = nullptr;
     std::map<uint32_t, AuroraBufferDesc> buffers;
+    std::map<uint32_t, AuroraImageDesc> images;
 };
 
 enum class PipelineKind : uint32_t { Compute = 1, Graphics = 2 };
@@ -641,6 +657,7 @@ bool is_supported_color_layout(VkImageLayout layout) {
         case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
         case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL:
+        case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
             return true;
         default:
             return false;
@@ -675,7 +692,8 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     }
     const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
-                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+                                      VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                                      VK_IMAGE_USAGE_SAMPLED_BIT;
     if (!is_color_image_format(format)) return false;
     return usage != 0 && (usage & ~allowed) == 0;
 }
@@ -1341,6 +1359,119 @@ bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
     return false;
 }
 
+bool resolve_image_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
+                              AuroraImageDesc* out) {
+    for (const auto& kv : cmd.sets) {
+        if (kv.first != set) continue;
+        VkDescriptorSet_T* ds = kv.second;
+        if (!ds || ds->h.magic != kMagic) return false;
+        auto it = ds->images.find(binding);
+        if (it == ds->images.end()) return false;
+        *out = it->second;
+        return true;
+    }
+    return false;
+}
+
+// Fills the descriptor-table slot and (for image bindings) the class-5 TEX
+// descriptor every shader command bank needs.  Shared by vkCmdDispatch and
+// vkCmdDraw so both paths validate layouts and image usage identically.
+VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
+                                   const VkPipeline_T* p,
+                                   std::vector<uint8_t>* constants,
+                                   std::string* error) {
+    (void)device;
+    for (const aurora::BindingSlot& b : p->used_bindings) {
+        AuroraImageDesc img;
+        const bool is_image =
+            resolve_image_descriptor(cmd, b.set, b.binding, &img);
+        if (is_image) {
+            if (!img.valid || !img.view || !img.view->image ||
+                !img.view->image->bound) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " is not a bound sampled image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkImage_T* image = img.view->image;
+            if ((image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT) == 0) {
+                *error = "image for descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " lacks VK_IMAGE_USAGE_SAMPLED_BIT";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image->layout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL &&
+                image->layout != VK_IMAGE_LAYOUT_GENERAL) {
+                *error = "image for descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " is in layout " +
+                         std::to_string(static_cast<int>(image->layout)) +
+                         "; transition it to SHADER_READ_ONLY_OPTIMAL before "
+                         "sampling";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image->info.format != VK_FORMAT_R8G8B8A8_UNORM) {
+                *error = "sampled image must be VK_FORMAT_R8G8B8A8_UNORM";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t tex = aurora::abi::texture_descriptor_offset(
+                b.const_bank_offset);
+            if (static_cast<uint64_t>(tex) +
+                    aurora::abi::TEXTURE_DESCRIPTOR_BYTES >
+                constants->size()) {
+                *error = "TEX descriptor offset is outside the constant bank";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t base = image->device_address;
+            const uint32_t width = image->info.extent.width;
+            const uint32_t height = image->info.extent.height;
+            const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
+            const uint32_t filter = img.sampler &&
+                                            img.sampler->filter ==
+                                                VK_FILTER_LINEAR
+                                        ? 1u
+                                        : 0u;
+            const uint32_t wrap_u =
+                img.sampler &&
+                        img.sampler->address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
+                    ? 1u
+                    : 0u;
+            const uint32_t wrap_v =
+                img.sampler &&
+                        img.sampler->address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
+                    ? 1u
+                    : 0u;
+            uint8_t* d = constants->data() + tex;
+            std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
+            std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &width, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_HEIGHT, &height, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_ROW_PITCH, &row_pitch, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u, 4);
+            std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_V, &wrap_v, 4);
+            const uint32_t format = 0;  // RGBA8_UNORM
+            std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &format, 4);
+            // Keep the descriptor-table slot populated with the image range
+            // too, so a shader that loads the slot as a buffer address sees a
+            // valid (if unused) range rather than a stale value.
+            std::memcpy(constants->data() + b.const_bank_offset, &base, 8);
+            std::memcpy(constants->data() + b.const_bank_offset + 8,
+                        &image->size, 8);
+            continue;
+        }
+        ResolvedDescriptor d;
+        if (!resolve_descriptor(cmd, b.set, b.binding, &d) || !d.valid) {
+            *error = "descriptor set " + std::to_string(b.set) + " binding " +
+                     std::to_string(b.binding) +
+                     " is not bound/written before the command";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        std::memcpy(constants->data() + b.const_bank_offset, &d.address, 8);
+        std::memcpy(constants->data() + b.const_bank_offset + 8, &d.range, 8);
+    }
+    return VK_SUCCESS;
+}
+
 VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
                           std::string* error) {
     if (!cmd.pipeline) {
@@ -1363,22 +1494,9 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
     std::memcpy(kernel.constants.data() + aurora::abi::PUSH_CONSTANT, cmd.push,
                 kMaxPushConstantBytes);
 
-    for (const aurora::BindingSlot& b : p->used_bindings) {
-        ResolvedDescriptor d;
-        if (!resolve_descriptor(cmd, b.set, b.binding, &d) || !d.valid) {
-            char buf[160];
-            std::snprintf(buf, sizeof buf,
-                          "descriptor set %u binding %u is not bound/written "
-                          "before vkCmdDispatch",
-                          b.set, b.binding);
-            *error = buf;
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        std::memcpy(kernel.constants.data() + b.const_bank_offset, &d.address,
-                    8);
-        std::memcpy(kernel.constants.data() + b.const_bank_offset + 8, &d.range,
-                    8);
-    }
+    VkResult fill = fill_pipeline_descriptors(device, cmd, p,
+                                              &kernel.constants, error);
+    if (fill != VK_SUCCESS) return fill;
     kernel.launch.grid[0] = cmd.gx;
     kernel.launch.grid[1] = cmd.gy;
     kernel.launch.grid[2] = cmd.gz;
@@ -1500,7 +1618,9 @@ bool depth_compare(VkCompareOp op, float src, float dst) {
     }
 }
 
-VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
+VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
+                                const VkPipeline_T* pipeline,
+                                const aurora::Kernel& src,
                                 uint32_t invocations, uint64_t in_base,
                                 uint32_t in_stride, uint64_t out_base,
                                 uint32_t out_stride, const uint8_t* push,
@@ -1531,6 +1651,9 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const aurora::Kernel& src,
         std::memcpy(kernel.constants.data() + aurora::abi::PUSH_CONSTANT, push,
                     push_bytes);
     }
+    VkResult fill = fill_pipeline_descriptors(device, cmd, pipeline,
+                                              &kernel.constants, error);
+    if (fill != VK_SUCCESS) return fill;
     aurora::DispatchResult r =
         device->backend->dispatch(kernel, device->memory);
     if (!r.ok) {
@@ -2312,9 +2435,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     VkResult vr = launch_graphics_kernel(
-        device, p->vertex_kernel, vpadded, in_stride ? vin.base : 0, in_stride,
-        vout.base, out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
-        error);
+        device, cmd, p, p->vertex_kernel, vpadded, in_stride ? vin.base : 0,
+        in_stride, vout.base, out_stride, cmd.push,
+        p->layout ? p->layout->push_size : 0, error);
     if (vr != VK_SUCCESS) return vr;
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
@@ -2405,7 +2528,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             *error = "fragment output staging: " + err;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        vr = launch_graphics_kernel(device, p->fragment_kernel, fpad,
+        vr = launch_graphics_kernel(device, cmd, p, p->fragment_kernel, fpad,
                                     fstaging.base, frag_stride, color_out.base,
                                     16, cmd.push,
                                     p->layout ? p->layout->push_size : 0,
@@ -2916,7 +3039,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
-            VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     }
     pFormatProperties->optimalTilingFeatures = 0;
     pFormatProperties->bufferFeatures = 0;
@@ -4276,7 +4401,7 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
                   "supported subset (colour: "
-                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST; depth: "
+                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED; depth: "
                   "DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
@@ -4754,19 +4879,76 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyFramebuffer(
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
 vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                 const VkAllocationCallbacks* pAllocator, VkSampler* pSampler) {
-    (void)device;
-    (void)pCreateInfo;
     (void)pAllocator;
-    (void)pSampler;
-    return unsupported("vkCreateSampler");
+    if (!valid_device(device) || !pCreateInfo || !pSampler)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO) {
+        ICD_ERROR("vkCreateSampler: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const VkFilter mag = pCreateInfo->magFilter;
+    const VkFilter min = pCreateInfo->minFilter;
+    if ((mag != VK_FILTER_NEAREST && mag != VK_FILTER_LINEAR) ||
+        (min != VK_FILTER_NEAREST && min != VK_FILTER_LINEAR)) {
+        ICD_ERROR("vkCreateSampler: filter %d/%d is not NEAREST/LINEAR",
+                  static_cast<int>(mag), static_cast<int>(min));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (mag != min) {
+        ICD_ERROR("vkCreateSampler: magFilter and minFilter must match (the "
+                  "TEX unit has one filter mode per descriptor)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    auto address_ok = [](VkSamplerAddressMode m) {
+        return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
+               m == VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    };
+    if (!address_ok(pCreateInfo->addressModeU) ||
+        !address_ok(pCreateInfo->addressModeV) ||
+        !address_ok(pCreateInfo->addressModeW)) {
+        ICD_ERROR("vkCreateSampler: only CLAMP_TO_EDGE and REPEAT address "
+                  "modes are supported (got U=%d V=%d W=%d)",
+                  static_cast<int>(pCreateInfo->addressModeU),
+                  static_cast<int>(pCreateInfo->addressModeV),
+                  static_cast<int>(pCreateInfo->addressModeW));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST &&
+        pCreateInfo->mipmapMode != VK_SAMPLER_MIPMAP_MODE_LINEAR) {
+        ICD_ERROR("vkCreateSampler: invalid mipmapMode %d",
+                  static_cast<int>(pCreateInfo->mipmapMode));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->anisotropyEnable != VK_FALSE ||
+        pCreateInfo->compareEnable != VK_FALSE ||
+        pCreateInfo->unnormalizedCoordinates != VK_FALSE) {
+        ICD_ERROR("vkCreateSampler: anisotropy, compare and unnormalized "
+                  "coordinates are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (!(pCreateInfo->maxLod >= pCreateInfo->minLod)) {
+        ICD_ERROR("vkCreateSampler: maxLod must be >= minLod");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    VkSampler_T* s = new_obj<VkSampler_T>();
+    s->h.type = ObjType::Sampler;
+    s->device = reinterpret_cast<VkDevice_T*>(device);
+    s->filter = mag;
+    s->address_u = pCreateInfo->addressModeU;
+    s->address_v = pCreateInfo->addressModeV;
+    s->min_lod = pCreateInfo->minLod;
+    s->max_lod = pCreateInfo->maxLod;
+    *pSampler = reinterpret_cast<VkSampler>(s);
+    return VK_SUCCESS;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL
 vkDestroySampler(VkDevice device, VkSampler sampler,
                  const VkAllocationCallbacks* pAllocator) {
-    (void)device;
     (void)pAllocator;
-    if (sampler) free_obj(reinterpret_cast<VkSampler_T*>(sampler));
+    if (!valid_device(device) || !sampler) return;
+    VkSampler_T* s = reinterpret_cast<VkSampler_T*>(sampler);
+    if (is_obj(&s->h, ObjType::Sampler)) free_obj(s);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateBufferView(
@@ -4842,9 +5024,13 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         const VkDescriptorSetLayoutBinding& b =
             pCreateInfo->pBindings[i];
         if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
-            b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+            b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
-                      "supported (only STORAGE_BUFFER and UNIFORM_BUFFER)",
+                      "supported (storage/uniform buffer, combined/sampled "
+                      "image and sampler)",
                       static_cast<int>(b.descriptorType));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -4983,10 +5169,80 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             ICD_ERROR("vkUpdateDescriptorSets: invalid destination set");
             continue;
         }
-        if (w.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
-            w.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER) {
+        const bool buffer_type =
+            w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+        const bool image_type =
+            w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER;
+        if (!buffer_type && !image_type) {
             ICD_ERROR("vkUpdateDescriptorSets: unsupported descriptor type %d",
                       static_cast<int>(w.descriptorType));
+            continue;
+        }
+        if (image_type) {
+            if (w.descriptorCount != 1 || !w.pImageInfo) {
+                ICD_ERROR("vkUpdateDescriptorSets: image descriptorCount must "
+                          "be 1 and pImageInfo must be set");
+                continue;
+            }
+            const VkDescriptorImageInfo& ii = w.pImageInfo[0];
+            AuroraImageDesc d;
+            d.layout = ii.imageLayout;
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                VkSampler_T* s = reinterpret_cast<VkSampler_T*>(ii.sampler);
+                if (ii.imageView != VK_NULL_HANDLE ||
+                    !is_obj(&s->h, ObjType::Sampler)) {
+                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLER binding %u "
+                              "needs a valid sampler and no image view",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+                d.sampler = s;
+                d.valid = true;
+                set->images[w.dstBinding] = d;
+                continue;
+            }
+            VkImageView_T* v = reinterpret_cast<VkImageView_T*>(ii.imageView);
+            if (!is_obj(&v->h, ObjType::ImageView) || !v->image ||
+                !v->image->bound) {
+                ICD_ERROR("vkUpdateDescriptorSets: image view for binding %u "
+                          "is invalid or not bound to memory",
+                          w.dstBinding);
+                set->images.erase(w.dstBinding);
+                continue;
+            }
+            if (!(v->image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
+                ICD_ERROR("vkUpdateDescriptorSets: image for binding %u was "
+                          "not created with VK_IMAGE_USAGE_SAMPLED_BIT",
+                          w.dstBinding);
+                set->images.erase(w.dstBinding);
+                continue;
+            }
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                if (ii.sampler != VK_NULL_HANDLE) {
+                    ICD_ERROR("vkUpdateDescriptorSets: SAMPLED_IMAGE binding "
+                              "%u must not carry a sampler",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+            } else {
+                VkSampler_T* s = reinterpret_cast<VkSampler_T*>(ii.sampler);
+                if (!is_obj(&s->h, ObjType::Sampler)) {
+                    ICD_ERROR("vkUpdateDescriptorSets: COMBINED_IMAGE_SAMPLER "
+                              "binding %u needs a sampler",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+                d.sampler = s;
+            }
+            d.view = v;
+            d.valid = true;
+            set->images[w.dstBinding] = d;
             continue;
         }
         if (w.descriptorCount != 1 || !w.pBufferInfo) {
@@ -5206,12 +5462,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass or "
                       "pipeline layout");
             overall = VK_ERROR_INITIALIZATION_FAILED;
-            continue;
-        }
-        if (!layout->set_layouts.empty()) {
-            ICD_ERROR("vkCreateGraphicsPipelines: descriptor sets are not "
-                      "supported in graphics pipelines");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         const VkPipelineShaderStageCreateInfo* vs = nullptr;
@@ -5499,6 +5749,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         aurora::CompileOptions opts;
         opts.graphics_block = d->backend->rtl_graphics() ? 32 : 64;
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
+        opts.binding_offsets = layout->slot_offsets;
         auto compile_stage = [&](const VkPipelineShaderStageCreateInfo* st,
                                  aurora::CompileResult* out) -> bool {
             VkShaderModule_T* m =
@@ -5637,6 +5888,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         fill_kernel(&p->fragment_kernel, fcr);
         p->vertex_info = vcr.graphics;
         p->fragment_info = fcr.graphics;
+        // Descriptor bindings used by either stage (the ICD fills the same
+        // constant-bank slots for both stage launches).
+        auto add_binding = [&](const aurora::BindingSlot& b) {
+            for (const aurora::BindingSlot& e : p->used_bindings)
+                if (e.set == b.set && e.binding == b.binding) return;
+            p->used_bindings.push_back(b);
+        };
+        for (const aurora::BindingSlot& b : vcr.bindings) add_binding(b);
+        for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
+        // The A20 RTL graphics path has no texture unit; a pipeline that
+        // binds a sampled image must fail loudly rather than execute a TEX
+        // fault inside the simulator.
+        if (d->backend->rtl_graphics() && !p->used_bindings.empty()) {
+            ICD_ERROR("vkCreateGraphicsPipelines: sampled-image descriptors "
+                      "are not implemented on the RTL graphics path (the A20 "
+                      "has no texture unit)");
+            free_obj(p);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;
@@ -5920,8 +6191,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindDescriptorSets(
             .num("descriptorSetCount", descriptorSetCount)
             .num("dynamicOffsetCount", dynamicOffsetCount));
     if (!check_recording(commandBuffer, "vkCmdBindDescriptorSets")) return;
-    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE) {
-        ICD_ERROR("vkCmdBindDescriptorSets: only compute bind point supported");
+    if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE &&
+        pipelineBindPoint != VK_PIPELINE_BIND_POINT_GRAPHICS) {
+        ICD_ERROR("vkCmdBindDescriptorSets: bind point 0x%x is not supported",
+                  static_cast<unsigned>(pipelineBindPoint));
         return;
     }
     if (dynamicOffsetCount > 0) {
@@ -6267,6 +6540,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.pipeline = commandBuffer->pipeline;
     c.render_pass = commandBuffer->active_render_pass;
     c.framebuffer = commandBuffer->active_framebuffer;
+    c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
     c.vertex_count = vertexCount;
@@ -6389,6 +6663,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
         ICD_ERROR("vkCmdCopyImageToBuffer: invalid or unbound image/buffer");
         return;
     }
+    if (srcImageLayout != VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL &&
+        srcImageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+        ICD_ERROR("vkCmdCopyImageToBuffer: source layout %d must be "
+                  "TRANSFER_SRC_OPTIMAL or GENERAL",
+                  static_cast<int>(srcImageLayout));
+        return;
+    }
+    if (!(img->info.usage & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {
+        ICD_ERROR("vkCmdCopyImageToBuffer: image was not created with "
+                  "VK_IMAGE_USAGE_TRANSFER_SRC_BIT");
+        return;
+    }
     if (srcImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||
         regionCount == 0 || !pRegions) {
         ICD_ERROR("vkCmdCopyImageToBuffer: invalid layout or regions");
@@ -6442,6 +6728,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
     if (!is_obj(&img->h, ObjType::Image) || !img->bound ||
         !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
         ICD_ERROR("vkCmdCopyBufferToImage: invalid or unbound image/buffer");
+        return;
+    }
+    if (dstImageLayout != VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL &&
+        dstImageLayout != VK_IMAGE_LAYOUT_GENERAL) {
+        ICD_ERROR("vkCmdCopyBufferToImage: destination layout %d must be "
+                  "TRANSFER_DST_OPTIMAL or GENERAL",
+                  static_cast<int>(dstImageLayout));
+        return;
+    }
+    if (!(img->info.usage & VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
+        ICD_ERROR("vkCmdCopyBufferToImage: image was not created with "
+                  "VK_IMAGE_USAGE_TRANSFER_DST_BIT");
         return;
     }
     if (dstImageLayout == VK_IMAGE_LAYOUT_UNDEFINED ||

@@ -153,7 +153,7 @@ phases build on. It is not the forward plan; use §2 for that.
 | P1. LLM / matrix | Cooperative-matrix lowering; FP16 MMA RTL; tiled kernels | 🟡 partial (INT8+FP16; wider shapes/types open) | G1 (encodings), G2 (lowering), G5 (implementation) |
 | P2. Memory and MMU | I-fetch translation, ASIDs/privilege, hardware A/D, wide/unaligned coalescing | 🟡 partial (Sv39 on global data; wide accesses serialised) | G1 (semantics), G3/G4 (implementation) |
 | P3. Vulkan graphics on RTL | Graphics in `SimBackend`; top-left, perspective-correct, culling, far clip, early-Z | 🟡 partial (RTL demo path; ICD graphics on host) | G6 |
-| P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | ⏳ not started | G6 |
+| P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | 🟡 partial (host RefBackend `TEX`/`TLD`, one sampled RGBA8 image; RTL TMU + MSAA open) | G6 |
 | P5. Performance | Complete counter set, trace, reproducible `aurora-prof` reports | 🟡 partial (functional counters) | G8 |
 | P6. SoC / UMA integration | General-purpose system memory, memory map/coherence policy, interrupt controller, gem5 full-system | 🟡 partial (4 MiB SRAM SoC; UMA target) | G4 + G7 |
 | P7. Build system | Additive Bazel path for host software | ✅ implemented (additive) | G0 (kept; not a G gate) |
@@ -179,7 +179,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work; the G4.4 first increment adds ASIDs, global entries, flush-by-ASID and U/S+SUM/MXR checks. Hardware A/D updates and remote/device shootdown remain; Sv39 only (39 translated bits of the 48-bit container) (G4) |
 | 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |
 | 5 | 64-bit/128-bit memory | `LDG`/`STG`/`LDS`/`STS`/`LDC` with `typ=6/7` are aligned 32-bit word transactions on the serialised lane path (no line coalescing). `LDGSTS`, `LDL`, `STL`, `LDSM` remain unimplemented (G3/G5) |
-| 6 | Textures / MSAA | `TEX`/`TXL`/`TLD` fault with illegal instruction; no sampler, texture cache or multisampling (G6) |
+| 6 | Textures / MSAA | **Host RefBackend increment (G6):** `TEX`/`TLD` sample one linear RGBA8 image with nearest/linear filtering and clamp/repeat; no mipmaps, texture cache or MSAA. The RTL still faults on class-5 `TEX`/`TLD`, and the ICD rejects textured graphics pipelines on `AURORA_VK_BACKEND=sim` |
 | 7 | Vulkan graphics on RTL | **Landed for the triangle/cube subset (G6):** `vkCmdDraw` on `AURORA_VK_BACKEND=sim` drives the A20 rasterizer, AISA VS/FS and RTL ROP (64×64 demos, pixel-checked). Textures, MSAA, geometry and early-Z remain; the non-ICD `tests/graphics/` demos still exercise the raw stage scripts |
 | 8 | Rasterizer features | No top-left fill rule, back-face culling, perspective-correct interpolation, far-plane clip or early-Z; depth is copied from v0 and tested in the ROP (G6) |
 | 9 | MMA | INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a 16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; MMA stays gated out of the default Verilator config (G5) |
