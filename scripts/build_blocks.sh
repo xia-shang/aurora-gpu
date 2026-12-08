@@ -7,11 +7,21 @@
 #   scripts/build_blocks.sh all --force     # always regenerate every block
 #   scripts/build_blocks.sh --check         # report staleness, generate nothing
 #   scripts/build_blocks.sh --list          # print the blocks and dependencies
+#   scripts/build_blocks.sh --parallel 4    # stale blocks in separate JVMs
+#   BLOCK_JOBS=5 scripts/build_blocks.sh    # same, via the environment
 #
 # Blocks: l2 mcu cp rop cu. Output defaults to
 # hw/build/rtl-blocks/{L2,GpuMcu,CP,ROP,CU}.sv (override with
 # AURORA_BLOCK_RTL_DIR). The top-level generator emits blackbox references to
 # these modules; see docs/20-block-elaboration.md.
+#
+# --parallel [N] (or BLOCK_JOBS=N) runs one JVM per *stale* block, capped at N
+# (no N: one per stale block), instead of one sbt `runMain` that elaborates
+# them serially. One sbt run exports the runtime classpath and compiles if
+# needed; the blocks then run `java -cp <classpath> aurora.GenBlocks` in
+# parallel with no shared Chisel state and no `hw/target` lock contention.
+# Each block writes its own .sv. With a single stale block the existing
+# single-JVM path is used (there is nothing to parallelise).
 #
 # The dependency lists below are what makes the incremental path trustworthy:
 # an `AuroraTop`/graphics edit does not re-elaborate the L2 or MCU, while an L2
@@ -28,11 +38,12 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 cd "$ROOT"
 
-# Same host guard as build_sim.sh: one heavy firtool at a time.
+# Same host guard as build_sim.sh: one heavy firtool at a time. -v is a
+# per-process address-space limit, so it also holds for the parallel JVMs.
 ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true
 
 usage() {
-  sed -n '2,26p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,28p' "$0" | sed 's/^# \{0,1\}//'
 }
 
 BLOCKS=(l2 mcu cp rop cu)
@@ -40,7 +51,20 @@ WHICH=()
 FORCE=0
 CHECK=0
 LIST=0
-for arg in "$@"; do
+# 0/unset: single sbt JVM, serial (the pre-parallel default).
+# N >= 1: parallel block JVMs, at most N at a time. auto: one per stale block.
+BLOCK_JOBS="${BLOCK_JOBS:-0}"
+PARALLEL=0
+PAR_LIMIT=0
+case "$BLOCK_JOBS" in
+  0) ;;
+  auto|AUTO) PARALLEL=1 ;;
+  *[!0-9]*|'') echo "build_blocks.sh: BLOCK_JOBS must be 0, N or auto" >&2; exit 2 ;;
+  *) PARALLEL=1; PAR_LIMIT="$BLOCK_JOBS" ;;
+esac
+
+while (( $# )); do
+  arg="$1"
   case "$arg" in
     all) WHICH+=(l2 mcu cp rop cu) ;;
     l2|mcu|cp|rop|cu) WHICH+=("$arg") ;;
@@ -55,11 +79,21 @@ for arg in "$@"; do
     --force) FORCE=1 ;;
     --check) CHECK=1 ;;
     --list) LIST=1 ;;
+    --parallel)
+      PARALLEL=1
+      if [[ "${2:-}" =~ ^[0-9]+$ ]]; then
+        PAR_LIMIT="$2"; shift
+      fi ;;
+    --parallel=*)
+      PARALLEL=1; PAR_LIMIT="${arg#*=}"
+      [[ "$PAR_LIMIT" =~ ^[0-9]+$ ]] || {
+        echo "build_blocks.sh: --parallel wants a number" >&2; exit 2; } ;;
     -h|--help) usage; exit 0 ;;
     *)
       echo "build_blocks.sh: unknown argument '$arg'" >&2
       exit 2 ;;
   esac
+  shift
 done
 if [[ ${#WHICH[@]} -eq 0 ]]; then
   WHICH=(l2 mcu cp rop cu)
@@ -192,5 +226,108 @@ if [[ "$CHECK" == "1" ]]; then
 fi
 
 GEN_ARG="$(IFS=,; echo "${GEN[*]}")"
-echo "[build_blocks] generating $GEN_ARG -> $OUT_REL"
-"$ROOT/scripts/sbt.sh" hw "runMain aurora.GenBlocks $OUT_REL $GEN_ARG"
+
+# Number of concurrent block JVMs: N, or one per stale block when unset.
+GEN_JOBS="$PAR_LIMIT"
+if (( GEN_JOBS <= 0 )); then
+  GEN_JOBS=${#GEN[@]}
+fi
+if (( GEN_JOBS > ${#GEN[@]} )); then
+  GEN_JOBS=${#GEN[@]}
+fi
+
+LOGDIR="$OUT/.logs"
+
+# `export Compile/fullClasspath` prints the compile+runtime classpath (it also
+# compiles if the sources are stale). Everything the generated JVM needs —
+# hw/target classes, scala-library, chisel — is in that one line.
+export_classpath() {
+  local log="$LOGDIR/classpath.log" cp
+  echo "[build_blocks] exporting runtime classpath (sbt) ..." >&2
+  if ! "$ROOT/scripts/sbt.sh" hw "export Compile/fullClasspath" >"$log" 2>&1; then
+    echo "[build_blocks] classpath export failed; see $log" >&2
+    tail -n 8 "$log" >&2
+    return 1
+  fi
+  cp="$(grep -E '^/' "$log" | tail -n 1 || true)"
+  if [[ -z "$cp" || "$cp" != *"scala-library"* ]]; then
+    echo "[build_blocks] no usable classpath in $log (last line: ${cp:-empty})" >&2
+    return 1
+  fi
+  printf '%s\n' "$cp"
+}
+
+# Launch one block in its own JVM. sbt runs from hw/, so cd there to keep the
+# relative output path and the generated SV identical to the serial flow.
+block_java_opts=(-Xmx6G -Xss16M)
+PAR_PIDS=()
+declare -A PAR_BLOCK=()
+PAR_FAIL=0
+
+launch_block() {
+  local b="$1" log="$LOGDIR/$b.log" pid
+  ( cd "$ROOT/hw" && exec java "${block_java_opts[@]}" -cp "$BLOCK_CP" \
+      aurora.GenBlocks "$OUT_REL" "$b" ) >"$log" 2>&1 &
+  pid=$!
+  PAR_PIDS+=("$pid")
+  PAR_BLOCK["$pid"]="$b"
+  echo "[build_blocks] started $b (pid $pid, log $log)"
+}
+
+# Reap one finished block, report it, and drop it from the running set.
+reap_block() {
+  local pid rc=0 name took log
+  if wait -n -p pid "${PAR_PIDS[@]}"; then
+    rc=0
+  else
+    rc=$?
+  fi
+  if [[ -z "${pid:-}" || -z "${PAR_BLOCK[$pid]:-}" ]]; then
+    # wait -n -p not honoured (very old bash): fall back to the first pid.
+    pid="${PAR_PIDS[0]}"
+  fi
+  local b="${PAR_BLOCK[$pid]}"
+  unset 'PAR_BLOCK[$pid]'
+  log="$LOGDIR/$b.log"
+  name="$(block_output "$b")"
+  if (( rc == 0 )); then
+    took="$(grep -oE "\[aurora\] $name -> .* \([0-9]+ ms\)" "$log" | tail -n 1 || true)"
+    echo "[build_blocks] $b done: ${took:-ok}"
+  else
+    echo "[build_blocks] $b FAILED (rc=$rc); log: $log" >&2
+    tail -n 15 "$log" | sed 's/^/[build_blocks]   /' >&2
+    # A failed firtool/Chisel run must not leave a newer file that the
+    # staleness check would accept next time.
+    rm -f "$OUT/$name.sv"
+    PAR_FAIL=1
+  fi
+  local rest=() p
+  for p in "${PAR_PIDS[@]}"; do
+    [[ "$p" == "$pid" ]] || rest+=("$p")
+  done
+  PAR_PIDS=("${rest[@]}")
+}
+
+run_parallel() {
+  mkdir -p "$LOGDIR"
+  BLOCK_CP="$(export_classpath)" || return 1
+  local b
+  echo "[build_blocks] generating $GEN_ARG in parallel ($GEN_JOBS JVM(s)) -> $OUT_REL"
+  for b in "${GEN[@]}"; do
+    while (( ${#PAR_PIDS[@]} >= GEN_JOBS )); do
+      reap_block
+    done
+    launch_block "$b"
+  done
+  while (( ${#PAR_PIDS[@]} > 0 )); do
+    reap_block
+  done
+  (( PAR_FAIL == 0 ))
+}
+
+if [[ "$PARALLEL" == 1 && ${#GEN[@]} -gt 1 ]]; then
+  run_parallel
+else
+  echo "[build_blocks] generating $GEN_ARG -> $OUT_REL"
+  "$ROOT/scripts/sbt.sh" hw "runMain aurora.GenBlocks $OUT_REL $GEN_ARG"
+fi
