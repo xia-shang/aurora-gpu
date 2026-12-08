@@ -1,27 +1,40 @@
 #!/usr/bin/env python3
 """Check the block-elaboration ABI between `AuroraTop.sv` and the block SV.
 
-Two separate firtool runs generated the top and each block, so the contract is
-by name: the top's `L2`/`GpuMcu` blackbox instance must connect exactly the
-ports the separately generated module declares, with the same direction and
-width. This script checks that mechanically instead of relying on Verilator to
-be the first thing that notices.
+Separate firtool runs generate the top and each block, so the contract is by
+name: the top's blackbox instance must connect exactly the ports the
+separately generated module declares, with the same direction and width. This
+script checks that mechanically instead of relying on Verilator to be the
+first thing that notices.
+
+Blocks: `L2`, `GpuMcu`, `CP` (CommandProcessor), `ROP`, `CU` (ComputeUnit).
 
 Checks:
 
 1. every module defined in a block file is defined exactly once across the
    top and all block files (no duplicate `module` definitions when the files
-   are compiled together);
+   are compiled together). This is the check that catches a shared submodule
+   emitted by two blocks or by the top, e.g. an `MMU` inside both `GpuMcu.sv`
+   and `CU.sv` with `useMmu = true`, or the CU's `MemArbiter` (renamed
+   `CuMemArbiter` for exactly this reason);
 2. the top instantiates the block module by name, and the instance's named
-   port connections are exactly the block module's port set;
-3. when `--monolithic TOP` is given, every port the monolithic top's `L2`/
-   `GpuMcu` module has is present in the block module with the same direction
-   and width. The block module may have *extra* ports: firtool drops ports
-   from the internal monolithic instance when they are unused or optimised
-   away in context, while a standalone block is a public top whose full port
-   list is kept (the top connects all of them; outputs the top does not
-   consume are left open). Extra ports with a different shape are reported,
-   missing/changed ones fail.
+   port connections are exactly the block module's port set (including the
+   explicitly declared `clock`/`reset` of the ExtModule stubs);
+3. when `--monolithic TOP` is given, every port the monolithic top's version
+   of the block module has is present in the block module with the same
+   direction and width. The block module may have *extra* ports: firtool
+   drops ports from the internal monolithic instance when they are unused or
+   optimised away in context, while a standalone block is a public top whose
+   full port list is kept (the top connects all of them; outputs the top does
+   not consume are left open). Extra ports with a different shape are
+   reported, missing/changed ones fail.
+
+The block file name must equal the block module name (`CP.sv` defines `CP`).
+Two blocks are emitted under a name that differs from their Chisel class, so
+the monolithic comparison uses an alias table (override or extend with
+`--mono-alias BLOCK=MODULE`):
+
+    CP -> CommandProcessor, CU -> ComputeUnit
 
 Usage::
 
@@ -29,6 +42,9 @@ Usage::
         --top hw/build/rtl/AuroraTop.sv \
         --block hw/build/rtl-blocks/L2.sv \
         --block hw/build/rtl-blocks/GpuMcu.sv \
+        --block hw/build/rtl-blocks/CP.sv \
+        --block hw/build/rtl-blocks/ROP.sv \
+        --block hw/build/rtl-blocks/CU.sv \
         [--monolithic hw/build/rtl-monolithic/AuroraTop.sv]
 
 Exit code 0 on success; 1 on an ABI mismatch (printed to stderr).
@@ -48,6 +64,11 @@ INSTANCE_RE = re.compile(
     re.M | re.S,
 )
 CONN_RE = re.compile(r"\.([A-Za-z_][A-Za-z0-9_$]*)\s*\(")
+
+# Block module name -> monolithic module name, for the blocks whose block-flow
+# module name differs from the Chisel class name (and therefore from the name
+# the monolithic top emits). Extend with --mono-alias.
+MONO_ALIAS = {"CP": "CommandProcessor", "CU": "ComputeUnit"}
 
 
 def strip_comments(text: str) -> str:
@@ -111,7 +132,10 @@ def instance_connections(text: str, module: str) -> list[set[str]]:
     return found
 
 
-def check(top_path: str, block_paths: list[str], mono_path: str | None) -> int:
+def check(top_path: str, block_paths: list[str], mono_path: str | None,
+          mono_alias: dict[str, str] | None = None) -> int:
+    alias = dict(MONO_ALIAS)
+    alias.update(mono_alias or {})
     top_text = open(top_path, encoding="utf-8").read()
     top_modules = module_bodies(top_text)
     if mono_path:
@@ -162,8 +186,9 @@ def check(top_path: str, block_paths: list[str], mono_path: str | None) -> int:
                     f"{top_path}: {block_name} instance {i} has ports not on "
                     f"{block_name}: "
                     f"{sorted(extra)[:8]}{'...' if len(extra) > 8 else ''}")
-        if block_name in mono_modules:
-            mono_ports = port_table(mono_modules[block_name])
+        mono_name = alias.get(block_name, block_name)
+        if mono_name in mono_modules:
+            mono_ports = port_table(mono_modules[mono_name])
             only_block = sorted(set(ports) - set(mono_ports))
             only_mono = sorted(set(mono_ports) - set(ports))
             changed = sorted(p for p in set(ports) & set(mono_ports)
@@ -178,10 +203,14 @@ def check(top_path: str, block_paths: list[str], mono_path: str | None) -> int:
                       f"retained by the standalone block but dropped from the "
                       f"monolithic instance (unused/optimised in context) "
                       f"(e.g. {only_block[:4]})")
-        mono_ok = (block_name in mono_modules and not only_mono and not changed)
+            mono_ok = not only_mono and not changed
+        else:
+            mono_ok = False
         print(f"[abi] {block_name}: {len(ports)} ports, "
               f"{len(conns)} top instance(s)"
-              + (" (monolithic table matches)" if mono_ok else ""))
+              + (f" (monolithic {mono_name}: table matches)" if mono_ok
+                 else ("" if not mono_path
+                       else f" (no monolithic module {mono_name})")))
     if failures:
         for f in failures:
             print(f"[abi] FAIL {f}", file=sys.stderr)
@@ -192,10 +221,20 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--top", required=True, help="block-flow AuroraTop.sv")
     ap.add_argument("--block", action="append", required=True,
-                    help="block SV (L2.sv / GpuMcu.sv); repeatable")
+                    help="block SV (L2/GpuMcu/CP/ROP/CU .sv); repeatable")
     ap.add_argument("--monolithic", help="monolithic AuroraTop.sv for A/B")
+    ap.add_argument("--mono-alias", action="append", default=[],
+                    metavar="BLOCK=MODULE",
+                    help="block module name -> monolithic module name "
+                         "(default: CP=CommandProcessor, CU=ComputeUnit)")
     args = ap.parse_args()
-    return check(args.top, args.block, args.monolithic)
+    alias = {}
+    for a in args.mono_alias:
+        if "=" not in a:
+            ap.error(f"--mono-alias needs BLOCK=MODULE, got {a!r}")
+        blk, mod = a.split("=", 1)
+        alias[blk] = mod
+    return check(args.top, args.block, args.monolithic, alias)
 
 
 if __name__ == "__main__":

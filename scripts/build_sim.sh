@@ -2,11 +2,12 @@
 # Elaborate the Chisel design and build the Verilator simulator.
 #
 # Default flow (block-level elaboration, docs/20-block-elaboration.md):
-#   1. scripts/build_blocks.sh generates hw/build/rtl-blocks/{L2,GpuMcu}.sv
-#      (only the stale block is regenerated);
+#   1. scripts/build_blocks.sh generates
+#      hw/build/rtl-blocks/{L2,GpuMcu,CP,ROP,CU}.sv (only the stale blocks are
+#      regenerated);
 #   2. aurora.Generator emits hw/build/rtl/AuroraTop.sv with blackbox
-#      references to `L2`/`GpuMcu`;
-#   3. Verilator compiles the top, the two block files and picorv32.
+#      references to `L2`/`GpuMcu`/`CP`/`ROP`/`CU`;
+#   3. Verilator compiles the top, the five block files and picorv32.
 #
 # AURORA_MONOLITHIC=1 restores the pre-pilot flow (all blocks elaborated inside
 # `AuroraTop`; one SV file), for A/B testing or as a fallback.
@@ -74,15 +75,18 @@ echo "[build_sim] mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" >&2
 
-RTL_SOURCES=("$(rtl_path "$RTL_DIR")/AuroraTop.sv")
+RTL_SOURCES=()
 if [[ "$MONOLITHIC" == 0 ]]; then
   # The top only references these modules; their bodies come from GenBlocks.
-  RTL_SOURCES=(
-    "$(rtl_path "$BLOCK_RTL_DIR")/L2.sv"
-    "$(rtl_path "$BLOCK_RTL_DIR")/GpuMcu.sv"
-    "${RTL_SOURCES[@]}"
-  )
+  # Every block file is mandatory: a missing one is an unresolved-module
+  # error, not a silently smaller design. `CU.sv` contains the SIMT core, the
+  # L1s and the shared memory; `CP.sv` contains DrawEngine; `GpuMcu.sv`
+  # contains DeviceIommu/MMU/picorv32.
+  for blk in L2 GpuMcu CP ROP CU; do
+    RTL_SOURCES+=("$(rtl_path "$BLOCK_RTL_DIR")/$blk.sv")
+  done
 fi
+RTL_SOURCES+=("$(rtl_path "$RTL_DIR")/AuroraTop.sv")
 
 # Verilator 5.032's -O1 optimizer stalls on the default 4-way-L2 model (no
 # output after several minutes); -O0 emits it quickly and only changes build
