@@ -28,7 +28,7 @@ passing native-gem5 gate.
 - **§4** is the normative G0–G8 execution plan: work packages, deliverables,
   dependencies, exit criteria, verification levels and explicit deferrals;
   §4.2 gives the critical path. **No phase is complete in this revision**:
-  G0 is complete for the frozen baseline (`73bf4e2`); G4–G7 have foundations only, except that G6 landed its first RTL graphics slice (triangle/cube through the ICD). A phase is "done" only when
+  G0 is complete for the frozen baseline (`73bf4e2`); G4–G7 have foundations only, except that G6 landed its first RTL graphics slice (triangle/cube through the ICD) and a host-RefBackend texture/sampler increment (sampled RGBA8, `TEX`/`TLD`, textured cube). A phase is "done" only when
   its gate is green with recorded evidence; a feature is "real" only when it
   runs in the RTL path, not only in a host reference model.
 - **§5** defines how gem5 becomes a credible architecture model and what it
@@ -513,7 +513,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G3 Microarchitecture v2 | partial (G3.1/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
-| G6 Graphics v2 | partial (RTL triangle/cube slice landed) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
+| G6 Graphics v2 | partial (RTL triangle/cube slice; host texture/sampler increment) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 | G8 Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan; V0 gate rows pass, V1–V5 open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
@@ -639,7 +639,7 @@ GLSL.std.450, matrices, `OpSwitch`, helper functions, 64-bit ALU, atomics,
 SPIRV-LLVM-Translator, object/ELF emission, scheduling/spill) are documented in
 [LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler tests
 (`llvm_compiler`, `spirv_compiler`, `coopmat_lowering`, `graphics_pipeline`) +
-V5 CTest/loader (22/22, including the five RTL tests when `aurora_sim` is
+V5 CTest/loader (26 entries; the six RTL tests run when `aurora_sim` is
 available).  **Depends on:** G1 ABI freeze.  **Unblocks:** G5/G6 shader
 lowering quality.
 
@@ -650,12 +650,12 @@ lowering quality.
 | G2.3 | Compute coverage: vecadd, SAXPY, reduction, GEMV, GEMM, cooperative matrix. | Compiler + differential tests vs emulator. | Done for vecadd/SAXPY/shared_rotate/LLM GEMV/dot/coopmat; reduction not exercised. |
 | G2.4 | Divergence/reconvergence lowering, uniform-datapath analysis, register allocation, list scheduling, occupancy heuristics. | Backend passes + targeted shaders. | Liveness RA (registers reused at last use, cross-block/phi pinned) and the opt-in uniform-branch rejection are done; divergence lowering/scheduling/spill and occupancy numbers remain. |
 | G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. |
-| G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 22/22 CTest, missing LLVM fails loudly. |
+| G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 26 CTest entries, missing LLVM fails loudly. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness
 RA and cooperative-matrix lowering (done); wider SPIR-V and scheduling/spill
 (remaining). **Exit criteria:** (a) the documented shader set compiles and
-passes the same loader/CTest suite (done, 22/22); (b) differential evidence was
+passes the same loader/CTest suite (done, 26 entries); (b) differential evidence was
 recorded before deleting the legacy lowering (done); (c) divergence policy and
 cooperative-matrix shaders are handled (done for the shipped set); (d) the
 build is pinned and reproducible (LLVM 18.1.8); (e) performance is reported
@@ -1003,7 +1003,8 @@ extensions, multi-GPU.
 
 ### G6 — Graphics v2 on the RTL path
 
-**Status:** partial (RTL triangle/cube slice landed). The bring-up RTL runs
+**Status:** partial (RTL triangle/cube slice landed; host texture increment
+landed). The bring-up RTL runs
 VS→rasterizer→FS→ROP for a single triangle (101,374 total cycles at 128×128),
 a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle.  **G6 increment:** the ICD now
@@ -1017,7 +1018,12 @@ D32↔24-bit depth), documented in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 There is still no top-left fill rule, 2×2 quads, RTL perspective-correct
 interpolation, RTL back-face culling, far-plane clipping, early-Z/Hi-Z,
-texture unit, MSAA or CTS.
+**RTL** texture unit, MSAA or CTS.  The G6 texture increment is implemented on
+the **host RefBackend/ICD** only: one sampled RGBA8 2D image, a combined image
+sampler (nearest/linear, clamp/repeat, LOD 0), `OpImageSampleImplicitLod`/
+`OpImageFetch` lowering to class-5 `TEX`/`TLD`, and a textured-cube demo with
+zero CPU-reference mismatches.  It exercises the same Vulkan/compiler surface
+the RTL TMU will need, but it is **not** an RTL texture claim.
 **Verification:** V1/V2 + V5. **Depends on:** G2, G3, G4.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -1026,10 +1032,33 @@ texture unit, MSAA or CTS.
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | Shared edges are owned once; quads and derivatives are correct; random corpus matches the reference. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | Every advertised format/blend mode matches the reference; fast clear is correct. |
-| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | MSAA output matches the reference; resolve has no bleeding. |
-| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | Format/filter/derivative tests pass; the cache is counted. |
+| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Skipped in the host texture increment** (see note below); MSAA output matches the reference; resolve has no bleeding. |
+| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (host RefBackend):** sampled RGBA8, nearest/linear, clamp/repeat, LOD 0, `TEX`/`TLD`, textured cube + CPU-reference test. RTL TMU/cache, mipmaps/LOD, sRGB, integer formats, compare, anisotropy and BC/ASTC remain; format/filter/derivative tests and counted cache remain. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
-| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`); textured/MSAA demos and removing the host-reference claim remain. |
+| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`); the textured cube runs on the host RefBackend (`demo_textured_cube`), and RTL texture/MSAA demos plus removing the host-reference claim remain. |
+
+**Host texture increment (G6.6 partial).** `VK_IMAGE_USAGE_SAMPLED_BIT`,
+`VkImageView`, `VkSampler` (nearest/linear, clamp/repeat), combined image
+samplers, `vkCmdCopyBufferToImage` and validated layout transitions are
+implemented in `sw/vulkan`. `OpImageSampleImplicitLod`/`OpImageFetch` lower to
+class-5 `TEX`/`TLD`; the RefBackend executes them as the texture unit with
+perspective-correct UV supplied by the software rasterizer. Limits: one
+RGBA8 image, LOD 0, no mipmaps, no cube/array/multisample images, no separate
+samplers, no comparison/anisotropy. The RTL A20 has no TMU, so a graphics
+pipeline that binds a sampled image is rejected on `AURORA_VK_BACKEND=sim`.
+Evidence: `texture_sampling` (nearest/linear, clamp/repeat, texel fetch,
+descriptor validation) and `demo_textured_cube` (512×512, 106414/106414
+covered pixels matching the CPU reference), both in the CTest suite.
+
+**MSAA (G6.5) is explicitly not implemented in this increment.** A correct
+4× path needs per-sample colour/depth storage (the linear image layout becomes
+4×), per-sample coverage and depth tests, a resolve attachment in the render
+pass and a 4× resolve in the ROP; that is a separate change touching the image
+memory model, render-pass model, rasterizer and ROP. Rather than ship a
+half-correct "sample-everything-at-the-centre" path, `samples != 1` and
+multisample pipeline state stay rejected with `VK_ERROR_FEATURE_NOT_PRESENT`,
+and the existing tests keep asserting that rejection. This is documented as
+remaining G6 work, not silently ignored.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
 RTL graphics through the ICD. **Exit criteria:** (a) triangle/cube/textured/

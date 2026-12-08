@@ -3,8 +3,8 @@
 A from-scratch, loader-visible Vulkan ICD for Aurora that lowers a defined
 SPIR-V compute and graphics subset to AISA v1 and executes it on the host
 reference backend.  The graphics path adds a software rasterizer for the
-fixed-function stages, a depth-testing ROP and a small set of GLSL demos
-(`triangle`, `cube`).
+fixed-function stages, a depth-testing ROP, a sampled-image texture unit and a
+small set of GLSL demos (`triangle`, `cube`, `textured_cube`).
 
 ```
 Vulkan app
@@ -14,6 +14,7 @@ libvulkan_aurora.so        ← this directory: ICD interface + object model
    │  SPIR-V → LLVM IR → AISA (llvm/)
    │  AISA → workgroups/lanes (src/backend/ref_backend.cpp)
    │  triangles → fragments (src/backend/rasterizer.cpp, graphics only)
+   │  TEX/TLD → texels (src/backend/ref_backend.cpp, texture unit)
    │  AISA → RTL (src/backend/sim_backend.cpp, compute + G6 graphics, opt-in)
    ▼
 AISA RefBackend            ← host interpreter for the emitted subset (default)
@@ -31,15 +32,19 @@ when `opt` is missing.  See
 IR/ops matrix, register allocation and the remaining gaps.
 
 **Status: a real, working compute subset plus a headless graphics subset with
-depth testing (the `cube` demo renders a 3D cube through the loader), and a
-64×64 RTL graphics slice (`AURORA_VK_BACKEND=sim`) — not a conformant Vulkan
-driver.**  The demos and tests run through
+depth testing and one sampled RGBA8 texture unit (the `cube` demo renders a
+depth-tested 3D cube and `textured_cube` samples a procedural checkerboard
+through the loader), and a 64×64 RTL graphics slice
+(`AURORA_VK_BACKEND=sim`) — not a conformant Vulkan driver.**  The demos and
+tests run through
 `/usr/bin`'s Vulkan loader with
 `VK_ICD_FILENAMES`.  On top of the original compute subset it now provides
 LLM-oriented shader features (FP16 arithmetic, 16/8-bit storage, packed INT8
 dot products, and `VK_KHR_cooperative_matrix` lowered onto the existing AISA
 MMA path), a quantized GEMV demo and a tiled cooperative-matrix GEMM demo,
-timeline semaphores and `synchronization2`, and an Nsight-Systems-style API/GPU trace
+sampled 2D images with nearest/linear filtering and clamp/repeat addressing
+(the G6 software texture increment), timeline semaphores and
+`synchronization2`, and an Nsight-Systems-style API/GPU trace
 (`AURORA_VK_TRACE`).  Everything outside the documented subset fails loudly
 (`VK_ERROR_FEATURE_NOT_PRESENT` / `VK_ERROR_INITIALIZATION_FAILED` + a log
 line); nothing is silently ignored.  There is no Vulkan conformance claim and
@@ -52,21 +57,21 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | Loader/ICD interface | ICD interface version 5 (`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr`, `vk_icdNegotiateLoaderICDInterfaceVersion`); instance/device enumeration through `libvulkan.so.1` |
 | Device | 1 physical device ("Aurora GPU (AISA RefBackend)"), Vulkan 1.3, one compute+transfer queue, one 256 MiB host-visible/coherent memory type |
 | Buffers/memory | create/bind/destroy, `vkAllocateMemory`/map/unmap/flush/invalidate, device addresses are the backend's host addresses |
-| Descriptors | storage/uniform buffer bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
+| Descriptors | storage/uniform buffer, combined/sampled image and sampler bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with value waits/signals and `vkWaitSemaphores` timeouts; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
 | Device extensions | 9 implemented extensions (see the [extension matrix](#llm-extensions-and-feature-matrix)); `VK_EXT_descriptor_indexing` and `VK_KHR_buffer_device_address` are deliberately not advertised |
 | LLM shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector), and `VK_KHR_cooperative_matrix` (16x16x16, Subgroup scope; INT8→INT32 on the AISA MMA path, FP16→FP32 functional emulation), 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
-| Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-6 `MMA.M16N8K16` (INT8) and `MMA.M16N8K16.F16` units, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
-| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour and `VK_FORMAT_D32_SFLOAT` depth images, memory binding, views, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions |
+| Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit and the class-6 `MMA.M16N8K16` (INT8) and `MMA.M16N8K16.F16` units, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory |
+| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled and `VK_FORMAT_D32_SFLOAT` depth images, memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL`) |
 | Render passes | one colour attachment plus an optional D32 depth attachment (clear/load, store/dont-care, single subpass), framebuffers with colour+depth views, begin/end, clear at pass start |
-| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth) + host ROP; RTL path: A20 rasterizer + AISA VS/FS + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube subset) |
+| Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube subset, no textures) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, or mapped image memory (all memory is host visible/coherent) |
-| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 GEMM, no cooperative matrix), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
-| RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)) |
+| Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 GEMM, no cooperative matrix), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `textured_cube` (512×512 depth-tested cube with a 64×64 procedural checker sampled through a combined image sampler; CPU reference reproduces the TEX math exactly), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
+| RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)); the A20 has no TMU, so a graphics pipeline that binds a sampled image is rejected loudly |
 
 ## Build (no root required)
 
@@ -102,7 +107,7 @@ cmake --build build/vulkan --target aurora_sim_rtl   # equivalent CMake target
 
 The `aurora_sim_rtl` target shells out to `scripts/build_sim.sh` and needs the
 `.tools` sbt/verilator toolchain.  A clean Vulkan build without the RTL still
-works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
+works: the RTL-simulator tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 
 ## Test
 
@@ -110,33 +115,35 @@ works: the three `*_sim` tests skip themselves (CTest `SKIP_RETURN_CODE 77`).
 ctest --test-dir build/vulkan --output-on-failure
 ```
 
-Expected (24 tests):
+Expected (26 tests):
 
 ```
-1/24 Test  #1: aisa_encoding                    Passed
-2/24 Test  #2: spirv_compiler                   Passed
-3/24 Test  #3: spirv2aisa_cli                   Passed
-4/24 Test  #4: spirv2aisa_rejects_unsupported   Passed
-5/24 Test  #5: llvm_compiler                    Passed
-6/24 Test  #6: icd_lifetime                     Passed
-7/24 Test  #7: llm_extensions                   Passed
-8/24 Test  #8: loader_enumeration               Passed
-9/24 Test  #9: graphics_pipeline                Passed
-10/24 Test  #10: coopmat_lowering                 Passed
-11/24 Test  #11: demo_vecadd                      Passed
-12/24 Test  #12: demo_saxpy                       Passed
-13/24 Test  #13: demo_matmul                      Passed
-14/24 Test  #14: demo_llm                         Passed
-15/24 Test  #15: demo_coopmat                     Passed
-16/24 Test  #16: demo_triangle                    Passed
-17/24 Test  #17: demo_vecadd_sim                  Passed   (Skipped without aurora_sim)
-18/24 Test  #18: demo_saxpy_sim                   Passed   (Skipped without aurora_sim)
-19/24 Test  #19: demo_matmul_sim                  Passed   (Skipped without aurora_sim)
-20/24 Test  #20: sim_backend_unit                 Passed   (Skipped without aurora_sim)
-21/24 Test  #21: api_trace                        Passed
-22/24 Test  #22: demo_cube                        Passed
-23/24 Test  #23: demo_triangle_rtl                Passed   (Skipped without aurora_sim)
-24/24 Test  #24: demo_cube_rtl                    Passed   (Skipped without aurora_sim)
+1/26 Test  #1: aisa_encoding                    Passed
+2/26 Test  #2: spirv_compiler                   Passed
+3/26 Test  #3: spirv2aisa_cli                   Passed
+4/26 Test  #4: spirv2aisa_rejects_unsupported   Passed
+5/26 Test  #5: llvm_compiler                    Passed
+6/26 Test  #6: icd_lifetime                     Passed
+7/26 Test  #7: llm_extensions                   Passed
+8/26 Test  #8: loader_enumeration               Passed
+9/26 Test  #9: graphics_pipeline                Passed
+10/26 Test  #10: texture_sampling                Passed
+11/26 Test  #11: coopmat_lowering                Passed
+12/26 Test  #12: demo_vecadd                     Passed
+13/26 Test  #13: demo_saxpy                      Passed
+14/26 Test  #14: demo_matmul                     Passed
+15/26 Test  #15: demo_llm                        Passed
+16/26 Test  #16: demo_coopmat                    Passed
+17/26 Test  #17: demo_triangle                   Passed
+18/26 Test  #18: demo_vecadd_sim                 Passed   (Skipped without aurora_sim)
+19/26 Test  #19: demo_saxpy_sim                  Passed   (Skipped without aurora_sim)
+20/26 Test  #20: demo_matmul_sim                 Passed   (Skipped without aurora_sim)
+21/26 Test  #21: sim_backend_unit                Passed   (Skipped without aurora_sim)
+22/26 Test  #22: api_trace                       Passed
+23/26 Test  #23: demo_cube                       Passed
+24/26 Test  #24: demo_textured_cube              Passed
+25/26 Test  #25: demo_triangle_rtl               Passed   (Skipped without aurora_sim)
+26/26 Test  #26: demo_cube_rtl                   Passed   (Skipped without aurora_sim)
 ```
 
 - `aisa_encoding` — C++ encoder words cross-checked against
@@ -146,8 +153,9 @@ Expected (24 tests):
   compares against the CPU; also runs a `spirv-opt -O` variant to exercise
   `OpPhi`.  The LLM case checks packed INT8 dot products, FP16 add/mul plus
   F16↔F32 conversion, and INT8 storage/arithmetic (`tests/shaders/llm_features.comp`).
-- `spirv2aisa_rejects_unsupported` — image samplers, integer division,
-  non-uniform branches and garbage SPIR-V are rejected with diagnostics.
+- `spirv2aisa_rejects_unsupported` — non-zero explicit-LOD (mipmapped)
+  sampling, integer division, non-uniform branches, garbage SPIR-V and
+  unsupported cooperative-matrix shapes are rejected with diagnostics.
 - `icd_lifetime` — links the ICD directly, checks all objects are released
   (`aurora_icd_live_objects()` test hook) and that unsupported features return
   the documented errors.
@@ -174,6 +182,17 @@ Expected (24 tests):
   per-vertex color checks, validated no-op image barriers, loud rejection of
   unsupported graphics features (optimal tiling, multisampling, extra
   attachments, geometry stage), and no leaked ICD objects.
+- `texture_sampling` — links the ICD directly: creates an 8×8 sampled RGBA8
+  image, uploads it with `vkCmdCopyBufferToImage`, transitions it to
+  `SHADER_READ_ONLY_OPTIMAL`, binds a combined image sampler and draws a
+  full-screen quad with four fragment shaders.  Verifies nearest/clamp,
+  linear/clamp (bilinear), out-of-range UV with REPEAT and CLAMP_TO_EDGE, and
+  `texelFetch`/`OpImageFetch` against a CPU reference that reproduces the
+  RefBackend TEX math (all 4096 pixels exact; linear differs from nearest over
+  the image; REPEAT differs from CLAMP).  Also checks sampler validation
+  (anisotropy, MIRRORED_REPEAT, mismatched filters) and that sampling an image
+  left in `UNDEFINED` layout, or a combined sampler with no sampler, fails
+  loudly at submit time.
 - `demo_triangle` — runs `aurora_vk_triangle` through the loader; it draws a
   256×256 per-vertex-colored triangle, checks coverage/vertex colors and writes
   `build/vulkan/triangle.png`.
@@ -185,6 +204,15 @@ Expected (24 tests):
   re-parses the PNG (signature/IHDR/IDAT/CRC), checks the 512×512 RGBA8
   dimensions, coverage and that only the three camera-facing face colours
   appear (a hidden-face colour anywhere fails the test).
+- `demo_textured_cube` — runs `aurora_vk_textured_cube` through the loader; it
+  builds a 64×64 procedural checkerboard, uploads it with
+  `vkCmdCopyBufferToImage`, binds it as a linear/CLAMP_TO_EDGE combined image
+  sampler and renders a 512×512 depth-tested cube with per-face UVs.  The CPU
+  reference rasterizer uses the same MVP, z-buffer, perspective-correct UV
+  interpolation and float TEX math: 106414/106414 covered pixels match
+  exactly, both checker tones appear, and `tests/test_textured_cube.py`
+  re-parses the PNG to check dimensions, coverage, opacity, both tones and the
+  presence of bilinear-filtered pixels.
 - `demo_llm` — runs `aurora_vk_llm` through the loader with all eight LLM
   GEMV extensions enabled.  It computes a 1024×128 INT8 GEMV (decode M=1) and an
   FP16 GEMV, verifies both against CPU references, uses `vkQueueSubmit2` with a
@@ -231,6 +259,10 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_cube build/vulkan/cube.png build/vulkan/cube.ppm
+
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_textured_cube build/vulkan/textured_cube.png \
+  build/vulkan/textured_cube.ppm
 ```
 
 or `sw/vulkan/run.sh` (builds if needed, runs both).  Demo output:
@@ -278,6 +310,29 @@ cube: PASS
 ```
 
 ![Vulkan depth-tested cube](../../docs/images/cube.png)
+
+The textured cube demo samples a 64×64 procedurally generated checkerboard
+through a combined image sampler (linear filtering, CLAMP_TO_EDGE) on the same
+depth-tested 512×512 cube:
+
+```
+physical device: Aurora GPU (AISA RefBackend)
+apiVersion: 1.3.0
+textured_cube: 512x512, 36 vertices / 12 triangles, 64x64 RGBA8 checker (linear, CLAMP_TO_EDGE), depth VK_FORMAT_D32_SFLOAT
+textured_cube: coverage gpu=106414 cpu=106414 (40.6% of 262144 pixels)
+textured_cube: reference mismatches 0 / 106414 covered (0.000%)
+textured_cube: checker tones light=53399 dark=46776 pixels
+wrote build/vulkan/textured_cube.png (512x512 PNG)
+wrote build/vulkan/textured_cube.ppm (P6 PPM)
+textured_cube: PASS
+```
+
+![Vulkan textured cube](../../docs/images/textured-cube.png)
+
+The CPU reference rasterizes the same triangles and reproduces the RefBackend
+TEX unit's float bilinear math, so every covered pixel matches exactly (the
+UV is perspective-corrected by the software rasterizer, not by the CPU
+reference's own approximation).
 
 The same cube is also rendered **without the ICD** on the A20 Verilator
 graphics pipeline (VS → hardware rasterizer → FS → ROP) as an optional RTL
@@ -452,11 +507,19 @@ loads against fixed offsets.
 | `0x18` | `u64 args` (unused by Vulkan) |
 | `0x20` | `u32 smem_bytes` |
 | `0x100 + 16*i` | descriptor slot `i`: `{u64 device_address; u64 range}` |
+| `0x700` | graphics staging ABI (vertex/fragment `IN/OUT` base + stride) |
 | `0x800` | push-constant bytes (≤256) |
+| `0x900 + 48*i` | TEX descriptor for descriptor slot `i` (see [textures](#textures-and-samplers-g6-software-increment)) |
 
 Slots are assigned to `(set, binding)` pairs in ascending order by the
 pipeline layout; shaders with bindings the layout does not declare are
 rejected at pipeline creation.
+
+For a `combined image sampler` binding the ICD fills the texture descriptor at
+`0x900 + 48*i`; the shader moves that constant-bank offset into `rb` and emits
+one `TEX`/`TLD` per requested component (the compiler scalarises the `vec4`
+result into four component intrinsics, so a shader-level `texture()` is four
+TEX instructions).
 
 ## Supported SPIR-V subset
 
@@ -467,9 +530,9 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
 | Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `CooperativeMatrixKHR`, `VulkanMemoryModel`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_cooperative_matrix`, `SPV_KHR_vulkan_memory_model` | everything else (named in the diagnostic) |
-| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, cooperative matrix (16×16, Subgroup, INT8/FP16 A/B and INT32/FP32 accumulator) | images, samplers, matrices, 64-bit int/float, opaque types; cooperative matrix shapes other than 16×16×16, non-Subgroup scope, 32-bit A/B components |
-| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins | Output, UniformConstant, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
-| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpCooperativeMatrixLoadKHR`/`StoreKHR` (RowMajor/ColumnMajor, constant stride) | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`; Volatile/MakePointerAvailable memory operands, vector-typed cooperative matrix pointers |
+| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, cooperative matrix (16×16, Subgroup, INT8/FP16 A/B and INT32/FP32 accumulator), `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1, RGBA8) | matrices, 64-bit int/float, storage images, cube/3D/array/MS images; cooperative matrix shapes other than 16×16×16, non-Subgroup scope, 32-bit A/B components |
+| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers | Output, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
+| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpCooperativeMatrixLoadKHR`/`StoreKHR` (RowMajor/ColumnMajor, constant stride); `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`; Volatile/MakePointerAvailable memory operands, vector-typed cooperative matrix pointers; explicit LOD ≠ 0, bias/gradients/offsets |
 | Integer | 8/16/32-bit add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, `OpSConvert`/`OpUConvert`; `OpSDot`/`OpUDot`/`OpSUDot` and `Op*AccSat` for packed 4×8-bit and i8 vectors | div/mod/rem, 64-bit ops, `OpSUDotAccSat` beyond 32-bit accumulation, bitfield ops |
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Fsqrt`, `FMax`, `FMin`, `Fma`, `FClamp` | floor/ceil/round/trunc/fract/pow/exp/log/trig |
@@ -581,7 +644,8 @@ fragment output record vec4 colour at 0
 | Vertex outputs | `gl_Position` (vec4), `Location`-decorated float vectors 1–4, locations 0–15 | clip/cull distance, point size, multiple position outputs |
 | Fragment inputs | `Location`-decorated float vectors 1–4 (perspective-correct interpolation), locations 0–15 | integer/flat varyings, other builtins |
 | Fragment outputs | one `vec4` at location 0 | multiple outputs, non-vec4 outputs |
-| Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function` | descriptor sets, shared memory, images/samplers |
+| Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function`, `UniformConstant` combined image samplers | storage buffers, shared memory, storage images, separate samplers |
+| Images | `sampler2D` (combined image sampler) with `texture()`/`texelFetch()`, linear/nearest, clamp/repeat, LOD 0 | mipmaps/explicit LOD, bias/gradients/offsets, cube/array/MS images, depth compare, swizzle |
 
 The ICD launches each stage as a 1-D block of 64 invocations.  The software
 rasterizer performs near-plane clipping (other clip planes are handled by the
@@ -592,6 +656,77 @@ top-left rule: triangles use replace semantics, so shared edges may be
 generated twice; with a depth attachment the strict compare rejects the
 duplicate write, and without one the duplicate write is identical for the
 single supported colour attachment.
+
+### Textures and samplers (G6 software increment)
+
+One sampled RGBA8 2D image can be bound through a combined image sampler and
+sampled from a fragment or compute shader on the host `RefBackend`.  This is
+the "texture unit": the fragment stage supplies a perspective-correct UV from
+the rasterizer's varying interpolation, and the class-5 `TEX`/`TLD`
+instructions perform nearest/linear lookup in device memory.  It is
+independent of the RTL blocks; the A20 has no TMU, so a graphics pipeline that
+binds a sampled image is rejected on `AURORA_VK_BACKEND=sim`.
+
+| Piece | Implemented subset |
+|---|---|
+| Image | 2D, linear, mip 0, array layer 0, `VK_FORMAT_R8G8B8A8_UNORM`, `VK_IMAGE_USAGE_SAMPLED_BIT`; `vkCmdCopyBufferToImage` upload; barriers track the layout |
+| View | `VK_IMAGE_VIEW_TYPE_2D`, full colour subresource, no swizzle |
+| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT` on U/V/W, no anisotropy, no compare, no unnormalized coordinates, one mip level |
+| Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (GLSL `sampler2D`), `SAMPLED_IMAGE`; `SAMPLER` alone is accepted but separate `texture2D`+`sampler` lowering is rejected |
+| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar` |
+| AISA | `TEX` (filtered 2D sample) and `TLD` (unfiltered texel fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 |
+
+The TEX descriptor (48 bytes) is filled by the ICD for every
+`combined image sampler` binding at
+`0x900 + 48*slot`, where `slot = (const_bank_offset - 0x100)/16`:
+
+| Offset | Field |
+|---|---|
+| `0x00` | `u64` device address of texel (0,0) |
+| `0x08` | `u32` width (1..4096) |
+| `0x0c` | `u32` height (1..4096) |
+| `0x10` | `u32` row pitch in bytes |
+| `0x14` | `u32` filter (0 nearest, 1 linear) |
+| `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat) |
+| `0x1c` | `u32` address mode V |
+| `0x20` | `u32` format (0 = `R8G8B8A8_UNORM`) |
+
+The `samplerAnisotropy` feature stays false, `vkGetPhysicalDeviceFormatProperties`
+advertises `SAMPLED_IMAGE_BIT | SAMPLED_IMAGE_FILTER_LINEAR_BIT` for
+`R8G8B8A8_UNORM`, and format properties still report only what executes.
+
+**Layout validation.** Sampling requires the image to be in
+`VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`); the ICD validates
+the tracked layout at draw/dispatch time and returns
+`VK_ERROR_INITIALIZATION_FAILED` rather than reading stale memory.
+`vkCmdCopyBufferToImage` requires a `TRANSFER_DST_OPTIMAL`/`GENERAL`
+destination and `VK_IMAGE_USAGE_TRANSFER_DST_BIT`;
+`vkCmdCopyImageToBuffer` requires a `TRANSFER_SRC_OPTIMAL`/`GENERAL` source and
+`VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
+
+**Limits.** No mipmaps or LOD selection, no cube/3D/array/multisample images,
+no integer/sRGB formats, no separate samplers, no depth compare, no
+anisotropy.  The fragment shader receives the rasterizer's perspective-correct
+UV; TEX only does the lookup.  A `vec4` `texture()` becomes four TEX
+instructions (the compiler scalarises components), so the interpreter cost is
+one lookup per component.
+
+**MSAA is not implemented** (G6.5).  `samples != 1` and multisample pipeline
+state are rejected with `VK_ERROR_FEATURE_NOT_PRESENT`; a correct 4× path
+needs per-sample image storage, per-sample coverage/depth, a resolve
+attachment and ROP resolve, which is separate G6 work.  See
+[`docs/13-real-gpu-roadmap.md`](../../docs/13-real-gpu-roadmap.md#g6--graphics-v2-on-the-rtl-path).
+
+Verified by the `texture_sampling` CTest (nearest/linear, clamp/repeat,
+texel fetch, descriptor and layout validation, all 4096 pixels exact) and
+`demo_textured_cube` (512×512, 106414/106414 covered pixels exact against the
+CPU reference).  Exact commands:
+
+```sh
+ctest --test-dir build/vulkan -R 'texture_sampling|demo_textured_cube' -V
+VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
+  build/vulkan/aurora_vk_textured_cube build/vulkan/textured_cube.png
+```
 
 ### Depth attachment (`VK_FORMAT_D32_SFLOAT`)
 
@@ -683,6 +818,9 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
   mask, static viewport/scissor, cull, 1..128 × 1..128 framebuffers.  Anything
   outside that fails loudly — there is no host-rasterizer fallback.  See
   [`docs/vulkan-rtl-backend.md §5`](../../docs/vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
+- Sampled images (`TEX`/`TLD`) are **host-RefBackend only**: the A20 has no
+  TMU, so `vkCreateGraphicsPipelines` rejects a graphics pipeline whose shader
+  binds a sampled image when `AURORA_VK_BACKEND=sim` is selected.
 - 1-D dispatch only (`grid = gx × 1 × 1`, `block = n × 1 × 1`), n ≤ 128
   threads, ≤65535 workgroups, ≤32 KiB shared memory, no 64/128-bit memory
   accesses and no per-access bounds checking.
@@ -709,16 +847,18 @@ pipelines, pipeline cache (empty), command pools/buffers and the compute
 command path, fences, semaphores, events, `vkDeviceWaitIdle`, plus the graphics
 subset: 2D linear RGBA8 images/image views, single-attachment render passes and
 framebuffers, graphics pipelines (vertex + fragment SPIR-V, static
-viewport/scissor, triangle list), `vkCmdClearColorImage`,
+viewport/scissor, triangle list), combined image samplers and a sampled RGBA8
+texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdBindVertexBuffers`, `vkCmdDraw`, `vkCmdCopyImageToBuffer`,
 `vkCmdCopyBufferToImage` and validated no-op image layout transitions.
 
-Deliberately unsupported (returns an error + log): samplers, buffer views,
-optimal/mutable/cube/multisample images, image formats other than
+Deliberately unsupported (returns an error + log): mipmaps/explicit LOD,
+cube/array/3D/multisample images, separate image+sampler objects, multiple
+samplers per shader, buffer views, optimal/mutable images, image formats other than
 R8G8B8A8_UNORM and D32_SFLOAT, more than one colour attachment or more than
 one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
-geometry/tessellation stages, image sampling, storage images,
+geometry/tessellation stages, storage images,
 `vkCmdDispatchIndirect`, sparse binding, specialization constants, descriptor
 arrays, dynamic descriptor offsets, uniform/storage texel buffers, query
 pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`,
@@ -742,10 +882,11 @@ Other gaps:
   it) with a 10 s safety cap.
 - No performance work: every dispatch is interpreted workgroup by workgroup.
   The API/GPU trace measures this honestly; nothing is cached or reordered.
-- Graphics has one depth attachment (`D32_SFLOAT`) but no blending,
-  multisampling, top-left fill rule, instancing or indexed draws; every draw
-  synchronously runs vertex fetch, a RefBackend vertex stage, the host
-  rasterizer, a RefBackend fragment stage and a host depth+colour ROP.
+- Graphics has one depth attachment (`D32_SFLOAT`) and one sampled texture but
+  no blending, multisampling (4×/8× MSAA is documented as remaining G6 work),
+  top-left fill rule, instancing or indexed draws; every draw synchronously
+  runs vertex fetch, a RefBackend vertex stage, the host rasterizer, a
+  RefBackend fragment stage (with `TEX` lookups) and a host depth+colour ROP.
 - Image layout transitions are validated and tracked but are no-ops: all
   supported layouts address the same linear host-visible memory.
 - The ICD links with `-Wl,-Bsymbolic` so its internal `vk*` table references
@@ -768,8 +909,9 @@ Other gaps:
 | `demos/*.comp`, `demos/host.c` | GLSL compute kernels and C host demo |
 | `demos/triangle/` | triangle vertex/fragment GLSL and C host demo + PNG writer |
 | `demos/cube/` | depth-tested 3D cube GLSL + C host demo, CPU reference rasterizer, PNG/PPM writer |
+| `demos/textured_cube/` | textured 3D cube GLSL + C host demo: procedural checker upload, sampler/descriptor setup, CPU reference TEX math, PNG/PPM writer |
 | `demos/llm/` | INT8 and FP16 GEMV shaders + demo, and the cooperative-matrix INT8/FP16 64×64×64 GEMM shaders + demo (`gemm_demo.cpp`) with CPU reference, latency and Gop/s report |
 | `demos/aurora_icd.x86_64.json.in` | ICD manifest template (paths substituted by CMake) |
-| `tests/` | C++ tests (including `test_graphics.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory and LLM-feature kernels, `test_api_trace.py`, `run_graphics_rtl.py`, negative-case script, `run_sim.sh` RTL driver |
+| `tests/` | C++ tests (including `test_graphics.cpp`, `test_textures.cpp`, `test_extensions.cpp`, `test_sim_backend.cpp`), shared-memory/LLM/texture shaders, `test_api_trace.py`, `test_textured_cube.py`, `run_graphics_rtl.py`, negative-case script, `run_sim.sh` RTL driver |
 | `scripts/fetch-vulkan.sh` | pinned toolchain acquisition |
 | `../../docs/vulkan-rtl-backend.md` | RTL backend mapping, limits, performance and tests |
