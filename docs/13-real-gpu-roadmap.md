@@ -1004,7 +1004,7 @@ extensions, multi-GPU.
 ### G6 — Graphics v2 on the RTL path
 
 **Status:** partial (RTL triangle/cube slice landed; host texture increment
-landed). The bring-up RTL runs
+landed; host 4× MSAA landed). The bring-up RTL runs
 VS→rasterizer→FS→ROP for a single triangle (101,374 total cycles at 128×128),
 a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle.  **G6 increment:** the ICD now
@@ -1023,7 +1023,10 @@ the **host RefBackend/ICD** only: one sampled RGBA8 2D image, a combined image
 sampler (nearest/linear, clamp/repeat, LOD 0), `OpImageSampleImplicitLod`/
 `OpImageFetch` lowering to class-5 `TEX`/`TLD`, and a textured-cube demo with
 zero CPU-reference mismatches.  It exercises the same Vulkan/compiler surface
-the RTL TMU will need, but it is **not** an RTL texture claim.
+the RTL TMU will need, but it is **not** an RTL texture claim.  The G6.5 MSAA
+increment is likewise host-RefBackend/ICD only: fixed-pattern 4× colour/depth,
+per-sample coverage and depth test, and resolve to 1× via a resolve attachment
+or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 **Verification:** V1/V2 + V5. **Depends on:** G2, G3, G4.
 
 | # | Work package (ordered) | Deliverable | Done when |
@@ -1032,7 +1035,7 @@ the RTL TMU will need, but it is **not** an RTL texture claim.
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | Shared edges are owned once; quads and derivatives are correct; random corpus matches the reference. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | Every advertised format/blend mode matches the reference; fast clear is correct. |
-| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Skipped in the host texture increment** (see note below); MSAA output matches the reference; resolve has no bleeding. |
+| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage and depth test, colour resolve via a resolve attachment and `vkCmdResolveImage` with exact average; `msaa_pipeline` + `demo_msaa` pass. RTL MSAA/8×/per-sample shading and a depth resolve path remain; resolve has no bleeding. |
 | G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (host RefBackend):** sampled RGBA8, nearest/linear, clamp/repeat, LOD 0, `TEX`/`TLD`, textured cube + CPU-reference test. RTL TMU/cache, mipmaps/LOD, sRGB, integer formats, compare, anisotropy and BC/ASTC remain; format/filter/derivative tests and counted cache remain. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
 | G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`); the textured cube runs on the host RefBackend (`demo_textured_cube`), and RTL texture/MSAA demos plus removing the host-reference claim remain. |
@@ -1050,15 +1053,25 @@ Evidence: `texture_sampling` (nearest/linear, clamp/repeat, texel fetch,
 descriptor validation) and `demo_textured_cube` (512×512, 106414/106414
 covered pixels matching the CPU reference), both in the CTest suite.
 
-**MSAA (G6.5) is explicitly not implemented in this increment.** A correct
-4× path needs per-sample colour/depth storage (the linear image layout becomes
-4×), per-sample coverage and depth tests, a resolve attachment in the render
-pass and a 4× resolve in the ROP; that is a separate change touching the image
-memory model, render-pass model, rasterizer and ROP. Rather than ship a
-half-correct "sample-everything-at-the-centre" path, `samples != 1` and
-multisample pipeline state stay rejected with `VK_ERROR_FEATURE_NOT_PRESENT`,
-and the existing tests keep asserting that rejection. This is documented as
-remaining G6 work, not silently ignored.
+**MSAA (G6.5 partial, host RefBackend/ICD).** `samples = 4` is accepted for
+linear RGBA8 colour and D32 depth render-pass attachments; the linear image
+layout stores four samples per pixel (`rowPitch = width*4*4`). The rasterizer
+uses four fixed sample positions `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`,
+`(5/8,7/8)`, emits one fragment per covered pixel, shades it once at the pixel
+centre (no sample shading), and the ROP performs per-sample depth test/write
+and colour writes. A render-pass `pResolveAttachments` target or
+`vkCmdResolveImage` resolves 4×→1× with
+`round((s0+s1+s2+s3)/4)` per channel; uncovered samples keep the clear value,
+so edges blend with the background without bleeding. `sampleRateShading`,
+alpha-to-coverage/alpha-to-one, 2×/8×, multisampled sampling/copy and 4×
+transfer usage are rejected loudly; depth resolve is not part of core Vulkan,
+so `test_msaa` inspects the per-sample 4× depth attachment directly. Evidence:
+`msaa_pipeline` (fixed sample pattern, edge/interior coverage, per-sample
+depth, exact average, explicit resolve, 1× regression, validation) and
+`demo_msaa` (256×256 1×/4× PNG comparison, 409 intermediate edge pixels, 0
+intermediate pixels at 1×, 0 resolve-average mismatches). Remaining G6 MSAA
+work: 8×, per-sample shading, RTL rasterizer/ROP MSAA and a depth-resolve
+extension path.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
 RTL graphics through the ICD. **Exit criteria:** (a) triangle/cube/textured/
