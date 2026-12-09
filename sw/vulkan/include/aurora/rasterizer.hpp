@@ -11,9 +11,18 @@
 // shader kernel executed on RefBackend.  The rasterizer itself has no depth
 // buffer: it computes the per-fragment depth (NDC z after the viewport depth
 // transform) and the ICD's ROP performs the depth test/write against the
-// depth attachment.  No blending, multisample or top-left rule: triangles are
-// filled with replace semantics and shared edges may be covered twice (the
-// depth test resolves the duplicate write deterministically).
+// depth attachment.  No blending or top-left rule: triangles are filled with
+// replace semantics and shared edges may be covered twice (the depth test
+// resolves the duplicate write deterministically).
+//
+// MSAA (G6.5): `RasterConfig::samples` selects 1x or 4x.  At 4x the
+// rasterizer uses four fixed sub-pixel sample positions (the standard Vulkan
+// 4x pattern, `kRasterSamplePositions4`), emits one fragment per *pixel* that
+// has at least one covered sample, and reports the covered-sample mask plus
+// the per-sample depth through `RasterSampleInfo`.  Shading stays at one
+// invocation per pixel (no sample shading): the fragment record's varyings
+// and its center depth are evaluated at the pixel centre, while the ROP
+// performs the depth test and colour write for every covered sample.
 #pragma once
 
 #include <cstdint>
@@ -48,6 +57,8 @@ struct RasterConfig {
     bool cull_back = false;
     float w_epsilon = 1e-6f;
     uint32_t max_fragments = 1u << 22;
+    // Supported sample counts: 1 (pixel centre) and 4 (fixed sample pattern).
+    uint32_t samples = 1;
 };
 
 struct RasterVertex {
@@ -65,6 +76,21 @@ struct RasterStats {
     uint32_t fragments = 0;
 };
 
+// Per-fragment MSAA coverage.  `sample_info[i]` describes the fragment record
+// `i` written to the fragments vector (one entry per shaded pixel).
+struct RasterSampleInfo {
+    // Bit s is set when fixed sample position s is inside the triangle.
+    uint32_t coverage_mask = 0;
+    // Viewport-transformed depth (Vulkan [0,1]) at each fixed sample.  Only
+    // entries whose bit is set in `coverage_mask` are meaningful.
+    float depth[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+};
+
+// The fixed 4x sample positions in pixel space (x, y), with (0,0) at the
+// top-left corner of the pixel.  This is the standard 4x pattern used by the
+// Vulkan reference render passes: (3/8,1/8), (7/8,3/8), (1/8,5/8), (5/8,7/8).
+extern const float kRasterSamplePositions4[4][2];
+
 // Rasterizes `vertex_count` vertices as a triangle list.  `vertex_count` need
 // not be a multiple of 3; incomplete trailing vertices are ignored (matching
 // Vulkan primitive assembly).
@@ -79,6 +105,11 @@ struct RasterStats {
 //                `varying_offsets[i]`, which must be >= 16 and 16-aligned,
 //                with varying_offsets[i] + 16 <= fragment_stride.
 //
+// When `sample_info` is non-null it receives one entry per emitted fragment
+// (same order as the fragment records).  With `samples == 1` the coverage
+// mask is 1 and depth[0] is the centre depth; with `samples == 4` it carries
+// the fixed-pattern coverage and per-sample depths.
+//
 // Returns false and sets *error on misconfiguration or fragment-budget
 // overflow.
 bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
@@ -87,6 +118,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                              const RasterConfig& config,
                              uint32_t fragment_stride,
                              std::vector<uint8_t>* fragments,
+                             std::vector<RasterSampleInfo>* sample_info,
                              RasterStats* stats, std::string* error);
 
 }  // namespace aurora

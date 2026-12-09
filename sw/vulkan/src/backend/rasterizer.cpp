@@ -11,6 +11,14 @@
 namespace aurora {
 namespace {
 
+// Standard 4x sample positions (D3D/Vulkan reference pattern).
+constexpr float kSamplePositions4[4][2] = {
+    {0.375f, 0.125f},
+    {0.875f, 0.375f},
+    {0.125f, 0.625f},
+    {0.625f, 0.875f},
+};
+
 struct ClipVertex {
     double clip[4] = {0.0, 0.0, 0.0, 1.0};
     std::vector<double> vary;
@@ -54,12 +62,20 @@ bool clip_near(const ClipVertex* in, uint32_t n, double eps,
 
 }  // namespace
 
+const float kRasterSamplePositions4[4][2] = {
+    {kSamplePositions4[0][0], kSamplePositions4[0][1]},
+    {kSamplePositions4[1][0], kSamplePositions4[1][1]},
+    {kSamplePositions4[2][0], kSamplePositions4[2][1]},
+    {kSamplePositions4[3][0], kSamplePositions4[3][1]},
+};
+
 bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                              uint32_t vertex_count,
                              const std::vector<uint32_t>& varying_offsets,
                              const RasterConfig& config,
                              uint32_t fragment_stride,
                              std::vector<uint8_t>* fragments,
+                             std::vector<RasterSampleInfo>* sample_info,
                              RasterStats* stats, std::string* error) {
     if (!fragments || !error) return false;
     error->clear();
@@ -75,6 +91,11 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
     }
     if (config.scissor_width == 0 || config.scissor_height == 0) {
         return true;  // empty scissor: nothing to draw
+    }
+    if (config.samples != 1 && config.samples != 4) {
+        *error = "rasterizer supports sample counts 1 and 4 only (got " +
+                 std::to_string(config.samples) + ")";
+        return false;
     }
     if (fragment_stride < 16 || (fragment_stride % 16) != 0) {
         *error = "fragment record stride must be a multiple of 16 (>= 16)";
@@ -185,6 +206,23 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             const double invw1 = 1.0 / sv[1].w;
             const double invw2 = 1.0 / sv[2].w;
             const bool positive = area2 > 0.0;
+            auto inside_test = [positive](double e0, double e1, double e2) {
+                return positive
+                           ? (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
+                           : (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+            };
+            auto viewport_depth = [&config](double ndc_z) {
+                // NDC z is affine in screen space for a perspective
+                // projection, so it is interpolated with the same
+                // screen-space barycentrics and then mapped through the
+                // viewport depth range:
+                //   z_f = minDepth + (maxDepth - minDepth) * z_ndc
+                // This is the documented Vulkan [0, 1] depth convention.
+                return static_cast<double>(config.viewport.min_depth) +
+                       (static_cast<double>(config.viewport.max_depth) -
+                        static_cast<double>(config.viewport.min_depth)) *
+                           ndc_z;
+            };
             for (int64_t py = by0; py <= by1; ++py) {
                 const double dy = static_cast<double>(py) + 0.5;
                 for (int64_t px = bx0; px <= bx1; ++px) {
@@ -195,10 +233,37 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                            dx, dy);
                     const double e2 = edge(sv[0].x, sv[0].y, sv[1].x, sv[1].y,
                                            dx, dy);
-                    const bool inside =
-                        positive ? (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
-                                 : (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
-                    if (!inside) continue;
+                    const bool center_inside = inside_test(e0, e1, e2);
+
+                    uint32_t coverage = 0;
+                    double sample_depth[4] = {0.0, 0.0, 0.0, 0.0};
+                    if (config.samples == 1) {
+                        if (!center_inside) continue;
+                        coverage = 1;
+                    } else {
+                        for (uint32_t s = 0; s < 4; ++s) {
+                            const double sx = static_cast<double>(px) +
+                                              kSamplePositions4[s][0];
+                            const double sy = static_cast<double>(py) +
+                                              kSamplePositions4[s][1];
+                            const double se0 = edge(sv[1].x, sv[1].y, sv[2].x,
+                                                    sv[2].y, sx, sy);
+                            const double se1 = edge(sv[2].x, sv[2].y, sv[0].x,
+                                                    sv[0].y, sx, sy);
+                            const double se2 = edge(sv[0].x, sv[0].y, sv[1].x,
+                                                    sv[1].y, sx, sy);
+                            if (!inside_test(se0, se1, se2)) continue;
+                            coverage |= 1u << s;
+                            sample_depth[s] = viewport_depth(
+                                (se0 / area2) * sv[0].z +
+                                (se1 / area2) * sv[1].z +
+                                (se2 / area2) * sv[2].z);
+                        }
+                        if (coverage == 0) continue;
+                    }
+
+                    // One shading invocation per pixel: centre barycentrics
+                    // for the varyings (sample shading is not supported).
                     const double l0 = e0 / area2;
                     const double l1 = e1 / area2;
                     const double l2 = e2 / area2;
@@ -211,6 +276,10 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                                  " exceeded; reduce the draw size";
                         return false;
                     }
+                    const float depth = static_cast<float>(
+                        viewport_depth(l0 * sv[0].z + l1 * sv[1].z +
+                                       l2 * sv[2].z));
+                    if (config.samples == 1) sample_depth[0] = depth;
                     const size_t base = fragments->size();
                     fragments->resize(base + fragment_stride, 0);
                     uint8_t* rec = fragments->data() + base;
@@ -218,19 +287,6 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     const uint32_t uy = static_cast<uint32_t>(py);
                     std::memcpy(rec + 0, &ux, 4);
                     std::memcpy(rec + 4, &uy, 4);
-                    // NDC z is affine in screen space for a perspective
-                    // projection, so it is interpolated with the same
-                    // screen-space barycentrics (l0 + l1 + l2 == 1) and then
-                    // mapped through the viewport depth range:
-                    //   z_f = minDepth + (maxDepth - minDepth) * z_ndc
-                    // This is the documented Vulkan [0, 1] depth convention.
-                    const double ndc_z = l0 * sv[0].z + l1 * sv[1].z +
-                                         l2 * sv[2].z;
-                    const float depth = static_cast<float>(
-                        static_cast<double>(config.viewport.min_depth) +
-                        (static_cast<double>(config.viewport.max_depth) -
-                         static_cast<double>(config.viewport.min_depth)) *
-                            ndc_z);
                     std::memcpy(rec + 8, &depth, 4);
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         for (uint32_t c = 0; c < 4; ++c) {
@@ -242,6 +298,14 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                             std::memcpy(rec + varying_offsets[v] + 4 * c,
                                         &value, 4);
                         }
+                    }
+                    if (sample_info) {
+                        RasterSampleInfo info;
+                        info.coverage_mask = coverage;
+                        for (int s = 0; s < 4; ++s)
+                            info.depth[s] =
+                                static_cast<float>(sample_depth[s]);
+                        sample_info->push_back(info);
                     }
                     local.fragments++;
                 }
