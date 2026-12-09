@@ -416,6 +416,7 @@ Fault codes:
 | `0x45` | rasterizer reported a fault |
 | `0x46` | launch fault with no CU fault code |
 | `0x47` | ROP reported a fault (bad config or out-of-range fragment) |
+| `0x48` | per-context hang watchdog expired (§9.4) |
 
 On a fault:
 
@@ -434,6 +435,21 @@ On a fault:
 Every wait — memory response, launch acceptance, `WgDone`, raster completion
 and `WAIT` — is bounded by the `timeoutCycles` constructor parameter
 (default `1 << 24` cycles). A timeout raises `0x43`/`0x44` instead of hanging.
+
+**Per-context hang watchdog (G7.6).** Independently of the per-state
+`timeoutCycles`, each context has an optional cycle threshold
+`CP_CTX_WATCHDOG` (§9.4). Its cycle counter is armed only while that context
+owns an in-flight command (fetch through retirement) and is zeroed whenever
+the CP is idle, so an enabled-but-empty ring never trips it. When the counter
+reaches the threshold the CP latches fault `0x48` **for that context only**,
+records the command head and opcode (`CP_CTX_HANG_HEAD` /
+`CP_CTX_HANG_OPCODE`; opcode 0 means the command header never arrived), sets
+`CP_CTX_STATUS` bit 4 and that context's fault IRQ. The head is not advanced,
+the wedged context leaves the runnable set, and the other contexts keep
+draining. `CP_CTX_CLEAR_FAULT` clears the fault, hang status and evidence and
+resumes at the saved head; `CP_CTX_RESET` additionally clears
+head/fence/IRQ/scratch. A threshold of 0 disables the watchdog (the default),
+so the legacy per-state timeout above remains the only bound.
 
 ## 8. Reset and ordering
 
@@ -565,7 +581,7 @@ SoC reaches them through AXI4-Lite (`0x8000_0180` etc.).
 | `0x01a4` | `CP_IRQ_STATUS` | RO | bit0 done, bit1 fault, bit2 fence |
 | `0x01a8` | `CP_IRQ_MASK` | R/W | per-bit interrupt mask |
 | `0x01ac` | `CP_IRQ_CLEAR` | W1P | write bit0=1 to clear the sticky status |
-| `0x01b0` | `CP_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable |
+| `0x01b0` | `CP_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable, bit3 hang (context 0) |
 | `0x01b4` | `CP_FAULT` | RO | 8-bit fault code (§7) |
 | `0x01b8` | `CP_CLEAR_FAULT` | W1P | write bit0=1 to clear the fault and resume |
 | `0x01bc` | `CP_ROP_PASSED` | RO | fragments passed by the last CP-driven ROP job |
@@ -600,8 +616,8 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x137c` | `CP_CTX_IRQ_STATUS` | RO | bit0 done, bit1 fault, bit2 fence |
 | `0x1380` | `CP_CTX_IRQ_MASK` | R/W | per-bit interrupt mask |
 | `0x1384` | `CP_CTX_FAULT` | RO | 8-bit fault code (§7) |
-| `0x1388` | `CP_CTX_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable, bit3 pending |
-| `0x138c` | `CP_CTX_CLEAR_FAULT` | W1P | clear the selected context's fault and resume at its head |
+| `0x1388` | `CP_CTX_STATUS` | RO | bit0 busy, bit1 fault, bit2 enable, bit3 pending, bit4 hang |
+| `0x138c` | `CP_CTX_CLEAR_FAULT` | W1P | clear the selected context's fault/hang (and hang evidence) and resume at its head |
 | `0x1390` | `CP_CTX_IRQ_CLEAR` | W1P | clear the selected context's sticky IRQ status |
 | `0x1394` | `CP_CTX_RESET` | W1P | reset the selected context's head/fence/IRQ/fault/scratch |
 | `0x1398` | `CP_CTX_PRIORITY` | R/W | 2-bit scheduler priority, 3 highest |
@@ -610,6 +626,9 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13a4` | `CP_CTX_ACTIVE` | RO | context executing a command (stale when idle) |
 | `0x13a8` | `CP_CTX_COUNT` | RO | number of hardware contexts (4) |
 | `0x13ac` | `CP_CTX_PUBLISHED` | RO | doorbells rung for the selected context (G4.3 publication evidence) |
+| `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
+| `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
+| `0x13f4` | `CP_CTX_HANG_OPCODE` | RO | opcode at that head; 0 = header never arrived |
 
 ### 9.5 Context scheduler, isolation and preemption
 
@@ -635,6 +654,15 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 - `preempt(i)` is boundary-first: the current command finishes, the context is
   skipped while `preempt` is set, and clearing it resumes at the saved head.
   This is a software-scheduling tool; it cannot abort a long DISPATCH/DRAW.
+- Hang detection is per context: `CP_CTX_WATCHDOG` is a cycle threshold that
+  arms only while that context owns an in-flight command and clears at
+  completion. On expiry it latches `0x48` for that context, records
+  `CP_CTX_HANG_HEAD`/`_OPCODE` for diagnostics, sets the hang status and fault
+  IRQ, and removes only that context from the runnable set. `clearFault(i)`
+  clears the hang and resumes at the saved head; the host must repair or
+  disable the offending command first or it will trip again. `reset(i)` is the
+  full recovery path. The counter is not armed for an idle/enabled ring, and
+  a non-zero threshold is ignored while the command is not in flight.
 
 ## 10. Build and verification
 
@@ -681,6 +709,11 @@ it, then pulses that context's reset: the hung command is aborted without a
 fault, the aborted context's head/fence/IRQ/scratch are cleared, and the
 other context resumes and drains (the context-switch/no-loss coverage is the
 preempt phase that preserves head/fence/scratch across the switch).
+It then arms context 1's hang watchdog on a DISPATCH that never completes:
+the watchdog must latch `0x48` at the configured threshold with
+`_HANG_HEAD`/`_HANG_OPCODE` evidence, leave context 0 running, resume
+context 1 after `clearFault`, prove an idle armed ring does not fire, and
+finally recover a second hang with `CP_CTX_RESET`.
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with
@@ -710,3 +743,10 @@ restarts from a fresh ring base. Both contexts recover with independent
 heads/fences. The firmware also reads the `L2_COH_*` and `CP_CTX_PUBLISHED`
 counters into its evidence block and exercises the explicit flush+invalidate
 registers once as a diagnostic.
+Finally it arms context 1's `CP_CTX_WATCHDOG` on a `WAIT` for a fence that
+never arrives: the CP must latch `0x48` with head/opcode evidence while
+context 0's queued NOP+FENCE drains, `clearFault` must recover the repaired
+command, an idle armed ring must not re-trip, and `CP_CTX_RESET` must recover
+a second hang on a fresh ring. The evidence block carries the fault, the
+evidence registers and both contexts' recovery heads/fences for the
+testbench.

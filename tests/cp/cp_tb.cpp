@@ -211,6 +211,7 @@ static void driveInputs() {
   dut->io_rings_0_reset = 0;
   dut->io_rings_0_clearFault = 0;
   dut->io_rings_0_irqClear = 0;
+  dut->io_rings_0_watchdog = 0; // G7.6 hang watchdog disabled
   dut->io_rings_1_enable = 0;
   dut->io_rings_1_base = 0;
   dut->io_rings_1_size = 0;
@@ -222,6 +223,7 @@ static void driveInputs() {
   dut->io_rings_1_reset = 0;
   dut->io_rings_1_clearFault = 0;
   dut->io_rings_1_irqClear = 0;
+  dut->io_rings_1_watchdog = 0;
   dut->io_rings_2_enable = 0;
   dut->io_rings_2_base = 0;
   dut->io_rings_2_size = 0;
@@ -233,6 +235,7 @@ static void driveInputs() {
   dut->io_rings_2_reset = 0;
   dut->io_rings_2_clearFault = 0;
   dut->io_rings_2_irqClear = 0;
+  dut->io_rings_2_watchdog = 0;
   dut->io_rings_3_enable = 0;
   dut->io_rings_3_base = 0;
   dut->io_rings_3_size = 0;
@@ -244,6 +247,7 @@ static void driveInputs() {
   dut->io_rings_3_reset = 0;
   dut->io_rings_3_clearFault = 0;
   dut->io_rings_3_irqClear = 0;
+  dut->io_rings_3_watchdog = 0;
 
   dut->io_clockCount = cycles;
 

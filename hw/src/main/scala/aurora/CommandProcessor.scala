@@ -31,6 +31,8 @@ object CpFault {
   val Raster = 0x45
   val Launch = 0x46
   val Rop = 0x47
+  /** Per-context hang watchdog fired for an in-flight command (G7.6). */
+  val Hang = 0x48
 }
 
 /** IRQ_STATUS bits. */
@@ -61,6 +63,10 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
   val reset = Bool()
   val clearFault = Bool()
   val irqClear = Bool()
+  /** Per-context hang threshold in CP clock cycles; 0 disables the watchdog.
+    * The counter is armed only while this context owns an in-flight command.
+    */
+  val watchdog = UInt(32.W)
 }
 
 /** Per-context status observed by the host, MCU and the scheduler. */
@@ -79,6 +85,12 @@ class CpRingStatus extends Bundle {
   val pending = Bool()
   /** Scheduler owns this context in the current command. */
   val active = Bool()
+  /** Sticky per-context hang watchdog fired; cleared by `clearFault`/`reset`. */
+  val hang = Bool()
+  /** Head of the command that hung (evidence; valid while `hang`). */
+  val hangHead = UInt(32.W)
+  /** Opcode at the hung head; 0 if the command header never arrived. */
+  val hangOpcode = UInt(32.W)
 }
 
 /** Host-visible configuration and data ports of the command processor.
@@ -146,15 +158,22 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   *  - `preempt(ctx)` is boundary-first: the current command finishes, then the
   *    context is skipped until the request is released.
   *
-  * The CP owns a ring pointer, fetches 16-byte command headers through a
-  * single-outstanding 64-byte-line memory port, validates and loads the
-  * descriptors, and drives a [[DrawEngine]] for DISPATCH and DRAW work. FENCE,
-  * WAIT, TIMESTAMP, WRITE_REG and NOP are handled locally.
+ * The CP owns a ring pointer, fetches 16-byte command headers through a
+ * single-outstanding 64-byte-line memory port, validates and loads the
+ * descriptors, and drives a [[DrawEngine]] for DISPATCH and DRAW work. FENCE,
+ * WAIT, TIMESTAMP, WRITE_REG and NOP are handled locally.
+ *
+ * All waits are bounded by `timeoutCycles`; a stalled descriptor fetch, launch
+ * or rasterizer raises a fault instead of hanging the command stream. On a
+ * fault the head pointer is not advanced, the fault is latched for that
+ * context, and only that context stops until `clearFault`.
   *
-  * All waits are bounded by `timeoutCycles`; a stalled descriptor fetch, launch
-  * or rasterizer raises a fault instead of hanging the command stream. On a
-  * fault the head pointer is not advanced, the fault is latched for that
-  * context, and only that context stops until `clearFault`.
+  * G7.6 first increment: each context also has an optional hang watchdog
+  * (`CpRingConfig.watchdog`, 0 = disabled). The per-context cycle counter is
+  * armed only while that context owns an in-flight command and is cleared at
+  * completion, so an idle ring never fires. A timeout latches fault `0x48`
+  * for that context only, records the command `head` and `opcode` as
+  * evidence, and raises its fault IRQ; `clearFault`/`reset` clear it.
   */
 class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
                        timeoutCycles: Int = 1 << 24)
@@ -245,6 +264,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val irqStatusReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(4.W))))
   val faultReg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val faultCodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(8.W))))
+  // Per-context hang watchdog state (G7.6). `hangCycleReg` counts cycles the
+  // context owns an in-flight command; the trip evidence latches at timeout.
+  val hangCycleReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val hangReg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val hangHeadReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val hangOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val scratchReg = RegInit(VecInit(Seq.fill(nCtx)(VecInit(Seq.fill(8)(0.U(32.W))))))
 
   val curOpcode = RegInit(0.U(32.W))
@@ -360,6 +385,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           fail(CpFault.BadConfig)
         }.otherwise {
           stateNextRaw := sFetchHdr
+          // Evidence for a hang before the header arrives: opcode unknown.
+          curOpcode := 0.U
         }
         curCtx := schedSel
         lastServed := schedSel
@@ -634,6 +661,22 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
              CpFault.Timeout.U(8.W)))
   }
 
+  // ------------------------------------------- per-context hang watchdog (G7.6)
+  // The counter belongs to the context that owns the in-flight command, so a
+  // ring that is merely enabled/idle never arms it. It is zeroed at command
+  // start and whenever the CP returns to idle, i.e. at completion or abort.
+  val cmdActive = state =/= sIdle
+  val hangNow = WireDefault(false.B)
+  for (i <- 0 until nCtx) {
+    when(cmdActive && curCtx === i.U && io.rings(i).watchdog =/= 0.U &&
+         hangCycleReg(i) >= io.rings(i).watchdog - 1.U) {
+      hangNow := true.B
+    }
+  }
+  // A per-context hang takes priority over the global per-state timeout: the
+  // fault code and evidence are specifically about the wedged command.
+  when(hangNow) { fail(CpFault.Hang.U(8.W)) }
+
   val stateNext = WireDefault(stateNextRaw)
   // A fault is contained to its context: the CP returns to idle so the other
   // rings can run, and the faulted context is excluded by `runnable`.
@@ -662,13 +705,32 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     when(io.rings(i).clearFault) {
       faultReg(i) := false.B
       faultCodeReg(i) := 0.U
+      hangReg(i) := false.B
+      hangHeadReg(i) := 0.U
+      hangOpcodeReg(i) := 0.U
     }
   }
   when(faultNow) {
     faultReg(faultCtx) := true.B
     faultCodeReg(faultCtx) := faultCodeReq
   }
+  // Latch the hang evidence at trip time. `heads` does not advance until
+  // retirement, so it is the head of the hung command; `curOpcode` is the
+  // header decoded for it (0 if the header never arrived).
+  when(hangNow) {
+    hangReg(curCtx) := true.B
+    hangHeadReg(curCtx) := heads(curCtx)
+    hangOpcodeReg(curCtx) := curOpcode
+  }
   fenceAckReg(curCtx) := fenceAckNext
+
+  for (i <- 0 until nCtx) {
+    when(cmdActive && curCtx === i.U && !faultNow && !io.rings(curCtx).reset) {
+      hangCycleReg(i) := hangCycleReg(i) + 1.U
+    }.otherwise {
+      hangCycleReg(i) := 0.U
+    }
+  }
 
   // ------------------------------------------------ per-context reset (last)
   // Reset wins over the normal update above: it is an explicit recovery
@@ -680,6 +742,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       irqStatusReg(i) := 0.U
       faultReg(i) := false.B
       faultCodeReg(i) := 0.U
+      hangReg(i) := false.B
+      hangHeadReg(i) := 0.U
+      hangOpcodeReg(i) := 0.U
+      hangCycleReg(i) := 0.U
       scratchReg(i) := VecInit(Seq.fill(8)(0.U(32.W)))
     }
   }
@@ -694,6 +760,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.ringStatus(i).busy := state =/= sIdle && curCtx === i.U
     io.ringStatus(i).fault := faultReg(i)
     io.ringStatus(i).faultCode := faultCodeReg(i)
+    io.ringStatus(i).hang := hangReg(i)
+    io.ringStatus(i).hangHead := hangHeadReg(i)
+    io.ringStatus(i).hangOpcode := hangOpcodeReg(i)
     io.ringStatus(i).enable := io.rings(i).enable
     io.ringStatus(i).pending := heads(i) =/= io.rings(i).tail
     io.ringStatus(i).active := state =/= sIdle && curCtx === i.U
