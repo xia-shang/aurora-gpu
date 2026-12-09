@@ -3,16 +3,18 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (26 CTest entries with 6 RTL tests skipped when `aurora_sim` is
+Vulkan loader (28 CTest entries with 6 RTL tests skipped when `aurora_sim` is
 absent; vecadd + saxpy + triangle + depth-tested cube + textured cube + LLM
 GEMV + cooperative-matrix GEMM demos, plus compute **and a 64×64 triangle/cube
 graphics slice** on the Verilator RTL model when `aurora_sim` is available).
 The graphics subset is
 one linear RGBA8 colour attachment plus an optional linear D32_SFLOAT depth
-attachment, triangle list, replace blend, depth test/write, and (G6 software
+attachment, triangle list, replace blend, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
-nearest/linear filtering and clamp/repeat addressing. Storage images, blending
-beyond replace, multisampling, mipmaps and conformance remain open.
+nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
+4× MSAA colour/depth attachments with a resolve attachment or
+`vkCmdResolveImage`. Storage images, blending beyond replace, 8× MSAA,
+mipmaps and conformance remain open.
 
 The LLM-oriented subset is implemented and advertised only where it executes:
 FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
@@ -203,11 +205,44 @@ rejected at pipeline creation), no cube/3D/array/multisample images, no
 integer or sRGB formats, no separate samplers, no depth compare and no
 anisotropy. The fragment UV comes from the rasterizer's existing
 perspective-correct varying interpolation; TEX only performs the lookup.
-**MSAA remains unimplemented** (see G6.5 in
-[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)): this increment does not
-claim 4×/8× samples, per-sample shading or resolve. The exact commands,
+MSAA is implemented by the separate G6.5 increment described in §5.2. The
+texture increment itself still samples only 1× images. The exact commands,
 test results and the textured-cube evidence are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#textures-and-samplers).
+
+### 5.2 4× MSAA (G6.5)
+
+The host `RefBackend`/ICD implements **fixed-pattern 4× MSAA** for colour and
+depth render-pass attachments. The `samples` field of `VkImageCreateInfo` and
+`VkAttachmentDescription` accepts `VK_SAMPLE_COUNT_1_BIT` and
+`VK_SAMPLE_COUNT_4_BIT`; every other count is rejected with
+`VK_ERROR_FEATURE_NOT_PRESENT`.
+`VkPipelineMultisampleStateCreateInfo::rasterizationSamples` must equal the
+render pass sample count, and
+`sampleShadingEnable`/`alphaToCoverageEnable`/`alphaToOneEnable` must be
+`VK_FALSE` (the core `sampleRateShading` feature stays false).
+
+| Piece | Implemented subset |
+|---|---|
+| 4× sample positions | Fixed, standard pattern: `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)` in pixel space, top-left origin (`aurora::kRasterSamplePositions4`) |
+| Image layout | Linear, 4 samples per pixel stored contiguously: sample `s` of pixel `(x,y)` at `y*rowPitch + (x*4+s)*4`; `rowPitch = width*4*4`. 4× images are render-pass attachments only (no `SAMPLED`, `TRANSFER_SRC`, `TRANSFER_DST`) |
+| Coverage | One edge-function test per sample; a pixel emits one fragment when ≥1 sample is covered. The fragment shader is invoked once per pixel at the pixel centre (no sample shading) and its colour is written to every covered sample |
+| Depth | Per-sample depth interpolation and per-sample depth test/write into the 4× D32 attachment; the far-plane drop rule is applied per covered sample |
+| Resolve | Render-pass `pResolveAttachments` (1×, same format, attachment index after colour/depth) resolves automatically at `vkCmdEndRenderPass`; `vkCmdResolveImage` is also implemented for a full-image 4×(RGBA8)→1× resolve. Every resolved texel is `round((s0+s1+s2+s3)/4)` per channel; uncovered samples keep the clear/load value, so edge pixels blend with the background |
+| Validation | Colour/depth sample counts must match; a resolve attachment requires a 4× colour attachment; framebuffer views must match the render-pass sample count; `rasterizationSamples` must match the render pass |
+
+The rasterizer still has no top-left rule (a shared edge can cover a sample
+twice; the depth test disambiguates when a depth attachment is present), no
+far-plane clip and no early-Z. Depth is not *resolvable* in core Vulkan
+(`vkCmdResolveImage` rejects depth/stencil and there is no depth resolve
+attachment); `test_msaa` verifies per-sample depth by reading the linear 4×
+depth attachment directly.
+
+Limits: only 4× (no 2×/8×), no coverage masks beyond the pipeline sample mask,
+no alpha-to-coverage, no sample shading/centroid interpolation, no
+multisampled sampling or copy paths, and **no RTL MSAA** (a 4× pipeline is
+rejected on `AURORA_VK_BACKEND=sim`). Exact commands and results are in
+[`../sw/vulkan/README.md`](../sw/vulkan/README.md#multisample-antialiasing-g65).
 
 ## 6. Render-pass mapping
 Implemented by `sw/vulkan` for one colour attachment plus an optional
@@ -232,11 +267,11 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 
 | Area | Supported | Gaps |
 |---|---|---|
-| Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer/sample, device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, MSAA |
-| Render pass | 1 colour attachment + optional D32 depth attachment (index 1), `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, resolve, multiview |
+| Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4× (4× attachment-only), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, 8× MSAA, multisampled sampling/copy |
+| Render pass | 1 colour attachment + optional D32 depth attachment (index 1) + optional 1× colour resolve attachment, `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, depth resolve, multiview |
 | Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
-| Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, mapped image memory | image↔image copies, blits |
+| Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), mapped image memory | image↔image copies, blits, multisampled copies |
 
 The rasterizer does near-plane clipping, perspective divide, viewport transform,
 backface culling, edge-function coverage, perspective-correct varying
@@ -251,7 +286,8 @@ The ROP performs the depth compare/write after fragment shading (no early-Z).
 The stages follow `docs/02-architecture.md §3` (VS, primitive assembly,
 rasterization, FS, ROP), with the deviations stated above: the current ICD
 rasterizer has no top-left rule, no early-Z (the ROP tests after shading) and
-no far-plane clip. MSAA is later; v1 render passes use `sampleCount = 1`.
+no far-plane clip. The render pass supports sample count 1 or fixed-pattern 4
+(§5.2); MSAA does not change the 1× path.
 
 ### RTL graphics path (G6)
 
@@ -329,8 +365,9 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
    **G6:** the same Vulkan triangle and cube render on the RTL pipeline at
    64×64 (`demo_triangle_rtl`, `demo_cube_rtl`) with zero pixel mismatches
    against the reference backend; the non-ICD stage-level scripts remain
-   (`tests/graphics/run_triangle.py`, `run_cube.py`). RTL texturing and MSAA
-   are still open.
+   (`tests/graphics/run_triangle.py`, `run_cube.py`). Host fixed-pattern 4×
+   MSAA with resolve is implemented (`msaa_pipeline`, `demo_msaa`); RTL
+   texturing and RTL MSAA are still open.
 4. Synchronization, timeline semaphores, queries, negative paths.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1

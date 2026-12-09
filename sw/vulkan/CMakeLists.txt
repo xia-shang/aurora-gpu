@@ -381,6 +381,17 @@ target_compile_definitions(aurora_vk_cube PRIVATE
   AURORA_CUBE_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 add_dependencies(aurora_vk_cube shader_cube_vert shader_cube_frag)
 
+add_executable(aurora_vk_msaa_triangle demos/msaa_triangle/msaa_triangle.c)
+target_include_directories(aurora_vk_msaa_triangle PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(aurora_vk_msaa_triangle PRIVATE
+  "${VULKAN_LOADER_LIBRARY}" m)
+target_compile_definitions(aurora_vk_msaa_triangle PRIVATE
+  AURORA_SHADER_DIR="${DEMO_SPV_DIR}"
+  AURORA_MSAA_OUTPUT_DIR="${CMAKE_CURRENT_BINARY_DIR}")
+add_dependencies(aurora_vk_msaa_triangle shader_triangle_vert
+  shader_triangle_frag)
+
 add_executable(aurora_vk_textured_cube demos/textured_cube/textured_cube.c)
 target_include_directories(aurora_vk_textured_cube PRIVATE
   "${VULKAN_INCLUDE_DIR}")
@@ -490,6 +501,15 @@ target_compile_definitions(test_graphics PRIVATE
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
+
+add_executable(test_msaa tests/test_msaa.cpp)
+target_include_directories(test_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_msaa PRIVATE vulkan_aurora)
+target_compile_definitions(test_msaa PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_msaa shader_triangle_vert shader_triangle_frag
+  shader_depth_tri_vert shader_depth_tri_frag)
+add_test(NAME msaa_pipeline COMMAND test_msaa)
 
 add_executable(test_textures tests/test_textures.cpp)
 target_include_directories(test_textures PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -620,6 +640,19 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(demo_textured_cube PROPERTIES
+    ENVIRONMENT "VK_LOADER_DEBUG=error")
+
+  # Runs the 4x MSAA triangle demo through the loader and checks both PNGs:
+  # the 1x image has only background/triangle-colour pixels, while the 4x
+  # resolve has many intermediate edge colours and the demo's own sample
+  # average and interior-match checks must pass.
+  add_test(NAME demo_msaa
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_msaa_demo.py"
+            "$<TARGET_FILE:aurora_vk_msaa_triangle>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(demo_msaa PROPERTIES
     ENVIRONMENT "VK_LOADER_DEBUG=error")
 
   # ----- RTL graphics (G6) ------------------------------------------------
