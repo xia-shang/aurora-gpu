@@ -169,8 +169,11 @@ bool create_image_format(GfxContext& ctx, Image* out, uint32_t w, uint32_t h,
                ctx.phys, format, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_LINEAR,
                usage, 0, &ifp) == VK_SUCCESS,
            "vkGetPhysicalDeviceImageFormatProperties accepts the combination");
-    EXPECT(ifp.sampleCounts == VK_SAMPLE_COUNT_1_BIT,
-           "image format properties report single-sample only");
+    EXPECT((ifp.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0,
+           "image format properties report 1x support");
+    if (usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT)
+        EXPECT((ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0,
+               "depth attachment format properties report 4x support");
 
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(ctx.device, out->image, &req);
@@ -962,7 +965,7 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
                    VK_ERROR_FORMAT_NOT_SUPPORTED,
                "unsupported image format rejected");
     }
-    // Multisampled image.
+    // 2x samples are outside the fixed 1x/4x subset.
     {
         VkImageCreateInfo ii{};
         ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
@@ -971,13 +974,13 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         ii.extent = {8, 8, 1};
         ii.mipLevels = 1;
         ii.arrayLayers = 1;
-        ii.samples = VK_SAMPLE_COUNT_4_BIT;
+        ii.samples = VK_SAMPLE_COUNT_2_BIT;
         ii.tiling = VK_IMAGE_TILING_LINEAR;
         ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         VkImage img = VK_NULL_HANDLE;
         EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
                    VK_ERROR_FEATURE_NOT_PRESENT,
-               "multisampled image rejected");
+               "2x multisampled image rejected (only fixed-pattern 4x)");
     }
     // Two colour attachments (no depth reference) are rejected.
     {
