@@ -1074,7 +1074,7 @@ compression.
 
 ### G7 — Front-end, contexts, preemption and firmware
 
-**Status:** partial (hardware multi-ring slice). The `CommandProcessor` now
+**Status:** partial (multi-ring + per-context hang watchdog slice). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -1089,11 +1089,22 @@ firmware, fresh-line publication, fault isolation, L2-invalidate repair at
 the saved head, and post-reset recovery on a new ring base). The `GpuMcu`
 firmware addresses any hardware context through `CP_CTX_SEL`; `--mcu-test`
 submits to two contexts with independent fences/heads.
+G7.6's first increment (G7.6a) adds a **per-context hang watchdog**:
+`CP_CTX_WATCHDOG` (BAR0 `0x13ec`) is a cycle threshold selected with
+`CP_CTX_SEL`. Its counter is armed only while that context owns an in-flight
+command and is cleared at completion, so an idle ring cannot trip it. Expiry
+latches fault `0x48` for that context only, records the command head and
+opcode in `CP_CTX_HANG_HEAD`/`CP_CTX_HANG_OPCODE`, sets `CP_CTX_STATUS` bit 4
+and the context's fault IRQ, and removes only that context from the runnable
+set; `CP_CTX_CLEAR_FAULT` or `CP_CTX_RESET` recovers it. The RTL is verified
+in `tests/cp/cp_ctx_tb.cpp` (threshold trip, other-context continuation,
+clearFault/reset recovery, no idle false trigger) and by the
+`tests/soc/run_soc.sh --ring-multi` hang phase (a never-satisfied `WAIT`).
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), ASID/VMID,
 mid-command or instruction/warp-level preemption, full CU state save/restore,
-per-context hang detection/watchdog around a wedged command, nested IRQ
-handling, CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC
-and power/clock gating. The RV32I SoC ring publication path is now coherent
+precise per-context fault records (PC/lane/address), nested IRQ handling,
+CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC and
+power/clock gating. The RV32I SoC ring publication path is now coherent
 for host *stores* (the G4.3 host-write aperture): the host can rewrite a
 consumed ring line and ring the doorbell without a manual flush. This is not a
 full CPU/GPU coherent fabric (no CPU cache, no IOMMU, no peer-device
@@ -1116,15 +1127,18 @@ than four queues, per-queue type tags (graphics/compute/copy) and ring-wrap
 stress beyond the directed tests. G7.3 is **partial**: boundary-first
 preemption is implemented and tested in RTL; `reset(i)` also aborts an
 in-flight CP command without disturbing other contexts (cp_ctx_tb phase 7).
-Mid-command preemption, measured preemption latency and hang detection are
-still missing. G7.6 is **partial**: per-context reset and fault containment
-are implemented for CP state; CU/raster/ROP state still needs a device
-drain/reset and exact per-context fault records (PC/lane/address). G7.2/G7.4/
-G7.5 remain at their prior foundation/bring-up levels. The remaining named
-work for this phase is: nested MCU IRQ handling, an IOMMU / per-process
-page-table aperture, per-context reset/drain of in-flight CU/raster/ROP state,
-context save/restore of RF/shared/scoreboards, hang detection/watchdog around
-a wedged command, and host-coherent (or uncached) ring publication.
+Mid-command preemption and measured preemption latency are still missing; a
+hung command can be detected by the per-context watchdog and then aborted by
+`clearFault`/`reset`. G7.6 is **partial**: per-context reset, fault
+containment and per-context hang detection (threshold, head/opcode evidence,
+fault IRQ, no idle false trigger) are implemented for CP state; CU/raster/ROP
+state still needs a device drain/reset and exact per-context fault records
+(PC/lane/address). G7.2/G7.4/G7.5 remain at their prior foundation/bring-up
+levels. The remaining named work for this phase is: nested MCU IRQ handling,
+an IOMMU / per-process page-table aperture, per-context reset/drain of
+in-flight CU/raster/ROP state, context save/restore of RF/shared/scoreboards,
+exact PC/lane/address fault records, and host-coherent (or uncached) ring
+publication.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context
