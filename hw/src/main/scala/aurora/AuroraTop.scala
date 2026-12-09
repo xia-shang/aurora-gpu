@@ -289,6 +289,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpFenceSeq = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
   val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
   val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
+  // G7.6 per-context hang threshold in CP cycles; 0 disables the watchdog.
+  val cpWatchdog = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(32.W))))
   val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpIrqClear = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpClearFault = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
@@ -312,6 +314,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cp.io.rings(i).fenceSeq := Mux(mcuOwnsCp, mcu.io.cp.rings(i).fenceSeq, cpFenceSeq(i))
     cp.io.rings(i).irqMask := Mux(mcuOwnsCp, mcu.io.cp.rings(i).irqMask, cpIrqMask(i))
     cp.io.rings(i).priority := Mux(mcuOwnsCp, mcu.io.cp.rings(i).priority, cpPriority(i))
+    cp.io.rings(i).watchdog :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).watchdog, cpWatchdog(i))
     cp.io.rings(i).preempt := Mux(mcuOwnsCp, mcu.io.cp.rings(i).preempt, cpPreempt(i))
     cp.io.rings(i).irqClear :=
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).irqClear, cpIrqClear(i))
@@ -503,7 +507,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_IRQ_STATUS.U(16.W) -> Cat(0.U(28.W), cp0Status.irqStatus),
       HostRegs.CP_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cp.io.rings(0).irqMask),
       HostRegs.CP_STATUS.U(16.W) ->
-        Cat(0.U(29.W), cp0Status.enable, cp0Status.fault, cp0Status.busy),
+        Cat(0.U(28.W), cp0Status.hang, cp0Status.enable, cp0Status.fault,
+            cp0Status.busy),
       HostRegs.CP_FAULT.U(16.W) -> Cat(0.U(24.W), cp0Status.faultCode),
       HostRegs.CP_ROP_PASSED.U(16.W) -> cp.io.ropPassed,
       HostRegs.CP_CTX_SEL.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
@@ -522,12 +527,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_IRQ_MASK.U(16.W) -> Cat(0.U(28.W), cpSelRing.irqMask),
       HostRegs.CP_CTX_FAULT.U(16.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
       HostRegs.CP_CTX_STATUS.U(16.W) ->
-        Cat(0.U(28.W), cpSelStatus.pending, cpSelStatus.enable,
-            cpSelStatus.fault, cpSelStatus.busy),
+        Cat(0.U(27.W), cpSelStatus.hang, cpSelStatus.pending,
+            cpSelStatus.enable, cpSelStatus.fault, cpSelStatus.busy),
       HostRegs.CP_CTX_PENDING.U(16.W) -> cpPendingMask,
       HostRegs.CP_CTX_ACTIVE.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cp.io.activeCtx),
       HostRegs.CP_CTX_COUNT.U(16.W) -> nCpCtx.U(32.W),
       HostRegs.CP_CTX_PUBLISHED.U(16.W) -> cpPublished(cpCtxSel),
+      HostRegs.CP_CTX_WATCHDOG.U(16.W) -> cpWatchdog(cpCtxSel),
+      HostRegs.CP_CTX_HANG_HEAD.U(16.W) -> cpSelStatus.hangHead,
+      HostRegs.CP_CTX_HANG_OPCODE.U(16.W) -> cpSelStatus.hangOpcode,
       HostRegs.MMU_PRIV.U(16.W) -> Cat(0.U(29.W), mmuPriv),
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
       HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,
@@ -712,6 +720,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_PRIORITY.U(16.W)) {
         cpPriority(cpCtxSel) := io.host.wdata(1, 0)
+      }
+      is(HostRegs.CP_CTX_WATCHDOG.U(16.W)) {
+        cpWatchdog(cpCtxSel) := io.host.wdata
       }
       is(HostRegs.CP_CTX_PREEMPT.U(16.W)) {
         cpPreempt(cpCtxSel) := io.host.wdata(0)

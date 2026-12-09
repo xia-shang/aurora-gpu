@@ -11,6 +11,10 @@
 //     faulting command, and lets the other ring finish; clearFault resumes it
 //     at the same head;
 //   * reset(ctx) clears only that context's runtime state.
+//   * the per-context hang watchdog fires only for the context with a command
+//     in flight, records head/opcode evidence, leaves the other context
+//     running, and never fires for an idle ring; clearFault and reset both
+//     recover the wedged context.
 //
 // Build/run with tests/cp/run_ctx.sh (which elaborates
 // hw/build/rtl-cp/CommandProcessor.sv first).
@@ -39,6 +43,7 @@ struct RingCfg {
   bool reset = false;
   bool clearFault = false;
   bool irqClear = false;
+  uint32_t watchdog = 0;
 };
 
 static VCommandProcessor *dut;
@@ -110,6 +115,7 @@ static void driveInputs() {
   dut->io_rings_0_reset = cfg[0].reset;
   dut->io_rings_0_clearFault = cfg[0].clearFault;
   dut->io_rings_0_irqClear = cfg[0].irqClear;
+  dut->io_rings_0_watchdog = cfg[0].watchdog;
 
   dut->io_rings_1_enable = cfg[1].enable;
   dut->io_rings_1_base = cfg[1].base;
@@ -122,6 +128,7 @@ static void driveInputs() {
   dut->io_rings_1_reset = cfg[1].reset;
   dut->io_rings_1_clearFault = cfg[1].clearFault;
   dut->io_rings_1_irqClear = cfg[1].irqClear;
+  dut->io_rings_1_watchdog = cfg[1].watchdog;
 
   dut->io_rings_2_enable = cfg[2].enable;
   dut->io_rings_2_base = cfg[2].base;
@@ -134,6 +141,7 @@ static void driveInputs() {
   dut->io_rings_2_reset = cfg[2].reset;
   dut->io_rings_2_clearFault = cfg[2].clearFault;
   dut->io_rings_2_irqClear = cfg[2].irqClear;
+  dut->io_rings_2_watchdog = cfg[2].watchdog;
 
   dut->io_rings_3_enable = cfg[3].enable;
   dut->io_rings_3_base = cfg[3].base;
@@ -146,6 +154,7 @@ static void driveInputs() {
   dut->io_rings_3_reset = cfg[3].reset;
   dut->io_rings_3_clearFault = cfg[3].clearFault;
   dut->io_rings_3_irqClear = cfg[3].irqClear;
+  dut->io_rings_3_watchdog = cfg[3].watchdog;
 
   dut->io_clockCount = cycles;
 
@@ -284,6 +293,30 @@ static bool irq(int c) {
   case 1: return dut->io_irq_1;
   case 2: return dut->io_irq_2;
   default: return dut->io_irq_3;
+  }
+}
+static bool hang(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_hang;
+  case 1: return dut->io_ringStatus_1_hang;
+  case 2: return dut->io_ringStatus_2_hang;
+  default: return dut->io_ringStatus_3_hang;
+  }
+}
+static uint32_t hangHead(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_hangHead;
+  case 1: return dut->io_ringStatus_1_hangHead;
+  case 2: return dut->io_ringStatus_2_hangHead;
+  default: return dut->io_ringStatus_3_hangHead;
+  }
+}
+static uint32_t hangOpcode(int c) {
+  switch (c) {
+  case 0: return dut->io_ringStatus_0_hangOpcode;
+  case 1: return dut->io_ringStatus_1_hangOpcode;
+  case 2: return dut->io_ringStatus_2_hangOpcode;
+  default: return dut->io_ringStatus_3_hangOpcode;
   }
 }
 static uint32_t scratch(int c, int i) {
@@ -523,6 +556,98 @@ int main(int argc, char **argv) {
   check(!fault(0), "ctx0 did not fault during ctx1's reset");
   check(head(1) == 0, "ctx1 stayed idle at the cleared head");
   check(!dut->io_ringStatus_1_busy, "reset left no ctx1 command in flight");
+
+  // ---- phase 8: per-context hang watchdog fires for the wedged context ----
+  // ctx1 replays NOP/FENCE and then starts the never-completing DISPATCH at
+  // 0x20 with a 200-cycle watchdog. ctx0 has a NOP/FENCE pair queued behind it.
+  // The watchdog must latch fault 0x48 with the head/opcode evidence, leave
+  // ctx0 healthy, and let ctx0 drain once ctx1 leaves the runnable set.
+  putCmd(B0, 0x40, 0, 0, 0, 0);
+  putCmd(B0, 0x50, 5, 0, 0, 0x46);
+  cfg[0].enable = true;
+  cfg[0].tail = 0x60;
+  cfg[0].fenceSeq = 0x46;
+  cfg[0].priority = 0;
+  cfg[1].watchdog = 200;
+  cfg[1].tail = 0x40;
+  cfg[1].priority = 3; // the hung DISPATCH wins the scheduler
+  cfg[1].enable = true;
+
+  bool ctx1HangStarted = false;
+  for (uint64_t i = 0; i < 40000 && !ctx1HangStarted; i++) {
+    step();
+    ctx1HangStarted =
+        dut->io_ringStatus_1_busy && head(1) == 0x20 && !fault(1);
+  }
+  check(ctx1HangStarted, "ctx1 started the hung DISPATCH");
+  check(dut->io_activeCtx == 1, "ctx1 owns the hung command");
+  const uint64_t hangStart = cycles;
+
+  for (uint64_t i = 0; i < 4000 && !fault(1); i++) step();
+  check(fault(1), "hang watchdog latched a fault");
+  check(faultCode(1) == 0x48, "hang fault code is 0x48");
+  check(hang(1), "per-context hang status is set");
+  check(hangHead(1) == 0x20, "hang evidence records the command head");
+  check(hangOpcode(1) == 1, "hang evidence records the DISPATCH opcode");
+  check((irqStatus(1) & 0x2) != 0 && irq(1), "hang raised the fault IRQ");
+  check((cycles - hangStart) >= 180 && (cycles - hangStart) <= 240,
+        "hang fired at the configured threshold");
+  check(head(1) == 0x20, "hung command did not advance ctx1 head");
+  check(!hang(0) && !hang(2) && !hang(3),
+        "hang status is isolated to the wedged context");
+  check(!fault(0), "ctx0 did not inherit the hang fault");
+  check(head(0) == 0x40, "ctx0 was blocked behind the hung command");
+
+  // Removing ctx1 from the runnable set lets the other ring finish.
+  for (uint64_t i = 0; i < 40000 && head(0) != 0x60; i++) step();
+  check(head(0) == 0x60, "ctx0 continued after ctx1's hang");
+  check(fenceAck(0) == 0x46, "ctx0 fence advanced after ctx1's hang");
+
+  // ---- phase 8b: clearFault recovers the hung context ---------------------
+  putCmd(B1, 0x20, 0, 0, 0, 0);         // repair the wedged head
+  putCmd(B1, 0x30, 5, 0, 0, 0x47);
+  pulseClearFault(1);
+  check(!fault(1), "clearFault cleared the hang fault");
+  check(!hang(1), "clearFault cleared the hang status");
+  check(hangHead(1) == 0 && hangOpcode(1) == 0,
+        "clearFault cleared the hang evidence");
+  for (uint64_t i = 0; i < 40000 && head(1) != 0x40; i++) step();
+  check(head(1) == 0x40, "ctx1 resumed at the saved head and drained");
+  check(fenceAck(1) == 0x47, "ctx1 resumed with the repaired fence");
+  check(!fault(0) && head(0) == 0x60, "ctx0 was untouched by the recovery");
+
+  // The watchdog stays armed after recovery; an idle ring must not fire.
+  for (int i = 0; i < 600; i++) step();
+  check(!fault(1) && !hang(1), "armed watchdog does not fire on an idle ring");
+
+  // ---- phase 9: per-context reset recovers a second hang ------------------
+  putCmd(B1, 0x40, 1, 0, 64, 0x5000); // hung DISPATCH again
+  putCmd(B1, 0x50, 0, 0, 0, 0);
+  cfg[1].watchdog = 120;
+  cfg[1].tail = 0x60;
+  cfg[1].priority = 3;
+  cfg[1].enable = true;
+  bool secondHangStarted = false;
+  for (uint64_t i = 0; i < 40000 && !secondHangStarted; i++) {
+    step();
+    secondHangStarted =
+        dut->io_ringStatus_1_busy && head(1) == 0x40 && !fault(1);
+  }
+  check(secondHangStarted, "ctx1 started the second hung DISPATCH");
+  for (uint64_t i = 0; i < 4000 && !fault(1); i++) step();
+  check(faultCode(1) == 0x48, "second hang latched fault 0x48");
+  check(hangHead(1) == 0x40 && hangOpcode(1) == 1,
+        "second hang recorded head/opcode evidence");
+
+  cfg[1].tail = 0; // do not replay the hung ring after the reset
+  pulseReset(1);
+  check(head(1) == 0, "reset cleared the hung context head");
+  check(!fault(1) && !hang(1), "reset cleared the hang fault and status");
+  check(hangHead(1) == 0 && hangOpcode(1) == 0,
+        "reset cleared the hang evidence");
+  check(!dut->io_ringStatus_1_busy, "reset aborted the hung command");
+  check(head(0) == 0x60 && fenceAck(0) == 0x46 && !fault(0),
+        "reset did not touch the healthy context");
 
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
               "%llu ctx0 active, %llu ctx1 active\n",

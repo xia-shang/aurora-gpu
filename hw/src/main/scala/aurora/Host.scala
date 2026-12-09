@@ -295,6 +295,14 @@ object HostRegs {
   val CP_CTX_ACTIVE = 0x13a4     // RO: context executing a command (or 0 idle)
   val CP_CTX_COUNT = 0x13a8      // RO: number of hardware contexts
   val CP_CTX_PUBLISHED = 0x13ac  // RO: doorbells rung for the selected context
+  // G7.6 per-context hang watchdog (0x13ec..0x13f4), in the free slots above
+  // the G4.3 coherence counters. `CP_CTX_WATCHDOG` is the threshold in CP
+  // clock cycles (0 disables); the counter arms only while the selected
+  // context owns an in-flight command. A timeout latches `CP_CTX_FAULT=0x48`,
+  // sets `CP_CTX_STATUS` bit4 and records the head/opcode evidence below.
+  val CP_CTX_WATCHDOG = 0x13ec    // RW: hang threshold cycles, 0 = disabled
+  val CP_CTX_HANG_HEAD = 0x13f0   // RO: head of the hung command
+  val CP_CTX_HANG_OPCODE = 0x13f4 // RO: opcode at the hung head (0 = no header)
 
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM

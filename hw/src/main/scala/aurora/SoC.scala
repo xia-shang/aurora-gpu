@@ -361,8 +361,15 @@ class DbgPort extends Bundle {
   *
   * The GPU's two AuroraMemPort masters are converted to AXI4 and served by two
   * AXI4 RAM slaves sharing the SRAM with the CPU.
+  *
+  * The SoC top elaborates `AuroraTop` monolithically. The block-elaboration
+  * flow cannot serve this top yet: it needs the `useMmu = true` CU, while
+  * `GenBlocks` emits the `useMmu = false` CU, and `GpuMcu`/`CU` would both
+  * define the MMU module (docs/20-block-elaboration.md §7). `build_soc.sh`
+  * therefore compiles one self-contained `AuroraSoC.sv`.
   */
-class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
+class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
+                monolithic: Boolean = true) extends Module {
   val io = IO(new Bundle {
     val run = Input(Bool())
     val uart = Output(Valid(UInt(8.W)))
@@ -391,7 +398,7 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default) extends Module {
 
   val cpu = Module(new Rv32iCore)
   val arb = Module(new SramArbiter)
-  val gpu = Module(new AuroraTop(c))
+  val gpu = Module(new AuroraTop(c, monolithic))
   val memBridge = Module(new Axi4Master(c))
   val mem2Bridge = Module(new Axi4Master(c))
   val memRam = Module(new Axi4Ram)

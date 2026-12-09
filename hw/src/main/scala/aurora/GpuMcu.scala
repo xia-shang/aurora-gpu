@@ -645,6 +645,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.cp.rings(i).reset := cpResetPulse(i)
     io.cp.rings(i).clearFault := cpClearFaultPulse(i)
     io.cp.rings(i).irqClear := cpIrqClearPulse(i)
+    // G7.6: the MCU-owned CP does not program a hang threshold yet, so the
+    // watchdog is disabled while the firmware owns the scheduler. The host
+    // bank configures it whenever the host owns the CP.
+    io.cp.rings(i).watchdog := 0.U(32.W)
   }
   io.cp.ctxSel := cpCtxSel
   io.cpOwner := cpOwner

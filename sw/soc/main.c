@@ -135,6 +135,10 @@ typedef volatile u32 vu32;
 #define R_CP_CTX_ACTIVE 0x13a4u
 #define R_CP_CTX_COUNT 0x13a8u
 #define R_CP_CTX_PUBLISHED 0x13acu
+/* G7.6 per-context hang watchdog (cp-abi.md 9.4). */
+#define R_CP_CTX_WATCHDOG 0x13ecu
+#define R_CP_CTX_HANG_HEAD 0x13f0u
+#define R_CP_CTX_HANG_OPCODE 0x13f4u
 
 /* G4.3 coherent host-write aperture counters (L2 extension window). */
 #define R_L2_STATUS 0x1304u
@@ -342,6 +346,12 @@ static void cp_ctx_wait_fence(u32 id, u32 seq, u32 tail, u32 limit) {
 #define CP0_FENCE 0x11u
 #define CP1_FENCE 0x22u
 #define CP1_RING2 0x00032400u
+#define CP1_RING3 0x00032800u
+#define CP1_RING4 0x00032c00u
+/* Per-context hang threshold in CP cycles. Short enough for the directed
+ * test, long enough that ordinary NOP/FENCE/WAIT-retire commands do not trip
+ * it. */
+#define CP_HANG_CYCLES 2000u
 
 /* L2 control/status (docs/03-memory-model.md, docs/perf.md 3.3). */
 #define R_L2_CTL 0x1300u
@@ -596,6 +606,196 @@ static void run_ring_multi(void) {
          * Nothing is in flight here, so this exercises the registers only. */
         l2_publish_ring();
         ev[23] = 0xfa11u;
+    }
+
+    /* ---------------- G7.6 per-context hang watchdog --------------------- */
+    /* Context 1 waits on a fence that never arrives. With the watchdog armed
+     * the CP latches fault 0x48 (HANG) with the command head/opcode evidence
+     * while context 0 keeps its own ring. clearFault recovers the repaired
+     * command, then a second hang is recovered by the per-context reset. */
+    {
+        vu32 *ev = (vu32 *)RING_EVIDENCE_ADDR;
+        u32 fault_code;
+        u32 hang_head;
+        u32 hang_opcode;
+        u32 hang_status;
+
+        /* Queue context 0's NOP+FENCE 0x77 on a fresh line, but ring its
+         * doorbell only after context 1's WAIT is already in flight. */
+        cp_cmd(CP0_RING, 0x80u, 0u, 0u, 0u, 0u, 0u);
+        cp_cmd(CP0_RING, 0x90u, 5u, 0u, 0u, 0x77u, 0u);
+
+        cp_ctx_config(1u, CP1_RING3, 0x66u);
+        cp_cmd(CP1_RING3, 0x00u, 6u, 0u, 0u, 0xdeadu, 0u); /* WAIT forever */
+        cp_cmd(CP1_RING3, 0x10u, 0u, 0u, 0u, 0u, 0u);
+        cp_cmd(CP1_RING3, 0x20u, 5u, 0u, 0u, 0x66u, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u; /* fresh base, head 0 */
+        GPU_REG(R_CP_CTX_WATCHDOG) = CP_HANG_CYCLES;
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u; /* the WAIT wins the scheduler */
+        GPU_REG(R_CP_CTX_ENABLE) = 1u;
+
+        /* An armed watchdog must not fire while no command is in flight. */
+        for (i = 0; i < 3000u; ++i) {
+            cp_ctx_select(1u);
+            (void)GPU_REG(R_CP_CTX_STATUS);
+        }
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+            fail(0x64u, GPU_REG(R_CP_CTX_FAULT));
+        }
+        cp_ctx_select(0u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+            fail(0x65u, GPU_REG(R_CP_CTX_FAULT));
+        }
+
+        /* Start the hung context first (priority 3), then the healthy one. */
+        cp_ctx_doorbell(1u, 0x30u);
+        cp_ctx_doorbell(0u, 0xa0u);
+
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(1u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x66u, GPU_REG(R_CP_CTX_STATUS));
+        }
+        cp_ctx_select(1u);
+        fault_code = GPU_REG(R_CP_CTX_FAULT);
+        hang_head = GPU_REG(R_CP_CTX_HANG_HEAD);
+        hang_opcode = GPU_REG(R_CP_CTX_HANG_OPCODE);
+        hang_status = GPU_REG(R_CP_CTX_STATUS);
+        if (fault_code != 0x48u || hang_head != 0u || hang_opcode != 6u ||
+            (hang_status & 0x10u) == 0u ||
+            GPU_REG(R_CP_CTX_HEAD) != 0u) {
+            fail(0x67u, fault_code);
+        }
+        uart_puts("ring-multi: ctx1 hang fault=");
+        uart_hex(fault_code);
+        uart_puts(" head=");
+        uart_hex(hang_head);
+        uart_puts(" opcode=");
+        uart_hex(hang_opcode);
+        uart_puts("\n");
+
+        /* The hung context leaves the runnable set, so the healthy ring
+         * drains behind it without any host recovery action. */
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(0u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                fail(0x68u, GPU_REG(R_CP_CTX_FAULT));
+            }
+            if (GPU_REG(R_CP_CTX_HEAD) == 0xa0u &&
+                GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= 0x77u) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x69u, GPU_REG(R_CP_CTX_HEAD));
+        }
+        cp_ctx_select(0u);
+        ev[28] = GPU_REG(R_CP_CTX_HEAD);
+        ev[29] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[24] = fault_code;
+        ev[25] = hang_head;
+        ev[26] = hang_opcode;
+        ev[27] = hang_status;
+        uart_puts("ring-multi: ctx0 drained while ctx1 hung\n");
+
+        /* Repair the wedged head and clear the hang. The rewritten line is
+         * already cached by the CP, so this also exercises the G4.3 coherent
+         * host-write repair path; ctx1 resumes at its saved head. */
+        cp_cmd(CP1_RING3, 0x00u, 0u, 0u, 0u, 0u, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(1u);
+            if (GPU_REG(R_CP_CTX_HEAD) == 0x30u &&
+                GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= 0x66u) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x6au, GPU_REG(R_CP_CTX_HEAD));
+        }
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u ||
+            (GPU_REG(R_CP_CTX_STATUS) & 0x10u) != 0u ||
+            GPU_REG(R_CP_CTX_HANG_HEAD) != 0u ||
+            GPU_REG(R_CP_CTX_HANG_OPCODE) != 0u) {
+            fail(0x6bu, GPU_REG(R_CP_CTX_FAULT));
+        }
+        ev[30] = GPU_REG(R_CP_CTX_HEAD);
+        ev[31] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[36] = GPU_REG(R_CP_CTX_STATUS);
+        uart_puts("ring-multi: hang cleared, ctx1 recovered\n");
+
+        /* The watchdog stays armed after recovery; an idle ring must not fire. */
+        for (i = 0; i < 3000u; ++i) {
+            cp_ctx_select(1u);
+            (void)GPU_REG(R_CP_CTX_STATUS);
+        }
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u ||
+            (GPU_REG(R_CP_CTX_STATUS) & 0x10u) != 0u) {
+            fail(0x6cu, GPU_REG(R_CP_CTX_FAULT));
+        }
+
+        /* Second hang on a fresh ring (NOP, WAIT, FENCE), recovered by
+         * reset(ctx1) alone; context 0 stays untouched. */
+        cp_ctx_config(1u, CP1_RING4, 0x88u);
+        cp_cmd(CP1_RING4, 0x00u, 0u, 0u, 0u, 0u, 0u);
+        cp_cmd(CP1_RING4, 0x10u, 6u, 0u, 0u, 0xbeefu, 0u); /* WAIT forever */
+        cp_cmd(CP1_RING4, 0x20u, 5u, 0u, 0u, 0x88u, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = CP_HANG_CYCLES;
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u;
+        GPU_REG(R_CP_CTX_ENABLE) = 1u;
+        cp_ctx_doorbell(1u, 0x30u);
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(1u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x6du, GPU_REG(R_CP_CTX_STATUS));
+        }
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0x48u ||
+            GPU_REG(R_CP_CTX_HANG_HEAD) != 0x10u ||
+            GPU_REG(R_CP_CTX_HANG_OPCODE) != 6u ||
+            GPU_REG(R_CP_CTX_HEAD) != 0x10u) {
+            fail(0x6eu, GPU_REG(R_CP_CTX_FAULT));
+        }
+        ev[32] = GPU_REG(R_CP_CTX_FAULT);
+        ev[33] = GPU_REG(R_CP_CTX_HANG_HEAD);
+        ev[34] = GPU_REG(R_CP_CTX_HANG_OPCODE);
+        cp_ctx_enable(1u, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_HEAD) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT) != 0u ||
+            (GPU_REG(R_CP_CTX_STATUS) & 0x10u) != 0u ||
+            GPU_REG(R_CP_CTX_HANG_HEAD) != 0u) {
+            fail(0x6fu, GPU_REG(R_CP_CTX_HEAD));
+        }
+        ev[35] = GPU_REG(R_CP_CTX_HEAD);
+        ev[37] = GPU_REG(R_CP_CTX_STATUS);
+        cp_ctx_select(0u);
+        ev[38] = GPU_REG(R_CP_CTX_HEAD);
+        ev[39] = GPU_REG(R_CP_CTX_FAULT);
+        if (ev[38] != 0xa0u || ev[39] != 0u) {
+            fail(0x70u, GPU_REG(R_CP_CTX_HEAD));
+        }
+        uart_puts("ring-multi: second hang reset, both contexts healthy\n");
     }
     uart_puts("CP RING MULTI OK\n");
 }

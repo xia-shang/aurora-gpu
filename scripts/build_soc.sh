@@ -29,6 +29,7 @@ verilator --cc --exe --build "$VERILATOR_OPT" -j "${JOBS:-8}" \
   -Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE \
   -Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN -Wno-INFINITELOOP \
   "$ROOT/hw/build/rtl-soc/AuroraSoC.sv" \
+  "$ROOT/hw/rtl/l2_state_array.sv" \
   "$ROOT/thirdparty/picorv32/picorv32.v" "$ROOT/tests/soc/soc_tb.cpp"
 
 echo "[soc] built $ROOT/build/soc_obj/aurora_soc_sim"
