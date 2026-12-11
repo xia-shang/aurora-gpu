@@ -21,6 +21,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | LLVM optimization | **Working** | external `opt -passes=verify,mem2reg,instcombine,simplifycfg -S` |
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
 | Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC), LLM GEMV/dot kernels |
+| Divergence / reconvergence | **Working (G2.4)** | uniformity analysis on the optimized LLVM IR; structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else and per-lane break differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Cooperative matrix | **Working** | 16x16x16 INT8→INT32 and FP16→FP32 GEMM on `MMA.M16N8K16` |
@@ -28,8 +29,8 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Storage images, mipmapped/explicit-LOD sampling, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
 
-CTest: **26 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-20 pass + 6 RTL simulator skips without `aurora_sim`).
+CTest: **28 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+the RTL simulator entries skip without `aurora_sim`).
 
 ## Toolchain and build integration
 
@@ -121,6 +122,7 @@ AISA GPR holds one 32-bit value.  Mapping:
 | vector int8 dot | `@aurora.dot_i8x4`/`dot_u8x4` with 4+4 scalar components |
 | `OpCooperativeMatrixLoad/Store/MulAddKHR` | `@aurora.coop_load/store/copy/fill/muladd(i32 tile, …)`; a tile is a 1 KiB shared-memory matrix |
 | `OpBranch`/`OpBranchConditional`/`OpPhi` | `br`, `br i1`, `phi` |
+| structured non-uniform branch / loop exit | `BSSY <join>` + `BSYNC` at the join; per-lane loop exits use `PBREAK` inside the loop's region; uniform conditions keep plain `BRA`/`BRA.P` |
 
 Descriptor slots use `CompileOptions::binding_offsets` when the ICD supplies a
 pipeline layout, otherwise ascending `(set, binding)` slots at `0x100 + 16*i`.
@@ -159,6 +161,17 @@ A parser consumes the optimized IR and emits AISA v1 through
 - arithmetic/conversions/compares → `IADD`/`ISUB`/`IMUL`, `FADD`/`FMUL`, `S2R`
   helpers, `SETP`/`FSETP`, `F2I`/`I2F`, `F2F_F32`/`F2F_F16`.
 - `br`/`phi` → `BRA`/`BRA.P`; phi copies are emitted on predecessor edges.
+  A uniformity pass over the optimized IR classifies branch conditions.
+  Uniform conditions keep the plain branch fast path.  Structured non-uniform
+  branches open a `BSSY` region at the branch (or at the loop preheader for a
+  divergent loop), close it with `BSYNC` at the immediate post-dominator, and
+  use per-lane `PBREAK` for loop-exit conditions.  Nested branches that share a
+  merge coalesce into one region.  A divergent branch whose CFG has no
+  structured reconvergence block, or an irreducible/multi-entry loop, is still
+  rejected loudly rather than miscompiled.
+- non-uniform `select i1` (commonly produced by `simplifycfg` when it merges a
+  loop condition with a break) is lowered through `P2R`/`R2P` and integer
+  logic.
 - packed int8 dot → shift/sign-extract + `IMAD`, with the saturating forms
   ported from the deleted lowering (32-bit overflow detection + clamp).
 - cooperative matrix → 1 KiB shared tiles, per-lane `LDG`/`STS`, then
@@ -180,7 +193,8 @@ Executed and tested (all through the LLVM path):
 - `GLCompute` with `LocalSize`; scalar/vector 32-bit int/float, fp16 arithmetic
   and storage, int8 storage and arithmetic;
 - storage buffers (`StorageBuffer`, runtime arrays, `ArrayStride`), push
-  constants, guard branches, loops/`OpPhi`;
+  constants, guard branches, loops/`OpPhi`, and structured per-lane
+  divergence (`if`/`else`, nested selects, loops with per-lane `break`);
 - workgroup memory and barriers;
 - builtins `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`,
   `NumWorkGroups`;
@@ -206,9 +220,11 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
 - GLSL.std.450 extended instructions, specialization constants, matrices,
   storage images, mipmapped sampling, `OpSwitch`, function calls/parameters;
-- divergent (provably non-uniform) branches when
-  `CompileOptions::reject_non_uniform_branches` is set; AISA v1 requires uniform
-  control flow and the runtime still faults on a divergent warp branch;
+- non-uniform branches whose CFG has no structured reconvergence block
+  (irreducible or multi-entry loops, or divergent arms with no common merge).
+  `CompileOptions::reject_non_uniform_branches` is a deprecated compatibility
+  knob: it no longer rejects the supported structured path, and truly
+  unstructured divergent CFG fails in the AISA backend either way;
 - 8/16-bit workgroup or graphics-stage storage, vector local variables,
   vector `OpPhi`.
 
@@ -230,19 +246,31 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 26 entries (RTL skips)
+ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
-  shared_rotate, all three LLM kernels, all six graphics stages and both
-  cooperative-matrix GEMMs; checks pipeline artifacts (`@aurora.buffer`,
-  `mem2reg`, `@aurora.stage_in`, `@aurora.coop_load`, `@aurora.dot_i8`),
-  metadata (local size, bindings, `GraphicsInfo`, `smem_bytes`), and executes
-  vecadd/SAXPY on `RefBackend` with 1024/1024 correct elements.  Recorded:
-  vecadd 40 AISA words / 1248 warp instructions; SAXPY 58 words / 4224.
+  shared_rotate, all three LLM kernels, all six graphics stages, both
+  cooperative-matrix GEMMs and the two divergence vectors; checks pipeline
+  artifacts (`@aurora.buffer`, `mem2reg`, `@aurora.stage_in`,
+  `@aurora.coop_load`, `@aurora.dot_i8`), metadata (local size, bindings,
+  `GraphicsInfo`, `smem_bytes`), and executes vecadd/SAXPY on `RefBackend`
+  with 1024/1024 correct elements.  Recorded on this revision: vecadd 42 AISA
+  words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
+  if/else 66 words; per-lane `PBREAK` loop 53 words.
+- G2.4 divergence differential: `divergent_nested.spv` (nested per-lane
+  if/else, branches kept by side-effecting stores) and `divergent_loop.spv`
+  (per-lane trip count plus data-dependent break) are compiled through the
+  LLVM pipeline, checked for `BSSY`/`BSYNC`/`PBREAK`, then run on RefBackend
+  and compared lane-by-lane against both a hand-written AISA kernel and the
+  CPU formula.  `test_sim_backend` runs the same compiled words on the RTL
+  `aurora_sim` model and checks all 32 lanes again.  The nested vector
+  coalesces its inner branches into the outer region; the loop emits
+  `PBREAK` at the header/break condition and reconverges at the loop merge.
 - `spirv_compiler` (`test_compiler`): vecadd, SAXPY (including
   `spirv-opt -O` `OpPhi`), shared_rotate, llm_features — all values checked
-  against the CPU reference.
+  against the CPU reference; the legacy strict-divergence option now accepts
+  the structured vecadd guard and checks its `BSSY`.
 - `coopmat_lowering` (`test_coopmat`): INT8 and FP16 64x64x64 GEMM vs CPU plus
   loud rejection of bad shape/local size/type/stride.
 - `graphics_pipeline` (`test_graphics`): triangle and depth-tested graphics
@@ -264,17 +292,19 @@ These are instruction counts and functional checks, not performance claims.
    clip/cull distance; the subset stores only float varyings.
 3. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple.  Register caps are
-   documented (R1–R23; R1–R15 for MMA kernels).
+   documented (R1–R23; R1–R15 for MMA kernels).  Divergence lowering covers
+   structured SPIR-V only; per-thread PCs, irreducible CFG and helper-function
+   divergence remain deferred.
 4. **SPIRV-LLVM-Translator** as an alternative front-end (see above).
 5. **Hermetic Bazel LLVM toolchain:** Bazel uses the same runtime `opt`
    discovery; no repository rule fetches LLVM.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 26 entries; the
-  six RTL-simulator tests skip without `aurora_sim`).
+- Existing Vulkan loader/CTest suite stays green (verified: 28 entries; the
+  RTL-simulator tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see
-  [`10-gem5.md`](10-gem5.md)).  This work reuses existing AISA v1 encodings and
-  adds no instruction.
+  [`10-gem5.md`](10-gem5.md)).  G2.4 emits the already-specified AISA v2
+  `BSSY`/`BSYNC`/`PBREAK` words; no ISA encoding changes.
 - Performance claims only with a stated workload and `aurora-prof` counters.

@@ -175,7 +175,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 
 | # | Gap | State / consequence |
 |---|---|---|
-| 1 | Divergence/reconvergence | **G3.3 RTL slice landed:** `BSSY`/`BSYNC`/`PBREAK` with a per-warp mask stack (depth 8) and a bounded continuation list; data-dependent branches diverge and reconverge in RTL. Missing: v2 subgroup ops (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX`) in RTL, per-thread PCs (deferred), and compiler lowering of non-uniform branches (G2) |
+| 1 | Divergence/reconvergence | **G3.3 RTL slice landed:** `BSSY`/`BSYNC`/`PBREAK` with a per-warp mask stack (depth 8) and a bounded continuation list; data-dependent branches diverge and reconverge in RTL. **G2.4 compiler slice landed:** the LLVM pipeline lowers structured non-uniform branches and loops to those regions. Missing: v2 subgroup ops (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX`) in RTL, per-thread PCs (deferred), and unstructured/irreducible CFG |
 | 2 | I-fetch MMU | Global `LDG`/`STG` translate under `useMmu`; instruction fetch, shared and constant accesses stay physical. The MMU checks `X` and privilege for exec requests, but the CU does not issue fetch translations yet (G4) |
 | 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work; the G4.4 first increment adds ASIDs, global entries, flush-by-ASID and U/S+SUM/MXR checks. Hardware A/D updates and remote/device shootdown remain; Sv39 only (39 translated bits of the 48-bit container) (G4) |
 | 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |
