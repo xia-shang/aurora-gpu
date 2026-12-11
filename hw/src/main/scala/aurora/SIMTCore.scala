@@ -136,6 +136,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // Lanes that executed EXIT/KILL; they are removed from every reconverged
   // mask and are never revived by a resumed path.
   val exited = RegInit(VecInit(Seq.fill(W)(0.U(L.W))))
+  // Per-lane code recorded by EXIT (docs/01-isa.md §2.4, SR.EXITCODE=23).
+  // The reference model stores only non-zero codes and reports 0 for a lane
+  // with no recorded code; a running lane therefore always reads 0 through
+  // S2R %exitcode (exited lanes never execute again).
+  val exitCodes = RegInit(VecInit(Seq.fill(W)(
+    VecInit(Seq.fill(L)(0.U(32.W))))))
 
   val launchReg = Reg(new KernelLaunch(c))
   val started = RegInit(false.B)
@@ -223,6 +229,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       barArrived(w) := false.B
       maskDepth(w) := 0.U
       exited(w) := 0.U
+      for (l <- 0 until L) { exitCodes(w)(l) := 0.U }
       for (e <- 0 until 8) {
         msReconv(w)(e) := 0.U
         msSaved(w)(e) := 0.U
@@ -465,6 +472,43 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val voteAll = ((activeMask & ~predMask) === 0.U)
   val voteAny = (activeMask & predMask).orR
 
+  // v2 subgroup ops (docs/16-aisa-v2.md §4.5/§9.8).  They operate on the
+  // instruction's execution mask; for these ops PE is reserved-zero, so it is
+  // exactly the active/path mask.
+  val matchMask = Wire(Vec(L, UInt(L.W)))
+  for (l <- 0 until L) {
+    matchMask(l) := VecInit((0 until L).map { m =>
+      execMask(m) && aVal(m) === aVal(l)
+    }).asUInt
+  }
+  val reduxAny = execMask.orR
+  val reduxSum = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l), 0.U(32.W)))
+    .reduce((x, y) => (x +& y)(31, 0))
+  val reduxMin = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l).asSInt, "h7fffffff".U.asSInt))
+    .reduce((x, y) => Mux(x < y, x, y)).asUInt
+  val reduxMax = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l).asSInt, "h80000000".U.asSInt))
+    .reduce((x, y) => Mux(x > y, x, y)).asUInt
+  val reduxAnd = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l), allOnes))
+    .reduce(_ & _)
+  val reduxOr = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l), 0.U(32.W)))
+    .reduce(_ | _)
+  val reduxXor = (0 until L)
+    .map(l => Mux(execMask(l), aVal(l), 0.U(32.W)))
+    .reduce(_ ^ _)
+  val reduxResult = MuxLookup(d.imm.asUInt(2, 0), 0.U(32.W))(Seq(
+    ISA.Misc.REDUX_ADD.U -> reduxSum,
+    ISA.Misc.REDUX_MIN.U -> Mux(reduxAny, reduxMin, 0.U),
+    ISA.Misc.REDUX_MAX.U -> Mux(reduxAny, reduxMax, 0.U),
+    ISA.Misc.REDUX_AND.U -> Mux(reduxAny, reduxAnd, 0.U),
+    ISA.Misc.REDUX_OR.U -> reduxOr,
+    ISA.Misc.REDUX_XOR.U -> reduxXor
+  ))
+
   val shflVal = Wire(Vec(L, UInt(32.W)))
   for (l <- 0 until L) {
     val delta = bVal(l)(4, 0)
@@ -505,7 +549,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       ISA.SR.GRIDID.U(32.W) -> launchReg.wgId,
       ISA.SR.VERTEXID.U(32.W) -> (launchReg.wgId * launchReg.blockDim + w * L.U + l.U),
       ISA.SR.LANEMASK.U(32.W) -> activeMask,
-      ISA.SR.EXITCODE.U(32.W) -> 0.U(32.W)
+      ISA.SR.EXITCODE.U(32.W) -> exitCodes(w)(l)
     )
   )
 
@@ -701,6 +745,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           }
           is(ISA.Ctrl.EXIT.U) {
             val remain = activeMask & ~execMask
+            for (l <- 0 until L) {
+              when(execMask(l)) {
+                exitCodes(w)(l) := srcVal(d.rd, false.B, l)
+              }
+            }
             exited(w) := exited(w) | execMask
             active(w) := remain
             when(remain === 0.U) {
@@ -832,6 +881,50 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }.elsewhen(op === ISA.Misc.CS2R.U) {
           for (l <- 0 until L) { wrData(l) := Mux(d.imm.asUInt === 0.U, 0.U, io.clockCount(31, 0)) }
           wrEn := true.B
+        }.elsewhen(op === ISA.Misc.BALLOT_SYNC.U ||
+          op === ISA.Misc.MATCH_ANY.U || op === ISA.Misc.REDUX.U) {
+          // AISA v2 subgroup/warp ops (docs/16-aisa-v2.md §4.5/§9.8).
+          // Shared reserved-field contract: no immediate form and no PE/
+          // sat/typ/abs/neg.  PI is not checked by the reference model.
+          val badReserved = d.immForm || d.predEn || d.sat ||
+            d.typ =/= 0.U || d.absA || d.negA || d.absB || d.negB
+          when(op === ISA.Misc.BALLOT_SYNC.U) {
+            when(badReserved || d.rdUni || d.imm.asUInt =/= 0.U) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(regionSplit) {
+              // BALLOT.SYNC requires convergent execution: any open region
+              // with a pending path or parked lanes is a split warp.
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.otherwise {
+              for (l <- 0 until L) { wrData(l) := ballot }
+              wrEn := true.B
+            }
+          }.elsewhen(op === ISA.Misc.MATCH_ANY.U) {
+            when(badReserved || d.rdUni || d.imm.asUInt =/= 0.U ||
+              (d.raUni && d.ra > 15.U)) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.otherwise {
+              wrData := matchMask
+              wrEn := true.B
+            }
+          }.otherwise { // REDUX.<selector>
+            when(badReserved || !d.rdUni || d.rd > 15.U ||
+              d.imm.asUInt(17, 3) =/= 0.U ||
+              d.imm.asUInt(2, 0) >= 6.U ||
+              (d.raUni && d.ra > 15.U)) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.otherwise {
+              // REDUX never writes a per-lane register; UR0 is discarded and
+              // an empty active mask reduces to zero, as in the reference.
+              when(d.rd(3, 0) =/= 0.U) {
+                uregs(w)(d.rd(3, 0)) := reduxResult
+              }
+            }
+          }
         }.otherwise {
           faultThis := true.B
           faultCodeThis := 1.U

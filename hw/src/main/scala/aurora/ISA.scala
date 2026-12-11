@@ -152,6 +152,14 @@ object ISA {
     val MATCH_ANY = 19
     val SWITCH = 20
     val I2IP = 21
+    val REDUX = 22
+    // REDUX selector values (imm18[2:0], docs/16-aisa-v2.md §4.5).
+    val REDUX_ADD = 0
+    val REDUX_MIN = 1
+    val REDUX_MAX = 2
+    val REDUX_AND = 3
+    val REDUX_OR = 4
+    val REDUX_XOR = 5
   }
 
   object Tex {
