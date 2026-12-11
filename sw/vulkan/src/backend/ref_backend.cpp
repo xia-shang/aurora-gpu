@@ -4,9 +4,9 @@
 // Scope (documented in sw/vulkan/README.md): ALU/FP/MEM/CTRL/MISC instructions
 // emitted by the spirv2aisa subset plus the class-5 TEX/TLD host texture unit
 // and class-6 MMA, warp-synchronous execution, per-workgroup shared memory and
-// barriers.  It is *not* a cycle model: no caches, no coalescing, no latency,
-// no divergence (divergent branches fault exactly like AISA v1 hardware).  The
-// Python emulator (sw/aurora_asm/emu.py) remains the golden model; this
+// barriers, and the AISA v2 mask stack (BSSY/BSYNC/PBREAK) for structured
+// divergence.  It is *not* a cycle model: no caches, no coalescing, no latency.
+// The Python emulator (sw/aurora_asm/emu.py) remains the golden model; this
 // interpreter is the ICD's executable backend.
 #include <algorithm>
 #include <cmath>
@@ -130,18 +130,29 @@ bool mem_signed(uint8_t typ) {
     return typ == 1 || typ == 3 || typ == 5;
 }
 
+struct MaskEntry {
+    int reconv = 0;                 // instruction index of the closing BSYNC
+    uint32_t saved = 0;             // active mask at BSSY
+    uint32_t wait = 0;              // lanes parked at the region boundary
+    std::vector<std::pair<uint32_t, int>> pending;  // (mask, resume pc)
+};
+
 struct Warp {
     uint32_t r[aisa::NUM_GPRS][aisa::NUM_LANES];
     uint32_t ur[aisa::NUM_UNIFORM_REGS];
     uint32_t p[aisa::NUM_PREDICATES];
     uint32_t active = 0;
+    uint32_t exited = 0;
     int pc = 0;
     uint32_t warp_index = 0;
     bool at_barrier = false;
     uint32_t exit_code = 0;
+    std::vector<MaskEntry> mask_stack;
 
     Warp() { std::memset(r, 0, sizeof r); }
 };
+
+constexpr size_t kMaxMaskStackDepth = 8;
 
 class RefBackendImpl : public AuroraBackend {
 public:
@@ -178,6 +189,8 @@ private:
                    uint32_t pc);
     bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                    uint32_t pc);
+    bool add_waiters(Ctx& ctx, Warp& w, uint32_t lanes, uint32_t pc);
+    bool path_done(Ctx& ctx, Warp& w);
     uint32_t special_reg(const Ctx& ctx, const Warp& w, uint32_t sr,
                          uint32_t lane) const;
     bool fault(Ctx& ctx, const Warp& w, uint32_t pc, FaultCode code,
@@ -1313,23 +1326,66 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
 // CTRL
 // ---------------------------------------------------------------------------
 
-bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
-                               uint32_t mask, uint32_t pc) {
-    (void)mask;
-    const uint8_t op = i.op_base();
-    switch (op) {
-        case aisa::ctrl::BRA: {
-            const int32_t target = w.pc + i.simm18();
-            if (target < 0 ||
-                static_cast<size_t>(target) >= ctx.kernel->code.size())
-                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                             "branch target out of range");
-            w.pc = target;
+bool RefBackendImpl::add_waiters(Ctx& ctx, Warp& w, uint32_t lanes,
+                                 uint32_t pc) {
+    if (w.mask_stack.empty())
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "region boundary without an open mask-stack entry");
+    MaskEntry& entry = w.mask_stack.back();
+    if (entry.wait & lanes)
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "a lane reached the region boundary more than once");
+    entry.wait |= lanes;
+    return true;
+}
+
+bool RefBackendImpl::path_done(Ctx& ctx, Warp& w) {
+    while (true) {
+        if (w.mask_stack.empty()) {
+            w.active = 0;
             return true;
         }
+        MaskEntry& entry = w.mask_stack.back();
+        while (!entry.pending.empty()) {
+            auto cont = entry.pending.back();
+            entry.pending.pop_back();
+            const uint32_t m = cont.first & ~w.exited;
+            if (m) {
+                w.active = m;
+                w.pc = cont.second;
+                return true;
+            }
+        }
+        const uint32_t reconv = entry.saved & ~w.exited;
+        if (reconv & ~entry.wait)
+            return fault(ctx, w, static_cast<uint32_t>(entry.reconv * 8),
+                         FaultCode::IllegalInstruction, 0,
+                         "unbalanced mask stack: lanes of the region never "
+                         "reached its BSYNC");
+        const int target = entry.reconv + 1;
+        w.mask_stack.pop_back();
+        w.active = reconv;
+        if (!reconv) continue;
+        if (target < 0 ||
+            static_cast<size_t>(target) >= ctx.kernel->code.size())
+            return fault(ctx, w, static_cast<uint32_t>(target * 8),
+                         FaultCode::IllegalInstruction, 0,
+                         "reconvergence target out of range");
+        w.pc = target;
+        return true;
+    }
+}
+
+bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                               uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    switch (op) {
+        case aisa::ctrl::BRA:
         case aisa::ctrl::BRA_P: {
             const uint32_t take =
-                (w.p[i.pred] ^ (i.pi ? 0xFFFFFFFFu : 0u)) & w.active;
+                (op == aisa::ctrl::BRA)
+                    ? (mask & w.active)
+                    : ((w.p[i.pred] ^ (i.pi ? 0xFFFFFFFFu : 0u)) & w.active);
             if (take == w.active) {
                 const int32_t target = w.pc + i.simm18();
                 if (target < 0 ||
@@ -1340,24 +1396,89 @@ bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return true;
             }
             if (take == 0) return true;  // fall through
-            uint32_t lane = 0;
-            for (; lane < 32; ++lane)
-                if (w.active & (1u << lane)) break;
-            return fault(ctx, w, pc, FaultCode::DivergentBranch, lane,
-                         "warp-divergent conditional branch (AISA v1 requires "
-                         "uniform control flow); restructure the shader or "
-                         "avoid per-thread early exits");
+            if (w.mask_stack.empty())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "divergent branch without an enclosing "
+                             "BSSY/BSYNC region");
+            MaskEntry& entry = w.mask_stack.back();
+            entry.pending.push_back({w.active & ~take, w.pc});
+            w.active = take;
+            const int32_t target = w.pc + i.simm18();
+            if (target < 0 ||
+                static_cast<size_t>(target) >= ctx.kernel->code.size())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "branch target out of range");
+            w.pc = target;
+            return true;
         }
-        case aisa::ctrl::EXIT: {
-            for (uint32_t lane = 0; lane < 32; ++lane) {
-                if (!(w.active & (1u << lane))) continue;
-                const uint32_t code = i.rd ? w.r[i.rd][lane] : 0;
-                if (w.exit_code == 0) w.exit_code = code;
+        case aisa::ctrl::EXIT:
+        case aisa::ctrl::KILL: {
+            if (op == aisa::ctrl::EXIT) {
+                for (uint32_t lane = 0; lane < 32; ++lane) {
+                    if (!(mask & (1u << lane))) continue;
+                    const uint32_t code = i.rd ? w.r[i.rd][lane] : 0;
+                    if (w.exit_code == 0) w.exit_code = code;
+                }
             }
+            w.exited |= mask;
+            w.active &= ~mask;
+            if (w.active == 0) return path_done(ctx, w);
+            return true;
+        }
+        case aisa::ctrl::BSSY: {
+            if (i.pe)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BSSY must be executed by the whole warp");
+            if (w.mask_stack.size() >= kMaxMaskStackDepth)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "mask-stack overflow: depth 8 exceeded at BSSY");
+            const int target = w.pc + i.simm18();
+            if (target < 0 ||
+                static_cast<size_t>(target) >= ctx.kernel->code.size())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BSSY target out of range");
+            const aisa::Instr t = aisa::Instr::decode(
+                ctx.kernel->code[static_cast<size_t>(target)]);
+            if (t.cls != aisa::CLS_CTRL || t.op_base() != aisa::ctrl::BSYNC)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BSSY target is not a BSYNC instruction");
+            MaskEntry entry;
+            entry.reconv = target;
+            entry.saved = w.active;
+            w.mask_stack.push_back(entry);
+            return true;
+        }
+        case aisa::ctrl::BSYNC: {
+            if (i.pe)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BSYNC must be executed by the whole warp");
+            if (w.mask_stack.empty())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "mask-stack underflow: BSYNC without a BSSY");
+            if (w.mask_stack.back().reconv != w.pc - 1)
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "BSYNC does not match the innermost region's "
+                             "reconvergence target");
+            if (!add_waiters(ctx, w, w.active, pc)) return false;
             w.active = 0;
+            return path_done(ctx, w);
+        }
+        case aisa::ctrl::PBREAK: {
+            if (w.mask_stack.empty())
+                return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                             "PBREAK outside a BSSY/BSYNC region");
+            if (mask == 0) return true;
+            if (!add_waiters(ctx, w, mask, pc)) return false;
+            w.active &= ~mask;
+            if (w.active == 0) return path_done(ctx, w);
             return true;
         }
         case aisa::ctrl::BAR_SYNC:
+            for (const MaskEntry& entry : w.mask_stack)
+                if (entry.wait || !entry.pending.empty())
+                    return fault(ctx, w, pc, FaultCode::BarrierDeadlock, 0,
+                                 "BAR.SYNC reached by a divergent warp; "
+                                 "reconverge at BSYNC first");
             w.at_barrier = true;
             return true;
         case aisa::ctrl::BAR_ARRIVE:
@@ -1402,6 +1523,23 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
         case aisa::misc::MOV_U:
             w.ur[i.rd] = i.imm_form() ? static_cast<uint32_t>(i.simm18())
                                       : w.ur[i.ra];
+            return true;
+        case aisa::misc::R2P: {
+            const uint32_t keep = ~mask;
+            uint32_t bits = w.p[i.rd] & keep;
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                if (w.r[i.ra][lane] & 1u) bits |= (1u << lane);
+            }
+            w.p[i.rd] = bits;
+            return true;
+        }
+        case aisa::misc::P2R:
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (!(mask & (1u << lane))) continue;
+                w.r[i.rd][lane] =
+                    (w.p[i.pred] >> lane) & 1u;
+            }
             return true;
         case aisa::misc::S2UR:
             w.ur[i.rd] = special_reg(ctx, w, i.imm18, 0);

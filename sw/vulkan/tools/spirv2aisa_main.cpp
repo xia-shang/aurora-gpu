@@ -33,8 +33,9 @@ void usage() {
         "  --const FILE            write a zero-filled 64 KiB constant bank\n"
         "  --binding S:B:OFFSET    descriptor (set,binding) -> constant-bank\n"
         "                          slot offset (repeatable)\n"
-        "  --reject-divergent-branches  fail if a branch condition is derived\n"
-        "                          from per-thread values\n"
+        "  --reject-divergent-branches  deprecated: structured divergence is\n"
+        "                          lowered to BSSY/BSYNC; unstructured divergent\n"
+        "                          CFG is always rejected\n"
         "  --narrow-addresses      emit 32-bit (IADD) address arithmetic for\n"
         "                          the RTL simulator backend (no IMAD.WIDE)\n"
         "  --quiet                 suppress warnings\n");

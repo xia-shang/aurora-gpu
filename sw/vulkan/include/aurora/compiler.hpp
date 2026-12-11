@@ -28,9 +28,9 @@ struct CompileOptions {
     // bindings still maps used ones correctly.  Empty means auto-assign slots
     // in ascending (set, binding) order.
     std::map<std::pair<uint32_t, uint32_t>, uint32_t> binding_offsets;
-    // Emitting a branch whose condition is provably per-thread divergent is an
-    // error instead of a warning.  The backend still faults on a divergent
-    // branch at run time.
+    // Deprecated compatibility knob.  Structured non-uniform branches are now
+    // lowered to AISA v2 mask-stack regions; genuinely unstructured divergent
+    // CFG is always rejected by the AISA backend.
     bool reject_non_uniform_branches = false;
     // Local workgroup size used for vertex/fragment stage launches.  Graphics
     // stages have no OpExecutionMode LocalSize; the ICD launches them as

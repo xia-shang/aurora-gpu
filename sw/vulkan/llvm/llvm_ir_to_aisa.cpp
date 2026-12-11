@@ -142,6 +142,7 @@ public:
 private:
     bool analyze_uses(const std::string& ir);
     bool collect_phis(const std::string& ir);
+    bool analyze_cfg(const std::string& ir);
     bool prepare_phi(const std::string& lhs, const std::string& rest,
                      const std::string& block);
     bool parse_and_lower(const std::string& ir);
@@ -199,6 +200,33 @@ private:
         std::vector<std::pair<std::string, std::string>> incoming;
     };
 
+    struct Term {
+        enum Kind { None, Branch, CondBranch, Return } kind = None;
+        std::string t, f;
+        std::string cond;
+    };
+
+    struct Def {
+        std::string text;
+        std::string block;
+    };
+
+    struct LoopInfo {
+        std::string header;
+        std::string preheader;
+        std::string exit;
+        std::set<std::string> body;
+        bool needs_region = false;
+        bool open_region = true;
+        std::string unsupported;
+    };
+
+    struct BranchPlan {
+        enum Mode { Fast, Selection, PBreakTrue, PBreakFalse } mode = Fast;
+        std::string join;
+        bool open_region = false;
+    };
+
     CompileOptions opts_;
     GraphicsInfo graphics_;
     bool graphics_enabled_ = false;
@@ -210,6 +238,25 @@ private:
     std::map<std::string, int> labels_;
     std::string current_block_;
     aisa::Builder b_;
+
+    // Structured-control-flow facts computed once over the optimized IR.
+    // They drive BSSY/BSYNC/PBREAK emission without changing the uniform path.
+    std::vector<std::string> blocks_;
+    std::map<std::string, int> block_ix_;
+    std::string entry_block_;
+    std::map<std::string, Term> terms_;
+    std::map<std::string, Def> defs_;
+    std::map<std::string, bool> uniform_;
+    std::map<std::string, std::set<std::string>> succ_;
+    std::map<std::string, std::set<std::string>> pred_;
+    std::map<std::string, std::set<std::string>> dom_;
+    std::map<std::string, std::set<std::string>> pdom_;
+    std::set<std::string> reachable_;
+    std::map<std::string, LoopInfo> loops_;
+    std::map<std::string, std::string> block_loop_;
+    std::map<std::string, BranchPlan> branch_plans_;
+    std::map<std::string, std::vector<std::string>> bssy_opens_;
+    std::set<std::string> bsync_blocks_;
 
     int next_pred_ = 0;
     int value_limit_ = kNormalValueEnd;
@@ -1617,6 +1664,512 @@ bool Backend::lower_phi(const std::string& lhs, const std::string& rest) {
     return true;
 }
 
+// Uniformity + structured-CFG analysis over the optimized IR.  A value is
+// uniform when it is the same in every lane of a warp: constants, push
+// constants, workgroup/grid builtins and arithmetic/phis over those values.
+// Per-thread builtins, memory loads and texture/MMA results are lane-varying.
+// Branch conditions proven uniform keep the original BRA/BRA.P sequence; all
+// other structured branches lower to mask-stack regions.
+bool Backend::analyze_cfg(const std::string& ir) {
+    std::istringstream is(ir);
+    std::string line;
+    std::string block;
+    bool in_function = false;
+    bool have_entry = false;
+
+    auto strip_label = [](std::string v) {
+        v = trim(v);
+        if (v.rfind("label ", 0) == 0) v = trim(v.substr(6));
+        if (!v.empty() && v[0] == '%') v = v.substr(1);
+        return v;
+    };
+
+    while (std::getline(is, line)) {
+        const size_t semi = line.find(';');
+        if (semi != std::string::npos) line = line.substr(0, semi);
+        std::string t = trim(line);
+        if (t.empty()) continue;
+        if (t.rfind("define ", 0) == 0) {
+            in_function = true;
+            block.clear();
+            continue;
+        }
+        if (t == "}") {
+            in_function = false;
+            continue;
+        }
+        if (!in_function || t.rfind("declare ", 0) == 0) continue;
+        if (t.size() > 1 && t.back() == ':' &&
+            t.find('=') == std::string::npos) {
+            block = trim(t.substr(0, t.size() - 1));
+            if (!block.empty() && block[0] == '%') block = block.substr(1);
+            if (!have_entry) {
+                entry_block_ = block;
+                have_entry = true;
+            }
+            block_ix_[block] = static_cast<int>(blocks_.size());
+            blocks_.push_back(block);
+            continue;
+        }
+        if (block.empty()) continue;
+
+        std::string lhs;
+        std::string instr = t;
+        const size_t eq = t.find(" = ");
+        if (eq != std::string::npos) {
+            lhs = trim(t.substr(0, eq));
+            instr = trim(t.substr(eq + 3));
+        }
+        if (!lhs.empty()) defs_[lhs] = Def{instr, block};
+
+        Term term;
+        if (instr.rfind("br ", 0) == 0) {
+            const std::string rest = trim(instr.substr(3));
+            if (rest.rfind("label ", 0) == 0) {
+                term.kind = Term::Branch;
+                term.t = strip_label(rest);
+            } else {
+                const std::vector<std::string> parts = split_top(rest, ',');
+                if (parts.size() == 3) {
+                    const std::vector<std::string> head = words(parts[0]);
+                    if (head.size() >= 2) term.cond = head.back();
+                    term.kind = Term::CondBranch;
+                    term.t = strip_label(parts[1]);
+                    term.f = strip_label(parts[2]);
+                }
+            }
+        } else if (instr == "ret" || instr.rfind("ret ", 0) == 0 ||
+                   instr == "unreachable") {
+            term.kind = Term::Return;
+        }
+        if (term.kind != Term::None) terms_[block] = term;
+    }
+    if (!have_entry) return fail("LLVM backend: no function blocks");
+
+    // CFG edges.
+    for (const std::string& b : blocks_) {
+        auto it = terms_.find(b);
+        if (it == terms_.end()) continue;
+        const Term& term = it->second;
+        if (term.kind == Term::Branch) {
+            succ_[b].insert(term.t);
+            pred_[term.t].insert(b);
+        } else if (term.kind == Term::CondBranch) {
+            succ_[b].insert(term.t);
+            succ_[b].insert(term.f);
+            pred_[term.t].insert(b);
+            pred_[term.f].insert(b);
+        }
+    }
+
+    // Reachability.
+    std::vector<std::string> work{entry_block_};
+    reachable_.insert(entry_block_);
+    while (!work.empty()) {
+        const std::string b = work.back();
+        work.pop_back();
+        auto sit = succ_.find(b);
+        if (sit == succ_.end()) continue;
+        for (const std::string& s : sit->second) {
+            if (reachable_.count(s)) continue;
+            reachable_.insert(s);
+            work.push_back(s);
+        }
+    }
+
+    // A value is uniform unless a rule below proves otherwise.  Starting from
+    // true computes the greatest fixed point, so loop phis over uniform
+    // induction variables stay uniform.
+    for (const auto& d : defs_) uniform_[d.first] = true;
+    auto operand_uniform = [&](const std::string& raw) -> bool {
+        const std::string v = trim(raw);
+        if (v.empty()) return true;
+        if (v[0] != '%') return true;  // literal / true / false / undef
+        auto it = uniform_.find(v);
+        return it != uniform_.end() && it->second;
+    };
+    auto expr_uniform = [&](const std::string& text) -> bool {
+        const std::string s = trim(text);
+        const std::vector<std::string> w = words(s);
+        if (w.empty()) return true;
+        const std::string& op = w[0];
+        if (op == "phi") {
+            size_t pos = 0;
+            while (true) {
+                const size_t open = s.find('[', pos);
+                if (open == std::string::npos) break;
+                const size_t close = s.find(']', open + 1);
+                if (close == std::string::npos) return false;
+                const std::vector<std::string> f =
+                    split_top(s.substr(open + 1, close - open - 1), ',');
+                if (f.empty() || !operand_uniform(f[0])) return false;
+                pos = close + 1;
+            }
+            return true;
+        }
+        if (op == "load" || op == "alloca") return false;
+        if (op == "call") {
+            const size_t at = s.find('@');
+            if (at == std::string::npos) return false;
+            size_t end = at + 1;
+            while (end < s.size() &&
+                   (std::isalnum(static_cast<unsigned char>(s[end])) ||
+                    s[end] == '_' || s[end] == '.'))
+                ++end;
+            const std::string fn = s.substr(at + 1, end - at - 1);
+            if (fn == "aurora.push_i32" || fn == "aurora.push_f32" ||
+                fn.rfind("aurora.workgroup_id_", 0) == 0 ||
+                fn.rfind("aurora.num_workgroups_", 0) == 0)
+                return true;
+            return false;
+        }
+        // Arithmetic, compares, selects, conversions and GEP depend only on
+        // their SSA operands.
+        for (const std::string& v : ssa_operands(s))
+            if (!operand_uniform(v)) return false;
+        return true;
+    };
+
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (const auto& d : defs_) {
+            const bool u = expr_uniform(d.second.text);
+            if (u != uniform_[d.first]) {
+                uniform_[d.first] = u;
+                changed = true;
+            }
+        }
+    }
+
+    // Dominators.
+    const std::set<std::string> all(reachable_.begin(), reachable_.end());
+    auto intersect = [](const std::set<std::string>& a,
+                        const std::set<std::string>& b) {
+        std::set<std::string> out;
+        for (const std::string& v : a)
+            if (b.count(v)) out.insert(v);
+        return out;
+    };
+    for (const std::string& b : reachable_) dom_[b] = all;
+    dom_[entry_block_] = {entry_block_};
+    changed = true;
+    while (changed) {
+        changed = false;
+        for (const std::string& b : reachable_) {
+            if (b == entry_block_) continue;
+            std::set<std::string> d;
+            bool first = true;
+            auto pit = pred_.find(b);
+            if (pit != pred_.end()) {
+                for (const std::string& p : pit->second) {
+                    if (!reachable_.count(p)) continue;
+                    if (first) {
+                        d = dom_[p];
+                        first = false;
+                    } else {
+                        d = intersect(d, dom_[p]);
+                    }
+                }
+            }
+            d.insert(b);
+            if (d != dom_[b]) {
+                dom_[b] = d;
+                changed = true;
+            }
+        }
+    }
+
+    // Post-dominators.  A function with several independent exits has no
+    // common post-dominator, which shows up as an empty intersection below.
+    for (const std::string& b : reachable_) {
+        auto sit = succ_.find(b);
+        const bool exit = sit == succ_.end() || sit->second.empty();
+        pdom_[b] = exit ? std::set<std::string>{b} : all;
+    }
+    changed = true;
+    while (changed) {
+        changed = false;
+        for (const std::string& b : reachable_) {
+            auto sit = succ_.find(b);
+            std::set<std::string> d;
+            if (sit == succ_.end() || sit->second.empty()) {
+                d.insert(b);
+            } else {
+                bool first = true;
+                for (const std::string& s : sit->second) {
+                    if (!reachable_.count(s)) continue;
+                    if (first) {
+                        d = pdom_[s];
+                        first = false;
+                    } else {
+                        d = intersect(d, pdom_[s]);
+                    }
+                }
+                d.insert(b);
+            }
+            if (d != pdom_[b]) {
+                pdom_[b] = d;
+                changed = true;
+            }
+        }
+    }
+    auto ipdom = [&](const std::string& b) -> std::string {
+        auto it = pdom_.find(b);
+        if (it == pdom_.end()) return "";
+        std::string best;
+        for (const std::string& p : it->second) {
+            if (p == b) continue;
+            if (best.empty() || pdom_[p].size() < pdom_[best].size())
+                best = p;
+        }
+        return best;
+    };
+
+    // Natural loops (back edges) and their single preheader/exit.
+    std::map<std::string, std::set<std::string>> latches;
+    for (const std::string& u : reachable_) {
+        auto sit = succ_.find(u);
+        if (sit == succ_.end()) continue;
+        for (const std::string& v : sit->second) {
+            if (reachable_.count(v) && dom_[u].count(v))
+                latches[v].insert(u);
+        }
+    }
+    for (const auto& entry : latches) {
+        LoopInfo li;
+        li.header = entry.first;
+        li.body.insert(li.header);
+        std::vector<std::string> frontier;
+        for (const std::string& l : entry.second) {
+            li.body.insert(l);
+            frontier.push_back(l);
+        }
+        while (!frontier.empty()) {
+            const std::string b = frontier.back();
+            frontier.pop_back();
+            auto pit = pred_.find(b);
+            if (pit == pred_.end()) continue;
+            for (const std::string& p : pit->second) {
+                if (!reachable_.count(p) || li.body.count(p)) continue;
+                li.body.insert(p);
+                frontier.push_back(p);
+            }
+        }
+        std::set<std::string> outside;
+        auto hp = pred_.find(li.header);
+        if (hp != pred_.end()) {
+            for (const std::string& p : hp->second)
+                if (reachable_.count(p) && !li.body.count(p))
+                    outside.insert(p);
+        }
+        if (outside.size() == 1) {
+            li.preheader = *outside.begin();
+        } else {
+            li.unsupported = "loop header has " +
+                             std::to_string(outside.size()) +
+                             " external predecessors";
+        }
+        std::set<std::string> exits;
+        for (const std::string& b : li.body) {
+            auto sit = succ_.find(b);
+            if (sit == succ_.end()) continue;
+            for (const std::string& s : sit->second)
+                if (reachable_.count(s) && !li.body.count(s)) exits.insert(s);
+        }
+        if (exits.size() == 1) {
+            li.exit = *exits.begin();
+        } else if (!exits.empty()) {
+            li.unsupported = "loop has " + std::to_string(exits.size()) +
+                             " exit blocks";
+        }
+        loops_[li.header] = li;
+    }
+    for (const std::string& b : reachable_) {
+        std::string best;
+        for (const auto& lp : loops_) {
+            if (!lp.second.body.count(b)) continue;
+            if (best.empty() || lp.second.body.size() <
+                                     loops_[best].body.size())
+                best = lp.first;
+        }
+        if (!best.empty()) block_loop_[b] = best;
+    }
+
+    auto cond_uniform = [&](const std::string& b) -> bool {
+        auto it = terms_.find(b);
+        if (it == terms_.end() || it->second.kind != Term::CondBranch)
+            return true;
+        return operand_uniform(it->second.cond);
+    };
+
+    // First pass: a loop needs a region when a non-uniform condition can leave
+    // it.  Both-inside branches are ordinary nested selections.
+    for (const std::string& b : blocks_) {
+        if (!reachable_.count(b)) continue;
+        auto tit = terms_.find(b);
+        if (tit == terms_.end() || tit->second.kind != Term::CondBranch)
+            continue;
+        if (cond_uniform(b)) continue;
+        auto lit = block_loop_.find(b);
+        if (lit == block_loop_.end()) continue;
+        LoopInfo& li = loops_[lit->second];
+        const bool tin = li.body.count(tit->second.t) != 0;
+        const bool fin = li.body.count(tit->second.f) != 0;
+        if (tin == fin) {
+            if (!tin) {
+                li.needs_region = true;
+                li.unsupported =
+                    "non-uniform branch leaves the loop through two targets";
+            }
+            continue;
+        }
+        const std::string out = tin ? tit->second.f : tit->second.t;
+        li.needs_region = true;
+        if (li.exit.empty() || out != li.exit)
+            li.unsupported =
+                "non-uniform branch leaves the loop through a non-merge exit";
+    }
+
+    for (auto& lp : loops_) {
+        LoopInfo& li = lp.second;
+        if (!li.needs_region) continue;
+        if (!li.unsupported.empty())
+            return fail("LLVM backend: unsupported divergent control flow: " +
+                        li.unsupported);
+        if (li.preheader.empty()) {
+            return fail("LLVM backend: unsupported divergent loop: no unique "
+                        "preheader");
+        }
+        if (!dom_[li.exit].count(li.preheader)) {
+            return fail("LLVM backend: unsupported divergent loop: preheader "
+                        "does not dominate the exit block");
+        }
+        if (block_ix_[li.preheader] >= block_ix_[li.exit]) {
+            return fail("LLVM backend: unsupported divergent loop: exit block "
+                        "is not after the preheader in the emitted order");
+        }
+        // Coalesce a nested loop that shares an exit with an enclosing region:
+        // breaking the inner loop leaves both, so the outer region suffices.
+        for (const auto& other : loops_) {
+            if (other.first == lp.first || !other.second.needs_region ||
+                other.second.exit != li.exit)
+                continue;
+            if (dom_[li.preheader].count(other.second.preheader) &&
+                !dom_[li.preheader].count(li.exit)) {
+                li.open_region = false;
+                break;
+            }
+        }
+        if (li.open_region) {
+            auto& ops = bssy_opens_[li.preheader];
+            if (std::find(ops.begin(), ops.end(), li.exit) == ops.end())
+                ops.push_back(li.exit);
+            bsync_blocks_.insert(li.exit);
+        }
+    }
+
+    // Branch plans.
+    for (const std::string& b : blocks_) {
+        auto tit = terms_.find(b);
+        if (tit == terms_.end() || tit->second.kind != Term::CondBranch)
+            continue;
+        if (!reachable_.count(b)) continue;
+        BranchPlan plan;
+        const Term& term = tit->second;
+        if (!cond_uniform(b)) {
+            auto lit = block_loop_.find(b);
+            if (lit != block_loop_.end()) {
+                LoopInfo& li = loops_[lit->second];
+                const bool tin = li.body.count(term.t) != 0;
+                const bool fin = li.body.count(term.f) != 0;
+                if (tin != fin) {
+                    const std::string out = tin ? term.f : term.t;
+                    if (li.exit.empty() || out != li.exit)
+                        return fail(
+                            "LLVM backend: unsupported divergent branch "
+                            "leaving a loop through a non-merge block");
+                    plan.mode = term.t == out ? BranchPlan::PBreakTrue
+                                              : BranchPlan::PBreakFalse;
+                } else if (!tin) {
+                    return fail(
+                        "LLVM backend: unsupported divergent branch with two "
+                        "loop-exit targets (unstructured CFG)");
+                } else {
+                    const std::string join = ipdom(b);
+                    if (join.empty() || join == b || !li.body.count(join))
+                        return fail(
+                            "LLVM backend: unsupported divergent branch "
+                            "inside a loop without a local reconvergence "
+                            "block (unstructured CFG)");
+                    plan.mode = BranchPlan::Selection;
+                    plan.join = join;
+                }
+            } else {
+                const std::string join = ipdom(b);
+                if (join.empty() || join == b)
+                    return fail(
+                        "LLVM backend: unsupported non-uniform branch with no "
+                        "structured reconvergence block (unstructured CFG)");
+                plan.mode = BranchPlan::Selection;
+                plan.join = join;
+            }
+        }
+        branch_plans_[b] = plan;
+    }
+
+    // Coalesce regions that share a join and are simultaneously open along a
+    // dominator path.  One BSYNC then closes both continuations.
+    for (auto& bp : branch_plans_) {
+        if (bp.second.mode != BranchPlan::Selection) continue;
+        const std::string& b = bp.first;
+        const std::string& join = bp.second.join;
+        bool open = true;
+        for (const auto& other : branch_plans_) {
+            if (other.first == b ||
+                other.second.mode != BranchPlan::Selection ||
+                other.second.join != join)
+                continue;
+            if (dom_[b].count(other.first) && !dom_[b].count(join)) {
+                open = false;
+                break;
+            }
+        }
+        if (open) {
+            for (const auto& lp : loops_) {
+                if (!lp.second.needs_region || !lp.second.open_region ||
+                    lp.second.exit != join)
+                    continue;
+                if (dom_[b].count(lp.second.preheader) &&
+                    !dom_[b].count(join)) {
+                    open = false;
+                    break;
+                }
+            }
+        }
+        if (block_ix_[join] <= block_ix_[b])
+            return fail(
+                "LLVM backend: unsupported non-uniform branch whose merge "
+                "does not follow it in the emitted order");
+        if (open && !dom_[join].count(b))
+            return fail(
+                "LLVM backend: unsupported non-uniform branch whose merge is "
+                "not dominated by the open region");
+        bp.second.open_region = open;
+        if (open) bsync_blocks_.insert(join);
+    }
+
+    // Outer regions open first when several share a preheader; their joins are
+    // later in the emitted block order.
+    for (auto& op : bssy_opens_) {
+        std::sort(op.second.begin(), op.second.end(),
+                  [&](const std::string& a, const std::string& c) {
+                      return block_ix_[a] > block_ix_[c];
+                  });
+    }
+    return true;
+}
+
 bool Backend::collect_phis(const std::string& ir) {
     std::istringstream is(ir);
     std::string line;
@@ -1704,6 +2257,20 @@ bool Backend::lower_branch(const std::string& rest) {
     if (!f.empty() && f[0] == '%') f = f.substr(1);
     if (!emit_edges(current_block_, t)) return false;
     if (!emit_edges(current_block_, f)) return false;
+    const auto plan_it = branch_plans_.find(current_block_);
+    const BranchPlan* plan =
+        plan_it == branch_plans_.end() ? nullptr : &plan_it->second;
+    if (plan && c.kind == Val::Pred) {
+        if (plan->mode == BranchPlan::PBreakTrue ||
+            plan->mode == BranchPlan::PBreakFalse) {
+            const bool exit_on_true = plan->mode == BranchPlan::PBreakTrue;
+            b_.pbreak(c.reg, !exit_on_true);
+            b_.bra(label_for(exit_on_true ? f : t));
+            return true;
+        }
+        if (plan->mode == BranchPlan::Selection && plan->open_region)
+            b_.bssy(label_for(plan->join));
+    }
     if (c.kind == Val::Pred) {
         b_.bra_pred(c.reg, false, label_for(t));
         b_.bra(label_for(f));
@@ -1720,8 +2287,8 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
     const std::vector<std::string> parts = split_top(rest, ',');
     if (parts.size() != 3) return fail("LLVM backend: malformed select");
     std::vector<std::string> head = words(parts[0]);
-    if (head.size() < 3) return fail("LLVM backend: malformed select head");
-    const std::string cond = head[2];
+    if (head.size() < 2) return fail("LLVM backend: malformed select head");
+    const std::string cond = head.back();
     std::string ty, av, bv;
     if (!parse_typed(parts[1], &ty, &av)) return false;
     if (!parse_typed(parts[2], &ty, &bv)) return false;
@@ -1731,8 +2298,55 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         return false;
     if (c.kind != Val::Pred)
         return fail("LLVM backend: select condition must be a predicate");
+    if (ty == "i1") {
+        // Boolean select: materialise the three predicates as 0/1 lane bits,
+        // combine with integer logic, and turn the result back into a
+        // predicate.  simplifycfg uses this form for merged guards/breaks.
+        auto bits = [&](const Val& v, int reg) -> bool {
+            if (v.kind == Val::Pred) {
+                aisa::Instr p2r;
+                p2r.cls = aisa::CLS_MISC;
+                p2r.op = aisa::misc::P2R;
+                p2r.rd = static_cast<uint8_t>(reg);
+                p2r.pred = static_cast<uint8_t>(v.reg);
+                b_.emit(p2r);
+                return true;
+            }
+            if (v.kind == Val::ImmInt) {
+                materialize_int(reg, v.imm != 0 ? 1 : 0);
+                return true;
+            }
+            if (v.kind == Val::Reg) {
+                b_.emit(aisa::make_mov(reg, v.reg));
+                return true;
+            }
+            return fail("LLVM backend: unsupported i1 select operand");
+        };
+        if (!bits(c, kScratchA) || !bits(a, kScratchB) ||
+            !bits(b, kScratchC))
+            return false;
+        materialize_int(kScratchD, -1);
+        b_.emit(aisa::make_alu(aisa::alu::XOR, kScratchD, kScratchA,
+                               kScratchD));
+        b_.emit(aisa::make_alu(aisa::alu::AND, kScratchD, kScratchD,
+                               kScratchC));
+        b_.emit(aisa::make_alu(aisa::alu::AND, kScratchA, kScratchA,
+                               kScratchB));
+        b_.emit(aisa::make_alu(aisa::alu::OR, kScratchD, kScratchA,
+                               kScratchD));
+        int pred_no = alloc_pred();
+        if (pred_no < 0) return false;
+        aisa::Instr r2p;
+        r2p.cls = aisa::CLS_MISC;
+        r2p.op = aisa::misc::R2P;
+        r2p.rd = static_cast<uint8_t>(pred_no);
+        r2p.ra = static_cast<uint8_t>(kScratchD);
+        b_.emit(r2p);
+        vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+        return true;
+    }
     if (ty != "float" && ty != "i32")
-        return fail("LLVM backend: select supports float/i32 only");
+        return fail("LLVM backend: select supports float/i32/i1 only");
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     int ra = -1, rb = -1;
@@ -1835,6 +2449,12 @@ bool Backend::lower_line(const std::string& raw) {
         if (!name.empty() && name[0] == '%') name = name.substr(1);
         current_block_ = name;
         b_.bind(label_for(name));
+        if (bsync_blocks_.count(name)) b_.bsync();
+        auto oit = bssy_opens_.find(name);
+        if (oit != bssy_opens_.end()) {
+            for (const std::string& join : oit->second)
+                b_.bssy(label_for(join));
+        }
         return true;
     }
     std::string lhs;
@@ -1892,6 +2512,7 @@ bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
                   std::string* listing) {
     if (ir.find("call void @aurora.coop_") != std::string::npos)
         value_limit_ = kCoopValueEnd;
+    if (!analyze_cfg(ir)) return false;
     if (!analyze_uses(ir)) return false;
     if (!parse_and_lower(ir)) return false;
     std::string err;

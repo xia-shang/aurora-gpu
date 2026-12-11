@@ -3003,11 +3003,9 @@ private:
                     return fail(error, "malformed OpBranchConditional");
                 Emitted c;
                 if (!operand(ins.args[0], &c, error)) return false;
-                if (opts_.reject_non_uniform_branches && !c.uniform)
-                    return fail(error,
-                                "non-uniform branch condition rejected by "
-                                "reject_non_uniform_branches (AISA requires "
-                                "uniform control flow)");
+                // Uniformity is re-analysed on the optimized LLVM IR; the
+                // AISA backend keeps uniform branches on the fast path and
+                // lowers structured non-uniform branches to BSSY/BSYNC.
                 emit_line("br i1 " + c.text + ", label %bb" +
                           std::to_string(ins.args[1]) + ", label %bb" +
                           std::to_string(ins.args[2]));
