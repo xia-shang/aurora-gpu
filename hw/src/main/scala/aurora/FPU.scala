@@ -110,7 +110,7 @@ class FP32Add extends Module {
       FPUtil.inf(bigSign),
       Mux(
         isZeroRes,
-        0.U(32.W),
+        Cat(sa && sb, 0.U(31.W)),
         Mux(overflow, FPUtil.inf(bigSign), normalOut)
       )
     )
@@ -145,26 +145,40 @@ class FP32Mul extends Module {
   val expB = Mux(eb === 0.U, 1.U, eb)
 
   val prod = sigA * sigB
-  val expSum = expA.zext + expB.zext - 127.S
-  val msb = PriorityEncoder(Reverse(prod))
-  // Product of two 24-bit normalized significands lies in [2^46, 2^48).
-  val needShift = prod(47)
-  val prodN = Mux(needShift, prod >> 1, prod)
-  val expN0 = expSum + needShift.zext
-  val stickyShift = needShift && prod(0)
+  // The significand product is normalized so bit 46 is the leading one. A
+  // product of two subnormal inputs (or one subnormal and one normal) can have
+  // its leading bit far below bit 46, so shift left as needed; a full product
+  // of two normal significands can reach bit 47 and shifts right by one.
+  // PriorityEncoder(Reverse(x)) is the distance from the MSB, so subtract it
+  // from 47 to get the leading-bit index.
+  val lead = 47.U - PriorityEncoder(Reverse(prod))
+  val leftShift = Mux(lead < 46.U, 46.U - lead, 0.U)
+  val rightShift = Mux(lead > 46.U, lead - 46.U, 0.U)
+  val prodWide = (prod << leftShift)(95, 0)
+  val prodN = (prodWide >> rightShift)(95, 0)
+  val shiftSticky = Mux(rightShift === 1.U, prod(0), false.B)
+  // True exponent, then the subnormal-output right shift. Use 12-bit signed
+  // arithmetic so a large accumulated exponent cannot wrap before the overflow
+  // check.
+  val eA = expA.zext.pad(12).asSInt
+  val eB = expB.zext.pad(12).asSInt
+  val eLead = lead.zext.pad(12).asSInt
+  val expN0 = eA + eB - 127.S(12.W) + eLead - 46.S(12.W)
+  val expOverflow = expN0 >= 255.S
 
   val subnormal = expN0 < 1.S
   val extraRight = Mux(subnormal, 1.S - expN0, 0.S)
   val expNorm = Mux(subnormal, 0.U, expN0.asUInt)(7, 0)
 
-  val extraC = Mux(extraRight > 40.S, 40.U, extraRight.asUInt)(6, 0)
-  val shifted = (prodN >> extraC)(47, 0)
-  val dropped = (prodN & ((1.U(64.W) << extraC) - 1.U)) =/= 0.U
-  val sticky = stickyShift || dropped || shifted(20, 0).orR
-
+  val extraC = Mux(extraRight > 70.S, 70.U, extraRight.asUInt)(7, 0)
+  val shifted = (prodN >> extraC)(95, 0)
+  val dropped = (prodN & ((BigInt(1) << 96).U - 1.U) & ((1.U(96.W) << extraC) - 1.U)) =/= 0.U
+  // Bits 22/21/23 of the normalized value are guard/round/lsb; everything
+  // below bit 20 and any right-shifted product bit is sticky.
   val guard = shifted(22)
   val roundBit = shifted(21)
   val lsb = shifted(23)
+  val sticky = shiftSticky || dropped || shifted(20, 0).orR
   val roundUp = guard && (roundBit || sticky || lsb)
   val rounded = shifted +& (Mux(roundUp, 1.U, 0.U) << 22)
   val carry = rounded(47)
@@ -183,7 +197,7 @@ class FP32Mul extends Module {
     Mux(
       infRes,
       FPUtil.inf(sa ^ sb),
-      Mux(zeroRes, Cat(sa ^ sb, 0.U(31.W)), Mux(expFinal >= 255.U, FPUtil.inf(sa ^ sb), normalOut))
+      Mux(zeroRes, Cat(sa ^ sb, 0.U(31.W)), Mux(expOverflow || expFinal >= 255.U, FPUtil.inf(sa ^ sb), normalOut))
     )
   )
 }
@@ -374,8 +388,8 @@ class FPU extends Module {
   val gt = !(aNaN || bNaN) && gtSign
   val le = lt || eq
   val ge = gt || eq
-  val fmin = Mux(aNaN, b, Mux(bNaN, a, Mux(aZero && bZero, Cat(a(31) && b(31), 0.U(31.W)), Mux(lt, a, b))))
-  val fmax = Mux(aNaN, b, Mux(bNaN, a, Mux(aZero && bZero, Cat(a(31) || b(31), 0.U(31.W)), Mux(gt, a, b))))
+  val fmin = Mux(aNaN, b, Mux(bNaN, a, Mux(aZero && bZero, Cat(a(31) || b(31), 0.U(31.W)), Mux(lt, a, b))))
+  val fmax = Mux(aNaN, b, Mux(bNaN, a, Mux(aZero && bZero, Cat(a(31) && b(31), 0.U(31.W)), Mux(gt, a, b))))
 
   val divSqrt = (io.op === ISA.Fp.FDIV.U) || (io.op === ISA.Fp.FSQRT.U) ||
     (io.op === ISA.Fp.FRCP.U) || (io.op === ISA.Fp.FRSQ.U)
