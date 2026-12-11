@@ -23,6 +23,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     // and before the L1D request. Shared and constant accesses stay untranslated.
     val mmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
     val mmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+    /** Instruction-fetch translation channel (shares the MMU with the LSU
+      * through [[MmuPortArbiter]]). */
+    val ifMmuReq = if (c.useMmu) Some(Decoupled(new MmuReq)) else None
+    val ifMmuResp = if (c.useMmu) Some(Flipped(Decoupled(new MmuResp))) else None
+    /** MMU_ENABLE broadcast: when low, fetch bypasses translation and keeps
+      * the original identity/physical path. */
+    val mmuEnable = if (c.useMmu) Some(Input(Bool())) else None
     val mmuFlush = if (c.useMmu) Some(Input(Bool())) else None
     /** Requester privilege for the translation: 1 = U-mode, 0 = S-mode. */
     val mmuUser = if (c.useMmu) Some(Input(Bool())) else None
@@ -165,11 +172,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // busy. Cleared when the in-flight access retires.
   val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: Nil = Enum(7)
-  // NOTE: `sXlate` is appended so the encoding of the original states (and this
-  // 3-bit register) is unchanged when `useMmu=false`. `sPath` walks the mask
-  // stack after a path reaches its region boundary; it is appended for the same
-  // reason. The new states are only reachable from the G3.3 control path.
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: Nil = Enum(8)
+  // NOTE: `sXlate` and `sIFXlate` are appended so the encoding of the original
+  // states (and this 3-bit register) is unchanged when `useMmu=false`.
+  // `sPath` walks the mask stack after a path reaches its region boundary;
+  // `sIFXlate` waits for the instruction-fetch translation. The new states are
+  // only reachable from the G3.3 control path and the MMU fetch path.
   val state = RegInit(sIdle)
   val retired = RegInit(0.U(32.W))
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
@@ -184,6 +192,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val mmuFaultCode = RegInit(0.U(8.W))
   val mmuFaultAddr = RegInit(0.U(64.W))
   val mmuFaultWrite = RegInit(false.B)
+  val mmuFaultExec = RegInit(false.B)
+
+  // Instruction-fetch translation state (only elaborated with `useMmu`). `pc`
+  // stays virtual everywhere; the L1I receives the translated `ifPaddr`.
+  val ifVpc = if (c.useMmu) Some(RegInit(0.U(32.W))) else None
+  val ifPaddr = if (c.useMmu) Some(RegInit(0.U(c.addrBits.W))) else None
+  val ifPaddrValid = if (c.useMmu) Some(RegInit(false.B)) else None
 
   // Launch -------------------------------------------------------------------
   io.launch.ready := !started || (state === sIdle && doneReg)
@@ -195,6 +210,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
     faultCodeReg := 0.U
     xlValid := false.B
     mmuFaultValid := false.B
+    mmuFaultExec := false.B
+    if (c.useMmu) { ifPaddrValid.get := false.B }
     memActive := false.B
     memPhase := 0.U
     memBankCounted := false.B
@@ -245,25 +262,100 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // scoreboard-stalled, and not parked behind a busy LSU. The scheduler adds
   // the round-robin / GTO policy and the pipeline enable.
   val warpEligible = VecInit((0 until W).map { w =>
-    started && !doneReg && active(w) =/= 0.U && !barWait(w) &&
+    started && !doneReg && !faultReg && active(w) =/= 0.U && !barWait(w) &&
       sb.io.ready(w) && !memBlocked(w)
   })
   sched.io.enable :=
     (if (c.backgroundMemory) state === sIdle else state === sIdle && !memActive)
   sched.io.ready := warpEligible.asUInt
-  sched.io.fire := io.ireq.fire
   val chosen = sched.io.chosen
   val anyReady = sched.io.valid
 
-  io.ireq.valid := anyReady
-  io.ireq.bits.pc := pc(chosen)
+  // Instruction fetch --------------------------------------------------------
+  // With `useMmu` and runtime translation enabled, the 32-bit virtual PC is
+  // translated before the L1I request. The L1I is PA-indexed/tagged, so the
+  // translated address is what reaches the cache; `pc`/`pcHist` stay virtual
+  // for branches, `pc+8`, debug and the perf hotspot map.
+  val ifTranslate = if (c.useMmu) io.mmuEnable.get else false.B
 
-  when(state === sIdle && anyReady && io.ireq.ready) {
-    curWarp := chosen
-    state := sFetch
+  if (c.useMmu) {
+    val ifReq = io.ifMmuReq.get
+    val ifResp = io.ifMmuResp.get
+    ifReq.valid := state === sIdle && anyReady && ifTranslate
+    ifReq.bits.vaddr := Cat(0.U(32.W), pc(chosen))
+    ifReq.bits.write := false.B
+    ifReq.bits.exec := true.B
+    ifReq.bits.user := io.mmuUser.get
+    ifResp.ready := state === sIFXlate
+
+    // Fetch translation advances the scheduler so a stalled L1I/MMU cannot
+    // skip the selected warp. With translation off, fire on the L1I handshake
+    // exactly as the pre-MMU path did.
+    sched.io.fire := Mux(ifTranslate, ifReq.fire, io.ireq.fire)
+
+    when(state === sIdle && anyReady) {
+      when(ifTranslate) {
+        when(ifReq.ready) {
+          curWarp := chosen
+          ifVpc.get := pc(chosen)
+          ifPaddrValid.get := false.B
+          state := sIFXlate
+        }
+      }.elsewhen(io.ireq.ready) {
+        // Runtime bypass (MMU_ENABLE=0): identical to the useMmu=false path.
+        curWarp := chosen
+        state := sFetch
+      }
+    }
+
+    when(state === sIFXlate && ifResp.valid) {
+      when(ifResp.bits.fault) {
+        // First fault wins: abort the kernel exactly like a data fault, but
+        // record the fetch access type (exec=1) and ISA code 3.
+        when(!faultReg) {
+          faultReg := true.B
+          faultCodeReg := 3.U
+          mmuFaultValid := true.B
+          mmuFaultCode := ifResp.bits.faultCode
+          mmuFaultAddr := Cat(0.U(32.W), ifVpc.get)
+          mmuFaultWrite := false.B
+          mmuFaultExec := true.B
+        }
+        for (wb <- 0 until W) {
+          exited(wb) := exited(wb) | active(wb)
+          active(wb) := 0.U
+          maskDepth(wb) := 0.U
+        }
+        ifPaddrValid.get := false.B
+        state := sIdle
+      }.otherwise {
+        ifPaddr.get := ifResp.bits.paddr
+        ifPaddrValid.get := true.B
+        state := sFetch
+      }
+    }
+
+    // While translating, the L1I request waits in sFetch until `ifPaddr` is
+    // valid; with translation off it is the original sIdle identity request.
+    io.ireq.valid := Mux(ifTranslate, state === sFetch && ifPaddrValid.get,
+      state === sIdle && anyReady)
+    io.ireq.bits.pc := Mux(ifTranslate, ifVpc.get, pc(chosen))
+    io.ireq.bits.paddr := Mux(ifTranslate, ifPaddr.get,
+      Cat(0.U((c.addrBits - 32).W), pc(chosen)))
+    when(state === sFetch && io.ireq.fire) {
+      ifPaddrValid.get := false.B
+    }
+  } else {
+    sched.io.fire := io.ireq.fire
+    io.ireq.valid := anyReady
+    io.ireq.bits.pc := pc(chosen)
+    io.ireq.bits.paddr := Cat(0.U((c.addrBits - 32).W), pc(chosen))
+    when(state === sIdle && anyReady && io.ireq.ready) {
+      curWarp := chosen
+      state := sFetch
+    }
   }
 
-  // Fetch --------------------------------------------------------------------
   io.iresp.ready := state === sFetch
   when(state === sFetch && io.iresp.valid) {
     instReg := io.iresp.bits.inst
@@ -513,6 +605,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
     f.code := mmuFaultCode
     f.addr := mmuFaultAddr
     f.write := mmuFaultWrite
+    f.exec := mmuFaultExec
   }
 
   def isMemOp(op: UInt): Bool =
@@ -1316,6 +1409,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           mmuFaultCode := resp.bits.faultCode
           mmuFaultAddr := memVaddr.get(laneIdx)
           mmuFaultWrite := isStore
+          mmuFaultExec := false.B
           for (wb <- 0 until W) {
             exited(wb) := exited(wb) | active(wb)
             active(wb) := 0.U
@@ -1470,7 +1564,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
         perfIssued := perfIssued + 1.U
         perfWarpIssued(chosen) := perfWarpIssued(chosen) + 1.U
       }
-      when(state === sFetch) { perfFetchStall := perfFetchStall + 1.U }
+      when(state === sFetch || (if (c.useMmu) state === sIFXlate else false.B)) {
+        perfFetchStall := perfFetchStall + 1.U
+      }
       when(state === sExec || state === sMma) { perfExecCycles := perfExecCycles + 1.U }
       when(state === sIdle && !anyReady) {
         when(barWait.asUInt.orR) { perfBarStall := perfBarStall + 1.U }

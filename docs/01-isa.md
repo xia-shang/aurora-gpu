@@ -434,6 +434,15 @@ u32 num_gprs       // registers per thread (multiple of 8, <= 32)
 u32 reserved
 ```
 
+When the MMU is enabled (`MMU_ENABLE=1`), `code_addr + entry_pc` is a **virtual**
+instruction address, translated by the CU's Sv39 MMU before the L1I (G4.4b).
+The implemented hardware field is 32-bit, so the code VA must be below 4 GiB;
+`PC`, `pc+8`, branches, `JMP.IND` (`ra`) and `pcHist` all stay virtual, while
+the L1I is indexed/tagged by the translated physical address. With
+`MMU_ENABLE=0` the same fields are physical/identity addresses. The slice is
+partial: no fetch uTLB, shared GPU MMU/PASID, two-stage translation or remote
+shootdown yet.
+
 Constant bank layout:
 
 ```

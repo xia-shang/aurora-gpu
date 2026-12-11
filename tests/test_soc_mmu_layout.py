@@ -8,7 +8,9 @@ physical addresses and points ``satp`` at them:
 * ``root[1]``: pointer to a level-1 table for VA ``[1 GiB, 2 GiB)``;
 * ``l1[0]``: pointer to a level-0 table for VA ``[1 GiB, 1 GiB + 2 MiB)``;
 * ``l0[0]``: 4 KiB leaf ``VA 0x4000_0000 -> PA 0x0001_0000`` (vecadd A, read);
-* ``l0[1]``: 4 KiB leaf ``VA 0x4000_1000 -> PA 0x0001_1000`` (vecadd C, write).
+* ``l0[1]``: 4 KiB leaf ``VA 0x4000_1000 -> PA 0x0001_1000`` (vecadd C, write);
+* ``l0[3]``: 4 KiB leaf ``VA 0x4000_3000 -> PA 0x0004_0000`` (remapped
+  instruction-fetch window for the G4.4b I-fetch tests).
 
 This test parses the firmware's address ``#define``s (so it fails if the
 firmware and the testbench constants drift), rebuilds the exact table image,
@@ -49,11 +51,13 @@ PTE_X = 0x008
 PTE_A = 0x040
 PTE_D = 0x080
 PTE_RW = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D
+PTE_RX = PTE_V | PTE_R | PTE_X | PTE_A | PTE_D
 
 
 def firmware_defines(path: str) -> dict[str, int]:
     """Extract the integer ``#define``s used to place the firmware page tables."""
     wanted = {"MMU_ROOT", "MMU_L1", "MMU_L0", "GPU_A", "GPU_C",
+              "GPU_CODE_VA", "GPU_KERNEL_CODE",
               "MMU_ROOT_B", "MMU_L1_B", "MMU_L0_B", "GPU_A2", "GPU_C2"}
     found: dict[str, int] = {}
     with open(path, encoding="utf-8") as f:
@@ -75,6 +79,8 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         self.l0 = self.defs["MMU_L0"]
         self.gpu_a = self.defs["GPU_A"]
         self.gpu_c = self.defs["GPU_C"]
+        self.gpu_code_va = self.defs["GPU_CODE_VA"]
+        self.gpu_kernel_code = self.defs["GPU_KERNEL_CODE"]
         self.root_b = self.defs["MMU_ROOT_B"]
         self.l1_b = self.defs["MMU_L1_B"]
         self.l0_b = self.defs["MMU_L0_B"]
@@ -99,6 +105,9 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
                   ((self.gpu_a >> PAGE_SHIFT) << 10) | PTE_RW)
         write_pte(self.mem, self.l0 + 1 * 8,
                   ((self.gpu_c >> PAGE_SHIFT) << 10) | PTE_RW)
+        # l0[3]: remapped instruction-fetch window VA 0x4000_3000 -> code PA.
+        write_pte(self.mem, self.l0 + 3 * 8,
+                  ((self.gpu_kernel_code >> PAGE_SHIFT) << 10) | PTE_RX)
         # Context B (MMU v2 ASID test): same identity leaf, different A/C pages.
         for pa in (self.root_b, self.l1_b, self.l0_b):
             self.mem[pa:pa + 4096] = b"\x00" * 4096
@@ -133,10 +142,13 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
                          ((self.gpu_a >> PAGE_SHIFT) << 10) | PTE_RW)
         self.assertEqual(read_pte(self.mem, self.l0 + 8),
                          ((self.gpu_c >> PAGE_SHIFT) << 10) | PTE_RW)
+        self.assertEqual(read_pte(self.mem, self.l0 + 3 * 8),
+                         ((self.gpu_kernel_code >> PAGE_SHIFT) << 10) | PTE_RX)
 
     def test_reserved_pte_bits_zero(self) -> None:
         # The RTL faults when PTE[53:38] != 0 (PA outside the 40-bit space).
-        for addr in (self.root, self.root + 8, self.l1, self.l0, self.l0 + 8):
+        for addr in (self.root, self.root + 8, self.l1, self.l0, self.l0 + 8,
+                     self.l0 + 3 * 8):
             self.assertEqual((read_pte(self.mem, addr) >> 38) & 0xFFFF, 0)
 
     # -- identity 1 GiB leaf ----------------------------------------------
@@ -157,6 +169,15 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         self.check(0x40001000, 0x11000, write=True)
         self.check(0x40001004, 0x11004, write=True)
         self.check(0x40001FFC, 0x11FFC, write=True)
+
+    def test_remapped_code_page(self) -> None:
+        # G4.4b fetch window: the same physical code page is reachable through
+        # a second VA, and the leaf is executable (X=1).
+        self.check(self.gpu_code_va, self.gpu_kernel_code)
+        self.check(self.gpu_code_va + 0x7C, self.gpu_kernel_code + 0x7C)
+        got = translate(self.mem, self.satp, True, self.gpu_code_va,
+                        exec_=True)
+        self.assertEqual(got, (self.gpu_kernel_code, 0, FAULT_NONE))
 
     def test_remapped_pages_readable(self) -> None:
         # A is read by the kernel; C is only written, but both pages are R/W.

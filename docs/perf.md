@@ -140,6 +140,12 @@ but are counted as executed.
 | `dram__bytes_read` | Bytes read from external memory: full 64-byte fills, 4 bytes for an atomic RMW. |
 | `dram__bytes_write` | Strobed write-through bytes and full 64-byte dirty writebacks. |
 
+**Fetch stall (G4.4b).** `PERF_FETCH_STALL` counts cycles in the L1I wait state
+and, when `useMmu` translation is enabled, the new fetch-translation wait state
+(`sIFXlate`) as well. A translated fetch therefore spends at least one MMU
+round trip in this bucket in addition to the L1I hit/miss time; the L1I
+request/hit/line counters themselves remain measured on the translated PA.
+
 The JSON also carries an explicit `l2` object (`enabled`, `lines`,
 `line_bytes`, `requests`, `reads`, `read_hits`, `read_misses`,
 `read_hit_rate`, `writes`, `write_hits`, `write_misses`, `atomics`,
@@ -183,7 +189,7 @@ Nsight PC-sampling replacement.
 | `0x0210` | `PERF_SCHED_BUBBLE` | RO | no-ready-warp cycles |
 | `0x0214` | `PERF_MEM_STALL` | RO | memory-state cycles |
 | `0x0218` | `PERF_BAR_STALL` | RO | barrier-stall cycles |
-| `0x021c` | `PERF_FETCH_STALL` | RO | instruction-fetch stalls |
+| `0x021c` | `PERF_FETCH_STALL` | RO | instruction-fetch stalls (L1I + fetch translation) |
 | `0x0220` | `PERF_EXEC_CYCLES` | RO | execute/MMA cycles |
 | `0x0224` | `PERF_BRANCHES` | RO | control instructions |
 | `0x0228` | `PERF_FP_INSTS` | RO | FP instructions |

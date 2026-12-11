@@ -73,10 +73,12 @@ ordinary system-memory allocations.
 - **No VRAM split.** `aurora_bo_*` allocations are system-memory ranges with a
   GPU-visible device address. There is no separate local-memory pool to copy
   into or out of.
-- **GPU page tables.** The Sv39 MMU on the GPU global data path can translate
-  GPU virtual addresses to system physical addresses when enabled. On the SoC
-  the boot firmware owns the page tables; without the MMU, addresses are
-  physical. Instruction fetch remains physical (phase-2 gap).
+- **GPU page tables.** The Sv39 MMU on the GPU global data and instruction
+  fetch paths can translate GPU virtual addresses to system physical addresses
+  when enabled (G4.4b). On the SoC the boot firmware owns the page tables and
+  the code VA is 32-bit; without the MMU, addresses are physical. Fetch
+  translation still uses the per-CU MMU (no shared GPU MMU, fetch uTLB or
+  remote shootdown yet).
 - **Coherence.** v1 has no hardware CPU↔GPU cache coherence. The first UMA
   implementation must use uncached/write-combined mappings for shared buffers or
   explicit `MEMBAR.GPU` plus CPU cache maintenance at command boundaries. A

@@ -446,6 +446,47 @@ def build_directed(sc: Scenario) -> None:
 
 
 # ---------------------------------------------------------------------------
+# Directed instruction-fetch (exec) group
+# ---------------------------------------------------------------------------
+
+def build_exec_directed(sc: Scenario) -> None:
+    """Instruction-fetch translation coverage.
+
+    Kept in its own group and appended after the data groups/random sequence so
+    the existing directed ``memreads`` expectations cannot change. The CU now
+    issues ``exec=1`` fetch translations; these requests pin the ISA-level
+    permission, privilege, A/D, invalid-PTE and superpage behaviour.
+    """
+    b = sc.new_group()
+    b.map(0x9000_0000, 0x0090_0000, 4096, r=True, w=False, x=True)
+    b.map(0x9000_1000, 0x0090_1000, 4096, r=True, w=True, x=False)
+    b.map(0x9000_2000, 0x0090_2000, 4096, r=False, w=False, x=True, u=True)
+    b.map(0x9000_3000, 0x0090_3000, 4096, r=True, w=False, x=True, a=False)
+    inv = b.map(0x9000_4000, 0x0090_4000, 4096, r=True, w=False, x=True)
+    write_pte(sc.image, inv, make_pte(0x9004, v=False))
+    b.map(0x9000_5000, 0x0090_5000, 4096, r=True, w=False, x=True, d=False)
+    b.map(0x9020_0000, 0x0020_0000, 2 * 1024 * 1024,
+          r=True, w=False, x=True)
+    b.map(0xC000_0000, 0x4000_0000, 1 << 30, r=True, w=False, x=True)
+    sc.seal_group()
+    sc.set_satp(b.root)
+
+    sc.req(0x9000_0000, exec_=True, label="exec 4K X ok")
+    sc.req(0x9000_1000, exec_=True, label="exec 4K X=0 permission fault")
+    sc.req(0x9000_2000, exec_=True,
+           label="exec 4K U page in S-mode privilege fault")
+    sc.req(0x9000_2000, exec_=True, user=True,
+           label="exec 4K U page in U-mode")
+    sc.req(0x9000_3000, exec_=True, label="exec 4K A=0 fault")
+    sc.req(0x9000_4000, exec_=True, label="exec 4K invalid PTE")
+    sc.req(0x9000_5000, exec_=True, label="exec 4K D=0 is legal")
+    sc.req(0x9020_0000 + 0x1234, exec_=True, label="exec 2M X megapage")
+    sc.req(0xC000_0000 + 0x5678, exec_=True, label="exec 1G X gigapage")
+    sc.req(0x0000_0100_0000_0000, exec_=True,
+           label="exec non-canonical VA")
+
+
+# ---------------------------------------------------------------------------
 # Random differential
 # ---------------------------------------------------------------------------
 
@@ -650,6 +691,7 @@ def main() -> int:
     sc = Scenario()
     build_directed(sc)
     build_random(sc, args.random, args.seed)
+    build_exec_directed(sc)
     sc.finalize()
     sc.write_files()
 

@@ -1773,6 +1773,7 @@ int main(int argc, char **argv) {
     std::cerr << "fault: code=" << ((f >> 24) & 0xffu)
               << " mmu_detail=0x" << std::hex << ((f >> 8) & 0xffu)
               << " mmu_valid=" << (f & 1u) << " mmu_write=" << ((f >> 16) & 1u)
+              << " mmu_exec=" << ((f >> 17) & 1u)
               << " fault_addr=0x" << host_read(0x01f8) << host_read(0x01f4)
               << std::dec << "\n";
   } else if (!(status & 0x2)) {

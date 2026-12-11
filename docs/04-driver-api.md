@@ -157,6 +157,17 @@ count; the implemented 128-byte layout is in `docs/cp-abi.md` §5. The CP fetche
 descriptors through its own memory master (which joins the shared L2 with the
 CU, MMU, MCU and graphics masters), validates `size`, and writes `RING_HEAD`
 only after retirement.
+
+When the GPU MMU is enabled (`MMU_ENABLE=1`), the instruction stream is
+translated (G4.4b): `CODE_ADDR + ENTRY` is a **virtual** code address, not a
+physical one, and the CU fetches through the per-CU page tables just like
+global data. The implemented code address is **32-bit** (`KernelLaunch.codeAddr`
+and `entryPc` are `UInt(32.W)`), so a kernel must live below 4 GiB; the 64-bit
+`code_addr` in the dispatch descriptor is truncated to that window. There is no
+fetch uTLB, shared GPU MMU/PASID, two-stage translation or remote shootdown
+yet, and a code rewrite at the same PA is made visible by `MMU_FLUSH` or a new
+launch (which flushes the PA-tagged L1I). With `MMU_ENABLE=0` the same fields
+are physical/identity addresses.
 The implemented command-processor and descriptor ABI is in
 [`docs/cp-abi.md`](cp-abi.md).
 The CP derives the AISA kernel-descriptor fields (`docs/01-isa.md §12`) and the

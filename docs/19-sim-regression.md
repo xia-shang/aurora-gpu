@@ -144,7 +144,7 @@ functional RTL cycles, not performance claims.
 | g3-unit (6 Chisel benches) | PASS | — |
 | mcu (57 stages) | PASS | 55977 |
 | cp-unit / cp-context | PASS | 131 / 338 |
-| mmu-unit | PASS | 3119 (321 requests, 160 fault cases) |
+| mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |
 | iommu-unit | PASS | 937 (150 requests, 88 fault cases) |
 | l2-unit | PASS | 349 |

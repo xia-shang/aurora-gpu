@@ -29,9 +29,10 @@
 > controller (the G4 slice has one shared write-back `L2` in `AuroraTop`, see
 > [`03-memory-model.md`](03-memory-model.md) §3), a texture unit, a DMA engine, general-purpose system memory behind
 > the SoC interconnect (UMA; the current SoC uses 4 MiB of on-chip SRAM),
-> Vulkan graphics on the RTL, I-fetch translation and ASIDs, LLM tensor
-> formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async copies,
-> and full primitive assembly beyond the rasterizer's per-triangle setup.
+> Vulkan graphics on the RTL, a shared GPU MMU/PASID, a fetch uTLB, LLM
+> tensor formats beyond INT8/FP16 MMA (BF16/FP8/TF32/INT4), `ldmatrix`/async
+> copies, and full primitive assembly beyond the rasterizer's per-triangle
+> setup.
 > INT8/FP16 MMA and 64/128-bit global/shared accesses are implemented in the
 > bring-up configuration (MMA is gated out of the default Verilator top; wide
 > accesses are serialised 32-bit transactions).
@@ -48,11 +49,14 @@
 > MMIO (128×128 for the standalone triangle/cube, 256×256 default).
 >
 > An Sv39-compatible MMU/TLB/page walker is integrated on the SIMT global data
-> path: per-CU TLB + per-CU 8-entry page-walk cache, a dedicated walker memory
-> master joined into the primary memory port, and an
-> `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR window. Instruction-fetch
-> translation, ASIDs and privilege checks remain phase 2; see
-> `docs/mmu-integration.md`.
+> path and (G4.4b, partial) the instruction-fetch path: per-CU TLB + per-CU
+> 8-entry page-walk cache, a dedicated walker memory master joined into the
+> primary memory port, one MMU port shared by LSU and fetch through a
+> round-robin arbiter, and an `MMU_ENABLE`/`SATP`/`MMU_FLUSH`/`MMU_FAULT` CSR
+> window. Under `MMU_ENABLE=1` the L1I is PA-indexed/tagged and a fetch fault
+> reports ISA code 3 with `MMU_FAULT` bit 17 (`exec`). The code VA is 32 bits;
+> there is no fetch uTLB, shared GPU MMU/PASID, two-stage translation or
+> remote shootdown yet. See `docs/mmu-integration.md`.
 >
 > **Production plan.** This document describes the bring-up architecture and
 > its target refinements. The production-grade requirements are different in
@@ -256,13 +260,15 @@ Target:
 Implemented:
 
 - Global `LDG`/`STG` use Sv39 translation when `AuroraConfig.useMmu` is set and
-  firmware sets `MMU_ENABLE`; instruction fetch, shared and constant accesses
-  remain physical.
+  firmware sets `MMU_ENABLE`; instruction fetch uses the same per-CU MMU
+  (G4.4b, 32-bit code VA), while shared and constant accesses remain physical.
 - Per-CU 32-entry TLB and per-CU 8-entry page-walk cache; 4 KiB, 2 MiB and
   1 GiB leaves. The G4.4 first increment adds 9-bit ASIDs and global entries
   to both arrays, `MMU_FLUSH_ASID` flush-by-ASID shootdown, U/S + SUM/MXR
-  enforcement, and an explicit fault-and-software-manage A/D policy. No shared
-  GPU MMU/PASID, two-stage translation or remote/device shootdown yet.
+  enforcement, and an explicit fault-and-software-manage A/D policy. The
+  fetch slice shares the MMU through a single-outstanding round-robin arbiter
+  and tags/indexes the L1I by translated PA. No shared GPU MMU/PASID,
+  fetch uTLB, two-stage translation or remote/device shootdown yet.
 - The SoC build (`useMmu=true`) runs vecadd through real page tables; the
   standalone Verilator build defaults to `useMmu=false` (`PA = VA[39:0]`).
   Details and the CSR window are in `docs/mmu-integration.md`.

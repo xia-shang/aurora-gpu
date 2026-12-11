@@ -431,6 +431,22 @@ class TranslationTests(MmuModelTestBase):
         self.check(0x6000, exec_=True, paddr=0xC000)
         self.check(0x6000, fault=1, code=FAULT_PERMISSION)
 
+    def test_exec_does_not_require_dirty_bit(self):
+        # D is only required for stores; execute-only/read-execute leaves with
+        # A=1, D=0 are legal fetch targets.
+        self.builder.map(0x9000, 0x11000, 4096, r=True, w=False, x=True, d=False)
+        self.check(0x9000, exec_=True, paddr=0x11000)
+
+    def test_exec_superpages(self):
+        self.builder.map(0x4000_0000, 0x0020_0000, 2 * 1024 * 1024,
+                         r=True, w=False, x=True)
+        self.builder.map(0x8000_0000, 0x4000_0000, 1 << 30,
+                         r=True, w=False, x=True)
+        self.check(0x4000_0000 + 0x1234, exec_=True,
+                   paddr=0x0020_0000 + 0x1234)
+        self.check(0x8000_0000 + 0x5678, exec_=True,
+                   paddr=0x4000_0000 + 0x5678)
+
     def test_permission_write_requires_r(self):
         addr = self.builder.map(0x7000, 0xD000, 4096)
         write_pte(self.mem, addr, make_pte(0xD, r=False, w=True, x=False))

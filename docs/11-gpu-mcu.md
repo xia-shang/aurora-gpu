@@ -486,7 +486,7 @@ with the serial, memory-capped build flow:
 | `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 57 stages |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass, 25 tests |
-| SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | **PASS**: `--mmu` 185,871 cycles (`MMU FAULT OK`/`MMU CTX OK`), default 10,697, `--ring` 11,999, `--triangle32` 107,258, `--ring --triangle32` 104,722 |
+| SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | **PASS**: `--mmu` 198,946 cycles (`MMU FAULT OK`/`MMU CTX OK`/`IFETCH OK`/`IFETCH FAULT OK`), default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
 The 57 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test

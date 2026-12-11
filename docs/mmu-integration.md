@@ -1,21 +1,30 @@
 # Aurora GPU — MMU Integration
 
 Status: the Sv39-compatible MMU/TLB/page walker is implemented, unit-tested
-standalone, and **integrated on the SIMT global data path**. The **first
+standalone, and **integrated on the SIMT global data path and the instruction
+fetch path**. The **first
 MMU v2 (G4.4) increment** adds 9-bit ASIDs, global entries and flush-by-ASID
 shootdown, U/S privilege enforcement with SUM/MXR, and an explicit hardware
-A/D policy. Every
+A/D policy. The **G4.4b instruction-fetch slice** translates every CU fetch
+through the same per-CU MMU when `MMU_ENABLE=1`: `pc` stays virtual and the
+L1I is indexed/tagged/filled by the translated physical address, so a VA remap
+cannot alias or return stale code. LSU and fetch share one MMU port through a
+single-outstanding round-robin `MmuPortArbiter`; fetch faults report ISA code
+3 and set `MMU_FAULT` bit 17 (`exec`). This slice is **partial**: the code VA
+is 32 bits (`codeAddr + entryPc`), and there is still no fetch uTLB, shared
+GPU MMU/PASID, two-stage translation or remote/device TLB shootdown.
+Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
 `AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
 virtual addresses before the L1D request, and the page walker reaches memory
 through a dedicated per-CU master that joins `AuroraTop`'s existing `io.mem`
 port (no new top-level port). The RV32I SoC build enables the MMU and its
-`SOC_MMU` firmware runs vecadd through real page tables, including a deliberate
-fault path.
+`SOC_MMU` firmware runs vecadd through real page tables, including a
+deliberate data-fault path plus a remapped-code launch and fetch-fault matrix.
 
 The default config keeps `useMmu=false`, so the standalone GPU simulator keeps
 the original physical-address path (no MMU state, no walker master, no added
-load/store latency).
+load/store or fetch latency).
 
 Verification status (this branch):
 
@@ -23,15 +32,15 @@ Verification status (this branch):
 |---|---|---|
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
-| Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 321/321 requests pass |
+| Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 331/331 requests pass (includes 10 directed exec requests) |
 | Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 385 tests, 5 skipped, OK |
-| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (260.2 s Verilator walltime, 1.67 GB allocated) |
-| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 185,871 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` |
-| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 11,999 (`VECADD OK (ring)`), `--triangle32` 107,258 (`TRIANGLE OK`), `--ring --triangle32` 104,722 (`TRIANGLE OK (ring)`) |
+| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 155.7 s, 1.10 GB allocated) |
+| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 198,946 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` (see §6) |
+| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 12,004 (`VECADD OK (ring)`), `--ring-multi` 231,565 (`CP RING MULTI OK`), `--triangle32` 108,530 (`TRIANGLE OK`), `--ring --triangle32` 106,051 (`TRIANGLE OK (ring)`) |
 
 The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
 aperture (see §7). The MCU aperture is the first device DMA path to leave the
@@ -53,6 +62,13 @@ class MmuResp extends Bundle {
   val paddr    = UInt(40.W)
   val fault    = Bool()
   val faultCode = UInt(8.W)
+}
+class MmuFault extends Bundle {
+  val valid = Bool()
+  val code  = UInt(8.W)
+  val addr  = UInt(64.W)
+  val write = Bool()
+  val exec  = Bool()            // 1 = instruction fetch
 }
 class MMU(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
@@ -261,7 +277,52 @@ run with `MMU_ENABLE=0` (bypass `PA = VA[39:0]`).
   per-word re-walk only re-reads the same translation (the TLB normally hits);
   misaligned wide accesses fault with `MISALIGNED_ACCESS` before translation.
 
+### 3.2.1 Instruction fetch (G4.4b, partial)
+
+- `pc` is virtual everywhere: branch targets, `pc+8`, `pcHist` and debug all
+  keep the 32-bit code address. On a fetch, the core issues `MmuReq` with
+  `vaddr=zeroExtend(pc)`, `exec=1`, `write=0`, `user=MMU_PRIV[0]`, then waits
+  in the added `sIFXlate` state.
+- The response's physical address is latched in `ifPaddr`; the L1I request
+  carries it on `ICacheReq.paddr`. The L1I indexes, tags, fills and counts
+  hits by `paddr` (`pc` remains in the request only for debug).
+- A response with `fault=1` sets ISA fault 3, latches `MmuFault` with
+  `exec=1`, deactivates every lane/region (kernel abort) and returns to
+  `sIdle`. `faultReg` is added to the warp-ready mask so a faulting kernel
+  cannot fetch again.
+- The L1I has a `flush` input and a fill epoch. `ComputeUnit` asserts it on a
+  host MMU flush/shootdown and on a launch while translation is enabled, so
+  code rewritten at the same PA cannot be served from a stale line; an
+  in-flight pre-flush fill is not allowed to re-validate.
+- With `MMU_ENABLE=0` the core bypasses translation and drives
+  `paddr=zeroExtend(pc)` exactly as the pre-MMU path did. With
+  `useMmu=false` no fetch-MMU ports or state are elaborated.
+
+Limits: only the low 32 bits of `codeAddr + entryPc` form the VA; the 33rd and
+higher bits are zero. The fetch stream shares the per-CU MMU/walker with the
+LSU; there is no separate fetch uTLB, no shared GPU MMU/PASID, no two-stage
+translation and no remote/device shootdown. The L1I is physically tagged but
+not coherent: a code rewrite requires the launch/flush path above.
+
 ### 3.3 Memory arbitration
+
+The CU has one MMU port shared by the LSU and instruction fetch:
+
+```scala
+val mmuArb = Module(new MmuPortArbiter)   // single outstanding, round robin
+core.io.mmuReq.get    <> mmuArb.io.dataReq
+mmuArb.io.dataResp    <> core.io.mmuResp.get
+core.io.ifMmuReq.get  <> mmuArb.io.ifReq
+mmuArb.io.ifResp      <> core.io.ifMmuResp.get
+mmuArb.io.mmuReq      <> mmu.io.req
+mmu.io.resp           <> mmuArb.io.mmuResp
+```
+
+The arbiter owns one `busy`/owner register and alternates priority between the
+two ports. It accepts exactly one request at a time, buffers the `MmuResp` for
+the owner, and asserts that a second request cannot be accepted while one is
+outstanding. Fetch therefore adds latency but cannot starve the LSU (or vice
+versa).
 
 `ComputeUnit` exports the walker as a second memory master:
 
@@ -293,16 +354,15 @@ wrapped in the `rr` width and could omit a requester, deadlocking the walker).
 | Access | Translated? | Notes |
 |---|---|---|
 | `LDG`/`STG`/`LD`/`ST` | yes | per lane, before the L1D request; L1D tags/indexes stay physical |
+| instruction fetch | yes (G4.4b) | when `useMmu` and `MMU_ENABLE=1`; `pc` stays virtual, L1I indexes/tags/fills by translated PA; 32-bit code VA only |
 | `LDS`/`STS` | no | per-CU shared SRAM, 15-bit offset |
 | `LDC` | no | constant bank base comes from the launch descriptor |
-| instruction fetch | no (phase 2) | L1I still tags/indexes by the 32-bit PC as physical |
 
-Instruction-fetch translation is deliberately phase 2. Because the ROM/SRAM
-code window is identity-mapped by the SoC firmware, the current system is
-correct, but a kernel whose code is **not** identity-mapped cannot run yet.
-Phase 2 needs a fetch-translation port shared with the LSU (or a second MMU),
-L1I tag/indexing by the translated PA, and `ICacheResp.fault` propagation to
-ISA fault 3.
+When translation is disabled (`MMU_ENABLE=0`) or `useMmu=false`, instruction
+fetch keeps the original physical/identity path (`PA = zeroExtend(pc)`), so
+the standalone simulator remains bit-identical. Because the SoC ROM/SRAM code
+window is identity-mapped by the firmware, both the identity and the remapped
+code launch are covered in `--mmu` (see §4).
 
 ### 3.5 MMU CSR window (`AuroraTop`)
 
@@ -316,7 +376,7 @@ Broadcast to all CUs; 32-bit little-endian registers. The v2 additions are
 | 0x01e4 | `SATP_LO` | RW | `satp[31:0]` (root PPN in `[27:0]`) |
 | 0x01e8 | `SATP_HI` | RW | `satp[63:32]`; MODE is bits `[31:28]` (8 = Sv39), ASID is bits `[27:12]` (`satp[59:44]`) |
 | 0x01ec | `MMU_FLUSH` | W1P | one-cycle flush to every CU's TLB/PWC; also clears `MMU_FAULT.VALID` and the per-CU fault record |
-| 0x01f0 | `MMU_FAULT` | RO | bit0 VALID; bits `[15:8]` detailed MMU code; bit16 access was a write; bits `[31:24]` ISA fault code reported on `WgDone` (3 for a page fault) |
+| 0x01f0 | `MMU_FAULT` | RO | bit0 VALID; bits `[15:8]` detailed MMU code; bit16 access was a write; bit17 access was an instruction fetch (`exec`); bits `[31:24]` ISA fault code reported on `WgDone` (3 for a page fault) |
 | 0x01f4 | `MMU_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
 | 0x01f8 | `MMU_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
 | 0x01fc | `MMU_FLUSH_ASID` | W | flush the non-global TLB/PWC entries of `wdata[8:0]` (global entries stay) |
@@ -338,7 +398,9 @@ mode, not a per-warp field; a kernel runs entirely in one mode.
    `[0, 1 GiB)` (covers firmware, GPU code, data buffers and the tables
    themselves); `root[1]` → L1; `l1[0]` → L0; `l0[0]` is a 4 KiB leaf
    `VA 0x4000_0000 → PA 0x0001_0000` (A) and `l0[1]` is a 4 KiB leaf
-   `VA 0x4000_1000 → PA 0x0001_1000` (C). `A`/`D` are pre-set.
+   `VA 0x4000_1000 → PA 0x0001_1000` (C). `l0[3]` maps the remapped fetch
+   window `VA 0x4000_3000 → PA 0x0004_0000` (the code page). `A`/`D` are
+   pre-set.
 2. Sets `SATP_HI = 8 << 28`, `SATP_LO = 0x50`, `MMU_ENABLE = 1`, `MMU_FLUSH = 1`.
 3. Copies `vecadd_mmu.s` to `0x4_0000` and launches it with the usual launch
    registers. The kernel reads A through the remapped VA, reads B through the
@@ -362,20 +424,36 @@ mode, not a per-warp field; a kernel runs entirely in one mode.
    `MMU_PRIV.USER`, and runs vecadd in U-mode (passes). It then clears USER
    (S-mode, SUM=0) and expects `STATUS.FAULT` with
    `MMU_FAULT = 0x0300_0801` (ISA 3, privilege 8, read, valid) and a faulting
-   VA in the A page. With `MMU_PRIV.SUM=1` the same U pages become accessible
+   VA in the A page. The code/B identity leaf is kept supervisor for this
+   stage (only the data leaves are U), so the first fault is the intended data
+   access. With `MMU_PRIV.SUM=1` the same U pages become accessible
    again. The final PTE words are restored to the supervisor-only base layout
    for the TB check.
+8. G4.4b instruction fetch (`IFETCH OK` / `IFETCH FAULT OK`): launches the
+   same vecadd kernel through `VA 0x4000_3000`, which `l0[3]` maps to the code
+   page at PA `0x0004_0000`. A fetch path that ignored translation would read
+   unmapped SRAM and fail. It then rewrites `l0[3]` and flushes before each of
+   four fault launches:
+   `X=0` → `MMU_FAULT = 0x0302_0301`; `A=0` → `0x0302_0701`; `V=0` →
+   `0x0302_0201`; U code executed in S-mode → `0x0302_0801`. Bit 17 (exec) is
+   set and bit 16 (write) is clear in every word; the faulting VA is
+   `0x4000_3000`.
 
 `tests/soc/soc_tb.cpp --mmu` additionally reads the root/L1/L0 PTE words back
-through the debug port and checks them, and `tests/test_soc_mmu_layout.py`
-rebuilds the same image with the independent Python reference model and checks
-every translation.
+through the debug port and checks them (including `l0[3]`), and
+`tests/test_soc_mmu_layout.py` rebuilds the same image with the independent
+Python reference model and checks every translation, including the exec fetch
+leaf.
 
 ## 5. Deliberate limitations of this increment
 
-- Instruction fetch is not translated (phase 2); kernels must execute from an
-  identity-mapped region. The standalone MMU checks `X` and privilege for
-  `exec` requests, but the integrated CU never issues one yet.
+- Instruction fetch is translated only when `MMU_ENABLE=1`; the code VA is
+  32 bits (`codeAddr + entryPc`), so a kernel must live below 4 GiB. The
+  fetch stream uses the shared per-CU MMU/walker, not a dedicated fetch uTLB
+  or a shared GPU MMU. There is no two-stage fetch translation and no
+  remote/device fetch-TLB shootdown. A code page rewrite is made visible by
+  `MMU_FLUSH`/`MMU_FLUSH_ASID` or a launch-time L1I flush, not by hardware
+  coherence.
 - The ASID is a 9-bit cache tag, not a PASID: there is no per-warp/per-process
   PASID field, no two-stage translation and no shared GPU MMU. Each CU keeps
   its own TLB/PWC, so a shootdown is broadcast to every CU in the SoC but
@@ -402,9 +480,10 @@ every translation.
 This increment changes GPU-MMU RTL and the `satp`/MMU MMIO ABI, not the AISA
 instruction set or the golden-vector gate output. The gem5 Aurora model and
 the reference AISA emulator do not model GPU page tables at all (no `satp`,
-TLB or walker code), so there is no gem5/emulator page-table path to update or
-to keep in sync. The A/D policy is therefore made consistent between the two
-things that *do* model translation: the RTL (`MMU.scala`) and
+TLB or walker code, and no GPU instruction-fetch translation), so there is no
+gem5/emulator page-table or fetch path to update or to keep in sync. The A/D
+policy and the fetch permission rules are therefore made consistent between
+the two things that *do* model translation: the RTL (`MMU.scala`) and
 `tests/test_mmu_model.py`, both fault-and-software-manage. Because no AISA
 instruction or golden vector changes, this slice is outside the mandatory
 gem5 arch gate; the gate was not run for it and no gem5 evidence is claimed.
@@ -420,10 +499,17 @@ python3 tests/mmu/run_mmu.py            # builds the Verilator TB if needed
 python3 tests/mmu/run_mmu.py --rebuild  # force RTL + Verilator rebuild
 PYTHONPATH=sw:tests python3 -m unittest tests.test_mmu_model tests.test_soc_mmu_layout
 PYTHONPATH=sw python3 -m unittest discover -s tests
+scripts/build_sim.sh
+python3 tests/run_smoke_sim.py
+python3 tests/run_g3_sim.py
+python3 tests/run_l2_sim.py
+python3 tests/run_coalesce_sim.py
 scripts/build_soc.sh
-tests/soc/run_soc.sh --mmu              # Sv39 vecadd + fault + ASID/privilege stages
+tests/soc/run_soc.sh --mmu              # Sv39 vecadd + data/fetch faults + ASID/privilege stages
 tests/soc/run_soc.sh                    # legacy physical/MMU-bypass vecadd
 tests/soc/run_soc.sh --ring
+tests/soc/run_soc.sh --ring-multi
+tests/soc/run_soc.sh --triangle32
 tests/soc/run_soc.sh --ring --triangle32
 ```
 
@@ -431,11 +517,19 @@ Measured SoC cycles (including firmware load and CPU polling):
 
 | Mode | Cycles | Result |
 |---|---|---|
-| `--mmu` (Sv39 vecadd + fault + ASID/privilege) | 185,871 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK` |
+| `--mmu` (Sv39 vecadd + data/fetch faults + ASID/privilege) | 198,946 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK`, `IFETCH OK`, `IFETCH FAULT OK` |
 | default vecadd (bypass) | 10,697 | `VECADD OK` |
-| `--ring` vecadd (bypass) | 11,999 | `VECADD OK (ring)` |
-| `--triangle32` (bypass) | 107,258 | `TRIANGLE OK` |
-| `--ring --triangle32` (bypass) | 104,722 | `TRIANGLE OK (ring)` |
+| `--ring` vecadd (bypass) | 12,004 | `VECADD OK (ring)` |
+| `--ring-multi` (bypass, two CP contexts) | 231,565 | `CP RING MULTI OK` |
+| `--triangle32` (bypass) | 108,530 | `TRIANGLE OK` |
+| `--ring --triangle32` (bypass) | 106,051 | `TRIANGLE OK (ring)` |
+
+The fetch-fault evidence words are exact: `X=0` → `0x0302_0301`,
+`A=0` → `0x0302_0701`, invalid PTE → `0x0302_0201`, S-mode fetch of U code →
+`0x0302_0801`; the faulting VA is `0x4000_3000` and the data-fault word stays
+`0x0300_0201` / `0x0300_0801`. The standalone `useMmu=false` regressions keep
+their exact prior cycle counts (vecadd 1,018, g3 1,016, coalescer 1,018), so
+the bypass path is behaviourally unchanged.
 
 ## 7. Device IOMMU (G4.5 first increment)
 

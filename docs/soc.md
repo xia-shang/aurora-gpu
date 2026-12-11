@@ -277,12 +277,13 @@ the unmapped VA `0x4000_2000` and checks ISA fault 3, MMU detail 2 (invalid
 PTE), the faulting VA, and that `MMU_FLUSH` clears `MMU_FAULT.VALID`. The
 testbench also reads the three page tables back through the debug port. See
 [`docs/mmu-integration.md`](mmu-integration.md) for the CSR map and page-table
-ABI. I-fetch translation is a documented phase-2 item: the SoC code window is
-identity-mapped.
+ABI.
 
-`tests/soc/run_soc.sh` prints the UART log, the exit code, the status word,
-and `soc_tb: PASS` or `FAIL`. It exits non-zero on failure or timeout
-(default 60,000,000 cycles).
+Under `SOC_MMU` instruction fetch is also translated when `MMU_ENABLE=1`
+(G4.4b): the firmware launches the kernel through an identity code VA and a
+remapped code VA (`0x4000_3000 -> PA 0x0004_0000`), then checks X/A/invalid/
+privilege fetch faults (`IFETCH OK`, `IFETCH FAULT OK`). The code VA is
+32-bit; there is no fetch uTLB, shared GPU MMU or remote shootdown yet.
 
 The testbench pulses reset, keeps the CPU parked with the SoC `run` input low,
 writes the firmware image through the debug port (64-bit words at byte
