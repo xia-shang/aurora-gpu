@@ -68,7 +68,7 @@ Authority for the sources of truth:
 | Pass criteria | Zero mismatches against the reference over directed + random corpora; fault codes match the ISA/ABI; no timeout; reset returns the block to its documented state. |
 | Can validate | Block function, corner cases, encode/decode, fault codes, local protocols. |
 | Cannot validate | Integration, system deadlock, real timing, area/power, software interaction. |
-| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench. The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC through the full RTL against the emulator (64×300 pass). MISSING: ALU/FPU unit TBs, LSU/coalescer (random), L1I/L1D, scheduler/scoreboard/RF, IOMMU, TU, texture cache. Coverage is disabled (`VM_COVERAGE=0`). |
+| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench; directed `FPUSpec` (signed zero, subnormal, overflow) and `MmuArbiterSpec` (single-outstanding owner routing/backpressure/round-robin) Chisel benches exist. The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC and finite FP32 through the full RTL against the emulator (64×300 int, 32×200 FP pass). MISSING: full ALU/FPU unit TBs, LSU/coalescer (random), L1I/L1D, scheduler/scoreboard/RF, IOMMU, TU, texture cache. Coverage is disabled (`VM_COVERAGE=0`). |
 
 ### V1 — Subsystem verification
 
@@ -160,12 +160,16 @@ This table is the verification gate around it.
   expanded set for releases and a target of ≥10⁷ executed lane-instructions per
   release. Seeds are logged; a failure is minimized to a reproducer and added
   as a directed test so the corpus grows monotonically.
-- **Start.** A first increment is implemented:
+- **Start.** Two increments are implemented:
   `tests/random_isa/run_random_isa.py` generates seeded straight-line
-  integer-ALU/SETP/MISC kernels, runs the same image on the emulator and the
-  RTL, and compares every GPR/predicate word; 64 seeds × 300 body instructions
-  pass (fixed seeds 0..63). It does not yet cover FP, memory, control flow,
-  uniform registers or fault injection. It can extend to AISA v2 at G1.
+  integer-ALU/SETP/MISC kernels (`--kind int`) and finite-normal FP32 kernels
+  (`--kind fp`: FADD/FSUB/FMUL/FMIN/FMAX/FSETP), runs the same image on the
+  emulator and the RTL, and compares every GPR/predicate word; 64 seeds × 300
+  integer and 32 seeds × 200 FP bodies pass. The FP run found four real FPU
+  numerics bugs (FMIN/FMAX signed zero, FADD zero sign, FP32Mul subnormal
+  normalization/overflow), now fixed with `aurora.FPUSpec`. It does not yet
+  cover memory, control flow, fault injection, uniform registers or a coverage
+  report. It can extend to AISA v2 at G1.
 - **Failure triage.** A mismatch is first reproduced in the emulator; if the
   emulator disagrees with the spec, the spec/emulator changes with a gate run;
   if only RTL differs, it is an RTL bug. Never "fix" the golden vector by hand.
@@ -250,7 +254,7 @@ configured Vulkan build to run); the RTL, SoC, MCU and gem5 numbers below are
 change. Re-running them on the G0 manifest is G0.2 work.
 
 The numbers in this section are the G0-era baseline snapshot. The current
-executable matrix — 385 Python tests (5 skipped), 20 CTest entries, 32 gem5
+executable matrix — 388 Python tests (5 skipped), 20 CTest entries, 32 gem5
 vectors — is recorded by the release gate in
 [`17-release-gate.md` §5](17-release-gate.md#5-current-matrix). The old table
 is kept as the historical seed of the G0 manifest, not as today's count.
@@ -309,7 +313,9 @@ exists.
 - **Full-system RTL**: CPU + GPU + real UMA/DRAM + L2/coherence + IOMMU +
   contexts/preemption on one image.
 - **Calibrated timing beyond v2**: `g8timing-v2` refits eight fit kernels on the current RTL (worst 7.7%) and reaches 4 PASS / 1 WARN / 0 FAIL (MAPE 6.7%, worst −14.2%) on the five held-out kernels. It still has no timing DMA/MSHR/queue/DRAM model, no bank-aware shared timing (the RTL bank probe is observational), no dependency/overlap model beyond per-warp serialisation and no divergent-branch coverage; the five-kernel result is not a generalization claim. V3 remains open on those gaps and the wider coverage matrix.
-- **Random ISA differential RTL-vs-emulator**: absent.
+- **Random ISA differential RTL-vs-emulator**: first increment only
+  (`tests/random_isa/run_random_isa.py`: 64×300 integer ALU/SETP/MISC and
+  32×200 finite FP32; memory/control/fault/coverage corpora remain).
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
 - **Formal and coverage**: no formal properties checked in, coverage disabled.
 - **Fault injection**: AXI/ECC/IOMMU/hang paths not exercised.

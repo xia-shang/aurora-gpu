@@ -33,7 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "sw"))
 from aurora_asm import assembler, emu  # noqa: E402
 
 REGION_BASE = 0x2000
-REGION_SIZE = 0x200
+REGION_SIZE = 0x2000
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
 
 # Registers the harness owns.
@@ -47,6 +47,9 @@ MINMAX = ("MIN.U32", "MIN.S32", "MAX.U32", "MAX.S32")
 UNARY = ("IABS", "POPC", "CLZ", "BREV", "NOT", "BMSK")
 SETP = ("SETP.EQ.U32", "SETP.NE.U32", "SETP.LT.U32", "SETP.LE.U32",
         "SETP.GT.U32", "SETP.GE.U32", "SETP.LT.S32", "SETP.GE.S32")
+FP_BINARY = ("FADD", "FSUB", "FMUL", "FMIN", "FMAX")
+FP_SETP = ("FSETP.LT", "FSETP.LE", "FSETP.GT", "FSETP.EQ", "FSETP.NE",
+           "FSETP.GE")
 
 
 def reg(rng: random.Random, lo: int = 1, hi: int = 31) -> int:
@@ -62,9 +65,19 @@ def immediate(rng: random.Random) -> int:
     return rng.randint(-100_000, 100_000)
 
 
-def seed_register(rng: random.Random, rd: int) -> list[str]:
+def fp_bits(rng: random.Random) -> int:
+    """A finite normal binary32 value (no NaN/Inf/subnormal/zero)."""
+    sign = rng.getrandbits(1) << 31
+    exponent = rng.randint(100, 150) << 23
+    mantissa = rng.getrandbits(23)
+    if mantissa == 0:
+        mantissa = 1
+    return sign | exponent | mantissa
+
+
+def seed_register(rng: random.Random, rd: int, kind: str = "int") -> list[str]:
     """Synthesise an arbitrary 32-bit value without a wide immediate."""
-    value = rng.getrandbits(32)
+    value = fp_bits(rng) if kind == "fp" else rng.getrandbits(32)
     hi, lo = (value >> 16) & 0xFFFF, value & 0xFFFF
     return [
         f"    MOV R{rd}, 0x{hi:x}",
@@ -104,34 +117,55 @@ def alu_instruction(rng: random.Random) -> str:
     return f"    {prefix}{sep}MOV R{rd}, R{reg(rng)}"
 
 
+def fp_instruction(rng: random.Random) -> str:
+    rd = rng.randint(DEST_LO, DEST_HI)
+    prefix = pred(rng) if rng.random() < 0.35 else ""
+    sep = " " if prefix else ""
+    op = rng.choice(FP_BINARY)
+    return (f"    {prefix}{sep}{op} R{rd}, "
+            f"R{reg(rng, 1, DEST_HI)}, R{reg(rng, 1, DEST_HI)}")
+
+
+def fp_setp_instruction(rng: random.Random) -> str:
+    op = rng.choice(FP_SETP)
+    return (f"    {op} P{rng.randrange(8)}, "
+            f"R{reg(rng, 1, DEST_HI)}, R{reg(rng, 1, DEST_HI)}")
+
+
 def setp_instruction(rng: random.Random) -> str:
     op = rng.choice(SETP)
     return (f"    {op} P{rng.randrange(8)}, R{reg(rng)}, "
             f"R{reg(rng)}")
 
 
-def build_source(seed: int, count: int) -> tuple[str, list[str]]:
+def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[str]]:
     rng = random.Random(seed)
     lines = [
         "    .text",
         f"    .kernel random_isa_{seed}",
         "    S2R R1, %laneid",
-        f"    SHL R{OFFSET}, R1, 2",
+        f"    SHL R{OFFSET}, R1, 8",
+        "    I2F.S32 R1, R1" if kind == "fp" else "    NOP",
         f"    MOV R{BASE}, 0x2000",
         f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
         "    MOV R31, 0",
     ]
     for r in range(DEST_LO, DEST_HI + 1):
-        lines.extend(seed_register(rng, r))
+        lines.extend(seed_register(rng, r, kind))
     for p in range(8):
-        lines.append(f"    SETP.EQ.U32 P{p}, R{2 + p}, R{10 + p}")
+        if kind == "fp":
+            lines.append(f"    FSETP.LT P{p}, R{2 + p}, R{10 + p}")
+        else:
+            lines.append(f"    SETP.EQ.U32 P{p}, R{2 + p}, R{10 + p}")
 
     schedule: list[str] = []
     for _ in range(count):
-        if rng.random() < 0.18:
-            inst = setp_instruction(rng)
+        if kind == "fp":
+            inst = (fp_setp_instruction(rng) if rng.random() < 0.18
+                    else fp_instruction(rng))
         else:
-            inst = alu_instruction(rng)
+            inst = (setp_instruction(rng) if rng.random() < 0.18
+                    else alu_instruction(rng))
         schedule.append(inst.strip())
         lines.append(inst)
 
@@ -140,7 +174,7 @@ def build_source(seed: int, count: int) -> tuple[str, list[str]]:
         lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
     for p in range(8):
         lines.append(f"    P2R R{TEMP}, P{p}")
-        lines.append(f"    STG [R{BASE}+0x{0x100 + 4 * p:x}], R{TEMP}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
     lines.append("    EXIT")
     return "\n".join(lines) + "\n", schedule
 
@@ -172,9 +206,9 @@ def run_sim(sim: str, image: str, dump: str, trace: str,
 
 
 def check_seed(sim: str, build: str, seed: int, count: int,
-               max_cycles: int) -> int:
-    source, schedule = build_source(seed, count)
-    src = os.path.join(build, f"random_isa_{seed}.s")
+               max_cycles: int, kind: str = "int") -> int:
+    source, schedule = build_source(seed, count, kind)
+    src = os.path.join(build, f"random_isa_{kind}_{seed}.s")
     with open(src, "w", encoding="utf-8") as fh:
         fh.write(source)
     prog = assembler.assemble(source)
@@ -183,13 +217,13 @@ def check_seed(sim: str, build: str, seed: int, count: int,
     if not result.ok:
         raise SystemExit(f"FAIL seed {seed}: emulator faulted: {result.fault}")
 
-    img = os.path.join(build, f"random_isa_{seed}.img")
+    img = os.path.join(build, f"random_isa_{kind}_{seed}.img")
     subprocess.check_call(
         [sys.executable, "-m", "aurora_asm.assembler", src, "-o",
-         os.path.join(build, f"random_isa_{seed}.hex"), "--image", img],
+         os.path.join(build, f"random_isa_{kind}_{seed}.hex"), "--image", img],
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
-    dump = os.path.join(build, f"random_isa_{seed}.out")
-    trace = os.path.join(build, f"random_isa_{seed}_perf.json")
+    dump = os.path.join(build, f"random_isa_{kind}_{seed}.out")
+    trace = os.path.join(build, f"random_isa_{kind}_{seed}_perf.json")
     got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles)
     expected = len(prog.text_words)
     if executed != expected:
@@ -202,8 +236,13 @@ def check_seed(sim: str, build: str, seed: int, count: int,
         have = int.from_bytes(got[off:off + 4], "little")
         if want != have:
             slot = off // 4
-            lane, item = slot % 32, slot // 32
-            label = (f"R{item + 1}" if item < DEST_HI else f"P{item - DEST_HI}")
+            lane, item = slot // 64, slot % 64
+            if item < DEST_HI:
+                label = f"R{item + 1}"
+            elif 32 <= item < 40:
+                label = f"P{item - 32}"
+            else:
+                label = f"pad[{item}]"
             print(f"FAIL seed {seed} lane {lane} {label}: "
                   f"RTL 0x{have:08x} != emulator 0x{want:08x}")
             print("  schedule:")
@@ -219,6 +258,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
+    ap.add_argument("--kind", choices=("int", "fp"), default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
     args = ap.parse_args()
@@ -228,8 +268,9 @@ def main() -> int:
     build = os.path.join(ROOT, "build")
     os.makedirs(build, exist_ok=True)
     cycles = [check_seed(args.sim, build, seed, args.instructions,
-                         args.max_cycles) for seed in range(args.seeds)]
-    print(f"\nPASS random ISA differential: {args.seeds} seeds x "
+                         args.max_cycles, args.kind)
+              for seed in range(args.seeds)]
+    print(f"\nPASS random {args.kind} ISA differential: {args.seeds} seeds x "
           f"{args.instructions} instructions, all register/predicate words match "
           f"(max {max(cycles)} RTL cycles)")
     return 0

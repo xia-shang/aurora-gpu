@@ -455,7 +455,18 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
              "--seeds 32 --instructions 200"),
         requires=("sim",),
         timeout=1800,
-        parse=(("seeds", r"PASS random ISA differential: (\d+) seeds", int),),
+        parse=(("seeds", r"PASS random int ISA differential: (\d+) seeds", int),),
+        expect={"seeds": 32},
+        expect_text=("all register/predicate words match",),
+    ))
+    specs.append(Spec(
+        "random-isa-fp", "G8.2 seeded random FP32 differential (finite normals)",
+        ("V0", "V2"),
+        cmd=(f'{py} tests/random_isa/run_random_isa.py --sim "$SIM" '
+             "--seeds 32 --instructions 200 --kind fp"),
+        requires=("sim",),
+        timeout=1800,
+        parse=(("seeds", r"PASS random fp ISA differential: (\d+) seeds", int),),
         expect={"seeds": 32},
         expect_text=("all register/predicate words match",),
     ))

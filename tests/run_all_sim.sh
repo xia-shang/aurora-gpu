@@ -250,6 +250,8 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "g3-scoreboard-smem" "fast" python3 tests/run_g3_sim.py --sim "$SIM"
   run_step "random-isa" "fast" python3 tests/random_isa/run_random_isa.py \
     --sim "$SIM" --seeds 16 --instructions 150
+  run_step "random-isa-fp" "fast" python3 tests/random_isa/run_random_isa.py \
+    --sim "$SIM" --seeds 16 --instructions 150 --kind fp
   run_step "g3-unit" "fast" "$ROOT/scripts/sbt.sh" hw test
   run_step "mcu" "fast" python3 tests/run_gpu_mcu_sim.py --sim "$SIM"
   run_step "cp-unit" "fast" tests/cp/run.sh

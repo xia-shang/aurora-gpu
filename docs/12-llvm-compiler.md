@@ -285,7 +285,7 @@ G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
 **28/28 pass** (including the two new divergence vectors inside
 `sim_backend_unit`);
-`PYTHONPATH=sw python3 -m unittest discover -s tests` is **385 tests OK, 5
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is **388 tests OK, 5
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.

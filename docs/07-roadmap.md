@@ -19,7 +19,7 @@ documented bring-up workload runs at a fixed configuration; it is not a
 production claim. The normative G8 status is
 [roadmap §G8](13-real-gpu-roadmap.md#g8--validation-performance-conformance-and-release).
 
-Counts on this revision: **385 Python tests (5 skipped)**, **22 CTest entries**
+Counts on this revision: **388 Python tests (5 skipped)**, **22 CTest entries**
 (18 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
 system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
 Dates are deliberately absent: the plan is ordered by dependency and by the

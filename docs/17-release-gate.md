@@ -141,7 +141,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 385 tests, `OK`, at most 5 documented skips (standalone MMA bench not built) |
+| `python-suite` | 388 tests, `OK`, at most 5 documented skips (standalone MMA bench not built) |
 | `libaurora-unit` | 212 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -203,7 +203,7 @@ not release evidence (see §5.2).
 
 | ID | Levels | Release status | Observed | Evidence / reason |
 |---|---|---|---|---|
-| `python-suite` | V0 | **PASS** | — | 385 tests, 5 skipped, `OK`; the 5 skips are the standalone MMA RTL bench |
+| `python-suite` | V0 | **PASS** | — | 388 tests, 5 skipped, `OK`; the 5 skips are the standalone MMA RTL bench |
 | `libaurora-unit` | V0 | **PASS** | — | 212 mock checks |
 | `litmus-emulator` | V1 | **PASS** | — | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | **PASS** | — | 17/17 host/API CTest entries from the in-tree Vulkan build |
