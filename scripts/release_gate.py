@@ -434,14 +434,17 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         ),
     ))
     specs.append(Spec(
-        "g3-rtl", "G3 two-warp scoreboard + shared-bank RTL slice",
+        "g3-rtl", "G3 two-warp scoreboard, shared-bank and divergence RTL slice",
         ("V2",),
         cmd=f'{py} tests/run_g3_sim.py --sim "$SIM"',
         requires=("sim",),
-        timeout=1200,
+        timeout=1800,
         parse=(
             ("cycles_dual", r"g3_warp_dual \((\d+) cycles\)", int),
             ("cycles_bank", r"g3_smem_bank \((\d+) cycles\)", int),
+            ("cycles_divergence", r"g3_divergence \((\d+) cycles\)", int),
+            ("cycles_divergence_peel",
+             r"g3_divergence_peel \((\d+) cycles\)", int),
         ),
         expect_text=("PASS G3 RTL slice",),
     ))

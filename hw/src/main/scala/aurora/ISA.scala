@@ -126,6 +126,7 @@ object ISA {
     val NOP = 13
     val JMP_IND = 14
     val CALL = 15
+    val PBREAK = 16
   }
 
   object Misc {

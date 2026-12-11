@@ -9,7 +9,16 @@ Two directed kernels exercise the new pipeline on the Verilator model:
 * ``g3_smem_bank.s`` -- block 32: a conflict-free, a 2-way and a 32-way
   shared-memory pattern. Checks the data against the emulator and the exact
   bank-probe counters (6 warp accesses, 192 lane-word accesses, 70 bank
-  cycles and 64 conflict cycles).
+  cycles and 64 conflict cycles);
+* ``g3_divergence.s`` -- block 32: a nested data-dependent if/else and a
+  per-lane ``PBREAK`` loop inside a BSSY/BSYNC region. Checks the whole output
+  region against the emulator, the reconverged ``%lanemask`` and every lane's
+  expected value;
+* ``g3_divergence_peel.s`` -- ten divergent branches peel one lane each into
+  the same region, accumulating ten pending continuations; checks deep LIFO
+  draining and reconvergence;
+* ``g3_divergence_fault.s`` -- a divergent branch with no open region must
+  fault with ``ILLEGAL_INSTRUCTION`` (code 1).
 
 The counters are read from the ``aurora_sim --perf-trace`` JSON
 (``docs/perf.md``), so this is the same PMU window a profiler sees.
@@ -72,6 +81,23 @@ def run_sim(sim: str, image: str, block: int, dump: str, trace: str,
         perf = json.load(fh)
     return {"cycles": int(m.group(1)), "dump": open(dump, "rb").read(),
             "perf": perf, "log": out}
+
+
+def run_sim_expect_fault(sim: str, image: str, block: int,
+                         max_cycles: int) -> tuple[int, int, str]:
+    """Run a negative vector and return (status, fault_code, log)."""
+    cmd = [sim, "--image", image, "--grid", "1", "--block", str(block),
+           "--max-cycles", str(max_cycles)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    out = proc.stdout + proc.stderr
+    m = CYCLES_RE.search(out)
+    if not m:
+        sys.stderr.write(out)
+        raise SystemExit("FAIL could not parse simulator cycle/status line")
+    status = int(m.group(2), 16)
+    fm = re.search(r"fault: code=(\d+)", out)
+    code = int(fm.group(1)) if fm else -1
+    return status, code, out
 
 
 def u32(data: bytes, addr: int) -> int:
@@ -176,8 +202,69 @@ def main() -> int:
     check("bank probe conflict cycles", smem["bank_conflicts"] == 64,
           f"{smem['bank_conflicts']} == 64 (0 + 0 + 1 + 1 + 31 + 31)")
 
+    # -- mask stack divergence and reconvergence ---------------------------
+    src = os.path.join(ROOT, "tests/programs/g3_divergence.s")
+    img = os.path.join(build, "g3_divergence.img")
+    assemble(src, os.path.join(build, "g3_divergence.hex"), img)
+    div = run_sim(args.sim, img, 32, os.path.join(build, "g3_divergence.out"),
+                  os.path.join(build, "g3_divergence_perf.json"),
+                  int(args.max_cycles))
+    program = assembler.assemble_file(src)
+    check_emulator("g3_divergence", program, 32, div["dump"])
+    full_mask = (1 << 32) - 1
+    for lane in range(32):
+        if lane & 1:
+            want = 1 + (0x20 if not (lane & 2) else 0x10)
+        else:
+            want = 2 + (0x80 if not (lane & 2) else 0x40)
+        got = u32(div["dump"], 0x2000 + 4 * lane)
+        check(f"g3_divergence nested-if lane {lane}", got == want,
+              f"{got:#x} == {want:#x}")
+        limit = 2 + (lane & 3)
+        got_count = u32(div["dump"], 0x2200 + 4 * lane)
+        got_sum = u32(div["dump"], 0x2300 + 4 * lane)
+        check(f"g3_divergence pbreak lane {lane}",
+              (got_count, got_sum) == (limit, limit * (limit - 1) // 2),
+              f"count={got_count} sum={got_sum} limit={limit}")
+        for base in (0x2100, 0x2400):
+            got_mask = u32(div["dump"], base + 4 * lane)
+            check(f"g3_divergence mask {base:#x} lane {lane}",
+                  got_mask == full_mask, f"{got_mask:#x} == {full_mask:#x}")
+
+    # -- deep continuation LIFO: 10 pendings in one region -----------------
+    src = os.path.join(ROOT, "tests/programs/g3_divergence_peel.s")
+    img = os.path.join(build, "g3_divergence_peel.img")
+    assemble(src, os.path.join(build, "g3_divergence_peel.hex"), img)
+    peel = run_sim(args.sim, img, 32, os.path.join(build, "g3_divergence_peel.out"),
+                   os.path.join(build, "g3_divergence_peel_perf.json"),
+                   int(args.max_cycles))
+    program = assembler.assemble_file(src)
+    check_emulator("g3_divergence_peel", program, 32, peel["dump"])
+    for lane in range(32):
+        want = 0 if lane < 10 else 0x100
+        got = u32(peel["dump"], 0x2000 + 4 * lane)
+        check(f"g3_divergence_peel lane {lane}", got == want,
+              f"{got:#x} == {want:#x}")
+        got_mask = u32(peel["dump"], 0x2100 + 4 * lane)
+        check(f"g3_divergence_peel mask lane {lane}", got_mask == full_mask,
+              f"{got_mask:#x} == {full_mask:#x}")
+
+    # -- negative vector: divergent branch without a region ----------------
+    src = os.path.join(ROOT, "tests/programs/g3_divergence_fault.s")
+    img = os.path.join(build, "g3_divergence_fault.img")
+    assemble(src, os.path.join(build, "g3_divergence_fault.hex"), img)
+    status, code, log = run_sim_expect_fault(args.sim, img, 32,
+                                             int(args.max_cycles))
+    check("g3_divergence_fault reports fault", (status & 0x4) != 0,
+          f"status={status:#x}")
+    check("g3_divergence_fault fault code", code == 1,
+          f"code={code} (ILLEGAL_INSTRUCTION)")
+
     print(f"\nPASS G3 RTL slice: g3_warp_dual ({dual['cycles']} cycles), "
-          f"g3_smem_bank ({bank['cycles']} cycles)")
+          f"g3_smem_bank ({bank['cycles']} cycles), "
+          f"g3_divergence ({div['cycles']} cycles), "
+          f"g3_divergence_peel ({peel['cycles']} cycles), "
+          f"g3_divergence_fault (code {code})")
     return 0
 
 

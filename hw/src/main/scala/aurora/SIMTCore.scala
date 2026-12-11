@@ -104,6 +104,31 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val pc = RegInit(VecInit(Seq.fill(W)(0.U(32.W))))
   val active = RegInit(VecInit(Seq.fill(W)(0.U(L.W))))
   val barWait = RegInit(VecInit(Seq.fill(W)(false.B)))
+  val barArrived = RegInit(VecInit(Seq.fill(W)(false.B)))
+
+  // G3.3 mask/reconvergence stack (docs/16-aisa-v2.md §4). One stack per warp,
+  // depth 8, matching the frozen reference semantics. A region entry stores the
+  // reconvergence PC (`BSYNC`), the mask saved at `BSSY`, the lanes parked at
+  // the region boundary, and the LIFO list of path continuations created by a
+  // divergent branch. The reference list is bounded by the 32 lanes of a warp
+  // (each continuation removes at least one lane from the current path), so the
+  // hardware list is 32 deep too. Overflow is unreachable for a legal program
+  // but is still an illegal-instruction fault, never a silent drop.
+  val PendDepth = 32
+  val PendBits = log2Ceil(PendDepth + 1)
+  val maskDepth = RegInit(VecInit(Seq.fill(W)(0.U(4.W))))
+  val msReconv = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(0.U(32.W))))))
+  val msSaved = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(0.U(L.W))))))
+  val msWait = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(0.U(L.W))))))
+  val msPendCount = RegInit(VecInit(Seq.fill(W)(
+    VecInit(Seq.fill(8)(0.U(PendBits.W))))))
+  val msPendMask = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(
+    VecInit(Seq.fill(PendDepth)(0.U(L.W))))))))
+  val msPendPc = RegInit(VecInit(Seq.fill(W)(VecInit(Seq.fill(8)(
+    VecInit(Seq.fill(PendDepth)(0.U(32.W))))))))
+  // Lanes that executed EXIT/KILL; they are removed from every reconverged
+  // mask and are never revived by a resumed path.
+  val exited = RegInit(VecInit(Seq.fill(W)(0.U(L.W))))
 
   val launchReg = Reg(new KernelLaunch(c))
   val started = RegInit(false.B)
@@ -140,10 +165,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // busy. Cleared when the in-flight access retires.
   val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: Nil = Enum(6)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: Nil = Enum(7)
   // NOTE: `sXlate` is appended so the encoding of the original states (and this
-  // 3-bit register) is unchanged when `useMmu=false`. The new state is only
-  // reachable when the config enables translation.
+  // 3-bit register) is unchanged when `useMmu=false`. `sPath` walks the mask
+  // stack after a path reaches its region boundary; it is appended for the same
+  // reason. The new states are only reachable from the G3.3 control path.
   val state = RegInit(sIdle)
   val retired = RegInit(0.U(32.W))
   val pcHist = RegInit(VecInit(Seq.fill(8)(0.U(32.W))))
@@ -177,6 +203,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
     for (w <- 0 until W) {
       pc(w) := io.launch.bits.codeAddr + io.launch.bits.entryPc
       barWait(w) := false.B
+      barArrived(w) := false.B
+      maskDepth(w) := 0.U
+      exited(w) := 0.U
+      for (e <- 0 until 8) {
+        msReconv(w)(e) := 0.U
+        msSaved(w)(e) := 0.U
+        msWait(w)(e) := 0.U
+        msPendCount(w)(e) := 0.U
+        for (p <- 0 until PendDepth) {
+          msPendMask(w)(e)(p) := 0.U
+          msPendPc(w)(e)(p) := 0.U
+        }
+      }
       val base = w * L
       val mask = VecInit((0 until L).map(l => (base + l).U < io.launch.bits.blockDim)).asUInt
       active(w) := mask
@@ -189,7 +228,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   val allZero = VecInit((0 until W).map(w => active(w) === 0.U)).asUInt.andR
-  when(started && !doneReg && allZero && !io.launch.fire && !memActive) { doneReg := true.B }
+  // A warp is finished only when it has no active path *and* no open
+  // reconvergence region / in-flight path walk. `sPath` can show active=0 for a
+  // cycle while it unwinds a region, so it must not trip the launch-done latch.
+  val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
+  when(started && !doneReg && !io.launch.fire && !memActive &&
+    (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
+    doneReg := true.B
+  }
   io.done := doneReg
   io.fault := faultReg
   io.faultCode := faultCodeReg
@@ -384,6 +430,19 @@ class SIMTCore(c: AuroraConfig) extends Module {
   faultCodeThis := 0.U
   val nextPc = pc(w) + 8.U
   val immOff = (d.imm.pad(32).asUInt << 3)
+  // Set by a control instruction that leaves the current path (BSYNC, or a
+  // PBREAK/EXIT/KILL that removes every remaining lane). The generic control
+  // epilogue then suppresses its pc-advance/state-idle defaults.
+  val pathEntered = WireDefault(false.B)
+
+  // Innermost open region of the executing warp.
+  val hasRegion = maskDepth(w) =/= 0.U
+  val topIdx = Mux(hasRegion, (maskDepth(w) - 1.U)(2, 0), 0.U(3.W))
+  // True when any open region is split or has lanes parked at its boundary
+  // (docs/16 §4.1: BAR.SYNC is illegal in that state).
+  val regionSplit = (0 until 8).map { e =>
+    e.U < maskDepth(w) && (msPendCount(w)(e) =/= 0.U || msWait(w)(e) =/= 0.U)
+  }.reduce(_ || _)
 
   // Memory operation registers.
   val memExec = RegInit(VecInit(Seq.fill(L)(false.B)))
@@ -494,47 +553,155 @@ class SIMTCore(c: AuroraConfig) extends Module {
         }
       }
       is(ISA.CLS_CTRL.U) {
+        // The branch/PBREAK guard is exactly the instruction's execution mask
+        // (doc 01 §predication): it already applies PE, PI and the active path
+        // mask. An unpredicated instruction therefore sees execMask == active.
+        val takeAll = execMask === activeMask
+        val takeNone = execMask === 0.U
+        def divergentBranch(): Unit = {
+          when(!hasRegion) {
+            faultThis := true.B
+            faultCodeThis := 1.U // ILLEGAL_INSTRUCTION (docs/16 §4.1)
+          }.elsewhen(msPendCount(w)(topIdx) === PendDepth.U) {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }.otherwise {
+            val pi = msPendCount(w)(topIdx)(4, 0)
+            msPendMask(w)(topIdx)(pi) := activeMask & ~execMask
+            msPendPc(w)(topIdx)(pi) := nextPc
+            msPendCount(w)(topIdx) := msPendCount(w)(topIdx) + 1.U
+            active(w) := execMask
+            pc(w) := nextPc + immOff
+          }
+        }
         switch(d.opBase) {
           is(ISA.Ctrl.BRA.U) {
-            when(d.predEn) {
-              val t = (activeMask & ~predMask) === 0.U
-              val f = (activeMask & predMask) === 0.U
-              when(!t && !f) {
-                faultThis := true.B
-                faultCodeThis := 4.U
-              }.elsewhen(t) { pc(w) := nextPc + immOff }
-              .otherwise { pc(w) := nextPc }
-            }.otherwise { pc(w) := nextPc + immOff }
-            state := sIdle
+            when(takeAll) { pc(w) := nextPc + immOff }
+            .elsewhen(takeNone) { pc(w) := nextPc }
+            .otherwise { divergentBranch() }
           }
           is(ISA.Ctrl.BRA_P.U) {
-            val t = (activeMask & ~predMask) === 0.U
-            val f = (activeMask & predMask) === 0.U
-            when(!t && !f) {
+            when(takeAll) { pc(w) := nextPc + immOff }
+            .elsewhen(takeNone) { pc(w) := nextPc }
+            .otherwise { divergentBranch() }
+          }
+          is(ISA.Ctrl.JMP.U) {
+            when(takeNone) { pc(w) := nextPc }
+            .elsewhen(takeAll) { pc(w) := immOff }
+            .otherwise {
               faultThis := true.B
               faultCodeThis := 4.U
-            }.elsewhen(t) { pc(w) := nextPc + immOff }
-            .otherwise { pc(w) := nextPc }
+            }
           }
-          is(ISA.Ctrl.JMP.U) { pc(w) := immOff }
-          is(ISA.Ctrl.JMP_IND.U) { pc(w) := aVal(0) }
-          is(ISA.Ctrl.EXIT.U) { active(w) := active(w) & ~execMask }
-          is(ISA.Ctrl.KILL.U) { active(w) := 0.U }
-          is(ISA.Ctrl.BAR_SYNC.U) { barWait(w) := true.B }
-          is(ISA.Ctrl.BAR_ARRIVE.U) {}
+          is(ISA.Ctrl.JMP_IND.U) {
+            // The reference model only defines an indirect jump for a
+            // convergent warp (docs/16 §4.2); a false predicate falls through.
+            val firstLane = PriorityEncoder(activeMask)
+            val refTarget = aVal(firstLane)
+            val targetsDiffer = (0 until L).map(l =>
+              activeMask(l) && aVal(l) =/= refTarget).reduce(_ || _)
+            when(takeNone) { pc(w) := nextPc }
+            .elsewhen(!takeAll || targetsDiffer) {
+              faultThis := true.B
+              faultCodeThis := 4.U
+            }.otherwise { pc(w) := refTarget }
+          }
+          is(ISA.Ctrl.EXIT.U) {
+            val remain = activeMask & ~execMask
+            exited(w) := exited(w) | execMask
+            active(w) := remain
+            when(remain === 0.U) {
+              pathEntered := true.B
+              state := sPath
+            }.otherwise { pc(w) := nextPc }
+          }
+          is(ISA.Ctrl.KILL.U) {
+            val remain = activeMask & ~execMask
+            exited(w) := exited(w) | execMask
+            active(w) := remain
+            when(remain === 0.U) {
+              pathEntered := true.B
+              state := sPath
+            }.otherwise { pc(w) := nextPc }
+          }
+          is(ISA.Ctrl.BAR_SYNC.U) {
+            // A barrier must be the convergent rendezvous of the whole warp.
+            // A split/waited region can never satisfy it (docs/16 §4.1).
+            when(regionSplit) {
+              faultThis := true.B
+              faultCodeThis := 5.U
+            }.otherwise { barWait(w) := true.B }
+          }
+          is(ISA.Ctrl.BAR_ARRIVE.U) { barArrived(w) := true.B }
           is(ISA.Ctrl.TRAP.U) { faultThis := true.B; faultCodeThis := 6.U }
           is(ISA.Ctrl.BREAK.U) { faultThis := true.B; faultCodeThis := 6.U }
           is(ISA.Ctrl.NOP.U) {}
           is(ISA.Ctrl.MEMBAR.U) {}
           is(ISA.Ctrl.YIELD.U) {}
-          is(ISA.Ctrl.BSSY.U) {}
-          is(ISA.Ctrl.BSYNC.U) {}
+          is(ISA.Ctrl.BSSY.U) {
+            when(d.predEn) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(maskDepth(w) === 8.U) {
+              faultThis := true.B
+              faultCodeThis := 1.U // mask-stack overflow
+            }.otherwise {
+              val pushIdx = maskDepth(w)(2, 0)
+              msReconv(w)(pushIdx) := nextPc + immOff
+              msSaved(w)(pushIdx) := activeMask
+              msWait(w)(pushIdx) := 0.U
+              msPendCount(w)(pushIdx) := 0.U
+              maskDepth(w) := maskDepth(w) + 1.U
+            }
+          }
+          is(ISA.Ctrl.BSYNC.U) {
+            when(d.predEn) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.elsewhen(!hasRegion) {
+              faultThis := true.B
+              faultCodeThis := 1.U // underflow
+            }.elsewhen(pc(w) =/= msReconv(w)(topIdx)) {
+              faultThis := true.B
+              faultCodeThis := 1.U // wrong (or misnested) BSYNC
+            }.elsewhen((msWait(w)(topIdx) & activeMask) =/= 0.U) {
+              faultThis := true.B
+              faultCodeThis := 1.U // lane arrived twice
+            }.otherwise {
+              msWait(w)(topIdx) := msWait(w)(topIdx) | activeMask
+              active(w) := 0.U
+              pathEntered := true.B
+              state := sPath
+            }
+          }
+          is(ISA.Ctrl.PBREAK.U) { // PBREAK
+            when(!hasRegion) {
+              faultThis := true.B
+              faultCodeThis := 1.U
+            }.otherwise {
+              val breakers = execMask
+              when(breakers =/= 0.U) {
+                when((msWait(w)(topIdx) & breakers) =/= 0.U) {
+                  faultThis := true.B
+                  faultCodeThis := 1.U
+                }.otherwise {
+                  msWait(w)(topIdx) := msWait(w)(topIdx) | breakers
+                  active(w) := activeMask & ~breakers
+                  when((activeMask & ~breakers) === 0.U) {
+                    pathEntered := true.B
+                    state := sPath
+                  }
+                }
+              }
+            }
+          }
           is(ISA.Ctrl.CALL.U) { faultThis := true.B; faultCodeThis := 1.U }
         }
-        when(!faultThis) {
+        when(!faultThis && !pathEntered) {
           when(d.opBase =/= ISA.Ctrl.BRA.U && d.opBase =/= ISA.Ctrl.BRA_P.U &&
             d.opBase =/= ISA.Ctrl.JMP.U && d.opBase =/= ISA.Ctrl.JMP_IND.U &&
-            d.opBase =/= ISA.Ctrl.EXIT.U && d.opBase =/= ISA.Ctrl.KILL.U) {
+            d.opBase =/= ISA.Ctrl.EXIT.U && d.opBase =/= ISA.Ctrl.KILL.U &&
+            d.opBase =/= ISA.Ctrl.BSYNC.U) {
             pc(w) := nextPc
           }
           state := sIdle
@@ -732,7 +899,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     when(faultThis) {
       faultReg := true.B
       faultCodeReg := faultCodeThis
-      active(w) := 0.U
+      // A kernel fault aborts the whole workgroup, as in the reference model;
+      // no other warp may keep issuing or leave open mask-stack regions behind.
+      for (wb <- 0 until W) {
+        exited(wb) := exited(wb) | active(wb)
+        active(wb) := 0.U
+        maskDepth(wb) := 0.U
+      }
       state := sIdle
     }
 
@@ -754,6 +927,52 @@ class SIMTCore(c: AuroraConfig) extends Module {
       d.cls =/= ISA.CLS_MMA.U && !wrEn) {
       pc(w) := nextPc
       state := sIdle
+    }
+  }
+
+  // G3.3 mask-stack path walk ------------------------------------------------
+  // Entered when the current path arrives at its region boundary (BSYNC), or
+  // loses its last lane. One stack entry is processed per cycle: resume a
+  // pending continuation first (LIFO), otherwise pop a region and reconverge at
+  // its BSYNC+8, or keep unwinding when every lane of the region exited. This
+  // mirrors `_path_done` in the reference emulator (sw/aurora_asm/emu.py).
+  when(state === sPath) {
+    when(maskDepth(w) === 0.U) {
+      active(w) := 0.U
+      state := sIdle
+    }.otherwise {
+      val idx = (maskDepth(w) - 1.U)(2, 0)
+      val pcnt = msPendCount(w)(idx)
+      when(pcnt =/= 0.U) {
+        val pi = (pcnt - 1.U)(4, 0)
+        val contMask = msPendMask(w)(idx)(pi) & ~exited(w)
+        msPendCount(w)(idx) := pcnt - 1.U
+        when(contMask =/= 0.U) {
+          active(w) := contMask
+          pc(w) := msPendPc(w)(idx)(pi)
+          state := sIdle
+        }
+      }.otherwise {
+        val reconv = msSaved(w)(idx) & ~exited(w)
+        when((reconv & ~msWait(w)(idx)) =/= 0.U) {
+          // A lane of the region never reached the boundary: unbalanced CFG.
+          faultReg := true.B
+          faultCodeReg := 1.U
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+          }
+          state := sIdle
+        }.otherwise {
+          maskDepth(w) := maskDepth(w) - 1.U
+          when(reconv =/= 0.U) {
+            active(w) := reconv
+            pc(w) := msReconv(w)(idx) + 8.U
+            state := sIdle
+          }
+        }
+      }
     }
   }
 
@@ -1097,7 +1316,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
           mmuFaultCode := resp.bits.faultCode
           mmuFaultAddr := memVaddr.get(laneIdx)
           mmuFaultWrite := isStore
-          active(memWarp) := 0.U
+          for (wb <- 0 until W) {
+            exited(wb) := exited(wb) | active(wb)
+            active(wb) := 0.U
+            maskDepth(wb) := 0.U
+          }
           xlValid := false.B
           memDone := true.B
         }.otherwise {
@@ -1152,10 +1375,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   // Barrier release ----------------------------------------------------------
   val allArrived = VecInit((0 until W).map(wb =>
-    (active(wb) === 0.U) || barWait(wb)
+    barWait(wb) || barArrived(wb) ||
+      (active(wb) === 0.U && maskDepth(wb) === 0.U)
   )).asUInt.andR
-  when(allArrived && barWait.asUInt.orR) {
-    for (wb <- 0 until W) { barWait(wb) := false.B }
+  when(allArrived && (barWait.asUInt.orR || barArrived.asUInt.orR)) {
+    for (wb <- 0 until W) {
+      barWait(wb) := false.B
+      barArrived(wb) := false.B
+    }
   }
 
   // Performance counters -----------------------------------------------------
