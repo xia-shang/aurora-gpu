@@ -256,6 +256,18 @@ std::string Instr::disasm(uint64_t pc) const {
                 case ctrl::NOP:
                     out = "NOP";
                     break;
+                case ctrl::BSSY:
+                    std::snprintf(buf, sizeof buf, "BSSY 0x%llx",
+                                  static_cast<unsigned long long>(
+                                      pc + 8 + 8ll * simm18()));
+                    out = buf;
+                    break;
+                case ctrl::BSYNC:
+                    out = "BSYNC";
+                    break;
+                case ctrl::PBREAK:
+                    out = "PBREAK";
+                    break;
                 default:
                     out = "CTRL." + std::to_string(base);
                     break;
@@ -451,9 +463,42 @@ Instr make_branch_pred(int pred, bool invert, int delta_words) {
     Instr i;
     i.cls = CLS_CTRL;
     i.op = ctrl::BRA_P;
+    i.pe = true;
     i.pred = static_cast<uint8_t>(pred);
     i.pi = invert;
     i.imm18 = static_cast<uint32_t>(delta_words) & 0x3FFFF;
+    return i;
+}
+
+Instr make_bssy(int delta_words) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::BSSY;
+    i.imm18 = static_cast<uint32_t>(delta_words) & 0x3FFFF;
+    return i;
+}
+
+Instr make_bsync() {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::BSYNC;
+    return i;
+}
+
+Instr make_pbreak(int pred, bool invert) {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::PBREAK;
+    i.pe = true;
+    i.pred = static_cast<uint8_t>(pred);
+    i.pi = invert;
+    return i;
+}
+
+Instr make_pbreak_all() {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::PBREAK;
     return i;
 }
 
@@ -551,6 +596,19 @@ void Builder::bra_pred(int pred, bool invert, int label_id) {
     patches_.push_back({words_.size(), label_id});
     emit(make_branch_pred(pred, invert, 0));
 }
+
+void Builder::bssy(int label_id) {
+    patches_.push_back({words_.size(), label_id});
+    emit(make_bssy(0));
+}
+
+void Builder::bsync() { emit(make_bsync()); }
+
+void Builder::pbreak(int pred, bool invert) {
+    emit(make_pbreak(pred, invert));
+}
+
+void Builder::pbreak_all() { emit(make_pbreak_all()); }
 
 bool Builder::finish(std::string* error) {
     for (const auto& p : patches_) {

@@ -168,6 +168,7 @@ enum : uint8_t {
     NOP = 13,
     JMP_IND = 14,
     CALL = 15,
+    PBREAK = 16,
 };
 }  // namespace ctrl
 
@@ -297,6 +298,13 @@ Instr make_mov_imm(int rd, int32_t imm);
 Instr make_s2r(int rd, uint32_t sr);
 Instr make_branch(int delta_words);
 Instr make_branch_pred(int pred, bool invert, int delta_words);
+// AISA v2 structured divergence (docs/16-aisa-v2.md §4).  BSSY's target is the
+// BSYNC that closes the region; PBREAK parks the lanes selected by the guard
+// at that boundary.
+Instr make_bssy(int delta_words);
+Instr make_bsync();
+Instr make_pbreak(int pred, bool invert);
+Instr make_pbreak_all();
 Instr make_exit();
 Instr make_exit(int rd);
 Instr make_bar_sync();
@@ -321,6 +329,10 @@ public:
     // Branch helpers resolve label ids at finish() time.
     void bra(int label_id);
     void bra_pred(int pred, bool invert, int label_id);
+    void bssy(int label_id);
+    void bsync();
+    void pbreak(int pred, bool invert);
+    void pbreak_all();
 
     const std::vector<uint64_t>& words() const { return words_; }
     // Resolves all pending label branches; returns false and sets error for

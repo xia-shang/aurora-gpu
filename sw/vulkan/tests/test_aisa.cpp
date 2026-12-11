@@ -76,7 +76,10 @@ int main() {
          }(), 0x0020084180000080ull},
         {"BRA +3", make_branch(3), 0x3000000000000300ull},
         {"BRA.P !P1,+4", make_branch_pred(1, true, 4),
-         0x3052000000000400ull},
+         0x3072000000000400ull},
+        {"BSSY +1", make_bssy(1), 0x3280000000000100ull},
+        {"BSYNC", make_bsync(), 0x32c0000000000000ull},
+        {"@P3 PBREAK", make_pbreak(3, false), 0x3426000000000000ull},
         // Class-6 MMA references come from sw/aurora_asm/isa.py (op 0 =
         // INT8, op 1 = FP16); the fragment ABI is docs/mma.md.
         {"MMA.M16N8K16 R22,R16,R20,R22",
@@ -95,9 +98,9 @@ int main() {
 
     // Field decoding.
     {
-        Instr i = Instr::decode(0x3052000000000400ull);
-        if (i.cls != CLS_CTRL || i.op_base() != ctrl::BRA_P || !i.pi ||
-            i.pred != 1 || i.simm18() != 4) {
+        Instr i = Instr::decode(0x3072000000000400ull);
+        if (i.cls != CLS_CTRL || i.op_base() != ctrl::BRA_P || !i.pe ||
+            !i.pi || i.pred != 1 || i.simm18() != 4) {
             std::fprintf(stderr, "FAIL: BRA.P field decode\n");
             ++g_failures;
         }
@@ -147,6 +150,27 @@ int main() {
         } else {
             const Instr i = Instr::decode(b.words()[1]);
             check_eq(static_cast<uint64_t>(i.simm18()), 0, "builder branch");
+        }
+    }
+
+    // Builder BSSY patching to a later BSYNC: word 0 -> word 2 => delta 1.
+    {
+        Builder b;
+        const int target = b.label();
+        b.bssy(target);
+        b.emit(make_mov_imm(1, 0));
+        b.bind(target);
+        b.bsync();
+        std::string err;
+        if (!b.finish(&err)) {
+            std::fprintf(stderr, "FAIL: builder bssy finish: %s\n",
+                         err.c_str());
+            ++g_failures;
+        } else {
+            const Instr i = Instr::decode(b.words()[0]);
+            check_eq(static_cast<uint64_t>(i.op_base()),
+                     static_cast<uint64_t>(ctrl::BSSY), "builder BSSY op");
+            check_eq(static_cast<uint64_t>(i.simm18()), 1, "builder BSSY");
         }
     }
 
