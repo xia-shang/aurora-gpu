@@ -160,6 +160,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
   if (c.useMmu) {
     val mmu = Module(new MMU(c))
+    val mmuArb = Module(new MmuPortArbiter)
     val cfg = io.mmuCfg.get
     mmu.io.satp := cfg.satp
     mmu.io.enable := cfg.enable
@@ -170,10 +171,20 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     mmu.io.mxr := cfg.mxr
     core.io.mmuFlush.get := cfg.flush
     core.io.mmuUser.get := cfg.user
+    core.io.mmuEnable.get := cfg.enable
 
-    // LSU translation channel.
-    core.io.mmuReq.get <> mmu.io.req
-    mmu.io.resp <> core.io.mmuResp.get
+    // One MMU port, shared by the LSU and instruction fetch. Neither side has
+    // unconditional priority; the arbiter is single-outstanding round-robin.
+    core.io.mmuReq.get <> mmuArb.io.dataReq
+    mmuArb.io.dataResp <> core.io.mmuResp.get
+    core.io.ifMmuReq.get <> mmuArb.io.ifReq
+    mmuArb.io.ifResp <> core.io.ifMmuResp.get
+    mmuArb.io.mmuReq <> mmu.io.req
+    mmu.io.resp <> mmuArb.io.mmuResp
+
+    // A new kernel or a host TLB shootdown may have rewritten code or page
+    // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
+    l1i.io.flush := cfg.flush || cfg.flushAsid || (cfg.enable && io.launch.fire)
 
     // Page-table walker master. Both sides are masters, so connect field by
     // field (bulk `<>` would fight over the response-channel direction).
@@ -192,6 +203,9 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
     fault.code := coreFault.code
     fault.addr := coreFault.addr
     fault.write := coreFault.write
+    fault.exec := coreFault.exec
+  } else {
+    l1i.io.flush := false.B
   }
 
   val curWg = Reg(UInt(32.W))

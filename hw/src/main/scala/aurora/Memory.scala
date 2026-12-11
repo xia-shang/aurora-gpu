@@ -251,6 +251,10 @@ class L1I(c: AuroraConfig) extends Module {
     val resp = Decoupled(new ICacheResp)
     val mem = new AuroraMemPort(c)
     val perfClear = Input(Bool())
+    /** Drop every valid line and block an in-flight pre-flush fill from
+      * re-validating. The L1I is PA-indexed/tagged, so a VA remap cannot alias
+      * a stale line; this handles code rewritten at the same PA and launch. */
+    val flush = Input(Bool())
     val stats = Output(new Bundle {
       val reqs = UInt(32.W)
       val hits = UInt(32.W)
@@ -272,14 +276,18 @@ class L1I(c: AuroraConfig) extends Module {
   val sIdle :: sHit :: sMiss :: sResp :: Nil = Enum(4)
   val state = RegInit(sIdle)
   val reqReg = Reg(new ICacheReq(c))
+  // Fill epoch: a request accepted before a flush is not allowed to validate
+  // its line when the fill returns.
+  val flushEpoch = RegInit(0.U(8.W))
+  val reqEpoch = RegInit(0.U(8.W))
   val readIdx = Mux(state === sIdle,
-    io.req.bits.pc(offBits + idxBits - 1, offBits),
-    reqReg.pc(offBits + idxBits - 1, offBits))
+    io.req.bits.paddr(offBits + idxBits - 1, offBits),
+    reqReg.paddr(offBits + idxBits - 1, offBits))
   val rdata = data.read(readIdx)
   val instReg = Reg(UInt(64.W))
-  val lineIdx = reqReg.pc(offBits + idxBits - 1, offBits)
-  val pairIdx = reqReg.pc(offBits - 1, 3)
-  val tag = Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits + idxBits))
+  val lineIdx = reqReg.paddr(offBits + idxBits - 1, offBits)
+  val pairIdx = reqReg.paddr(offBits - 1, 3)
+  val tag = reqReg.paddr(c.addrBits - 1, offBits + idxBits)
 
   io.req.ready := state === sIdle
   io.resp.valid := state === sResp
@@ -288,7 +296,7 @@ class L1I(c: AuroraConfig) extends Module {
 
   io.mem.req.valid := state === sMiss
   io.mem.req.bits.write := false.B
-  io.mem.req.bits.addr := Cat(0.U((c.addrBits - 32).W), reqReg.pc(31, offBits), 0.U(offBits.W))
+  io.mem.req.bits.addr := Cat(reqReg.paddr(c.addrBits - 1, offBits), 0.U(offBits.W))
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
   io.mem.req.bits.id := 0.U
@@ -305,9 +313,10 @@ class L1I(c: AuroraConfig) extends Module {
   switch(state) {
     is(sIdle) {
       when(io.req.valid) {
-        val reqLine = io.req.bits.pc(offBits + idxBits - 1, offBits)
-        val reqTag = Cat(0.U((c.addrBits - 32).W), io.req.bits.pc(31, offBits + idxBits))
+        val reqLine = io.req.bits.paddr(offBits + idxBits - 1, offBits)
+        val reqTag = io.req.bits.paddr(c.addrBits - 1, offBits + idxBits)
         reqReg := io.req.bits
+        reqEpoch := flushEpoch
         when(valid(reqLine) && tags(reqLine) === reqTag) {
           state := sHit
         }.otherwise {
@@ -321,9 +330,11 @@ class L1I(c: AuroraConfig) extends Module {
     }
     is(sMiss) {
       when(io.mem.resp.valid) {
-        data.write(lineIdx, fillWords)
-        tags(lineIdx) := tag
-        valid(lineIdx) := true.B
+        when(!io.flush && reqEpoch === flushEpoch) {
+          data.write(lineIdx, fillWords)
+          tags(lineIdx) := tag
+          valid(lineIdx) := true.B
+        }
         instReg := Cat(fillWords((pairIdx << 1) | 1.U), fillWords(pairIdx << 1))
         state := sResp
       }
@@ -333,13 +344,20 @@ class L1I(c: AuroraConfig) extends Module {
     }
   }
 
+  // Flush: drop all lines and bump the epoch. This is the last connect, so it
+  // also wins over a fill in the same cycle (the fill is epoch-gated above).
+  when(io.flush) {
+    for (i <- 0 until lines) { valid(i) := false.B }
+    flushEpoch := flushEpoch + 1.U
+  }
+
   // Performance counters (docs/perf.md).
   val stReqs = RegInit(0.U(32.W))
   val stHits = RegInit(0.U(32.W))
   val stMemReqs = RegInit(0.U(32.W))
   val stMemBytes = RegInit(0.U(32.W))
-  val reqLineIdx = io.req.bits.pc(offBits + idxBits - 1, offBits)
-  val reqTagBits = Cat(0.U((c.addrBits - 32).W), io.req.bits.pc(31, offBits + idxBits))
+  val reqLineIdx = io.req.bits.paddr(offBits + idxBits - 1, offBits)
+  val reqTagBits = io.req.bits.paddr(c.addrBits - 1, offBits + idxBits)
   val reqIsHit = valid(reqLineIdx) && tags(reqLineIdx) === reqTagBits
   when(io.perfClear) {
     stReqs := 0.U

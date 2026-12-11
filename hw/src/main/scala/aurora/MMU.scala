@@ -119,6 +119,8 @@ class MmuFault extends Bundle {
   val code = UInt(8.W)
   val addr = UInt(64.W)
   val write = Bool()
+  /** The faulting access was an instruction fetch (`write=0, exec=1`). */
+  val exec = Bool()
 }
 
 class MMU(c: AuroraConfig) extends Module {

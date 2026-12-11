@@ -66,7 +66,10 @@ class L1Resp(c: AuroraConfig) extends Bundle {
 }
 
 class ICacheReq(c: AuroraConfig) extends Bundle {
+  /** Virtual PC, kept for debug/tracing only. */
   val pc = UInt(32.W)
+  /** Translated physical address the L1I indexes/tags/fetches with. */
+  val paddr = UInt(c.addrBits.W)
 }
 
 class ICacheResp extends Bundle {

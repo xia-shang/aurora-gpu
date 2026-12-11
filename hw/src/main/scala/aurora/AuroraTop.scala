@@ -363,6 +363,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val mmuFaultCode = RegInit(0.U(8.W))
   val mmuFaultAddr = RegInit(0.U(64.W))
   val mmuFaultWrite = RegInit(false.B)
+  val mmuFaultExec = RegInit(false.B)
 
   val cuMmuFaultValid = VecInit(
     if (c.useMmu) cus.map(_.io.mmuFault.get.valid) else Seq.fill(c.numCU)(false.B))
@@ -372,6 +373,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     if (c.useMmu) cus.map(_.io.mmuFault.get.addr) else Seq.fill(c.numCU)(0.U(64.W)))
   val cuMmuFaultWrite = VecInit(
     if (c.useMmu) cus.map(_.io.mmuFault.get.write) else Seq.fill(c.numCU)(false.B))
+  val cuMmuFaultExec = VecInit(
+    if (c.useMmu) cus.map(_.io.mmuFault.get.exec) else Seq.fill(c.numCU)(false.B))
   val anyCuMmuFault = cuMmuFaultValid.asUInt.orR
   val cuMmuFaultSel = PriorityEncoder(cuMmuFaultValid.asUInt)
   when(!mmuFaultValid && anyCuMmuFault) {
@@ -379,6 +382,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     mmuFaultCode := cuMmuFaultCode(cuMmuFaultSel)
     mmuFaultAddr := cuMmuFaultAddr(cuMmuFaultSel)
     mmuFaultWrite := cuMmuFaultWrite(cuMmuFaultSel)
+    mmuFaultExec := cuMmuFaultExec(cuMmuFaultSel)
   }
   when(mmuFlush) { mmuFaultValid := false.B }
 
@@ -542,7 +546,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.MMU_SATP_HI.U(16.W) -> mmuSatpHi,
       HostRegs.MMU_FLUSH.U(16.W) -> 0.U(32.W),
       HostRegs.MMU_FAULT.U(16.W) ->
-        Cat(faultCode, 0.U(7.W), mmuFaultWrite, mmuFaultCode, 0.U(7.W), mmuFaultValid),
+        Cat(faultCode, 0.U(6.W), mmuFaultExec, mmuFaultWrite, mmuFaultCode,
+            0.U(7.W), mmuFaultValid),
       HostRegs.MMU_FAULT_ADDR_LO.U(16.W) -> mmuFaultAddr(31, 0),
       HostRegs.MMU_FAULT_ADDR_HI.U(16.W) -> mmuFaultAddr(63, 32),
       HostRegs.MMU_FLUSH_ASID.U(16.W) -> 0.U(32.W),
