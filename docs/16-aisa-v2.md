@@ -19,7 +19,7 @@ reserved in v1, is the escape for v2 instructions ([§7](#7-encoding)).
 |---|---|---|
 | Word width | v1-compatible 64-bit words + 128-bit `v2-L` words | v2-L layout frozen; reference slice verified |
 | Registers | 64×32-bit GPR/lane, 128-bit vector view `V0..V15`, 64 uniform regs | 64 GPRs + `V0..V15` alias verified; `UR0..UR15` implemented, `UR16..UR63` spec-only |
-| Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | verified reference slice |
+| Divergence | mask/reconvergence stack (depth 8), `BSSY`/`BSYNC`/`PBREAK` | reference slice + G3.3 RTL slice |
 | Warp ops | `VOTE`/`SHFL` kept; v2 `BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*` over the active mask | verified reference slice; 32-lane only |
 | Capability | `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, `e_flags`/`.note.aurora.isa` | verified in toolchain + models; no loader consumes it |
 | Addressing | 64-bit flat VA/PA, `LEA.64`, `LDG.64`/`STG.64` | verified slice |
@@ -1104,9 +1104,13 @@ part of this evidence.
   conversion and packing only, not tensor-core execution; `REDUX` writes the
   existing uniform register file (observed with `MOV Rd, URd`) but does not
   add a general scalar ALU.
-- No RTL implements divergence/reconvergence (roadmap G3.3); the RTL
-  `BSSY`/`BSYNC` cases are still no-ops. No RTL, synthesis or performance
-  claim follows from these slices.
+- The G3.3 RTL first increment now implements the same mask-stack semantics in
+  `SIMTCore` (`BSSY`/`BSYNC`/`PBREAK`, depth 8, bounded per-region
+  continuations) and is exercised by `tests/run_g3_sim.py`
+  (`g3_divergence.s`, `g3_divergence_fault.s`). Per-thread PCs remain
+  spec-only, and no RTL implementation of the v2 subgroup ops
+  (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) exists yet. No RTL, synthesis or
+  performance claim follows from these slices.
 - The capability/ABI **proposal** is implemented by the toolchain and the
   reference models (§3.4, §8.3 item 5, §9.8), but no ELF loader, driver or
   hardware path consumes `e_flags` or `.note.aurora.isa` yet; a v2 image is

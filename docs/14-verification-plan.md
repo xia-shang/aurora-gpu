@@ -82,7 +82,7 @@ Authority for the sources of truth:
 | Pass criteria | No mismatch or protocol violation over the directed + random corpus; every injected fault produces the documented code and containment; arbitration is fair and starvation-free under the stated bound. |
 | Can validate | Block interaction, arbitration, back-pressure, fault containment, subsystem-level memory ordering (with litmus). |
 | Cannot validate | CPU/firmware interaction at SoC level, boot/reset sequencing, DRAM protocol, board timing. |
-| Current status | CP unit bench passes (131 cycles, 8 launches, 1 raster/1 ROP start). MMU/ROP benches exist, and the G4.2 L2 unit bench covers MSHR/merge/hit-under-miss and writeback. MISSING: CU pipeline, IOMMU, TMU subsystem tests; no constrained-random or formal. |
+| Current status | CP unit bench passes (131 cycles, 8 launches, 1 raster/1 ROP start). MMU/ROP benches exist, and the G4.2 L2 unit bench covers MSHR/merge/hit-under-miss and writeback. The CU has directed V1 subsystem tests: two-warp scoreboard/background LSU, bank-conflict counters and the G3.3 mask-stack divergence vector (`g3_divergence`, nested if/else + per-lane `PBREAK`, negative fault vector). MISSING: full occupancy/pipeline conformance, IOMMU, TMU subsystem tests; no constrained-random or formal. |
 
 ### V2 — SoC full-system RTL
 

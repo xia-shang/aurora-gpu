@@ -10,7 +10,8 @@ as clearly-labelled bring-up history and mapping.
 
 **G0 is complete on revision `73bf4e2`** (strict gate 14/14 PASS, manifest
 `build/g0/20261203T160702Z/manifest.json`). G1 is in progress, G2 is done for
-the shipped shader set, G3 has a first partial slice, and G8 has its first
+the shipped shader set, G3 has a first partial slice (G3.1/G3.3/G3.6/G3.7, including
+RTL divergence/reconvergence), and G8 has its first
 increment (release gate + conformance plan); G4–G7 have bring-up foundations
 only (Sv39 data-path MMU, INT8/FP16 MMA, raster/ROP, four-context MCU
 firmware) and none meets its exit gate. "Implemented" below means the
@@ -56,7 +57,7 @@ explicit deferrals for every phase.
 | **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
 | **G1** AISA v2, memory model, reference semantics | in progress | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
 | **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy, cooperative-matrix lowering; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
-| **G3** Microarchitecture v2 | partial (first slice) | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
+| **G3** Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice) | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
 | **G4** Memory/UMA, MMU/IOMMU, coherence | partial | Sliced write-back L2 + controller + ECC + zero/constant compression; I/O-coherent L2, non-coherent L1; shared GPU MMU + PASID/ASID + I-fetch translation + shootdown; RISC-V IOMMU; 48-bit VA/PA | Litmus on gem5+RTL; IOMMU isolation; UMA boot; I-fetch/shootdown; ECC injection | V1/V2 + formal + V3 L1 |
 | **G5** Compute/tensor + LLM | partial | FP16/BF16/FP8/TF32/INT8/INT4 MMA, FP32 accumulate, `ldmatrix`, TMA-class async copy + `mbarrier`, cooperative matrix on the RTL path, LLM kernels; standard extensions only | Numerics per advertised shape/type; cooperative-matrix CTS subset; LLM kernels on RTL/gem5 with counters; compiler lowers the same shaders | V0/V1/V2 + V5 |
 | **G6** Graphics v2 on the RTL path | partial | Primitive assembly/clip/cull, top-left + 2×2 quads + perspective-correct, early-Z/Hi-Z, 4× MSAA, ROP resolve/compression, real TMUs/texture cache, geometry staging; graphics on the RTL ICD | Pixel-exact triangle/cube/textured/MSAA on RTL; graphics CTS subset; no host-only graphics claim | V1/V2 + V5 |
@@ -174,7 +175,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 
 | # | Gap | State / consequence |
 |---|---|---|
-| 1 | Divergence/reconvergence | `BRA.P` faults on divergence; `BSSY`/`BSYNC` are reserved with no semantics. Shaders must be warp-uniform (G1/G3) |
+| 1 | Divergence/reconvergence | **G3.3 RTL slice landed:** `BSSY`/`BSYNC`/`PBREAK` with a per-warp mask stack (depth 8) and a bounded continuation list; data-dependent branches diverge and reconverge in RTL. Missing: v2 subgroup ops (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX`) in RTL, per-thread PCs (deferred), and compiler lowering of non-uniform branches (G2) |
 | 2 | I-fetch MMU | Global `LDG`/`STG` translate under `useMmu`; instruction fetch, shared and constant accesses stay physical. The MMU checks `X` and privilege for exec requests, but the CU does not issue fetch translations yet (G4) |
 | 3 | MMU details | 1 GiB/2 MiB/4 KiB leaves work; the G4.4 first increment adds ASIDs, global entries, flush-by-ASID and U/S+SUM/MXR checks. Hardware A/D updates and remote/device shootdown remain; Sv39 only (39 translated bits of the 48-bit container) (G4) |
 | 4 | Coalescer phase 2 | Only 4-byte-aligned global 32-bit accesses group; same-word stores, >4-byte widths, unaligned lanes, atomics and shared/constant use the serialised fallback; one outstanding request (G3) |

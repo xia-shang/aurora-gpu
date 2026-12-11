@@ -468,7 +468,7 @@ frozen and relabelled, but the reproducible measurement sweep and the evidence
 manifest are not finished). G4–G7 contain partial foundations only — the Sv39
 global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP and a
 four-context MCU firmware — and none meets its exit gate. G1 and G2 are in
-progress, G3 has a first partial slice (G3.1/G3.6/G3.7; see §G3), and G8 has
+progress, G3 has a first partial slice (G3.1/G3.3/G3.6/G3.7; see §G3), and G8 has
 its first increment (G8.1 release gate + conformance plan) but no exit
 criterion is met. The only evidence accepted as "current" is the bring-up
 inventory in
@@ -510,7 +510,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
 | G1 AISA v2, memory model, reference semantics | in progress (spec + verified 64-bit slice) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (bring-up slice: SPIR-V→LLVM IR→`opt`→AISA for vecadd/SAXPY, opt-in) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
-| G3 Microarchitecture v2 | partial (G3.1/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
+| G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube slice; host texture/sampler increment) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
@@ -666,14 +666,17 @@ firmware.
 
 ### G3 — Microarchitecture v2
 
-**Status:** partial (first microarchitecture slice). The SM still issues one
+**Status:** partial (second microarchitecture slice). The SM still issues one
 warp instruction per cycle, but it now has an explicit ready-mask scheduler
 (round-robin default, GTO/age hook), a per-warp memory scoreboard and a
 decoupled LSU, so only the warp that owns an outstanding access is blocked;
 the shared-memory array is physically banked (32 banks x 4 B) and reports
-warp-level bank conflicts. 32 GPRs/lane, the single issue port, the operand
-collector, MSHRs and the four-scheduler SM shell are still target. The
-functional PMU counters gained scoreboard/scheduler and bank-conflict fields.
+warp-level bank conflicts.  G3.3's first increment adds warp divergence and
+reconvergence in RTL: a per-warp mask stack of depth 8, `BSSY`/`BSYNC`/
+`PBREAK`, and a bounded per-region continuation list. 32 GPRs/lane, the single
+issue port, the operand collector, MSHRs and the four-scheduler SM shell are
+still target. The functional PMU counters gained scoreboard/scheduler and
+bank-conflict fields.
 **Verification:** V0/V1/V2 + V3 L1 (calibration v2 on the current RTL + held-out v2: 4 PASS / 1 WARN / 0 FAIL; V3 open on structural gaps).
 **Depends on:** G1; may
 overlap G2.
@@ -708,6 +711,31 @@ overlap G2.
   checked-in Verilator model remains 2 warps. Because translation now runs in
   the background memory FSM, the SoC Sv39 path was re-elaborated and
   `aurora_soc_sim --mmu` re-run (PASS).
+* **G3.3 partial (mask stack / divergence).** `SIMTCore` now implements the
+  frozen G1 mask-stack semantics: one stack per warp (depth 8) with
+  `BSSY`, `BSYNC` and `PBREAK`; a divergent `BRA`/`BRA.P` appends the
+  fall-through mask and PC to the innermost region's continuation list and
+  continues with the taken mask; a path that reaches `BSYNC`, `EXIT`s its last
+  lane or `PBREAK`s every lane walks the stack in a dedicated `sPath` state
+  (resume a continuation LIFO, otherwise pop and reconverge at `BSYNC+8`).
+  `EXIT`/`KILL` record an `exited` mask so a resumed path can never revive a
+  lane. The dynamic contract matches the emulator: overflow/underflow, a
+  `BSYNC` at the wrong PC, double arrival, a divergent branch or `PBREAK`
+  without an open region, and an unbalanced region fault with code 1;
+  `BAR.SYNC` on a split/waiting region faults with code 5. Continuations are
+  bounded at 32 per region (the architectural bound: pairwise-disjoint lane
+  sets; overflow is a code-1 fault, never a silent drop);
+  the launch-done latch waits for every open region and for the path walk to
+  finish. Evidence: `tests/run_g3_sim.py` runs `g3_divergence.s` (nested
+  data-dependent if/else and a per-lane `PBREAK` loop), `g3_divergence_peel.s`
+  (ten continuations in one region, deep LIFO) through the RTL and compares
+  the whole output region, every lane value and the reconverged `%lanemask`
+  with the emulator, and checks the negative `g3_divergence_fault.s` vector
+  (code 1). **Not done:** v2 subgroup ops
+  (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) are not implemented in RTL,
+  per-thread-PC independent scheduling remains spec-only, and divergence is
+  not yet exercised by an LLVM-lowered shader (the G2 front-end still rejects
+  non-uniform branches). `warpsPerCU=4` is unchanged.
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
@@ -724,11 +752,12 @@ overlap G2.
   scheduler eligible warp-cycles/grants, and shared bank conflicts/accesses/
   cycles. The metrics are documented in [perf](perf.md); no calibrated model.
 * **Still missing for the G3 exit gate:** G3.2 (64+ GPRs, 256 KiB/SM banked
-  RF, uniform file, wide operand reads), G3.3 (mask stack/reconvergence tokens
-  in RTL), G3.4 (multiple outstanding requests, sector masks, store merge,
-  per-sector MSHRs), G3.5 (L1 v2 set-associative/sectored/MSHR), G3.8
-  (calibrated gem5 model, area/timing trial), the four-scheduler SM shell and
-  the unit benches for RF/L1/L2. The G3 claim remains **partial**.
+  RF, uniform file, wide operand reads), G3.3 remainder (v2 subgroup ops in
+  RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
+  requests, sector masks, store merge, per-sector MSHRs), G3.5 (L1 v2
+  set-associative/sectored/MSHR), G3.8 (calibrated gem5 model, area/timing
+  trial), the four-scheduler SM shell and the unit benches for RF/L1/L2. The
+  G3 claim remains **partial**.
 
 **Deliverables:** SM v2 RTL; block/subsystem TBs; PMU; calibration report;
 area/timing trial. **Exit criteria:** (a) unit benches for scheduler/RF/
