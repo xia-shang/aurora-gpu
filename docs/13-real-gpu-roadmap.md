@@ -752,11 +752,19 @@ overlap G2.
   the reconverged `%lanemask` with the emulator, and checks the negative
   `g3_divergence_fault.s` vector (code 1). The reference suite also covers
   inverted predicates, predicated `KILL`, unguarded `PBREAK` and the
-  `JMP.IND` convergent-predicate fault (`tests/test_aisa_v2.py`). **Not done:** v2 subgroup ops
-  (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) are not implemented in RTL,
-  per-thread-PC independent scheduling remains spec-only, and divergence is
-  not yet exercised by an LLVM-lowered shader (the G2 front-end still rejects
-  non-uniform branches). `warpsPerCU=4` is unchanged.
+  `JMP.IND` convergent-predicate fault (`tests/test_aisa_v2.py`). **G3.3b
+  adds the v2 subgroup/warp ops:** `BALLOT.SYNC`, `MATCH.ANY` and all six
+  `REDUX` selectors execute in RTL over the active/path mask, with the
+  split-warp `BALLOT.SYNC` fault; `EXIT` records per-lane codes and
+  `S2R %exitcode` returns 0 for a lane that is still running, matching the
+  reference. Evidence: `tests/run_g3_subgroup_sim.py` compares the whole
+  output window with the emulator for the full mask, a divergent path mask and
+  a post-`KILL` 16-lane mask (`g3_subgroup.s`), checks 16 distinct exit codes
+  (`g3_exitcode.s`), and runs an undefined-selector and a split-warp
+  `BALLOT.SYNC` fault vector (both code 1). **Not done:** compiler lowering of
+  the subgroup ops, per-thread-PC independent scheduling (spec-only), and
+  unstructured/irreducible CFG (the G2.4 front-end still rejects it).
+  `warpsPerCU=4` is unchanged.
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
