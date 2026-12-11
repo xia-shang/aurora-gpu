@@ -1018,6 +1018,108 @@ class TestDivergenceEmu(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.fault.name, "BARRIER_DEADLOCK")
 
+    def test_inverted_predicate_branch(self) -> None:
+        # PI=1 (@!P0) must select the complement for a divergent branch; the
+        # RTL G3.3 slice matches this rule.
+        result, memory = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0          ; even lanes
+            MOV R4, 0
+            BSSY join
+            @!P0 BRA odd
+            IADD R4, R4, 0x10
+            BRA join
+        odd:
+            IADD R4, R4, 0x20
+        join:
+            BSYNC
+            SHL R5, R1, 2
+            MOV R10, 0x2000
+            IADD R10, R10, R5
+            STG [R10], R4
+            S2R R6, %lanemask
+            STG [R10+0x100], R6
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        for lane in range(32):
+            self.assertEqual(_u32(memory, 0x2000 + 4 * lane),
+                             0x20 if lane & 1 else 0x10, f"lane {lane}")
+            self.assertEqual(_u32(memory, 0x2100 + 4 * lane),
+                             (1 << 32) - 1, f"lane {lane}")
+
+    def test_predicated_kill_removes_only_selected_lanes(self) -> None:
+        result, memory = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0          ; even lanes
+            MOV R4, 0
+            BSSY join
+            @P0 KILL
+            IADD R4, R4, 0x20          ; only surviving odd lanes
+        join:
+            BSYNC
+            SHL R5, R1, 2
+            MOV R10, 0x2000
+            IADD R10, R10, R5
+            STG [R10], R4
+            S2R R6, %lanemask
+            STG [R10+0x100], R6
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        for lane in range(32):
+            value = _u32(memory, 0x2000 + 4 * lane)
+            mask = _u32(memory, 0x2100 + 4 * lane)
+            if lane & 1:
+                self.assertEqual(value, 0x20, f"lane {lane}")
+                self.assertEqual(mask, 0xAAAA_AAAA, f"lane {lane} mask")
+            else:
+                # Killed lanes never reach the post-BSYNC stores.
+                self.assertEqual(value, 0, f"lane {lane}")
+                self.assertEqual(mask, 0, f"lane {lane} mask")
+
+    def test_unguarded_pbreak_breaks_the_whole_path(self) -> None:
+        result, memory = _run_lanes("""
+            MOV R4, 0
+            BSSY join
+            PBREAK                     ; PE=0 selects the whole active mask
+            IADD R4, R4, 1             ; must be skipped
+        join:
+            BSYNC
+            IADD R4, R4, 2
+            MOV R10, 0x2000
+            STG [R10], R4
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x2000), 2)
+
+    def test_jmp_ind_requires_a_convergent_predicate(self) -> None:
+        result, _ = _run_lanes("""
+            S2R R1, %laneid
+            AND R2, R1, 1
+            SETP.EQ P0, R2, 0
+            MOV R6, 0x30
+            @P0 JMP.IND R6
+            EXIT
+        """)
+        self.assertFalse(result.ok)
+        self.assertEqual(result.fault.name, "DIVERGENT_BRANCH")
+
+        result, memory = _run_lanes("""
+            SETP.NE P0, R0, 0          ; false for every lane
+            MOV R6, 0x20
+            @P0 JMP.IND R6
+            MOV R4, 0x77
+            MOV R10, 0x2000
+            STG [R10], R4
+            EXIT
+        """)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u32(memory, 0x2000), 0x77)
+
     def test_divergent_spin_wait_times_out(self) -> None:
         # The even path spins on a value only the odd path could write; the
         # defined outcome is the watchdog, not a hang (docs/16 §4.4).

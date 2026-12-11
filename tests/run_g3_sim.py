@@ -44,7 +44,7 @@ sys.path.insert(0, os.path.join(ROOT, "sw"))
 from aurora_asm import assembler, emu  # noqa: E402
 
 REGION_BASE = 0x1000
-REGION_SIZE = 0x1500  # 0x1000..0x24ff
+REGION_SIZE = 0x1800  # 0x1000..0x27ff
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
 
 
@@ -230,6 +230,13 @@ def main() -> int:
             got_mask = u32(div["dump"], base + 4 * lane)
             check(f"g3_divergence mask {base:#x} lane {lane}",
                   got_mask == full_mask, f"{got_mask:#x} == {full_mask:#x}")
+        want_inv = 0x20 if (lane & 1) else 0x10
+        got_inv = u32(div["dump"], 0x2500 + 4 * lane)
+        check(f"g3_divergence inverted-pred lane {lane}", got_inv == want_inv,
+              f"{got_inv:#x} == {want_inv:#x}")
+        got_inv_mask = u32(div["dump"], 0x2600 + 4 * lane)
+        check(f"g3_divergence inverted-pred mask lane {lane}",
+              got_inv_mask == full_mask, f"{got_inv_mask:#x} == {full_mask:#x}")
 
     # -- deep continuation LIFO: 10 pendings in one region -----------------
     src = os.path.join(ROOT, "tests/programs/g3_divergence_peel.s")

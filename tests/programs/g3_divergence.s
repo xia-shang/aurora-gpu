@@ -13,8 +13,12 @@
 ;   limit = 2 + (lane & 3), counter/limit and sum = limit*(limit-1)/2,
 ; and the region must reconverge to the full mask again.
 ;
+; Phase 3 exercises predicate inversion (@!P0 BRA) inside a region: even lanes
+; fall through (0x10), odd lanes take (0x20), and the mask reconverges.
+;
 ;   results at 0x2000 (phase 1 value), 0x2100 (%lanemask)
 ;              0x2200 (loop counter), 0x2300 (loop sum), 0x2400 (%lanemask)
+;              0x2500 (phase 3 value), 0x2600 (%lanemask)
 
     .text
     .kernel g3_divergence
@@ -82,4 +86,22 @@ loop_done:
     STG [R10+0x100], R8
     S2R R9, %lanemask
     STG [R10+0x200], R9
+
+    ; ---- phase 3: inverted predicate (@!P0) ------------------------------
+    ; P0 is still "lane even". Even lanes must fall through; odd lanes take.
+    MOV R4, 0
+    BSSY inv_join
+    @!P0 BRA inv_odd
+    IADD R4, R4, 0x10
+    BRA inv_join
+inv_odd:
+    IADD R4, R4, 0x20
+inv_join:
+    BSYNC
+
+    MOV R10, 0x2500
+    IADD R10, R10, R5
+    STG [R10], R4
+    S2R R9, %lanemask
+    STG [R10+0x100], R9
     EXIT

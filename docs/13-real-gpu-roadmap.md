@@ -727,11 +727,13 @@ overlap G2.
   sets; overflow is a code-1 fault, never a silent drop);
   the launch-done latch waits for every open region and for the path walk to
   finish. Evidence: `tests/run_g3_sim.py` runs `g3_divergence.s` (nested
-  data-dependent if/else and a per-lane `PBREAK` loop), `g3_divergence_peel.s`
-  (ten continuations in one region, deep LIFO) through the RTL and compares
-  the whole output region, every lane value and the reconverged `%lanemask`
-  with the emulator, and checks the negative `g3_divergence_fault.s` vector
-  (code 1). **Not done:** v2 subgroup ops
+  data-dependent if/else, a per-lane `PBREAK` loop and an inverted `@!P0 BRA`
+  region), `g3_divergence_peel.s` (ten continuations in one region, deep LIFO)
+  through the RTL and compares the whole output region, every lane value and
+  the reconverged `%lanemask` with the emulator, and checks the negative
+  `g3_divergence_fault.s` vector (code 1). The reference suite also covers
+  inverted predicates, predicated `KILL`, unguarded `PBREAK` and the
+  `JMP.IND` convergent-predicate fault (`tests/test_aisa_v2.py`). **Not done:** v2 subgroup ops
   (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) are not implemented in RTL,
   per-thread-PC independent scheduling remains spec-only, and divergence is
   not yet exercised by an LLVM-lowered shader (the G2 front-end still rejects
