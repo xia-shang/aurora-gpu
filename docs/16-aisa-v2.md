@@ -1105,10 +1105,13 @@ part of this evidence.
   existing uniform register file (observed with `MOV Rd, URd`) but does not
   add a general scalar ALU.
 - The G3.3 RTL first increment now implements the same mask-stack semantics in
-  `SIMTCore` (`BSSY`/`BSYNC`/`PBREAK`, depth 8, bounded per-region
-  continuations) and is exercised by `tests/run_g3_sim.py`
-  (`g3_divergence.s`, `g3_divergence_fault.s`). Per-thread PCs remain
-  spec-only, and no RTL implementation of the v2 subgroup ops
+  `SIMTCore` (`BSSY`/`BSYNC`/`PBREAK`, depth 8, a 32-entry per-region
+  continuation list) and is exercised by `tests/run_g3_sim.py`
+  (`g3_divergence.s`, `g3_divergence_peel.s`, `g3_divergence_fault.s`). One
+  intentional implementation difference remains: the RTL does not fetch and
+  inspect the `BSSY` target word at push time; a bad target is caught when the
+  wrong `BSYNC` executes (dynamic check) instead of at the `BSSY`. Per-thread
+  PCs remain spec-only, and no RTL implementation of the v2 subgroup ops
   (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) exists yet. No RTL, synthesis or
   performance claim follows from these slices.
 - The capability/ABI **proposal** is implemented by the toolchain and the
