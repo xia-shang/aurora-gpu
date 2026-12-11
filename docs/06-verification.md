@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (381 tests, 5 skipped); the Verilator harness runs
+green (385 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 22 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
@@ -25,7 +25,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 381, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 385, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`) | Wider ISA differential |
@@ -63,7 +63,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 348 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 385 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -91,6 +91,9 @@ python3 tests/run_coalesce_sim.py
 # G3 first slice: two-warp scoreboard, shared-memory bank-conflict and
 # divergence/reconvergence (mask stack BSSY/BSYNC/PBREAK) counters
 python3 tests/run_g3_sim.py
+
+# Seeded random integer-ALU/SETP/MISC differential (emulator vs RTL)
+python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300
 
 # G5 MMA-enabled RTL system (opt-in, serial, 28 GB cap). The default build
 # stays MMA-free; this rebuilds 1 CU x 2 warps with useMMA=true.
@@ -192,6 +195,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G3 scheduler/scoreboard/bank unit benches | `scripts/sbt.sh hw test` | 6/6 pass: RR rotation and sparse masks, GTO oldest-warp pick, scoreboard per-warp blocking/complete/flush, bank probe conflict-free/2-way/32-way/broadcast/64-bit, banked `SharedMem` round-trip |
 | G3 two-warp scoreboard + bank-conflict RTL | `python3 tests/run_g3_sim.py` | `g3_warp_dual` (block 64, 2 warps) 1,016 cycles: C[i]=2i+3, 4 dispatch / 4 complete, max_pending 1, 180 pending warp-cycles, 47 eligible vs 31 grants; `g3_smem_bank` 1,016 cycles: data matches the emulator, 6 warp accesses / 192 lane-word accesses / 70 bank cycles / 64 conflict cycles |
 | G3.3 divergence/reconvergence RTL | `python3 tests/run_g3_sim.py` | `g3_divergence` 1,016 cycles: nested data-dependent if/else + per-lane `PBREAK` loop, every lane value and both reconverged `%lanemask` words match the emulator; `g3_divergence_peel` 1,016 cycles: ten pending continuations in one region drain LIFO and reconverge; `g3_divergence_fault` faults with ISA code 1 as the emulator does |
+| Random ISA differential (ALU/SETP/MISC) | `python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300` | PASS: seeds 0..63 × 300 random body instructions, every GPR/predicate dump word matches the emulator; RTL execution count equals the assembled instruction count; max 4,501 RTL cycles. Does not cover FP/memory/control/faults yet |
 | G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); the scheduler/scoreboard unit benches already run at 4 warps. Not simulation-regressed at 4 warps. |
 | G5 MMA-enabled system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | PASS: `smem_wide` + four fault cases unchanged; `gemm_mma_f16` 5,112 cycles / 40 issued / 2 MMA, `gemm_mma` INT8 3,064 / 53 / 2, `coopmat_gemm_f16` 7,160 / 144 / 2, `coopmat_gemm_int8` 7,160 / 143 / 2; every 0x1000..0x25ff dump matches the emulator word-for-word. Build: 4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS, 121 MB SV, 372 C++ files, 29.8 MB binary. |
 | G5 MMA-enabled system build on the default config | `scripts/build_sim.sh` | Unchanged: MMA-free `build/obj_dir/aurora_sim`; the G5 differential SKIPs when `build/obj_dir_mma/aurora_sim_mma` is absent |

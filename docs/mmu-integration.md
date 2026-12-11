@@ -28,7 +28,7 @@ Verification status (this branch):
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 381 tests, 5 skipped, OK |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 385 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (260.2 s Verilator walltime, 1.67 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 185,871 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 11,999 (`VECADD OK (ring)`), `--triangle32` 107,258 (`TRIANGLE OK`), `--ring --triangle32` 104,722 (`TRIANGLE OK (ring)`) |

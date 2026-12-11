@@ -449,8 +449,18 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         expect_text=("PASS G3 RTL slice",),
     ))
     specs.append(Spec(
-        "l2-rtl", "G4/L2 integration RTL differential",
-        ("V2",),
+        "random-isa", "G8.2 seeded random ISA differential (ALU/SETP/MISC)",
+        ("V0", "V2"),
+        cmd=(f'{py} tests/random_isa/run_random_isa.py --sim "$SIM" '
+             "--seeds 32 --instructions 200"),
+        requires=("sim",),
+        timeout=1800,
+        parse=(("seeds", r"PASS random ISA differential: (\d+) seeds", int),),
+        expect={"seeds": 32},
+        expect_text=("all register/predicate words match",),
+    ))
+    specs.append(Spec(
+        "l2-rtl", "G4/L2 integration RTL differential",        ("V2",),
         cmd=f'{py} tests/run_l2_sim.py --sim "$SIM"',
         requires=("sim",),
         timeout=1200,

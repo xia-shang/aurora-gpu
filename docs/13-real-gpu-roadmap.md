@@ -581,7 +581,7 @@ subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
 `REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
 `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
 `.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
-assembler.  They pass the emulator corpus (348 tests, 5 skipped), the host
+assembler.  They pass the emulator corpus (385 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -1206,9 +1206,13 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 **Depends on:** G0–G7.
 
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
-(Python 348 tests with 5 documented skips, libaurora 212 checks; V0 closure is
+(Python 385 tests with 5 documented skips, libaurora 212 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
-17/17 and the LLVM compiler gate 6/6. The gem5 **L1 calibration v2** (`g8timing-v2`, `run_gem5_timing.sh --model v2`)
+17/17 and the LLVM compiler gate 6/6. A first **random ISA differential**
+increment now runs seeds 0..63 × 300 integer-ALU/SETP/MISC instructions through
+the RTL and compares every GPR/predicate word with the emulator
+(`tests/random_isa/run_random_isa.py`); it is a V0/V2 corpus, not full V0
+closure, and does not yet cover FP, memory or control flow. The gem5 **L1 calibration v2** (`g8timing-v2`, `run_gem5_timing.sh --model v2`)
 refits eight measured RTL kernels on the current RTL (`master c6ce681`,
 1 CU × 2 warps, 4-way L2) with a measured instruction-fetch/icache term and a
 control-flow term, worst error 7.7%; v1 remains available for snapshot
@@ -1230,7 +1234,7 @@ G8.2–G8.7 remain open.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
-| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | Coverage targets are met and formal properties hold. |
+| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64 seeds × 300 integer ALU/SETP/MISC instructions, every GPR/predicate word vs emulator) exists; formal, coverage reports and FP/memory/control-flow random corpora remain. |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
 | G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. Timing DMA/MSHR/DRAM, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage and direction checks remain. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
