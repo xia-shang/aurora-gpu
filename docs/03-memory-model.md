@@ -37,12 +37,15 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 > `hw/src/main/scala/aurora/MMU.scala`, is verified by `tests/mmu/` (Verilator
 > + a Python reference model), and is now integrated on the SIMT global data
 > path whenever `AuroraConfig.useMmu=true` (the RV32I SoC build). Global
-> `LDG`/`STG` are translated before the L1D request; shared (`LDS`/`STS`) and
-> constant (`LDC`) accesses and instruction fetch stay physical. The G4.4
-> first increment adds 9-bit ASIDs, global entries, flush-by-ASID shootdown,
-> U/S + SUM/MXR enforcement and the fault-and-software-manage A/D policy. See
-> `docs/mmu-integration.md` for the page-table ABI, the CSR window and the
-> remaining phase-2 items.
+> `LDG`/`STG` are translated before the L1D request; instruction fetch is
+> translated before the L1I request when translation is enabled (G4.4b,
+> 32-bit code VA); shared (`LDS`/`STS`) and constant (`LDC`) accesses stay
+> physical. The G4.4 first increment adds 9-bit ASIDs, global entries,
+> flush-by-ASID shootdown, U/S + SUM/MXR enforcement and the
+> fault-and-software-manage A/D policy; the fetch slice shares the per-CU MMU
+> through a single-outstanding arbiter, keeps `pc` virtual and indexes/tags
+> the L1I by translated PA. See `docs/mmu-integration.md` for the page-table
+> ABI, the CSR window and the remaining phase-2 items.
 >
 > The **G4.5 first increment** adds a per-PASID device IOMMU
 > (`DeviceIommu.scala`) on the GPU MCU aperture. It reuses the MMU walker/TLB
@@ -54,8 +57,8 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
-| Translation | Sv39 on global LSU accesses when `useMmu=true`; I-fetch/shared/constant physical | 48-bit VA container, 40-bit PA |
-| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment) | Shared GPU MMU + per-process PASID, two-stage translation, I-fetch translation, hardware A/D, remote shootdown |
+| Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
+| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch) | Shared GPU MMU + per-process PASID, two-stage translation, fetch uTLB, hardware A/D, remote shootdown |
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |

@@ -64,7 +64,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Predication | 8 predicates/lane, per-instruction predicate enable/invert | Same idea, but with predicate definition/use tracking and predicate register allocation by the compiler | 8 predicates is adequate for shaders; the missing piece is compiler support and divergence correctness, not more predicate bits |
 | FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 MMA now in RTL and gem5 (FP32 accumulate); BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
 | Integer/tensor | INT8 and FP16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16 is a 16-step binary32 chain) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
-| Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only and no I-fetch translation blocks large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
+| Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU; I-fetch VA is 32-bit | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only, 32-bit code VA and the per-CU MMU block large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
 | Memory model | `MEMBAR` is a no-op; atomics 32-bit and best-effort across the SoC bridge; no acquire/release semantics | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A no-op fence is a correctness bug in any multi-warp program. A real model needs protocol support in L1/L2 and a litmus suite; it cannot be bolted on by the compiler alone |
 | ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for ELF/ABI, debug and tooling; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
 
@@ -88,7 +88,7 @@ names the shortcut, the production technique, and the tradeoff.
 |---|---|---|---|
 | Memory system | One merged 512-bit master stream through a shared write-back L2 to a flat 256 MiB Verilator array; 4 MiB SRAM SoC; `io.mem2` retained but tied off | Sliced L2 + memory controller + DRAM scheduling (FR-FCFS), ECC, refresh, QoS, address hashing; UMA over the SoC interconnect | A flat array with a fixed latency cannot answer bandwidth or contention questions. A real controller is a block with its own verification and calibration |
 | Coherence | None; uncached device mappings and explicit fences assumed | GPU L2 as the GPU point of coherence, I/O-coherent with the CPU's LLC over the SoC fabric (an ACE-Lite/CHI-class AMBA fabric or the SoC's native coherent fabric); L1 non-coherent, acquire/release at kernel boundaries; GPU page-table walkers coherent | Full MESI between CPU and GPU L1/L2 is expensive and unnecessary for a UMA device if the programming model is respected. "No coherence at all" makes shared buffers and CPU/GPU handoff fragile |
-| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` only; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; still no I-fetch translation, two-stage translation or remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, I-fetch translation, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
+| MMU | Per-CU Sv39 TLB + walker on `LDG`/`STG` and (G4.4b) instruction fetch; G4.4 first increment adds 9-bit ASIDs/global entries, flush-by-ASID, U/S+SUM/MXR and a software-managed A/D policy; the 32-bit fetch VA shares the LSU's MMU port through a round-robin arbiter; still no fetch uTLB, two-stage translation or remote shootdown | Shared GPU MMU with per-process page tables, PASID/ASID, two-stage translation, dedicated fetch uTLB, hardware A/D, TLB shootdown, 48-bit VA/PA; RISC-V IOMMU on the SoC | Per-CU walkers duplicate state and cannot support contexts or isolation. A shared MMU + IOMMU is the only credible multi-process design |
 | Device IOMMU | G4.5 first increment: `DeviceIommu` translates the GPU MCU aperture with 8 PASID contexts, a 64-byte memory PASID table, Sv39 via the same walker/TLB, flush-by-PASID and a sticky exact-IOVA fault record; the CP and other device engines are still physical | One shared RISC-V IOMMU for every GPU engine (CP, MCU, copy/DMA, display), two-stage translation, ATS/PRI, device-TLB shootdown, 48-bit IOVA | Device DMA must be isolated per process; the MCU aperture moves first because it already has a single-outstanding line port and firmware to own the tables |
 | Atomics | 32-bit, best-effort SoC RMW; `MEMBAR` no-op | Device-scope SC atomics (32/64-bit, min/max/bitwise/CAS), red/atom in L2, memory-scope fences, forward-progress guarantees | A best-effort RMW silently loses updates. L2 atomics need serialisation per line and interaction with the coherence protocol |
 | Compression | None | Framebuffer/color/depth compression (AFBC/DCC-class), zero/constant lossless compression in L2; no lossy general compression in v2 | Compression saves UMA bandwidth but adds metadata, clears, and format-specific correctness cases |
@@ -799,7 +799,7 @@ command-ring and doorbell publication (see the G4.3 status below).
 | G4.1 | Address map: 48-bit VA/PA (four-level page tables), UMA memory map, QoS policy; update [host integration](09-host-integration.md) and [memory model](03-memory-model.md). | Spec + config. | Every consumer uses one documented map; no 39-bit truncation. |
 | G4.2 | L2 and controller: 16+ hashed slices, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression; FR-FCFS controller with refresh and QoS (D5). | L2/controller RTL + TB + formal on arbitration. | Traffic passes; ECC inject/correct; queue and bandwidth stats are reported. |
 | G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
-| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown. | MMU RTL + TB + formal on the walker/TLB. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
+| G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA) landed; shared MMU/PASID and fetch uTLB remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
 | G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional ATS. | IOMMU integration + fault-injection tests. | One context cannot DMA another's memory; faults are precise and contained. |
 | G4.6 | UMA boot on general-purpose system memory; CPU/GPU shared buffers and coherent handoff at submission boundaries. | SoC + firmware changes + boot test. | CPU+GPU share buffers without copy; the memory map is documented. |
 | G4.7 | Error handling: ECC correctable/uncorrectable injection, MSHR replay, fault reporting. | Fault-injection tests. | Correctable errors are logged; uncorrectable errors contain the context. |
@@ -909,21 +909,38 @@ The per-CU Sv39 MMU now has the context-isolation half of MMU v2:
   (`satp[59:44]`); the MMU window gains `MMU_PRIV` (0x01dc) and
   `MMU_FLUSH_ASID` (0x01fc).
 
-Evidence: the standalone differential passes 321/321 requests, including
+Evidence: the standalone differential passes 331/331 requests, including
 directed ASID separation with no flush, ASID reuse, flush-by-ASID, global
-TLB/PWC entries, PWC flush-by-ASID, U/S+SUM+MXR faults and A/D faults; the
-31 model unit tests and 11 SoC page-table-layout tests pass; the SoC `--mmu`
-firmware adds a real two-ASID context switch (no flush, then flush-by-ASID)
-and a U-mode/S-mode+SUM stage on page tables in SRAM: `MMU CTX OK`,
-`soc_tb: PASS`, 185,871 cycles (see [mmu-integration](mmu-integration.md) §4).
+TLB/PWC entries, PWC flush-by-ASID, U/S+SUM+MXR faults, A/D faults and 10
+directed instruction-fetch (`exec`) requests; the model unit tests and SoC
+page-table-layout tests pass; the SoC `--mmu` firmware adds a real two-ASID
+context switch (no flush, then flush-by-ASID), a U-mode/S-mode+SUM stage on
+page tables in SRAM, and the G4.4b remapped-code/fetch-fault matrix:
+`MMU CTX OK`, `IFETCH OK`, `IFETCH FAULT OK`, `soc_tb: PASS` (see
+[mmu-integration](mmu-integration.md) §4).
 
-Deliberately **not** claimed: no shared GPU MMU, per-process PASID, two-stage
-translation, I-fetch translation, hardware A/D updates or remote/device TLB
-shootdown; each CU still keeps its own TLB/PWC. IOMMU/ATS (G4.5), UMA boot
-(G4.6) and the I/O-coherent fabric (G4.3 remainder) remain. This slice
-changes GPU-MMU RTL and the MMIO/satp ABI, not AISA instructions or golden
-vectors; gem5 and the AISA emulator have no GPU page-table model, so the gem5
-arch gate does not apply and no gem5 evidence is claimed.
+**G4.4b fetch slice (partial).** Instruction fetch now translates through the
+same per-CU Sv39 MMU when `MMU_ENABLE=1`. `pc` stays virtual (branch targets,
+`pc+8`, `pcHist`, debug); the L1I indexes/tags/fills by the translated PA, so
+a VA remap cannot alias a stale line. LSU and fetch share one MMU port through
+a single-outstanding round-robin `MmuPortArbiter`; fetch never gets
+unconditional priority. A fetch fault reports ISA code 3 and sets
+`MMU_FAULT` bit 17 (`exec`, bit 16 remains write), and the L1I has a
+flush/fill-epoch path wired to host MMU flush/shootdown and launch. The SoC
+firmware launches the same kernel through an identity code VA and a remapped
+code VA (`0x4000_3000 -> PA 0x0004_0000`), then checks the exact fault words
+`0x0302_0301` (X=0), `0x0302_0701` (A=0), `0x0302_0201` (invalid) and
+`0x0302_0801` (S-mode fetch of U code).
+
+Deliberately **not** claimed: the fetch VA is 32 bits; there is no fetch
+uTLB, shared GPU MMU/PASID, two-stage translation or remote/device TLB
+shootdown; code pages are not hardware-coherent (a rewrite needs the
+flush/launch path). Each CU still keeps its own TLB/PWC. IOMMU/ATS (G4.5),
+UMA boot (G4.6) and the I/O-coherent fabric (G4.3 remainder) remain. This
+slice changes GPU-MMU RTL and the MMIO/satp ABI, not AISA instructions or
+golden vectors; gem5 and the AISA emulator have no GPU page-table or
+instruction-fetch-translation model, so the gem5 arch gate does not apply and
+no gem5 evidence is claimed.
 
 **G4.5 status (first increment: device IOMMU on the MCU aperture).** The
 GPU MCU aperture is now translated by a small per-PASID device IOMMU
@@ -964,10 +981,11 @@ global entries, selective flushes, exact fault records and 120 seeded random
 requests); `--mcu-test` adds nine `mcu-iommu-*` stages and the full
 `tests/run_gpu_mcu_sim.py` run passes (see
 [mmu-integration](mmu-integration.md) §7 and
-[11-gpu-mcu](11-gpu-mcu.md) §9). The unchanged MMU v2 differential still
-passes 321/321, the SoC `--mmu` mode still passes (185,871 cycles,
-`MMU FAULT OK`/`MMU CTX OK`) and all four legacy SoC modes still pass, so the
-device path did not disturb the CU MMU or the physical bypass.
+[11-gpu-mcu](11-gpu-mcu.md) §9). The unchanged MMU v2/fetch differential still
+passes 331/331, the SoC `--mmu` mode still passes (198,946 cycles,
+`MMU FAULT OK`/`MMU CTX OK`/`IFETCH OK`/`IFETCH FAULT OK`) and the legacy SoC
+modes still pass, so the device path did not disturb the CU MMU or the
+physical bypass.
 
 Deliberately **not** claimed: the CP, rasterizer/ROP or any future copy/DMA
 engine is *not* translated yet (the CP still reads rings/descriptors by

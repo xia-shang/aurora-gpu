@@ -183,15 +183,18 @@ This table is the verification gate around it.
 
 ### 3.3 Fault injection
 
-- **Matrix.** Illegal instruction, misaligned access, page fault, IOMMU fault
+- **Matrix.** Illegal instruction, misaligned access, data page fault,
+  instruction-fetch page fault (permission/privilege/A/D/invalid), IOMMU fault
   (device context/PASID), AXI/Soc error response, ECC correctable/uncorrectable,
   MSHR/queue overflow, ring fault (bad descriptor/ring size), barrier deadlock,
   timeout/hang, preemption abort, firmware trap.
 - **Expected behaviour.** A precise, documented fault code; the fault is
   contained to the context (after G7); the device either recovers or resets
   cleanly; no silent data corruption; the soak continues.
-- **Current.** ISA codes 1–7 are exercised by directed tests; AXI/ECC/IOMMU/
-  hang injection are not. This is a G3/G4/G7 requirement and a G8 closure item.
+- **Current.** ISA codes 1–7 are exercised by directed tests, including the
+  G4.4b fetch matrix (`X=0`, `A=0`, invalid PTE, S-mode fetch of U code) with
+  the detailed MMU code and the `exec` bit; AXI/ECC/IOMMU/hang injection are
+  not. This is a G3/G4/G7 requirement and a G8 closure item.
 
 ### 3.4 Performance counters and PMU evidence
 
