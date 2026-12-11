@@ -643,7 +643,11 @@ immediate post-dominator, and divergent loop exits use `PBREAK` inside the
 loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
-same words on the RTL `aurora_sim` model.  The legacy
+same words on the RTL `aurora_sim` model.  Evidence/commands:
+`ctest --test-dir build/vulkan --output-on-failure` is 28/28 with
+`AURORA_SIM` set; `PYTHONPATH=sw python3 -m unittest discover -s tests` is
+385 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
+slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
 pre-removal differential test proved metadata parity for every category and
