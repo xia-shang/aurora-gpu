@@ -184,7 +184,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
 
     // A new kernel or a host TLB shootdown may have rewritten code or page
     // tables; drop the L1I (PA-tagged, so this is not needed for VA aliasing).
-    l1i.io.flush := cfg.flush || cfg.flushAsid || (cfg.enable && io.launch.fire)
+    l1i.io.flush := cfg.flush || cfg.flushAsid || io.launch.fire
 
     // Page-table walker master. Both sides are masters, so connect field by
     // field (bulk `<>` would fight over the response-channel direction).

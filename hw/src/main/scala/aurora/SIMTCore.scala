@@ -295,10 +295,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     ifReq.bits.user := io.mmuUser.get
     ifResp.ready := state === sIFXlate
 
-    // Fetch translation advances the scheduler so a stalled L1I/MMU cannot
-    // skip the selected warp. With translation off, fire on the L1I handshake
-    // exactly as the pre-MMU path did.
-    sched.io.fire := Mux(ifTranslate, ifReq.fire, io.ireq.fire)
+    // The scheduler advances only when the instruction fetch is committed to
+    // the L1I, so the round-robin pointer and the per-warp issue counters name
+    // the same warp even when an MMU translation sits in between.
+    sched.io.fire := io.ireq.fire
 
     when(state === sIdle && anyReady) {
       when(ifTranslate) {
@@ -332,7 +332,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
           exited(wb) := exited(wb) | active(wb)
           active(wb) := 0.U
           maskDepth(wb) := 0.U
+          memBlocked(wb) := false.B
         }
+        // Abort the background LSU too: no further lane translation or memory
+        // request may issue after the kernel fault, or a store could commit
+        // after STATUS.FAULT (G4.4 audit).
+        memActive := false.B
+        memPhase := 0.U
+        xlValid := false.B
+        for (l <- 0 until L) { memExec(l) := false.B }
         ifPaddrValid.get := false.B
         state := sIdle
       }.otherwise {
@@ -344,11 +352,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
     // While translating, the L1I request waits in sFetch until `ifPaddr` is
     // valid; with translation off it is the original sIdle identity request.
+    // The bypass path also drains a fetch that was already translated when the
+    // host clears MMU_ENABLE, so the core cannot strand in sFetch.
+    val bypassFetch = (state === sIdle && anyReady) ||
+      (state === sFetch && ifPaddrValid.get)
     io.ireq.valid := Mux(ifTranslate, state === sFetch && ifPaddrValid.get,
-      state === sIdle && anyReady)
-    io.ireq.bits.pc := Mux(ifTranslate, ifVpc.get, pc(chosen))
+      bypassFetch)
+    io.ireq.bits.pc := Mux(ifTranslate, ifVpc.get,
+      Mux(state === sFetch, ifVpc.get, pc(chosen)))
     io.ireq.bits.paddr := Mux(ifTranslate, ifPaddr.get,
-      Cat(0.U((c.addrBits - 32).W), pc(chosen)))
+      Mux(state === sFetch, ifPaddr.get,
+        Cat(0.U((c.addrBits - 32).W), pc(chosen))))
     when(state === sFetch && io.ireq.fire) {
       ifPaddrValid.get := false.B
     }
@@ -1208,6 +1222,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
 
   // Memory state machine -----------------------------------------------------
   //
+  // A kernel fault (including a translated-fetch fault) freezes this FSM: no
+  // new lane translation or memory request may issue after STATUS.FAULT.
   // The conservative coalescer (docs/03-memory-model.md §3.2) walks the active
   // lanes in order and, for each not-yet-served lane, forms the group of
   // remaining active lanes that share its 64-byte line. A group of two or more
@@ -1215,7 +1231,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // every other case falls back to the original one-lane-per-request path,
   // which keeps the pre-coalescer RTL behaviour bit-identical.
   val memDone = WireDefault(false.B)
-  when(memActive) {
+  when(memActive && !faultReg) {
     val mw = memWarp
     val lane = memLane
     val laneIdx = lane(log2Ceil(L) - 1, 0)
@@ -1486,7 +1502,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // (code 3), retires every lane of the issuing warp and records the address and
   // access type for the per-CU `MMU_FAULT*` window.
   if (c.useMmu) {
-    when(memActive && memPhase === 1.U) {
+    when(memActive && memPhase === 1.U && !faultReg) {
       val laneIdx = memLane(log2Ceil(L) - 1, 0)
       val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
         memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
@@ -1498,18 +1514,26 @@ class SIMTCore(c: AuroraConfig) extends Module {
         when(resp.bits.fault) {
           faultReg := true.B
           faultCodeReg := 3.U
-          mmuFaultValid := true.B
-          mmuFaultCode := resp.bits.faultCode
-          mmuFaultAddr := memVaddr.get(laneIdx)
-          mmuFaultWrite := isStore
-          mmuFaultExec := false.B
+          when(!mmuFaultValid) {
+            mmuFaultValid := true.B
+            mmuFaultCode := resp.bits.faultCode
+            mmuFaultAddr := memVaddr.get(laneIdx)
+            mmuFaultWrite := isStore
+            mmuFaultExec := false.B
+          }
           for (wb <- 0 until W) {
             exited(wb) := exited(wb) | active(wb)
             active(wb) := 0.U
             maskDepth(wb) := 0.U
+            memBlocked(wb) := false.B
           }
           xlValid := false.B
+          for (l <- 0 until L) { memExec(l) := false.B }
+          // A data fault also tears down a fetch that is in flight so a
+          // fetched instruction cannot execute after STATUS.FAULT.
+          ifPaddrValid.get := false.B
           memDone := true.B
+          state := sIdle
         }.otherwise {
           xlPaddr := resp.bits.paddr
           xlValid := true.B
@@ -1655,7 +1679,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       when(perfIssueFire) {
         perfIssued := perfIssued + 1.U
-        perfWarpIssued(chosen) := perfWarpIssued(chosen) + 1.U
+        val issueWarp = if (c.useMmu) Mux(state === sFetch, curWarp, chosen)
+          else chosen
+        perfWarpIssued(issueWarp) := perfWarpIssued(issueWarp) + 1.U
       }
       when(state === sFetch || (if (c.useMmu) state === sIFXlate else false.B)) {
         perfFetchStall := perfFetchStall + 1.U

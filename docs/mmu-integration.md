@@ -8,7 +8,9 @@ shootdown, U/S privilege enforcement with SUM/MXR, and an explicit hardware
 A/D policy. The **G4.4b instruction-fetch slice** translates every CU fetch
 through the same per-CU MMU when `MMU_ENABLE=1`: `pc` stays virtual and the
 L1I is indexed/tagged/filled by the translated physical address, so a VA remap
-cannot alias or return stale code. LSU and fetch share one MMU port through a
+cannot alias the I-cache; code rewritten at the same PA still requires the
+documented `MMU_FLUSH`/`MMU_FLUSH_ASID` or launch-time invalidation. LSU and
+fetch share one MMU port through a
 single-outstanding round-robin `MmuPortArbiter`; fetch faults report ISA code
 3 and set `MMU_FAULT` bit 17 (`exec`). This slice is **partial**: the code VA
 is 32 bits (`codeAddr + entryPc`), and there is still no fetch uTLB, shared
@@ -37,7 +39,7 @@ Verification status (this branch):
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 385 tests, 5 skipped, OK |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 388 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 155.7 s, 1.10 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 198,946 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` (see §6) |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 12,004 (`VECADD OK (ring)`), `--ring-multi` 231,565 (`CP RING MULTI OK`), `--triangle32` 108,530 (`TRIANGLE OK`), `--ring --triangle32` 106,051 (`TRIANGLE OK (ring)`) |

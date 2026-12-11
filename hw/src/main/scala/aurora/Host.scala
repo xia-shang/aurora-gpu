@@ -146,7 +146,7 @@ object HostRegs {
   val MMU_SATP_LO = 0x01e4      // RW satp[31:0] (root PPN)
   val MMU_SATP_HI = 0x01e8      // RW satp[63:32] (MODE in [31:28], ASID in [27:12])
   val MMU_FLUSH = 0x01ec        // W1P: pulses a TLB/PWC flush to all CUs; also clears MMU_FAULT
-  val MMU_FAULT = 0x01f0        // RO bit0 valid, bit16 write, [15:8] MMU detail, [31:24] ISA fault code
+  val MMU_FAULT = 0x01f0        // RO bit0 valid, bit16 write, bit17 exec/fetch, [15:8] MMU detail, [31:24] ISA fault code
   val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
   val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
   val MMU_FLUSH_ASID = 0x01fc   // W: flush the non-global TLB/PWC entries of wdata[8:0]
