@@ -53,13 +53,14 @@ fi
 grep -qi "division" "$WORKDIR/bad_div.err" ||
     fail "division rejection has no clear diagnostic"
 
-# 3. Static non-uniform branch rejection (opt-in).
-if "$SPIRV2AISA" "$VALID_SPV" -o "$WORKDIR/divergence.bin" \
+# 3. Structured divergence is lowered (the legacy strict flag is accepted).
+if ! "$SPIRV2AISA" "$VALID_SPV" -o "$WORKDIR/divergence.bin" \
     --reject-divergent-branches 2>"$WORKDIR/divergence.err"; then
-    fail "non-uniform branch was accepted with --reject-divergent-branches"
+    fail "structured non-uniform branch was rejected: $(cat \
+        "$WORKDIR/divergence.err")"
 fi
-grep -qi "uniform" "$WORKDIR/divergence.err" ||
-    fail "divergence rejection has no clear diagnostic"
+[ -s "$WORKDIR/divergence.bin" ] ||
+    fail "structured divergence produced no AISA image"
 
 # 4. Garbage input.
 printf 'not spirv at all' > "$WORKDIR/garbage.bin"
@@ -98,4 +99,4 @@ grep -qi "cooperative matrix shape" "$WORKDIR/bad_coopmat.err" ||
     fail "cooperative matrix rejection has no clear diagnostic: $(cat \
         "$WORKDIR/bad_coopmat.err")"
 
-printf 'reject_unsupported: PASS (5 negative cases)\n'
+printf 'reject_unsupported: PASS (compiler diagnostics)\n'

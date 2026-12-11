@@ -293,15 +293,16 @@ void test_diagnostics() {
         CHECK(!r.ok, "garbage SPIR-V accepted");
         CHECK(!r.error.empty(), "garbage SPIR-V has no diagnostic");
     }
-    // Non-uniform branch rejection.
+    // Structured non-uniform branches lower to mask-stack regions; the legacy
+    // strict option is accepted and no longer rejects the supported path.
     {
         const std::string spv = std::string(AURORA_SPV_DIR) + "/vecadd.spv";
         aurora::CompileOptions opts;
         opts.reject_non_uniform_branches = true;
         aurora::CompileResult r = compile_file(spv, opts);
-        CHECK(!r.ok, "non-uniform branch not rejected");
-        CHECK(r.error.find("uniform") != std::string::npos,
-              "non-uniform diagnostic mentions uniform control flow");
+        CHECK(r.ok, r.error.c_str());
+        CHECK(r.listing.find("BSSY") != std::string::npos,
+              "vecadd guard emits BSSY");
     }
     // Unsupported capability: patch vecadd's OpCapability operand to Kernel(6).
     {

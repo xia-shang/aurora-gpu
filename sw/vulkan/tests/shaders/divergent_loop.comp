@@ -1,0 +1,23 @@
+// G2.4 differential vector: per-lane PBREAK loop.
+//
+// Every lane has a different trip count (limit = 2 + (lane & 3)) and a
+// data-dependent break.  The loop condition and break lower to PBREAK inside
+// one BSSY/BSYNC region; the two outputs are the final counter and sum.
+#version 450
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer Out { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint limit = 2u + (i & 3u);
+    uint j = 0u;
+    uint s = 0u;
+    while (j < limit) {
+        if (s + j > 5u) break;
+        s += j;
+        j += 1u;
+    }
+    v[i] = j;
+    v[i + 1024u] = s;
+}

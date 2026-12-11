@@ -207,6 +207,83 @@ int main() {
     CHECK(!bad.ok);
     CHECK(bad.fault.message.find("IMAD.WIDE") != std::string::npos);
 
+    // G2.4: the same LLVM-compiled mask-stack code runs on the RTL model.
+    // Both vectors are structured SPIR-V; the loop exercises PBREAK and the
+    // nested if/else exercises BSSY/BSYNC reconvergence per lane.
+    {
+        const char* names[] = {"divergent_nested.spv", "divergent_loop.spv"};
+        for (const char* name : names) {
+            std::vector<uint8_t> dspv;
+            const std::string dpath = std::string(AURORA_SPV_DIR) + "/" + name;
+            CHECK(read_file(dpath.c_str(), &dspv));
+            if (dspv.empty()) continue;
+            aurora::CompileResult dcr =
+                aurora::compile_spirv(dspv.data(), dspv.size(), opts);
+            CHECK(dcr.ok);
+            if (!dcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s: %s\n", name,
+                             dcr.error.c_str());
+                continue;
+            }
+            CHECK(dcr.bindings.size() == 1);
+            if (dcr.bindings.size() != 1) continue;
+            aurora::Memory dmem;
+            const uint64_t dout = dmem.allocate(8192, 16, &err);
+            CHECK(dout != 0);
+            std::vector<uint8_t> zero(8192, 0);
+            CHECK(dmem.write(dout, zero.data(), zero.size(), &err));
+
+            aurora::Kernel dk;
+            dk.name = name;
+            dk.code = dcr.code;
+            dk.entry_pc = dcr.entry_pc[0];
+            dk.smem_bytes = dcr.smem_bytes;
+            dk.num_gprs = dcr.num_gprs;
+            dk.launch.grid[0] = 1;
+            dk.launch.grid[1] = 1;
+            dk.launch.grid[2] = 1;
+            dk.launch.block[0] = dcr.local_size[0];
+            dk.launch.block[1] = 1;
+            dk.launch.block[2] = 1;
+            dk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            put(&dk.constants, dcr.bindings[0].const_bank_offset, dout);
+            const uint64_t range = 8192;
+            put(&dk.constants, dcr.bindings[0].const_bank_offset + 8, range);
+            aurora::DispatchResult dr = backend->dispatch(dk, dmem);
+            CHECK(dr.ok);
+            if (!dr.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s dispatch: %s\n",
+                             name, dr.fault.message.c_str());
+                continue;
+            }
+            std::vector<uint32_t> got(2048, 0);
+            CHECK(dmem.read(dout, got.data(), got.size() * 4, &err));
+            uint32_t bad_lanes = 0;
+            for (uint32_t lane = 0; lane < 32; ++lane) {
+                if (std::strcmp(name, "divergent_nested.spv") == 0) {
+                    const uint32_t want =
+                        (lane & 1u) ? ((lane & 2u) ? 0x11u : 0x12u)
+                                    : ((lane & 2u) ? 0x21u : 0x22u);
+                    if (got[lane] != want) ++bad_lanes;
+                } else {
+                    const uint32_t limit = 2u + (lane & 3u);
+                    uint32_t j = 0, s = 0;
+                    while (j < limit) {
+                        if (s + j > 5u) break;
+                        s += j;
+                        ++j;
+                    }
+                    if (got[lane] != j || got[1024 + lane] != s) ++bad_lanes;
+                }
+            }
+            CHECK(bad_lanes == 0);
+            if (bad_lanes)
+                std::fprintf(stderr,
+                             "test_sim_backend: %s: %u lane mismatches\n",
+                             name, bad_lanes);
+        }
+    }
+
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",
                      failures, checks);

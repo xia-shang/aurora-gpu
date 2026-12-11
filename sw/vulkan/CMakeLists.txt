@@ -237,6 +237,20 @@ add_custom_command(
 add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
+# G2.4 divergence/reconvergence differential shaders.
+foreach(shader divergent_nested divergent_loop)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- graphics (triangle) shaders ------------------------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -465,7 +479,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
   shader_texture_sample_frag shader_texture_wrap_frag
-  shader_texture_fetch_frag)
+  shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -597,7 +611,8 @@ add_executable(test_sim_backend tests/test_sim_backend.cpp)
 target_link_libraries(test_sim_backend PRIVATE aurora_compiler_llvm aurora_backend)
 target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
-add_dependencies(test_sim_backend shader_vecadd)
+add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
+  shader_divergent_loop)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
