@@ -1104,12 +1104,15 @@ part of this evidence.
   conversion and packing only, not tensor-core execution; `REDUX` writes the
   existing uniform register file (observed with `MOV Rd, URd`) but does not
   add a general scalar ALU.
-- The G3.3 RTL first increment now implements the same mask-stack semantics in
+- The G3.3 RTL increments implement the same mask-stack semantics in
   `SIMTCore` (`BSSY`/`BSYNC`/`PBREAK`, depth 8, bounded per-region
-  continuations) and is exercised by `tests/run_g3_sim.py`
-  (`g3_divergence.s`, `g3_divergence_fault.s`). Per-thread PCs remain
-  spec-only, and no RTL implementation of the v2 subgroup ops
-  (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) exists yet. No RTL, synthesis or
+  continuations) and the §4.5 subgroup/warp ops (`BALLOT.SYNC`, `MATCH.ANY`
+  and all six `REDUX` selectors) over the active/path mask, including the
+  `BALLOT.SYNC` convergence fault and per-lane EXIT codes observed through
+  `S2R %exitcode`. They are exercised by `tests/run_g3_sim.py`
+  (`g3_divergence.s`, `g3_divergence_fault.s`) and
+  `tests/run_g3_subgroup_sim.py` (`g3_subgroup.s`, `g3_exitcode.s` and two
+  fault vectors). Per-thread PCs remain spec-only. No synthesis or
   performance claim follows from these slices.
 - The capability/ABI **proposal** is implemented by the toolchain and the
   reference models (§3.4, §8.3 item 5, §9.8), but no ELF loader, driver or
@@ -1280,11 +1283,12 @@ per-thread PCs and the remaining misnamed classes remain open G1/G2 items.
 ### 9.8 Subgroup/warp ops and capability descriptor (G1.2, G1.5)
 
 The §4.5 warp ops and the §3.4 capability registers are implemented in the
-same three places as the other slices: `isa.py` (encoding metadata and the
-feature constants), `assembler.py` (mnemonics, `--isa v1|v2` enforcement,
-capability outputs) and `emu.py`/`aurora_isa.cc` (semantics and faults).  The
-ops reuse reserved AISA v1 class-4 MISC opcodes, so the v1 word layout is
-unchanged and a v1 machine faults on them as reserved.
+same three reference places: `isa.py` (encoding metadata and the feature
+constants), `assembler.py` (mnemonics, `--isa v1|v2` enforcement, capability
+outputs) and `emu.py`/`aurora_isa.cc` (semantics and faults).  The G3.3b RTL
+slice now implements the three warp ops in `SIMTCore` as well (see the RTL
+evidence below).  The ops reuse reserved AISA v1 class-4 MISC opcodes, so the
+v1 word layout is unchanged and a v1 machine faults on them as reserved.
 
 | Op | Enc | Semantics | Faults |
 |---|---|---|---|
@@ -1315,7 +1319,18 @@ faults, the `S2R` constants, note round-trip/rejection and the CLI outputs.
 The golden vectors `isa_v2_subgroup` and `isa_v2_capability` are in §9.2;
 the emulator generates their expected windows, the standalone C++ interpreter
 matches all 32 vectors, and the native gem5 L0 gate runs them with
-`--strict` (§9.3).  No RTL was changed or is claimed.
+`--strict` (§9.3).
+
+**RTL evidence (G3.3b).** `tests/run_g3_subgroup_sim.py` runs `g3_subgroup.s`
+over the full 32-lane active mask, a divergent even/odd path mask and a
+post-`KILL` 16-lane mask.  Every store word matches the emulator for
+`BALLOT.SYNC`, `MATCH.ANY` and all six `REDUX` selectors (including signed
+`MIN`/`MAX` and the wrapping `ADD`).  `g3_exitcode.s` exits lanes 0..15 with
+codes 1..16, then verifies that a running lane's `S2R %exitcode` reads 0, as
+the reference specifies; the emulator's `exit_codes` map records the 16 codes
+and the RTL keeps the same per-lane registers internally.  An undefined
+`REDUX` selector and a `BALLOT.SYNC` on a split warp both fault with
+`ILLEGAL_INSTRUCTION` (code 1).
 
 ## 10. Non-goals and explicitly deferred items
 

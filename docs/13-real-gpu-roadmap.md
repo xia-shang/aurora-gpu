@@ -731,8 +731,15 @@ overlap G2.
   (ten continuations in one region, deep LIFO) through the RTL and compares
   the whole output region, every lane value and the reconverged `%lanemask`
   with the emulator, and checks the negative `g3_divergence_fault.s` vector
-  (code 1). **Not done:** v2 subgroup ops
-  (`BALLOT.SYNC`, `MATCH.ANY`, `REDUX.*`) are not implemented in RTL,
+  (code 1). **G3.3b adds the v2 subgroup/warp ops:** `BALLOT.SYNC`,
+  `MATCH.ANY` and all six `REDUX` selectors execute in RTL over the
+  active/path mask, with the split-warp `BALLOT.SYNC` fault; `EXIT` records
+  per-lane codes and `S2R %exitcode` returns 0 for a lane that is still
+  running, matching the reference. Evidence: `tests/run_g3_subgroup_sim.py`
+  compares the whole output window with the emulator for the full mask, a
+  divergent path mask and a post-`KILL` 16-lane mask (`g3_subgroup.s`), checks
+  16 distinct exit codes (`g3_exitcode.s`), and runs an undefined-selector and
+  a split-warp `BALLOT.SYNC` fault vector (both code 1). **Not done:**
   per-thread-PC independent scheduling remains spec-only, and divergence is
   not yet exercised by an LLVM-lowered shader (the G2 front-end still rejects
   non-uniform branches). `warpsPerCU=4` is unchanged.
