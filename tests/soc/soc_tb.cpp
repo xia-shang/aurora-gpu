@@ -22,6 +22,7 @@ static constexpr uint32_t STATUS_WORD_ADDR = 0x00003000u;
 static constexpr uint32_t RING_EVIDENCE = 0x00003100u;
 static constexpr uint32_t GPU_A = 0x00010000u;
 static constexpr uint32_t GPU_C = 0x00011000u;
+static constexpr uint32_t GPU_KERNEL_CODE = 0x00040000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
 static constexpr uint32_t TRI_COUNT = 0x00012000u;
 static constexpr uint32_t TRI_FB = 0x00200000u;
@@ -427,22 +428,25 @@ int main(int argc, char **argv) {
     const uint32_t expected_l1_0 = ((MMU_L0 >> 12) << 10) | 1u;    // -> level-0 table
     const uint32_t expected_l0_0 = ((GPU_A >> 12) << 10) | 0xC7u;  // VA -> PA A, R/W/A/D
     const uint32_t expected_l0_1 = ((GPU_C >> 12) << 10) | 0xC7u;  // VA -> PA C, R/W/A/D
+    const uint32_t expected_l0_3 = ((GPU_KERNEL_CODE >> 12) << 10) | 0xCBu; // fetch window
     // PTEs are 8 bytes; these values fit in the low 32-bit word.
     uint32_t root0 = dbg_read_u32(MMU_ROOT + 0);
     uint32_t root1 = dbg_read_u32(MMU_ROOT + 8);
     uint32_t l1_0 = dbg_read_u32(MMU_L1 + 0);
     uint32_t l0_0 = dbg_read_u32(MMU_L0 + 0);
     uint32_t l0_1 = dbg_read_u32(MMU_L0 + 8);
+    uint32_t l0_3 = dbg_read_u32(MMU_L0 + 3 * 8);
     uint32_t hi_zero = dbg_read_u32(MMU_ROOT + 4) | dbg_read_u32(MMU_ROOT + 12) |
                        dbg_read_u32(MMU_L1 + 4) | dbg_read_u32(MMU_L0 + 4) |
-                       dbg_read_u32(MMU_L0 + 12);
+                       dbg_read_u32(MMU_L0 + 12) | dbg_read_u32(MMU_L0 + 28);
     ptes_ok = root0 == expected_root0 && root1 == expected_root1 &&
               l1_0 == expected_l1_0 && l0_0 == expected_l0_0 &&
-              l0_1 == expected_l0_1 && hi_zero == 0;
+              l0_1 == expected_l0_1 && l0_3 == expected_l0_3 &&
+              hi_zero == 0;
     std::fprintf(stderr,
                  "soc_tb: page tables root[0]=0x%08x root[1]=0x%08x "
-                 "l1[0]=0x%08x l0[0]=0x%08x l0[1]=0x%08x\n",
-                 root0, root1, l1_0, l0_0, l0_1);
+                 "l1[0]=0x%08x l0[0]=0x%08x l0[1]=0x%08x l0[3]=0x%08x\n",
+                 root0, root1, l1_0, l0_0, l0_1, l0_3);
   }
 
   bool ok = got_exit && (exit_code == 0x600D0000u) &&

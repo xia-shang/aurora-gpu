@@ -855,6 +855,11 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_C2 0x00013000u
 #define GPU_A3 0x00014000u
 
+/* Remapped instruction-fetch window: VA 0x4000_3000 -> PA GPU_KERNEL_CODE.
+ * `root[1] -> l1[0] -> l0[3]` is a second mapping of the same code page, so a
+ * kernel launched at this VA must translate fetch before the L1I. */
+#define GPU_CODE_VA 0x40003000u
+
 #define PTE_V 0x001u
 #define PTE_R 0x002u
 #define PTE_W 0x004u
@@ -883,12 +888,14 @@ static void mmu_set_pte(vu32 *table, u32 index, u32 pte) {
  *   l1[0]    pointer to the level-0 table for VA [1 GiB, 1 GiB+2 MiB)
  *   l0[0]    4 KiB leaf VA 0x4000_0000 -> PA 0x0001_0000 (A, read)
  *   l0[1]    4 KiB leaf VA 0x4000_1000 -> PA 0x0001_1000 (C, written)
+ *   l0[3]    4 KiB leaf VA 0x4000_3000 -> PA 0x0004_0000 (remapped code)
  * A/D are preset because the RTL checks but does not update them. */
 static void mmu_build_tables(void) {
     vu32 *root = (vu32 *)MMU_ROOT;
     vu32 *l1 = (vu32 *)MMU_L1;
     vu32 *l0 = (vu32 *)MMU_L0;
     u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+    u32 rx = PTE_V | PTE_R | PTE_X | PTE_A | PTE_D;
 
     mmu_zero_page(root);
     mmu_zero_page(l1);
@@ -899,6 +906,13 @@ static void mmu_build_tables(void) {
     mmu_set_pte(l1, 0u, ((MMU_L0 >> 12) << 10) | PTE_V);
     mmu_set_pte(l0, 0u, ((GPU_A >> 12) << 10) | rw);
     mmu_set_pte(l0, 1u, ((GPU_C >> 12) << 10) | rw);
+    mmu_set_pte(l0, 3u, ((GPU_KERNEL_CODE >> 12) << 10) | rx);
+}
+
+/* Repoint the remapped code leaf while keeping the other entries intact. The
+ * fetch tests below vary X/U/A/V to force each fault class. */
+static void mmu_set_code_pte(u32 flags) {
+    mmu_set_pte((vu32 *)MMU_L0, 3u, ((GPU_KERNEL_CODE >> 12) << 10) | flags);
 }
 
 /* Program satp = (MODE=8) << 60 | ASID << 44 | root PPN, enable translation,
@@ -938,25 +952,39 @@ static void mmu_build_tables_b(void) {
     mmu_set_pte(l0, 1u, ((GPU_C2 >> 12) << 10) | rw);
 }
 
-/* Add/remove U on every leaf the vecadd_mmu kernel touches: the identity
- * 1 GiB leaf (the B input) and the two remapped 4 KiB pages (A and C). */
-static void mmu_make_user(u32 on) {
+/* Add/remove U on the data leaves the vecadd_mmu kernel touches: the two
+ * remapped A/C pages. The identity 1 GiB leaf also maps the B input and the
+ * instruction stream, so it gets its own helper: a data-only U test must keep
+ * code/B supervisor so the first fault is the intended data access. */
+static void mmu_make_user_data(u32 on) {
     u32 u = (on != 0u) ? PTE_U : 0u;
     u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D | u;
 
-    mmu_set_pte((vu32 *)MMU_ROOT, 0u, (0u << 10) | (rw | PTE_X));
     mmu_set_pte((vu32 *)MMU_L0, 0u, ((GPU_A >> 12) << 10) | rw);
     mmu_set_pte((vu32 *)MMU_L0, 1u, ((GPU_C >> 12) << 10) | rw);
 }
 
-static void mmu_launch_vecadd(u32 fence) {
-    GPU_REG(R_CODE_ADDR) = GPU_KERNEL_CODE;
+/* Add/remove U on the identity 1 GiB leaf, which covers the code window and
+ * the B input. U-mode execution needs this plus mmu_make_user_data(1). */
+static void mmu_make_user_code(u32 on) {
+    u32 u = (on != 0u) ? PTE_U : 0u;
+    u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D | u;
+
+    mmu_set_pte((vu32 *)MMU_ROOT, 0u, (0u << 10) | (rw | PTE_X));
+}
+
+static void mmu_launch_vecadd_at(u32 code_va, u32 fence) {
+    GPU_REG(R_CODE_ADDR) = code_va;
     GPU_REG(R_CONST_ADDR) = 0u;
     GPU_REG(R_GRID) = 1u;
     GPU_REG(R_BLOCK) = 32u;
     GPU_REG(R_ENTRY) = 0u;
     GPU_REG(R_FENCE_SEQ) = fence;
     GPU_REG(R_CONTROL) = 0x3u;
+}
+
+static void mmu_launch_vecadd(u32 fence) {
+    mmu_launch_vecadd_at(GPU_KERNEL_CODE, fence);
 }
 
 static u32 mmu_wait_done(u32 limit) {
@@ -997,8 +1025,7 @@ static u32 mmu_verify_c_b(vu32 *C, u32 a_base) {
 /* G4.4 MMU v2 SoC evidence: ASID isolation with no flush, flush-by-ASID
  * shootdown, and U/S + sstatus.SUM enforcement on real page tables. Runs after
  * the base vecadd and deliberate-page-fault stages. */
-static void run_mmu_v2_tests(void) {
-    vu32 *A2 = (vu32 *)GPU_A2;
+static void run_mmu_v2_tests(void) {    vu32 *A2 = (vu32 *)GPU_A2;
     vu32 *A3 = (vu32 *)GPU_A3;
     vu32 *C = (vu32 *)GPU_C;
     vu32 *C2 = (vu32 *)GPU_C2;
@@ -1086,7 +1113,8 @@ static void run_mmu_v2_tests(void) {
 
     /* 6. U/S: mark the three data leaves U, run in user mode (works), then
      * S-mode without SUM (privilege fault, detailed code 8), then with SUM. */
-    mmu_make_user(1u);
+    mmu_make_user_code(1u);
+    mmu_make_user_data(1u);
     GPU_REG(R_MMU_PRIV) = 1u; /* U-mode */
     for (i = 0; i < GPU_ELEMS; ++i) {
         C[i] = 0xdeadbeefu;
@@ -1101,7 +1129,9 @@ static void run_mmu_v2_tests(void) {
         fail(0x54u, status);
     }
 
-    GPU_REG(R_MMU_PRIV) = 0u; /* S-mode, SUM=0: the U leaves now fault */
+    GPU_REG(R_MMU_PRIV) = 0u; /* S-mode, SUM=0: the U data leaves now fault */
+    /* Keep code/B supervisor so the first fault is the A-page data access. */
+    mmu_make_user_code(0u);
     mmu_set_satp(MMU_ROOT, 0u, 1u);
     mmu_launch_vecadd(9u);
     status = mmu_wait_done(400000u);
@@ -1134,10 +1164,90 @@ static void run_mmu_v2_tests(void) {
     }
 
     /* Restore the supervisor-only base layout for the TB's PTE-word check. */
-    mmu_make_user(0u);
+    mmu_make_user_code(0u);
+    mmu_make_user_data(0u);
     GPU_REG(R_MMU_PRIV) = 0u;
     mmu_set_satp(MMU_ROOT, 0u, 1u);
     uart_puts("MMU CTX OK\n");
+}
+
+/* G4.4b instruction-fetch translation. The base vecadd above is the identity
+ * launch baseline; here the same code page is reached through a second VA
+ * (0x4000_3000) so a fetch path that ignores translation cannot execute. The
+ * fault stages vary the code leaf flags and check the packed MMU_FAULT word
+ * (bit 17 is the new exec access type). */
+static u32 mmu_launch_and_wait(u32 code_va, u32 fence) {
+    mmu_launch_vecadd_at(code_va, fence);
+    return mmu_wait_done(400000u);
+}
+
+static void mmu_expect_fetch_fault(u32 flags, u32 expect, u32 fail_code,
+                                   u32 fence) {
+    u32 status;
+    u32 fault;
+    u32 va;
+
+    mmu_set_code_pte(flags);
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    status = mmu_launch_and_wait(GPU_CODE_VA, fence);
+    if (status == 0xffffffffu) {
+        fail(fail_code, status);
+    }
+    if ((status & STATUS_FAULT) == 0u) {
+        fail(fail_code, status);
+    }
+    fault = GPU_REG(R_MMU_FAULT);
+    va = GPU_REG(R_MMU_FAULT_ADDR_LO);
+    uart_puts("mmu: ifetch fault=");
+    uart_hex(fault);
+    uart_puts(" va=");
+    uart_hex(va);
+    uart_puts("\n");
+    if (fault != expect) {
+        fail(fail_code, fault);
+    }
+    if (va != GPU_CODE_VA) {
+        fail(fail_code + 1u, va);
+    }
+}
+
+static void run_mmu_ifetch_tests(void) {
+    vu32 *C = (vu32 *)GPU_C;
+    u32 status;
+    u32 i;
+    u32 rx = PTE_V | PTE_R | PTE_X | PTE_A | PTE_D;
+    u32 rw = PTE_V | PTE_R | PTE_W | PTE_A | PTE_D;
+
+    mmu_set_code_pte(rx);
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    for (i = 0; i < GPU_ELEMS; ++i) {
+        C[i] = 0xdeadbeefu;
+    }
+    status = mmu_launch_and_wait(GPU_CODE_VA, 0x20u);
+    if (status == 0xffffffffu) {
+        fail(0x60u, status);
+    }
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x61u, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u || mmu_verify_c_a(C) != 0u) {
+        fail(0x62u, status);
+    }
+    uart_puts("IFETCH OK\n");
+
+    /* X=0 permission, A=0 A/D, V=0 invalid, U code in S-mode privilege. */
+    mmu_expect_fetch_fault(rw, 0x03020301u, 0x63u, 0x21u);
+    mmu_expect_fetch_fault(PTE_V | PTE_R | PTE_X | PTE_D, 0x03020701u,
+                           0x65u, 0x22u);
+    mmu_expect_fetch_fault(0u, 0x03020201u, 0x67u, 0x23u);
+    mmu_expect_fetch_fault(rx | PTE_U, 0x03020801u, 0x69u, 0x24u);
+
+    /* Restore the supervisor base layout for the TB's PTE-word check. The
+     * flush also clears the sticky MMU_FAULT VALID bit. */
+    mmu_set_code_pte(rx);
+    GPU_REG(R_MMU_PRIV) = 0u;
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    uart_puts("IFETCH FAULT OK\n");
 }
 
 static void run_vecadd_mmu(void) {
@@ -1288,6 +1398,7 @@ static void run_vecadd_mmu(void) {
     }
 
     run_mmu_v2_tests();
+    run_mmu_ifetch_tests();
 }
 #endif /* SOC_MMU */
 
