@@ -1980,9 +1980,9 @@ VkResult fetch_vertex_input(VkDevice_T* device, VkPipeline_T* p,
 
 // vkCmdDraw on the RTL: vertex shader on the RTL, rasterizer on the RTL,
 // fragment shader on the RTL, ROP on the RTL.  The host moves data between the
-// stages because the A20 rasterizer forwards only v0 (no interpolation) and
-// has no scissor; every pixel decision that the hardware owns stays in the
-// hardware.
+// stages because the A20 rasterizer forwards only v0 (no interpolation);
+// top-left coverage, scissor and every other pixel decision the hardware owns
+// stay in the hardware.
 VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                           std::string* error) {
     VkPipeline_T* p = cmd.pipeline;
