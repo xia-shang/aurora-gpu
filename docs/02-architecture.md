@@ -198,9 +198,12 @@ actually implements.
 2. **Primitive assembly.** Reads the vertex output buffer, forms triangles
    (list/strip), computes the signed area, culls back faces (configurable),
    clips against the near plane, and performs perspective divide + viewport
-   transform. *Current RTL:* per-triangle setup inside `Rasterizer.scala` for a
-   triangle list only; near-plane clipping and viewport/16.16 setup are done,
-   but there is no strip assembly, back-face culling or far-plane clip.
+   transform. *Current RTL:* `PrimitiveAssembler.scala` (G6.1) handles
+   triangle lists, near/far + guard-band clipping, Vulkan front/back-face
+   culling, the fixed-point perspective divide/viewport transform and the
+   provoking-vertex flat payload. Strips/fans and index fetch remain host
+   unsupported (`vkCmdDrawIndexed` is rejected). The Vulkan RTL path drives
+   it; the CP DRAW path still takes pre-transformed records.
 3. **Rasterization.** Edge-function rasterizer walks 2×2 pixel quads inside the
    triangle bounding box, applies the top-left fill rule, interpolates
    varyings perspective-correctly, and performs early depth test. *Current RTL:*
@@ -225,9 +228,11 @@ actually implements.
 
 Stages 1 and 4 run on the same SIMT cores as compute kernels; there is no
 separate shader ISA. This is the central design choice: *graphics is compute
-with fixed-function helpers*. The Vulkan ICD's graphics path uses its own
-software implementation of stages 2–5 on the host; the RTL path above is
-reached by the non-ICD `tests/graphics/` demos and by the CP.
+with fixed-function helpers*. On the RTL Vulkan path only the input attribute
+fetch, varying interpolation/scissor and float→RGBA8 packing remain on the
+host (G6.2 will move interpolation/coverage rules into the rasterizer); the
+non-ICD `tests/graphics/` demos and the CP drive the same fixed-function
+blocks directly.
 
 ## 4. Command processor
 
@@ -289,6 +294,7 @@ normative per-register map is `docs/04-driver-api.md` §3 and the CP window is
 | `0x140–0x178` | ROP configuration, status, passed/fault counters |
 | `0x180–0x1bc` | command processor: enable, ring base/size/head/tail, fences, IRQ, fault |
 | `0x1c0–0x1d4` | rasterizer/arbiter debug, coalescer memory counter |
+| `0x2000–0x2050` | G6.1 primitive assembler: clip input, viewport/cull config, status |
 | `0x1e0–0x1f8` | MMU enable/SATP/flush/fault window |
 | `0x2c0–0x2ff` | GPU firmware processor: boot, SRAM load, mailbox, IRQ, context/preemption |
 | `0x200–0x12ff` | performance counters, workgroup trace, PC hotspots (`docs/perf.md`) |
