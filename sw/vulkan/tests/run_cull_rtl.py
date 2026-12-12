@@ -141,13 +141,28 @@ def main() -> int:
             if (w, h) != (SIZE, SIZE) or (w2, h2) != (SIZE, SIZE):
                 failures.append(f"{name}: image size {w}x{h} / {w2}x{h2}")
                 continue
-            bad = sum(
+            bad = 0
+            max_delta = 0
+            for i in range(SIZE * SIZE):
+                a = ref[i * rc : i * rc + 3]
+                b = rtl[i * rtc : i * rtc + 3]
+                if a != b:
+                    bad += 1
+                    max_delta = max(max_delta,
+                                    max(abs(p - q) for p, q in zip(a, b)))
+            covered = sum(
                 1 for i in range(SIZE * SIZE)
-                if ref[i * rc : i * rc + 3] != rtl[i * rtc : i * rtc + 3]
+                if any(ref[i * rc : i * rc + 3])
             )
-            print(f"info: {name}: {bad} pixel mismatches")
-            if bad > max(8, SIZE * SIZE // 100):
-                failures.append(f"{name}: {bad} ref/RTL pixel mismatches")
+            print(f"info: {name}: {bad}/{covered} pixel mismatches, max "
+                  f"channel delta {max_delta}")
+            # RTL varying interpolation uses the rasterizer's 16.16 screen
+            # positions; a smooth gradient may therefore differ from the
+            # double-precision host reference by one 8-bit LSB.
+            if max_delta > 1 or bad > max(8, covered // 10):
+                failures.append(
+                    f"{name}: {bad} ref/RTL pixel mismatches, max delta "
+                    f"{max_delta}")
         else:
             if ref_rc == 0 or rtl_rc == 0:
                 failures.append(f"{name}: expected the culled draw to be empty")

@@ -303,6 +303,14 @@ struct RasterJob {
     bool provoking_last = true;
     uint32_t guard = 2;
     uint32_t payload_offset = 0;
+
+    // G6.2 perspective-correct varying interpolation: when `attr_offset` is
+    // non-zero the assembler reads a 16-byte float attribute block from every
+    // vertex-shader output record at that byte offset, converts it to four
+    // signed Q8.24 words and the rasterizer interpolates it (plus 1/w). The fragment
+    // record then carries interpolated 1/w in word 5 and the four attributes
+    // in words 8..11. Zero keeps the legacy flat-only ABI.
+    uint32_t attr_offset = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid

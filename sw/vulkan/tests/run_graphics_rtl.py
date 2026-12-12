@@ -207,6 +207,14 @@ def main() -> int:
         # fixed-point exactness is covered by tests/run_tex_sim.py.
         allowed = SIZE * SIZE
         delta_limit = 1
+    elif name == "triangle":
+        # Varying interpolation now runs in the RTL rasterizer and uses its
+        # 16.16 screen positions, while the RefBackend interpolates at double
+        # precision. A smooth gradient therefore differs by at most one 8-bit
+        # LSB on ~4% of pixels (52/1352 at 64x64); the perspective_rtl test
+        # uses exactly representable positions and is byte-exact.
+        allowed = max(16, covered // 10)
+        delta_limit = 1
     else:
         allowed = max(8, covered // 100)
         delta_limit = 8

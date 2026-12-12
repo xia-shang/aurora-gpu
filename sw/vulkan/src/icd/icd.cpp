@@ -2346,6 +2346,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.guard = 2;
     rj.payload_offset =
         frag_locs.empty() ? 0u : 16u + 16u * frag_locs.front();
+    // G6.2: let the RTL assemble, interpolate and carry the first fragment
+    // input when it is a perspective-correct location. Flat inputs keep the
+    // provoking-vertex payload path and noperspective stays host-side in this
+    // bounded increment; additional locations are still host-interpolated.
+    const uint32_t first_loc = frag_locs.empty() ? 0u : frag_locs.front();
+    const bool first_flat =
+        !frag_locs.empty() &&
+        std::find(fi.flat_input_locations.begin(),
+                  fi.flat_input_locations.end(),
+                  first_loc) != fi.flat_input_locations.end();
+    const bool first_noperspective =
+        !frag_locs.empty() &&
+        std::find(fi.noperspective_input_locations.begin(),
+                  fi.noperspective_input_locations.end(),
+                  first_loc) != fi.noperspective_input_locations.end();
+    const bool rtl_interp = !frag_locs.empty() && !first_flat &&
+                            !first_noperspective;
+    rj.attr_offset = rtl_interp ? 16u + 16u * first_loc : 0u;
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -2455,12 +2473,28 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(fin_rec + 4, &y, 4);
         const float frag_depth = static_cast<float>(depth);
         std::memcpy(fin_rec + 8, &frag_depth, 4);
-        const float frag_w = static_cast<float>(denom);
+        uint32_t rtl_invw_q = 0;
+        std::memcpy(&rtl_invw_q, rec + 20, 4);
+        const float frag_w = rtl_interp
+            ? static_cast<float>(rtl_invw_q / 65536.0)
+            : static_cast<float>(denom);
         std::memcpy(fin_rec + 12, &frag_w, 4);
         const uint32_t facing = front ? 1u : 0u;
         std::memcpy(fin_rec + 16, &facing, 4);
         for (size_t li = 0; li < frag_locs.size(); ++li) {
             const uint32_t loc = frag_locs[li];
+            if (rtl_interp && li == 0) {
+                // RTL-interpolated Q8.24 vector in fragment words 8..11.
+                float value[4];
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t q = 0;
+                    std::memcpy(&q, rec + 32 + 4 * c, 4);
+                    value[c] = static_cast<float>(
+                        static_cast<int32_t>(q) / 16777216.0);
+                }
+                std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
+                continue;
+            }
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
                 const size_t vtx = static_cast<size_t>(3 * prim_index + k);

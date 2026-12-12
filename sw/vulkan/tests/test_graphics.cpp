@@ -546,6 +546,106 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     return true;
 }
 
+struct PerspVertex {
+    float pos[4];
+    float color[4];
+};
+
+// Depth-tested pipeline with vec4 clip position + vec4 colour, glslang-built
+// persp.vert/persp.frag. Used by the G6.2 perspective-interpolation test.
+bool create_perspective_pipeline(GfxContext& ctx, VkRenderPass rp,
+                                 VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/persp.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/persp.frag.spv");
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription binding{
+        0, sizeof(PerspVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                static_cast<uint32_t>(offsetof(PerspVertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                static_cast<uint32_t>(offsetof(PerspVertex, color))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &ds;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateGraphicsPipelines(persp) -> %d\n",
+                     static_cast<int>(r));
+        return false;
+    }
+    return true;
+}
+
 VkBuffer make_buffer(GfxContext& ctx, VkDeviceSize size,
                      VkBufferUsageFlags usage, VkDeviceMemory* mem) {
     VkBufferCreateInfo bi{};
@@ -1332,6 +1432,143 @@ struct RuleVertex {
     float color[3];
 };
 
+// G6.2 perspective-interpolation pixel test. One triangle with per-vertex
+// 1/w = 1, 1/2, 1/4 and a different colour per vertex. The fragment shader
+// band-quantises the varying, so the image encodes where the perspective-
+// correct contours land. A screen-linear or v0/flat interpolation produces
+// visibly different bands. The test asserts its own CPU reference for every
+// strictly interior pixel and the depth buffer, and writes the colour image
+// for the ref-vs-RTL byte comparison driver.
+bool test_perspective(GfxContext& ctx, VkRenderPass rp) {
+    const double sx[3] = {8.0, 56.0, 8.0};
+    const double sy[3] = {8.0, 8.0, 56.0};
+    const double iw[3] = {1.0, 0.5, 0.25};
+    const double col[3][4] = {
+        {0.0, 0.0, 0.0, 1.0},
+        {1.0, 1.0, 1.0, 1.0},
+        {0.5, 0.0, 1.0, 1.0},
+    };
+    const PerspVertex verts[3] = {
+        // ndc (-0.75, 0.75), w = 1
+        {{-0.75f, -0.75f, 0.5f, 1.0f}, {0.0f, 0.0f, 0.0f, 1.0f}},
+        // ndc (0.75, 0.75), w = 2
+        {{1.5f, -1.5f, 1.0f, 2.0f}, {1.0f, 1.0f, 1.0f, 1.0f}},
+        // ndc (-0.75, -0.75), w = 4
+        {{-3.0f, 3.0f, 2.0f, 4.0f}, {0.5f, 0.0f, 1.0f, 1.0f}},
+    };
+
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof verts,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, verts, sizeof verts);
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_perspective_pipeline(ctx, rp, &pipeline)) return false;
+    if (!run_commands(ctx)) return false;
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 2;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    void* cmap = nullptr;
+    void* dmap = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                         &cmap));
+    VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                         &dmap));
+    const uint8_t* cp = static_cast<const uint8_t*>(cmap);
+    const float* dp = static_cast<const float*>(dmap);
+
+    auto edge = [](double ax, double ay, double bx, double by, double qx,
+                   double qy) {
+        return (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+    };
+    const double area2 = edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
+    auto bands = [](double x) {
+        return (x > 0.25 ? 0.25 : 0.0) + (x > 0.50 ? 0.25 : 0.0) +
+               (x > 0.75 ? 0.25 : 0.0);
+    };
+    int compared = 0;
+    int bad_color = 0;
+    int bad_depth = 0;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const double px = static_cast<double>(x) + 0.5;
+            const double py = static_cast<double>(y) + 0.5;
+            const double l0 = edge(sx[1], sy[1], sx[2], sy[2], px, py) /
+                              area2;
+            const double l1 = edge(sx[2], sy[2], sx[0], sy[0], px, py) /
+                              area2;
+            const double l2 = 1.0 - l0 - l1;
+            if (!(l0 > 1e-6 && l1 > 1e-6 && l2 > 1e-6)) continue;
+            ++compared;
+            const double denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
+            uint8_t want[4];
+            for (int c = 0; c < 4; ++c) {
+                const double num = l0 * iw[0] * col[0][c] +
+                                   l1 * iw[1] * col[1][c] +
+                                   l2 * iw[2] * col[2][c];
+                const double value = num / denom;
+                const double q = bands(value);
+                want[c] = static_cast<uint8_t>(
+                    std::lround(std::min(1.0, std::max(0.0, q)) * 255.0));
+            }
+            const size_t i = static_cast<size_t>(y) * kW + x;
+            if (cp[4 * i] != want[0] || cp[4 * i + 1] != want[1] ||
+                cp[4 * i + 2] != want[2] || cp[4 * i + 3] != want[3])
+                ++bad_color;
+            // z = 0.5 at every vertex, so the whole triangle is depth 0.5.
+            if (std::fabs(dp[i] - 0.5f) > 1e-4f) ++bad_depth;
+        }
+    }
+    EXPECT(compared > 500, "the perspective triangle covers an interior");
+    EXPECT(bad_color == 0, "perspective-correct bands match the CPU model");
+    EXPECT(bad_depth == 0, "perspective depth is constant 0.5");
+    const char* out = std::getenv("AURORA_VK_PERSPECTIVE_OUT");
+    if (out) {
+        std::ofstream f(out, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(cp),
+                static_cast<std::streamsize>(kW) * kH * 4);
+    }
+    std::printf("perspective: %d interior pixels, %d colour/%d depth "
+                "mismatches\n", compared, bad_color, bad_depth);
+    const bool ok = compared > 500 && bad_color == 0 && bad_depth == 0;
+    vkUnmapMemory(ctx.device, depth.memory);
+    vkUnmapMemory(ctx.device, color.memory);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return ok;
+}
+
 // G6.2 raster-rule pixel test. Two triangles form a square split along its
 // diagonal; A owns the diagonal (top-left rule) and is placed farther away
 // than B. If the shared edge were shaded twice, B's nearer depth would win
@@ -1744,6 +1981,21 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics raster_rules: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_PERSPECTIVE")) {
+        // G6.2 perspective-correct varying pixel test; the RTL driver runs
+        // this on both backends and compares the images byte for byte.
+        ok = ok && test_perspective(ctx, depth_rp);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics perspective: PASS\n");
         return 0;
     }
     if (breadth_only && breadth_only[0] && breadth_only[0] != '0') {
