@@ -174,8 +174,8 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Input attribute fetch | host | attributes → canonical 16-byte-per-location record (no primitive work) |
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
 | Primitive assembly (lists), near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1) |
-| Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records |
-| Varying interpolation | host | temporarily host-side until the G6.2 quad/varying increment; it uses the same double-precision viewport math as the host reference so both backends interpolate identically. Coverage, top-left and scissor are the RTL fixed-point path. |
+| Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records, scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges |
+| Varying interpolation | **RTL** (first perspective location) | the assembler carries four signed Q8.24 attributes per vertex and the rasterizer emits perspective-correct 1/w (fragment word 5) and attributes (words 8..11); flat inputs still use the provoking payload, and noperspective/additional locations remain host-side in this bounded slice |
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
@@ -188,19 +188,27 @@ the Vulkan top-left fill rule: edges are evaluated in the canonical
 positive-area direction, so both windings produce the same coverage and a
 pixel centre on a shared edge belongs to exactly one triangle.  It also
 intersects a scissor rectangle (signed offset, non-negative extent) with the
-viewport before the scan.  It still has no 2×2 quads, no perspective-correct
-varyings and no MSAA; depth/invw/colour are forwarded from v0.  The G6.1
+viewport before the scan.  The second G6.2 increment scans 2×2 pixel quads:
+`curX`/`curY` are the even quad origin, each quad is evaluated as two 2-pixel
+row masks, the rows are emitted in global row-major order, and pixels outside
+the clamped bounding box are cleared in the partial-quad mask.  Coverage and
+top-left ownership are therefore unchanged from the per-pixel scan.  When the
+assembler ran in interpolation mode the rasterizer also computes area-scaled
+barycentrics and writes perspective-correct 1/w (fragment word 5) and four
+Q8.24 attributes (words 8..11); no per-pixel barycentric divide is needed
+because the area cancels in N/S.  Depth is still forwarded from v0 and mapped
+by the host to NDC z in this slice; MSAA is G6.5.  The G6.1
 `PrimitiveAssembler` in front of it performs the primitive work: it
 clips triangle lists against `0 <= z <= w` and a guard band `|x|,|y| <= 2w`,
 culls back/front faces with the Vulkan winding rule, performs the perspective
 divide and viewport transform in fixed point, and applies the provoking-vertex
-rule to the flat payload.  The rasterizer itself additionally forwards a
-per-primitive id to fragment-record word 7 so the host can map a covered
-fragment to the original clip-space triangle for interpolation.  The host
-still owns perspective-correct varyings/depth and float→RGBA8 packing; scissor
-is no longer a host pass.  The RTL still owns every pixel decision it
-implements: top-left/scissor coverage, fragment shading, depth comparison/write
-and the colour write mask.
+rule to the flat payload.  In interpolation mode it reads a 16-byte float
+attribute block per vertex, converts it to four Q8.24 words, and moves the
+flat payload/primitive id to the record trailer.  The host still owns NDC-z
+depth mapping, noperspective and additional varying locations, and float→RGBA8
+packing; scissor is not a host pass.  The RTL still owns every pixel decision
+it implements: top-left/scissor coverage, varying interpolation, fragment
+shading, depth comparison/write and the colour write mask.
 
 ### 5.2 One draw, four simulator passes
 
@@ -211,7 +219,8 @@ pass 2  L <EXIT> 1 1 <const> 0
           <vp x> <vp y> <vp w> <vp h> <depth min> <depth max> <cull>
           <front ccw> <provoking> <guard> <payload offset>
           <frag base> <count addr> <w> <h>
-          [<scissor x> <scissor y> <scissor w> <scissor h>]
+          [<scissor x> <scissor y> <scissor w> <scissor h>
+           [<attribute byte offset>]]
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
 pass 4  L <EXIT> 1 1 <const> 0
         O <frag base> <color base> <depth base> <count addr> <w> <h>
@@ -236,11 +245,15 @@ signed 16.16.
 
 Between passes the ICD relocates device memory into the image, runs
 `aurora_sim --save`, and copies every live allocation back — exactly the
-compute dispatch path.  The host work between passes is:
-perspective-correct varying/depth interpolation using the RTL transformed
-vertices (after pass 2), and float→RGBA8 packing (after pass 3).  No host
-stage clips, culls, divides by W, builds triangle records or filters
-fragments by scissor.  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
+compute dispatch path.  The optional `<attribute byte offset>` is the
+G6.2 interpolation switch: non-zero makes the assembler carry a 16-byte
+attribute block per vertex and the rasterizer interpolate it plus 1/w; zero
+keeps the flat-only layout.  The ICD sets it for the first perspective
+fragment input.  The host work between passes is then: NDC-z depth mapping,
+interpolation of flat/noperspective and any additional varying locations, and
+float→RGBA8 packing (after pass 3).  No host stage clips, culls, divides by W,
+builds triangle records, filters fragments by scissor, or interpolates the
+first supported varying.  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
 rasterizer and ROP have no completion status of their own; the harness exits
 non-zero for a script that launches no kernel.
 
@@ -256,6 +269,11 @@ RGBA8 source word for pass 4.
 - topology `TRIANGLE_LIST`, one static viewport and scissor, `FILL`,
   `lineWidth = 1`, no depth bias/clamp/discard;
 - cull `NONE`/`FRONT`/`BACK` and both front-face windings (RTL, G6.1, exact);
+- 2×2 quad rasterization with a partial-quad mask, top-left ownership and
+  scissor exact (RTL, G6.2); perspective-correct 1/w and one four-component
+  varying (the first perspective input location) interpolated in RTL; flat
+  inputs use the provoking vertex and noperspective/additional locations are
+  host-side in this increment;
 - triangle lists only, near (`z >= 0`) / far (`z <= w`) clip and a symmetric
   guard band `|x|,|y| <= 2w`; provoking vertex is Vulkan's default last
   vertex (the first fragment-output word is the flat payload);
@@ -313,10 +331,10 @@ Observed triangle output (cycles are RTL properties and change with `hw/`):
 ```
 physical device: Aurora GPU (AISA SimBackend)
 aurora-rtl: raster 1 triangle(s) 64x64: 1352 fragment(s), 11250 cycles
-aurora-rtl: shade 1376 invocation(s), 44009 cycles
-aurora-rtl: rop 1352 fragment(s), passed=1352, 35817 cycles
+aurora-rtl: shade 1376 invocation(s), 48105 cycles
+aurora-rtl: rop 1352 fragment(s), passed=1352, 37845 cycles
 aurora-gfx-rtl: draw 3 vertices, 1/1 triangles, 1352 fragments (1352 passed),
-                vs=3049 raster=12239 fs=44009 rop=35817 cycles
+                vs=3049 raster=12227 fs=48105 rop=37845 cycles
 triangle: PASS
 ```
 
@@ -328,11 +346,13 @@ produces 1,663 covered pixels per draw:
 
 ```
 aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (1663 passed),
-                vs=4073 raster=15311 fs=53225 rop=69609 cycles
+                vs=4073 raster=15299 fs=58345 rop=69589 cycles
 aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (0 passed),
-                vs=4073 raster=16335 fs=53225 rop=32745 cycles
+                vs=4073 raster=15299 fs=58345 rop=32725 cycles
+cube: 64x64, 36 vertices / 12 triangles, depth VK_FORMAT_D32_SFLOAT
+cube: coverage gpu=1663 cpu=1663 (40.6% of 4096 pixels), background 2433
 cube: depth buffer 64x64, centre z=0.803939, corner z=1.000000,
-      written=1663, sampled=33 mismatches=0
+      written=1663, sampled=13 mismatches=0
 cube: PASS
 ```
 
@@ -351,35 +371,52 @@ scene.
 `demo_triangle_rtl` and `demo_cube_rtl` (`sw/vulkan/tests/run_graphics_rtl.py`)
 run the same demo twice through the loader — `AURORA_VK_BACKEND=ref` first,
 then `sim` — require the SimBackend device name and one `raster`/`shade`/`rop`
-stage run per draw, and compare the two 64×64 PNGs pixel for pixel (1%
-mismatch budget; sampled points must match exactly).  Both currently match
-exactly (0 mismatches): the host interpolation uses the same double-precision
-viewport math as the reference, while coverage comes from the fixed-point RTL
-assembler/rasterizer.
+stage run per draw, and compare the two 64×64 PNGs pixel for pixel.  The cube
+matches exactly (0 mismatches).  The triangle is now interpolated by the RTL
+rasterizer using its 16.16 screen positions while the RefBackend interpolates
+at double precision, so a smooth gradient differs by one 8-bit LSB on 52 of
+1,352 covered pixels (max channel delta 1); the driver allows at most one LSB
+on at most 10% of pixels for that case.  Sampled points still match exactly,
+and `perspective_rtl` uses exactly representable positions for a byte-exact
+comparison.
 
-`assembler_rtl` (`tests/graphics/run_assembler.py`) is the directed G6.1
-differential: eleven 32×32 cases cover front/back culling under both winding
+`assembler_rtl` (`tests/graphics/run_assembler.py`) is the directed G6.1/G6.2
+differential: nineteen 32×32 cases cover front/back culling under both winding
 conventions, near- and far-plane crossings, a vertex behind the camera, a
 triangle outside the guard band, a partially guard-band-clipped triangle,
-first/last provoking vertex and a two-triangle list with one culled
-primitive. Every 128-byte triangle record and 32-byte transformed vertex is
-compared word-for-word against `tests/test_primitive_assembler_model.py`, and
-the fragment stream pixel-for-pixel against
-`tests/test_rasterizer_model.py`. A representative `A` job takes 988–989
-assembler + ~4,000 raster cycles; the whole eleven-case script is 49,147
-cycles.
+first/last provoking vertex, a two-triangle list with one culled primitive,
+shared-diagonal and scissor cases, and three perspective-interpolation cases
+(including a clipped triangle and an attribute block at byte offset 48). Every
+128-byte triangle record and 32-byte transformed vertex is compared
+word-for-word against `tests/test_primitive_assembler_model.py`. Legacy cases
+compare the fragment stream pixel-for-pixel against
+`tests/test_rasterizer_model.py`; interpolation cases compare the full
+64-byte fragment record (x, y, depth, flat payload, interpolated 1/w,
+primitive id and four interpolated attributes) word-for-word.
+
+`perspective_rtl` (`sw/vulkan/tests/run_perspective_rtl.py`) runs
+`test_graphics` in perspective mode on both backends: a triangle with
+per-vertex 1/w = 1, 1/2, 1/4 and a different four-component varying at each
+vertex. The fragment shader band-quantises the varying, so the image shows
+where the perspective-correct contours land. The executable checks every
+strictly interior pixel against an independent double-precision perspective
+reference and requires depth 0.5; the driver requires the RefBackend and RTL
+colour images to be byte-identical and requires the RTL rasterizer/FS/ROP
+stages to have run.
 
 `cull_rtl` (`sw/vulkan/tests/run_cull_rtl.py`) drives the triangle demo
 through the loader with `AURORA_VK_CULL=back` and both front-face conventions:
-clockwise front draws on RefBackend and SimBackend with matching images,
-counter-clockwise front is back-facing and the RTL assembler emits
-`raster 0 triangle(s)` (the reference also reports the empty draw).  The demo itself asserts
+clockwise front draws on RefBackend and SimBackend (one-LSB gradient
+differences allowed, max delta 1), counter-clockwise front is back-facing and
+the RTL assembler emits `raster 0 triangle(s)` (the reference also reports the
+empty draw).  The demo itself asserts
 its internal consistency: the triangle checks the three corner colours, the
 cube checks CPU-reference coverage, face colours, hidden-face rejection and
 the depth buffer against its CPU model.  Measured on the reference host with
-the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
-(four passes per draw, each moving the 256 MiB `--save` image).  Both exit 77
-(CTest skip) when `AURORA_SIM` is absent and have a 3600 s timeout.
+the `-O0` Verilator build in one CTest run: triangle ~206 s, cube ~544 s,
+perspective ~319 s (four simulator passes per draw, each moving the 256 MiB
+`--save` image).  All exit 77 (CTest skip) when `AURORA_SIM` is absent and
+have a 3600 s timeout.
 
 ### 5.7 Limitations
 
@@ -402,18 +439,23 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
   band; provoking vertex is fixed to the default last vertex
   (`VK_EXT_provoking_vertex` is not exposed), and clipped polygons are
   fan-triangulated (one input triangle can produce up to seven outputs).
-- G6.2 (first increment): the RTL rasterizer implements the Vulkan top-left
-  fill rule (pixel-centre sampling; both windings canonicalised) and the
-  pipeline scissor rectangle.  The ICD validates the Vulkan scissor (a
-  non-empty rectangle with a non-negative offset) and programs it into the
-  RTL; the RTL itself also handles negative offsets and zero extents, which
-  the MMIO/unit tests exercise.  2×2 quads, perspective-correct barycentrics,
-  sample coverage and MSAA are the next G6.2 slices and are still absent.
+- G6.2 (second increment): the RTL rasterizer now walks 2×2 pixel quads with a
+  partial-quad mask, preserving top-left ownership and pixel coverage exactly,
+  and interpolates perspective-correct 1/w plus one four-component Q8.24
+  varying carried through the assembler ABI.  Q8.24 represents every binary32
+  value in [-128,128) exactly at or below 24 fractional bits, which covers
+  colour/UV/normal attributes (a 16.16 attribute would truncate values such as
+  0.9f across an 8-bit rounding boundary).  The ICD stops interpolating that
+  first perspective input location on the RTL path.  Flat inputs keep the
+  provoking-vertex path; noperspective and additional varying locations remain
+  host-side.  Sample coverage/MSAA is G6.5; derivatives (ddx/ddy) and
+  derivative LOD are still absent and are the next raster slice, together with
+  RTL-interpolated depth (the host currently maps NDC z) and a second
+  interpolated location.
 - Depth is quantised to 24 bits; a depth-writing draw rewrites the whole
   `D32_SFLOAT` attachment from the 24-bit buffer (`q / 16777215`).
-- Varying/depth interpolation remains a host-side pre-raster pass (until the
-  quad/perspective increment).  The colour write mask, top-left/scissor
-  coverage, depth test/write are RTL.
+- The colour write mask, top-left/scissor coverage, first varying
+  interpolation, depth test/write are RTL.
 - The fragment shader is launched as 32-thread blocks (one warp per block),
   because the ROP walks the same fragment stream; the host reference uses 64.
 - `vkCmdDrawIndexed`, strips/fans, multiple colour attachments and dynamic
