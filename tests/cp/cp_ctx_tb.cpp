@@ -64,6 +64,29 @@ static uint64_t activeCycles[CFG_COUNT] = {0};
 static int activeSwitches = 0;
 static int lastActive = -1;
 
+// A CU completion fault with explicit evidence, driven into the CP. The CP must
+// enter its launch-wait state before the WgDone is valid; the drive stays
+// asserted until the fault is observed.
+struct CuFault {
+  uint32_t code = 0;
+  uint32_t pc = 0;
+  uint32_t lane = 0;
+  uint32_t warp = 0;
+  uint64_t addr = 0;
+  uint32_t access = 0;
+};
+
+static bool wgFaultDrive = false;
+static CuFault wgFault;
+static uint32_t wgFaultId = 0;
+
+static void armWgFault(const CuFault &f, uint32_t wgId) {
+  wgFaultDrive = true;
+  wgFault = f;
+  wgFaultId = wgId;
+}
+static void disarmWgFault() { wgFaultDrive = false; }
+
 static void check(bool cond, const std::string &what) {
   if (!cond) {
     std::fprintf(stderr, "FAIL: %s\n", what.c_str());
@@ -164,10 +187,15 @@ static void driveInputs() {
   dut->io_mem_resp_bits_id = 0;
 
   dut->io_launch_ready = 1;
-  dut->io_wgDone_valid = 0;
-  dut->io_wgDone_bits_wgId = 0;
-  dut->io_wgDone_bits_fault = 0;
-  dut->io_wgDone_bits_faultCode = 0;
+  dut->io_wgDone_valid = wgFaultDrive ? 1 : 0;
+  dut->io_wgDone_bits_wgId = wgFaultId;
+  dut->io_wgDone_bits_fault = wgFaultDrive ? 1 : 0;
+  dut->io_wgDone_bits_faultCode = wgFaultDrive ? wgFault.code : 0;
+  dut->io_wgDone_bits_faultPc = wgFaultDrive ? wgFault.pc : 0;
+  dut->io_wgDone_bits_faultLane = wgFaultDrive ? wgFault.lane : 0;
+  dut->io_wgDone_bits_faultWarp = wgFaultDrive ? wgFault.warp : 0;
+  dut->io_wgDone_bits_faultAddr = wgFaultDrive ? wgFault.addr : 0;
+  dut->io_wgDone_bits_faultAccess = wgFaultDrive ? wgFault.access : 0;
 
   dut->io_raster_busy = 0;
   dut->io_raster_done = 0;
@@ -319,6 +347,72 @@ static uint32_t hangOpcode(int c) {
   default: return dut->io_ringStatus_3_hangOpcode;
   }
 }
+// G7.6b precise fault evidence accessors.
+static bool evValid(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_valid;
+  case 1: return dut->io_faultEvidence_1_valid;
+  case 2: return dut->io_faultEvidence_2_valid;
+  default: return dut->io_faultEvidence_3_valid;
+  }
+}
+static uint32_t evCtx(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_ctxId;
+  case 1: return dut->io_faultEvidence_1_ctxId;
+  case 2: return dut->io_faultEvidence_2_ctxId;
+  default: return dut->io_faultEvidence_3_ctxId;
+  }
+}
+static uint32_t evPc(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_pc;
+  case 1: return dut->io_faultEvidence_1_pc;
+  case 2: return dut->io_faultEvidence_2_pc;
+  default: return dut->io_faultEvidence_3_pc;
+  }
+}
+static uint32_t evLane(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_lane;
+  case 1: return dut->io_faultEvidence_1_lane;
+  case 2: return dut->io_faultEvidence_2_lane;
+  default: return dut->io_faultEvidence_3_lane;
+  }
+}
+static uint32_t evWarp(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_warp;
+  case 1: return dut->io_faultEvidence_1_warp;
+  case 2: return dut->io_faultEvidence_2_warp;
+  default: return dut->io_faultEvidence_3_warp;
+  }
+}
+static uint64_t evAddr(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_addr;
+  case 1: return dut->io_faultEvidence_1_addr;
+  case 2: return dut->io_faultEvidence_2_addr;
+  default: return dut->io_faultEvidence_3_addr;
+  }
+}
+static uint32_t evAccess(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_access;
+  case 1: return dut->io_faultEvidence_1_access;
+  case 2: return dut->io_faultEvidence_2_access;
+  default: return dut->io_faultEvidence_3_access;
+  }
+}
+static uint32_t evOpcode(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_opcode;
+  case 1: return dut->io_faultEvidence_1_opcode;
+  case 2: return dut->io_faultEvidence_2_opcode;
+  default: return dut->io_faultEvidence_3_opcode;
+  }
+}
+
 static uint32_t scratch(int c, int i) {
   switch (c * 8 + i) {
   case 0: return dut->io_scratch_0_0;
@@ -648,6 +742,119 @@ int main(int argc, char **argv) {
   check(!dut->io_ringStatus_1_busy, "reset aborted the hung command");
   check(head(0) == 0x60 && fenceAck(0) == 0x46 && !fault(0),
         "reset did not touch the healthy context");
+
+  // ---- phase 10: precise per-context CP fault evidence --------------------
+  // A DIRPATCH completion that faults with explicit CU evidence must latch the
+  // PC/lane/warp/address/access/opcode and the context id for that context
+  // only, and clear only on clearFault/reset.
+  cfg[0].enable = false;
+  cfg[0].tail = 0;
+  pulseReset(0);
+  // Descriptor at 0x5000 (same layout as phase 7).
+  put32(0x5000, 0x100);
+  put64(0x5008, 0);
+  put32(0x5020, 1);
+  put32(0x5024, 1);
+  put32(0x5028, 1);
+  put32(0x502c, 32);
+  put32(0x5030, 1);
+  put32(0x5034, 1);
+  putCmd(B0, 0x00, 1, 0, 64, 0x5000); // DISPATCH
+  cfg[0].fenceSeq = 0x50;
+  cfg[0].priority = 3;
+  cfg[0].enable = true;
+  cfg[0].tail = 0x10;
+
+  bool evLaunched = false;
+  for (uint64_t i = 0; i < 40000 && !evLaunched; i++) {
+    step();
+    evLaunched = dut->io_launch_valid && dut->io_launch_ready;
+  }
+  check(evLaunched, "evidence DISPATCH launched");
+  CuFault faultA;
+  faultA.code = 3;
+  faultA.pc = 0x1008;
+  faultA.lane = 5;
+  faultA.warp = 1;
+  faultA.addr = 0x11223344ull;
+  faultA.access = 1; // load
+  armWgFault(faultA, 0);
+  for (uint64_t i = 0; i < 40000 && !fault(0); i++) step();
+  disarmWgFault();
+  check(fault(0), "CU fault latched on context 0");
+  check(faultCode(0) == 3, "CU fault code passed through to the context");
+  check(evValid(0), "context 0 fault evidence is valid");
+  check(evCtx(0) == 0, "context 0 evidence captured its own context id");
+  check(evPc(0) == 0x1008, "context 0 evidence captured the faulting PC");
+  check(evLane(0) == 5, "context 0 evidence captured the faulting lane");
+  check(evWarp(0) == 1, "context 0 evidence captured the faulting warp");
+  check(evAddr(0) == 0x11223344ull, "context 0 evidence captured the address");
+  check(evAccess(0) == 1, "context 0 evidence captured the load access type");
+  check(evOpcode(0) == 1, "context 0 evidence captured the DISPATCH opcode");
+  check(!evValid(1) && !evValid(2) && !evValid(3),
+        "context 0 fault evidence is isolated");
+  check(head(0) == 0x00, "faulted context 0 head did not advance");
+
+  // A second context faults with different evidence; context 0's record must
+  // survive untouched.
+  cfg[1].enable = false;
+  cfg[1].tail = 0;
+  cfg[1].watchdog = 0;
+  pulseReset(1);
+  put32(0x6000, 0x200);
+  put64(0x6008, 0);
+  put32(0x6020, 1);
+  put32(0x6024, 1);
+  put32(0x6028, 1);
+  put32(0x602c, 32);
+  put32(0x6030, 1);
+  put32(0x6034, 1);
+  putCmd(B1, 0x00, 1, 0, 64, 0x6000); // DISPATCH
+  cfg[1].fenceSeq = 0x60;
+  cfg[1].priority = 3;
+  cfg[1].enable = true;
+  cfg[1].tail = 0x10;
+
+  bool ev2Launched = false;
+  for (uint64_t i = 0; i < 40000 && !ev2Launched; i++) {
+    step();
+    ev2Launched = dut->io_launch_valid && dut->io_launch_ready;
+  }
+  check(ev2Launched, "second evidence DISPATCH launched");
+  CuFault faultB;
+  faultB.code = 5;
+  faultB.pc = 0x2040;
+  faultB.lane = 31;
+  faultB.warp = 0;
+  faultB.addr = 0;
+  faultB.access = 0;
+  armWgFault(faultB, 0);
+  for (uint64_t i = 0; i < 40000 && !fault(1); i++) step();
+  disarmWgFault();
+  check(fault(1) && faultCode(1) == 5, "second context captured its own fault");
+  check(evCtx(1) == 1 && evPc(1) == 0x2040 && evLane(1) == 31 &&
+        evWarp(1) == 0 && evAccess(1) == 0,
+        "second context evidence is exact");
+  check(evValid(0) && evPc(0) == 0x1008 && evLane(0) == 5 &&
+        evAddr(0) == 0x11223344ull,
+        "second context fault did not overwrite the first record");
+  check(!evValid(2) && !evValid(3), "inactive contexts kept no evidence");
+
+  // clearFault clears only the selected context's evidence.
+  cfg[0].tail = 0;
+  pulseClearFault(0);
+  check(!fault(0) && !evValid(0) && evPc(0) == 0 && evAddr(0) == 0,
+        "clearFault cleared context 0 evidence");
+  check(evValid(1) && evPc(1) == 0x2040,
+        "clearFault(ctx0) did not clear context 1 evidence");
+  // reset(ctx0) also clears the record but still not context 1's.
+  cfg[0].enable = false;
+  pulseReset(0);
+  check(!evValid(0) && evValid(1), "reset(ctx0) did not clear context 1 evidence");
+  cfg[1].tail = 0;
+  pulseClearFault(1);
+  check(!fault(1) && !evValid(1) && evPc(1) == 0,
+        "clearFault cleared context 1 evidence");
 
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
               "%llu ctx0 active, %llu ctx1 active\n",

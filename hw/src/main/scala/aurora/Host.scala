@@ -282,6 +282,23 @@ object HostRegs {
   val L2_SECTOR_BYTES = 0x1408   // RO bytes per sector (32)
   val L2_ECC_FAULT = 0x140c      // RO bit0 sticky uncorrectable ECC fault
 
+  // G7.6b precise fault evidence window (0x1410..0x1430), after the L2 sector/
+  // ECC block. The CP half is per context: select with `CP_CTX_SEL` and read
+  // the latency-latched record of that context's last fault. The CU half is
+  // CU0's sticky first-fault record (the SoC has one CU). `valid` is the only
+  // field that says whether the rest is meaningful. See docs/cp-abi.md §7.2.
+  val CP_CTX_FAULT_PC = 0x1410      // RO faulting CU instruction PC
+  val CP_CTX_FAULT_ADDR_LO = 0x1414 // RO faulting virtual address [31:0]
+  val CP_CTX_FAULT_ADDR_HI = 0x1418 // RO faulting virtual address [63:32]
+  val CP_CTX_FAULT_OPCODE = 0x141c  // RO opcode at the faulting command head
+  val CP_CTX_FAULT_INFO = 0x1420    // RO bit0 valid, [4:1] ctx, [10:5] lane,
+                                    //    [14:11] warp, [16:15] access
+  val CU_FAULT = 0x1424             // RO CU0: bit0 valid, [2:1] access,
+                                    //    [6:3] warp, [12:7] lane, [23:16] code
+  val CU_FAULT_PC = 0x1428          // RO CU0 faulting instruction PC
+  val CU_FAULT_ADDR_LO = 0x142c     // RO CU0 faulting virtual address [31:0]
+  val CU_FAULT_ADDR_HI = 0x1430     // RO CU0 faulting virtual address [63:32]
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,

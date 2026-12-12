@@ -422,6 +422,9 @@ On a fault:
 
 - `fault[i]`/`faultCode[i]` latch for the active context,
   `IRQ_STATUS[i].fault` is set and `ringStatus[i].busy` drops;
+- the first-fault evidence record (`CP_CTX_FAULT_PC/ADDR/OPCODE/INFO`, §7.2)
+  latches for that context, carrying the CU PC/lane/address/access for a launch
+  fault or the command opcode for a CP fault;
 - the engine is aborted and that context's head pointer is **not** advanced;
 - the faulted context is removed from the runnable set, but the CP returns to
   idle and keeps serving the other contexts;
@@ -450,6 +453,67 @@ draining. `CP_CTX_CLEAR_FAULT` clears the fault, hang status and evidence and
 resumes at the saved head; `CP_CTX_RESET` additionally clears
 head/fence/IRQ/scratch. A threshold of 0 disables the watchdog (the default),
 so the legacy per-state timeout above remains the only bound.
+
+### 7.2 Precise per-context fault evidence (G7.6b)
+
+A fault latches a **first-fault record** for the faulting context only. Unlike
+`CP_CTX_FAULT` (which keeps the existing 8-bit code space of §7), the evidence
+window names the exact PC, thread, address and command:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1410` | `CP_CTX_FAULT_PC` | RO | faulting CU instruction virtual PC |
+| `0x1414` | `CP_CTX_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+| `0x1418` | `CP_CTX_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+| `0x141c` | `CP_CTX_FAULT_OPCODE` | RO | opcode of the command at the saved head |
+| `0x1420` | `CP_CTX_FAULT_INFO` | RO | bit0 valid, `[4:1]` context id, `[10:5]` lane, `[14:11]` warp, `[16:15]` access |
+| `0x1424` | `CU_FAULT` | RO | CU0 record: bit0 valid, `[2:1]` access, `[6:3]` warp, `[12:7]` lane, `[23:16]` fault code |
+| `0x1428` | `CU_FAULT_PC` | RO | CU0 faulting instruction PC |
+| `0x142c` | `CU_FAULT_ADDR_LO` | RO | CU0 faulting virtual address `[31:0]` |
+| `0x1430` | `CU_FAULT_ADDR_HI` | RO | CU0 faulting virtual address `[63:32]` |
+
+`CP_CTX_*_FAULT_*` is selected by `CP_CTX_SEL`, exactly like the rest of the
+G7 bank. Fields:
+
+- `valid` is 1 only while a record is latched. All other fields are meaningful
+  only when it is set; `clearFault`/`reset` drive the whole record to zero.
+- `context id` is the context that faulted. Because the registers are
+  per-context, this field is redundant but makes a single read self-describing.
+- `lane` is the first faulting lane within the warp; `warp` is the CU warp.
+  Warp-wide faults (illegal instruction, divergence, barrier) report the lowest
+  active lane of the executing warp.
+- `access` is `0` none, `1` load, `2` store, `3` fetch. It is meaningful for
+  data/fetch faults; a non-memory fault reports 0 and address 0.
+- `opcode` is the 32-bit command opcode at the faulting head (`CP_CTX_HEAD`).
+  It is set for every fault, including CP-originated faults (bad command,
+  descriptor, config, timeout, hang), so a CP fault still has context-local
+  evidence. For a CU launch fault it is the `DISPATCH`/`DRAW` opcode.
+- `PC/lane/warp/address` come from the CU completion (`WgDone`) for a launch
+  fault. A CP-originated fault has no CU record; those fields read 0.
+
+The same CU first-fault record is exported continuously on the CU block port
+`io.faultRecord` and through the host window `CU_FAULT*` (CU0). The CU latches
+it only for the first fault of a launch and clears it at the next launch.
+`code` uses the existing ISA/WgDone codes 1–7; no code changes.
+
+Isolation: a fault in one context writes only that context's evidence. Another
+context's fault (or a clear/reset of another context) cannot overwrite or clear
+it. `CP_CTX_CLEAR_FAULT` clears the fault code, hang evidence and precise
+evidence of the selected context; `CP_CTX_RESET` clears the same plus
+head/fence/IRQ/scratch.
+
+Example: a kernel that executes `TRAP` at `codeAddr + 8` with block 32 reports
+`CP_CTX_FAULT = 6`, `CP_CTX_FAULT_PC = codeAddr + 8`,
+`CP_CTX_FAULT_OPCODE = 1` (DISPATCH), `CP_CTX_FAULT_ADDR_* = 0` and
+`CP_CTX_FAULT_INFO = 0x1` (valid, context 0, lane 0, warp 0, no access). A
+read-only instruction fetch that faults reports `access = 3` and
+`PC = address = faulting VA`; a data page fault reports `1`/`2` and the
+faulting VA.
+
+This increment deliberately does **not** save/restore RF, shared memory,
+scoreboards or reconvergence state, and does not implement mid-command
+preemption. The record is diagnostic evidence, not a replayable architectural
+snapshot.
 
 ## 8. Reset and ordering
 
@@ -629,6 +693,14 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
 | `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
 | `0x13f4` | `CP_CTX_HANG_OPCODE` | RO | opcode at that head; 0 = header never arrived |
+| `0x1410` | `CP_CTX_FAULT_PC` | RO | precise fault evidence: faulting CU PC (§7.2) |
+| `0x1414` | `CP_CTX_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
+| `0x1418` | `CP_CTX_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
+| `0x141c` | `CP_CTX_FAULT_OPCODE` | RO | opcode at the faulting command head |
+| `0x1420` | `CP_CTX_FAULT_INFO` | RO | valid/context/lane/warp/access (§7.2) |
+
+The evidence rows sit after the L2 sector/ECC window but are still addressed by
+`CP_CTX_SEL`; `CU_FAULT*` (`0x1424..0x1430`) is a separate CU0 window.
 
 ### 9.5 Context scheduler, isolation and preemption
 

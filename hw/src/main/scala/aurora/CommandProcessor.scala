@@ -93,6 +93,28 @@ class CpRingStatus extends Bundle {
   val hangOpcode = UInt(32.W)
 }
 
+/** Per-context first-fault evidence (G7.6b).
+  *
+  * A fault latches only the faulting context's record. `pc`/`lane`/`warp`/
+  * `addr`/`access` come from the CU completion for a launch fault (zero for a
+  * CP-originated fault); `opcode` is always the command opcode at the saved
+  * head, so a CP fault still leaves context-sensitive evidence. `ctxId` is the
+  * captured context index, which makes the word self-describing. The record is
+  * cleared only by `CP_CTX_CLEAR_FAULT` or `CP_CTX_RESET`, never by another
+  * context's fault.
+  */
+class CpFaultEvidence(c: AuroraConfig) extends Bundle {
+  val valid = Bool()
+  val ctxId = UInt(log2Ceil(c.cpContexts).W)
+  val pc = UInt(32.W)
+  val lane = UInt(6.W)
+  val warp = UInt(4.W)
+  val addr = UInt(64.W)
+  /** 0 none, 1 load, 2 store, 3 fetch. */
+  val access = UInt(2.W)
+  val opcode = UInt(32.W)
+}
+
 /** Host-visible configuration and data ports of the command processor.
   *
   * There is intentionally no AXI/MMIO bus here: an integrator maps these
@@ -109,6 +131,8 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val rings = Input(Vec(c.cpContexts, new CpRingConfig(c)))
   /** Per-context status (head/fence/IRQ/fault/active). */
   val ringStatus = Output(Vec(c.cpContexts, new CpRingStatus))
+  /** Per-context precise first-fault evidence (G7.6b). */
+  val faultEvidence = Output(Vec(c.cpContexts, new CpFaultEvidence(c)))
   /** Per-context interrupt, `(irqStatus & irqMask) != 0`. */
   val irq = Output(Vec(c.cpContexts, Bool()))
   /** Any context is executing a command. */
@@ -271,6 +295,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val hangHeadReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val hangOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val scratchReg = RegInit(VecInit(Seq.fill(nCtx)(VecInit(Seq.fill(8)(0.U(32.W))))))
+  // Per-context precise fault evidence (G7.6b), independent of the other
+  // contexts. Cleared only by clearFault/reset for the selected context.
+  val evValidReg = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val evCtxIdReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(ctxBits.W))))
+  val evPcReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val evLaneReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(6.W))))
+  val evWarpReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(4.W))))
+  val evAddrReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(64.W))))
+  val evAccessReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
+  val evOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
 
   val curOpcode = RegInit(0.U(32.W))
   val curFlags = RegInit(0.U(16.W))
@@ -287,6 +321,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
   val faultNow = WireDefault(false.B)
   val faultCodeReq = WireDefault(0.U(8.W))
+  // True when the current fault is a CU launch completion, so the CU's precise
+  // PC/lane/address/access evidence is latched with the CP fault.
+  val faultFromEngine = WireDefault(false.B)
   // The context a fault belongs to. It is the executing context except in the
   // idle ring-configuration check, where it is the newly selected context.
   val faultCtx = WireDefault(curCtx)
@@ -382,6 +419,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           // A malformed ring faults only its own context; the scheduler can
           // keep serving the other rings.
           faultCtx := schedSel
+          curOpcode := 0.U
           fail(CpFault.BadConfig)
         }.otherwise {
           stateNextRaw := sFetchHdr
@@ -596,6 +634,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     is(sExecWait) {
       when(engine.io.done) {
         when(engine.io.fault) {
+          faultFromEngine := true.B
           fail(engine.io.faultCode)
         }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
           stateNextRaw := sFence
@@ -708,11 +747,27 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       hangReg(i) := false.B
       hangHeadReg(i) := 0.U
       hangOpcodeReg(i) := 0.U
+      evValidReg(i) := false.B
+      evCtxIdReg(i) := 0.U
+      evPcReg(i) := 0.U
+      evLaneReg(i) := 0.U
+      evWarpReg(i) := 0.U
+      evAddrReg(i) := 0.U
+      evAccessReg(i) := 0.U
+      evOpcodeReg(i) := 0.U
     }
   }
   when(faultNow) {
     faultReg(faultCtx) := true.B
     faultCodeReg(faultCtx) := faultCodeReq
+    evValidReg(faultCtx) := true.B
+    evCtxIdReg(faultCtx) := faultCtx
+    evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
+    evLaneReg(faultCtx) := Mux(faultFromEngine, engine.io.faultLane, 0.U)
+    evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
+    evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr, 0.U)
+    evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess, 0.U)
+    evOpcodeReg(faultCtx) := curOpcode
   }
   // Latch the hang evidence at trip time. `heads` does not advance until
   // retirement, so it is the head of the hung command; `curOpcode` is the
@@ -747,6 +802,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       hangOpcodeReg(i) := 0.U
       hangCycleReg(i) := 0.U
       scratchReg(i) := VecInit(Seq.fill(8)(0.U(32.W)))
+      evValidReg(i) := false.B
+      evCtxIdReg(i) := 0.U
+      evPcReg(i) := 0.U
+      evLaneReg(i) := 0.U
+      evWarpReg(i) := 0.U
+      evAddrReg(i) := 0.U
+      evAccessReg(i) := 0.U
+      evOpcodeReg(i) := 0.U
     }
   }
 
@@ -768,6 +831,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.ringStatus(i).active := state =/= sIdle && curCtx === i.U
     io.irq(i) := (irqStatusReg(i) & io.rings(i).irqMask).orR
     io.scratch(i) := scratchReg(i)
+    io.faultEvidence(i).valid := evValidReg(i)
+    io.faultEvidence(i).ctxId := evCtxIdReg(i)
+    io.faultEvidence(i).pc := evPcReg(i)
+    io.faultEvidence(i).lane := evLaneReg(i)
+    io.faultEvidence(i).warp := evWarpReg(i)
+    io.faultEvidence(i).addr := evAddrReg(i)
+    io.faultEvidence(i).access := evAccessReg(i)
+    io.faultEvidence(i).opcode := evOpcodeReg(i)
   }
 
   // ------------------------------------------------------------------ engine
