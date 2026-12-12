@@ -340,7 +340,6 @@ class SIMTCore(c: AuroraConfig) extends Module {
         memActive := false.B
         memPhase := 0.U
         xlValid := false.B
-        for (l <- 0 until L) { memExec(l) := false.B }
         ifPaddrValid.get := false.B
         state := sIdle
       }.otherwise {
