@@ -1855,11 +1855,12 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
 //
 // Since G6.1 the RTL PrimitiveAssembler performs triangle-list assembly,
 // near/far + guard-band clipping, Vulkan culling, the perspective divide and
-// the fixed-point viewport transform. The host keeps only the input attribute
-// fetch, scissor, perspective-correct varying/depth interpolation (the A20
-// rasterizer forwards only v0; G6.2 owns RTL interpolation) and the
-// float->RGBA8 packing. Coverage, fragment shading, depth test/write and the
-// colour write mask all execute on the RTL.
+// the fixed-point viewport transform. Since G6.2 the rasterizer applies the
+// Vulkan top-left fill rule and the pipeline's scissor rectangle. The host
+// keeps only the input attribute fetch, perspective-correct varying/depth
+// interpolation (the A20 rasterizer forwards only v0; G6.2 owns RTL
+// interpolation) and the float->RGBA8 packing. Coverage, fragment shading,
+// depth test/write and the colour write mask all execute on the RTL.
 // ---------------------------------------------------------------------------
 
 // A bring-up limit, not an architectural one: the harness moves a 256 MiB
@@ -2193,6 +2194,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.count_addr = count_buf.base;
     rj.width = width;
     rj.height = height;
+    rj.scissor_x = sc.offset.x;
+    rj.scissor_y = sc.offset.y;
+    rj.scissor_w = sc.extent.width;
+    rj.scissor_h = sc.extent.height;
     rj.viewport_x = fixed16_16(vp.x);
     rj.viewport_y = fixed16_16(vp.y);
     rj.viewport_w = fixed16_16(vp.width);
@@ -2243,13 +2248,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- host glue: scissor, interpolated depth and varyings, compaction ----
-    const int64_t sx0 = std::max<int64_t>(sc.offset.x, 0);
-    const int64_t sy0 = std::max<int64_t>(sc.offset.y, 0);
-    const int64_t sx1 = std::min<int64_t>(
-        static_cast<int64_t>(sc.offset.x) + sc.extent.width, width);
-    const int64_t sy1 = std::min<int64_t>(
-        static_cast<int64_t>(sc.offset.y) + sc.extent.height, height);
+    // ---- host glue: interpolated depth and varyings, compaction -----------
     std::vector<uint8_t> kept(static_cast<size_t>(produced) * kRtlFragStride);
     std::vector<uint8_t> fin_data(static_cast<size_t>(fs_slots) * fs_stride, 0);
     uint32_t kept_count = 0;
@@ -2260,9 +2259,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(&y, rec + 4, 4);
         std::memcpy(&prim_index, rec + 28, 4);
         if (x >= width || y >= height) continue;
-        if (static_cast<int64_t>(x) < sx0 || static_cast<int64_t>(x) >= sx1 ||
-            static_cast<int64_t>(y) < sy0 || static_cast<int64_t>(y) >= sy1)
-            continue;  // scissor: the A20 rasterizer/ROP have none
         if (prim_index >= input_tris) {
             *error = "RTL rasterizer emitted fragment with invalid primitive "
                      "index " +

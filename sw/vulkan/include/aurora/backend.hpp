@@ -241,6 +241,13 @@ struct RasterJob {
     uint32_t width = 0;
     uint32_t height = 0;
 
+    // G6.2 scissor rectangle in framebuffer coordinates (VkRect2D): a signed
+    // offset and a non-negative extent, applied by the RTL rasterizer.
+    int32_t scissor_x = 0;
+    int32_t scissor_y = 0;
+    uint32_t scissor_w = 0xFFFFFFFFu;  // full viewport until overridden
+    uint32_t scissor_h = 0xFFFFFFFFu;
+
     // G6.1 primitive assembly: when `assemble` is set the RTL first runs the
     // PrimitiveAssembler over `vertex_count` clip-space vertex-shader records
     // (stride `in_stride`) at `vertex_base`, writing packed triangle records
