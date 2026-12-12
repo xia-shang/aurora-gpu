@@ -28,6 +28,7 @@ static constexpr uint16_t REG_RASTER_SCISSOR_X = 0x0500;
 static constexpr uint16_t REG_RASTER_SCISSOR_Y = 0x0504;
 static constexpr uint16_t REG_RASTER_SCISSOR_W = 0x0508;
 static constexpr uint16_t REG_RASTER_SCISSOR_H = 0x050c;
+static constexpr uint16_t REG_RASTER_INTERP = 0x0510;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -49,6 +50,7 @@ static constexpr uint16_t REG_ASM_PAYLOAD_OFF = 0x2040;
 static constexpr uint16_t REG_ASM_START = 0x2044;
 static constexpr uint16_t REG_ASM_STATUS = 0x2048;
 static constexpr uint16_t REG_ASM_TRI_COUNT = 0x204c;
+static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
 static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
@@ -1115,6 +1117,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SCISSOR_W, 0xFFFFu);
         host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
       }
+      std::string attr;
+      if (ss >> attr) {
+        const uint32_t attr_off =
+            (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
+        host_write(REG_ASM_ATTR_OFF, attr_off);
+        host_write(REG_RASTER_INTERP, attr_off != 0 ? 1u : 0u);
+      } else {
+        host_write(REG_ASM_ATTR_OFF, 0);
+        host_write(REG_RASTER_INTERP, 0);
+      }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
       host_write(REG_ASM_IN_STRIDE, (uint32_t)std::strtoul(is.c_str(), nullptr, 0));
@@ -1174,6 +1186,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SCISSOR_Y, 0);
         host_write(REG_RASTER_SCISSOR_W, 0xFFFFu);
         host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
+      }
+      std::string attr;
+      if (ss >> attr) {
+        host_write(REG_RASTER_INTERP,
+                   (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u);
+      } else {
+        host_write(REG_RASTER_INTERP, 0);
       }
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));

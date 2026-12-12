@@ -31,6 +31,11 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val provokingLast = Input(Bool())
   val guard = Input(UInt(4.W))
   val payloadOffset = Input(UInt(16.W))
+  // G6.2 varying interpolation: byte offset of a 16-byte attribute block in
+  // the vertex-shader output record. Zero selects the legacy flat-only
+  // triangle-record layout. The block is converted to four Q8.24 words and
+  // carried per vertex so the rasterizer can interpolate it.
+  val attrOffset = Input(UInt(16.W))
   val busy = Output(Bool())
   val done = Output(Bool())
   val triCount = Output(UInt(32.W))
@@ -53,8 +58,15 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   *    16.16 `1/w`,
   *  - applies Vulkan front-face/winding culling, and
   *  - writes packed 128-byte triangle records (the [[Rasterizer]] ABI) plus a
-  *    per-input-vertex transformed record used by the host's interpolation
-  *    stage until the G6.2 rasterizer interpolates varyings itself.
+  *    per-input-vertex transformed record.
+  *
+  * G6.2 varying interpolation: when `attrOffset` is non-zero the assembler
+  * reads a 16-byte float attribute block from each vertex-shader output record,
+  * converts it to four Q8.24 words and writes them into triangle-record words
+  * 4..7. The flat provoking-vertex payload and primitive id move to the unused
+  * trailing 32 bytes. The rasterizer then interpolates the attributes and 1/w
+  * perspective-correctly; the host no longer does it for the first fragment
+  * input. `attrOffset == 0` keeps the legacy G6.1 layout and behaviour.
   *
   * Provoking vertex: Vulkan's flat attribute value comes from one vertex of
   * the primitive (last for triangle lists, configurable to first). The
@@ -91,6 +103,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val z = SInt(64.W)
     val w = SInt(64.W)
     val payload = UInt(32.W)
+    val attr0 = SInt(32.W)
+    val attr1 = SInt(32.W)
+    val attr2 = SInt(32.W)
+    val attr3 = SInt(32.W)
     val finite = Bool()
   }
 
@@ -100,9 +116,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val depth = UInt(24.W)
     val invw = UInt(32.W)
     val payload = UInt(32.W)
+    val attr0 = SInt(32.W)
+    val attr1 = SInt(32.W)
+    val attr2 = SInt(32.W)
+    val attr3 = SInt(32.W)
   }
 
-  private val stEnc = Enum(24)
+  private val stEnc = Enum(26)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -126,7 +146,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sTvWrWait = stEnc(20)
   val sCount = stEnc(21)
   val sCountWait = stEnc(22)
-  val sAbort = stEnc(23)
+  val sAttrReq = stEnc(23)
+  val sAttrWait = stEnc(24)
+  val sAbort = stEnc(25)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -152,6 +174,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val provokingLast = RegInit(true.B)
   val guard = RegInit(2.U(4.W))
   val payloadOffset = RegInit(0.U(16.W))
+  val attrOffset = RegInit(0.U(16.W))
+  val interp = attrOffset =/= 0.U
 
   val inTris = RegInit(0.U(32.W))
   val maxOutTris = RegInit(0.U(32.W))
@@ -207,7 +231,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     (io.guard === 0.U) || (io.guard > 4.U) ||
     (io.vpW <= 0.S) || (io.vpH <= 0.S) ||
     (io.triBase(5, 0) =/= 0.U) || (io.tvBase(5, 0) =/= 0.U) ||
-    (io.payloadOffset =/= 0.U && io.payloadOffset(1, 0) =/= 0.U)
+    (io.payloadOffset =/= 0.U && io.payloadOffset(1, 0) =/= 0.U) ||
+    // The attribute block is four words and must sit inside one 64-byte line
+    // (the fetch reads one line, like the flat-payload path).
+    (io.attrOffset =/= 0.U &&
+      ((io.attrOffset(1, 0) =/= 0.U) || (io.attrOffset > (io.inStride - 16.U)) ||
+       (io.attrOffset(5, 0) > 48.U)))
 
   // ----------------------------------------------------- float -> Q32.32
   /** Convert an IEEE-754 binary32 bit pattern to signed Q32.32. Subnormals
@@ -239,6 +268,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def clampToS32(v: SInt): SInt =
     Mux(v > 2147483647.S, 2147483647.S(32.W),
       Mux(v < (-2147483648).S, (-2147483648).S(32.W), v(31, 0).asSInt))
+
+  /** Convert one IEEE-754 binary32 varying component to signed Q8.24.
+    *
+    * Q8.24 represents every binary32 value in [-128, 128) exactly at or below
+    * 24 fractional bits, which covers colour/UV/normal attributes and keeps
+    * the host reference and RTL bit-identical for per-vertex colours such as
+    * 0.9f (a Q16.16 attribute would truncate it below the 8-bit rounding
+    * boundary). Values outside the range saturate. Positions/depth still use
+    * the wider Q32.32/16.16 path.
+    */
+  def f32ToQ24(f: UInt): SInt = {
+    val q = (f32ToQ32(f)._1 >> 8).asSInt
+    clampToS32(q)
+  }
 
   /** One clip-space vertex -> screen-space vertex (perspective divide +
     * viewport transform). Q32.32 in, 16.16 screen/depth out.
@@ -281,6 +324,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     out.depth := depth
     out.invw := invw
     out.payload := provPayload
+    out.attr0 := v.attr0
+    out.attr1 := v.attr1
+    out.attr2 := v.attr2
+    out.attr3 := v.attr3
     out
   }
 
@@ -306,6 +353,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     ((a.pad(128) + (prod >> 32))(63, 0)).asSInt
   }
 
+  /** Affine interpolation of a Q8.24 varying across a clip edge. */
+  def interpAttr(a: SInt, b: SInt, t: SInt): SInt = {
+    val diff = (b - a).pad(128)
+    val prod = (diff * t.pad(128))
+    val v = (a.pad(128) + (prod >> 32))(63, 0).asSInt
+    clampToS32(v)
+  }
+
   // -------------------------------------------------------- vertex fetching
   def inAddr(idx: UInt): UInt =
     inBase + (idx * inStride(15, 0).pad(c.addrBits))(c.addrBits - 1, 0)
@@ -316,6 +371,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val payAddr = curVertAddr + payloadOffset.pad(c.addrBits)
   val payLineAddr = alignDown64(payAddr)
   val payOff = payAddr(5, 0)
+  val attrAddr = curVertAddr + attrOffset.pad(c.addrBits)
+  val attrLineAddr = alignDown64(attrAddr)
+  val attrOff = attrAddr(5, 0)
 
   def extractWord(bits: UInt, off: UInt): UInt =
     (bits >> (off << 3))(31, 0)
@@ -342,6 +400,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         provokingLast := io.provokingLast
         guard := io.guard
         payloadOffset := io.payloadOffset
+        attrOffset := io.attrOffset
         inTris := io.vertexCount / 3.U
         maxOutTris := (io.vertexCount / 3.U) * TrisPerInput.U
         outTris := 0.U
@@ -381,7 +440,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         inV(vfetch).w := cw
         inV(vfetch).finite := fx && fy && fz && fw
         inV(vfetch).payload := 0.U
+        inV(vfetch).attr0 := 0.S
+        inV(vfetch).attr1 := 0.S
+        inV(vfetch).attr2 := 0.S
+        inV(vfetch).attr3 := 0.S
         when(payloadOffset =/= 0.U) { state := sPayReq }
+          .elsewhen(attrOffset =/= 0.U) { state := sAttrReq }
           .otherwise { state := sNextVert }
       }
     }
@@ -395,6 +459,25 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sPayWait) {
       when(io.mem.resp.valid) {
         inV(vfetch).payload := extractWord(io.mem.resp.bits.data, payOff)
+        when(attrOffset =/= 0.U) { state := sAttrReq }
+          .otherwise { state := sNextVert }
+      }
+    }
+
+    // ---- per-vertex varying block (G6.2) ---------------------------------
+    is(sAttrReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := attrLineAddr
+      when(io.mem.req.ready) { state := sAttrWait }
+    }
+
+    is(sAttrWait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        inV(vfetch).attr0 := f32ToQ24(extractWord(line, attrOff))
+        inV(vfetch).attr1 := f32ToQ24(extractWord(line, attrOff + 4.U))
+        inV(vfetch).attr2 := f32ToQ24(extractWord(line, attrOff + 8.U))
+        inV(vfetch).attr3 := f32ToQ24(extractWord(line, attrOff + 12.U))
         state := sNextVert
       }
     }
@@ -446,6 +529,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       isect.z := interpCoord(a.z, b.z, t)
       isect.w := interpCoord(a.w, b.w, t)
       isect.payload := 0.U
+      isect.attr0 := interpAttr(a.attr0, b.attr0, t)
+      isect.attr1 := interpAttr(a.attr1, b.attr1, t)
+      isect.attr2 := interpAttr(a.attr2, b.attr2, t)
+      isect.attr3 := interpAttr(a.attr3, b.attr3, t)
       isect.finite := true.B
 
       def writeDst(idx: UInt, v: ClipVertex): Unit = {
@@ -545,7 +632,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := triBase + (outTris << 7) + 64.U
-      io.mem.req.bits.data := Cat(0.U(256.W), vertRecord(sVerts((fanK + 1.U)(3, 0)), tri))
+      io.mem.req.bits.data := Cat(
+        Mux(interp, triTrailer(provPayload, tri), 0.U(256.W)),
+        vertRecord(sVerts((fanK + 1.U)(3, 0)), tri)
+      )
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr1Wait }
     }
@@ -602,6 +692,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         val v = Wire(new ClipVertex)
         v.x := cx; v.y := cy; v.z := cz; v.w := cw
         v.payload := 0.U
+        v.attr0 := 0.S; v.attr1 := 0.S; v.attr2 := 0.S; v.attr3 := 0.S
         v.finite := fx && fy && fz && fw
         val s = Wire(new ScreenVertex)
         s := toScreen(v)
@@ -654,10 +745,25 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   }
 
   // ------------------------------------------------------- record assembly
+  // Legacy layout (attrOffset == 0): word 4/5 carry the flat payload and
+  // primitive id, matching the G6.1 ABI.
+  // Interpolation layout (attrOffset != 0): words 4..7 carry the four Q8.24
+  // varying components. The flat payload and primitive id move to the unused
+  // 32 bytes at the end of the 128-byte triangle record.
   def vertRecord(v: ScreenVertex, prim: UInt): UInt = {
     VecInit(Seq(
       v.sx(31, 0), v.sy(31, 0), v.depth, v.invw,
-      v.payload, prim, 0.U(32.W), 0.U(32.W)
+      Mux(interp, v.attr0(31, 0), v.payload),
+      Mux(interp, v.attr1(31, 0), prim),
+      Mux(interp, v.attr2(31, 0), 0.U(32.W)),
+      Mux(interp, v.attr3(31, 0), 0.U(32.W))
+    )).asUInt
+  }
+
+  def triTrailer(flat: UInt, prim: UInt): UInt = {
+    VecInit(Seq(
+      flat, prim, 0.U(32.W), 0.U(32.W),
+      0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W)
     )).asUInt
   }
 

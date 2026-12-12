@@ -270,6 +270,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rScissorY = RegInit(0.S(32.W))
   val rScissorW = RegInit(0xFFFF.U(32.W))
   val rScissorH = RegInit(0xFFFF.U(32.W))
+  val rInterp = RegInit(false.B)
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -293,6 +294,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmProvoking = RegInit(1.U(1.W))
   val asmGuard = RegInit(2.U(4.W))
   val asmPayloadOff = RegInit(0.U(16.W))
+  val asmAttrOff = RegInit(0.U(16.W))
   val asmStart = RegInit(false.B)
   asmStart := false.B
   val asmDone = RegInit(false.B)
@@ -555,6 +557,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SCISSOR_Y.U(16.W) -> rScissorY.asUInt,
       HostRegs.RASTER_SCISSOR_W.U(16.W) -> rScissorW,
       HostRegs.RASTER_SCISSOR_H.U(16.W) -> rScissorH,
+      HostRegs.RASTER_INTERP.U(16.W) -> Cat(0.U(31.W), rInterp),
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
       HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_DBG0.U(16.W) -> Cat(0.U(10.W), raster.io.dbgPending, raster.io.dbgState, 0.U(1.W)),
@@ -740,6 +743,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.RASTER_SCISSOR_Y.U(16.W)) { rScissorY := io.host.wdata.asSInt }
       is(HostRegs.RASTER_SCISSOR_W.U(16.W)) { rScissorW := io.host.wdata }
       is(HostRegs.RASTER_SCISSOR_H.U(16.W)) { rScissorH := io.host.wdata }
+      is(HostRegs.RASTER_INTERP.U(16.W)) { rInterp := io.host.wdata(0) }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -764,6 +768,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_PROVOKING.U(16.W)) { asmProvoking := io.host.wdata(0) }
       is(HostRegs.ASM_GUARD.U(16.W)) { asmGuard := io.host.wdata(3, 0) }
       is(HostRegs.ASM_PAYLOAD_OFF.U(16.W)) { asmPayloadOff := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_ATTR_OFF.U(16.W)) { asmAttrOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -1104,6 +1109,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.scissorY := rScissorY
   raster.io.scissorW := rScissorW
   raster.io.scissorH := rScissorH
+  raster.io.interp := rInterp
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount
@@ -1134,6 +1140,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.provokingLast := asmProvoking(0)
   asm.io.guard := asmGuard
   asm.io.payloadOffset := asmPayloadOff
+  asm.io.attrOffset := asmAttrOff
   when(asm.io.done) {
     asmDone := true.B
     when(asm.io.fault =/= 0.U) { asmFault := asm.io.fault }

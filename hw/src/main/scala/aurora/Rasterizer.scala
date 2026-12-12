@@ -28,6 +28,10 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val scissorY   = Input(SInt(32.W))
   val scissorW   = Input(UInt(32.W))
   val scissorH   = Input(UInt(32.W))
+  // G6.2 varying interpolation: the 128-byte triangle record carries four
+  // Q8.24 attributes per vertex (words 4..7) and the flat payload/primitive
+  // id in the trailing 32 bytes. False selects the legacy flat-only layout.
+  val interp     = Input(Bool())
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -52,6 +56,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "scissorY"   -> scissorY,
     "scissorW"   -> scissorW,
     "scissorH"   -> scissorH,
+    "interp"     -> interp,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -75,25 +80,37 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * fragment record per covered pixel:
   *
   * {{{
-  *   word 0  x                   word 4  color (v0 RGBA8)
-  *   word 1  y                   word 5  invw  (v0 16.16)
-  *   word 2  depth (v0)          words 6..15 = 0
-  *   word 3  triangle index
+  *   word 0  x                   word 4  flat payload (provoking vertex)
+  *   word 1  y                   word 5  invw 16.16 (v0, or interpolated)
+  *   word 2  depth (v0)          word 7  primitive id
+  *   word 3  triangle index      words 8..11 interpolated attrs (G6.2 mode)
   * }}}
   *
-  * v2 increment (G6.2): the Vulkan top-left fill rule decides which triangle
+  * v2 increments (G6.2): the Vulkan top-left fill rule decides which triangle
   * owns a pixel centre that lies exactly on an edge. Edges are evaluated in a
   * canonical positive-area direction, so both windings fill identically and a
   * shared edge is covered by exactly one of its two triangles. A scissor
   * rectangle (signed offset + non-negative extent) is intersected with the
-  * viewport before the scan. Pixel centres are sampled; 2x2 quads,
-  * perspective-correct varyings and MSAA are deliberately still out of scope.
+  * viewport before the scan.
+  *
+  * The scan walks 2x2 pixel quads (`curX`/`curY` are the even quad origin).
+  * Each quad is evaluated as two 2-pixel row masks, one per row, and the rows
+  * are emitted in global row-major order. Pixels outside the clamped bounding
+  * box are cleared in the partial-quad mask, so edge quads cover exactly the
+  * same pixels as a per-pixel scan.
+  *
+  * When `interp` is set the assembler layout carries four Q8.24 attributes per
+  * vertex (triangle-record words 4..7) and the flat payload/primitive id in the
+  * trailing 32 bytes. The rasterizer computes area-scaled barycentrics from the
+  * three edge functions and emits perspective-correct 1/w (word 5) and
+  * attributes (words 8..11). No per-pixel barycentric divide is needed: the
+  * area cancels in N/S.
   *
   * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
   *  - no back-face culling (the PrimitiveAssembler culls before this block),
-  *  - no perspective-correct interpolation in hardware: color/invw/depth are
-  *    copied from v0 and the fragment shader re-derives its interpolants.
+  *  - depth is still forwarded from v0; the host maps the interpolated NDC z
+  *    in this bounded slice. MSAA is G6.5.
   *
   * Flow control: one request is outstanding at a time. Vertex reads are
   * 64-byte aligned, fragment writes are full 64-byte lines (strb all ones),
@@ -300,19 +317,77 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val rowBits = Cat(coveredAt(curX + 1.U, rowY) && validR,
                     coveredAt(curX, rowY) && validL)
 
+  // ------------------------------------- perspective-correct interpolation
+  // The barycentric weights are left scaled by the signed area: with
+  //   L0 = E1/area, L1 = E2/area, L2 = E0/area
+  // the area cancels in N/S, so no per-pixel barycentric divide is needed.
+  val (se0, se1, se2) = edgeValues(fragX, fragY)
+  val selPositive = posCovered(se0, se1, se2)
+  def neg64(a: SInt): SInt = (0.S(64.W) - a)(63, 0).asSInt
+  val E0 = Mux(selPositive, se0, neg64(se0))
+  val E1 = Mux(selPositive, se1, neg64(se1))
+  val E2 = Mux(selPositive, se2, neg64(se2))
+  val area = (E0.pad(128) + E1.pad(128) + E2.pad(128))(127, 0).asSInt
+
+  def u32S(v: UInt): SInt = v.pad(128).asSInt
+  def mul128(a: SInt, b: SInt): SInt = (a.pad(128) * b.pad(128))(127, 0).asSInt
+
+  // v0/v1 in line 0, v2 in line 1; attributes occupy words 4..7 when the
+  // assembler ran in interpolation mode.
+  val iw0 = u32S(wordOf(line0, 3))
+  val iw1 = u32S(wordOf(line0, 11))
+  val iw2 = u32S(wordOf(line1, 3))
+  def attrWord(line: UInt, base: Int): Vec[SInt] =
+    VecInit(Seq.tabulate(4)(k => wordOf(line, base + k).asSInt.pad(128)))
+
+  val av0 = attrWord(line0, 4)
+  val av1 = attrWord(line0, 12)
+  val av2 = attrWord(line1, 4)
+
+  // Weighted sums: S = area * sum(L_i / w_i) and
+  // N_k = area * sum(L_i * a_ik / w_i); N_k/S is the perspective-correct
+  // attribute and S/area is the interpolated 1/w.
+  val w0 = mul128(E1, iw0)
+  val w1 = mul128(E2, iw1)
+  val w2 = mul128(E0, iw2)
+  val S = (w0 + w1 + w2)(127, 0).asSInt
+
+  def satU32(v: SInt): UInt =
+    Mux(v > 4294967295L.S, "hffffffff".U(32.W),
+      Mux(v < 0.S, 0.U(32.W), v(31, 0).asUInt))
+  def satS32(v: SInt): UInt =
+    Mux(v > 2147483647.S, 2147483647.U(32.W),
+      Mux(v < (-2147483648).S, "h80000000".U(32.W), v(31, 0).asUInt))
+
+  def interpAttr(k: Int): UInt = {
+    val n = (mul128(w0, av0(k)) + mul128(w1, av1(k)) +
+             mul128(w2, av2(k)))(127, 0).asSInt
+    val q = Mux(S =/= 0.S, n / S, 0.S(128.W))
+    satS32(q)
+  }
+
+  val interpInvw = satU32(Mux(area =/= 0.S, S / area, 0.S(128.W)))
+  val interpAttrs = VecInit(Seq.tabulate(4)(interpAttr))
+
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
+  val flatWord = Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4))
+  val primWord = Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5))
+  val outInvw = Mux(io.interp, interpInvw, wordOf(line0, 3))
   val fragWords = VecInit(Seq(
     fragX.pad(32),
     fragY.pad(32),
-    wordOf(line0, 2),      // depth24 from v0
+    wordOf(line0, 2),      // depth24 from v0 (host depth interpolation)
     tri,                   // triangle index
-    wordOf(line0, 4),      // RGBA8 from v0
-    wordOf(line0, 3),      // invw16.16 from v0
+    flatWord,              // flat provoking-vertex payload
+    outInvw,               // 1/w: v0 in legacy, interpolated in G6.2 mode
     0.U(32.W),
-    wordOf(line0, 5),      // primitive id from v0 (G6.1 assembly)
-    0.U(32.W), 0.U(32.W), 0.U(32.W),
-    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W)
+    primWord,              // primitive id (G6.1 assembly)
+    Mux(io.interp, interpAttrs(0), 0.U(32.W)),
+    Mux(io.interp, interpAttrs(1), 0.U(32.W)),
+    Mux(io.interp, interpAttrs(2), 0.U(32.W)),
+    Mux(io.interp, interpAttrs(3), 0.U(32.W)),
+    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W)
   ))
   val fragData = fragWords.asUInt
 

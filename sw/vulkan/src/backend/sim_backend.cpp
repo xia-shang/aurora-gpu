@@ -949,7 +949,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_x) + " " +
                   std::to_string(job.scissor_y) + " " +
                   std::to_string(job.scissor_w) + " " +
-                  std::to_string(job.scissor_h) + "\n";
+                  std::to_string(job.scissor_h) + " " +
+                  std::to_string(job.attr_offset) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +
@@ -958,7 +959,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_x) + " " +
                   std::to_string(job.scissor_y) + " " +
                   std::to_string(job.scissor_w) + " " +
-                  std::to_string(job.scissor_h) + "\n";
+                  std::to_string(job.scissor_h) + " " +
+                  std::to_string(job.attr_offset) + "\n";
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;

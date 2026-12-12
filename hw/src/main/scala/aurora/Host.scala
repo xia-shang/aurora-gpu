@@ -140,6 +140,10 @@ object HostRegs {
   val RASTER_SCISSOR_Y = 0x0504   // signed framebuffer y
   val RASTER_SCISSOR_W = 0x0508   // width in pixels (0 => empty)
   val RASTER_SCISSOR_H = 0x050c   // height in pixels (0 => empty)
+  // bit0: triangle records carry per-vertex Q8.24 attributes (assembler
+  // interpolation mode); the rasterizer emits interpolated 1/w and attributes
+  // in fragment words 5 and 8..11.
+  val RASTER_INTERP = 0x0510
 
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
@@ -207,6 +211,7 @@ object HostRegs {
   val ASM_STATUS = 0x2048         // RO bit0 busy, bit1 done, bit2 fault
   val ASM_TRI_COUNT = 0x204c      // RO generated triangle records
   val ASM_DBG = 0x2050            // RO assembler FSM state
+  val ASM_ATTR_OFF = 0x2054       // G6.2 varying block byte offset (0 = off)
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)
