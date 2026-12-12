@@ -526,6 +526,109 @@ int main() {
         }
     }
 
+    // Storage images: the same RGBA8 imageLoad/imageStore kernel on the RTL
+    // model.  The AISA memory path expresses the access (LDG/STG + LDC
+    // descriptor fields), so no host fallback is involved.
+    {
+        std::vector<uint8_t> spv;
+        const std::string path =
+            std::string(AURORA_SPV_DIR) + "/storage_image_rtl.spv";
+        CHECK(read_file(path.c_str(), &spv));
+        if (!spv.empty()) {
+            aurora::CompileResult scr =
+                aurora::compile_spirv(spv.data(), spv.size(), opts);
+            CHECK(scr.ok);
+            if (!scr.ok) {
+                std::fprintf(stderr, "test_sim_backend: storage_image.spv: %s\n",
+                             scr.error.c_str());
+            } else {
+                CHECK(scr.bindings.size() == 2);
+                CHECK(scr.bindings[0].kind ==
+                      aurora::BindingSlot::Kind::StorageImage);
+                CHECK(scr.bindings[1].kind ==
+                      aurora::BindingSlot::Kind::StorageImage);
+                if (scr.bindings.size() == 2) {
+                    constexpr uint32_t kW = 8, kH = 8;
+                    constexpr size_t kBytes = kW * kH * 4;
+                    aurora::Memory smem;
+                    const uint64_t ssrc = smem.allocate(kBytes, 16, &err);
+                    const uint64_t sdst = smem.allocate(kBytes, 16, &err);
+                    CHECK(ssrc && sdst);
+                    if (ssrc && sdst) {
+                        std::vector<uint8_t> pattern(kBytes), dst0(kBytes, 0);
+                        for (size_t i = 0; i < kBytes; ++i)
+                            pattern[i] =
+                                static_cast<uint8_t>((i * 29 + 7) & 0xFF);
+                        CHECK(smem.write(ssrc, pattern.data(), kBytes, &err));
+                        CHECK(smem.write(sdst, dst0.data(), kBytes, &err));
+                        aurora::Kernel sk;
+                        sk.name = "storage_image";
+                        sk.code = scr.code;
+                        sk.entry_pc = scr.entry_pc[0];
+                        sk.smem_bytes = scr.smem_bytes;
+                        sk.num_gprs = scr.num_gprs;
+                        sk.launch.grid[0] = 1;
+                        sk.launch.grid[1] = 1;
+                        sk.launch.grid[2] = 1;
+                        sk.launch.block[0] = scr.local_size[0];
+                        sk.launch.block[1] = scr.local_size[1];
+                        sk.launch.block[2] = scr.local_size[2];
+                        CHECK(scr.local_size[0] == 64u);
+                        CHECK(scr.local_size[1] == 1u);
+                        sk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                        put(&sk.constants, aurora::abi::HEADER_GRID,
+                            sk.launch.grid[0]);
+                        put(&sk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                        put(&sk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                        put(&sk.constants, aurora::abi::HEADER_BLOCK,
+                            sk.launch.block[0]);
+                        put(&sk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                        put(&sk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                        put(&sk.constants, aurora::abi::HEADER_SMEM,
+                            sk.smem_bytes);
+                        const uint64_t sbases[2] = {ssrc, sdst};
+                        for (size_t i = 0; i < 2; ++i) {
+                            const aurora::BindingSlot& b = scr.bindings[i];
+                            put(&sk.constants, b.const_bank_offset, sbases[i]);
+                            const uint64_t range = kBytes;
+                            put(&sk.constants, b.const_bank_offset + 8, range);
+                            const uint32_t d =
+                                aurora::abi::storage_image_descriptor_offset(
+                                    b.const_bank_offset);
+                            put(&sk.constants,
+                                d + aurora::abi::STORAGE_IMAGE_BASE,
+                                sbases[i]);
+                            put(&sk.constants,
+                                d + aurora::abi::STORAGE_IMAGE_WIDTH, kW);
+                            put(&sk.constants,
+                                d + aurora::abi::STORAGE_IMAGE_HEIGHT, kH);
+                            put(&sk.constants,
+                                d + aurora::abi::STORAGE_IMAGE_ROW_PITCH,
+                                kW * 4u);
+                        }
+                        aurora::DispatchResult sr =
+                            backend->dispatch(sk, smem);
+                        CHECK(sr.ok);
+                        if (sr.ok) {
+                            std::vector<uint8_t> out(kBytes);
+                            CHECK(smem.read(sdst, out.data(), kBytes, &err));
+                            CHECK(out == pattern);
+                            std::printf(
+                                "storage image RTL: 8x8 RGBA8 copy, %llu "
+                                "cycles\n",
+                                static_cast<unsigned long long>(sr.cycles));
+                        } else {
+                            std::fprintf(stderr,
+                                         "test_sim_backend: storage image "
+                                         "dispatch: %s\n",
+                                         sr.fault.message.c_str());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if (failures) {
         std::fprintf(stderr, "test_sim_backend: FAIL (%d/%d checks)\n",
                      failures, checks);

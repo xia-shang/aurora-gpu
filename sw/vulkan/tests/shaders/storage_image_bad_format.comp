@@ -1,0 +1,12 @@
+// Negative case: the storage-image increment implements RGBA8_UNORM only.
+// A 32-bit float texel format must be rejected by the compiler with a
+// diagnostic that names the format and the supported one.
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(rgba32f, set = 0, binding = 0) uniform image2D floatImage;
+
+void main() {
+    imageStore(floatImage, ivec2(0), vec4(1.0, 2.0, 3.0, 4.0));
+}

@@ -1483,6 +1483,161 @@ void test_sparse_layout() {
     }
 }
 
+void test_storage_images() {
+    // ---- the copy kernel: read one image, write another + QuerySize ----
+    aurora::LlvmCompileResult lr = llvm_compile(shader("storage_image.spv"));
+    CHECK(lr.result.ok, ("storage_image.spv: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.bindings.size() == 2, "storage image has two bindings");
+    for (size_t i = 0; i < lr.result.bindings.size() && i < 2; ++i) {
+        CHECK(lr.result.bindings[i].kind ==
+                  aurora::BindingSlot::Kind::StorageImage,
+              "binding is a storage image");
+        CHECK(lr.result.bindings[i].binding == i, "storage binding index");
+    }
+    CHECK(lr.spirv_ir.find("@aurora.storage_image_load") !=
+              std::string::npos,
+          "storage image read intrinsic emitted");
+    CHECK(lr.spirv_ir.find("@aurora.storage_image_store") !=
+              std::string::npos,
+          "storage image write intrinsic emitted");
+    CHECK(lr.spirv_ir.find("@aurora.storage_image_dim") != std::string::npos,
+          "storage image query-size intrinsic emitted");
+
+    constexpr uint32_t kW = 16, kH = 16;
+    constexpr size_t kBytes = kW * kH * 4;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t src = mem.allocate(kBytes, 16, &err);
+    const uint64_t dst = mem.allocate(kBytes, 16, &err);
+    CHECK(src && dst, "storage image allocations");
+    if (!src || !dst) return;
+    std::vector<uint8_t> pattern(kBytes), before(kBytes, 0xEE);
+    for (size_t i = 0; i < kBytes; ++i)
+        pattern[i] = static_cast<uint8_t>((i * 37 + 11) & 0xFF);
+    CHECK(mem.write(src, pattern.data(), kBytes, &err), "src upload");
+    CHECK(mem.write(dst, before.data(), kBytes, &err), "dst init");
+
+    aurora::Kernel k;
+    k.code = lr.result.code;
+    k.entry_pc = lr.result.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = lr.result.smem_bytes;
+    k.num_gprs = lr.result.num_gprs;
+    k.launch.grid[0] = kW / lr.result.local_size[0];
+    k.launch.grid[1] = kH / lr.result.local_size[1];
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = lr.result.local_size[0];
+    k.launch.block[1] = lr.result.local_size[1];
+    k.launch.block[2] = 1;
+    auto fill_storage = [&](const aurora::BindingSlot& b, uint64_t base) {
+        put_u64(k.constants, b.const_bank_offset, base);
+        put_u64(k.constants, b.const_bank_offset + 8, kBytes);
+        const uint32_t d =
+            aurora::abi::storage_image_descriptor_offset(b.const_bank_offset);
+        put_u64(k.constants, d + aurora::abi::STORAGE_IMAGE_BASE, base);
+        put_u32(k.constants, d + aurora::abi::STORAGE_IMAGE_WIDTH, kW);
+        put_u32(k.constants, d + aurora::abi::STORAGE_IMAGE_HEIGHT, kH);
+        put_u32(k.constants, d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, kW * 4);
+        put_u32(k.constants, d + aurora::abi::STORAGE_IMAGE_FORMAT,
+                aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM);
+    };
+    fill_storage(lr.result.bindings[0], src);
+    fill_storage(lr.result.bindings[1], dst);
+    auto backend = aurora::make_ref_backend();
+    aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (!r.ok) return;
+    CHECK(r.workgroups == 4, "storage image workgroups");
+    std::vector<uint8_t> out(kBytes);
+    CHECK(mem.read(dst, out.data(), kBytes, &err), "dst readback");
+    CHECK(out == pattern, "storage image copy matches byte for byte");
+
+    // A larger grid writes out of range: the write is discarded, not a fault.
+    CHECK(mem.write(dst, before.data(), kBytes, &err), "dst re-init");
+    k.launch.grid[0] = 3;
+    k.launch.grid[1] = 3;
+    r = backend->dispatch(k, mem);
+    CHECK(r.ok, "out-of-range storage image writes are discarded");
+    CHECK(mem.read(dst, out.data(), kBytes, &err), "dst readback 2");
+    CHECK(out == pattern, "out-of-range writes leave the image unchanged");
+
+    // ---- robust read: out-of-range load is zero, OOB store discarded ----
+    aurora::LlvmCompileResult rr =
+        llvm_compile(shader("storage_image_robust.spv"));
+    CHECK(rr.result.ok, ("storage_image_robust.spv: " +
+                         rr.result.error).c_str());
+    if (rr.result.ok) {
+        constexpr uint32_t rw = 4, rh = 4;
+        constexpr size_t rbytes = rw * rh * 4;
+        aurora::Memory rm;
+        const uint64_t rsrc = rm.allocate(rbytes, 16, &err);
+        const uint64_t rdst = rm.allocate(rbytes, 16, &err);
+        CHECK(rsrc && rdst, "robust image allocations");
+        if (rsrc && rdst) {
+            std::vector<uint8_t> rsrc_data(rbytes, 0xAB);
+            std::vector<uint8_t> rdst_data(rbytes, 0xEE);
+            CHECK(rm.write(rsrc, rsrc_data.data(), rbytes, &err), "robust src");
+            CHECK(rm.write(rdst, rdst_data.data(), rbytes, &err), "robust dst");
+            aurora::Kernel rk;
+            rk.code = rr.result.code;
+            rk.entry_pc = rr.result.entry_pc[0];
+            rk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            rk.smem_bytes = rr.result.smem_bytes;
+            rk.num_gprs = rr.result.num_gprs;
+            rk.launch.grid[0] = 1;
+            rk.launch.grid[1] = 1;
+            rk.launch.grid[2] = 1;
+            rk.launch.block[0] = 1;
+            rk.launch.block[1] = 1;
+            rk.launch.block[2] = 1;
+            auto fill_r = [&](const aurora::BindingSlot& b, uint64_t base) {
+                put_u64(rk.constants, b.const_bank_offset, base);
+                put_u64(rk.constants, b.const_bank_offset + 8, rbytes);
+                const uint32_t d = aurora::abi::storage_image_descriptor_offset(
+                    b.const_bank_offset);
+                put_u64(rk.constants, d + aurora::abi::STORAGE_IMAGE_BASE,
+                        base);
+                put_u32(rk.constants, d + aurora::abi::STORAGE_IMAGE_WIDTH,
+                        rw);
+                put_u32(rk.constants, d + aurora::abi::STORAGE_IMAGE_HEIGHT,
+                        rh);
+                put_u32(rk.constants,
+                        d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, rw * 4);
+            };
+            fill_r(rr.result.bindings[0], rsrc);
+            fill_r(rr.result.bindings[1], rdst);
+            aurora::DispatchResult rr_res = backend->dispatch(rk, rm);
+            CHECK(rr_res.ok, rr_res.fault.message.c_str());
+            std::vector<uint8_t> rout(rbytes, 0);
+            CHECK(rm.read(rdst, rout.data(), rbytes, &err), "robust readback");
+            bool zero_texel = true;
+            for (size_t i = 0; i < 4; ++i) zero_texel = zero_texel && rout[i] == 0;
+            CHECK(zero_texel, "out-of-range storage image read returns zero");
+            bool untouched = true;
+            for (size_t i = 4; i < rbytes; ++i)
+                untouched = untouched && rout[i] == 0xEE;
+            CHECK(untouched,
+                  "out-of-range storage image write is discarded");
+        }
+    }
+
+    // ---- negative: unsupported texel format is rejected loudly ----
+    const std::vector<uint8_t> bad =
+        read_file(shader("storage_image_bad_format.spv"));
+    if (!bad.empty()) {
+        aurora::LlvmCompileResult br =
+            aurora::compile_spirv_llvm(bad.data(), bad.size(), {});
+        CHECK(!br.result.ok, "rgba32f storage image rejected");
+        CHECK(br.result.error.find("format 1") != std::string::npos,
+              "unsupported storage format diagnostic names the format");
+        CHECK(br.result.error.find("RGBA8") != std::string::npos,
+              "unsupported storage format diagnostic names RGBA8");
+    }
+    std::printf("  storage images/LLVM: RGBA8 imageLoad/imageStore/QuerySize "
+                "+ robust access\n");
+}
+
 }  // namespace
 
 int main() {
@@ -1514,6 +1669,7 @@ int main() {
     test_atomics();
     test_atomic_isub();
     test_sparse_layout();
+    test_storage_images();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);
         return 1;

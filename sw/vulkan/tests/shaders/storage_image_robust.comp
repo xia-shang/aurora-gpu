@@ -1,0 +1,19 @@
+// Robust-access cases for the G5 storage-image increment.
+//
+// One invocation on a small image:
+//   * writes to a texel far outside the image (must be discarded, no fault);
+//   * reads a texel far outside the image (must read as zero) and writes the
+//     zero vector to an in-range texel so the result is observable.
+#version 450
+
+layout(local_size_x = 1, local_size_y = 1) in;
+
+layout(rgba8, set = 0, binding = 0) uniform readonly image2D srcImage;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D dstImage;
+
+void main() {
+    imageStore(dstImage, ivec2(4095, 4095),
+               vec4(1.0, 0.5, 0.25, 1.0));
+    imageStore(dstImage, ivec2(0, 0),
+               imageLoad(srcImage, ivec2(4095, 4095)));
+}
