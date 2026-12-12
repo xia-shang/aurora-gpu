@@ -619,6 +619,33 @@ bool SimBackendImpl::relocate_constant_addresses(
         std::memcpy(constants->data() + off + abi::TEXTURE_TEXEL_BASE, &mapped,
                     8);
     }
+    // Storage-image descriptors live at STORAGE_IMAGE_DESCRIPTOR_TABLE +
+    // slot*32 and carry the texel base in their first u64.
+    for (uint32_t slot = 0; slot < abi::STORAGE_IMAGE_DESCRIPTOR_MAX; ++slot) {
+        const uint32_t off = abi::STORAGE_IMAGE_DESCRIPTOR_TABLE +
+                             slot * abi::STORAGE_IMAGE_DESCRIPTOR_BYTES;
+        if (off + abi::STORAGE_IMAGE_DESCRIPTOR_BYTES > constants->size())
+            break;
+        uint64_t base = 0;
+        uint32_t pitch = 0, height = 0;
+        std::memcpy(&base, constants->data() + off + abi::STORAGE_IMAGE_BASE,
+                    8);
+        std::memcpy(&pitch,
+                    constants->data() + off + abi::STORAGE_IMAGE_ROW_PITCH, 4);
+        std::memcpy(&height,
+                    constants->data() + off + abi::STORAGE_IMAGE_HEIGHT, 4);
+        if (base == 0) continue;
+        const uint64_t range = static_cast<uint64_t>(pitch) * height;
+        uint64_t mapped = 0;
+        if (!map_address(rel, base, range, &mapped, error)) {
+            if (error)
+                *error = "storage-image descriptor slot " +
+                         std::to_string(slot) + ": " + *error;
+            return false;
+        }
+        std::memcpy(constants->data() + off + abi::STORAGE_IMAGE_BASE,
+                    &mapped, 8);
+    }
     // Graphics stages carry the staging bases in the constant bank; they are
     // device addresses for the ICD and image addresses for the RTL.
     const uint32_t graphics_bases[2] = {abi::GRAPHICS_IN_BASE,
