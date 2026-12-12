@@ -1200,9 +1200,12 @@ and the 7 fault cases report codes 1/1/1/1/3/1/1 in 31,636 counted cycles.  The 
 `R8G8B8A8_SRGB` sampled/transfer images (per-level copies, subresource layout,
 view/barrier ranges, sampler mip map mode and `mipLodBias`); `texture_sampling`
 adds a bias-1 mip case and a bias-2 sRGB case, each 4096/4096 pixels exact, and
-rejects sRGB render targets and oversized mip counts.  A standalone mip/sRGB
-demo is deferred; the same ICD case runs through the loader and exercises the
-RTL TMU when `aurora_sim` is present.
+rejects sRGB render targets and oversized mip counts.  On
+`AURORA_VK_BACKEND=sim` the same two 64×64 draws pass on the RTL TMU
+(4096/4096 pixels each; shade 184,297 / raster 33,779 / ROP 109,545 cycles per
+draw) with `AURORA_SIM_TIMEOUT_MS=900000`.  A standalone mip/sRGB demo is
+deferred in favour of this loader/ICD case, which is the same command path a
+demo would use.
 
 **MSAA (G6.5 partial, host RefBackend/ICD).** `samples = 4` is accepted for
 linear RGBA8 colour and D32 depth render-pass attachments; the linear image

@@ -449,7 +449,12 @@ The run reports 11 positive cases, 7 faults and 31,636 counted cycles (2,042
 for a single-mip positive case, 3,066 for a trilinear case, 1,018 per fault).
 The ICD/host `texture_sampling` test adds a bias-1 mip case and a bias-2 sRGB
 case (both 4096/4096 pixels exact) and rejects sRGB render targets and mip
-counts above the ladder.
+counts above the ladder.  The same two cases pass on
+`AURORA_VK_BACKEND=sim` (`AURORA_VK_TEXTURE_ONLY=mips`,
+`AURORA_SIM_TIMEOUT_MS=900000`): 4096/4096 pixels each, raster 33,779 / shade
+184,297 / ROP 109,545 cycles per 64×64 draw.  The default 300 s
+per-dispatch simulator timeout is too short for the sRGB case on a loaded
+host; the CTest wrapper already uses 900 s.
 
 ## 6. Build and simulator discovery
 
