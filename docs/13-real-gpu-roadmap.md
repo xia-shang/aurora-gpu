@@ -971,6 +971,29 @@ golden vectors; gem5 and the AISA emulator have no GPU page-table or
 instruction-fetch-translation model, so the gem5 arch gate does not apply and
 no gem5 evidence is claimed.
 
+**G4.4c contention slice.** The shared LSU/fetch MMU port is now exercised
+under real two-warp contention:
+
+- The `SOC_MMU` firmware gains `MMU 2WARP OK`: a `R_BLOCK=64` launch (two
+  32-lane warps) of a 64-element vecadd through the remapped fetch VA
+  `0x4000_3000`, with A/C translated by new leaves `l0[4]`/`l0[5]` and B
+  through the identity leaf. The firmware checks all 64 physical results and
+  the testbench re-reads them plus the `0x3060` evidence block; the full
+  `--mmu` run is 210,410 cycles (up 11,464 from the 198,946-cycle G4.4b
+  baseline).
+- `MmuArbiterSpec` adds a sustained both-valid test: 128 rounds with both
+  ports requesting continuously, one acceptance per three-cycle response
+  round trip, strict owner alternation, owner-only response routing and a
+  final 64/64 data/fetch split (no starvation).
+
+Deliberately **not** claimed: there is still no CU-level fetch-vs-data
+**fault** race test. Both ports can fault only through the same sticky
+`MMU_FAULT` record and the kernel aborts on the first one, so the directed
+race would re-test the existing latch policy rather than arbitration. The
+two-warp SoC stage plus the sustained arbiter unit test are the contention
+evidence; a full fault-race harness (per-port fault queues or a fault-injecting
+MMU model) remains the gap.
+
 **G4.5 status (first increment: device IOMMU on the MCU aperture).** The
 GPU MCU aperture is now translated by a small per-PASID device IOMMU
 (`DeviceIommu.scala`), so firmware can run its GPU-memory accesses through
