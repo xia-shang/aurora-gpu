@@ -3,13 +3,14 @@
 #
 #   scripts/run_release_gate.sh                     # existing artifacts, no builds
 #   scripts/run_release_gate.sh --run-stale         # also execute stale rows (still SKIP)
-#   scripts/run_release_gate.sh --slow              # include the two ~15 min graphics rows
-#   scripts/run_release_gate.sh --strict --slow     # release policy: no SKIP allowed
+#   scripts/run_release_gate.sh --strict            # release policy: no SKIP allowed
 #
 # The default run never rebuilds.  It runs the G0 matrix on the rows whose
-# artifacts exist (or reuses --g0-manifest), adds the release-only rows, and
-# writes build/release/<UTC timestamp>/manifest.json.  Stale artifacts are
-# SKIPs, not passes.  See docs/17-release-gate.md.
+# artifacts exist (or reuses --g0-manifest), adds the release-only rows
+# (including the required RTL triangle/cube/TMU graphics rows), and writes
+# build/release/<UTC timestamp>/manifest.json.  Stale artifacts are SKIPs, not
+# passes.  Legacy tensor/LLM/MMA rows are listed but not scored.
+# See docs/17-release-gate.md.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

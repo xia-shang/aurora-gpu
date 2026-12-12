@@ -1,27 +1,29 @@
-# 17 — Vulkan conformance subset plan (V5)
+# 17 — Vulkan conformance subset plan (V5, graphics + general compute)
 
 Status: **planning document; no CTS run exists.** This document defines the
-dEQP-VK subset, the expected-failure policy and the command to run it when a
-dEQP build is available. It does **not** contain a CTS pass, a subset pass or a
-conformance claim. The release gate records the CTS row as `SKIP` until a real
-result log exists; a skip is not a pass. The current Vulkan evidence is the
-CTest suite and the LLVM-compiler gate described in
-[`05-vulkan.md`](05-vulkan.md) and [`17-release-gate.md`](17-release-gate.md).
+dEQP-VK subset for the Vulkan 1.3 **graphics + general-compute** product scope,
+the expected-failure policy and the command to run it when a dEQP build is
+available. It does **not** contain a CTS pass, a subset pass or a conformance
+claim. The release gate records the CTS row as `SKIP` until a real result log
+exists; a skip is not a pass. The current Vulkan evidence is the CTest suite and
+the LLVM-compiler gate described in [`05-vulkan.md`](05-vulkan.md) and
+[`17-release-gate.md`](17-release-gate.md).
 
 The advertised API is documented in [`05-vulkan.md`](05-vulkan.md) and
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md): Vulkan 1.3 core subset,
-one physical device/queue, compute + limited headless graphics, and nine
-standard extensions. Only features that execute on the RTL path (or, for
-graphics, are explicitly labelled as the host reference path) may be
-advertised. Unsupported work fails at creation time; there is no silent
-fallback.
+one physical device/queue, compute + headless graphics. Only features that
+execute on the RTL path (or, for host reference coverage, are explicitly
+labelled as the host reference path) may be advertised. Tensor cores, MMA,
+`VK_KHR_cooperative_matrix` and LLM acceleration are **legacy, out of scope**
+and must not be advertised. Unsupported work fails at creation time; there is
+no silent fallback.
 
 ## 1. What CTS would and would not prove
 
 | Question | dEQP-VK answers it? | Caveat |
 |---|---|---|
 | Does the ICD/loader implementation match the selected API subset? | yes, for the selected cases | dEQP is not the entire Vulkan CTS; passing a subset is not conformance |
-| Does an advertised feature execute on the RTL path? | only if the case is dispatched with `AURORA_VK_BACKEND=sim` | the current `SimBackend` is compute-only; graphics runs on the host reference rasterizer |
+| Does an advertised feature execute on the RTL path? | only if the case is dispatched with `AURORA_VK_BACKEND=sim` | the RTL path covers compute, triangle/cube graphics and TEX/TLD; host-only features remain labelled as host reference |
 | Is the reference backend numerically correct? | yes, for the covered cases | RefBackend results are not RTL evidence |
 | Is the driver robust under stress/robustness tests? | no in this subset | robustness/stress is explicitly out of scope |
 | Is performance acceptable? | no | CTS is a correctness gate, not a performance measurement |
@@ -29,7 +31,7 @@ fallback.
 A CTS subset pass on the `RefBackend` can support an **API** claim. It cannot
 support a claim that the RTL executes the same feature. Every advertised
 capability still needs a separate RTL execution row, as required by
-[`14-verification-plan.md` V5](14-verification-plan.md#v5--vulkan-ctsconformance-and-llm-workloads).
+[`14-verification-plan.md`](14-verification-plan.md) (V5).
 
 ## 2. Subset selection
 
@@ -38,11 +40,11 @@ The subset is deliberately small and is defined in
 
 1. every advertised extension or core feature has at least one candidate
    case family, or the feature is not advertised;
-2. a family is included only when its prerequisites are implemented (formats,
-   memory types, descriptor types, shader stages, image operations);
-3. cases that require images/samplers, GLSL.std.450, matrices, `OpSwitch`,
-   helper functions, 64-bit ALU, atomics or descriptor indexing are excluded
-   until those features exist (they are rejected by the compiler today);
+2. a family is included only when its prerequisites are implemented (graphics
+   pipeline stages, formats, memory types, descriptor types, image operations);
+3. tensor cores, `MMA.*`, `VK_KHR_cooperative_matrix`, FP8/TF32/INT4 tensor
+   formats and LLM kernels are out of scope; they are neither advertised nor
+   included as expected failures;
 4. no case is added because it is expected to pass; the candidate list is
    generated from the feature matrix, not from a result table;
 5. the exact case names are resolved against the pinned dEQP build's case
@@ -57,43 +59,49 @@ semantics. Candidate families:
 - `dEQP-VK.api.info.*` — instance/device properties and extension enumeration;
 - `dEQP-VK.api.version_check.*` — API version negotiation;
 - `dEQP-VK.api.object_management.*` — object create/destroy/lifetime;
-- `dEQP-VK.api.copy_and_blit.core.buffer_to_buffer` — the buffer path only;
+- `dEQP-VK.api.copy_and_blit.core.buffer_to_buffer` — the buffer path;
 - `dEQP-VK.api.smoke.*` — smoke initialization where the case exists;
 - `dEQP-VK.compute.basic.*` — simple compute dispatch with storage buffers;
-- `dEQP-VK.ssbo.*` — storage-buffer read/write cases, excluding unsupported
-  layouts and features;
+- `dEQP-VK.ssbo.*` — storage-buffer read/write cases;
 - `dEQP-VK.pipeline.*.compute.*` — compute pipeline creation/binding subset;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
 
-Image, sampler, swapchain/WSI, sparse, multiview, tessellation, geometry,
-ray-tracing and video families are excluded.
+Swapchain/WSI, sparse, multiview, tessellation, geometry, ray-tracing and video
+families are excluded.
 
-### 2.2 Tier B — advertised LLM/compute features (`AURORA_VK_BACKEND=sim`)
+### 2.2 Tier B — Vulkan 1.3 graphics + general compute (`AURORA_VK_BACKEND=sim`)
 
-Purpose: the RTL `SimBackend` executes the same shaders and dispatches for the
-advertised compute features. Candidate families:
+Purpose: the RTL `SimBackend` executes the same graphics and general-compute
+work as the advertised path. Candidate families:
 
-- compute cases that use `VK_KHR_shader_float16_int8` and 16/8-bit storage;
-- packed integer-dot cases (`OpSDot`/`OpUDot`, saturating variants);
-- `VK_KHR_cooperative_matrix` 16×16×16 Subgroup-scope cases for INT8→INT32
-  and FP16→FP32;
-- timeline-semaphore/synchronization2 cases exercised through the same queue
-  submit path.
+- `dEQP-VK.draw.*` — primitive assembly, culling, viewport/scissor and
+  top-left raster coverage;
+- `dEQP-VK.rasterization.*` — fill rules, interpolation, depth/stencil and
+  multisample coverage;
+- `dEQP-VK.fragment_operations.*` — early-Z, depth bounds, stencil ops and
+  blending;
+- `dEQP-VK.pipeline.*.graphics.*` — graphics pipeline creation/binding;
+- `dEQP-VK.texture.*` and `dEQP-VK.image.*` — sampled images, filtering,
+  wrap modes and TEX/TLD paths;
+- `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers;
+- `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
+- `dEQP-VK.synchronization.*` — timeline-semaphore/synchronization2 cases on
+  the same queue submit path.
 
-The RTL backend is compute-only today, so these are the only Tier B
-candidates. Graphics CTS cases are not run through the host rasterizer and
-reported as RTL results.
+Graphics cases are dispatched through the RTL path and compared with the host
+reference where the feature is labelled reference-only. Tensor/cooperative-
+matrix cases are not run and are not reported as RTL results.
 
 ### 2.3 Explicitly out of scope
 
 - Full Vulkan CTS conformance, robustness/stress suites and CTS for
   capabilities that are not advertised.
-- Images/samplers, GLSL.std.450, matrices, `OpSwitch`, helper functions,
-  64-bit ALU, atomics, specialization constants (the compiler rejects them).
-- Descriptor indexing and buffer device address (deliberately not advertised).
+- Tensor cores, `MMA.*`, `VK_KHR_cooperative_matrix`, FP8/TF32/INT4 tensor
+  formats and LLM acceleration (legacy code, not a product feature).
 - Display/WSI/swapchain, presentation, sparse resources, multiview,
-  tessellation, geometry, ray tracing, video, Vulkan SC, GLES.
+  tessellation, geometry, ray tracing, mesh/task shaders, video, Vulkan SC,
+  GLES.
 - Performance, thermal, power and silicon claims.
 - Any test that requires a feature the ICD reports false; those cases are
   removed from the subset, not marked expected-failure.
@@ -184,15 +192,23 @@ the exact command line in the result manifest. If a case family does not exist
 in the pinned build, remove it from the subset file with a note; do not let the
 command fail open.
 
-### 4.3 Run Tier B (RTL compute)
+### 4.3 Run Tier B (Vulkan 1.3 graphics + general compute, RTL)
 
 ```sh
 VK_ICD_FILENAMES="$ICD" \
 AURORA_VK_BACKEND=sim \
 external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk \
     --deqp-vk-icd="$ICD" \
-    --deqp-case='dEQP-VK.compute.basic.*' \
+    --deqp-case='dEQP-VK.draw.*' \
+    --deqp-case='dEQP-VK.rasterization.*' \
+    --deqp-case='dEQP-VK.fragment_operations.*' \
+    --deqp-case='dEQP-VK.pipeline.*.graphics.*' \
+    --deqp-case='dEQP-VK.texture.*' \
+    --deqp-case='dEQP-VK.image.*' \
+    --deqp-case='dEQP-VK.compute.*' \
     --deqp-case='dEQP-VK.ssbo.*' \
+    --deqp-case='dEQP-VK.ubo.*' \
+    --deqp-case='dEQP-VK.synchronization.*' \
     --deqp-validation=enable \
     --deqp-watchdog=enable \
     --deqp-crashhandler=enable \
@@ -200,8 +216,9 @@ external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk \
 ```
 
 Tier B needs a fresh `aurora_sim`; a stale simulator makes the result a SKIP,
-not a pass (the same rule as the release gate). Tier B is a functional
-compute/LLM check, not a graphics-RTL claim.
+not a pass (the same rule as the release gate). Tier B is a Vulkan 1.3
+graphics + general-compute functional check; cooperative-matrix/tensor cases
+are not run.
 
 ### 4.4 Result handling
 
@@ -228,13 +245,13 @@ compute/LLM check, not a graphics-RTL claim.
 | CTS result | **none**; no pass/fail is claimed |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 17/17 host/API + 3/3 RTL SimBackend entries (release gate; the RTL rows are stale in the current no-rebuild run) |
-| LLVM compiler gate | 6/6 compiler entries pass with LLVM 18 `opt` |
-| Graphics | host reference rasterizer; the RTL graphics path is exercised by the non-ICD `tests/graphics/` demos, not by CTS |
-| Cooperative matrix | RefBackend only |
+| CTest | 12/12 host API/compute + 7/7 host graphics + 8/8 RTL compute/graphics/TMU entries (release gate; RTL rows are stale in a no-rebuild run) |
+| LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
+| Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
+| Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the subset and the release denominator |
 
-V5 exit needs: a pinned dEQP build, a tracked subset with a result log, an
-expected-failure list with no unexplained failure, validation-layer-clean
-runs, and LLM workloads with a stated correctness/measurement method on the
-RTL path. None of that exists today; [`17-release-gate.md`](17-release-gate.md)
-records the `deqp-vk` row as `SKIP`.
+V5 exit needs: a pinned dEQP build, a tracked **Vulkan 1.3 graphics +
+general-compute** subset with a result log, an expected-failure list with no
+unexplained failure, and validation-layer-clean runs. None of that exists
+today; [`17-release-gate.md`](17-release-gate.md) records the `deqp-vk` row as
+`SKIP`.

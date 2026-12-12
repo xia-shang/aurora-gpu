@@ -15,13 +15,21 @@ dEQP-VK.ssbo.*
 dEQP-VK.pipeline.*.compute.*
 dEQP-VK.synchronization.*
 #
-# Tier B: advertised compute/LLM features on the RTL SimBackend.
-# Backend: AURORA_VK_BACKEND=sim; compute only (no graphics RTL claim).
-dEQP-VK.compute.basic.*
+# Tier B: Vulkan 1.3 graphics + general compute on the RTL SimBackend.
+# Backend: AURORA_VK_BACKEND=sim.  Graphics cases are RTL evidence; host-only
+# features stay labelled as the reference path.
+dEQP-VK.draw.*
+dEQP-VK.rasterization.*
+dEQP-VK.fragment_operations.*
+dEQP-VK.pipeline.*.graphics.*
+dEQP-VK.texture.*
+dEQP-VK.image.*
+dEQP-VK.compute.*
 dEQP-VK.ssbo.*
+dEQP-VK.ubo.*
+dEQP-VK.synchronization.*
 #
-# Excluded until the compiler/ICD implements the prerequisite:
-#   images, samplers, GLSL.std.450, matrices, OpSwitch, helper functions,
-#   64-bit ALU, atomics, specialization constants, descriptor indexing,
-#   buffer device address, swapchain/WSI, sparse, multiview, tessellation,
-#   geometry, ray tracing, video, robustness/stress.
+# Excluded: tensor cores, MMA.*, VK_KHR_cooperative_matrix, FP8/TF32/INT4
+#   tensor formats and LLM kernels (legacy, not advertised);
+#   swapchain/WSI, sparse, multiview, tessellation, geometry, ray tracing,
+#   mesh/task shaders, video and robustness/stress.
