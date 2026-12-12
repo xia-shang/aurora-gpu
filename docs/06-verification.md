@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (389 tests, 5 skipped); the Verilator harness runs
+green (391 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 29 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
@@ -27,7 +27,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 389, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 391, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/other cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
@@ -65,7 +65,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 389 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 391 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -216,7 +216,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
-| G6.6b Vulkan RTL texture | `ctest -R '^texture_sampling_sim$'`; `demo_textured_cube_rtl` | `texture_sampling_sim` PASS in 3,441 s: all 4096/4096 pixels match for nearest, linear, REPEAT, clamp-wrap and texelFetch (shade cycles 184,297 / 235,497 / 195,561 / 195,561 / 190,441); `demo_textured_cube_rtl` PASS in 678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663/1,663 covered pixels passed the depth test, 0 CPU-reference mismatches and 44/4,096 pixels differing from the host float reference by exactly one 8-bit LSB. The raw kernel is the exact fixed-point comparator. |
+| G6.6b Vulkan RTL texture | `ctest -R '^texture_sampling_sim$'`; `demo_textured_cube_rtl` | `texture_sampling_sim` PASS in 3,441 s: all 4096/4096 pixels match for nearest, linear, REPEAT, clamp-wrap and texelFetch (shade cycles 184,297 / 235,497 / 195,561 / 195,561 / 190,441); `demo_textured_cube_rtl` PASS in 678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663/1,663 covered pixels passed the depth test, 0 CPU-reference mismatches and 44/4,096 pixels differing from the host float reference by exactly one 8-bit LSB. The raw kernel is the exact fixed-point comparator. **Merged-master rerun:** triangle/cube/textured RTL 3/3 pass in 1,187 s (textured cube 613.87 s). |
 | Vulkan suite | `ctest --test-dir build/vulkan` | 29 entries; 6 skip without `aurora_sim`; final merged run **29/29 pass** in 776 s (`demo_cube_rtl` 455 s, `demo_triangle_rtl` 165 s); `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and the RTL triangle/cube render 64×64 graphics |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

@@ -595,7 +595,7 @@ subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
 `REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
 `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
 `.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
-assembler.  They pass the emulator corpus (389 tests, 5 skipped), the host
+assembler.  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -657,7 +657,7 @@ hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
 `ctest --test-dir build/vulkan --output-on-failure` is 29/29 with
 `AURORA_SIM` set; `PYTHONPATH=sw python3 -m unittest discover -s tests` is
-389 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
+391 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
@@ -1330,7 +1330,7 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 **Depends on:** G0–G7.
 
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
-(Python 389 tests with 5 documented skips, libaurora 415 checks; V0 closure is
+(Python 391 tests with 5 documented skips, libaurora 415 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The **random ISA differential**
 increment runs seeds 0..63 × 300 integer-ALU/SETP/MISC and 32 seeds × 200
