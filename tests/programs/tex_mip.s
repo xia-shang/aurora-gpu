@@ -28,20 +28,20 @@
     IADD R4, R4, R2
     LDG R8, [R4]             ; explicit lod bits
     MOV R3, 0x900            ; descriptor offset in the constant bank
-    TEX R8, R6, R3           ; R8..R11 = RGBA F32 (descriptor bias)
-    TXL R12, R6, R3          ; R12..R15 = RGBA F32 (explicit lod in R8)
+    TEX R16, R6, R3          ; R16..R19 = RGBA (descriptor bias); keep R8 lod
+    TXL R12, R6, R3          ; R12..R15 = RGBA (explicit lod in R8)
 
     SHL R22, R1, 4           ; 16 bytes per result record
     MOV R4, 0x2000
     MOV R5, 0
     IADD R4, R4, R22
-    STG [R4], R8
+    STG [R4], R16
     IADD R4, R4, 4
-    STG [R4], R9
+    STG [R4], R17
     IADD R4, R4, 4
-    STG [R4], R10
+    STG [R4], R18
     IADD R4, R4, 4
-    STG [R4], R11
+    STG [R4], R19
 
     MOV R4, 0x2400
     MOV R5, 0
