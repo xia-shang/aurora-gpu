@@ -374,6 +374,9 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
   feature the ICD cannot represent fail loudly.
 - G6.1 primitive assembly covers triangle lists only: strips/fans,
   `vkCmdDrawIndexed` and dynamic primitive-restart state remain unsupported.
+  The assembler's Q32.32 clip/perspective divides are combinational in this
+  increment (functional bring-up; an iterative divider is a later
+  area/timing optimisation).
   Clipping is exact against the Vulkan depth range and a fixed `2w` guard
   band; provoking vertex is fixed to Vulkan's default last vertex (the
   `VK_EXT_provoking_vertex` extension is not exposed), and the only flat

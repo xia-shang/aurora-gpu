@@ -67,6 +67,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   * unchanged. The fragment record's word 7 carries the primitive id through
   * the rasterizer.
   *
+  * The Q32.32 perspective/clip divides are combinational in this increment;
+  * the block is a functional bring-up slice, and an iterative divider is a
+  * later area/timing optimisation.
+  *
   * Faults: 0 none, 1 output-triangle overflow, 2 bad configuration (stride,
   * guard, viewport, alignment, payload offset).
   */
