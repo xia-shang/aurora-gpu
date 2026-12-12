@@ -1148,9 +1148,12 @@ five descriptor/filter/wrap cases match word-for-word and three negative cases
 (13,264 counted cycles). CTest adds `texture_sampling_sim` and
 `demo_textured_cube_rtl` at 64x64; `texture_sampling_sim` passed in 3,441 s
 with 4096/4096 pixels matching for nearest, linear, REPEAT, clamp-wrap and
-texelFetch (shade 184,297 / 235,497 / 195,561 / 195,561 / 190,441 cycles).
-The raw kernel is the exact comparator; the host float reference is allowed one
-8-bit LSB on bilinear edges.
+texelFetch (shade 184,297 / 235,497 / 195,561 / 195,561 / 190,441 cycles),
+and `demo_textured_cube_rtl` passed in 678 s (raster 28,659 / shade 222,185 /
+ROP 99,305 cycles, 1,663 covered pixels, 0 CPU-reference mismatches, 44
+pixels at exactly one 8-bit LSB from the float reference).  The raw kernel is
+the exact comparator; the host float reference is allowed one 8-bit LSB on
+bilinear edges.
 
 **MSAA (G6.5 partial, host RefBackend/ICD).** `samples = 4` is accepted for
 linear RGBA8 colour and D32 depth render-pass attachments; the linear image

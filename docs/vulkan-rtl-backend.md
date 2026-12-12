@@ -410,7 +410,10 @@ REPEAT and TLD at 64x64 through the ICD; the raw kernel covers the full matrix)
 and `demo_textured_cube_rtl` at 64x64.  `texture_sampling_sim` passed in
 3,441 s with 4096/4096 pixels matching in every selected case (nearest,
 linear, REPEAT, clamp-wrap and texelFetch; RTL shade cycles 184,297 /
-235,497 / 195,561 / 195,561 / 190,441).
+235,497 / 195,561 / 195,561 / 190,441).  `demo_textured_cube_rtl` passed in
+678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663 covered
+pixels, 0 CPU-reference mismatches and 44 pixels differing from the host float
+reference by one 8-bit LSB.
 
 ## 6. Build and simulator discovery
 
