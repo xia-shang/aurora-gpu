@@ -1,9 +1,11 @@
 # Aurora GPU — Roadmap
 
 Status: **bring-up baseline + production plan.** This document is the concise
-execution summary. The **normative** roadmap is
-[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) (gap analysis, technique
-decisions D1–D14, G0–G8 work packages); the **verification** plan is
+execution summary. The **normative product plan for the current graphics-GPU
+program** is [`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md) (P0–P5
+phases, W1–W7 workstreams, graphics gap matrix). The broader technique/history
+reference is [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md) (gap analysis,
+technique decisions D1–D14, G0–G8 work packages); the **verification** plan is
 [`14-verification-plan.md`](14-verification-plan.md) (levels V0–V5, evidence
 rules, current-stage table). The older M0–M6 and P0–P8 milestones are kept only
 as clearly-labelled bring-up history and mapping.
