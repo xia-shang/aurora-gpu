@@ -175,12 +175,12 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
 | Primitive assembly (lists), near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1) |
 | Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records, scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges |
-| Varying interpolation | **RTL** (first perspective location) | the assembler carries four signed Q8.24 attributes per vertex and the rasterizer emits perspective-correct 1/w (fragment word 5) and attributes (words 8..11); flat inputs still use the provoking payload, and noperspective/additional locations remain host-side in this bounded slice |
+| Varying interpolation | **RTL** (up to two non-flat locations) | the assembler carries four signed Q8.24 attributes per vertex (plus a second block in the 192-byte record); the rasterizer emits perspective-correct 1/w (fragment word 5), RTL-interpolated depth (word 2) and two blocks (words 8..11 and 12..15). Each block is smooth or noperspective per the pipeline metadata; flat inputs still use the provoking payload, and any further location remains host-side in this bounded slice |
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
 | Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD currently programs RGBA8/D24/replace, the full G6.4 set is host-configurable (§5.9) |
-| D32 float ↔ 24-bit depth | host | the ICD path quantises to 24-bit; the ROP itself also supports D32 and D24S8 (§5.9) |
+| D32 float ↔ 24-bit depth | host | the ICD path quantises the RTL-interpolated 24-bit depth to/from D32 at the attachment boundary |
 
 The A20 rasterizer (`hw/src/main/scala/aurora/Rasterizer.scala`) samples pixel
 centres with 16.16 edge functions.  Since the G6.2 first increment it applies
@@ -194,21 +194,25 @@ row masks, the rows are emitted in global row-major order, and pixels outside
 the clamped bounding box are cleared in the partial-quad mask.  Coverage and
 top-left ownership are therefore unchanged from the per-pixel scan.  When the
 assembler ran in interpolation mode the rasterizer also computes area-scaled
-barycentrics and writes perspective-correct 1/w (fragment word 5) and four
-Q8.24 attributes (words 8..11); no per-pixel barycentric divide is needed
-because the area cancels in N/S.  Depth is still forwarded from v0 and mapped
-by the host to NDC z in this slice; MSAA is G6.5.  The G6.1
+barycentrics and writes perspective-correct 1/w (fragment word 5) and up to two
+four-component Q8.24 blocks (words 8..11 and 12..15); a block is smooth or
+screen-linear (noperspective) according to the pipeline metadata.  No
+per-pixel barycentric divide is needed because the area cancels in N/S.  The
+24-bit viewport depth is interpolated in the same scan (Vulkan viewport depth
+is affine in screen space), so the ICD no longer maps NDC z on the host for
+the supported RTL path.  MSAA is G6.5.  The G6.1
 `PrimitiveAssembler` in front of it performs the primitive work: it
 clips triangle lists against `0 <= z <= w` and a guard band `|x|,|y| <= 2w`,
 culls back/front faces with the Vulkan winding rule, performs the perspective
 divide and viewport transform in fixed point, and applies the provoking-vertex
 rule to the flat payload.  In interpolation mode it reads a 16-byte float
 attribute block per vertex, converts it to four Q8.24 words, and moves the
-flat payload/primitive id to the record trailer.  The host still owns NDC-z
-depth mapping, noperspective and additional varying locations, and float→RGBA8
+flat payload/primitive id to the record trailer; with a second block it uses
+the extended 192-byte layout.  The host still owns flat component forwarding,
+any varying location beyond the two carried blocks, and float→RGBA8
 packing; scissor is not a host pass.  The RTL still owns every pixel decision
-it implements: top-left/scissor coverage, varying interpolation, fragment
-shading, depth comparison/write and the colour write mask.
+it implements: top-left/scissor coverage, depth/1/w/varying interpolation,
+fragment shading, depth comparison/write and the colour write mask.
 
 ### 5.2 One draw, four simulator passes
 
@@ -220,7 +224,8 @@ pass 2  L <EXIT> 1 1 <const> 0
           <front ccw> <provoking> <guard> <payload offset>
           <frag base> <count addr> <w> <h>
           [<scissor x> <scissor y> <scissor w> <scissor h>
-           [<attribute byte offset>]]
+           [<attribute byte offset> [<second attribute offset>
+            <interp mode>]]]
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
 pass 4  L <EXIT> 1 1 <const> 0
         O <frag base> <color base> <depth base> <count addr> <w> <h>
@@ -248,12 +253,16 @@ Between passes the ICD relocates device memory into the image, runs
 compute dispatch path.  The optional `<attribute byte offset>` is the
 G6.2 interpolation switch: non-zero makes the assembler carry a 16-byte
 attribute block per vertex and the rasterizer interpolate it plus 1/w; zero
-keeps the flat-only layout.  The ICD sets it for the first perspective
-fragment input.  The host work between passes is then: NDC-z depth mapping,
-interpolation of flat/noperspective and any additional varying locations, and
-float→RGBA8 packing (after pass 3).  No host stage clips, culls, divides by W,
-builds triangle records, filters fragments by scissor, or interpolates the
-first supported varying.  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
+keeps the flat-only layout.  A non-zero `<second attribute offset>` selects the
+extended 192-byte triangle record with a second block.  `<interp mode>` bit 0
+and bit 1 select screen-linear (noperspective) interpolation for block 0 and
+block 1.  The ICD sets these for the first two non-flat fragment inputs and
+always gets RTL-interpolated depth.  The host work between passes is then:
+flat component forwarding, interpolation of any varying location beyond the two
+carried blocks, and float→RGBA8 packing (after pass 3).  No host stage clips,
+culls, divides by W, builds triangle records, filters fragments by scissor,
+interpolates depth, or interpolates the RTL-carried varying blocks.
+The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
 rasterizer and ROP have no completion status of their own; the harness exits
 non-zero for a script that launches no kernel.
 
@@ -270,10 +279,11 @@ RGBA8 source word for pass 4.
   `lineWidth = 1`, no depth bias/clamp/discard;
 - cull `NONE`/`FRONT`/`BACK` and both front-face windings (RTL, G6.1, exact);
 - 2×2 quad rasterization with a partial-quad mask, top-left ownership and
-  scissor exact (RTL, G6.2); perspective-correct 1/w and one four-component
-  varying (the first perspective input location) interpolated in RTL; flat
-  inputs use the provoking vertex and noperspective/additional locations are
-  host-side in this increment;
+  scissor exact (RTL, G6.2); perspective-correct 1/w, RTL-interpolated 24-bit
+  depth and up to two four-component varying blocks (smooth or noperspective,
+  the first two non-flat fragment input locations) interpolated in RTL; flat
+  inputs use the provoking vertex (forwarded on the host) and further varying
+  locations are host-side in this increment;
 - triangle lists only, near (`z >= 0`) / far (`z <= w`) clip and a symmetric
   guard band `|x|,|y| <= 2w`; provoking vertex is Vulkan's default last
   vertex (the first fragment-output word is the flat payload);
@@ -439,19 +449,18 @@ have a 3600 s timeout.
   band; provoking vertex is fixed to the default last vertex
   (`VK_EXT_provoking_vertex` is not exposed), and clipped polygons are
   fan-triangulated (one input triangle can produce up to seven outputs).
-- G6.2 (second increment): the RTL rasterizer now walks 2×2 pixel quads with a
-  partial-quad mask, preserving top-left ownership and pixel coverage exactly,
-  and interpolates perspective-correct 1/w plus one four-component Q8.24
-  varying carried through the assembler ABI.  Q8.24 represents every binary32
-  value in [-128,128) exactly at or below 24 fractional bits, which covers
-  colour/UV/normal attributes (a 16.16 attribute would truncate values such as
-  0.9f across an 8-bit rounding boundary).  The ICD stops interpolating that
-  first perspective input location on the RTL path.  Flat inputs keep the
-  provoking-vertex path; noperspective and additional varying locations remain
-  host-side.  Sample coverage/MSAA is G6.5; derivatives (ddx/ddy) and
-  derivative LOD are still absent and are the next raster slice, together with
-  RTL-interpolated depth (the host currently maps NDC z) and a second
-  interpolated location.
+- G6.2 (third increment): the RTL rasterizer now interpolates 24-bit viewport
+  depth in screen space, so the ICD no longer maps NDC z on the host. It also
+  interpolates up to two four-component varying blocks, each smooth or
+  noperspective, with the second block in a 192-byte triangle-record extension
+  (one 16-byte block per vertex was already carried). The ICD stops
+  interpolating those locations; flat inputs still use the provoking-vertex
+  host forwarding, and a third non-flat location remains host-side. Q8.24
+  represents every binary32 value in [-128,128) exactly at or below 24
+  fractional bits, which covers colour/UV/normal attributes (a 16.16 attribute
+  would truncate values such as 0.9f across an 8-bit rounding boundary).
+  Sample coverage/MSAA is G6.5; derivatives (ddx/ddy) and derivative LOD are
+  still absent and are the next raster slice.
 - Depth is quantised to 24 bits; a depth-writing draw rewrites the whole
   `D32_SFLOAT` attachment from the 24-bit buffer (`q / 16777215`).
 - The colour write mask, top-left/scissor coverage, first varying
@@ -707,7 +716,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, RTL top-left coverage and scissor (G6.2 increment 1), RTL culling, near/far + 2w guard-band clipping (G6.1), framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. The ROP v2 formats/blends/stencil/fast-clear are reachable only through the host window (§5.9), not the ICD draw yet. No 2×2 quads/perspective-correct varyings, MSAA, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry or early-Z; triangle lists only. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, RTL 2×2 top-left coverage and scissor (G6.2), RTL culling, near/far + 2w guard-band clipping (G6.1), RTL 1/w/depth/smooth/noperspective interpolation, framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. The ROP v2 formats/blends/stencil/fast-clear are reachable only through the host window (§5.9), not the ICD draw yet. No MSAA, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry or early-Z; triangle lists only, and at most two non-flat varying locations interpolate in RTL. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
