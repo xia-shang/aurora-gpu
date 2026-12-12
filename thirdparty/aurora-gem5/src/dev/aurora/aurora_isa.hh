@@ -69,6 +69,14 @@ enum class TimingMode : uint8_t
     Functional = 0,
     Analytical = 1,
     Calibrated = 2,
+    /**
+     * Queued memory hierarchy (V3/P5): the calibrated instruction/class terms
+     * plus an explicit L1/L2/MSHR/queue/DRAM pipeline.  Memory cost comes from
+     * the modeled outstanding requests instead of a fitted per-instruction
+     * adder.  Selected with ``--gpu-timing queued``; functional and the
+     * v1/v2 calibrated paths are untouched.
+     */
+    Queued = 3,
 };
 
 /** Device memory interface used by the interpreter. */
@@ -235,6 +243,33 @@ struct KernelOptions
     uint32_t timingSharedBankMilli = 0;
     uint32_t timingSharedBanks = 32;
 
+    // -------------------------------------------------- V3 queued hierarchy
+    /**
+     * The queued model builds on the calibrated terms but derives the memory
+     * stall from an explicit per-CU request pipeline: L1 hit latency, L2
+     * hit/miss latency, finite L1/L2 MSHRs, a request queue and a
+     * latency/bandwidth/concurrency DRAM model.  The per-instruction
+     * ``timingGlobalMemCost`` and ``timingGlobalMissCost`` fixed adders are
+     * disabled in this mode (see docs/10-gem5.md §5.5).
+     */
+    uint32_t timingL1HitLatency = 4;
+    uint32_t timingL2HitLatency = 12;
+    /** Shared L2 geometry (4-way, 64 B lines by default). */
+    uint32_t timingL2Lines = 1024;
+    uint32_t timingL2Assoc = 4;
+    uint32_t timingL2LineBytes = 64;
+    bool timingL2WriteAllocate = true;
+    /** Outstanding line fills an L1/L2 MSHR file can track. */
+    uint32_t timingL1Mshrs = 8;
+    uint32_t timingL2Mshrs = 4;
+    /** Per-CU request queue depth (queued behind the MSHRs). */
+    uint32_t timingQueueDepth = 16;
+    /** DRAM latency and streaming bandwidth (bytes per GPU cycle). */
+    uint32_t timingDramLatency = 60;
+    uint32_t timingDramBandwidth = 32;
+    /** Independent DRAM requests that can be serviced concurrently. */
+    uint32_t timingDramConcurrency = 4;
+
     /** GPU cycle period in host ticks, used to convert gem5 DMA latency. */
     uint64_t cycleTicks = 1;
 };
@@ -290,6 +325,17 @@ struct KernelStats
     uint64_t memoryStallCycles = 0;
     uint64_t gem5MissCycles = 0;
     uint64_t launchCycles = 0;
+    // ---- V3 queued-hierarchy counters (docs/10-gem5.md §5.5) ----
+    uint64_t l1Hits = 0;
+    uint64_t l1Misses = 0;
+    uint64_t l2Hits = 0;
+    uint64_t l2Misses = 0;
+    uint64_t dramRequests = 0;
+    uint64_t l1MshrStallCycles = 0;
+    uint64_t l2MshrStallCycles = 0;
+    uint64_t queueStallCycles = 0;
+    uint64_t scoreboardStallCycles = 0;
+    uint64_t dramBusyCycles = 0;
 
     std::string summary() const;
 };
@@ -409,7 +455,23 @@ class Kernel
         uint64_t tag = ~0ull;
         bool valid = false;
     };
+    /**
+     * Per-CU queued-memory state for the V3 model.  Completion times are
+     * absolute GPU cycles.  The interpreter retires one workgroup at a time,
+     * but this state persists across the workgroups assigned to a CU so the
+     * MSHR/queue occupancy carries over as it does in hardware.
+     */
+    struct MemPipe
+    {
+        uint64_t l1MshrStall = 0;
+        uint64_t l2MshrStall = 0;
+        uint64_t queueStall = 0;
+    };
     std::vector<L1Line> l1;
+    /** Shared L2 tags (set-associative; one array per kernel launch). */
+    std::vector<L1Line> l2;
+    std::vector<uint32_t> l2NextWay;
+    std::vector<MemPipe> memPipes;
     std::vector<uint64_t> warpCycles;
     std::vector<uint64_t> curGlobalLines;
     std::vector<std::pair<uint64_t, uint32_t>> curGlobalAccesses;
@@ -497,7 +559,9 @@ class Kernel
     void noteSharedAccess(uint64_t addr, unsigned size);
     void noteInstructionFetch(uint32_t cu, uint32_t pc);
     bool l1Lookup(uint64_t line, bool store);
+    bool l2Lookup(uint64_t line, bool store);
     uint32_t calibratedMemCost();
+    uint32_t queuedMemCost();
     uint32_t calibratedInstructionCost(uint8_t cls);
 
     void releaseBarrier();

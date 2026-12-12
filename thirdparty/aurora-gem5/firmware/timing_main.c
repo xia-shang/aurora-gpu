@@ -72,6 +72,7 @@ static const char *timing_mode_name(void)
       case 0: return "functional";
       case 1: return "analytical";
       case 2: return "calibrated";
+      case 3: return "queued";
       default: return "unknown";
     }
 }

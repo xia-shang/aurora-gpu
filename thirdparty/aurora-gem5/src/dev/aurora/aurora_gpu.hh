@@ -220,6 +220,17 @@ class AuroraGPU : public DmaDevice, public aurora::GuestMem
         statistics::Scalar memoryStallCycles;
         statistics::Scalar gem5MissCycles;
         statistics::Scalar launchCycles;
+        // V3 queued-hierarchy counters.
+        statistics::Scalar l1Hits;
+        statistics::Scalar l1Misses;
+        statistics::Scalar l2Hits;
+        statistics::Scalar l2Misses;
+        statistics::Scalar dramRequests;
+        statistics::Scalar l1MshrStallCycles;
+        statistics::Scalar l2MshrStallCycles;
+        statistics::Scalar queueStallCycles;
+        statistics::Scalar scoreboardStallCycles;
+        statistics::Scalar dramBusyCycles;
     };
 
     AuroraGPUStats stats;
