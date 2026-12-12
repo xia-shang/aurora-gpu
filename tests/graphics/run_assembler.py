@@ -33,7 +33,11 @@ from test_primitive_assembler_model import (  # noqa: E402
     Viewport,
     assemble,
 )
-from test_rasterizer_model import Vertex, rasterize  # noqa: E402
+from test_rasterizer_model import (  # noqa: E402
+    Vertex,
+    fragment_words,
+    rasterize,
+)
 
 WIDTH = 32
 HEIGHT = 32
@@ -41,7 +45,7 @@ HEIGHT = 32
 CODE = 0x0000
 CONST = 0x0800
 VERTEX_IN = 0x1000
-VERTEX_CASE_STRIDE = 0x200
+VERTEX_CASE_STRIDE = 0x300  # 19 cases must clear PRIM_COUNT at 0x3000
 PRIM_COUNT = 0x3000
 FRAG_COUNT = 0x3004
 TRI_BASE = 0x8000
@@ -52,25 +56,40 @@ IMAGE_BYTES = FRAG_BASE + (24 * WIDTH * HEIGHT * 64)
 EXIT_WORD = 0x30C0000000000000
 IN_STRIDE = 64
 PAYLOAD_OFFSET = 16
+ATTR_OFFSET = 32
 M32 = 0xFFFFFFFF
 
 VP = Viewport(width=WIDTH << 16, height=HEIGHT << 16)
 
 
-def image_vertex(record: tuple[float, float, float, float], payload: int) -> bytes:
-    return struct.pack("<4fI", *record, payload) + b"\x00" * (IN_STRIDE - 20)
+def image_vertex(record: tuple[float, float, float, float], payload: int,
+                 attrs: tuple[float, float, float, float] | None = None,
+                 attr_offset: int = ATTR_OFFSET) -> bytes:
+    raw = bytearray(IN_STRIDE)
+    struct.pack_into("<4fI", raw, 0, *record, payload)
+    if attrs is not None:
+        struct.pack_into("<4f", raw, attr_offset, *attrs)
+    return bytes(raw)
 
 
-def record_words(v: ScreenVertex, prim: int) -> list[int]:
+def record_words(v: ScreenVertex, prim: int, interp: bool) -> list[int]:
+    if interp:
+        return [v.sx & M32, v.sy & M32, v.depth, v.invw,
+                v.attrs[0] & M32, v.attrs[1] & M32,
+                v.attrs[2] & M32, v.attrs[3] & M32]
     return [v.sx & M32, v.sy & M32, v.depth, v.invw, v.payload, prim, 0, 0]
 
 
-def tri_bytes(model: Assembled, index: int) -> bytes:
+def tri_bytes(model: Assembled, index: int, interp: bool = False) -> bytes:
     tri = model.triangles[index]
     prim = model.primitive_ids[index]
     out = bytearray(128)
     for k, v in enumerate(tri):
-        out[k * 32 : k * 32 + 32] = struct.pack("<8I", *record_words(v, prim))
+        out[k * 32 : k * 32 + 32] = struct.pack(
+            "<8I", *record_words(v, prim, interp))
+    if interp:
+        trailer = [tri[0].payload, prim, 0, 0, 0, 0, 0, 0]
+        out[96:128] = struct.pack("<8I", *trailer)
     return bytes(out)
 
 
@@ -85,19 +104,27 @@ def tv_bytes(model: Assembled, count: int) -> bytes:
 
 
 def model_fragments(model: Assembled,
-                    scissor: tuple[int, int, int, int] | None = None
-                    ) -> list[tuple[int, int, int]]:
+                    scissor: tuple[int, int, int, int] | None = None,
+                    interp: bool = False,
+                    ) -> tuple[list[tuple[int, int, int]], list[list[int]]]:
     verts = [
         (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
-                color=a.payload),
+                color=a.payload, attrs=a.attrs),
          Vertex(sx=b.sx, sy=b.sy, depth=b.depth, invw=b.invw,
-                color=b.payload),
+                color=b.payload, attrs=b.attrs),
          Vertex(sx=c.sx, sy=c.sy, depth=c.depth, invw=c.invw,
-                color=c.payload))
+                color=c.payload, attrs=c.attrs))
         for a, b, c in model.triangles
     ]
-    result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor)
-    return [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
+    result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor,
+                       interpolate=interp)
+    frags = [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
+    records = []
+    for f in result.fragments:
+        words = fragment_words(f)
+        words[7] = model.primitive_ids[f.tri]
+        records.append(words)
+    return frags, records
 
 
 def read_u32(path: str) -> int:
@@ -175,6 +202,26 @@ def main() -> int:
         dict(name="scissor_negative", verts=cw,
              scissor=(-4, -5, 20, 20)),
         dict(name="scissor_empty", verts=cw, scissor=(4, 5, 0, 10)),
+        # G6.2 perspective-correct interpolation: strong per-vertex 1/w
+        # variation plus a four-component Q8.24 attribute block. The fragment
+        # records carry the RTL-interpolated 1/w and attribute words, checked
+        # against the independent rasterizer model.
+        dict(name="persp_attrs",
+             verts=[(-0.8, -0.8, 0.2, 1.0), (0.8, -0.8, 0.5, 2.0),
+                    (0.0, 0.8, 0.8, 4.0)],
+             attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0),
+                    (0.5, 0.0, 0.25, 1.0)]),
+        dict(name="persp_attrs_clip",
+             verts=[(-0.6, -0.6, 0.5, 1.0), (0.6, -0.6, 0.5, 1.0),
+                    (0.0, 0.6, -0.5, 1.0)],
+             attrs=[(0.0, 0.0, 0.0, 1.0), (1.0, 0.5, 0.0, 1.0),
+                    (0.25, 0.75, 1.0, 1.0)]),
+        dict(name="persp_attrs_off48",
+             verts=[(-0.7, -0.7, 0.3, 1.0), (0.7, -0.7, 0.4, 3.0),
+                    (0.0, 0.7, 0.6, 2.0)],
+             attrs=[(0.1, 0.2, 0.3, 1.0), (0.9, 0.6, 0.4, 0.0),
+                    (0.4, 0.8, 0.2, 1.0)],
+             attr_offset=48),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -188,15 +235,19 @@ def main() -> int:
         verts = case["verts"]
         n = len(verts)
         payloads = case.get("payloads")
+        attrs = case.get("attrs")
+        attr_offset = case.get("attr_offset", ATTR_OFFSET if attrs else 0)
         vert_base = VERTEX_IN + ci * VERTEX_CASE_STRIDE
         for i, v in enumerate(verts):
             off = vert_base + i * IN_STRIDE
             image[off : off + IN_STRIDE] = image_vertex(
-                v, 0 if payloads is None else payloads[i]
+                v, 0 if payloads is None else payloads[i],
+                None if attrs is None else attrs[i], attr_offset
             )
         model = assemble(
             verts,
             payloads=payloads,
+            attrs=attrs,
             vp=VP,
             guard=2,
             cull_front=case.get("cull_front", False),
@@ -205,8 +256,9 @@ def main() -> int:
             provoking_last=case.get("provoking_last", True),
         )
         scissor = case.get("scissor")
-        frags = model_fragments(model, scissor)
-        expected[case["name"]] = (model, frags, n)
+        frags, frag_records = model_fragments(
+            model, scissor, interp=attrs is not None)
+        expected[case["name"]] = (model, frags, n, frag_records)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
         )
@@ -228,6 +280,12 @@ def main() -> int:
         )
         if scissor is not None:
             script[-1] += " " + " ".join(str(v) for v in scissor)
+        elif attrs is not None:
+            # The A grammar takes the attribute offset after the optional
+            # scissor words; emit the full-viewport rectangle explicitly.
+            script[-1] += f" 0 0 {WIDTH} {HEIGHT}"
+        if attrs is not None:
+            script[-1] += f" {attr_offset}"
         script.append(f"D 0x{PRIM_COUNT:x} 4 {args.out}/{cname}_tris.bin")
         script.append(f"D 0x{tri_base:x} {max(1, (n // 3) * 8) * 128} "
                       f"{args.out}/{cname}_records.bin")
@@ -251,12 +309,14 @@ def main() -> int:
 
     for case in cases:
         name = case["name"]
-        model, frags, n = expected[name]
+        model, frags, n, frag_records = expected[name]
+        interp = case.get("attrs") is not None
         count = read_u32(f"{args.out}/{name}_tris.bin")
         check(f"{name} triangle count", count == len(model.triangles),
               f"rtl {count} == model {len(model.triangles)}")
         got = open(f"{args.out}/{name}_records.bin", "rb").read()
-        want = b"".join(tri_bytes(model, t) for t in range(len(model.triangles)))
+        want = b"".join(tri_bytes(model, t, interp)
+                        for t in range(len(model.triangles)))
         check(f"{name} packed records",
               got[: len(want)] == want,
               f"{len(model.triangles)} record(s) word-exact")
@@ -269,14 +329,20 @@ def main() -> int:
         if frags:
             data = open(f"{args.out}/{name}_frags.bin", "rb").read()
             got_frags = []
+            got_records = []
             for i in range(fcount):
                 rec = data[i * 64 : i * 64 + 64]
-                x, y, prim = struct.unpack_from("<II", rec, 0) + (
-                    struct.unpack_from("<I", rec, 28)[0],
-                )
-                got_frags.append((x, y, prim))
-            check(f"{name} fragments pixel-exact", got_frags == frags,
-                  f"{len(frags)} fragment(s) (x,y,primitive) exact")
+                words = list(struct.unpack_from("<16I", rec))
+                got_records.append(words)
+                got_frags.append((words[0], words[1], words[7]))
+            if interp:
+                check(f"{name} interpolated fragments word-exact",
+                      got_records == frag_records,
+                      f"{len(frags)} fragment(s) x/y/depth/flat/1/w/"
+                      f"primitive/attributes exact")
+            else:
+                check(f"{name} fragments pixel-exact", got_frags == frags,
+                      f"{len(frags)} fragment(s) (x,y,primitive) exact")
 
     # Near-plane clipping must retain a non-empty fragment stream. The old
     # host path dropped such a triangle, so this is the G6.1 regression.

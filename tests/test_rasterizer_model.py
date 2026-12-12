@@ -18,8 +18,14 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
 * a pixel is covered when all three edge values are inside under the Vulkan
   top-left rule, evaluated in the canonical positive-area direction; both
   windings produce the same coverage and a shared edge is owned exactly once;
-* fragments are scanned row-major and carry ``x, y, depth, tri, color,
-  invw`` with ``depth/color/invw`` taken from v0;
+* the scan visits 2x2 quads and defines an explicit partial-quad mask: bits
+  outside the clamped bounding box are cleared, so edge quads cover exactly
+  the same pixels as a per-pixel row-major scan (which remains the emission
+  order);
+* fragments carry ``x, y, depth, tri, color, invw`` with ``depth/color``
+  taken from v0; in ``interpolate`` mode word 5 is the perspective-correct
+  interpolated 1/w and words 8..11 are four Q8.24 attributes, computed with
+  area-scaled barycentrics exactly as the RTL does;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
 * width/height of 0 or greater than 4096 are fault 2.
 
@@ -64,6 +70,25 @@ def _s64(value: int) -> int:
     return value - (1 << 64) if value & (1 << 63) else value
 
 
+def _s128(value: int) -> int:
+    value &= (1 << 128) - 1
+    return value - (1 << 128) if value & (1 << 127) else value
+
+
+def _trunc_div(a: int, b: int) -> int:
+    """Chisel SInt '/' truncates toward zero (Python // floors)."""
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+def _sat_u32(value: int) -> int:
+    return max(0, min(_M32, value))
+
+
+def _sat_s32(value: int) -> int:
+    return max(-(1 << 31), min((1 << 31) - 1, value))
+
+
 def fixed(pixels: float) -> int:
     """Convert a pixel value to 16.16 (exact for typical test inputs)."""
     return int(round(pixels * 65536.0))
@@ -81,25 +106,37 @@ class Vertex:
     depth: int = 0
     invw: int = 0
     color: int = 0
+    # G6.2 interpolation mode: per-vertex Q8.24 varying components.
+    attrs: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
-def vertex_from_record(record: bytes) -> Vertex:
-    """Decode one 32-byte vertex record (little-endian u32 words)."""
+def vertex_from_record(record: bytes, interpolate: bool = False) -> Vertex:
+    """Decode one 32-byte vertex record (little-endian u32 words).
+
+    With ``interpolate`` the words 4..7 are Q8.24 attributes (the G6.2
+    triangle-record layout) instead of the legacy flat payload/primitive id.
+    """
     if len(record) < VERT_STRIDE:
         raise ValueError("vertex record must be at least 32 bytes")
-    sx, sy, depth, invw, color, _p0, _p1, _p2 = struct.unpack_from("<8I", record)
-    return Vertex(_s32(sx), _s32(sy), depth, invw, color)
+    sx, sy, depth, invw, w4, w5, w6, w7 = struct.unpack_from("<8I", record)
+    if interpolate:
+        return Vertex(_s32(sx), _s32(sy), depth, invw, 0,
+                      (_s32(w4), _s32(w5), _s32(w6), _s32(w7)))
+    return Vertex(_s32(sx), _s32(sy), depth, invw, w4)
 
 
-def load_triangles(buffer: bytes, base: int = 0, count: int = 1) -> list[tuple[Vertex, Vertex, Vertex]]:
+def load_triangles(buffer: bytes, base: int = 0, count: int = 1,
+                   interpolate: bool = False) -> list[tuple[Vertex, Vertex, Vertex]]:
     """Decode ``count`` triangles from a packed vertex buffer."""
     triangles = []
     for tri in range(count):
         off = base + tri * TRI_STRIDE
         triangles.append((
-            vertex_from_record(buffer[off:off + VERT_STRIDE]),
-            vertex_from_record(buffer[off + VERT_STRIDE:off + 2 * VERT_STRIDE]),
-            vertex_from_record(buffer[off + 2 * VERT_STRIDE:off + 3 * VERT_STRIDE]),
+            vertex_from_record(buffer[off:off + VERT_STRIDE], interpolate),
+            vertex_from_record(buffer[off + VERT_STRIDE:off + 2 * VERT_STRIDE],
+                               interpolate),
+            vertex_from_record(buffer[off + 2 * VERT_STRIDE:off + 3 * VERT_STRIDE],
+                               interpolate),
         ))
     return triangles
 
@@ -230,6 +267,39 @@ def quad_mask(
     return mask
 
 
+def perspective_interpolate(
+    v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int
+) -> tuple[int, tuple[int, int, int, int]]:
+    """RTL perspective-correct 1/w and attr interpolation at a pixel centre.
+
+    Barycentric weights stay scaled by the signed area, exactly like the
+    hardware: E_i are canonicalised to the positive-area direction, then
+    ``S = E1*iw0 + E2*iw1 + E0*iw2`` and ``N_k`` use the same weights;
+    ``N_k/S`` is the perspective-correct attribute and ``S/area`` is 1/w.
+    All arithmetic is 128-bit two's-complement with truncating division.
+    """
+    e0, e1, e2 = edge_values(v0, v1, v2, x, y)
+    positive = (
+        edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
+        and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
+        and edge_inside(e2, v2.sx, v2.sy, v0.sx, v0.sy)
+    )
+    sign = 1 if positive else -1
+    E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
+    area = _s128(E0 + E1 + E2)
+    iw = [v0.invw, v1.invw, v2.invw]
+    attrs = [v0.attrs, v1.attrs, v2.attrs]
+    S = _s128(E1 * iw[0] + E2 * iw[1] + E0 * iw[2])
+    invw = _sat_u32(_trunc_div(S, area)) if area else 0
+    out = []
+    for k in range(4):
+        N = _s128(E1 * iw[0] * attrs[0][k] +
+                  E2 * iw[1] * attrs[1][k] +
+                  E0 * iw[2] * attrs[2][k])
+        out.append(_sat_s32(_trunc_div(N, S)) if S else 0)
+    return invw, tuple(out)
+
+
 # ---------------------------------------------------------------------------
 # Fragment scan
 # ---------------------------------------------------------------------------
@@ -243,6 +313,9 @@ class Fragment:
     tri: int
     color: int
     invw: int
+    # G6.2 interpolation mode: RTL-interpolated 1/w and attribute vector.
+    interp_invw: int | None = None
+    attrs: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -262,8 +335,13 @@ def rasterize(
     *,
     max_fragments: int = MAX_FRAGMENTS,
     scissor: tuple[int, int, int, int] | None = None,
+    interpolate: bool = False,
 ) -> RasterResult:
-    """Reference fragment scan. Fragments are produced in row-major order."""
+    """Reference fragment scan. Fragments are produced in row-major order.
+
+    ``interpolate`` mirrors the G6.2 RTL mode: each fragment also carries the
+    interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11).
+    """
     if width <= 0 or width > MAX_DIM or height <= 0 or height > MAX_DIM:
         return RasterResult([], FAULT_BAD_CONFIG)
 
@@ -279,8 +357,14 @@ def rasterize(
                     continue
                 if len(fragments) >= max_fragments:
                     return RasterResult(fragments, FAULT_OVERFLOW)
+                if interpolate:
+                    invw, attrs = perspective_interpolate(
+                        v0, v1, v2, x, y)
+                else:
+                    invw, attrs = None, None
                 fragments.append(
-                    Fragment(x, y, v0.depth, tri_index, v0.color, v0.invw)
+                    Fragment(x, y, v0.depth, tri_index, v0.color, v0.invw,
+                             invw, attrs)
                 )
     return RasterResult(fragments, FAULT_NONE)
 
@@ -293,9 +377,11 @@ def fragment_words(fragment: Fragment) -> list[int]:
         fragment.depth,
         fragment.tri,
         fragment.color,
-        fragment.invw,
+        fragment.invw if fragment.interp_invw is None else fragment.interp_invw,
     ]
-    return words + [0] * (FRAG_WORDS - len(words))
+    if fragment.attrs is None:
+        return words + [0] * (FRAG_WORDS - len(words))
+    return words + [0, 0] + list(fragment.attrs) + [0] * 4
 
 
 def fragment_record(fragment: Fragment) -> bytes:
@@ -312,8 +398,10 @@ def count_word(frag_count: int) -> bytes:
 # ---------------------------------------------------------------------------
 
 
-def _v(x: float, y: float, *, depth: int = 0, invw: int = 0, color: int = 0) -> Vertex:
-    return Vertex(fixed(x), fixed(y), depth, invw, color)
+def _v(x: float, y: float, *, depth: int = 0, invw: int = 0, color: int = 0,
+       attrs: tuple[int, int, int, int] | None = None) -> Vertex:
+    return Vertex(fixed(x), fixed(y), depth, invw, color,
+                  attrs if attrs is not None else (0, 0, 0, 0))
 
 
 def _pixels(result: RasterResult) -> list[tuple[int, int]]:
@@ -495,10 +583,6 @@ class TestQuads(unittest.TestCase):
                             from_masks.add((x, y))
             with self.subTest(tri=tri, scissor=scissor):
                 self.assertEqual(from_masks, pixels)
-                self.assertEqual(
-                    len(from_masks),
-                    sum(1 for p in pixels if True),
-                )
 
     def test_quad_mask_top_left_ownership(self) -> None:
         owner = (_v(0, 0), _v(4, 0), _v(4, 4))
@@ -515,6 +599,78 @@ class TestQuads(unittest.TestCase):
                     if x == y:
                         self.assertTrue(a & (1 << bit))
                         self.assertFalse(b & (1 << bit))
+
+
+class TestPerspectiveInterpolation(unittest.TestCase):
+    """G6.2 RTL interpolation: 1/w and per-vertex Q8.24 attributes."""
+
+    V0 = _v(0, 0, invw=0x10000, attrs=(0, 0x1000000, 0, 0))
+    V1 = _v(8, 0, invw=0x08000, attrs=(0x1000000, 0, 0, 0))
+    V2 = _v(0, 8, invw=0x04000, attrs=(0, 0, 0x800000, 0x1000000))
+
+    def test_record_words(self) -> None:
+        result = rasterize([(self.V0, self.V1, self.V2)], 8, 8,
+                           interpolate=True)
+        self.assertGreater(result.frag_count, 0)
+        f = result.fragments[0]
+        words = fragment_words(f)
+        self.assertEqual(len(words), 16)
+        self.assertEqual(words[5], f.interp_invw)
+        self.assertEqual(words[8:12], list(f.attrs))
+        self.assertEqual(words[12:], [0, 0, 0, 0])
+
+    def test_perspective_differs_from_screen_linear(self) -> None:
+        x, y = 1, 1
+        e0, e1, e2 = edge_values(self.V0, self.V1, self.V2, x, y)
+        # Positive-area triangle, so lambda0 = E1/area, lambda1 = E2/area,
+        # lambda2 = E0/area.
+        area2 = e0 + e1 + e2
+        lam0, lam1, lam2 = e1 / area2, e2 / area2, e0 / area2
+        screen = lam0 * 1.0 + lam1 * 0.0 + lam2 * 0.0
+        _, attrs = perspective_interpolate(self.V0, self.V1, self.V2, x, y)
+        got = attrs[0] / 16777216.0
+        self.assertGreater(abs(got - screen), 0.01,
+                           "the perspective-correct value must differ "
+                           "measurably from screen-linear interpolation")
+
+    def test_random_corpus_matches_float_formula(self) -> None:
+        rng = random.Random(0x6_2B)
+        for _ in range(60):
+            verts = []
+            invws = []
+            attrs = []
+            for _k in range(3):
+                verts.append(_v(rng.uniform(-4, 12), rng.uniform(-4, 12)))
+                invws.append(rng.randrange(0x1000, 0x40000))
+                attrs.append(tuple(rng.randrange(0, 0x1000000) for _ in range(4)))
+            v = [Vertex(a.sx, a.sy, 0, iw, 0, at)
+                 for a, iw, at in zip(verts, invws, attrs)]
+            tri = (v[0], v[1], v[2])
+            result = rasterize([tri], 16, 16, interpolate=True)
+            for frag in result.fragments:
+                iwq, aq = perspective_interpolate(*tri, frag.x, frag.y)
+                self.assertEqual(frag.interp_invw, iwq)
+                self.assertEqual(frag.attrs, aq)
+                e0, e1, e2 = edge_values(*tri, frag.x, frag.y)
+                # The model canonicalises by the winding, which is the sign
+                # of the signed area.
+                sign = 1.0 if (e0 + e1 + e2) > 0 else -1.0
+                E = [sign * e for e in (e0, e1, e2)]
+                area2 = E[0] + E[1] + E[2]
+                lam = [E[1] / area2, E[2] / area2, E[0] / area2]
+                den = sum(lam[i] * invws[i] / 65536.0 for i in range(3))
+                self.assertAlmostEqual(iwq / 65536.0, den, places=3)
+                for k in range(4):
+                    num = sum(lam[i] * invws[i] / 65536.0 *
+                              attrs[i][k] / 16777216.0 for i in range(3))
+                    want = num / den * 16777216.0
+                    self.assertLessEqual(abs(aq[k] - want), 2.0)
+
+    def test_interpolation_does_not_change_coverage(self) -> None:
+        tri = (_v(0, 0), _v(5, 1), _v(1, 6))
+        plain = rasterize([tri], 8, 8)
+        interp = rasterize([tri], 8, 8, interpolate=True)
+        self.assertEqual(_pixels(plain), _pixels(interp))
 
 
 class TestSharedEdges(unittest.TestCase):
