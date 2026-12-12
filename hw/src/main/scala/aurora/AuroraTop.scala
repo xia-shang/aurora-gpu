@@ -266,6 +266,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rCountAddr = RegInit(0.U(32.W))
   val rWidth = RegInit(128.U(32.W))
   val rHeight = RegInit(128.U(32.W))
+  val rScissorX = RegInit(0.S(32.W))
+  val rScissorY = RegInit(0.S(32.W))
+  val rScissorW = RegInit(0xFFFF.U(32.W))
+  val rScissorH = RegInit(0xFFFF.U(32.W))
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -547,6 +551,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_COUNTADDR.U(16.W) -> rCountAddr,
       HostRegs.RASTER_WIDTH.U(16.W) -> rWidth,
       HostRegs.RASTER_HEIGHT.U(16.W) -> rHeight,
+      HostRegs.RASTER_SCISSOR_X.U(16.W) -> rScissorX.asUInt,
+      HostRegs.RASTER_SCISSOR_Y.U(16.W) -> rScissorY.asUInt,
+      HostRegs.RASTER_SCISSOR_W.U(16.W) -> rScissorW,
+      HostRegs.RASTER_SCISSOR_H.U(16.W) -> rScissorH,
       HostRegs.RASTER_STATUS.U(16.W) -> Cat(0.U(29.W), rasterFault =/= 0.U, rasterDone, raster.io.busy),
       HostRegs.RASTER_COUNT.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_DBG0.U(16.W) -> Cat(0.U(10.W), raster.io.dbgPending, raster.io.dbgState, 0.U(1.W)),
@@ -728,6 +736,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.RASTER_COUNTADDR.U(16.W)) { rCountAddr := io.host.wdata }
       is(HostRegs.RASTER_WIDTH.U(16.W)) { rWidth := io.host.wdata }
       is(HostRegs.RASTER_HEIGHT.U(16.W)) { rHeight := io.host.wdata }
+      is(HostRegs.RASTER_SCISSOR_X.U(16.W)) { rScissorX := io.host.wdata.asSInt }
+      is(HostRegs.RASTER_SCISSOR_Y.U(16.W)) { rScissorY := io.host.wdata.asSInt }
+      is(HostRegs.RASTER_SCISSOR_W.U(16.W)) { rScissorW := io.host.wdata }
+      is(HostRegs.RASTER_SCISSOR_H.U(16.W)) { rScissorH := io.host.wdata }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -1088,6 +1100,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     Mux(cpEnableSrc, cp.io.raster.countAddr, Cat(0.U((c.addrBits - 32).W), rCountAddr))
   raster.io.widthIn := Mux(cpEnableSrc, cp.io.raster.widthIn, rWidth(15, 0))
   raster.io.heightIn := Mux(cpEnableSrc, cp.io.raster.heightIn, rHeight(15, 0))
+  raster.io.scissorX := rScissorX
+  raster.io.scissorY := rScissorY
+  raster.io.scissorW := rScissorW
+  raster.io.scissorH := rScissorH
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount
