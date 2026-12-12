@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (388 tests, 5 skipped); the Verilator harness runs
+green (389 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 29 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
@@ -25,7 +25,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 388, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 389, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
@@ -63,7 +63,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 388 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 389 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img

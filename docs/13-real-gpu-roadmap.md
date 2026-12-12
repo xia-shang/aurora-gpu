@@ -584,7 +584,7 @@ subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
 `REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
 `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
 `.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
-assembler.  They pass the emulator corpus (388 tests, 5 skipped), the host
+assembler.  They pass the emulator corpus (389 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
@@ -646,7 +646,7 @@ hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
 `ctest --test-dir build/vulkan --output-on-failure` is 29/29 with
 `AURORA_SIM` set; `PYTHONPATH=sw python3 -m unittest discover -s tests` is
-388 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
+389 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
@@ -971,6 +971,29 @@ golden vectors; gem5 and the AISA emulator have no GPU page-table or
 instruction-fetch-translation model, so the gem5 arch gate does not apply and
 no gem5 evidence is claimed.
 
+**G4.4c contention slice.** The shared LSU/fetch MMU port is now exercised
+under real two-warp contention:
+
+- The `SOC_MMU` firmware gains `MMU 2WARP OK`: a `R_BLOCK=64` launch (two
+  32-lane warps) of a 64-element vecadd through the remapped fetch VA
+  `0x4000_3000`, with A/C translated by new leaves `l0[4]`/`l0[5]` and B
+  through the identity leaf. The firmware checks all 64 physical results and
+  the testbench re-reads them plus the `0x3060` evidence block; the full
+  `--mmu` run is 210,410 cycles (up 11,464 from the 198,946-cycle G4.4b
+  baseline).
+- `MmuArbiterSpec` adds a sustained both-valid test: 128 rounds with both
+  ports requesting continuously, one acceptance per three-cycle response
+  round trip, strict owner alternation, owner-only response routing and a
+  final 64/64 data/fetch split (no starvation).
+
+Deliberately **not** claimed: there is still no CU-level fetch-vs-data
+**fault** race test. Both ports can fault only through the same sticky
+`MMU_FAULT` record and the kernel aborts on the first one, so the directed
+race would re-test the existing latch policy rather than arbitration. The
+two-warp SoC stage plus the sustained arbiter unit test are the contention
+evidence; a full fault-race harness (per-port fault queues or a fault-injecting
+MMU model) remains the gap.
+
 **G4.5 status (first increment: device IOMMU on the MCU aperture).** The
 GPU MCU aperture is now translated by a small per-PASID device IOMMU
 (`DeviceIommu.scala`), so firmware can run its GPU-memory accesses through
@@ -1251,7 +1274,7 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 **Depends on:** G0–G7.
 
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
-(Python 388 tests with 5 documented skips, libaurora 212 checks; V0 closure is
+(Python 389 tests with 5 documented skips, libaurora 212 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The **random ISA differential**
 increment runs seeds 0..63 × 300 integer-ALU/SETP/MISC and 32 seeds × 200

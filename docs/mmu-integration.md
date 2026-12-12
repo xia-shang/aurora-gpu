@@ -15,6 +15,10 @@ single-outstanding round-robin `MmuPortArbiter`; fetch faults report ISA code
 3 and set `MMU_FAULT` bit 17 (`exec`). This slice is **partial**: the code VA
 is 32 bits (`codeAddr + entryPc`), and there is still no fetch uTLB, shared
 GPU MMU/PASID, two-stage translation or remote/device TLB shootdown.
+**G4.4c** adds integration-level contention evidence: a real `block=64`
+launch (two 32-lane warps) that translates fetch and data on both warps and
+writes 64 verified results, plus a sustained 128-round both-valid
+`MmuArbiterSpec` run that checks the owner alternates with no starvation.
 Every
 `ComputeUnit` instantiates one `MMU` in its own clock domain when
 `AuroraConfig.useMmu=true`; the LSU translates global `LDG`/`STG`/`LD`/`ST`
@@ -35,14 +39,15 @@ Verification status (this branch):
 | Scala compile | `scripts/sbt.sh hw compile` | pass |
 | MMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.MMUGen build/rtl-mmu"` | `hw/build/rtl-mmu/MMU.sv` |
 | Standalone MMU differential | `python3 tests/mmu/run_mmu.py` | 331/331 requests pass (includes 10 directed exec requests) |
+| LSU/fetch MMU arbiter | `scripts/sbt.sh hw "testOnly aurora.MmuArbiterSpec"` | 2 tests pass: owner routing/round-robin and 128 sustained both-valid rounds (64 data + 64 fetch, alternating, no starvation) |
 | Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 388 tests, 5 skipped, OK |
-| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 155.7 s, 1.10 GB allocated) |
-| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 198,946 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` (see §6) |
-| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 12,004 (`VECADD OK (ring)`), `--ring-multi` 231,565 (`CP RING MULTI OK`), `--triangle32` 108,530 (`TRIANGLE OK`), `--ring --triangle32` 106,051 (`TRIANGLE OK (ring)`) |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 389 tests, 5 skipped, OK |
+| SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
+| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 210,410 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
+| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 12,004 (`VECADD OK (ring)`), `--ring-multi` 231,565 (`CP RING MULTI OK`), `--triangle32` 108,786 (`TRIANGLE OK`), `--ring --triangle32` 106,051 (`TRIANGLE OK (ring)`) |
 
 The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
 aperture (see §7). The MCU aperture is the first device DMA path to leave the
@@ -326,6 +331,14 @@ the owner, and asserts that a second request cannot be accepted while one is
 outstanding. Fetch therefore adds latency but cannot starve the LSU (or vice
 versa).
 
+`MmuArbiterSpec` drives both ports with `valid` held high for 128 rounds. The
+MMU accepts one request per three-cycle round trip (accept, buffered response,
+owner consume) and the selected owner must alternate Data/If/Data/...; the
+test asserts that exactly one port is selected per cycle, the response is
+routed only to that owner, every owner differs from the previous one, and the
+final data/fetch service counts are 64/64. This covers sustained contention
+that the earlier one-request-each directed test did not.
+
 `ComputeUnit` exports the walker as a second memory master:
 
 ```scala
@@ -401,8 +414,9 @@ mode, not a per-warp field; a kernel runs entirely in one mode.
    themselves); `root[1]` → L1; `l1[0]` → L0; `l0[0]` is a 4 KiB leaf
    `VA 0x4000_0000 → PA 0x0001_0000` (A) and `l0[1]` is a 4 KiB leaf
    `VA 0x4000_1000 → PA 0x0001_1000` (C). `l0[3]` maps the remapped fetch
-   window `VA 0x4000_3000 → PA 0x0004_0000` (the code page). `A`/`D` are
-   pre-set.
+   window `VA 0x4000_3000 → PA 0x0004_0000` (the code page). `l0[4]`/`l0[5]`
+   map the G4.4c two-warp buffers `VA 0x4000_4000 → PA 0x0001_5000` (A) and
+   `VA 0x4000_5000 → PA 0x0001_6000` (C). `A`/`D` are pre-set.
 2. Sets `SATP_HI = 8 << 28`, `SATP_LO = 0x50`, `MMU_ENABLE = 1`, `MMU_FLUSH = 1`.
 3. Copies `vecadd_mmu.s` to `0x4_0000` and launches it with the usual launch
    registers. The kernel reads A through the remapped VA, reads B through the
@@ -440,12 +454,24 @@ mode, not a per-warp field; a kernel runs entirely in one mode.
    `0x0302_0201`; U code executed in S-mode → `0x0302_0801`. Bit 17 (exec) is
    set and bit 16 (write) is clear in every word; the faulting VA is
    `0x4000_3000`.
+9. G4.4c two-warp stage (`MMU 2WARP OK`): with the code leaf back at
+   `RX` and the supervisor layout restored, it copies `vecadd_mmu64.s` to
+   `PA 0x0004_0000` and launches it at the remapped fetch VA `0x4000_3000`
+   with `R_BLOCK=64`. Two 32-lane warps therefore fetch-translate
+   independently and each reads 64-element A through `l0[4]`, B through the
+   identity leaf, and writes C through `l0[5]`; the per-warp loads/stores and
+   fetches contend on the shared `MmuPortArbiter`. The firmware checks all 64
+   physical C words (`4*i + 7`), requires no `MMU_FAULT.VALID`, and publishes
+   `{0x4733_4401, 64, fence ack, status}` at `0x0000_3060`. The testbench
+   re-reads the 64 words through the debug port, checks the evidence block
+   and requires the `MMU 2WARP OK` marker.
 
 `tests/soc/soc_tb.cpp --mmu` additionally reads the root/L1/L0 PTE words back
-through the debug port and checks them (including `l0[3]`), and
+through the debug port and checks them (including `l0[3]`), re-reads the 64
+two-warp C words at `0x0001_6000` and the `0x3060` evidence block, and
 `tests/test_soc_mmu_layout.py` rebuilds the same image with the independent
 Python reference model and checks every translation, including the exec fetch
-leaf.
+leaf and the two G4.4c two-warp leaves.
 
 ## 5. Deliberate limitations of this increment
 
@@ -476,6 +502,11 @@ leaf.
   `LDGSTS`/`LDL`/`STL` do not exist in the CU yet.
 - The SoC SRAM is 4 MiB, so the 1 GiB identity leaf effectively wraps above
   the implemented memory; the test only uses the first 4 MiB.
+- G4.4c covers contention with a real two-warp launch and a sustained
+  both-valid arbiter unit test, but not a fetch-vs-data **fault race** at the
+  CU level: both ports can fault in the same window, yet `MMU_FAULT` latches
+  only the first fault and the kernel aborts, so a directed race would mostly
+  re-test the existing sticky-fault policy. That remains the open item.
 
 ### 5.1 gem5 / emulator consistency
 
