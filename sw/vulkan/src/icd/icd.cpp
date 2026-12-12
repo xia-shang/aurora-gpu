@@ -2322,8 +2322,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         *error = "RTL fragment colour staging: " + err;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
+    // G6.6b: the fragment shader now receives the pipeline constant bank, so
+    // the sampled-image descriptor (and push constants) reach the RTL TMU.
+    // fill_pipeline_descriptors already rejects unsupported image/sampler
+    // features loudly.
+    std::vector<uint8_t> fconst(aurora::abi::CONST_BANK_BYTES, 0);
+    VkResult desc_result =
+        fill_pipeline_descriptors(device, cmd, p, &fconst, error);
+    if (desc_result != VK_SUCCESS) return desc_result;
+    const uint32_t fpush = p->layout ? p->layout->push_size : 0;
+    if (fpush) {
+        std::memcpy(fconst.data() + aurora::abi::PUSH_CONSTANT, cmd.push,
+                    fpush > aurora::abi::PUSH_CONSTANT_MAX_BYTES
+                        ? aurora::abi::PUSH_CONSTANT_MAX_BYTES
+                        : fpush);
+    }
     aurora::ShadeJob sj;
     sj.fragment = p->fragment_kernel;
+    sj.fragment.constants = std::move(fconst);
     sj.in_base = fin.base;
     sj.in_stride = static_cast<uint32_t>(fs_stride);
     sj.out_base = color_out.base;
@@ -6246,17 +6262,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         };
         for (const aurora::BindingSlot& b : vcr.bindings) add_binding(b);
         for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
-        // The A20 RTL graphics path has no texture unit; a pipeline that
-        // binds a sampled image must fail loudly rather than execute a TEX
-        // fault inside the simulator.
-        if (d->backend->rtl_graphics() && !p->used_bindings.empty()) {
-            ICD_ERROR("vkCreateGraphicsPipelines: sampled-image descriptors "
-                      "are not implemented on the RTL graphics path (the A20 "
-                      "has no texture unit)");
-            free_obj(p);
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;

@@ -479,8 +479,13 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                                      "implemented by the RTL");
                 break;
             case aisa::CLS_TEX:
-                return reject(i, "a texture instruction is not implemented by "
-                                 "the RTL");
+                // G6.6b: the RTL TMU implements TEX and TLD.  Everything else
+                // in class 5 (LOD/bias/grad/cube/query) still fails loudly.
+                if (in.op_base() != aisa::tex::TEX &&
+                    in.op_base() != aisa::tex::TLD)
+                    return reject(i, "this class-5 texture op is not "
+                                     "implemented by the RTL (TEX/TLD only)");
+                break;
             case aisa::CLS_MMA:
                 return reject(i, "an MMA instruction is not implemented by the "
                                  "RTL build");
@@ -586,6 +591,31 @@ bool SimBackendImpl::relocate_constant_addresses(
             return false;
         }
         std::memcpy(constants->data() + off, &mapped, 8);
+    }
+    // Sampled-image descriptors live at TEXTURE_DESCRIPTOR_TABLE + slot*48.
+    // Only the u64 texel base is a device address; relocate it so the shader's
+    // constant-bank LDC/TEX path sees the image address.
+    for (uint32_t slot = 0; slot < abi::TEXTURE_DESCRIPTOR_MAX; ++slot) {
+        const uint32_t off =
+            abi::TEXTURE_DESCRIPTOR_TABLE + slot * abi::TEXTURE_DESCRIPTOR_BYTES;
+        if (off + abi::TEXTURE_DESCRIPTOR_BYTES > constants->size()) break;
+        uint64_t base = 0;
+        uint32_t width = 0, height = 0, pitch = 0;
+        std::memcpy(&base, constants->data() + off + abi::TEXTURE_TEXEL_BASE, 8);
+        std::memcpy(&width, constants->data() + off + abi::TEXTURE_WIDTH, 4);
+        std::memcpy(&height, constants->data() + off + abi::TEXTURE_HEIGHT, 4);
+        std::memcpy(&pitch, constants->data() + off + abi::TEXTURE_ROW_PITCH, 4);
+        if (base == 0) continue;
+        const uint64_t range = static_cast<uint64_t>(pitch) * height;
+        uint64_t mapped = 0;
+        if (!map_address(rel, base, range, &mapped, error)) {
+            if (error)
+                *error = "texture descriptor slot " + std::to_string(slot) +
+                         ": " + *error;
+            return false;
+        }
+        std::memcpy(constants->data() + off + abi::TEXTURE_TEXEL_BASE, &mapped,
+                    8);
     }
     // Graphics stages carry the staging bases in the constant bank; they are
     // device addresses for the ICD and image addresses for the RTL.
@@ -919,7 +949,9 @@ DispatchResult SimBackendImpl::shade(const ShadeJob& job, Memory& memory) {
                            " exceeds the RTL 16-bit GRID register");
     }
 
-    std::vector<uint8_t> constants(abi::CONST_BANK_BYTES, 0);
+    std::vector<uint8_t> constants = job.fragment.constants;
+    if (constants.size() < abi::CONST_BANK_BYTES)
+        constants.resize(abi::CONST_BANK_BYTES, 0);
     auto put32 = [&](uint32_t off, uint32_t v) {
         std::memcpy(constants.data() + off, &v, 4);
     };

@@ -687,8 +687,28 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:aurora_vk_cube>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}" cube)
-  set_tests_properties(demo_triangle_rtl demo_cube_rtl PROPERTIES
+  # G6.6b: the textured cube executes TEX on the RTL TMU.  The driver allows
+  # at most one 8-bit LSB against the host float reference on bilinear edges.
+  add_test(NAME demo_textured_cube_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_graphics_rtl.py"
+            "$<TARGET_FILE:aurora_vk_textured_cube>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}" textured_cube)
+  set_tests_properties(demo_triangle_rtl demo_cube_rtl
+                       demo_textured_cube_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6b: the G6 texture test (nearest/linear, clamp/repeat, TLD) on the RTL
+  # backend.  The linear comparisons already allow one 8-bit LSB.
+  add_test(NAME texture_sampling_sim
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_ROOT}/build/obj_dir/aurora_sim"
+            "$<TARGET_FILE:test_textures>")
+  set_tests_properties(texture_sampling_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
 endif()
