@@ -21,16 +21,19 @@ The default run is deliberately non-destructive and never rebuilds:
 * stale artifacts are **not** counted as evidence.  The row is a SKIP with the
   stale path, its mtime and the commit it predates.  ``--run-stale`` executes
   such rows for diagnosis but still records them as SKIP;
-* the two ~15 min RTL graphics demos are SKIP unless ``--slow`` is passed;
+* the two ~15 min RTL graphics demos (triangle/cube) are **required** rows and
+  run whenever `build/obj_dir/aurora_sim` is present;
 * the standalone module testbenches rebuild RTL and are SKIP unless
   ``--module-tbs`` is passed;
 * no dEQP-VK binary is downloaded or executed.  The CTS row is a SKIP that
-  points at ``docs/17-conformance.md``; a SKIP is never a pass.
+  points at ``docs/17-conformance.md``; a SKIP is never a pass;
+* legacy tensor/LLM/MMA/cooperative-matrix rows are listed as ``legacy`` and
+  excluded from the required denominator and from ``--strict``.
 
-``--strict`` turns every SKIP (including in-suite skipped Python tests, the
-optional rows and the meta rows) into a failure.  A strict release run
-therefore needs fresh in-tree artifacts, the pinned submodules, ``--slow`` and
-a system that can build the optional rows.
+``--strict`` turns every non-legacy SKIP (including in-suite skipped Python
+tests, the optional rows and the meta rows) into a failure.  A strict release
+run therefore needs fresh in-tree artifacts, the pinned submodules and a system
+that can build the optional rows.
 """
 
 from __future__ import annotations
@@ -66,7 +69,7 @@ LEVEL_SCOPE = {
     "V2": "SoC full-system RTL: CPU+GPU+firmware workload/fault matrix",
     "V3": "calibrated gem5 timing model (L0 architecture gate is not V3)",
     "V4": "FPGA/emulation: synthesis, timing, board soak",
-    "V5": "Vulkan CTS subset, validation layers, LLM end-to-end workloads",
+    "V5": "Vulkan 1.3 graphics + general-compute CTS subset, validation layers",
 }
 
 LEVEL_MISSING = {
@@ -98,10 +101,10 @@ LEVEL_MISSING = {
         "24 h board soak",
     ],
     "V5": [
-        "tracked dEQP-VK subset with an expected-failure list",
+        "tracked dEQP-VK Vulkan 1.3 graphics + general-compute subset with an "
+        "expected-failure list",
         "validation-layer run (errors as failures)",
-        "LLM correctness/perf report on the RTL path; cooperative matrix still "
-        "runs on the RefBackend",
+        "RTL graphics/texture/MSAA coverage beyond the current ICD demos",
     ],
 }
 
@@ -118,12 +121,10 @@ ARTIFACT_FILES = {
     "soc_ring": ["soc/soc_ring.bin"],
     "soc_mmu": ["soc/soc_mmu.bin"],
     "gpu_fw": ["gpu-fw/gpu_fw.bin"],
-    "mma_sim": ["obj_dir_mma/aurora_sim_mma"],
 }
 
 ARTIFACT_SOURCES = {
     **{k: v["sources"] for k, v in g0_gate.ARTIFACTS.items()},
-    "mma_sim": ["hw", "sim", "thirdparty/picorv32"],
 }
 
 
@@ -183,41 +184,6 @@ def file_meta(path: Path, commit_ts: int | None) -> dict:
 
 
 def artifact_meta(build_dir: Path, key: str, commit_ts: int) -> dict:
-    if key == "mma_sim":
-        path = build_dir / "obj_dir_mma" / "aurora_sim_mma"
-        info = {
-            "key": key,
-            "path": str(path),
-            "exists": path.is_file(),
-            "size_bytes": None,
-            "mtime_utc": None,
-            "symlink": None,
-            "resolved": str(path),
-            "sha256": None,
-            "stale": False,
-            "stale_against": None,
-            "external": not path.is_relative_to(ROOT),
-            "files": [],
-        }
-        if info["exists"]:
-            st = path.stat()
-            info["size_bytes"] = st.st_size
-            info["mtime_utc"] = iso(
-                dt.datetime.fromtimestamp(st.st_mtime, dt.timezone.utc)
-            )
-            info["sha256"] = sha256(path)
-        cts = commit_ts_for(ARTIFACT_SOURCES[key])
-        if cts is not None and info["exists"]:
-            info["stale_against"] = {
-                "sha": g0_gate.git("log", "-1", "--format=%H", "--", *ARTIFACT_SOURCES[key]),
-                "commit_mtime_utc": iso(
-                    dt.datetime.fromtimestamp(cts, dt.timezone.utc)
-                ),
-            }
-            info["stale"] = path.stat().st_mtime < cts
-        info["files"] = [file_meta(path, cts)] if info["exists"] else []
-        return info
-
     info = g0_gate.artifact_meta(build_dir, key, commit_ts, {})
     cts = commit_ts_for(ARTIFACT_SOURCES[key])
     extra = []
@@ -336,13 +302,21 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     py = '"$G0_PYTHON"'
     specs: list[Spec] = []
 
+    py_modules = (
+        'MODULES=(); for f in tests/test_*.py; do '
+        'b="$(basename "$f" .py)"; '
+        'case "$b" in test_mma_model) continue ;; esac; '
+        'MODULES+=("tests.$b"); done; '
+        '"$G0_PYTHON" -m unittest "${MODULES[@]}"'
+    )
     specs.append(spec_from_g0(
         base, "python-suite", ("V0",),
-        expect={"tests": 348},
+        cmd=py_modules,
+        expect={"tests": 361},
         expect_text=("OK",),
-        allow_skips=5,
-        sub_skips_note="5 in-suite skips: standalone RTL MMA bench not built "
-                       "(build/mma_obj/mma_sim; docs/mma.md section 8)",
+        allow_skips=0,
+        sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
+                       "is excluded from the required denominator",
     ))
     specs.append(spec_from_g0(
         base, "libaurora-unit", ("V0",),
@@ -359,10 +333,14 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     ))
     specs.append(Spec(
         "vulkan-ctest-host",
-        "Vulkan CTest: host/API entries (17; excludes the 3 RTL-backed entries)",
+        "Vulkan CTest: host API + general-compute entries (12; graphics, RTL "
+        "and legacy tensor entries excluded)",
         ("V5",),
-        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -E '
-            '"^(demo_vecadd_sim|demo_saxpy_sim|sim_backend_unit)$"',
+        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
+            '"^(aisa_encoding|spirv_compiler|spirv2aisa_cli|'
+            'spirv2aisa_rejects_unsupported|llvm_compiler|icd_lifetime|'
+            'loader_enumeration|demo_vecadd|demo_saxpy|demo_matmul|'
+            'divergence_structure|api_trace)$"',
         requires=("vulkan",),
         tools=("ctest",),
         timeout=900,
@@ -370,32 +348,52 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("total", r"out of (\d+)\n", int),
             ("percent_passed", r"(\d+)% tests passed", int),
         ),
-        expect={"total": 17, "percent_passed": 100},
+        expect={"total": 12, "percent_passed": 100},
         expect_text=("100% tests passed",),
     ))
     specs.append(Spec(
-        "vulkan-ctest-rtl",
-        "Vulkan CTest: the 3 RTL SimBackend entries",
+        "vulkan-ctest-graphics",
+        "Vulkan CTest: required host graphics/texture/MSAA entries (7)",
         ("V5",),
         cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
-            '"^(demo_vecadd_sim|demo_saxpy_sim|sim_backend_unit)$"',
-        requires=("vulkan", "sim"),
+            '"^(graphics_pipeline|msaa_pipeline|texture_sampling|'
+            'demo_triangle|demo_cube|demo_textured_cube|demo_msaa)$"',
+        requires=("vulkan",),
         tools=("ctest",),
         timeout=1800,
         parse=(
             ("total", r"out of (\d+)\n", int),
             ("percent_passed", r"(\d+)% tests passed", int),
         ),
-        expect={"total": 3, "percent_passed": 100},
+        expect={"total": 7, "percent_passed": 100},
+        expect_text=("100% tests passed",),
+    ))
+    specs.append(Spec(
+        "vulkan-ctest-rtl",
+        "Vulkan CTest: required RTL SimBackend compute/graphics/TMU entries (8)",
+        ("V5",),
+        cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
+            '"^(demo_vecadd_sim|demo_saxpy_sim|demo_matmul_sim|'
+            'sim_backend_unit|demo_triangle_rtl|demo_cube_rtl|'
+            'demo_textured_cube_rtl|texture_sampling_sim)$"',
+        requires=("vulkan", "sim"),
+        tools=("ctest",),
+        timeout=3600,
+        parse=(
+            ("total", r"out of (\d+)\n", int),
+            ("percent_passed", r"(\d+)% tests passed", int),
+        ),
+        expect={"total": 8, "percent_passed": 100},
         expect_text=("100% tests passed",),
     ))
     specs.append(Spec(
         "llvm-compiler",
-        "LLVM-only compiler CTest gate (6 tests; a skipped llvm_compiler is not a pass)",
+        "LLVM-only compiler CTest gate (4 tests; a skipped llvm_compiler is "
+        "not a pass)",
         ("V5",),
         cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
             '"^(llvm_compiler|spirv_compiler|spirv2aisa_cli|'
-            'spirv2aisa_rejects_unsupported|coopmat_lowering|graphics_pipeline)$"',
+            'spirv2aisa_rejects_unsupported)$"',
         requires=("vulkan",),
         tools=("ctest",),
         timeout=900,
@@ -403,7 +401,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("total", r"out of (\d+)\n", int),
             ("percent_passed", r"(\d+)% tests passed", int),
         ),
-        expect={"total": 6, "percent_passed": 100},
+        expect={"total": 4, "percent_passed": 100},
         expect_text=("100% tests passed",),
         expect_regex=(("llvm_compiler_passed", r"llvm_compiler\s+\.*\s*Passed"),),
         forbid_regex=(("llvm_compiler_skipped", r"llvm_compiler.*Skipped"),),
@@ -493,11 +491,33 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     ))
     specs.append(spec_from_g0(
         base, "rtl-triangle", ("V2",),
+        kind="core",
         expect={"pixels": 16384},
     ))
     specs.append(spec_from_g0(
         base, "rtl-cube", ("V2",),
+        kind="core",
         expect={"pixels": 16384},
+    ))
+    specs.append(Spec(
+        "rtl-tex",
+        "RTL texture unit differential (TEX/TLD vs the fixed-point model)",
+        ("V1", "V2"),
+        cmd=f'{py} tests/run_tex_sim.py --sim "$SIM"',
+        requires=("sim",),
+        timeout=900,
+        parse=(("positive", r"tex-sim summary: (\d+) positive cases exact", int),),
+        expect={"positive": 5},
+        expect_text=("tex-sim summary: 5 positive cases exact, 3 fault cases",),
+    ))
+    specs.append(Spec(
+        "tmu-unit",
+        "RTL texture-unit and texture-cache module TBs (tests/tmu/run.sh)",
+        ("V0", "V1"),
+        cmd="tests/tmu/run.sh",
+        tools=("sbt", "verilator"),
+        timeout=3600,
+        expect_text=("tmu-tb summary:", "cache-tb summary:"),
     ))
     for key in ("soc-default", "soc-ring", "soc-mmu"):
         specs.append(spec_from_g0(
@@ -532,14 +552,35 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         informational=True,
         reason="module TBs rebuild RTL; pass --module-tbs to include them",
     ))
+    # Legacy tensor/LLM/MMA assets are kept visible but are explicitly not
+    # part of the graphics+general-compute release denominator (docs/21).
     specs.append(Spec(
-        "g5-mma-system", "G5 MMA-enabled system differential (opt-in build)",
+        "python-suite-legacy-mma",
+        "Legacy MMA model/coopmat suite (out of scope; not a release row)",
+        ("V0",),
+        kind="legacy",
+        informational=True,
+        reason="legacy tensor/MMA path: excluded from the required Python "
+               "denominator and from the graphics GPU product scope (docs/21)",
+    ))
+    specs.append(Spec(
+        "vulkan-ctest-legacy",
+        "Legacy LLM/cooperative-matrix CTest entries (llm_extensions, "
+        "coopmat_lowering, demo_llm, demo_coopmat)",
+        ("V5",),
+        kind="legacy",
+        informational=True,
+        reason="legacy LLM/cooperative-matrix CTest entries: out of scope and "
+               "excluded from the required Vulkan CTest denominator (docs/21)",
+    ))
+    specs.append(Spec(
+        "g5-mma-system",
+        "Legacy G5 MMA-enabled system differential (out of scope; not run)",
         ("V2", "V5"),
-        cmd='AURORA_MMA_SYSTEM_SIM="$SIM_MMA" tests/run_g5_mma_system.sh',
-        requires=("mma_sim",),
-        timeout=2400,
-        skip_markers=("SKIP g5 MMA system differential",),
-        expect_text=("PASS",),
+        kind="legacy",
+        informational=True,
+        reason="legacy tensor/MMA system path: out of scope; no MMA build is "
+               "required for the graphics GPU (docs/21)",
     ))
     specs.append(Spec(
         "v3-calibrated-timing", "V3 calibrated gem5 timing model", ("V3",),
@@ -805,8 +846,8 @@ def external_required(spec: Spec, artifacts: dict, allowed: bool) -> list[str]:
 
     ``gem5_opt`` is a tool, not a project build artifact, and is handled by
     its own provenance record.  Everything else (the RTL sim, SoC, firmware,
-    Vulkan ICD, MMA sim) must be produced in this worktree for release
-    evidence; a foreign build directory is smoke evidence only.
+    Vulkan ICD) must be produced in this worktree for release evidence; a
+    foreign build directory is smoke evidence only.
     """
     if allowed:
         return []
@@ -888,9 +929,12 @@ def main(argv=None) -> int:
     ap.add_argument("--out-dir", default=None,
                     help="output directory (default build/release/<UTC timestamp>)")
     ap.add_argument("--strict", action="store_true",
-                    help="any SKIP (row, in-suite, meta or optional) fails the run")
+                    help="any non-legacy SKIP (row, in-suite, meta or optional) "
+                         "fails the run")
     ap.add_argument("--slow", action="store_true",
-                    help="run the two ~15 min RTL graphics demos")
+                    help="deprecated compatibility flag; the required RTL "
+                         "triangle/cube graphics rows always run when the "
+                         "simulator exists")
     ap.add_argument("--run-stale", action="store_true",
                     help="execute rows whose artifacts are stale; they still "
                          "record SKIP with observed_status")
@@ -1004,8 +1048,6 @@ def main(argv=None) -> int:
     if resolved_opt:
         env["AURORA_LLVM_OPT"] = resolved_opt
 
-    env["SIM_MMA"] = str(build_dir / "obj_dir_mma" / "aurora_sim_mma")
-
     specs, _ = build_specs(args)
     if args.list:
         for spec in specs:
@@ -1054,7 +1096,6 @@ def main(argv=None) -> int:
     artifacts["gem5_opt"] = gem5_artifact(
         gem5_opt if gem5_opt.is_file() else None, gem5_commit_ts
     )
-    artifacts["mma_sim"] = artifact_meta(build_dir, "mma_sim", revision["head_commit_ts"])
     tools["gem5"] = {
         "opt": str(gem5_opt),
         "available": gem5_opt.is_file(),
@@ -1123,8 +1164,6 @@ def main(argv=None) -> int:
             "--allow-missing-heavy",
             "--only", ",".join(sorted(set(g0_selected))),
         ]
-        if not args.slow:
-            g0_cmd.append("--skip-slow")
         print(f"[release] running G0 matrix: {' '.join(g0_cmd[2:])}", flush=True)
         g0_log = out_dir / "g0-run.log"
         try:
@@ -1156,7 +1195,7 @@ def main(argv=None) -> int:
         if only is not None and spec.id not in only:
             entries.append(skip_entry(spec, "not selected by --only"))
             continue
-        if spec.kind == "meta":
+        if spec.kind in ("meta", "legacy"):
             entry = skip_entry(spec, spec.reason or "no evidence")
             entries.append(entry)
             continue
@@ -1165,7 +1204,7 @@ def main(argv=None) -> int:
         external = external_required(spec, artifacts, args.allow_external_artifacts)
         base_reason = None
         if spec.kind == "slow" and not args.slow:
-            base_reason = "slow RTL graphics demo (~15 min each); pass --slow"
+            base_reason = "slow RTL row; pass --slow"
         elif spec.kind == "optional" and not args.module_tbs:
             base_reason = "opt-in heavy row; pass --module-tbs"
         elif missing:
@@ -1230,6 +1269,8 @@ def main(argv=None) -> int:
     strict_failures: list[str] = []
     if args.strict:
         for entry in entries:
+            if entry["kind"] == "legacy":
+                continue
             if entry["status"] == "SKIP":
                 entry["status"] = "FAIL"
                 entry["reason"] = "strict: " + (entry.get("reason") or "step skipped")
@@ -1258,7 +1299,9 @@ def main(argv=None) -> int:
     )
     passed = sum(1 for e in entries if e["status"] == "PASS")
     failed = sum(1 for e in entries if e["status"] == "FAIL")
-    skipped = sum(1 for e in entries if e["status"] == "SKIP")
+    skipped = sum(1 for e in entries
+                  if e["status"] == "SKIP" and e["kind"] != "legacy")
+    legacy = sum(1 for e in entries if e["kind"] == "legacy")
     verdict = "FAIL" if (
         failed or strict_failures or g0_info.get("error") or changed_artifacts
     ) else "PASS"
@@ -1391,6 +1434,7 @@ def main(argv=None) -> int:
         "levels": levels,
         "summary": {
             "pass": passed, "fail": failed, "skip": skipped, "total": len(entries),
+            "legacy": legacy,
             "in_suite_skips": sub_skips,
             "level_statuses": {l: levels[l]["status"] for l in LEVELS},
         },
@@ -1409,7 +1453,7 @@ def main(argv=None) -> int:
             obs = f" (observed {e['observed_status']})"
         print(f"{e['status']:4s} {e['id']:24s} {str(e['duration_s'] or '-'):>8s}s{obs}{extra}")
     print(f"summary   : pass={passed} fail={failed} skip={skipped} total={len(entries)}"
-          f" in_suite_skips={sub_skips}")
+          f" legacy={legacy} in_suite_skips={sub_skips}")
     print(f"levels    : " + " ".join(f"{l}={levels[l]['status']}" for l in LEVELS))
     print(f"verdict   : {verdict} (complete={str(complete).lower()})")
     print(f"manifest  : {manifest_path}")

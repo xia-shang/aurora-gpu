@@ -3,10 +3,14 @@
 Status: **functional regression harness for the real RTL.**  `tests/run_all_sim.sh`
 builds or reuses `build/obj_dir/aurora_sim` and runs the non-LLM, non-MMA
 feature set serially: the Python model/ISA suite, the AISA v1 system kernels,
-the atomics/coalescer/L2/G3/MCU/CP/MMU/IOMMU/ROP unit benches, the performance
-counters, and the generic Vulkan compute path (loader demos, LLVM compiler and
-the RTL `SimBackend`).  The slow tier adds the RTL triangle/cube graphics
-pipelines, the full generic CTest run and the RV32I SoC.
+the atomics/coalescer/L2/G3/MCU/CP/MMU/IOMMU/ROP/TMU unit benches, the
+performance counters, and the generic Vulkan compute/graphics path (loader
+demos, LLVM compiler and the RTL `SimBackend`).  The slow tier adds the RTL
+triangle/cube graphics pipelines, the full generic CTest run and the RV32I SoC.
+The release gate (`docs/17-release-gate.md`) treats the RTL triangle/cube,
+texture differential (`tests/run_tex_sim.py`) and TMU benches (`tests/tmu/run.sh`)
+as required graphics rows; the legacy tensor/LLM/MMA assets below are excluded
+from its denominator.
 
 This document is the operational counterpart to
 [`06-verification.md`](06-verification.md).  It records the exact commands,
@@ -73,6 +77,8 @@ python3 tests/iommu/run_iommu.py
 tests/l2/run.sh
 python3 tests/atomics/run_smem.py
 python3 tests/perf/run_perf_sim.py
+python3 tests/run_tex_sim.py --sim build/obj_dir/aurora_sim
+tests/tmu/run.sh
 ```
 
 ## 3. Feature inventory
@@ -97,7 +103,9 @@ it.  "Slow" means the step is only in `--slow`.
 | MCU device IOMMU: PASID tables, remap, read-only, contained fault, clear | `mcu` (`mcu-iommu-*`); standalone `iommu-unit` |
 | MCU-driven DISPATCH, context switch, hardware preemption, interrupt-driven mailbox | `mcu` |
 | ROP: depth test, blend, write mask, fault | `rop-unit`; `triangle-rtl` |
-| Rasterizer + VS/FS triangle and cube | `triangle-rtl`, `cube-rtl` (slow) |
+| Rasterizer + VS/FS triangle and cube | `triangle-rtl`, `cube-rtl` (slow tier; required release rows) |
+| Texture sampling (nearest/bilinear, clamp/repeat, TEX/TLD) | `tests/run_tex_sim.py` (RTL-vs-fixed-model differential); `tests/tmu/run.sh` (TextureUnit/TextureCache benches); `demo_textured_cube_rtl` CTest |
+| 4x MSAA | host RefBackend/ICD CTests `msaa_pipeline` and `demo_msaa`; RTL MSAA is not implemented yet |
 | Performance counters, workgroup trace, PC hotspots, `--perf-trace` JSON | `perf`, `g3-scoreboard-smem` |
 | UART | `soc-*` (slow; `soc_tb` prints the UART stream) |
 | Fault paths | MMU/IOMMU unit fault cases, MCU IOMMU fault, SoC MMU fault, ROP fault; illegal-instruction/watchdog RTL path is not a separate step (gap) |
@@ -106,16 +114,25 @@ it.  "Slow" means the step is only in `--slow`.
 | RTL `SimBackend` contract (relocation, descriptors, push constants, copy-back, loud rejection) | `sim-backend-unit`; loader sim demos |
 | ICD/loader object lifetime, enumeration, negative compiler cases | `vulkan-api` |
 
-## 4. Exclusions (LLM/MMA, preserved on `feature/llm-mma`)
+## 4. Legacy exclusions (tensor/LLM/MMA)
 
 The regression deliberately does **not** run or gate on:
 
 - `tests/test_mma_model.py`, `tests/run_mma_f16_sim.py`,
-  `tests/run_g5_mma_system.sh`;
+  `tests/run_g5_mma_system.sh` (the release gate excludes
+  `test_mma_model.py` from the required Python denominator and lists the MMA
+  system row as `legacy`);
 - `tests/programs/gemm_mma.s`, `coopmat_gemm_f16.s`, `coopmat_gemm_int8.s`;
-- CTest `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`;
+- CTest `llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`
+  (the release gate excludes them from the required host CTest denominator and
+  lists them as `legacy`);
 - the `AURORA_MMA_SIM=1` build (`build/obj_dir_mma/aurora_sim_mma`) and the
   LLM/coopmat demos/shaders.
+
+These assets are legacy/unmaintained per
+[`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md): they must not be
+advertised and do not gate the graphics scope. A legacy row is never counted
+as a skip in the required release denominator.
 
 The ordinary Vulkan compute shaders (`vecadd`, `saxpy`, the new `matmul`) and
 the LLVM compiler are in scope: plain GEMM is normal Vulkan compute, not
@@ -133,7 +150,7 @@ functional RTL cycles, not performance claims.
 
 | Step | Status | RTL cycles / evidence |
 |---|---|---|
-| python-suite (352 tests; 381 including the excluded MMA model; 5 gem5 skips) | PASS | — |
+| python-suite (361 tests; legacy `test_mma_model.py` excluded) | PASS | — |
 | smoke-vecadd | PASS | 1018 |
 | smoke-saxpy | PASS | 7162 |
 | smoke-shared-reduce | PASS | 3066 |
@@ -184,9 +201,11 @@ pixels/ROP through that runner's checks.
   build is regressed.
 - **SoC coverage is slow-tier only** and uses the fixed bare-metal firmware;
   UART is observed through `soc_tb`, not a standalone device test.
-- **Vulkan graphics on RTL is slow-tier** and limited to the documented
-  64×64/128×128 subset; textures, MSAA, geometry and cooperative matrix are
-  out of scope.
+- **Vulkan graphics on RTL is still maturing.** Triangle/cube and TEX/TLD run
+  at the documented 64×64/128×128 subset, and texture sampling plus the
+  TextureUnit/TextureCache benches are in scope. RTL MSAA, mipmaps/LOD,
+  geometry/tessellation and ray tracing are not implemented; 4× MSAA is a host
+  RefBackend/ICD CTest today.
 - **The combined `--slow` CTest invocation was not run end-to-end** in this
   environment.  Its generic CTests already ran in the fast tier, the RTL
   triangle/cube graphics ran as separate slow steps, and so did the five SoC
