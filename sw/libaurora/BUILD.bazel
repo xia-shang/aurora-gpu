@@ -14,6 +14,7 @@ cc_library(
     name = "aurora",
     srcs = [
         "src/aurora.c",
+        "src/aurora_context.c",
         "src/aurora_internal.h",
         "src/backend_mock.c",
         "src/backend_sim.c",

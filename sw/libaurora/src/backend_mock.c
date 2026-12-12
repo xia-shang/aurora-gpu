@@ -30,6 +30,9 @@ struct mock_state {
     unsigned launches;
     unsigned rasters;
     unsigned pokes;
+    unsigned ctx_submits;
+    unsigned ctx_nops;
+    unsigned ctx_fences;
 };
 
 static struct mock_state *state_of(aurora_device *dev) {
@@ -226,9 +229,10 @@ static int mock_run_script(aurora_device *dev, const char *script) {
             /* Idle: nothing to do in the mock. */
         } else if (strcmp(cmd, "G") == 0 && ntok == 1) {
             fprintf(stderr,
-                    "[aurora-mock] launches=%u rasters=%u pokes=%u fence=%u\n",
+                    "[aurora-mock] launches=%u rasters=%u pokes=%u fence=%u "
+                    "ctx-submits=%u\n",
                     st->launches, st->rasters, st->pokes,
-                    mock_reg(st, MOCK_REG_FENCE_SEQ));
+                    mock_reg(st, MOCK_REG_FENCE_SEQ), st->ctx_submits);
         } else {
             result = aurora_set_error(AURORA_ERR_INVAL,
                                       "line %u: unknown or malformed command '%s'",
@@ -241,12 +245,51 @@ done:
     return result;
 }
 
+/*
+ * Doorbell for the G7.5 context/queue ABI.  The mock retires the work
+ * synchronously and publishes a 16-byte AuroraCmd header in the queue's ring
+ * BO so the ring head/tail bookkeeping is exercised exactly as a real backend
+ * would: the host writes the header, then advances the tail (doorbell) and the
+ * synchronous model retires it immediately (head == tail).
+ */
+static int mock_queue_submit(struct aurora_queue *q,
+                             const aurora_queue_work *work) {
+    struct mock_state *st = state_of(q->ctx->dev);
+    if (st == NULL || q->ring == NULL) {
+        return aurora_set_error(AURORA_ERR_NODEV, "mock backend state missing");
+    }
+    if (q->ring_tail > q->ring_size || q->ring_size - q->ring_tail < 16u) {
+        return aurora_set_error(AURORA_ERR_PROTO,
+                                "mock ring tail %u is outside ring size %u",
+                                q->ring_tail, q->ring_size);
+    }
+    uint8_t *p = q->ctx->dev->mem + q->ring->addr + q->ring_tail;
+    aurora_write_u32_le(p, work->opcode);
+    p[4] = (uint8_t)(work->flags & 0xffu);
+    p[5] = (uint8_t)((work->flags >> 8) & 0xffu);
+    p[6] = 0u; /* descriptor size: the mock validates only the header */
+    p[7] = 0u;
+    aurora_write_u32_le(p + 8, (uint32_t)(work->payload & 0xffffffffu));
+    aurora_write_u32_le(p + 12, (uint32_t)(work->payload >> 32));
+    q->ring_tail = (q->ring_tail + 16u) % q->ring_size;
+    q->ring_head = q->ring_tail;
+    st->ctx_submits++;
+    if (work->opcode == AURORA_WORK_NOP) {
+        st->ctx_nops++;
+    } else if (work->opcode == AURORA_WORK_FENCE) {
+        st->ctx_fences++;
+    }
+    return AURORA_OK;
+}
+
 static const struct aurora_backend_ops mock_ops = {
     .name = "mock",
     .open = mock_open,
     .close = mock_close,
     .run_script = mock_run_script,
     .map_device_only = true,
+    .supports_contexts = true,
+    .queue_submit = mock_queue_submit,
 };
 
 const struct aurora_backend_ops *aurora_backend_mock(void) {

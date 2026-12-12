@@ -22,7 +22,8 @@ BUILD := build
 LIB := $(BUILD)/libaurora.a
 CLI := $(BUILD)/aurora_run
 
-CORE_OBJS := $(BUILD)/aurora.o $(BUILD)/backend_mock.o $(BUILD)/backend_sim.o
+CORE_OBJS := $(BUILD)/aurora.o $(BUILD)/aurora_context.o \
+             $(BUILD)/backend_mock.o $(BUILD)/backend_sim.o
 CLI_OBJS := $(BUILD)/aurora_run.o
 
 TEST_LIB := $(BUILD)/test_libaurora

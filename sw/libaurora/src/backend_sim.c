@@ -602,6 +602,16 @@ static const struct aurora_backend_ops sim_ops = {
     .close = sim_close,
     .run_script = sim_run_script,
     .map_device_only = true,
+    /*
+     * G7.5 is not supported by this backend in this revision.  The RTL has
+     * CP_CTX_* registers, but sim/main.cpp's script grammar has no
+     * "write CP_CTX registers, ring CP_CTX_TAIL, poll CP_CTX_FENCE_ACK/FAULT"
+     * command and no MMIO readback, and MMIO does not persist across simulator
+     * processes (docs/driver-impl.md section 3.4).  Advertising context
+     * support here would fake isolation, so aurora_context_create() fails with
+     * AURORA_ERR_NOSYS and names the missing hook.
+     */
+    .supports_contexts = false,
 };
 
 const struct aurora_backend_ops *aurora_backend_sim(void) {
