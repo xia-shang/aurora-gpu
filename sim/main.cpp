@@ -23,6 +23,27 @@ static constexpr int MEM_LATENCY = 4;
 // Host register map (keep in sync with hw/src/main/scala/aurora/Host.scala).
 static constexpr uint16_t REG_RASTER_STATUS = 0x009c;
 static constexpr uint16_t REG_RASTER_COUNT = 0x00a8;
+// G6.1 primitive assembler window (Host.scala ASM_BASE).
+static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
+static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
+static constexpr uint16_t REG_ASM_IN_STRIDE = 0x2008;
+static constexpr uint16_t REG_ASM_TRI_BASE = 0x200c;
+static constexpr uint16_t REG_ASM_PRIM_COUNT = 0x2010;
+static constexpr uint16_t REG_ASM_TV_BASE = 0x2014;
+static constexpr uint16_t REG_ASM_VP_X = 0x2018;
+static constexpr uint16_t REG_ASM_VP_Y = 0x201c;
+static constexpr uint16_t REG_ASM_VP_W = 0x2020;
+static constexpr uint16_t REG_ASM_VP_H = 0x2024;
+static constexpr uint16_t REG_ASM_DEPTH_MIN = 0x2028;
+static constexpr uint16_t REG_ASM_DEPTH_MAX = 0x202c;
+static constexpr uint16_t REG_ASM_CULL = 0x2030;
+static constexpr uint16_t REG_ASM_FRONT_CCW = 0x2034;
+static constexpr uint16_t REG_ASM_PROVOKING = 0x2038;
+static constexpr uint16_t REG_ASM_GUARD = 0x203c;
+static constexpr uint16_t REG_ASM_PAYLOAD_OFF = 0x2040;
+static constexpr uint16_t REG_ASM_START = 0x2044;
+static constexpr uint16_t REG_ASM_STATUS = 0x2048;
+static constexpr uint16_t REG_ASM_TRI_COUNT = 0x204c;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
 static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
@@ -1032,6 +1053,58 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       if (!wait_status(0x08, 0x2, 0x4, t0, max_cycles, "fragment kernel")) return false;
       fprintf(stderr, "script: fragment kernel done in %llu cycles (grid=%u)\n",
               (unsigned long long)(cycle_count - t0), grid);
+    } else if (cmd == "A") {
+      // G6.1 assemble + raster job:
+      // <inBase> <vcount> <inStride> <triBase> <triCountAddr> <tvBase>
+      // <vpX> <vpY> <vpW> <vpH> <dMin> <dMax> <cull> <frontCcw> <provoking>
+      // <guard> <payloadOff> <fragBase> <fragCountAddr> <width> <height>
+      // Viewport/depth values are signed 16.16 fixed point.
+      std::string ib, vc, is, tb, tc, tv, vx, vy, vw, vh, dmin, dmax, cull,
+          fccw, prov, guard, poff, fb, ca, w, h;
+      if (!(ss >> ib >> vc >> is >> tb >> tc >> tv >> vx >> vy >> vw >> vh >>
+            dmin >> dmax >> cull >> fccw >> prov >> guard >> poff >> fb >> ca >>
+            w >> h)) {
+        fprintf(stderr, "script %d: bad A\n", lineno);
+        return false;
+      }
+      auto s32 = [](const std::string& s) {
+        return (uint32_t)std::strtol(s.c_str(), nullptr, 0);
+      };
+      host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
+      host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
+      host_write(REG_ASM_IN_STRIDE, (uint32_t)std::strtoul(is.c_str(), nullptr, 0));
+      host_write(REG_ASM_TRI_BASE, (uint32_t)std::strtoul(tb.c_str(), nullptr, 0));
+      host_write(REG_ASM_PRIM_COUNT, (uint32_t)std::strtoul(tc.c_str(), nullptr, 0));
+      host_write(REG_ASM_TV_BASE, (uint32_t)std::strtoul(tv.c_str(), nullptr, 0));
+      host_write(REG_ASM_VP_X, s32(vx));
+      host_write(REG_ASM_VP_Y, s32(vy));
+      host_write(REG_ASM_VP_W, s32(vw));
+      host_write(REG_ASM_VP_H, s32(vh));
+      host_write(REG_ASM_DEPTH_MIN, s32(dmin));
+      host_write(REG_ASM_DEPTH_MAX, s32(dmax));
+      host_write(REG_ASM_CULL, (uint32_t)std::strtoul(cull.c_str(), nullptr, 0) & 3u);
+      host_write(REG_ASM_FRONT_CCW, (uint32_t)std::strtoul(fccw.c_str(), nullptr, 0) & 1u);
+      host_write(REG_ASM_PROVOKING, (uint32_t)std::strtoul(prov.c_str(), nullptr, 0) & 1u);
+      host_write(REG_ASM_GUARD, (uint32_t)std::strtoul(guard.c_str(), nullptr, 0) & 0xFu);
+      host_write(REG_ASM_PAYLOAD_OFF, (uint32_t)std::strtoul(poff.c_str(), nullptr, 0) & 0xFFFFu);
+      host_write(REG_ASM_START, 1);
+      uint64_t ta = cycle_count;
+      if (!wait_status(REG_ASM_STATUS, 0x2, 0x4, ta, max_cycles, "assemble"))
+        return false;
+      uint32_t tris = host_read(REG_ASM_TRI_COUNT);
+      fprintf(stderr, "script: assemble done in %llu cycles, tris=%u\n",
+              (unsigned long long)(cycle_count - ta), tris);
+      host_write(0x80, (uint32_t)std::strtoul(tb.c_str(), nullptr, 0));
+      host_write(0x84, tris);
+      host_write(0x88, (uint32_t)std::strtoul(fb.c_str(), nullptr, 0));
+      host_write(0x8c, (uint32_t)std::strtoul(ca.c_str(), nullptr, 0));
+      host_write(0x90, (uint32_t)std::strtoul(w.c_str(), nullptr, 0));
+      host_write(0x94, (uint32_t)std::strtoul(h.c_str(), nullptr, 0));
+      host_write(0x98, 1);
+      uint64_t t0 = cycle_count;
+      if (!wait_status(0x9c, 0x2, 0x4, t0, max_cycles, "raster")) return false;
+      fprintf(stderr, "script: raster done in %llu cycles, frags=%u\n",
+              (unsigned long long)(cycle_count - t0), host_read(0xa8));
     } else if (cmd == "R") {
       std::string vb, tc, fb, ca, w, h;
       if (!(ss >> vb >> tc >> fb >> ca >> w >> h)) { fprintf(stderr, "script %d: bad R\n", lineno); return false; }

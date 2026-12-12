@@ -57,6 +57,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     }
   }
   val raster = Module(new Rasterizer(c))
+  val asm = Module(new PrimitiveAssembler(c))
   val rop: ROPPorts =
     if (monolithic) {
       Module(new ROP(c))
@@ -105,7 +106,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
-  val arb = Module(new MemArbiter(c, cuMasters + 6))
+  val arb = Module(new MemArbiter(c, cuMasters + 7))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -116,6 +117,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   arb.io.in(cuMasters + 3) <> rop.io.mem
   arb.io.in(cuMasters + 4) <> mcu.io.iommuMem
   arb.io.in(cuMasters + 5) <> mcu.io.iommuPtMem
+  arb.io.in(cuMasters + 6) <> asm.io.mem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -255,6 +257,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
   val rasterFault = RegInit(0.U(8.W))
+
+  // G6.1 primitive assembler configuration/status (0x2000 window).
+  val asmInBase = RegInit(0.U(32.W))
+  val asmVCount = RegInit(0.U(32.W))
+  val asmInStride = RegInit(0.U(32.W))
+  val asmTriBase = RegInit(0.U(32.W))
+  val asmPrimCountAddr = RegInit(0.U(32.W))
+  val asmTvBase = RegInit(0.U(32.W))
+  val asmVpX = RegInit(0.S(32.W))
+  val asmVpY = RegInit(0.S(32.W))
+  val asmVpW = RegInit(128.S(32.W))
+  val asmVpH = RegInit(128.S(32.W))
+  val asmDepthMin = RegInit(0.S(32.W))
+  val asmDepthMax = RegInit(1.S(32.W))
+  val asmCull = RegInit(0.U(2.W))
+  val asmFrontCcw = RegInit(false.B)
+  val asmProvoking = RegInit(1.U(1.W))
+  val asmGuard = RegInit(2.U(4.W))
+  val asmPayloadOff = RegInit(0.U(16.W))
+  val asmStart = RegInit(false.B)
+  asmStart := false.B
+  val asmDone = RegInit(false.B)
+  val asmFault = RegInit(0.U(8.W))
 
   // ROP configuration, start pulse and completion.
   val ropFragBase = RegInit(0.U(32.W))
@@ -497,6 +522,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_DBG1.U(16.W) -> Cat(raster.io.dbgCurY, raster.io.dbgCurX),
       HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
+      HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
+      HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
+      HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(27.W), asm.io.dbgState),
       HostRegs.ARB_DBG.U(16.W) ->
         Cat(0.U(8.W), arb.io.dbgRespValid, arb.io.dbgOwner, arb.io.dbgBusy).pad(32),
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
@@ -642,6 +670,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           rasterStart := true.B
           rasterDone := false.B
           rasterFault := 0.U
+        }
+      }
+      is(HostRegs.ASM_IN_BASE.U(16.W)) { asmInBase := io.host.wdata }
+      is(HostRegs.ASM_VCOUNT.U(16.W)) { asmVCount := io.host.wdata }
+      is(HostRegs.ASM_IN_STRIDE.U(16.W)) { asmInStride := io.host.wdata }
+      is(HostRegs.ASM_TRI_BASE.U(16.W)) { asmTriBase := io.host.wdata }
+      is(HostRegs.ASM_PRIM_COUNT_ADDR.U(16.W)) { asmPrimCountAddr := io.host.wdata }
+      is(HostRegs.ASM_TV_BASE.U(16.W)) { asmTvBase := io.host.wdata }
+      is(HostRegs.ASM_VP_X.U(16.W)) { asmVpX := io.host.wdata.asSInt }
+      is(HostRegs.ASM_VP_Y.U(16.W)) { asmVpY := io.host.wdata.asSInt }
+      is(HostRegs.ASM_VP_W.U(16.W)) { asmVpW := io.host.wdata.asSInt }
+      is(HostRegs.ASM_VP_H.U(16.W)) { asmVpH := io.host.wdata.asSInt }
+      is(HostRegs.ASM_DEPTH_MIN.U(16.W)) { asmDepthMin := io.host.wdata.asSInt }
+      is(HostRegs.ASM_DEPTH_MAX.U(16.W)) { asmDepthMax := io.host.wdata.asSInt }
+      is(HostRegs.ASM_CULL.U(16.W)) { asmCull := io.host.wdata(1, 0) }
+      is(HostRegs.ASM_FRONT_CCW.U(16.W)) { asmFrontCcw := io.host.wdata(0) }
+      is(HostRegs.ASM_PROVOKING.U(16.W)) { asmProvoking := io.host.wdata(0) }
+      is(HostRegs.ASM_GUARD.U(16.W)) { asmGuard := io.host.wdata(3, 0) }
+      is(HostRegs.ASM_PAYLOAD_OFF.U(16.W)) { asmPayloadOff := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_START.U(16.W)) {
+        when(io.host.wdata(0)) {
+          asmStart := true.B
+          asmDone := false.B
+          asmFault := 0.U
         }
       }
       is(HostRegs.ROP_FRAG_BASE.U(16.W)) { ropFragBase := io.host.wdata }
@@ -946,6 +998,32 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   when(raster.io.done) {
     when(raster.io.fault =/= 0.U) { rasterFault := raster.io.fault }
     when(l2Active) { l2PendRaster := true.B }.otherwise { rasterDone := true.B }
+  }
+
+  // G6.1 primitive assembler (host MMIO path only; the ring path keeps the
+  // pre-transformed-rasterizer command sequence).
+  asm.io.start := asmStart && !asm.io.busy
+  asm.io.inBase := Cat(0.U((c.addrBits - 32).W), asmInBase)
+  asm.io.vertexCount := asmVCount
+  asm.io.inStride := asmInStride(15, 0)
+  asm.io.triBase := Cat(0.U((c.addrBits - 32).W), asmTriBase)
+  asm.io.primCountAddr := Cat(0.U((c.addrBits - 32).W), asmPrimCountAddr)
+  asm.io.tvBase := Cat(0.U((c.addrBits - 32).W), asmTvBase)
+  asm.io.vpX := asmVpX
+  asm.io.vpY := asmVpY
+  asm.io.vpW := asmVpW
+  asm.io.vpH := asmVpH
+  asm.io.depthMin := asmDepthMin
+  asm.io.depthMax := asmDepthMax
+  asm.io.cullFront := asmCull(0)
+  asm.io.cullBack := asmCull(1)
+  asm.io.frontCcw := asmFrontCcw
+  asm.io.provokingLast := asmProvoking(0)
+  asm.io.guard := asmGuard
+  asm.io.payloadOffset := asmPayloadOff
+  when(asm.io.done) {
+    asmDone := true.B
+    when(asm.io.fault =/= 0.U) { asmFault := asm.io.fault }
   }
 
   rop.io.start := Mux(cpEnableSrc, cp.io.rop.start, ropStart)

@@ -230,9 +230,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
     tri,                   // triangle index
     wordOf(line0, 4),      // RGBA8 from v0
     wordOf(line0, 3),      // invw16.16 from v0
-    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W),
-    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W),
-    0.U(32.W), 0.U(32.W)
+    0.U(32.W),
+    wordOf(line0, 5),      // primitive id from v0 (G6.1 assembly)
+    0.U(32.W), 0.U(32.W), 0.U(32.W),
+    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W)
   ))
   val fragData = fragWords.asUInt
 
