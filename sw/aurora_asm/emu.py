@@ -34,7 +34,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import isa, mma
+from . import isa, mma, srgb
 
 __all__ = [
     "Fault", "FaultCode", "Result", "run", "load_program_words", "main",
@@ -1668,17 +1668,22 @@ class _Sim:
     # -- texture ----------------------------------------------------------
     def _exec_tex(self, warp: _Warp, inst: isa.Instruction,
                   mask: int) -> None:
-        """G6.6b increment 1: RGBA8 2D TEX/TLD with the fixed-point contract.
+        """G6.6c: RGBA8 2D TEX/TXL/TLD with mips, trilinear and sRGB.
 
         This is the normative model the RTL TB and the raw-kernel differential
         compare against.  The descriptor lives in the constant bank; texels
-        live in flat device memory.  LOD/mips/sRGB/anisotropy are rejected.
+        live in flat device memory.  TLD always fetches mip 0 with integer
+        coordinates; TEX uses the descriptor LOD bias; TXL takes an explicit
+        LOD from ra+2.  Anisotropy, cube/array images and integer formats are
+        rejected loudly.
         """
         op = inst.op_base
-        if op not in (0, 3):
+        if op not in (0, 1, 3):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         f"TEX opcode {op} is not implemented (TEX/TLD only)")
+                         f"TEX opcode {op} is not implemented "
+                         "(TEX/TXL/TLD only)")
         tld = op == 3
+        txl = op == 1
         desc_off = None
         for lane in _lanes(mask):
             off = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
@@ -1703,12 +1708,34 @@ class _Sim:
         wrap_u = int.from_bytes(bank[desc_off + 24:desc_off + 28], "little")
         wrap_v = int.from_bytes(bank[desc_off + 28:desc_off + 32], "little")
         fmt = int.from_bytes(bank[desc_off + 32:desc_off + 36], "little")
+        mip_count = int.from_bytes(bank[desc_off + 36:desc_off + 40], "little")
+        mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
+        flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
         if (width == 0 or height == 0 or width > 4096 or height > 4096 or
-                pitch < width * 4 or filt > 1 or wrap_u > 1 or wrap_v > 1 or
-                fmt != 0):
+                pitch < width * 4 or filt > 1 or wrap_u > 1 or wrap_v > 1):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
-                         "TEX descriptor is invalid (RGBA8, 1..4096, "
-                         "filter 0/1, wrap 0/1)")
+                         "TEX descriptor is invalid (1..4096, filter 0/1, "
+                         "wrap 0/1, pitch >= width*4)")
+        if fmt not in (0, 1):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
+                         "RGBA8_SRGB=1; integer formats are deferred)")
+        mips = 1 if mip_count <= 1 else mip_count
+        if mips > 13:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX mip count {mips} exceeds the 4096-level "
+                         "ladder (max 13)")
+        if mip_stride != 0 and mip_stride % 4 != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX mip stride {mip_stride} must be 0 or a "
+                         "multiple of 4")
+        if flags & ~0xFF03:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX descriptor flags 0x{flags:08x} use reserved "
+                         "bits (valid: bit0 sRGB, bit1 trilinear, 8..15 bias)")
+        srgb_decode = fmt == 1 or bool(flags & 0x1)
+        trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
+        lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
 
         def q16(x: float, repeat: bool) -> int:
             if math.isnan(x) or math.isinf(x):
@@ -1729,15 +1756,69 @@ class _Sim:
                 return n - 1
             return i
 
-        def texel(x: int, y: int, lane: int) -> tuple[int, int, int, int]:
-            addr = base + y * pitch + 4 * x
+        # Mip geometry.  Level 0 keeps the descriptor width/height/pitch; a
+        # zero stride means the levels are tightly packed after level 0 (the
+        # ICD layout), otherwise level i starts at base + i*mip_stride with a
+        # tightly packed row pitch of max(1, width>>i)*4.
+        def level_dims(i: int) -> tuple[int, int]:
+            return (max(1, width >> i), max(1, height >> i))
+
+        def level_pitch(i: int) -> int:
+            return pitch if i == 0 else level_dims(i)[0] * 4
+
+        level_off = [0] * mips
+        for i in range(1, mips):
+            level_off[i] = level_off[i - 1] + level_pitch(i - 1) * \
+                level_dims(i - 1)[1]
+
+        def level_base(i: int) -> int:
+            if mip_stride:
+                return base + i * mip_stride
+            return base + level_off[i]
+
+        def texel(i: int, x: int, y: int,
+                  lane: int) -> tuple[int, int, int, int]:
+            addr = level_base(i) + y * level_pitch(i) + 4 * x
             if addr < 0 or addr + 4 > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,
-                             f"TEX texel ({x},{y}) is outside memory", lane)
+                             f"TEX mip {i} texel ({x},{y}) is outside memory",
+                             lane)
             return tuple(self.memory[addr:addr + 4])  # type: ignore[return-value]
 
         def to_f32(c: int) -> int:
+            if srgb_decode:
+                return srgb.decode_u8(c)
             return _f32_bits(float(c) / 255.0)
+
+        def sample_level(i: int, qu: int, qv: int,
+                         lane: int) -> tuple[int, int, int, int]:
+            w, h = level_dims(i)
+            sx = qu * w
+            sy = qv * h
+            if filt == 0:
+                return texel(i, clamp_index(sx >> 16, w),
+                             clamp_index(sy >> 16, h), lane)
+            fxs = sx - 32768
+            fys = sy - 32768
+            x0 = fxs >> 16
+            y0 = fys >> 16
+            tx = fxs & 0xFFFF
+            ty = fys & 0xFFFF
+            ix0 = clamp_index(x0, w)
+            ix1 = clamp_index(x0 + 1, w)
+            iy0 = clamp_index(y0, h)
+            iy1 = clamp_index(y0 + 1, h)
+            c00 = texel(i, ix0, iy0, lane)
+            c10 = texel(i, ix1, iy0, lane)
+            c01 = texel(i, ix0, iy1, lane)
+            c11 = texel(i, ix1, iy1, lane)
+            out = []
+            for ch in range(4):
+                h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
+                h1 = c01[ch] * (65536 - tx) + c11[ch] * tx
+                val = h0 * (65536 - ty) + h1 * ty
+                out.append((val + (1 << 31)) >> 32)
+            return tuple(out)  # type: ignore[return-value]
 
         for lane in _lanes(mask):
             if tld:
@@ -1749,41 +1830,38 @@ class _Sim:
                     raise _Fault(FaultCode.PAGE_FAULT,
                                  f"TLD texel ({x},{y}) outside "
                                  f"{width}x{height}", lane)
-                c = texel(x, y, lane)
+                c = texel(0, x, y, lane)
                 out = [to_f32(v) for v in c]
             else:
                 u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
                 v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
                 qu = q16(u, wrap_u == 1)
                 qv = q16(v, wrap_v == 1)
-                sx = qu * width
-                sy = qv * height
-                if filt == 0:
-                    x = clamp_index(sx >> 16, width)
-                    y = clamp_index(sy >> 16, height)
-                    c = texel(x, y, lane)
-                    out = [to_f32(v) for v in c]
+                lodf = 0.0
+                if txl:
+                    lodf = _f32(self._read_reg(warp, lane, inst.ra + 2,
+                                               inst.ra_uni))
+                    if not math.isfinite(lodf):
+                        lodf = 0.0
+                lodf = min(max(lodf, 0.0), 32.0)
+                lq = int(math.floor(lodf * 65536.0))
+                lq += int(round(lod_bias * 4096.0))
+                lq = min(max(lq, 0), (mips - 1) << 16)
+                if trilinear:
+                    a = lq >> 16
+                    wgt = lq & 0xFFFF
+                    b = min(a + 1, mips - 1)
+                    if a == b:
+                        wgt = 0
+                    ca = sample_level(a, qu, qv, lane)
+                    cb = sample_level(b, qu, qv, lane)
+                    c = tuple(
+                        (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768) >> 16
+                        for ch in range(4))  # type: ignore[assignment]
                 else:
-                    fxs = sx - 32768
-                    fys = sy - 32768
-                    x0 = fxs >> 16
-                    y0 = fys >> 16
-                    tx = fxs & 0xFFFF
-                    ty = fys & 0xFFFF
-                    ix0 = clamp_index(x0, width)
-                    ix1 = clamp_index(x0 + 1, width)
-                    iy0 = clamp_index(y0, height)
-                    iy1 = clamp_index(y0 + 1, height)
-                    c00 = texel(ix0, iy0, lane)
-                    c10 = texel(ix1, iy0, lane)
-                    c01 = texel(ix0, iy1, lane)
-                    c11 = texel(ix1, iy1, lane)
-                    out = []
-                    for ch in range(4):
-                        h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
-                        h1 = c01[ch] * (65536 - tx) + c11[ch] * tx
-                        val = h0 * (65536 - ty) + h1 * ty
-                        out.append(to_f32((val + (1 << 31)) >> 32))
+                    mip = min((lq + 0x8000) >> 16, mips - 1)
+                    c = sample_level(mip, qu, qv, lane)
+                out = [to_f32(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])
 
