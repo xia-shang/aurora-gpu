@@ -84,15 +84,17 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   *
   * Per triangle the rasterizer reads 128 bytes of packed vertex data (three
   * 32-byte records at byte offsets 0/32/64, 16.16 signed positions in words
-  * 0/1). It walks the clamped bounding box, evaluates the three 16.16 edge
-  * functions at each pixel center `(x<<16)+0x8000`, and writes one 64-byte
-  * fragment record per covered pixel:
+  * 0/1), or 192 bytes when the second varying block is present. It walks the
+  * clamped bounding box, evaluates the three 16.16 edge functions at each
+  * pixel center `(x<<16)+0x8000`, and writes one 64-byte fragment record per
+  * covered pixel:
   *
   * {{{
   *   word 0  x                   word 4  flat payload (provoking vertex)
   *   word 1  y                   word 5  invw 16.16 (v0, or interpolated)
-  *   word 2  depth (v0)          word 7  primitive id
-  *   word 3  triangle index      words 8..11 interpolated attrs (G6.2 mode)
+  *   word 2  depth (interpolated)word 7  primitive id
+  *   word 3  triangle index      words 8..11 first varying block
+  *                               words 12..15 second block (interp2 mode)
   * }}}
   *
   * v2 increments (G6.2): the Vulkan top-left fill rule decides which triangle
