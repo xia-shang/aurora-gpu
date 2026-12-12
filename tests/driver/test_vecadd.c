@@ -153,6 +153,16 @@ int main(int argc, char **argv) {
     printf("test_vecadd: backend=%s device_version=0x%08x\n",
            aurora_backend_name(dev), aurora_device_version(dev));
 
+    /* G7.5: the Verilator script backend has no CP_CTX doorbell/wait/readback
+     * hook.  It must fail loudly instead of presenting fake context
+     * isolation; the error string names the missing hook. */
+    aurora_context *ctx = NULL;
+    int crc = aurora_context_create(dev, NULL, &ctx);
+    CHECK(crc == AURORA_ERR_NOSYS);
+    CHECK(ctx == NULL);
+    CHECK(strstr(aurora_last_error_string(), "CP_CTX") != NULL);
+    printf("test_vecadd: G7.5 context ABI loud-fail PASS (missing CP_CTX hook)\n");
+
     int result = 1;
     if (aurora_kernel_load(dev, kernel_bytes, kernel_len, 0) != AURORA_OK) {
         fprintf(stderr, "test_vecadd: kernel_load failed: %s (%s)\n",

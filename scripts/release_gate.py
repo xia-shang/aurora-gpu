@@ -346,7 +346,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     ))
     specs.append(spec_from_g0(
         base, "libaurora-unit", ("V0",),
-        expect={"checks": 212},
+        expect={"checks": 415},
     ))
     specs.append(Spec(
         "litmus-emulator", "Litmus outcome-set gate on the reference emulator",
