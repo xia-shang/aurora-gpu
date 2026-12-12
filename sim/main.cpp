@@ -38,6 +38,21 @@ static constexpr uint16_t REG_ROP_START = 0x016c;
 static constexpr uint16_t REG_ROP_STATUS = 0x0170;
 static constexpr uint16_t REG_ROP_PASSED = 0x0174;
 static constexpr uint16_t REG_ROP_FAULT = 0x0178;
+// G6.4 ROP v2 window (Host.scala 0x0400..0x0434).
+static constexpr uint16_t REG_ROP_COLOR_FORMAT = 0x0400;
+static constexpr uint16_t REG_ROP_DEPTH_FORMAT = 0x0404;
+static constexpr uint16_t REG_ROP_STENCIL_ENABLE = 0x0408;
+static constexpr uint16_t REG_ROP_STENCIL_FUNC = 0x040c;
+static constexpr uint16_t REG_ROP_STENCIL_OPS = 0x0410;
+static constexpr uint16_t REG_ROP_STENCIL_BASE = 0x0414;
+static constexpr uint16_t REG_ROP_CLEAR = 0x0418;
+static constexpr uint16_t REG_ROP_CLEAR_COLOR0 = 0x041c;
+static constexpr uint16_t REG_ROP_CLEAR_COLOR1 = 0x0420;
+static constexpr uint16_t REG_ROP_CLEAR_DEPTH = 0x0424;
+static constexpr uint16_t REG_ROP_CLEAR_STENCIL = 0x0428;
+static constexpr uint16_t REG_ROP_CLEARED = 0x042c;
+static constexpr uint16_t REG_ROP_CLEAR_LINES = 0x0430;
+static constexpr uint16_t REG_ROP_CYCLES = 0x0434;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -970,8 +985,9 @@ static bool wait_status(uint16_t status_addr, uint32_t done_mask, uint32_t fault
           (unsigned long long)(cycle_count - start_cycle), host_read(0x90), host_read(0x94),
           host_read(0x9c) & 1, (host_read(0x9c) >> 1) & 1, (host_read(0x9c) >> 2) & 1, host_read(0xa8));
   if (status_addr == REG_ROP_STATUS) {
-    fprintf(stderr, "  rop: status=0x%x passed=%u fault=%u\n",
-            host_read(REG_ROP_STATUS), host_read(REG_ROP_PASSED), host_read(REG_ROP_FAULT));
+    fprintf(stderr, "  rop: status=0x%x passed=%u fault=%u cleared=%u lines=%u\n",
+            host_read(REG_ROP_STATUS), host_read(REG_ROP_PASSED), host_read(REG_ROP_FAULT),
+            host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES));
   }
   {
     uint32_t fc = host_read(0xa8), fb = host_read(0x88);
@@ -1049,24 +1065,49 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
     } else if (cmd == "O") {
       // ROP job: <fragBase> <colorBase> <depthBase> <countAddr> <width> <height>
       //          <depthEnable> <depthWrite> <depthFunc> <blendMode> <writeMask>
+      //          [colorFormat depthFormat stencilEnable stencilFunc stencilRef
+      //           stencilReadMask stencilWriteMask sfail zfail zpass stencilBase
+      //           clearMask clearColor0 clearColor1 clearDepth clearStencil]
       // The fragment count is read from the rasterizer's count word, exactly
-      // like LF, so the host does not have to duplicate it.
-      std::string fb, cb, db, ca, w, h, de, dw, df, bm, wm;
-      if (!(ss >> fb >> cb >> db >> ca >> w >> h >> de >> dw >> df >> bm >> wm)) {
-        fprintf(stderr, "script %d: bad O\n", lineno); return false;
-      }
-      const uint32_t count = get_word(std::strtoull(ca.c_str(), nullptr, 0));
-      host_write(REG_ROP_FRAG_BASE, (uint32_t)std::strtoul(fb.c_str(), nullptr, 0));
-      host_write(REG_ROP_COLOR_BASE, (uint32_t)std::strtoul(cb.c_str(), nullptr, 0));
-      host_write(REG_ROP_DEPTH_BASE, (uint32_t)std::strtoul(db.c_str(), nullptr, 0));
+      // like LF, so the host does not have to duplicate it.  The optional
+      // fields are the G6.4 ROP v2 configuration; absent values keep the
+      // legacy RGBA8/D24/no-stencil/no-clear defaults.
+      std::vector<std::string> tok;
+      for (std::string t; ss >> t;) tok.push_back(t);
+      if (tok.size() < 11) { fprintf(stderr, "script %d: bad O\n", lineno); return false; }
+      auto num = [&](size_t i, uint64_t def) -> uint64_t {
+        return i < tok.size() ? std::strtoull(tok[i].c_str(), nullptr, 0) : def;
+      };
+      const uint32_t count = get_word(num(3, 0));
+      host_write(REG_ROP_FRAG_BASE, (uint32_t)num(0, 0));
+      host_write(REG_ROP_COLOR_BASE, (uint32_t)num(1, 0));
+      host_write(REG_ROP_DEPTH_BASE, (uint32_t)num(2, 0));
       host_write(REG_ROP_FRAG_COUNT, count);
-      host_write(REG_ROP_WIDTH, (uint32_t)std::strtoul(w.c_str(), nullptr, 0));
-      host_write(REG_ROP_HEIGHT, (uint32_t)std::strtoul(h.c_str(), nullptr, 0));
-      host_write(REG_ROP_DEPTH_ENABLE, (uint32_t)std::strtoul(de.c_str(), nullptr, 0) & 1u);
-      host_write(REG_ROP_DEPTH_WRITE, (uint32_t)std::strtoul(dw.c_str(), nullptr, 0) & 1u);
-      host_write(REG_ROP_DEPTH_FUNC, (uint32_t)std::strtoul(df.c_str(), nullptr, 0) & 3u);
-      host_write(REG_ROP_BLEND_MODE, (uint32_t)std::strtoul(bm.c_str(), nullptr, 0) & 3u);
-      host_write(REG_ROP_WRITE_MASK, (uint32_t)std::strtoul(wm.c_str(), nullptr, 0) & 0xFu);
+      host_write(REG_ROP_WIDTH, (uint32_t)num(4, 0));
+      host_write(REG_ROP_HEIGHT, (uint32_t)num(5, 0));
+      host_write(REG_ROP_DEPTH_ENABLE, (uint32_t)num(6, 0) & 1u);
+      host_write(REG_ROP_DEPTH_WRITE, (uint32_t)num(7, 0) & 1u);
+      host_write(REG_ROP_DEPTH_FUNC, (uint32_t)num(8, 0) & 7u);
+      host_write(REG_ROP_BLEND_MODE, (uint32_t)num(9, 0) & 0xFu);
+      host_write(REG_ROP_WRITE_MASK, (uint32_t)num(10, 0) & 0xFu);
+      host_write(REG_ROP_COLOR_FORMAT, (uint32_t)num(11, 0) & 3u);
+      host_write(REG_ROP_DEPTH_FORMAT, (uint32_t)num(12, 0) & 3u);
+      host_write(REG_ROP_STENCIL_ENABLE, (uint32_t)num(13, 0) & 1u);
+      host_write(REG_ROP_STENCIL_FUNC,
+                 ((uint32_t)num(14, 0) & 7u) |
+                 (((uint32_t)num(15, 0) & 0xFFu) << 3) |
+                 (((uint32_t)num(16, 0) & 0xFFu) << 11) |
+                 (((uint32_t)num(17, 0) & 0xFFu) << 19));
+      host_write(REG_ROP_STENCIL_OPS,
+                 ((uint32_t)num(18, 0) & 7u) |
+                 (((uint32_t)num(19, 0) & 7u) << 3) |
+                 (((uint32_t)num(20, 0) & 7u) << 6));
+      host_write(REG_ROP_STENCIL_BASE, (uint32_t)num(21, 0));
+      host_write(REG_ROP_CLEAR, (uint32_t)num(22, 0) & 7u);
+      host_write(REG_ROP_CLEAR_COLOR0, (uint32_t)num(23, 0));
+      host_write(REG_ROP_CLEAR_COLOR1, (uint32_t)num(24, 0));
+      host_write(REG_ROP_CLEAR_DEPTH, (uint32_t)num(25, 0));
+      host_write(REG_ROP_CLEAR_STENCIL, (uint32_t)num(26, 0) & 0xFFu);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -1074,8 +1115,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 host_read(REG_ROP_FAULT), host_read(REG_ROP_STATUS));
         return false;
       }
-      fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u\n",
-              (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count);
+      fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
+              "cleared=%u lines=%u\n",
+              (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
+              host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES));
     } else if (cmd == "D") {
       std::string a, n, p;
       if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }

@@ -52,29 +52,20 @@ from test_rop_model import (  # noqa: E402
     DEPTH_LEQUAL,
     DEPTH_LESS,
     DEPTH_NEVER,
-    FAULT_BAD_CONFIG,
-    FAULT_NONE,
     FAULT_OUT_OF_RANGE,
-    FAULT_UNSUPPORTED,
     STENCIL_ALWAYS,
     STENCIL_DECR_WRAP,
     STENCIL_EQUAL,
     STENCIL_INCR_SAT,
+    STENCIL_INVERT,
     STENCIL_KEEP,
     STENCIL_REPLACE,
     Fragment,
     RopConfig,
-    get_pixel_color,
-    get_pixel_depth,
-    get_pixel_stencil,
-    put_pixel_color,
-    put_pixel_depth,
-    put_pixel_stencil,
     rgba,
     rgba16,
     rgb10a2,
     run_rop,
-    srgb_encode16,
     write_fragments,
 )
 
@@ -390,9 +381,11 @@ def build_jobs(mem: bytearray) -> list[Job]:
         for x in range(16):
             v = y * 16 + x
             srgb_frags.append(Fragment(x, y, color=rgba(v, 255 - v, v ^ 0x5A, 0xFF)))
+    # 256 records fill 0x0000..0x4000 exactly, just below COLOR_BASE, so the
+    # colour writes cannot clobber fragment records that are still to come.
     jobs.append(Job(
         label="sRGB encode all codes",
-        frag_base=base,
+        frag_base=0x0000,
         fragments=srgb_frags,
         width=16,
         height=16,
@@ -576,6 +569,67 @@ def build_jobs(mem: bytearray) -> list[Job]:
         depth_format=DEPTH_D24,
         stencil_enable=True,
     ))
+    base += 0x100
+
+    # 29: fast clear with 4-byte (colour) and 8-byte (depth) line offsets, so
+    # the first line write is partially strobed.
+    jobs.append(Job(
+        label="fast clear line-offset bases",
+        frag_base=base,
+        fragments=[],
+        width=13,
+        height=9,
+        depth_format=DEPTH_D24S8,
+        clear_mask=0x3,
+        clear_color0=0x99AABBCC,
+        clear_depth=0x00123456,
+        color_base=COLOR_BASE + 4,
+        depth_base=DEPTH_BASE + 8,
+    ))
+    base += 0x100
+
+    # 30: RGBA16 requires an 8-byte colour base.
+    jobs.append(Job(
+        label="RGBA16 misaligned colour base",
+        frag_base=base,
+        fragments=[Fragment(0, 0, color64=rgba16(1, 2, 3, 4))],
+        color_format=COLOR_RGBA16,
+        color_base=COLOR_BASE + 4,
+    ))
+    base += 0x100
+
+    # 31: D32 stencil read/write masks with INVERT, depth disabled.
+    jobs.append(Job(
+        label="D32 stencil masks + invert",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgba(0x21, 0x22, 0x23, 0x24)),
+            Fragment(1, 0, color=rgba(0x31, 0x32, 0x33, 0x34)),
+        ],
+        depth_format=DEPTH_D32,
+        stencil_enable=True,
+        stencil_func=STENCIL_EQUAL,
+        stencil_ref=0xA5,
+        stencil_read_mask=0xF0,
+        stencil_write_mask=0x3C,
+        stencil_zpass=STENCIL_INVERT,
+        stencil_sfail=STENCIL_REPLACE,
+        stencil_base=STENCIL_BASE,
+    ))
+    base += 0x100
+
+    # 32: RGB10A2 min blend with a per-field mask.
+    jobs.append(Job(
+        label="RGB10A2 min mask 0x6",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgb10a2(0x001, 0x3FE, 0x200, 1)),
+            Fragment(1, 0, color=rgb10a2(0x3FF, 0x010, 0x100, 2)),
+        ],
+        color_format=COLOR_RGB10A2,
+        blend_mode=BLEND_MIN,
+        write_mask=0x6,
+    ))
 
     return jobs
 
@@ -649,7 +703,7 @@ def run() -> int:
             r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
             r"cycles=(\d+)", line)
         if m:
-            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 6))
+            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 7))
 
     expected = bytearray(mem)
     failures = 0
@@ -661,7 +715,7 @@ def run() -> int:
             print(f"[rop] job {i} ({job.label}): no result from simulator")
             failures += 1
             continue
-        passed, fault, cleared, lines_out = reported[i]
+        passed, fault, cleared, lines_out, cycles = reported[i]
         want = (result.passed, result.fault, result.cleared, result.clear_lines)
         ok = (passed, fault, cleared, lines_out) == want
         actual_mem = open(DUMP.format(i), "rb").read() if os.path.exists(DUMP.format(i)) else b""
@@ -685,12 +739,25 @@ def run() -> int:
         if not (ok and mem_ok):
             failures += 1
 
-    for line in proc.stdout.splitlines():
-        m = re.match(r"job \d+ .* cycles=(\d+)", line)
-        if m:
-            total_cycles += int(m.group(1))
+    frag_cycles = 0
+    clear_cycles = 0
+    frags = 0
+    clear_pixels = 0
+    for i, job in enumerate(jobs):
+        if i not in reported:
+            continue
+        cycles = reported[i][4]
+        if job.clear_mask:
+            clear_cycles += cycles
+            clear_pixels += job.width * job.height
+        else:
+            frag_cycles += cycles
+            frags += 0 if job.frag_count == 0 else len(job.fragments)
+    total_cycles = frag_cycles + clear_cycles
     print(f"[rop] {len(jobs) - failures}/{len(jobs)} jobs matched the reference model"
-          f" ({total_cycles} ROP cycles)")
+          f" ({total_cycles} ROP cycles: {frags} fragment-path fragments in"
+          f" {frag_cycles} cycles, {clear_pixels} clear target-pixels in"
+          f" {clear_cycles} cycles)")
     return 0 if failures == 0 else 1
 
 

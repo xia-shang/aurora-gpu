@@ -232,8 +232,27 @@ struct RopJob {
     uint32_t height = 0;
     bool depth_enable = false;    // read the depth buffer and test
     bool depth_write = false;     // write passing fragments' depth
-    uint32_t depth_func = 0;      // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER
+    uint32_t depth_func = 0;      // 0 LESS .. 7 NOTEQUAL (G6.4)
     uint32_t write_mask = 0xF;    // bit0 R, bit1 G, bit2 B, bit3 A
+    // G6.4 ROP v2 state. The defaults are the legacy RGBA8/D24/blend-none
+    // subset used by the ICD graphics path.
+    uint32_t color_format = 0;    // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+    uint32_t depth_format = 0;    // 0 D24, 1 D24S8, 2 D32 + u8 stencil
+    uint32_t blend_mode = 0;      // 0 none .. 8 one-minus-src-alpha
+    bool stencil_enable = false;
+    uint32_t stencil_func = 7;    // 0 NEVER .. 7 ALWAYS
+    uint32_t stencil_ref = 0;
+    uint32_t stencil_read_mask = 0xFF;
+    uint32_t stencil_write_mask = 0xFF;
+    uint32_t stencil_sfail = 0;
+    uint32_t stencil_zfail = 0;
+    uint32_t stencil_zpass = 0;
+    uint64_t stencil_base = 0;    // u8/pixel, used by D32
+    uint32_t clear_mask = 0;      // bit0 colour, bit1 depth, bit2 stencil
+    uint32_t clear_color0 = 0;
+    uint32_t clear_color1 = 0;
+    uint32_t clear_depth = 0;
+    uint32_t clear_stencil = 0;
 };
 
 struct AuroraBackend {
