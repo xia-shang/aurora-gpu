@@ -713,6 +713,22 @@ if(Python3_Interpreter_FOUND)
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
+  # G6.1: directed assembler + rasterizer test (clip/cull/divide/provoking)
+  # and the Vulkan-level cull/winding check.  Both skip without AURORA_SIM.
+  add_test(NAME assembler_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_assembler.py")
+  add_test(NAME cull_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_cull_rtl.py"
+            "$<TARGET_FILE:aurora_vk_triangle>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(assembler_rtl cull_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
   # G6.6b: the G6 texture test (nearest/linear, clamp/repeat, TLD) on the RTL
   # backend.  The linear comparisons already allow one 8-bit LSB.
   add_test(NAME texture_sampling_sim

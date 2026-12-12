@@ -1,0 +1,274 @@
+#!/usr/bin/env python3
+"""Directed RTL test for the G6.1 primitive assembler + rasterizer.
+
+Runs one ``aurora_sim`` script that exercises the ``A`` (assemble + raster)
+command for: front/back culling under both Vulkan front-face conventions, a
+triangle crossing the near plane, a triangle outside the guard band, a
+partially guard-band-clipped triangle, and first/last provoking-vertex
+payloads.
+
+The packed triangle records, transformed vertices and fragment stream are
+compared word-for-word / pixel-for-pixel against the integer reference model
+in ``tests/test_primitive_assembler_model.py`` and the independent rasterizer
+model in ``tests/test_rasterizer_model.py``.
+
+Usage: PYTHONPATH=sw:tests python3 tests/graphics/run_assembler.py [--sim PATH]
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import struct
+import subprocess
+import sys
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+sys.path.insert(0, os.path.join(ROOT, "sw"))
+sys.path.insert(0, os.path.join(ROOT, "tests"))
+
+from test_primitive_assembler_model import (  # noqa: E402
+    Assembled,
+    ScreenVertex,
+    Viewport,
+    assemble,
+)
+from test_rasterizer_model import Vertex, rasterize  # noqa: E402
+
+WIDTH = 32
+HEIGHT = 32
+
+CODE = 0x0000
+CONST = 0x0800
+VERTEX_IN = 0x1000
+VERTEX_CASE_STRIDE = 0x200
+PRIM_COUNT = 0x3000
+FRAG_COUNT = 0x3004
+TRI_BASE = 0x8000
+TV_BASE = 0x20000
+FRAG_BASE = 0x40000
+IMAGE_BYTES = FRAG_BASE + (24 * WIDTH * HEIGHT * 64)
+
+EXIT_WORD = 0x30C0000000000000
+IN_STRIDE = 64
+PAYLOAD_OFFSET = 16
+M32 = 0xFFFFFFFF
+
+VP = Viewport(width=WIDTH << 16, height=HEIGHT << 16)
+
+
+def image_vertex(record: tuple[float, float, float, float], payload: int) -> bytes:
+    return struct.pack("<4fI", *record, payload) + b"\x00" * (IN_STRIDE - 20)
+
+
+def record_words(v: ScreenVertex, prim: int) -> list[int]:
+    return [v.sx & M32, v.sy & M32, v.depth, v.invw, v.payload, prim, 0, 0]
+
+
+def tri_bytes(model: Assembled, index: int) -> bytes:
+    tri = model.triangles[index]
+    prim = model.primitive_ids[index]
+    out = bytearray(128)
+    for k, v in enumerate(tri):
+        out[k * 32 : k * 32 + 32] = struct.pack("<8I", *record_words(v, prim))
+    return bytes(out)
+
+
+def tv_bytes(model: Assembled, count: int) -> bytes:
+    out = bytearray(count * 32)
+    for i in range(count):
+        v = model.transformed[i]
+        out[i * 32 : i * 32 + 32] = struct.pack(
+            "<4I4I", v.sx & M32, v.sy & M32, v.depth, v.invw, 0, 0, 0, 0
+        )
+    return bytes(out)
+
+
+def model_fragments(model: Assembled) -> list[tuple[int, int, int]]:
+    verts = [
+        (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
+                color=a.payload),
+         Vertex(sx=b.sx, sy=b.sy, depth=b.depth, invw=b.invw,
+                color=b.payload),
+         Vertex(sx=c.sx, sy=c.sy, depth=c.depth, invw=c.invw,
+                color=c.payload))
+        for a, b, c in model.triangles
+    ]
+    result = rasterize(verts, WIDTH, HEIGHT)
+    return [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
+
+
+def read_u32(path: str) -> int:
+    return struct.unpack("<I", open(path, "rb").read())[0]
+
+
+def check(name: str, cond: bool, detail: str) -> None:
+    if not cond:
+        raise SystemExit(f"FAIL {name}: {detail}")
+    print(f"ok   {name}: {detail}")
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--sim", default=os.environ.get(
+        "AURORA_SIM", os.path.join(ROOT, "build/obj_dir/aurora_sim")))
+    ap.add_argument("--out", default=os.path.join(ROOT, "build/assembler"))
+    ap.add_argument("--max-cycles", default="4000000")
+    args = ap.parse_args()
+    if not os.access(args.sim, os.X_OK):
+        print(f"skip: simulator {args.sim} is not executable")
+        return 77
+    os.makedirs(args.out, exist_ok=True)
+
+    cw = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0), (0.0, 0.5, 0.5, 1.0)]
+    ccw = list(reversed(cw))
+    cases = [
+        dict(name="cull_back_cw", verts=cw, cull_back=True, front_ccw=False),
+        dict(name="cull_back_ccw", verts=cw, cull_back=True, front_ccw=True),
+        dict(name="cull_front_ccw", verts=cw, cull_front=True, front_ccw=True),
+        dict(name="near_cross", verts=[
+            (-0.5, -0.5, 0.5, 1.0),
+            (0.5, -0.5, 0.5, 1.0),
+            (0.0, 0.5, -0.5, 1.0),
+        ]),
+        dict(name="behind_camera", verts=[
+            (-0.5, -0.5, 0.5, 1.0),
+            (0.5, -0.5, 0.5, 1.0),
+            (0.0, 0.5, 0.5, -1.0),
+        ]),
+        dict(name="guard_out", verts=[
+            (3.0, -0.5, 0.5, 1.0),
+            (4.0, -0.5, 0.5, 1.0),
+            (3.0, 0.5, 0.5, 1.0),
+        ]),
+        dict(name="guard_partial", verts=[
+            (3.0, -1.0, 0.5, 1.0),
+            (-1.0, -1.0, 0.5, 1.0),
+            (-1.0, 1.0, 0.5, 1.0),
+            (0.0, 0.5, 0.5, 1.0),
+        ]),
+        dict(name="prov_last", verts=cw, payloads=[0x11, 0x22, 0x33],
+             provoking_last=True),
+        dict(name="prov_first", verts=cw, payloads=[0x11, 0x22, 0x33],
+             provoking_last=False),
+        dict(name="two_tri_cull_one", verts=cw + ccw, cull_back=True,
+             front_ccw=False),
+    ]
+
+    image = bytearray(IMAGE_BYTES)
+    struct.pack_into("<Q", image, CODE, EXIT_WORD)
+    script = [
+        f"# G6.1 directed assembler cases",
+        f"L 0x0 0x1 0x1 0x{CONST:x} 0x0",
+    ]
+    expected = {}
+    for ci, case in enumerate(cases):
+        verts = case["verts"]
+        n = len(verts)
+        payloads = case.get("payloads")
+        vert_base = VERTEX_IN + ci * VERTEX_CASE_STRIDE
+        for i, v in enumerate(verts):
+            off = vert_base + i * IN_STRIDE
+            image[off : off + IN_STRIDE] = image_vertex(
+                v, 0 if payloads is None else payloads[i]
+            )
+        model = assemble(
+            verts,
+            payloads=payloads,
+            vp=VP,
+            guard=2,
+            cull_front=case.get("cull_front", False),
+            cull_back=case.get("cull_back", False),
+            front_ccw=case.get("front_ccw", False),
+            provoking_last=case.get("provoking_last", True),
+        )
+        frags = model_fragments(model)
+        expected[case["name"]] = (model, frags, n)
+        cull = (1 if case.get("cull_front") else 0) | (
+            2 if case.get("cull_back") else 0
+        )
+        # The dump happens immediately after each A job, so the staging
+        # buffers can be reused; only records below the reported count are
+        # compared.
+        tri_base = TRI_BASE
+        frag_base = FRAG_BASE
+        cname = case["name"]
+        script.append(
+            "A "
+            f"0x{vert_base:x} {n} {IN_STRIDE} 0x{tri_base:x} "
+            f"0x{PRIM_COUNT:x} 0x{TV_BASE:x} "
+            f"{VP.x} {VP.y} {VP.width} {VP.height} "
+            f"{VP.depth_min} {VP.depth_max} {cull} "
+            f"{1 if case.get('front_ccw') else 0} "
+            f"{1 if case.get('provoking_last', True) else 0} 2 {PAYLOAD_OFFSET} "
+            f"0x{frag_base:x} 0x{FRAG_COUNT:x} {WIDTH} {HEIGHT}"
+        )
+        script.append(f"D 0x{PRIM_COUNT:x} 4 {args.out}/{cname}_tris.bin")
+        script.append(f"D 0x{tri_base:x} {max(1, (n // 3) * 8) * 128} "
+                      f"{args.out}/{cname}_records.bin")
+        script.append(f"D 0x{TV_BASE:x} {n * 32} {args.out}/{cname}_tv.bin")
+        script.append(f"D 0x{FRAG_COUNT:x} 4 {args.out}/{cname}_count.bin")
+        if frags:
+            script.append(f"D 0x{frag_base:x} {len(frags) * 64} "
+                          f"{args.out}/{cname}_frags.bin")
+    script_path = os.path.join(args.out, "assembler.sim")
+    open(script_path, "w").write("\n".join(script) + "\n")
+    image_path = os.path.join(args.out, "assembler.img")
+    open(image_path, "wb").write(image)
+
+    cmd = [args.sim, "--image", image_path, "--script", script_path,
+           "--max-cycles", args.max_cycles, "--quiet"]
+    print("running:", " ".join(cmd))
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    sys.stdout.write(proc.stderr)
+    if proc.returncode != 0:
+        raise SystemExit(f"simulator exited {proc.returncode}")
+
+    for case in cases:
+        name = case["name"]
+        model, frags, n = expected[name]
+        count = read_u32(f"{args.out}/{name}_tris.bin")
+        check(f"{name} triangle count", count == len(model.triangles),
+              f"rtl {count} == model {len(model.triangles)}")
+        got = open(f"{args.out}/{name}_records.bin", "rb").read()
+        want = b"".join(tri_bytes(model, t) for t in range(len(model.triangles)))
+        check(f"{name} packed records",
+              got[: len(want)] == want,
+              f"{len(model.triangles)} record(s) word-exact")
+        tv_got = open(f"{args.out}/{name}_tv.bin", "rb").read()
+        check(f"{name} transformed vertices", tv_got == tv_bytes(model, n),
+              f"{n} 32-byte record(s) exact")
+        fcount = read_u32(f"{args.out}/{name}_count.bin")
+        check(f"{name} fragment count", fcount == len(frags),
+              f"rtl {fcount} == model {len(frags)}")
+        if frags:
+            data = open(f"{args.out}/{name}_frags.bin", "rb").read()
+            got_frags = []
+            for i in range(fcount):
+                rec = data[i * 64 : i * 64 + 64]
+                x, y, prim = struct.unpack_from("<II", rec, 0) + (
+                    struct.unpack_from("<I", rec, 28)[0],
+                )
+                got_frags.append((x, y, prim))
+            check(f"{name} fragments pixel-exact", got_frags == frags,
+                  f"{len(frags)} fragment(s) (x,y,primitive) exact")
+
+    # Near-plane clipping must retain a non-empty fragment stream. The old
+    # host path dropped such a triangle, so this is the G6.1 regression.
+    check("near-plane crossing is clipped, not dropped",
+          read_u32(f"{args.out}/near_cross_count.bin") > 0,
+          "near-crossing triangle produced fragments")
+    check("guard-band rejection", read_u32(f"{args.out}/guard_out_tris.bin") == 0,
+          "triangle outside the guard band produced no records")
+    last = open(f"{args.out}/prov_last_records.bin", "rb").read()
+    first = open(f"{args.out}/prov_first_records.bin", "rb").read()
+    check("provoking vertex last", struct.unpack_from("<I", last, 16)[0] == 0x33,
+          "flat payload comes from the last vertex")
+    check("provoking vertex first", struct.unpack_from("<I", first, 16)[0] == 0x11,
+          "flat payload comes from the first vertex")
+    print("assembler_rtl: PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
