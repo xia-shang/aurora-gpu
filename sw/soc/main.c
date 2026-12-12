@@ -46,6 +46,7 @@ typedef volatile u32 vu32;
 
 #ifdef SOC_MMU
 #include "vecadd_mmu_kernel.h"
+#include "vecadd_mmu64_kernel.h"
 #include "mmu_fault_kernel.h"
 #endif
 
@@ -855,6 +856,19 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_C2 0x00013000u
 #define GPU_A3 0x00014000u
 
+/* G4.4c two-warp MMU stage: 64-element A/B/C buffers, disjoint from the
+ * 32-element fixtures above so the testbench's final checks stay valid. A and
+ * C are reached through their own remapped 4 KiB leaves (l0[4], l0[5]); B is
+ * identity-mapped so the stage covers both mapping kinds on both warps. */
+#define GPU_A2W 0x00015000u
+#define GPU_B2W 0x00015800u
+#define GPU_C2W 0x00016000u
+#define GPU_VA_A2W 0x40004000u
+#define GPU_VA_C2W 0x40005000u
+#define GPU_ELEMS2W 64u
+/* Firmware-published G4.4c evidence block read by the testbench. */
+#define MMU_2W_EVIDENCE_ADDR 0x00003060u
+
 /* Remapped instruction-fetch window: VA 0x4000_3000 -> PA GPU_KERNEL_CODE.
  * `root[1] -> l1[0] -> l0[3]` is a second mapping of the same code page, so a
  * kernel launched at this VA must translate fetch before the L1I. */
@@ -889,6 +903,8 @@ static void mmu_set_pte(vu32 *table, u32 index, u32 pte) {
  *   l0[0]    4 KiB leaf VA 0x4000_0000 -> PA 0x0001_0000 (A, read)
  *   l0[1]    4 KiB leaf VA 0x4000_1000 -> PA 0x0001_1000 (C, written)
  *   l0[3]    4 KiB leaf VA 0x4000_3000 -> PA 0x0004_0000 (remapped code)
+ *   l0[4]    4 KiB leaf VA 0x4000_4000 -> PA 0x0001_5000 (G4.4c A, 64 words)
+ *   l0[5]    4 KiB leaf VA 0x4000_5000 -> PA 0x0001_6000 (G4.4c C, 64 words)
  * A/D are preset because the RTL checks but does not update them. */
 static void mmu_build_tables(void) {
     vu32 *root = (vu32 *)MMU_ROOT;
@@ -907,6 +923,8 @@ static void mmu_build_tables(void) {
     mmu_set_pte(l0, 0u, ((GPU_A >> 12) << 10) | rw);
     mmu_set_pte(l0, 1u, ((GPU_C >> 12) << 10) | rw);
     mmu_set_pte(l0, 3u, ((GPU_KERNEL_CODE >> 12) << 10) | rx);
+    mmu_set_pte(l0, 4u, ((GPU_A2W >> 12) << 10) | rw);
+    mmu_set_pte(l0, 5u, ((GPU_C2W >> 12) << 10) | rw);
 }
 
 /* Repoint the remapped code leaf while keeping the other entries intact. The
@@ -1250,6 +1268,80 @@ static void run_mmu_ifetch_tests(void) {
     uart_puts("IFETCH FAULT OK\n");
 }
 
+/* G4.4c: two-warp (block=64) validation of fetch and data translation under
+ * real LSU/fetch MMU-port contention. Both 32-lane warps execute the same
+ * 64-element vecadd, so each warp translates its own instruction fetches and
+ * its own remapped A/C loads/stores; the identity-mapped B load covers the
+ * non-remapped data path. The firmware checks all 64 physical C words and
+ * publishes an evidence word for the testbench. This is the integration-level
+ * contention evidence; the MmuArbiterSpec adds the sustained unit-level run. */
+static void run_mmu_2warp_tests(void) {
+    vu32 *A = (vu32 *)GPU_A2W;
+    vu32 *B = (vu32 *)GPU_B2W;
+    vu32 *C = (vu32 *)GPU_C2W;
+    vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+    u32 errors = 0;
+    u32 status;
+    u32 i;
+
+    for (i = 0; i < VECADD_MMU64_KERNEL_WORDS; ++i) {
+        code[i] = vecadd_mmu64_kernel[i];
+    }
+    for (i = 0; i < GPU_ELEMS2W; ++i) {
+        A[i] = (i << 1) + i; /* 3*i */
+        B[i] = i + 7u;
+        C[i] = 0xdeadbeefu;
+    }
+    /* The final ifetch stage flushed the TLB and restored the supervisor
+     * layout and the remapped code leaf, so only SATP needs re-programming. */
+    mmu_set_satp(MMU_ROOT, 0u, 1u);
+    GPU_REG(R_CODE_ADDR) = GPU_CODE_VA;
+    GPU_REG(R_CONST_ADDR) = 0u;
+    GPU_REG(R_GRID) = 1u;
+    GPU_REG(R_BLOCK) = GPU_ELEMS2W; /* 64 threads = two 32-lane warps */
+    GPU_REG(R_ENTRY) = 0u;
+    GPU_REG(R_FENCE_SEQ) = 0x30u;
+    GPU_REG(R_CONTROL) = 0x3u;
+    uart_puts("mmu: 2-warp launch block=64 through remapped code VA\n");
+
+    status = mmu_wait_done(400000u);
+    if (status == 0xffffffffu) {
+        fail(0x6au, status);
+    }
+    if ((status & STATUS_FAULT) != 0u) {
+        fail(0x6bu, GPU_REG(R_MMU_FAULT));
+    }
+    if ((status & STATUS_DONE) == 0u) {
+        fail(0x6cu, status);
+    }
+    if ((GPU_REG(R_FENCE_ACK) & 0x3fu) != 0x30u) {
+        fail(0x6du, GPU_REG(R_FENCE_ACK));
+    }
+
+    for (i = 0; i < GPU_ELEMS2W; ++i) {
+        if (C[i] != ((i << 2) + 7u)) {
+            ++errors;
+        }
+    }
+    if (errors != 0u) {
+        fail(0x6eu, errors);
+    }
+    if ((GPU_REG(R_MMU_FAULT) & 1u) != 0u) {
+        fail(0x6fu, GPU_REG(R_MMU_FAULT));
+    }
+
+    /* Publish what the firmware verified so the testbench can cross-check the
+     * 64 output words through the debug port. */
+    {
+        vu32 *ev = (vu32 *)MMU_2W_EVIDENCE_ADDR;
+        ev[0] = 0x47334401u; /* G4.4c evidence magic */
+        ev[1] = GPU_ELEMS2W;
+        ev[2] = GPU_REG(R_FENCE_ACK);
+        ev[3] = status;
+    }
+    uart_puts("MMU 2WARP OK\n");
+}
+
 static void run_vecadd_mmu(void) {
     vu32 *A = (vu32 *)GPU_A;
     vu32 *B = (vu32 *)GPU_B;
@@ -1399,6 +1491,7 @@ static void run_vecadd_mmu(void) {
 
     run_mmu_v2_tests();
     run_mmu_ifetch_tests();
+    run_mmu_2warp_tests();
 }
 #endif /* SOC_MMU */
 

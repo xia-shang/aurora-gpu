@@ -10,7 +10,9 @@ physical addresses and points ``satp`` at them:
 * ``l0[0]``: 4 KiB leaf ``VA 0x4000_0000 -> PA 0x0001_0000`` (vecadd A, read);
 * ``l0[1]``: 4 KiB leaf ``VA 0x4000_1000 -> PA 0x0001_1000`` (vecadd C, write);
 * ``l0[3]``: 4 KiB leaf ``VA 0x4000_3000 -> PA 0x0004_0000`` (remapped
-  instruction-fetch window for the G4.4b I-fetch tests).
+  instruction-fetch window for the G4.4b I-fetch tests);
+* ``l0[4]``: 4 KiB leaf ``VA 0x4000_4000 -> PA 0x0001_5000`` (G4.4c two-warp A);
+* ``l0[5]``: 4 KiB leaf ``VA 0x4000_5000 -> PA 0x0001_6000`` (G4.4c two-warp C).
 
 This test parses the firmware's address ``#define``s (so it fails if the
 firmware and the testbench constants drift), rebuilds the exact table image,
@@ -58,7 +60,8 @@ def firmware_defines(path: str) -> dict[str, int]:
     """Extract the integer ``#define``s used to place the firmware page tables."""
     wanted = {"MMU_ROOT", "MMU_L1", "MMU_L0", "GPU_A", "GPU_C",
               "GPU_CODE_VA", "GPU_KERNEL_CODE",
-              "MMU_ROOT_B", "MMU_L1_B", "MMU_L0_B", "GPU_A2", "GPU_C2"}
+              "MMU_ROOT_B", "MMU_L1_B", "MMU_L0_B", "GPU_A2", "GPU_C2",
+              "GPU_A2W", "GPU_C2W", "GPU_VA_A2W", "GPU_VA_C2W"}
     found: dict[str, int] = {}
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -86,6 +89,10 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         self.l0_b = self.defs["MMU_L0_B"]
         self.gpu_a2 = self.defs["GPU_A2"]
         self.gpu_c2 = self.defs["GPU_C2"]
+        self.gpu_a2w = self.defs["GPU_A2W"]
+        self.gpu_c2w = self.defs["GPU_C2W"]
+        self.gpu_va_a2w = self.defs["GPU_VA_A2W"]
+        self.gpu_va_c2w = self.defs["GPU_VA_C2W"]
         # 4 MiB SoC SRAM (SoCParams.memBytes); enough for the tables and the
         # GPU code/data windows used by the firmware.
         self.mem = bytearray(4 * 1024 * 1024)
@@ -108,6 +115,11 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         # l0[3]: remapped instruction-fetch window VA 0x4000_3000 -> code PA.
         write_pte(self.mem, self.l0 + 3 * 8,
                   ((self.gpu_kernel_code >> PAGE_SHIFT) << 10) | PTE_RX)
+        # l0[4]/l0[5]: G4.4c two-warp A/C pages.
+        write_pte(self.mem, self.l0 + 4 * 8,
+                  ((self.gpu_a2w >> PAGE_SHIFT) << 10) | PTE_RW)
+        write_pte(self.mem, self.l0 + 5 * 8,
+                  ((self.gpu_c2w >> PAGE_SHIFT) << 10) | PTE_RW)
         # Context B (MMU v2 ASID test): same identity leaf, different A/C pages.
         for pa in (self.root_b, self.l1_b, self.l0_b):
             self.mem[pa:pa + 4096] = b"\x00" * 4096
@@ -144,11 +156,15 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
                          ((self.gpu_c >> PAGE_SHIFT) << 10) | PTE_RW)
         self.assertEqual(read_pte(self.mem, self.l0 + 3 * 8),
                          ((self.gpu_kernel_code >> PAGE_SHIFT) << 10) | PTE_RX)
+        self.assertEqual(read_pte(self.mem, self.l0 + 4 * 8),
+                         ((self.gpu_a2w >> PAGE_SHIFT) << 10) | PTE_RW)
+        self.assertEqual(read_pte(self.mem, self.l0 + 5 * 8),
+                         ((self.gpu_c2w >> PAGE_SHIFT) << 10) | PTE_RW)
 
     def test_reserved_pte_bits_zero(self) -> None:
         # The RTL faults when PTE[53:38] != 0 (PA outside the 40-bit space).
         for addr in (self.root, self.root + 8, self.l1, self.l0, self.l0 + 8,
-                     self.l0 + 3 * 8):
+                     self.l0 + 3 * 8, self.l0 + 4 * 8, self.l0 + 5 * 8):
             self.assertEqual((read_pte(self.mem, addr) >> 38) & 0xFFFF, 0)
 
     # -- identity 1 GiB leaf ----------------------------------------------
@@ -183,6 +199,14 @@ class SocMmuPageTableLayoutTest(unittest.TestCase):
         # A is read by the kernel; C is only written, but both pages are R/W.
         self.check(0x40000000, 0x10000, write=False)
         self.check(0x40001000, 0x11000, write=False)
+
+    def test_two_warp_pages(self) -> None:
+        # G4.4c: the block=64 stage reaches A/C through their own leaves while
+        # tid.x 0..63 spans two warps.
+        self.check(self.gpu_va_a2w, self.gpu_a2w)
+        self.check(self.gpu_va_a2w + 0xFC, self.gpu_a2w + 0xFC, write=False)
+        self.check(self.gpu_va_c2w, self.gpu_c2w, write=True)
+        self.check(self.gpu_va_c2w + 0xFC, self.gpu_c2w + 0xFC, write=True)
 
     # -- faults -------------------------------------------------------------
     def test_unmapped_page_in_remap_region_faults(self) -> None:

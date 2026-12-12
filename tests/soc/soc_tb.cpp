@@ -24,6 +24,10 @@ static constexpr uint32_t GPU_A = 0x00010000u;
 static constexpr uint32_t GPU_C = 0x00011000u;
 static constexpr uint32_t GPU_KERNEL_CODE = 0x00040000u;
 static constexpr uint32_t GPU_ELEMS = 32u;
+// G4.4c two-warp MMU stage output and evidence block.
+static constexpr uint32_t GPU_C2W = 0x00016000u;
+static constexpr uint32_t GPU_ELEMS2W = 64u;
+static constexpr uint32_t MMU_2W_EVIDENCE = 0x00003060u;
 static constexpr uint32_t TRI_COUNT = 0x00012000u;
 static constexpr uint32_t TRI_FB = 0x00200000u;
 // Sv39 tables built by the SOC_MMU firmware (sw/soc/main.c).
@@ -422,6 +426,8 @@ int main(int argc, char **argv) {
   // In MMU mode also check the page-table layout the firmware built: one 1 GiB
   // identity leaf plus the two remapped 4 KiB vecadd pages.
   bool ptes_ok = true;
+  unsigned mmu2w_errors = 0;
+  bool mmu2w_ev_ok = true;
   if (mmu) {
     const uint32_t expected_root0 = 0x000000CFu;                   // 1 GiB identity leaf
     const uint32_t expected_root1 = ((MMU_L1 >> 12) << 10) | 1u;   // -> level-1 table
@@ -447,15 +453,44 @@ int main(int argc, char **argv) {
                  "soc_tb: page tables root[0]=0x%08x root[1]=0x%08x "
                  "l1[0]=0x%08x l0[0]=0x%08x l0[1]=0x%08x l0[3]=0x%08x\n",
                  root0, root1, l1_0, l0_0, l0_1, l0_3);
+
+    // G4.4c: the block=64 launch wrote 64 translated results to its own C
+    // page, and the firmware published magic/element-count/fence/status.
+    for (uint32_t i = 0; i < GPU_ELEMS2W; ++i) {
+      uint32_t got = dbg_read_u32(GPU_C2W + i * 4);
+      uint32_t expected = (i << 2) + 7u;
+      if (got != expected) {
+        if (mmu2w_errors < 8) {
+          std::fprintf(stderr, "soc_tb: C2W[%u] = 0x%08x, expected 0x%08x\n",
+                       i, got, expected);
+        }
+        ++mmu2w_errors;
+      }
+    }
+    uint64_t ev01 = dbg_read_value(MMU_2W_EVIDENCE);
+    uint64_t ev23 = dbg_read_value(MMU_2W_EVIDENCE + 8);
+    uint32_t ev0 = uint32_t(ev01 & 0xffffffffu);
+    uint32_t ev1 = uint32_t(ev01 >> 32);
+    uint32_t ev2 = uint32_t(ev23 & 0xffffffffu);
+    uint32_t ev3 = uint32_t(ev23 >> 32);
+    mmu2w_ev_ok = ev0 == 0x47334401u && ev1 == GPU_ELEMS2W &&
+                  (ev2 & 0x3fu) == 0x30u && (ev3 & 0x2u) != 0u &&
+                  (ev3 & 0x4u) == 0u;
+    std::fprintf(stderr,
+                 "soc_tb: two-warp mmu C2W errors=%u evidence=0x%08x elems=%u "
+                 "fence=0x%x status=0x%08x\n",
+                 mmu2w_errors, ev0, ev1, ev2, ev3);
   }
 
   bool ok = got_exit && (exit_code == 0x600D0000u) &&
             ((status >> 16) == 0x600Du) && errors == 0 && ab_errors == 0 &&
-            ptes_ok;
+            ptes_ok && mmu2w_errors == 0 && mmu2w_ev_ok;
   std::printf("soc_tb: %s (mode=%s exit=0x%08x status=0x%08x errors=%u "
-              "ab_errors=%u ptes_ok=%d cycles=%llu)\n",
+              "ab_errors=%u ptes_ok=%d mmu2w_errors=%u mmu2w_ev=%d "
+              "cycles=%llu)\n",
               ok ? "PASS" : "FAIL", mmu ? "mmu" : "vecadd", exit_code, status,
-              errors, ab_errors, int(ptes_ok), (unsigned long long)cycles);
+              errors, ab_errors, int(ptes_ok), mmu2w_errors, int(mmu2w_ev_ok),
+              (unsigned long long)cycles);
   std::printf("soc_tb: uart=%s\n", uart.c_str());
   delete dut;
   return ok ? 0 : 1;
