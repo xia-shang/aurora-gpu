@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and run the G6.6b texture-unit and texture-cache unit testbenches.
+# Build and run the G6.6b/c texture-unit and texture-cache unit testbenches.
 #
 #   tests/tmu/run.sh              # elaborate if needed, build and run both TBs
 #   SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
