@@ -20,17 +20,17 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | SPIR-V → LLVM IR | **Working for every shipped shader category** | `sw/vulkan/llvm/spirv_to_llvm.cpp` |
 | LLVM optimization | **Working** | external `opt -passes=verify,mem2reg,instcombine,simplifycfg -S` |
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
-| Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC), LLM GEMV/dot kernels |
+| Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC) |
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
-| Cooperative matrix | **Working** | 16x16x16 INT8→INT32 and FP16→FP32 GEMM on `MMA.M16N8K16` |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Storage images, mipmapped/explicit-LOD sampling, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
 
-CTest: **28 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-the RTL simulator entries skip without `aurora_sim`).
+CTest: **31 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+8 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
+are listed under [Legacy](#legacy-out-of-product-scope)).
 
 ## Toolchain and build integration
 
@@ -120,7 +120,6 @@ AISA GPR holds one 32-bit value.  Mapping:
 | fp16 load/store | raw `i16`; arithmetic goes `i16 -> f32 -> op -> f32 -> i16` through `@aurora.f16_to_f32`/`@aurora.f32_to_f16` |
 | `OpSDot`/`OpUDot` packed | `@aurora.dot_i8`/`dot_u8`; saturating forms `dot_*_sat(a,b,c)` |
 | vector int8 dot | `@aurora.dot_i8x4`/`dot_u8x4` with 4+4 scalar components |
-| `OpCooperativeMatrixLoad/Store/MulAddKHR` | `@aurora.coop_load/store/copy/fill/muladd(i32 tile, …)`; a tile is a 1 KiB shared-memory matrix |
 | `OpBranch`/`OpBranchConditional`/`OpPhi` | `br`, `br i1`, `phi` |
 | structured non-uniform branch / loop exit | `BSSY <join>` + `BSYNC` at the join; per-lane loop exits use `PBREAK` inside the loop's region; uniform conditions keep plain `BRA`/`BRA.P` |
 
@@ -186,9 +185,6 @@ A parser consumes the optimized IR and emits AISA v1 through
   logic.
 - packed int8 dot → shift/sign-extract + `IMAD`, with the saturating forms
   ported from the deleted lowering (32-bit overflow detection + clamp).
-- cooperative matrix → 1 KiB shared tiles, per-lane `LDG`/`STS`, then
-  `MMA.M16N8K16` (INT8) or `.F16`; accumulator/result tiles are staged back
-  with `LDS`/`STG`.
 
 **Structured loop-shape restrictions (G2.4b).**  The loop region is opened at
 the header's unique external predecessor.  That block must end in an
@@ -209,10 +205,10 @@ planning; the compiler never accepts one silently.
 **Register allocation** is a real liveness allocator: registers are released
 at a value's last textual use, values used in another block and all phi
 operands are pinned, and pointers are copied rather than aliased.  R0 is the
-hardwired zero register; normal kernels use R1–R23 for SSA values and
-cooperative-matrix kernels R1–R15 (R16–R29 hold MMA fragments/lane scratch).
-R24–R31 are backend scratch.  The cap is enforced with a compile error, never
-a silent spill.
+hardwired zero register; normal kernels use R1–R23 for SSA values.  The legacy
+matrix path uses a narrower, separately documented window (see
+[Legacy](#legacy-out-of-product-scope)). R24–R31 are backend scratch.  The cap
+is enforced with a compile error, never a silent spill.
 
 ## Supported shader set
 
@@ -228,8 +224,6 @@ Executed and tested (all through the LLVM path):
   `NumWorkGroups`;
 - `OpSDot`/`OpUDot`/`OpSUDot`, their `AccSat` forms, packed 4x8 and vector
   forms;
-- `VK_KHR_cooperative_matrix` 16x16x16, Subgroup scope, INT8/FP16 inputs and
-  INT32/FP32 accumulators;
 - vertex and fragment stages: location attributes/varyings (0–15), `gl_Position`
   via `gl_PerVertex`, push constants, 64-invocation staging blocks; depth-tested
   cube and triangle demos;
@@ -274,14 +268,13 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips)
+ctest --test-dir build/vulkan --output-on-failure        # 31 entries (8 RTL skips)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
-  shared_rotate, all three LLM kernels, all six graphics stages, both
-  cooperative-matrix GEMMs and the divergence vectors; checks pipeline
-  artifacts (`@aurora.buffer`, `mem2reg`, `@aurora.stage_in`,
-  `@aurora.coop_load`, `@aurora.dot_i8`), metadata (local size, bindings,
+  shared_rotate, all six graphics stages and the divergence vectors; checks
+  pipeline artifacts (`@aurora.buffer`, `mem2reg`, `@aurora.stage_in`,
+  `@aurora.dot_i8`), metadata (local size, bindings,
   `GraphicsInfo`, `smem_bytes`), and executes vecadd/SAXPY on `RefBackend`
   with 1024/1024 correct elements.  Recorded on this revision: vecadd 42 AISA
   words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
@@ -305,14 +298,12 @@ ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips
   conditional-guard loop rejection, an irreducible SCC, and compile-time depth
   (8 nested loops accepted, 9 rejected).
 - `spirv_compiler` (`test_compiler`): vecadd, SAXPY (including
-  `spirv-opt -O` `OpPhi`), shared_rotate, llm_features — all values checked
+  `spirv-opt -O` `OpPhi`), shared_rotate — all values checked
   against the CPU reference; the legacy strict-divergence option now accepts
   the structured vecadd guard and checks its `BSSY`.
-- `coopmat_lowering` (`test_coopmat`): INT8 and FP16 64x64x64 GEMM vs CPU plus
-  loud rejection of bad shape/local size/type/stride.
 - `graphics_pipeline` (`test_graphics`): triangle and depth-tested graphics
   through the ICD; `demo_triangle`, `demo_cube` validate PNG colours/coverage.
-- `demo_vecadd`, `demo_saxpy`, `demo_llm`, `demo_coopmat`, `api_trace`,
+- `demo_vecadd`, `demo_saxpy`, `api_trace`,
   `llvm_extensions`, `icd_lifetime`, `loader_enumeration`, `aisa_encoding`,
   `spirv2aisa_cli`, `spirv2aisa_rejects_unsupported`.
 - RTL: `demo_vecadd_sim`, `demo_saxpy_sim`, `sim_backend_unit` run the same
@@ -323,9 +314,9 @@ ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips
 
 G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
-**29/29 pass** (including the two new divergence vectors inside
+**31/31 pass** (including the two new divergence vectors inside
 `sim_backend_unit`);
-`PYTHONPATH=sw python3 -m unittest discover -s tests` is **389 tests OK, 5
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is **391 tests OK, 5
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.
@@ -340,8 +331,9 @@ These are instruction counts and functional checks, not performance claims.
 2. **Graphics v2:** `FragCoord`, `FrontFacing`, flat/integer varyings,
    clip/cull distance; the subset stores only float varyings.
 3. **Backend:** no instruction scheduler/occupancy model, no spill; the
-   scalarised vector handling is intentionally simple.  Register caps are
-   documented (R1–R23; R1–R15 for MMA kernels).  Divergence lowering covers
+   scalarised vector handling is intentionally simple. Register caps are
+   documented (R1–R23; the legacy matrix path has a narrower window).  Divergence
+   lowering covers
    structured SPIR-V only.  Per-thread PCs and helper-function divergence
    remain deferred; irreducible CFGs, conditional-guard loop preheaders,
    shared-exit nested-loop coalescing and non-uniform `continue`/non-merge
@@ -352,10 +344,33 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 28 entries; the
-  RTL-simulator tests skip without `aurora_sim`).
+- Existing Vulkan loader/CTest suite stays green (verified: 31 entries; 8 RTL-simulator
+  tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see
   [`10-gem5.md`](10-gem5.md)).  G2.4 emits the already-specified AISA v2
   `BSSY`/`BSYNC`/`PBREAK` words; no ISA encoding changes.
 - Performance claims only with a stated workload and `aurora-prof` counters.
+
+## Legacy, out of product scope
+
+The accelerator shader path is retained as unmaintained regression history. It
+is not part of the graphics+compute product subset and is not developed.
+
+- **Status row (legacy):** cooperative matrix — 16x16x16 INT8→INT32 and
+  FP16→FP32 GEMM on `MMA.M16N8K16`.
+- **Mapping (legacy):** `OpCooperativeMatrixLoad/Store/MulAddKHR` lowers to
+  `@aurora.coop_load/store/copy/fill/muladd(i32 tile, …)`; a tile is a 1 KiB
+  shared-memory matrix.
+- **Lowering (legacy):** cooperative matrix → 1 KiB shared tiles, per-lane
+  `LDG`/`STS`, then `MMA.M16N8K16` (INT8) or `.F16`; accumulator/result tiles
+  are staged back with `LDS`/`STG`.
+- **Register window (legacy):** cooperative-matrix kernels use R1–R15
+  (R16–R29 hold MMA fragments/lane scratch).
+- **Shader set (legacy):** `VK_KHR_cooperative_matrix` 16x16x16, Subgroup scope,
+  INT8/FP16 inputs and INT32/FP32 accumulators; the `llm_features` kernel.
+- **Tests (legacy):** `llvm_compiler` additionally compiles the three LLM
+  kernels and both cooperative-matrix GEMMs; `spirv_compiler` covers
+  `llm_features`; `coopmat_lowering` (`test_coopmat`) checks INT8 and FP16
+  64x64x64 GEMM against the CPU; `demo_llm` and `demo_coopmat` are legacy
+  demos. These four CTest entries are outside the product matrix.

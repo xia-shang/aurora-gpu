@@ -19,6 +19,16 @@ architecture gate in [roadmap §4](07-roadmap.md) remains mandatory: an
 ISA/architecture change is not accepted without emulator golden vectors and a
 passing native-gem5 gate.
 
+# Legacy, out of product scope (technique/history reference)
+
+Everything below this heading is retained as the **legacy technique and
+history reference**. The normative product plan is
+[`21-graphics-gpu-plan.md`](21-graphics-gpu-plan.md); where the two differ on
+scope, docs/21 wins. Tensor/MMA/cooperative-matrix/LLM material, FP8/TF32/INT4
+formats and the G5 tensor/LLM phase are legacy, unmaintained regression
+history, not product goals or claims. They are kept here because the technique
+analysis and verification records remain useful; no new work extends them.
+
 ## 1. How to read this document
 
 - **§2** is the gap analysis: what the bring-up baseline does, what a real GPU
