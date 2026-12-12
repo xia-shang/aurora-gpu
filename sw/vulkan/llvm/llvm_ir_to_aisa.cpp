@@ -1452,6 +1452,98 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.discard") {
+        b_.kill();
+        return true;
+    }
+    if (name == "@aurora.fabs" || name == "@aurora.fsqrt" ||
+        name == "@aurora.ftrunc" || name == "@aurora.ffloor" ||
+        name == "@aurora.fceil" || name == "@aurora.ffract") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (name == "@aurora.fabs") {
+            b_.emit(aisa::make_fp1(aisa::fp::FABS, rd, ra));
+        } else if (name == "@aurora.fsqrt") {
+            b_.emit(aisa::make_fp1(aisa::fp::FSQRT, rd, ra));
+        } else if (name == "@aurora.ftrunc") {
+            b_.emit(aisa::make_fp1(aisa::fp::F2I_S32, rd, ra));
+            b_.emit(aisa::make_fp1(aisa::fp::I2F_S32, rd, rd));
+        } else {
+            // trunc(x) -> rd, then adjust toward -inf (floor) or +inf (ceil)
+            // when x lies beyond the truncated value.
+            b_.emit(aisa::make_fp1(aisa::fp::F2I_S32, kScratchC, ra));
+            b_.emit(aisa::make_fp1(aisa::fp::I2F_S32, kScratchC, kScratchC));
+            b_.emit(aisa::make_fsetp(name == "@aurora.fceil"
+                                         ? aisa::fp::FSETP_GT
+                                         : aisa::fp::FSETP_LT,
+                                     kPredCmp, ra, kScratchC));
+            materialize_float(kScratchD, 1.0);
+            if (name == "@aurora.ffract") {
+                b_.emit(aisa::make_fp(aisa::fp::FSUB, kScratchD, kScratchC,
+                                      kScratchD));
+                aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, kScratchD,
+                                                kScratchD, kScratchC);
+                sel.pred = kPredCmp;
+                b_.emit(sel);
+                b_.emit(aisa::make_fp(aisa::fp::FSUB, rd, ra, kScratchD));
+            } else {
+                if (name == "@aurora.ffloor")
+                    b_.emit(aisa::make_fp(aisa::fp::FSUB, kScratchD,
+                                          kScratchC, kScratchD));
+                else
+                    b_.emit(aisa::make_fp(aisa::fp::FADD, kScratchD,
+                                          kScratchC, kScratchD));
+                b_.emit(aisa::make_mov(rd, kScratchC));
+                aisa::Instr sel = aisa::make_mov(rd, kScratchD);
+                sel.pe = true;
+                sel.pred = kPredCmp;
+                b_.emit(sel);
+            }
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.fmin" || name == "@aurora.fmax") {
+        int ra = -1, rb = -1;
+        if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_fp(name == "@aurora.fmin" ? aisa::fp::FMIN
+                                                     : aisa::fp::FMAX,
+                             rd, ra, rb));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.iabs") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_alu(aisa::alu::IABS, rd, ra, 0, aisa::TYP_S32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.imin" || name == "@aurora.imax" ||
+        name == "@aurora.umin" || name == "@aurora.umax") {
+        int ra = -1, rb = -1;
+        if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        const bool is_min =
+            name == "@aurora.imin" || name == "@aurora.umin";
+        const bool is_signed =
+            name == "@aurora.imin" || name == "@aurora.imax";
+        // MIN/MAX encode signedness in typ[0] (0 signed, 1 unsigned), not
+        // with the memory width code.
+        b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN : aisa::alu::MAX, rd,
+                               ra, rb, is_signed ? 0 : 1));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     return fail("LLVM backend: unknown intrinsic '" + name + "'");
 }
 

@@ -202,6 +202,44 @@ bool run_single_buffer(const std::vector<uint64_t>& code,
     return mem.read(dst, out->data(), out->size() * 4, &err);
 }
 
+bool run_buffer_kernel(const aurora::CompileResult& cr,
+                       const std::vector<uint8_t>& input,
+                       std::vector<uint8_t>* out, uint64_t* instructions) {
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t src = mem.allocate(input.size(), 16, &err);
+    if (!src) return false;
+    if (!mem.write(src, input.data(), input.size(), &err)) return false;
+    aurora::Kernel k;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    const uint32_t n = static_cast<uint32_t>(input.size() / 4);
+    const uint32_t block = cr.local_size[0] ? cr.local_size[0] : 32;
+    k.launch.grid[0] = (n + block - 1) / block;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = block;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    for (const auto& b : cr.bindings) {
+        put_u64(k.constants, b.const_bank_offset, src);
+        put_u64(k.constants, b.const_bank_offset + 8, input.size());
+    }
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "buffer kernel dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    if (instructions) *instructions = r.instructions;
+    out->assign(input.size(), 0);
+    return mem.read(src, out->data(), out->size(), &err);
+}
+
 // Static mask-stack structure check for an emitted AISA program.  This mirrors
 // the rules of the reference `assembler.validate_divergence`: every BSSY targets
 // a later BSYNC, regions nest, a BSYNC closes the innermost region, PBREAK is
@@ -664,6 +702,80 @@ void test_llm() {
     }
 }
 
+void test_glsl_std450() {
+    // Float sweep: clamp/min/max/sqrt/abs/floor/ceil/trunc/fract.
+    aurora::LlvmCompileResult fm = llvm_compile(shader("glsl_math.spv"));
+    CHECK(fm.result.ok, ("glsl_math: " + fm.result.error).c_str());
+    if (fm.result.ok) {
+        CHECK(fm.result.bindings.size() == 1, "glsl_math one binding");
+        const char* needed[] = {"FMIN", "FMAX", "FSQRT", "FABS",
+                                "F2I.S32", "I2F.S32", "FSEL"};
+        for (const char* op : needed)
+            CHECK(fm.result.listing.find(op) != std::string::npos,
+                  (std::string("glsl_math emits ") + op).c_str());
+        const float values[16] = {-3.75f, -2.0f, -1.5f, -0.75f, -0.5f,
+                                  -0.25f, 0.0f,  0.25f,  0.5f,   1.5f,
+                                  2.0f,   2.75f, 3.0f,  4.5f,   7.25f,
+                                  10.0f};
+        std::vector<uint8_t> in(32 * 4), out;
+        for (uint32_t i = 0; i < 32; ++i)
+            std::memcpy(in.data() + 4 * i, &values[i % 16], 4);
+        uint64_t insns = 0;
+        CHECK(run_buffer_kernel(fm.result, in, &out, &insns),
+              "glsl_math dispatch");
+        int bad = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const float x = values[i % 16];
+            const float clamped = std::fmax(-2.0f, std::fmin(x, 3.0f));
+            const float rooted = std::fmin(
+                clamped, std::sqrt(std::fabs(clamped)));
+            const float y = std::fmax(rooted, std::floor(clamped));
+            const float expect = y + (x - std::floor(x)) +
+                                 std::ceil(x * 0.5f) + std::trunc(x * 0.5f);
+            float got = 0.0f;
+            std::memcpy(&got, out.data() + 4 * i, 4);
+            if (got != expect) ++bad;
+        }
+        CHECK(bad == 0,
+              ("glsl_math mismatches: " + std::to_string(bad)).c_str());
+        std::printf("  glsl_math/LLVM: %zu AISA words, %llu warp "
+                    "instructions, 32/32 ok\n",
+                    fm.result.code.size(),
+                    static_cast<unsigned long long>(insns));
+    }
+
+    // Integer sweep: SAbs + signed min/max/clamp.
+    aurora::LlvmCompileResult im = llvm_compile(shader("glsl_int.spv"));
+    CHECK(im.result.ok, ("glsl_int: " + im.result.error).c_str());
+    if (im.result.ok) {
+        for (const char* op : {"IABS", "MIN", "MAX"})
+            CHECK(im.result.listing.find(op) != std::string::npos,
+                  (std::string("glsl_int emits ") + op).c_str());
+        const int32_t values[13] = {-1500, -1000, -999, -64, -7, -1, 0,
+                                    1,     7,     64,   999, 1000, 1500};
+        std::vector<uint8_t> in(32 * 4), out;
+        for (uint32_t i = 0; i < 32; ++i)
+            std::memcpy(in.data() + 4 * i, &values[i % 13], 4);
+        uint64_t insns = 0;
+        CHECK(run_buffer_kernel(im.result, in, &out, &insns),
+              "glsl_int dispatch");
+        int bad = 0;
+        for (uint32_t i = 0; i < 32; ++i) {
+            const int32_t x = values[i % 13];
+            const int32_t expect = std::min(std::abs(x), 1000);
+            int32_t got = 0;
+            std::memcpy(&got, out.data() + 4 * i, 4);
+            if (got != expect) ++bad;
+        }
+        CHECK(bad == 0,
+              ("glsl_int mismatches: " + std::to_string(bad)).c_str());
+        std::printf("  glsl_int/LLVM: %zu AISA words, %llu warp "
+                    "instructions, 32/32 ok\n",
+                    im.result.code.size(),
+                    static_cast<unsigned long long>(insns));
+    }
+}
+
 void test_graphics() {
     struct Case {
         const char* name;
@@ -1069,6 +1181,7 @@ int main() {
     test_divergent_phi();
     test_guard_loop();
     test_shared_memory();
+    test_glsl_std450();
     test_llm();
     test_graphics();
     test_textures();

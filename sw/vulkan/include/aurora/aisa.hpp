@@ -307,6 +307,7 @@ Instr make_pbreak(int pred, bool invert);
 Instr make_pbreak_all();
 Instr make_exit();
 Instr make_exit(int rd);
+Instr make_kill();
 Instr make_bar_sync();
 Instr make_membar(uint32_t scope);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
@@ -333,7 +334,7 @@ public:
     void bsync();
     void pbreak(int pred, bool invert);
     void pbreak_all();
-
+    void kill();
     const std::vector<uint64_t>& words() const { return words_; }
     // Resolves all pending label branches; returns false and sets error for
     // out-of-range branches or unbound labels.

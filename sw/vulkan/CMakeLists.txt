@@ -237,6 +237,20 @@ add_custom_command(
 add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
+# GLSL.std.450 breadth kernels (float and integer).
+foreach(shader glsl_math glsl_int)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # G2.4 divergence/reconvergence differential shaders.
 foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
         guard_loop_restructured)
@@ -475,7 +489,8 @@ target_link_libraries(test_llvm_compiler PRIVATE aurora_compiler_llvm
 target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
-  shader_shared_rotate shader_llm_features shader_triangle_vert
+  shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
+  shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert

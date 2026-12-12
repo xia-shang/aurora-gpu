@@ -161,6 +161,7 @@ enum SpvOp : uint16_t {
     OpSwitch = 251,
     OpKill = 252,
     OpReturn = 253,
+    OpDemoteToHelperInvocation = 5380,
     OpReturnValue = 254,
     OpUnreachable = 255,
     OpNoLine = 317,
@@ -199,6 +200,26 @@ enum SpvBuiltIn : uint32_t {
     BuiltInWorkgroupId = 26,
     BuiltInLocalInvocationId = 27,
     BuiltInGlobalInvocationId = 28,
+};
+
+// GLSL.std.450 extended-instruction opcodes used by the supported subset.
+enum GlslStd450 : uint32_t {
+    GlslTrunc = 3,
+    GlslFAbs = 4,
+    GlslSAbs = 5,
+    GlslFloor = 8,
+    GlslCeil = 9,
+    GlslFract = 10,
+    GlslSqrt = 31,
+    GlslFMin = 37,
+    GlslUMin = 38,
+    GlslSMin = 39,
+    GlslFMax = 40,
+    GlslUMax = 41,
+    GlslSMax = 42,
+    GlslFClamp = 43,
+    GlslUClamp = 44,
+    GlslSClamp = 45,
 };
 
 enum SpvStorage : uint32_t {
@@ -502,13 +523,20 @@ private:
             case OpLine:
             case OpNoLine:
             case OpExtension:
-            case OpExtInstImport:
             case OpModuleProcessed:
                 return true;
+            case OpExtInstImport: {
+                if (a.empty()) return fail(error, "malformed OpExtInstImport");
+                size_t pos = 1;
+                const std::string name = decode_string(a, &pos);
+                ext_imports_[a[0]] = name;
+                if (name != "GLSL.std.450")
+                    return fail(error, "unsupported extended-instruction set '" +
+                                           name + "'");
+                return true;
+            }
             case OpExtInst:
-                return fail(error,
-                            "GLSL.std.450 extended instructions are not "
-                            "supported by the Aurora shader front-end");
+                return append(op, a);
             case OpTypeVoid:
             case OpTypeBool:
             case OpTypeInt:
@@ -1327,6 +1355,19 @@ private:
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
+                 "declare float @aurora.fabs(float)",
+                 "declare float @aurora.fsqrt(float)",
+                 "declare float @aurora.fmin(float, float)",
+                 "declare float @aurora.fmax(float, float)",
+                 "declare float @aurora.ftrunc(float)",
+                 "declare float @aurora.ffloor(float)",
+                 "declare float @aurora.fceil(float)",
+                 "declare float @aurora.ffract(float)",
+                 "declare i32 @aurora.iabs(i32)",
+                 "declare i32 @aurora.imin(i32, i32)",
+                 "declare i32 @aurora.imax(i32, i32)",
+                 "declare i32 @aurora.umin(i32, i32)",
+                 "declare i32 @aurora.umax(i32, i32)",
              }) {
             os_ << decl << "\n";
         }
@@ -2826,6 +2867,184 @@ private:
         return true;
     }
 
+    // ----- GLSL.std.450 extended instructions ------------------------------
+    //
+    // Only the operations that map directly onto an AISA instruction (or a
+    // two-instruction FP conversion/select sequence) are accepted.  The
+    // front-end scalarises vectors exactly like the arithmetic paths.
+    bool glsl_scalar(uint32_t op, uint32_t type_id,
+                     const std::vector<Emitted>& a, Emitted* out,
+                     std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "GLSL ext result has an unknown type");
+        auto need = [&](size_t n) -> bool {
+            if (a.size() != n)
+                return fail(error, "GLSL.std.450 op " + std::to_string(op) +
+                                       " expects " + std::to_string(n) +
+                                       " operand(s)");
+            return true;
+        };
+        auto float_unary = [&](const char* fn) -> bool {
+            if (!need(1)) return false;
+            if (a[0].ty != "float")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs a 32-bit float operand");
+            out->ty = "float";
+            out->uniform = a[0].uniform;
+            out->text = tmp_expr(std::string("call float @aurora.") + fn +
+                                 "(float " + a[0].text + ")");
+            return true;
+        };
+        auto float_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            if (a[0].ty != "float" || a[1].ty != "float")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit float operands");
+            out->ty = "float";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = tmp_expr(std::string("call float @aurora.") + fn +
+                                 "(float " + a[0].text + ", float " +
+                                 a[1].text + ")");
+            return true;
+        };
+        auto int_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            if (a[0].ty != "i32" || a[1].ty != "i32")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit integer operands");
+            out->ty = "i32";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = tmp_expr(std::string("call i32 @aurora.") + fn +
+                                 "(i32 " + a[0].text + ", i32 " + a[1].text +
+                                 ")");
+            return true;
+        };
+        switch (op) {
+            case GlslFAbs:
+                return float_unary("fabs");
+            case GlslSqrt:
+                return float_unary("fsqrt");
+            case GlslTrunc:
+                return float_unary("ftrunc");
+            case GlslFloor:
+                return float_unary("ffloor");
+            case GlslCeil:
+                return float_unary("fceil");
+            case GlslFract:
+                return float_unary("ffract");
+            case GlslSAbs:
+                if (!need(1)) return false;
+                if (a[0].ty != "i32")
+                    return fail(error, "GLSL.std.450 SAbs needs a 32-bit "
+                                       "integer operand");
+                out->ty = "i32";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("call i32 @aurora.iabs(i32 " +
+                                     a[0].text + ")");
+                return true;
+            case GlslFMin:
+                return float_binary("fmin");
+            case GlslFMax:
+                return float_binary("fmax");
+            case GlslSMin:
+                return int_binary("imin");
+            case GlslSMax:
+                return int_binary("imax");
+            case GlslUMin:
+                return int_binary("umin");
+            case GlslUMax:
+                return int_binary("umax");
+            case GlslFClamp: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 FClamp needs "
+                                           "32-bit float operands");
+                const std::string lo = tmp_expr(
+                    "call float @aurora.fmax(float " + a[0].text + ", float " +
+                    a[1].text + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    "call float @aurora.fmin(float " + lo + ", float " +
+                    a[2].text + ")");
+                return true;
+            }
+            case GlslSClamp:
+            case GlslUClamp: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "i32")
+                        return fail(error, "GLSL.std.450 integer clamp needs "
+                                           "32-bit integer operands");
+                const bool sign = op == GlslSClamp;
+                const std::string lo = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imax" : "umax") + "(i32 " + a[0].text +
+                    ", i32 " + a[1].text + ")");
+                out->ty = "i32";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imin" : "umin") + "(i32 " + lo + ", i32 " +
+                    a[2].text + ")");
+                return true;
+            }
+            default:
+                return fail(error, "GLSL.std.450 instruction " +
+                                       std::to_string(op) +
+                                       " is not supported by the Aurora "
+                                       "shader front-end");
+        }
+    }
+
+    bool glsl_ext_inst(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 5)
+            return fail(error, "malformed OpExtInst");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t set_id = ins.args[2];
+        const uint32_t op = ins.args[3];
+        auto sit = ext_imports_.find(set_id);
+        if (sit == ext_imports_.end() || sit->second != "GLSL.std.450")
+            return fail(error, "OpExtInst references an unknown "
+                               "extended-instruction set");
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "OpExtInst has an unknown result type");
+        std::vector<Emitted> args;
+        for (size_t k = 4; k < ins.args.size(); ++k) {
+            Emitted e;
+            if (!operand(ins.args[k], &e, error)) return false;
+            args.push_back(std::move(e));
+        }
+        if (rt->kind == Type::Vector) {
+            Emitted out;
+            out.ty = llvm_scalar(*type_of(rt->elem));
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                std::vector<Emitted> comps;
+                for (const Emitted& e : args) {
+                    if (!e.is_vector())
+                        return fail(error,
+                                    "GLSL.std.450 vector/scalar width mismatch");
+                    if (e.count() != rt->count)
+                        return fail(error,
+                                    "GLSL.std.450 vector width mismatch");
+                    comps.push_back(e.comp(c));
+                }
+                Emitted ce;
+                if (!glsl_scalar(op, rt->elem, comps, &ce, error))
+                    return false;
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        Emitted out;
+        if (!glsl_scalar(op, result_type, args, &out, error)) return false;
+        values_[result_id] = out;
+        return true;
+    }
+
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
         switch (ins.op) {
@@ -2946,6 +3165,8 @@ private:
                 return image_extract(ins, error);
             case OpVectorTimesScalar:
                 return vector_times_scalar(ins, error);
+            case OpExtInst:
+                return glsl_ext_inst(ins, error);
             case OpSampledImage:
                 return fail(error,
                             "separate image/sampler objects are not supported; "
@@ -3046,6 +3267,7 @@ private:
     std::map<uint32_t, Variable> function_vars_;
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
+    std::map<uint32_t, std::string> ext_imports_;
     std::map<uint32_t, uint32_t> buffer_slots_;
     std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
