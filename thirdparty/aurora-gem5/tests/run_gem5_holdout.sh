@@ -20,6 +20,9 @@
 #   v2  g8timing-v2 parameters from timing_baseline_v2.json.  The default is a
 #       live measurement on the current RTL build (build/obj_dir/aurora_sim);
 #       pass --baseline to replay a recorded v2 table.
+#   v3  g8timing-v3 parameters from timing_baseline_v3.json.  The default
+#       replays holdout_baseline_v3.json; pass --live to measure the current
+#       RTL build.
 #
 # Missing binaries:
 #   * gem5 / RISC-V toolchain absent -> SKIP (STRICT=1 turns it into FAIL);
@@ -29,7 +32,8 @@
 #   thirdparty/aurora-gem5/tests/run_gem5_holdout.sh [options]
 #
 # Options:
-#   --model v1|v2       timing model (default v1)
+#   --model v1|v2|v3    timing model (default v1)
+#   --live              v3: measure the RTL simulator
 #   --strict            turn SKIP into a failure
 #   --pass N            PASS band in percent (default 10)
 #   --warn N            WARN/FAIL boundary in percent (default 15)
@@ -52,12 +56,14 @@ PASS_BOUND=10.0
 WARN_BOUND=15.0
 BASELINE=""
 TIMING_JSON=""
+LIVE_FLAG=0
 WRITE_JSON=1
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model) MODEL="$2"; shift ;;
         --model=*) MODEL="${1#*=}" ;;
         --strict|-s) STRICT=1 ;;
+        --live) LIVE_FLAG=1 ;;
         --pass) PASS_BOUND="$2"; shift ;;
         --pass=*) PASS_BOUND="${1#*=}" ;;
         --warn) WARN_BOUND="$2"; shift ;;
@@ -78,12 +84,24 @@ case "$MODEL" in
     v1)
         TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline.json}"
         WARPS=4
+        GPU_TIMING=calibrated
         ;;
     v2)
         TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline_v2.json}"
         WARPS=2
+        GPU_TIMING=calibrated
         ;;
-    *) echo "error: --model must be v1 or v2 (got '$MODEL')" >&2; exit 2 ;;
+    v3)
+        TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline_v3.json}"
+        WARPS=2
+        GPU_TIMING=queued
+        if [[ $LIVE_FLAG != 1 && -z "$BASELINE" ]]; then
+            # The recorded V3 held-out table is the default reference; pass
+            # --live (or --baseline '') to measure the current RTL build.
+            BASELINE="$AURORA/tests/holdout_baseline_v3.json"
+        fi
+        ;;
+    *) echo "error: --model must be v1, v2 or v3 (got '$MODEL')" >&2; exit 2 ;;
 esac
 if [[ ! -f "$TIMING_JSON" ]]; then
     echo "error: model parameters not found: $TIMING_JSON" >&2
@@ -118,7 +136,7 @@ timeout 1800 "$GEM5_OPT" --outdir="$OUT" \
     --cpu timing --caches \
     --gpu-cus 1 --gpu-warps "$WARPS" \
     --gpu-cycle 1ns \
-    --gpu-timing calibrated \
+    --gpu-timing "$GPU_TIMING" \
     --gpu-timing-json "$TIMING_JSON" \
     --stats \
     --max-ticks 20000000000 \
@@ -163,7 +181,7 @@ report_rc=$?
 set -e
 
 echo "== gem5 device timing stats =="
-grep -E "auroraGPU\.(launches|workgroups|warpInstructions|modeledCycles|memoryStallCycles|gem5MissCycles|globalLineOps|sharedLineOps)" \
+grep -E "auroraGPU\.(launches|workgroups|warpInstructions|modeledCycles|memoryStallCycles|gem5MissCycles|globalLineOps|sharedLineOps|l1Hits|l1Misses|l2Hits|l2Misses|dramRequests|l1MshrStallCycles|l2MshrStallCycles|queueStallCycles|scoreboardStallCycles|dramBusyCycles)" \
     "$OUT/stats.txt" || true
 
 echo "      log: $OUT/run.log  stats: $OUT/stats.txt  report: ${RTL_JSON}"
