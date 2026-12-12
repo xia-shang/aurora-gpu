@@ -238,7 +238,8 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # G2.4 divergence/reconvergence differential shaders.
-foreach(shader divergent_nested divergent_loop)
+foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
+        guard_loop_restructured)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -479,7 +480,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
   shader_texture_sample_frag shader_texture_wrap_frag
-  shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop)
+  shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop
+  shader_divergent_phi shader_guard_loop shader_guard_loop_restructured)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -612,7 +614,7 @@ target_link_libraries(test_sim_backend PRIVATE aurora_compiler_llvm aurora_backe
 target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
-  shader_divergent_loop)
+  shader_divergent_loop shader_divergent_phi)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
@@ -623,6 +625,16 @@ set_tests_properties(sim_backend_unit PROPERTIES
 # the Chrome Trace JSON plus the perf summariser (tools/perf/aurora_api_trace.py).
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  # Feed the compiler's AISA words to the reference assembler's static
+  # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
+  # rejection of a conditional-guard loop preheader.
+  add_test(NAME divergence_structure
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_divergence_structure.py"
+            "$<TARGET_FILE:spirv2aisa>"
+            "${DEMO_SPV_DIR}"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+
   add_test(NAME api_trace
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_api_trace.py"

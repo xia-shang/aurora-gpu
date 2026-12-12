@@ -5,6 +5,7 @@
 // backend expects, and that vecadd/SAXPY execute with the CPU reference result.
 // Category execution is also covered by test_compiler, test_coopmat and
 // test_graphics.
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -201,6 +202,69 @@ bool run_single_buffer(const std::vector<uint64_t>& code,
     return mem.read(dst, out->data(), out->size() * 4, &err);
 }
 
+// Static mask-stack structure check for an emitted AISA program.  This mirrors
+// the rules of the reference `assembler.validate_divergence`: every BSSY targets
+// a later BSYNC, regions nest, a BSYNC closes the innermost region, PBREAK is
+// inside a region, and at most 8 regions are open at once.
+bool check_region_structure(const std::vector<uint64_t>& code,
+                            std::string* error) {
+    using namespace aurora::aisa;
+    std::vector<size_t> stack;
+    for (size_t i = 0; i < code.size(); ++i) {
+        const Instr in = Instr::decode(code[i]);
+        if (in.cls != CLS_CTRL) continue;
+        const uint8_t op = in.op_base();
+        if (op == ctrl::BSSY) {
+            const int64_t target =
+                static_cast<int64_t>(i) + 1 + in.simm18();
+            if (target <= static_cast<int64_t>(i) ||
+                target >= static_cast<int64_t>(code.size())) {
+                *error = "BSSY target out of range at word " +
+                         std::to_string(i);
+                return false;
+            }
+            const Instr t = Instr::decode(code[static_cast<size_t>(target)]);
+            if (t.cls != CLS_CTRL || t.op_base() != ctrl::BSYNC) {
+                *error = "BSSY target is not a BSYNC at word " +
+                         std::to_string(i);
+                return false;
+            }
+            stack.push_back(static_cast<size_t>(target));
+            if (stack.size() > 8) {
+                *error = "region depth exceeds 8 at word " +
+                         std::to_string(i);
+                return false;
+            }
+        } else if (op == ctrl::BSYNC) {
+            if (stack.empty() || stack.back() != i) {
+                *error = "BSYNC does not close the innermost region at word " +
+                         std::to_string(i);
+                return false;
+            }
+            stack.pop_back();
+        } else if (op == ctrl::PBREAK) {
+            if (stack.empty()) {
+                *error = "PBREAK outside a region at word " +
+                         std::to_string(i);
+                return false;
+            }
+        }
+    }
+    if (!stack.empty()) {
+        *error = "BSSY without a closing BSYNC (target word " +
+                 std::to_string(stack.back()) + ")";
+        return false;
+    }
+    return true;
+}
+
+void check_regions(const std::vector<uint64_t>& code, const char* label) {
+    std::string error;
+    if (!check_region_structure(code, &error)) {
+        CHECK(false, (std::string(label) + ": " + error).c_str());
+    }
+}
+
 std::vector<uint64_t> handwritten_nested_aisa() {
     using namespace aurora::aisa;
     Builder b;
@@ -333,6 +397,7 @@ void test_divergence() {
               "divergence lowering emits BSSY");
         CHECK(lr.result.listing.find("BSYNC") != std::string::npos,
               "divergence lowering emits BSYNC");
+        check_regions(lr.result.code, c.name);
         if (c.loop)
             CHECK(lr.result.listing.find("PBREAK") != std::string::npos,
                   "per-lane loop break emits PBREAK");
@@ -348,6 +413,9 @@ void test_divergence() {
                                        : handwritten_nested_aisa(),
                                 {0x100}, 32, &handwritten),
               "hand-written AISA divergence kernel dispatch");
+        CHECK(compiled.size() == handwritten.size(),
+              (std::string(c.name) +
+               ": compiled/hand-written output size mismatch").c_str());
         if (compiled.size() != handwritten.size()) continue;
 
         int mismatches = 0;
@@ -383,6 +451,92 @@ void test_divergence() {
                     c.loop ? "PBREAK loop" : "nested if/else",
                     "compiled", "hand-written");
     }
+}
+
+aurora::LlvmCompileResult llvm_compile(const std::string& path);
+
+// H1 reproducer: a divergent if/else merges two uniform constants into a phi,
+// then branches on the phi.  The phi must be treated as lane-varying and the
+// second branch must run inside a mask-stack region, not a bare BRA.P.
+void test_divergent_phi() {
+    const std::string spv = shader("divergent_phi.spv");
+    const std::vector<uint8_t> blob = read_file(spv);
+    CHECK(!blob.empty(), "divergent_phi.spv read");
+    if (blob.empty()) return;
+
+    aurora::CompileOptions strict;
+    strict.reject_non_uniform_branches = true;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), strict);
+    maybe_dump("divergent_phi.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, ("divergent_phi: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.listing.find("BSSY") != std::string::npos,
+          "divergent phi branch emits BSSY");
+    CHECK(lr.result.listing.find("BSYNC") != std::string::npos,
+          "divergent phi branch emits BSYNC");
+    check_regions(lr.result.code, "divergent_phi.spv");
+
+    std::vector<uint32_t> compiled;
+    std::vector<uint32_t> offsets;
+    for (const auto& slot : lr.result.bindings)
+        offsets.push_back(slot.const_bank_offset);
+    CHECK(run_single_buffer(lr.result.code, offsets, lr.result.local_size[0],
+                            &compiled),
+          "divergent phi kernel dispatch");
+
+    int mismatches = 0;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        const bool odd = (lane & 1u) != 0u;
+        const uint32_t want = odd ? 0xAAu : 0xBBu;
+        const uint32_t want_tag = odd ? 1u : 2u;
+        if (compiled[lane] != want) ++mismatches;
+        if (compiled[1024 + lane] != want_tag) ++mismatches;
+    }
+    CHECK(mismatches == 0,
+          ("divergent_phi: CPU mismatch (" + std::to_string(mismatches) +
+           ")").c_str());
+    std::printf("  divergent_phi.spv: %zu AISA words, phi branch %s, "
+                "all 32 lanes\n",
+                lr.result.code.size(),
+                lr.optimized_ir.find("phi ") != std::string::npos
+                    ? "kept a phi"
+                    : "optimised to the guard predicate");
+}
+
+// H2: a loop whose preheader is a conditional guard block must be rejected
+// loudly.  The restructured source (guard becomes the loop bound) is accepted
+// and executes the same per-lane trip counts.
+void test_guard_loop() {
+    aurora::LlvmCompileResult bad = llvm_compile(shader("guard_loop.spv"));
+    CHECK(!bad.result.ok, "guard-as-preheader loop rejected");
+    CHECK(bad.result.error.find("preheader") != std::string::npos ||
+              bad.result.error.find("unconditional") != std::string::npos,
+          "guard-loop diagnostic names the preheader restriction");
+
+    aurora::LlvmCompileResult ok =
+        llvm_compile(shader("guard_loop_restructured.spv"));
+    CHECK(ok.result.ok, ("restructured guard+loop: " + ok.result.error).c_str());
+    if (!ok.result.ok) return;
+    check_regions(ok.result.code, "guard_loop_restructured.spv");
+    std::vector<uint32_t> got;
+    std::vector<uint32_t> offsets;
+    for (const auto& slot : ok.result.bindings)
+        offsets.push_back(slot.const_bank_offset);
+    CHECK(run_single_buffer(ok.result.code, offsets, ok.result.local_size[0],
+                            &got),
+          "restructured guard+loop dispatch");
+    int mismatches = 0;
+    for (uint32_t lane = 0; lane < 32; ++lane) {
+        const uint32_t want = (lane & 1u) ? (lane & 3u) : 0u;
+        if (got[lane] != want) ++mismatches;
+    }
+    CHECK(mismatches == 0,
+          ("restructured guard+loop CPU mismatch (" +
+           std::to_string(mismatches) + ")").c_str());
+    std::printf("  guard_loop.spv rejected; restructured %zu words, "
+                "all 32 lanes\n",
+                ok.result.code.size());
 }
 
 aurora::LlvmCompileResult llvm_compile(const std::string& path) {
@@ -649,6 +803,229 @@ void test_diagnostics() {
     CHECK(!be.ok, "unstructured divergent CFG rejected");
     CHECK(be.error.find("unstructured") != std::string::npos,
           "unstructured diagnostic mentions CFG");
+
+    // H1 direct LLVM IR reproducer: the phi operands are both uniform
+    // constants but they arrive on different edges of a divergent branch.
+    const std::string phi_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %odd = and i32 %i, 1\n"
+        "  %c = icmp ne i32 %odd, 0\n"
+        "  br i1 %c, label %then, label %else\n"
+        "then:\n"
+        "  br label %merge\n"
+        "else:\n"
+        "  br label %merge\n"
+        "merge:\n"
+        "  %x = phi i32 [ 3, %then ], [ 4, %else ]\n"
+        "  %is3 = icmp eq i32 %x, 3\n"
+        "  br i1 %is3, label %a, label %b\n"
+        "a:\n"
+        "  br label %join\n"
+        "b:\n"
+        "  br label %join\n"
+        "join:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult phi =
+        aurora::llvm_backend::llvm_ir_to_aisa(phi_ir, {}, {}, 0);
+    CHECK(phi.ok, ("phi reproducer: " + phi.error).c_str());
+    if (phi.ok) {
+        check_regions(phi.code, "phi reproducer");
+        const bool has_bssy = std::any_of(
+            phi.code.begin(), phi.code.end(), [](uint64_t w) {
+                const aurora::aisa::Instr i =
+                    aurora::aisa::Instr::decode(w);
+                return i.cls == aurora::aisa::CLS_CTRL &&
+                       i.op_base() == aurora::aisa::ctrl::BSSY;
+            });
+        CHECK(has_bssy, "control-sensitive phi branch gets BSSY");
+    }
+
+    // H1 loop-exit variant: a loop-header phi with uniform constants is
+    // uniform while the loop runs, but lanes that exit after different trip
+    // counts observe different values.  A branch on it after the loop needs a
+    // fresh region (the loop's region already closed at the exit BSYNC).
+    const std::string loop_phi_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %lim = and i32 %i, 3\n"
+        "  br label %header\n"
+        "header:\n"
+        "  %k = phi i32 [ 0, %entry ], [ %kn, %latch ]\n"
+        "  %x = phi i32 [ 3, %entry ], [ 4, %latch ]\n"
+        "  %lc = icmp ult i32 %k, %lim\n"
+        "  br i1 %lc, label %latch, label %exit\n"
+        "latch:\n"
+        "  %kn = add i32 %k, 1\n"
+        "  br label %header\n"
+        "exit:\n"
+        "  %is3 = icmp eq i32 %x, 3\n"
+        "  br i1 %is3, label %a, label %b\n"
+        "a:\n"
+        "  br label %join\n"
+        "b:\n"
+        "  br label %join\n"
+        "join:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult lp =
+        aurora::llvm_backend::llvm_ir_to_aisa(loop_phi_ir, {}, {}, 0);
+    CHECK(lp.ok, ("loop-exit phi reproducer: " + lp.error).c_str());
+    if (lp.ok) {
+        check_regions(lp.code, "loop-exit phi reproducer");
+        int bssy_count = 0;
+        for (uint64_t w : lp.code) {
+            const aurora::aisa::Instr i = aurora::aisa::Instr::decode(w);
+            if (i.cls == aurora::aisa::CLS_CTRL &&
+                i.op_base() == aurora::aisa::ctrl::BSSY)
+                ++bssy_count;
+        }
+        CHECK(bssy_count >= 2,
+              "loop-exit phi branch gets its own BSSY after the loop region");
+    }
+
+    // H1 control-dependence variant: the exit phi merges constants from the
+    // loop header and the per-lane break block.  Both operands are uniform,
+    // but the incoming blocks are control-dependent on non-uniform branches,
+    // so the post-loop branch needs a region outside the loop's own region.
+    const std::string break_phi_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %lim = and i32 %i, 3\n"
+        "  br label %header\n"
+        "header:\n"
+        "  %k = phi i32 [ 0, %entry ], [ %kn, %body ]\n"
+        "  %lc = icmp ult i32 %k, %lim\n"
+        "  br i1 %lc, label %body, label %exit\n"
+        "body:\n"
+        "  %kn = add i32 %k, 1\n"
+        "  %bc = icmp eq i32 %i, 0\n"
+        "  br i1 %bc, label %exit, label %header\n"
+        "exit:\n"
+        "  %x = phi i32 [ 3, %header ], [ 4, %body ]\n"
+        "  %is3 = icmp eq i32 %x, 3\n"
+        "  br i1 %is3, label %a, label %b\n"
+        "a:\n"
+        "  br label %join\n"
+        "b:\n"
+        "  br label %join\n"
+        "join:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult bp =
+        aurora::llvm_backend::llvm_ir_to_aisa(break_phi_ir, {}, {}, 0);
+    CHECK(bp.ok, ("break-exit phi reproducer: " + bp.error).c_str());
+    if (bp.ok) {
+        check_regions(bp.code, "break-exit phi reproducer");
+        int bssy_count = 0;
+        for (uint64_t w : bp.code) {
+            const aurora::aisa::Instr i = aurora::aisa::Instr::decode(w);
+            if (i.cls == aurora::aisa::CLS_CTRL &&
+                i.op_base() == aurora::aisa::ctrl::BSSY)
+                ++bssy_count;
+        }
+        CHECK(bssy_count >= 2,
+              "break-exit phi branch gets a region outside the loop");
+    }
+
+    // H2 direct reproducer: entry conditionally branches to the loop header,
+    // so the header's unique external predecessor is a guard block rather than
+    // a plain preheader.  The loop condition is lane-varying and needs PBREAK,
+    // so this must be rejected before any region is emitted.
+    const std::string guard_loop_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %odd = and i32 %i, 1\n"
+        "  %c = icmp ne i32 %odd, 0\n"
+        "  br i1 %c, label %header, label %done\n"
+        "header:\n"
+        "  %j = phi i32 [ 0, %entry ], [ %next, %body ]\n"
+        "  %lc = icmp ult i32 %i, 5\n"
+        "  br i1 %lc, label %body, label %done\n"
+        "body:\n"
+        "  %next = add i32 %j, 1\n"
+        "  br label %header\n"
+        "done:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult gl =
+        aurora::llvm_backend::llvm_ir_to_aisa(guard_loop_ir, {}, {}, 0);
+    CHECK(!gl.ok, "conditional-guard loop preheader rejected");
+    CHECK(gl.error.find("preheader") != std::string::npos ||
+              gl.error.find("unconditional") != std::string::npos,
+          "guard-loop diagnostic names the preheader restriction");
+
+    // Irreducible CFG: two entries into one SCC, no natural loop header.
+    const std::string irreducible_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %i = call i32 @aurora.global_id_x()\n"
+        "  %c = icmp eq i32 %i, 0\n"
+        "  br i1 %c, label %a, label %b\n"
+        "a:\n"
+        "  br label %cblock\n"
+        "b:\n"
+        "  br label %cblock\n"
+        "cblock:\n"
+        "  br i1 %c, label %a, label %done\n"
+        "done:\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult irr =
+        aurora::llvm_backend::llvm_ir_to_aisa(irreducible_ir, {}, {}, 0);
+    CHECK(!irr.ok, "irreducible CFG rejected");
+    CHECK(irr.error.find("irreducible") != std::string::npos,
+          "irreducible diagnostic names the CFG class");
+
+    // Compile-time mask-stack depth limit: 8 nested divergent loops compile,
+    // 9 are rejected before runtime.  Each loop has its own exit so region
+    // coalescing cannot collapse the nesting.
+    auto nested_loop_ir = [](int depth) {
+        std::string ir =
+            "define void @main() {\n"
+            "entry:\n"
+            "  %i = call i32 @aurora.global_id_x()\n"
+            "  %c = icmp eq i32 %i, 0\n"
+            "  br label %p1\n";
+        for (int i = 1; i <= depth; ++i) {
+            ir += "p" + std::to_string(i) + ":\n  br label %h" +
+                  std::to_string(i) + "\n";
+            ir += "h" + std::to_string(i) + ":\n  br i1 %c, label %b" +
+                  std::to_string(i) + ", label %e" + std::to_string(i) + "\n";
+            ir += "b" + std::to_string(i) + ":\n  br label %" +
+                  (i < depth ? "p" + std::to_string(i + 1)
+                             : "h" + std::to_string(i)) +
+                  "\n";
+        }
+        ir += "e" + std::to_string(depth) + ":\n  br label %" +
+              (depth == 1 ? std::string("done")
+                          : "l" + std::to_string(depth - 1)) +
+              "\n";
+        for (int i = depth - 1; i >= 1; --i) {
+            ir += "l" + std::to_string(i) + ":\n  br label %h" +
+                  std::to_string(i) + "\n";
+            ir += "e" + std::to_string(i) + ":\n  br label %" +
+                  (i == 1 ? std::string("done")
+                          : "l" + std::to_string(i - 1)) +
+                  "\n";
+        }
+        ir += "done:\n  ret void\n}\n";
+        return ir;
+    };
+    aurora::llvm_backend::BackendResult d8 =
+        aurora::llvm_backend::llvm_ir_to_aisa(nested_loop_ir(8), {}, {}, 0);
+    CHECK(d8.ok, ("depth-8 regions: " + d8.error).c_str());
+    if (d8.ok) check_regions(d8.code, "depth-8 regions");
+    aurora::llvm_backend::BackendResult d9 =
+        aurora::llvm_backend::llvm_ir_to_aisa(nested_loop_ir(9), {}, {}, 0);
+    CHECK(!d9.ok, "depth-9 mask stack rejected at compile time");
+    CHECK(d9.error.find("depth 8") != std::string::npos,
+          "depth diagnostic mentions the architectural limit");
 }
 
 void test_sparse_layout() {
@@ -689,6 +1066,8 @@ int main() {
     test_vecadd();
     test_saxpy();
     test_divergence();
+    test_divergent_phi();
+    test_guard_loop();
     test_shared_memory();
     test_llm();
     test_graphics();
