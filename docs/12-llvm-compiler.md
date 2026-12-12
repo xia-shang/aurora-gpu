@@ -31,8 +31,8 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Storage images, mipmapped/explicit-LOD sampling, matrices, helper functions, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **32 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-9 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
+CTest: **34 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+11 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
 are listed under [Legacy](#legacy-out-of-product-scope)).
 
 ## Toolchain and build integration
@@ -315,7 +315,7 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 32 entries (9 RTL entries run when aurora_sim is available)
+ctest --test-dir build/vulkan --output-on-failure        # 34 entries (11 RTL entries run when aurora_sim is available)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,

@@ -1,8 +1,8 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (421 tests, 5 skipped); the Verilator harness runs
+green (433 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 29 CTest entries (5 skip
+the Vulkan suite has 34 CTest entries (11 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
 Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 415 mock checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
@@ -27,13 +27,13 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 421, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 433, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`) | ALU/FPU/LSU/other cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 29 CTest entries (5 skip without `aurora_sim`) | CTS subset |
+| Vulkan tests | 34 CTest entries (11 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -69,7 +69,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 391 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 433 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -236,7 +236,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
 | G6.6b/c Vulkan RTL texture | `ctest -R '^texture_sampling_sim$'`; `demo_textured_cube_rtl`; `texture_sampling` | `texture_sampling_sim` PASS in 3,441 s: all 4096/4096 pixels match for nearest, linear, REPEAT, clamp-wrap and texelFetch; `demo_textured_cube_rtl` PASS in 678 s: 0 CPU-reference mismatches, 44/4,096 pixels one 8-bit LSB; the G6.6c host run is 23/23 in 12.35 s, including mip-LOD-bias and sRGB mip decode 4096/4096 on both RefBackend and `AURORA_VK_BACKEND=sim` (shade 184,297 / raster 33,779 / ROP 109,545 per 64x64 draw). **Merged-master rerun:** triangle/cube/textured RTL 3/3 pass in 1,187 s (textured cube 613.87 s). |
-| Vulkan suite | `ctest --test-dir build/vulkan` | 32 entries; 9 skip without `aurora_sim`. This increment: host `ctest -E 'sim|rtl'` 23/23 in 5.96 s; RTL rows `demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s, `sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl` 483.5 s, `demo_textured_cube_rtl` 719.6 s, `graphics_breadth_sim` 707.7 s, all pass. `texture_sampling_sim` not rerun in this increment |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 34 entries; 11 skip without `aurora_sim`. This increment: host `ctest -E 'sim|rtl'` 23/23 in 5.96 s; RTL rows `demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s, `sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl` 483.5 s, `demo_textured_cube_rtl` 719.6 s, `graphics_breadth_sim` 707.7 s, all pass. `texture_sampling_sim` not rerun in this increment |
 | G2 shader breadth: GLSL.std.450, discard/FragCoord/FrontFacing, flat varyings, OpSwitch | `ctest -R '^llvm_compiler$'`; `sim_backend_unit`; `ctest -R '^graphics_breadth_sim$'` | RefBackend: `glsl_math` 82 AISA words (clamp/min/max/sqrt/abs/floor/ceil/trunc/fract, 32/32 values), `glsl_int` 28 words (SAbs + signed clamp, 32/32), uniform `OpSwitch` 49 words (6/6 workgroups); RTL `sim_backend_unit`: `glsl_math_rtl` 1,001 cycles, `glsl_int` 1,001, `switch` 2,025; RTL graphics: discard kills the left 2,048 pixels while keeping 676 right-half pixels (VS 3,049 / raster 11,251 / FS 55,273 / ROP 19,413 cycles), `gl_FrontFacing` CCW/CW both polarities (FS 37,865 / ROP 37,845), flat integer varying red=459/green=459 (VS 2,025 / raster 8,179 / FS 28,649 / ROP 27,605). `FSqrt` is RefBackend-only until the RTL FPU model implements div/sqrt |
 
 
