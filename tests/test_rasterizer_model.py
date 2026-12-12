@@ -200,6 +200,36 @@ def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
     return negative
 
 
+def quad_mask(
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+    qx: int,
+    qy: int,
+    width: int,
+    height: int,
+    scissor: tuple[int, int, int, int] | None = None,
+) -> int:
+    """Coverage bits of the 2x2 quad at even origin ``(qx, qy)``.
+
+    Bit 0 is ``(qx, qy)``, bit 1 ``(qx+1, qy)``, bit 2 ``(qx, qy+1)`` and
+    bit 3 ``(qx+1, qy+1)``. A bit is set only when the pixel is inside the
+    clamped bounding box (the partial-quad mask) *and* covered by the
+    top-left rule. This is the per-quad mask the RTL scan evaluates.
+    """
+    box = triangle_bbox(v0, v1, v2, width, height, scissor)
+    if box is None:
+        return 0
+    min_x, max_x, min_y, max_y = box
+    mask = 0
+    for bit, (x, y) in enumerate(((qx, qy), (qx + 1, qy),
+                                  (qx, qy + 1), (qx + 1, qy + 1))):
+        if min_x <= x <= max_x and min_y <= y <= max_y and covered(
+                v0, v1, v2, x, y):
+            mask |= 1 << bit
+    return mask
+
+
 # ---------------------------------------------------------------------------
 # Fragment scan
 # ---------------------------------------------------------------------------
@@ -405,6 +435,86 @@ class TestCoverage(unittest.TestCase):
             for frag in a.fragments:
                 self.assertIsNotNone(triangle_bbox(v0, v1, v2, 16, 16))
                 self.assertTrue(covered(v0, v1, v2, frag.x, frag.y))
+
+
+class TestQuads(unittest.TestCase):
+    """The 2x2 quad scan, including partial quads at box and viewport edges."""
+
+    def test_full_and_partial_quad_masks(self) -> None:
+        tri = (_v(0, 0), _v(4, 0), _v(0, 4))
+        # Interior quad, then the quad cut by the hypotenuse x + y = 4
+        # (pixel centres exactly on it are not top-left owned).
+        self.assertEqual(quad_mask(*tri, 0, 0, 8, 8), 0b1111)
+        self.assertEqual(quad_mask(*tri, 2, 0, 8, 8), 0b0001)
+        self.assertEqual(quad_mask(*tri, 0, 2, 8, 8), 0b0001)
+        self.assertEqual(quad_mask(*tri, 2, 2, 8, 8), 0b0000)
+
+    def test_partial_quad_on_bbox_edges(self) -> None:
+        # The bounding box is (1..3, 1..3), so quad (0,0) retains only its
+        # lower-right pixel even though the other three are covered.
+        tri = (_v(1, 1), _v(3, 1), _v(1, 3))
+        self.assertEqual(quad_mask(*tri, 0, 0, 8, 8), 0b1000)
+        # A one-pixel bounding box (1..1 x 1..1) has a single-bit mask.
+        tri1 = (_v(1.1, 1.1), _v(1.95, 1.1), _v(1.1, 1.95))
+        self.assertEqual(quad_mask(*tri1, 0, 0, 8, 8), 0b1000)
+
+    def test_viewport_and_scissor_partial_quads(self) -> None:
+        tri = (_v(-8, -8), _v(24, -8), _v(-8, 24))
+        self.assertEqual(quad_mask(*tri, 0, 0, 8, 8), 0b1111)
+        # The scissor [1,3)x[1,3) retains one pixel in each overlapping quad.
+        self.assertEqual(quad_mask(*tri, 0, 0, 8, 8, (1, 1, 2, 2)), 0b1000)
+        self.assertEqual(quad_mask(*tri, 2, 0, 8, 8, (1, 1, 2, 2)), 0b0100)
+        self.assertEqual(quad_mask(*tri, 2, 2, 8, 8, (1, 1, 2, 2)), 0b0001)
+        self.assertEqual(quad_mask(*tri, 4, 4, 8, 8, (1, 1, 2, 2)), 0)
+        # An empty scissor masks every bit.
+        self.assertEqual(quad_mask(*tri, 0, 0, 8, 8, (0, 0, 0, 0)), 0)
+
+    def test_random_quad_masks_match_pixel_scan(self) -> None:
+        rng = random.Random(0x0AD)
+        for _ in range(80):
+            x0 = rng.uniform(-4, 10)
+            y0 = rng.uniform(-4, 10)
+            x1 = rng.uniform(-4, 14)
+            y1 = rng.uniform(-4, 14)
+            x2 = rng.uniform(-4, 14)
+            y2 = rng.uniform(-4, 14)
+            tri = (_v(x0, y0), _v(x1, y1), _v(x2, y2))
+            scissor = None
+            if rng.random() < 0.5:
+                scissor = (rng.randrange(-4, 12), rng.randrange(-4, 12),
+                           rng.randrange(0, 12), rng.randrange(0, 12))
+            pixels = set(_pixels(rasterize([tri], 16, 16, scissor=scissor)))
+            from_masks = set()
+            for qy in range(0, 16, 2):
+                for qx in range(0, 16, 2):
+                    m = quad_mask(*tri, qx, qy, 16, 16, scissor)
+                    for bit, (x, y) in enumerate(((qx, qy), (qx + 1, qy),
+                                                  (qx, qy + 1),
+                                                  (qx + 1, qy + 1))):
+                        if m & (1 << bit):
+                            from_masks.add((x, y))
+            with self.subTest(tri=tri, scissor=scissor):
+                self.assertEqual(from_masks, pixels)
+                self.assertEqual(
+                    len(from_masks),
+                    sum(1 for p in pixels if True),
+                )
+
+    def test_quad_mask_top_left_ownership(self) -> None:
+        owner = (_v(0, 0), _v(4, 0), _v(4, 4))
+        other = (_v(0, 0), _v(4, 4), _v(0, 4))
+        for qy in range(0, 4, 2):
+            for qx in range(0, 4, 2):
+                a = quad_mask(*owner, qx, qy, 8, 8)
+                b = quad_mask(*other, qx, qy, 8, 8)
+                self.assertEqual(a & b, 0)
+                # pixels on the diagonal (x == y) belong to `owner`
+                for bit, (x, y) in enumerate(((qx, qy), (qx + 1, qy),
+                                              (qx, qy + 1),
+                                              (qx + 1, qy + 1))):
+                    if x == y:
+                        self.assertTrue(a & (1 << bit))
+                        self.assertFalse(b & (1 << bit))
 
 
 class TestSharedEdges(unittest.TestCase):

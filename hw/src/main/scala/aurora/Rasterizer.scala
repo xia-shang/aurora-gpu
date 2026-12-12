@@ -146,8 +146,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val maxX = RegInit(0.U(16.W))
   val minY = RegInit(0.U(16.W))
   val maxY = RegInit(0.U(16.W))
+  // Quad scan: curX/curY are the quad's top-left (even) pixel. `topPass`
+  // selects the upper or lower pixel row of the 2x2 quad, and `curMask` holds
+  // the two coverage bits for the row currently being emitted. The two row
+  // passes preserve the original global row-major fragment order.
   val curX = RegInit(0.U(16.W))
   val curY = RegInit(0.U(16.W))
+  val topPass = RegInit(true.B)
+  val curMask = RegInit(0.U(2.W))
+  val fragX = RegInit(0.U(16.W))
+  val fragY = RegInit(0.U(16.W))
 
   io.busy := busy
   io.done := done
@@ -235,20 +243,17 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val emptyBox = (boxMinX > boxMaxX) || (boxMinY > boxMaxY)
 
   // ------------------------------------------------------- edge functions
-  val px: SInt = ((curX << 16) + 0x8000.U).asSInt.pad(64)
-  val py: SInt = ((curY << 16) + 0x8000.U).asSInt.pad(64)
+  def pixelCenterX(x: UInt): SInt = ((x << 16) + 0x8000.U).asSInt.pad(64)
+  def pixelCenterY(y: UInt): SInt = ((y << 16) + 0x8000.U).asSInt.pad(64)
 
   def mul64(a: SInt, b: SInt): SInt = (a * b)(63, 0).asSInt
 
-  def edgeValue(ax: SInt, ay: SInt, bx: SInt, by: SInt): SInt = {
+  def edgeValue(ax: SInt, ay: SInt, bx: SInt, by: SInt,
+                px: SInt, py: SInt): SInt = {
     val t0 = mul64(bx - ax, py - ay)
     val t1 = mul64(by - ay, px - ax)
     (t0 - t1)(63, 0).asSInt
   }
-
-  val e0 = edgeValue(v0x, v0y, v1x, v1y)
-  val e1 = edgeValue(v1x, v1y, v2x, v2y)
-  val e2 = edgeValue(v2x, v2y, v0x, v0y)
 
   /** Vulkan top-left rule for an edge directed along the canonical
     * positive-area (clockwise on screen) traversal: a horizontal edge going
@@ -263,19 +268,43 @@ class Rasterizer(c: AuroraConfig) extends Module {
   def edgeInside(e: SInt, ax: SInt, ay: SInt, bx: SInt, by: SInt): Bool =
     (e > 0.S(64.W)) || ((e === 0.S(64.W)) && isTopLeft(ax, ay, bx, by))
 
-  val posCov = edgeInside(e0, v0x, v0y, v1x, v1y) &&
-               edgeInside(e1, v1x, v1y, v2x, v2y) &&
-               edgeInside(e2, v2x, v2y, v0x, v0y)
-  val negCov = edgeInside(0.S(64.W) - e0, v1x, v1y, v0x, v0y) &&
-               edgeInside(0.S(64.W) - e1, v2x, v2y, v1x, v1y) &&
-               edgeInside(0.S(64.W) - e2, v0x, v0y, v2x, v2y)
-  val covered = posCov || negCov
+  def edgeValues(x: UInt, y: UInt): (SInt, SInt, SInt) = {
+    val px = pixelCenterX(x)
+    val py = pixelCenterY(y)
+    (edgeValue(v0x, v0y, v1x, v1y, px, py),
+     edgeValue(v1x, v1y, v2x, v2y, px, py),
+     edgeValue(v2x, v2y, v0x, v0y, px, py))
+  }
+
+  def posCovered(e0: SInt, e1: SInt, e2: SInt): Bool =
+    edgeInside(e0, v0x, v0y, v1x, v1y) &&
+    edgeInside(e1, v1x, v1y, v2x, v2y) &&
+    edgeInside(e2, v2x, v2y, v0x, v0y)
+
+  def negCovered(e0: SInt, e1: SInt, e2: SInt): Bool =
+    edgeInside(0.S(64.W) - e0, v1x, v1y, v0x, v0y) &&
+    edgeInside(0.S(64.W) - e1, v2x, v2y, v1x, v1y) &&
+    edgeInside(0.S(64.W) - e2, v0x, v0y, v2x, v2y)
+
+  def coveredAt(x: UInt, y: UInt): Bool = {
+    val (e0, e1, e2) = edgeValues(x, y)
+    posCovered(e0, e1, e2) || negCovered(e0, e1, e2)
+  }
+
+  // ---- 2x2 quad: two 2-pixel row masks, one per quad row -----------------
+  val rowY = Mux(topPass, curY, curY + 1.U)
+  val validL = (curX >= minX) && (curX <= maxX) &&
+               (rowY >= minY) && (rowY <= maxY)
+  val validR = ((curX + 1.U) >= minX) && ((curX + 1.U) <= maxX) &&
+               (rowY >= minY) && (rowY <= maxY)
+  val rowBits = Cat(coveredAt(curX + 1.U, rowY) && validR,
+                    coveredAt(curX, rowY) && validL)
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
   val fragWords = VecInit(Seq(
-    curX.pad(32),
-    curY.pad(32),
+    fragX.pad(32),
+    fragY.pad(32),
     wordOf(line0, 2),      // depth24 from v0
     tri,                   // triangle index
     wordOf(line0, 4),      // RGBA8 from v0
@@ -290,23 +319,33 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
                   (io.heightIn === 0.U) || (io.heightIn > MaxDim.U)
 
-  /** Move to the next pixel; after the last pixel advance the triangle or
-    * finish the draw. Used by the scan and fragment-response states.
-    */
-  def advance(): Unit = {
-    when(curX < maxX) {
-      curX := curX + 1.U
+  def nextTriangle(): Unit = {
+    tri := tri + 1.U
+    when(tri + 1.U === triCount) {
+      state := sCount
     }.otherwise {
-      curX := minX
-      when(curY < maxY) {
-        curY := curY + 1.U
+      state := sFetch0
+    }
+  }
+
+  /** Advance to the next quad in the current row, or to the next quad row
+    * after the lower row pass. The two row passes visit every quad twice so
+    * fragments are still emitted in global row-major order.
+    */
+  def advanceQuad(): Unit = {
+    curMask := 0.U
+    when(curX + 2.U <= maxX) {
+      curX := curX + 2.U
+    }.elsewhen(topPass) {
+      topPass := false.B
+      curX := Cat(minX(15, 1), 0.U(1.W))
+    }.otherwise {
+      topPass := true.B
+      curX := Cat(minX(15, 1), 0.U(1.W))
+      when(curY + 2.U <= maxY) {
+        curY := curY + 2.U
       }.otherwise {
-        tri := tri + 1.U
-        when(tri + 1.U === triCount) {
-          state := sCount
-        }.otherwise {
-          state := sFetch0
-        }
+        nextTriangle()
       }
     }
   }
@@ -373,30 +412,40 @@ class Rasterizer(c: AuroraConfig) extends Module {
       maxX := boxMaxX(15, 0)
       minY := boxMinY(15, 0)
       maxY := boxMaxY(15, 0)
-      curX := boxMinX(15, 0)
-      curY := boxMinY(15, 0)
+      curX := Cat(boxMinX(15, 1), 0.U(1.W))
+      curY := Cat(boxMinY(15, 1), 0.U(1.W))
+      topPass := true.B
+      curMask := 0.U
       when(emptyBox) {
-        tri := tri + 1.U
-        when(tri + 1.U === triCount) {
-          state := sCount
-        }.otherwise {
-          state := sFetch0
-        }
+        nextTriangle()
       }.otherwise {
         state := sScan
       }
     }
 
     is(sScan) {
-      when(covered) {
-        when(fragCount >= MaxFrags.U) {
-          fault := 1.U
-          state := sAbort
-        }.otherwise {
-          state := sFrag
-        }
+      when(curMask === 0.U) {
+        // Evaluate the current quad row; an empty row simply advances.
+        curMask := rowBits
+        when(rowBits === 0.U) { advanceQuad() }
       }.otherwise {
-        advance()
+        val selectRight = !curMask(0)
+        val selCovered = Mux(curMask(0),
+          coveredAt(curX, rowY) && validL,
+          coveredAt(curX + 1.U, rowY) && validR)
+        when(selCovered) {
+          when(fragCount >= MaxFrags.U) {
+            fault := 1.U
+            state := sAbort
+          }.otherwise {
+            fragX := Mux(selectRight, curX + 1.U, curX)
+            fragY := rowY
+            state := sFrag
+          }
+        }.otherwise {
+          // Cannot happen with the mask above; drop the bit defensively.
+          curMask := 0.U
+        }
       }
     }
 
@@ -414,7 +463,12 @@ class Rasterizer(c: AuroraConfig) extends Module {
       when(io.mem.resp.valid) {
         fragCount := fragCount + 1.U
         state := sScan
-        advance()
+        // Clear the emitted pixel's bit; advance only when both row bits
+        // are consumed. fragX is either curX or curX+1.
+        val right = fragX =/= curX
+        val rest = Mux(right, Cat(0.U(1.W), curMask(0)),
+                            Cat(curMask(1), 0.U(1.W)))
+        when(rest === 0.U) { advanceQuad() }.otherwise { curMask := rest }
       }
     }
 
