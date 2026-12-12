@@ -102,7 +102,8 @@ owning workstream lands.
 ### P1 — Memory and SM foundations (critical path)
 
 - W1: RF/4-scheduler/collector, LSU v2/MSHR, L1 v2.
-- W2: L2 slices/ECC/sectors/compression + controller; shared MMU/PASID; UMA.
+- W2: L2 compression/slices/controller (32 B sectors + SECDED ECC landed);
+  shared MMU/PASID; UMA.
 - Gate: compute/graphics regression on RTL, litmus on gem5+RTL, timing model
   direction check; no host-only shortcuts.
 

@@ -515,7 +515,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
-| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/ECC/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
+| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/compression/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; BF16 integration in progress; async/other formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube + RTL TMU/texture cache increment 1; host MSAA; rasterizer/ROP v2, RTL MSAA, geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
@@ -852,22 +852,40 @@ first; MMU page-walk reads allocate in the same L2.
 
 Evidence: the extended `tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/
 atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`, 8 kernels,
-L2 on/off byte-identical plus emulator golden, geometry and MSHR-coverage
-checks; `l2_bench` 512 warm hits / 516 fills, `l2_assoc` 124 hits / 9 misses /
-0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2: 29/29 checks
-for four-tag associativity, MSHR merge and full, hit-under-miss ordering,
-write-hit merge, flush writeback, invalidate and atomic RMW); the atomics test
-(1344 words, 72 forwarded RMWs), the coalescer A/B (7/7 kernels), the MCU
-firmware test (48 stages), and the `l2:`/`L2_*` counters (sets/ways/evictions/
-MSHR alloc/merge/full/hit-under-miss). A bounded triangle run completed the VS
-kernel and the hardware rasterizer (5832 fragments) through the G4.2 L2; the
+L2 on/off byte-identical plus emulator golden, geometry, sector and
+ECC-clean checks; `l2_bench` 512 warm hits / 516 fills, `l2_assoc` 124 hits /
+9 misses / 0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2:
+sector-granular dirty writeback, SECDED correct/uncorrectable injection, plus
+the G4.2 associativity/MSHR/hit-under-miss/writeback/invalidate/coherence/
+atomic checks); the atomics test (1344 words, 72 forwarded RMWs), the
+coalescer A/B (7/7 kernels), the MCU firmware test (48 stages), and the
+`l2:`/`L2_*` counters (sets/ways/evictions/MSHR alloc/merge/full/
+hit-under-miss/sectors/ECC). A bounded triangle run completed the VS kernel
+and the hardware rasterizer (5832 fragments) through the G4.2 L2; the
 full ROP pass was not re-measured under G4.2 because the `-O0` Verilator model
 exceeded the practical runtime budget, so the previous slice's full-triangle
 result is **not** re-claimed here. The ROP/MCU/CP RTL is unchanged; their
 line-read/line-write/atomic paths are covered by the L2 integration tests.
-Not done: 16+ hashed slices/banks, ECC, sector granularity, zero/constant
-compression and the FR-FCFS controller. The ECC and bank counter registers
-exist only as documented zero stubs.
+
+**G4.2b status (first ECC/sector increment).** Lines are now split into two
+32-byte sectors with independent valid and dirty bits in the external
+`L2StateArray` macro. A fill still installs a full 64-byte line (there is no
+sector-fill MSHR yet), but a store marks only the sectors its byte strobes
+touch, and dirty writeback sends a byte strobe selecting the dirty sectors, so
+a partially dirty line does not rewrite its clean half. Each 32-bit word is
+protected by SECDED (39,32: 32 data, 6 Hamming, 1 overall). Decode corrects
+single-bit errors, logs them in `L2_ECC_CORRECTED`, and returns corrected
+data. A double-bit error increments `L2_ECC_UNCORRECTED`, drops the line so
+corrupt data is never written back, sets the sticky `L2_ECC_FAULT`/`L2_STATUS`
+bit 5, and fails the request closed with zero data. `L2_ECC_CTL`/`L2_ECC_ADDR`
+at `0x13f8`/`0x13fc` inject a bit flip into the next read of a chosen line
+(single or double) so both paths are testable from the host.
+`tests/l2/` covers sector partial writes (32-byte, not 64-byte, external
+write), corrected injection, uncorrectable containment/refill, and the sticky
+fault clear; `tests/run_l2_sim.py` adds a sector-geometry and ECC-clean check
+to every existing kernel. Still open: sector-fill/merge MSHRs, ECC scrub on
+read, zero/constant compression, hashed slices/banks, and the FR-FCFS memory
+controller. The ECC counters are no longer stubs; `L2_BANKS` remains 0.
 
 **G4.3 status (first increment: coherent host-write aperture).** The GPU now
 has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,

@@ -49,12 +49,13 @@ AuroraTop
   for resident PCs and the reporter says so. See §8.
 * **Not measured.** There is no PMU, no clock-domain sampling and no
   per-instruction traced timestamp. The L2 is 4-way set-associative with four
-  MSHRs (G4.2) but has no banking/slicing, so there are no per-slice/bank
-  queue counters; ECC counters are documented zero stubs. `lts__*` are the L2
+  MSHRs (G4.2), 32-byte sectors and SECDED ECC per 32-bit word (G4.2b), but has
+  no banking/slicing, so there are no per-slice/bank queue counters; the ECC
+  and sector counters are real (no longer stubs). `lts__*` are the L2
   boundary; `dram__*` are the external harness memory port.
 
-All counters live in the `0x0200..0x12ff`, `0x1300..0x1348` and
-`0x13b0..0x13e8` MMIO windows,
+All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`
+and `0x13f8..0x140c` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -330,14 +331,20 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x13c0` | `L2_MSHR_FULL` | RO | cycles a miss waited for a free MSHR entry |
 | `0x13c4` | `L2_HIT_UNDER_MISS` | RO | hits accepted while a fill was outstanding |
 | `0x13c8` | `L2_EVICTIONS` | RO | valid lines evicted by a new fill |
-| `0x13cc` | `L2_ECC_CORRECTED` | RO | stub: ECC not implemented (reads 0) |
-| `0x13d0` | `L2_ECC_UNCORRECTED` | RO | stub: ECC not implemented (reads 0) |
+| `0x13cc` | `L2_ECC_CORRECTED` | RO | SECDED single-bit corrections logged |
+| `0x13d0` | `L2_ECC_UNCORRECTED` | RO | SECDED uncorrectable (double-bit) errors |
 | `0x13d4` | `L2_BANKS` | RO | slices/banks: 0 (no banking in this slice) |
 | `0x13d8` | `L2_COH_WRITES` | RO | coherent host writes accepted (G4.3) |
 | `0x13dc` | `L2_COH_HITS` | RO | host writes that hit a cached line |
 | `0x13e0` | `L2_COH_WRITEBACKS` | RO | dirty lines cleaned before the host store |
 | `0x13e4` | `L2_COH_INVALIDATIONS` | RO | cached lines invalidated for the host |
 | `0x13e8` | `L2_COH_WAIT_CYCLES` | RO | cycles host stores waited for the L2 drain |
+| `0x13f8` | `L2_ECC_CTL` | RW | ECC inject: bit0 arm, bit1 double, bit2 clear fault, [11:3] line bit index |
+| `0x13fc` | `L2_ECC_ADDR` | RW | ECC inject target line address (low 32 bits) |
+| `0x1400` | `L2_SECTOR_WRITEBACKS` | RO | 32-byte sectors written back (G4.2b) |
+| `0x1404` | `L2_SECTOR_PARTIAL_WRITES` | RO | write hits that dirtied only some sectors |
+| `0x1408` | `L2_SECTOR_BYTES` | RO | bytes per sector (32) |
+| `0x140c` | `L2_ECC_FAULT` | RO | bit0 sticky uncorrectable ECC fault |
 
 With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
 `L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a
