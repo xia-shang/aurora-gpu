@@ -317,6 +317,23 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/depth_tri.${ext}.spv")
 endforeach()
 
+# G6.2 perspective-correct varying interpolation pixel test.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/persp.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/persp.${ext}"
+            -o "${DEMO_SPV_DIR}/persp.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/persp.${ext}"
+    COMMENT "glslangValidator persp.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_persp_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/persp.${ext}.spv")
+endforeach()
+
 # ----- sampled-image shaders (texture_sampling test) ------------------------
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/texture.vert.spv"
@@ -550,7 +567,8 @@ target_compile_definitions(test_graphics PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
-  shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag)
+  shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
+  shader_persp_vert shader_persp_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 add_executable(test_msaa tests/test_msaa.cpp)
@@ -772,7 +790,15 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl PROPERTIES
+  # G6.2: perspective-correct varying interpolation, host vs RTL byte-exact.
+  add_test(NAME perspective_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_perspective_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
+                       perspective_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
