@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <set>
 #include <sstream>
@@ -1777,71 +1778,6 @@ bool Backend::analyze_cfg(const std::string& ir) {
         }
     }
 
-    // A value is uniform unless a rule below proves otherwise.  Starting from
-    // true computes the greatest fixed point, so loop phis over uniform
-    // induction variables stay uniform.
-    for (const auto& d : defs_) uniform_[d.first] = true;
-    auto operand_uniform = [&](const std::string& raw) -> bool {
-        const std::string v = trim(raw);
-        if (v.empty()) return true;
-        if (v[0] != '%') return true;  // literal / true / false / undef
-        auto it = uniform_.find(v);
-        return it != uniform_.end() && it->second;
-    };
-    auto expr_uniform = [&](const std::string& text) -> bool {
-        const std::string s = trim(text);
-        const std::vector<std::string> w = words(s);
-        if (w.empty()) return true;
-        const std::string& op = w[0];
-        if (op == "phi") {
-            size_t pos = 0;
-            while (true) {
-                const size_t open = s.find('[', pos);
-                if (open == std::string::npos) break;
-                const size_t close = s.find(']', open + 1);
-                if (close == std::string::npos) return false;
-                const std::vector<std::string> f =
-                    split_top(s.substr(open + 1, close - open - 1), ',');
-                if (f.empty() || !operand_uniform(f[0])) return false;
-                pos = close + 1;
-            }
-            return true;
-        }
-        if (op == "load" || op == "alloca") return false;
-        if (op == "call") {
-            const size_t at = s.find('@');
-            if (at == std::string::npos) return false;
-            size_t end = at + 1;
-            while (end < s.size() &&
-                   (std::isalnum(static_cast<unsigned char>(s[end])) ||
-                    s[end] == '_' || s[end] == '.'))
-                ++end;
-            const std::string fn = s.substr(at + 1, end - at - 1);
-            if (fn == "aurora.push_i32" || fn == "aurora.push_f32" ||
-                fn.rfind("aurora.workgroup_id_", 0) == 0 ||
-                fn.rfind("aurora.num_workgroups_", 0) == 0)
-                return true;
-            return false;
-        }
-        // Arithmetic, compares, selects, conversions and GEP depend only on
-        // their SSA operands.
-        for (const std::string& v : ssa_operands(s))
-            if (!operand_uniform(v)) return false;
-        return true;
-    };
-
-    bool changed = true;
-    while (changed) {
-        changed = false;
-        for (const auto& d : defs_) {
-            const bool u = expr_uniform(d.second.text);
-            if (u != uniform_[d.first]) {
-                uniform_[d.first] = u;
-                changed = true;
-            }
-        }
-    }
-
     // Dominators.
     const std::set<std::string> all(reachable_.begin(), reachable_.end());
     auto intersect = [](const std::set<std::string>& a,
@@ -1853,7 +1789,7 @@ bool Backend::analyze_cfg(const std::string& ir) {
     };
     for (const std::string& b : reachable_) dom_[b] = all;
     dom_[entry_block_] = {entry_block_};
-    changed = true;
+    bool changed = true;
     while (changed) {
         changed = false;
         for (const std::string& b : reachable_) {
@@ -1996,12 +1932,225 @@ bool Backend::analyze_cfg(const std::string& ir) {
         if (!best.empty()) block_loop_[b] = best;
     }
 
+    // Reject irreducible control flow before it can be mistaken for a
+    // structured selection.  In a reducible CFG every cycle is covered by a
+    // natural loop (header dominates every node in the body).  An SCC with
+    // more than one block that leaves any node outside all natural loops is
+    // irreducible; supporting it would require per-thread PCs.
+    {
+        std::map<std::string, int> index;
+        std::map<std::string, int> low;
+        std::set<std::string> on_stack;
+        std::vector<std::string> work;
+        std::vector<std::vector<std::string>> sccs;
+        int next_index = 0;
+        std::function<void(const std::string&)> strong =
+            [&](const std::string& v) {
+                index[v] = low[v] = next_index++;
+                work.push_back(v);
+                on_stack.insert(v);
+                auto sit = succ_.find(v);
+                if (sit != succ_.end()) {
+                    for (const std::string& w : sit->second) {
+                        if (!reachable_.count(w)) continue;
+                        if (!index.count(w)) {
+                            strong(w);
+                            low[v] = std::min(low[v], low[w]);
+                        } else if (on_stack.count(w)) {
+                            low[v] = std::min(low[v], index[w]);
+                        }
+                    }
+                }
+                if (low[v] != index[v]) return;
+                std::vector<std::string> scc;
+                while (!work.empty()) {
+                    const std::string w = work.back();
+                    work.pop_back();
+                    on_stack.erase(w);
+                    scc.push_back(w);
+                    if (w == v) break;
+                }
+                sccs.push_back(std::move(scc));
+            };
+        for (const std::string& b : reachable_)
+            if (!index.count(b)) strong(b);
+        for (const auto& scc : sccs) {
+            if (scc.size() < 2) continue;
+            for (const std::string& b : scc) {
+                bool covered = false;
+                for (const auto& lp : loops_) {
+                    if (lp.second.body.count(b)) {
+                        covered = true;
+                        break;
+                    }
+                }
+                if (!covered)
+                    return fail("LLVM backend: unsupported irreducible control "
+                                "flow (cycle block '" + b +
+                                "' is not a natural loop); per-thread PCs are "
+                                "not implemented");
+            }
+        }
+    }
+
+    // A value is uniform when every active lane of the warp holds the same
+    // value.  Constants, push constants and workgroup/grid builtins are
+    // uniform; per-thread builtins, memory loads and texture/MMA results are
+    // lane-varying.  Arithmetic/selects/conversions depend on their operands.
+    //
+    // Phi nodes need extra care: their incoming operands can all be uniform
+    // while lanes take *different CFG edges* into the merge.  The operand list
+    // alone is therefore not a sound uniformity test.  We keep a merge phi
+    // uniform only when its incoming predecessor is not control-dependent on a
+    // non-uniform branch.  Loop-header phis are the exception: the mask-stack
+    // model executes the remaining active lanes of a loop in lockstep, so a
+    // uniform loop phi stays uniform even when the loop is entered under a
+    // divergent guard.
+    std::set<std::string> loop_headers;
+    for (const auto& lp : loops_) loop_headers.insert(lp.second.header);
+    std::set<std::string> control_dependent;  // blocks, see compute_cd below
+
+    // Where each SSA value is used.  A loop-header phi is uniform while the
+    // remaining active lanes iterate in lockstep, but lanes that exit at
+    // different iterations can observe different values at/after the loop.
+    std::map<std::string, std::set<std::string>> use_blocks;
+    for (const auto& d : defs_) {
+        for (const std::string& op : ssa_operands(d.second.text))
+            if (op != d.first) use_blocks[op].insert(d.second.block);
+    }
+    for (const auto& t : terms_) {
+        if (t.second.kind != Term::CondBranch) continue;
+        for (const std::string& op : ssa_operands(t.second.cond))
+            use_blocks[op].insert(t.first);
+    }
+
+    for (const auto& d : defs_) uniform_[d.first] = true;
+    auto operand_uniform = [&](const std::string& raw) -> bool {
+        const std::string v = trim(raw);
+        if (v.empty()) return true;
+        if (v[0] != '%') return true;  // literal / true / false / undef
+        auto it = uniform_.find(v);
+        return it != uniform_.end() && it->second;
+    };
+    auto normalize_block = [](std::string v) {
+        v = trim(v);
+        if (v.rfind("label ", 0) == 0) v = trim(v.substr(6));
+        if (!v.empty() && v[0] == '%') v = v.substr(1);
+        return v;
+    };
+    auto expr_uniform = [&](const std::string& text, const std::string& block,
+                            const std::string& name) -> bool {
+        const std::string s = trim(text);
+        const std::vector<std::string> w = words(s);
+        if (w.empty()) return true;
+        const std::string& op = w[0];
+        if (op == "phi") {
+            const bool loop_header = loop_headers.count(block) != 0;
+            // A loop-header phi value is only guaranteed warp-uniform while
+            // executing that loop.  If any use escapes the loop, per-lane exit
+            // iterations can leave different values in the lanes, so the SSA
+            // value is lane-varying at those uses.
+            if (loop_header) {
+                auto uit = use_blocks.find(name);
+                if (uit != use_blocks.end()) {
+                    const std::set<std::string>& body = loops_[block].body;
+                    for (const std::string& ub : uit->second)
+                        if (!body.count(ub)) return false;
+                }
+            }
+            size_t pos = 0;
+            while (true) {
+                const size_t open = s.find('[', pos);
+                if (open == std::string::npos) break;
+                const size_t close = s.find(']', open + 1);
+                if (close == std::string::npos) return false;
+                const std::vector<std::string> f =
+                    split_top(s.substr(open + 1, close - open - 1), ',');
+                if (f.empty() || !operand_uniform(f[0])) return false;
+                if (!loop_header) {
+                    const std::string pred =
+                        f.size() > 1 ? normalize_block(f[1]) : std::string();
+                    if (!pred.empty() && control_dependent.count(pred))
+                        return false;
+                }
+                pos = close + 1;
+            }
+            return true;
+        }
+        if (op == "load" || op == "alloca") return false;
+        if (op == "call") {
+            const size_t at = s.find('@');
+            if (at == std::string::npos) return false;
+            size_t end = at + 1;
+            while (end < s.size() &&
+                   (std::isalnum(static_cast<unsigned char>(s[end])) ||
+                    s[end] == '_' || s[end] == '.'))
+                ++end;
+            const std::string fn = s.substr(at + 1, end - at - 1);
+            if (fn == "aurora.push_i32" || fn == "aurora.push_f32" ||
+                fn.rfind("aurora.workgroup_id_", 0) == 0 ||
+                fn.rfind("aurora.num_workgroups_", 0) == 0)
+                return true;
+            return false;
+        }
+        // Arithmetic, compares, selects, conversions and GEP depend only on
+        // their SSA operands.
+        for (const std::string& v : ssa_operands(s))
+            if (!operand_uniform(v)) return false;
+        return true;
+    };
     auto cond_uniform = [&](const std::string& b) -> bool {
         auto it = terms_.find(b);
         if (it == terms_.end() || it->second.kind != Term::CondBranch)
             return true;
         return operand_uniform(it->second.cond);
     };
+
+    // Blocks reachable only along one edge of a non-uniform branch are
+    // control-dependent on that branch.  Walk the post-dominator tree from
+    // each successor up to the branch's immediate post-dominator.
+    auto compute_control_dependence = [&]() {
+        std::set<std::string> cd;
+        for (const auto& bt : terms_) {
+            const std::string& b = bt.first;
+            if (!reachable_.count(b) ||
+                bt.second.kind != Term::CondBranch || cond_uniform(b))
+                continue;
+            const std::string pd = ipdom(b);
+            for (const std::string& s : {bt.second.t, bt.second.f}) {
+                if (s == pd) continue;
+                std::string cur = s;
+                std::set<std::string> visited;
+                while (!cur.empty() && cur != pd && reachable_.count(cur) &&
+                       visited.insert(cur).second) {
+                    cd.insert(cur);
+                    cur = ipdom(cur);
+                }
+            }
+        }
+        return cd;
+    };
+
+    // Monotone fixed point: refining phis to non-uniform can make more branch
+    // conditions non-uniform, which expands the control-dependence set.  Both
+    // sets only grow, so the iteration terminates.
+    while (true) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& d : defs_) {
+                const bool u =
+                    expr_uniform(d.second.text, d.second.block, d.first);
+                if (u != uniform_[d.first]) {
+                    uniform_[d.first] = u;
+                    changed = true;
+                }
+            }
+        }
+        std::set<std::string> next_cd = compute_control_dependence();
+        if (next_cd == control_dependent) break;
+        control_dependent.swap(next_cd);
+    }
 
     // First pass: a loop needs a region when a non-uniform condition can leave
     // it.  Both-inside branches are ordinary nested selections.
@@ -2040,6 +2189,23 @@ bool Backend::analyze_cfg(const std::string& ir) {
         if (li.preheader.empty()) {
             return fail("LLVM backend: unsupported divergent loop: no unique "
                         "preheader");
+        }
+        // The loop region is opened at the preheader, before its terminator.
+        // If the unique external predecessor ends in a conditional branch
+        // (the reported `if (c) { while (...) ... }` shape, where the guard
+        // block is also the loop preheader), that BSSY would be nested before
+        // the guard's own region and PBREAK would park in the wrong mask-stack
+        // entry.  Require a plain unconditional edge into the header and fail
+        // loudly rather than silently skipping the loop-exit block.
+        auto phit = terms_.find(li.preheader);
+        if (phit == terms_.end() || phit->second.kind != Term::Branch ||
+            phit->second.t != li.header) {
+            return fail("LLVM backend: unsupported divergent loop: preheader '" +
+                        li.preheader + "' does not end in an unconditional "
+                        "branch to header '" + li.header +
+                        "' (a conditional guard block cannot be a loop "
+                        "preheader); restructure the loop so it has a distinct "
+                        "preheader block");
         }
         if (!dom_[li.exit].count(li.preheader)) {
             return fail("LLVM backend: unsupported divergent loop: preheader "
@@ -2167,6 +2333,65 @@ bool Backend::analyze_cfg(const std::string& ir) {
                       return block_ix_[a] > block_ix_[c];
                   });
     }
+
+    // Compile-time mask-stack validation.  Walk the emitted block order and
+    // model the BSSY/BSYNC nesting exactly as lower_line will emit it.  This
+    // rejects a program that would overflow the architectural depth of 8 (or
+    // would emit a region-less divergent branch) before any code runs.
+    {
+        std::vector<std::string> stack;
+        auto open_region = [&](const std::string& join) -> bool {
+            for (const std::string& open : stack)
+                if (open == join)
+                    return fail("LLVM backend: internal error: two open mask "
+                                "regions share BSYNC target '" + join + "'");
+            stack.push_back(join);
+            if (stack.size() > 8)
+                return fail("LLVM backend: mask-stack depth 8 exceeded at "
+                            "region '" + join +
+                            "' (AISA v2 supports at most 8 nested regions)");
+            return true;
+        };
+        for (const std::string& b : blocks_) {
+            if (!reachable_.count(b)) continue;
+            if (bsync_blocks_.count(b)) {
+                if (stack.empty())
+                    return fail("LLVM backend: internal error: BSYNC block '" +
+                                b + "' has no open region");
+                if (stack.back() != b)
+                    return fail("LLVM backend: internal error: region '" +
+                                stack.back() + "' does not close at BSYNC '" +
+                                b + "'");
+                stack.pop_back();
+            }
+            auto oit = bssy_opens_.find(b);
+            if (oit != bssy_opens_.end())
+                for (const std::string& join : oit->second)
+                    if (!open_region(join)) return false;
+            auto bit = branch_plans_.find(b);
+            if (bit == branch_plans_.end()) continue;
+            const BranchPlan& plan = bit->second;
+            if (plan.mode == BranchPlan::PBreakTrue ||
+                plan.mode == BranchPlan::PBreakFalse) {
+                if (stack.empty())
+                    return fail("LLVM backend: internal error: per-lane loop "
+                                "exit in '" + b + "' has no open region");
+            } else if (plan.mode == BranchPlan::Selection) {
+                if (plan.open_region) {
+                    if (!open_region(plan.join)) return false;
+                } else if (std::find(stack.begin(), stack.end(), plan.join) ==
+                           stack.end()) {
+                    return fail("LLVM backend: internal error: divergent "
+                                "branch in '" + b +
+                                "' would be emitted without an enclosing "
+                                "region for join '" + plan.join + "'");
+                }
+            }
+        }
+        if (!stack.empty())
+            return fail("LLVM backend: internal error: region '" +
+                        stack.back() + "' was never closed by a BSYNC");
+    }
     return true;
 }
 
@@ -2260,6 +2485,25 @@ bool Backend::lower_branch(const std::string& rest) {
     const auto plan_it = branch_plans_.find(current_block_);
     const BranchPlan* plan =
         plan_it == branch_plans_.end() ? nullptr : &plan_it->second;
+    if (c.kind == Val::Pred) {
+        // Safety net: never lower a lane-varying condition to a bare BRA.P.
+        // analyze_cfg must have assigned a mask-stack plan; unreachable blocks
+        // are not planned, so reject them rather than emit an illegal branch.
+        auto tit = terms_.find(current_block_);
+        bool cond_uniform = true;
+        if (tit != terms_.end() && tit->second.kind == Term::CondBranch) {
+            const std::string& cond = tit->second.cond;
+            if (!cond.empty() && cond[0] == '%') {
+                auto uit = uniform_.find(cond);
+                cond_uniform = uit != uniform_.end() && uit->second;
+            }
+        }
+        if (!cond_uniform &&
+            (!plan || plan->mode == BranchPlan::Fast))
+            return fail("LLVM backend: internal error: a lane-varying branch "
+                        "condition in block '" + current_block_ +
+                        "' has no structured BSSY region plan");
+    }
     if (plan && c.kind == Val::Pred) {
         if (plan->mode == BranchPlan::PBreakTrue ||
             plan->mode == BranchPlan::PBreakFalse) {
