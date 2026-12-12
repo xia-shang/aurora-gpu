@@ -7,14 +7,17 @@ Memory-model changes are architecture changes, so they must pass the gem5 gate
 before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
 **Verification status:** this is a description of the bring-up model, not a
-proof of it. RTL `MEMBAR` is a no-op, RTL atomics are 32-bit and the SoC
-bridge's RMW is best-effort.  The AISA v2 scoped-memory *operations* are
-implemented in the reference assembler/emulator and the gem5 interpreter, and
-the G1.4 litmus corpus (`tests/litmus/`) runs there, but both models are
-sequentially consistent: they do not model weak visibility or TSO, so fences
-have no observable ordering.  The production memory model (weak
-scoped acquire/release, all-width atomics, I/O-coherent L2, MMU/IOMMU) is G4
-in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
+proof of it. RTL `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS ordering path (G4.3
+second increment, §3.4), but the post-fence instruction-stream integration is
+still failing its SB litmus (see §3.4), so this increment is **partial**. RTL
+atomics are 32-bit and the SoC bridge's RMW is best-effort.  The AISA v2
+scoped-memory *operations* are implemented in the reference assembler/emulator
+and the gem5 interpreter, and the G1.4 litmus corpus (`tests/litmus/`) runs
+there, but both models are sequentially consistent: they do not model weak
+visibility or TSO, so fences have no observable ordering there.  The production
+memory model (weak scoped acquire/release, all-width atomics, I/O-coherent L2,
+MMU/IOMMU) is G4 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
 the litmus and full-system evidence required for it is in
 [`14-verification-plan.md`](14-verification-plan.md) §3.2 and §5.
 
@@ -23,8 +26,10 @@ acquire/release, scoped and all-width atomics, cache operators) is specified
 in [`16-aisa-v2.md`](16-aisa-v2.md#5-addressing-and-memory-model).  The
 scoped memory *instructions* are implemented in the reference emulator and
 the gem5 interpreter (G1.4, [`16-aisa-v2.md`](16-aisa-v2.md) §9.6), but both
-models are sequentially consistent; the weak visibility model, cache
-operators and the RTL fences/atomics are **not implemented** and remain G4.
+models are sequentially consistent; the weak visibility model and cache
+operators remain G4.  The RTL decodes the v1-class-3 `MEMBAR`/`FENCE` word and
+implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
+`RED`/`ATOMS` forms are still reference-only and fault in the CU (§3.4).
 
 > **Production note.** This is the **bring-up v1** memory model. It is not the
 > final production choice: I/O-coherent L2 with a non-coherent L1, ECC, and a
@@ -64,7 +69,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, zero/constant compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
-| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
+| Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
 
 ## 2. Address spaces
@@ -122,10 +127,14 @@ per 32-bit word and 32-byte sectors are in this slice (§3); the fabric-level
 coherent protocol (CPU caches, peer devices, ACE-Lite/CHI-class) is still
 G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
-`MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
-device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
-`RED` matches them; a CP `FENCE` is an implicit `MEMBAR.GPU` before
+`MEMBAR.CTA` orders within a workgroup by draining the issuing warp's prior
+memory operations through the single-outstanding LSU/TEX path and the shared
+memory port; `MEMBAR.GPU` is release/acquire at device scope and additionally
+drains/writes back the L2 to the GPU point of coherence and invalidates the
+non-coherent L1Ds; `ATOM`/`ATOMS` are sequentially consistent at device scope
+and `RED` matches them; a CP `FENCE` is an implicit `MEMBAR.GPU` before
 `FENCE_ACK`; a command boundary and doorbell are CP ordering boundaries.
+The exact fence guarantee and its remaining weak-model gap are in §3.4.
 
 Current RTL: L1D is a direct-mapped 64-byte-line cache with 512-bit (64-byte)
 transfers, write-through and no write-allocate: a store hit invalidates and
@@ -408,11 +417,87 @@ coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
 is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
 the G4.5 device IOMMU translates the MCU aperture only (no CU/CP/ATS path,
 no two-stage translation), there is no UMA/system-memory boot, and no
-acquire/release or litmus-observable weak model (`MEMBAR` is still a no-op).
-Host reads are not
+acquire/release or litmus-observable weak model. Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read
 after a kernel/raster/ROP/CP fence is correct, while a host read of a dirty
 device line *without* such a boundary is not part of the model.
+
+### 3.4 Scoped RTL fences (G4.3, second increment)
+
+`MEMBAR`/`FENCE` is no longer a no-op in RTL. The class-3 op-6 word is decoded
+with the v2 order/scope fields (`imm18[2:0]` scope, `imm18[4:3]` order,
+`imm18[17:5]` reserved; [`16-aisa-v2.md`](16-aisa-v2.md) §7.3). Scope 3, a
+non-zero reserved `imm18` field, or a non-zero `typ`/`sat`/`abs`/`neg` bit
+faults with `ILLEGAL_INSTRUCTION` (code 1); a predicate-false fence retires as
+a no-op. Every legal order (`RELAXED`, `ACQ`, `REL`, `ACQ_REL`) is
+conservatively implemented as an `ACQ_REL` fence at its scope; a stronger fence
+is always a permitted implementation.
+
+The issuing warp enters `sFence` and holds the instruction live until its
+scope's ordering point is reached:
+
+1. **CTA.** Wait until the single-outstanding LSU and texture unit are idle
+   and the issuing warp's scoreboard entry is clear. Every global and shared
+   access retires through that path, so a prior `STS`/`LDS` is ordered at the
+   shared-memory port and a prior `STG`/`ATOM` has reached the write-through
+   L1D and the L2. The wait is bounded by one in-flight access plus the
+   single-outstanding arbiter.
+2. **GPU and SYS.** After the CTA drain, assert `gpuFenceReq` to the top. The
+   top joins the existing single-outstanding L2 flush sequencer: the L2 stops
+   accepting device requests, drains its slots, MSHRs and external writes,
+   writes back every dirty line, then pulses `gpuFenceAck`. The ack also
+   broadcasts an L1D invalidate to every CU; a per-fill epoch stops a
+   pre-fence fill from revalidating a stale line. Only then does the warp
+   advance. `SYS` is identical to `GPU` in this single-device domain: the
+   backing store is the system point of coherence and there is no host cache
+   to invalidate.
+
+**The guarantee (intended).** After a `MEMBAR.ACQ_REL.GPU` retires, every prior write by
+the issuing warp is in the L2 and, for a dirty line, in the backing store.
+A later access by any GPU warp to the same address misses any stale L1D copy
+(one-cycle broadcast invalidate) and observes that write, or a later write in
+the coherence order. `MEMBAR.ACQ_REL.CTA` orders the issuing warp within its
+workgroup through the shared LSU/L1D/shared-memory path without an L2 flush.
+The fence is bounded by the L2 geometry (4096 lines, four MSHRs, one external
+writeback per dirty line) and by the single-outstanding arbiter; there is no
+unbounded queue or spin loop. The first increment conservatively routes every
+legal scope through the GPU handshake (a stronger fence), so a CTA fence also
+pays the L2 flush. A GPU/SYS fence request that arrives while another L2 flush
+is in flight stays pending and is covered by a second flush.
+
+> **Known limitation in this increment (not claimed as passing).** The RTL
+> fence wait is not fully integrated with the instruction stream yet. The
+> GPU-scope request itself works — `run_fence_sim.py` observes the expected
+> `smsp__membar_gpu_ops`/wait counters and an L2 flush of the dirty line — and
+> the MP litmus observes only a permitted outcome, but the SB program produced
+> `(256, 256)` instead of a permitted `(0/1, 0/1)` tuple: stores issued after
+> a fence can carry corrupted data. This is a real integration bug in the
+> fence-wait/PC-handoff path, not a modelling choice. Until it is fixed, the
+> RTL fence increment is **partial**: CTA/GPU ordering and the GPU flush are
+> present and observable, but the multi-instruction post-fence path is not
+> correct. See `docs/06-verification.md` §9 for the exact failure.
+
+**What this is not.** The L2 is still a single write-back cache, not a MESI
+protocol; L1Ds are invalidated on a GPU fence rather than kept coherent, and
+there is no per-line sharing state. The CU still issues one global/shared
+access at a time and the top-level arbiter presents one request at a time.
+The weak model proper (store buffers, scope-aware visibility windows,
+release/acquire without a strong single-writer-at-a-time cache) remains G4.3
+work; this increment makes the fence real and litmus-checkable on the bring-up
+single-L2 design. Class-7 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` words are
+still not decoded by the RTL (they fault); the RTL litmus uses v1 accesses
+with `MEMBAR` fences.
+
+**Evidence.** `python3 tests/run_fence_sim.py` runs two-warp MP and SB programs
+with v1 stores/loads/atomics and GPU-scope fences, plus a directed
+producer/consumer program (store, `ATOM.ADD`, fence, flag, acquire-side fence)
+and its CTA-scope twin. It checks the permitted/forbidden outcome sets from
+`tests/litmus/corpus.py`, exact values (writer data and atomic visible), the
+top-level `smsp__membar_gpu_ops`/`smsp__membar_gpu_wait_cycles` counters, and
+illegal scope/reserved-field faults against the reference model. Measured
+numbers are in [`06-verification.md`](06-verification.md) §9. The full 54
+variant emulator corpus remains in `tests/litmus/`; the RTL runner covers the
+subset the current CU can execute.
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):
@@ -449,8 +534,14 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
   see [`docs/01-isa.md`](01-isa.md) §6.
 
 ## 6. Current RTL gaps
-`MEMBAR` is still a no-op; 8/16/64-bit atomics and SoC-scope atomicity are
-phase 2; no `LDGSTS`, `LDL`/`STL`. The coalescer (§3.2) only groups 4-byte,
+`MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS request/flush path but the
+post-fence instruction stream is still buggy (§3.4): the SB RTL litmus observed
+`(256, 256)`, so this increment is **partial**. The RTL still has no weak-model
+visibility (no store buffers or scope-aware per-line windows), no class-7
+scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode, and GPU/SYS fences invalidate
+L1Ds and flush the whole L2 rather than tracking per-line ownership. 8/16/64-bit
+atomics and SoC-scope atomicity are phase 2; no `LDGSTS`, `LDL`/`STL`. The
+coalescer (§3.2) only groups 4-byte,
 4-byte-aligned global accesses and serialises same-word store groups; 8/16-byte
 accesses are word-split on the serialised lane path. There is still one
 outstanding request per master (`MemArbiter`) with a single-outstanding
