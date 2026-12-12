@@ -277,6 +277,7 @@ struct VkSampler_T {
 struct AuroraImageDesc {
     VkImageView_T* view = nullptr;
     VkSampler_T* sampler = nullptr;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
     VkImageLayout layout = VK_IMAGE_LAYOUT_UNDEFINED;
     bool valid = false;
 };
@@ -526,8 +527,8 @@ VkPhysicalDevice_T* physical_device() {
         l.maxPerStageDescriptorSamplers = 0;
         l.maxPerStageDescriptorUniformBuffers = 16;
         l.maxPerStageDescriptorStorageBuffers = 16;
-        l.maxPerStageDescriptorSampledImages = 0;
-        l.maxPerStageDescriptorStorageImages = 0;
+        l.maxPerStageDescriptorSampledImages = 16;
+        l.maxPerStageDescriptorStorageImages = 8;
         l.maxPerStageDescriptorInputAttachments = 0;
         l.maxPerStageResources = 32;
         l.maxDescriptorSetSamplers = 0;
@@ -535,8 +536,8 @@ VkPhysicalDevice_T* physical_device() {
         l.maxDescriptorSetUniformBuffersDynamic = 0;
         l.maxDescriptorSetStorageBuffers = 64;
         l.maxDescriptorSetStorageBuffersDynamic = 0;
-        l.maxDescriptorSetSampledImages = 0;
-        l.maxDescriptorSetStorageImages = 0;
+        l.maxDescriptorSetSampledImages = 32;
+        l.maxDescriptorSetStorageImages = 32;
         l.maxDescriptorSetInputAttachments = 0;
         l.maxVertexInputAttributes = 16;
         l.maxVertexInputBindings = 4;
@@ -588,11 +589,11 @@ VkPhysicalDevice_T* physical_device() {
         l.framebufferStencilSampleCounts = 0;
         l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxColorAttachments = 1;
-        l.sampledImageColorSampleCounts = 0;
+        l.sampledImageColorSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.sampledImageIntegerSampleCounts = 0;
         l.sampledImageDepthSampleCounts = 0;
         l.sampledImageStencilSampleCounts = 0;
-        l.storageImageSampleCounts = 0;
+        l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxSampleMaskWords = 1;
         l.timestampComputeAndGraphics = VK_FALSE;
         l.timestampPeriod = 0;
@@ -731,7 +732,8 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT |
-                                      VK_IMAGE_USAGE_SAMPLED_BIT;
+                                      VK_IMAGE_USAGE_SAMPLED_BIT |
+                                      VK_IMAGE_USAGE_STORAGE_BIT;
     if (!is_color_image_format(format)) return false;
     return usage != 0 && (usage & ~allowed) == 0;
 }
@@ -1414,6 +1416,62 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
     return VK_SUCCESS;
 }
 
+const LayoutBinding* find_layout_binding(const VkPipelineLayout_T* layout,
+                                         uint32_t set, uint32_t binding) {
+    if (!layout || set >= layout->set_layouts.size()) return nullptr;
+    const VkDescriptorSetLayout_T* sl = layout->set_layouts[set];
+    if (!sl) return nullptr;
+    for (const LayoutBinding& lb : sl->bindings)
+        if (lb.binding == binding) return &lb;
+    return nullptr;
+}
+
+// Rejects a shader/layout descriptor-type mismatch instead of silently
+// treating a storage image as a sampled image (or vice versa).  This is the
+// pipeline-layout half of the storage-image validation; the runtime half
+// checks usage bits, layout and format at dispatch.
+bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
+                                 const std::vector<aurora::BindingSlot>& used,
+                                 std::string* error) {
+    for (const aurora::BindingSlot& b : used) {
+        const LayoutBinding* lb =
+            find_layout_binding(layout, b.set, b.binding);
+        if (!lb) {
+            *error = "descriptor set " + std::to_string(b.set) + " binding " +
+                     std::to_string(b.binding) +
+                     " is used by the shader but missing from the pipeline "
+                     "layout";
+            return false;
+        }
+        bool ok = false;
+        const char* want = "";
+        switch (b.kind) {
+            case aurora::BindingSlot::Kind::Buffer:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+                     lb->type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+                want = "storage/uniform buffer";
+                break;
+            case aurora::BindingSlot::Kind::SampledImage:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+                     lb->type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+                want = "combined/sampled image";
+                break;
+            case aurora::BindingSlot::Kind::StorageImage:
+                ok = lb->type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+                want = "storage image";
+                break;
+        }
+        if (!ok) {
+            *error = "descriptor set " + std::to_string(b.set) + " binding " +
+                     std::to_string(b.binding) + " is declared with type " +
+                     std::to_string(static_cast<int>(lb->type)) +
+                     " but the shader uses it as a " + want;
+            return false;
+        }
+    }
+    return true;
+}
+
 struct ResolvedDescriptor {
     uint64_t address = 0;
     uint64_t range = 0;
@@ -1460,9 +1518,85 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
     (void)device;
     for (const aurora::BindingSlot& b : p->used_bindings) {
         AuroraImageDesc img;
-        const bool is_image =
-            resolve_image_descriptor(cmd, b.set, b.binding, &img);
-        if (is_image) {
+        if (b.kind == aurora::BindingSlot::Kind::StorageImage) {
+            if (!resolve_image_descriptor(cmd, b.set, b.binding, &img) ||
+                !img.valid || img.type != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+                !img.view || !img.view->image || !img.view->image->bound) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " is not a bound storage image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkImage_T* image = img.view->image;
+            if ((image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0) {
+                *error = "image for descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " lacks VK_IMAGE_USAGE_STORAGE_BIT";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (image->layout != VK_IMAGE_LAYOUT_GENERAL) {
+                *error = "storage image for descriptor set " +
+                         std::to_string(b.set) + " binding " +
+                         std::to_string(b.binding) + " is in layout " +
+                         std::to_string(static_cast<int>(image->layout)) +
+                         "; transition it to GENERAL before dispatch";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t fmt = image->info.format == VK_FORMAT_R8G8B8A8_UNORM
+                                     ? aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM
+                                     : 0xFFFFFFFFu;
+            if (fmt != aurora::abi::STORAGE_IMAGE_FORMAT_RGBA8_UNORM ||
+                image->info.mipLevels != 1 ||
+                image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                *error = "storage image must be 1x, mipLevels=1 RGBA8_UNORM";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t desc = aurora::abi::storage_image_descriptor_offset(
+                b.const_bank_offset);
+            if (static_cast<uint64_t>(desc) +
+                    aurora::abi::STORAGE_IMAGE_DESCRIPTOR_BYTES >
+                constants->size()) {
+                *error = "storage-image descriptor offset is outside the "
+                         "constant bank";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint64_t base = image->device_address;
+            const uint32_t width = image->info.extent.width;
+            const uint32_t height = image->info.extent.height;
+            const uint32_t row_pitch = static_cast<uint32_t>(image->row_pitch);
+            const uint32_t zero = 0;
+            uint8_t* d = constants->data() + desc;
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_BASE, &base, 8);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_WIDTH, &width, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_HEIGHT, &height, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_ROW_PITCH, &row_pitch,
+                        4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FORMAT, &fmt, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS, &zero, 4);
+            std::memcpy(d + aurora::abi::STORAGE_IMAGE_FLAGS + 4, &zero, 4);
+            // Also publish the image range in the ordinary descriptor slot so
+            // the address is visible if the shader ever loads it as a buffer.
+            std::memcpy(constants->data() + b.const_bank_offset, &base, 8);
+            std::memcpy(constants->data() + b.const_bank_offset + 8,
+                        &image->size, 8);
+            continue;
+        }
+        if (b.kind == aurora::BindingSlot::Kind::SampledImage) {
+            const bool is_image =
+                resolve_image_descriptor(cmd, b.set, b.binding, &img);
+            if (!is_image) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " is not a bound sampled image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (img.type != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+                img.type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " is not a sampled-image descriptor";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
             if (!img.valid || !img.view || !img.view->image ||
                 !img.view->image->bound) {
                 *error = "descriptor set " + std::to_string(b.set) +
@@ -3371,6 +3505,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     }
     pFormatProperties->optimalTilingFeatures = 0;
@@ -3396,7 +3531,9 @@ vkGetPhysicalDeviceImageFormatProperties(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     pImageFormatProperties->maxExtent = {4096, 4096, 1};
-    pImageFormatProperties->maxMipLevels = max_mip_levels_for(4096, 4096);
+    pImageFormatProperties->maxMipLevels =
+        (usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1u
+                                             : max_mip_levels_for(4096, 4096);
     pImageFormatProperties->maxArrayLayers = 1;
     // 4x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
@@ -4756,11 +4893,24 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
                   "supported subset (colour: "
-                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED; depth: "
-                  "DEPTH_STENCIL_ATTACHMENT only)",
+                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED|STORAGE; "
+                  "depth: DEPTH_STENCIL_ATTACHMENT only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if ((pCreateInfo->usage & VK_IMAGE_USAGE_STORAGE_BIT) != 0) {
+        // Storage images are single-layer, single-level, single-sample RGBA8:
+        // the shader path addresses mip 0/layer 0 with a row-pitch descriptor.
+        if (pCreateInfo->format != VK_FORMAT_R8G8B8A8_UNORM ||
+            pCreateInfo->mipLevels != 1 || multisampled) {
+            ICD_ERROR("vkCreateImage: STORAGE usage requires a 1x, mipLevels=1 "
+                      "VK_FORMAT_R8G8B8A8_UNORM image (format %d, %u mips, "
+                      "4x=%d)",
+                      static_cast<int>(pCreateInfo->format),
+                      pCreateInfo->mipLevels, multisampled ? 1 : 0);
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
     }
     if (multisampled) {
         const VkImageUsageFlags attachment_usage =
@@ -5539,10 +5689,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE &&
+            b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_IMAGE &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_SAMPLER) {
             ICD_ERROR("vkCreateDescriptorSetLayout: descriptor type %d is not "
-                      "supported (storage/uniform buffer, combined/sampled "
-                      "image and sampler)",
+                      "supported (storage/uniform buffer, combined/sampled/"
+                      "storage image and sampler)",
                       static_cast<int>(b.descriptorType));
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -5687,6 +5838,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
         const bool image_type =
             w.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
             w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+            w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
             w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER;
         if (!buffer_type && !image_type) {
             ICD_ERROR("vkUpdateDescriptorSets: unsupported descriptor type %d",
@@ -5701,6 +5853,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             }
             const VkDescriptorImageInfo& ii = w.pImageInfo[0];
             AuroraImageDesc d;
+            d.type = w.descriptorType;
             d.layout = ii.imageLayout;
             if (w.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) {
                 VkSampler_T* s = reinterpret_cast<VkSampler_T*>(ii.sampler);
@@ -5724,6 +5877,39 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
                           "is invalid or not bound to memory",
                           w.dstBinding);
                 set->images.erase(w.dstBinding);
+                continue;
+            }
+            if (w.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) {
+                // No sampled-image shortcut: a storage image must carry
+                // STORAGE usage, a sampler is forbidden, and only RGBA8 is
+                // representable by the LDG/STG lowering.
+                if (ii.sampler != VK_NULL_HANDLE) {
+                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
+                              "%u must not carry a sampler",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+                if (!(v->image->info.usage & VK_IMAGE_USAGE_STORAGE_BIT)) {
+                    ICD_ERROR("vkUpdateDescriptorSets: image for STORAGE_IMAGE "
+                              "binding %u was not created with "
+                              "VK_IMAGE_USAGE_STORAGE_BIT",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+                if (v->image->info.format != VK_FORMAT_R8G8B8A8_UNORM ||
+                    v->image->info.mipLevels != 1 ||
+                    v->image->info.samples != VK_SAMPLE_COUNT_1_BIT) {
+                    ICD_ERROR("vkUpdateDescriptorSets: STORAGE_IMAGE binding "
+                              "%u requires a 1x, mipLevels=1 RGBA8 image",
+                              w.dstBinding);
+                    set->images.erase(w.dstBinding);
+                    continue;
+                }
+                d.view = v;
+                d.valid = true;
+                set->images[w.dstBinding] = d;
                 continue;
             }
             if (!(v->image->info.usage & VK_IMAGE_USAGE_SAMPLED_BIT)) {
@@ -5902,6 +6088,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         if (!cr.ok) {
             ICD_ERROR("compute pipeline for '%s' rejected: %s",
                       stage.pName, cr.error.c_str());
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
+        std::string binding_error;
+        if (!validate_used_binding_kinds(layout, cr.bindings,
+                                         &binding_error)) {
+            ICD_ERROR("compute pipeline for '%s' rejected: %s",
+                      stage.pName, binding_error.c_str());
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
@@ -6434,6 +6628,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         };
         for (const aurora::BindingSlot& b : vcr.bindings) add_binding(b);
         for (const aurora::BindingSlot& b : fcr.bindings) add_binding(b);
+        std::string binding_error;
+        if (!validate_used_binding_kinds(layout, p->used_bindings,
+                                         &binding_error)) {
+            ICD_ERROR("graphics pipeline rejected: %s",
+                      binding_error.c_str());
+            free_obj(p);
+            overall = VK_ERROR_INITIALIZATION_FAILED;
+            continue;
+        }
         pPipelines[i] = reinterpret_cast<VkPipeline>(p);
     }
     return overall;

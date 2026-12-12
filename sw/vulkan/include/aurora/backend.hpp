@@ -181,6 +181,37 @@ inline uint32_t texture_descriptor_offset(uint32_t const_bank_offset) {
         (const_bank_offset - DESCRIPTOR_TABLE) / DESCRIPTOR_SLOT_BYTES;
     return TEXTURE_DESCRIPTOR_TABLE + slot * TEXTURE_DESCRIPTOR_BYTES;
 }
+
+// Storage-image descriptor (VK_DESCRIPTOR_TYPE_STORAGE_IMAGE), filled by the
+// ICD from a linear RGBA8_UNORM image.  Storage images are read/written by
+// ordinary LDG/STG in the AISA memory path; the compiler materialises
+// base + y*rowPitch + x*4 from these fields, so no new instruction class is
+// needed and both the RefBackend and the RTL SimBackend execute them.
+// Layout, indexed by descriptor-table slot like the TEX descriptor:
+//   STORAGE_IMAGE_DESCRIPTOR_TABLE + slot * STORAGE_IMAGE_DESCRIPTOR_BYTES
+constexpr uint32_t STORAGE_IMAGE_DESCRIPTOR_TABLE = 0x1000;
+constexpr uint32_t STORAGE_IMAGE_DESCRIPTOR_BYTES = 32;
+constexpr uint32_t STORAGE_IMAGE_DESCRIPTOR_MAX = DESCRIPTOR_MAX_SLOTS;
+constexpr uint32_t STORAGE_IMAGE_BASE = 0x00;       // u64 device address
+constexpr uint32_t STORAGE_IMAGE_WIDTH = 0x08;      // u32
+constexpr uint32_t STORAGE_IMAGE_HEIGHT = 0x0c;     // u32
+constexpr uint32_t STORAGE_IMAGE_ROW_PITCH = 0x10;  // u32 bytes/row (mip 0)
+constexpr uint32_t STORAGE_IMAGE_FORMAT = 0x14;     // u32 0 = RGBA8_UNORM
+constexpr uint32_t STORAGE_IMAGE_FLAGS = 0x18;      // u32 reserved, must be 0
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UNORM = 0;
+// Formats the storage-image path deliberately rejects: integer/float formats
+// are not implemented (the descriptor fill fails loudly).
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA32F = 1;
+constexpr uint32_t STORAGE_IMAGE_FORMAT_RGBA8_UINT = 2;
+
+// Descriptor offset for the storage-image binding at descriptor-table slot
+// `const_bank_offset` (the value returned in CompileResult::bindings).
+inline uint32_t storage_image_descriptor_offset(uint32_t const_bank_offset) {
+    const uint32_t slot =
+        (const_bank_offset - DESCRIPTOR_TABLE) / DESCRIPTOR_SLOT_BYTES;
+    return STORAGE_IMAGE_DESCRIPTOR_TABLE +
+           slot * STORAGE_IMAGE_DESCRIPTOR_BYTES;
+}
 }  // namespace abi
 
 enum class FaultCode : uint32_t {

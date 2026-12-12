@@ -207,6 +207,7 @@ int main(int argc, char** argv) {
             const auto& b = r.bindings[i];
             if (i) js << ", ";
             js << "{\"set\": " << b.set << ", \"binding\": " << b.binding
+               << ", \"kind\": " << static_cast<uint32_t>(b.kind)
                << ", \"const_bank_offset\": " << b.const_bank_offset << "}";
         }
         js << "],\n";

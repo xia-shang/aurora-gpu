@@ -1,0 +1,22 @@
+// RTL-friendly variant of the storage-image copy kernel.
+//
+// The Verilator host-launch path is 1-D (a workgroup must be Nx1x1), so this
+// kernel uses a 64x1 workgroup over an 8x8 image and derives (x, y) with bit
+// operations (AISA v1 has no integer division).  `imageSize` is exercised
+// through a zero runtime bias ((w+h) >> 16 == 0 for the test image); this
+// avoids FDIV, which the RTL FPU does not implement.  The storage-image
+// lowering itself is identical to storage_image.comp; only the launch shape
+// differs.
+#version 450
+
+layout(local_size_x = 64) in;
+
+layout(rgba8, set = 0, binding = 0) uniform readonly image2D srcImage;
+layout(rgba8, set = 0, binding = 1) uniform writeonly image2D dstImage;
+
+void main() {
+    int i = int(gl_GlobalInvocationID.x);
+    int x = (i & 7) + ((imageSize(srcImage).x + imageSize(srcImage).y) >> 16);
+    int y = (i >> 3) + ((imageSize(srcImage).x + imageSize(srcImage).y) >> 16);
+    imageStore(dstImage, ivec2(x, y), imageLoad(srcImage, ivec2(x, y)));
+}

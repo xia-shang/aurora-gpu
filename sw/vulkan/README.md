@@ -57,15 +57,15 @@ accelerator path is legacy and out of product scope (see
 | Loader/ICD interface | ICD interface version 5 (`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr`, `vk_icdNegotiateLoaderICDInterfaceVersion`); instance/device enumeration through `libvulkan.so.1` |
 | Device | 1 physical device ("Aurora GPU (AISA RefBackend)"), Vulkan 1.3, one compute+transfer queue, one 256 MiB host-visible/coherent memory type |
 | Buffers/memory | create/bind/destroy, `vkAllocateMemory`/map/unmap/flush/invalidate, device addresses are the backend's host addresses |
-| Descriptors | storage/uniform buffer, combined/sampled image and sampler bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
+| Descriptors | storage/uniform buffer, combined/sampled image, **storage image** and sampler bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with value waits/signals and `vkWaitSemaphores` timeouts; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
 | Device extensions | 8 product extensions (see the [extension matrix](#extension-and-feature-matrix)); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope). `VK_EXT_descriptor_indexing` and `VK_KHR_buffer_device_address` are deliberately not advertised |
-| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); 10-binding mix tested on RefBackend |
+| Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`); 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
-| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL`) |
+| Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled/**storage** and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `VK_IMAGE_USAGE_STORAGE_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL` and `GENERAL`) |
 | Render passes | one colour attachment plus an optional D32 depth attachment and an optional 1× colour resolve attachment (clear/load, store/dont-care, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×→1× resolve at pass end |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
 | Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD with packed mips, nearest/bilinear/trilinear, clamp/repeat; no MSAA or derivative LOD) |
@@ -464,9 +464,9 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 |---|---|---|
 | Versions | SPIR-V 1.0–1.6, `Logical` memory model | physical addressing, unknown capabilities/extensions |
 | Capabilities/extensions | `Shader`, `Float16`, `Int16`, `Int8`, the 16/8-bit storage capabilities, `DotProduct*`, `VulkanMemoryModel`; `SPV_KHR_shader_float16_int8`, `SPV_KHR_16bit_storage`, `SPV_KHR_8bit_storage`, `SPV_KHR_storage_buffer_storage_class`, `SPV_KHR_integer_dot_product`, `SPV_KHR_vulkan_memory_model` | everything else (named in the diagnostic) |
-| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1, RGBA8) | matrices, 64-bit int/float, storage images, cube/3D/array/MS images |
-| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers | Output, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
-| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
+| Types | `void`, `bool`, 8/16/32-bit int, 16/32-bit float, vectors 2–4, arrays, runtime arrays, structs, pointers, `OpTypeImage`/`Sampler`/`SampledImage` (2D, non-array, non-MS, sampled=1 for `sampler2D`/`texture2D`, sampled=2 for `image2D`, RGBA8) | matrices, 64-bit int/float, non-RGBA8 storage images, cube/3D/array/MS images |
+| Storage | StorageBuffer, Uniform (std430/std140 offsets, including packed 8/16-bit elements), PushConstant (32-bit), Workgroup (32-bit), Private/Function locals, compute Input builtins, UniformConstant sampled images/samplers and **storage images** | Output, cross-workgroup, generic pointers; 8/16-bit push constants, workgroup memory and graphics stage records |
+| Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD`; `OpImageRead`/`OpImageWrite`/`OpImageQuerySize` → guarded `LDG`/`STG`/`LDC` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`, `OpImageTexelPointer`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
 | Integer | 8/16/32-bit add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, `OpSConvert`/`OpUConvert`; `OpSDot`/`OpUDot`/`OpSUDot` and `Op*AccSat` for packed 4×8-bit and i8 vectors | div/mod/rem, 64-bit ops, `OpSUDotAccSat` beyond 32-bit accumulation, bitfield ops |
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
@@ -631,6 +631,35 @@ ctest --test-dir build/vulkan -R 'texture_sampling|demo_textured_cube' -V
 VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
   build/vulkan/aurora_vk_textured_cube build/vulkan/textured_cube.png
 ```
+
+### Storage images (G5 compute increment)
+
+Compute shaders can read and write a **single-layer RGBA8 2D storage image**
+(`layout(rgba8) uniform image2D`) with `imageLoad`, `imageStore` and
+`imageSize`.  The ICD accepts `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` only for a
+1×, `mipLevels=1`, `VK_FORMAT_R8G8B8A8_UNORM` image created with
+`VK_IMAGE_USAGE_STORAGE_BIT`, bound in `VK_IMAGE_LAYOUT_GENERAL`; a sampler is
+forbidden, and pipeline creation checks that the shader uses the binding as a
+storage image rather than a sampled image.
+
+There is no new instruction class: the compiler emits the constant-bank
+storage descriptor offset, and the AISA backend turns `imageLoad` into a
+guarded 32-bit `LDG` of `base + y*rowPitch + x*4` (UNORM bytes expanded with
+`uitofp`/`fmul(1/255)`) and `imageStore` into a guarded 32-bit `STG` (clamp →
+`×255` → `+0.5` → `F2I.U32`).  `imageSize` is an `LDC` of the descriptor's
+width/height.  Coordinates are clamped into the extent so the access never
+leaves the image; an out-of-range read returns `(0,0,0,0)` and an
+out-of-range write is discarded.  The RefBackend and the RTL SimBackend
+execute the same words.
+
+Evidence: `storage_images` (ICD, exact byte comparison after
+`vkCmdCopyImageToBuffer`, plus negative format/usage/type cases),
+`storage_images_rtl` (same pipeline on `aurora_sim`, 2,025 cycles),
+`llvm_compiler` (16×16 RefBackend copy, 3×3 out-of-range grid, OOB read zero)
+and `sim_backend_unit` (1-D RTL copy, 2,025 cycles).  Deferred and rejected
+loudly: RGBA32F/UINT/SINT and other texel formats, mipmapped/arrayed/3D/
+multisample storage images, image atomics (`OpImageTexelPointer`) and sparse
+images.
 
 ### Multisample anti-aliasing (G6.5)
 
@@ -821,8 +850,9 @@ samplers per shader, buffer views, optimal/mutable images, image formats other t
 R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than one colour attachment or more than
 one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
-geometry/tessellation stages, storage images,
-`vkCmdDispatchIndirect`, sparse binding, specialization constants, descriptor
+geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
+image atomics, `vkCmdDispatchIndirect`, sparse binding, specialization
+constants, descriptor
 arrays, dynamic descriptor offsets, uniform/storage texel buffers, query
 pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`,
 and queue-family ownership transfers.  The two optional extensions that are

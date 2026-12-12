@@ -526,7 +526,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/compression/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
-| G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; BF16 integration in progress; async/other formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
+| G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube + RTL TMU/texture cache increment 1; host MSAA; rasterizer/ROP v2, RTL MSAA, geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 | G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 29/29 CTest; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
@@ -664,7 +664,7 @@ loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
-`ctest --test-dir build/vulkan` now has 32 entries; the host slice is 23/23
+`ctest --test-dir build/vulkan` now has 37 entries; the host slice is 24/24
 and the targeted RTL rows (`demo_*_sim`, `sim_backend_unit`,
 `demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`,
 `graphics_breadth_sim`) pass.
@@ -674,11 +674,11 @@ slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
 pre-removal differential test proved metadata parity for every category and
-bit-identical vecadd/SAXPY output.  Remaining gaps (storage images/mipmapped
-sampling, matrices, the rest of GLSL.std.450, lane-varying `OpSwitch`, helper
-functions, 64-bit ALU, atomics, RTL FPU div/sqrt, SPIRV-LLVM-Translator,
-object/ELF emission, scheduling/spill, per-thread PCs, irreducible CFG) are
-documented in
+bit-identical vecadd/SAXPY output.  Remaining gaps (mipmapped sampling/other
+storage-image formats and image atomics, matrices, the rest of GLSL.std.450,
+lane-varying `OpSwitch`, helper functions, 64-bit ALU, atomics, RTL FPU
+div/sqrt, SPIRV-LLVM-Translator, object/ELF emission, scheduling/spill,
+per-thread PCs, irreducible CFG) are documented in
 [LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler tests
 (`llvm_compiler`, `spirv_compiler`, `coopmat_lowering`, `graphics_pipeline`) +
 V5 CTest/loader (28 entries; the RTL tests run when `aurora_sim` is
@@ -1139,6 +1139,28 @@ byte offset into the address register.  Recorded evidence: `atomic.spv`
 implements 32-bit `ATOM`/`ATOMS` only), `OpAtomicLoad`/`Store`/flag ops, and
 the AISA v2 scoped class-7 atomic encodings with a real weak-memory model
 (G4).
+
+**General-compute storage images (G5 bring-up increment).** The LLVM compiler
+now lowers `OpImageRead`, `OpImageWrite` and `OpImageQuerySize` for a
+single-layer, non-MS, non-arrayed RGBA8 (`layout(rgba8) uniform image2D`)
+storage image.  No new AISA instruction was needed: the ICD fills a 32-byte
+storage-image descriptor in the constant bank (texel base, width, height, row
+pitch, format), and the backend emits ordinary `LDC`/`LDG`/`STG` with
+`base + y*rowPitch + x*4` addressing, UNORM expand/round conversion and a
+bounds guard.  Out-of-range reads return zero and out-of-range writes are
+discarded (robust access), implemented with a signed clamp, `SETP.EQ` and a
+predicated `STG`/`MOV`.  The ICD accepts `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`
+only with `VK_IMAGE_USAGE_STORAGE_BIT`, `VK_FORMAT_R8G8B8A8_UNORM`, one mip,
+1×, layout `GENERAL`, and validates the shader binding kind against the
+pipeline layout so a storage image cannot be silently used as a sampled image.
+Both backends execute it: RefBackend compares every byte of a 16×16 copy and
+covers OOB read/write, and the RTL `SimBackend` runs the ICD pipeline on a
+64×1 workgroup (2,025 cycles, exact bytes; the Verilator host-launch path is
+1-D, so the RTL evidence shader uses a 64×1 block).  **Explicitly deferred:**
+RGBA32F/UINT/SINT texel formats, arrayed/3D/cube/mipmapped storage images,
+image atomics (`OpImageTexelPointer`), sparse images, and formatless
+descriptors that expect a non-RGBA8 layout.  These fail loudly at pipeline
+creation.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|

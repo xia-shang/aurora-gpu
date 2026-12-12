@@ -24,15 +24,16 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
+| Storage images | **Working (G5 compute increment, RGBA8)** | `layout(rgba8) uniform image2D` `imageLoad`/`imageStore`/`imageSize` lowered to guarded `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}`; RefBackend + RTL `storage_image` tests, exact byte comparison and robust OOB read/write |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
 | 32-bit integer atomics | **Working (storage buffers + workgroup)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit/FP atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
-| Storage images, mipmapped/explicit-LOD sampling, matrices, helper functions, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
+| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, matrices, helper functions, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **34 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-11 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
+CTest: **37 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+13 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
 are listed under [Legacy](#legacy-out-of-product-scope)).
 
 ## Toolchain and build integration
@@ -275,9 +276,18 @@ Executed and tested (all through the LLVM path):
   `OpImageSampleExplicitLod` with Lod 0, `OpImageFetch`/`OpImage`,
   `OpVectorTimesScalar`; the `sampler2D` handle is the constant-bank offset of
   the 48-byte TEX descriptor the ICD fills;
-- `InstanceIndex`, clip/cull distance, storage images, mipmaps/explicit LOD
-  ≠ 0, `OpMatrix`, helper functions, 64-bit ALU and lane-varying
-  `OpSwitch` remain **rejected** with a diagnostic.
+- storage images (`OpTypeImage` sampled=2, 2D, non-array, non-MS, texel format
+  `Rgba8`; SPIR-V `Unknown` maps to RGBA8): `OpImageRead`, `OpImageWrite`,
+  `OpImageQuerySize`.  The handle is the constant-bank offset of the 32-byte
+  storage-image descriptor (base/width/height/row pitch/format).  The front end
+  emits `@aurora.storage_image_load/store/dim`; the AISA backend clamps the
+  coordinate into the extent and guards the access, so an OOB read yields zero
+  and an OOB write is discarded.  Image atomics (`OpImageTexelPointer`),
+  `OpImageQuerySizeLod`/`Levels`/`Samples` and other texel formats are
+  rejected with a diagnostic;
+- `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
+  `OpMatrix`, helper functions, 64-bit ALU and lane-varying `OpSwitch` remain
+  **rejected** with a diagnostic.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
@@ -285,8 +295,9 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - atomics outside the 32-bit integer RMW set: `OpAtomicLoad`/`OpAtomicStore`,
   `OpAtomicIIncrement`/`IDecrement`, flag atomics, 8/16/64-bit widths and
   floating-point atomics (the AISA RTL has 32-bit `ATOM`/`ATOMS` only);
-- specialization constants, matrices, storage images, mipmapped sampling,
-  function calls/parameters, lane-varying `OpSwitch`;
+- specialization constants, matrices, mipmapped sampling, storage-image
+  atomics and non-RGBA8 storage formats, function calls/parameters,
+  lane-varying `OpSwitch`;
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
   rounding modes, mix/step, pack/unpack, frexp/ldexp);
 - non-uniform branches whose CFG has no structured reconvergence block
@@ -315,7 +326,7 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 34 entries (11 RTL entries run when aurora_sim is available)
+ctest --test-dir build/vulkan --output-on-failure        # 37 entries (13 RTL entries run when aurora_sim is available)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -327,6 +338,16 @@ ctest --test-dir build/vulkan --output-on-failure        # 34 entries (11 RTL en
   words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
   if/else 66 words; per-lane `PBREAK` loop 53 words; divergent-constant phi
   60 words; restructured guard+loop 32 words.
+- G5 general-compute storage images: `storage_image.spv` (16×16 RGBA8,
+  `imageLoad`/`imageStore`/`imageSize`) copies one image to another and
+  `test_llvm_compiler` compares every byte on RefBackend; a 3×3 grid over a
+  16×16 image proves OOB writes are discarded, and `storage_image_robust.spv`
+  proves an OOB read returns zero.  `storage_image_bad_format.spv` (rgba32f)
+  is rejected with a diagnostic naming the format and RGBA8.  The ICD
+  `storage_images` test runs the same kernel through
+  `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` and `vkCmdCopyImageToBuffer`, and the RTL
+  `storage_images_rtl` row executes it on `aurora_sim` (1-D 64×1 workgroup,
+  2025 cycles, exact bytes).
 - G5 general-compute atomics: `atomic.spv` (2 workgroups × 64 threads) runs
   13 concurrent atomics per invocation over three storage buffers plus
   workgroup memory; the test
@@ -382,12 +403,13 @@ ctest --test-dir build/vulkan --output-on-failure        # 34 entries (11 RTL en
 G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
 **31/31 pass** in the previous revision; this increment's host run is
-**23/23 pass** (`ctest -E 'sim|rtl'`, 5.96 s) and the targeted RTL rows are
-`demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s,
-`sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl`
-483.5 s, `demo_textured_cube_rtl` 719.6 s and `graphics_breadth_sim` 707.7 s,
-all pass; `texture_sampling_sim` was not rerun in this increment.
-`PYTHONPATH=sw python3 -m unittest discover -s tests` is **391 tests OK, 5
+**24/24 pass** (`ctest -E 'sim|rtl'`) and the targeted RTL rows are
+`demo_vecadd_sim` 24.3 s, `demo_saxpy_sim` 43.7 s, `demo_matmul_sim` 44.4 s,
+`sim_backend_unit` 109.5 s, `storage_images_rtl` 5.7 s, `demo_triangle_rtl`
+187.8 s, `demo_cube_rtl` 532.0 s, `demo_textured_cube_rtl` 667.5 s and
+`graphics_breadth_sim` 679.0 s, all pass; this increment adds `storage_images`
+(host) and `storage_images_rtl` (2,025 cycles, exact bytes).
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is **443 tests OK, 7
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.
@@ -406,14 +428,14 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Remaining gaps
 
-1. **Front-end breadth:** storage images, mipmaps/LOD selection, matrices,
-   helper functions, 64-bit ALU, specialization constants, the
-   remaining GLSL.std.450 ops (transcendentals, rounding modes, mix/step,
-   pack/unpack), and lane-varying `OpSwitch`.  These are rejected rather than
-   miscompiled.  32-bit integer RMW atomics are implemented; atomic
-   load/store/flag ops, 64-bit atomics, floating-point atomics and scoped
-   (AISA v2 class-7) atomic encodings remain deferred to the weak-memory
-   increment (G4).
+1. **Front-end breadth:** storage-image formats beyond RGBA8, image atomics,
+   mipmaps/LOD selection, matrices, helper functions, 64-bit ALU,
+   specialization constants, the remaining GLSL.std.450 ops (transcendentals,
+   rounding modes, mix/step, pack/unpack), and lane-varying `OpSwitch`.  These
+   are rejected rather than miscompiled.  32-bit integer RMW atomics are
+   implemented; atomic load/store/flag ops, 64-bit atomics, floating-point
+   atomics and scoped (AISA v2 class-7) atomic encodings remain deferred to the
+   weak-memory increment (G4).
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
    varyings, `FragCoord`, `FrontFacing` and `discard` are implemented.
@@ -434,7 +456,7 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 32 entries; 9 RTL-simulator
+- Existing Vulkan loader/CTest suite stays green (verified: 37 entries; 13 RTL-simulator
   tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see

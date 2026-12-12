@@ -402,6 +402,21 @@ foreach(shader coopmat_bad_shape coopmat_bad_local coopmat_bad_type
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- compute storage-image shaders (G5) ----------------------------------
+foreach(shader storage_image storage_image_bad_format storage_image_robust
+        storage_image_rtl)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -515,7 +530,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop
   shader_discard_frag shader_frontfacing_frag shader_flat_varying_vert
   shader_flat_varying_frag
-  shader_divergent_phi shader_guard_loop shader_guard_loop_restructured)
+  shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
+  shader_storage_image shader_storage_image_bad_format
+  shader_storage_image_robust)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -570,6 +587,14 @@ target_compile_definitions(test_textures PRIVATE
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag)
 add_test(NAME texture_sampling COMMAND test_textures)
+
+add_executable(test_storage_images tests/test_storage_images.cpp)
+target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_storage_images PRIVATE vulkan_aurora)
+target_compile_definitions(test_storage_images PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_storage_images shader_storage_image_rtl)
+add_test(NAME storage_images COMMAND test_storage_images)
 
 add_executable(test_coopmat tests/test_coopmat.cpp)
 target_link_libraries(test_coopmat PRIVATE aurora_compiler_llvm aurora_backend)
@@ -655,10 +680,21 @@ target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
-  shader_glsl_math_rtl shader_switch shader_atomic)
+  shader_glsl_math_rtl shader_switch shader_atomic shader_storage_image
+  shader_storage_image_rtl)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
+  ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# G5 storage images on the RTL path: the ICD test drives the same pipeline
+# through the Verilator model (1-D 64x1 workgroup).  Skips without aurora_sim.
+add_test(NAME storage_images_rtl
+  COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_storage_images_rtl.sh"
+          "$<TARGET_FILE:test_storage_images>" "${AURORA_ROOT}")
+set_tests_properties(storage_images_rtl PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
 # ----- API trace test -------------------------------------------------------
