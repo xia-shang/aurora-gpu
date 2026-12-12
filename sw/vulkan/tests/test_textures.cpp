@@ -1029,9 +1029,11 @@ int main() {
                        vkCreateSampler(ctx.device, &si, nullptr, &mip_s) ==
                            VK_SUCCESS;
                 std::vector<uint8_t> got;
+                VkResult mip_submit = VK_SUCCESS;
                 good = good && draw_textured(ctx, &sample_pipe, rp, mip_fb,
                                              mip_target, mip_tex, mip_s, vb,
-                                             rb, rb_mem, &got);
+                                             rb, rb_mem, &got, &mip_submit);
+                good = good && mip_submit == VK_SUCCESS;
                 uint8_t want[4] = {0, 0, 0, 255};
                 for (int c = 0; c < 3; ++c) {
                     float lin = srgb
