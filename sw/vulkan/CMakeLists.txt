@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int switch)
+foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -507,7 +507,7 @@ target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
-  shader_switch shader_triangle_vert
+  shader_switch shader_atomic shader_atomic64 shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
@@ -655,7 +655,7 @@ target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
-  shader_glsl_math_rtl shader_switch)
+  shader_glsl_math_rtl shader_switch shader_atomic)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77

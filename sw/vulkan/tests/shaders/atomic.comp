@@ -1,0 +1,40 @@
+#version 450
+// 32-bit integer atomics on storage buffers.  Launched as 2 workgroups x 64
+// threads (128 invocations), so the same words are contended by lanes of two
+// warps and by two workgroups.  Every thread writes the pre-update value it
+// observed into a private slot, which lets the test check both the final
+// value and the return-value contract.
+layout(local_size_x = 64) in;
+
+layout(std430, set = 0, binding = 0) buffer Data { uint v[]; } d;
+layout(std430, set = 0, binding = 1) buffer SData { int sv[]; } s;
+layout(std430, set = 0, binding = 2) buffer Out { uint old[]; } o;
+
+shared uint s_counter;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint lid = gl_LocalInvocationID.x;
+    uint bit = 1u << (gid & 7u);
+
+    o.old[gid] = atomicAdd(d.v[0], 1u);
+    o.old[128u + gid] = atomicMin(d.v[1], gid + 1u);
+    o.old[256u + gid] = atomicMax(d.v[2], gid + 1u);
+    o.old[384u + gid] = atomicAnd(d.v[3], ~bit);
+    o.old[512u + gid] = atomicOr(d.v[4], bit);
+    o.old[640u + gid] = atomicXor(d.v[5], bit);
+    o.old[768u + gid] = atomicExchange(d.v[6], gid);
+    o.old[896u + gid] = atomicCompSwap(d.v[7], 11u, 22u);
+    o.old[1024u + gid] = uint(atomicMin(s.sv[0], int(gid) + 1));
+    o.old[1152u + gid] = uint(atomicMax(s.sv[1], int(gid) + 1));
+    o.old[1280u + gid] = uint(atomicAdd(s.sv[2], -1));
+
+    // Workgroup (ATOMS) path: every thread exchanges the counter to 0, the
+    // barrier orders those exchanges before the contended adds, and after a
+    // second barrier every thread observes the final shared value.
+    atomicExchange(s_counter, 0u);
+    barrier();
+    o.old[1408u + gid] = atomicAdd(s_counter, 1u);
+    barrier();
+    d.v[8] = s_counter;
+}
