@@ -258,6 +258,8 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "rop-unit" "fast" python3 tests/rop/run_rop.py
   run_step "iommu-unit" "fast" python3 tests/iommu/run_iommu.py
   run_step "l2-unit" "fast" tests/l2/run.sh
+  run_step "tmu-unit" "fast" tests/tmu/run.sh
+  run_step "tex-kernel" "fast" python3 tests/run_tex_sim.py --sim "$SIM"
   run_step "smem-unit" "fast" python3 tests/atomics/run_smem.py
   run_step "perf" "fast" python3 tests/perf/run_perf_sim.py --sim "$SIM"
 
@@ -274,10 +276,12 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
     vulkan_test "vulkan-demo-saxpy-sim" '^demo_saxpy_sim$'
     vulkan_test "vulkan-demo-matmul-sim" '^demo_matmul_sim$'
     vulkan_test "sim-backend-unit" '^sim_backend_unit$'
+    vulkan_test "vulkan-texture-sim" '^texture_sampling_sim$'
   else
     for t in vulkan-api llvm-compiler vulkan-demo-vecadd \
              vulkan-demo-saxpy vulkan-demo-matmul vulkan-demo-vecadd-sim \
-             vulkan-demo-saxpy-sim vulkan-demo-matmul-sim sim-backend-unit; do
+             vulkan-demo-saxpy-sim vulkan-demo-matmul-sim sim-backend-unit \
+             vulkan-texture-sim; do
       skip_step "$t" "fast" "Vulkan build unavailable"
     done
   fi
