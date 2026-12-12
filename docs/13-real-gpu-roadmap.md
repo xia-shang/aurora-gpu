@@ -647,7 +647,16 @@ a missing `opt` fails configure and runtime compilation loudly.  Covered:
 vecadd/SAXPY (loops/phi), shared memory + barriers, LLM GEMV/fp16/int8 dot
 (including saturating forms), all six graphics stages (triangle, cube,
 depth-tested triangle), VK_KHR_cooperative_matrix INT8/FP16 GEMM, and
-structured per-lane divergence.  G2.4 adds a uniformity analysis over the
+structured per-lane divergence.  The graphics breadth increment adds
+`discard`/`OpKill` (AISA `KILL` plus a fragment discard-status word the host
+and RTL ROP honour), `FragCoord`, `FrontFacing`, flat/integer and
+noperspective varyings, the common `GLSL.std.450` ops (clamp/min/max/sqrt/
+abs/floor/ceil/trunc/fract, integer abs/min/max/clamp), and uniform
+`OpSwitch`.  `FragCoord`, `FrontFacing`, flat varyings and `discard` are
+pixel-checked on RefBackend and on the RTL graphics path
+(`graphics_breadth_sim`); the GLSL/int kernels are executed on both backends,
+while the RTL math vector omits `FSqrt` because the current RTL FPU model
+reports it unsupported.  G2.4 adds a uniformity analysis over the
 optimized IR: uniform branch conditions keep the old `BRA`/`BRA.P` fast path;
 structured non-uniform selections open `BSSY` regions closed by `BSYNC` at the
 immediate post-dominator, and divergent loop exits use `PBREAK` inside the
@@ -655,17 +664,21 @@ loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
-`ctest --test-dir build/vulkan --output-on-failure` is 29/29 with
-`AURORA_SIM` set; `PYTHONPATH=sw python3 -m unittest discover -s tests` is
+`ctest --test-dir build/vulkan` now has 32 entries; the host slice is 23/23
+and the targeted RTL rows (`demo_*_sim`, `sim_backend_unit`,
+`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`,
+`graphics_breadth_sim`) pass.
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is
 391 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
 pre-removal differential test proved metadata parity for every category and
-bit-identical vecadd/SAXPY output.  Remaining gaps (images/samplers,
-GLSL.std.450, matrices, `OpSwitch`, helper functions, 64-bit ALU, atomics,
-SPIRV-LLVM-Translator, object/ELF emission, scheduling/spill, per-thread PCs,
-irreducible CFG) are documented in
+bit-identical vecadd/SAXPY output.  Remaining gaps (storage images/mipmapped
+sampling, matrices, the rest of GLSL.std.450, lane-varying `OpSwitch`, helper
+functions, 64-bit ALU, atomics, RTL FPU div/sqrt, SPIRV-LLVM-Translator,
+object/ELF emission, scheduling/spill, per-thread PCs, irreducible CFG) are
+documented in
 [LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler tests
 (`llvm_compiler`, `spirv_compiler`, `coopmat_lowering`, `graphics_pipeline`) +
 V5 CTest/loader (28 entries; the RTL tests run when `aurora_sim` is
@@ -678,7 +691,7 @@ lowering quality.
 | G2.2 | AISA backend skeleton: isolated LLVM-IR→AISA emitter; AISA ABI and object/ELF emission. | Backend source + ABI document. | Emitter + `CompileResult` ABI done; object/ELF emission and a standalone ABI document remain. |
 | G2.3 | Compute coverage: vecadd, SAXPY, reduction, GEMV, GEMM, cooperative matrix. | Compiler + differential tests vs emulator. | Done for vecadd/SAXPY/shared_rotate/LLM GEMV/dot/coopmat; reduction not exercised. |
 | G2.4 | Divergence/reconvergence lowering, uniform-datapath analysis, register allocation, list scheduling, occupancy heuristics. | Backend passes + targeted shaders. | **Divergence lowering done:** optimized-IR uniformity analysis, structured selections → `BSSY`/`BSYNC`, divergent loop exits → `PBREAK`, nested regions coalesced, `P2R`/`R2P` for `select i1`; nested-if/else and per-lane-break vectors match a hand-written AISA kernel on RefBackend and the RTL sim. Liveness RA is done; scheduling/spill and occupancy numbers remain. |
-| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. |
+| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. |
 | G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 29 CTest entries, missing LLVM fails loudly. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness

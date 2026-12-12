@@ -161,6 +161,7 @@ private:
     bool lower_store(const std::string& rest);
     bool lower_phi(const std::string& lhs, const std::string& rest);
     bool lower_branch(const std::string& rest);
+    bool lower_switch(const std::string& rest);
     bool lower_select(const std::string& lhs, const std::string& rest);
     bool lower_ret(const std::string& rest);
     bool emit_edges(const std::string& pred, const std::string& succ);
@@ -202,9 +203,10 @@ private:
     };
 
     struct Term {
-        enum Kind { None, Branch, CondBranch, Return } kind = None;
+        enum Kind { None, Branch, CondBranch, Switch, Return } kind = None;
         std::string t, f;
         std::string cond;
+        std::vector<std::pair<int64_t, std::string>> cases;
     };
 
     struct Def {
@@ -1452,6 +1454,98 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.discard") {
+        b_.kill();
+        return true;
+    }
+    if (name == "@aurora.fabs" || name == "@aurora.fsqrt" ||
+        name == "@aurora.ftrunc" || name == "@aurora.ffloor" ||
+        name == "@aurora.fceil" || name == "@aurora.ffract") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        if (name == "@aurora.fabs") {
+            b_.emit(aisa::make_fp1(aisa::fp::FABS, rd, ra));
+        } else if (name == "@aurora.fsqrt") {
+            b_.emit(aisa::make_fp1(aisa::fp::FSQRT, rd, ra));
+        } else if (name == "@aurora.ftrunc") {
+            b_.emit(aisa::make_fp1(aisa::fp::F2I_S32, rd, ra));
+            b_.emit(aisa::make_fp1(aisa::fp::I2F_S32, rd, rd));
+        } else {
+            // trunc(x) -> rd, then adjust toward -inf (floor) or +inf (ceil)
+            // when x lies beyond the truncated value.
+            b_.emit(aisa::make_fp1(aisa::fp::F2I_S32, kScratchC, ra));
+            b_.emit(aisa::make_fp1(aisa::fp::I2F_S32, kScratchC, kScratchC));
+            b_.emit(aisa::make_fsetp(name == "@aurora.fceil"
+                                         ? aisa::fp::FSETP_GT
+                                         : aisa::fp::FSETP_LT,
+                                     kPredCmp, ra, kScratchC));
+            materialize_float(kScratchD, 1.0);
+            if (name == "@aurora.ffract") {
+                b_.emit(aisa::make_fp(aisa::fp::FSUB, kScratchD, kScratchC,
+                                      kScratchD));
+                aisa::Instr sel = aisa::make_fp(aisa::fp::FSEL, kScratchD,
+                                                kScratchD, kScratchC);
+                sel.pred = kPredCmp;
+                b_.emit(sel);
+                b_.emit(aisa::make_fp(aisa::fp::FSUB, rd, ra, kScratchD));
+            } else {
+                if (name == "@aurora.ffloor")
+                    b_.emit(aisa::make_fp(aisa::fp::FSUB, kScratchD,
+                                          kScratchC, kScratchD));
+                else
+                    b_.emit(aisa::make_fp(aisa::fp::FADD, kScratchD,
+                                          kScratchC, kScratchD));
+                b_.emit(aisa::make_mov(rd, kScratchC));
+                aisa::Instr sel = aisa::make_mov(rd, kScratchD);
+                sel.pe = true;
+                sel.pred = kPredCmp;
+                b_.emit(sel);
+            }
+        }
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.fmin" || name == "@aurora.fmax") {
+        int ra = -1, rb = -1;
+        if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_fp(name == "@aurora.fmin" ? aisa::fp::FMIN
+                                                     : aisa::fp::FMAX,
+                             rd, ra, rb));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.iabs") {
+        int ra = -1;
+        if (!reg_arg(0, kScratchA, &ra)) return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_alu(aisa::alu::IABS, rd, ra, 0, aisa::TYP_S32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.imin" || name == "@aurora.imax" ||
+        name == "@aurora.umin" || name == "@aurora.umax") {
+        int ra = -1, rb = -1;
+        if (!reg_arg(0, kScratchA, &ra) || !reg_arg(1, kScratchB, &rb))
+            return false;
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        const bool is_min =
+            name == "@aurora.imin" || name == "@aurora.umin";
+        const bool is_signed =
+            name == "@aurora.imin" || name == "@aurora.imax";
+        // MIN/MAX encode signedness in typ[0] (0 signed, 1 unsigned), not
+        // with the memory width code.
+        b_.emit(aisa::make_alu(is_min ? aisa::alu::MIN : aisa::alu::MAX, rd,
+                               ra, rb, is_signed ? 0 : 1));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     return fail("LLVM backend: unknown intrinsic '" + name + "'");
 }
 
@@ -1739,6 +1833,54 @@ bool Backend::analyze_cfg(const std::string& ir) {
                     term.f = strip_label(parts[2]);
                 }
             }
+        } else if (instr.rfind("switch ", 0) == 0) {
+            // switch i32 %sel, label %default [
+            //   i32 0, label %bb0
+            //   ...
+            // ]
+            const std::string rest = trim(instr.substr(7));
+            const size_t comma = rest.find(',');
+            if (comma != std::string::npos) {
+                const std::vector<std::string> head =
+                    words(rest.substr(0, comma));
+                if (head.size() >= 2) term.cond = head.back();
+                const size_t lb = rest.find("label ", comma);
+                if (lb != std::string::npos) {
+                    std::string d = trim(rest.substr(lb + 6));
+                    const size_t stop = d.find_first_of(" \n[");
+                    if (stop != std::string::npos) d = trim(d.substr(0, stop));
+                    term.t = strip_label(d);
+                }
+                const size_t open = rest.find('[', comma);
+                const size_t close = rest.rfind(']');
+                if (open != std::string::npos && close != std::string::npos &&
+                    close > open) {
+                    const std::string body =
+                        rest.substr(open + 1, close - open - 1);
+                    size_t pos = 0;
+                    while (pos < body.size()) {
+                        const size_t c2 = body.find(',', pos);
+                        if (c2 == std::string::npos) break;
+                        const std::string val =
+                            trim(body.substr(pos, c2 - pos));
+                        const size_t lb2 = body.find("label ", c2);
+                        if (lb2 == std::string::npos) break;
+                        const size_t end2 = body.find_first_of(" \n", lb2 + 6);
+                        std::string lbl = body.substr(
+                            lb2 + 6, end2 == std::string::npos
+                                         ? std::string::npos
+                                         : end2 - (lb2 + 6));
+                        char* e = nullptr;
+                        const std::vector<std::string> vw = words(val);
+                        const std::string num =
+                            vw.empty() ? val : vw.back();
+                        const long long v = std::strtoll(num.c_str(), &e, 0);
+                        term.cases.push_back({v, strip_label(lbl)});
+                        pos = end2 == std::string::npos ? body.size() : end2;
+                    }
+                }
+                term.kind = Term::Switch;
+            }
         } else if (instr == "ret" || instr.rfind("ret ", 0) == 0 ||
                    instr == "unreachable") {
             term.kind = Term::Return;
@@ -1760,6 +1902,15 @@ bool Backend::analyze_cfg(const std::string& ir) {
             succ_[b].insert(term.f);
             pred_[term.t].insert(b);
             pred_[term.f].insert(b);
+        } else if (term.kind == Term::Switch) {
+            if (!term.t.empty()) {
+                succ_[b].insert(term.t);
+                pred_[term.t].insert(b);
+            }
+            for (const auto& c : term.cases) {
+                succ_[b].insert(c.second);
+                pred_[c.second].insert(b);
+            }
         }
     }
 
@@ -2101,7 +2252,9 @@ bool Backend::analyze_cfg(const std::string& ir) {
     };
     auto cond_uniform = [&](const std::string& b) -> bool {
         auto it = terms_.find(b);
-        if (it == terms_.end() || it->second.kind != Term::CondBranch)
+        if (it == terms_.end() ||
+            (it->second.kind != Term::CondBranch &&
+             it->second.kind != Term::Switch))
             return true;
         return operand_uniform(it->second.cond);
     };
@@ -2233,6 +2386,17 @@ bool Backend::analyze_cfg(const std::string& ir) {
                 ops.push_back(li.exit);
             bsync_blocks_.insert(li.exit);
         }
+    }
+
+    // OpSwitch is supported on the uniform fast path.  A lane-varying
+    // selector would need one mask-stack region per case edge, which is not
+    // implemented; reject it loudly rather than miscompile.
+    for (const auto& bt : terms_) {
+        if (bt.second.kind != Term::Switch) continue;
+        if (!reachable_.count(bt.first)) continue;
+        if (!cond_uniform(bt.first))
+            return fail("LLVM backend: non-uniform OpSwitch selectors are not "
+                        "supported (branch on a uniform value or use if/else)");
     }
 
     // Branch plans.
@@ -2527,6 +2691,35 @@ bool Backend::lower_branch(const std::string& rest) {
     return fail("LLVM backend: br condition is not a predicate");
 }
 
+bool Backend::lower_switch(const std::string& rest) {
+    (void)rest;
+    auto tit = terms_.find(current_block_);
+    if (tit == terms_.end() || tit->second.kind != Term::Switch)
+        return fail("LLVM backend: internal error: switch terminator not "
+                    "planned");
+    const Term& term = tit->second;
+    Val sel;
+    if (!resolve(term.cond, "i32", &sel))
+        return fail("LLVM backend: cannot resolve the switch selector");
+    int ra = -1;
+    if (!reg_of(sel, kScratchA, &ra)) return false;
+    const int pred = alloc_pred();
+    if (pred < 0) return false;
+    for (const auto& c : term.cases) {
+        if (!emit_edges(current_block_, c.second)) return false;
+        materialize_int(kScratchB, c.first);
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, ra, kScratchB,
+                               aisa::TYP_U32));
+        b_.bra_pred(pred, false, label_for(c.second));
+    }
+    free_pred(pred);
+    if (term.t.empty())
+        return fail("LLVM backend: switch has no default label");
+    if (!emit_edges(current_block_, term.t)) return false;
+    b_.bra(label_for(term.t));
+    return true;
+}
+
 bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
     const std::vector<std::string> parts = split_top(rest, ',');
     if (parts.size() != 3) return fail("LLVM backend: malformed select");
@@ -2653,6 +2846,7 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
     if (op == "store") return lower_store(rest.substr(5));
     if (op == "phi") return lower_phi(lhs, rest.substr(3));
     if (op == "br") return lower_branch(rest.substr(2));
+    if (op == "switch") return lower_switch(rest.substr(6));
     if (op == "select") return lower_select(lhs, rest.substr(6));
     if (op == "ret") return lower_ret(rest.substr(3));
     if (op == "unreachable") return lower_ret("");
@@ -2754,11 +2948,39 @@ bool Backend::parse_and_lower(const std::string& ir) {
 
 bool Backend::run(const std::string& ir, std::vector<uint64_t>* code,
                   std::string* listing) {
+    // LLVM prints a switch with case list on continuation lines.  Collapse
+    // those lines so the single-line terminator parser sees one instruction.
+    std::string joined;
+    {
+        std::istringstream is(ir);
+        std::string line;
+        std::string pending;
+        bool in_switch = false;
+        while (std::getline(is, line)) {
+            if (in_switch) {
+                pending += " " + trim(line);
+                if (line.find(']') != std::string::npos) {
+                    joined += pending + "\n";
+                    in_switch = false;
+                }
+                continue;
+            }
+            const std::string t = trim(line);
+            if (t.rfind("switch ", 0) == 0 &&
+                t.find(']') == std::string::npos) {
+                pending = t;
+                in_switch = true;
+                continue;
+            }
+            joined += line + "\n";
+        }
+        if (in_switch) joined += pending + "\n";
+    }
     if (ir.find("call void @aurora.coop_") != std::string::npos)
         value_limit_ = kCoopValueEnd;
-    if (!analyze_cfg(ir)) return false;
-    if (!analyze_uses(ir)) return false;
-    if (!parse_and_lower(ir)) return false;
+    if (!analyze_cfg(joined)) return false;
+    if (!analyze_uses(joined)) return false;
+    if (!parse_and_lower(joined)) return false;
     std::string err;
     if (!b_.finish(&err)) return fail("AISA branch layout: " + err);
     *code = b_.words();

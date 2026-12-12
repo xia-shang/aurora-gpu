@@ -469,8 +469,9 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Memory | `OpLoad`, `OpStore`, `OpAccessChain`/`OpInBoundsAccessChain`, dynamic array indices, constant struct/vector indices; `LDG`/`STG` with U8/S8/U16/S16 element widths; `OpImageSampleImplicitLod`/`ExplicitLod` (Lod 0)/`OpImageFetch`/`OpImage` → `TEX`/`TLD` | pointer phi/select, local arrays, `OpArrayLength`, `OpCopyMemory`; Volatile/MakePointerAvailable memory operands; explicit LOD ≠ 0, bias/gradients/offsets |
 | Integer | 8/16/32-bit add/sub/mul, shifts, and/or/xor/not, signed/unsigned compares, `OpSNegate`, `OpSConvert`/`OpUConvert`; `OpSDot`/`OpUDot`/`OpSUDot` and `Op*AccSat` for packed 4×8-bit and i8 vectors | div/mod/rem, 64-bit ops, `OpSUDotAccSat` beyond 32-bit accumulation, bitfield ops |
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
-| GLSL.std.450 | `FAbs`, `Fsqrt`, `FMax`, `FMin`, `Fma`, `FClamp` | floor/ceil/round/trunc/fract/pow/exp/log/trig |
-| Control flow | structured branches/loops/`OpPhi`, constant folding of branch conditions | `OpSwitch`, `OpKill`, function calls, multiple entry functions |
+| GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
+| Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
+| Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing` | helper-invocation derivatives, early-Z discard interaction |
 | Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `SubgroupSize` (32) | `LocalInvocationIndex`, subgroup ops, all graphics builtins |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` → `MEMBAR.GPU` + `BAR.SYNC` | atomics (not emitted) |
@@ -532,16 +533,17 @@ staging ABI:
 ```
 vertex input record    vec4 attribute at 16 * location
 vertex output record   gl_Position at 0, vec4 at 16 + 16 * location
-fragment input record  x/y at 0/4, vec4 varying at 16 + 16 * location
-fragment output record vec4 colour at 0
+fragment input record  x/y/depth/1/w at 0/4/8/12, front-facing at 16,
+                       vec4 varying at 32 + 16 * location
+fragment output record vec4 colour at 0, discard status at 16 (when used)
 ```
 
 | Graphics feature | Supported | Rejected (with diagnostic) |
 |---|---|---|
-| Vertex inputs | `Location`-decorated float vectors 1–4, locations 0–15, `VertexIndex` builtin | integer/normalized attributes, `FragCoord`, other builtins |
-| Vertex outputs | `gl_Position` (vec4), `Location`-decorated float vectors 1–4, locations 0–15 | clip/cull distance, point size, multiple position outputs |
-| Fragment inputs | `Location`-decorated float vectors 1–4 (perspective-correct interpolation), locations 0–15 | integer/flat varyings, other builtins |
-| Fragment outputs | one `vec4` at location 0 | multiple outputs, non-vec4 outputs |
+| Vertex inputs | `Location`-decorated float vectors 1–4, locations 0–15, `VertexIndex` builtin | integer vertex formats, other builtins |
+| Vertex outputs | `gl_Position` (vec4), `Location`-decorated 32-bit float/integer vectors or scalars, locations 0–15 | clip/cull distance, point size, multiple position outputs |
+| Fragment inputs | `Location`-decorated 32-bit float/integer vectors 1–4, locations 0–15; `FragCoord` and `FrontFacing`; smooth, flat (required for integers) and noperspective interpolation | 8/16-bit varyings, clip/cull distance |
+| Fragment outputs | one `vec4` at location 0; `discard`/`OpKill` (and demote-as-kill) | multiple outputs, non-vec4 outputs |
 | Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function`, `UniformConstant` combined image samplers | storage buffers, shared memory, storage images, separate samplers |
 | Images | `sampler2D` (combined image sampler) with `texture()`/`texelFetch()`, linear/nearest, clamp/repeat, packed mips with fixed LOD/bias and trilinear, sRGB decode | derivative/explicit-LOD shader ops, gradients/offsets, integer formats, cube/array/MS images, depth compare, swizzle, sRGB targets |
 

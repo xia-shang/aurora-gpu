@@ -2145,6 +2145,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
+    const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
     const bool depth_used =
         (p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
         depth_image != nullptr;
@@ -2298,6 +2299,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         const double area2 =
             edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
         if (!(std::fabs(area2) >= 1e-12)) continue;
+        const bool front = front_ccw ? (area2 < 0.0) : (area2 > 0.0);
         const double l0 =
             edge(sx[1], sy[1], sx[2], sy[2], px, py) / area2;
         const double l1 =
@@ -2321,7 +2323,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
-        for (uint32_t loc : frag_locs) {
+        const float frag_depth = static_cast<float>(depth);
+        std::memcpy(fin_rec + 8, &frag_depth, 4);
+        const float frag_w = static_cast<float>(denom);
+        std::memcpy(fin_rec + 12, &frag_w, 4);
+        const uint32_t facing = front ? 1u : 0u;
+        std::memcpy(fin_rec + 16, &facing, 4);
+        for (size_t li = 0; li < frag_locs.size(); ++li) {
+            const uint32_t loc = frag_locs[li];
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
                 const size_t vtx = static_cast<size_t>(3 * prim_index + k);
@@ -2330,13 +2339,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                             16);
             }
             float value[4];
+            const uint32_t loc = frag_locs[li];
+            const bool flat =
+                std::find(fi.flat_input_locations.begin(),
+                          fi.flat_input_locations.end(),
+                          loc) != fi.flat_input_locations.end();
+            const bool noperspective =
+                std::find(fi.noperspective_input_locations.begin(),
+                          fi.noperspective_input_locations.end(),
+                          loc) != fi.noperspective_input_locations.end();
             for (int c = 0; c < 4; ++c) {
-                const double a = l0 * iw[0] * v[0][c];
-                const double b = l1 * iw[1] * v[1][c];
-                const double d = l2 * iw[2] * v[2][c];
-                value[c] = static_cast<float>((a + b + d) / denom);
+                if (flat) {
+                    value[c] = v[2][c];  // Vulkan default provoking vertex
+                } else if (noperspective) {
+                    const double a = l0 * v[0][c];
+                    const double b = l1 * v[1][c];
+                    const double d = l2 * v[2][c];
+                    value[c] = static_cast<float>(a + b + d);
+                } else {
+                    const double a = l0 * iw[0] * v[0][c];
+                    const double b = l1 * iw[1] * v[1][c];
+                    const double d = l2 * iw[2] * v[2][c];
+                    value[c] = static_cast<float>((a + b + d) / denom);
+                }
             }
-            std::memcpy(fin_rec + 16 + 16 * loc, value, 16);
+            std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
         }
         ++kept_count;
     }
@@ -2377,7 +2404,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ((kept_count + kRtlRasterBlock - 1) / kRtlRasterBlock) * kRtlRasterBlock;
     ScratchAllocation color_out;
     if (!color_out.alloc(&device->memory,
-                         static_cast<size_t>(invocations) * 16, &err)) {
+                         static_cast<size_t>(invocations) * fout_stride,
+                         &err)) {
         *error = "RTL fragment colour staging: " + err;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
@@ -2402,7 +2430,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     sj.in_base = fin.base;
     sj.in_stride = static_cast<uint32_t>(fs_stride);
     sj.out_base = color_out.base;
-    sj.out_stride = 16;
+    sj.out_stride = fout_stride;
     sj.invocations = invocations;
     sj.block = kRtlRasterBlock;
     const aurora::DispatchResult shade_result =
@@ -2413,26 +2441,51 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     // ---- pack the float fragment colours into the ROP's RGBA8 word 6 ----
-    std::vector<uint8_t> colors(static_cast<size_t>(invocations) * 16);
+    std::vector<uint8_t> colors(static_cast<size_t>(invocations) *
+                                fout_stride);
     if (!device->memory.read(color_out.base, colors.data(), colors.size(),
                              &err)) {
         *error = "RTL fragment colour readback: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
+    // OpKill leaves the fragment's discard status at byte 16.  Drop those
+    // fragments before the ROP sees them, exactly like the host reference
+    // ROP does.
+    std::vector<uint8_t> visible;
+    visible.reserve(static_cast<size_t>(kept_count) * kRtlFragStride);
+    uint32_t visible_count = 0;
     for (uint32_t i = 0; i < kept_count; ++i) {
+        const uint8_t* crec = colors.data() + static_cast<size_t>(i) * fout_stride;
+        if (fout_stride >= 32) {
+            uint32_t discarded = 0;
+            std::memcpy(&discarded, crec + 16, 4);
+            if (discarded != 0) continue;
+        }
+        const uint8_t* rec =
+            kept.data() + static_cast<size_t>(i) * kRtlFragStride;
+        visible.insert(visible.end(), rec, rec + kRtlFragStride);
         float color[4];
-        std::memcpy(color, colors.data() + static_cast<size_t>(i) * 16, 16);
+        std::memcpy(color, crec, 16);
         const uint32_t packed =
             static_cast<uint32_t>(unorm8(color[0])) |
             (static_cast<uint32_t>(unorm8(color[1])) << 8) |
             (static_cast<uint32_t>(unorm8(color[2])) << 16) |
             (static_cast<uint32_t>(unorm8(color[3])) << 24);
-        std::memcpy(kept.data() + static_cast<size_t>(i) * kRtlFragStride + 24,
+        std::memcpy(visible.data() +
+                        static_cast<size_t>(visible_count) * kRtlFragStride +
+                        24,
                     &packed, 4);
+        ++visible_count;
     }
-    if (!device->memory.write(frag_buf.base, kept.data(),
-                              static_cast<size_t>(kept_count) * kRtlFragStride,
-                              &err)) {
+    if (visible_count == 0) {
+        if (!device->memory.write(count_buf.base, &visible_count, 4, &err)) {
+            *error = "RTL fragment colour staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+    } else if (!device->memory.write(frag_buf.base, visible.data(),
+                                     visible.size(), &err) ||
+               !device->memory.write(count_buf.base, &visible_count, 4,
+                                     &err)) {
         *error = "RTL fragment colour staging: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
@@ -2671,7 +2724,20 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     cfg.samples = image_sample_count(image);
     std::vector<uint32_t> varying_offsets;
     varying_offsets.reserve(frag_locs.size());
-    for (uint32_t loc : frag_locs) varying_offsets.push_back(16u + 16u * loc);
+    for (uint32_t loc : frag_locs) varying_offsets.push_back(32u + 16u * loc);
+    cfg.varying_mode.reserve(frag_locs.size());
+    for (uint32_t loc : frag_locs) {
+        if (std::find(fi.flat_input_locations.begin(),
+                      fi.flat_input_locations.end(),
+                      loc) != fi.flat_input_locations.end())
+            cfg.varying_mode.push_back(1);
+        else if (std::find(fi.noperspective_input_locations.begin(),
+                           fi.noperspective_input_locations.end(),
+                           loc) != fi.noperspective_input_locations.end())
+            cfg.varying_mode.push_back(2);
+        else
+            cfg.varying_mode.push_back(0);
+    }
     const uint32_t frag_stride = fi.input_stride;
     std::vector<uint8_t> fragments;
     std::vector<aurora::RasterSampleInfo> sample_info;
@@ -2704,14 +2770,17 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             *error = "fragment input staging: " + err;
             return VK_ERROR_DEVICE_LOST;
         }
-        const size_t color_bytes = static_cast<size_t>(fpad) * 16;
+        const uint32_t frag_out_stride = fi.output_stride ? fi.output_stride
+                                                          : 16;
+        const size_t color_bytes =
+            static_cast<size_t>(fpad) * frag_out_stride;
         if (!color_out.alloc(&device->memory, color_bytes, &err)) {
             *error = "fragment output staging: " + err;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
         vr = launch_graphics_kernel(device, cmd, p, p->fragment_kernel, fpad,
                                     fstaging.base, frag_stride, color_out.base,
-                                    16, cmd.push,
+                                    frag_out_stride, cmd.push,
                                     p->layout ? p->layout->push_size : 0,
                                     error);
         if (vr != VK_SUCCESS) return vr;
@@ -2747,8 +2816,15 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             std::memcpy(&x, rec + 0, 4);
             std::memcpy(&y, rec + 4, 4);
             if (x >= width || y >= height) continue;
+            const uint8_t* out_rec =
+                colors.data() + static_cast<size_t>(i) * frag_out_stride;
+            if (frag_out_stride >= 32) {
+                uint32_t discarded = 0;
+                std::memcpy(&discarded, out_rec + 16, 4);
+                if (discarded != 0) continue;
+            }
             float color[4] = {0, 0, 0, 0};
-            std::memcpy(color, colors.data() + static_cast<size_t>(i) * 16, 16);
+            std::memcpy(color, out_rec, 16);
             const uint8_t rgba[4] = {unorm8(color[0]), unorm8(color[1]),
                                      unorm8(color[2]), unorm8(color[3])};
             auto write_color = [&](uint32_t sample) {

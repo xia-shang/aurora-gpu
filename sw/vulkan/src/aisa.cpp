@@ -247,6 +247,9 @@ std::string Instr::disasm(uint64_t pc) const {
                 case ctrl::EXIT:
                     out = "EXIT";
                     break;
+                case ctrl::KILL:
+                    out = "KILL";
+                    break;
                 case ctrl::BAR_SYNC:
                     out = "BAR.SYNC";
                     break;
@@ -517,6 +520,13 @@ Instr make_exit(int rd) {
     return i;
 }
 
+Instr make_kill() {
+    Instr i;
+    i.cls = CLS_CTRL;
+    i.op = ctrl::KILL;
+    return i;
+}
+
 Instr make_bar_sync() {
     Instr i;
     i.cls = CLS_CTRL;
@@ -609,6 +619,8 @@ void Builder::pbreak(int pred, bool invert) {
 }
 
 void Builder::pbreak_all() { emit(make_pbreak_all()); }
+
+void Builder::kill() { emit(make_kill()); }
 
 bool Builder::finish(std::string* error) {
     for (const auto& p : patches_) {

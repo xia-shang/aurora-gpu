@@ -161,6 +161,7 @@ enum SpvOp : uint16_t {
     OpSwitch = 251,
     OpKill = 252,
     OpReturn = 253,
+    OpDemoteToHelperInvocation = 5380,
     OpReturnValue = 254,
     OpUnreachable = 255,
     OpNoLine = 317,
@@ -186,6 +187,10 @@ enum SpvDecoration : uint32_t {
     DecBufferBlock = 3,
     DecArrayStride = 6,
     DecBuiltIn = 11,
+    DecNoPerspective = 13,
+    DecFlat = 14,
+    DecCentroid = 16,
+    DecSample = 17,
     DecLocation = 30,
     DecBinding = 33,
     DecDescriptorSet = 34,
@@ -194,11 +199,33 @@ enum SpvDecoration : uint32_t {
 
 enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
+    BuiltInFragCoord = 15,
+    BuiltInFrontFacing = 17,
     BuiltInVertexIndex = 42,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupId = 26,
     BuiltInLocalInvocationId = 27,
     BuiltInGlobalInvocationId = 28,
+};
+
+// GLSL.std.450 extended-instruction opcodes used by the supported subset.
+enum GlslStd450 : uint32_t {
+    GlslTrunc = 3,
+    GlslFAbs = 4,
+    GlslSAbs = 5,
+    GlslFloor = 8,
+    GlslCeil = 9,
+    GlslFract = 10,
+    GlslSqrt = 31,
+    GlslFMin = 37,
+    GlslUMin = 38,
+    GlslSMin = 39,
+    GlslFMax = 40,
+    GlslUMax = 41,
+    GlslSMax = 42,
+    GlslFClamp = 43,
+    GlslUClamp = 44,
+    GlslSClamp = 45,
 };
 
 enum SpvStorage : uint32_t {
@@ -267,6 +294,8 @@ struct Constant {
 struct Decoration {
     bool has_binding = false, has_set = false, has_builtin = false;
     bool has_location = false, has_stride = false, block = false;
+    bool has_flat = false, has_noperspective = false, has_centroid = false,
+         has_sample = false;
     uint32_t binding = 0, set = 0, builtin = 0, array_stride = 0;
     uint32_t location = 0;
     std::map<uint32_t, uint32_t> member_offsets;
@@ -400,8 +429,14 @@ public:
                                               input_locations_.end());
             r.graphics.output_locations.assign(output_locations_.begin(),
                                                output_locations_.end());
+            r.graphics.flat_input_locations.assign(
+                flat_input_locations_.begin(), flat_input_locations_.end());
+            r.graphics.noperspective_input_locations.assign(
+                noperspective_input_locations_.begin(),
+                noperspective_input_locations_.end());
             r.graphics.has_position = has_position_;
             r.graphics.push_constant_bytes = push_bytes_;
+            r.graphics.has_discard = has_discard_;
         }
         return r;
     }
@@ -502,13 +537,20 @@ private:
             case OpLine:
             case OpNoLine:
             case OpExtension:
-            case OpExtInstImport:
             case OpModuleProcessed:
                 return true;
+            case OpExtInstImport: {
+                if (a.empty()) return fail(error, "malformed OpExtInstImport");
+                size_t pos = 1;
+                const std::string name = decode_string(a, &pos);
+                ext_imports_[a[0]] = name;
+                if (name != "GLSL.std.450")
+                    return fail(error, "unsupported extended-instruction set '" +
+                                           name + "'");
+                return true;
+            }
             case OpExtInst:
-                return fail(error,
-                            "GLSL.std.450 extended instructions are not "
-                            "supported by the Aurora shader front-end");
+                return append(op, a);
             case OpTypeVoid:
             case OpTypeBool:
             case OpTypeInt:
@@ -742,6 +784,18 @@ private:
             case DecLocation:
                 d.has_location = true;
                 d.location = a.size() >= 3 ? a[2] : 0;
+                break;
+            case DecFlat:
+                d.has_flat = true;
+                break;
+            case DecNoPerspective:
+                d.has_noperspective = true;
+                break;
+            case DecCentroid:
+                d.has_centroid = true;
+                break;
+            case DecSample:
+                d.has_sample = true;
                 break;
             case DecBinding:
                 d.has_binding = true;
@@ -1026,6 +1080,11 @@ private:
                 return fail(error, "function variable has an unsized type");
         }
         if (graphics_) {
+            for (const Block& b : fn_.blocks)
+                for (const Insn& ins : b.insns)
+                    if (ins.op == OpKill ||
+                        ins.op == OpDemoteToHelperInvocation)
+                        has_discard_ = true;
             if (!finalize_graphics(error)) return false;
         } else if (local_size_[0] * local_size_[1] * local_size_[2] == 0) {
             return fail(error, "LocalSize must be non-zero");
@@ -1172,14 +1231,36 @@ private:
 
     bool check_stage_vector(const Type* pt, const std::string& what,
                             const std::string& label, std::string* error) {
+        if (pt->kind == Type::Int || pt->kind == Type::Float) {
+            if (pt->width != 32)
+                return fail(error, what + " '" + label +
+                                       "' must be 32-bit");
+            return true;
+        }
         if (pt->kind != Type::Vector || pt->count < 1 || pt->count > 4)
             return fail(error, what + " '" + label +
-                                   "' must be a 1-4 component vector");
+                                   "' must be a scalar or 1-4 component "
+                                   "vector");
         const Type* elem = type_of(pt->elem);
-        if (!elem || elem->kind != Type::Float || elem->width != 32)
+        const bool ok_float =
+            elem && elem->kind == Type::Float && elem->width == 32;
+        const bool ok_int =
+            elem && elem->kind == Type::Int && elem->width == 32;
+        if (!ok_float && !ok_int)
             return fail(error, what + " '" + label +
-                                   "' must have 32-bit float components");
+                                   "' must have 32-bit float or integer "
+                                   "components");
         return true;
+    }
+
+    bool stage_is_int(const Type* pt) const {
+        if (!pt) return false;
+        if (pt->kind == Type::Int) return true;
+        if (pt->kind == Type::Vector) {
+            const Type* e = type_of(pt->elem);
+            return e && e->kind == Type::Int;
+        }
+        return false;
     }
 
     bool prepare_input(uint32_t id, const Type* pt, const Decoration* dec,
@@ -1204,6 +1285,15 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInFragCoord ||
+                builtin == BuiltInFrontFacing) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "FragCoord/FrontFacing are fragment-stage "
+                                "builtins");
+                input_builtins_[id] = builtin;
+                return true;
+            }
             return fail(error, "unsupported input builtin " +
                                    std::to_string(builtin) + " on '" + label +
                                    "'");
@@ -1220,6 +1310,16 @@ private:
             return fail(error, "graphics input location " +
                                    std::to_string(dec->location) +
                                    " is outside the 0..15 subset");
+        if (exec_model_ == ExecutionModelFragment) {
+            if (stage_is_int(pt) && !dec->has_flat)
+                return fail(error, "integer fragment input '" + label +
+                                       "' must use a flat interpolation "
+                                       "qualifier");
+            if (dec->has_flat)
+                flat_input_locations_.insert(dec->location);
+            if (dec->has_noperspective)
+                noperspective_input_locations_.insert(dec->location);
+        }
         input_locations_.insert(dec->location);
         max_in_location_ = std::max(max_in_location_, dec->location);
         return true;
@@ -1276,10 +1376,10 @@ private:
                                                     : max_out_location_ + 1);
         } else {
             graphics_in_stride_ =
-                16 + 16 * (input_locations_.empty()
+                32 + 16 * (input_locations_.empty()
                                ? 0
                                : max_in_location_ + 1);
-            graphics_out_stride_ = 16;
+            graphics_out_stride_ = has_discard_ ? 32 : 16;
         }
         local_size_[0] = opts_.graphics_block;
         local_size_[1] = 1;
@@ -1312,6 +1412,7 @@ private:
                  "declare ptr @aurora.stage_in(i32)",
                  "declare ptr @aurora.stage_out(i32)",
                  "declare void @aurora.barrier()",
+                 "declare void @aurora.discard()",
                  "declare float @aurora.f16_to_f32(i16)",
                  "declare i16 @aurora.f32_to_f16(float)",
                  "declare i32 @aurora.dot_i8(i32, i32)",
@@ -1327,6 +1428,19 @@ private:
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
+                 "declare float @aurora.fabs(float)",
+                 "declare float @aurora.fsqrt(float)",
+                 "declare float @aurora.fmin(float, float)",
+                 "declare float @aurora.fmax(float, float)",
+                 "declare float @aurora.ftrunc(float)",
+                 "declare float @aurora.ffloor(float)",
+                 "declare float @aurora.fceil(float)",
+                 "declare float @aurora.ffract(float)",
+                 "declare i32 @aurora.iabs(i32)",
+                 "declare i32 @aurora.imin(i32, i32)",
+                 "declare i32 @aurora.imax(i32, i32)",
+                 "declare i32 @aurora.umin(i32, i32)",
+                 "declare i32 @aurora.umax(i32, i32)",
              }) {
             os_ << decl << "\n";
         }
@@ -1346,6 +1460,7 @@ private:
                     alias_forward_result(ins.args[1]);
             }
         }
+        for (const std::string& block : switch_blocks_) os_ << block;
         os_ << "}\n";
         return true;
     }
@@ -1440,15 +1555,26 @@ private:
                 }
                 case StorageInput:
                     if (input_builtins_.count(kv.first)) {
-                        p.space = Ptr::Space::InputBuiltin;
-                        p.builtin = input_builtins_.at(kv.first);
+                        const uint32_t b = input_builtins_.at(kv.first);
+                        if (b == BuiltInFragCoord) {
+                            // FragCoord reads the fragment record header:
+                            // x/y are integer pixel coordinates at 0/4,
+                            // depth and 1/w are floats at 8/12.
+                            p.space = Ptr::Space::StageIn;
+                            p.builtin = b;
+                            p.llvm = tmp_expr(
+                                "call ptr @aurora.stage_in(i32 0)");
+                        } else {
+                            p.space = Ptr::Space::InputBuiltin;
+                            p.builtin = b;
+                        }
                     } else {
                         p.space = Ptr::Space::StageIn;
                         const Decoration& d = decorations_.at(kv.first);
                         const uint32_t base =
                             exec_model_ == ExecutionModelVertex
                                 ? 16 * d.location
-                                : 16 + 16 * d.location;
+                                : 32 + 16 * d.location;
                         p.llvm = tmp_expr("call ptr @aurora.stage_in(i32 " +
                                           std::to_string(base) + ")");
                     }
@@ -1863,7 +1989,63 @@ private:
             values_[result_id] = e;
             return true;
         }
+        if (p.space == Ptr::Space::StageIn &&
+            p.builtin == BuiltInFragCoord) {
+            auto frag_component = [&](uint32_t c, Emitted* out) -> bool {
+                const std::string sp = tmp_expr(
+                    "call ptr @aurora.stage_in(i32 " +
+                    std::to_string(4 * c) + ")");
+                if (c < 2) {
+                    const std::string iv =
+                        tmp_expr("load i32, ptr " + sp + ", align 4");
+                    const std::string fv =
+                        tmp_expr("sitofp i32 " + iv + " to float");
+                    out->ty = "float";
+                    out->uniform = false;
+                    out->text = tmp_expr("fadd float " + fv +
+                                         ", 5.000000e-01");
+                } else {
+                    out->ty = "float";
+                    out->uniform = false;
+                    out->text =
+                        tmp_expr("load float, ptr " + sp + ", align 4");
+                }
+                return true;
+            };
+            if (rt->kind == Type::Vector) {
+                Emitted v;
+                v.ty = "float";
+                for (uint32_t c = 0; c < rt->count && c < 4; ++c) {
+                    Emitted ce;
+                    if (!frag_component(c, &ce)) return false;
+                    v.comps.push_back(ce);
+                }
+                values_[result_id] = v;
+                return true;
+            }
+            Emitted e;
+            const uint32_t c = static_cast<uint32_t>(p.const_offset / 4);
+            if (c > 3) return fail(error, "FragCoord component out of range");
+            if (!frag_component(c, &e)) return false;
+            values_[result_id] = e;
+            return true;
+        }
         if (p.space == Ptr::Space::InputBuiltin) {
+            if (p.builtin == BuiltInFrontFacing) {
+                if (rt->kind != Type::Bool)
+                    return fail(error,
+                                "FrontFacing must load as a bool");
+                const std::string sp =
+                    tmp_expr("call ptr @aurora.stage_in(i32 16)");
+                const std::string raw =
+                    tmp_expr("load i32, ptr " + sp + ", align 4");
+                Emitted e;
+                e.ty = "i1";
+                e.uniform = false;
+                e.text = tmp_expr("icmp ne i32 " + raw + ", 0");
+                values_[result_id] = e;
+                return true;
+            }
             if (rt->kind == Type::Vector) {
                 if (p.component != 0)
                     return fail(error, "builtin vector component already "
@@ -2216,7 +2398,8 @@ private:
             out.ty = llvm_scalar(*type_of(rt->elem));
             for (uint32_t k = 0; k < rt->count; ++k) {
                 Emitted ce;
-                if (!select_scalar(c, a.comp(k), b.comp(k), &ce, error))
+                const Emitted& ck = c.is_vector() ? c.comp(k) : c;
+                if (!select_scalar(ck, a.comp(k), b.comp(k), &ce, error))
                     return false;
                 out.comps.push_back(ce);
             }
@@ -2826,6 +3009,221 @@ private:
         return true;
     }
 
+    // ----- GLSL.std.450 extended instructions ------------------------------
+    //
+    // Only the operations that map directly onto an AISA instruction (or a
+    // two-instruction FP conversion/select sequence) are accepted.  The
+    // front-end scalarises vectors exactly like the arithmetic paths.
+    bool glsl_scalar(uint32_t op, uint32_t type_id,
+                     const std::vector<Emitted>& a, Emitted* out,
+                     std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t) return fail(error, "GLSL ext result has an unknown type");
+        auto need = [&](size_t n) -> bool {
+            if (a.size() != n)
+                return fail(error, "GLSL.std.450 op " + std::to_string(op) +
+                                       " expects " + std::to_string(n) +
+                                       " operand(s)");
+            return true;
+        };
+        auto float_unary = [&](const char* fn) -> bool {
+            if (!need(1)) return false;
+            if (a[0].ty != "float")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs a 32-bit float operand");
+            out->ty = "float";
+            out->uniform = a[0].uniform;
+            out->text = tmp_expr(std::string("call float @aurora.") + fn +
+                                 "(float " + a[0].text + ")");
+            return true;
+        };
+        auto float_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            if (a[0].ty != "float" || a[1].ty != "float")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit float operands");
+            out->ty = "float";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = tmp_expr(std::string("call float @aurora.") + fn +
+                                 "(float " + a[0].text + ", float " +
+                                 a[1].text + ")");
+            return true;
+        };
+        auto int_binary = [&](const char* fn) -> bool {
+            if (!need(2)) return false;
+            if (a[0].ty != "i32" || a[1].ty != "i32")
+                return fail(error, std::string("GLSL.std.450 ") + fn +
+                                       " needs 32-bit integer operands");
+            out->ty = "i32";
+            out->uniform = a[0].uniform && a[1].uniform;
+            out->text = tmp_expr(std::string("call i32 @aurora.") + fn +
+                                 "(i32 " + a[0].text + ", i32 " + a[1].text +
+                                 ")");
+            return true;
+        };
+        switch (op) {
+            case GlslFAbs:
+                return float_unary("fabs");
+            case GlslSqrt:
+                return float_unary("fsqrt");
+            case GlslTrunc:
+                return float_unary("ftrunc");
+            case GlslFloor:
+                return float_unary("ffloor");
+            case GlslCeil:
+                return float_unary("fceil");
+            case GlslFract:
+                return float_unary("ffract");
+            case GlslSAbs:
+                if (!need(1)) return false;
+                if (a[0].ty != "i32")
+                    return fail(error, "GLSL.std.450 SAbs needs a 32-bit "
+                                       "integer operand");
+                out->ty = "i32";
+                out->uniform = a[0].uniform;
+                out->text = tmp_expr("call i32 @aurora.iabs(i32 " +
+                                     a[0].text + ")");
+                return true;
+            case GlslFMin:
+                return float_binary("fmin");
+            case GlslFMax:
+                return float_binary("fmax");
+            case GlslSMin:
+                return int_binary("imin");
+            case GlslSMax:
+                return int_binary("imax");
+            case GlslUMin:
+                return int_binary("umin");
+            case GlslUMax:
+                return int_binary("umax");
+            case GlslFClamp: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "float")
+                        return fail(error, "GLSL.std.450 FClamp needs "
+                                           "32-bit float operands");
+                const std::string lo = tmp_expr(
+                    "call float @aurora.fmax(float " + a[0].text + ", float " +
+                    a[1].text + ")");
+                out->ty = "float";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    "call float @aurora.fmin(float " + lo + ", float " +
+                    a[2].text + ")");
+                return true;
+            }
+            case GlslSClamp:
+            case GlslUClamp: {
+                if (!need(3)) return false;
+                for (const Emitted& e : a)
+                    if (e.ty != "i32")
+                        return fail(error, "GLSL.std.450 integer clamp needs "
+                                           "32-bit integer operands");
+                const bool sign = op == GlslSClamp;
+                const std::string lo = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imax" : "umax") + "(i32 " + a[0].text +
+                    ", i32 " + a[1].text + ")");
+                out->ty = "i32";
+                out->uniform = a[0].uniform && a[1].uniform && a[2].uniform;
+                out->text = tmp_expr(
+                    std::string("call i32 @aurora.") +
+                    (sign ? "imin" : "umin") + "(i32 " + lo + ", i32 " +
+                    a[2].text + ")");
+                return true;
+            }
+            default:
+                return fail(error, "GLSL.std.450 instruction " +
+                                       std::to_string(op) +
+                                       " is not supported by the Aurora "
+                                       "shader front-end");
+        }
+    }
+
+    bool glsl_ext_inst(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 5)
+            return fail(error, "malformed OpExtInst");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t set_id = ins.args[2];
+        const uint32_t op = ins.args[3];
+        auto sit = ext_imports_.find(set_id);
+        if (sit == ext_imports_.end() || sit->second != "GLSL.std.450")
+            return fail(error, "OpExtInst references an unknown "
+                               "extended-instruction set");
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "OpExtInst has an unknown result type");
+        std::vector<Emitted> args;
+        for (size_t k = 4; k < ins.args.size(); ++k) {
+            Emitted e;
+            if (!operand(ins.args[k], &e, error)) return false;
+            args.push_back(std::move(e));
+        }
+        if (rt->kind == Type::Vector) {
+            Emitted out;
+            out.ty = llvm_scalar(*type_of(rt->elem));
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                std::vector<Emitted> comps;
+                for (const Emitted& e : args) {
+                    if (!e.is_vector())
+                        return fail(error,
+                                    "GLSL.std.450 vector/scalar width mismatch");
+                    if (e.count() != rt->count)
+                        return fail(error,
+                                    "GLSL.std.450 vector width mismatch");
+                    comps.push_back(e.comp(c));
+                }
+                Emitted ce;
+                if (!glsl_scalar(op, rt->elem, comps, &ce, error))
+                    return false;
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        Emitted out;
+        if (!glsl_scalar(op, result_type, args, &out, error)) return false;
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool lower_switch(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 2 || (ins.args.size() % 2) != 0)
+            return fail(error, "malformed OpSwitch");
+        Emitted sel;
+        if (!operand(ins.args[0], &sel, error)) return false;
+        if (sel.is_vector() || (sel.ty != "i32" && sel.ty != "i64"))
+            return fail(error, "OpSwitch selector must be a 32-bit integer");
+        if (sel.ty != "i32")
+            return fail(error, "OpSwitch on 64-bit selectors is not supported");
+        if (sel.text.empty())
+            return fail(error, "OpSwitch selector has no value");
+        const uint32_t id = switch_counter_++;
+        std::string default_lbl = "%bb" + std::to_string(ins.args[1]);
+        const size_t cases = (ins.args.size() - 2) / 2;
+        emit_line("br label %sw" + std::to_string(id) + "_0");
+        for (size_t k = 0; k < cases + 1; ++k) {
+            std::string b = "sw" + std::to_string(id) + "_" +
+                            std::to_string(k) + ":\n";
+            if (k == cases) {
+                b += "  br label " + default_lbl + "\n";
+                switch_blocks_.push_back(b);
+                break;
+            }
+            const std::string lit = std::to_string(
+                static_cast<int32_t>(ins.args[2 + 2 * k]));
+            const std::string cmp = "%swc" + std::to_string(id) + "_" +
+                                    std::to_string(k);
+            b += "  " + cmp + " = icmp eq i32 " + sel.text + ", " + lit +
+                 "\n";
+            b += "  br i1 " + cmp + ", label %bb" +
+                 std::to_string(ins.args[3 + 2 * k]) + ", label %sw" +
+                 std::to_string(id) + "_" + std::to_string(k + 1) + "\n";
+            switch_blocks_.push_back(b);
+        }
+        return true;
+    }
+
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
         switch (ins.op) {
@@ -2946,6 +3344,8 @@ private:
                 return image_extract(ins, error);
             case OpVectorTimesScalar:
                 return vector_times_scalar(ins, error);
+            case OpExtInst:
+                return glsl_ext_inst(ins, error);
             case OpSampledImage:
                 return fail(error,
                             "separate image/sampler objects are not supported; "
@@ -3012,7 +3412,7 @@ private:
                 return true;
             }
             case OpSwitch:
-                return fail(error, "OpSwitch is not supported");
+                return lower_switch(ins, error);
             case OpReturn:
             case OpReturnValue:
                 emit_line("ret void");
@@ -3020,9 +3420,29 @@ private:
             case OpUnreachable:
                 emit_line("unreachable");
                 return true;
-            case OpKill:
-                return fail(error, "OpKill (discard) is not supported by the "
-                                   "Aurora graphics subset");
+            case OpKill: {
+                if (!graphics_ || exec_model_ != ExecutionModelFragment)
+                    return fail(error, "OpKill is only valid in a fragment "
+                                       "shader");
+                const std::string ptr =
+                    tmp_expr("call ptr @aurora.stage_out(i32 16)");
+                emit_line("store float 1.000000e+00, ptr " + ptr +
+                          ", align 4");
+                emit_line("call void @aurora.discard()");
+                emit_line("ret void");
+                return true;
+            }
+            case OpDemoteToHelperInvocation: {
+                if (!graphics_ || exec_model_ != ExecutionModelFragment)
+                    return fail(error, "OpDemoteToHelperInvocation is only "
+                                       "valid in a fragment shader");
+                const std::string ptr =
+                    tmp_expr("call ptr @aurora.stage_out(i32 16)");
+                emit_line("store float 1.000000e+00, ptr " + ptr +
+                          ", align 4");
+                emit_line("call void @aurora.discard()");
+                return true;
+            }
             case OpNop:
             case OpUndef:
             case OpLine:
@@ -3046,6 +3466,7 @@ private:
     std::map<uint32_t, Variable> function_vars_;
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
+    std::map<uint32_t, std::string> ext_imports_;
     std::map<uint32_t, uint32_t> buffer_slots_;
     std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
@@ -3065,12 +3486,15 @@ private:
     bool graphics_ = false;
     bool has_coop_ = false;
     bool has_position_ = false;
+    bool has_discard_ = false;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;
     uint32_t max_in_location_ = 0;
     uint32_t max_out_location_ = 0;
     std::set<uint32_t> input_locations_;
     std::set<uint32_t> output_locations_;
+    std::set<uint32_t> flat_input_locations_;
+    std::set<uint32_t> noperspective_input_locations_;
 
     uint32_t smem_bytes_ = 0;
     uint32_t next_coop_tile_ = 0;
@@ -3078,6 +3502,8 @@ private:
     std::map<uint32_t, uint32_t> coop_const_tiles_;
 
     std::ostringstream os_;
+    std::vector<std::string> switch_blocks_;
+    uint32_t switch_counter_ = 0;
     std::map<uint32_t, Emitted> values_;
     std::set<uint32_t> forward_ids_;
     std::map<uint32_t, Ptr> ptrs_;
