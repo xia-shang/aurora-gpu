@@ -22,10 +22,12 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
   outside the clamped bounding box are cleared, so edge quads cover exactly
   the same pixels as a per-pixel row-major scan (which remains the emission
   order);
-* fragments carry ``x, y, depth, tri, color, invw`` with ``depth/color``
-  taken from v0; in ``interpolate`` mode word 5 is the perspective-correct
-  interpolated 1/w and words 8..11 are four Q8.24 attributes, computed with
-  area-scaled barycentrics exactly as the RTL does;
+* fragments carry ``x, y, depth, tri, color, invw``; depth is the RTL-
+  interpolated 24-bit viewport depth, ``invw`` is v0 in legacy mode and the
+  perspective-correct interpolated 1/w in ``interpolate`` mode, and words 8..11
+  are four Q8.24 attributes, computed with area-scaled barycentrics exactly as
+  the RTL does.  ``interpolate2`` adds a second block in words 12..15;
+  ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
 * width/height of 0 or greater than 4096 are fault 2.
 
@@ -108,6 +110,8 @@ class Vertex:
     color: int = 0
     # G6.2 interpolation mode: per-vertex Q8.24 varying components.
     attrs: tuple[int, int, int, int] = (0, 0, 0, 0)
+    # Extended layout: a second four-component Q8.24 varying block.
+    attrs2: tuple[int, int, int, int] = (0, 0, 0, 0)
 
 
 def vertex_from_record(record: bytes, interpolate: bool = False) -> Vertex:
@@ -267,16 +271,19 @@ def quad_mask(
     return mask
 
 
-def perspective_interpolate(
-    v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int
-) -> tuple[int, tuple[int, int, int, int]]:
-    """RTL perspective-correct 1/w and attr interpolation at a pixel centre.
+def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+                 modes: tuple[int, int] = (0, 0)
+                 ) -> tuple[int, int, tuple[int, int, int, int],
+                            tuple[int, int, int, int]]:
+    """RTL depth, 1/w and both varying slots at a pixel centre.
 
     Barycentric weights stay scaled by the signed area, exactly like the
     hardware: E_i are canonicalised to the positive-area direction, then
     ``S = E1*iw0 + E2*iw1 + E0*iw2`` and ``N_k`` use the same weights;
     ``N_k/S`` is the perspective-correct attribute and ``S/area`` is 1/w.
-    All arithmetic is 128-bit two's-complement with truncating division.
+    Viewport depth is affine in screen space, so it uses the plain
+    area-scaled weights ``E1*d0 + E2*d1 + E0*d2``.  All arithmetic is
+    128-bit two's-complement with truncating division.
     """
     e0, e1, e2 = edge_values(v0, v1, v2, x, y)
     positive = (
@@ -288,16 +295,61 @@ def perspective_interpolate(
     E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
     area = _s128(E0 + E1 + E2)
     iw = [v0.invw, v1.invw, v2.invw]
-    attrs = [v0.attrs, v1.attrs, v2.attrs]
     S = _s128(E1 * iw[0] + E2 * iw[1] + E0 * iw[2])
     invw = _sat_u32(_trunc_div(S, area)) if area else 0
-    out = []
+    depth_num = _s128(E1 * v0.depth + E2 * v1.depth + E0 * v2.depth)
+    depth = max(0, min(0xFFFFFF, _trunc_div(depth_num, area))) if area else 0
+
+    def slot(a0, a1, a2, mode: int):
+        out = []
+        for k in range(4):
+            if mode == 2:
+                num = _s128(E1 * a0[k] + E2 * a1[k] + E0 * a2[k])
+                q = _trunc_div(num, area) if area else 0
+            else:
+                num = _s128(E1 * iw[0] * a0[k] + E2 * iw[1] * a1[k] +
+                            E0 * iw[2] * a2[k])
+                q = _trunc_div(num, S) if S else 0
+            out.append(_sat_s32(q))
+        return tuple(out)
+
+    return depth, invw, slot(v0.attrs, v1.attrs, v2.attrs, modes[0]), \
+        slot(v0.attrs2, v1.attrs2, v2.attrs2, modes[1])
+
+
+def perspective_interpolate(
+    v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
+    *, noperspective: bool = False,
+) -> tuple[int, tuple[int, int, int, int]]:
+    """RTL perspective-correct 1/w and first-slot attribute interpolation.
+
+    Kept as a wrapper for the original callers/tests; ``noperspective``
+    selects screen-linear weights for the first slot.
+    """
+    e0, e1, e2 = edge_values(v0, v1, v2, x, y)
+    positive = (
+        edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
+        and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
+        and edge_inside(e2, v2.sx, v2.sy, v0.sx, v0.sy)
+    )
+    sign = 1 if positive else -1
+    E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
+    area = _s128(E0 + E1 + E2)
+    iw = [v0.invw, v1.invw, v2.invw]
+    S = _s128(E1 * iw[0] + E2 * iw[1] + E0 * iw[2])
+    invw = _sat_u32(_trunc_div(S, area)) if area else 0
+    attrs = []
     for k in range(4):
-        N = _s128(E1 * iw[0] * attrs[0][k] +
-                  E2 * iw[1] * attrs[1][k] +
-                  E0 * iw[2] * attrs[2][k])
-        out.append(_sat_s32(_trunc_div(N, S)) if S else 0)
-    return invw, tuple(out)
+        a = (v0.attrs[k], v1.attrs[k], v2.attrs[k])
+        if noperspective:
+            num = _s128(E1 * a[0] + E2 * a[1] + E0 * a[2])
+            q = _trunc_div(num, area) if area else 0
+        else:
+            num = _s128(E1 * iw[0] * a[0] + E2 * iw[1] * a[1] +
+                        E0 * iw[2] * a[2])
+            q = _trunc_div(num, S) if S else 0
+        attrs.append(_sat_s32(q))
+    return invw, tuple(attrs)
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +365,10 @@ class Fragment:
     tri: int
     color: int
     invw: int
-    # G6.2 interpolation mode: RTL-interpolated 1/w and attribute vector.
+    # G6.2 interpolation mode: RTL-interpolated 1/w and attribute vectors.
     interp_invw: int | None = None
     attrs: tuple[int, int, int, int] | None = None
+    attrs2: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -336,11 +389,16 @@ def rasterize(
     max_fragments: int = MAX_FRAGMENTS,
     scissor: tuple[int, int, int, int] | None = None,
     interpolate: bool = False,
+    interpolate2: bool = False,
+    varying_modes: tuple[int, int] = (0, 0),
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
-    ``interpolate`` mirrors the G6.2 RTL mode: each fragment also carries the
-    interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11).
+    Depth is always interpolated by the rasterizer (Vulkan viewport depth is
+    affine in screen space).  ``interpolate`` additionally carries the
+    interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11);
+    ``interpolate2`` carries a second four-component block (words 12..15).
+    ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot.
     """
     if width <= 0 or width > MAX_DIM or height <= 0 or height > MAX_DIM:
         return RasterResult([], FAULT_BAD_CONFIG)
@@ -357,14 +415,15 @@ def rasterize(
                     continue
                 if len(fragments) >= max_fragments:
                     return RasterResult(fragments, FAULT_OVERFLOW)
-                if interpolate:
-                    invw, attrs = perspective_interpolate(
-                        v0, v1, v2, x, y)
-                else:
+                depth, invw, attrs, attrs2 = _interpolate(
+                    v0, v1, v2, x, y, varying_modes)
+                if not interpolate:
                     invw, attrs = None, None
+                if not interpolate2:
+                    attrs2 = None
                 fragments.append(
-                    Fragment(x, y, v0.depth, tri_index, v0.color, v0.invw,
-                             invw, attrs)
+                    Fragment(x, y, depth, tri_index, v0.color, v0.invw,
+                             invw, attrs, attrs2)
                 )
     return RasterResult(fragments, FAULT_NONE)
 
@@ -381,7 +440,8 @@ def fragment_words(fragment: Fragment) -> list[int]:
     ]
     if fragment.attrs is None:
         return words + [0] * (FRAG_WORDS - len(words))
-    return words + [0, 0] + list(fragment.attrs) + [0] * 4
+    attrs2 = fragment.attrs2 if fragment.attrs2 is not None else (0, 0, 0, 0)
+    return words + [0, 0] + list(fragment.attrs) + list(attrs2)
 
 
 def fragment_record(fragment: Fragment) -> bytes:
@@ -399,9 +459,11 @@ def count_word(frag_count: int) -> bytes:
 
 
 def _v(x: float, y: float, *, depth: int = 0, invw: int = 0, color: int = 0,
-       attrs: tuple[int, int, int, int] | None = None) -> Vertex:
+       attrs: tuple[int, int, int, int] | None = None,
+       attrs2: tuple[int, int, int, int] | None = None) -> Vertex:
     return Vertex(fixed(x), fixed(y), depth, invw, color,
-                  attrs if attrs is not None else (0, 0, 0, 0))
+                  attrs if attrs is not None else (0, 0, 0, 0),
+                  attrs2 if attrs2 is not None else (0, 0, 0, 0))
 
 
 def _pixels(result: RasterResult) -> list[tuple[int, int]]:
@@ -672,6 +734,52 @@ class TestPerspectiveInterpolation(unittest.TestCase):
         interp = rasterize([tri], 8, 8, interpolate=True)
         self.assertEqual(_pixels(plain), _pixels(interp))
 
+    def test_second_slot_and_depth(self) -> None:
+        tri = (_v(0, 0, depth=0x100000, invw=0x10000,
+                  attrs=(0, 0, 0, 0), attrs2=(0x1000000, 0, 0, 0)),
+               _v(8, 0, depth=0x300000, invw=0x08000,
+                  attrs=(0x1000000, 0, 0, 0), attrs2=(0, 0x1000000, 0, 0)),
+               _v(0, 8, depth=0x500000, invw=0x04000,
+                  attrs=(0, 0x1000000, 0, 0), attrs2=(0, 0, 0x1000000, 0)))
+        result = rasterize([tri], 8, 8, interpolate=True, interpolate2=True)
+        self.assertGreater(result.frag_count, 0)
+        for f in result.fragments:
+            words = fragment_words(f)
+            self.assertEqual(len(words), 16)
+            self.assertIsNotNone(f.attrs2)
+            self.assertEqual(words[8:12], list(f.attrs))
+            self.assertEqual(words[12:16], list(f.attrs2))
+        second = {f.attrs2[0] for f in result.fragments}
+        self.assertGreater(len(second), 1,
+                           "the second slot must vary across the triangle")
+
+    def test_noperspective_slot_is_screen_linear(self) -> None:
+        tri = (_v(0, 0, invw=0x10000, attrs=(0, 0, 0, 0)),
+               _v(8, 0, invw=0x08000, attrs=(0x1000000, 0, 0, 0)),
+               _v(0, 8, invw=0x04000, attrs=(0, 0x1000000, 0, 0)))
+        x, y = 1, 1
+        persp = rasterize([tri], 8, 8, interpolate=True,
+                          varying_modes=(0, 0)).fragments
+        linear = rasterize([tri], 8, 8, interpolate=True,
+                           varying_modes=(2, 0)).fragments
+        self.assertEqual(len(persp), len(linear))
+        for p, l in zip(persp, linear):
+            self.assertEqual((p.x, p.y), (l.x, l.y))
+            self.assertEqual(p.interp_invw, l.interp_invw)
+        # Screen-linear value differs measurably from the perspective one for
+        # this strongly foreshortened triangle.
+        p = next(f for f in persp if (f.x, f.y) == (x, y))
+        l = next(f for f in linear if (f.x, f.y) == (x, y))
+        self.assertGreater(abs(p.attrs[0] - l.attrs[0]), 0x10000)
+        e0, e1, e2 = edge_values(*tri, x, y)
+        sign = 1 if (e0 + e1 + e2) > 0 else -1
+        E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
+        area = _s128(E0 + E1 + E2)
+        want = _sat_s32(_trunc_div(_s128(E1 * tri[0].attrs[0] +
+                                         E2 * tri[1].attrs[0] +
+                                         E0 * tri[2].attrs[0]), area))
+        self.assertEqual(l.attrs[0], want)
+
 
 class TestSharedEdges(unittest.TestCase):
     """A quad split along a diagonal: the diagonal is owned exactly once."""
@@ -774,10 +882,10 @@ class TestScissor(unittest.TestCase):
 
 
 class TestFragmentRecords(unittest.TestCase):
-    def test_fields_come_from_v0(self) -> None:
+    def test_fields_come_from_constant_vertices(self) -> None:
         v0 = _v(0, 0, depth=0x123456, invw=0x00008000, color=0x11223344)
-        v1 = _v(4, 0, depth=1, invw=2, color=3)
-        v2 = _v(0, 4, depth=4, invw=5, color=6)
+        v1 = _v(4, 0, depth=0x123456, invw=2, color=3)
+        v2 = _v(0, 4, depth=0x123456, invw=5, color=6)
         result = rasterize([(v0, v1, v2)], 8, 8)
         self.assertGreater(result.frag_count, 0)
         first = result.fragments[0]
@@ -786,6 +894,32 @@ class TestFragmentRecords(unittest.TestCase):
         self.assertEqual(first.color, 0x11223344)
         self.assertEqual(first.invw, 0x00008000)
         self.assertEqual(first.tri, 0)
+
+    def test_depth_gradient_is_interpolated(self) -> None:
+        # RTL-interpolated viewport depth: affine in screen space.  At the
+        # centroid the depth is the average of the three per-vertex 24-bit
+        # values, exactly (E1 + E2 + E0 == area).
+        v0 = _v(0, 0, depth=0x100000)
+        v1 = _v(4, 0, depth=0x300000)
+        v2 = _v(0, 4, depth=0x500000)
+        result = rasterize([(v0, v1, v2)], 8, 8)
+        self.assertGreater(result.frag_count, 0)
+        depths = {f.depth for f in result.fragments}
+        self.assertGreater(len(depths), 1,
+                           "a sloped plane must not collapse to v0 depth")
+        for f in result.fragments:
+            # Recompute the area-scaled interpolation independently.
+            e0, e1, e2 = edge_values(v0, v1, v2, f.x, f.y)
+            positive = (
+                edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
+                and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
+                and edge_inside(e2, v2.sx, v2.sy, v0.sx, v0.sy))
+            sign = 1 if positive else -1
+            E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
+            area = _s128(E0 + E1 + E2)
+            want = _trunc_div(
+                _s128(E1 * v0.depth + E2 * v1.depth + E0 * v2.depth), area)
+            self.assertEqual(f.depth, max(0, min(0xFFFFFF, want)))
 
     def test_multiple_triangles_indices(self) -> None:
         tri0 = (_v(0, 0), _v(3, 0), _v(0, 3))

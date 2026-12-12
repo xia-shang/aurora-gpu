@@ -31,7 +31,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // G6.2 varying interpolation: the 128-byte triangle record carries four
   // Q8.24 attributes per vertex (words 4..7) and the flat payload/primitive
   // id in the trailing 32 bytes. False selects the legacy flat-only layout.
+  // `interp2` selects the extended 192-byte record that additionally carries
+  // a second four-component Q8.24 block (bytes 96..143). The two mode bits
+  // select screen-linear (noperspective) interpolation for each block.
   val interp     = Input(Bool())
+  val interp2    = Input(Bool())
+  val noPersp0   = Input(Bool())
+  val noPersp1   = Input(Bool())
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -57,6 +63,9 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "scissorW"   -> scissorW,
     "scissorH"   -> scissorH,
     "interp"     -> interp,
+    "interp2"    -> interp2,
+    "noPersp0"   -> noPersp0,
+    "noPersp1"   -> noPersp1,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -103,14 +112,19 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * vertex (triangle-record words 4..7) and the flat payload/primitive id in the
   * trailing 32 bytes. The rasterizer computes area-scaled barycentrics from the
   * three edge functions and emits perspective-correct 1/w (word 5) and
-  * attributes (words 8..11). No per-pixel barycentric divide is needed: the
-  * area cancels in N/S.
+  * attributes (words 8..11). With `interp2` the expanded 192-byte layout adds a
+  * second four-component block (words 12..15). No per-pixel barycentric divide
+  * is needed: the area cancels in N/S. Each block is either perspective-correct
+  * or screen-linear (noperspective) per `noPersp0`/`noPersp1`.
+  *
+  * The rasterizer also interpolates the 24-bit viewport depth (word 2) in screen
+  * space. Vulkan viewport depth is affine in screen coordinates, so the ICD no
+  * longer maps NDC z on the host for the supported RTL path.
   *
   * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
   *  - no back-face culling (the PrimitiveAssembler culls before this block),
-  *  - depth is still forwarded from v0; the host maps the interpolated NDC z
-  *    in this bounded slice. MSAA is G6.5.
+  *  - MSAA is G6.5.
   *
   * Flow control: one request is outstanding at a time. Vertex reads are
   * 64-byte aligned, fragment writes are full 64-byte lines (strb all ones),
@@ -135,7 +149,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val MaxFrags = 1 << 20
   val MaxDim = 4096
 
-  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: Nil = Enum(12)
+  val sIdle :: sFetch0 :: sWait0 :: sFetch1 :: sWait1 :: sSetup :: sScan :: sFrag :: sFragResp :: sCount :: sCountResp :: sAbort :: sFetch2 :: sWait2 :: Nil = Enum(14)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -158,6 +172,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   val line0 = RegInit(0.U(c.dataBits.W))
   val line1 = RegInit(0.U(c.dataBits.W))
+  val line2 = RegInit(0.U(c.dataBits.W))
 
   val minX = RegInit(0.U(16.W))
   val maxX = RegInit(0.U(16.W))
@@ -206,9 +221,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // ------------------------------------------------------------- addressing
   def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
 
-  val triBase = vertexBase + (tri << 7)
+  val triBase = vertexBase + tri * Mux(io.interp2, 192.U, 128.U)
   val vtxLine0 = alignDown64(triBase)
   val vtxLine1 = alignDown64(triBase + 64.U)
+  val vtxLine2 = alignDown64(triBase + 128.U)
 
   val fragOff: UInt = (fragCount << 6).pad(c.addrBits)
   val fragAddr = fragBase + fragOff
@@ -333,16 +349,24 @@ class Rasterizer(c: AuroraConfig) extends Module {
   def mul128(a: SInt, b: SInt): SInt = (a.pad(128) * b.pad(128))(127, 0).asSInt
 
   // v0/v1 in line 0, v2 in line 1; attributes occupy words 4..7 when the
-  // assembler ran in interpolation mode.
+  // assembler ran in interpolation mode.  The extended layout puts the second
+  // attribute block for v0/v1 in line 1 words 8..15 and for v2 in line 2
+  // words 0..3.
   val iw0 = u32S(wordOf(line0, 3))
   val iw1 = u32S(wordOf(line0, 11))
   val iw2 = u32S(wordOf(line1, 3))
+  val d0 = u32S(wordOf(line0, 2))
+  val d1 = u32S(wordOf(line0, 10))
+  val d2 = u32S(wordOf(line1, 2))
   def attrWord(line: UInt, base: Int): Vec[SInt] =
     VecInit(Seq.tabulate(4)(k => wordOf(line, base + k).asSInt.pad(128)))
 
   val av0 = attrWord(line0, 4)
   val av1 = attrWord(line0, 12)
   val av2 = attrWord(line1, 4)
+  val bv0 = attrWord(line1, 8)
+  val bv1 = attrWord(line1, 12)
+  val bv2 = attrWord(line2, 0)
 
   // Weighted sums: S = area * sum(L_i / w_i) and
   // N_k = area * sum(L_i * a_ik / w_i); N_k/S is the perspective-correct
@@ -355,29 +379,51 @@ class Rasterizer(c: AuroraConfig) extends Module {
   def satU32(v: SInt): UInt =
     Mux(v > 4294967295L.S, "hffffffff".U(32.W),
       Mux(v < 0.S, 0.U(32.W), v(31, 0).asUInt))
+  def satU24(v: SInt): UInt =
+    Mux(v > 16777215.S, 16777215.U(24.W),
+      Mux(v < 0.S, 0.U(24.W), v(23, 0).asUInt))
   def satS32(v: SInt): UInt =
     Mux(v > 2147483647.S, 2147483647.U(32.W),
       Mux(v < (-2147483648).S, "h80000000".U(32.W), v(31, 0).asUInt))
 
-  def interpAttr(k: Int): UInt = {
-    val n = (mul128(w0, av0(k)) + mul128(w1, av1(k)) +
-             mul128(w2, av2(k)))(127, 0).asSInt
-    val q = Mux(S =/= 0.S, n / S, 0.S(128.W))
-    satS32(q)
+  /** A slot is either perspective-correct (smooth) or screen-linear
+    * (noperspective).  Both still carry the canonical positive-area edge
+    * values; only the weights differ.
+    */
+  def interpSlot(noPersp: Bool, a0: Vec[SInt], a1: Vec[SInt],
+                 a2: Vec[SInt]): Vec[UInt] = {
+    VecInit(Seq.tabulate(4) { k =>
+      val perspN = (mul128(w0, a0(k)) + mul128(w1, a1(k)) +
+                    mul128(w2, a2(k)))(127, 0).asSInt
+      val perspQ = Mux(S =/= 0.S, perspN / S, 0.S(128.W))
+      val linearN = (mul128(E1, a0(k)) + mul128(E2, a1(k)) +
+                     mul128(E0, a2(k)))(127, 0).asSInt
+      val linearQ = Mux(area =/= 0.S, linearN / area, 0.S(128.W))
+      Mux(noPersp, satS32(linearQ), satS32(perspQ))
+    })
   }
 
   val interpInvw = satU32(Mux(area =/= 0.S, S / area, 0.S(128.W)))
-  val interpAttrs = VecInit(Seq.tabulate(4)(interpAttr))
+  val interpAttrs = interpSlot(io.noPersp0, av0, av1, av2)
+  val interpAttrs2 = interpSlot(io.noPersp1, bv0, bv1, bv2)
+
+  // Vulkan viewport depth is affine in screen space, so the per-vertex
+  // 24-bit depths interpolate with the same area-scaled barycentrics.  This
+  // removes the host NDC-z mapping from the supported RTL path.
+  val depthN = (mul128(E1, d0) + mul128(E2, d1) + mul128(E0, d2))(127, 0).asSInt
+  val interpDepth = satU24(Mux(area =/= 0.S, depthN / area, 0.S(128.W)))
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
-  val flatWord = Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4))
-  val primWord = Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5))
+  val flatWord = Mux(io.interp2, wordOf(line2, 4),
+    Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4)))
+  val primWord = Mux(io.interp2, wordOf(line2, 5),
+    Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5)))
   val outInvw = Mux(io.interp, interpInvw, wordOf(line0, 3))
   val fragWords = VecInit(Seq(
     fragX.pad(32),
     fragY.pad(32),
-    wordOf(line0, 2),      // depth24 from v0 (host depth interpolation)
+    interpDepth.pad(32),   // RTL-interpolated 24-bit viewport depth
     tri,                   // triangle index
     flatWord,              // flat provoking-vertex payload
     outInvw,               // 1/w: v0 in legacy, interpolated in G6.2 mode
@@ -387,7 +433,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
     Mux(io.interp, interpAttrs(1), 0.U(32.W)),
     Mux(io.interp, interpAttrs(2), 0.U(32.W)),
     Mux(io.interp, interpAttrs(3), 0.U(32.W)),
-    0.U(32.W), 0.U(32.W), 0.U(32.W), 0.U(32.W)
+    Mux(io.interp2, interpAttrs2(0), 0.U(32.W)),
+    Mux(io.interp2, interpAttrs2(1), 0.U(32.W)),
+    Mux(io.interp2, interpAttrs2(2), 0.U(32.W)),
+    Mux(io.interp2, interpAttrs2(3), 0.U(32.W))
   ))
   val fragData = fragWords.asUInt
 
@@ -478,6 +527,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         line1 := io.mem.resp.bits.data
+        state := Mux(io.interp2, sFetch2, sSetup)
+      }
+    }
+
+    is(sFetch2) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := vtxLine2
+      when(io.mem.req.ready) { state := sWait2 }
+    }
+
+    is(sWait2) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        line2 := io.mem.resp.bits.data
         state := sSetup
       }
     }

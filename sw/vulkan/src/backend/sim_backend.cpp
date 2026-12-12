@@ -911,6 +911,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         }
         const uint64_t max_tris =
             static_cast<uint64_t>(job.vertex_count / 3u) * 8u;
+        const uint64_t tri_stride = job.attr2_offset ? 192u : 128u;
         if (!map_address(rel, job.vertex_base,
                          static_cast<uint64_t>(job.vertex_count) *
                              job.in_stride,
@@ -919,7 +920,7 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "assembler vertex buffer: " + err);
         }
         if (max_tris &&
-            !map_address(rel, job.triangle_base, max_tris * 128u, &tri,
+            !map_address(rel, job.triangle_base, max_tris * tri_stride, &tri,
                          &err)) {
             return failure(FaultCode::PageFault,
                            "assembler triangle buffer: " + err);
@@ -935,9 +936,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "assembler transformed vertices: " + err);
         }
     } else {
+        const uint64_t tri_stride = job.attr2_offset ? 192u : 128u;
         if (!map_address(rel, job.vertex_base,
-                         static_cast<uint64_t>(job.triangle_count) * 128u, &vb,
-                         &err)) {
+                         static_cast<uint64_t>(job.triangle_count) *
+                             tri_stride, &vb, &err)) {
             return failure(FaultCode::PageFault,
                            "raster vertex buffer: " + err);
         }
@@ -977,7 +979,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_y) + " " +
                   std::to_string(job.scissor_w) + " " +
                   std::to_string(job.scissor_h) + " " +
-                  std::to_string(job.attr_offset) + "\n";
+                  std::to_string(job.attr_offset) + " " +
+                  std::to_string(job.attr2_offset) + " " +
+                  std::to_string(job.interp_mode) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +
@@ -987,7 +991,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_y) + " " +
                   std::to_string(job.scissor_w) + " " +
                   std::to_string(job.scissor_h) + " " +
-                  std::to_string(job.attr_offset) + "\n";
+                  std::to_string(job.attr_offset) + " " +
+                  std::to_string(job.attr2_offset) + " " +
+                  std::to_string(job.interp_mode) + "\n";
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;

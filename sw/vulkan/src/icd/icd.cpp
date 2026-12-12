@@ -2024,13 +2024,6 @@ float depth_from_24(uint32_t depth) {
                               16777215.0);
 }
 
-double viewport_depth(const VkViewport& vp, double ndc_z) {
-    return static_cast<double>(vp.minDepth) +
-           (static_cast<double>(vp.maxDepth) -
-            static_cast<double>(vp.minDepth)) *
-               ndc_z;
-}
-
 // Maps a Vulkan compare op to the RTL 2-bit depth function.
 bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
     switch (op) {
@@ -2295,7 +2288,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     ScratchAllocation tri_buf, tv_buf, prim_count_buf, frag_buf, count_buf, fin,
         depth_scratch;
     const size_t tri_bytes = std::max<size_t>(
-        static_cast<size_t>(max_out_tris) * 128u, 128u);
+        static_cast<size_t>(max_out_tris) * 192u, 192u);
     // The assembler writes 64-byte lines with a half-line strobe, so the last
     // transformed-vertex record can touch the rest of its line.
     const size_t tv_bytes = std::max<size_t>(
@@ -2344,26 +2337,40 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.front_ccw = front_ccw;
     rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
     rj.guard = 2;
-    rj.payload_offset =
-        frag_locs.empty() ? 0u : 16u + 16u * frag_locs.front();
-    // G6.2: let the RTL assemble, interpolate and carry the first fragment
-    // input when it is a perspective-correct location. Flat inputs keep the
-    // provoking-vertex payload path and noperspective stays host-side in this
-    // bounded increment; additional locations are still host-interpolated.
-    const uint32_t first_loc = frag_locs.empty() ? 0u : frag_locs.front();
-    const bool first_flat =
-        !frag_locs.empty() &&
-        std::find(fi.flat_input_locations.begin(),
-                  fi.flat_input_locations.end(),
-                  first_loc) != fi.flat_input_locations.end();
-    const bool first_noperspective =
-        !frag_locs.empty() &&
-        std::find(fi.noperspective_input_locations.begin(),
-                  fi.noperspective_input_locations.end(),
-                  first_loc) != fi.noperspective_input_locations.end();
-    const bool rtl_interp = !frag_locs.empty() && !first_flat &&
-                            !first_noperspective;
-    rj.attr_offset = rtl_interp ? 16u + 16u * first_loc : 0u;
+    rj.payload_offset = 0;
+    // G6.2: let the RTL carry up to two perspective/noperspective fragment
+    // inputs. Flat locations keep the provoking-vertex payload path. The
+    // staging ABI has room for one extra four-component block in the 192-byte
+    // record and two consecutive blocks in fragment words 8..15, so at most
+    // two non-flat locations run in the RTL; any further location remains
+    // host-interpolated.
+    auto is_flat = [&](uint32_t loc) {
+        return std::find(fi.flat_input_locations.begin(),
+                         fi.flat_input_locations.end(),
+                         loc) != fi.flat_input_locations.end();
+    };
+    auto is_noperspective = [&](uint32_t loc) {
+        return std::find(fi.noperspective_input_locations.begin(),
+                         fi.noperspective_input_locations.end(),
+                         loc) != fi.noperspective_input_locations.end();
+    };
+    std::vector<uint32_t> rtl_locs;
+    uint32_t flat_loc = 0;
+    bool have_flat = false;
+    for (uint32_t loc : frag_locs) {
+        if (is_flat(loc)) {
+            if (!have_flat) { flat_loc = loc; have_flat = true; }
+        } else if (rtl_locs.size() < 2) {
+            rtl_locs.push_back(loc);
+        }
+    }
+    const bool rtl_interp = !rtl_locs.empty();
+    const bool rtl_interp2 = rtl_locs.size() >= 2;
+    rj.payload_offset = have_flat ? 16u + 16u * flat_loc : 0u;
+    rj.attr_offset = rtl_interp ? 16u + 16u * rtl_locs[0] : 0u;
+    rj.attr2_offset = rtl_interp2 ? 16u + 16u * rtl_locs[1] : 0u;
+    rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
+                   | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1);
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -2418,19 +2425,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
-        // Perspective-correct varying/depth interpolation is host-side until
-        // G6.2. It uses the original clip-space attributes and the same
-        // double-precision viewport math as the host reference so the two
-        // backends interpolate identically; coverage still comes from the RTL
-        // assembler/rasterizer fixed-point path.
-        double sx[3], sy[3], iw[3], nz[3];
+        // The RTL rasterizer owns coverage and now also interpolates the
+        // 24-bit viewport depth and up to two non-flat varying blocks. The
+        // host only rewrites the fields the fragment staging ABI fills from
+        // the original vertex data: flat provoking values and any locations
+        // beyond the two RTL blocks.
+        double sx[3], sy[3], iw[3];
         for (int k = 0; k < 3; ++k) {
             const size_t vtx = static_cast<size_t>(3 * prim_index + k);
             float clip[4] = {0, 0, 0, 1};
             std::memcpy(clip, vdata.data() + vtx * out_stride, 16);
             const double w = clip[3];
             iw[k] = (std::fabs(w) >= 1e-12) ? 1.0 / w : 0.0;
-            nz[k] = static_cast<double>(clip[2]) * iw[k];
             sx[k] = static_cast<double>(vp.x) +
                     (static_cast<double>(clip[0]) * iw[k] * 0.5 + 0.5) *
                         static_cast<double>(vp.width);
@@ -2455,23 +2461,19 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         const double l2 = 1.0 - l0 - l1;
         const double denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
         if (!(std::fabs(denom) >= 1e-12)) continue;
-        const double ndc_z = l0 * nz[0] + l1 * nz[1] + l2 * nz[2];
-        const double depth = viewport_depth(vp, ndc_z);
-        // The host reference rejects fragments outside the [0, 1] depth
-        // range when depth is used; mirror that so the RTL depth test sees
-        // the same fragment stream.
-        if (depth_used && (depth < 0.0 || depth > 1.0)) continue;
+
+        uint32_t rtl_depth = 0;
+        std::memcpy(&rtl_depth, rec + 8, 4);
+        const uint32_t d24 = rtl_depth & 0xFFFFFFu;
 
         uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * kRtlFragStride;
         std::memcpy(out, rec, kRtlFragStride);
-        const uint32_t d24 = depth24_from_float(static_cast<float>(depth));
-        std::memcpy(out + 8, &d24, 4);
         std::memset(out + 24, 0, 16);  // fragment shader writes the colour
 
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
-        const float frag_depth = static_cast<float>(depth);
+        const float frag_depth = depth_from_24(d24);
         std::memcpy(fin_rec + 8, &frag_depth, 4);
         uint32_t rtl_invw_q = 0;
         std::memcpy(&rtl_invw_q, rec + 20, 4);
@@ -2483,12 +2485,24 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(fin_rec + 16, &facing, 4);
         for (size_t li = 0; li < frag_locs.size(); ++li) {
             const uint32_t loc = frag_locs[li];
-            if (rtl_interp && li == 0) {
+            if (rtl_interp && loc == rtl_locs[0]) {
                 // RTL-interpolated Q8.24 vector in fragment words 8..11.
                 float value[4];
                 for (int c = 0; c < 4; ++c) {
                     uint32_t q = 0;
                     std::memcpy(&q, rec + 32 + 4 * c, 4);
+                    value[c] = static_cast<float>(
+                        static_cast<int32_t>(q) / 16777216.0);
+                }
+                std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
+                continue;
+            }
+            if (rtl_interp2 && loc == rtl_locs[1]) {
+                // Second RTL block in fragment words 12..15.
+                float value[4];
+                for (int c = 0; c < 4; ++c) {
+                    uint32_t q = 0;
+                    std::memcpy(&q, rec + 48 + 4 * c, 4);
                     value[c] = static_cast<float>(
                         static_cast<int32_t>(q) / 16777216.0);
                 }
@@ -2503,14 +2517,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                             16);
             }
             float value[4];
-            const bool flat =
-                std::find(fi.flat_input_locations.begin(),
-                          fi.flat_input_locations.end(),
-                          loc) != fi.flat_input_locations.end();
-            const bool noperspective =
-                std::find(fi.noperspective_input_locations.begin(),
-                          fi.noperspective_input_locations.end(),
-                          loc) != fi.noperspective_input_locations.end();
+            const bool flat = is_flat(loc);
+            const bool noperspective = is_noperspective(loc);
             for (int c = 0; c < 4; ++c) {
                 if (flat) {
                     value[c] = v[0][c];  // Vulkan default: first provoking vertex

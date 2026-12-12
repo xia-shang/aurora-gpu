@@ -143,6 +143,8 @@ object HostRegs {
   // bit0: triangle records carry per-vertex Q8.24 attributes (assembler
   // interpolation mode); the rasterizer emits interpolated 1/w and attributes
   // in fragment words 5 and 8..11.
+  // bit1: extended 192-byte record with a second Q8.24 block (words 12..15).
+  // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
   val RASTER_INTERP = 0x0510
 
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
@@ -212,6 +214,7 @@ object HostRegs {
   val ASM_TRI_COUNT = 0x204c      // RO generated triangle records
   val ASM_DBG = 0x2050            // RO assembler FSM state
   val ASM_ATTR_OFF = 0x2054       // G6.2 varying block byte offset (0 = off)
+  val ASM_ATTR2_OFF = 0x2058      // G6.2 second varying block (0 = 128-byte ABI)
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

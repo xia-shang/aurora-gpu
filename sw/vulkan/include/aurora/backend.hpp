@@ -311,6 +311,12 @@ struct RasterJob {
     // record then carries interpolated 1/w in word 5 and the four attributes
     // in words 8..11. Zero keeps the legacy flat-only ABI.
     uint32_t attr_offset = 0;
+    // G6.2 second varying block and interpolation mode. When `attr2_offset`
+    // is non-zero the assembler/rasterizer use the extended 192-byte
+    // triangle-record layout. `interp_mode` bit0/bit1 select screen-linear
+    // (noperspective) interpolation for block 0/1.
+    uint32_t attr2_offset = 0;
+    uint32_t interp_mode = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid
