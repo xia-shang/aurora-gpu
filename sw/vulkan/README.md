@@ -548,12 +548,12 @@ fragment output record vec4 colour at 0
 The ICD launches each stage as a 1-D block of 64 invocations.  The software
 rasterizer performs near-plane clipping (other clip planes are handled by the
 scissor/bounding-box clamp), perspective divide, viewport transform, backface
-culling, edge-function coverage, perspective-correct varying interpolation and
-perspective-correct depth interpolation.  There is no blending or top-left
-rule (MSAA is described below): triangles use replace semantics, so shared edges may be
-generated twice; with a depth attachment the strict compare rejects the
-duplicate write, and without one the duplicate write is identical for the
-single supported colour attachment.
+culling, edge-function coverage with the Vulkan top-left fill rule and scissor,
+perspective-correct varying interpolation and perspective-correct depth
+interpolation.  Shared edges are owned by exactly one triangle (both windings
+are canonicalised to the same positive-area traversal).  There is no blending
+(the single supported colour attachment uses replace semantics) and 2×2 quads
+remain deferred.
 
 ### Textures and samplers (G6 software increment)
 
@@ -654,7 +654,8 @@ The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
 Limits: no 8×/2×, no sample shading/centroid interpolation, no
 alpha-to-coverage, no multisampled sampling or copies, no depth resolve (core
 Vulkan has no depth resolve command; the test reads the 4× depth attachment
-directly), no RTL MSAA, and no top-left fill rule.  See
+directly), no RTL MSAA.  The top-left rule applies to each fixed sample
+position.  See
 [`docs/05-vulkan.md` §5.2](../../docs/05-vulkan.md#52-4-msaa-g65) and
 [`docs/13-real-gpu-roadmap.md` G6](../../docs/13-real-gpu-roadmap.md#g6--graphics-v2-on-the-rtl-path).
 
@@ -767,11 +768,13 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
 - Graphics (G6): `vkCmdDraw` for the triangle/cube subset runs the vertex
   shader, A20 rasterizer, fragment shader and ROP on the RTL (four simulator
   passes).  The host does only the fixed-function work the A20 lacks (input
-  assembly, clip→screen, culling, scissor, varying interpolation, float→RGBA8,
-  D32↔24-bit depth).  Supported: one RGB8A8 colour attachment, `D32_SFLOAT`
-  depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, write
-  mask, static viewport/scissor, cull, 1..128 × 1..128 framebuffers.  Anything
-  outside that fails loudly — there is no host-rasterizer fallback.  See
+  assembly, perspective-correct varying/depth interpolation, float→RGBA8,
+  D32↔24-bit depth); primitive assembly, clipping, culling, the viewport
+  transform, top-left coverage and scissor are RTL.  Supported: one RGB8A8
+  colour attachment, `D32_SFLOAT` depth with
+  `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, write mask, static
+  viewport/scissor, cull, 1..128 × 1..128 framebuffers.  Anything outside that
+  fails loudly — there is no host-rasterizer fallback.  See
   [`docs/vulkan-rtl-backend.md §5`](../../docs/vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 - Sampled images (`TEX`/`TLD`) are **host-RefBackend only**: the A20 has no
   TMU, so `vkCreateGraphicsPipelines` rejects a graphics pipeline whose shader
