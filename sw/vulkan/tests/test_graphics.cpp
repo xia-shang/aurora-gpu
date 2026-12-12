@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <map>
@@ -784,6 +785,400 @@ bool test_draw_and_readback(GfxContext& ctx, VkRenderPass rp) {
     return true;
 }
 
+bool create_variant_pipeline(GfxContext& ctx, VkRenderPass rp,
+                             const std::string& fs_name,
+                             VkFrontFace front_face, VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/" + fs_name);
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription binding{0, sizeof(Vertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[2]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, color))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = front_face;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateGraphicsPipelines(%s) -> %d\n",
+                     fs_name.c_str(), static_cast<int>(r));
+        ++g_failures;
+        return false;
+    }
+    return true;
+}
+
+bool draw_variant(GfxContext& ctx, VkRenderPass rp,
+                  const std::string& fs_name, VkFrontFace front_face,
+                  std::vector<uint8_t>* pixels) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, img, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_variant_pipeline(ctx, rp, fs_name, front_face, &pipeline))
+        return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    const VkDeviceSize readback_size = static_cast<VkDeviceSize>(kW) * kH * 4;
+    VkBuffer rb = make_buffer(ctx, readback_size,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kVertices, sizeof(kVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                           &region);
+    if (!submit(ctx)) return false;
+    void* rb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0, &rb_map));
+    const uint8_t* px = static_cast<const uint8_t*>(rb_map);
+    pixels->assign(px, px + readback_size);
+    vkUnmapMemory(ctx.device, rb_mem);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+struct FlatVertex {
+    float pos[2];
+};
+
+const FlatVertex kFlatVertices[6] = {
+    {{-0.9f, -0.6f}}, {{-0.15f, -0.6f}}, {{-0.5f, 0.6f}},
+    {{0.15f, -0.6f}}, {{0.9f, -0.6f}},   {{0.5f, 0.6f}},
+};
+
+bool create_flat_pipeline(GfxContext& ctx, VkRenderPass rp,
+                          VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) +
+                             "/flat_varying.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) +
+                             "/flat_varying.frag.spv");
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription binding{0, sizeof(FlatVertex),
+                                            VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attr{
+        0, 0, VK_FORMAT_R32G32_SFLOAT,
+        static_cast<uint32_t>(offsetof(FlatVertex, pos))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 1;
+    vis.pVertexAttributeDescriptions = &attr;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
+                         VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT |
+                         VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateGraphicsPipelines(flat) -> %d\n",
+                     static_cast<int>(r));
+        ++g_failures;
+        return false;
+    }
+    return true;
+}
+
+bool draw_flat_varying(GfxContext& ctx, VkRenderPass rp,
+                       std::vector<uint8_t>* pixels) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, img, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_flat_pipeline(ctx, rp, &pipeline)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, rb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kFlatVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    const VkDeviceSize readback_size = static_cast<VkDeviceSize>(kW) * kH * 4;
+    VkBuffer rb = make_buffer(ctx, readback_size,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kFlatVertices, sizeof(kFlatVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                           &region);
+    if (!submit(ctx)) return false;
+    void* rb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, rb_mem, 0, VK_WHOLE_SIZE, 0, &rb_map));
+    const uint8_t* px = static_cast<const uint8_t*>(rb_map);
+    pixels->assign(px, px + readback_size);
+    vkUnmapMemory(ctx.device, rb_mem);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+
+bool test_shader_breadth(GfxContext& ctx, VkRenderPass rp) {
+    std::vector<uint8_t> px;
+    if (!draw_variant(ctx, rp, "discard.frag.spv", VK_FRONT_FACE_COUNTER_CLOCKWISE, &px))
+        return false;
+    uint32_t left_covered = 0, left_lit = 0, right_lit = 0;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+            const bool lit = px[i] || px[i + 1] || px[i + 2];
+            if (x < 32) {
+                if (lit) ++left_lit;
+                // The triangle covers the left half; count non-background
+                // pixels only in the clear before discard would be hard, so
+                // just assert nothing survived on the left.
+                ++left_covered;
+            } else if (lit) {
+                ++right_lit;
+                EXPECT(px[i] == 255 && px[i + 1] == 0 && px[i + 2] == 0,
+                       "surviving discard fragment is red");
+            }
+        }
+    }
+    EXPECT(left_lit == 0, "discarded left half leaves the clear colour");
+    EXPECT(right_lit > 100, "discard keeps the right half covered");
+    std::printf("graphics_pipeline: discard kept %u right-half pixels, "
+                "%u left-half pixels killed\n",
+                right_lit, left_covered);
+
+    // Front-facing: the same triangle is front-facing with CCW and
+    // back-facing when the pipeline flips the convention.
+    if (!draw_variant(ctx, rp, "frontfacing.frag.spv", VK_FRONT_FACE_COUNTER_CLOCKWISE,
+                      &px))
+        return false;
+    uint32_t front_red = 0, front_blue = 0;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        const size_t p = static_cast<size_t>(i) * 4;
+        if (px[p] > 200 && px[p + 1] < 50 && px[p + 2] < 50) ++front_red;
+        if (px[p + 2] > 200 && px[p] < 50 && px[p + 1] < 50) ++front_blue;
+    }
+    EXPECT(front_blue > 100 && front_red == 0,
+           "CCW triangle reports gl_FrontFacing=false (back)");
+    if (!draw_variant(ctx, rp, "frontfacing.frag.spv", VK_FRONT_FACE_CLOCKWISE,
+                      &px))
+        return false;
+    front_red = front_blue = 0;
+    for (uint32_t i = 0; i < kW * kH; ++i) {
+        const size_t p = static_cast<size_t>(i) * 4;
+        if (px[p] > 200 && px[p + 1] < 50 && px[p + 2] < 50) ++front_red;
+        if (px[p + 2] > 200 && px[p] < 50 && px[p + 1] < 50) ++front_blue;
+    }
+    EXPECT(front_red > 100 && front_blue == 0,
+           "CW triangle reports gl_FrontFacing=true (front)");
+    std::printf("graphics_pipeline: FrontFacing CW front (red) pixels=%u, "
+                "back (blue) pixels=%u\n",
+                front_red, front_blue);
+
+    // Flat integer varying: the left triangle (provoking vertex index 0) is
+    // red; the right triangle (provoking vertex index 3) is green even though
+    // its other vertices carry different tags.
+    if (!draw_flat_varying(ctx, rp, &px)) return false;
+    uint32_t left_red = 0, left_green = 0, right_red = 0, right_green = 0;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+            const bool red = px[i] > 200 && px[i + 1] < 50 && px[i + 2] < 50;
+            const bool green = px[i + 1] > 200 && px[i] < 50 && px[i + 2] < 50;
+            if (x < 32) {
+                if (red) ++left_red;
+                if (green) ++left_green;
+            } else {
+                if (red) ++right_red;
+                if (green) ++right_green;
+            }
+        }
+    }
+    EXPECT(left_red > 100 && left_green == 0,
+           "flat integer varying forwards the provoking vertex (left/red)");
+    EXPECT(right_green > 100 && right_red == 0,
+           "flat integer varying forwards the provoking vertex (right/green)");
+    std::printf("graphics_pipeline: flat varying left red=%u green=%u, "
+                "right red=%u green=%u\n",
+                left_red, left_green, right_red, right_green);
+    return true;
+}
+
 struct DepthVertex {
     float pos[3];
     float color[3];
@@ -1164,12 +1559,18 @@ int main() {
     VkRenderPass rp = VK_NULL_HANDLE;
     bool ok = create_render_pass(ctx, &rp);
     VkRenderPass depth_rp = VK_NULL_HANDLE;
-    ok = ok && create_depth_render_pass(ctx, &depth_rp);
-    ok = ok && test_clear_and_readback(ctx);
-    ok = ok && test_render_pass_clear(ctx, rp);
-    ok = ok && test_draw_and_readback(ctx, rp);
-    ok = ok && test_depth_draw(ctx, depth_rp);
-    ok = ok && test_unsupported(ctx, rp);
+    const char* breadth_only = std::getenv("AURORA_GRAPHICS_BREADTH_ONLY");
+    if (breadth_only && breadth_only[0] && breadth_only[0] != '0') {
+        ok = ok && test_shader_breadth(ctx, rp);
+    } else {
+        ok = ok && create_depth_render_pass(ctx, &depth_rp);
+        ok = ok && test_clear_and_readback(ctx);
+        ok = ok && test_render_pass_clear(ctx, rp);
+        ok = ok && test_draw_and_readback(ctx, rp);
+        ok = ok && test_shader_breadth(ctx, rp);
+        ok = ok && test_depth_draw(ctx, depth_rp);
+        ok = ok && test_unsupported(ctx, rp);
+    }
 
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
     if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);

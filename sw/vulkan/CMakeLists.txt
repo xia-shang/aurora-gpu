@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_int)
+foreach(shader glsl_math glsl_math_rtl glsl_int switch)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -283,6 +283,23 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
 endforeach()
 
+# Flat/integer varying breadth shaders.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/flat_varying.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/flat_varying.${ext}"
+            -o "${DEMO_SPV_DIR}/flat_varying.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/flat_varying.${ext}"
+    COMMENT "glslangValidator flat_varying.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_flat_varying_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/flat_varying.${ext}.spv")
+endforeach()
+
 # ----- depth-test shaders (graphics_pipeline test) --------------------------
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -311,7 +328,7 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
-foreach(shader texture_sample texture_wrap texture_fetch)
+foreach(shader texture_sample texture_wrap texture_fetch discard frontfacing)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -490,12 +507,14 @@ target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
-  shader_triangle_vert
+  shader_switch shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
   shader_texture_sample_frag shader_texture_wrap_frag
   shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop
+  shader_discard_frag shader_frontfacing_frag shader_flat_varying_vert
+  shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -530,7 +549,8 @@ target_link_libraries(test_graphics PRIVATE vulkan_aurora)
 target_compile_definitions(test_graphics PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
-  shader_depth_tri_vert shader_depth_tri_frag)
+  shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
+  shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 add_executable(test_msaa tests/test_msaa.cpp)
@@ -597,6 +617,11 @@ set_tests_properties(demo_triangle PROPERTIES
 # docs/vulkan-rtl-backend.md.
 set(AURORA_SIM "" CACHE FILEPATH
     "Path to the built aurora_sim (optional; the tests also honour $AURORA_SIM)")
+if(AURORA_SIM)
+  set(AURORA_SIM_BIN "${AURORA_SIM}")
+else()
+  set(AURORA_SIM_BIN "${AURORA_ROOT}/build/obj_dir/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -629,7 +654,8 @@ target_link_libraries(test_sim_backend PRIVATE aurora_compiler_llvm aurora_backe
 target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
-  shader_divergent_loop shader_divergent_phi)
+  shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
+  shader_glsl_math_rtl shader_switch)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
@@ -733,9 +759,23 @@ if(Python3_Interpreter_FOUND)
   add_test(NAME texture_sampling_sim
     COMMAND Python3::Interpreter
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
-            "${AURORA_ROOT}/build/obj_dir/aurora_sim"
+            "${AURORA_SIM_BIN}"
             "$<TARGET_FILE:test_textures>")
   set_tests_properties(texture_sampling_sim PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+
+  # G2 breadth: discard/FragCoord, FrontFacing and flat integer varyings on
+  # the RTL fragment stage.  The same pixel checks run on RefBackend in
+  # graphics_pipeline; this row restricts itself to those three draws so the
+  # -O0 RTL model stays inside the timeout.
+  add_test(NAME graphics_breadth_sim
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_graphics>")
+  set_tests_properties(graphics_breadth_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "AURORA_GRAPHICS_BREADTH_ONLY=1")
 endif()

@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <memory>
 #include <string>
 #include <vector>
@@ -288,6 +289,118 @@ int main() {
                 std::fprintf(stderr,
                              "test_sim_backend: %s: %u lane mismatches\n",
                              name, bad_lanes);
+        }
+    }
+
+    // G2 breadth: GLSL.std.450, SAbs and OpSwitch execute on the RTL model
+    // with the same narrow-address lowering the ICD uses for simulation.
+    {
+        struct Breadth {
+            const char* name;
+            uint32_t bytes;
+            uint32_t grid;
+        } cases[] = {{"glsl_math_rtl.spv", 128, 1},
+                     {"glsl_int.spv", 128, 1},
+                     {"switch.spv", 6 * 32 * 4, 6}};
+        const float math_values[16] = {-3.75f, -2.0f, -1.5f, -0.75f, -0.5f,
+                                       -0.25f, 0.0f,  0.25f,  0.5f,   1.5f,
+                                       2.0f,   2.75f, 3.0f,  4.5f,   7.25f,
+                                       10.0f};
+        const int32_t int_values[13] = {-1500, -1000, -999, -64, -7, -1, 0,
+                                        1,     7,     64,   999, 1000, 1500};
+        for (const Breadth& c : cases) {
+            std::vector<uint8_t> bspv;
+            const std::string bpath = std::string(AURORA_SPV_DIR) + "/" + c.name;
+            CHECK(read_file(bpath.c_str(), &bspv));
+            if (bspv.empty()) continue;
+            aurora::CompileResult bcr =
+                aurora::compile_spirv(bspv.data(), bspv.size(), opts);
+            CHECK(bcr.ok);
+            if (!bcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s: %s\n", c.name,
+                             bcr.error.c_str());
+                continue;
+            }
+            CHECK(bcr.bindings.size() == 1);
+            if (bcr.bindings.size() != 1) continue;
+            std::vector<uint8_t> input(c.bytes, 0);
+            if (std::strcmp(c.name, "glsl_math_rtl.spv") == 0) {
+                for (uint32_t i = 0; i < c.bytes / 4; ++i)
+                    std::memcpy(input.data() + 4 * i,
+                                &math_values[i % 16], 4);
+            } else if (std::strcmp(c.name, "glsl_int.spv") == 0) {
+                for (uint32_t i = 0; i < c.bytes / 4; ++i)
+                    std::memcpy(input.data() + 4 * i,
+                                &int_values[i % 13], 4);
+            }
+            aurora::Memory bmem;
+            const uint64_t bbuf = bmem.allocate(c.bytes, 16, &err);
+            CHECK(bbuf != 0);
+            CHECK(bmem.write(bbuf, input.data(), input.size(), &err));
+            aurora::Kernel bk;
+            bk.name = c.name;
+            bk.code = bcr.code;
+            bk.entry_pc = bcr.entry_pc[0];
+            bk.smem_bytes = bcr.smem_bytes;
+            bk.num_gprs = bcr.num_gprs;
+            bk.launch.grid[0] = c.grid;
+            bk.launch.grid[1] = 1;
+            bk.launch.grid[2] = 1;
+            bk.launch.block[0] = bcr.local_size[0];
+            bk.launch.block[1] = 1;
+            bk.launch.block[2] = 1;
+            bk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            put(&bk.constants, aurora::abi::HEADER_GRID, bk.launch.grid[0]);
+            put(&bk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+            put(&bk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+            put(&bk.constants, aurora::abi::HEADER_BLOCK, bk.launch.block[0]);
+            put(&bk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+            put(&bk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+            put(&bk.constants, aurora::abi::HEADER_SMEM, bk.smem_bytes);
+            put(&bk.constants, bcr.bindings[0].const_bank_offset, bbuf);
+            uint64_t range = c.bytes;
+            put(&bk.constants, bcr.bindings[0].const_bank_offset + 8, range);
+            aurora::DispatchResult br = backend->dispatch(bk, bmem);
+            CHECK(br.ok);
+            if (!br.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s dispatch: %s\n",
+                             c.name, br.fault.message.c_str());
+                continue;
+            }
+            std::vector<uint8_t> bout(c.bytes, 0);
+            CHECK(bmem.read(bbuf, bout.data(), bout.size(), &err));
+            uint32_t bad = 0;
+            for (uint32_t i = 0; i < c.bytes / 4; ++i) {
+                if (std::strcmp(c.name, "glsl_math_rtl.spv") == 0) {
+                    float x = 0.0f, got = 0.0f;
+                    std::memcpy(&x, input.data() + 4 * i, 4);
+                    std::memcpy(&got, bout.data() + 4 * i, 4);
+                    const float clamped = std::fmax(-2.0f, std::fmin(x, 3.0f));
+                    const float rooted =
+                        std::fmin(clamped, std::fabs(clamped));
+                    const float y = std::fmax(rooted, std::floor(clamped));
+                    const float expect = y + (x - std::floor(x)) +
+                                         std::ceil(x * 0.5f) +
+                                         std::trunc(x * 0.5f);
+                    if (got != expect) ++bad;
+                } else if (std::strcmp(c.name, "glsl_int.spv") == 0) {
+                    int32_t x = 0, got = 0;
+                    std::memcpy(&x, input.data() + 4 * i, 4);
+                    std::memcpy(&got, bout.data() + 4 * i, 4);
+                    const int32_t expect = std::min(std::abs(x), 1000);
+                    if (got != expect) ++bad;
+                } else {
+                    int32_t got = 0;
+                    std::memcpy(&got, bout.data() + 4 * i, 4);
+                    const int32_t group = static_cast<int32_t>(i / 32);
+                    const int32_t expect = group < 5 ? 10 + group : 99;
+                    if (got != expect) ++bad;
+                }
+            }
+            CHECK(bad == 0);
+            if (bad)
+                std::fprintf(stderr, "test_sim_backend: %s: %u mismatches\n",
+                             c.name, bad);
         }
     }
 

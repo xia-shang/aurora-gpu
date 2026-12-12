@@ -46,8 +46,9 @@ struct CompileOptions {
 // Graphics-stage metadata.  The staging layout is canonical:
 //   vertex input record:   vec4 attribute at 16 * location
 //   vertex output record:  gl_Position at 0, vec4 at 16 + 16 * location
-//   fragment input record: frag coord x/y at 0/4, vec4 at 16 + 16 * location
-//   fragment output record: vec4 colour at 0
+//   fragment input record: frag coord x/y/depth/1/w at 0/4/8/12,
+//                          gl_FrontFacing at 16, vec4 at 32 + 16 * location
+//   fragment output record: vec4 colour at 0, discard status at 16 (if used)
 struct GraphicsInfo {
     enum Stage { None = 0, Vertex = 1, Fragment = 2 };
     Stage stage = None;
@@ -55,7 +56,17 @@ struct GraphicsInfo {
     uint32_t output_stride = 0;
     std::vector<uint32_t> input_locations;
     std::vector<uint32_t> output_locations;
+    // Fragment input interpolation.  Flat locations forward the provoking
+    // (first) vertex; noperspective locations interpolate without the 1/w
+    // correction.  Integer varyings are always flat.
+    std::vector<uint32_t> flat_input_locations;
+    std::vector<uint32_t> noperspective_input_locations;
     bool has_position = false;
+    // Fragment shader executes OpKill/OpDemoteToHelperInvocation.  The
+    // fragment output record then carries a 32-bit discard status word at
+    // byte 16 (the colour remains at 0); the ROP skips fragments whose status
+    // is non-zero.
+    bool has_discard = false;
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
     // The ICD checks this against the VkPipelineLayout push-constant ranges.
     uint32_t push_constant_bytes = 0;

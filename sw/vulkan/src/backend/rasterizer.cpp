@@ -97,12 +97,12 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                  std::to_string(config.samples) + ")";
         return false;
     }
-    if (fragment_stride < 16 || (fragment_stride % 16) != 0) {
-        *error = "fragment record stride must be a multiple of 16 (>= 16)";
+    if (fragment_stride < 32 || (fragment_stride % 16) != 0) {
+        *error = "fragment record stride must be a multiple of 16 (>= 32)";
         return false;
     }
     for (uint32_t off : varying_offsets) {
-        if (off < 16 || (off % 16) != 0 ||
+        if (off < 32 || (off % 16) != 0 ||
             off + 16u > fragment_stride) {
             *error = "varying offset " + std::to_string(off) +
                      " is outside the fragment record";
@@ -110,6 +110,14 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         }
     }
     const uint32_t varying_count = static_cast<uint32_t>(varying_offsets.size());
+    if (!config.varying_mode.empty() &&
+        config.varying_mode.size() != varying_offsets.size()) {
+        *error = "varying interpolation modes must match the varying count";
+        return false;
+    }
+    auto varying_mode = [&](uint32_t v) -> uint8_t {
+        return config.varying_mode.empty() ? 0 : config.varying_mode[v];
+    };
     if (vertex_count > vertices.size()) {
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
@@ -288,13 +296,34 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::memcpy(rec + 0, &ux, 4);
                     std::memcpy(rec + 4, &uy, 4);
                     std::memcpy(rec + 8, &depth, 4);
+                    // gl_FragCoord.w = 1/w_clip, interpolated linearly in
+                    // screen space; byte 16 is gl_FrontFacing.
+                    const float frag_w = static_cast<float>(denom);
+                    std::memcpy(rec + 12, &frag_w, 4);
+                    const uint32_t facing = front ? 1u : 0u;
+                    std::memcpy(rec + 16, &facing, 4);
                     for (uint32_t v = 0; v < varying_count; ++v) {
+                        const uint8_t mode = varying_mode(v);
                         for (uint32_t c = 0; c < 4; ++c) {
-                            const double a = l0 * invw0 * sv[0].vary[4 * v + c];
-                            const double b = l1 * invw1 * sv[1].vary[4 * v + c];
-                            const double d = l2 * invw2 * sv[2].vary[4 * v + c];
-                            const float value =
-                                static_cast<float>((a + b + d) / denom);
+                            float value = 0.0f;
+                            if (mode == 1) {
+                                // Flat: provoking (first) vertex, raw bits.
+                                value = sv[0].vary[4 * v + c];
+                            } else if (mode == 2) {
+                                value = static_cast<float>(
+                                    l0 * sv[0].vary[4 * v + c] +
+                                    l1 * sv[1].vary[4 * v + c] +
+                                    l2 * sv[2].vary[4 * v + c]);
+                            } else {
+                                const double a =
+                                    l0 * invw0 * sv[0].vary[4 * v + c];
+                                const double b =
+                                    l1 * invw1 * sv[1].vary[4 * v + c];
+                                const double d =
+                                    l2 * invw2 * sv[2].vary[4 * v + c];
+                                value = static_cast<float>((a + b + d) /
+                                                           denom);
+                            }
                             std::memcpy(rec + varying_offsets[v] + 4 * c,
                                         &value, 4);
                         }

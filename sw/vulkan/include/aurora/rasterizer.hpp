@@ -59,6 +59,10 @@ struct RasterConfig {
     uint32_t max_fragments = 1u << 22;
     // Supported sample counts: 1 (pixel centre) and 4 (fixed sample pattern).
     uint32_t samples = 1;
+    // Per-varying interpolation mode, parallel to `varying_offsets`:
+    // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
+    // 2 = noperspective (linear in screen space).  Empty means all smooth.
+    std::vector<uint8_t> varying_mode;
 };
 
 struct RasterVertex {
@@ -100,9 +104,11 @@ extern const float kRasterSamplePositions4[4][2];
 //   bytes 0..3   u32 x (framebuffer column)
 //   bytes 4..7   u32 y (framebuffer row)
 //   bytes 8..11  f32 depth (viewport-transformed NDC z, Vulkan [0,1] range)
-//   bytes 12..15 zero padding
+//   bytes 12..15 f32 gl_FragCoord.w (1/w_clip, interpolated)
+//   bytes 16..19 u32 gl_FrontFacing
+//   bytes 20..31 zero padding
 //   varying[i]   interpolated vec4 (4 floats, host byte order) at
-//                `varying_offsets[i]`, which must be >= 16 and 16-aligned,
+//                `varying_offsets[i]`, which must be >= 32 and 16-aligned,
 //                with varying_offsets[i] + 16 <= fragment_stride.
 //
 // When `sample_info` is non-null it receives one entry per emitted fragment
