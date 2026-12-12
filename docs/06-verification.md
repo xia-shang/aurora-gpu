@@ -4,7 +4,7 @@ green (389 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 29 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
-Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock checks
+Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 415 mock checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
 `SharedMem` atomics, MMU, ROP, the CP, the standalone `MMAUnit`, and the G3
 Chisel benches for the warp scheduler, per-warp scoreboard and shared-memory
@@ -31,7 +31,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/other cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
-| Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
+| Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
 | Vulkan tests | 29 CTest entries (5 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 

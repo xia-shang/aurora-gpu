@@ -469,6 +469,444 @@ static void test_scripts(void) {
     aurora_device_close(dev);
 }
 
+/* ------------------------------------------------------------------------- */
+/* G7.5: contexts, VM, queues and timeline fences                            */
+/* ------------------------------------------------------------------------- */
+
+static void test_context_lifecycle(void) {
+    aurora_device *dev = aurora_device_open(NULL, NULL);
+    CHECK(dev != NULL);
+    if (dev == NULL) {
+        return;
+    }
+
+    aurora_context *ctx = NULL;
+    CHECK(aurora_context_create(NULL, NULL, &ctx) == AURORA_ERR_INVAL);
+    CHECK(aurora_context_create(dev, NULL, NULL) == AURORA_ERR_INVAL);
+
+    CHECK(aurora_context_create(dev, NULL, &ctx) == AURORA_OK);
+    CHECK(ctx != NULL);
+    if (ctx == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+    aurora_context_state st;
+    CHECK(aurora_context_query(ctx, &st) == AURORA_OK);
+    CHECK(st.context_id >= 1u);
+    CHECK(st.asid >= 1u && st.asid <= 255u);
+    CHECK(st.queue_count == 0u);
+    CHECK(st.vm_map_count == 0u);
+    CHECK(st.flags == 0u);
+    CHECK(st.fault_code == 0u);
+    CHECK(st.reset_count == 0u);
+    CHECK(st.last_fence == 0u && st.completed_fence == 0u);
+    uint16_t asid_a = st.asid;
+
+    aurora_context *ctx_b = NULL;
+    CHECK(aurora_context_create(dev, NULL, &ctx_b) == AURORA_OK);
+    CHECK(ctx_b != NULL);
+    if (ctx_b != NULL) {
+        aurora_context_state sb;
+        CHECK(aurora_context_query(ctx_b, &sb) == AURORA_OK);
+        CHECK(sb.asid != asid_a);
+        CHECK(sb.context_id != st.context_id);
+    }
+
+    /* Explicit ASID, duplicate rejection and descriptor validation. */
+    aurora_context_desc desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.asid = asid_a;
+    aurora_context *dup = NULL;
+    CHECK(aurora_context_create(dev, &desc, &dup) == AURORA_ERR_BUSY);
+    CHECK(dup == NULL);
+    desc.asid = 300u;
+    CHECK(aurora_context_create(dev, &desc, &dup) == AURORA_ERR_INVAL);
+    desc.asid = 200u;
+    CHECK(aurora_context_create(dev, &desc, &dup) == AURORA_OK);
+    if (dup != NULL) {
+        aurora_context_state sdup;
+        CHECK(aurora_context_query(dup, &sdup) == AURORA_OK);
+        CHECK(sdup.asid == 200u);
+        CHECK(aurora_context_destroy(dup) == AURORA_OK);
+    }
+    desc.flags = 1u;
+    CHECK(aurora_context_create(dev, &desc, &dup) == AURORA_ERR_INVAL);
+
+    CHECK(aurora_context_query(NULL, &st) == AURORA_ERR_INVAL);
+    CHECK(aurora_context_query(ctx, NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_context_destroy(NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_context_reset(NULL) == AURORA_ERR_INVAL);
+
+    /* A live queue blocks context destruction. */
+    aurora_queue_desc qd;
+    memset(&qd, 0, sizeof(qd));
+    qd.ring_size = 64u;
+    aurora_queue *q = NULL;
+    CHECK(aurora_queue_create(ctx, &qd, &q) == AURORA_OK);
+    if (q != NULL) {
+        CHECK(aurora_context_destroy(ctx) == AURORA_ERR_BUSY);
+        CHECK(aurora_queue_destroy(q) == AURORA_OK);
+    }
+    CHECK(aurora_context_destroy(ctx) == AURORA_OK);
+    if (ctx_b != NULL) {
+        CHECK(aurora_context_destroy(ctx_b) == AURORA_OK);
+    }
+    aurora_device_close(dev);
+}
+
+static void test_context_vm(void) {
+    aurora_device *dev = aurora_device_open(NULL, NULL);
+    CHECK(dev != NULL);
+    if (dev == NULL) {
+        return;
+    }
+    aurora_context *ctx = NULL, *ctx_b = NULL;
+    CHECK(aurora_context_create(dev, NULL, &ctx) == AURORA_OK);
+    CHECK(aurora_context_create(dev, NULL, &ctx_b) == AURORA_OK);
+    if (ctx == NULL || ctx_b == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+    aurora_bo *bo = NULL;
+    CHECK(aurora_bo_alloc(dev, 8192, AURORA_BO_HOST_VISIBLE, &bo) == AURORA_OK);
+
+    CHECK(aurora_vm_map(NULL, bo, 0x100000, 0, 4096, 0) == AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, NULL, 0x100000, 0, 4096, 0) == AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, bo, 0x100001, 0, 4096, 0) == AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 1, 4096, 0) == AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 0, 0, 0) == AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 0, 4096, 0x80000000u) ==
+          AURORA_ERR_INVAL);
+    CHECK(aurora_vm_map(ctx, bo, AURORA_VM_VA_LIMIT, 0, 4096, 0) ==
+          AURORA_ERR_FAULT);
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 4096, 8192, 0) == AURORA_ERR_FAULT);
+
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 0, 4096, 0) == AURORA_OK);
+    aurora_context_state st;
+    CHECK(aurora_context_query(ctx, &st) == AURORA_OK);
+    CHECK(st.vm_map_count == 1u);
+    aurora_context_state sb;
+    CHECK(aurora_context_query(ctx_b, &sb) == AURORA_OK);
+    CHECK(sb.vm_map_count == 0u); /* per-context page table: A is invisible */
+
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 0, 4096, 0) == AURORA_ERR_BUSY);
+    CHECK(aurora_vm_map(ctx, bo, 0x101000, 0, 4096, 0) == AURORA_OK);
+    CHECK(aurora_vm_map(ctx, bo, 0x100000, 0, 8192, 0) == AURORA_ERR_BUSY);
+    CHECK(aurora_vm_unmap(ctx, 0x108000, 4096) == AURORA_ERR_NOENT);
+    CHECK(aurora_vm_unmap(ctx_b, 0x100000, 4096) == AURORA_ERR_NOENT);
+    CHECK(aurora_vm_unmap(ctx, 0x101000, 4096) == AURORA_OK);
+    CHECK(aurora_vm_unmap(ctx, 0x100000, 4096) == AURORA_OK);
+
+    /* A private BO can only be mapped by its owning context. */
+    aurora_bo *priv = NULL;
+    CHECK(aurora_bo_alloc_ctx(NULL, 4096, 0, &priv) == AURORA_ERR_INVAL);
+    CHECK(aurora_bo_alloc_ctx(ctx, 4096, 0, &priv) == AURORA_OK);
+    if (priv != NULL) {
+        CHECK(aurora_vm_map(ctx, priv, 0x200000, 0, 4096, 0) == AURORA_OK);
+        CHECK(aurora_vm_map(ctx_b, priv, 0x200000, 0, 4096, 0) ==
+              AURORA_ERR_PERM);
+        CHECK(aurora_bo_free(dev, priv) == AURORA_ERR_BUSY);
+        CHECK(aurora_vm_unmap(ctx, 0x200000, 4096) == AURORA_OK);
+        CHECK(aurora_bo_free(dev, priv) == AURORA_OK);
+    }
+
+    /* A BO from another device is never mappable. */
+    aurora_device *other = aurora_device_open(NULL, NULL);
+    if (other != NULL) {
+        aurora_bo *foreign = NULL;
+        CHECK(aurora_bo_alloc(other, 4096, 0, &foreign) == AURORA_OK);
+        if (foreign != NULL) {
+            CHECK(aurora_vm_map(ctx, foreign, 0x300000, 0, 4096, 0) ==
+                  AURORA_ERR_INVAL);
+            CHECK(aurora_bo_free(other, foreign) == AURORA_OK);
+        }
+        aurora_device_close(other);
+    }
+
+    /* Device-global BOs are shareable, but each context needs its own map. */
+    CHECK(aurora_vm_map(ctx, bo, 0x400000, 0, 4096, AURORA_VM_READ) == AURORA_OK);
+    CHECK(aurora_vm_map(ctx_b, bo, 0x400000, 0, 4096, AURORA_VM_READ) ==
+          AURORA_OK);
+    CHECK(aurora_context_destroy(ctx) == AURORA_OK);
+    CHECK(aurora_context_destroy(ctx_b) == AURORA_OK);
+    CHECK(aurora_bo_free(dev, bo) == AURORA_OK);
+    aurora_device_close(dev);
+}
+
+static void test_queues_and_fences(void) {
+    aurora_device *dev = aurora_device_open(NULL, NULL);
+    CHECK(dev != NULL);
+    if (dev == NULL) {
+        return;
+    }
+    aurora_context *ctx = NULL, *ctx_b = NULL;
+    CHECK(aurora_context_create(dev, NULL, &ctx) == AURORA_OK);
+    CHECK(aurora_context_create(dev, NULL, &ctx_b) == AURORA_OK);
+    if (ctx == NULL || ctx_b == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+
+    aurora_queue_desc qd;
+    memset(&qd, 0, sizeof(qd));
+    qd.ring_size = 256u;
+    qd.priority = 1u;
+    aurora_queue *q = NULL;
+    CHECK(aurora_queue_create(NULL, &qd, &q) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_create(ctx, NULL, &q) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_create(ctx, &qd, NULL) == AURORA_ERR_INVAL);
+    qd.ring_size = 100u;
+    CHECK(aurora_queue_create(ctx, &qd, &q) == AURORA_ERR_INVAL);
+    qd.ring_size = 256u;
+    qd.priority = 4u;
+    CHECK(aurora_queue_create(ctx, &qd, &q) == AURORA_ERR_RANGE);
+    qd.priority = 1u;
+    qd.flags = 1u;
+    CHECK(aurora_queue_create(ctx, &qd, &q) == AURORA_ERR_INVAL);
+    qd.flags = 0u;
+    CHECK(aurora_queue_create(ctx, &qd, &q) == AURORA_OK);
+    if (q == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+
+    aurora_queue_state qs;
+    CHECK(aurora_queue_query(q, &qs) == AURORA_OK);
+    CHECK(qs.queue_id >= 1u);
+    CHECK(qs.priority == 1u);
+    CHECK(qs.ring_size == 256u);
+    CHECK((qs.flags & AURORA_QUEUE_STATE_ENABLED) != 0u);
+    CHECK(qs.submitted == 0u && qs.completed == 0u);
+    CHECK(aurora_queue_query(NULL, &qs) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_query(q, NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_set_priority(q, 3u) == AURORA_OK);
+    CHECK(aurora_queue_query(q, &qs) == AURORA_OK && qs.priority == 3u);
+    CHECK(aurora_queue_set_priority(q, 4u) == AURORA_ERR_RANGE);
+    CHECK(aurora_queue_set_priority(NULL, 0u) == AURORA_ERR_INVAL);
+
+    aurora_queue_work w;
+    memset(&w, 0, sizeof(w));
+    w.opcode = AURORA_WORK_NOP;
+    CHECK(aurora_queue_submit(NULL, &w, NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_submit(q, NULL, NULL) == AURORA_ERR_INVAL);
+    w.payload = 1u;
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_ERR_INVAL);
+    w.payload = 0u;
+    w.flags = 0x80000000u;
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_ERR_INVAL);
+    w.flags = AURORA_WORK_FENCE_AFTER | AURORA_WORK_IRQ_ON_COMPLETE;
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_OK);
+    CHECK(aurora_queue_query(q, &qs) == AURORA_OK);
+    CHECK(qs.submitted == 1u && qs.completed == 1u);
+    CHECK(qs.last_fence == 1u);
+    CHECK(qs.ring_tail == 16u && qs.ring_head == 16u);
+
+    uint64_t completed = 0, submitted = 0;
+    CHECK(aurora_context_timeline(ctx, &completed, &submitted) == AURORA_OK);
+    CHECK(completed == 1u && submitted == 1u);
+    CHECK(aurora_context_timeline_wait(ctx, 1u, 0u) == AURORA_OK);
+    CHECK(aurora_context_timeline_wait(ctx, 2u, 0u) == AURORA_ERR_TIMEDOUT);
+    CHECK(aurora_context_timeline(ctx, NULL, NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_context_timeline_wait(ctx_b, 1u, 0u) == AURORA_ERR_TIMEDOUT);
+
+    w.opcode = AURORA_WORK_NOP;
+    w.flags = 0u;
+    aurora_fence_obj *f1 = NULL;
+    CHECK(aurora_queue_submit(q, &w, &f1) == AURORA_OK);
+    CHECK(f1 != NULL);
+    if (f1 != NULL) {
+        aurora_fence_info fi;
+        aurora_context_state cs1;
+        CHECK(aurora_context_query(ctx, &cs1) == AURORA_OK);
+        CHECK(aurora_fence_query(ctx, f1, &fi) == AURORA_OK);
+        CHECK(fi.seq == 2u && fi.signaled == 1u);
+        CHECK(fi.context_id == cs1.context_id);
+        CHECK(aurora_fence_wait(ctx, f1, 0u) == AURORA_OK);
+        CHECK(aurora_fence_wait(ctx_b, f1, 0u) == AURORA_ERR_PERM);
+        CHECK(aurora_fence_query(ctx_b, f1, &fi) == AURORA_ERR_PERM);
+        CHECK(aurora_fence_wait(NULL, f1, 0u) == AURORA_ERR_INVAL);
+        CHECK(aurora_fence_query(ctx, f1, NULL) == AURORA_ERR_INVAL);
+    }
+    w.opcode = AURORA_WORK_FENCE;
+    aurora_fence_obj *f2 = NULL;
+    CHECK(aurora_queue_submit(q, &w, &f2) == AURORA_OK);
+    CHECK(f2 != NULL);
+    if (f2 != NULL) {
+        aurora_fence_info fi;
+        CHECK(aurora_fence_query(ctx, f2, &fi) == AURORA_OK && fi.seq == 3u);
+    }
+
+    /* A mapped dispatch descriptor is accepted; an unmapped VA faults only
+     * the submitting context. */
+    aurora_bo *desc_bo = NULL;
+    CHECK(aurora_bo_alloc(dev, 4096, AURORA_BO_HOST_VISIBLE, &desc_bo) ==
+          AURORA_OK);
+    if (desc_bo != NULL) {
+        CHECK(aurora_vm_map(ctx, desc_bo, 0x500000, 0, 4096, 0) == AURORA_OK);
+        w.opcode = AURORA_WORK_DISPATCH;
+        w.payload = 0x500000u;
+        aurora_fence_obj *f3 = NULL;
+        CHECK(aurora_queue_submit(q, &w, &f3) == AURORA_OK);
+        if (f3 != NULL) {
+            CHECK(aurora_fence_destroy(f3) == AURORA_OK);
+        }
+    }
+
+    w.opcode = 99u;
+    w.payload = 0u;
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_ERR_INVAL);
+
+    w.opcode = AURORA_WORK_DISPATCH;
+    w.payload = 0xdead0000u;
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_ERR_FAULT);
+    aurora_context_state cs;
+    CHECK(aurora_context_query(ctx, &cs) == AURORA_OK);
+    CHECK((cs.flags & AURORA_CTX_STATE_FAULTED) != 0u);
+    CHECK(cs.fault_code == 0x41u);
+    CHECK(cs.fault_addr == 0xdead0000u);
+    CHECK(aurora_context_query(ctx_b, &cs) == AURORA_OK);
+    CHECK((cs.flags & AURORA_CTX_STATE_FAULTED) == 0u);
+    CHECK(aurora_queue_submit(q, &w, NULL) == AURORA_ERR_BUSY);
+
+    CHECK(aurora_context_reset(ctx) == AURORA_OK);
+    CHECK(aurora_context_query(ctx, &cs) == AURORA_OK);
+    CHECK((cs.flags & AURORA_CTX_STATE_FAULTED) == 0u);
+    CHECK(cs.fault_code == 0u && cs.fault_addr == 0u);
+    CHECK(cs.reset_count == 1u);
+    CHECK(cs.last_fence == 0u && cs.completed_fence == 0u);
+    w.opcode = AURORA_WORK_NOP;
+    w.payload = 0u;
+    aurora_fence_obj *f4 = NULL;
+    CHECK(aurora_queue_submit(q, &w, &f4) == AURORA_OK); /* timeline restarted */
+    if (f4 != NULL) {
+        aurora_fence_info fi;
+        CHECK(aurora_fence_query(ctx, f4, &fi) == AURORA_OK && fi.seq == 1u);
+    }
+
+    CHECK(aurora_queue_reset(q) == AURORA_OK);
+    CHECK(aurora_queue_query(q, &qs) == AURORA_OK);
+    CHECK(qs.submitted == 0u && qs.completed == 0u && qs.last_fence == 0u);
+    /* One reset from aurora_context_reset(), one from aurora_queue_reset(). */
+    CHECK(qs.reset_count == 2u);
+    CHECK(aurora_queue_reset(NULL) == AURORA_ERR_INVAL);
+
+    CHECK(aurora_fence_destroy(NULL) == AURORA_ERR_INVAL);
+    if (f1 != NULL) {
+        CHECK(aurora_fence_destroy(f1) == AURORA_OK);
+    }
+    if (f2 != NULL) {
+        CHECK(aurora_fence_destroy(f2) == AURORA_OK);
+    }
+    if (f4 != NULL) {
+        CHECK(aurora_fence_destroy(f4) == AURORA_OK);
+    }
+    if (desc_bo != NULL) {
+        CHECK(aurora_vm_unmap(ctx, 0x500000, 4096) == AURORA_OK);
+        CHECK(aurora_bo_free(dev, desc_bo) == AURORA_OK);
+    }
+    CHECK(aurora_queue_destroy(NULL) == AURORA_ERR_INVAL);
+    CHECK(aurora_queue_destroy(q) == AURORA_OK);
+    CHECK(aurora_context_destroy(ctx) == AURORA_OK);
+    CHECK(aurora_context_destroy(ctx_b) == AURORA_OK);
+    aurora_device_close(dev);
+}
+
+static void test_context_isolation_and_reset(void) {
+    aurora_device *dev = aurora_device_open(NULL, NULL);
+    CHECK(dev != NULL);
+    if (dev == NULL) {
+        return;
+    }
+    aurora_context *a = NULL, *b = NULL;
+    CHECK(aurora_context_create(dev, NULL, &a) == AURORA_OK);
+    CHECK(aurora_context_create(dev, NULL, &b) == AURORA_OK);
+    if (a == NULL || b == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+    aurora_queue_desc qd;
+    memset(&qd, 0, sizeof(qd));
+    qd.ring_size = 64u;
+    aurora_queue *qa = NULL, *qb = NULL;
+    CHECK(aurora_queue_create(a, &qd, &qa) == AURORA_OK);
+    CHECK(aurora_queue_create(b, &qd, &qb) == AURORA_OK);
+    if (qa == NULL || qb == NULL) {
+        aurora_device_close(dev);
+        return;
+    }
+
+    aurora_queue_work w;
+    memset(&w, 0, sizeof(w));
+    w.opcode = AURORA_WORK_NOP;
+    aurora_fence_obj *fa = NULL, *fb = NULL;
+    CHECK(aurora_queue_submit(qa, &w, &fa) == AURORA_OK);
+    CHECK(aurora_queue_submit(qb, &w, &fb) == AURORA_OK);
+    if (fa != NULL) {
+        aurora_fence_info fi;
+        CHECK(aurora_fence_query(a, fa, &fi) == AURORA_OK && fi.seq == 1u);
+        CHECK(aurora_fence_wait(b, fa, 0u) == AURORA_ERR_PERM);
+    }
+    if (fb != NULL) {
+        aurora_fence_info fi;
+        CHECK(aurora_fence_query(b, fb, &fi) == AURORA_OK && fi.seq == 1u);
+    }
+
+    /* Fault both contexts, then reset only A. */
+    w.opcode = AURORA_WORK_DISPATCH;
+    w.payload = 0x510000u;
+    CHECK(aurora_queue_submit(qa, &w, NULL) == AURORA_ERR_FAULT);
+    w.payload = 0x610000u;
+    CHECK(aurora_queue_submit(qb, &w, NULL) == AURORA_ERR_FAULT);
+
+    aurora_context_state sa, sb;
+    CHECK(aurora_context_query(a, &sa) == AURORA_OK);
+    CHECK(aurora_context_query(b, &sb) == AURORA_OK);
+    CHECK((sa.flags & AURORA_CTX_STATE_FAULTED) != 0u);
+    CHECK((sb.flags & AURORA_CTX_STATE_FAULTED) != 0u);
+    CHECK(sa.fault_addr == 0x510000u && sb.fault_addr == 0x610000u);
+
+    CHECK(aurora_context_reset(a) == AURORA_OK);
+    CHECK(aurora_context_query(a, &sa) == AURORA_OK);
+    CHECK(aurora_context_query(b, &sb) == AURORA_OK);
+    CHECK((sa.flags & AURORA_CTX_STATE_FAULTED) == 0u);
+    CHECK((sb.flags & AURORA_CTX_STATE_FAULTED) != 0u);
+    CHECK(sa.reset_count == 1u && sb.reset_count == 0u);
+    CHECK(sa.last_fence == 0u && sb.last_fence == 1u);
+    CHECK(sb.fault_addr == 0x610000u);
+
+    w.opcode = AURORA_WORK_NOP;
+    w.payload = 0u;
+    aurora_fence_obj *fa2 = NULL;
+    CHECK(aurora_queue_submit(qa, &w, &fa2) == AURORA_OK);
+    CHECK(aurora_queue_submit(qb, &w, NULL) == AURORA_ERR_BUSY);
+    CHECK(aurora_context_query(a, &sa) == AURORA_OK && sa.last_fence == 1u);
+    CHECK(aurora_context_query(b, &sb) == AURORA_OK && sb.last_fence == 1u);
+
+    CHECK(aurora_context_reset(b) == AURORA_OK);
+    aurora_fence_obj *fb2 = NULL;
+    CHECK(aurora_queue_submit(qb, &w, &fb2) == AURORA_OK);
+    CHECK(aurora_context_query(a, &sa) == AURORA_OK && sa.last_fence == 1u);
+    CHECK(aurora_context_query(b, &sb) == AURORA_OK && sb.last_fence == 1u);
+
+    if (fa != NULL) {
+        CHECK(aurora_fence_destroy(fa) == AURORA_OK);
+    }
+    if (fb != NULL) {
+        CHECK(aurora_fence_destroy(fb) == AURORA_OK);
+    }
+    if (fa2 != NULL) {
+        CHECK(aurora_fence_destroy(fa2) == AURORA_OK);
+    }
+    if (fb2 != NULL) {
+        CHECK(aurora_fence_destroy(fb2) == AURORA_OK);
+    }
+    CHECK(aurora_queue_destroy(qa) == AURORA_OK);
+    CHECK(aurora_queue_destroy(qb) == AURORA_OK);
+    CHECK(aurora_context_destroy(a) == AURORA_OK);
+    CHECK(aurora_context_destroy(b) == AURORA_OK);
+    aurora_device_close(dev);
+}
+
 int main(void) {
     test_open_close();
     test_device_memory();
@@ -477,6 +915,10 @@ int main(void) {
     test_kernel_and_launch();
     test_raster();
     test_scripts();
+    test_context_lifecycle();
+    test_context_vm();
+    test_queues_and_fences();
+    test_context_isolation_and_reset();
 
     if (failures != 0) {
         fprintf(stderr, "test_libaurora: %d/%d checks FAILED\n", failures, checks);

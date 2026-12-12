@@ -28,6 +28,16 @@ struct aurora_backend_ops {
     int (*run_script)(aurora_device *dev, const char *script);
     /* True if a device-only BO may be mapped to a host pointer by this backend. */
     bool map_device_only;
+    /*
+     * G7.5: true if this backend can provide isolated contexts, VM maps and
+     * queues.  A backend that cannot must leave this false; the core then
+     * rejects aurora_context_create() with AURORA_ERR_NOSYS and explains the
+     * missing hook instead of faking isolation.
+     */
+    bool supports_contexts;
+    /* Ring the doorbell for one validated work item.  Optional. */
+    int (*queue_submit)(struct aurora_queue *q,
+                        const aurora_queue_work *work);
 };
 
 struct aurora_free_range {
@@ -43,7 +53,60 @@ struct aurora_bo {
     uint64_t reserved; /* page-rounded size (free-list accounting) */
     uint32_t flags;
     unsigned map_count;
+    /* G7.5: non-NULL for a context-private BO; only this context may map it. */
+    struct aurora_context *owner;
     struct aurora_bo *next;
+};
+
+struct aurora_vm_map {
+    struct aurora_vm_map *next; /* sorted by va */
+    struct aurora_bo *bo;
+    uint64_t va;
+    uint64_t size;
+    uint64_t offset;
+    uint32_t flags;
+};
+
+struct aurora_queue {
+    struct aurora_context *ctx;
+    struct aurora_bo *ring; /* internal host-visible ring BO */
+    struct aurora_queue *next;
+    uint32_t id;
+    uint32_t ring_size;
+    uint32_t priority;
+    uint32_t flags;
+    uint32_t reset_count;
+    uint32_t ring_head;
+    uint32_t ring_tail;
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t last_fence;
+};
+
+struct aurora_fence_obj {
+    struct aurora_context *ctx;
+    struct aurora_fence_obj *next;
+    uint64_t seq;
+    bool signaled;
+};
+
+struct aurora_context {
+    aurora_device *dev;
+    struct aurora_context *next;
+    struct aurora_vm_map *maps;
+    struct aurora_queue *queues;
+    struct aurora_fence_obj *fences;
+    uint32_t id;
+    uint32_t next_queue_id;
+    uint16_t asid;
+    unsigned private_bos;
+    unsigned queue_count;
+    bool faulted;
+    uint32_t fault_code;
+    uint64_t fault_addr;
+    uint32_t reset_count;
+    uint64_t timeline_seq;
+    uint64_t completed_seq;
 };
 
 struct aurora_device {
@@ -68,6 +131,10 @@ struct aurora_device {
     uint64_t fence_seq;
     uint32_t version;
 
+    /* G7.5 contexts and their per-context VM/queue/fence state. */
+    struct aurora_context *contexts;
+    uint32_t next_context_id;
+
     bool last_launch_valid;
     aurora_launch_info last_launch;
     bool last_raster_valid;
@@ -79,6 +146,14 @@ struct aurora_device {
 /* Backends. */
 const struct aurora_backend_ops *aurora_backend_mock(void);
 const struct aurora_backend_ops *aurora_backend_sim(void);
+
+/* BO lookup shared with the G7.5 context/VM implementation. */
+struct aurora_bo *aurora_find_bo(const aurora_device *dev,
+                                 const aurora_bo *bo);
+/* True if any context maps [bo] through its GPU page table. */
+bool aurora_bo_has_vm_maps(const aurora_device *dev, const aurora_bo *bo);
+/* Tear down all contexts (and internal queue rings/fences) during device close. */
+void aurora_contexts_free_all(struct aurora_device *dev);
 
 /* Error plumbing (thread-local).  aurora_note_error() overwrites the message
  * of an existing error only if the new code is non-zero. */

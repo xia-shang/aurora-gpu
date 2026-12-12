@@ -1213,7 +1213,8 @@ compression.
 
 ### G7 — Front-end, contexts, preemption and firmware
 
-**Status:** partial (multi-ring + per-context hang watchdog slice). The `CommandProcessor` now
+**Status:** partial (multi-ring + per-context hang watchdog + G7.5 user-space
+ABI slice). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -1239,7 +1240,21 @@ set; `CP_CTX_CLEAR_FAULT` or `CP_CTX_RESET` recovers it. The RTL is verified
 in `tests/cp/cp_ctx_tb.cpp` (threshold trip, other-context continuation,
 clearFault/reset recovery, no idle false trigger) and by the
 `tests/soc/run_soc.sh --ring-multi` hang phase (a never-satisfied `WAIT`).
-Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), ASID/VMID,
+G7.5's first increment (G7.5a) lands the **user-space half of the
+driver/kernel ABI**: opaque contexts with an allocated ASID/VMID, per-context
+GPU virtual-address maps over UMA BOs, context-private BOs, hardware queues
+with a ring/doorbell and 0..3 priority, sequence timeline fences with
+owner-scoped wait/query, and per-context/per-queue fault query and reset. The
+mock backend enforces cross-context address/fence rejection and reset
+isolation deterministically (`tests/driver/test_libaurora.c`, 415 checks).
+`AURORA_ABI_VERSION` is 2. The Verilator script backend rejects
+`aurora_context_create()` with `AURORA_ERR_NOSYS`: the CP RTL already has the
+`CP_CTX_*` bank/fences/reset, but `sim/main.cpp` has no
+program-doorbell-poll/readback command for it and MMIO is not persisted across
+runs, so there is no honest simulator path yet. **No kernel module, DRM or
+ioctl layer is included.**
+Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
+ASID/VMID tagging, a kernel shim, the simulator `CP_CTX` script hook,
 mid-command or instruction/warp-level preemption, full CU state save/restore,
 precise per-context fault records (PC/lane/address), nested IRQ handling,
 CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC and
@@ -1256,7 +1271,7 @@ coherence); see cp-abi §9.2.
 | G7.2 | Contexts: per-process GPU page tables (G4), ASID/VMID, context save/restore areas for RF, shared memory, scoreboards and CP state (D8). | RTL + firmware + save/restore tests. | Contexts restore bit-exactly across compute and graphics. |
 | G7.3 | Preemption: boundary-first, then warp/triangle boundaries; drain/abort; watchdog; measured latency budget. | RTL + firmware + latency test. | Preemption latency is measured and bounded; a hung context can be preempted. |
 | G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. |
-| G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. |
+| G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
 
 **Slice status (verified).** G7.1 is **partial**: four independent hardware
@@ -1272,9 +1287,13 @@ hung command can be detected by the per-context watchdog and then aborted by
 containment and per-context hang detection (threshold, head/opcode evidence,
 fault IRQ, no idle false trigger) are implemented for CP state; CU/raster/ROP
 state still needs a device drain/reset and exact per-context fault records
-(PC/lane/address). G7.2/G7.4/G7.5 remain at their prior foundation/bring-up
-levels. The remaining named work for this phase is: nested MCU IRQ handling,
-an IOMMU / per-process page-table aperture, per-context reset/drain of
+(PC/lane/address). G7.5 is **partial**: the user-space context/VM/queue/fence
+ABI and its mock-backend isolation tests are implemented (G7.5a), but there is
+no kernel module/DRM, no hardware page-table root, and the simulator/gem5
+full-system sequence has not run. G7.2/G7.4 remain at their prior
+foundation/bring-up levels. The remaining named work for this phase is: nested
+MCU IRQ handling, an IOMMU / per-process page-table aperture, a kernel shim and
+a simulator/gem5 `CP_CTX` submission path, per-context reset/drain of
 in-flight CU/raster/ROP state, context save/restore of RF/shared/scoreboards,
 exact PC/lane/address fault records, and host-coherent (or uncached) ring
 publication.
@@ -1301,7 +1320,7 @@ result exists. **Verification:** all of V0–V5 plus the release gate.
 **Depends on:** G0–G7.
 
 **Current levels (first no-rebuild gate run).** **V0 PASS on the gate rows**
-(Python 389 tests with 5 documented skips, libaurora 212 checks; V0 closure is
+(Python 389 tests with 5 documented skips, libaurora 415 checks; V0 closure is
 open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The **random ISA differential**
 increment runs seeds 0..63 × 300 integer-ALU/SETP/MISC and 32 seeds × 200

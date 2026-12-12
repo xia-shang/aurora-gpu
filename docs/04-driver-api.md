@@ -8,8 +8,11 @@ API differs from the target sketch below — use `docs/driver-impl.md` for the
 current functions.
 
 **Production note.** The current driver is a **bring-up** user-space library
-with no kernel interface, so there are no real per-process contexts, isolation
-or preemption. Those are G7 requirements in
+with no kernel interface. G7.5 adds a user-space **context/VM/queue/timeline
+ABI** (opaque context handles, ASID/VMID, per-context GPU virtual-address
+maps, hardware queues, sequence fences, per-context fault/reset query) and the
+mock backend enforces it, but there is still **no kernel module, DRM, ioctl
+layer or hardware page-table root**. Those are G7 requirements in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 their full-system evidence is V1/V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
@@ -23,6 +26,7 @@ their full-system evidence is V1/V2 in
 | Kernel descriptors | Implemented 64-byte DISPATCH and 128-byte DRAW descriptors; launch registers for the legacy path | ioctl wrappers |
 | Fences / IRQ | Implemented CP sequence fences + level IRQ; host `FENCE_SEQ`/`FENCE_ACK` on the legacy path | SoC interrupt controller |
 | Thread safety | Implemented per-object rules in `docs/driver-impl.md` §5 | Same rules across ioctls |
+| Contexts / VM / queues (G7.5) | Implemented in user space: opaque `aurora_context`, ASID/VMID, per-context VA map, queues, sequence fences, fault/reset query; mock backend only | Kernel shim over `/dev/aurora` + shared GPU page tables |
 
 ## 2. Userspace API (target ioctl shape)
 Opaque handles: `aurora_device`, `aurora_bo`, `aurora_cmdbuf`, `aurora_fence`.
@@ -57,6 +61,145 @@ int  aurora_reset(aurora_device *dev);
 `AURORA_BO_UNCACHED`; `aurora_map` on a device-only BO returns `-EOPNOTSUPP`.
 Command buffers are single-producer; `aurora_submit` detaches the buffer and
 returns a fence, after which it must be reset or destroyed.
+
+## 2.1 Implemented G7.5 context/VM/queue ABI (user space)
+
+G7.5 defines the user-space half of the production context ABI. It is
+implemented in `sw/libaurora/src/aurora_context.c`, exported from
+`sw/libaurora/include/aurora.h` and exercised by
+`tests/driver/test_libaurora.c`. `AURORA_ABI_VERSION` is **2**.
+
+**No kernel module or DRM is included.** The calls are shaped so a future
+ioctl backend can implement the same entry points, but the active
+implementation is the deterministic mock backend. The Verilator script backend
+does **not** provide the hook and rejects `aurora_context_create()` with
+`AURORA_ERR_NOSYS` (see §2.1.4).
+
+### 2.1.1 Handles and calls
+
+Opaque handles: `aurora_context`, `aurora_queue`, `aurora_fence_obj`
+(separate from the legacy `aurora_fence()` device-sequence call).
+
+```c
+int aurora_context_create(aurora_device *dev, const aurora_context_desc *desc,
+                          aurora_context **out);
+int aurora_context_destroy(aurora_context *ctx);
+int aurora_context_query(const aurora_context *ctx, aurora_context_state *out);
+int aurora_context_reset(aurora_context *ctx);
+
+int aurora_bo_alloc_ctx(aurora_context *ctx, size_t size, uint32_t flags,
+                        aurora_bo **out);
+
+int aurora_vm_map(aurora_context *ctx, aurora_bo *bo, uint64_t va,
+                  uint64_t offset, uint64_t size, uint32_t flags);
+int aurora_vm_unmap(aurora_context *ctx, uint64_t va, uint64_t size);
+
+int aurora_queue_create(aurora_context *ctx, const aurora_queue_desc *desc,
+                        aurora_queue **out);
+int aurora_queue_destroy(aurora_queue *q);
+int aurora_queue_reset(aurora_queue *q);
+int aurora_queue_set_priority(aurora_queue *q, uint32_t priority);
+int aurora_queue_query(const aurora_queue *q, aurora_queue_state *out);
+int aurora_queue_submit(aurora_queue *q, const aurora_queue_work *work,
+                        aurora_fence_obj **out_fence);
+
+int aurora_fence_wait(aurora_context *ctx, const aurora_fence_obj *f,
+                      uint64_t timeout_ns);
+int aurora_fence_query(aurora_context *ctx, const aurora_fence_obj *f,
+                       aurora_fence_info *out);
+int aurora_fence_destroy(aurora_fence_obj *f);
+
+int aurora_context_timeline(aurora_context *ctx, uint64_t *completed,
+                            uint64_t *submitted);
+int aurora_context_timeline_wait(aurora_context *ctx, uint64_t seq,
+                                 uint64_t timeout_ns);
+```
+
+`aurora_context_desc` is `{flags, asid, reserved}`: `flags`/`reserved` must be
+zero; `asid == 0` allocates a free 8-bit ASID, an explicit `1..255` must be
+unused. `aurora_context_state` reports the context id, ASID, live queue and
+VM-map counts, `AURORA_CTX_STATE_FAULTED`, `fault_code`, `fault_addr`,
+`reset_count`, `last_fence` and `completed_fence`.
+
+`aurora_vm_map` maps a BO range into the context's **own** GPU virtual-address
+space. VA, BO offset and size are 4 KiB aligned and must fit in the BO and in
+the 40-bit VA limit (`AURORA_VM_VA_LIMIT`). Flags are
+`AURORA_VM_READ|WRITE|EXEC` (zero means all three). Overlapping VA ranges in
+one context fail with `AURORA_ERR_BUSY`; unmapping requires an exact range and
+is per-context (`AURORA_ERR_NOENT` otherwise).
+
+A context-private BO (`aurora_bo_alloc_ctx`) may only be mapped by its owning
+context (`AURORA_ERR_PERM`). Device-global BOs remain shareable, but each
+context needs its own `aurora_vm_map`; mapping in one context never makes the
+VA visible in another. A BO cannot be freed while any context maps it or while
+a host mapping is outstanding (`AURORA_ERR_BUSY`).
+
+`aurora_queue_desc` is `{ring_size, priority, flags, reserved}`. `ring_size` is
+a power of two in `64..1 MiB`; `priority` is `0..3` (3 highest); unknown flags
+are rejected. Queue creation allocates an internal host-visible ring BO and
+zeroes it. `aurora_queue_submit` is the doorbell: it validates one
+`aurora_queue_work`, writes the 16-byte `AuroraCmd` header into the ring,
+advances tail/head and returns a signaled sequence fence on the mock backend.
+Work opcodes match `AuroraCmd`: `NOP`, `DISPATCH` (64-byte descriptor VA),
+`DRAW` (128-byte descriptor VA), `FENCE` (no payload) and `TIMESTAMP`
+(8-byte writable VA). Flags are `FENCE_AFTER` and `IRQ_ON_COMPLETE`.
+
+A descriptor/timestamp VA is resolved **only in the submitting queue's
+context**. An unmapped or cross-context VA latches CP/ABI fault `0x41` on that
+context, sets its faulted flag and address, and returns `AURORA_ERR_FAULT`.
+Further submits on that context return `AURORA_ERR_BUSY` until
+`aurora_context_reset()`. Queue state reports id, priority, ring size, flags,
+reset count, submitted/completed counts, last fence and ring head/tail.
+
+`aurora_context_reset()` aborts only that context's pending work, clears its
+fault and restarts its sequence timeline at 0 while preserving VM maps and
+queue objects. `aurora_queue_reset()` resets only one queue's counters and
+ring pointers. Other contexts keep their fences, faults and counters. Fence
+wait/query through a different context fails with `AURORA_ERR_PERM`; a fence
+sequence already retired is satisfied immediately, a future sequence returns
+`AURORA_ERR_TIMEDOUT` on a synchronous backend.
+
+Lifecycle: `aurora_context_destroy()` fails with `AURORA_ERR_BUSY` while the
+context still owns a queue, a fence object or a private BO. Destroy those
+first. Closing the device tears everything down.
+
+### 2.1.2 Isolation rules
+
+1. One context cannot address another context's VA: each context has an
+   independent map and queue submissions resolve in their own map.
+2. One context cannot signal or wait on another context's fence: fence objects
+   carry their owner and reject cross-context wait/query with `EPERM`.
+3. Per-context reset affects only its own work/fault/timeline; per-queue reset
+   affects only that queue.
+4. A context cannot map another context's private BO, and a BO cannot be freed
+   while a context maps it.
+5. Handles from another device are rejected like existing BO handles.
+
+### 2.1.3 Kernel-shim readiness
+
+The ABI keeps all isolation decisions in the core (`aurora_context.c`) and
+needs only one backend operation: ring a queue doorbell and retire or queue one
+work item. An ioctl/SoC backend maps: context create → ASID/page-table root
+allocation; VM map → page-table update; queue create → ring BO + CP_CTX
+programming; submit → `CP_CTX_TAIL` doorbell; fence wait → `CP_CTX_FENCE_ACK`
+and the context IRQ; reset → `CP_CTX_RESET`/`CP_CTX_CLEAR_FAULT`.
+
+### 2.1.4 Current backend support and the missing simulator hook
+
+| Backend | Contexts/VM/queues | Submission |
+|---|---|---|
+| `mock` | Implemented and enforced | Synchronous, deterministic ABI/isolation model: retires headers without executing AISA; sequence fence signaled on return |
+| `verilator-sim` | `aurora_context_create()` returns `AURORA_ERR_NOSYS` | Not implemented |
+
+The RTL already has the per-context bank (`CP_CTX_*`, `docs/cp-abi.md` §9.4)
+and per-context fences/reset. The **missing hook is in the simulator script
+interface**, not the CP: `sim/main.cpp`'s grammar has no command to write the
+`CP_CTX_*` bank, ring `CP_CTX_TAIL`, poll `CP_CTX_FENCE_ACK`/`CP_CTX_FAULT`
+and return the values to the driver, and MMIO is not persisted across
+simulator processes (`docs/driver-impl.md` §3.4). The backend therefore fails
+loudly with a message naming `CP_CTX` and refuses to fake isolation. Adding
+that `Q`-style script command (or a kernel-shim backend) is the remaining
+transport gap.
 
 ## 3. MMIO map (implemented)
 BAR0 is a 32-bit little-endian register window; writes to other offsets are
@@ -212,11 +355,17 @@ Errors: `0`; `-EINVAL`; `-ENOMEM`; `-EFAULT`; `-EBUSY`; `-ETIMEDOUT`; `-EIO`
 
 Thread safety: `aurora_device` is safe for independent command buffers; a BO's
 `map`/`unmap` and a command buffer's record/submit calls are caller-serialized.
-One context per thread is recommended; fences are reference-counted.
+One context per thread is recommended. G7.5 fence objects are owned by their
+submitting context (not reference-counted); destroy them before destroying
+the context. The context/VM/queue handles are caller-serialized: a context, its
+VM map, its queues and its fences must not be mutated concurrently from two
+threads.
+Cross-context operations are rejected by the API (`EPERM`) rather than being
+silently retargeted.
 
 Versioning: `MAGIC`/`VERSION` gate the register ABI; ioctls carry a size field
-and reject unknown sizes; `AURORA_ABI_VERSION` is exported from `libaurora`. A
-major mismatch fails loudly instead of probing.
+and reject unknown sizes; `AURORA_ABI_VERSION` (currently **2**) is exported
+from `libaurora`. A major mismatch fails loudly instead of probing.
 
 See [`docs/05-vulkan.md`](05-vulkan.md) and
 [`docs/09-host-integration.md`](09-host-integration.md).

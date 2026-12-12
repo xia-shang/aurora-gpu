@@ -209,7 +209,11 @@ static char *make_temp_dir(void) {
 /* Buffer objects                                                            */
 /* ------------------------------------------------------------------------- */
 
-static struct aurora_bo *find_bo(const aurora_device *dev, const aurora_bo *bo) {
+struct aurora_bo *aurora_find_bo(const aurora_device *dev,
+                                 const aurora_bo *bo) {
+    if (dev == NULL || bo == NULL) {
+        return NULL;
+    }
     for (struct aurora_bo *it = dev->bos; it != NULL; it = it->next) {
         if (it == bo) {
             return it;
@@ -326,13 +330,21 @@ int aurora_bo_free(aurora_device *dev, aurora_bo *bo) {
     if (dev == NULL || bo == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "null device or BO");
     }
-    if (bo->dev != dev || find_bo(dev, bo) == NULL) {
+    if (bo->dev != dev || aurora_find_bo(dev, bo) == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "BO does not belong to device");
     }
     if (bo->map_count != 0u) {
         return aurora_set_error(AURORA_ERR_BUSY,
                                 "BO is mapped (%u outstanding maps)",
                                 bo->map_count);
+    }
+    if (aurora_bo_has_vm_maps(dev, bo)) {
+        return aurora_set_error(AURORA_ERR_BUSY,
+                                "BO is mapped into a context VM");
+    }
+    if (bo->owner != NULL) {
+        bo->owner->private_bos--;
+        bo->owner = NULL;
     }
     struct aurora_bo **pp = &dev->bos;
     while (*pp != NULL && *pp != bo) {
@@ -359,7 +371,7 @@ int aurora_bo_map(aurora_device *dev, aurora_bo *bo, void **ptr) {
     if (dev == NULL || bo == NULL || ptr == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "null device, BO or out pointer");
     }
-    if (bo->dev != dev || find_bo(dev, bo) == NULL) {
+    if (bo->dev != dev || aurora_find_bo(dev, bo) == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "BO does not belong to device");
     }
     if ((bo->flags & AURORA_BO_HOST_VISIBLE) == 0u && !dev->ops->map_device_only) {
@@ -376,7 +388,7 @@ int aurora_bo_unmap(aurora_device *dev, aurora_bo *bo) {
     if (dev == NULL || bo == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "null device or BO");
     }
-    if (bo->dev != dev || find_bo(dev, bo) == NULL) {
+    if (bo->dev != dev || aurora_find_bo(dev, bo) == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "BO does not belong to device");
     }
     if (bo->map_count == 0u) {
@@ -401,7 +413,7 @@ int aurora_bo_read(aurora_device *dev, const aurora_bo *bo, size_t offset,
     if (dev == NULL || bo == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "null device or BO");
     }
-    if (bo->dev != dev || find_bo(dev, bo) == NULL) {
+    if (bo->dev != dev || aurora_find_bo(dev, bo) == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "BO does not belong to device");
     }
     if (len == 0u) {
@@ -424,7 +436,7 @@ int aurora_bo_write(aurora_device *dev, aurora_bo *bo, size_t offset,
     if (dev == NULL || bo == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "null device or BO");
     }
-    if (bo->dev != dev || find_bo(dev, bo) == NULL) {
+    if (bo->dev != dev || aurora_find_bo(dev, bo) == NULL) {
         return aurora_set_error(AURORA_ERR_INVAL, "BO does not belong to device");
     }
     if (len == 0u) {
@@ -1268,6 +1280,9 @@ static void device_destroy(aurora_device *dev) {
     if (dev->ops != NULL && dev->ops->close != NULL) {
         dev->ops->close(dev);
     }
+    /* Contexts own VM maps, queues (with their internal ring BOs) and fences;
+     * tear them down before the remaining BO list. */
+    aurora_contexts_free_all(dev);
     struct aurora_bo *bo = dev->bos;
     while (bo != NULL) {
         struct aurora_bo *next = bo->next;

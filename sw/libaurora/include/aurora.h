@@ -28,7 +28,7 @@ extern "C" {
 #endif
 
 /* ABI version exported by this library.  Bumped on incompatible API changes. */
-#define AURORA_ABI_VERSION 1u
+#define AURORA_ABI_VERSION 2u
 
 /* Register-file magic value ("AURO") and version of the current RTL. */
 #define AURORA_MAGIC 0x4155524Fu
@@ -73,6 +73,9 @@ typedef enum aurora_bo_flags {
 
 typedef struct aurora_device aurora_device;
 typedef struct aurora_bo aurora_bo;
+typedef struct aurora_context aurora_context;
+typedef struct aurora_queue aurora_queue;
+typedef struct aurora_fence_obj aurora_fence_obj;
 
 /* Description of the most recent launch (diagnostics and tests).
  * grid is 0 when it was derived on-device by an "LF" launch and is therefore
@@ -157,6 +160,184 @@ int aurora_bo_read(aurora_device *dev, const aurora_bo *bo, size_t offset,
                    void *buf, size_t len);
 int aurora_bo_write(aurora_device *dev, aurora_bo *bo, size_t offset,
                     const void *buf, size_t len);
+
+/*
+ * Allocate a context-private BO (G7.5).  A private BO may only be mapped into
+ * its owning context; mapping it from another context fails with
+ * AURORA_ERR_PERM.  Device-global BOs from aurora_bo_alloc() remain shareable
+ * through each context's own GPU page table.  The context cannot be destroyed
+ * while a private BO is still allocated.
+ */
+int aurora_bo_alloc_ctx(aurora_context *ctx, size_t size, uint32_t flags,
+                        aurora_bo **out);
+
+/* ------------------------------------------------------------------------- */
+/* Contexts, VM, queues and fences (G7.5 user-space ABI)                     */
+/* ------------------------------------------------------------------------- */
+
+/*
+ * This is the user-space half of the G7.5 driver/kernel ABI.  It is shaped so
+ * that a kernel shim (ioctl/DRM) can implement the same calls later.  No
+ * kernel module or DRM is included in this tree.
+ *
+ * Isolation rules:
+ *   - each context owns a private GPU virtual-address map (an ASID/VMID and a
+ *     future page-table root); a VA mapped in one context is not visible in
+ *     another;
+ *   - a private BO cannot be mapped outside its owning context;
+ *   - a queue resolves descriptor VAs only in its own context, so a submit
+ *     with another context's VA faults that context (and only that context);
+ *   - a fence belongs to the context that submitted it; waiting on or querying
+ *     it through another context fails with AURORA_ERR_PERM;
+ *   - aurora_context_reset() and aurora_queue_reset() destroy only their own
+ *     pending work and fault state.
+ */
+
+/* GPU virtual-address page size and limit used by the context VM map. */
+#define AURORA_VM_PAGE_SIZE 4096ull
+#define AURORA_VM_VA_LIMIT (1ull << 40)
+
+/* VM mapping permissions.  flags == 0 means read|write|execute. */
+typedef enum aurora_vm_flags {
+    AURORA_VM_READ = 1u << 0,
+    AURORA_VM_WRITE = 1u << 1,
+    AURORA_VM_EXEC = 1u << 2
+} aurora_vm_flags;
+
+/* Context creation descriptor.  flags and reserved must be zero. */
+typedef struct aurora_context_desc {
+    uint32_t flags;
+    uint16_t asid; /* 0: allocate automatically; 1..255: explicit, must be free */
+    uint16_t reserved;
+} aurora_context_desc;
+
+/* Context state.  flags: bit0 faulted. */
+#define AURORA_CTX_STATE_FAULTED (1u << 0)
+
+typedef struct aurora_context_state {
+    uint32_t context_id;
+    uint16_t asid;
+    uint16_t queue_count;
+    uint32_t vm_map_count;
+    uint32_t flags;
+    uint32_t fault_code; /* 0 = none, otherwise a CP/ABI fault code */
+    uint32_t reset_count;
+    uint64_t fault_addr;
+    uint64_t last_fence;      /* most recently submitted timeline sequence */
+    uint64_t completed_fence; /* highest completed timeline sequence */
+} aurora_context_state;
+
+/* Maximum number of hardware queues per context (matches the CP context pool). */
+#define AURORA_MAX_QUEUES_PER_CONTEXT 8u
+
+/* Queue creation descriptor.  flags and reserved must be zero. */
+typedef struct aurora_queue_desc {
+    uint32_t ring_size; /* bytes, power of two, >= 64 */
+    uint32_t priority;  /* 0 (lowest) .. 3 (highest) */
+    uint32_t flags;
+    uint32_t reserved;
+} aurora_queue_desc;
+
+/* Queue state.  flags: bit0 enabled, bit1 faulted. */
+#define AURORA_QUEUE_STATE_ENABLED (1u << 0)
+#define AURORA_QUEUE_STATE_FAULTED (1u << 1)
+
+typedef struct aurora_queue_state {
+    uint32_t queue_id;
+    uint32_t priority;
+    uint32_t ring_size;
+    uint32_t flags;
+    uint32_t reset_count;
+    uint64_t submitted;
+    uint64_t completed;
+    uint64_t last_fence;
+    uint32_t ring_head;
+    uint32_t ring_tail;
+} aurora_queue_state;
+
+/* Queue work opcodes.  Values match the AuroraCmd header in docs/cp-abi.md. */
+typedef enum aurora_work_opcode {
+    AURORA_WORK_NOP = 0,
+    AURORA_WORK_DISPATCH = 1,  /* payload = GPU VA of a 64-byte dispatch descriptor */
+    AURORA_WORK_DRAW = 2,      /* payload = GPU VA of a 128-byte draw descriptor */
+    AURORA_WORK_FENCE = 5,     /* payload must be 0; submits a sequence fence */
+    AURORA_WORK_TIMESTAMP = 7  /* payload = GPU VA of an 8-byte writable timestamp */
+} aurora_work_opcode;
+
+/* Work flags.  Backends may retire synchronously (mock) or asynchronously. */
+#define AURORA_WORK_FENCE_AFTER (1u << 0)
+#define AURORA_WORK_IRQ_ON_COMPLETE (1u << 1)
+
+typedef struct aurora_queue_work {
+    uint32_t opcode; /* enum aurora_work_opcode */
+    uint32_t flags;  /* AURORA_WORK_* */
+    uint64_t payload;
+} aurora_queue_work;
+
+/* Fence query result.  signaled is 0 or 1. */
+typedef struct aurora_fence_info {
+    uint64_t seq;
+    uint32_t signaled;
+    uint32_t context_id;
+} aurora_fence_info;
+
+/*
+ * Create/destroy a context.  desc may be NULL for defaults.  Destroy fails
+ * with AURORA_ERR_BUSY while the context still owns queues, fences or private
+ * BOs; destroy those first.  It is also forbidden to use a context handle
+ * after destruction.
+ */
+int aurora_context_create(aurora_device *dev, const aurora_context_desc *desc,
+                          aurora_context **out);
+int aurora_context_destroy(aurora_context *ctx);
+int aurora_context_query(const aurora_context *ctx, aurora_context_state *out);
+
+/*
+ * Map a BO range into a context's GPU virtual-address space at va.
+ * va, offset and size must be page aligned and non-zero; the range must fit
+ * inside the BO.  Mapping into one context never changes another context.
+ */
+int aurora_vm_map(aurora_context *ctx, aurora_bo *bo, uint64_t va,
+                  uint64_t offset, uint64_t size, uint32_t flags);
+int aurora_vm_unmap(aurora_context *ctx, uint64_t va, uint64_t size);
+
+/* Create/destroy/reset a hardware queue owned by ctx. */
+int aurora_queue_create(aurora_context *ctx, const aurora_queue_desc *desc,
+                        aurora_queue **out);
+int aurora_queue_destroy(aurora_queue *q);
+int aurora_queue_reset(aurora_queue *q);
+int aurora_queue_set_priority(aurora_queue *q, uint32_t priority);
+int aurora_queue_query(const aurora_queue *q, aurora_queue_state *out);
+
+/*
+ * Ring the queue doorbell with one work item.  On success *out_fence (optional)
+ * receives a signaled sequence fence.  Synchronous backends have completed the
+ * work before returning; an asynchronous backend returns an unsignaled fence.
+ * A descriptor VA that is not mapped in this queue's context latches a fault
+ * on that context (AURORA_ERR_FAULT) and requires aurora_context_reset().
+ */
+int aurora_queue_submit(aurora_queue *q, const aurora_queue_work *work,
+                        aurora_fence_obj **out_fence);
+
+/* Wait for (or query) a fence through its owning context. */
+int aurora_fence_wait(aurora_context *ctx, const aurora_fence_obj *f,
+                      uint64_t timeout_ns);
+int aurora_fence_query(aurora_context *ctx, const aurora_fence_obj *f,
+                       aurora_fence_info *out);
+int aurora_fence_destroy(aurora_fence_obj *f);
+
+/* Read the context timeline or wait for an already-submitted sequence. */
+int aurora_context_timeline(aurora_context *ctx, uint64_t *completed,
+                            uint64_t *submitted);
+int aurora_context_timeline_wait(aurora_context *ctx, uint64_t seq,
+                                 uint64_t timeout_ns);
+
+/*
+ * Reset a context's CP/timeline state: abort pending work, clear faults and
+ * reset its sequence timeline.  VM mappings and queue objects are preserved;
+ * other contexts are untouched.  Returns AURORA_OK.
+ */
+int aurora_context_reset(aurora_context *ctx);
 
 /* ------------------------------------------------------------------------- */
 /* Raw device memory (bring-up/debug / flat-image model)                     */
