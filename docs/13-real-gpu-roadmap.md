@@ -1121,6 +1121,25 @@ The default Verilator config stays MMA-free. Still open: FP8/BF16/TF32/INT4,
 ICD/`SimBackend` cooperative-matrix launch path. **Verification:** V0/V1/V2 +
 V5. **Depends on:** G1–G4.
 
+**General-compute atomics (G5 bring-up increment).** Independent of the
+tensor work packages, the LLVM compiler now lowers the 32-bit integer SPIR-V
+RMW atomics (`OpAtomicIAdd`, `OpAtomicISub`, `OpAtomicSMin`, `OpAtomicUMin`,
+`OpAtomicSMax`, `OpAtomicUMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`,
+`OpAtomicExchange`, `OpAtomicCompareExchange`) on storage buffers and
+workgroup memory to AISA `ATOM`/`ATOMS`, and both the RefBackend and the RTL
+`SimBackend` execute them.  The AISA v1 word is sequentially consistent at
+device scope, so the Device/Workgroup/Subgroup/Invocation scopes and the
+Relaxed/Acquire/Release/AcquireRelease/SequentiallyConsistent orders are
+subsumed; the RTL requires `imm18[17:3]=0`, so the compiler folds a constant
+byte offset into the address register.  Recorded evidence: `atomic.spv`
+(2×64 threads, 13 contended atomics per invocation) passes on RefBackend
+(245 AISA words, 980 warp instructions) and on the RTL model (20,457 cycles);
+`test_sim_backend` and `llvm_compiler` run the positive and negative vectors.
+**Explicitly deferred:** 8/16/64-bit and floating-point atomics (the RTL
+implements 32-bit `ATOM`/`ATOMS` only), `OpAtomicLoad`/`Store`/flag ops, and
+the AISA v2 scoped class-7 atomic encodings with a real weak-memory model
+(G4).
+
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G5.1 | MMA ISA/numerics contract: `m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32, INT4, FP32 accumulate, packed destinations, NaN/rounding rules. | Spec + emulator + numeric vectors. | Every advertised shape/type has a golden numerics test. |

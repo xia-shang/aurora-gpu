@@ -10,6 +10,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -401,6 +402,127 @@ int main() {
             if (bad)
                 std::fprintf(stderr, "test_sim_backend: %s: %u mismatches\n",
                              c.name, bad);
+        }
+    }
+
+    // Atomics: the same 128-invocation atomic kernel on the RTL model.  The
+    // RTL implements 32-bit ATOM (global) with all eight selectors, returns the
+    // pre-update word and serialises each lane's RMW through the LSU.
+    {
+        std::vector<uint8_t> aspv;
+        const std::string apath = std::string(AURORA_SPV_DIR) + "/atomic.spv";
+        CHECK(read_file(apath.c_str(), &aspv));
+        if (!aspv.empty()) {
+            aurora::CompileResult acr =
+                aurora::compile_spirv(aspv.data(), aspv.size(), opts);
+            CHECK(acr.ok);
+            if (!acr.ok) {
+                std::fprintf(stderr, "test_sim_backend: atomic.spv: %s\n",
+                             acr.error.c_str());
+            } else {
+                CHECK(acr.bindings.size() == 3);
+                if (acr.bindings.size() == 3) {
+                    aurora::Memory amem;
+                    const uint64_t adata = amem.allocate(8192, 64, &err);
+                    const uint64_t asdata = amem.allocate(8192, 64, &err);
+                    const uint64_t aout = amem.allocate(8192, 64, &err);
+                    CHECK(adata && asdata && aout);
+                    std::vector<uint32_t> dw(2048, 0), sw(2048, 0),
+                        ow(2048, 0);
+                    dw[1] = 0xFFFFFFFFu;
+                    dw[3] = 0xFFFFFFFFu;
+                    dw[6] = 1000;
+                    dw[7] = 11;
+                    sw[0] = 0x7FFFFFFFu;
+                    sw[1] = 0x80000000u;
+                    CHECK(amem.write(adata, dw.data(), dw.size() * 4, &err));
+                    CHECK(amem.write(asdata, sw.data(), sw.size() * 4, &err));
+                    CHECK(amem.write(aout, ow.data(), ow.size() * 4, &err));
+
+                    aurora::Kernel ak;
+                    ak.name = "atomic";
+                    ak.code = acr.code;
+                    ak.entry_pc = acr.entry_pc[0];
+                    ak.smem_bytes = acr.smem_bytes;
+                    ak.num_gprs = acr.num_gprs;
+                    ak.launch.grid[0] = 2;
+                    ak.launch.grid[1] = 1;
+                    ak.launch.grid[2] = 1;
+                    ak.launch.block[0] = acr.local_size[0];
+                    ak.launch.block[1] = 1;
+                    ak.launch.block[2] = 1;
+                    CHECK(acr.local_size[0] == 64);
+                    ak.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&ak.constants, aurora::abi::HEADER_GRID,
+                        ak.launch.grid[0]);
+                    put(&ak.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&ak.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&ak.constants, aurora::abi::HEADER_BLOCK,
+                        ak.launch.block[0]);
+                    put(&ak.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&ak.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&ak.constants, aurora::abi::HEADER_SMEM,
+                        ak.smem_bytes);
+                    const uint64_t aaddrs[3] = {adata, asdata, aout};
+                    for (size_t i = 0; i < 3; ++i) {
+                        put(&ak.constants, acr.bindings[i].const_bank_offset,
+                            aaddrs[i]);
+                        const uint64_t range = 8192;
+                        put(&ak.constants,
+                            acr.bindings[i].const_bank_offset + 8, range);
+                    }
+                    aurora::DispatchResult ar = backend->dispatch(ak, amem);
+                    CHECK(ar.ok);
+                    if (!ar.ok) {
+                        std::fprintf(stderr,
+                                     "test_sim_backend: atomic dispatch: %s\n",
+                                     ar.fault.message.c_str());
+                    } else {
+                        CHECK(amem.read(adata, dw.data(), dw.size() * 4, &err));
+                        CHECK(amem.read(asdata, sw.data(), sw.size() * 4, &err));
+                        CHECK(amem.read(aout, ow.data(), ow.size() * 4, &err));
+                        CHECK(dw[0] == 128u);
+                        CHECK(dw[1] == 1u);
+                        CHECK(dw[2] == 128u);
+                        CHECK(dw[3] == 0xFFFFFF00u);
+                        CHECK(dw[4] == 0xFFu);
+                        CHECK(dw[5] == 0u);
+                        CHECK(dw[6] < 128u);
+                        CHECK(dw[7] == 22u);
+                        CHECK(dw[8] == 64u);
+                        uint32_t add_bad = 0, cas11 = 0, cas22 = 0,
+                                 exch_init = 0;
+                        std::vector<uint32_t> add_old(ow.begin(),
+                                                      ow.begin() + 128);
+                        std::sort(add_old.begin(), add_old.end());
+                        for (uint32_t i = 0; i < 128; ++i)
+                            if (add_old[i] != i) ++add_bad;
+                        for (uint32_t i = 896; i < 1024; ++i) {
+                            if (ow[i] == 11u) ++cas11;
+                            if (ow[i] == 22u) ++cas22;
+                        }
+                        for (uint32_t i = 768; i < 896; ++i)
+                            if (ow[i] == 1000u) ++exch_init;
+                        CHECK(add_bad == 0);
+                        CHECK(cas11 == 1u);
+                        CHECK(cas22 == 127u);
+                        CHECK(exch_init == 1u);
+                        CHECK(sw[0] == 1);
+                        CHECK(sw[1] == 128);
+                        CHECK(sw[2] == 0xFFFFFF80u);
+                        std::vector<uint32_t> shared_old(ow.begin() + 1408,
+                                                         ow.begin() + 1536);
+                        std::sort(shared_old.begin(), shared_old.end());
+                        uint32_t shared_bad = 0;
+                        for (uint32_t i = 0; i < 128; ++i)
+                            if (shared_old[i] != i / 2) ++shared_bad;
+                        CHECK(shared_bad == 0);
+                        std::printf("atomic RTL: 2x64 threads, %llu cycles\n",
+                                    static_cast<unsigned long long>(
+                                        ar.cycles));
+                    }
+                }
+            }
         }
     }
 

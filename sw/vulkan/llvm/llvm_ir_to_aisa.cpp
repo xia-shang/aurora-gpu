@@ -1255,6 +1255,94 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.atomic_i32") {
+        if (args.size() != 7)
+            return fail("LLVM backend: @aurora.atomic_i32 expects 7 arguments");
+        if (args[0].kind != Val::Ptr)
+            return fail("LLVM backend: atomic address is not a pointer");
+        const Val& p = args[0];
+        if (p.space != Val::Space::Global && p.space != Val::Space::Shared)
+            return fail("LLVM backend: atomics require a global (storage "
+                        "buffer) or shared pointer");
+        if (p.const_offset % 4 != 0)
+            return fail("LLVM backend: atomic address is not 4-byte aligned "
+                        "(constant offset " +
+                        std::to_string(p.const_offset) + ")");
+        int64_t selector = 0, typ = 0, scope = 0, semantics = 0;
+        if (!int_arg(3, &selector) || !int_arg(4, &typ) ||
+            !int_arg(5, &scope) || !int_arg(6, &semantics))
+            return false;
+        if (selector < 0 || selector > 7)
+            return fail("LLVM backend: unsupported atomic selector " +
+                        std::to_string(selector));
+        if (typ != aisa::TYP_U32 && typ != aisa::TYP_S32)
+            return fail("LLVM backend: only 32-bit atomics are supported "
+                        "(TYP_U32/TYP_S32); the RTL faults on other widths");
+        if (scope < 1 || scope > 4)
+            return fail("LLVM backend: unsupported SPIR-V atomic scope " +
+                        std::to_string(scope) +
+                        " (Device/Workgroup/Subgroup/Invocation only)");
+        if ((semantics & ~0x1E) != 0)
+            return fail("LLVM backend: unsupported SPIR-V atomic semantics 0x" +
+                        std::to_string(semantics) +
+                        " (Acquire/Release/AcquireRelease/"
+                        "SequentiallyConsistent only)");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        // AISA v1 atomics have no byte offset in imm18 (the RTL requires
+        // imm18[17:3] = 0), so fold a constant pointer offset into a private
+        // address register/pair instead.
+        int ra = p.reg;
+        int addr_temp = -1, addr_temp_n = 0;
+        if (p.space == Val::Space::Global) {
+            if (ra < 0 || (ra & 1) != 0)
+                return fail("LLVM backend: global atomic address pair must be "
+                            "an aligned register pair");
+            if (p.const_offset != 0) {
+                const int tmp = alloc_regs(2);
+                if (tmp < 0) return false;
+                b_.emit(aisa::make_mov(tmp, ra));
+                b_.emit(aisa::make_mov(tmp + 1, ra + 1));
+                materialize_int(kScratchC, p.const_offset);
+                add_to_pair(tmp, kScratchC);
+                ra = tmp;
+                addr_temp = tmp;
+                addr_temp_n = 2;
+            }
+        } else {
+            if (ra < 0) ra = 0;
+            if (p.const_offset != 0) {
+                const int tmp = alloc_regs(1);
+                if (tmp < 0) return false;
+                if (ra > 0)
+                    b_.emit(aisa::make_mov(tmp, ra));
+                else
+                    b_.emit(aisa::make_mov_imm(tmp, 0));
+                b_.emit(aisa::make_alu_imm(aisa::alu::IADD, tmp, tmp,
+                                           static_cast<int32_t>(
+                                               p.const_offset)));
+                ra = tmp;
+                addr_temp = tmp;
+                addr_temp_n = 1;
+            }
+        }
+        int rv = -1, rcmp = 0;
+        if (reg_of(args[1], kScratchA, &rv)) {
+            if (selector == aisa::atom::CAS &&
+                !reg_of(args[2], kScratchB, &rcmp))
+                return false;
+        } else {
+            return false;
+        }
+        const uint8_t atyp = static_cast<uint8_t>(typ);
+        const uint8_t asel = static_cast<uint8_t>(selector);
+        b_.emit(p.space == Val::Space::Shared
+                    ? aisa::make_atoms(rd, ra, rv, rcmp, atyp, asel)
+                    : aisa::make_atom(rd, ra, rv, rcmp, atyp, asel));
+        if (addr_temp >= 0) free_regs(addr_temp, addr_temp_n);
+        vals_[lhs] = Val{Val::Reg, "i32", rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.buffer") {
         int64_t slot = 0;
         if (!int_arg(0, &slot)) return false;

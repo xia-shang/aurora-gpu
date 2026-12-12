@@ -12,6 +12,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <initializer_list>
 #include <map>
 #include <string>
 #include <vector>
@@ -1202,6 +1203,266 @@ void test_diagnostics() {
           "depth diagnostic mentions the architectural limit");
 }
 
+// Execute atomic.comp (2 workgroups x 64 threads, 128 invocations) and
+// validate both the final words and every returned old value.
+bool run_atomic_kernel(const aurora::CompileResult& cr,
+                       std::vector<uint32_t>* data_words,
+                       std::vector<uint32_t>* signed_words,
+                       std::vector<uint32_t>* old_words,
+                       uint64_t* instructions, uint32_t* atom_count) {
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t data = mem.allocate(8192, 64, &err);
+    const uint64_t sdata = mem.allocate(8192, 64, &err);
+    const uint64_t out = mem.allocate(8192, 64, &err);
+    if (!data || !sdata || !out) return false;
+    std::vector<uint32_t> dw(2048, 0), sw(2048, 0), ow(2048, 0);
+    dw[0] = 0;            // add counter
+    dw[1] = 0xFFFFFFFFu;  // unsigned min
+    dw[2] = 0;            // unsigned max
+    dw[3] = 0xFFFFFFFFu;  // and mask
+    dw[4] = 0;            // or mask
+    dw[5] = 0;            // xor mask
+    dw[6] = 1000;         // exchange
+    dw[7] = 11;           // compare/exchange
+    sw[0] = 0x7FFFFFFFu;  // signed min
+    sw[1] = 0x80000000u;  // signed max
+    sw[2] = 0;            // signed add
+    if (!mem.write(data, dw.data(), dw.size() * 4, &err) ||
+        !mem.write(sdata, sw.data(), sw.size() * 4, &err) ||
+        !mem.write(out, ow.data(), ow.size() * 4, &err))
+        return false;
+    std::vector<uint8_t> push;
+    aurora::Kernel k = make_kernel(
+        cr, 2, {{{0, 0}, data}, {{0, 1}, sdata}, {{0, 2}, out}}, push);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "atomic dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    *instructions = r.instructions;
+    *atom_count = 0;
+    for (uint64_t w : cr.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(w);
+        if (in.cls == aurora::aisa::CLS_MEM &&
+            (in.op_base() == aurora::aisa::mem::ATOM ||
+             in.op_base() == aurora::aisa::mem::ATOMS))
+            ++*atom_count;
+    }
+    data_words->assign(dw.size(), 0);
+    signed_words->assign(sw.size(), 0);
+    old_words->assign(ow.size(), 0);
+    return mem.read(data, data_words->data(), data_words->size() * 4, &err) &&
+           mem.read(sdata, signed_words->data(), signed_words->size() * 4,
+                    &err) &&
+           mem.read(out, old_words->data(), old_words->size() * 4, &err);
+}
+
+void test_atomics() {
+    const std::vector<uint8_t> blob = read_file(shader("atomic.spv"));
+    CHECK(!blob.empty(), "atomic.spv present");
+    if (blob.empty()) return;
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    maybe_dump("atomic.before.ll", lr.spirv_ir);
+    maybe_dump("atomic.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, lr.result.error.c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.local_size[0] == 64, "atomic local size");
+    CHECK(lr.result.bindings.size() == 3, "atomic binding count");
+
+    std::vector<uint32_t> data, sdata, out;
+    uint64_t insns = 0;
+    uint32_t atoms = 0;
+    CHECK(run_atomic_kernel(lr.result, &data, &sdata, &out, &insns, &atoms),
+          "atomic kernel dispatch");
+    CHECK(atoms == 13, "atomic kernel emits 13 ATOM/ATOMS instructions");
+    std::printf("atomic kernel: %zu AISA words, %u ATOM words, "
+                "%llu instructions\n",
+                lr.result.code.size(), atoms,
+                static_cast<unsigned long long>(insns));
+
+    CHECK(data[0] == 128, "atomicAdd final value");
+    std::vector<uint32_t> adds(out.begin(), out.begin() + 128);
+    std::sort(adds.begin(), adds.end());
+    bool add_perm = true;
+    for (uint32_t i = 0; i < 128; ++i)
+        if (adds[i] != i) add_perm = false;
+    CHECK(add_perm, "atomicAdd returned every old value once");
+    CHECK(data[1] == 1, "atomicMin (unsigned) final value");
+    CHECK(data[2] == 128, "atomicMax (unsigned) final value");
+    CHECK(data[3] == 0xFFFFFF00u, "atomicAnd final value");
+    CHECK(data[4] == 0xFFu, "atomicOr final value");
+    CHECK(data[5] == 0u, "atomicXor final value");
+    CHECK(data[6] < 128u, "atomicExchange final value");
+    CHECK(data[7] == 22u, "atomicCompSwap final value");
+    CHECK(data[8] == 64u, "shared atomicAdd final value");
+
+    std::vector<uint32_t> exch(out.begin() + 768, out.begin() + 896);
+    CHECK(std::count(exch.begin(), exch.end(), 1000u) == 1,
+          "atomicExchange returned the initial value once");
+    std::vector<uint32_t> cas(out.begin() + 896, out.begin() + 1024);
+    CHECK(std::count(cas.begin(), cas.end(), 11u) == 1,
+          "atomicCompSwap succeeded exactly once");
+    CHECK(std::count(cas.begin(), cas.end(), 22u) == 127,
+          "atomicCompSwap failures returned the current value");
+
+    CHECK(sdata[0] == 1, "atomicMin (signed) final value");
+    CHECK(sdata[1] == 128, "atomicMax (signed) final value");
+    CHECK(sdata[2] == 0xFFFFFF80u, "atomicAdd (signed) final value");
+    std::vector<int32_t> ssub;
+    for (size_t i = 0; i < 128; ++i)
+        ssub.push_back(static_cast<int32_t>(out[1280 + i]));
+    std::sort(ssub.begin(), ssub.end());
+    bool sub_perm = true;
+    for (int32_t i = 0; i < 128; ++i)
+        if (ssub[static_cast<size_t>(i)] != i - 127) sub_perm = false;
+    CHECK(sub_perm, "atomicAdd(-1) returned every old value once");
+    std::vector<uint32_t> shared_old(out.begin() + 1408,
+                                     out.begin() + 1536);
+    std::sort(shared_old.begin(), shared_old.end());
+    bool shared_perm = true;
+    for (uint32_t i = 0; i < 128; ++i)
+        if (shared_old[i] != i / 2) shared_perm = false;
+    CHECK(shared_perm, "shared atomicAdd returned every old value twice");
+
+    // Unsupported widths/selectors/scopes/semantics must fail loudly.
+    const std::string base =
+        "define void @main() {\nentry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n";
+    auto rejects = [&](const std::string& call, const char* needle,
+                       const char* what) {
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(
+                base + "  %o = " + call + "\n  ret void\n}\n", {}, {}, 0);
+        CHECK(!br.ok, what);
+        CHECK(br.error.find(needle) != std::string::npos,
+              (std::string(what) + " diagnostic").c_str());
+    };
+    rejects("call i32 @aurora.atomic_i32(ptr %p, i32 1, i32 0, i32 0, "
+            "i32 6, i32 1, i32 0)",
+            "32-bit", "64-bit atomic width rejected");
+    rejects("call i32 @aurora.atomic_i32(ptr %p, i32 1, i32 0, i32 9, "
+            "i32 4, i32 1, i32 0)",
+            "selector", "unknown atomic selector rejected");
+    rejects("call i32 @aurora.atomic_i32(ptr %p, i32 1, i32 0, i32 0, "
+            "i32 4, i32 5, i32 0)",
+            "scope", "queue-family atomic scope rejected");
+    rejects("call i32 @aurora.atomic_i32(ptr %p, i32 1, i32 0, i32 0, "
+            "i32 4, i32 1, i32 32768)",
+            "semantics", "volatile atomic semantics rejected");
+    {
+        const std::string misaligned =
+            "define void @main() {\nentry:\n"
+            "  %p = call ptr @aurora.buffer(i32 256)\n"
+            "  %q = getelementptr i8, ptr %p, i64 2\n"
+            "  %o = call i32 @aurora.atomic_i32(ptr %q, i32 1, i32 0, "
+            "i32 0, i32 4, i32 1, i32 0)\n"
+            "  ret void\n}\n";
+        aurora::llvm_backend::BackendResult br =
+            aurora::llvm_backend::llvm_ir_to_aisa(misaligned, {}, {}, 0);
+        CHECK(!br.ok, "misaligned atomic address rejected");
+        CHECK(br.error.find("aligned") != std::string::npos,
+              "misaligned atomic diagnostic");
+    }
+
+    const std::vector<uint8_t> blob64 = read_file(shader("atomic64.spv"));
+    if (!blob64.empty()) {
+        aurora::LlvmCompileResult lr64 =
+            aurora::compile_spirv_llvm(blob64.data(), blob64.size(), {});
+        CHECK(!lr64.result.ok, "64-bit atomic shader rejected");
+        CHECK(lr64.result.error.find("64-bit") != std::string::npos,
+              "64-bit atomic diagnostic");
+        CHECK(lr64.result.error.find("not supported") != std::string::npos,
+              "64-bit atomic diagnostic is explicit");
+    }
+}
+
+// A hand-built SPIR-V module for OpAtomicISub.  GLSL has no atomic-subtract
+// spelling, so this is the only way to exercise the front-end's
+// "ADD of the two's-complement negation" lowering.  The module decrements
+// v[0] by 1 and copies the pre-update value to v[1].
+std::vector<uint8_t> atomic_isub_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 17u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 12, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
+    ins(16, {12, 17, 1, 1, 1});         // OpExecutionMode LocalSize 1 1 1
+    ins(71, {4, 6, 4});                 // OpDecorate %arr ArrayStride 4
+    ins(72, {5, 0, 35, 0});             // OpMemberDecorate %block 0 Offset 0
+    ins(71, {11, 34, 0});               // OpDecorate %buf DescriptorSet 0
+    ins(71, {11, 33, 0});               // OpDecorate %buf Binding 0
+    ins(19, {1});                       // OpTypeVoid %void
+    ins(33, {2, 1});                    // OpTypeFunction %fn %void
+    ins(21, {3, 32, 0});                // OpTypeInt %uint 32 0
+    ins(29, {4, 3});                    // OpTypeRuntimeArray %arr %uint
+    ins(30, {5, 4});                    // OpTypeStruct %block %arr
+    ins(32, {6, 12, 5});                // OpTypePointer %ptr_block ...
+    ins(32, {7, 12, 3});                // OpTypePointer %ptr_uint ...
+    ins(43, {3, 8, 0});                 // OpConstant %uint 0
+    ins(43, {3, 9, 1});                 // OpConstant %uint 1
+    ins(59, {6, 11, 12});               // OpVariable %buf StorageBuffer
+    ins(54, {1, 12, 0, 2});             // OpFunction %main
+    ins(248, {13});                     // OpLabel
+    ins(65, {7, 14, 11, 8, 8});         // OpAccessChain %p = &v[0]
+    ins(235, {3, 15, 14, 9, 8, 9});     // OpAtomicISub %old, %p, dev, 0, 1
+    ins(65, {7, 16, 11, 8, 9});         // OpAccessChain %p1 = &v[1]
+    ins(62, {16, 15});                  // OpStore %p1, %old
+    ins(253, {});                       // OpReturn
+    ins(56, {});                        // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_atomic_isub() {
+    const std::vector<uint8_t> blob = atomic_isub_spirv();
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(lr.result.ok, lr.result.error.c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.spirv_ir.find("@aurora.atomic_i32") != std::string::npos,
+          "OpAtomicISub lowered to the atomic intrinsic");
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(64, 16, &err);
+    CHECK(buf != 0, "atomic ISub buffer allocation");
+    uint32_t init[2] = {10, 0};
+    CHECK(mem.write(buf, init, sizeof init, &err),
+          "atomic ISub buffer init");
+    aurora::Kernel k;
+    k.code = lr.result.code;
+    k.entry_pc = lr.result.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = 0;
+    k.num_gprs = lr.result.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = 1;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset, buf);
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset + 8, 64);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (r.ok) {
+        uint32_t got[2] = {0, 0};
+        CHECK(mem.read(buf, got, sizeof got, &err),
+              "atomic ISub result read");
+        CHECK(got[0] == 9u, "OpAtomicISub subtracts the operand");
+        CHECK(got[1] == 10u, "OpAtomicISub returns the pre-update value");
+    }
+}
+
 void test_sparse_layout() {
     const std::vector<uint8_t> blob = read_file(shader("vecadd.spv"));
     if (blob.empty()) return;
@@ -1250,6 +1511,8 @@ int main() {
     test_textures();
     test_coopmat();
     test_diagnostics();
+    test_atomics();
+    test_atomic_isub();
     test_sparse_layout();
     if (g_failures) {
         std::fprintf(stderr, "test_llvm_compiler: %d failure(s)\n", g_failures);

@@ -1142,6 +1142,106 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 std::memcpy(ctx.smem.data() + addr, value, width);
                 break;
             }
+            case aisa::mem::RED:
+            case aisa::mem::ATOM:
+            case aisa::mem::ATOMS: {
+                // AISA v1 atomics are 32-bit only and use imm18[2:0] for the
+                // selector; the RTL requires the byte-offset bits to be zero.
+                if (i.typ != aisa::TYP_U32 && i.typ != aisa::TYP_S32)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "atomic width typ=" +
+                                     std::to_string(i.typ) +
+                                     " is not supported (32-bit U32/S32 only)");
+                if ((i.imm18 >> 3) != 0)
+                    return fault(ctx, w, pc, FaultCode::IllegalInstruction,
+                                 lane,
+                                 "atomic immediate byte offset must be zero");
+                const bool shared = op == aisa::mem::ATOMS;
+                const bool has_rd = op != aisa::mem::RED;
+                const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7);
+                uint64_t addr = 0;
+                if (shared) {
+                    addr = w.r[i.ra][lane];
+                } else {
+                    if ((i.ra & 1) != 0)
+                        return fault(ctx, w, pc,
+                                     FaultCode::IllegalInstruction, lane,
+                                     "global atomic address pair must be even");
+                    addr =
+                        (static_cast<uint64_t>(w.r[(i.ra + 1) & 31][lane])
+                         << 32) |
+                        w.r[i.ra][lane];
+                }
+                uint32_t old = 0;
+                if (shared) {
+                    if (addr + 4 > ctx.smem.size())
+                        return fault(ctx, w, pc, FaultCode::PageFault, lane,
+                                     "shared atomic out of range");
+                    if ((addr % 4) != 0)
+                        return fault(ctx, w, pc,
+                                     FaultCode::MisalignedAccess, lane,
+                                     "misaligned shared atomic");
+                    std::memcpy(&old, ctx.smem.data() + addr, 4);
+                } else {
+                    uint32_t value[4] = {0, 0, 0, 0};
+                    if (!read_mem(ctx, w, pc, i, lane, addr, 4, value))
+                        return false;
+                    old = value[0];
+                }
+                const uint32_t operand = w.r[i.rb][lane];
+                const uint32_t compare = w.r[i.rc][lane];
+                const bool is_signed = i.typ == aisa::TYP_S32;
+                uint32_t next = old;
+                switch (sel) {
+                    case aisa::atom::ADD:
+                        next = old + operand;
+                        break;
+                    case aisa::atom::MIN:
+                        next = is_signed
+                                   ? static_cast<uint32_t>(
+                                         std::min(static_cast<int32_t>(old),
+                                                  static_cast<int32_t>(operand)))
+                                   : std::min(old, operand);
+                        break;
+                    case aisa::atom::MAX:
+                        next = is_signed
+                                   ? static_cast<uint32_t>(
+                                         std::max(static_cast<int32_t>(old),
+                                                  static_cast<int32_t>(operand)))
+                                   : std::max(old, operand);
+                        break;
+                    case aisa::atom::AND:
+                        next = old & operand;
+                        break;
+                    case aisa::atom::OR:
+                        next = old | operand;
+                        break;
+                    case aisa::atom::XOR:
+                        next = old ^ operand;
+                        break;
+                    case aisa::atom::EXCH:
+                        next = operand;
+                        break;
+                    case aisa::atom::CAS:
+                        next = old == compare ? operand : old;
+                        break;
+                    default:
+                        return fault(ctx, w, pc,
+                                     FaultCode::IllegalInstruction, lane,
+                                     "unknown atomic selector " +
+                                         std::to_string(sel));
+                }
+                if (shared) {
+                    std::memcpy(ctx.smem.data() + addr, &next, 4);
+                } else {
+                    const uint32_t value[4] = {next, 0, 0, 0};
+                    if (!write_mem(ctx, w, pc, i, lane, addr, 4, value))
+                        return false;
+                }
+                if (has_rd && i.rd != 0) w.r[i.rd][lane] = old;
+                break;
+            }
             case aisa::mem::LDC: {
                 const int64_t off = i.simm18();
                 if (off < 0 || static_cast<uint64_t>(off) + width >

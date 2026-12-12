@@ -152,6 +152,25 @@ enum SpvOp : uint16_t {
     OpVectorTimesScalar = 142,
     OpControlBarrier = 224,
     OpMemoryBarrier = 225,
+    // Atomics (32-bit integer subset implemented; see atomic()).
+    OpAtomicLoad = 227,
+    OpAtomicStore = 228,
+    OpAtomicExchange = 229,
+    OpAtomicCompareExchange = 230,
+    OpAtomicCompareExchangeWeak = 231,
+    OpAtomicIIncrement = 232,
+    OpAtomicIDecrement = 233,
+    OpAtomicIAdd = 234,
+    OpAtomicISub = 235,
+    OpAtomicSMin = 236,
+    OpAtomicUMin = 237,
+    OpAtomicSMax = 238,
+    OpAtomicUMax = 239,
+    OpAtomicAnd = 240,
+    OpAtomicOr = 241,
+    OpAtomicXor = 242,
+    OpAtomicFlagTestAndSet = 318,
+    OpAtomicFlagClear = 319,
     OpPhi = 245,
     OpLoopMerge = 246,
     OpSelectionMerge = 247,
@@ -239,6 +258,20 @@ enum SpvStorage : uint32_t {
     StoragePushConstant = 9,
     StorageStorageBuffer = 12,
 };
+
+// SPIR-V scope and memory-semantics values (SPIR-V 1.6 §3.27).  The AISA v1
+// ATOM/ATOMS word is sequentially consistent at device scope, so it subsumes
+// every scope at or below Device and every order bit below.
+enum SpvScope : uint32_t {
+    ScopeCrossDevice = 0,
+    ScopeDevice = 1,
+    ScopeWorkgroup = 2,
+    ScopeSubgroup = 3,
+    ScopeInvocation = 4,
+    ScopeQueueFamily = 5,
+};
+
+constexpr uint32_t kSemanticsOrderMask = 0x1E;  // Acquire/Release/AcqRel/SC
 
 enum ExecutionModel : uint32_t {
     ExecutionModelVertex = 0,
@@ -1441,6 +1474,7 @@ private:
                  "declare i32 @aurora.imax(i32, i32)",
                  "declare i32 @aurora.umin(i32, i32)",
                  "declare i32 @aurora.umax(i32, i32)",
+                 "declare i32 @aurora.atomic_i32(ptr, i32, i32, i32, i32, i32, i32)",
              }) {
             os_ << decl << "\n";
         }
@@ -2220,6 +2254,148 @@ private:
             return true;
         }
         return fail(error, "unsupported store value type " + v.ty);
+    }
+
+    // ----- 32-bit integer atomics ------------------------------------------
+    //
+    // StorageBuffer and Workgroup pointers are lowered to the AISA v1
+    // ATOM/ATOMS word (sequentially consistent at device scope).  Only 32-bit
+    // integer atomics are accepted: the RTL implements 32-bit U32/S32 only and
+    // faults on every other width, so a 64-bit or floating-point atomic must
+    // fail here rather than be scalarised.
+    bool atomic(const Insn& ins, std::string* error) {
+        const uint16_t op = ins.op;
+        bool cas = false;
+        uint32_t selector = 0;
+        bool is_signed = false;
+        switch (op) {
+            case OpAtomicIAdd: selector = 0; break;  // atom::ADD
+            case OpAtomicISub: selector = 0; break;  // ADD of the negated value
+            case OpAtomicSMin: selector = 1; is_signed = true; break;
+            case OpAtomicUMin: selector = 1; break;
+            case OpAtomicSMax: selector = 2; is_signed = true; break;
+            case OpAtomicUMax: selector = 2; break;
+            case OpAtomicAnd: selector = 3; break;
+            case OpAtomicOr: selector = 4; break;
+            case OpAtomicXor: selector = 5; break;
+            case OpAtomicExchange: selector = 6; break;
+            case OpAtomicCompareExchange: selector = 7; cas = true; break;
+            default:
+                return fail(error,
+                            "SPIR-V atomic opcode " + std::to_string(op) +
+                                " is not supported (32-bit OpAtomicIAdd, ISub, "
+                                "SMin, UMin, SMax, UMax, And, Or, Xor, "
+                                "Exchange and CompareExchange only)");
+        }
+        const size_t expected = cas ? 8 : 6;
+        if (ins.args.size() != expected)
+            return fail(error, "malformed atomic instruction (expected " +
+                                   std::to_string(expected) + " operands)");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t ptr_id = ins.args[2];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Int)
+            return fail(error,
+                        "atomic result type must be a 32-bit integer (only "
+                        "32-bit integer atomics are supported)");
+        if (rt->width != 32)
+            return fail(error,
+                        std::to_string(rt->width) +
+                            "-bit atomics are not supported: the AISA RTL "
+                            "implements only 32-bit ATOM/ATOMS (64/16/8-bit "
+                            "atomics are rejected, never scalarised)");
+        auto pit = ptrs_.find(ptr_id);
+        if (pit == ptrs_.end())
+            return fail(error, "atomic operand is not a pointer");
+        Ptr p = pit->second;
+        if (p.space != Ptr::Space::Storage && p.space != Ptr::Space::Shared)
+            return fail(error,
+                        "atomics require a StorageBuffer or Workgroup pointer "
+                        "(uniform/push-constant/stage pointers are read-only "
+                        "or not addressable)");
+        const Type* pt = type_of(p.cur_type);
+        if (!pt || pt->kind != Type::Int)
+            return fail(error,
+                        "atomic pointer element must be a 32-bit integer");
+        if (pt->width != 32)
+            return fail(error,
+                        "atomic pointer element width " +
+                            std::to_string(pt->width) +
+                            " is not supported (32-bit only)");
+        if (p.const_offset % 4 != 0)
+            return fail(error,
+                        "atomic address is not 4-byte aligned (constant offset " +
+                            std::to_string(p.const_offset) + ")");
+        uint32_t scope = 0;
+        if (!constant_u32(ins.args[3], &scope))
+            return fail(error, "atomic memory scope must be a constant");
+        if (scope != ScopeDevice && scope != ScopeWorkgroup &&
+            scope != ScopeSubgroup && scope != ScopeInvocation)
+            return fail(error,
+                        "atomic scope " + std::to_string(scope) +
+                            " is not supported (Device, Workgroup, Subgroup "
+                            "and Invocation are subsumed by the device-scope "
+                            "AISA atomic; CrossDevice/QueueFamily are not)");
+        auto check_semantics = [&](uint32_t id, uint32_t* sem_out) -> bool {
+            uint32_t sem = 0;
+            if (!constant_u32(id, &sem))
+                return fail(error, "atomic memory semantics must be a "
+                                   "constant");
+            if ((sem & ~kSemanticsOrderMask) != 0)
+                return fail(error,
+                            "atomic memory semantics " + std::to_string(sem) +
+                                " use flags outside Acquire/Release/"
+                                "AcquireRelease/SequentiallyConsistent");
+            *sem_out = sem;
+            return true;
+        };
+        uint32_t semantics = 0;
+        if (!check_semantics(ins.args[4], &semantics)) return false;
+        if (cas) {
+            uint32_t unequal = 0;
+            if (!check_semantics(ins.args[5], &unequal)) return false;
+        }
+        const uint32_t value_id = ins.args[cas ? 6 : 5];
+        Emitted value;
+        if (!operand(value_id, &value, error)) return false;
+        if (value.is_vector() || value.ty != "i32")
+            return fail(error,
+                        "atomic operand must be a scalar 32-bit integer");
+        std::string value_text = value.text;
+        if (op == OpAtomicISub) {
+            // No AISA atomic subtract: ADD the two's-complement negation,
+            // which is exact modulo 2^32.
+            value_text = tmp_expr("sub i32 0, " + value_text);
+        }
+        std::string compare_text = "0";
+        if (cas) {
+            Emitted cmp;
+            if (!operand(ins.args[7], &cmp, error)) return false;
+            if (cmp.is_vector() || cmp.ty != "i32")
+                return fail(error,
+                            "atomic compare value must be a scalar 32-bit "
+                            "integer");
+            compare_text = cmp.text;
+        }
+        Ptr q = p;
+        ensure_base(&q);
+        flush_ptr(&q);
+        if (q.llvm.empty())
+            return fail(error, "atomic pointer has no base");
+        const std::string typ = is_signed ? "5" : "4";  // TYP_S32 / TYP_U32
+        const std::string call =
+            "call i32 @aurora.atomic_i32(ptr " + q.llvm + ", i32 " +
+            value_text + ", i32 " + compare_text + ", i32 " +
+            std::to_string(selector) + ", i32 " + typ + ", i32 " +
+            std::to_string(scope) + ", i32 " + std::to_string(semantics) +
+            ")";
+        Emitted e;
+        e.ty = "i32";
+        e.uniform = false;
+        e.text = tmp_expr(call);
+        values_[result_id] = e;
+        return true;
     }
 
     // ----- arithmetic ------------------------------------------------------
@@ -3354,6 +3530,31 @@ private:
             case OpMemoryBarrier:
                 emit_line("call void @aurora.barrier()");
                 return true;
+            case OpAtomicExchange:
+            case OpAtomicCompareExchange:
+            case OpAtomicIAdd:
+            case OpAtomicISub:
+            case OpAtomicSMin:
+            case OpAtomicUMin:
+            case OpAtomicSMax:
+            case OpAtomicUMax:
+            case OpAtomicAnd:
+            case OpAtomicOr:
+            case OpAtomicXor:
+                return atomic(ins, error);
+            case OpAtomicLoad:
+            case OpAtomicStore:
+            case OpAtomicCompareExchangeWeak:
+            case OpAtomicIIncrement:
+            case OpAtomicIDecrement:
+            case OpAtomicFlagTestAndSet:
+            case OpAtomicFlagClear:
+                return fail(error,
+                            "SPIR-V atomic opcode " +
+                                std::to_string(ins.op) +
+                                " is not supported (integer RMW atomics "
+                                "only: IAdd/ISub/SMin/UMin/SMax/UMax/And/Or/"
+                                "Xor/Exchange/CompareExchange)");
             case OpPhi: {
                 if (ins.args.size() < 3 || (ins.args.size() - 2) % 2 != 0)
                     return fail(error, "malformed OpPhi");

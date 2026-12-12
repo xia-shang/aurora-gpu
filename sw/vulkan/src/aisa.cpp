@@ -141,6 +141,12 @@ const char* typ_suffix_mem(uint8_t typ) {
     return n[typ & 7];
 }
 
+const char* atom_name(uint8_t selector) {
+    static const char* n[] = {"ADD", "MIN", "MAX", "AND",
+                              "OR",  "XOR", "EXCH", "CAS"};
+    return selector < 8 ? n[selector] : "?";
+}
+
 }  // namespace
 
 std::string Instr::disasm(uint64_t pc) const {
@@ -222,6 +228,21 @@ std::string Instr::disasm(uint64_t pc) const {
                 std::snprintf(buf, sizeof buf, " [R%u%+d], R%u", ra, simm18(),
                               rb);
                 out += buf;
+            } else if (base == mem::ATOM || base == mem::ATOMS ||
+                       base == mem::RED) {
+                out += std::string(".") + atom_name(imm18 & 7) +
+                       typ_suffix_mem(typ);
+                if (base == mem::RED) {
+                    std::snprintf(buf, sizeof buf, " [R%u], R%u", ra, rb);
+                } else {
+                    std::snprintf(buf, sizeof buf, " R%u, [R%u], R%u", rd, ra,
+                                  rb);
+                }
+                out += buf;
+                if ((imm18 & 7) == atom::CAS) {
+                    std::snprintf(buf, sizeof buf, ", R%u", rc);
+                    out += buf;
+                }
             } else {
                 std::snprintf(buf, sizeof buf, " R%u, [R%u+%d]", rd, ra,
                               simm18());
@@ -539,6 +560,47 @@ Instr make_membar(uint32_t scope) {
     i.cls = CLS_CTRL;
     i.op = ctrl::MEMBAR;
     i.imm18 = scope & 0x3FFFF;
+    return i;
+}
+
+Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::RED;
+    i.rd = 0;
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.rc = static_cast<uint8_t>(rc);
+    i.imm18 = selector & 7;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ,
+                uint8_t selector) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::ATOM;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.rc = static_cast<uint8_t>(rc);
+    i.imm18 = selector & 7;
+    i.typ = typ;
+    return i;
+}
+
+Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ,
+                 uint8_t selector) {
+    Instr i;
+    i.cls = CLS_MEM;
+    i.op = mem::ATOMS;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.rc = static_cast<uint8_t>(rc);
+    i.imm18 = selector & 7;
+    i.typ = typ;
     return i;
 }
 

@@ -25,13 +25,14 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
+| 32-bit integer atomics | **Working (storage buffers + workgroup)** | SPIR-V `OpAtomicIAdd/ISub/SMin/SMax/UMin/UMax/And/Or/Xor/Exchange/CompareExchange` over `StorageBuffer`/`Workgroup` pointers lower to AISA `ATOM`/`ATOMS`; `atomic.spv` runs on RefBackend and the RTL `SimBackend`; 64-bit/FP atomics rejected |
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
-| Storage images, mipmapped/explicit-LOD sampling, matrices, helper functions, atomics, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
+| Storage images, mipmapped/explicit-LOD sampling, matrices, helper functions, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **32 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-9 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
+CTest: **34 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+11 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
 are listed under [Legacy](#legacy-out-of-product-scope)).
 
 ## Toolchain and build integration
@@ -252,6 +253,21 @@ Executed and tested (all through the LLVM path):
   32-byte fragment output record when a discard status is present;
 - `GLSL.std.450` `FClamp`, `FMin`, `FMax`, `Sqrt`, `FAbs`, `Floor`, `Ceil`,
   `Trunc`, `Fract`, `SAbs`, and signed/unsigned `Min`/`Max`/`Clamp`;
+- 32-bit integer atomics on storage buffers and workgroup memory:
+  `OpAtomicIAdd`, `OpAtomicISub`, `OpAtomicSMin`, `OpAtomicUMin`,
+  `OpAtomicSMax`, `OpAtomicUMax`, `OpAtomicAnd`, `OpAtomicOr`, `OpAtomicXor`,
+  `OpAtomicExchange` and `OpAtomicCompareExchange` (strong form).  The front
+  end emits `@aurora.atomic_i32(ptr, value, compare, selector, typ, scope,
+  semantics)`; `OpAtomicISub` is lowered to an ADD of the two's-complement
+  negation because AISA has no atomic-subtract selector.  The AISA v1
+  `ATOM`/`ATOMS` word is sequentially consistent at device scope, which
+  subsumes the SPIR-V Device/Workgroup/Subgroup/Invocation scopes and the
+  Relaxed/Acquire/Release/AcquireRelease/SequentiallyConsistent orders it
+  accepts.  The return value is the pre-update word.  `ATOM` is used for
+  `StorageBuffer` pointers and `ATOMS` for `Workgroup` pointers;
+  `OpAtomicLoad`/`Store`/`IIncrement`/`IDecrement`/flag ops, 8/16/64-bit
+  widths and floating-point atomics are rejected (the RTL implements 32-bit
+  integer `ATOM`/`ATOMS` only);
 - uniform `OpSwitch` (the selector chain is emitted as `SETP.EQ` + `BRA.P`);
   lane-varying switch selectors are rejected;
 - `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS,
@@ -260,12 +276,15 @@ Executed and tested (all through the LLVM path):
   `OpVectorTimesScalar`; the `sampler2D` handle is the constant-bank offset of
   the 48-byte TEX descriptor the ICD fills;
 - `InstanceIndex`, clip/cull distance, storage images, mipmaps/explicit LOD
-  ≠ 0, `OpMatrix`, helper functions, atomics, 64-bit ALU and lane-varying
+  ≠ 0, `OpMatrix`, helper functions, 64-bit ALU and lane-varying
   `OpSwitch` remain **rejected** with a diagnostic.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
+- atomics outside the 32-bit integer RMW set: `OpAtomicLoad`/`OpAtomicStore`,
+  `OpAtomicIIncrement`/`IDecrement`, flag atomics, 8/16/64-bit widths and
+  floating-point atomics (the AISA RTL has 32-bit `ATOM`/`ATOMS` only);
 - specialization constants, matrices, storage images, mipmapped sampling,
   function calls/parameters, lane-varying `OpSwitch`;
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
@@ -296,7 +315,7 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 32 entries (9 RTL entries run when aurora_sim is available)
+ctest --test-dir build/vulkan --output-on-failure        # 34 entries (11 RTL entries run when aurora_sim is available)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -308,6 +327,16 @@ ctest --test-dir build/vulkan --output-on-failure        # 32 entries (9 RTL ent
   words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
   if/else 66 words; per-lane `PBREAK` loop 53 words; divergent-constant phi
   60 words; restructured guard+loop 32 words.
+- G5 general-compute atomics: `atomic.spv` (2 workgroups × 64 threads) runs
+  13 concurrent atomics per invocation over three storage buffers plus
+  workgroup memory; the test
+  checks final values and every returned old value for ADD/MIN/MAX/AND/OR/XOR/
+  EXCHANGE/CAS and signed/unsigned MIN/MAX.  RefBackend: 245 AISA words,
+  13 `ATOM`/`ATOMS` words, 980 warp instructions.  `test_sim_backend` runs the same
+  kernel on the RTL model: **PASS**, 20,457 cycles, 2×64 threads.  A
+  hand-built SPIR-V module exercises `OpAtomicISub` (no GLSL spelling) on
+  RefBackend, and negative cases reject 64-bit atomics, unknown selectors,
+  QueueFamily scope, volatile semantics and misaligned addresses.
 - G2.4b divergence differential: `divergent_nested.spv` (nested per-lane
   if/else, branches kept by side-effecting stores), `divergent_loop.spv`
   (per-lane trip count plus data-dependent break) and `divergent_phi.spv`
@@ -378,10 +407,13 @@ These are instruction counts and functional checks, not performance claims.
 ## Remaining gaps
 
 1. **Front-end breadth:** storage images, mipmaps/LOD selection, matrices,
-   helper functions, 64-bit ALU, atomics, specialization constants, the
+   helper functions, 64-bit ALU, specialization constants, the
    remaining GLSL.std.450 ops (transcendentals, rounding modes, mix/step,
    pack/unpack), and lane-varying `OpSwitch`.  These are rejected rather than
-   miscompiled.
+   miscompiled.  32-bit integer RMW atomics are implemented; atomic
+   load/store/flag ops, 64-bit atomics, floating-point atomics and scoped
+   (AISA v2 class-7) atomic encodings remain deferred to the weak-memory
+   increment (G4).
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
    varyings, `FragCoord`, `FrontFacing` and `discard` are implemented.
