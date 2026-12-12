@@ -175,6 +175,12 @@ static bool invPulse = false;
 // G4.3 coherent host-write aperture.
 static bool cohValid = false;
 static uint64_t cohAddr = 0;
+// G4.2b SECDED fault injection.
+static bool eccInjectValid = false;
+static bool eccInjectDouble = false;
+static uint64_t eccInjectAddr = 0;
+static uint32_t eccInjectBit = 0;
+static bool eccClearPulse = false;
 
 static void driveInputs() {
   dut->io_perfClear = 0;
@@ -182,6 +188,11 @@ static void driveInputs() {
   dut->io_invalidate = invPulse ? 1 : 0;
   dut->io_coh_valid = cohValid ? 1 : 0;
   dut->io_coh_addr = cohAddr;
+  dut->io_eccInject_valid = eccInjectValid ? 1 : 0;
+  dut->io_eccInject_double = eccInjectDouble ? 1 : 0;
+  dut->io_eccInject_addr = eccInjectAddr;
+  dut->io_eccInject_bit = eccInjectBit;
+  dut->io_eccClearFault = eccClearPulse ? 1 : 0;
 
   dut->io_in_req_valid = inQ.empty() ? 0 : 1;
   if (!inQ.empty()) {
@@ -246,6 +257,7 @@ static void step() {
   }
   flushPulse = false;
   invPulse = false;
+  eccClearPulse = false;
 }
 
 static void resetDut() {
@@ -336,9 +348,11 @@ int main(int argc, char **argv) {
   check(dut->io_stats_sets == 64 && dut->io_stats_ways == 4 &&
         dut->io_stats_mshrEntries == 4,
         "geometry: 64 sets x 4 ways, 4 MSHR entries");
+  check(dut->io_stats_sectorBytes == 32,
+        "geometry: 32-byte sectors (two per 64-byte line)");
   check(dut->io_stats_eccCorrected == 0 && dut->io_stats_eccUncorrected == 0 &&
-        dut->io_stats_banks == 0,
-        "ECC/bank stat outputs are documented zero stubs");
+        dut->io_stats_eccFault == 0 && dut->io_stats_banks == 0,
+        "ECC/sector fault counters start clear; banks stays a zero stub");
 
   // ---- associativity: four lines, all in set 0 ---------------------------
   newPhase();
@@ -369,6 +383,90 @@ int main(int argc, char **argv) {
         "warm pass makes no external reads");
   check(dut->io_stats_readHits >= hits0 + 4, "warm pass returns four hits");
   check(dut->io_stats_evictions == 0, "warm pass evicts nothing");
+
+  // ---- 32-byte sectors: partial write dirties one sector -----------------
+  newPhase();
+  const uint64_t S = 0x500;  // set 20
+  initLine(S, 0x5100);
+  const uint32_t sid0 = sendRead(S);
+  check(waitFor({sid0}), "sector: line cached");
+  const auto sectorBefore = lineOf(S);
+  std::array<uint32_t, 16> partial{};
+  partial[0] = 0x12345678u;
+  const uint32_t sp0 = dut->io_stats_sectorPartialWrites;
+  const uint32_t swb0 = dut->io_stats_sectorWritebacks;
+  const uint32_t mwb0 = dut->io_stats_memWriteBytes;
+  const uint32_t spw = sendWrite(S, partial, 0xfull);  // low 4 bytes only
+  check(waitFor({spw}), "sector: partial write completes");
+  check(dut->io_stats_sectorPartialWrites == sp0 + 1,
+        "sector: a sub-sector write is counted");
+  doFlush();
+  check(dut->io_stats_sectorWritebacks == swb0 + 1,
+        "sector: flush writes back only the dirty sector");
+  check(dut->io_stats_memWriteBytes == mwb0 + 32,
+        "sector: writeback moves 32 bytes, not the full 64-byte line");
+  const auto sectorAfter = lineOf(S);
+  check(sectorAfter[0] == 0x12345678u && sectorAfter[1] == sectorBefore[1] &&
+        sectorAfter[15] == sectorBefore[15],
+        "sector: clean sector 1 is left untouched in memory");
+
+  // ---- SECDED: a single-bit error is corrected and logged ----------------
+  newPhase();
+  const uint64_t E = 0x580;  // set 22
+  initLine(E, 0x6000);
+  const uint32_t eid = sendRead(E);
+  check(waitFor({eid}), "ecc: line cached");
+  const uint32_t corr0 = dut->io_stats_eccCorrected;
+  const uint32_t unc0 = dut->io_stats_eccUncorrected;
+  eccInjectValid = true;
+  eccInjectDouble = false;
+  eccInjectAddr = E;
+  eccInjectBit = 5;  // data bit 5 of word 0
+  const uint32_t cid = sendRead(E);
+  check(waitFor({cid}), "ecc: injected single-bit read completes");
+  check(dut->io_stats_eccCorrected == corr0 + 1,
+        "ecc: single-bit error logged as corrected");
+  check(dut->io_stats_eccUncorrected == unc0,
+        "ecc: single-bit error is not uncorrectable");
+  check(dut->io_stats_eccFault == 0, "ecc: no fault for a corrected error");
+  check(resp[cid].got && resp[cid].data[0] == 0x6000u &&
+        resp[cid].data[1] == 0x6001u,
+        "ecc: corrected data is returned to the requester");
+  eccInjectValid = false;
+
+  // ---- SECDED: a double-bit error is contained and raises the fault ------
+  newPhase();
+  const uint64_t U = 0x5c0;  // set 23
+  initLine(U, 0x7000);
+  const uint32_t uid = sendRead(U);
+  check(waitFor({uid}), "ecc: uncorrectable test line cached");
+  const uint32_t mr0 = dut->io_stats_memReads;
+  const uint32_t unc1 = dut->io_stats_eccUncorrected;
+  eccInjectValid = true;
+  eccInjectDouble = true;
+  eccInjectAddr = U;
+  eccInjectBit = 13;  // two adjacent data bits of word 0
+  const uint32_t bid = sendRead(U);
+  check(waitFor({bid}), "ecc: injected double-bit read completes");
+  check(dut->io_stats_eccUncorrected > unc1,
+        "ecc: double-bit error logged as uncorrectable");
+  bool zero = true;
+  for (int i = 0; i < 16; i++) if (resp[bid].data[i] != 0) zero = false;
+  check(zero, "ecc: uncorrectable read fails closed with zero data");
+  check((dut->io_stats_eccFault & 1u) != 0,
+        "ecc: sticky uncorrectable fault is set");
+  eccInjectValid = false;
+  newPhase();
+  const uint32_t rid3 = sendRead(U);
+  check(waitFor({rid3}), "ecc: read after containment completes");
+  check(dut->io_stats_memReads > mr0,
+        "ecc: the bad line was dropped, so the next read refills it");
+  check(resp[rid3].data[1] == 0x7001u,
+        "ecc: refilled line is clean and correct");
+  eccClearPulse = true;
+  step();
+  check((dut->io_stats_eccFault & 1u) == 0,
+        "ecc: host clear drops the sticky fault");
 
   // ---- MSHR merge: two misses to one line --------------------------------
   newPhase();
@@ -518,7 +616,8 @@ int main(int argc, char **argv) {
   std::printf(
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
       "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u "
-      "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u\n",
+      "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u "
+      "sector_wb=%u sector_partial=%u ecc_corr=%u ecc_unc=%u ecc_fault=%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
@@ -526,7 +625,9 @@ int main(int argc, char **argv) {
       dut->io_stats_hitUnderMiss, dut->io_stats_evictions,
       dut->io_stats_atomics, dut->io_stats_cohWrites,
       dut->io_stats_cohHits, dut->io_stats_cohWritebacks,
-      dut->io_stats_cohInvalidations);
+      dut->io_stats_cohInvalidations, dut->io_stats_sectorWritebacks,
+      dut->io_stats_sectorPartialWrites, dut->io_stats_eccCorrected,
+      dut->io_stats_eccUncorrected, dut->io_stats_eccFault);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);

@@ -15,7 +15,12 @@ The bench checks:
   miss (`hitUnderMiss` non-zero);
 * a fifth miss waiting when all four MSHR entries are busy (`mshrFull`);
 * write-hit merge, dirty writeback on `flush`, `invalidate`, coherent host
-  writes through the G4.3 aperture, and an uncached atomic RMW.
+  writes through the G4.3 aperture, and an uncached atomic RMW;
+* G4.2b: a sub-sector store dirties only one 32-byte sector and its flush
+  writes 32 bytes with the clean sector untouched in memory;
+* G4.2b: injected SECDED single-bit errors are corrected and logged, and a
+  double-bit error is contained (zero-data response, dropped line, sticky
+  fault, clean refill after the host clears the fault).
 
 ```sh
 tests/l2/run.sh              # elaborate, build and run
@@ -24,12 +29,12 @@ SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
 
 `run.sh` also compiles the L2 set-state macro model
 `hw/rtl/l2_state_array.sv` (see `docs/20-block-elaboration.md` §4.3). The
-design's cycle count is identical to the pre-macro register-array build (349
-cycles), so the model adds no latency.
+G4.2b data array stores a 39-bit SECDED codeword per 32-bit word.
 
-Last run: all 44 checks pass, 349 cycles, summary:
+Last run: all 66 checks pass, 504 cycles (the added sector/ECC phases), summary:
 
 ```text
-l2-tb summary: cycles=349 reads=23 hits=6 misses=17 wb=2 mshr_alloc=16
+l2-tb summary: cycles=504 reads=29 hits=8 misses=21 wb=3 mshr_alloc=20
 merge=1 full=7 hum=1 evict=1 atom=1 coh_w=2 coh_hit=2 coh_wb=1 coh_inv=2
+sector_wb=5 sector_partial=1 ecc_corr=1 ecc_unc=1 ecc_fault=0
 ```

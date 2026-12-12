@@ -224,7 +224,8 @@ object HostRegs {
   // docs/03-memory-model.md §3 and the counters in docs/perf.md §3.3.
   val L2_BASE = 0x1300
   val L2_CTL = 0x1300            // RW bit0 enable, bit1 flush (W1P), bit2 invalidate (W1P)
-  val L2_STATUS = 0x1304         // RO bit0 enabled, bit1 flush busy, bit2 flush done sticky
+  val L2_STATUS = 0x1304         // RO bit0 enabled, bit1 flush busy, bit2 flush done sticky,
+                                 //    bit3 coh valid, bit4 coh done, bit5 sticky ECC fault
   val L2_REQUESTS = 0x1308       // RO accepted requests from the device masters
   val L2_READS = 0x130c          // RO read requests
   val L2_READ_HITS = 0x1310      // RO read hits
@@ -255,8 +256,8 @@ object HostRegs {
   val L2_MSHR_FULL = 0x13c0      // RO cycles a miss waited for a free MSHR
   val L2_HIT_UNDER_MISS = 0x13c4 // RO hits serviced while a fill was in flight
   val L2_EVICTIONS = 0x13c8      // RO valid lines evicted by a fill
-  val L2_ECC_CORRECTED = 0x13cc  // RO stub: ECC is not implemented (reads 0)
-  val L2_ECC_UNCORRECTED = 0x13d0// RO stub: ECC is not implemented (reads 0)
+  val L2_ECC_CORRECTED = 0x13cc  // RO SECDED single-bit corrections logged
+  val L2_ECC_UNCORRECTED = 0x13d0// RO SECDED uncorrectable errors detected
   val L2_BANKS = 0x13d4          // RO slices/banks: 0, no banking in this slice
 
   // G4.3 coherent host-write aperture counters (0x13d8..0x13e8). The counters
@@ -268,6 +269,18 @@ object HostRegs {
   val L2_COH_WRITEBACKS = 0x13e0    // RO dirty lines written back before the host write
   val L2_COH_INVALIDATIONS = 0x13e4 // RO cached lines invalidated for the host
   val L2_COH_WAIT_CYCLES = 0x13e8   // RO cycles host writes waited for the L2 to drain
+
+  // G4.2b sector/ECC window (0x13f8..0x140c), in the free slots after the CP
+  // hang-watchdog evidence registers. `L2_ECC_CTL`/`L2_ECC_ADDR` inject a
+  // fault into the next read of one line; the counters and sticky fault are
+  // read-only. See docs/03-memory-model.md §3 and docs/perf.md §3.3.
+  val L2_ECC_CTL = 0x13f8        // RW bit0 arm, bit1 double, bit2 clear fault,
+                                 //    [11:3] bit index within the 64 B line
+  val L2_ECC_ADDR = 0x13fc       // RW target line address (low 32 bits)
+  val L2_SECTOR_WRITEBACKS = 0x1400 // RO writebacks using a sector strobe
+  val L2_SECTOR_PARTIAL_WRITES = 0x1404 // RO hits that dirtied only some sectors
+  val L2_SECTOR_BYTES = 0x1408   // RO bytes per sector (32)
+  val L2_ECC_FAULT = 0x140c      // RO bit0 sticky uncorrectable ECC fault
 
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any

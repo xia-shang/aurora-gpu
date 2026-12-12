@@ -62,7 +62,7 @@ operators and the RTL fences/atomics are **not implemented** and remain G4.
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,valid,dirty,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3); the 64-byte data array and all policy are unchanged | G4.2 remainder: 16+ hashed slices/banks, ECC, sectored lines, zero/constant compression, memory controller with FR-FCFS/QoS |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, zero/constant compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR` is a no-op | Device-scope SC atomics for all widths; real fences |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -117,9 +117,10 @@ L2 drains, writes back a dirty copy of the line, invalidates it, and keeps
 device requests out until the store commits (§3.3 below; `sim/main.cpp`
 `--host-coh 0` keeps the old flush/invalidate sequence as a diagnostic
 fallback). Ring publishers can therefore append to an already-fetched line
-without maintenance; see [`cp-abi.md` §9.2](cp-abi.md#92-caveats). ECC and
-the fabric-level coherent protocol (CPU caches, peer devices,
-ACE-Lite/CHI-class) are still G4.2/G4.3 work. Ordering
+without maintenance; see [`cp-abi.md` §9.2](cp-abi.md#92-caveats). SECDED ECC
+per 32-bit word and 32-byte sectors are in this slice (§3); the fabric-level
+coherent protocol (CPU caches, peer devices, ACE-Lite/CHI-class) is still
+G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup; `MEMBAR.GPU` is release/acquire at
 device scope; `ATOM`/`ATOMS` are sequentially consistent at device scope and
@@ -163,9 +164,27 @@ responses echo the 4-bit request `id` and may be out of order. Every integrated
 device master still holds at most one request in flight and the top-level
 arbiter presents one at a time, so the integrated stream observes
 single-outstanding behaviour; the wider window is exercised by the L2 unit
-testbench (`tests/l2/`) and is there for a future pipelined arbiter. ECC,
-slices/banks, sectors, MESI and a full host-coherent fabric are **not** built:
-the ECC/bank counter registers are documented zero stubs.
+testbench (`tests/l2/`) and is there for a future pipelined arbiter.
+
+**Sectors and SECDED ECC (G4.2b).** Each 64-byte line has two 32-byte sectors.
+The external state macro holds a valid and a dirty bit per sector, so a
+half-line can be dirty on its own. Fills still install a full line from the
+backing store (there is no sector-fill MSHR yet); a write hit marks the
+sectors its byte strobes touch, and a dirty eviction/flush/coherence
+writeback sends a byte strobe that selects only the dirty sectors. A
+partially dirty line therefore writes 32 bytes, not 64. The data array stores
+a SECDED (39,32) codeword with each 32-bit word: six Hamming bits plus one
+overall parity bit. Decode corrects a single-bit error, returns corrected data
+and increments `L2_ECC_CORRECTED`; an uncorrectable double-bit error
+increments `L2_ECC_UNCORRECTED`, drops the line (so corrupt data is never
+written back), sets the sticky `L2_ECC_FAULT`/`L2_STATUS` bit 5, and fails the
+request closed with zero data. A later access refills the line. Host registers
+`L2_ECC_CTL` (`0x13f8`, bit0 arm / bit1 double / bit2 clear fault / [11:3]
+line bit index) and `L2_ECC_ADDR` (`0x13fc`) inject a bit flip into the next
+read of a chosen line, which is how the unit bench exercises both paths.
+Sliced/hashed banks, ECC scrubbing on read, sector-fill MSHRs, zero/constant
+compression and MESI are **not** built; `L2_BANKS` remains the documented
+zero stub.
 
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
