@@ -207,7 +207,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
-| Vulkan suite | `ctest --test-dir build/vulkan` | 29 entries; 5 skip without `aurora_sim`; `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and `demo_triangle_rtl`/`demo_cube_rtl` render 64×64 graphics on the RTL |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 29 entries; 6 skip without `aurora_sim`; final merged run **29/29 pass** in 776 s (`demo_cube_rtl` 455 s, `demo_triangle_rtl` 165 s); `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and the RTL triangle/cube render 64×64 graphics |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is
 a convenience conversion. These numbers are functional bring-up measurements,
