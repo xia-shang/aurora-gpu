@@ -22,14 +22,16 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
 | Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC) |
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
-| Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI |
+| Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
+| GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
+| `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
-| Storage images, mipmapped/explicit-LOD sampling, GLSL.std.450, matrices, `OpSwitch`, function calls, atomics, 64-bit ALU | **Not implemented** | rejected with a diagnostic |
+| Storage images, mipmapped/explicit-LOD sampling, matrices, helper functions, atomics, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **31 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
-8 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
+CTest: **32 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+9 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
 are listed under [Legacy](#legacy-out-of-product-scope)).
 
 ## Toolchain and build integration
@@ -185,6 +187,23 @@ A parser consumes the optimized IR and emits AISA v1 through
   logic.
 - packed int8 dot → shift/sign-extract + `IMAD`, with the saturating forms
   ported from the deleted lowering (32-bit overflow detection + clamp).
+- `OpKill`/`OpDemoteToHelperInvocation` → a discard-status store followed by
+  the AISA `KILL`; the fragment output record grows to 32 bytes so the host/RTL
+  ROP can skip the killed fragment.  Both write the status before the lane is
+  removed; demote is approximated by kill (helper-invocation derivatives are
+  deferred).
+- `gl_FragCoord` reads the fragment-record header (integer x/y converted to
+  float with the +0.5 pixel-centre offset, float depth and `1/w`);
+  `gl_FrontFacing` reads the rasterizer's winding flag.
+- flat and noperspective fragment inputs: the staging ABI carries a 16-byte
+  lane per location, and interpolation is selected per varying on the fixed
+  function side; integer varyings must be flat (provoking first vertex).
+- `GLSL.std.450` unary/binary/ternary ops listed in the status table lower to
+  `FMIN/FMAX/FSQRT/FABS`, `MIN/MAX/IABS`, and `F2I/I2F`+`FADD/FSUB`/`FSEL`
+  sequences for floor/ceil/trunc/fract.
+- uniform `OpSwitch` lowers to equality predicates and `BRA.P`; a lane-varying
+  selector is rejected loudly because it would need one sensitivity region per
+  case edge.
 
 **Structured loop-shape restrictions (G2.4b).**  The loop region is opened at
 the header's unique external predecessor.  That block must end in an
@@ -227,21 +246,30 @@ Executed and tested (all through the LLVM path):
 - vertex and fragment stages: location attributes/varyings (0–15), `gl_Position`
   via `gl_PerVertex`, push constants, 64-invocation staging blocks; depth-tested
   cube and triangle demos;
+- fragment `discard`/`OpKill` (and `OpDemoteToHelperInvocation` as kill),
+  `gl_FragCoord`, `gl_FrontFacing`, flat integer and flat/noperspective float
+  varyings; 32-byte fragment input header (`x/y/depth/1/w`, facing) and a
+  32-byte fragment output record when a discard status is present;
+- `GLSL.std.450` `FClamp`, `FMin`, `FMax`, `Sqrt`, `FAbs`, `Floor`, `Ceil`,
+  `Trunc`, `Fract`, `SAbs`, and signed/unsigned `Min`/`Max`/`Clamp`;
+- uniform `OpSwitch` (the selector chain is emitted as `SETP.EQ` + `BRA.P`);
+  lane-varying switch selectors are rejected;
 - `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS,
   sampled=1), `UniformConstant` loads, `OpImageSampleImplicitLod`,
   `OpImageSampleExplicitLod` with Lod 0, `OpImageFetch`/`OpImage`,
   `OpVectorTimesScalar`; the `sampler2D` handle is the constant-bank offset of
   the 48-byte TEX descriptor the ICD fills;
-- `FragCoord`, `FrontFacing`, `InstanceIndex`, clip/cull distance, images,
-  storage images, mipmaps/explicit LOD ≠ 0, `OpMatrix`, `OpSwitch`, function
-  calls, atomics, `discard` and 64-bit ALU remain **rejected** with a
-  diagnostic.
+- `InstanceIndex`, clip/cull distance, storage images, mipmaps/explicit LOD
+  ≠ 0, `OpMatrix`, helper functions, atomics, 64-bit ALU and lane-varying
+  `OpSwitch` remain **rejected** with a diagnostic.
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
 - SPIR-V capabilities outside the shader subset (e.g. `Kernel`);
-- GLSL.std.450 extended instructions, specialization constants, matrices,
-  storage images, mipmapped sampling, `OpSwitch`, function calls/parameters;
+- specialization constants, matrices, storage images, mipmapped sampling,
+  function calls/parameters, lane-varying `OpSwitch`;
+- GLSL.std.450 instructions outside the common subset above (transcendentals,
+  rounding modes, mix/step, pack/unpack, frexp/ldexp);
 - non-uniform branches whose CFG has no structured reconvergence block
   (irreducible or multi-entry loops, or divergent arms with no common merge).
   `CompileOptions::reject_non_uniform_branches` is a deprecated compatibility
@@ -303,6 +331,16 @@ ctest --test-dir build/vulkan --output-on-failure        # 31 entries (8 RTL ski
   the structured vecadd guard and checks its `BSSY`.
 - `graphics_pipeline` (`test_graphics`): triangle and depth-tested graphics
   through the ICD; `demo_triangle`, `demo_cube` validate PNG colours/coverage.
+  The same test now paints a `discard`/`FragCoord` split (left half killed,
+  right half red), both `gl_FrontFacing` polarities (CCW blue / CW red), and a
+  flat integer varying (left tag 0 red, right tag 3 green).
+- `graphics_breadth_sim` runs those three pixel checks through the ICD's RTL
+  path (`AURORA_VK_BACKEND=sim`, fragment shader + ROP in `aurora_sim`).
+- `llvm_compiler` also compiles and runs `glsl_math.spv` (clamp/min/max/sqrt/
+  abs/floor/ceil/trunc/fract), `glsl_int.spv` (SAbs + signed clamp) and
+  `switch.spv` (uniform `OpSwitch`, six workgroups) on RefBackend;
+  `sim_backend_unit` repeats the RTL-compatible GLSL/int/switch kernels with
+  `narrow_addresses=true` on `aurora_sim`.
 - `demo_vecadd`, `demo_saxpy`, `api_trace`,
   `llvm_extensions`, `icd_lifetime`, `loader_enumeration`, `aisa_encoding`,
   `spirv2aisa_cli`, `spirv2aisa_rejects_unsupported`.
@@ -321,16 +359,32 @@ skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.
 
+Graphics-breadth evidence (this increment): `llvm_compiler` reports
+`glsl_math` 82 AISA words / 82 warp instructions, `glsl_int` 28 words, and
+`switch` 49 words / 6 workgroups, all values matching the CPU formula.
+`sim_backend_unit` runs `glsl_math_rtl` (1001 cycles), `glsl_int` (1001) and
+`switch` (2025) on the RTL model.  `graphics_breadth_sim` reports the discard
+draw keeping 676 right-half pixels and killing all 2048 left-half pixels,
+FrontFacing CCW/CW, and flat varying red=459/green=459 on the RTL.
+`FSqrt` executes on RefBackend but the current RTL FPU model reports it as
+unsupported, so the RTL math vector omits sqrt; the RTL FPU gap is deferred.
+
 These are instruction counts and functional checks, not performance claims.
 
 ## Remaining gaps
 
-1. **Front-end breadth:** storage images, mipmaps/LOD selection, `GLSL.std.450`,
-   matrices, `OpSwitch`, helper functions, 64-bit ALU, atomics, specialization
-   constants.  These are rejected rather than miscompiled.
-2. **Graphics v2:** `FragCoord`, `FrontFacing`, flat/integer varyings,
-   clip/cull distance; the subset stores only float varyings.
-3. **Backend:** no instruction scheduler/occupancy model, no spill; the
+1. **Front-end breadth:** storage images, mipmaps/LOD selection, matrices,
+   helper functions, 64-bit ALU, atomics, specialization constants, the
+   remaining GLSL.std.450 ops (transcendentals, rounding modes, mix/step,
+   pack/unpack), and lane-varying `OpSwitch`.  These are rejected rather than
+   miscompiled.
+2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
+   interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
+   varyings, `FragCoord`, `FrontFacing` and `discard` are implemented.
+3. **RTL model gap:** the current `FPU` marks `FSQRT`/`FDIV`/`FRCP`/`FRSQ` as
+   unsupported; the compiler emits them for RefBackend and the RTL math test
+   omits sqrt until the FPU model gains them.
+4. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple. Register caps are
    documented (R1–R23; the legacy matrix path has a narrower window).  Divergence
    lowering covers
@@ -338,13 +392,13 @@ These are instruction counts and functional checks, not performance claims.
    remain deferred; irreducible CFGs, conditional-guard loop preheaders,
    shared-exit nested-loop coalescing and non-uniform `continue`/non-merge
    breaks are rejected loudly (see the loop-shape restrictions above).
-4. **SPIRV-LLVM-Translator** as an alternative front-end (see above).
-5. **Hermetic Bazel LLVM toolchain:** Bazel uses the same runtime `opt`
+5. **SPIRV-LLVM-Translator** as an alternative front-end (see above).
+6. **Hermetic Bazel LLVM toolchain:** Bazel uses the same runtime `opt`
    discovery; no repository rule fetches LLVM.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 31 entries; 8 RTL-simulator
+- Existing Vulkan loader/CTest suite stays green (verified: 32 entries; 9 RTL-simulator
   tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see
