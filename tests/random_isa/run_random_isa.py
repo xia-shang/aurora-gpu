@@ -34,12 +34,21 @@ from aurora_asm import assembler, emu  # noqa: E402
 
 REGION_BASE = 0x2000
 REGION_SIZE = 0x2000
+# Global-memory corpus (--kind mem): an initialized 8 KiB window, 256 B per
+# lane, dumped immediately after the register/predicate window so the runner
+# compares the memory contents as well as the registers.
+MEM_BASE = 0x4000
+MEM_SIZE = 0x2000
+MEM_LANE_STRIDE = 0x100
+MEM_WORDS_PER_LANE = MEM_LANE_STRIDE // 4
+MEM_DUMP_SIZE = REGION_SIZE + MEM_SIZE
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
 
 # Registers the harness owns.
 TEMP = 28
 OFFSET = 29
-BASE = 30
+BASE = 30          # global address pair R30:R31; the dump base is rebuilt later
+BASE_HI = 31
 DEST_LO, DEST_HI = 2, 27
 
 BINARY = ("IADD", "ISUB", "IMUL", "AND", "OR", "XOR", "SHL", "SHR", "SAR")
@@ -138,7 +147,147 @@ def setp_instruction(rng: random.Random) -> str:
             f"R{reg(rng)}")
 
 
+# -- global-memory corpus (--kind mem) ---------------------------------------
+
+MEM_TYPES = ("U32", "S32")
+# Directed corner words sprinkled through the random initial contents.
+MEM_INIT_VALUES = (0x00000000, 0xFFFFFFFF, 0x80000000, 0x7FFFFFFF,
+                   0x00000001, 0xDEADBEEF, 0x12345678, 0xFFFFFFFE)
+
+
+def mem_initial_words(rng: random.Random) -> list[int]:
+    """Deterministic per-seed contents of the initialized data window."""
+    words = []
+    for index in range(MEM_SIZE // 4):
+        if index % 16 == 0:
+            words.append(MEM_INIT_VALUES[(index // 16) % len(MEM_INIT_VALUES)])
+        else:
+            words.append(rng.getrandbits(32))
+    return words
+
+
+def mem_alu_instruction(rng: random.Random,
+                        force_src: int | None = None) -> str:
+    """An integer ALU instruction written to non-reserved registers only.
+
+    ``force_src`` makes one operand the destination of a preceding load so the
+    loaded value feeds a later ALU op (load-use / scoreboard coverage).
+    """
+    rd = rng.randint(DEST_LO, DEST_HI)
+    a = force_src if force_src is not None else rng.randint(DEST_LO, DEST_HI)
+    b = rng.randint(DEST_LO, DEST_HI)
+    c = rng.randint(DEST_LO, DEST_HI)
+    prefix = pred(rng) if rng.random() < 0.35 else ""
+    sep = " " if prefix else ""
+    roll = rng.random()
+    if roll < 0.55:
+        op = rng.choice(BINARY)
+        if rng.random() < 0.30:
+            return f"    {prefix}{sep}{op} R{rd}, R{a}, {immediate(rng)}"
+        return f"    {prefix}{sep}{op} R{rd}, R{a}, R{b}"
+    if roll < 0.70:
+        return f"    {prefix}{sep}{rng.choice(MINMAX)} R{rd}, R{a}, R{b}"
+    if roll < 0.82:
+        return f"    {prefix}{sep}{rng.choice(UNARY)} R{rd}, R{a}"
+    if roll < 0.90:
+        return f"    {prefix}{sep}IMAD R{rd}, R{a}, R{b}, R{c}"
+    if roll < 0.96:
+        return f"    {prefix}{sep}SHF R{rd}, R{a}, R{b}, R{c}"
+    return f"    {prefix}{sep}MOV R{rd}, R{a}"
+
+
+def mem_setp_instruction(rng: random.Random) -> str:
+    op = rng.choice(SETP)
+    return (f"    {op} P{rng.randrange(8)}, "
+            f"R{rng.randint(DEST_LO, DEST_HI)}, "
+            f"R{rng.randint(DEST_LO, DEST_HI)}")
+
+
+def mem_access(rng: random.Random) -> tuple[str, str, str, int]:
+    prefix = pred(rng) if rng.random() < 0.30 else ""
+    sep = " " if prefix else ""
+    return (prefix, sep, rng.choice(MEM_TYPES),
+            rng.randrange(MEM_WORDS_PER_LANE) * 4)
+
+
+def build_mem_source(seed: int,
+                     count: int) -> tuple[str, list[str]]:
+    """Seeded straight-line LDG/STG corpus over an initialized data window.
+
+    R30:R31 is the per-lane 64-bit global address pair; R29 is the lane offset
+    and R28 the seeding scratch. Random body instructions write only R2..R27,
+    so the base pair is stable for the whole body and is rebuilt as the dump
+    base in the epilogue.
+    """
+    rng = random.Random(seed)
+    lines = [
+        "    .text",
+        f"    .kernel random_isa_{seed}",
+        "    S2R R1, %laneid",
+        f"    SHL R{OFFSET}, R1, 8",
+        f"    MOV R{BASE}, 0x{MEM_BASE:x}",
+        f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
+        f"    MOV R{BASE_HI}, 0",
+    ]
+    for r in range(DEST_LO, DEST_HI + 1):
+        lines.extend(seed_register(rng, r))
+    for p in range(8):
+        lines.append(f"    SETP.EQ.U32 P{p}, R{2 + p}, R{10 + p}")
+
+    schedule: list[str] = []
+    last_load: int | None = None
+    for _ in range(count):
+        roll = rng.random()
+        if last_load is not None and roll < 0.30:
+            inst = mem_alu_instruction(rng, last_load)
+            last_load = None
+        elif roll < 0.42:
+            inst = mem_setp_instruction(rng)
+            last_load = None
+        elif roll < 0.72:
+            rd = rng.randint(DEST_LO, DEST_HI)
+            prefix, sep, typ, off = mem_access(rng)
+            inst = (f"    {prefix}{sep}LDG.{typ} R{rd}, "
+                    f"[R{BASE}+0x{off:x}]")
+            last_load = rd
+        elif roll < 0.97:
+            rs = (last_load if last_load is not None and rng.random() < 0.5
+                  else rng.randint(DEST_LO, DEST_HI))
+            prefix, sep, typ, off = mem_access(rng)
+            inst = (f"    {prefix}{sep}STG.{typ} [R{BASE}+0x{off:x}], "
+                    f"R{rs}")
+            last_load = None
+        else:
+            inst = mem_alu_instruction(rng)
+            last_load = None
+        schedule.append(inst.strip())
+        lines.append(inst)
+
+    # Rebuild R30 as the register/predicate dump base, then dump R1..R27 and
+    # P0..P7 exactly as the integer/FP corpora do.
+    lines.append(f"    MOV R{BASE}, 0x{REGION_BASE:x}")
+    lines.append(f"    IADD R{BASE}, R{BASE}, R{OFFSET}")
+    for r in range(1, DEST_HI + 1):
+        lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
+    for p in range(8):
+        lines.append(f"    P2R R{TEMP}, P{p}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
+    lines.append("    EXIT")
+
+    # The same initialized bytes go to the emulator and the RTL flat image, so
+    # untouched words (and the surviving stores) are both compared.
+    words = mem_initial_words(rng)
+    lines.append("    .data")
+    lines.append(f"    .org 0x{MEM_BASE:x}")
+    for i in range(0, len(words), 8):
+        chunk = ", ".join(f"0x{word:08x}" for word in words[i:i + 8])
+        lines.append(f"    .word {chunk}")
+    return "\n".join(lines) + "\n", schedule
+
+
 def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[str]]:
+    if kind == "mem":
+        return build_mem_source(seed, count)
     rng = random.Random(seed)
     lines = [
         "    .text",
@@ -169,7 +318,7 @@ def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[st
         schedule.append(inst.strip())
         lines.append(inst)
 
-    # Dump R1..R28 and the eight predicate registers.
+    # Dump R1..R27 and the eight predicate registers.
     for r in range(1, DEST_HI + 1):
         lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
     for p in range(8):
@@ -180,10 +329,10 @@ def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[st
 
 
 def run_sim(sim: str, image: str, dump: str, trace: str,
-            max_cycles: int) -> tuple[bytes, int, int]:
+            max_cycles: int, dump_size: int = REGION_SIZE) -> tuple[bytes, int, int]:
     cmd = [sim, "--image", image, "--grid", "1", "--block", "32",
            "--max-cycles", str(max_cycles), "--dump", dump,
-           "--dump-addr", hex(REGION_BASE), "--dump-size", hex(REGION_SIZE),
+           "--dump-addr", hex(REGION_BASE), "--dump-size", hex(dump_size),
            "--perf-trace", trace]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     out = proc.stdout + proc.stderr
@@ -205,6 +354,14 @@ def run_sim(sim: str, image: str, dump: str, trace: str,
                 int(metrics["smsp__inst_executed"]))
 
 
+def report_mismatch(message: str, schedule: list[str]) -> None:
+    print(message)
+    print("  schedule:")
+    for i, inst in enumerate(schedule):
+        print(f"    {i:3d}  {inst}")
+    raise SystemExit(1)
+
+
 def check_seed(sim: str, build: str, seed: int, count: int,
                max_cycles: int, kind: str = "int") -> int:
     source, schedule = build_source(seed, count, kind)
@@ -224,7 +381,9 @@ def check_seed(sim: str, build: str, seed: int, count: int,
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
     dump = os.path.join(build, f"random_isa_{kind}_{seed}.out")
     trace = os.path.join(build, f"random_isa_{kind}_{seed}_perf.json")
-    got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles)
+    dump_size = MEM_DUMP_SIZE if kind == "mem" else REGION_SIZE
+    got, cycles, executed = run_sim(sim, img, dump, trace, max_cycles,
+                                    dump_size)
     expected = len(prog.text_words)
     if executed != expected:
         raise SystemExit(f"FAIL seed {seed}: RTL executed {executed} "
@@ -243,14 +402,31 @@ def check_seed(sim: str, build: str, seed: int, count: int,
                 label = f"P{item - 32}"
             else:
                 label = f"pad[{item}]"
-            print(f"FAIL seed {seed} lane {lane} {label}: "
-                  f"RTL 0x{have:08x} != emulator 0x{want:08x}")
-            print("  schedule:")
-            for i, inst in enumerate(schedule):
-                print(f"    {i:3d}  {inst}")
-            raise SystemExit(1)
-    print(f"ok   seed {seed}: {count} body instructions, {cycles} RTL cycles, "
-          f"{REGION_SIZE // 4} words match")
+            report_mismatch(
+                f"FAIL seed {seed} lane {lane} {label}: "
+                f"RTL 0x{have:08x} != emulator 0x{want:08x}",
+                schedule)
+
+    if kind == "mem":
+        for off in range(0, MEM_SIZE, 4):
+            want = int.from_bytes(
+                ref[MEM_BASE + off:MEM_BASE + off + 4], "little")
+            have = int.from_bytes(
+                got[REGION_SIZE + off:REGION_SIZE + off + 4], "little")
+            if want != have:
+                lane = off // MEM_LANE_STRIDE
+                word = (off % MEM_LANE_STRIDE) // 4
+                report_mismatch(
+                    f"FAIL seed {seed} mem[0x{MEM_BASE + off:x}] "
+                    f"(lane {lane} word {word}): "
+                    f"RTL 0x{have:08x} != emulator 0x{want:08x}",
+                    schedule)
+        print(f"ok   seed {seed}: {count} body instructions, {cycles} RTL "
+              f"cycles, {REGION_SIZE // 4} register/predicate words and "
+              f"{MEM_SIZE // 4} memory words match")
+    else:
+        print(f"ok   seed {seed}: {count} body instructions, {cycles} RTL "
+              f"cycles, {REGION_SIZE // 4} words match")
     return cycles
 
 
@@ -258,20 +434,26 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
-    ap.add_argument("--kind", choices=("int", "fp"), default="int")
+    ap.add_argument("--kind", choices=("int", "fp", "mem"), default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
     args = ap.parse_args()
     if not os.path.exists(args.sim):
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
+    if args.kind == "mem" and args.max_cycles == 20000:
+        # Every lane has its own line, so 32-lane LDG/STG bodies are slow in the
+        # lane-serialised path; the watchdog is generous only for this corpus.
+        args.max_cycles = 2_000_000
     build = os.path.join(ROOT, "build")
     os.makedirs(build, exist_ok=True)
     cycles = [check_seed(args.sim, build, seed, args.instructions,
                          args.max_cycles, args.kind)
               for seed in range(args.seeds)]
+    compared = "register/predicate and memory words" if args.kind == "mem" \
+        else "register/predicate words"
     print(f"\nPASS random {args.kind} ISA differential: {args.seeds} seeds x "
-          f"{args.instructions} instructions, all register/predicate words match "
+          f"{args.instructions} instructions, all {compared} match "
           f"(max {max(cycles)} RTL cycles)")
     return 0
 
