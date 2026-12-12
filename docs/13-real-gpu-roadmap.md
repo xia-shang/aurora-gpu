@@ -468,13 +468,14 @@ mapped to the G phase that continues it.
 **G0 is complete on `73bf4e2`** (strict gate: 14/14 PASS, manifest
 `build/g0/20261203T160702Z/manifest.json`). No other G phase is complete; the baseline is
 frozen and relabelled, but the reproducible measurement sweep and the evidence
-manifest are not finished). G4–G7 contain partial foundations only — the Sv39
-global-data-path MMU, INT8/FP16 MMA, the bring-up rasterizer/ROP and a
-four-context MCU firmware — and none meets its exit gate. G1 and G2 are in
-progress, G3 has a first partial slice (G3.1/G3.3/G3.6/G3.7; see §G3), and G8 has
-its first increment (G8.1 release gate + conformance plan) but no exit
-criterion is met. The only evidence accepted as "current" is the bring-up
-inventory in
+manifest are not finished). G1/G2/G3 are substantially advanced (verified v2
+reference slices, LLVM structured-divergence lowering, RTL mask-stack/subgroup
+ops/scoreboard/banked shared memory), G4 now has a real L2, MMU v2, device
+IOMMU, translated I-fetch and two-warp contention coverage, G6 has an RTL
+triangle/cube path and an RTL texture unit, and G8 has the release gate, gem5
+L0/L1-v2 and seeded random int/FP/memory differentials. None of the production
+phases meets its full exit gate yet. The only evidence accepted as "current"
+is the bring-up inventory in
 [verification §9](06-verification.md) and the current-stage table in
 [verification plan §5](14-verification-plan.md).
 
@@ -511,14 +512,14 @@ semaphores, descriptor indexing, buffer device address), the
 | Phase | Status | Requires | Depends on | Verification for exit |
 |---|---|---|---|---|
 | G0 Baseline freeze and measurement | **done** (`73bf4e2`) | — | — | strict V0/V1 gate + gem5 L0, 14/14 PASS |
-| G1 AISA v2, memory model, reference semantics | in progress (spec + verified 64-bit slice) | G0 | G0 | V0 + gem5 L0 |
-| G2 LLVM shader compiler | partial (LLVM-only pipeline + structured divergence lowering; scheduling/spill open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
-| G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
-| G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
-| G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
-| G6 Graphics v2 | partial (RTL triangle/cube/texture-TMU slice; host texture/sampler increment) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
-| G7 Front-end, contexts, preemption, firmware | partial | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
-| G8 Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan; V0 gate rows pass, V1–V5 open) | G0–G7 | G0–G7 | V0–V5 + release gate |
+| G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
+| G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
+| G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
+| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/ECC/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
+| G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; BF16 integration in progress; async/other formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
+| G6 Graphics v2 | partial (RTL triangle/cube + RTL TMU/texture cache increment 1; host MSAA; rasterizer/ROP v2, RTL MSAA, geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
+| G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
+| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 29/29 CTest; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
 phase's scope is complete.
