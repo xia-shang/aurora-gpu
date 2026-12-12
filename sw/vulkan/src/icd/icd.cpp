@@ -2339,7 +2339,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                             16);
             }
             float value[4];
-            const uint32_t loc = frag_locs[li];
             const bool flat =
                 std::find(fi.flat_input_locations.begin(),
                           fi.flat_input_locations.end(),
