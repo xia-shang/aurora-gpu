@@ -1,16 +1,22 @@
-// Standalone Verilator testbench for the Aurora ROP.
+// Standalone Verilator testbench for the Aurora ROP (G6.4 ROP v2).
 //
-// Drives the ROP's AuroraMemPort from a 256-line (16 KiB) backing store with a
-// fixed response latency, runs the jobs listed in a scenario file, and dumps
+// Drives the ROP's AuroraMemPort from a 2048-line (128 KiB) backing store with
+// a fixed response latency, runs the jobs listed in a scenario file, and dumps
 // the memory image after each job. The Python driver (tests/rop/run_rop.py)
 // generates the scenario/image and compares every dump against
 // tests/test_rop_model.py.
 //
 // Scenario file syntax (one command per line, '#' starts a comment):
-//   image <path>            load the 16 KiB initial memory image
+//   image <path>            load the 128 KiB initial memory image
 //   job <fragBase> <colorBase> <depthBase> <fragCount> <width> <height>
 //       <depthEnable> <depthWrite> <depthFunc> <blendMode> <writeMask>
-//   dump <path>             write the current 16 KiB memory image
+//       [colorFormat depthFormat stencilEnable stencilFunc stencilRef
+//        stencilReadMask stencilWriteMask sfail zfail zpass stencilBase
+//        clearMask clearColor0 clearColor1 clearDepth clearStencil]
+//   dump <path>             write the current 128 KiB memory image
+//
+// The optional job fields implement the G6.4 additions; missing fields keep
+// the legacy RGBA8/D24/no-stencil/no-clear defaults.
 //
 // Build/run (see tests/rop/run_rop.py):
 //   verilator --cc --exe --build --top-module ROP \
@@ -31,9 +37,9 @@
 #include <string>
 #include <vector>
 
-static constexpr uint64_t MEM_BYTES = 256ull * 64;  // 256 lines = 16 KiB
+static constexpr uint64_t MEM_BYTES = 2048ull * 64;  // 2048 lines = 128 KiB
 static constexpr int MEM_LATENCY = 2;
-static constexpr uint64_t MAX_JOB_CYCLES = 200000;
+static constexpr uint64_t MAX_JOB_CYCLES = 400000;
 
 static std::vector<uint8_t> mem(MEM_BYTES, 0);
 static VROP *dut = nullptr;
@@ -113,8 +119,7 @@ static void step() {
   }
 }
 
-static void reset_dut() {
-  dut->reset = 1;
+static void clear_cfg() {
   dut->io_start = 0;
   dut->io_cfg_fragBase = 0;
   dut->io_cfg_colorBase = 0;
@@ -127,6 +132,27 @@ static void reset_dut() {
   dut->io_cfg_depthFunc = 0;
   dut->io_cfg_blendMode = 0;
   dut->io_cfg_writeMask = 0;
+  dut->io_cfg_colorFormat = 0;
+  dut->io_cfg_depthFormat = 0;
+  dut->io_cfg_stencilEnable = 0;
+  dut->io_cfg_stencilFunc = 0;
+  dut->io_cfg_stencilRef = 0;
+  dut->io_cfg_stencilReadMask = 0xFF;
+  dut->io_cfg_stencilWriteMask = 0xFF;
+  dut->io_cfg_stencilSfail = 0;
+  dut->io_cfg_stencilZfail = 0;
+  dut->io_cfg_stencilZpass = 0;
+  dut->io_cfg_stencilBase = 0;
+  dut->io_cfg_clearMask = 0;
+  dut->io_cfg_clearColor0 = 0;
+  dut->io_cfg_clearColor1 = 0;
+  dut->io_cfg_clearDepth = 0;
+  dut->io_cfg_clearStencil = 0;
+}
+
+static void reset_dut() {
+  dut->reset = 1;
+  clear_cfg();
   dut->io_mem_req_ready = 0;
   dut->io_mem_resp_valid = 0;
   dut->io_mem_resp_bits_id = 0;
@@ -149,9 +175,26 @@ struct Job {
   uint32_t depth_func = 0;
   uint32_t blend_mode = 0;
   uint32_t write_mask = 0;
+  uint32_t color_format = 0;
+  uint32_t depth_format = 0;
+  uint32_t stencil_enable = 0;
+  uint32_t stencil_func = 0;
+  uint32_t stencil_ref = 0;
+  uint32_t stencil_read_mask = 0xFF;
+  uint32_t stencil_write_mask = 0xFF;
+  uint32_t stencil_sfail = 0;
+  uint32_t stencil_zfail = 0;
+  uint32_t stencil_zpass = 0;
+  uint64_t stencil_base = 0;
+  uint32_t clear_mask = 0;
+  uint32_t clear_color0 = 0;
+  uint32_t clear_color1 = 0;
+  uint32_t clear_depth = 0;
+  uint32_t clear_stencil = 0;
 };
 
-static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault, uint64_t &job_cycles) {
+static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
+                    uint32_t &cleared, uint32_t &lines, uint64_t &job_cycles) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -163,6 +206,22 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault, uint64_t 
   dut->io_cfg_depthFunc = job.depth_func;
   dut->io_cfg_blendMode = job.blend_mode;
   dut->io_cfg_writeMask = job.write_mask;
+  dut->io_cfg_colorFormat = job.color_format;
+  dut->io_cfg_depthFormat = job.depth_format;
+  dut->io_cfg_stencilEnable = job.stencil_enable;
+  dut->io_cfg_stencilFunc = job.stencil_func;
+  dut->io_cfg_stencilRef = job.stencil_ref;
+  dut->io_cfg_stencilReadMask = job.stencil_read_mask;
+  dut->io_cfg_stencilWriteMask = job.stencil_write_mask;
+  dut->io_cfg_stencilSfail = job.stencil_sfail;
+  dut->io_cfg_stencilZfail = job.stencil_zfail;
+  dut->io_cfg_stencilZpass = job.stencil_zpass;
+  dut->io_cfg_stencilBase = job.stencil_base;
+  dut->io_cfg_clearMask = job.clear_mask;
+  dut->io_cfg_clearColor0 = job.clear_color0;
+  dut->io_cfg_clearColor1 = job.clear_color1;
+  dut->io_cfg_clearDepth = job.clear_depth;
+  dut->io_cfg_clearStencil = job.clear_stencil;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -173,6 +232,8 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault, uint64_t 
     if (dut->io_done) {
       passed = dut->io_passed;
       fault = dut->io_fault;
+      cleared = dut->io_cleared;
+      lines = dut->io_clearLines;
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -205,11 +266,37 @@ static bool save_image(const std::string &path) {
   return (bool)f;
 }
 
+// Optional G6.4 job fields; a missing token leaves the legacy default.
+static void opt_u64(std::istringstream &ss, uint64_t &value) {
+  uint64_t v;
+  if (ss >> v) value = v;
+}
+
 static bool parse_job(std::istringstream &ss, Job &job) {
-  return (bool)(ss >> job.frag_base >> job.color_base >> job.depth_base >>
-                job.frag_count >> job.width >> job.height >>
-                job.depth_enable >> job.depth_write >> job.depth_func >>
-                job.blend_mode >> job.write_mask);
+  if (!(ss >> job.frag_base >> job.color_base >> job.depth_base >>
+        job.frag_count >> job.width >> job.height >>
+        job.depth_enable >> job.depth_write >> job.depth_func >>
+        job.blend_mode >> job.write_mask)) {
+    return false;
+  }
+  uint64_t v;
+  v = job.color_format; opt_u64(ss, v); job.color_format = (uint32_t)v;
+  v = job.depth_format; opt_u64(ss, v); job.depth_format = (uint32_t)v;
+  v = job.stencil_enable; opt_u64(ss, v); job.stencil_enable = (uint32_t)v;
+  v = job.stencil_func; opt_u64(ss, v); job.stencil_func = (uint32_t)v;
+  v = job.stencil_ref; opt_u64(ss, v); job.stencil_ref = (uint32_t)v;
+  v = job.stencil_read_mask; opt_u64(ss, v); job.stencil_read_mask = (uint32_t)v;
+  v = job.stencil_write_mask; opt_u64(ss, v); job.stencil_write_mask = (uint32_t)v;
+  v = job.stencil_sfail; opt_u64(ss, v); job.stencil_sfail = (uint32_t)v;
+  v = job.stencil_zfail; opt_u64(ss, v); job.stencil_zfail = (uint32_t)v;
+  v = job.stencil_zpass; opt_u64(ss, v); job.stencil_zpass = (uint32_t)v;
+  opt_u64(ss, job.stencil_base);
+  v = job.clear_mask; opt_u64(ss, v); job.clear_mask = (uint32_t)v;
+  v = job.clear_color0; opt_u64(ss, v); job.clear_color0 = (uint32_t)v;
+  v = job.clear_color1; opt_u64(ss, v); job.clear_color1 = (uint32_t)v;
+  v = job.clear_depth; opt_u64(ss, v); job.clear_depth = (uint32_t)v;
+  v = job.clear_stencil; opt_u64(ss, v); job.clear_stencil = (uint32_t)v;
+  return true;
 }
 
 int main(int argc, char **argv) {
@@ -256,14 +343,15 @@ int main(int argc, char **argv) {
         std::fprintf(stderr, "tb_rop:%d: bad job\n", lineno);
         return 2;
       }
-      uint32_t passed = 0, fault = 0;
+      uint32_t passed = 0, fault = 0, cleared = 0, lines = 0;
       uint64_t job_cycles = 0;
-      if (!run_job(job, passed, fault, job_cycles)) {
+      if (!run_job(job, passed, fault, cleared, lines, job_cycles)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
-      std::printf("job %d passed=%u fault=%u cycles=%llu\n", job_index, passed,
-                  fault, (unsigned long long)job_cycles);
+      std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu\n",
+                  job_index, passed, fault, cleared, lines,
+                  (unsigned long long)job_cycles);
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {

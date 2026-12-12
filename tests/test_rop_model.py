@@ -337,32 +337,28 @@ class RopResult:
 
 
 def valid_config(cfg: RopConfig) -> bool:
+    """Structural checks only (dimensions and buffer alignment)."""
     if not (0 < cfg.width <= MAX_DIM and 0 < cfg.height <= MAX_DIM):
         return False
-    if cfg.clear_mask:
-        # A clear job touches only the selected attachments.
-        if cfg.color_format == COLOR_RGBA16:
-            if cfg.color_base & 0x7:
-                return False
-        elif cfg.color_base & 0x3:
-            return False
-        if cfg.clear_mask & 0x2 and cfg.depth_base & 0x3:
-            return False
-        if cfg.stencil_enable and cfg.depth_format == DEPTH_D24:
-            return False
-        return True
-    if cfg.frag_base & 0x3F:
+    if not cfg.clear_mask and cfg.frag_base & 0x3F:
         return False
     if cfg.color_format == COLOR_RGBA16:
         if cfg.color_base & 0x7:
             return False
     elif cfg.color_base & 0x3:
         return False
-    if cfg.depth_enable and (cfg.depth_base & 0x3):
-        return False
-    if cfg.stencil_enable and cfg.depth_format == DEPTH_D24:
+    if cfg.clear_mask:
+        if cfg.clear_mask & 0x2 and cfg.depth_base & 0x3:
+            return False
+    elif cfg.depth_enable and (cfg.depth_base & 0x3):
         return False
     return True
+
+
+def unsupported_config(cfg: RopConfig) -> bool:
+    """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
+    return ((cfg.stencil_enable or (cfg.clear_mask & 0x4)) and
+            cfg.depth_format == DEPTH_D24)
 
 
 def _depth_max(cfg: RopConfig) -> int:
@@ -427,9 +423,19 @@ def stencil_op(op: int, value: int, ref: int) -> int:
     return (value - 1) & 0xFF  # STENCIL_DECR_WRAP
 
 
-def _blend_linear(mode: int, s: int, d: int, a: int, da: int, max_value: int) -> int:
+def _blend_linear(mode: int, s: int, d: int, a: int, da: int,
+                  max_value: int, factor_max: int | None = None) -> int:
+    """One channel.
+
+    ``max_value`` is the channel maximum (255, 1023, 3 or 65535);
+    ``factor_max`` is the alpha-factor range (255 for the 8-bit factors, 65535
+    for 16-bit factors). The alpha formulas divide by the factor range, while
+    the additive/min/max/subtract formulas clamp to the channel maximum.
+    """
+    if factor_max is None:
+        factor_max = max_value
     if mode == BLEND_SRC_ALPHA:
-        return (s * a + d * (max_value - a) + max_value // 2) // max_value
+        return (s * a + d * (factor_max - a) + factor_max // 2) // factor_max
     if mode == BLEND_ADDITIVE:
         return min(max_value, s + d)
     if mode == BLEND_MIN:
@@ -441,9 +447,9 @@ def _blend_linear(mode: int, s: int, d: int, a: int, da: int, max_value: int) ->
     if mode == BLEND_REVERSE_SUBTRACT:
         return max(s - d, 0)
     if mode == BLEND_DST_ALPHA:
-        return (s * (max_value - da) + d * da + max_value // 2) // max_value
+        return (s * (factor_max - da) + d * da + factor_max // 2) // factor_max
     if mode == BLEND_ONE_MINUS_SRC_ALPHA:
-        return (s * (max_value - a) + d * a + max_value // 2) // max_value
+        return (s * (factor_max - a) + d * a + factor_max // 2) // factor_max
     return s  # BLEND_NONE and reserved encodings
 
 
@@ -457,9 +463,9 @@ def blend_color(mode: int, src: int, dst: int, write_mask: int,
         da8 = da * 85
         out = 0
         for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db))):
-            b = _blend_linear(mode, s, d, a8, da8, 0x3FF)
+            b = _blend_linear(mode, s, d, a8, da8, 0x3FF, 255)
             out |= ((b if (write_mask >> channel) & 1 else d) & 0x3FF) << (10 * channel)
-        b = _blend_linear(mode, sa, da, a8, da8, 0x3)
+        b = _blend_linear(mode, sa, da, a8, da8, 0x3, 255)
         out |= ((b if (write_mask >> 3) & 1 else da) & 0x3) << 30
         return out & _M32
 
@@ -481,10 +487,10 @@ def blend_color(mode: int, src: int, dst: int, write_mask: int,
         for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db))):
             s16 = s * 257
             d16 = SRGB_DECODE16[d]
-            b16 = _blend_linear(mode, s16, d16, sa * 257, da * 257, 0xFFFF)
+            b16 = _blend_linear(mode, s16, d16, sa * 257, da * 257, 0xFFFF, 0xFFFF)
             value = srgb_encode16(b16) if (write_mask >> channel) & 1 else d
             out |= value << (8 * channel)
-        b = _blend_linear(mode, sa, da, sa, da, 0xFF)
+        b = _blend_linear(mode, sa, da, sa, da, 0xFF, 0xFF)
         out |= (b if (write_mask >> 3) & 1 else da) << 24
         return out & _M32
     out = 0
@@ -619,9 +625,9 @@ def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
 def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
     """Apply one ROP job to ``mem`` in place; returns passed/fault/counters."""
     if not valid_config(cfg):
-        if cfg.stencil_enable and cfg.depth_format == DEPTH_D24 and 0 < cfg.width <= MAX_DIM:
-            return RopResult(0, FAULT_UNSUPPORTED)
         return RopResult(0, FAULT_BAD_CONFIG)
+    if unsupported_config(cfg):
+        return RopResult(0, FAULT_UNSUPPORTED)
 
     if cfg.clear_mask:
         cleared, lines = _apply_clear(mem, cfg)
@@ -1187,6 +1193,11 @@ class TestStencil(unittest.TestCase):
         mem = _mem()
         cfg = _cfg(frag_count=1, depth_format=DEPTH_D24, stencil_enable=True)
         write_fragments(mem, 0, [Fragment(0, 0)])
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
+    def test_clear_stencil_requires_stencil_capable_format(self) -> None:
+        mem = _mem()
+        cfg = _cfg(clear_mask=0x4, depth_format=DEPTH_D24, width=4, height=4)
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
 
     def test_stencil_masks_out_of_range_byte_only(self) -> None:
