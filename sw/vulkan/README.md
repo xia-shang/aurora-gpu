@@ -68,7 +68,7 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL`) |
 | Render passes | one colour attachment plus an optional D32 depth attachment and an optional 1× colour resolve attachment (clear/load, store/dont-care, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×→1× resolve at pass end |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 TEX/TLD nearest/bilinear clamp/repeat, no MSAA or mipmaps) |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 UNORM/sRGB TEX/TXL/TLD with packed mips, nearest/bilinear/trilinear, clamp/repeat; no MSAA or derivative LOD) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), or mapped image memory (all memory is host visible/coherent); 4× images are not directly copyable |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 GEMM, no cooperative matrix), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `textured_cube` (512×512 depth-tested cube with a 64×64 procedural checker sampled through a combined image sampler; CPU reference reproduces the TEX math exactly), `msaa_triangle` (256×256 1× vs 4× resolve comparison, edge pixel counts, PNGs), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)); the A20 has no TMU, so a graphics pipeline that binds a sampled image is rejected loudly |
@@ -667,7 +667,7 @@ fragment output record vec4 colour at 0
 | Fragment inputs | `Location`-decorated float vectors 1–4 (perspective-correct interpolation), locations 0–15 | integer/flat varyings, other builtins |
 | Fragment outputs | one `vec4` at location 0 | multiple outputs, non-vec4 outputs |
 | Storage | `Input`, `Output`, `PushConstant`, `Private`, `Function`, `UniformConstant` combined image samplers | storage buffers, shared memory, storage images, separate samplers |
-| Images | `sampler2D` (combined image sampler) with `texture()`/`texelFetch()`, linear/nearest, clamp/repeat, LOD 0 | mipmaps/explicit LOD, bias/gradients/offsets, cube/array/MS images, depth compare, swizzle |
+| Images | `sampler2D` (combined image sampler) with `texture()`/`texelFetch()`, linear/nearest, clamp/repeat, packed mips with fixed LOD/bias and trilinear, sRGB decode | derivative/explicit-LOD shader ops, gradients/offsets, integer formats, cube/array/MS images, depth compare, swizzle, sRGB targets |
 
 The ICD launches each stage as a 1-D block of 64 invocations.  The software
 rasterizer performs near-plane clipping (other clip planes are handled by the
@@ -685,18 +685,18 @@ One sampled RGBA8 2D image can be bound through a combined image sampler and
 sampled from a fragment or compute shader on the host `RefBackend`.  This is
 the "texture unit": the fragment stage supplies a perspective-correct UV from
 the rasterizer's varying interpolation, and the class-5 `TEX`/`TLD`
-instructions perform nearest/linear lookup in device memory.  It is
-independent of the RTL blocks; the A20 has no TMU, so a graphics pipeline that
-binds a sampled image is rejected on `AURORA_VK_BACKEND=sim`.
+instructions perform nearest/linear lookup in device memory.  On
+`AURORA_VK_BACKEND=sim` the same `TEX`/`TXL`/`TLD` ops execute in the per-CU
+RTL TMU (G6.6b/c).
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, mip 0, array layer 0, `VK_FORMAT_R8G8B8A8_UNORM`, `VK_IMAGE_USAGE_SAMPLED_BIT`; `vkCmdCopyBufferToImage` upload; barriers track the layout |
-| View | `VK_IMAGE_VIEW_TYPE_2D`, full colour subresource, no swizzle |
-| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT` on U/V/W, no anisotropy, no compare, no unnormalized coordinates, one mip level |
+| Image | 2D, linear, 1..13 packed mip levels, array layer 0, `VK_FORMAT_R8G8B8A8_UNORM` or `_SRGB`, sampled/transfer usage; per-level `vkCmdCopyBufferToImage`; barriers track the layout |
+| View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
+| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT` on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]`, no anisotropy, no compare, no unnormalized coordinates |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (GLSL `sampler2D`), `SAMPLED_IMAGE`; `SAMPLER` alone is accepted but separate `texture2D`+`sampler` lowering is rejected |
-| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar` |
-| AISA | `TEX` (filtered 2D sample) and `TLD` (unfiltered texel fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 |
+| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`; gradient/explicit-LOD shaders are still rejected at pipeline creation |
+| AISA | `TEX` (filtered 2D sample, implicit LOD = bias), `TXL` (explicit F32 LOD in `ra+2`), `TLD` (unfiltered mip-0 fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 |
 
 The TEX descriptor (48 bytes) is filled by the ICD for every
 `combined image sampler` binding at
@@ -711,11 +711,15 @@ The TEX descriptor (48 bytes) is filled by the ICD for every
 | `0x14` | `u32` filter (0 nearest, 1 linear) |
 | `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat) |
 | `0x1c` | `u32` address mode V |
-| `0x20` | `u32` format (0 = `R8G8B8A8_UNORM`) |
+| `0x20` | `u32` format (0 = `R8G8B8A8_UNORM`, 1 = `R8G8B8A8_SRGB`; integer values are rejected loudly) |
+| `0x24` | `u32` mip count (0/1 = one level, up to 13) |
+| `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride) |
+| `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear, bits 8..15 signed Q4.4 LOD bias |
 
 The `samplerAnisotropy` feature stays false, `vkGetPhysicalDeviceFormatProperties`
 advertises `SAMPLED_IMAGE_BIT | SAMPLED_IMAGE_FILTER_LINEAR_BIT` for
-`R8G8B8A8_UNORM`, and format properties still report only what executes.
+`R8G8B8A8_UNORM` and `R8G8B8A8_SRGB`, and format properties still report only
+what executes (sRGB has no colour-attachment bit).
 
 **Layout validation.** Sampling requires the image to be in
 `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`); the ICD validates
@@ -726,12 +730,15 @@ destination and `VK_IMAGE_USAGE_TRANSFER_DST_BIT`;
 `vkCmdCopyImageToBuffer` requires a `TRANSFER_SRC_OPTIMAL`/`GENERAL` source and
 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
 
-**Limits.** No mipmaps or LOD selection, no cube/3D/array/multisample images,
-no integer/sRGB formats, no separate samplers, no depth compare, no
-anisotropy.  The fragment shader receives the rasterizer's perspective-correct
-UV; TEX only does the lookup.  A `vec4` `texture()` becomes four TEX
-instructions (the compiler scalarises components), so the interpreter cost is
-one lookup per component.
+**Limits.** No derivative-based LOD (the shader path has no derivative source;
+implicit LOD is the descriptor/sampler bias), no integer formats, no
+cube/3D/array/multisample images, no separate samplers, no depth compare, no
+anisotropy.  sRGB is sampled/transfer only (no ROP encode) and is decoded
+after 8-bit filtering, so bilinear sRGB edges are a documented approximation.
+The fragment shader receives the rasterizer's perspective-correct UV; TEX only
+does the lookup.  A `vec4` `texture()` becomes four TEX instructions (the
+compiler scalarises components), so the interpreter cost is one lookup per
+component.
 
 The texture path itself samples only 1× images; 4× MSAA attachments are a
 separate G6.5 increment described below and cannot be bound to a sampler.
@@ -929,11 +936,12 @@ texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour) and validated
 no-op image layout transitions.
 
-Deliberately unsupported (returns an error + log): mipmaps/explicit LOD,
+Deliberately unsupported (returns an error + log): derivative/explicit-LOD
+shader sampling (raw `TXL` exists but the compiler does not emit it),
 cube/array/3D images, 2×/8× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
-R8G8B8A8_UNORM and D32_SFLOAT, more than one colour attachment or more than
+R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than one colour attachment or more than
 one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
 geometry/tessellation stages, storage images,

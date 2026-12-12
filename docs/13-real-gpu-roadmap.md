@@ -1117,17 +1117,18 @@ D32↔24-bit depth), documented in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 There is still no top-left fill rule, 2×2 quads, RTL perspective-correct
 interpolation, RTL back-face culling, far-plane clipping, early-Z/Hi-Z,
-mipmaps/LOD, sRGB, integer/compare/anisotropy/BC/ASTC texture support, four
-TMUs/SM, RTL MSAA or CTS.  The **G6.6b increment 1** now runs class-5
-`TEX`/`TLD` on the RTL path: a per-CU texture unit with a 4 KiB 2-way
+derivative-based LOD, integer/compare/anisotropy/BC/ASTC texture support, four
+TMUs/SM, RTL MSAA or CTS.  The **G6.6b/c increments 1+2** now run class-5
+`TEX`/`TXL`/`TLD` on the RTL path: a per-CU texture unit with a 4 KiB 2-way
 read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
-nearest/bilinear sampling with the exact Q16.16 contract, CLAMP_TO_EDGE and
-REPEAT, and integer texel fetch.  The host still performs only
+UNORM/sRGB sampling with the exact Q16.16 contract, CLAMP_TO_EDGE and REPEAT,
+integer texel fetch, packed mip levels with nearest-mip or trilinear
+selection, and a fixed LOD/bias.  The host still performs only
 fixed-function clip/viewport/culling/interpolation and image upload; it does
 not sample or pre-filter.  The host RefBackend/ICD texture increment remains
-the reference for the Vulkan surface (one sampled RGBA8 image, combined image
-sampler, LOD 0, `OpImageSampleImplicitLod`/`OpImageFetch`, textured-cube
-demo).  The G6.5 MSAA
+the reference for the Vulkan surface (combined image sampler, RGBA8
+UNORM/sRGB with packed mips, `OpImageSampleImplicitLod`/`OpImageFetch`,
+textured-cube demo).  The G6.5 MSAA
 increment is likewise host-RefBackend/ICD only: fixed-pattern 4× colour/depth,
 per-sample coverage and depth test, and resolve to 1× via a resolve attachment
 or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
@@ -1140,7 +1141,7 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | Every advertised format/blend mode matches the reference; fast clear is correct. |
 | G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage and depth test, colour resolve via a resolve attachment and `vkCmdResolveImage` with exact average; `msaa_pipeline` + `demo_msaa` pass. RTL MSAA/8×/per-sample shading and a depth resolve path remain; resolve has no bleeding. |
-| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increment 1 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 TEX/TLD, nearest/bilinear, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor, host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/cache/MSHR/invalidate; raw `tex_sample.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: mips/LOD/trilinear, derivatives/anisotropy, sRGB, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T and MMU-translated texture addresses. |
+| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increments 1+2 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 UNORM/sRGB TEX/TXL/TLD, nearest/bilinear/trilinear, packed mips with nearest-mip selection and a fixed LOD/bias, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor (mip count/stride/sRGB/format extension), host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/mips/trilinear/sRGB/cache/MSHR/invalidate; raw `tex_sample.s`/`tex_mip.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: derivative LOD, anisotropy, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T, MMU-translated texture addresses and sRGB render targets. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
 | G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`) and `texture_sampling_sim` executes TEX/TLD on the RTL TMU. RTL MSAA, geometry and removing the host-reference claim remain. |
 
@@ -1149,9 +1150,14 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 samplers, `vkCmdCopyBufferToImage` and validated layout transitions are
 implemented in `sw/vulkan`. `OpImageSampleImplicitLod`/`OpImageFetch` lower to
 class-5 `TEX`/`TLD`; the RefBackend executes them as the texture unit with
-perspective-correct UV supplied by the software rasterizer. Limits: one
-RGBA8 image, LOD 0, no mipmaps, no cube/array/multisample images, no separate
-samplers, no comparison/anisotropy. On `AURORA_VK_BACKEND=sim` the same
+perspective-correct UV supplied by the software rasterizer. The G6.6c
+increment adds `R8G8B8A8_SRGB` sampled/transfer images and a packed mip ladder
+(1..13 levels, per-level copies, view ranges and barriers), with nearest-mip
+or trilinear sampling selected by `mipmapMode` and a fixed `mipLodBias`.
+Limits: no derivative-based implicit LOD (the shader path has no derivative
+source), sRGB is decoded after 8-bit filtering and is not a render-target
+format, no cube/array/3D/multisample images, no separate samplers, no
+comparison/anisotropy/integer formats. On `AURORA_VK_BACKEND=sim` the same
 Vulkan surface now reaches the RTL TMU; unsupported class-5 ops and sampler
 features still fail loudly. Evidence: `texture_sampling` (host) and
 `demo_textured_cube` (512×512, 106414/106414 covered pixels matching the CPU
@@ -1177,6 +1183,25 @@ ROP 99,305 cycles, 1,663 covered pixels, 0 CPU-reference mismatches, 44
 pixels at exactly one 8-bit LSB from the float reference).  The raw kernel is
 the exact comparator; the host float reference is allowed one 8-bit LSB on
 bilinear edges.
+
+**RTL TMU increment 2 (G6.6c) evidence.** The descriptor's reserved bytes now
+carry mip count/stride, format and flags (sRGB, trilinear, signed Q4.4 bias).
+The TMU selects a mip from a TXL explicit LOD or the descriptor bias, samples
+nearest-mip or two mips with the Q16 blend, decodes sRGB through a literal
+256-entry ROM shared with the emulator and C++ unit, and rejects integer
+formats, more than 13 mips, unaligned strides and reserved flag bits loudly.
+`tests/tmu/run.sh`: sampling passes in 1,092 cycles with 68 line reads, 189
+texel fetches, 7 TXL, 8 trilinear lanes, 6 expected faults, 175 cache hits and
+68 misses; the cache bench is unchanged at 91 cycles.  `tex_mip.s` adds six
+positive raw cases (nearest mip, trilinear, strided ladder, descriptor bias,
+sRGB nearest/trilinear) and four negative descriptors to the
+emulator/`aurora_sim` differential.  The ICD creates packed mip chains and
+`R8G8B8A8_SRGB` sampled/transfer images (per-level copies, subresource layout,
+view/barrier ranges, sampler mip map mode and `mipLodBias`); `texture_sampling`
+adds a bias-1 mip case and a bias-2 sRGB case, each 4096/4096 pixels exact, and
+rejects sRGB render targets and oversized mip counts.  A standalone mip/sRGB
+demo is deferred; the same ICD case runs through the loader and exercises the
+RTL TMU when `aurora_sim` is present.
 
 **MSAA (G6.5 partial, host RefBackend/ICD).** `samples = 4` is accepted for
 linear RGBA8 colour and D32 depth render-pass attachments; the linear image
