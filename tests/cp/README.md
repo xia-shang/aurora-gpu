@@ -40,6 +40,12 @@ contexts and checks:
   the in-flight command is aborted without a fault, context 1's state is
   cleared, and the queued context 0 ring then drains. (A hung command holds
   the whole CP, so the reset is what unblocks the other context.)
+- the per-context hang watchdog (G7.6a): threshold trip, head/opcode evidence,
+  other-context continuation, clearFault/reset recovery and no idle trigger.
+- precise per-context fault evidence (G7.6b): two launches complete with
+  explicit `WgDone` fault records (PC/lane/warp/address/access). Each context's
+  `CP_CTX_FAULT_PC/ADDR/OPCODE/INFO` record is exact and independent of the
+  other context; `clearFault`/`reset` of one context does not clear the other.
 
 ## Run
 

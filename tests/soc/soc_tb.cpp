@@ -308,8 +308,8 @@ int main(int argc, char **argv) {
     // per-context heads/fences/faults it observed there. The testbench
     // re-checks them instead of assuming the vecadd output buffers, and
     // requires the firmware's own success marker.
-    uint32_t ev[40] = {0};
-    for (uint32_t i = 0; i < 40; i += 2) {
+    uint32_t ev[54] = {0};
+    for (uint32_t i = 0; i < 54; i += 2) {
       uint64_t pair = dbg_read_value(RING_EVIDENCE + i * 4);
       ev[i] = uint32_t(pair & 0xffffffffu);
       ev[i + 1] = uint32_t(pair >> 32);
@@ -340,21 +340,37 @@ int main(int argc, char **argv) {
               (ev[36] & 0x10u) == 0u &&
               ev[32] == 0x48u && ev[33] == 0x10u && ev[34] == 6u &&
               ev[35] == 0x0u && (ev[37] & 0x10u) == 0u &&
-              ev[38] == 0xa0u && ev[39] == 0x0u;
+              ev[38] == 0xa0u && ev[39] == 0x0u &&
+              // G7.6b precise CU/CP fault evidence: context 0 dispatched a
+              // kernel that traps at codeAddr+8. The CP latched code 6, PC
+              // 0x40008, DISPATCH opcode, no memory operand and exactly the
+              // valid bit in the INFO word; the CU window agrees; context 1
+              // drained to head 0x20 / fence 0xaa with no evidence.
+              ev[40] == 6u && ev[41] == (GPU_KERNEL_CODE + 8u) &&
+              ev[42] == 0x1u && ev[43] == 1u && ev[44] == 0u &&
+              ev[45] == 0u && ev[46] == 0x00060001u &&
+              ev[47] == (GPU_KERNEL_CODE + 8u) &&
+              ev[48] == 0x20u && ev[49] == 0xaau && ev[50] == 0u &&
+              ev[51] == 0u &&
+              // clearFault(ctx0) cleared its evidence; context 1 untouched.
+              ev[52] == 0x20u && ev[53] == 0xaau;
     std::printf("soc_tb: %s (mode=ring-multi exit=0x%08x status=0x%08x "
                 "iso ctx0 h=0x%x f=0x%x fault=0x%x ctx1 h=0x%x f=0x%x "
                 "fault=0x%x | final ctx0 h=0x%x f=0x%x fault=0x%x "
                 "ctx1 h=0x%x f=0x%x fault=0x%x | coh w=%u hit=%u wb=%u "
                 "inv=%u wait=%u pub0=%u pub1=%u | hang f=0x%x head=0x%x "
                 "op=0x%x st=0x%x rec h=0x%x f=0x%x | reset f=0x%x head=0x%x "
-                "op=0x%x h=0x%x cycles=%llu)\n",
+                "op=0x%x h=0x%x cycles=%llu | ev code=0x%x pc=0x%x info=0x%x "
+                "op=0x%x cu=0x%x cupc=0x%x ctx1 h=0x%x f=0x%x\n",
                 ok ? "PASS" : "FAIL", exit_code, status,
                 ev[1], ev[2], ev[3], ev[4], ev[5], ev[6],
                 ev[8], ev[9], ev[10], ev[11], ev[12], ev[13],
                 ev[15], ev[16], ev[17], ev[18], ev[19], ev[20], ev[21],
                 ev[24], ev[25], ev[26], ev[27], ev[30], ev[31],
                 ev[32], ev[33], ev[34], ev[35],
-                (unsigned long long)cycles);
+                (unsigned long long)cycles,
+                ev[40], ev[41], ev[42], ev[43], ev[46], ev[47],
+                ev[48], ev[49]);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;
     return ok ? 0 : 1;

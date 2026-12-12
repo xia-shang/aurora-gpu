@@ -1323,6 +1323,21 @@ set; `CP_CTX_CLEAR_FAULT` or `CP_CTX_RESET` recovers it. The RTL is verified
 in `tests/cp/cp_ctx_tb.cpp` (threshold trip, other-context continuation,
 clearFault/reset recovery, no idle false trigger) and by the
 `tests/soc/run_soc.sh --ring-multi` hang phase (a never-satisfied `WAIT`).
+G7.6b adds **precise per-context fault records** for the first fault:
+`SIMTCore` latches the faulting PC, the CU fault code, the first lane/warp,
+the faulting virtual address and an access type (none/load/store/fetch). The
+record reaches the host through the `CU_FAULT*` window
+(`0x1424..0x1430`) and the CU `faultRecord` block port, and it travels on
+`WgDone` so the CP can latch it per context in
+`CP_CTX_FAULT_PC/ADDR/OPCODE/INFO` (`0x1410..0x1420`, selected by
+`CP_CTX_SEL`). A CP-originated fault latches the command opcode and zero
+PC/lane/address; a CU fault latches all five fields. The record is cleared only
+by that context's `CP_CTX_CLEAR_FAULT`/`CP_CTX_RESET` (CU: next launch). The
+RTL is verified by `tests/cp/cp_ctx_tb.cpp` phase 10/11 (exact directed CU
+evidence, two-context isolation, clear-vs-reset scoping), the
+`--ring-multi` CU-fault stage (a `TRAP` kernel at `0x40008` while the other
+ring drains) and the `--mmu` instruction-fetch fault case (access=fetch, PC =
+faulting VA). Existing fault codes are unchanged.
 G7.5's first increment (G7.5a) lands the **user-space half of the
 driver/kernel ABI**: opaque contexts with an allocated ASID/VMID, per-context
 GPU virtual-address maps over UMA BOs, context-private BOs, hardware queues
@@ -1339,8 +1354,9 @@ ioctl layer is included.**
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
 ASID/VMID tagging, a kernel shim, the simulator `CP_CTX` script hook,
 mid-command or instruction/warp-level preemption, full CU state save/restore,
-precise per-context fault records (PC/lane/address), nested IRQ handling,
-CU/rasterizer/ROP drain on per-context reset, MCU I-cache/MPU/ECC and
+a measured preemption latency budget, nested IRQ handling,
+CU/rasterizer/ROP drain on per-context reset, first-fault replay (the G7.6b
+record is diagnostic, not an architectural snapshot), MCU I-cache/MPU/ECC and
 power/clock gating. The RV32I SoC ring publication path is now coherent
 for host *stores* (the G4.3 host-write aperture): the host can rewrite a
 consumed ring line and ring the doorbell without a manual flush. This is not a
@@ -1367,10 +1383,12 @@ in-flight CP command without disturbing other contexts (cp_ctx_tb phase 7).
 Mid-command preemption and measured preemption latency are still missing; a
 hung command can be detected by the per-context watchdog and then aborted by
 `clearFault`/`reset`. G7.6 is **partial**: per-context reset, fault
-containment and per-context hang detection (threshold, head/opcode evidence,
-fault IRQ, no idle false trigger) are implemented for CP state; CU/raster/ROP
-state still needs a device drain/reset and exact per-context fault records
-(PC/lane/address). G7.5 is **partial**: the user-space context/VM/queue/fence
+containment, per-context hang detection (threshold, head/opcode evidence,
+fault IRQ, no idle false trigger) and precise first-fault records
+(CU PC/lane/address/access passed on `WgDone` and latched per context in the CP,
+with CP-fault opcode/context evidence) are implemented for CP and CU state;
+CU/raster/ROP drain/reset and replay from a fault record are still missing.
+G7.5 is **partial**: the user-space context/VM/queue/fence
 ABI and its mock-backend isolation tests are implemented (G7.5a), but there is
 no kernel module/DRM, no hardware page-table root, and the simulator/gem5
 full-system sequence has not run. G7.2/G7.4 remain at their prior
@@ -1378,7 +1396,7 @@ foundation/bring-up levels. The remaining named work for this phase is: nested
 MCU IRQ handling, an IOMMU / per-process page-table aperture, a kernel shim and
 a simulator/gem5 `CP_CTX` submission path, per-context reset/drain of
 in-flight CU/raster/ROP state, context save/restore of RF/shared/scoreboards,
-exact PC/lane/address fault records, and host-coherent (or uncached) ring
+replay from a first-fault record, and host-coherent (or uncached) ring
 publication.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production

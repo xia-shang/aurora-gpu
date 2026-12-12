@@ -25,6 +25,10 @@ typedef volatile u32 vu32;
 #endif
 #endif
 
+#ifdef SOC_CP_RING_MULTI
+#include "cp_fault_kernel.h"
+#endif
+
 #ifdef SOC_TRIANGLE
 #include "triangle_vs_kernel.h"
 #ifdef SOC_TRIANGLE_SMALL
@@ -140,6 +144,16 @@ typedef volatile u32 vu32;
 #define R_CP_CTX_WATCHDOG 0x13ecu
 #define R_CP_CTX_HANG_HEAD 0x13f0u
 #define R_CP_CTX_HANG_OPCODE 0x13f4u
+/* G7.6b precise fault evidence (docs/cp-abi.md 7.2). */
+#define R_CP_CTX_FAULT_PC 0x1410u
+#define R_CP_CTX_FAULT_ADDR_LO 0x1414u
+#define R_CP_CTX_FAULT_ADDR_HI 0x1418u
+#define R_CP_CTX_FAULT_OPCODE 0x141cu
+#define R_CP_CTX_FAULT_INFO 0x1420u
+#define R_CU_FAULT 0x1424u
+#define R_CU_FAULT_PC 0x1428u
+#define R_CU_FAULT_ADDR_LO 0x142cu
+#define R_CU_FAULT_ADDR_HI 0x1430u
 
 /* G4.3 coherent host-write aperture counters (L2 extension window). */
 #define R_L2_STATUS 0x1304u
@@ -340,6 +354,28 @@ static void cp_ctx_wait_fence(u32 id, u32 seq, u32 tail, u32 limit) {
     }
 }
 
+/* Write a DISPATCH descriptor for a 1x1x1 grid with one 32-thread block. */
+static void cp_ctx_dispatch_desc(u32 addr, u32 code, u32 cst, u32 grid,
+                                 u32 block) {
+    vu32 *d = (vu32 *)addr;
+    d[0] = code;
+    d[1] = 0u;
+    d[2] = 0x100u; /* code_size (informational) */
+    d[3] = 0u; /* entry_pc */
+    d[4] = cst;
+    d[5] = 0u;
+    d[6] = 0u;
+    d[7] = 0u;
+    d[8] = grid;
+    d[9] = 1u;
+    d[10] = 1u;
+    d[11] = block;
+    d[12] = 1u;
+    d[13] = 1u;
+    d[14] = 32u;
+    d[15] = 0u;
+}
+
 #define CP0_RING 0x00030000u
 #define CP1_RING 0x00032000u
 #define CP0_TS 0x00030140u
@@ -349,6 +385,9 @@ static void cp_ctx_wait_fence(u32 id, u32 seq, u32 tail, u32 limit) {
 #define CP1_RING2 0x00032400u
 #define CP1_RING3 0x00032800u
 #define CP1_RING4 0x00032c00u
+#define CP0_RING5 0x00033000u
+#define CP1_RING5 0x00033400u
+#define CP_DESC5 0x00033600u
 /* Per-context hang threshold in CP cycles. Short enough for the directed
  * test, long enough that ordinary NOP/FENCE/WAIT-retire commands do not trip
  * it. */
@@ -798,6 +837,155 @@ static void run_ring_multi(void) {
         }
         uart_puts("ring-multi: second hang reset, both contexts healthy\n");
     }
+
+    /* ---------------- G7.6b precise per-context fault evidence ----------- */
+    /* Context 0 dispatches a kernel whose second instruction is TRAP. The CU
+     * must report PC=GPU_KERNEL_CODE+8, code 6, lane 0/warp 0 and no memory
+     * operand; the CP must latch that in context 0's evidence registers plus
+     * the DISPATCH opcode, while context 1 keeps draining its own ring. */
+    {
+        vu32 *ev = (vu32 *)RING_EVIDENCE_ADDR;
+        vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+        u32 fcode, fpc, finfo, fop, flo, fhi;
+        u32 cuinfo, cupc, evinfo;
+
+        for (i = 0; i < CP_FAULT_KERNEL_WORDS; ++i) {
+            code[i] = cp_fault_kernel[i];
+        }
+
+        /* Context 0: fresh ring, dispatch the trap kernel. */
+        cp_ctx_enable(0u, 0u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_config(0u, CP0_RING5, 0x99u);
+        cp_ctx_dispatch_desc(CP_DESC5, GPU_KERNEL_CODE, 0u, 1u, 32u);
+        cp_cmd(CP0_RING5, 0x00u, 1u, 0u, 64u, CP_DESC5, 0u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+
+        /* Context 1: a healthy NOP + FENCE 0xaa ring to prove isolation. */
+        cp_ctx_enable(1u, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_config(1u, CP1_RING5, 0xaau);
+        cp_cmd(CP1_RING5, 0x00u, 0u, 0u, 0u, 0u, 0u);
+        cp_cmd(CP1_RING5, 0x10u, 5u, 0u, 0u, 0xaau, 0u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 0u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+
+        cp_ctx_doorbell(0u, 0x10u);
+        cp_ctx_enable(0u, 1u);
+        cp_ctx_doorbell(1u, 0x20u);
+        cp_ctx_enable(1u, 1u);
+
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(0u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x71u, GPU_REG(R_CP_CTX_STATUS));
+        }
+        cp_ctx_select(0u);
+        fcode = GPU_REG(R_CP_CTX_FAULT);
+        fpc = GPU_REG(R_CP_CTX_FAULT_PC);
+        finfo = GPU_REG(R_CP_CTX_FAULT_INFO);
+        fop = GPU_REG(R_CP_CTX_FAULT_OPCODE);
+        flo = GPU_REG(R_CP_CTX_FAULT_ADDR_LO);
+        fhi = GPU_REG(R_CP_CTX_FAULT_ADDR_HI);
+
+        /* Exact CP evidence: ISA TRAP code 6, PC codeAddr+8, context 0, lane 0,
+         * warp 0, no access, DISPATCH opcode, address 0. INFO is exactly the
+         * valid bit when every other field is zero. */
+        if (fcode != 6u || fpc != (GPU_KERNEL_CODE + 8u) || finfo != 0x1u ||
+            fop != 1u || flo != 0u || fhi != 0u) {
+            fail(0x72u, fcode);
+        }
+        /* The CU window carries the same first-fault record. */
+        cuinfo = GPU_REG(R_CU_FAULT);
+        cupc = GPU_REG(R_CU_FAULT_PC);
+        if (cuinfo != 0x00060001u || cupc != (GPU_KERNEL_CODE + 8u) ||
+            GPU_REG(R_CU_FAULT_ADDR_LO) != 0u ||
+            GPU_REG(R_CU_FAULT_ADDR_HI) != 0u) {
+            fail(0x73u, cuinfo);
+        }
+        if (GPU_REG(R_CP_CTX_HEAD) != 0u) {
+            fail(0x74u, GPU_REG(R_CP_CTX_HEAD));
+        }
+
+        /* Context 1 must have drained its own ring with no fault/evidence. */
+        for (i = 0; i < 4000000u; ++i) {
+            cp_ctx_select(1u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                fail(0x75u, GPU_REG(R_CP_CTX_FAULT));
+            }
+            if (GPU_REG(R_CP_CTX_HEAD) == 0x20u &&
+                GPU_REG(R_CP_CTX_FENCE_ACK_LO) >= 0xaau) {
+                break;
+            }
+        }
+        if (i >= 4000000u) {
+            fail(0x76u, GPU_REG(R_CP_CTX_STATUS));
+        }
+        cp_ctx_select(1u);
+        evinfo = GPU_REG(R_CP_CTX_FAULT_INFO);
+        ev[40] = fcode;
+        ev[41] = fpc;
+        ev[42] = finfo;
+        ev[43] = fop;
+        ev[44] = flo;
+        ev[45] = fhi;
+        ev[46] = cuinfo;
+        ev[47] = cupc;
+        ev[48] = GPU_REG(R_CP_CTX_HEAD);
+        ev[49] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        ev[50] = GPU_REG(R_CP_CTX_FAULT);
+        ev[51] = evinfo;
+        if (evinfo != 0u) {
+            fail(0x77u, evinfo);
+        }
+        uart_puts("ring-multi: cu fault pc=");
+        uart_hex(fpc);
+        uart_puts(" code=");
+        uart_hex(fcode);
+        uart_puts(" info=");
+        uart_hex(finfo);
+        uart_puts("\n");
+
+        /* clearFault(ctx0) clears only its evidence; ctx1 stays untouched. */
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_CLEAR_FAULT) = 1u;
+        for (i = 0; i < 256u; ++i) {
+            cp_ctx_select(0u);
+            if (GPU_REG(R_CP_CTX_FAULT) == 0u) {
+                break;
+            }
+        }
+        cp_ctx_select(0u);
+        if (GPU_REG(R_CP_CTX_FAULT) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT_PC) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT_INFO) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT_OPCODE) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT_ADDR_LO) != 0u) {
+            fail(0x78u, GPU_REG(R_CP_CTX_FAULT_INFO));
+        }
+        cp_ctx_select(1u);
+        if (GPU_REG(R_CP_CTX_HEAD) != 0x20u ||
+            GPU_REG(R_CP_CTX_FENCE_ACK_LO) != 0xaau ||
+            GPU_REG(R_CP_CTX_FAULT) != 0u ||
+            GPU_REG(R_CP_CTX_FAULT_INFO) != 0u) {
+            fail(0x79u, GPU_REG(R_CP_CTX_HEAD));
+        }
+        ev[52] = GPU_REG(R_CP_CTX_HEAD);
+        ev[53] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        uart_puts("ring-multi: fault evidence cleared, ctx1 untouched\n");
+    }
     uart_puts("CP RING MULTI OK\n");
 }
 #endif /* SOC_CP_RING_MULTI */
@@ -1226,6 +1414,19 @@ static void mmu_expect_fetch_fault(u32 flags, u32 expect, u32 fail_code,
     }
     if (va != GPU_CODE_VA) {
         fail(fail_code + 1u, va);
+    }
+    /* G7.6b negative fetch/MMU case: the CU fault record must name the fetch
+     * access exactly (PC = faulting VA, lane 0, warp 0, access=3 fetch, code 3)
+     * and the CP-facing WgDone record is the same CU record. */
+    {
+        u32 cu = GPU_REG(R_CU_FAULT);
+        if ((cu & 0x1u) == 0u || ((cu >> 16) & 0xffu) != 3u ||
+            ((cu >> 1) & 0x3u) != 3u ||
+            GPU_REG(R_CU_FAULT_PC) != GPU_CODE_VA ||
+            GPU_REG(R_CU_FAULT_ADDR_LO) != GPU_CODE_VA ||
+            GPU_REG(R_CU_FAULT_ADDR_HI) != 0u) {
+            fail(fail_code, cu);
+        }
     }
 }
 

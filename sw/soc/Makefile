@@ -26,6 +26,9 @@ MMU64_KERNEL_HDR := $(BUILD)/vecadd_mmu64_kernel.h
 FAULT_KERNEL_SRC := kernels/mmu_fault.s
 FAULT_KERNEL_BIN := $(BUILD)/mmu_fault.bin
 FAULT_KERNEL_HDR := $(BUILD)/mmu_fault_kernel.h
+CP_FAULT_KERNEL_SRC := kernels/cp_fault.s
+CP_FAULT_KERNEL_BIN := $(BUILD)/cp_fault.bin
+CP_FAULT_KERNEL_HDR := $(BUILD)/cp_fault_kernel.h
 VS_SRC := kernels/triangle_vs.s
 FS_SRC := kernels/triangle_fs.s
 FS32_SRC := kernels/triangle_fs32.s
@@ -95,6 +98,12 @@ $(FAULT_KERNEL_BIN): $(FAULT_KERNEL_SRC) | $(BUILD)
 $(FAULT_KERNEL_HDR): $(FAULT_KERNEL_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< mmu_fault_kernel > $@
 
+$(CP_FAULT_KERNEL_BIN): $(CP_FAULT_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(CP_FAULT_KERNEL_HDR): $(CP_FAULT_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< cp_fault_kernel > $@
+
 $(VS_BIN): $(VS_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
 
@@ -125,7 +134,7 @@ $(TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(B
 $(RING_ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_CP_RING -T link.ld -o $@ start.S main.c
 
-$(RING_MULTI_ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
+$(RING_MULTI_ELF): start.S main.c link.ld $(KERNEL_HDR) $(CP_FAULT_KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_CP_RING_MULTI -T link.ld -o $@ start.S main.c
 
 $(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(BUILD)

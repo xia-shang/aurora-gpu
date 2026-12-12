@@ -496,6 +496,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cp0Status = cp.io.ringStatus(0)
   val cpSelRing = cp.io.rings(cpCtxSel)
   val cpSelStatus = cp.io.ringStatus(cpCtxSel)
+  val cpSelFaultEv = cp.io.faultEvidence(cpCtxSel)
   val cpPendingMask = VecInit((0 until nCpCtx).map(i =>
     cp.io.ringStatus(i).pending)).asUInt
   // Host register read mux.
@@ -590,6 +591,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_WATCHDOG.U(16.W) -> cpWatchdog(cpCtxSel),
       HostRegs.CP_CTX_HANG_HEAD.U(16.W) -> cpSelStatus.hangHead,
       HostRegs.CP_CTX_HANG_OPCODE.U(16.W) -> cpSelStatus.hangOpcode,
+      // G7.6b precise fault evidence (CP per context, CU0 sticky).
+      HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
+      HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
+      HostRegs.CP_CTX_FAULT_ADDR_HI.U(16.W) -> cpSelFaultEv.addr(63, 32),
+      HostRegs.CP_CTX_FAULT_OPCODE.U(16.W) -> cpSelFaultEv.opcode,
+      HostRegs.CP_CTX_FAULT_INFO.U(16.W) ->
+        Cat(0.U(15.W), cpSelFaultEv.access, cpSelFaultEv.warp,
+            cpSelFaultEv.lane, cpSelFaultEv.ctxId.pad(4), cpSelFaultEv.valid),
+      HostRegs.CU_FAULT.U(16.W) ->
+        Cat(0.U(8.W), cus(0).io.faultRecord.code, 0.U(3.W),
+            cus(0).io.faultRecord.lane, cus(0).io.faultRecord.warp,
+            cus(0).io.faultRecord.access, cus(0).io.faultRecord.valid),
+      HostRegs.CU_FAULT_PC.U(16.W) -> cus(0).io.faultRecord.pc,
+      HostRegs.CU_FAULT_ADDR_LO.U(16.W) -> cus(0).io.faultRecord.addr(31, 0),
+      HostRegs.CU_FAULT_ADDR_HI.U(16.W) -> cus(0).io.faultRecord.addr(63, 32),
       HostRegs.MMU_PRIV.U(16.W) -> Cat(0.U(29.W), mmuPriv),
       HostRegs.MMU_ENABLE.U(16.W) -> Cat(0.U(31.W), mmuEnable),
       HostRegs.MMU_SATP_LO.U(16.W) -> mmuSatpLo,

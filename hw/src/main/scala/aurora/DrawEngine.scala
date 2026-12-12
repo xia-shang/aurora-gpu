@@ -125,6 +125,12 @@ class DrawEngine(c: AuroraConfig) extends Module {
     val done = Output(Bool())
     val fault = Output(Bool())
     val faultCode = Output(UInt(8.W))
+    /** G7.6b: CU first-fault evidence for the last faulted launch. */
+    val faultPc = Output(UInt(32.W))
+    val faultLane = Output(UInt(6.W))
+    val faultWarp = Output(UInt(4.W))
+    val faultAddr = Output(UInt(64.W))
+    val faultAccess = Output(UInt(2.W))
     val fragCount = Output(UInt(32.W))
 
     val launch = Decoupled(new KernelLaunch(c))
@@ -146,12 +152,22 @@ class DrawEngine(c: AuroraConfig) extends Module {
   val fragCountReg = RegInit(0.U(32.W))
   val faultReg = RegInit(false.B)
   val faultCodeReg = RegInit(0.U(8.W))
+  val faultPcReg = RegInit(0.U(32.W))
+  val faultLaneReg = RegInit(0.U(6.W))
+  val faultWarpReg = RegInit(0.U(4.W))
+  val faultAddrReg = RegInit(0.U(64.W))
+  val faultAccessReg = RegInit(0.U(2.W))
   val doneReg = RegInit(false.B)
 
   io.busy := state =/= sIdle
   io.done := doneReg
   io.fault := faultReg
   io.faultCode := faultCodeReg
+  io.faultPc := faultPcReg
+  io.faultLane := faultLaneReg
+  io.faultWarp := faultWarpReg
+  io.faultAddr := faultAddrReg
+  io.faultAccess := faultAccessReg
   io.fragCount := fragCountReg
 
   io.req.ready := state === sIdle && !io.abort
@@ -201,6 +217,11 @@ class DrawEngine(c: AuroraConfig) extends Module {
         fragCountReg := 0.U
         faultReg := false.B
         faultCodeReg := 0.U
+        faultPcReg := 0.U
+        faultLaneReg := 0.U
+        faultWarpReg := 0.U
+        faultAddrReg := 0.U
+        faultAccessReg := 0.U
         phase := Mux(io.req.bits.kind === DrawKind.Draw, pVs, pDispatch)
         launchCount := io.req.bits.wgCount
         when(io.req.bits.wgCount === 0.U) {
@@ -226,6 +247,11 @@ class DrawEngine(c: AuroraConfig) extends Module {
           faultReg := true.B
           faultCodeReg := Mux(io.wgDone.bits.faultCode === 0.U,
                               CpFault.Launch.U(8.W), io.wgDone.bits.faultCode)
+          faultPcReg := io.wgDone.bits.faultPc
+          faultLaneReg := io.wgDone.bits.faultLane
+          faultWarpReg := io.wgDone.bits.faultWarp
+          faultAddrReg := io.wgDone.bits.faultAddr
+          faultAccessReg := io.wgDone.bits.faultAccess
           doneReg := true.B
           state := sIdle
         }.elsewhen(launchIdx === launchCount) {
@@ -298,6 +324,11 @@ class DrawEngine(c: AuroraConfig) extends Module {
     doneReg := false.B
     faultReg := false.B
     faultCodeReg := 0.U
+    faultPcReg := 0.U
+    faultLaneReg := 0.U
+    faultWarpReg := 0.U
+    faultAddrReg := 0.U
+    faultAccessReg := 0.U
     launchIdx := 0.U
   }
 }

@@ -10,6 +10,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val done = Output(Bool())
     val fault = Output(Bool())
     val faultCode = Output(UInt(8.W))
+    // G7.6b precise first-fault record (sticky until the next launch).
+    val faultPc = Output(UInt(32.W))
+    val faultLane = Output(UInt(6.W))
+    val faultWarp = Output(UInt(4.W))
+    val faultAddr = Output(UInt(64.W))
+    val faultAccess = Output(UInt(2.W))
 
     val ireq = Decoupled(new ICacheReq(c))
     val iresp = Flipped(Decoupled(new ICacheResp))
@@ -151,6 +157,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val doneReg = RegInit(false.B)
   val faultReg = RegInit(false.B)
   val faultCodeReg = RegInit(0.U(8.W))
+  // G7.6b first-fault evidence. Latched only while `!faultReg`, so the first
+  // fault of a launch wins; cleared by the next launch (and by MMU_FLUSH for
+  // the MMU part of the record, which shares the sticky semantics).
+  val faultPcReg = RegInit(0.U(32.W))
+  val faultLaneReg = RegInit(0.U(6.W))
+  val faultWarpReg = RegInit(0.U(4.W))
+  val faultAddrReg = RegInit(0.U(64.W))
+  val faultAccessReg = RegInit(0.U(2.W))
 
   val instReg = Reg(UInt(64.W))
   val curWarp = Reg(UInt(log2Ceil(W).W))
@@ -223,6 +237,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
     doneReg := false.B
     faultReg := false.B
     faultCodeReg := 0.U
+    faultPcReg := 0.U
+    faultLaneReg := 0.U
+    faultWarpReg := 0.U
+    faultAddrReg := 0.U
+    faultAccessReg := 0.U
     xlValid := false.B
     mmuFaultValid := false.B
     mmuFaultExec := false.B
@@ -274,6 +293,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.done := doneReg
   io.fault := faultReg
   io.faultCode := faultCodeReg
+  io.faultPc := faultPcReg
+  io.faultLane := faultLaneReg
+  io.faultWarp := faultWarpReg
+  io.faultAddr := faultAddrReg
+  io.faultAccess := faultAccessReg
 
   // Warp selection -----------------------------------------------------------
   // `warpEligible` is the G3.1 ready mask: active, not at a barrier, not
@@ -333,6 +357,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
         when(!faultReg) {
           faultReg := true.B
           faultCodeReg := 3.U
+          faultPcReg := ifVpc.get
+          faultLaneReg := 0.U
+          faultWarpReg := curWarp.pad(4)
+          faultAddrReg := Cat(0.U(32.W), ifVpc.get)
+          faultAccessReg := 3.U // fetch
           mmuFaultValid := true.B
           mmuFaultCode := ifResp.bits.faultCode
           mmuFaultAddr := Cat(0.U(32.W), ifVpc.get)
@@ -589,6 +618,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val faultCodeThis = Wire(UInt(8.W))
   faultThis := false.B
   faultCodeThis := 0.U
+  // G7.6b fault evidence for a decode/execute fault. The defaults describe a
+  // warp-wide non-memory fault at the current PC and the lowest active lane;
+  // the memory and texture paths override the lane/address/access fields.
+  val faultLaneThis = WireDefault(PriorityEncoder(execMask).pad(6))
+  val faultAddrThis = WireDefault(0.U(64.W))
+  val faultAccessThis = WireDefault(0.U(2.W))
   val nextPc = pc(w) + 8.U
   val immOff = (d.imm.pad(32).asUInt << 3)
   // Set by a control instruction that leaves the current path (BSYNC, or a
@@ -1042,8 +1077,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
             for (l <- 0 until L) { memExec(l) := execMask(l) }
             for (l <- 0 until L) { memServed(l) := false.B }
             when(badAlign.reduce(_ || _)) {
+              val firstBad = PriorityEncoder(badAlign.asUInt)
               faultThis := true.B
               faultCodeThis := 2.U
+              faultLaneThis := firstBad.pad(6)
+              faultAddrThis := memAddr(firstBad).pad(64)
+              faultAccessThis := Mux(isStore, 2.U, 1.U)
             }.otherwise {
               // Start the background access. The scoreboard marks this warp
               // (only this warp) not-ready until the response retires.
@@ -1080,6 +1119,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val isTxl = d.opBase === ISA.Tex.TXL.U
         val isTld = d.opBase === ISA.Tex.TLD.U
         val rdOk = d.rd <= 28.U && !d.rdUni
+        // A TEX/TXL/TLD fault is an address-related load of the descriptor the
+        // instruction names; record the descriptor address for the CU window.
+        faultLaneThis := PriorityEncoder(execMask).pad(6)
+        faultAddrThis := Cat(0.U((64 - c.addrBits).W),
+          (launchReg.constAddr + bVal(d.rb).pad(c.addrBits)))
+        faultAccessThis := 1.U
         when(!isTex && !isTxl && !isTld) {
           faultThis := true.B
           faultCodeThis := 1.U
@@ -1147,6 +1192,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
 
     when(faultThis) {
+      when(!faultReg) {
+        faultPcReg := pc(w)
+        faultLaneReg := faultLaneThis
+        faultWarpReg := w.pad(4)
+        faultAddrReg := faultAddrThis
+        faultAccessReg := faultAccessThis
+      }
       faultReg := true.B
       faultCodeReg := faultCodeThis
       // A kernel fault aborts the whole workgroup, as in the reference model;
@@ -1208,6 +1260,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val reconv = msSaved(w)(idx) & ~exited(w)
         when((reconv & ~msWait(w)(idx)) =/= 0.U) {
           // A lane of the region never reached the boundary: unbalanced CFG.
+          when(!faultReg) {
+            faultPcReg := pc(w)
+            faultLaneReg := PriorityEncoder(active(w)).pad(6)
+            faultWarpReg := w.pad(4)
+            faultAddrReg := 0.U
+            faultAccessReg := 0.U
+          }
           faultReg := true.B
           faultCodeReg := 1.U
           for (wb <- 0 until W) {
@@ -1260,6 +1319,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
       sbComplete(texWarp) := true.B
       for (wb <- 0 until W) { texBlocked(wb) := false.B }
       when(io.tresp.bits.fault) {
+        when(!faultReg) {
+          faultPcReg := pc(texWarp)
+          faultLaneReg := PriorityEncoder(execMask).pad(6)
+          faultWarpReg := texWarp.pad(4)
+          faultAddrReg := Cat(0.U((64 - c.addrBits).W),
+            (launchReg.constAddr + bVal(d.rb).pad(c.addrBits)))
+          faultAccessReg := 1.U
+        }
         faultReg := true.B
         faultCodeReg := io.tresp.bits.faultCode
         for (wb <- 0 until W) {
@@ -1635,6 +1702,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
             mmuFaultAddr := memVaddr.get(laneIdx)
             mmuFaultWrite := isStore
             mmuFaultExec := false.B
+          }
+          when(!faultReg) {
+            faultPcReg := pc(memWarp)
+            faultLaneReg := memLane
+            faultWarpReg := memWarp.pad(4)
+            faultAddrReg := memVaddr.get(laneIdx)
+            faultAccessReg := Mux(isStore, 2.U, 1.U)
           }
           for (wb <- 0 until W) {
             exited(wb) := exited(wb) | active(wb)
