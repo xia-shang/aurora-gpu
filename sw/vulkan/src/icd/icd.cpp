@@ -2349,7 +2349,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                           loc) != fi.noperspective_input_locations.end();
             for (int c = 0; c < 4; ++c) {
                 if (flat) {
-                    value[c] = v[2][c];  // Vulkan default provoking vertex
+                    value[c] = v[0][c];  // Vulkan default: first provoking vertex
                 } else if (noperspective) {
                     const double a = l0 * v[0][c];
                     const double b = l1 * v[1][c];
