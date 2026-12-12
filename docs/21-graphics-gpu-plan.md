@@ -8,6 +8,17 @@ The older G0–G8 text in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)
 remains the technique/verification reference; where it conflicts with this
 document on product scope, this document wins.
 
+**Snapshot (2026-12-13).** P0 (scope freeze, docs de-tensor, release-gate/CTS
+de-tensor) is complete. Merged and verified on master: RTL TMU increment 1,
+TMU mips/trilinear/sRGB (G6.6c), ROP v2 formats/stencil/blend/fast-clear
+(G6.4), L2 32 B sectors + SECDED ECC (G4.2b), translated I-fetch + two-warp
+MMU contention (G4.4b/c), RTL divergence/subgroup ops (G3.3/G3.3b), structured
+divergence compiler lowering (G2.4/G2.4b), user-space context/VM/queue/fence
+ABI (G7.5), and seeded int/FP/memory random differentials. In progress:
+primitive assembly/clipping (G6.1), precise per-context fault records (G7.6b),
+graphics shader breadth, and the gem5 L2/MSHR/DRAM timing model. The checked-in
+default remains 1 CU × 2 warps; P1 scale-out is still ahead.
+
 ## 1. Product scope
 
 **Target:** an SoC-integrated, UMA, open graphics GPU that runs real Vulkan 1.3
