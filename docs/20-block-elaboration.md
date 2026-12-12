@@ -73,7 +73,7 @@ modules and the stubs declare exactly the same bundle:
 | `GpuMcuIO(c)` | `GpuMcu`, `GpuMcuBlackBox` | `GpuMcu` | `host` (flipped `HostBus`), `mem`, `iommuMem`, `iommuPtMem`, `cp` (`McuCpCtrl`), `cpStatus` (`McuCpStatus`), `cpOwner`, `irq`, `gpuLaunch`, `gpuStatus`, `dbgTrap` |
 | `CommandProcessorIO(c)` | `CommandProcessor`, `CommandProcessorBlackBox` | `CP` | `rings` (4 × `CpRingConfig`), `ringStatus`, `irq`, `busy`, `activeCtx`, `clockCount`, `scratch`, `mem`, `launch`, `wgDone`, `raster` (`RasterCtl`), `rop` (`RopCtl`), `ropPassed` |
 | `ROPIO(c)` | `ROP`, `ROPBlackBox` | `ROP` | `start`, `cfg` (`RopConfig`), `busy`, `done`, `passed`, `fault`, `mem` |
-| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `clockCount`, `coalesceEn`, `perfClear`, `tmuInvalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
+| `ComputeUnitIO(c)` | `ComputeUnit`, `ComputeUnitBlackBox` | `CU` | `launch`, `done`, `mem`, `mmuMem`/`mmuCfg`/`mmuFault` (only with `useMmu`), `clockCount`, `coalesceEn`, `perfClear`, `tmuInvalidate`, `gpuFenceReq`/`gpuFenceAck`, `l1Invalidate`, `kernelId`, `perfTraceIndex`, `perfPcIndex`, `perf` (`CuPerfCounters`), `l1Req`, `l1Line`, `l1Mem`, `dbg` (`CuDebug`) |
 
 `L2Stats`, `CuPerfCounters` (with its `Vec(c.warpsPerCU, …)`), `CuDebug` and
 `CuMmuConfig` were extracted for the same reason: a nested anonymous bundle in

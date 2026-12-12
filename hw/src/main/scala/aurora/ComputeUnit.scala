@@ -32,6 +32,8 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.coalesceEn := io.coalesceEn
   core.io.perfClear := io.perfClear
   core.io.perfPcIndex := io.perfPcIndex
+  core.io.gpuFenceAck := io.gpuFenceAck
+  io.gpuFenceReq := core.io.gpuFenceReq
   io.dbg <> core.io.dbg
   core.io.dreq <> l1d.io.req
   core.io.dresp <> l1d.io.resp
@@ -64,6 +66,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.l1Mem := l1MemCnt
 
   l1d.io.perfClear := io.perfClear
+  l1d.io.flush := io.l1Invalidate
   l1i.io.perfClear := io.perfClear
 
   // Per-CU workgroup trace ring (docs/perf.md). One workgroup is resident per
