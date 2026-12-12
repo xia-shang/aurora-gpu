@@ -462,8 +462,17 @@ static int create_pipeline(void) {
     memset(&rs, 0, sizeof rs);
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
+    // G6.1 test hook: the RTL culling/winding test drives the same demo with
+    // every cull mode and front-face convention. Unset keeps the historical
+    // cull-none / counter-clockwise state used by the reference comparison.
     rs.cullMode = VK_CULL_MODE_NONE;
+    const char* cull = getenv("AURORA_VK_CULL");
+    if (cull && !strcmp(cull, "front")) rs.cullMode = VK_CULL_MODE_FRONT_BIT;
+    if (cull && !strcmp(cull, "back")) rs.cullMode = VK_CULL_MODE_BACK_BIT;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    const char* front = getenv("AURORA_VK_FRONT");
+    if (front && !strcmp(front, "cw"))
+        rs.frontFace = VK_FRONT_FACE_CLOCKWISE;
     rs.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms;
