@@ -72,6 +72,30 @@ object FloatToQ16 {
 
   def apply(bits: UInt, repeat: Bool): UInt =
     Mux(repeat, fractional(bits), clamped(bits))
+
+  /** floor(clamp(x, 0, 32) * 65536) for the explicit LOD operand.
+    *
+    * 32 is the largest base level a 4096-wide image can have; the value is
+    * clamped again to `mipCount-1` after the Q4.4 descriptor bias is added.
+    * NaN maps to 0, infinities and values above 32 saturate.  Same integer
+    * shift/round-free contract as `clamped`, so the emulator and RTL agree.
+    */
+  def lod(bits: UInt): UInt = {
+    val sign = bits(31)
+    val nan = isNaN(bits)
+    val maxBits = "h42000000".U(32.W)  // 32.0f
+    val x = Mux(nan || sign, 0.U(32.W), Mux(bits >= maxBits, maxBits, bits))
+    val exp = x(30, 23)
+    val frac = x(22, 0)
+    val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
+    val shift = Mux(exp === 0.U, -133.S(9.W), exp.zext - 134.S)
+    val right = shift < 0.S
+    val shRaw = Mux(right, 0.S - shift, shift).asUInt
+    val sh = Mux(shRaw > 63.U, 63.U, shRaw)
+    val mantW = mant.pad(80)
+    val mag = Mux(right, mantW >> sh, mantW << sh)
+    mag(31, 0)
+  }
 }
 
 /** Texture-unit request: one warp's TEX/TLD instruction.
@@ -82,11 +106,14 @@ object FloatToQ16 {
   */
 class TexReq(c: AuroraConfig) extends Bundle {
   val tld = Bool()
+  /** TXL: explicit LOD is supplied per lane in `lod` (F32 bits). */
+  val txl = Bool()
   /** Absolute byte address of the 48-byte descriptor in the constant bank. */
   val descAddr = UInt(c.addrBits.W)
   val laneMask = UInt(c.lanes.W)
   val u = Vec(c.lanes, UInt(32.W))
   val v = Vec(c.lanes, UInt(32.W))
+  val lod = Vec(c.lanes, UInt(32.W))
 }
 
 class TexResp(c: AuroraConfig) extends Bundle {
@@ -124,8 +151,11 @@ class TexCacheStats extends Bundle {
 class TexStats extends Bundle {
   val insts = UInt(32.W)
   val tlds = UInt(32.W)
+  val txl = UInt(32.W)
   val texels = UInt(32.W)
   val bilinear = UInt(32.W)
+  /** Lanes whose two-mip pass ran (trilinear). */
+  val trilinear = UInt(32.W)
   val faults = UInt(32.W)
   val busyCycles = UInt(32.W)
   val cache = new TexCacheStats
@@ -423,7 +453,23 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texFilter = Reg(Bool())
   val texWrapU = Reg(Bool())
   val texWrapV = Reg(Bool())
+  val texFormat = Reg(UInt(2.W))
+  val texMips = Reg(UInt(4.W))
+  val texMipStride = Reg(UInt(32.W))
+  val texSrgb = Reg(Bool())
+  val texTrilinear = Reg(Bool())
+  val texLodBias = Reg(SInt(8.W))
   val descBad = RegInit(false.B)
+
+  // Current mip level geometry (set per pass).
+  val curBase = Reg(UInt(addrBits.W))
+  val curW = Reg(UInt(32.W))
+  val curH = Reg(UInt(32.W))
+  val curPitch = Reg(UInt(32.W))
+  val passIdx = RegInit(0.U(1.W))
+  val mipLo = RegInit(0.U(4.W))
+  val mipHi = RegInit(0.U(4.W))
+  val mipFrac = RegInit(0.U(16.W))
 
   // Current lane's sampling coordinates.
   val tapCount = RegInit(1.U(3.W))
@@ -442,6 +488,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val cB = Reg(Vec(4, UInt(8.W)))
   val cA = Reg(Vec(4, UInt(8.W)))
 
+  // First mip's blended colour, held for the trilinear pass.
+  val firstR = Reg(UInt(8.W))
+  val firstG = Reg(UInt(8.W))
+  val firstB = Reg(UInt(8.W))
+  val firstA = Reg(UInt(8.W))
+
   // Results.
   val outR = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
   val outG = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
@@ -457,22 +509,95 @@ class TextureUnit(c: AuroraConfig) extends Module {
       .U(32.W)
   })
 
+  // Canonical sRGB8 -> linear F32 ROM (IEC 61966-2-1).  The literals are
+  // shared with sw/aurora_asm/srgb.py and sw/vulkan/src/backend/srgb_lut.h
+  // so the emulator, RTL and C++ unit decode identically on every libm.
+  val srgbToF32 = VecInit(Seq(
+    0x00000000L, 0x399f22b4L, 0x3a1f22b4L, 0x3a6eb40eL,
+    0x3a9f22b4L, 0x3ac6eb61L, 0x3aeeb40eL, 0x3b0b3e5dL,
+    0x3b1f22b4L, 0x3b33070aL, 0x3b46eb61L, 0x3b5b518eL,
+    0x3b70f18fL, 0x3b83e1c6L, 0x3b8fe616L, 0x3b9c87fdL,
+    0x3ba9c9b6L, 0x3bb7ad6fL, 0x3bc6354aL, 0x3bd56360L,
+    0x3be539c1L, 0x3bf5ba71L, 0x3c0373b6L, 0x3c0c6153L,
+    0x3c15a705L, 0x3c1f45beL, 0x3c293e6bL, 0x3c3391f7L,
+    0x3c3e4149L, 0x3c494d44L, 0x3c54b6c9L, 0x3c607eb4L,
+    0x3c6ca5dfL, 0x3c792d22L, 0x3c830aa9L, 0x3c89af9fL,
+    0x3c9085dcL, 0x3c978dc6L, 0x3c9ec7c2L, 0x3ca63433L,
+    0x3cadd37dL, 0x3cb5a602L, 0x3cbdac21L, 0x3cc5e63aL,
+    0x3cce54acL, 0x3cd6f7d5L, 0x3cdfd010L, 0x3ce8ddbaL,
+    0x3cf2212dL, 0x3cfb9ac3L, 0x3d02a56aL, 0x3d0798ddL,
+    0x3d0ca7e6L, 0x3d11d2afL, 0x3d171964L, 0x3d1c7c30L,
+    0x3d21fb3cL, 0x3d2796b2L, 0x3d2d4ebbL, 0x3d332381L,
+    0x3d39152bL, 0x3d3f23e4L, 0x3d454fd2L, 0x3d4b991dL,
+    0x3d51ffecL, 0x3d588468L, 0x3d5f26b6L, 0x3d65e6fdL,
+    0x3d6cc563L, 0x3d73c20eL, 0x3d7add24L, 0x3d810b65L,
+    0x3d84b793L, 0x3d88732eL, 0x3d8c3e48L, 0x3d9018f4L,
+    0x3d940344L, 0x3d97fd49L, 0x3d9c0715L, 0x3da020baL,
+    0x3da44a4aL, 0x3da883d6L, 0x3daccd6fL, 0x3db12727L,
+    0x3db5910fL, 0x3dba0b38L, 0x3dbe95b3L, 0x3dc33090L,
+    0x3dc7dbe0L, 0x3dcc97b4L, 0x3dd1641dL, 0x3dd6412bL,
+    0x3ddb2eeeL, 0x3de02d76L, 0x3de53cd4L, 0x3dea5d18L,
+    0x3def8e51L, 0x3df4d090L, 0x3dfa23e5L, 0x3dff885eL,
+    0x3e027f06L, 0x3e05427fL, 0x3e080ea2L, 0x3e0ae377L,
+    0x3e0dc104L, 0x3e10a753L, 0x3e13966aL, 0x3e168e51L,
+    0x3e198f0fL, 0x3e1c98acL, 0x3e1fab30L, 0x3e22c6a1L,
+    0x3e25eb07L, 0x3e29186aL, 0x3e2c4ed0L, 0x3e2f8e42L,
+    0x3e32d6c5L, 0x3e362862L, 0x3e39831fL, 0x3e3ce703L,
+    0x3e405417L, 0x3e43ca60L, 0x3e4749e6L, 0x3e4ad2afL,
+    0x3e4e64c3L, 0x3e520029L, 0x3e55a4e7L, 0x3e595305L,
+    0x3e5d0a89L, 0x3e60cb7aL, 0x3e6495dfL, 0x3e6869beL,
+    0x3e6c471fL, 0x3e702e07L, 0x3e741e7eL, 0x3e78188bL,
+    0x3e7c1c33L, 0x3e8014bfL, 0x3e822039L, 0x3e84308bL,
+    0x3e8645b8L, 0x3e885fc3L, 0x3e8a7eb0L, 0x3e8ca281L,
+    0x3e8ecb3bL, 0x3e90f8dfL, 0x3e932b72L, 0x3e9562f6L,
+    0x3e979f6fL, 0x3e99e0e0L, 0x3e9c274cL, 0x3e9e72b6L,
+    0x3ea0c321L, 0x3ea31890L, 0x3ea57307L, 0x3ea7d288L,
+    0x3eaa3716L, 0x3eaca0b6L, 0x3eaf0f68L, 0x3eb18332L,
+    0x3eb3fc15L, 0x3eb67a14L, 0x3eb8fd34L, 0x3ebb8576L,
+    0x3ebe12deL, 0x3ec0a56eL, 0x3ec33d2aL, 0x3ec5da14L,
+    0x3ec87c30L, 0x3ecb2380L, 0x3ecdd008L, 0x3ed081caL,
+    0x3ed338c9L, 0x3ed5f508L, 0x3ed8b68aL, 0x3edb7d52L,
+    0x3ede4963L, 0x3ee11abfL, 0x3ee3f169L, 0x3ee6cd65L,
+    0x3ee9aeb5L, 0x3eec955bL, 0x3eef815cL, 0x3ef272b8L,
+    0x3ef56974L, 0x3ef86593L, 0x3efb6716L, 0x3efe6e00L,
+    0x3f00bd2bL, 0x3f02460cL, 0x3f03d1a5L, 0x3f055ff7L,
+    0x3f06f104L, 0x3f0884cdL, 0x3f0a1b54L, 0x3f0bb499L,
+    0x3f0d509fL, 0x3f0eef65L, 0x3f1090efL, 0x3f12353dL,
+    0x3f13dc50L, 0x3f15862aL, 0x3f1732ccL, 0x3f18e237L,
+    0x3f1a946eL, 0x3f1c4970L, 0x3f1e0140L, 0x3f1fbbdeL,
+    0x3f21794dL, 0x3f23398cL, 0x3f24fc9fL, 0x3f26c285L,
+    0x3f288b41L, 0x3f2a56d2L, 0x3f2c253cL, 0x3f2df67fL,
+    0x3f2fca9cL, 0x3f31a194L, 0x3f337b6aL, 0x3f35581dL,
+    0x3f3737b0L, 0x3f391a24L, 0x3f3aff7aL, 0x3f3ce7b2L,
+    0x3f3ed2cfL, 0x3f40c0d2L, 0x3f42b1bcL, 0x3f44a58eL,
+    0x3f469c49L, 0x3f4895efL, 0x3f4a9280L, 0x3f4c91ffL,
+    0x3f4e946cL, 0x3f5099c9L, 0x3f52a216L, 0x3f54ad56L,
+    0x3f56bb88L, 0x3f58ccafL, 0x3f5ae0ccL, 0x3f5cf7dfL,
+    0x3f5f11eaL, 0x3f612eefL, 0x3f634eeeL, 0x3f6571e9L,
+    0x3f6797e0L, 0x3f69c0d5L, 0x3f6beccaL, 0x3f6e1bbfL,
+    0x3f704db5L, 0x3f7282aeL, 0x3f74baabL, 0x3f76f5aeL,
+    0x3f7933b6L, 0x3f7b74c6L, 0x3f7db8deL, 0x3f800000L,
+  ).map(_.U(32.W)))
+
   // ---------------------------------------------------------------------
   // Counters
   // ---------------------------------------------------------------------
   val stInsts = RegInit(0.U(32.W))
   val stTlds = RegInit(0.U(32.W))
+  val stTxl = RegInit(0.U(32.W))
   val stTexels = RegInit(0.U(32.W))
   val stBilinear = RegInit(0.U(32.W))
+  val stTrilinear = RegInit(0.U(32.W))
   val stFaults = RegInit(0.U(32.W))
   val stBusy = RegInit(0.U(32.W))
   when(io.perfClear) {
-    stInsts := 0.U; stTlds := 0.U; stTexels := 0.U; stBilinear := 0.U
-    stFaults := 0.U; stBusy := 0.U
+    stInsts := 0.U; stTlds := 0.U; stTxl := 0.U; stTexels := 0.U
+    stBilinear := 0.U; stTrilinear := 0.U; stFaults := 0.U; stBusy := 0.U
   }.otherwise {
     when(io.req.fire) {
       stInsts := stInsts + 1.U
       when(io.req.bits.tld) { stTlds := stTlds + 1.U }
+      when(io.req.bits.txl) { stTxl := stTxl + 1.U }
     }
     when((state === sTapAddr && cache.io.hitValid) ||
          (state === sTapWait && cache.io.resp.valid)) {
@@ -485,8 +610,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
   }
   io.stats.insts := stInsts
   io.stats.tlds := stTlds
+  io.stats.txl := stTxl
   io.stats.texels := stTexels
   io.stats.bilinear := stBilinear
+  io.stats.trilinear := stTrilinear
   io.stats.faults := stFaults
   io.stats.busyCycles := stBusy
   io.stats.cache := cache.io.stats
@@ -512,12 +639,6 @@ class TextureUnit(c: AuroraConfig) extends Module {
     capped
   }
 
-  def texelAddress(x: UInt, y: UInt): UInt = {
-    val wide = texBase.pad(64) + y.pad(64) * texRowPitch.pad(64) +
-      (x << 2).pad(64)
-    wide(addrBits - 1, 0)
-  }
-
   // ---------------------------------------------------------------------
   // Main state machine
   // ---------------------------------------------------------------------
@@ -537,22 +658,88 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val haveLane = laneRemaining.orR
   val nextLane = PriorityEncoder(laneRemaining)
 
+  // ---------------------------------------------------------------------
+  // Mip ladder geometry.  Level 0 keeps width/height/rowPitch; each finer
+  // level halves the dimensions (minimum 1) and is tightly packed.  A non-zero
+  // mip stride places level i at base + i*stride instead of the packed offset.
+  // ---------------------------------------------------------------------
+  val mipW = VecInit((0 until 13).map { i =>
+    val w = if (i == 0) texWidth else texWidth >> i
+    Mux(w === 0.U, 1.U, w)
+  })
+  val mipH = VecInit((0 until 13).map { i =>
+    val h = if (i == 0) texHeight else texHeight >> i
+    Mux(h === 0.U, 1.U, h)
+  })
+  val mipPitchV = VecInit((0 until 13).map { i =>
+    if (i == 0) texRowPitch else mipW(i) << 2
+  })
+  val mipOffAcc = scala.collection.mutable.ArrayBuffer[UInt](0.U(64.W))
+  for (i <- 0 until 12) {
+    mipOffAcc += mipOffAcc(i) + (mipPitchV(i).pad(64) * mipH(i).pad(64))
+  }
+  val mipOffV = VecInit(mipOffAcc.toSeq)
+  val mipBaseV = VecInit((0 until 13).map { i =>
+    val strided = texBase.pad(64) + (i.U(64.W) * texMipStride.pad(64))
+    val packed = texBase.pad(64) + mipOffV(i)
+    Mux(texMipStride =/= 0.U, strided, packed)(addrBits - 1, 0)
+  })
+
+  def setupTaps(level: UInt, lane: UInt): Unit = {
+    val w = mipW(level)
+    val h = mipH(level)
+    val qu = FloatToQ16(reqReg.u(lane(4, 0)), texWrapU)
+    val qv = FloatToQ16(reqReg.v(lane(4, 0)), texWrapV)
+    val sx = qu * w
+    val sy = qv * h
+    val fxs = sx.asSInt.pad(51) - 32768.S(51.W)
+    val fys = sy.asSInt.pad(51) - 32768.S(51.W)
+    val fx0 = fxs >> 16
+    val fy0 = fys >> 16
+    val ftx = fxs(15, 0)
+    val fty = fys(15, 0)
+    val nx = sx >> 16
+    val ny = sy >> 16
+    when(nearest) {
+      tapX(0) := clampIndex(nx.asSInt, w)
+      tapY(0) := clampIndex(ny.asSInt, h)
+    }.otherwise {
+      tapX(0) := clampIndex(fx0, w)
+      tapX(1) := clampIndex(fx0 + 1.S, w)
+      tapX(2) := clampIndex(fx0, w)
+      tapX(3) := clampIndex(fx0 + 1.S, w)
+      tapY(0) := clampIndex(fy0, h)
+      tapY(1) := clampIndex(fy0, h)
+      tapY(2) := clampIndex(fy0 + 1.S, h)
+      tapY(3) := clampIndex(fy0 + 1.S, h)
+      tx := ftx
+      ty := fty
+    }
+  }
+
+  // Explicit/implicit LOD.  TXL supplies F32 bits in ra+2; TEX uses 0 plus the
+  // descriptor's Q4.4 bias (the shader path has no derivatives yet).
+  val lodBitsN = Mux(reqReg.txl, reqReg.lod(nextLane(4, 0)), 0.U(32.W))
+  val lodRaw = FloatToQ16.lod(lodBitsN)
+  val lodBiasQ16 = (texLodBias.pad(38).asSInt << 12).asSInt
+  val lodSum = lodRaw.pad(38).asSInt + lodBiasQ16
+  val maxLodU = (texMips - 1.U) << 16
+  val maxMipU = texMips - 1.U
+  val lodQ = Mux(lodSum < 0.S, 0.U,
+    Mux(lodSum.asUInt > maxLodU, maxLodU, lodSum.asUInt))
+  val mipA = lodQ(19, 16)
+  val mipB = Mux(mipA === maxMipU, maxMipU, mipA + 1.U)
+  val nearestMip = Mux(lodQ + 0x8000.U > maxLodU, maxMipU,
+    ((lodQ + 0x8000.U) >> 16)(3, 0))
+  val isTri = texTrilinear && !reqReg.tld && texMips > 1.U
+  val selA = Mux(isTri, mipA, nearestMip)
+  val selB = Mux(isTri, mipB, nearestMip)
+  val mipFracUse = Mux(isTri && mipA =/= mipB, lodQ(15, 0), 0.U(16.W))
+
   // Q16 coordinates for the current lane.  The destination `rd..rd+3` is not
   // used here; TEX/TLD read (u,v) from ra/ra+1.
   val uBits = reqReg.u(nextLane(4, 0))
   val vBits = reqReg.v(nextLane(4, 0))
-  val qu = FloatToQ16(uBits, texWrapU)
-  val qv = FloatToQ16(vBits, texWrapV)
-  val sx = qu * texWidth
-  val sy = qv * texHeight
-  val fxs = sx.asSInt.pad(51) - 32768.S(51.W)
-  val fys = sy.asSInt.pad(51) - 32768.S(51.W)
-  val fx0 = fxs >> 16
-  val fy0 = fys >> 16
-  val ftx = fxs(15, 0)
-  val fty = fys(15, 0)
-  val nx = (sx >> 16)
-  val ny = (sy >> 16)
 
   val tldX = uBits.asSInt
   val tldY = vBits.asSInt
@@ -562,14 +749,13 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val nearest = !texFilter
   val bilinear = texFilter && !reqReg.tld
 
-  val x0c = clampIndex(fx0, texWidth)
-  val x1c = clampIndex(fx0 + 1.S, texWidth)
-  val y0c = clampIndex(fy0, texHeight)
-  val y1c = clampIndex(fy0 + 1.S, texHeight)
-  val nxc = clampIndex(nx.asSInt, texWidth)
-  val nyc = clampIndex(ny.asSInt, texHeight)
-
   val tapCountNext = Mux(reqReg.tld || nearest, 1.U(3.W), 4.U(3.W))
+
+  def texelAddress(x: UInt, y: UInt): UInt = {
+    val wide = curBase.pad(64) + y.pad(64) * curPitch.pad(64) +
+      (x << 2).pad(64)
+    wide(addrBits - 1, 0)
+  }
 
   val curTapAddr = texelAddress(tapX(tapIdx(1, 0)), tapY(tapIdx(1, 0)))
 
@@ -627,9 +813,18 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val wrapU = desc(223, 192)
       val wrapV = desc(255, 224)
       val format = desc(287, 256)
+      val mipCountRaw = desc(319, 288)
+      val mipStride = desc(351, 320)
+      val flags = desc(383, 352)
+      val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < (width << 2) || filter > 1.U ||
-        wrapU > 1.U || wrapV > 1.U || format =/= 0.U
+        wrapU > 1.U || wrapV > 1.U ||
+        // RGBA8_UNORM (0) and RGBA8_SRGB (1) only; 2/3 (integer) and
+        // everything else fault loudly.
+        format > 1.U ||
+        mipCountRaw > 13.U || (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
+        (flags & "hffff00fc".U(32.W)) =/= 0.U
       texBase := base
       texWidth := width
       texHeight := height
@@ -637,6 +832,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
       texFilter := filter(0)
       texWrapU := wrapU(0)
       texWrapV := wrapV(0)
+      texFormat := format(1, 0)
+      texMips := mips
+      texMipStride := mipStride
+      texSrgb := (format === 1.U) || flags(0)
+      texTrilinear := flags(1) && filter(0) && mips > 1.U
+      texLodBias := flags(15, 8).asSInt
       descBad := bad
       when(bad) {
         respFault := true.B
@@ -660,23 +861,27 @@ class TextureUnit(c: AuroraConfig) extends Module {
         laneCur := nextLane
         tapCount := tapCountNext
         tapIdx := 0.U
+        passIdx := 0.U
         when(reqReg.tld) {
+          curBase := mipBaseV(0)
+          curW := texWidth
+          curH := texHeight
+          curPitch := texRowPitch
+          mipLo := 0.U
+          mipHi := 0.U
+          mipFrac := 0.U
           tapX(0) := tldX.asUInt
           tapY(0) := tldY.asUInt
-        }.elsewhen(nearest) {
-          tapX(0) := nxc
-          tapY(0) := nyc
         }.otherwise {
-          tapX(0) := x0c
-          tapY(0) := y0c
-          tapX(1) := x1c
-          tapY(1) := y0c
-          tapX(2) := x0c
-          tapY(2) := y1c
-          tapX(3) := x1c
-          tapY(3) := y1c
-          tx := ftx
-          ty := fty
+          curBase := mipBaseV(selA)
+          curW := mipW(selA)
+          curH := mipH(selA)
+          curPitch := mipPitchV(selA)
+          mipLo := selA
+          mipHi := selB
+          mipFrac := mipFracUse
+          when(isTri && selA =/= selB) { stTrilinear := stTrilinear + 1.U }
+          setupTaps(selA, nextLane)
         }
         state := sTapAddr
       }
@@ -732,12 +937,39 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val g = sel(cG(0), cG(1), cG(2), cG(3))
       val b = sel(cB(0), cB(1), cB(2), cB(3))
       val a = sel(cA(0), cA(1), cA(2), cA(3))
-      outR(laneCur(4, 0)) := u8ToF32(r)
-      outG(laneCur(4, 0)) := u8ToF32(g)
-      outB(laneCur(4, 0)) := u8ToF32(b)
-      outA(laneCur(4, 0)) := u8ToF32(a)
-      laneCur := laneCur + 1.U
-      state := sLane
+      val doSecond = isTri && passIdx === 0.U && mipHi =/= mipLo
+      when(doSecond) {
+        // Bilinear on the second mip, then blend the two 8-bit results by the
+        // Q16 LOD fraction.  The second pass reuses the tap loop.
+        firstR := r
+        firstG := g
+        firstB := b
+        firstA := a
+        passIdx := 1.U
+        tapIdx := 0.U
+        tapCount := 4.U
+        curBase := mipBaseV(mipHi)
+        curW := mipW(mipHi)
+        curH := mipH(mipHi)
+        curPitch := mipPitchV(mipHi)
+        setupTaps(mipHi, laneCur)
+        state := sTapAddr
+      }.otherwise {
+        def mipBlend(c0: UInt, c1: UInt): UInt =
+          ((c0 * (65536.U - mipFrac) + c1 * mipFrac + 32768.U) >> 16)(7, 0)
+        val fr = Mux(passIdx === 1.U, mipBlend(firstR, r), r)
+        val fg = Mux(passIdx === 1.U, mipBlend(firstG, g), g)
+        val fb = Mux(passIdx === 1.U, mipBlend(firstB, b), b)
+        val fa = Mux(passIdx === 1.U, mipBlend(firstA, a), a)
+        def encode(c: UInt): UInt =
+          Mux(texSrgb, srgbToF32(c), u8ToF32(c))
+        outR(laneCur(4, 0)) := encode(fr)
+        outG(laneCur(4, 0)) := encode(fg)
+        outB(laneCur(4, 0)) := encode(fb)
+        outA(laneCur(4, 0)) := encode(fa)
+        laneCur := laneCur + 1.U
+        state := sLane
+      }
     }
     is(sResp) {
       when(io.resp.ready) { state := sIdle }

@@ -1077,9 +1077,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       is(ISA.CLS_TEX.U) {
         val isTex = d.opBase === ISA.Tex.TEX.U
+        val isTxl = d.opBase === ISA.Tex.TXL.U
         val isTld = d.opBase === ISA.Tex.TLD.U
         val rdOk = d.rd <= 28.U && !d.rdUni
-        when(!isTex && !isTld) {
+        when(!isTex && !isTxl && !isTld) {
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(!rdOk) {
@@ -1232,18 +1233,24 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // instruction is in flight; completion writes rd..rd+3 and advances PC.
   io.treq.valid := false.B
   io.treq.bits.tld := false.B
+  io.treq.bits.txl := false.B
   io.treq.bits.descAddr := 0.U
   io.treq.bits.laneMask := 0.U
-  for (l <- 0 until L) { io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U }
+  for (l <- 0 until L) {
+    io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
+    io.treq.bits.lod(l) := 0.U
+  }
   io.tresp.ready := false.B
   when(state === sTex) {
     io.treq.valid := !texIssued
     io.treq.bits.tld := d.opBase === ISA.Tex.TLD.U
+    io.treq.bits.txl := d.opBase === ISA.Tex.TXL.U
     io.treq.bits.descAddr := launchReg.constAddr + bVal(d.rb).pad(c.addrBits)
     io.treq.bits.laneMask := execMask
     for (l <- 0 until L) {
       io.treq.bits.u(l) := aVal(l)
       io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
+      io.treq.bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
     }
     io.tresp.ready := true.B
     when(io.treq.fire) { texIssued := true.B }
