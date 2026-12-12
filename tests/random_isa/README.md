@@ -2,8 +2,9 @@
 
 `run_random_isa.py` generates seeded, straight-line AISA kernels, runs the same
 flat image on the reference emulator (`sw/aurora_asm`) and the Verilator RTL
-system model, and compares every dumped GPR and predicate word. It is the first
-increment of the G8.2/MV1 random ISA differential.
+system model, and compares every dumped GPR and predicate word. The `mem`
+corpus additionally compares an initialized global-memory window. It is the
+first increment of the G8.2/MV1 random ISA differential.
 
 ## Usage
 
@@ -18,6 +19,10 @@ python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
 # Finite-normal FP32 corpus (FADD/FSUB/FMUL/FMIN/FMAX/FSETP)
 python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
   --seeds 32 --instructions 200 --kind fp
+
+# Global-memory corpus (LDG/STG .U32/.S32 over an initialized 8 KiB window)
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+  --seeds 32 --instructions 200 --kind mem
 ```
 
 The harness also asserts that the RTL executed exactly the assembled
@@ -33,7 +38,19 @@ truncated image or a skipped body cannot silently pass.
   FSETP. The signed-zero and subnormal-significand cases are covered by
   `hw/src/test/scala/aurora/FPUSpec.scala`; the generator deliberately avoids
   NaN/Inf inputs.
-- Not covered yet: memory instructions, control flow/divergence, fault
+- `--kind mem`: seeded `LDG`/`STG` with 32-bit `.U32`/`.S32` types, aligned
+  word offsets and optional predication. R30:R31 is a per-lane 64-bit global
+  base into an initialized 8 KiB window (`0x4000..0x5fff`, 256 B per lane);
+  R28/R29 are the seeding scratch and lane offset. A load result feeds a later
+  ALU op (or a store) often enough to exercise load-use/scoreboard behaviour.
+  The epilogue dumps R1..R27 and P0..P7 at `0x2000` and the runner compares the
+  whole `0x2000..0x5fff` window against the emulator, so both the register file
+  and the data region (untouched words and surviving stores) are checked.
+- Nothing in this corpus is performance evidence; cycles are recorded to show
+  the RTL run and to detect a runaway.
+- Not covered yet: 64/128-bit accesses, unaligned/byte/half-word lanes,
+  atomics, shared/constant/local memory, cache operators, MMU translation,
+  miss-driven eviction/coalescing stress, control flow/divergence, fault
   injection, uniform registers, FP conversions, MMA, and a coverage report.
   Opcodes absent from the RTL are excluded rather than expected to fault.
 

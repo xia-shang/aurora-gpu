@@ -1279,8 +1279,11 @@ open), **V1–V5 SKIP**, with gem5 **L0** PASS (32 vectors), host Vulkan CTest
 17/17 and the LLVM compiler gate 6/6. The **random ISA differential**
 increment runs seeds 0..63 × 300 integer-ALU/SETP/MISC and 32 seeds × 200
 finite-FP32 instructions through the RTL and compares every GPR/predicate word
-with the emulator (`tests/random_isa/run_random_isa.py`); it is a V0/V2 corpus,
-not full V0 closure, and does not yet cover memory or control flow. The FP run
+with the emulator (`tests/random_isa/run_random_isa.py`); G8.2c adds 32 seeds ×
+200 seeded `LDG`/`STG` `.U32`/`.S32` instructions over an initialized 8 KiB
+window and compares the whole data region as well as the register dump. It is
+a V0/V2 corpus, not full V0 closure: 64/128-bit, unaligned, atomic, shared,
+MMU, control flow, fault injection and coverage remain open. The FP run
 found four real FPU numerics bugs, now fixed and covered by `aurora.FPUSpec`.
 The gem5 **L1 calibration v2** (`g8timing-v2`, `run_gem5_timing.sh --model v2`)
 refits eight measured RTL kernels on the current RTL (`master c6ce681`,
@@ -1304,7 +1307,7 @@ G8.2–G8.7 remain open.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
-| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator), directed `FPUSpec` and `MmuArbiterSpec` benches exist; formal, coverage reports and memory/control/fault random corpora remain. |
+| G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator; G8.2c adds 32×200 32-bit `LDG`/`STG` with the data window also compared), directed `FPUSpec` and `MmuArbiterSpec` benches exist; formal, coverage reports and wider memory/control/fault random corpora remain (64/128-bit, unaligned, atomics, shared, MMU, coalescing stress). |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
 | G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. Timing DMA/MSHR/DRAM, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage and direction checks remain. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |

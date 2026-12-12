@@ -471,6 +471,18 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         expect_text=("all register/predicate words match",),
     ))
     specs.append(Spec(
+        "random-isa-mem", "G8.2c seeded random global-memory differential "
+        "(LDG/STG U32/S32)",
+        ("V0", "V2"),
+        cmd=(f'{py} tests/random_isa/run_random_isa.py --sim "$SIM" '
+             "--seeds 32 --instructions 200 --kind mem"),
+        requires=("sim",),
+        timeout=3600,
+        parse=(("seeds", r"PASS random mem ISA differential: (\d+) seeds", int),),
+        expect={"seeds": 32},
+        expect_text=("all register/predicate and memory words match",),
+    ))
+    specs.append(Spec(
         "l2-rtl", "G4/L2 integration RTL differential",        ("V2",),
         cmd=f'{py} tests/run_l2_sim.py --sim "$SIM"',
         requires=("sim",),
