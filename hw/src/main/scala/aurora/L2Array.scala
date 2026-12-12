@@ -6,22 +6,24 @@ import chisel3.util.log2Ceil
 
 /** External set-state macro for the shared L2.
   *
-  * The L2 replacement state is four ways of `{tag, valid, dirty, age}` per set.
-  * Expressed as Chisel `Reg(Vec(...))` it becomes 16 569 individual registers
-  * in the generated SystemVerilog, and a single 274 000-line `always` block
-  * that dominates firtool's elaboration cost (see
+  * The L2 replacement state is four ways of
+  * `{tag, sector-valid, sector-dirty, age}` per set. Expressed as Chisel
+  * `Reg(Vec(...))` it becomes tens of thousands of individual registers in the
+  * generated SystemVerilog, and a single enormous `always` block that
+  * dominates firtool's elaboration cost (see
   * `docs/20-block-elaboration.md` §4.3). This module keeps the exact same
   * state and access behaviour but hides the storage behind a narrow interface
   * that firtool can treat as an opaque macro:
   *
-  *  - one wide state word per set (`ways * (tag + valid + dirty + age)` bits),
-  *    so one read returns all four ways;
+  *  - one wide state word per set
+  *    (`ways * (tag + sectors * (valid + dirty) + age)` bits), so one read
+  *    returns every way;
   *  - two combinational read ports (`r0_*`: accept path, `r1_*`: the single
   *    slot/flush/coherence engine) and one clocked write port (`we`/`waddr`/
   *    `wdata`) that updates a whole set word;
-  *  - `clear` drops the valid/dirty bits of every line in one cycle
-  *    (`L2.invalidate`), leaving tags and ages untouched, exactly like the
-  *    former register-array reset;
+  *  - `clear` drops the per-sector valid/dirty bits of every line in one
+  *    cycle (`L2.invalidate`), leaving tags and ages untouched, exactly like
+  *    the former register-array reset;
   *  - `reset` clears the whole array, matching the old `RegInit(0)` arrays.
   *
   * The behavioural model is `hw/rtl/l2_state_array.sv`
@@ -29,18 +31,20 @@ import chisel3.util.log2Ceil
   * `tests/l2/run.sh`). Synthesis mapping is documented in
   * `docs/20-block-elaboration.md` §4.3.
   */
-class L2StateArray(sets: Int, ways: Int, tagBits: Int, ageBits: Int)
+class L2StateArray(sets: Int, ways: Int, sectors: Int, tagBits: Int,
+                   ageBits: Int)
     extends BlackBox(Map(
       "SETS" -> IntParam(sets),
       "WAYS" -> IntParam(ways),
+      "SECTORS" -> IntParam(sectors),
       "TAGW" -> IntParam(tagBits),
       "AGEW" -> IntParam(ageBits),
-      "SETW" -> IntParam(ways * (tagBits + ageBits + 2)),
+      "SETW" -> IntParam(ways * (tagBits + ageBits + 2 * sectors)),
       "SETB" -> IntParam(log2Ceil(sets)))) {
   override def desiredName = "L2StateArray"
 
   private val setBits = log2Ceil(sets)
-  private val setWordBits = ways * (tagBits + ageBits + 2)
+  private val setWordBits = ways * (tagBits + ageBits + 2 * sectors)
 
   val io = IO(new Bundle {
     val clock = Input(Clock())

@@ -44,9 +44,23 @@ import chisel3.util._
   *    queue. In-order issue keeps same-address writeback/fill and store/fill
   *    pairs correct.
   *
-  * Slices/banking, ECC and sectors are deliberately **not** implemented here.
-  * The `eccCorrected`/`eccUncorrected`/`banks` stat outputs are documented
-  * stubs that read zero; there is no fake ECC or bank logic behind them.
+  * Slices/banking are deliberately **not** implemented here; `banks` is a
+  * documented zero stub. G4.2b adds two orthogonal features:
+  *
+  *  - **32-byte sectors.** Every 64-byte line carries two sector-valid and
+  *    two sector-dirty bits. A fill installs both sectors (the backing store
+  *    always returns a full line). A write marks only the sectors its byte
+  *    strobes touch dirty. Dirty writeback sends a 32-byte-granular byte
+  *    strobe, so a line whose other sector is clean does not rewrite it.
+  *    There is no sector-fill MSHR yet: a miss still fetches the full line.
+  *  - **SECDED ECC per 32-bit word** (39,32: 32 data, 6 Hamming, 1 overall),
+  *    held alongside the data in the array. Decode corrects a single-bit
+  *    error, logs it in `eccCorrected`, and returns corrected data;
+  *    uncorrectable (double-bit) errors increment `eccUncorrected`, drop the
+  *    line (so corrupt data is never written back), and set the sticky
+  *    `eccFault` reported in `L2_STATUS`. The host injection registers
+  *    (`L2_ECC_CTL`/`L2_ECC_ADDR`) flip bits in the stored codeword before
+  *    decode to exercise both paths.
   */
 class L2(c: AuroraConfig) extends Module with L2Ports {
   // The named IO is shared with the block-elaboration blackbox (BlockIO.scala);
@@ -73,6 +87,21 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   val logWays = log2Ceil(ways)
   val ageBits = math.max(log2Ceil(ways), 1)
   val totalLines = sets * ways
+  // G4.2b: two 32-byte sectors per 64-byte line and SECDED per 32-bit word.
+  val sectorBytes = 32
+  val sectors = lineBytes / sectorBytes
+  require(lineBytes % sectorBytes == 0 && sectors >= 1,
+    "line size must be a multiple of the 32-byte sector")
+  val sectorBits = log2Ceil(sectorBytes)
+  val eccDataBits = 32
+  val eccParityBits = 7          // six Hamming + one overall (SECDED)
+  val eccBits = eccDataBits + eccParityBits
+  // Codeword bit 0 is the overall parity, bits 1..38 are Hamming positions;
+  // the powers of two are parity, the rest carry the 32 data bits in order.
+  val eccParityPos = Seq(1, 2, 4, 8, 16, 32)
+  val eccDataPos = (1 until eccBits).filterNot(eccParityPos.contains)
+  require(eccDataPos.length == eccDataBits, "SECDED position map")
+  val eccDataPosVec = VecInit(eccDataPos.map(_.U(log2Ceil(eccBits).W)))
 
   val mshrEntries = c.l2MshrEntries
   require(mshrEntries >= 1 && mshrEntries <= 8,
@@ -86,15 +115,16 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
 
   // ------------------------------------------------------------- arrays
   // The 64-byte line data is a synchronous-read SRAM indexed by
-  // `set * ways + way`. The per-set replacement state (tags/valid/dirty/age)
-  // lives in an external macro with one wide state word per set, two
-  // combinational read ports and one clocked write port, so firtool no longer
-  // elaborates the 16 569-register array (see L2Array.scala and
+  // `set * ways + way`, with the SECDED code stored next to each 32-bit word.
+  // The per-set replacement state (tags/sector valid/sector dirty/age) lives
+  // in an external macro with one wide state word per set, two combinational
+  // read ports and one clocked write port, so firtool no longer elaborates the
+  // huge register array (see L2Array.scala and
   // docs/20-block-elaboration.md §4.3).
-  val data = SyncReadMem(totalLines, Vec(words, UInt(32.W)))
-  val wayStateBits = tagBits + 2 + ageBits
+  val data = SyncReadMem(totalLines, Vec(words, UInt(eccBits.W)))
+  val wayStateBits = tagBits + 2 * sectors + ageBits
   val setStateBits = ways * wayStateBits
-  val state = Module(new L2StateArray(sets, ways, tagBits, ageBits))
+  val state = Module(new L2StateArray(sets, ways, sectors, tagBits, ageBits))
   state.io.clock := clock
   state.io.reset := reset.asBool
   state.io.we := false.B
@@ -102,41 +132,127 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   state.io.wdata := 0.U(setStateBits.W)
   state.io.clear := false.B
   val dirtyCount = RegInit(0.U(log2Ceil(totalLines + 1).W))
+  // G4.2b counters/fault inputs for the slot engine (summed below).
+  val eccCorrInc = WireDefault(0.U(5.W))
+  val eccUncInc = WireDefault(0.U(5.W))
+  val sectorPartialInc = WireDefault(false.B)
+  val sectorWbInc = WireDefault(0.U(sectors.W))
+  val eccFaultReg = RegInit(false.B)
 
-  // A set word packs one {tag, valid, dirty, age} record per way, way 0 in
-  // the low bits (the Verilog model writes way `w` at `w * wayStateBits`).
+  // A set word packs one {tag, sector valid, sector dirty, age} record per
+  // way, way 0 in the low bits (the Verilog model writes way `w` at
+  // `w * wayStateBits`).
   def setWay(word: UInt, w: Int): UInt =
     word((w + 1) * wayStateBits - 1, w * wayStateBits)
   def wayAt(word: UInt, w: UInt): UInt =
     VecInit(Seq.tabulate(ways)(i => setWay(word, i)))(w)
   def wayTag(ws: UInt): UInt = ws(tagBits - 1, 0)
-  def wayValid(ws: UInt): Bool = ws(tagBits)
-  def wayDirty(ws: UInt): Bool = ws(tagBits + 1)
-  def wayAge(ws: UInt): UInt = ws(tagBits + ageBits + 1, tagBits + 2)
-  def packWay(tag: UInt, valid: Bool, dirty: Bool, age: UInt): UInt =
-    Cat(age, dirty, valid, tag)
+  def wayValidVec(ws: UInt): UInt =
+    ws(tagBits + sectors - 1, tagBits)
+  def wayDirtyVec(ws: UInt): UInt =
+    ws(tagBits + 2 * sectors - 1, tagBits + sectors)
+  def wayValid(ws: UInt): Bool = wayValidVec(ws).orR
+  def wayDirty(ws: UInt): Bool = wayDirtyVec(ws).orR
+  def wayAge(ws: UInt): UInt =
+    ws(tagBits + 2 * sectors + ageBits - 1, tagBits + 2 * sectors)
+  def packWay(tag: UInt, validVec: UInt, dirtyVec: UInt, age: UInt): UInt =
+    Cat(age, dirtyVec, validVec, tag)
+  def allSectors(b: Bool): UInt = Fill(sectors, b)
+  def updateWayVec(word: UInt, way: UInt, tag: UInt, validVec: UInt,
+                   dirtyVec: UInt): UInt =
+    VecInit(Seq.tabulate(ways) { w =>
+      Mux(way === w.U,
+        packWay(tag, validVec, dirtyVec, wayAge(setWay(word, w))),
+        setWay(word, w))
+    }).asUInt
   /** Rewrite one way, leaving every other way (and this way's age) alone. */
   def updateWay(word: UInt, way: UInt, tag: UInt, valid: Bool,
                 dirty: Bool): UInt =
-    VecInit(Seq.tabulate(ways) { w =>
-      Mux(way === w.U,
-        packWay(tag, valid, dirty, wayAge(setWay(word, w))),
-        setWay(word, w))
-    }).asUInt
+    updateWayVec(word, way, tag, allSectors(valid), allSectors(dirty))
   /** Rewrite one way and age-touch the whole set: the accessed way becomes
     * MRU (age 0) and every other way ages by one (saturating at ways - 1).
     */
-  def touchWay(word: UInt, way: UInt, tag: UInt, valid: Bool,
-               dirty: Bool): UInt = {
+  def touchWayVec(word: UInt, way: UInt, tag: UInt, validVec: UInt,
+                  dirtyVec: UInt): UInt = {
     val maxAge = (ways - 1).U(ageBits.W)
     VecInit(Seq.tabulate(ways) { w =>
       val ws = setWay(word, w)
       val oldAge = wayAge(ws)
       val newAge = Mux(way === w.U, 0.U(ageBits.W),
         Mux(oldAge === maxAge, maxAge, oldAge + 1.U))
-      Mux(way === w.U, packWay(tag, valid, dirty, newAge),
-        packWay(wayTag(ws), wayValid(ws), wayDirty(ws), newAge))
+      Mux(way === w.U, packWay(tag, validVec, dirtyVec, newAge),
+        packWay(wayTag(ws), wayValidVec(ws), wayDirtyVec(ws), newAge))
     }).asUInt
+  }
+  def touchWay(word: UInt, way: UInt, tag: UInt, valid: Bool,
+               dirty: Bool): UInt =
+    touchWayVec(word, way, tag, allSectors(valid), allSectors(dirty))
+
+  /** Sector containing `a` and the one-hot mask selecting it. */
+  def sectorOf(a: UInt): UInt = a(sectorBits + log2Ceil(sectors) - 1,
+    sectorBits)
+  def sectorMask(a: UInt): UInt =
+    (1.U(sectors.W) << sectorOf(a))(sectors - 1, 0)
+  def strobeSectors(strb: UInt): UInt =
+    VecInit(Seq.tabulate(sectors)(s =>
+      strb((s + 1) * sectorBytes - 1, s * sectorBytes).orR)).asUInt
+  /** Byte strobe selecting only the sectors marked dirty. */
+  def dirtyStrobe(dirtyVec: UInt): UInt =
+    VecInit(Seq.tabulate(sectors)(s =>
+      Fill(sectorBytes, dirtyVec(s)))).asUInt
+
+  // ------------------------------------------------------- SECDED (39,32)
+  /** Encode 32 data bits into a 39-bit SECDED codeword. */
+  def eccEncode32(d: UInt): UInt = {
+    // Index 0 is the overall parity bit; Hamming position p (1..38) is bit p.
+    val code = Array.fill[Bool](eccBits)(false.B)
+    for (i <- 0 until eccDataBits) { code(eccDataPos(i)) = d(i) }
+    for (p <- eccParityPos) {
+      val contrib = (0 until eccDataBits)
+        .filter(i => (eccDataPos(i) & p) != 0)
+        .map(i => d(i))
+      code(p) = contrib.reduce(_ ^ _)
+    }
+    // SECDED overall bit: parity over the 32 data and 6 Hamming bits.
+    code(0) = code.drop(1).reduce(_ ^ _)
+    VecInit(code.toSeq).asUInt
+  }
+  /** Decode a codeword: (data, single-bit/overall corrected, double-bit). */
+  def eccDecode32(raw: UInt): (UInt, Bool, Bool) = {
+    val code = raw(eccBits - 1, 0)
+    val syndrome = (1 until eccBits).foldLeft(0.U(log2Ceil(eccBits).W)) {
+      case (s, p) => Mux(code(p), s ^ p.U, s)
+    }
+    val overallBad = (0 until eccBits).map(i => code(i)).reduce(_ ^ _)
+    val single = syndrome =/= 0.U && overallBad
+    val double = syndrome =/= 0.U && !overallBad
+    val fixed = WireDefault(code)
+    when(single) { fixed := code ^ (1.U(eccBits.W) << syndrome) }
+    val data = VecInit(eccDataPos.map(p => fixed(p))).asUInt
+    val corrected = single || (syndrome === 0.U && overallBad)
+    (data, corrected, double)
+  }
+  /** Decode a raw line into (512-bit data, corrected count, bad count). */
+  def eccDecodeLine(raw: UInt): (UInt, UInt, UInt) = {
+    val decoded = Seq.tabulate(words)(i =>
+      eccDecode32(raw((i + 1) * eccBits - 1, i * eccBits)))
+    val data = Cat(decoded.map(_._1).reverse)
+    val corrected = decoded.map(_._2.asUInt).reduce(_ +& _)
+    val bad = decoded.map(_._3.asUInt).reduce(_ +& _)
+    (data, corrected, bad)
+  }
+  /** Flip one (or two) data bits of a stored line before decode. */
+  def injectLine(raw: UInt, bitIdx: UInt): UInt = {
+    val lineWidth = words * eccBits
+    val wordSel = bitIdx(8, 5)
+    val b0 = bitIdx(4, 0)
+    val b1 = (b0 + 1.U)(4, 0)
+    def flipIdx(b: UInt): UInt =
+      wordSel * eccBits.U + eccDataPosVec(b)
+    val mask = (1.U(lineWidth.W) << flipIdx(b0)) |
+      Mux(io.eccInject.double, 1.U(lineWidth.W) << flipIdx(b1),
+        0.U(lineWidth.W))
+    raw ^ mask
   }
 
   // ------------------------------------------------------- address helpers
@@ -165,8 +281,11 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     val way = UInt(wayBits.W)
     val mshr = UInt(mshrBits.W)
     val victimDirty = Bool()
+    val victimDirtyVec = UInt(sectors.W)
     val rdata = UInt(c.dataBits.W)
     val respData = UInt(c.dataBits.W)
+    val eccCorrected = UInt(5.W)
+    val eccBad = UInt(5.W)
   }
   val slotT = new L2Slot
   val sl = RegInit(VecInit(Seq.fill(slots)(0.U.asTypeOf(slotT))))
@@ -245,8 +364,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   io.mem.req.bits.addr := Mux(memQ.io.deq.bits.kind === kFill,
     lineBase(memQ.io.deq.bits.addr), memQ.io.deq.bits.addr)
   io.mem.req.bits.data := memQ.io.deq.bits.data
-  io.mem.req.bits.strb := Mux(memQ.io.deq.bits.kind === kFill ||
-    memQ.io.deq.bits.kind === kWriteback,
+  io.mem.req.bits.strb := Mux(memQ.io.deq.bits.kind === kFill,
     Fill(c.dataBits / 8, 1.U(1.W)), memQ.io.deq.bits.strb)
   io.mem.req.bits.id := memQ.io.deq.bits.id
   io.mem.req.bits.atomic := memQ.io.deq.bits.kind === kAtomic
@@ -271,10 +389,12 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   // ------------------------------------------------------- tag lookup wires
   val inSet = setOf(io.in.req.bits.addr)
   val inTag = tagOf(io.in.req.bits.addr)
+  val inSector = sectorOf(io.in.req.bits.addr)
   state.io.r0_addr := inSet
   val inSetWord = state.io.r0_data
   val inHitVec = VecInit(Seq.tabulate(ways)(w =>
-    wayValid(setWay(inSetWord, w)) && wayTag(setWay(inSetWord, w)) === inTag))
+    wayValidVec(setWay(inSetWord, w))(inSector) &&
+      wayTag(setWay(inSetWord, w)) === inTag))
   val inHit = inHitVec.asUInt.orR
   val inHitWay = PriorityEncoder(inHitVec).pad(wayBits)
 
@@ -298,16 +418,24 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   // Shared synchronous-read port: one tag-directed line read per cycle.
   val readAddr = WireDefault(0.U(idxBits.W))
   val rdataLine = data.read(readAddr).asUInt
+  val (decodedRdata, _, _) = eccDecodeLine(rdataLine)
   val rdPend = RegInit(false.B)
   val rdSlot = RegInit(0.U(slotBits.W))
   val rdNext = RegInit(qIdle)
   when(rdPend) {
-    sl(rdSlot).rdata := rdataLine
+    val injectNow = rdNext === qReadHit && io.eccInject.valid &&
+      lineBase(sl(rdSlot).addr) === lineBase(io.eccInject.addr)
+    val raw = Mux(injectNow,
+      injectLine(rdataLine, io.eccInject.bit), rdataLine)
+    val (fixed, corr, bad) = eccDecodeLine(raw)
+    sl(rdSlot).rdata := fixed
+    sl(rdSlot).eccCorrected := corr
+    sl(rdSlot).eccBad := bad
     sl(rdSlot).state := rdNext
     rdPend := false.B
   }
   when(flushRdPend) {
-    flushRdata := rdataLine
+    flushRdata := decodedRdata
     flushRdPend := false.B
   }
 
@@ -336,7 +464,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   val cohPrevValid = RegInit(false.B)
   val cohReqPend = RegInit(false.B)
   when(cohRdPend) {
-    cohRdata := rdataLine
+    cohRdata := decodedRdata
     cohRdPend := false.B
   }
   val cohBusy = cohState =/= cIdle
@@ -419,8 +547,9 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     val tag = tagOf(sl(sel).addr)
     switch(sl(sel).state) {
       is(qLookup) {
+        val sec = sectorOf(sl(sel).addr)
         val hv = VecInit(Seq.tabulate(ways)(w =>
-          wayValid(setWay(setWordR1, w)) &&
+          wayValidVec(setWay(setWordR1, w))(sec) &&
             wayTag(setWay(setWordR1, w)) === tag))
         val hit = hv.asUInt.orR
         when(hit) {
@@ -485,6 +614,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
                 val victimDirtyNow = wayValid(victimWord) &&
                   wayDirty(victimWord)
                 sl(sel).victimDirty := victimDirtyNow
+                sl(sel).victimDirtyVec := wayDirtyVec(victimWord)
                 when(wayValid(victimWord)) { evictInc := true.B }
                 when(victimDirtyNow) { dirtyCount := dirtyCount - 1.U }
                 // Invalidate the victim now: the line data is still in the
@@ -532,7 +662,9 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
             enqBits.addr := Cat(wayTag(wayAt(setWordR1, sl(sel).way)), set,
               0.U(offBits.W))
             enqBits.data := sl(sel).rdata
+            enqBits.strb := dirtyStrobe(sl(sel).victimDirtyVec)
             enqBits.mshr := sl(sel).mshr
+            sectorWbInc := PopCount(sl(sel).victimDirtyVec)
             sl(sel).state := qEmitFill
           }
         }.otherwise {
@@ -555,7 +687,20 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
         val hitWord = wayAt(setWordR1, hw)
         val hitTag = wayTag(hitWord)
         val hitDirty = wayDirty(hitWord)
-        when(sl(sel).atomic) {
+        eccCorrInc := sl(sel).eccCorrected
+        when(sl(sel).eccBad =/= 0.U) {
+          // SECDED saw an uncorrectable error. The line cannot be trusted, so
+          // drop it (no corrupt writeback), raise the sticky fault, and fail
+          // the request closed with zero data. A later access refills it.
+          state.io.we := true.B
+          state.io.waddr := set
+          state.io.wdata := updateWayVec(setWordR1, hw, hitTag, 0.U, 0.U)
+          when(hitDirty) { dirtyCount := dirtyCount - 1.U }
+          eccUncInc := sl(sel).eccBad
+          eccFaultReg := true.B
+          sl(sel).respData := 0.U
+          sl(sel).state := qResp
+        }.elsewhen(sl(sel).atomic) {
           // The line is valid: clean it out before the RMW so the backing
           // store is the only copy. Serialised with other slot actions.
           when(hitDirty && memQ.io.enq.ready) {
@@ -563,6 +708,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
             enqBits.kind := kWriteback
             enqBits.addr := Cat(hitTag, set, 0.U(offBits.W))
             enqBits.data := sl(sel).rdata
+            enqBits.strb := dirtyStrobe(wayDirtyVec(hitWord))
+            sectorWbInc := PopCount(wayDirtyVec(hitWord))
             state.io.we := true.B
             state.io.waddr := set
             state.io.wdata := updateWay(setWordR1, hw, hitTag, false.B,
@@ -603,18 +750,26 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
                 sl(sel).rdata(8 * i + 7, 8 * i))
             }.reverse)
           })
-          data.write(lineIndex(set, hw), merged)
-          when(!hitDirty) { dirtyCount := dirtyCount + 1.U }
+          val wrSectors = strobeSectors(wstrb)
+          data.write(lineIndex(set, hw),
+            VecInit(merged.map(eccEncode32)))
+          when(!hitDirty && wrSectors.orR) { dirtyCount := dirtyCount + 1.U }
+          when(wrSectors =/= Fill(sectors, 1.U(1.W))) {
+            sectorPartialInc := true.B
+          }
           state.io.we := true.B
           state.io.waddr := set
-          state.io.wdata := touchWay(setWordR1, hw, hitTag, true.B, true.B)
+          state.io.wdata := touchWayVec(setWordR1, hw, hitTag,
+            wayValidVec(hitWord) | wrSectors,
+            wayDirtyVec(hitWord) | wrSectors)
           sl(sel).respData := merged.asUInt
           sl(sel).state := qResp
         }.otherwise {
           state.io.we := true.B
           state.io.waddr := set
-          state.io.wdata := touchWay(setWordR1, hw, hitTag,
-            wayValid(hitWord), hitDirty)
+          state.io.wdata := touchWayVec(setWordR1, hw, hitTag,
+            wayValidVec(hitWord) | sectorMask(sl(sel).addr),
+            wayDirtyVec(hitWord))
           sl(sel).respData := sl(sel).rdata
           sl(sel).state := qResp
         }
@@ -645,7 +800,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
       val fset = mshrSet(mi)
       val fway = mshrWay(mi)
       val fillWords = VecInit(Seq.tabulate(words)(i =>
-        io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+        eccEncode32(io.mem.resp.bits.data(32 * i + 31, 32 * i))))
       data.write(lineIndex(fset, fway), fillWords)
       state.io.we := true.B
       state.io.waddr := fset
@@ -727,6 +882,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
         enqBits.kind := kWriteback
         enqBits.addr := Cat(wayTag(fw), s, 0.U(offBits.W))
         enqBits.data := flushRdata
+        enqBits.strb := dirtyStrobe(wayDirtyVec(fw))
+        sectorWbInc := PopCount(wayDirtyVec(fw))
         state.io.we := true.B
         state.io.waddr := s
         state.io.wdata := updateWay(setWordR1, w, wayTag(fw), wayValid(fw),
@@ -805,6 +962,10 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
         enqBits.kind := kWriteback
         enqBits.addr := lineBase(cohAddrReg)
         enqBits.data := cohRdata
+        enqBits.strb := dirtyStrobe(
+          wayDirtyVec(wayAt(setWordR1, cohWay)))
+        sectorWbInc := PopCount(
+          wayDirtyVec(wayAt(setWordR1, cohWay)))
         cohState := cWaitClean
       }
     }
@@ -855,6 +1016,11 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   val stCohWritebacks = RegInit(0.U(32.W))
   val stCohInvalidations = RegInit(0.U(32.W))
   val stCohWaitCycles = RegInit(0.U(32.W))
+  // G4.2b sectors and SECDED.
+  val stSectorWritebacks = RegInit(0.U(32.W))
+  val stSectorPartialWrites = RegInit(0.U(32.W))
+  val stEccCorrected = RegInit(0.U(32.W))
+  val stEccUncorrected = RegInit(0.U(32.W))
 
   val incEvictions = evictInc.asUInt
   val incMshrAllocs = mshrAllocInc.asUInt
@@ -869,10 +1035,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     mt.kind === kWriteThrough)).asUInt
   val incMemReadBytes = Mux(memFire && mt.kind === kFill, lineBytes.U(32.W),
     Mux(memFire && mt.kind === kAtomic, 4.U(32.W), 0.U(32.W)))
-  val incMemWriteBytes = Mux(memFire && mt.kind === kWriteback,
-    lineBytes.U(32.W),
-    Mux(memFire && mt.kind === kWriteThrough, PopCount(mt.strb).pad(32),
-      0.U(32.W)))
+  val incMemWriteBytes = Mux(memFire && (mt.kind === kWriteback ||
+    mt.kind === kWriteThrough), PopCount(mt.strb).pad(32), 0.U(32.W))
 
   when(io.perfClear) {
     stRequests := 0.U
@@ -900,7 +1064,19 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     stCohWritebacks := 0.U
     stCohInvalidations := 0.U
     stCohWaitCycles := 0.U
+    stSectorWritebacks := 0.U
+    stSectorPartialWrites := 0.U
+    stEccCorrected := 0.U
+    stEccUncorrected := 0.U
+    eccFaultReg := false.B
   }.otherwise {
+    stEccCorrected := stEccCorrected + eccCorrInc
+    stEccUncorrected := stEccUncorrected + eccUncInc
+    when(sectorPartialInc) { stSectorPartialWrites := stSectorPartialWrites + 1.U }
+    when(sectorWbInc.orR) {
+      stSectorWritebacks := stSectorWritebacks + sectorWbInc
+    }
+    when(io.eccClearFault) { eccFaultReg := false.B }
     when(acceptFire) {
       stRequests := stRequests + 1.U
       when(io.in.req.bits.atomic) {
@@ -962,9 +1138,13 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   io.stats.mshrMerges := stMshrMerges
   io.stats.mshrFull := stMshrFull
   io.stats.hitUnderMiss := stHitUnderMiss
-  io.stats.eccCorrected := 0.U
-  io.stats.eccUncorrected := 0.U
+  io.stats.eccCorrected := stEccCorrected
+  io.stats.eccUncorrected := stEccUncorrected
   io.stats.banks := 0.U
+  io.stats.sectorBytes := sectorBytes.U(32.W)
+  io.stats.sectorWritebacks := stSectorWritebacks
+  io.stats.sectorPartialWrites := stSectorPartialWrites
+  io.stats.eccFault := Cat(0.U(31.W), eccFaultReg)
   io.stats.cohWrites := stCohWrites
   io.stats.cohHits := stCohHits
   io.stats.cohWritebacks := stCohWritebacks

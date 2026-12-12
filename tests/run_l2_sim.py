@@ -67,13 +67,16 @@ L2_RE = re.compile(
     r"mem_req=(\d+) mem_read=(\d+) mem_write=(\d+) "
     r"bytes_read=(\d+) bytes_write=(\d+) flush_cycles=(\d+) "
     r"sets=(\d+) ways=(\d+) mshr=(\d+) mshr_alloc=(\d+) "
-    r"mshr_merge=(\d+) mshr_full=(\d+) hit_under_miss=(\d+) evict=(\d+)")
+    r"mshr_merge=(\d+) mshr_full=(\d+) hit_under_miss=(\d+) evict=(\d+) "
+    r"sector_wb=(\d+) sector_partial=(\d+) sector_bytes=(\d+) "
+    r"ecc_corr=(\d+) ecc_unc=(\d+) ecc_fault=(\d+)")
 
 L2_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
            "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
            "bytes_read", "bytes_write", "flush_cycles", "sets", "ways",
            "mshr", "mshr_alloc", "mshr_merge", "mshr_full",
-           "hit_under_miss", "evict")
+           "hit_under_miss", "evict", "sector_wb", "sector_partial",
+           "sector_bytes", "ecc_corr", "ecc_unc", "ecc_fault")
 
 
 def assemble(src: str, out_hex: str, out_image: str) -> None:
@@ -197,6 +200,15 @@ def main() -> int:
         check(f"{case.name} geometry", s["ways"] == 4 and s["sets"] == 1024
               and s["mshr"] == 4,
               f"{s['ways']}-way, {s['sets']} sets, {s['mshr']} MSHRs")
+        check(f"{case.name} 32-byte sectors", s["sector_bytes"] == 32,
+              f"{s['sector_bytes']} B sectors, "
+              f"{s['sector_wb']} sector writebacks")
+        # G4.2b baseline: ECC is transparent on correct data. Any correction,
+        # uncorrectable error or sticky fault on these kernels is a regression.
+        check(f"{case.name} ECC clean", s["ecc_corr"] == 0 and
+              s["ecc_unc"] == 0 and s["ecc_fault"] == 0,
+              f"corrected={s['ecc_corr']} uncorrected={s['ecc_unc']} "
+              f"fault={s['ecc_fault']}")
         check(f"{case.name} MSHR coverage", s["mshr_alloc"] == s["rmiss"],
               f"{s['mshr_alloc']} MSHR fills for {s['rmiss']} read misses")
         # The integrated device stream is single-outstanding, so no request

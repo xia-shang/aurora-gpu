@@ -3,10 +3,10 @@
 // §4.3). Checked in, not generated; every Verilator flow that elaborates the
 // L2 must compile it (scripts/build_sim.sh, tests/l2/run.sh).
 //
-// The shared L2 keeps one {tag, valid, dirty, age} record per way, four ways
-// per set. This module stores the whole set in one wide word so a single
-// combinational read returns every way; the L2 has two such read ports and one
-// clocked write port that updates a whole set word per cycle.
+// The shared L2 keeps one {tag, sector-valid, sector-dirty, age} record per
+// way, four ways per set. This module stores the whole set in one wide word so
+// a single combinational read returns every way; the L2 has two such read
+// ports and one clocked write port that updates a whole set word per cycle.
 //
 // Contract (exactly what the former Chisel `Reg(Vec(...))` arrays did):
 //
@@ -29,21 +29,22 @@
 // mapping and why the macro is in the default build.
 //
 // Word layout, way w occupying bits [w*WAYW +: WAYW]:
-//   [TAGW-1:0]                     tag
-//   [TAGW]                         valid
-//   [TAGW+1]                       dirty
-//   [TAGW+AGEW+1:TAGW+2]           age
+//   [TAGW-1:0]                          tag
+//   [TAGW+SECTORS-1:TAGW]               sector valid (bit 0 = low sector)
+//   [TAGW+2*SECTORS-1:TAGW+SECTORS]     sector dirty
+//   [TAGW+2*SECTORS+AGEW-1:...]         age
 `timescale 1ns/1ps
 module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
                      we, waddr, wdata, clear);
   parameter SETS = 1024;            // sets (power of two)
   parameter WAYS = 4;               // ways per set
+  parameter SECTORS = 2;            // 32 B sectors per 64 B line
   parameter TAGW = 24;              // tag width
   parameter AGEW = 2;               // age width
-  parameter SETW = WAYS * (TAGW + AGEW + 2);
+  parameter SETW = WAYS * (TAGW + AGEW + 2 * SECTORS);
   parameter SETB = 10;              // set index width
 
-  localparam WAYW = TAGW + AGEW + 2;
+  localparam WAYW = TAGW + AGEW + 2 * SECTORS;
 
   input clock;
   input reset;
@@ -59,6 +60,7 @@ module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
   reg [SETW-1:0] mem [0:SETS-1];
   integer i;
   integer w;
+  integer s;
 
   assign r0_data = mem[r0_addr];
   assign r1_data = mem[r1_addr];
@@ -69,10 +71,11 @@ module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
         mem[i] <= {SETW{1'b0}};
     end else if (clear) begin
       for (i = 0; i < SETS; i = i + 1)
-        for (w = 0; w < WAYS; w = w + 1) begin
-          mem[i][w*WAYW+TAGW]   <= 1'b0;  // valid
-          mem[i][w*WAYW+TAGW+1] <= 1'b0;  // dirty
-        end
+        for (w = 0; w < WAYS; w = w + 1)
+          for (s = 0; s < SECTORS; s = s + 1) begin
+            mem[i][w*WAYW+TAGW+s]             <= 1'b0;  // sector valid
+            mem[i][w*WAYW+TAGW+SECTORS+s]     <= 1'b0;  // sector dirty
+          end
     end else if (we) begin
       mem[waddr] <= wdata;
     end

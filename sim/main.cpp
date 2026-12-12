@@ -176,6 +176,10 @@ static constexpr uint16_t REG_L2_EVICTIONS = 0x13c8;
 static constexpr uint16_t REG_L2_ECC_CORRECTED = 0x13cc;
 static constexpr uint16_t REG_L2_ECC_UNCORRECTED = 0x13d0;
 static constexpr uint16_t REG_L2_BANKS = 0x13d4;
+static constexpr uint16_t REG_L2_SECTOR_WRITEBACKS = 0x1400;
+static constexpr uint16_t REG_L2_SECTOR_PARTIAL_WRITES = 0x1404;
+static constexpr uint16_t REG_L2_SECTOR_BYTES = 0x1408;
+static constexpr uint16_t REG_L2_ECC_FAULT = 0x140c;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -1750,15 +1754,24 @@ int main(int argc, char **argv) {
     const uint32_t mful = host_read(REG_L2_MSHR_FULL);
     const uint32_t hum = host_read(REG_L2_HIT_UNDER_MISS);
     const uint32_t evic = host_read(REG_L2_EVICTIONS);
+    const uint32_t eccc = host_read(REG_L2_ECC_CORRECTED);
+    const uint32_t eccu = host_read(REG_L2_ECC_UNCORRECTED);
+    const uint32_t secwb = host_read(REG_L2_SECTOR_WRITEBACKS);
+    const uint32_t secpw = host_read(REG_L2_SECTOR_PARTIAL_WRITES);
+    const uint32_t secb = host_read(REG_L2_SECTOR_BYTES);
+    const uint32_t eccf = host_read(REG_L2_ECC_FAULT);
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
                     "bytes_write=%u flush_cycles=%u "
                     "sets=%u ways=%u mshr=%u mshr_alloc=%u mshr_merge=%u "
-                    "mshr_full=%u hit_under_miss=%u evict=%u\n",
+                    "mshr_full=%u hit_under_miss=%u evict=%u "
+                    "sector_wb=%u sector_partial=%u sector_bytes=%u "
+                    "ecc_corr=%u ecc_unc=%u ecc_fault=%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
             mreq, mread, mwrite, br, bw, fcy,
-            setc, wayc, mshr, mall, mmer, mful, hum, evic);
+            setc, wayc, mshr, mall, mmer, mful, hum, evic,
+            secwb, secpw, secb, eccc, eccu, eccf);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;

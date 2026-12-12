@@ -4,6 +4,22 @@ import chisel3._
 import chisel3.experimental.ExtModule
 import chisel3.util.Decoupled
 
+/** G4.2b ECC fault-injection control.
+  *
+  * `valid` arms the injection for the line at `addr`; the next L2 read of
+  * that line flips `bit` (and `bit + 1` when `double` is set) of the stored
+  * 64-byte ECC codeword before decode. A single flip is a correctable error
+  * (logged, data returned corrected); a double flip is uncorrectable (the
+  * line is dropped and the sticky fault is set). Injection never changes the
+  * ECC code itself, so the decoder observes a real syndrome.
+  */
+class L2EccInject(c: AuroraConfig) extends Bundle {
+  val valid = Bool()
+  val double = Bool()
+  val addr = UInt(c.addrBits.W)
+  val bit = UInt(9.W)          // bit index within the 64-byte line
+}
+
 /** Named IO of the shared [[L2]] cache.
   *
   * The real module and the [[L2BlackBox]] stub both declare exactly this
@@ -31,6 +47,10 @@ class L2IO(c: AuroraConfig) extends Bundle {
   val coh = Flipped(new HostCohPort(c))
   /** G4.3 host-coherence FSM state, for integration debug/tests. */
   val dbgCohState = Output(UInt(3.W))
+  /** G4.2b SECDED fault injection (host `L2_ECC_*` window). */
+  val eccInject = Input(new L2EccInject(c))
+  /** Clear the sticky ECC fault and (re)arm injection from host control. */
+  val eccClearFault = Input(Bool())
   /** Cycle-accurate counters for the perf window (docs/perf.md). */
   val stats = Output(new L2Stats)
 }
@@ -65,6 +85,11 @@ class L2Stats extends Bundle {
   val eccCorrected = UInt(32.W)
   val eccUncorrected = UInt(32.W)
   val banks = UInt(32.W)
+  // G4.2b sectors and SECDED ECC.
+  val sectorBytes = UInt(32.W)
+  val sectorWritebacks = UInt(32.W)
+  val sectorPartialWrites = UInt(32.W)
+  val eccFault = UInt(32.W)
   // G4.3 host-coherence counters.
   val cohWrites = UInt(32.W)
   val cohHits = UInt(32.W)

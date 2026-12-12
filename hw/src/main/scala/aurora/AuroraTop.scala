@@ -123,6 +123,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // operation: the L2 is flushed before it is bypassed and invalidated before
   // it is re-enabled (see the host write path below).
   val l2En = RegInit(c.useL2.B)
+  // G4.2b ECC injection controls (`L2_ECC_CTL`/`L2_ECC_ADDR`). The target bit
+  // is a 9-bit index into the 64-byte line, addressed by the low 32 bits of a
+  // line address. `l2EccClearFault` is a one-cycle host pulse.
+  val l2EccInjectValid = RegInit(false.B)
+  val l2EccInjectDouble = RegInit(false.B)
+  val l2EccInjectBit = RegInit(0.U(9.W))
+  val l2EccInjectAddr = RegInit(0.U(c.addrBits.W))
+  val l2EccClearFault = WireDefault(false.B)
   // Same block-elaboration contract for the L2 (see mcu above and
   // docs/20-block-elaboration.md). The separately generated `L2.sv` supplies
   // the real cache in the default flow.
@@ -143,6 +151,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     m.io.mem.resp.bits := io.mem.resp.bits
     m.io.coh.valid := io.coh.valid && l2En
     m.io.coh.addr := io.coh.addr
+    m.io.eccInject.valid := l2EccInjectValid && l2En
+    m.io.eccInject.double := l2EccInjectDouble
+    m.io.eccInject.addr := l2EccInjectAddr
+    m.io.eccInject.bit := l2EccInjectBit
+    m.io.eccClearFault := l2EccClearFault
 
     io.mem.req.valid := Mux(l2En, m.io.mem.req.valid, arb.io.out.req.valid)
     io.mem.req.bits := Mux(l2En, m.io.mem.req.bits, arb.io.out.req.bits)
@@ -761,6 +774,20 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
           when(io.host.wdata(2)) { l2HostInvalidate := true.B }
         }
       }
+      is(HostRegs.L2_ECC_CTL.U(16.W)) {
+        when(c.useL2.B) {
+          l2EccInjectValid := io.host.wdata(0)
+          l2EccInjectDouble := io.host.wdata(1)
+          l2EccInjectBit := io.host.wdata(11, 3)
+          when(io.host.wdata(2)) { l2EccClearFault := true.B }
+        }
+      }
+      is(HostRegs.L2_ECC_ADDR.U(16.W)) {
+        when(c.useL2.B) {
+          l2EccInjectAddr :=
+            Cat(0.U((c.addrBits - 32).W), io.host.wdata)
+        }
+      }
       is(HostRegs.SCRATCH0.U(16.W)) { scratch(0) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 4).U(16.W)) { scratch(1) := io.host.wdata }
       is((HostRegs.SCRATCH0 + 8).U(16.W)) { scratch(2) := io.host.wdata }
@@ -1176,18 +1203,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // untouched.
   val l2ExtInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_EXT_BASE.U &&
     io.host.addr < (HostRegs.L2_EXT_BASE + 0x40).U
+  // G4.2b sector/ECC control + counters (`0x13f8..0x140c`).
+  val l2EccInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_ECC_CTL.U &&
+    io.host.addr < (HostRegs.L2_ECC_FAULT + 4).U
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
     when(l2InGlobal) {
       switch(io.host.addr(7, 0)) {
         is(0x00.U) {
-          l2Rdata := Cat(0.U(27.W), m.io.coh.done, m.io.coh.valid,
-            l2FlushDoneSticky, m.io.flushBusy, l2En)
+          l2Rdata := Cat(0.U(26.W), s.eccFault(0), m.io.coh.done,
+            m.io.coh.valid, l2FlushDoneSticky, m.io.flushBusy, l2En)
         }
         is(0x04.U) {
-          l2Rdata := Cat(0.U(27.W), m.io.coh.done, m.io.coh.valid,
-            l2FlushDoneSticky, m.io.flushBusy, l2En)
+          l2Rdata := Cat(0.U(26.W), s.eccFault(0), m.io.coh.done,
+            m.io.coh.valid, l2FlushDoneSticky, m.io.flushBusy, l2En)
         }
         is(0x08.U) { l2Rdata := s.requests }
         is(0x0c.U) { l2Rdata := s.reads }
@@ -1228,10 +1258,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0xe8.U) { l2Rdata := s.cohWaitCycles }
       }
     }
+    when(l2EccInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0xf8.U) {
+          l2Rdata := (l2EccInjectBit << 3.U).pad(32) |
+            Cat(0.U(30.W), l2EccInjectDouble, l2EccInjectValid)
+        }
+        is(0xfc.U) { l2Rdata := l2EccInjectAddr(31, 0) }
+        is(0x00.U) { l2Rdata := s.sectorWritebacks }
+        is(0x04.U) { l2Rdata := s.sectorPartialWrites }
+        is(0x08.U) { l2Rdata := s.sectorBytes }
+        is(0x0c.U) { l2Rdata := s.eccFault }
+      }
+    }
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
-      Mux(l2InGlobal || l2ExtInGlobal, l2Rdata, hostRdata)))
+      Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal, l2Rdata, hostRdata)))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
