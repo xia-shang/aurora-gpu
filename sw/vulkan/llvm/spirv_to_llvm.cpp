@@ -90,7 +90,14 @@ enum SpvOp : uint16_t {
     OpImageSampleImplicitLod = 87,
     OpImageSampleExplicitLod = 88,
     OpImageFetch = 95,
+    OpImageRead = 98,
+    OpImageWrite = 99,
     OpImage = 100,
+    OpImageTexelPointer = 103,
+    OpImageQuerySize = 104,
+    OpImageQuerySizeLod = 105,
+    OpImageQueryLevels = 106,
+    OpImageQuerySamples = 107,
     OpDecorate = 71,
     OpMemberDecorate = 72,
     OpVectorShuffle = 79,
@@ -310,12 +317,13 @@ struct Type {
     uint32_t coop_rows = 0;
     uint32_t coop_cols = 0;
     uint32_t coop_use = 0;
-    // OpTypeImage attributes (the sampled-image subset only).
+    // OpTypeImage attributes (the sampled-image and storage-image subset).
     uint32_t image_dim = 0;
     uint32_t image_depth = 0;
     uint32_t image_arrayed = 0;
     uint32_t image_ms = 0;
     uint32_t image_sampled = 0;
+    uint32_t image_format = 0;
 };
 
 struct Constant {
@@ -374,6 +382,10 @@ struct Emitted {
     bool sampled_image = false;
     bool image_only = false;  // OpTypeImage (texelFetch) instead of sampler2D
     uint32_t tex_desc = 0;
+    // Opaque storage-image handle (`layout(rgba8) uniform image2D`): the
+    // constant-bank byte offset of the storage-image descriptor.
+    bool storage_image = false;
+    uint32_t storage_desc = 0;
     std::vector<Emitted> comps;
 
     bool is_vector() const { return !comps.empty(); }
@@ -400,6 +412,7 @@ struct Ptr {
         InputBuiltin,
         Coop,
         SampledImage,
+        StorageImage,
     } space = Space::Function;
     uint32_t cur_type = 0;
     uint32_t storage = 0;
@@ -411,6 +424,7 @@ struct Ptr {
     uint32_t component = 0;
     uint32_t coop_tile = 0;
     uint32_t tex_desc = 0;
+    uint32_t storage_desc = 0;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -742,6 +756,7 @@ private:
                 t.image_arrayed = a[4];
                 t.image_ms = a[5];
                 t.image_sampled = a[6];
+                t.image_format = a.size() > 7 ? a[7] : 0;
                 break;
             case OpTypeSampler:
                 t.kind = Type::Sampler;
@@ -1026,6 +1041,17 @@ private:
                         return fail(error, "UniformConstant variable '" +
                                                label +
                                                "' is not a sampled image");
+                    if (pt->kind == Type::Image &&
+                        pt->image_sampled == 2) {
+                        // Storage image (declared in assign_bindings; format
+                        // and dimensionality are checked there).
+                        if (storage_slots_.find(kv.first) ==
+                            storage_slots_.end())
+                            return fail(error,
+                                        "storage image '" + label +
+                                            "' is missing a descriptor slot");
+                        break;
+                    }
                     if (pt->kind == Type::Image) {
                         if (pt->image_dim != 1 || pt->image_depth != 0 ||
                             pt->image_arrayed != 0 || pt->image_ms != 0 ||
@@ -1193,11 +1219,14 @@ private:
     }
 
     bool assign_bindings(std::string* error) {
-        struct D { uint32_t set, binding, id; bool texture; };
+        struct D {
+            uint32_t set, binding, id;
+            aurora::BindingSlot::Kind kind;
+        };
         std::vector<D> descs;
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
-            bool texture = false;
+            aurora::BindingSlot::Kind kind = aurora::BindingSlot::Kind::Buffer;
             if (v.storage == StorageUniformConstant) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
@@ -1210,12 +1239,44 @@ private:
                     return fail(error,
                                 "separate sampler objects are not supported; "
                                 "declare a combined `sampler2D`");
-                if (pt->kind != Type::SampledImage &&
-                    pt->kind != Type::Image)
+                if (pt->kind == Type::SampledImage) {
+                    kind = aurora::BindingSlot::Kind::SampledImage;
+                } else if (pt->kind == Type::Image) {
+                    if (pt->image_sampled == 2) {
+                        // G5 storage image: one 2D layer, no MS, no array.
+                        // The only implemented texel format is RGBA8; the
+                        // SPIR-V Unknown format is mapped to RGBA8 because the
+                        // ICD only creates RGBA8 storage images.
+                        if (pt->image_dim != 1 || pt->image_depth != 0 ||
+                            pt->image_arrayed != 0 || pt->image_ms != 0)
+                            return fail(
+                                error,
+                                "storage image '" + v.name +
+                                    "' must be a non-arrayed, non-MS 2D image");
+                        if (pt->image_format != 0 && pt->image_format != 4)
+                            return fail(
+                                error,
+                                "storage image '" + v.name + "' format " +
+                                    std::to_string(pt->image_format) +
+                                    " is not supported (declare "
+                                    "`layout(rgba8) uniform image2D`; only "
+                                    "RGBA8_UNORM is implemented)");
+                        const Type* st = type_of(pt->elem);
+                        if (!st || st->kind != Type::Float || st->width != 32)
+                            return fail(
+                                error,
+                                "storage image '" + v.name +
+                                    "' must have a 32-bit float sampled type "
+                                    "(RGBA8 uses `image2D`, not `uimage2D`/"
+                                    "`iimage2D`)");
+                        kind = aurora::BindingSlot::Kind::StorageImage;
+                    } else {
+                        kind = aurora::BindingSlot::Kind::SampledImage;
+                    }
+                } else {
                     return fail(error,
-                                "UniformConstant variable is not a sampled "
-                                "image");
-                texture = true;
+                                "UniformConstant variable is not an image");
+                }
             } else if (v.storage != StorageStorageBuffer &&
                        v.storage != StorageUniform) {
                 continue;
@@ -1226,7 +1287,7 @@ private:
                 return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
-                             texture});
+                             kind});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1236,6 +1297,7 @@ private:
             BindingSlot slot;
             slot.set = descs[i].set;
             slot.binding = descs[i].binding;
+            slot.kind = descs[i].kind;
             if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
                 if (it == opts_.binding_offsets.end())
@@ -1253,9 +1315,14 @@ private:
                 slot.const_bank_offset + 16 > 0x800)
                 return fail(error, "descriptor slot offset out of range");
             bindings_.push_back(slot);
-            if (descs[i].texture)
+            if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage)
                 texture_slots_[descs[i].id] = abi::texture_descriptor_offset(
                     slot.const_bank_offset);
+            else if (descs[i].kind ==
+                     aurora::BindingSlot::Kind::StorageImage)
+                storage_slots_[descs[i].id] =
+                    abi::storage_image_descriptor_offset(
+                        slot.const_bank_offset);
             else
                 buffer_slots_[descs[i].id] = slot.const_bank_offset;
         }
@@ -1461,6 +1528,9 @@ private:
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_load(i32, i32, i32)",
+                 "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
+                 "declare i32 @aurora.storage_image_dim(i32, i32)",
                  "declare float @aurora.fabs(float)",
                  "declare float @aurora.fsqrt(float)",
                  "declare float @aurora.fmin(float, float)",
@@ -1555,12 +1625,20 @@ private:
                     // keep every 64-bit descriptor pair live at once.
                     p.space = Ptr::Space::Storage;
                     break;
-                case StorageUniformConstant:
+                case StorageUniformConstant: {
                     // The sampler/image handle is not a memory pointer: it is
-                    // the TEX-descriptor offset resolved at OpLoad.
-                    p.space = Ptr::Space::SampledImage;
-                    p.tex_desc = texture_slots_.at(kv.first);
+                    // the constant-bank offset resolved at OpLoad.  Storage
+                    // images use their own descriptor table.
+                    auto sit = storage_slots_.find(kv.first);
+                    if (sit != storage_slots_.end()) {
+                        p.space = Ptr::Space::StorageImage;
+                        p.storage_desc = sit->second;
+                    } else {
+                        p.space = Ptr::Space::SampledImage;
+                        p.tex_desc = texture_slots_.at(kv.first);
+                    }
                     break;
+                }
                 case StorageWorkgroup:
                     p.space = Ptr::Space::Shared;
                     p.llvm = tmp_expr(
@@ -1696,6 +1774,8 @@ private:
             case OpCooperativeMatrixLoadKHR:
             case OpCooperativeMatrixMulAddKHR:
             case OpCooperativeMatrixLengthKHR:
+            case OpImageRead:
+            case OpImageQuerySize:
                 return true;
             default:
                 return false;
@@ -1731,12 +1811,22 @@ private:
     }
 
     // ----- operands and constants -----------------------------------------
+    // Format a float as an LLVM textual constant.  LLVM 18 requires the
+    // decimal to round-trip to the exact binary32 value, so print enough
+    // digits (%.9e is insufficient for values such as 1/255) and make sure
+    // the result reads as a floating constant ("1" would be an integer
+    // literal).
     static std::string float_literal_bits(uint32_t bits) {
         float f;
         std::memcpy(&f, &bits, 4);
         char buf[64];
-        std::snprintf(buf, sizeof buf, "%.9e", static_cast<double>(f));
-        return buf;
+        std::snprintf(buf, sizeof buf, "%.17g", static_cast<double>(f));
+        std::string s(buf);
+        if (s.find('.') == std::string::npos &&
+            s.find('e') == std::string::npos &&
+            s.find('E') == std::string::npos)
+            s += ".0";
+        return s;
     }
 
     bool operand(uint32_t id, Emitted* out, std::string* error) {
@@ -1999,6 +2089,18 @@ private:
             e.sampled_image = true;
             e.image_only = rt->kind == Type::Image;
             e.tex_desc = p.tex_desc;
+            e.uniform = true;
+            values_[result_id] = e;
+            return true;
+        }
+        if (p.space == Ptr::Space::StorageImage) {
+            if (rt->kind != Type::Image)
+                return fail(error,
+                            "OpLoad of a storage image must produce an image "
+                            "type");
+            Emitted e;
+            e.storage_image = true;
+            e.storage_desc = p.storage_desc;
             e.uniform = true;
             values_[result_id] = e;
             return true;
@@ -3150,6 +3252,174 @@ private:
         return true;
     }
 
+    // ----- storage images (image2D, RGBA8_UNORM) ---------------------------
+    //
+    // Storage images are lowered entirely to the ordinary AISA global memory
+    // path: the storage-image descriptor in the constant bank carries the
+    // texel base, width, height and row pitch, and these methods emit address
+    // arithmetic plus @aurora.storage_image_{load,store,dim}.  The AISA
+    // backend guards the load/store so out-of-range texels read as zero and
+    // out-of-range writes are discarded (robust access).  No new instruction
+    // class is introduced, so the RTL SimBackend executes the same code.
+    bool storage_image_handle(const Emitted& e, const char* what,
+                              std::string* error) {
+        if (!e.storage_image)
+            return fail(error, std::string(what) +
+                                   " requires a loaded storage image "
+                                   "(`layout(rgba8) uniform image2D`)");
+        return true;
+    }
+
+    bool storage_image_coord(const Emitted& coord, std::string* error) {
+        if (!coord.is_vector() || coord.count() < 2)
+            return fail(error, "storage image coordinate must be an ivec2");
+        for (uint32_t c = 0; c < 2; ++c) {
+            if (coord.comp(c).ty != "i32")
+                return fail(error,
+                            "storage image coordinate must be 32-bit integer");
+            if (!coord.comp(c).integer_constant && coord.comp(c).text.empty())
+                return fail(error, "storage image coordinate has no value");
+        }
+        return true;
+    }
+
+    bool image_read_storage(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4)
+            return fail(error, "malformed OpImageRead");
+        if (!image_result_type(ins.args[0], "OpImageRead", error)) return false;
+        const uint32_t result_id = ins.args[1];
+        Emitted image, coord;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error))
+            return false;
+        if (!storage_image_handle(image, "OpImageRead", error)) return false;
+        if (ins.args.size() > 4 && ins.args[4] != 0)
+            return fail(error,
+                        "OpImageRead image operands (Lod, sample, offsets) are "
+                        "not supported for storage images");
+        if (!storage_image_coord(coord, error)) return false;
+        const std::string word = tmp_expr(
+            "call i32 @aurora.storage_image_load(i32 " +
+            std::to_string(image.storage_desc) + ", i32 " +
+            coord.comp(0).text + ", i32 " + coord.comp(1).text + ")");
+        const std::string inv255 = float_literal_bits(0x3B808081u);  // 1/255
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const std::string sh = tmp_expr(
+                "lshr i32 " + word + ", " + std::to_string(8 * c));
+            const std::string byte =
+                tmp_expr("and i32 " + sh + ", 255");
+            const std::string f =
+                tmp_expr("uitofp i32 " + byte + " to float");
+            const std::string unorm =
+                tmp_expr("fmul float " + f + ", " + inv255);
+            Emitted ce;
+            ce.ty = "float";
+            ce.uniform = false;
+            ce.text = unorm;
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    bool image_write_storage(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpImageWrite");
+        Emitted image, coord, texel;
+        if (!operand(ins.args[0], &image, error) ||
+            !operand(ins.args[1], &coord, error) ||
+            !operand(ins.args[2], &texel, error))
+            return false;
+        if (!storage_image_handle(image, "OpImageWrite", error)) return false;
+        if (ins.args.size() > 3 && ins.args[3] != 0)
+            return fail(error,
+                        "OpImageWrite image operands are not supported for "
+                        "storage images");
+        if (!storage_image_coord(coord, error)) return false;
+        if (!texel.is_vector() || texel.count() != 4)
+            return fail(error, "OpImageWrite texel must be a vec4");
+        for (uint32_t c = 0; c < 4; ++c)
+            if (texel.comp(c).ty != "float")
+                return fail(error,
+                            "OpImageWrite texel must have 32-bit float "
+                            "components");
+        // RGBA8_UNORM write: clamp to [0,1], scale by 255 and round to
+        // nearest.  NaN maps to zero through the saturating float->uint
+        // conversion; the exact NaN payload rules are documented as
+        // implementation-defined for this bounded increment.
+        const std::string zero = float_literal_bits(0u);
+        const std::string one = float_literal_bits(0x3F800000u);
+        const std::string scale = float_literal_bits(0x437F0000u);  // 255
+        const std::string half = float_literal_bits(0x3F000000u);   // 0.5
+        std::string word;
+        for (uint32_t c = 0; c < 4; ++c) {
+            const std::string lo = tmp_expr(
+                "call float @aurora.fmax(float " + texel.comp(c).text +
+                ", float " + zero + ")");
+            const std::string hi = tmp_expr(
+                "call float @aurora.fmin(float " + lo + ", float " + one +
+                ")");
+            const std::string scaled =
+                tmp_expr("fmul float " + hi + ", " + scale);
+            const std::string biased =
+                tmp_expr("fadd float " + scaled + ", " + half);
+            const std::string iv =
+                tmp_expr("fptoui float " + biased + " to i32");
+            const std::string byte =
+                tmp_expr("and i32 " + iv + ", 255");
+            std::string channel = byte;
+            if (c != 0)
+                channel = tmp_expr("shl i32 " + byte + ", " +
+                                   std::to_string(8 * c));
+            word = word.empty()
+                       ? channel
+                       : tmp_expr("or i32 " + word + ", " + channel);
+        }
+        emit_line("call void @aurora.storage_image_store(i32 " +
+                  std::to_string(image.storage_desc) + ", i32 " +
+                  coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                  ", i32 " + word + ")");
+        return true;
+    }
+
+    bool image_query_size_storage(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpImageQuerySize");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Vector || rt->count != 2)
+            return fail(error,
+                        "OpImageQuerySize result must be an ivec2");
+        const Type* re = type_of(rt->elem);
+        if (!re || re->kind != Type::Int || re->width != 32)
+            return fail(error,
+                        "OpImageQuerySize result must be a 32-bit integer "
+                        "vector");
+        Emitted image;
+        if (!operand(ins.args[2], &image, error)) return false;
+        if (!storage_image_handle(image, "OpImageQuerySize", error))
+            return false;
+        Emitted out;
+        out.ty = "i32";
+        out.uniform = false;
+        for (uint32_t c = 0; c < 2; ++c) {
+            Emitted ce;
+            ce.ty = "i32";
+            ce.uniform = false;
+            ce.text = tmp_expr(
+                "call i32 @aurora.storage_image_dim(i32 " +
+                std::to_string(image.storage_desc) + ", i32 " +
+                std::to_string(c) + ")");
+            out.comps.push_back(ce);
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
     // OpVectorTimesScalar: GLSL `vec * float`, needed by texture-coordinate
     // expressions such as vUV * 3.0 - 1.0.
     bool vector_times_scalar(const Insn& ins, std::string* error) {
@@ -3518,6 +3788,22 @@ private:
                 return image_fetch(ins, error);
             case OpImage:
                 return image_extract(ins, error);
+            case OpImageRead:
+                return image_read_storage(ins, error);
+            case OpImageWrite:
+                return image_write_storage(ins, error);
+            case OpImageQuerySize:
+                return image_query_size_storage(ins, error);
+            case OpImageTexelPointer:
+                return fail(error,
+                            "OpImageTexelPointer (atomic operations on a "
+                            "storage image) is not supported");
+            case OpImageQuerySizeLod:
+            case OpImageQueryLevels:
+            case OpImageQuerySamples:
+                return fail(error,
+                            "OpImageQuerySizeLod/QueryLevels/QuerySamples are "
+                            "not supported (storage images have one level)");
             case OpVectorTimesScalar:
                 return vector_times_scalar(ins, error);
             case OpExtInst:
@@ -3669,6 +3955,7 @@ private:
     std::map<uint32_t, uint32_t> input_builtins_;
     std::map<uint32_t, std::string> ext_imports_;
     std::map<uint32_t, uint32_t> buffer_slots_;
+    std::map<uint32_t, uint32_t> storage_slots_;
     std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
     std::map<uint32_t, uint32_t> array_lengths_;

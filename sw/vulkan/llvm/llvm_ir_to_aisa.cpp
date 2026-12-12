@@ -1495,6 +1495,142 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
                            static_cast<int>(b), static_cast<int>(c),
                            integer != 0);
     }
+    if (name == "@aurora.storage_image_load" ||
+        name == "@aurora.storage_image_store" ||
+        name == "@aurora.storage_image_dim") {
+        int64_t desc = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (desc < 0 || desc + abi::STORAGE_IMAGE_DESCRIPTOR_BYTES > 0x10000)
+            return fail(
+                "LLVM backend: storage-image descriptor offset out of range");
+        if (name == "@aurora.storage_image_dim") {
+            int64_t dim = 0;
+            if (!int_arg(1, &dim)) return false;
+            if (dim < 0 || dim > 1)
+                return fail("LLVM backend: storage-image dimension index must "
+                            "be 0 (width) or 1 (height)");
+            int rd = alloc_regs(1);
+            if (rd < 0) return false;
+            b_.emit(aisa::make_ldc(
+                rd,
+                static_cast<int32_t>(desc + abi::STORAGE_IMAGE_WIDTH +
+                                     4 * dim),
+                aisa::TYP_U32));
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
+        int xr = -1, yr = -1;
+        if (!reg_arg(1, kScratchA, &xr) || !reg_arg(2, kScratchB, &yr))
+            return false;
+        // Keep the original coordinates separate from their clamped copies:
+        // the LDCs below overwrite the scratch registers, and an immediate
+        // coordinate is materialised into one of them.
+        int xo = alloc_regs(1), yo = alloc_regs(1);
+        int xc = alloc_regs(1), yc = alloc_regs(1);
+        if (xo < 0 || yo < 0 || xc < 0 || yc < 0) return false;
+        b_.emit(aisa::make_mov(xo, xr));
+        b_.emit(aisa::make_mov(yo, yr));
+        b_.emit(aisa::make_mov(xc, xo));
+        b_.emit(aisa::make_mov(yc, yo));
+        // Clamp the texel coordinate into [0, width-1] / [0, height-1] so the
+        // access can never leave the image (robust access: out-of-range reads
+        // return zero, out-of-range writes are discarded).  Coordinates are
+        // signed 32-bit; typ TYP_U32 selects signed MIN/MAX/SETP in the AISA
+        // models (docs/01-isa.md calls this field width/signedness).  The
+        // clamp difference is zero exactly for in-range coordinates, so one
+        // predicate covers both the negative and beyond-extent cases.
+        b_.emit(aisa::make_ldc(kScratchA,
+                               static_cast<int32_t>(desc +
+                                                    abi::STORAGE_IMAGE_WIDTH),
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(
+            kScratchB, static_cast<int32_t>(desc + abi::STORAGE_IMAGE_HEIGHT),
+            aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(
+            kScratchC,
+            static_cast<int32_t>(desc + abi::STORAGE_IMAGE_ROW_PITCH),
+            aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(kImplScratch0,
+                               static_cast<int32_t>(desc +
+                                                    abi::STORAGE_IMAGE_BASE),
+                               aisa::TYP_U32));
+        b_.emit(aisa::make_ldc(kImplScratch1,
+                               static_cast<int32_t>(desc +
+                                                    abi::STORAGE_IMAGE_BASE + 4),
+                               aisa::TYP_U32));
+        auto clamp_axis = [&](int reg, int extent) {
+            materialize_int(kScratchD, 0);
+            b_.emit(aisa::make_alu(aisa::alu::MAX, reg, reg, kScratchD,
+                                   aisa::TYP_U32));
+            materialize_int(kScratchD, 1);
+            b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, extent,
+                                   kScratchD));
+            b_.emit(aisa::make_alu(aisa::alu::MIN, reg, reg, kScratchD,
+                                   aisa::TYP_U32));
+        };
+        clamp_axis(xc, kScratchA);
+        clamp_axis(yc, kScratchB);
+        // in-range predicate: (xo - xc) | (yo - yc) == 0
+        b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchF, xo, xc));
+        b_.emit(aisa::make_alu(aisa::alu::ISUB, kScratchD, yo, yc));
+        b_.emit(aisa::make_alu(aisa::alu::OR, kScratchF, kScratchF,
+                               kScratchD));
+        b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, kPredCmp, kScratchF, 0,
+                               aisa::TYP_U32));
+        // byte offset = yc * rowPitch + xc * 4
+        b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchF, yc, kScratchC));
+        materialize_int(kScratchD, 4);
+        b_.emit(aisa::make_alu(aisa::alu::IMUL, kScratchD, xc, kScratchD));
+        b_.emit(aisa::make_alu(aisa::alu::IADD, kScratchF, kScratchF,
+                               kScratchD));
+        if (!add_to_pair(kImplScratch0, kScratchF)) {
+            free_regs(xo, 1);
+            free_regs(yo, 1);
+            free_regs(xc, 1);
+            free_regs(yc, 1);
+            return false;
+        }
+        if (name == "@aurora.storage_image_load") {
+            int rd = alloc_regs(1);
+            if (rd < 0) {
+                free_regs(xo, 1);
+                free_regs(yo, 1);
+                free_regs(xc, 1);
+                free_regs(yc, 1);
+                return false;
+            }
+            b_.emit(aisa::make_ldg(rd, kImplScratch0, 0, aisa::TYP_U32));
+            aisa::Instr zero = aisa::make_mov_imm(rd, 0);
+            zero.pe = true;
+            zero.pi = true;
+            zero.pred = kPredCmp;
+            b_.emit(zero);
+            free_regs(xo, 1);
+            free_regs(yo, 1);
+            free_regs(xc, 1);
+            free_regs(yc, 1);
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+            return true;
+        }
+        int vr = -1;
+        if (!reg_arg(3, kScratchD, &vr)) {
+            free_regs(xo, 1);
+            free_regs(yo, 1);
+            free_regs(xc, 1);
+            free_regs(yc, 1);
+            return false;
+        }
+        aisa::Instr st =
+            aisa::make_stg(kImplScratch0, vr, 0, aisa::TYP_U32);
+        st.pe = true;
+        st.pred = kPredCmp;
+        b_.emit(st);
+        free_regs(xo, 1);
+        free_regs(yo, 1);
+        free_regs(xc, 1);
+        free_regs(yc, 1);
+        return true;
+    }
     if (name == "@aurora.texture_sample" ||
         name == "@aurora.texture_fetch") {
         const bool sample = name == "@aurora.texture_sample";

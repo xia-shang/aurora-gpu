@@ -17,9 +17,18 @@
 namespace aurora {
 
 struct BindingSlot {
+    // How the shader uses the descriptor.  The ICD validates this against the
+    // VkPipelineLayout descriptor type and fills the matching constant-bank
+    // descriptor (buffer pair, TEX descriptor or storage-image descriptor).
+    enum class Kind : uint32_t {
+        Buffer = 0,
+        SampledImage = 1,
+        StorageImage = 2,
+    };
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
+    Kind kind = Kind::Buffer;
 };
 
 struct CompileOptions {
