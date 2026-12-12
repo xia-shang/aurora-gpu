@@ -1102,8 +1102,13 @@ extensions, multi-GPU.
 
 ### G6 — Graphics v2 on the RTL path
 
-**Status:** partial (RTL triangle/cube slice landed; RTL texture-unit
-increment 1 landed; host texture increment; host 4× MSAA landed). The bring-up RTL runs
+**Status:** partial (RTL triangle/cube slice landed; RTL ROP v2 and
+texture-unit increment 1 landed; host texture increment; host 4× MSAA landed).
+The **G6.4 increment** upgrades the fixed-function ROP from a single
+late-Z/blend unit to a configurable ROP v2: RGBA8, RGB10A2, sRGB8_ALPHA8 and
+64-bit RGBA16 colour with per-channel write masks and nine blend modes;
+D24/D24S8/D32 depth with an 8-bit stencil test and ops; and a byte-strobed
+fast clear. The bring-up RTL runs
 VS→rasterizer→FS→ROP for a single triangle (101,374 total cycles at 128×128),
 a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle.  **G6 increment:** the ICD now
@@ -1138,7 +1143,7 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 | G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | Vulkan clip/cull/provoking-vertex tests pass pixel-exactly. |
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | Shared edges are owned once; quads and derivatives are correct; random corpus matches the reference. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
-| G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | Every advertised format/blend mode matches the reference; fast clear is correct. |
+| G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. Still deferred: 4–8 pixels/cycle throughput, resolve, compression, Hi-Z/early-Z. |
 | G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage and depth test, colour resolve via a resolve attachment and `vkCmdResolveImage` with exact average; `msaa_pipeline` + `demo_msaa` pass. RTL MSAA/8×/per-sample shading and a depth resolve path remain; resolve has no bleeding. |
 | G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increment 1 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 TEX/TLD, nearest/bilinear, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor, host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/cache/MSHR/invalidate; raw `tex_sample.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: mips/LOD/trilinear, derivatives/anisotropy, sRGB, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T and MMU-translated texture addresses. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
@@ -1159,6 +1164,27 @@ reference); `texture_sampling_sim` and `demo_textured_cube_rtl` at 64×64 run
 the same shaders on the RTL TMU. The fixed-point contract is the normative
 comparator (`tests/tmu`, `tests/run_tex_sim.py`); the float reference is only
 allowed a one-LSB difference on bilinear edges.
+
+**RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
+standalone ROP and runs 34 directed jobs plus a seeded randomised
+differential over the whole contract: RGBA8
+min/max/subtract/reverse-subtract/dst-alpha/one-minus-src-alpha with write
+masks; RGB10A2 source-alpha and per-field masks; sRGB encode of all 256
+8-bit codes and sRGB source-alpha; 64-bit RGBA16 source-alpha and
+reverse-subtract with byte-pair masks; D24S8 stencil equal/incr, fail ops and
+write masks; D32 depth with the separate u8 stencil buffer; and fast clears of
+colour/depth/stencil including the D24S8 depth-only and stencil-only
+preserve cases. Every per-job memory dump, `passed`, `fault`, `cleared` and
+`clear_lines` value matches `tests/test_rop_model.py`; 500/500 random trials
+(w=1..32, h=1..16, random formats/blends/depth functions/stencil/clear) also
+match. `tests/graphics/run_rop_v2.py` repeats seven representative cases
+through the `AuroraTop` host window (0x0400 registers + the extended `O`
+script) and compares colour/depth/stencil bytes pixel-exactly (7/7). Cycles
+for the 34 directed jobs (6,423) are recorded in
+`docs/06-verification.md` §10. The throughput target
+(4–8 pixels/cycle) is **not** met: the ROP still processes one fragment per
+iteration with one outstanding memory request, because multi-pixel throughput
+would require the rasterizer/quad rewrite owned by G6.2/G6.5.
 
 **RTL TMU increment 1 (G6.6b) evidence.** `tests/tmu/run.sh` builds the
 standalone `TextureUnit`/`TextureCache` benches: sampling (nearest/bilinear,

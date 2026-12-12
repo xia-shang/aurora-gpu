@@ -178,8 +178,8 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Varying interpolation, scissor | host | the A20 rasterizer forwards only v0 and has no scissor |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
-| Depth test/write, colour mask | **RTL** | `O`; 24-bit unsigned depth, four compare functions |
-| D32 float ↔ 24-bit depth | host | the RTL ROP works on 24-bit words |
+| Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD currently programs RGBA8/D24/replace, the full G6.4 set is host-configurable (§5.9) |
+| D32 float ↔ 24-bit depth | host | the ICD path quantises to 24-bit; the ROP itself also supports D32 and D24S8 (§5.9) |
 
 The A20 rasterizer's v1 contract is unchanged (`hw/src/main/scala/aurora/
 Rasterizer.scala`): no top-left fill rule, both windings accepted, no
@@ -198,8 +198,16 @@ pass 2  L <EXIT> 1 1 <const> 0
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
 pass 4  L <EXIT> 1 1 <const> 0
         O <frag base> <color base> <depth base> <count addr> <w> <h>
-          <depth enable> <depth write> <depth func> 0 <write mask>
+          <depth enable> <depth write> <depth func> <blend mode> <write mask>
+          [color format depth format stencil enable stencil func stencil ref
+           stencil read mask stencil write mask sfail zfail zpass stencil base
+           clear mask clear color0 clear color1 clear depth clear stencil]
 ```
+
+The bracketed `O` fields are the G6.4 ROP v2 configuration; omitted fields
+keep the legacy RGBA8/D24/no-stencil/no-clear defaults. The ICD emits only
+the first eleven fields (replace blend), so its draws are unchanged. §5.9 is
+the host/no-ICD path that exercises the full set.
 
 (`R` and `O` are the existing `aurora_sim` script commands used by
 `tests/graphics/run_triangle.py`; the fragment `L` replaces the `LF`
@@ -329,13 +337,17 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
 - Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
-- No MSAA, mipmaps/LOD, sRGB, integer/compare/anisotropy/BC-ASTC textures,
-  geometry/tessellation, blending beyond replace, early-Z, guard-band or
-  far-plane clipping.  The RTL TMU implements the G6.6b increment 1 subset
-  (RGBA8 `TEX`/`TLD`, nearest/bilinear, clamp/repeat); a class-5 op outside it
-  and a sampler feature the ICD cannot represent fail loudly.  A primitive
-  with a vertex at or behind the near plane is dropped (documented, not
-  clipped).
+- No MSAA, mipmaps/LOD, sRGB/integer/compare/anisotropy/BC-ASTC textures,
+  geometry/tessellation, early-Z, guard-band or far-plane clipping.  The RTL
+  TMU implements the G6.6b increment 1 subset (RGBA8 `TEX`/`TLD`,
+  nearest/bilinear, clamp/repeat); a class-5 op outside it and a sampler
+  feature the ICD cannot represent fail loudly.  A primitive with a vertex at
+  or behind the near plane is dropped (documented, not clipped).
+- The ICD graphics lowering still programs only RGBA8 colour, D24 depth and
+  replace blending.  The ROP v2 formats (RGB10A2, sRGB8_ALPHA8, RGBA16),
+  nine blend modes, stencil and fast clear are implemented in the RTL and
+  reachable through the host window (and the pixel-exact differential in
+  §5.9), but `vkCmdDraw` does not yet select them.
 - No top-left fill rule: shared edges can be produced twice.  With a depth
   test the strict compare rejects the duplicate; without one the replace
   writes are identical, so the image matches, but a conformant rasterizer may
@@ -414,6 +426,21 @@ linear, REPEAT, clamp-wrap and texelFetch; RTL shade cycles 184,297 /
 678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663 covered
 pixels, 0 CPU-reference mismatches and 44 pixels differing from the host float
 reference by one 8-bit LSB.
+
+### 5.9 ROP v2 through the host window (G6.4)
+
+`tests/graphics/run_rop_v2.py` drives the ROP v2 surface through the
+`AuroraTop` host window rather than the ROP module directly. It stages a
+fragment buffer and colour/depth/stencil patterns with `S` word writes, then
+issues one extended `O` job and dumps the three attachments with `D`. Seven
+cases cover RGBA8 min + write mask + D24, RGB10A2 source-alpha, sRGB min +
+mask, RGBA16 source-alpha, packed D24S8 stencil, D32 + separate stencil with
+`GREATER`, and a colour+depth+stencil fast clear over a 40x30 target. Each
+dump is compared byte-for-byte with `tests/test_rop_model.py`. This validates
+the host register wiring (0x0400 window), the host/ROP configuration split and
+the fast-clear path in the full `AuroraTop` model; the standalone
+`tests/rop/run_rop.py` remains the exhaustive directed/randomised reference.
+
 
 ## 6. Build and simulator discovery
 

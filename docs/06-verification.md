@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (389 tests, 5 skipped); the Verilator harness runs
+green (421 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 29 CTest entries (5 skip
 without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
@@ -27,10 +27,10 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 389, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 421, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/other cache benches |
-| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4: formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/other cache benches |
+| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), ROP v2 host-register differential (`tests/graphics/run_rop_v2.py`), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
 | Vulkan tests | 29 CTest entries (5 skip without `aurora_sim`) | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
@@ -51,7 +51,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
    RTL on the same flat image, compare registers, memory, and fault codes.
    Random streams come from `isa.py` with constrained operands.
 4. **Module testbenches:** Verilator benches for `SharedMem` atomics, MMU, ROP
-   and the CP; Chisel/Verilator benches for the G3 scheduler, scoreboard and
+   v2 and the CP; Chisel/Verilator benches for the G3 scheduler, scoreboard and
    shared-memory bank probe (`scripts/sbt.sh hw test`). Chisel `assert`s plus
    benches for `ALU`, `FPU`, `L1D` and `MemArbiter` remain target (the shared `L2` gained a standalone bench in G4.2: `tests/l2/`; the G6.6b TMU and texture cache have directed benches in `tests/tmu/`).
 5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
@@ -211,7 +211,12 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); the scheduler/scoreboard unit benches already run at 4 warps. Not simulation-regressed at 4 warps. |
 | G5 MMA-enabled system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | PASS: `smem_wide` + four fault cases unchanged; `gemm_mma_f16` 5,112 cycles / 40 issued / 2 MMA, `gemm_mma` INT8 3,064 / 53 / 2, `coopmat_gemm_f16` 7,160 / 144 / 2, `coopmat_gemm_int8` 7,160 / 143 / 2; every 0x1000..0x25ff dump matches the emulator word-for-word. Build: 4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS, 121 MB SV, 372 C++ files, 29.8 MB binary. |
 | G5 MMA-enabled system build on the default config | `scripts/build_sim.sh` | Unchanged: MMA-free `build/obj_dir/aurora_sim`; the G5 differential SKIPs when `build/obj_dir_mma/aurora_sim_mma` is absent |
-| triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | VS 1005 · raster 24,563 (5,832 frags) · FS 75,762 · 101,374 total |
+| triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py --max-cycles 1000000` | PASS: VS 1,001 · raster 52,211 (6,382 frags) · FS 240,626 · ROP 239,573; 5,832 passed the depth test (550 rejected), all 16,384 colour pixels and depth words match the model |
+| cube pipeline, 128×128 | `python3 tests/graphics/run_cube.py --max-cycles 2000000` | PASS: VS 1,001 · raster 111,603 (13,300 frags) · FS 499,698 · ROP 352,213; all 16,384 pixels match, 6,650 covered, no hidden-face colour wins |
+| G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 34/34 directed jobs and 500/500 seeded random trials match the model; 6,423 ROP cycles for the directed suite (322 fragment-path fragments in 5,183 cycles ≈ 16.1 cycles/fragment; 1,978 clear target-pixels in 1,240 cycles ≈ 1.6 px/cycle; RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil funcs/ops/masks, colour/depth/stencil fast clear) |
+| G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7: host-window (0x0400) formats/blends/stencil/clear through `AuroraTop`; colour, depth and stencil dumps byte-identical to the model; the 40×30 RGB8+D32+stencil clear reports 1,200 pixels and 169 line writes |
+| G6.4 SoC triangle | `tests/soc/run_soc.sh --triangle32` | PASS: 392 raster fragments, ROP passed 392, `TRIANGLE OK`, 32×32 PNG written |
+| G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline\|msaa_pipeline\|demo_triangle_rtl\|demo_cube_rtl'` | 4/4 pass in 596 s: `demo_triangle_rtl` 169 s (1,352/1,352 fragments, ROP 37,845 cycles, pixel-exact), `demo_cube_rtl` 427 s (1,663/1,663 fragments, ROP 69,589 cycles on the first pass, 0 colour and 0 depth mismatches), `graphics_pipeline`/`msaa_pipeline` 0.1 s each |
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 208 grid cycles, 205 SM-active, 16 issued; 65.9% long-scoreboard, 18.5% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write; scoreboard 135 pending warp-cycles, 16 eligible/16 grants, 0 bank conflicts |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
@@ -227,6 +232,8 @@ current-stage table and its limits are in
 
 ## 10. ROP depth/blend bring-up (Verilator)
 
+### 10.1 Triangle/depth regression
+
 Command: `python3 tests/graphics/run_triangle.py --max-cycles 1000000`
 
 - Single triangle: VS 1005 · raster 24,563 · FS 75,762 (5,832 fragments) · ROP pass.
@@ -239,6 +246,42 @@ Command: `python3 tests/graphics/run_triangle.py --max-cycles 1000000`
 SoC (RV32I CPU + GPU): `tests/soc/run_soc.sh` and
 `tests/soc/run_soc.sh --triangle32`; the 32×32 path now runs FS→ROP in
 hardware (392 fragments) and writes `build/soc/triangle32.png`.
+
+### 10.2 ROP v2 (G6.4)
+
+The standalone ROP bench (`tests/rop/`) and the system differential
+(`tests/graphics/run_rop_v2.py`) are the two G6.4 gates. The unit bench
+elaborates `ROP.sv`, runs 34 directed jobs plus a seeded random differential
+and compares every byte of a 128 KiB memory image, plus `passed`, `fault`,
+`cleared` and `clear_lines`, against `tests/test_rop_model.py`:
+
+- colour: RGBA8 (all nine blend modes, write masks), RGB10A2 (source-alpha,
+  additive, min, per-field masks, clear), sRGB8_ALPHA8 (all 256 code values,
+  source-alpha, min, decode/encode round-trip), RGBA16 (source-alpha,
+  reverse-subtract, byte-pair masks, line preservation);
+- depth/stencil: D24 (legacy top-byte preservation), packed D24S8 (stencil
+  equal/incr, fail ops, write masks, depth+stencil combined write), D32 with
+  the separate u8 buffer and `GREATER`/`GEQUAL`/`EQUAL`/`NOTEQUAL`;
+- clear: colour/depth/stencil, D24S8 depth-only (preserves stencil) and
+  stencil-only (preserves depth), RGBA16/RGB10A2 colour, and line-offset
+  bases that exercise a partially strobed first line;
+- faults: bad config, out-of-range fragment and unsupported
+  (stencil with D24) configurations.
+
+The system differential stages the same kinds of cases through the host
+window (registers `0x0400..0x0434` and the extended `O` script), which is the
+path a driver would use; seven cases pass with colour/depth/stencil dumps
+byte-identical to the model. The ROP's existing graphics rows also stay
+green: `demo_triangle_rtl` (169 s, 1,352 fragments, ROP 37,845 cycles) and
+`demo_cube_rtl` (427 s, 1,663 fragments, ROP 69,589 cycles, 0 colour/depth
+mismatches). The ICD `vkCmdDraw` path still programs the legacy
+RGBA8/D24/replace subset (see `docs/vulkan-rtl-backend.md` §5).
+
+**Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
+outstanding memory request), MSAA/resolve (G6.5), early-Z/Hi-Z (G6.3),
+compression, and an ICD lowering that selects the v2 formats/blends/stencil.
+
+
 
 ## 11. Command processor integration (Verilator)
 
