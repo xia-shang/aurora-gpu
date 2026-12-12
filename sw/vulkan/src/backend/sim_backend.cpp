@@ -1041,8 +1041,25 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         hex64(depth_img) + " " + hex64(count_img) + " " +
         std::to_string(job.width) + " " + std::to_string(job.height) + " " +
         (job.depth_enable ? "1" : "0") + " " + (job.depth_write ? "1" : "0") +
-        " " + std::to_string(job.depth_func & 3u) + " 0 " +
-        std::to_string(job.write_mask & 0xFu) + "\n";
+        " " + std::to_string(job.depth_func & 7u) + " " +
+        std::to_string(job.blend_mode & 0xFu) + " " +
+        std::to_string(job.write_mask & 0xFu) + " " +
+        std::to_string(job.color_format & 3u) + " " +
+        std::to_string(job.depth_format & 3u) + " " +
+        (job.stencil_enable ? "1" : "0") + " " +
+        std::to_string(job.stencil_func & 7u) + " " +
+        std::to_string(job.stencil_ref & 0xFFu) + " " +
+        std::to_string(job.stencil_read_mask & 0xFFu) + " " +
+        std::to_string(job.stencil_write_mask & 0xFFu) + " " +
+        std::to_string(job.stencil_sfail & 7u) + " " +
+        std::to_string(job.stencil_zfail & 7u) + " " +
+        std::to_string(job.stencil_zpass & 7u) + " " +
+        hex64(job.stencil_base) + " " +
+        std::to_string(job.clear_mask & 7u) + " " +
+        std::to_string(job.clear_color0) + " " +
+        std::to_string(job.clear_color1) + " " +
+        std::to_string(job.clear_depth) + " " +
+        std::to_string(job.clear_stencil & 0xFFu) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))

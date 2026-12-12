@@ -114,6 +114,25 @@ object HostRegs {
   val ROP_PASSED = 0x0174      // fragments that passed the depth test
   val ROP_FAULT = 0x0178       // 0 none, 1 bad cfg, 2 out-of-range fragment
 
+  // G6.4 ROP v2 window (0x0400..0x0434). The legacy ROP block above keeps its
+  // register numbers; these registers select the colour/depth format, the
+  // stencil state and the fast clear, and expose the v2 counters.
+  val ROP_COLOR_FORMAT = 0x0400   // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+  val ROP_DEPTH_FORMAT = 0x0404   // 0 D24, 1 D24S8, 2 D32 (+ u8 stencil)
+  val ROP_STENCIL_ENABLE = 0x0408 // bit0
+  val ROP_STENCIL_FUNC = 0x040c   // [2:0] func, [10:3] ref,
+                                  // [18:11] read mask, [26:19] write mask
+  val ROP_STENCIL_OPS = 0x0410    // [2:0] sfail, [5:3] zfail, [8:6] zpass
+  val ROP_STENCIL_BASE = 0x0414   // u8/pixel stencil buffer (D32)
+  val ROP_CLEAR = 0x0418          // bit0 colour, bit1 depth, bit2 stencil
+  val ROP_CLEAR_COLOR0 = 0x041c   // raw storage word (RGBA16: R|G<<16)
+  val ROP_CLEAR_COLOR1 = 0x0420   // raw storage word (RGBA16: B|A<<16)
+  val ROP_CLEAR_DEPTH = 0x0424
+  val ROP_CLEAR_STENCIL = 0x0428  // bits 7:0
+  val ROP_CLEARED = 0x042c        // RO pixels filled by the last clear job
+  val ROP_CLEAR_LINES = 0x0430    // RO 64-byte lines written by the last clear
+  val ROP_CYCLES = 0x0434         // RO cycles of the last ROP job
+
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

@@ -357,6 +357,38 @@ the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
 with `scripts/build_sim.sh` elaborates the bypass with no L2 state at all.
 See §6.3 for a measured hit/miss report.
 
+### 3.4 ROP v2 window (`ROP_BASE = 0x0400`, G6.4)
+
+The ROP exposes the outcome and cost of its last job. The counters reset on
+`ROP_START` and are sampled when `ROP_STATUS` reports done (bit1) or fault
+(bit2); they are independent of `PERF_CTL`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x0400` | `ROP_COLOR_FORMAT` | RW | 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16 |
+| `0x0404` | `ROP_DEPTH_FORMAT` | RW | 0 D24, 1 D24S8, 2 D32 + u8 stencil |
+| `0x0408` | `ROP_STENCIL_ENABLE` | RW | bit0 |
+| `0x040c` | `ROP_STENCIL_FUNC` | RW | func[2:0], ref[10:3], read mask[18:11], write mask[26:19] |
+| `0x0410` | `ROP_STENCIL_OPS` | RW | sfail[2:0], zfail[5:3], zpass[8:6] |
+| `0x0414` | `ROP_STENCIL_BASE` | RW | u8/pixel stencil buffer (D32) |
+| `0x0418` | `ROP_CLEAR` | RW | bit0 colour, bit1 depth, bit2 stencil |
+| `0x041c` | `ROP_CLEAR_COLOR0` | RW | raw storage word (RGBA16: `R|G<<16`) |
+| `0x0420` | `ROP_CLEAR_COLOR1` | RW | raw storage word (RGBA16: `B|A<<16`) |
+| `0x0424` | `ROP_CLEAR_DEPTH` | RW | depth clear value |
+| `0x0428` | `ROP_CLEAR_STENCIL` | RW | bits 7:0 |
+| `0x042c` | `ROP_CLEARED` | RO | pixels filled by the last fast-clear job |
+| `0x0430` | `ROP_CLEAR_LINES` | RO | 64-byte line writes issued by that clear |
+| `0x0434` | `ROP_CYCLES` | RO | cycles from `start` to `done` |
+
+`ROP_CLEARED`/`ROP_CLEAR_LINES` measure the clear's batching: a `P`-pixel
+clear of `B` bytes/pixel issues `ceil((base mod 64 + P*B)/64)` line writes
+and no reads, instead of `P` fragment iterations. In the directed
+40x30 RGBA8 + D32 + stencil clear, 1200 pixels of three targets complete in
+846 cycles and 169 line writes, i.e. 1.42 target-pixels/cycle including all
+three attachments; the per-fragment path costs 8–10 cycles/pixel. The
+delivered fragment-path throughput is still one pixel per iteration (the
+4–8 px/cycle target is open, §9).
+
 ---
 
 ## 4. Commands
@@ -768,9 +800,11 @@ stall categories partition the 1,255 active cycles exactly.
 * One workgroup is resident per CU at a time, so a "per-SM warp occupancy" above
   1 warp for `block=32` cannot happen; block sizes below 32 leave warps with no
   active lanes, which occupancy correctly reports.
-* Rasterizer and ROP have no per-stage counters; their time appears as GPU gaps
-  in the timeline and their traffic in the top-level memory counters. The
-  fragment workgroup count is `ceil(fragments/32)` and is visible in the trace.
+* The rasterizer has no per-stage counters; its time appears as GPU gaps in
+  the timeline and its traffic in the top-level memory counters. The ROP has
+  the job-level window in §3.4 (cycles, passed fragments, cleared pixels and
+  clear line writes) but no per-fragment stall breakdown. The fragment
+  workgroup count is `ceil(fragments/32)` and is visible in the trace.
 * The grid/kernel lifetime registers track the legacy MMIO launch path. In
   command-processor mode the workgroup trace and CU counters still work, but
   `PERF_KERNELS`/kernel ids do not advance.

@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Build and run the standalone Verilator ROP testbench.
+"""Build and run the standalone Verilator ROP testbench (G6.4 ROP v2).
 
 The script:
   1. elaborates ``hw/src/main/scala/aurora/ROP.scala`` through
      ``aurora.ROPGen`` into ``hw/build/rop/rtl/ROP.sv``,
   2. compiles ``tests/rop/tb_rop.cpp`` against it with Verilator,
-  3. generates a 16 KiB (256-line) memory image plus 8 jobs, drives the ROP,
-  4. compares every per-job memory dump, ``passed`` and ``fault`` against the
-     independent model in ``tests/test_rop_model.py``.
+  3. generates a 128 KiB (2048-line) memory image plus the job list, drives
+     the ROP, and
+  4. compares every per-job memory dump, ``passed``, ``fault``, ``cleared``
+     and ``clear_lines`` against the independent model in
+     ``tests/test_rop_model.py``.
 
 Run from the repository root::
 
@@ -30,27 +32,48 @@ sys.path.insert(0, os.path.join(ROOT, "tests"))
 
 from test_rop_model import (  # noqa: E402
     BLEND_ADDITIVE,
+    BLEND_DST_ALPHA,
+    BLEND_MAX,
+    BLEND_MIN,
     BLEND_NONE,
+    BLEND_ONE_MINUS_SRC_ALPHA,
+    BLEND_REVERSE_SUBTRACT,
     BLEND_SRC_ALPHA,
+    BLEND_SUBTRACT,
+    COLOR_RGB10A2,
+    COLOR_RGBA8,
+    COLOR_RGBA16,
+    COLOR_SRGB8A8,
     DEPTH_ALWAYS,
+    DEPTH_D24,
+    DEPTH_D24S8,
+    DEPTH_D32,
+    DEPTH_GREATER,
     DEPTH_LEQUAL,
     DEPTH_LESS,
     DEPTH_NEVER,
-    FAULT_BAD_CONFIG,
-    FAULT_NONE,
     FAULT_OUT_OF_RANGE,
+    STENCIL_ALWAYS,
+    STENCIL_DECR_WRAP,
+    STENCIL_EQUAL,
+    STENCIL_INCR_SAT,
+    STENCIL_INVERT,
+    STENCIL_KEEP,
+    STENCIL_REPLACE,
     Fragment,
     RopConfig,
-    get_pixel_depth,
     rgba,
+    rgba16,
+    rgb10a2,
     run_rop,
     write_fragments,
 )
 
-MEM_BYTES = 256 * 64  # 256 cache lines
+MEM_BYTES = 2048 * 64  # 2048 cache lines
 FRAG_BASE = 0x0000
-COLOR_BASE = 0x1000
-DEPTH_BASE = 0x2000
+COLOR_BASE = 0x4000
+DEPTH_BASE = 0x10000
+STENCIL_BASE = 0x14000
 BUILD = os.path.join(ROOT, "hw", "build", "rop")
 RTL_DIR = os.path.join(BUILD, "rtl")
 OBJ_DIR = os.path.join(BUILD, "obj_dir")
@@ -80,6 +103,22 @@ class Job:
     color_base: int = COLOR_BASE
     depth_base: int = DEPTH_BASE
     frag_count: int = -1  # default: len(fragments)
+    color_format: int = COLOR_RGBA8
+    depth_format: int = DEPTH_D24
+    stencil_enable: bool = False
+    stencil_func: int = STENCIL_ALWAYS
+    stencil_ref: int = 0
+    stencil_read_mask: int = 0xFF
+    stencil_write_mask: int = 0xFF
+    stencil_sfail: int = STENCIL_KEEP
+    stencil_zfail: int = STENCIL_KEEP
+    stencil_zpass: int = STENCIL_KEEP
+    stencil_base: int = STENCIL_BASE
+    clear_mask: int = 0
+    clear_color0: int = 0
+    clear_color1: int = 0
+    clear_depth: int = 0
+    clear_stencil: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -95,17 +134,33 @@ class Job:
             depth_func=self.depth_func,
             blend_mode=self.blend_mode,
             write_mask=self.write_mask,
+            color_format=self.color_format,
+            depth_format=self.depth_format,
+            stencil_enable=self.stencil_enable,
+            stencil_func=self.stencil_func,
+            stencil_ref=self.stencil_ref,
+            stencil_read_mask=self.stencil_read_mask,
+            stencil_write_mask=self.stencil_write_mask,
+            stencil_sfail=self.stencil_sfail,
+            stencil_zfail=self.stencil_zfail,
+            stencil_zpass=self.stencil_zpass,
+            stencil_base=self.stencil_base,
+            clear_mask=self.clear_mask,
+            clear_color0=self.clear_color0,
+            clear_color1=self.clear_color1,
+            clear_depth=self.clear_depth,
+            clear_stencil=self.clear_stencil,
         )
 
 
 def initial_memory() -> bytearray:
-    """16 KiB of deterministic pattern data (all 256 lines are live)."""
+    """128 KiB of deterministic pattern data (all 2048 lines are live)."""
     rng = random.Random(0xA0B0C0)
     words = [rng.getrandbits(32) for _ in range(MEM_BYTES // 4)]
     mem = bytearray(struct.pack("<{}I".format(len(words)), *words))
-    # Make the depth buffer a recognisable 24-bit pattern with varying unused
-    # top bytes, which the ROP must preserve on depth writes.
-    for i in range((0x400) // 4):
+    # Make the depth buffer a recognisable pattern with varying unused top
+    # bytes, which D24 must preserve on depth writes.
+    for i in range((0x4000) // 4):
         word = ((0xA0 + (i & 0x0F)) << 24) | ((i * 7919 + 12345) & 0xFFFFFF)
         struct.pack_into("<I", mem, DEPTH_BASE + 4 * i, word)
     return mem
@@ -268,6 +323,313 @@ def build_jobs(mem: bytearray) -> list[Job]:
         color_base=COLOR_BASE + 4,
         depth_base=DEPTH_BASE + 8,
     ))
+    base += 0x100
+
+    # 10..15: the six G6.4 blend modes on RGBA8, two fragments each so the
+    # result depends on both source and destination.
+    blend_cases = [
+        ("min", BLEND_MIN, 0x7),
+        ("max", BLEND_MAX, 0x7),
+        ("subtract", BLEND_SUBTRACT, 0xF),
+        ("reverse-subtract", BLEND_REVERSE_SUBTRACT, 0xF),
+        ("dst-alpha", BLEND_DST_ALPHA, 0xF),
+        ("one-minus-src-alpha", BLEND_ONE_MINUS_SRC_ALPHA, 0xF),
+    ]
+    for label, mode, mask in blend_cases:
+        jobs.append(Job(
+            label=f"blend {label}",
+            frag_base=base,
+            fragments=[
+                Fragment(0, 0, color=rgba(200, 30, 90, 0xC0)),
+                Fragment(1, 0, color=rgba(17, 240, 130, 0x40)),
+                Fragment(5, 3, color=rgba(1, 2, 3, 4)),
+            ],
+            blend_mode=mode,
+            write_mask=mask,
+        ))
+        base += 0x100
+
+    # 16: RGB10A2 source-alpha and a per-field write mask.
+    jobs.append(Job(
+        label="RGB10A2 src-alpha",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgb10a2(1000, 500, 20, 2)),
+            Fragment(1, 0, color=rgb10a2(1, 1023, 513, 1)),
+        ],
+        color_format=COLOR_RGB10A2,
+        blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="RGB10A2 additive mask 0xa",
+        frag_base=base,
+        fragments=[
+            Fragment(2, 1, color=rgb10a2(600, 400, 300, 3)),
+            Fragment(3, 1, color=rgb10a2(500, 900, 10, 1)),
+        ],
+        color_format=COLOR_RGB10A2,
+        blend_mode=BLEND_ADDITIVE,
+        write_mask=0xA,
+    ))
+    base += 0x100
+
+    # 17: sRGB copy of every 8-bit code (16x16 = 256 pixels).
+    srgb_frags = []
+    for y in range(16):
+        for x in range(16):
+            v = y * 16 + x
+            srgb_frags.append(Fragment(x, y, color=rgba(v, 255 - v, v ^ 0x5A, 0xFF)))
+    # 256 records fill 0x0000..0x4000 exactly, just below COLOR_BASE, so the
+    # colour writes cannot clobber fragment records that are still to come.
+    jobs.append(Job(
+        label="sRGB encode all codes",
+        frag_base=0x0000,
+        fragments=srgb_frags,
+        width=16,
+        height=16,
+        color_format=COLOR_SRGB8A8,
+        blend_mode=BLEND_NONE,
+        write_mask=0xF,
+    ))
+    base += 0x200
+
+    # 18: sRGB source-alpha over patterned destinations.
+    jobs.append(Job(
+        label="sRGB src-alpha",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgba(0x10, 0x20, 0x30, 0x80)),
+            Fragment(1, 0, color=rgba(0xF0, 0xE0, 0xD0, 0x01)),
+            Fragment(2, 0, color=rgba(0x40, 0x80, 0xC0, 0xFF)),
+        ],
+        color_format=COLOR_SRGB8A8,
+        blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF,
+    ))
+    base += 0x100
+
+    # 19/20: RGBA16 64-bit source/destination, src-alpha and reverse-subtract
+    # with a byte-pair write mask.
+    jobs.append(Job(
+        label="RGBA16 src-alpha",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color64=rgba16(0x8000, 0x4000, 0x2000, 0xFFFF)),
+            Fragment(1, 0, color64=rgba16(0x1234, 0x5678, 0x9ABC, 0x8000)),
+        ],
+        color_format=COLOR_RGBA16,
+        blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF,
+        color_base=COLOR_BASE,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="RGBA16 reverse-subtract mask 0x5",
+        frag_base=base,
+        fragments=[
+            Fragment(2, 1, color64=rgba16(0x9000, 0x1000, 0x7000, 0x3000)),
+            Fragment(3, 1, color64=rgba16(0x0500, 0xAA00, 0x0100, 0xFF00)),
+        ],
+        color_format=COLOR_RGBA16,
+        blend_mode=BLEND_REVERSE_SUBTRACT,
+        write_mask=0x5,
+        color_base=COLOR_BASE,
+    ))
+    base += 0x100
+
+    # 21: D24S8 stencil test/ops with depth always pass: stencil equal 0x3,
+    # increment on pass, and a second fragment that fails (stays KEEP).
+    jobs.append(Job(
+        label="D24S8 stencil equal/incr",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, depth=0x111111, color=rgba(0x10, 0x20, 0x30, 0xFF)),
+            Fragment(1, 0, depth=0x222222, color=rgba(0x40, 0x50, 0x60, 0xFF)),
+            Fragment(2, 0, depth=0x333333, color=rgba(0x70, 0x80, 0x90, 0xFF)),
+        ],
+        depth_format=DEPTH_D24S8,
+        depth_enable=True,
+        depth_write=True,
+        depth_func=DEPTH_ALWAYS,
+        stencil_enable=True,
+        stencil_func=STENCIL_EQUAL,
+        stencil_ref=0x3,
+        stencil_zpass=STENCIL_INCR_SAT,
+        stencil_zfail=STENCIL_DECR_WRAP,
+        stencil_sfail=STENCIL_REPLACE,
+        write_mask=0xF,
+    ))
+    base += 0x100
+
+    # 22: D24S8 depth-less stencil replace with a write mask.
+    jobs.append(Job(
+        label="D24S8 stencil replace write mask",
+        frag_base=base,
+        fragments=[
+            Fragment(4, 2, color=rgba(0xAA, 0xBB, 0xCC, 0xDD)),
+            Fragment(5, 2, color=rgba(0x11, 0x22, 0x33, 0x44)),
+        ],
+        depth_format=DEPTH_D24S8,
+        stencil_enable=True,
+        stencil_func=STENCIL_ALWAYS,
+        stencil_ref=0x5A,
+        stencil_zpass=STENCIL_REPLACE,
+        stencil_write_mask=0x0F,
+        blend_mode=BLEND_NONE,
+    ))
+    base += 0x100
+
+    # 23: D32 with the separate u8 stencil buffer and a GREATER depth test.
+    jobs.append(Job(
+        label="D32 separate stencil + GREATER",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, depth=0x90000000, color=rgba(1, 2, 3, 4)),
+            Fragment(1, 0, depth=0x10000000, color=rgba(5, 6, 7, 8)),
+            Fragment(2, 1, depth=0xFFFFFFFF, color=rgba(9, 10, 11, 12)),
+        ],
+        depth_format=DEPTH_D32,
+        depth_enable=True,
+        depth_write=True,
+        depth_func=DEPTH_GREATER,
+        stencil_enable=True,
+        stencil_func=STENCIL_ALWAYS,
+        stencil_ref=0x77,
+        stencil_zpass=STENCIL_REPLACE,
+        stencil_zfail=STENCIL_INCR_SAT,
+        stencil_base=STENCIL_BASE,
+    ))
+    base += 0x100
+
+    # 24: fast clear of colour + depth + stencil (D32) over a rectangle that
+    # is not a multiple of a 64-byte line.
+    jobs.append(Job(
+        label="fast clear RGBA8+D32+stencil",
+        frag_base=base,
+        fragments=[],
+        width=40,
+        height=30,
+        depth_format=DEPTH_D32,
+        stencil_enable=True,
+        stencil_base=STENCIL_BASE,
+        clear_mask=0x7,
+        clear_color0=0x44332211,
+        clear_depth=0xDEADBEEF,
+        clear_stencil=0x5A,
+    ))
+    base += 0x100
+
+    # 25: D24S8 depth-only clear must preserve the stencil byte.
+    jobs.append(Job(
+        label="fast clear D24S8 depth only",
+        frag_base=base,
+        fragments=[],
+        width=19,
+        height=11,
+        depth_format=DEPTH_D24S8,
+        clear_mask=0x2,
+        clear_depth=0x00ABCDEF,
+    ))
+    base += 0x100
+
+    # 26: RGBA16 colour clear (two words per pixel).
+    jobs.append(Job(
+        label="fast clear RGBA16 colour",
+        frag_base=base,
+        fragments=[],
+        width=23,
+        height=13,
+        color_format=COLOR_RGBA16,
+        clear_mask=0x1,
+        clear_color0=0x00010002,
+        clear_color1=0x00030004,
+    ))
+    base += 0x100
+
+    # 27: RGB10A2 clear.
+    jobs.append(Job(
+        label="fast clear RGB10A2 colour",
+        frag_base=base,
+        fragments=[],
+        width=17,
+        height=9,
+        color_format=COLOR_RGB10A2,
+        clear_mask=0x1,
+        clear_color0=rgb10a2(0x3FF, 0x155, 0x2AA, 2),
+    ))
+    base += 0x100
+
+    # 28: stencil with the D24 format is an unsupported configuration.
+    jobs.append(Job(
+        label="stencil requires D24S8/D32",
+        frag_base=base,
+        fragments=[Fragment(0, 0, color=rgba(1, 2, 3, 4))],
+        depth_format=DEPTH_D24,
+        stencil_enable=True,
+    ))
+    base += 0x100
+
+    # 29: fast clear with 4-byte (colour) and 8-byte (depth) line offsets, so
+    # the first line write is partially strobed.
+    jobs.append(Job(
+        label="fast clear line-offset bases",
+        frag_base=base,
+        fragments=[],
+        width=13,
+        height=9,
+        depth_format=DEPTH_D24S8,
+        clear_mask=0x3,
+        clear_color0=0x99AABBCC,
+        clear_depth=0x00123456,
+        color_base=COLOR_BASE + 4,
+        depth_base=DEPTH_BASE + 8,
+    ))
+    base += 0x100
+
+    # 30: RGBA16 requires an 8-byte colour base.
+    jobs.append(Job(
+        label="RGBA16 misaligned colour base",
+        frag_base=base,
+        fragments=[Fragment(0, 0, color64=rgba16(1, 2, 3, 4))],
+        color_format=COLOR_RGBA16,
+        color_base=COLOR_BASE + 4,
+    ))
+    base += 0x100
+
+    # 31: D32 stencil read/write masks with INVERT, depth disabled.
+    jobs.append(Job(
+        label="D32 stencil masks + invert",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgba(0x21, 0x22, 0x23, 0x24)),
+            Fragment(1, 0, color=rgba(0x31, 0x32, 0x33, 0x34)),
+        ],
+        depth_format=DEPTH_D32,
+        stencil_enable=True,
+        stencil_func=STENCIL_EQUAL,
+        stencil_ref=0xA5,
+        stencil_read_mask=0xF0,
+        stencil_write_mask=0x3C,
+        stencil_zpass=STENCIL_INVERT,
+        stencil_sfail=STENCIL_REPLACE,
+        stencil_base=STENCIL_BASE,
+    ))
+    base += 0x100
+
+    # 32: RGB10A2 min blend with a per-field mask.
+    jobs.append(Job(
+        label="RGB10A2 min mask 0x6",
+        frag_base=base,
+        fragments=[
+            Fragment(0, 0, color=rgb10a2(0x001, 0x3FE, 0x200, 1)),
+            Fragment(1, 0, color=rgb10a2(0x3FF, 0x010, 0x100, 2)),
+        ],
+        color_format=COLOR_RGB10A2,
+        blend_mode=BLEND_MIN,
+        write_mask=0x6,
+    ))
 
     return jobs
 
@@ -293,6 +655,21 @@ def build_sim() -> None:
     subprocess.check_call(["bash", "-c", cmd], cwd=ROOT)
 
 
+def scenario_line(cfg: RopConfig) -> str:
+    fields = [
+        cfg.frag_base, cfg.color_base, cfg.depth_base, cfg.frag_count,
+        cfg.width, cfg.height, int(cfg.depth_enable), int(cfg.depth_write),
+        cfg.depth_func, cfg.blend_mode, cfg.write_mask,
+        cfg.color_format, cfg.depth_format, int(cfg.stencil_enable),
+        cfg.stencil_func, cfg.stencil_ref, cfg.stencil_read_mask,
+        cfg.stencil_write_mask, cfg.stencil_sfail, cfg.stencil_zfail,
+        cfg.stencil_zpass, cfg.stencil_base, cfg.clear_mask,
+        cfg.clear_color0, cfg.clear_color1, cfg.clear_depth,
+        cfg.clear_stencil,
+    ]
+    return "job " + " ".join(str(int(v)) for v in fields)
+
+
 def run() -> int:
     if not (os.path.exists(SIM) and os.path.exists(os.path.join(RTL_DIR, "ROP.sv"))):
         print("[rop] simulator missing, building")
@@ -307,23 +684,7 @@ def run() -> int:
 
     lines = [f"image {IMAGE}"]
     for i, job in enumerate(jobs):
-        cfg = job.config()
-        lines.append(
-            "job {frag_base} {color_base} {depth_base} {frag_count} {width} {height} "
-            "{depth_enable} {depth_write} {depth_func} {blend_mode} {write_mask}".format(
-                frag_base=cfg.frag_base,
-                color_base=cfg.color_base,
-                depth_base=cfg.depth_base,
-                frag_count=cfg.frag_count,
-                width=cfg.width,
-                height=cfg.height,
-                depth_enable=int(cfg.depth_enable),
-                depth_write=int(cfg.depth_write),
-                depth_func=cfg.depth_func,
-                blend_mode=cfg.blend_mode,
-                write_mask=cfg.write_mask,
-            )
-        )
+        lines.append(scenario_line(job.config()))
         lines.append(f"dump {DUMP.format(i)}")
     open(SCENARIO, "w").write("\n".join(lines) + "\n")
 
@@ -338,12 +699,15 @@ def run() -> int:
 
     reported = {}
     for line in proc.stdout.splitlines():
-        m = re.match(r"job (\d+) passed=(\d+) fault=(\d+) cycles=(\d+)", line)
+        m = re.match(
+            r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
+            r"cycles=(\d+)", line)
         if m:
-            reported[int(m.group(1))] = (int(m.group(2)), int(m.group(3)))
+            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 7))
 
     expected = bytearray(mem)
     failures = 0
+    total_cycles = 0
     for i, job in enumerate(jobs):
         cfg = job.config()
         result = run_rop(expected, cfg)
@@ -351,13 +715,16 @@ def run() -> int:
             print(f"[rop] job {i} ({job.label}): no result from simulator")
             failures += 1
             continue
-        passed, fault = reported[i]
-        ok = (passed, fault) == (result.passed, result.fault)
+        passed, fault, cleared, lines_out, cycles = reported[i]
+        want = (result.passed, result.fault, result.cleared, result.clear_lines)
+        ok = (passed, fault, cleared, lines_out) == want
         actual_mem = open(DUMP.format(i), "rb").read() if os.path.exists(DUMP.format(i)) else b""
         mem_ok = actual_mem == bytes(expected)
         detail = ""
         if not ok:
-            detail += f" passed/fault got {passed}/{fault} want {result.passed}/{result.fault}"
+            detail += (f" got passed/fault/cleared/lines"
+                       f" {passed}/{fault}/{cleared}/{lines_out}"
+                       f" want {want[0]}/{want[1]}/{want[2]}/{want[3]}")
         if not mem_ok:
             if len(actual_mem) != len(expected):
                 detail += f" dump size {len(actual_mem)} != {len(expected)}"
@@ -372,7 +739,25 @@ def run() -> int:
         if not (ok and mem_ok):
             failures += 1
 
-    print(f"[rop] {len(jobs) - failures}/{len(jobs)} jobs matched the reference model")
+    frag_cycles = 0
+    clear_cycles = 0
+    frags = 0
+    clear_pixels = 0
+    for i, job in enumerate(jobs):
+        if i not in reported:
+            continue
+        cycles = reported[i][4]
+        if job.clear_mask:
+            clear_cycles += cycles
+            clear_pixels += job.width * job.height
+        else:
+            frag_cycles += cycles
+            frags += 0 if job.frag_count == 0 else len(job.fragments)
+    total_cycles = frag_cycles + clear_cycles
+    print(f"[rop] {len(jobs) - failures}/{len(jobs)} jobs matched the reference model"
+          f" ({total_cycles} ROP cycles: {frags} fragment-path fragments in"
+          f" {frag_cycles} cycles, {clear_pixels} clear target-pixels in"
+          f" {clear_cycles} cycles)")
     return 0 if failures == 0 else 1
 
 
@@ -389,56 +774,80 @@ def random_differential(trials: int, seed: int = 0x5EED) -> int:
         mem = bytearray(rng.getrandbits(8) for _ in range(MEM_BYTES))
         width = rng.randint(1, 32)
         height = rng.randint(1, 16)
-        if width * height > 240:
-            height = max(1, 240 // width)
+        if width * height > 400:
+            height = max(1, 400 // width)
+        color_format = rng.randrange(4)
+        depth_format = rng.choice([DEPTH_D24, DEPTH_D24S8, DEPTH_D32])
+        stencil_enable = depth_format != DEPTH_D24 and rng.random() < 0.5
+        clear_mask = 0
+        if rng.random() < 0.12:
+            clear_mask = rng.randint(1, 7 if depth_format != DEPTH_D24 else 5)
         frags = []
-        for _ in range(rng.randint(0, 6)):
-            if rng.random() < 0.1:
-                x = width + rng.randint(0, 4)
-                y = height + rng.randint(0, 4)
-            else:
-                x = rng.randrange(width)
-                y = rng.randrange(height)
-            frags.append(Fragment(x, y, rng.getrandbits(24), rng.getrandbits(32),
-                                  rng.getrandbits(32), rng.getrandbits(32),
-                                  rng.getrandbits(32)))
+        if not clear_mask:
+            for _ in range(rng.randint(0, 6)):
+                if rng.random() < 0.1:
+                    x = width + rng.randint(0, 4)
+                    y = height + rng.randint(0, 4)
+                else:
+                    x = rng.randrange(width)
+                    y = rng.randrange(height)
+                frags.append(Fragment(x, y, rng.getrandbits(32), rng.getrandbits(32),
+                                      rng.getrandbits(32), rng.getrandbits(32),
+                                      rng.getrandbits(32), rng.getrandbits(64)))
         write_fragments(mem, FRAG_BASE, frags)
         cfg = RopConfig(
             frag_base=FRAG_BASE, color_base=COLOR_BASE, depth_base=DEPTH_BASE,
             frag_count=len(frags), width=width, height=height,
             depth_enable=rng.random() < 0.7, depth_write=rng.random() < 0.6,
-            depth_func=rng.randrange(4), blend_mode=rng.randrange(4),
+            depth_func=rng.randrange(8), blend_mode=rng.randrange(9),
             write_mask=rng.randrange(16),
+            color_format=color_format, depth_format=depth_format,
+            stencil_enable=stencil_enable,
+            stencil_func=rng.randrange(8), stencil_ref=rng.randrange(256),
+            stencil_read_mask=rng.randrange(256),
+            stencil_write_mask=rng.randrange(256),
+            stencil_sfail=rng.randrange(8), stencil_zfail=rng.randrange(8),
+            stencil_zpass=rng.randrange(8), stencil_base=STENCIL_BASE,
+            clear_mask=clear_mask,
+            clear_color0=rng.getrandbits(32),
+            clear_color1=rng.getrandbits(32),
+            clear_depth=rng.getrandbits(32),
+            clear_stencil=rng.randrange(256),
         )
         open(image, "wb").write(mem)
         open(scenario, "w").write(
             f"image {image}\n"
-            f"job {cfg.frag_base} {cfg.color_base} {cfg.depth_base} {cfg.frag_count} "
-            f"{cfg.width} {cfg.height} {int(cfg.depth_enable)} {int(cfg.depth_write)} "
-            f"{cfg.depth_func} {cfg.blend_mode} {cfg.write_mask}\n"
+            f"{scenario_line(cfg)}\n"
             f"dump {dump}\n"
         )
         proc = subprocess.run([SIM, "--scenario", scenario], cwd=ROOT,
                               capture_output=True, text=True)
-        reported = re.search(r"job 0 passed=(\d+) fault=(\d+)", proc.stdout)
+        reported = re.search(
+            r"job 0 passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+)",
+            proc.stdout)
         if proc.returncode != 0 or reported is None:
             print(f"[rop] random trial {trial}: simulator failed ({proc.returncode})")
             failures += 1
             continue
-        passed, fault = int(reported.group(1)), int(reported.group(2))
+        got = tuple(int(reported.group(k)) for k in range(1, 5))
         expected = run_rop(mem, cfg)
+        want = (expected.passed, expected.fault, expected.cleared,
+                expected.clear_lines)
         actual = open(dump, "rb").read()
         detail = ""
-        if (passed, fault) != (expected.passed, expected.fault):
-            detail = f" passed/fault got {passed}/{fault} want {expected.passed}/{expected.fault}"
+        if got != want:
+            detail = f" got {got} want {want}"
         if actual != bytes(mem):
             for off, (a, e) in enumerate(zip(actual, mem)):
                 if a != e:
                     detail += f" first diff @0x{off:04x}: got 0x{a:02x} want 0x{e:02x}"
                     break
         if detail:
-            print(f"[rop] random trial {trial} (w={width} h={height} de={cfg.depth_enable} "
-                  f"df={cfg.depth_func} bm={cfg.blend_mode} wm={cfg.write_mask} "
+            print(f"[rop] random trial {trial} (w={width} h={height} "
+                  f"fmt={cfg.color_format}/{cfg.depth_format} "
+                  f"de={cfg.depth_enable} df={cfg.depth_func} "
+                  f"bm={cfg.blend_mode} wm={cfg.write_mask} "
+                  f"st={cfg.stencil_enable} clr={cfg.clear_mask} "
                   f"n={cfg.frag_count}): FAIL{detail}")
             failures += 1
     print(f"[rop] random differential: {trials - failures}/{trials} jobs matched")

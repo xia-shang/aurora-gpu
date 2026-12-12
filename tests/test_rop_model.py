@@ -1,33 +1,110 @@
-"""Independent reference model for the Aurora ROP (depth test + blending).
+"""Independent reference model for the Aurora ROP v2 (G6.4).
 
 This module re-implements the ROP contract from scratch in Python (standard
 library only) and is used by the unit tests and by the Verilator ROP
 testbench runner (``tests/rop/run_rop.py``). It does not import or parse the
 RTL; it is the behavioural reference.
 
-Contract reproduced here (see ``hw/src/main/scala/aurora/ROP.scala``):
+Contract reproduced here (see ``hw/src/main/scala/aurora/ROP.scala`` and
+``docs/13-real-gpu-roadmap.md`` G6.4):
+
+Fragment records (G6.4 keeps the G6 layout, adding the 64-bit source in the
+unused words 7/8):
 
 * one fragment per 64-byte record at ``frag_base + i*64``; little-endian
   ``u32`` words:
-  ``x, y, depth24, tri, vertex_colorRGBA8, invw, shaded_colorRGBA8, unused[9]``;
-  the ROP blends the **shaded** color in word 6 (byte offset 24) and ignores
-  the vertex color in word 4;
-* color and depth buffers hold one little-endian u32 per pixel at
-  ``base + 4*(y*width + x)``; color is ``A<<24 | B<<16 | G<<8 | R``, depth is
-  an unsigned 24-bit value in bits 23:0 and bits 31:24 are preserved;
-* depth functions: 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER (24-bit unsigned);
-  fragments that fail the depth test are discarded (no color read/write);
-* blend modes: 0 none, 1 src-alpha, 2 additive (reserved 3 behaves as none);
-  src-alpha blends every channel (including alpha) as
-  ``(src*a + dst*(255-a) + 127) // 255``;
-* ``write_mask`` bit0/1/2/3 selects R/G/B/A writes;
-* ``passed`` counts fragments that pass the depth test (all in-range
-  fragments when depth is disabled);
-* fault 1 = bad config (width/height outside 1..4096, misaligned bases,
-  ``frag_base`` not 64-byte aligned), no memory touched;
-* fault 2 = fragment x >= width or y >= height; processing stops but earlier
-  fragments stay applied;
-* ``frag_count == 0`` completes with ``passed = 0`` and no fault.
+  ``x, y, depth32, tri, vertex_colorRGBA8, invw, shaded_colorRGBA8,
+  shaded_color64_lo, shaded_color64_hi, unused[7]``;
+* the ROP blends the **shaded** colour: word 6 for the 32-bit formats and
+  words 7/8 for the 64-bit ``RGBA16`` format (word7 = ``R | G<<16``,
+  word8 = ``B | A<<16``); the vertex colour in word 4 is ignored.
+
+Colour attachments:
+
+======  ====================  ======  ====================================
+format  name                  bytes   channel layout
+======  ====================  ======  ====================================
+0       ``RGBA8_UNORM``       4       ``A<<24|B<<16|G<<8|R``
+1       ``RGB10A2_UNORM``     4       ``A<<30|B<<20|G<<10|R``
+2       ``SRGB8_ALPHA8``      4       sRGB-encoded R/G/B, linear alpha
+3       ``RGBA16_UNORM``      8       ``R|G<<16`` low word, ``B|A<<16`` high
+======  ====================  ======  ====================================
+
+Colour writes honour the per-channel ``write_mask`` (bit0 R, bit1 G, bit2 B,
+bit3 A). ``RGB10A2`` merges whole fields inside the word and writes the word
+when any channel is enabled; ``RGBA16`` writes byte pairs per channel.
+
+sRGB: stored R/G/B are sRGB-encoded. Reads decode through the exact IEC
+61966-2-1 EOTF quantised to 16-bit linear (``SRGB_DECODE16``); blending is
+16-bit linear with round-to-nearest; writes re-encode through the exact OETF
+by nearest inverse of the decode table. Alpha is always linear. Fragment
+source colour is linear RGBA8 (word 6), so a linear value is quantised to
+8 bits before encoding; ``encode(decode(v)) == v`` for every stored byte.
+
+Depth/stencil storage:
+
+======  =====================  ==========================================
+format  name                   layout
+======  =====================  ==========================================
+0       ``D24_UNORM``          u32/pixel, depth in bits 23:0, top byte
+                               preserved (no stencil; stencil enable is a
+                               fault 3 configuration error)
+1       ``D24S8_UNORM``        u32/pixel, depth bits 23:0, stencil bits
+                               31:24
+2       ``D32_UNORM``          u32/pixel full 32-bit depth plus a
+                               separate u8/pixel stencil buffer at
+                               ``stencil_base``
+======  =====================  ==========================================
+
+Depth functions (3 bits): 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
+5 GEQUAL, 6 EQUAL, 7 NOTEQUAL. Comparison is unsigned on the storage width
+(24 or 32 bits).
+
+Stencil (when enabled): test ``func((ref & read_mask), (stencil &
+read_mask))`` with funcs 0 NEVER, 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER,
+5 NOTEQUAL, 6 GEQUAL, 7 ALWAYS. Operations are 0 KEEP, 1 ZERO, 2 REPLACE,
+3 INCR_SAT, 4 DECR_SAT, 5 INVERT, 6 INCR_WRAP, 7 DECR_WRAP, applied as
+``(result & write_mask) | (old & ~write_mask)``. There are three ops:
+``sfail`` (stencil test fails), ``zfail`` (stencil passes, depth fails) and
+``zpass`` (both pass; also the "depth disabled" path).
+
+Blend modes (4 bits, reserved values behave as NONE), per channel with
+channel maximum ``M`` (255 / 1023 / 65535), source alpha factor ``a`` and
+destination alpha factor ``da`` (8-bit for the 8-bit formats, 16-bit for
+``RGBA16``):
+
+=====  ==============================  ==================================
+mode   name                            formula
+=====  ==============================  ==================================
+0      NONE                            ``src``
+1      SRC_ALPHA                       ``(src*a + dst*(MAX-a) + MAX/2)/MAX``
+2      ADDITIVE                        ``min(MAX, src+dst)``
+3      MIN                             ``min(src, dst)``
+4      MAX                             ``max(src, dst)``
+5      SUBTRACT                        ``max(dst-src, 0)``
+6      REVERSE_SUBTRACT                ``max(src-dst, 0)``
+7      DST_ALPHA                       ``(src*(MAX-da) + dst*da + MAX/2)/MAX``
+8      ONE_MINUS_SRC_ALPHA             ``(src*(MAX-a) + dst*a + MAX/2)/MAX``
+=====  ==============================  ==================================
+
+For 8-bit formats ``MAX=255`` and the division is exact integer ``//255``.
+For ``RGB10A2`` the RGB channels use ``MAX=1023`` and the 2-bit alpha fields
+use ``MAX=3``; the factor ``a`` is the source 2-bit alpha expanded to 8 bits
+(``a2*85``). For ``RGBA16`` ``MAX=65535``, ``a``/``da`` are 16-bit alpha
+values and the division is ``//65535``.
+
+Fast clear: on a clear job (``clear_mask`` bit0 colour, bit1 depth, bit2
+stencil) the ROP ignores the fragment stream and fills the ``width*height``
+target rectangle with the raw clear values. The fill is byte-strobed per
+64-byte line: one write per line, no read-modify-write. ``cleared`` reports
+``width*height``, ``clear_lines`` the number of line writes.
+
+The ROP keeps at most one memory request outstanding. ``passed`` counts
+fragments that pass the enabled stencil and depth tests (every in-range
+fragment when both are disabled). Faults: 1 bad configuration, 2
+out-of-range fragment, 3 unsupported configuration (stencil enabled with the
+D24 storage format); earlier fragments stay applied. ``frag_count == 0``
+completes with ``passed = 0`` and no fault.
 
 Run from the repository root::
 
@@ -36,6 +113,7 @@ Run from the repository root::
 
 from __future__ import annotations
 
+import bisect
 import struct
 import unittest
 from dataclasses import dataclass
@@ -47,17 +125,109 @@ MAX_DIM = 4096
 FAULT_NONE = 0
 FAULT_BAD_CONFIG = 1
 FAULT_OUT_OF_RANGE = 2
+FAULT_UNSUPPORTED = 3
 
+# Depth functions (3 bits).
 DEPTH_LESS = 0
 DEPTH_LEQUAL = 1
 DEPTH_ALWAYS = 2
 DEPTH_NEVER = 3
+DEPTH_GREATER = 4
+DEPTH_GEQUAL = 5
+DEPTH_EQUAL = 6
+DEPTH_NOTEQUAL = 7
 
+# Blend modes (4 bits).
 BLEND_NONE = 0
 BLEND_SRC_ALPHA = 1
 BLEND_ADDITIVE = 2
+BLEND_MIN = 3
+BLEND_MAX = 4
+BLEND_SUBTRACT = 5
+BLEND_REVERSE_SUBTRACT = 6
+BLEND_DST_ALPHA = 7
+BLEND_ONE_MINUS_SRC_ALPHA = 8
+
+# Colour formats.
+COLOR_RGBA8 = 0
+COLOR_RGB10A2 = 1
+COLOR_SRGB8A8 = 2
+COLOR_RGBA16 = 3
+
+COLOR_FORMAT_NAMES = {
+    COLOR_RGBA8: "RGBA8_UNORM",
+    COLOR_RGB10A2: "RGB10A2_UNORM",
+    COLOR_SRGB8A8: "SRGB8_ALPHA8",
+    COLOR_RGBA16: "RGBA16_UNORM",
+}
+
+# Depth/stencil formats.
+DEPTH_D24 = 0
+DEPTH_D24S8 = 1
+DEPTH_D32 = 2
+
+# Stencil compare functions (3 bits).
+STENCIL_NEVER = 0
+STENCIL_LESS = 1
+STENCIL_EQUAL = 2
+STENCIL_LEQUAL = 3
+STENCIL_GREATER = 4
+STENCIL_NOTEQUAL = 5
+STENCIL_GEQUAL = 6
+STENCIL_ALWAYS = 7
+
+# Stencil operations (3 bits).
+STENCIL_KEEP = 0
+STENCIL_ZERO = 1
+STENCIL_REPLACE = 2
+STENCIL_INCR_SAT = 3
+STENCIL_DECR_SAT = 4
+STENCIL_INVERT = 5
+STENCIL_INCR_WRAP = 6
+STENCIL_DECR_WRAP = 7
 
 _M32 = (1 << 32) - 1
+_M64 = (1 << 64) - 1
+
+# Exact IEC 61966-2-1 sRGB EOTF quantised to 16-bit linear, generated once
+# with round-half-up over the 8-bit code value. The RTL embeds the same
+# literal table.
+SRGB_DECODE16 = (
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219,
+    241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101,
+    1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
+    1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866,
+    2961, 3058, 3157, 3258, 3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129,
+    4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530, 5669,
+    5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
+    7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635,
+    9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090,
+    12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874,
+    15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
+    18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481,
+    21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325,
+    25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542,
+    29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
+    34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138,
+    39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534,
+    45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341,
+    50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
+    57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221,
+    63795, 64372, 64952, 65535,
+)
+
+
+def srgb_encode16(linear: int) -> int:
+    """Nearest 8-bit sRGB encoding of a 16-bit linear value (RTL contract)."""
+    linear = max(0, min(0xFFFF, linear))
+    i = bisect.bisect_left(SRGB_DECODE16, linear)
+    if i <= 0:
+        return 0
+    if i >= 256:
+        return 255
+    # Tie goes to the upper code value, matching the RTL comparator.
+    return i if (SRGB_DECODE16[i] - linear) <= (linear - SRGB_DECODE16[i - 1]) else i - 1
 
 
 def rgba(r: int, g: int, b: int, a: int = 0xFF) -> int:
@@ -67,6 +237,31 @@ def rgba(r: int, g: int, b: int, a: int = 0xFF) -> int:
 
 def unpack_rgba(word: int) -> tuple[int, int, int, int]:
     return (word & 0xFF, (word >> 8) & 0xFF, (word >> 16) & 0xFF, (word >> 24) & 0xFF)
+
+
+def rgba16(r: int, g: int, b: int, a: int) -> int:
+    """Pack an RGBA16 source as ``R|G<<16`` in the low word, ``B|A<<16`` high."""
+    lo = (r & 0xFFFF) | ((g & 0xFFFF) << 16)
+    hi = (b & 0xFFFF) | ((a & 0xFFFF) << 16)
+    return (lo & _M32) | ((hi & _M32) << 32)
+
+
+def rgb10a2(r: int, g: int, b: int, a: int) -> int:
+    return ((r & 0x3FF) | ((g & 0x3FF) << 10) | ((b & 0x3FF) << 20) | ((a & 0x3) << 30))
+
+
+def unpack_rgb10a2(word: int) -> tuple[int, int, int, int]:
+    return (word & 0x3FF, (word >> 10) & 0x3FF, (word >> 20) & 0x3FF, (word >> 30) & 0x3)
+
+
+def unpack_rgba16(word: int) -> tuple[int, int, int, int]:
+    lo = word & _M32
+    hi = (word >> 32) & _M32
+    return (lo & 0xFFFF, (lo >> 16) & 0xFFFF, hi & 0xFFFF, (hi >> 16) & 0xFFFF)
+
+
+def color_stride(fmt: int) -> int:
+    return 8 if fmt == COLOR_RGBA16 else 4
 
 
 @dataclass(frozen=True)
@@ -80,10 +275,12 @@ class Fragment:
     vertex_color: int = 0
     invw: int = 0
     color: int = 0  # shaded RGBA8, word 6
+    color64: int = 0  # shaded RGBA16 (R|G<<16, B|A<<16), words 7/8
 
     def words(self) -> list[int]:
         words = [self.x, self.y, self.depth, self.tri,
-                 self.vertex_color, self.invw, self.color]
+                 self.vertex_color, self.invw, self.color,
+                 self.color64 & _M32, (self.color64 >> 32) & _M32]
         return [w & _M32 for w in words] + [0] * (FRAG_WORDS - len(words))
 
     def record(self) -> bytes:
@@ -94,8 +291,9 @@ def fragment_from_record(record: bytes) -> Fragment:
     if len(record) < FRAG_STRIDE:
         raise ValueError("fragment record must be 64 bytes")
     words = struct.unpack_from("<16I", record)
-    return Fragment(words[0], words[1], words[2] & 0xFFFFFF, words[3],
-                    words[4], words[5], words[6])
+    color64 = (words[7] & _M32) | ((words[8] & _M32) << 32)
+    return Fragment(words[0], words[1], words[2], words[3],
+                    words[4], words[5], words[6], color64)
 
 
 @dataclass
@@ -111,56 +309,195 @@ class RopConfig:
     depth_func: int = DEPTH_LESS
     blend_mode: int = BLEND_NONE
     write_mask: int = 0xF
+    # G6.4
+    color_format: int = COLOR_RGBA8
+    depth_format: int = DEPTH_D24
+    stencil_enable: bool = False
+    stencil_func: int = STENCIL_ALWAYS
+    stencil_ref: int = 0
+    stencil_read_mask: int = 0xFF
+    stencil_write_mask: int = 0xFF
+    stencil_sfail: int = STENCIL_KEEP
+    stencil_zfail: int = STENCIL_KEEP
+    stencil_zpass: int = STENCIL_KEEP
+    stencil_base: int = 0x3000
+    clear_mask: int = 0
+    clear_color0: int = 0
+    clear_color1: int = 0
+    clear_depth: int = 0
+    clear_stencil: int = 0
 
 
 @dataclass
 class RopResult:
     passed: int
     fault: int
+    cleared: int = 0
+    clear_lines: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
+    """Structural checks only (dimensions and buffer alignment)."""
     if not (0 < cfg.width <= MAX_DIM and 0 < cfg.height <= MAX_DIM):
         return False
-    if cfg.frag_base & 0x3F:
+    if not cfg.clear_mask and cfg.frag_base & 0x3F:
         return False
-    if cfg.color_base & 0x3:
+    if cfg.color_format == COLOR_RGBA16:
+        if cfg.color_base & 0x7:
+            return False
+    elif cfg.color_base & 0x3:
         return False
-    if cfg.depth_enable and (cfg.depth_base & 0x3):
+    if cfg.clear_mask:
+        if cfg.clear_mask & 0x2 and cfg.depth_base & 0x3:
+            return False
+    elif cfg.depth_enable and (cfg.depth_base & 0x3):
         return False
     return True
 
 
-def depth_passes(mode: int, src: int, dst: int) -> bool:
-    src &= 0xFFFFFF
-    dst &= 0xFFFFFF
+def unsupported_config(cfg: RopConfig) -> bool:
+    """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
+    return ((cfg.stencil_enable or (cfg.clear_mask & 0x4)) and
+            cfg.depth_format == DEPTH_D24)
+
+
+def _depth_max(cfg: RopConfig) -> int:
+    return 0xFFFFFFFF if cfg.depth_format == DEPTH_D32 else 0xFFFFFF
+
+
+def depth_passes(mode: int, src: int, dst: int, max_value: int = 0xFFFFFF) -> bool:
+    src &= max_value
+    dst &= max_value
     if mode == DEPTH_LESS:
         return src < dst
     if mode == DEPTH_LEQUAL:
         return src <= dst
     if mode == DEPTH_ALWAYS:
         return True
-    return False  # DEPTH_NEVER and any reserved encoding
+    if mode == DEPTH_NEVER:
+        return False
+    if mode == DEPTH_GREATER:
+        return src > dst
+    if mode == DEPTH_GEQUAL:
+        return src >= dst
+    if mode == DEPTH_EQUAL:
+        return src == dst
+    if mode == DEPTH_NOTEQUAL:
+        return src != dst
+    return False
 
 
-def blend_channel(mode: int, src: int, dst: int, src_a: int) -> int:
+def stencil_passes(mode: int, ref: int, value: int) -> bool:
+    if mode == STENCIL_NEVER:
+        return False
+    if mode == STENCIL_LESS:
+        return ref < value
+    if mode == STENCIL_EQUAL:
+        return ref == value
+    if mode == STENCIL_LEQUAL:
+        return ref <= value
+    if mode == STENCIL_GREATER:
+        return ref > value
+    if mode == STENCIL_NOTEQUAL:
+        return ref != value
+    if mode == STENCIL_GEQUAL:
+        return ref >= value
+    return True  # STENCIL_ALWAYS
+
+
+def stencil_op(op: int, value: int, ref: int) -> int:
+    if op == STENCIL_KEEP:
+        return value
+    if op == STENCIL_ZERO:
+        return 0
+    if op == STENCIL_REPLACE:
+        return ref
+    if op == STENCIL_INCR_SAT:
+        return min(255, value + 1)
+    if op == STENCIL_DECR_SAT:
+        return max(0, value - 1)
+    if op == STENCIL_INVERT:
+        return (~value) & 0xFF
+    if op == STENCIL_INCR_WRAP:
+        return (value + 1) & 0xFF
+    return (value - 1) & 0xFF  # STENCIL_DECR_WRAP
+
+
+def _blend_linear(mode: int, s: int, d: int, a: int, da: int,
+                  max_value: int, factor_max: int | None = None) -> int:
+    """One channel.
+
+    ``max_value`` is the channel maximum (255, 1023, 3 or 65535);
+    ``factor_max`` is the alpha-factor range (255 for the 8-bit factors, 65535
+    for 16-bit factors). The alpha formulas divide by the factor range, while
+    the additive/min/max/subtract formulas clamp to the channel maximum.
+    """
+    if factor_max is None:
+        factor_max = max_value
     if mode == BLEND_SRC_ALPHA:
-        return (src * src_a + dst * (255 - src_a) + 127) // 255
+        return (s * a + d * (factor_max - a) + factor_max // 2) // factor_max
     if mode == BLEND_ADDITIVE:
-        return min(255, src + dst)
-    return src  # BLEND_NONE and reserved encodings
+        return min(max_value, s + d)
+    if mode == BLEND_MIN:
+        return min(s, d)
+    if mode == BLEND_MAX:
+        return max(s, d)
+    if mode == BLEND_SUBTRACT:
+        return max(d - s, 0)
+    if mode == BLEND_REVERSE_SUBTRACT:
+        return max(s - d, 0)
+    if mode == BLEND_DST_ALPHA:
+        return (s * (factor_max - da) + d * da + factor_max // 2) // factor_max
+    if mode == BLEND_ONE_MINUS_SRC_ALPHA:
+        return (s * (factor_max - a) + d * a + factor_max // 2) // factor_max
+    return s  # BLEND_NONE and reserved encodings
 
 
-def blend_color(mode: int, src: int, dst: int, write_mask: int) -> int:
-    """Blend packed RGBA8 words and apply the per-channel write mask."""
-    a = (src >> 24) & 0xFF
+def blend_color(mode: int, src: int, dst: int, write_mask: int,
+                color_format: int = COLOR_RGBA8) -> int:
+    """Blend one packed colour value and apply the per-channel write mask."""
+    if color_format == COLOR_RGB10A2:
+        sr, sg, sb, sa = unpack_rgb10a2(src)
+        dr, dg, db, da = unpack_rgb10a2(dst)
+        a8 = sa * 85
+        da8 = da * 85
+        out = 0
+        for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db))):
+            b = _blend_linear(mode, s, d, a8, da8, 0x3FF, 255)
+            out |= ((b if (write_mask >> channel) & 1 else d) & 0x3FF) << (10 * channel)
+        b = _blend_linear(mode, sa, da, a8, da8, 0x3, 255)
+        out |= ((b if (write_mask >> 3) & 1 else da) & 0x3) << 30
+        return out & _M32
+
+    if color_format == COLOR_RGBA16:
+        sr, sg, sb, sa = unpack_rgba16(src)
+        dr, dg, db, da = unpack_rgba16(dst)
+        out = 0
+        for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db), (sa, da))):
+            b = _blend_linear(mode, s, d, sa, da, 0xFFFF)
+            out |= ((b if (write_mask >> channel) & 1 else d) & 0xFFFF) << (16 * channel)
+        return out & _M64
+
+    # RGBA8 and sRGB8_ALPHA8: alpha is linear, R/G/B linear after decode.
+    sr, sg, sb, sa = unpack_rgba(src)
+    dr, dg, db, da = unpack_rgba(dst)
+    if color_format == COLOR_SRGB8A8:
+        # Blend the three colour channels in 16-bit linear and re-encode.
+        out = 0
+        for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db))):
+            s16 = s * 257
+            d16 = SRGB_DECODE16[d]
+            b16 = _blend_linear(mode, s16, d16, sa * 257, da * 257, 0xFFFF, 0xFFFF)
+            value = srgb_encode16(b16) if (write_mask >> channel) & 1 else d
+            out |= value << (8 * channel)
+        b = _blend_linear(mode, sa, da, sa, da, 0xFF, 0xFF)
+        out |= (b if (write_mask >> 3) & 1 else da) << 24
+        return out & _M32
     out = 0
-    for channel in range(4):
-        s = (src >> (8 * channel)) & 0xFF
-        d = (dst >> (8 * channel)) & 0xFF
-        b = blend_channel(mode, s, d, a)
+    for channel, (s, d) in enumerate(((sr, dr), (sg, dg), (sb, db), (sa, da))):
+        b = _blend_linear(mode, s, d, sa, da, 0xFF)
         out |= ((b if (write_mask >> channel) & 1 else d) & 0xFF) << (8 * channel)
-    return out
+    return out & _M32
 
 
 def _get_u32(mem: bytearray, addr: int) -> int:
@@ -171,17 +508,30 @@ def _put_u32(mem: bytearray, addr: int, value: int) -> None:
     struct.pack_into("<I", mem, addr, value & _M32)
 
 
+def _get_u64(mem: bytearray, addr: int) -> int:
+    return struct.unpack_from("<Q", mem, addr)[0]
+
+
+def _put_u64(mem: bytearray, addr: int, value: int) -> None:
+    struct.pack_into("<Q", mem, addr, value & _M64)
+
+
 def write_fragments(mem: bytearray, frag_base: int, fragments: list[Fragment]) -> None:
     for i, frag in enumerate(fragments):
         mem[frag_base + i * FRAG_STRIDE:frag_base + (i + 1) * FRAG_STRIDE] = frag.record()
 
 
 def get_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
+    if cfg.color_format == COLOR_RGBA16:
+        return _get_u64(mem, cfg.color_base + 8 * (y * cfg.width + x))
     return _get_u32(mem, cfg.color_base + 4 * (y * cfg.width + x))
 
 
 def put_pixel_color(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int) -> None:
-    _put_u32(mem, cfg.color_base + 4 * (y * cfg.width + x), value)
+    if cfg.color_format == COLOR_RGBA16:
+        _put_u64(mem, cfg.color_base + 8 * (y * cfg.width + x), value)
+    else:
+        _put_u32(mem, cfg.color_base + 4 * (y * cfg.width + x), value)
 
 
 def get_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
@@ -192,11 +542,98 @@ def put_pixel_depth(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int) 
     _put_u32(mem, cfg.depth_base + 4 * (y * cfg.width + x), value)
 
 
+def get_pixel_stencil(mem: bytearray, cfg: RopConfig, x: int, y: int) -> int:
+    pixel = y * cfg.width + x
+    if cfg.depth_format == DEPTH_D24S8:
+        return (_get_u32(mem, cfg.depth_base + 4 * pixel) >> 24) & 0xFF
+    if cfg.depth_format == DEPTH_D32:
+        return mem[cfg.stencil_base + pixel]
+    return 0
+
+
+def put_pixel_stencil(mem: bytearray, cfg: RopConfig, x: int, y: int, value: int) -> None:
+    pixel = y * cfg.width + x
+    if cfg.depth_format == DEPTH_D24S8:
+        word = _get_u32(mem, cfg.depth_base + 4 * pixel)
+        _put_u32(mem, cfg.depth_base + 4 * pixel,
+                 (word & 0xFFFFFF) | ((value & 0xFF) << 24))
+    elif cfg.depth_format == DEPTH_D32:
+        mem[cfg.stencil_base + pixel] = value & 0xFF
+
+
+def _read_depth(mem: bytearray, cfg: RopConfig, pixel: int) -> int:
+    word = _get_u32(mem, cfg.depth_base + 4 * pixel)
+    return word if cfg.depth_format == DEPTH_D32 else word & 0xFFFFFF
+
+
+def _write_depth(mem: bytearray, cfg: RopConfig, pixel: int, value: int) -> None:
+    addr = cfg.depth_base + 4 * pixel
+    word = _get_u32(mem, addr)
+    if cfg.depth_format == DEPTH_D32:
+        _put_u32(mem, addr, value)
+    elif cfg.depth_format == DEPTH_D24S8:
+        _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
+    else:  # D24: preserve the unused top byte
+        _put_u32(mem, addr, (word & 0xFF000000) | (value & 0xFFFFFF))
+
+
+def _align_down(value: int, alignment: int) -> int:
+    return value & ~(alignment - 1)
+
+
+def _clear_lines_for(base: int, size: int) -> int:
+    if size <= 0:
+        return 0
+    start = _align_down(base, 64)
+    end = _align_down(base + size - 1, 64) + 64
+    return (end - start) // 64
+
+
+def _apply_clear(mem: bytearray, cfg: RopConfig) -> tuple[int, int]:
+    pixels = cfg.width * cfg.height
+    lines = 0
+    if cfg.clear_mask & 0x1:
+        stride = color_stride(cfg.color_format)
+        for i in range(pixels):
+            addr = cfg.color_base + i * stride
+            if stride == 8:
+                _put_u32(mem, addr, cfg.clear_color0)
+                _put_u32(mem, addr + 4, cfg.clear_color1)
+            else:
+                _put_u32(mem, addr, cfg.clear_color0)
+        lines += _clear_lines_for(cfg.color_base, pixels * stride)
+    if cfg.clear_mask & 0x2:
+        for i in range(pixels):
+            _write_depth(mem, cfg, i, cfg.clear_depth)
+        lines += _clear_lines_for(cfg.depth_base, pixels * 4)
+    if cfg.clear_mask & 0x4:
+        if cfg.depth_format == DEPTH_D24S8:
+            for i in range(pixels):
+                word = _get_u32(mem, cfg.depth_base + 4 * i)
+                _put_u32(mem, cfg.depth_base + 4 * i,
+                         (word & 0xFFFFFF) | ((cfg.clear_stencil & 0xFF) << 24))
+        elif cfg.depth_format == DEPTH_D32:
+            base = cfg.stencil_base
+            for i in range(pixels):
+                mem[base + i] = cfg.clear_stencil & 0xFF
+        lines += _clear_lines_for(
+            cfg.stencil_base if cfg.depth_format == DEPTH_D32 else cfg.depth_base,
+            pixels if cfg.depth_format == DEPTH_D32 else pixels * 4)
+    return pixels, lines
+
+
 def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
-    """Apply one ROP job to ``mem`` in place; returns passed/fault."""
+    """Apply one ROP job to ``mem`` in place; returns passed/fault/counters."""
     if not valid_config(cfg):
         return RopResult(0, FAULT_BAD_CONFIG)
+    if unsupported_config(cfg):
+        return RopResult(0, FAULT_UNSUPPORTED)
 
+    if cfg.clear_mask:
+        cleared, lines = _apply_clear(mem, cfg)
+        return RopResult(0, FAULT_NONE, cleared, lines)
+
+    depth_max = _depth_max(cfg)
     passed = 0
     for i in range(cfg.frag_count):
         record = mem[cfg.frag_base + i * FRAG_STRIDE:
@@ -209,26 +646,62 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             return RopResult(passed, FAULT_OUT_OF_RANGE)
 
         pixel = frag.y * cfg.width + frag.x
-        addr = 4 * pixel
-        passes = True
 
+        stencil_ok = True
+        if cfg.stencil_enable:
+            old_stencil = get_pixel_stencil(mem, cfg, frag.x, frag.y)
+            stencil_ok = stencil_passes(
+                cfg.stencil_func, cfg.stencil_ref & cfg.stencil_read_mask,
+                old_stencil & cfg.stencil_read_mask)
+            if not stencil_ok:
+                new_stencil = stencil_op(cfg.stencil_sfail, old_stencil, cfg.stencil_ref)
+                merged = ((new_stencil & cfg.stencil_write_mask) |
+                          (old_stencil & ~cfg.stencil_write_mask & 0xFF))
+                if merged != old_stencil:
+                    put_pixel_stencil(mem, cfg, frag.x, frag.y, merged)
+                continue
+
+        depth_ok = True
         if cfg.depth_enable:
-            depth_addr = cfg.depth_base + addr
-            dst_depth = _get_u32(mem, depth_addr)
-            passes = depth_passes(cfg.depth_func, frag.depth, dst_depth)
-            if passes and cfg.depth_write:
-                # Write the low 24 bits; preserve the unused top byte.
-                _put_u32(mem, depth_addr, (dst_depth & 0xFF000000) | (frag.depth & 0xFFFFFF))
+            dst_depth = _read_depth(mem, cfg, pixel)
+            depth_ok = depth_passes(cfg.depth_func, frag.depth, dst_depth, depth_max)
 
-        if not passes:
+        new_stencil = None
+        if cfg.stencil_enable:
+            old_stencil = get_pixel_stencil(mem, cfg, frag.x, frag.y)
+            op = cfg.stencil_zpass if depth_ok else cfg.stencil_zfail
+            raw = stencil_op(op, old_stencil, cfg.stencil_ref)
+            merged = ((raw & cfg.stencil_write_mask) |
+                      (old_stencil & ~cfg.stencil_write_mask & 0xFF))
+            if merged != old_stencil:
+                new_stencil = merged
+
+        if not depth_ok:
+            if new_stencil is not None:
+                put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
             continue
+
         passed += 1
 
-        color_addr = cfg.color_base + addr
-        dst_color = _get_u32(mem, color_addr)
-        out_color = blend_color(cfg.blend_mode, frag.color, dst_color, cfg.write_mask)
+        if new_stencil is not None:
+            put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
+        if cfg.depth_enable and cfg.depth_write:
+            _write_depth(mem, cfg, pixel, frag.depth)
+
+        color_addr = cfg.color_base + color_stride(cfg.color_format) * pixel
+        if cfg.color_format == COLOR_RGBA16:
+            dst_color = _get_u64(mem, color_addr)
+            src_color = frag.color64
+        else:
+            dst_color = _get_u32(mem, color_addr)
+            src_color = frag.color
+        out_color = blend_color(cfg.blend_mode, src_color, dst_color,
+                                cfg.write_mask, cfg.color_format)
         if cfg.write_mask:
-            _put_u32(mem, color_addr, out_color)
+            if cfg.color_format == COLOR_RGBA16:
+                _put_u64(mem, color_addr, out_color)
+            else:
+                _put_u32(mem, color_addr, out_color)
 
     return RopResult(passed, FAULT_NONE)
 
@@ -277,6 +750,14 @@ class TestFragmentContract(unittest.TestCase):
         self.assertEqual(len(record), FRAG_STRIDE)
         self.assertEqual(record[16:20], b"\x44\x33\x22\x11")
         self.assertEqual(struct.unpack_from("<I", record, 24)[0], 0xAABBCCDD)
+
+    def test_64bit_source_words(self) -> None:
+        src = rgba16(0x1234, 0x5678, 0x9ABC, 0xDEF0)
+        frag = Fragment(1, 2, color=0xAABBCCDD, color64=src)
+        words = frag.words()
+        self.assertEqual(words[7], 0x1234 | (0x5678 << 16))
+        self.assertEqual(words[8], 0x9ABC | (0xDEF0 << 16))
+        self.assertEqual(fragment_from_record(frag.record()).color64, src)
 
     def test_decode_from_memory(self) -> None:
         mem = _mem()
@@ -336,11 +817,25 @@ class TestDepthFunctions(unittest.TestCase):
         self.assertEqual(get_pixel_color(mem, cfg, 0, 0), 0)
         self.assertEqual(get_pixel_depth(mem, cfg, 0, 0), 0)
 
+    def test_extended_functions(self) -> None:
+        cases = [
+            (DEPTH_GREATER, 5, 4, True), (DEPTH_GREATER, 4, 4, False),
+            (DEPTH_GEQUAL, 4, 4, True), (DEPTH_GEQUAL, 3, 4, False),
+            (DEPTH_EQUAL, 4, 4, True), (DEPTH_EQUAL, 4, 5, False),
+            (DEPTH_NOTEQUAL, 4, 5, True), (DEPTH_NOTEQUAL, 4, 4, False),
+        ]
+        for func, src, dst, expected in cases:
+            with self.subTest(func=func, src=src, dst=dst):
+                mem = _mem()
+                cfg = _cfg(frag_count=1, depth_enable=True, depth_write=False,
+                           depth_func=func)
+                write_fragments(mem, 0, [Fragment(0, 0, depth=src)])
+                put_pixel_depth(mem, cfg, 0, 0, dst)
+                self.assertEqual(run_rop(mem, cfg).passed, 1 if expected else 0)
+
     def test_reserved_depth_func_fails(self) -> None:
         mem, cfg, res = _run([Fragment(0, 0, depth=0, color=rgba(4, 5, 6))],
                              depth_enable=True, depth_func=3)
-        # 3 is documented NEVER, so covered by test_never; a second check that
-        # the ROP treats it as fail rather than crash.
         self.assertEqual(res.passed, 0)
 
 
@@ -386,6 +881,30 @@ class TestDepthState(unittest.TestCase):
             put_pixel_depth(mem, cfg, x, 0, 100)
         res = run_rop(mem, cfg)
         self.assertEqual(res, RopResult(2, FAULT_NONE))
+
+    def test_depth32_full_width_compare_and_write(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=2, depth_enable=True, depth_write=True,
+                   depth_func=DEPTH_GREATER, depth_format=DEPTH_D32)
+        write_fragments(mem, 0, [
+            Fragment(0, 0, depth=0x80000000),
+            Fragment(1, 0, depth=0x7FFFFFFF),
+        ])
+        put_pixel_depth(mem, cfg, 0, 0, 0x7FFFFFFF)
+        put_pixel_depth(mem, cfg, 1, 0, 0x80000000)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 1)
+        self.assertEqual(get_pixel_depth(mem, cfg, 0, 0), 0x80000000)
+        self.assertEqual(get_pixel_depth(mem, cfg, 1, 0), 0x80000000)
+
+    def test_d24s8_depth_write_preserves_stencil(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, depth_enable=True, depth_write=True,
+                   depth_func=DEPTH_ALWAYS, depth_format=DEPTH_D24S8)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=0x123456)])
+        put_pixel_depth(mem, cfg, 0, 0, 0xABFFFFFF)
+        run_rop(mem, cfg)
+        self.assertEqual(get_pixel_depth(mem, cfg, 0, 0), 0xAB123456)
 
 
 class TestBlending(unittest.TestCase):
@@ -440,8 +959,334 @@ class TestBlending(unittest.TestCase):
         self.assertEqual(get_pixel_color(mem, cfg, 0, 0), rgba(9, 8, 7, 6))
 
     def test_reserved_blend_mode_is_none(self) -> None:
-        mem, cfg, _ = _run([Fragment(0, 0, color=rgba(1, 2, 3, 4))], blend_mode=3)
+        mem, cfg, _ = _run([Fragment(0, 0, color=rgba(1, 2, 3, 4))], blend_mode=15)
         self.assertEqual(get_pixel_color(mem, cfg, 0, 0), rgba(1, 2, 3, 4))
+
+    def test_min_max(self) -> None:
+        src = rgba(10, 200, 30, 255)
+        dst = rgba(100, 20, 30, 0)
+        for mode, expected in (
+            (BLEND_MIN, rgba(10, 20, 30, 0)),
+            (BLEND_MAX, rgba(100, 200, 30, 255)),
+        ):
+            with self.subTest(mode=mode):
+                mem = _mem()
+                cfg = _cfg(frag_count=1, blend_mode=mode)
+                write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                put_pixel_color(mem, cfg, 0, 0, dst)
+                run_rop(mem, cfg)
+                self.assertEqual(get_pixel_color(mem, cfg, 0, 0), expected)
+
+    def test_subtract_and_reverse(self) -> None:
+        src = rgba(200, 50, 0, 255)
+        dst = rgba(100, 80, 30, 0)
+        cases = [
+            (BLEND_SUBTRACT, rgba(0, 30, 30, 0)),
+            (BLEND_REVERSE_SUBTRACT, rgba(100, 0, 0, 255)),
+        ]
+        for mode, expected in cases:
+            with self.subTest(mode=mode):
+                mem = _mem()
+                cfg = _cfg(frag_count=1, blend_mode=mode)
+                write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                put_pixel_color(mem, cfg, 0, 0, dst)
+                run_rop(mem, cfg)
+                self.assertEqual(get_pixel_color(mem, cfg, 0, 0), expected)
+
+    def test_dst_alpha_and_one_minus_src_alpha(self) -> None:
+        src = rgba(200, 100, 50, 128)
+        dst = rgba(20, 40, 60, 192)
+        # dst-alpha: (s*(255-da) + d*da + 127)//255
+        expected_da = (rgba(
+            (200 * 63 + 20 * 192 + 127) // 255,
+            (100 * 63 + 40 * 192 + 127) // 255,
+            (50 * 63 + 60 * 192 + 127) // 255,
+            (128 * 63 + 192 * 192 + 127) // 255))
+        # one-minus-src-alpha: (s*(255-a) + d*a + 127)//255
+        expected_omsa = (rgba(
+            (200 * 127 + 20 * 128 + 127) // 255,
+            (100 * 127 + 40 * 128 + 127) // 255,
+            (50 * 127 + 60 * 128 + 127) // 255,
+            (128 * 127 + 192 * 128 + 127) // 255))
+        for mode, expected in ((BLEND_DST_ALPHA, expected_da),
+                               (BLEND_ONE_MINUS_SRC_ALPHA, expected_omsa)):
+            with self.subTest(mode=mode):
+                mem = _mem()
+                cfg = _cfg(frag_count=1, blend_mode=mode)
+                write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                put_pixel_color(mem, cfg, 0, 0, dst)
+                run_rop(mem, cfg)
+                self.assertEqual(get_pixel_color(mem, cfg, 0, 0), expected)
+
+
+class TestColorFormats(unittest.TestCase):
+    def test_rgb10a2_pack_and_blend(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, color_format=COLOR_RGB10A2,
+                   blend_mode=BLEND_SRC_ALPHA)
+        src = rgb10a2(1000, 500, 20, 2)
+        dst = rgb10a2(10, 600, 1000, 1)
+        write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+        put_pixel_color(mem, cfg, 0, 0, dst)
+        run_rop(mem, cfg)
+        expected = blend_color(BLEND_SRC_ALPHA, src, dst, 0xF, COLOR_RGB10A2)
+        self.assertEqual(get_pixel_color(mem, cfg, 0, 0), expected)
+        self.assertEqual(unpack_rgb10a2(expected)[3], 2)  # a = a2*85 -> 170/255
+
+    def test_rgb10a2_write_mask_fields(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, color_format=COLOR_RGB10A2, blend_mode=BLEND_NONE,
+                   write_mask=0b1010)
+        src = rgb10a2(1, 2, 3, 1)
+        dst = rgb10a2(900, 800, 700, 2)
+        write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+        put_pixel_color(mem, cfg, 0, 0, dst)
+        run_rop(mem, cfg)
+        self.assertEqual(unpack_rgb10a2(get_pixel_color(mem, cfg, 0, 0)),
+                         (900, 2, 700, 1))
+
+    def test_rgba16_copy_and_blend(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, color_format=COLOR_RGBA16,
+                   blend_mode=BLEND_SRC_ALPHA)
+        src = rgba16(0x8000, 0x4000, 0x2000, 0xFFFF)
+        dst = rgba16(0x1000, 0x2000, 0x3000, 0x8000)
+        write_fragments(mem, 0, [Fragment(0, 0, color64=src)])
+        put_pixel_color(mem, cfg, 0, 0, dst)
+        run_rop(mem, cfg)
+        expected = blend_color(BLEND_SRC_ALPHA, src, dst, 0xF, COLOR_RGBA16)
+        self.assertEqual(get_pixel_color(mem, cfg, 0, 0), expected)
+
+    def test_rgba16_write_mask_byte_pairs(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, color_format=COLOR_RGBA16, blend_mode=BLEND_NONE,
+                   write_mask=0b0101)
+        src = rgba16(1, 2, 3, 4)
+        dst = rgba16(10, 20, 30, 40)
+        write_fragments(mem, 0, [Fragment(0, 0, color64=src)])
+        put_pixel_color(mem, cfg, 0, 0, dst)
+        run_rop(mem, cfg)
+        self.assertEqual(unpack_rgba16(get_pixel_color(mem, cfg, 0, 0)), (1, 20, 3, 40))
+
+    def test_srgb_decode_and_encode(self) -> None:
+        # a = 0 makes src-alpha keep the decoded destination; re-encoding it
+        # must reproduce the stored byte exactly.
+        for value in range(256):
+            with self.subTest(value=value):
+                mem = _mem()
+                cfg = _cfg(frag_count=1, color_format=COLOR_SRGB8A8,
+                           blend_mode=BLEND_SRC_ALPHA)
+                src = rgba(0, 0, 0, 0)
+                dst = rgba(value, value, value, 0x40)
+                write_fragments(mem, 0, [Fragment(0, 0, color=src)])
+                put_pixel_color(mem, cfg, 0, 0, dst)
+                run_rop(mem, cfg)
+                got = unpack_rgba(get_pixel_color(mem, cfg, 0, 0))
+                self.assertEqual(got, (value, value, value, 0x40))
+
+    def test_srgb_copy_encodes_linear_source(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, color_format=COLOR_SRGB8A8, blend_mode=BLEND_NONE)
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(128, 64, 1, 200))])
+        put_pixel_color(mem, cfg, 0, 0, rgba(0, 0, 0, 0))
+        run_rop(mem, cfg)
+        got = unpack_rgba(get_pixel_color(mem, cfg, 0, 0))
+        self.assertEqual(got, (srgb_encode16(128 * 257), srgb_encode16(64 * 257),
+                               srgb_encode16(1 * 257), 200))
+
+    def test_srgb_tables_are_the_exact_curve(self) -> None:
+        import math
+        for i, expected in enumerate(SRGB_DECODE16):
+            x = i / 255.0
+            lin = x / 12.92 if x <= 0.04045 else ((x + 0.055) / 1.055) ** 2.4
+            self.assertEqual(expected, int(math.floor(lin * 65535.0 + 0.5)))
+
+
+class TestStencil(unittest.TestCase):
+    def _packed(self, **kwargs) -> RopConfig:
+        base = dict(depth_format=DEPTH_D24S8, stencil_enable=True,
+                    stencil_func=STENCIL_ALWAYS)
+        base.update(kwargs)
+        return _cfg(**base)
+
+    def test_stencil_replace_and_pass(self) -> None:
+        mem = _mem()
+        cfg = self._packed(frag_count=1, stencil_ref=0x5A,
+                           stencil_zpass=STENCIL_REPLACE)
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(1, 2, 3))])
+        put_pixel_stencil(mem, cfg, 0, 0, 0x11)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res, RopResult(1, FAULT_NONE))
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 0x5A)
+
+    def test_stencil_fail_discards_and_applies_sfail(self) -> None:
+        mem = _mem()
+        cfg = self._packed(frag_count=1, stencil_func=STENCIL_EQUAL, stencil_ref=7,
+                           stencil_sfail=STENCIL_INCR_SAT)
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(9, 9, 9))])
+        put_pixel_stencil(mem, cfg, 0, 0, 1)
+        put_pixel_color(mem, cfg, 0, 0, rgba(4, 4, 4))
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 0)
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 2)
+        self.assertEqual(get_pixel_color(mem, cfg, 0, 0), rgba(4, 4, 4))
+
+    def test_stencil_ops(self) -> None:
+        cases = [
+            (STENCIL_KEEP, 0x10, 0x10),
+            (STENCIL_ZERO, 0x10, 0x00),
+            (STENCIL_REPLACE, 0x10, 0x7E),
+            (STENCIL_INCR_SAT, 0xFF, 0xFF),
+            (STENCIL_INCR_SAT, 0x10, 0x11),
+            (STENCIL_DECR_SAT, 0x00, 0x00),
+            (STENCIL_DECR_SAT, 0x10, 0x0F),
+            (STENCIL_INVERT, 0x0F, 0xF0),
+            (STENCIL_INCR_WRAP, 0xFF, 0x00),
+            (STENCIL_DECR_WRAP, 0x00, 0xFF),
+        ]
+        for op, old, expected in cases:
+            with self.subTest(op=op, old=old):
+                mem = _mem()
+                cfg = self._packed(frag_count=1, stencil_ref=0x7E, stencil_zpass=op)
+                write_fragments(mem, 0, [Fragment(0, 0)])
+                put_pixel_stencil(mem, cfg, 0, 0, old)
+                run_rop(mem, cfg)
+                self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), expected)
+
+    def test_stencil_write_and_read_masks(self) -> None:
+        mem = _mem()
+        cfg = self._packed(frag_count=1, stencil_func=STENCIL_EQUAL,
+                           stencil_ref=0xAB, stencil_read_mask=0x0F,
+                           stencil_zpass=STENCIL_REPLACE, stencil_write_mask=0xF0)
+        write_fragments(mem, 0, [Fragment(0, 0)])
+        put_pixel_stencil(mem, cfg, 0, 0, 0x5B)  # read masked: 0x0B == 0x0B
+        run_rop(mem, cfg)
+        # replace 0xAB under a 0xF0 write mask keeps the old low nibble.
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 0xAB)
+
+    def test_stencil_zfail_on_depth_fail(self) -> None:
+        mem = _mem()
+        cfg = self._packed(frag_count=1, depth_enable=True, depth_func=DEPTH_LESS,
+                           stencil_zfail=STENCIL_INCR_WRAP,
+                           stencil_zpass=STENCIL_ZERO)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=100)])
+        put_pixel_depth(mem, cfg, 0, 0, 0xAB000001)
+        put_pixel_stencil(mem, cfg, 0, 0, 0x20)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 0)
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 0x21)
+
+    def test_stencil_only_with_d32_separate_buffer(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=2, depth_format=DEPTH_D32, stencil_enable=True,
+                   stencil_func=STENCIL_ALWAYS, stencil_zpass=STENCIL_INCR_SAT,
+                   stencil_base=0x3000, color_format=COLOR_RGBA8)
+        write_fragments(mem, 0, [Fragment(0, 0), Fragment(1, 0)])
+        put_pixel_stencil(mem, cfg, 0, 0, 0)
+        put_pixel_stencil(mem, cfg, 1, 0, 0xFE)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 2)
+        self.assertEqual(get_pixel_stencil(mem, cfg, 0, 0), 1)
+        self.assertEqual(get_pixel_stencil(mem, cfg, 1, 0), 0xFF)
+
+    def test_stencil_requires_stencil_capable_format(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, depth_format=DEPTH_D24, stencil_enable=True)
+        write_fragments(mem, 0, [Fragment(0, 0)])
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
+    def test_clear_stencil_requires_stencil_capable_format(self) -> None:
+        mem = _mem()
+        cfg = _cfg(clear_mask=0x4, depth_format=DEPTH_D24, width=4, height=4)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
+    def test_stencil_masks_out_of_range_byte_only(self) -> None:
+        mem = bytearray(b"\xAA" * 0x4000)
+        cfg = _cfg(frag_count=1, depth_format=DEPTH_D32, stencil_enable=True,
+                   stencil_func=STENCIL_ALWAYS, stencil_zpass=STENCIL_REPLACE,
+                   stencil_ref=0x33, stencil_base=0x3001, color_format=COLOR_RGBA8)
+        write_fragments(mem, 0, [Fragment(1, 1)])
+        run_rop(mem, cfg)
+        self.assertEqual(mem[0x3001 + 1 * 16 + 1], 0x33)
+        self.assertEqual(mem[0x3001 + 1 * 16], 0xAA)
+        self.assertEqual(mem[0x3001 + 1 * 16 + 2], 0xAA)
+
+
+class TestFastClear(unittest.TestCase):
+    def _cfg32(self, **kwargs) -> RopConfig:
+        base = dict(frag_count=0, clear_mask=0x7, width=10, height=7,
+                    color_base=0x1000, depth_base=0x2000, stencil_base=0x3000,
+                    depth_format=DEPTH_D32, clear_color0=0x11223344,
+                    clear_depth=0xDEADBEEF, clear_stencil=0x5A)
+        base.update(kwargs)
+        return _cfg(**base)
+
+    def test_color_depth_stencil_clear(self) -> None:
+        mem = _mem()
+        cfg = self._cfg32()
+        res = run_rop(mem, cfg)
+        self.assertEqual(res, RopResult(0, FAULT_NONE, 70, res.clear_lines))
+        for y in range(7):
+            for x in range(10):
+                self.assertEqual(get_pixel_color(mem, cfg, x, y), 0x11223344)
+                self.assertEqual(get_pixel_depth(mem, cfg, x, y), 0xDEADBEEF)
+                self.assertEqual(get_pixel_stencil(mem, cfg, x, y), 0x5A)
+        # 70 pixels * 4 bytes = 280 bytes -> 5 colour lines + 5 depth lines +
+        # 2 stencil lines.
+        self.assertEqual(res.clear_lines, 5 + 5 + 2)
+        # The byte after the target is untouched.
+        self.assertEqual(mem[0x1000 + 70 * 4], 0)
+
+    def test_clear_ignores_write_mask_and_fragments(self) -> None:
+        mem = _mem()
+        cfg = self._cfg32(write_mask=0x0, frag_count=3,
+                          clear_mask=0x1)
+        write_fragments(mem, 0, [Fragment(0, 0, color=rgba(9, 9, 9))])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.cleared, 70)
+        self.assertEqual(get_pixel_color(mem, cfg, 0, 0), 0x11223344)
+        self.assertEqual(get_pixel_depth(mem, cfg, 0, 0), 0)
+
+    def test_clear_d24s8_depth_only_preserves_stencil(self) -> None:
+        mem = _mem()
+        cfg = self._cfg32(clear_mask=0x2, depth_format=DEPTH_D24S8,
+                          clear_depth=0x00ABCDEF)
+        for i in range(70):
+            _put_u32(mem, cfg.depth_base + 4 * i, 0x77000000)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.cleared, 70)
+        for i in range(70):
+            self.assertEqual(_get_u32(mem, cfg.depth_base + 4 * i), 0x77ABCDEF)
+
+    def test_clear_d24s8_stencil_only_preserves_depth(self) -> None:
+        mem = _mem()
+        cfg = self._cfg32(clear_mask=0x4, depth_format=DEPTH_D24S8,
+                          clear_stencil=0xC3)
+        for i in range(70):
+            _put_u32(mem, cfg.depth_base + 4 * i, 0x00123456)
+        run_rop(mem, cfg)
+        for i in range(70):
+            self.assertEqual(_get_u32(mem, cfg.depth_base + 4 * i), 0xC3123456)
+
+    def test_clear_rgba16_two_words(self) -> None:
+        mem = _mem()
+        cfg = self._cfg32(clear_mask=0x1, color_format=COLOR_RGBA16,
+                          color_base=0x1000, clear_color0=0x00010002,
+                          clear_color1=0x00030004)
+        res = run_rop(mem, cfg)
+        for y in range(7):
+            for x in range(10):
+                self.assertEqual(get_pixel_color(mem, cfg, x, y),
+                                 0x0003000400010002)
+        self.assertEqual(res.cleared, 70)
+
+    def test_clear_alignment_fault(self) -> None:
+        mem = bytearray(b"\xAA" * 0x4000)
+        cfg = self._cfg32(clear_mask=0x1, color_format=COLOR_RGBA16,
+                          color_base=0x1004)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_BAD_CONFIG)
+        self.assertEqual(mem, bytearray(b"\xAA" * 0x4000))
 
 
 class TestMemoryPreservation(unittest.TestCase):
@@ -502,6 +1347,25 @@ class TestMemoryPreservation(unittest.TestCase):
         res = run_rop(mem, cfg)
         self.assertEqual(res, RopResult(2, FAULT_NONE))
         self.assertEqual(get_pixel_color(mem, cfg, 0, 0), rgba(11, 22, 33, 44))
+
+    def test_rgba16_line_preservation(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, width=4, height=4, color_format=COLOR_RGBA16,
+                   blend_mode=BLEND_NONE)
+        snapshot = {}
+        for y in range(4):
+            for x in range(4):
+                c = rgba16(x * 0x1111, y * 0x1111, 0x2222, 0x3333)
+                put_pixel_color(mem, cfg, x, y, c)
+                snapshot[(x, y)] = c
+        src = rgba16(0xAAAA, 0xBBBB, 0xCCCC, 0xDDDD)
+        write_fragments(mem, 0, [Fragment(1, 2, color64=src)])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 1)
+        for y in range(4):
+            for x in range(4):
+                expected = src if (x, y) == (1, 2) else snapshot[(x, y)]
+                self.assertEqual(get_pixel_color(mem, cfg, x, y), expected)
 
 
 class TestBounds(unittest.TestCase):
@@ -574,6 +1438,11 @@ class TestConfigAndCompletion(unittest.TestCase):
                 res = run_rop(mem, cfg)
                 self.assertEqual(res, RopResult(0, FAULT_BAD_CONFIG))
                 self.assertEqual(mem, bytearray(b"\xAA" * 0x4000))
+
+    def test_rgba16_requires_8_byte_color_base(self) -> None:
+        mem = bytearray(b"\xAA" * 0x4000)
+        cfg = _cfg(frag_count=1, color_format=COLOR_RGBA16, color_base=0x1004)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_BAD_CONFIG)
 
     def test_bad_depth_base_only_when_depth_enabled(self) -> None:
         mem = _mem()

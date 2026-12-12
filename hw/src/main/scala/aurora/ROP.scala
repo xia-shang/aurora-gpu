@@ -4,13 +4,17 @@ import chisel3._
 import chisel3.util._
 import scala.collection.immutable.SeqMap
 
-/** ROP configuration.
+/** ROP configuration (G6.4).
   *
   * This is a `Record` rather than a `Bundle` for the same reason as
   * [[RasterizerIO]]: Chisel's `Data.width` accessor makes a Bundle field
   * literally named `width` impossible to declare. The Scala accessors are
   * therefore `widthIn`/`heightIn`, while the *hardware* port names are exactly
   * `width` and `height` (the `elements` map below).
+  *
+  * The G6.4 fields extend the G6 contract without changing the meaning of the
+  * existing registers: the legacy depth/blend encodings keep their values and
+  * every new field defaults to the legacy behaviour when not written.
   */
 class RopConfig(c: AuroraConfig) extends Record {
   val fragBase = UInt(c.addrBits.W)
@@ -21,71 +25,158 @@ class RopConfig(c: AuroraConfig) extends Record {
   val heightIn = UInt(16.W)
   val depthEnable = Bool()
   val depthWrite = Bool()
-  val depthFunc = UInt(2.W)   // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER
-  val blendMode = UInt(2.W)   // 0 none, 1 src-alpha, 2 additive
-  val writeMask = UInt(4.W)   // bit0 R, bit1 G, bit2 B, bit3 A
+  // 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER, 5 GEQUAL, 6 EQUAL,
+  // 7 NOTEQUAL. The low two values match the G6 encoding.
+  val depthFunc = UInt(3.W)
+  // 0 none, 1 src-alpha, 2 additive, 3 min, 4 max, 5 subtract,
+  // 6 reverse-subtract, 7 dst-alpha, 8 one-minus-src-alpha; 9..15 reserved
+  // (behave as none). Values 0..2 match the G6 encoding.
+  val blendMode = UInt(4.W)
+  val writeMask = UInt(4.W) // bit0 R, bit1 G, bit2 B, bit3 A
+
+  // G6.4 colour and depth/stencil formats.
+  val colorFormat = UInt(2.W) // 0 RGBA8, 1 RGB10A2, 2 sRGB8A8, 3 RGBA16
+  val depthFormat = UInt(2.W) // 0 D24, 1 D24S8, 2 D32 (+ separate stencil)
+  val stencilEnable = Bool()
+  val stencilFunc = UInt(3.W)      // 0 NEVER .. 7 ALWAYS
+  val stencilRef = UInt(8.W)
+  val stencilReadMask = UInt(8.W)
+  val stencilWriteMask = UInt(8.W)
+  val stencilSfail = UInt(3.W)     // op when the stencil test fails
+  val stencilZfail = UInt(3.W)     // op when the depth test fails
+  val stencilZpass = UInt(3.W)     // op when both tests pass
+  val stencilBase = UInt(c.addrBits.W) // u8/pixel, used by D32
+  // Fast clear: bit0 colour, bit1 depth, bit2 stencil. A non-zero mask turns
+  // the job into a clear of the width*height rectangle.
+  val clearMask = UInt(3.W)
+  val clearColor0 = UInt(32.W)  // raw storage word (RGBA16: R|G<<16)
+  val clearColor1 = UInt(32.W)  // raw storage word (RGBA16: B|A<<16)
+  val clearDepth = UInt(32.W)
+  val clearStencil = UInt(8.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
-    "fragBase"    -> fragBase,
-    "colorBase"   -> colorBase,
-    "depthBase"   -> depthBase,
-    "fragCount"   -> fragCount,
-    "width"       -> widthIn,
-    "height"      -> heightIn,
-    "depthEnable" -> depthEnable,
-    "depthWrite"  -> depthWrite,
-    "depthFunc"   -> depthFunc,
-    "blendMode"   -> blendMode,
-    "writeMask"   -> writeMask
+    "fragBase"         -> fragBase,
+    "colorBase"        -> colorBase,
+    "depthBase"        -> depthBase,
+    "fragCount"        -> fragCount,
+    "width"            -> widthIn,
+    "height"           -> heightIn,
+    "depthEnable"      -> depthEnable,
+    "depthWrite"       -> depthWrite,
+    "depthFunc"        -> depthFunc,
+    "blendMode"        -> blendMode,
+    "writeMask"        -> writeMask,
+    "colorFormat"      -> colorFormat,
+    "depthFormat"      -> depthFormat,
+    "stencilEnable"    -> stencilEnable,
+    "stencilFunc"      -> stencilFunc,
+    "stencilRef"       -> stencilRef,
+    "stencilReadMask"  -> stencilReadMask,
+    "stencilWriteMask" -> stencilWriteMask,
+    "stencilSfail"     -> stencilSfail,
+    "stencilZfail"     -> stencilZfail,
+    "stencilZpass"     -> stencilZpass,
+    "stencilBase"      -> stencilBase,
+    "clearMask"        -> clearMask,
+    "clearColor0"      -> clearColor0,
+    "clearColor1"      -> clearColor1,
+    "clearDepth"       -> clearDepth,
+    "clearStencil"     -> clearStencil
   )
 }
 
-/** Fixed-function raster operations: depth test/write and color blending.
+/** Fixed-function raster operations (G6.4 "ROP v2").
   *
   * Input is the fragment stream produced by [[Rasterizer]] and, after the
   * fragment shader has run, shaded by the SIMT cores. Each fragment is one
   * 64-byte record at `fragBase + i*64`:
   *
   * {{{
-  *   word 0  x                   word 4  vertex color RGBA8 (ignored here)
-  *   word 1  y                   word 5  invw 16.16
-  *   word 2  depth24             word 6  shaded color RGBA8 (ROP source)
-  *   word 3  triangle index      words 7..15 unused
+  *   word 0  x                   word 5  invw 16.16
+  *   word 1  y                   word 6  shaded colour RGBA8 (32-bit formats)
+  *   word 2  depth (32-bit)      word 7  shaded colour64 lo (RGBA16: R|G<<16)
+  *   word 3  triangle index      word 8  shaded colour64 hi (RGBA16: B|A<<16)
+  *   word 4  vertex colour RGBA8 (ignored)  words 9..15 unused
   * }}}
   *
-  * Per fragment the ROP reads the depth line (when depth is enabled) and,
-  * only if the fragment survives the depth test, the 64-byte color line
-  * containing pixel `(x,y)`. Color and depth buffers use one little-endian
-  * u32 per pixel, pixel index `y*width + x`.
-  * Color is `{A,B,G,R}` in bits 31:24/23:16/15:8/7:0. Depth is a 24-bit
-  * unsigned value in bits 23:0; bits 31:24 of the depth word are preserved.
+  * ## Colour formats
   *
-  * Blending (all four channels, including alpha):
-  *  - mode 0 none:      out = src
-  *  - mode 1 src-alpha: out = (src*srcA + dst*(255-srcA) + 127) / 255
-  *  - mode 2 additive:  out = min(255, src + dst)
-  *  - mode 3 reserved:  same as none
-  * Then `writeMask` selects, per channel, the blended value or the original
-  * destination byte. Depth is compared as unsigned 24-bit:
-  *  - 0 LESS:   src <  dst
-  *  - 1 LEQUAL: src <= dst
-  *  - 2 ALWAYS: always pass
-  *  - 3 NEVER:  never pass
+  *  - 0 `RGBA8_UNORM`: one u32/pixel, `A<<24|B<<16|G<<8|R`.
+  *  - 1 `RGB10A2_UNORM`: one u32/pixel, `A<<30|B<<20|G<<10|R`.
+  *  - 2 `SRGB8_ALPHA8`: one u32/pixel, sRGB-encoded RGB + linear alpha.
+  *    Stored RGB bytes are decoded with the exact IEC 61966-2-1 EOTF
+  *    quantised to 16-bit linear, blended in 16-bit linear and re-encoded by
+  *    nearest inverse of the decode table. Alpha blends linearly in 8 bits.
+  *  - 3 `RGBA16_UNORM`: two u32/pixel (word 0 = `R|G<<16`, word 1 =
+  *    `B|A<<16`), all blending in 16-bit.
+  *
+  * Blending operates per channel with the channel maximum `M` (255, 1023 or
+  * 65535) and the source/destination alpha factors:
+  *
+  *  - 0 none: `src`
+  *  - 1 src-alpha: `(src*a + dst*(M-a) + M/2) / M`
+  *  - 2 additive: `min(M, src+dst)`
+  *  - 3 min, 4 max
+  *  - 5 subtract: `max(dst-src, 0)`
+  *  - 6 reverse-subtract: `max(src-dst, 0)`
+  *  - 7 dst-alpha: `(src*(M-da) + dst*da + M/2) / M`
+  *  - 8 one-minus-src-alpha: `(src*(M-a) + dst*a + M/2) / M`
+  *  - 9..15 reserved: behave as none.
+  *
+  * For the 8-bit formats `a` is the 8-bit source alpha and `M` is 255. For
+  * `RGB10A2` the RGB channels use `M=1023` with `a` = source 2-bit alpha
+  * expanded to 8 bits (`a2*85`) and the alpha field uses `M=3`. For `RGBA16`
+  * `a`/`da` are 16-bit alpha and `M=65535`. Integer division truncates after
+  * adding `M/2`, i.e. round-to-nearest. `writeMask` selects, per channel, the
+  * blended value or the original destination bytes/fields.
+  *
+  * ## Depth and stencil
+  *
+  * Depth functions are unsigned: 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER,
+  * 4 GREATER, 5 GEQUAL, 6 EQUAL, 7 NOTEQUAL.
+  *
+  *  - depth format 0 `D24_UNORM`: u32/pixel, depth in bits 23:0, bits 31:24
+  *    preserved; no stencil storage (enabling stencil is fault 3);
+  *  - depth format 1 `D24S8_UNORM`: u32/pixel, depth bits 23:0, stencil bits
+  *    31:24;
+  *  - depth format 2 `D32_UNORM`: full 32-bit depth word plus a separate
+  *    u8/pixel stencil buffer at `stencilBase`.
+  *
+  * With stencil enabled the test runs before the depth test: a stencil
+  * failure applies `sfail` and discards the fragment; a depth failure applies
+  * `zfail`; both passing applies `zpass` (also the "depth disabled" path).
+  * Stencil compare functions: 0 NEVER, 1 LESS, 2 EQUAL, 3 LEQUAL, 4 GREATER,
+  * 5 NOTEQUAL, 6 GEQUAL, 7 ALWAYS, on `(ref & readMask)` and
+  * `(stencil & readMask)`. Operations: 0 KEEP, 1 ZERO, 2 REPLACE,
+  * 3 INCR_SAT, 4 DECR_SAT, 5 INVERT, 6 INCR_WRAP, 7 DECR_WRAP; the result is
+  * merged as `(op & writeMask) | (old & ~writeMask)`.
+  *
+  * ## Fast clear
+  *
+  * When `clearMask` is non-zero the fragment stream is ignored and the
+  * `width*height` rectangle is filled with the raw clear values, one 64-byte
+  * line write per line (no read-modify-write; the byte strobes select the
+  * target bytes and, for packed D24S8, the depth/stencil bytes). `cleared`
+  * reports the pixel count, `clearLines` the number of line writes.
+  *
+  * ## Memory behaviour
   *
   * The ROP keeps at most one memory request outstanding. Reads and writes are
   * 64-byte-line aligned; writes carry byte strobes for the target pixel (and
-  * only the low three depth bytes), so neighbouring pixels in the line are
-  * preserved. `passed` counts fragments that pass the depth test (all
-  * fragments when depth is disabled).
+  * only the relevant depth/stencil bytes), so neighbouring pixels in the line
+  * are preserved. `passed` counts fragments that pass the enabled stencil and
+  * depth tests (all fragments when both are disabled). `cycles` counts clock
+  * cycles from `start` to `done`.
   *
   * Faults (held until the next `start`, `done` still pulses once):
   *  - 1 bad config: width/height 0 or > 4096, `fragBase` not 64-byte aligned,
-  *    `colorBase` not 4-byte aligned, or `depthBase` not 4-byte aligned while
-  *    depth is enabled; no memory is touched;
-  *  - 2 out-of-range fragment: fragment x >= width or y >= height. Earlier
-  *    fragments have already been applied.
+  *    `colorBase` not 4-byte aligned (8-byte for RGBA16), `depthBase` not
+  *    4-byte aligned while depth is enabled/cleared; no memory is touched;
+  *  - 2 out-of-range fragment: fragment x >= width or y >= height;
+  *  - 3 unsupported configuration: stencil storage requested with the D24
+  *    depth format; no memory is touched.
   *
-  * `fragCount == 0` completes with `passed = 0`, `fault = 0`.
+  * `fragCount == 0` (and no clear) completes with `passed = 0`, `fault = 0`.
   */
 class ROP(c: AuroraConfig) extends Module with ROPPorts {
   require(c.dataBits == 512, "ROP expects a 512-bit (64-byte line) memory port")
@@ -96,7 +187,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   val MaxDim = 4096
 
-  val (sIdle :: sFragReq :: sFragWait :: sFragCheck :: sDepthReq :: sDepthWait :: sDepthCheck :: sDepthWr :: sDepthWrWait :: sColorReq :: sColorWait :: sColorCheck :: sColorWr :: sColorWrWait :: sNext :: sFinish :: Nil) = Enum(16)
+  val (sIdle :: sFragReq :: sFragWait :: sFragCheck :: sAuxReq :: sAuxWait ::
+    sTest :: sStencilWr :: sStencilWrWait :: sDepthWr :: sDepthWrWait ::
+    sColorReq :: sColorWait :: sColorCheck :: sColorWr :: sColorWrWait ::
+    sNext :: sFinish :: sClearWr :: sClearWait :: sClearNext :: Nil) = Enum(21)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -104,35 +198,80 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val done = RegInit(false.B)
   val fault = RegInit(0.U(8.W))
   val passed = RegInit(0.U(32.W))
+  val cleared = RegInit(0.U(32.W))
+  val clearLines = RegInit(0.U(32.W))
+  val cycles = RegInit(0.U(32.W))
 
   val fragBase = RegInit(0.U(c.addrBits.W))
   val colorBase = RegInit(0.U(c.addrBits.W))
   val depthBase = RegInit(0.U(c.addrBits.W))
+  val stencilBase = RegInit(0.U(c.addrBits.W))
   val fragCount = RegInit(0.U(32.W))
   val width = RegInit(0.U(16.W))
   val height = RegInit(0.U(16.W))
   val depthEnable = RegInit(false.B)
   val depthWrite = RegInit(false.B)
-  val depthFunc = RegInit(0.U(2.W))
-  val blendMode = RegInit(0.U(2.W))
+  val depthFunc = RegInit(0.U(3.W))
+  val blendMode = RegInit(0.U(4.W))
   val writeMask = RegInit(0.U(4.W))
+  val colorFormat = RegInit(0.U(2.W))
+  val depthFormat = RegInit(0.U(2.W))
+  val stencilEnable = RegInit(false.B)
+  val stencilFunc = RegInit(0.U(3.W))
+  val stencilRef = RegInit(0.U(8.W))
+  val stencilReadMask = RegInit(0.U(8.W))
+  val stencilWriteMask = RegInit(0.U(8.W))
+  val stencilSfail = RegInit(0.U(3.W))
+  val stencilZfail = RegInit(0.U(3.W))
+  val stencilZpass = RegInit(0.U(3.W))
+  val clearMask = RegInit(0.U(3.W))
+  val clearColor0 = RegInit(0.U(32.W))
+  val clearColor1 = RegInit(0.U(32.W))
+  val clearDepth = RegInit(0.U(32.W))
+  val clearStencil = RegInit(0.U(8.W))
 
   val idx = RegInit(0.U(32.W))
 
   // Current fragment, decoded from its 64-byte record.
   val fragX = RegInit(0.U(32.W))
   val fragY = RegInit(0.U(32.W))
-  val fragDepth = RegInit(0.U(24.W))
-  val fragColor = RegInit(0.U(32.W))   // shaded RGBARGBA8 from word 6
+  val fragDepth = RegInit(0.U(32.W))
+  val fragColor = RegInit(0.U(32.W))    // shaded RGBA8 from word 6
+  val fragColor64 = RegInit(0.U(64.W))  // shaded RGBA16 from words 7/8
   val fragPass = RegInit(false.B)
 
   val colorLine = RegInit(0.U(c.dataBits.W))
   val depthLine = RegInit(0.U(c.dataBits.W))
+  val stencilLine = RegInit(0.U(c.dataBits.W))
+
+  // Auxiliary read sequencing: 0 = depth line, 1 = stencil line.
+  val auxPhase = RegInit(0.U(1.W))
+  // Stencil/depth decision latched from sTest.
+  val stencilOld = RegInit(0.U(8.W))
+  val stencilNew = RegInit(0.U(8.W))
+  val stencilDirty = RegInit(false.B)
+  val depthDirty = RegInit(false.B)
+
+  // Fast clear sequencer.
+  val clrPhase = RegInit(0.U(2.W))
+  val clrBase = RegInit(0.U(c.addrBits.W))
+  val clrBytes = RegInit(0.U(32.W))
+  val clrAddr = RegInit(0.U(c.addrBits.W))
+  val clrEnd = RegInit(0.U(c.addrBits.W))
+  val clrNpix = RegInit(0.U(32.W))
+  val clrMask = RegInit(0.U(3.W))
+  val clrColor0 = RegInit(0.U(32.W))
+  val clrColor1 = RegInit(0.U(32.W))
+  val clrDepth = RegInit(0.U(32.W))
+  val clrStencil = RegInit(0.U(8.W))
 
   io.busy := busy
   io.done := done
   io.passed := passed
   io.fault := fault
+  io.cleared := cleared
+  io.clearLines := clearLines
+  io.cycles := cycles
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -169,65 +308,276 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     words.asUInt
   }
 
+  /** Replace two adjacent words of a 512-bit line. */
+  def replaceWordPair(line: UInt, widx: UInt, w0: UInt, w1: UInt): UInt = {
+    val words = Wire(Vec(16, UInt(32.W)))
+    for (i <- 0 until 16) { words(i) := wordOf(line, i) }
+    for (i <- 0 until 16) {
+      when(widx === i.U) { words(i) := w0; words((i + 1) % 16) := w1 }
+    }
+    words.asUInt
+  }
+
+  /** Read one byte of a 512-bit line. */
+  def readByte(line: UInt, bidx: UInt): UInt =
+    (line >> (bidx << 3))(7, 0)
+
+  /** Replace one byte of a 512-bit line. */
+  def replaceByte(line: UInt, bidx: UInt, b: UInt): UInt = {
+    val bytes = Wire(Vec(64, UInt(8.W)))
+    for (i <- 0 until 64) { bytes(i) := line(8 * i + 7, 8 * i) }
+    for (i <- 0 until 64) { when(bidx === i.U) { bytes(i) := b } }
+    bytes.asUInt
+  }
+
+  // Exact IEC 61966-2-1 sRGB EOTF, 8-bit code -> 16-bit linear.
+  val SrgbDecode16: Seq[Int] = Seq(
+    0, 20, 40, 60, 80, 99, 119, 139, 159, 179, 199, 219,
+    241, 264, 288, 313, 340, 367, 396, 427, 458, 491, 526, 562,
+    599, 637, 677, 718, 761, 805, 851, 898, 947, 997, 1048, 1101,
+    1156, 1212, 1270, 1330, 1391, 1453, 1517, 1583, 1651, 1720, 1790, 1863,
+    1937, 2013, 2090, 2170, 2250, 2333, 2418, 2504, 2592, 2681, 2773, 2866,
+    2961, 3058, 3157, 3258, 3360, 3464, 3570, 3678, 3788, 3900, 4014, 4129,
+    4247, 4366, 4488, 4611, 4736, 4864, 4993, 5124, 5257, 5392, 5530, 5669,
+    5810, 5953, 6099, 6246, 6395, 6547, 6700, 6856, 7014, 7174, 7335, 7500,
+    7666, 7834, 8004, 8177, 8352, 8528, 8708, 8889, 9072, 9258, 9445, 9635,
+    9828, 10022, 10219, 10417, 10619, 10822, 11028, 11235, 11446, 11658, 11873, 12090,
+    12309, 12530, 12754, 12980, 13209, 13440, 13673, 13909, 14146, 14387, 14629, 14874,
+    15122, 15371, 15623, 15878, 16135, 16394, 16656, 16920, 17187, 17456, 17727, 18001,
+    18277, 18556, 18837, 19121, 19407, 19696, 19987, 20281, 20577, 20876, 21177, 21481,
+    21787, 22096, 22407, 22721, 23038, 23357, 23678, 24002, 24329, 24658, 24990, 25325,
+    25662, 26001, 26344, 26688, 27036, 27386, 27739, 28094, 28452, 28813, 29176, 29542,
+    29911, 30282, 30656, 31033, 31412, 31794, 32179, 32567, 32957, 33350, 33745, 34143,
+    34544, 34948, 35355, 35764, 36176, 36591, 37008, 37429, 37852, 38278, 38706, 39138,
+    39572, 40009, 40449, 40891, 41337, 41785, 42236, 42690, 43147, 43606, 44069, 44534,
+    45002, 45473, 45947, 46423, 46903, 47385, 47871, 48359, 48850, 49344, 49841, 50341,
+    50844, 51349, 51858, 52369, 52884, 53401, 53921, 54445, 54971, 55500, 56032, 56567,
+    57105, 57646, 58190, 58737, 59287, 59840, 60396, 60955, 61517, 62082, 62650, 63221,
+    63795, 64372, 64952, 65535
+  )
+  val srgbDecode = VecInit(SrgbDecode16.map(_.U(16.W)))
+
+  /** Nearest 8-bit sRGB encoding of a 16-bit linear value.
+    *
+    * `cnt` is the number of decode entries strictly below `lin` (the decode
+    * table is monotonic), so the two candidates are `cnt-1` and `cnt`. Ties go
+    * to the upper code value, matching the Python reference.
+    */
+  def srgbEncode(lin: UInt): UInt = {
+    val cmp = VecInit(Seq.tabulate(256)(i => srgbDecode(i) < lin)).asUInt
+    val cnt = PopCount(cmp) // 0..256
+    val idx = Mux(cnt >= 256.U, 255.U, cnt)(7, 0)
+    val upper = srgbDecode(idx)
+    val lower = srgbDecode(Mux(idx === 0.U, 0.U, idx - 1.U))
+    val useUpper = (idx === 0.U) || ((upper - lin) <= (lin - lower))
+    Mux(useUpper, idx, Mux(idx === 0.U, 0.U, idx - 1.U))
+  }
+
   val fragAddr = fragBase + (idx << 6)
 
-  // Pixel address and 64-byte line addresses; the pixel word is at bits 5:2.
-  // Bounds were checked, so pixel < 2^24 fits 32 bits; keep the adder narrow.
   val pixel = (fragY * width.pad(32) + fragX)(31, 0)
+  val colorShift = Mux(colorFormat === 3.U, 3.U, 2.U)
+  val pixelColorOff = (pixel << colorShift).pad(c.addrBits)
   val pixelOff: UInt = (pixel << 2).pad(c.addrBits)
-  val colorAddr = colorBase + pixelOff
+  val colorAddr = colorBase + pixelColorOff
   val depthAddr = depthBase + pixelOff
+  val stencilAddr = stencilBase + pixel.pad(c.addrBits)
   val colorLineAddr = alignDown64(colorAddr)
   val depthLineAddr = alignDown64(depthAddr)
+  val stencilLineAddr = alignDown64(stencilAddr)
   val colorWordIdx = colorAddr(5, 2)
   val depthWordIdx = depthAddr(5, 2)
+  val stencilByteIdx = stencilAddr(5, 0)
 
   // --------------------------------------------------------------- blending
-  val srcAlpha = fragColor(31, 24)
-
-  /** Round-to-nearest `(s*a + d*(255-a)) / 255` for one 8-bit channel. */
-  def alphaBlend(s: UInt, d: UInt): UInt = {
-    val num = (s * srcAlpha) + (d * (255.U - srcAlpha)) + 127.U
-    (num / 255.U)(7, 0)
+  /** One blended channel.
+    *
+    * `maxv` is the channel maximum (255/1023/3/65535), `fmax` the alpha
+    * factor range (255 or 65535) and `w` the channel width.
+    */
+  def blendCh(mode: UInt, s: UInt, d: UInt, a: UInt, da: UInt,
+              maxv: Int, fmax: Int, w: Int): UInt = {
+    val S = s.pad(64)
+    val D = d.pad(64)
+    val A = a.pad(64)
+    val DA = da.pad(64)
+    val FM = fmax.U(64.W)
+    val MX = maxv.U(64.W)
+    def div(x: UInt): UInt = ((x + (fmax / 2).U(64.W)) / FM)(w - 1, 0)
+    val sum = S + D
+    val add = Mux(sum > MX, MX(w - 1, 0), sum(w - 1, 0))
+    MuxLookup(mode, s)(Seq(
+      1.U -> div(S * A + D * (FM - A)),
+      2.U -> add,
+      3.U -> Mux(s < d, s, d),
+      4.U -> Mux(s > d, s, d),
+      5.U -> Mux(d > s, d - s, 0.U(w.W)),
+      6.U -> Mux(s > d, s - d, 0.U(w.W)),
+      7.U -> div(S * (FM - DA) + D * DA),
+      8.U -> div(S * (FM - A) + D * A)
+    ))
   }
 
-  /** Saturating add for one 8-bit channel. */
-  def addBlend(s: UInt, d: UInt): UInt = {
-    val sum = s.pad(9) + d.pad(9)
-    Mux(sum > 255.U, 255.U(9.W), sum)(7, 0)
+  /** Blend and mask one 8-bit-packed word (RGBA8 or sRGB8_ALPHA8). */
+  def blend8Word(src: UInt, dst: UInt): UInt = {
+    val sa = src(31, 24)
+    val da = dst(31, 24)
+    val srgb = colorFormat === 2.U
+    val channels = Seq.tabulate(3)(i => {
+      val s = src(8 * i + 7, 8 * i)
+      val d = dst(8 * i + 7, 8 * i)
+      val blended = Mux(srgb,
+        srgbEncode(blendCh(blendMode, s * 257.U, srgbDecode(d), sa * 257.U,
+                           da * 257.U, 65535, 65535, 16)),
+        blendCh(blendMode, s, d, sa, da, 255, 255, 8))
+      Mux(writeMask(i), blended, d)
+    })
+    val alpha = Mux(writeMask(3), blendCh(blendMode, sa, da, sa, da, 255, 255, 8), da)
+    Cat(alpha, channels(2), channels(1), channels(0))
   }
 
-  def blendChannel(s: UInt, d: UInt): UInt =
-    Mux(blendMode === 1.U, alphaBlend(s, d),
-      Mux(blendMode === 2.U, addBlend(s, d), s))
-
-  /** Apply the per-channel write mask to a packed RGBA8 value. */
-  def masked(blended: UInt, dst: UInt): UInt =
+  /** Blend and mask one RGB10A2 word. */
+  def blend10Word(src: UInt, dst: UInt): UInt = {
+    def unpack(w: UInt, off: Int): UInt = w(off + 9, off)
+    val srcA = src(31, 30)
+    val dstA = dst(31, 30)
+    val a8 = srcA * 85.U
+    val da8 = dstA * 85.U
+    val r = blendCh(blendMode, unpack(src, 0), unpack(dst, 0), a8, da8, 1023, 255, 10)
+    val g = blendCh(blendMode, unpack(src, 10), unpack(dst, 10), a8, da8, 1023, 255, 10)
+    val b = blendCh(blendMode, unpack(src, 20), unpack(dst, 20), a8, da8, 1023, 255, 10)
+    val a = blendCh(blendMode, srcA, dstA, a8, da8, 3, 255, 2)
     Cat(
-      Mux(writeMask(3), blended(31, 24), dst(31, 24)),
-      Mux(writeMask(2), blended(23, 16), dst(23, 16)),
-      Mux(writeMask(1), blended(15, 8), dst(15, 8)),
-      Mux(writeMask(0), blended(7, 0), dst(7, 0))
+      Mux(writeMask(3), a, dstA),
+      Mux(writeMask(2), b, unpack(dst, 20)),
+      Mux(writeMask(1), g, unpack(dst, 10)),
+      Mux(writeMask(0), r, unpack(dst, 0))
     )
+  }
+
+  /** Blend and mask a 64-bit RGBA16 value; returns (low word, high word). */
+  def blend16Words(src: UInt, dst: UInt): (UInt, UInt) = {
+    val srcA = src(63, 48)
+    val dstA = dst(63, 48)
+    val ch = Seq.tabulate(4)(i => {
+      val s = src(16 * i + 15, 16 * i)
+      val d = dst(16 * i + 15, 16 * i)
+      Mux(writeMask(i), blendCh(blendMode, s, d, srcA, dstA, 65535, 65535, 16), d)
+    })
+    val out = Cat(ch(3), ch(2), ch(1), ch(0))
+    (out(31, 0), out(63, 32))
+  }
+
+  def bytePairMask(mask: UInt): UInt =
+    Cat(Fill(2, mask(3)), Fill(2, mask(2)), Fill(2, mask(1)), Fill(2, mask(0)))
 
   /** Byte strobe for one pixel word (4 channel bytes). */
   def pixelStrb(mask: UInt, widx: UInt): UInt =
     (mask.pad(64) << (widx << 2))(63, 0)
 
+  // ---------------------------------------------------------- test functions
+  def stencilPass(value: UInt): Bool =
+    MuxLookup(stencilFunc, false.B)(Seq(
+      1.U -> ((stencilRef & stencilReadMask) < (value & stencilReadMask)),
+      2.U -> ((stencilRef & stencilReadMask) === (value & stencilReadMask)),
+      3.U -> ((stencilRef & stencilReadMask) <= (value & stencilReadMask)),
+      4.U -> ((stencilRef & stencilReadMask) > (value & stencilReadMask)),
+      5.U -> ((stencilRef & stencilReadMask) =/= (value & stencilReadMask)),
+      6.U -> ((stencilRef & stencilReadMask) >= (value & stencilReadMask)),
+      7.U -> true.B
+    ))
+
+  def stencilApply(op: UInt, value: UInt): UInt =
+    MuxLookup(op, value)(Seq(
+      1.U -> 0.U(8.W),
+      2.U -> stencilRef,
+      3.U -> Mux(value === 255.U, 255.U(8.W), value + 1.U),
+      4.U -> Mux(value === 0.U, 0.U(8.W), value - 1.U),
+      5.U -> (~value)(7, 0),
+      6.U -> (value + 1.U),
+      7.U -> (value - 1.U)
+    ))
+
+  def depthPass(src: UInt, dst: UInt): Bool =
+    MuxLookup(depthFunc, false.B)(Seq(
+      0.U -> (src < dst),
+      1.U -> (src <= dst),
+      2.U -> true.B,
+      3.U -> false.B,
+      4.U -> (src > dst),
+      5.U -> (src >= dst),
+      6.U -> (src === dst),
+      7.U -> (src =/= dst)
+    ))
+
+  // ---------------------------------------------------------- configuration
+  val isClear = io.cfg.clearMask.orR
+  val colorAlignBad = Mux(io.cfg.colorFormat === 3.U,
+                          io.cfg.colorBase(2, 0) =/= 0.U,
+                          io.cfg.colorBase(1, 0) =/= 0.U)
+  val depthUsed = Mux(isClear, io.cfg.clearMask(1), io.cfg.depthEnable)
   val badConfig =
     (io.cfg.widthIn === 0.U) || (io.cfg.widthIn > MaxDim.U) ||
     (io.cfg.heightIn === 0.U) || (io.cfg.heightIn > MaxDim.U) ||
-    (io.cfg.fragBase(5, 0) =/= 0.U) ||
-    (io.cfg.colorBase(1, 0) =/= 0.U) ||
-    (io.cfg.depthEnable && (io.cfg.depthBase(1, 0) =/= 0.U))
+    colorAlignBad ||
+    (depthUsed && (io.cfg.depthBase(1, 0) =/= 0.U)) ||
+    (!isClear && io.cfg.fragBase(5, 0) =/= 0.U)
+  val unsupported =
+    (io.cfg.stencilEnable || io.cfg.clearMask(2)) && io.cfg.depthFormat === 0.U
+
+  // ------------------------------------------------------ fast-clear pattern
+  val clrColor4Data = VecInit(Seq.fill(16)(clrColor0)).asUInt
+  val clrColor8Data = VecInit(Seq.tabulate(16)(
+    i => if (i % 2 == 0) clrColor0 else clrColor1)).asUInt
+  val clrDepthData = VecInit(Seq.fill(16)(clrDepth)).asUInt
+  val clrPackedStencilData =
+    VecInit(Seq.fill(16)(Cat(clrStencil, 0.U(24.W)))).asUInt
+  val clrStencilData = VecInit(Seq.fill(64)(clrStencil)).asUInt
+
+  val AllBytes = "hFFFFFFFFFFFFFFFF".U(64.W)
+  val Depth24Mask = "h7777777777777777".U(64.W)
+  val StencilPackedMask = "h8888888888888888".U(64.W)
+  val StencilByteMask = "hFFFFFFFFFFFFFFFF".U(64.W) // one byte per pixel
+
+  val clrFieldMask = Mux(clrPhase === 0.U, AllBytes,
+    Mux(clrPhase === 1.U, Mux(depthFormat === 2.U, AllBytes, Depth24Mask),
+      Mux(depthFormat === 1.U, StencilPackedMask, StencilByteMask)))
+  val clrData = Mux(clrPhase === 0.U,
+    Mux(colorFormat === 3.U, clrColor8Data, clrColor4Data),
+    Mux(clrPhase === 1.U, clrDepthData,
+      Mux(depthFormat === 1.U, clrPackedStencilData, clrStencilData)))
+
+  def clrValidMask: UInt = {
+    val start = Mux(clrAddr < clrBase, (clrBase - clrAddr)(6, 0), 0.U(7.W))
+    val end = Mux(clrAddr + 64.U > clrEnd, (clrEnd - clrAddr)(6, 0), 64.U(7.W))
+    val fromStart = (~0.U(64.W) << start)(63, 0)
+    val belowEnd = (Fill(64, 1.U) >> (64.U - end))(63, 0)
+    fromStart & belowEnd
+  }
+
+  def startClear(p: UInt, base: UInt, bytes: UInt): Unit = {
+    clrPhase := p
+    clrBase := base
+    clrBytes := bytes
+    clrAddr := alignDown64(base)
+    clrEnd := base + bytes.pad(c.addrBits)
+    state := sClearWr
+  }
+
+  def stencilClearBase: UInt =
+    Mux(depthFormat === 2.U, stencilBase, depthBase)
+  def stencilClearBytes: UInt =
+    Mux(depthFormat === 2.U, clrNpix, clrNpix << 2)
 
   // ---------------------------------------------------------------- control
   switch(state) {
     is(sIdle) {
       when(io.start && !busy) {
+        val npix = io.cfg.widthIn * io.cfg.heightIn
         fragBase := io.cfg.fragBase
         colorBase := io.cfg.colorBase
         depthBase := io.cfg.depthBase
+        stencilBase := io.cfg.stencilBase
         fragCount := io.cfg.fragCount
         width := io.cfg.widthIn
         height := io.cfg.heightIn
@@ -236,14 +586,58 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         depthFunc := io.cfg.depthFunc
         blendMode := io.cfg.blendMode
         writeMask := io.cfg.writeMask
+        colorFormat := io.cfg.colorFormat
+        depthFormat := io.cfg.depthFormat
+        stencilEnable := io.cfg.stencilEnable
+        stencilFunc := io.cfg.stencilFunc
+        stencilRef := io.cfg.stencilRef
+        stencilReadMask := io.cfg.stencilReadMask
+        stencilWriteMask := io.cfg.stencilWriteMask
+        stencilSfail := io.cfg.stencilSfail
+        stencilZfail := io.cfg.stencilZfail
+        stencilZpass := io.cfg.stencilZpass
+        clearMask := io.cfg.clearMask
+        clearColor0 := io.cfg.clearColor0
+        clearColor1 := io.cfg.clearColor1
+        clearDepth := io.cfg.clearDepth
+        clearStencil := io.cfg.clearStencil
+        clrNpix := npix
+        clrMask := io.cfg.clearMask
+        clrColor0 := io.cfg.clearColor0
+        clrColor1 := io.cfg.clearColor1
+        clrDepth := io.cfg.clearDepth
+        clrStencil := io.cfg.clearStencil
+        clrPhase := 0.U
         idx := 0.U
         passed := 0.U
+        cleared := 0.U
+        clearLines := 0.U
+        cycles := 0.U
         fault := 0.U
         fragPass := false.B
+        stencilDirty := false.B
+        depthDirty := false.B
         busy := true.B
         when(badConfig) {
           fault := 1.U
           state := sFinish
+        }.elsewhen(unsupported) {
+          fault := 3.U
+          state := sFinish
+        }.elsewhen(isClear) {
+          cleared := npix
+          val colorBytes = npix << Mux(io.cfg.colorFormat === 3.U, 3.U, 2.U)
+          val depthBytes = npix << 2
+          val stBytes = Mux(io.cfg.depthFormat === 2.U, npix, npix << 2)
+          val stBase = Mux(io.cfg.depthFormat === 2.U, io.cfg.stencilBase,
+                           io.cfg.depthBase)
+          when(io.cfg.clearMask(0)) {
+            startClear(0.U, io.cfg.colorBase, colorBytes)
+          }.elsewhen(io.cfg.clearMask(1)) {
+            startClear(1.U, io.cfg.depthBase, depthBytes)
+          }.otherwise {
+            startClear(2.U, stBase, stBytes)
+          }
         }.elsewhen(io.cfg.fragCount === 0.U) {
           state := sFinish
         }.otherwise {
@@ -265,73 +659,140 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         val line = io.mem.resp.bits.data
         fragX := wordOf(line, 0)
         fragY := wordOf(line, 1)
-        fragDepth := wordOf(line, 2)(23, 0)
+        fragDepth := wordOf(line, 2)
         fragColor := wordOf(line, 6)
+        fragColor64 := Cat(wordOf(line, 8), wordOf(line, 7))
         state := sFragCheck
       }
     }
 
     is(sFragCheck) {
+      val needDepthRead = depthEnable ||
+        (stencilEnable && depthFormat === 1.U)
+      val needStencilRead = stencilEnable && depthFormat === 2.U
       when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
         fault := 2.U
         state := sFinish
-      }.elsewhen(depthEnable) {
-        state := sDepthReq
+      }.elsewhen(needDepthRead) {
+        auxPhase := 0.U
+        state := sAuxReq
+      }.elsewhen(needStencilRead) {
+        auxPhase := 1.U
+        state := sAuxReq
       }.otherwise {
-        fragPass := true.B
-        state := sColorReq
+        state := sTest
       }
     }
 
-    // ------------------------------------------------------------- depth test
-    is(sDepthReq) {
+    // -------------------------------------------------------- auxiliary read
+    is(sAuxReq) {
       io.mem.req.valid := true.B
-      io.mem.req.bits.addr := depthLineAddr
-      when(io.mem.req.ready) { state := sDepthWait }
+      io.mem.req.bits.addr := Mux(auxPhase === 0.U, depthLineAddr, stencilLineAddr)
+      when(io.mem.req.ready) { state := sAuxWait }
     }
 
-    is(sDepthWait) {
+    is(sAuxWait) {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
-        depthLine := io.mem.resp.bits.data
-        state := sDepthCheck
+        when(auxPhase === 0.U) { depthLine := io.mem.resp.bits.data }
+          .otherwise { stencilLine := io.mem.resp.bits.data }
+        val needStencilRead = stencilEnable && depthFormat === 2.U
+        when(auxPhase === 0.U && needStencilRead) {
+          auxPhase := 1.U
+          state := sAuxReq
+        }.otherwise {
+          state := sTest
+        }
       }
     }
 
-    is(sDepthCheck) {
-      val dstDepth = readWord(depthLine, depthWordIdx)(23, 0)
-      val depthPass = MuxLookup(depthFunc, false.B)(
+    // ------------------------------------------------- stencil + depth test
+    is(sTest) {
+      val depthWord = readWord(depthLine, depthWordIdx)
+      val dstDepth = Mux(depthFormat === 2.U, depthWord, depthWord(23, 0).pad(32))
+      val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
+      val stencilVal = Mux(depthFormat === 2.U,
+                           readByte(stencilLine, stencilByteIdx), depthWord(31, 24))
+      val stencilOk = Mux(stencilEnable, stencilPass(stencilVal), true.B)
+      val depthOk = Mux(depthEnable, depthPass(srcDepth, dstDepth), true.B)
+      val op = Mux(!stencilOk, stencilSfail, Mux(depthOk, stencilZpass, stencilZfail))
+      val raw = stencilApply(op, stencilVal)
+      val merged = (raw & stencilWriteMask) | (stencilVal & ~stencilWriteMask)
+      val sDirty = stencilEnable && (merged =/= stencilVal)
+      val dDirty = depthEnable && depthWrite && stencilOk && depthOk
+      val packed = depthFormat === 1.U
+      val sepStencilWrite = (depthFormat === 2.U) && sDirty
+      val packedWrite = packed && (sDirty || dDirty)
+      val plainDepthWrite = (depthFormat =/= 1.U) && dDirty
+      val pass = stencilOk && depthOk
+
+      stencilOld := stencilVal
+      stencilNew := merged
+      stencilDirty := sDirty
+      depthDirty := dDirty
+      fragPass := pass
+
+      when(sepStencilWrite) {
+        state := sStencilWr
+      }.elsewhen(packedWrite || plainDepthWrite) {
+        state := sDepthWr
+      }.otherwise {
+        state := Mux(pass, sColorReq, sNext)
+      }
+    }
+
+    // ------------------------------------------------------- stencil write
+    is(sStencilWr) {
+      val data = replaceByte(stencilLine, stencilByteIdx, stencilNew)
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := stencilLineAddr
+      io.mem.req.bits.data := data
+      io.mem.req.bits.strb := (1.U(64.W) << stencilByteIdx)(63, 0)
+      when(io.mem.req.ready) { state := sStencilWrWait }
+    }
+
+    is(sStencilWrWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(depthDirty) { state := sDepthWr }
+          .otherwise { state := Mux(fragPass, sColorReq, sNext) }
+      }
+    }
+
+    // ---------------------------------------------------------- depth write
+    is(sDepthWr) {
+      val depthWord = readWord(depthLine, depthWordIdx)
+      val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
+      val srcDepthLow = srcDepth(23, 0)
+      val newDepth = Mux(depthDirty, srcDepthLow, depthWord(23, 0))
+      val newStencil = Mux(stencilDirty, stencilNew, stencilOld)
+      val packedWord = Cat(newStencil, newDepth)
+      val packedMask = Mux(depthDirty, 0x7.U(4.W), 0.U(4.W)) |
+        Mux(stencilDirty, 0x8.U(4.W), 0.U(4.W))
+      val data = MuxLookup(depthFormat, Cat(depthWord(31, 24), srcDepthLow))(
         Seq(
-          0.U(2.W) -> (fragDepth < dstDepth),
-          1.U(2.W) -> (fragDepth <= dstDepth),
-          2.U(2.W) -> true.B,
-          3.U(2.W) -> false.B
+          0.U -> Cat(depthWord(31, 24), srcDepthLow),
+          1.U -> packedWord,
+          2.U -> srcDepth
         )
       )
-      fragPass := depthPass
-      when(depthPass && depthWrite) {
-        state := sDepthWr
-      }.elsewhen(depthPass) {
-        state := sColorReq
-      }.otherwise {
-        // Failed fragments are discarded: no color read/write, not counted.
-        state := sNext
-      }
-    }
-
-    is(sDepthWr) {
+      val bytes = MuxLookup(depthFormat, 0x7.U(4.W))(
+        Seq(0.U -> 0x7.U(4.W), 1.U -> packedMask, 2.U -> 0xF.U(4.W))
+      )
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := depthLineAddr
-      io.mem.req.bits.data :=
-        replaceWord(depthLine, depthWordIdx, Cat(readWord(depthLine, depthWordIdx)(31, 24), fragDepth))
-      io.mem.req.bits.strb := pixelStrb(0x7.U(4.W), depthWordIdx)
+      io.mem.req.bits.data := replaceWord(depthLine, depthWordIdx, data)
+      io.mem.req.bits.strb := pixelStrb(bytes, depthWordIdx)
       when(io.mem.req.ready) { state := sDepthWrWait }
     }
 
     is(sDepthWrWait) {
       io.mem.resp.ready := true.B
-      when(io.mem.resp.valid) { state := sColorReq }
+      when(io.mem.resp.valid) {
+        state := Mux(fragPass, sColorReq, sNext)
+      }
     }
 
     // ------------------------------------------------------------ color blend
@@ -355,18 +816,28 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
 
     is(sColorWr) {
-      val dst = readWord(colorLine, colorWordIdx)
-      val blended = Cat(
-        blendChannel(fragColor(31, 24), dst(31, 24)),
-        blendChannel(fragColor(23, 16), dst(23, 16)),
-        blendChannel(fragColor(15, 8), dst(15, 8)),
-        blendChannel(fragColor(7, 0), dst(7, 0))
-      )
+      val idxWord = colorWordIdx
+      when(colorFormat === 3.U) {
+        val d0 = readWord(colorLine, idxWord)
+        val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
+        val (n0, n1) = blend16Words(fragColor64, Cat(d1, d0))
+        io.mem.req.bits.data := replaceWordPair(colorLine, idxWord, n0, n1)
+        io.mem.req.bits.strb :=
+          (bytePairMask(writeMask).pad(64) << (idxWord << 2))(63, 0)
+      }.otherwise {
+        val dst = readWord(colorLine, idxWord)
+        val blended = Mux(colorFormat === 1.U, blend10Word(fragColor, dst),
+                          blend8Word(fragColor, dst))
+        // The 10:10:10:2 fields are not byte-aligned, so an enabled field
+        // writes the whole 32-bit pixel word (disabled fields carry the
+        // destination value).
+        val strbMask = Mux(colorFormat === 1.U, 0xF.U(4.W), writeMask)
+        io.mem.req.bits.data := replaceWord(colorLine, idxWord, blended)
+        io.mem.req.bits.strb := pixelStrb(strbMask, idxWord)
+      }
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := colorLineAddr
-      io.mem.req.bits.data := replaceWord(colorLine, colorWordIdx, masked(blended, dst))
-      io.mem.req.bits.strb := pixelStrb(writeMask, colorWordIdx)
       when(io.mem.req.ready) { state := sColorWrWait }
     }
 
@@ -385,10 +856,53 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       }
     }
 
+    // ------------------------------------------------------------ fast clear
+    is(sClearWr) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := clrAddr
+      io.mem.req.bits.data := clrData
+      io.mem.req.bits.strb := clrValidMask & clrFieldMask
+      when(io.mem.req.ready) { state := sClearWait }
+    }
+
+    is(sClearWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) { state := sClearNext }
+    }
+
+    is(sClearNext) {
+      clearLines := clearLines + 1.U
+      when(clrAddr + 64.U >= clrEnd) {
+        when(clrPhase === 0.U) {
+          when(clrMask(1)) {
+            startClear(1.U, depthBase, clrNpix << 2)
+          }.elsewhen(clrMask(2)) {
+            startClear(2.U, stencilClearBase, stencilClearBytes)
+          }.otherwise {
+            state := sFinish
+          }
+        }.elsewhen(clrPhase === 1.U) {
+          when(clrMask(2)) {
+            startClear(2.U, stencilClearBase, stencilClearBytes)
+          }.otherwise {
+            state := sFinish
+          }
+        }.otherwise {
+          state := sFinish
+        }
+      }.otherwise {
+        clrAddr := clrAddr + 64.U
+        state := sClearWr
+      }
+    }
+
     is(sFinish) {
       busy := false.B
       done := true.B
       state := sIdle
     }
   }
+
+  when(busy) { cycles := cycles + 1.U }
 }

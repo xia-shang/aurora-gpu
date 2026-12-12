@@ -185,8 +185,14 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   /** One-cycle completion pulse. */
   val done = Output(Bool())
   val passed = Output(UInt(32.W))
-  /** 0 none, 1 bad config, 2 out-of-range fragment. */
+  /** 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config. */
   val fault = Output(UInt(8.W))
+  /** Pixels filled by the last fast-clear job (0 for fragment jobs). */
+  val cleared = Output(UInt(32.W))
+  /** 64-byte line writes issued by the last fast-clear job. */
+  val clearLines = Output(UInt(32.W))
+  /** Clock cycles from `start` to `done` for the last job. */
+  val cycles = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 

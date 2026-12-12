@@ -327,6 +327,14 @@ With depth disabled the depth target is neither read nor written, but
 record word 6. The fragment count passed to the ROP is the rasterizer's live
 `fragCount` (the same value that sizes the FS grid).
 
+The DRAW descriptor carries only the legacy subset: RGB8 colour, D24 depth,
+`blend_mode` 0..2 and the 4-bit channel mask. The G6.4 ROP v2 state (RGB10A2/
+sRGB8_ALPHA8/RGBA16 colour, D24S8/D32 depth, nine blend modes, stencil and
+fast clear) is programmed through the host MMIO window `0x0400..0x0434`
+(`docs/perf.md` §3.4) while `CP_ENABLE` is clear; a CP DRAW leaves those
+registers at their legacy defaults. Extending the descriptor is deferred with
+the G6.4 driver work.
+
 ## 6. Execution sequences
 
 ### 6.1 DISPATCH

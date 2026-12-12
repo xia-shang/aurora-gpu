@@ -278,9 +278,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropHeight = RegInit(128.U(32.W))
   val ropDepthEnable = RegInit(false.B)
   val ropDepthWrite = RegInit(false.B)
-  val ropDepthFunc = RegInit(0.U(2.W))
-  val ropBlendMode = RegInit(0.U(2.W))
+  val ropDepthFunc = RegInit(0.U(3.W))
+  val ropBlendMode = RegInit(0.U(4.W))
   val ropWriteMask = RegInit(0xF.U(4.W))
+  // G6.4 ROP v2 configuration (host MMIO only).
+  val ropColorFormat = RegInit(0.U(2.W))
+  val ropDepthFormat = RegInit(0.U(2.W))
+  val ropStencilEnable = RegInit(false.B)
+  val ropStencilFunc = RegInit(0.U(3.W))
+  val ropStencilRef = RegInit(0.U(8.W))
+  val ropStencilReadMask = RegInit(0xFF.U(8.W))
+  val ropStencilWriteMask = RegInit(0xFF.U(8.W))
+  val ropStencilSfail = RegInit(0.U(3.W))
+  val ropStencilZfail = RegInit(0.U(3.W))
+  val ropStencilZpass = RegInit(0.U(3.W))
+  val ropStencilBase = RegInit(0.U(32.W))
+  val ropClearMask = RegInit(0.U(3.W))
+  val ropClearColor0 = RegInit(0.U(32.W))
+  val ropClearColor1 = RegInit(0.U(32.W))
+  val ropClearDepth = RegInit(0.U(32.W))
+  val ropClearStencil = RegInit(0.U(8.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -515,6 +532,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
       HostRegs.ROP_PASSED.U(16.W) -> ropPassed,
       HostRegs.ROP_FAULT.U(16.W) -> Cat(0.U(24.W), ropFault),
+      HostRegs.ROP_COLOR_FORMAT.U(16.W) -> Cat(0.U(30.W), ropColorFormat),
+      HostRegs.ROP_DEPTH_FORMAT.U(16.W) -> Cat(0.U(30.W), ropDepthFormat),
+      HostRegs.ROP_STENCIL_ENABLE.U(16.W) -> Cat(0.U(31.W), ropStencilEnable),
+      HostRegs.ROP_STENCIL_FUNC.U(16.W) ->
+        Cat(0.U(5.W), ropStencilWriteMask, ropStencilReadMask,
+            ropStencilRef, ropStencilFunc),
+      HostRegs.ROP_STENCIL_OPS.U(16.W) ->
+        Cat(0.U(23.W), ropStencilZpass, ropStencilZfail, ropStencilSfail),
+      HostRegs.ROP_STENCIL_BASE.U(16.W) -> ropStencilBase,
+      HostRegs.ROP_CLEAR.U(16.W) -> Cat(0.U(29.W), ropClearMask),
+      HostRegs.ROP_CLEAR_COLOR0.U(16.W) -> ropClearColor0,
+      HostRegs.ROP_CLEAR_COLOR1.U(16.W) -> ropClearColor1,
+      HostRegs.ROP_CLEAR_DEPTH.U(16.W) -> ropClearDepth,
+      HostRegs.ROP_CLEAR_STENCIL.U(16.W) -> Cat(0.U(24.W), ropClearStencil),
+      HostRegs.ROP_CLEARED.U(16.W) -> rop.io.cleared,
+      HostRegs.ROP_CLEAR_LINES.U(16.W) -> rop.io.clearLines,
+      HostRegs.ROP_CYCLES.U(16.W) -> rop.io.cycles,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -665,9 +699,29 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_HEIGHT.U(16.W)) { ropHeight := io.host.wdata }
       is(HostRegs.ROP_DEPTH_ENABLE.U(16.W)) { ropDepthEnable := io.host.wdata(0) }
       is(HostRegs.ROP_DEPTH_WRITE.U(16.W)) { ropDepthWrite := io.host.wdata(0) }
-      is(HostRegs.ROP_DEPTH_FUNC.U(16.W)) { ropDepthFunc := io.host.wdata(1, 0) }
-      is(HostRegs.ROP_BLEND_MODE.U(16.W)) { ropBlendMode := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_DEPTH_FUNC.U(16.W)) { ropDepthFunc := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_BLEND_MODE.U(16.W)) { ropBlendMode := io.host.wdata(3, 0) }
       is(HostRegs.ROP_WRITE_MASK.U(16.W)) { ropWriteMask := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT.U(16.W)) { ropColorFormat := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_DEPTH_FORMAT.U(16.W)) { ropDepthFormat := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_STENCIL_ENABLE.U(16.W)) { ropStencilEnable := io.host.wdata(0) }
+      is(HostRegs.ROP_STENCIL_FUNC.U(16.W)) {
+        ropStencilFunc := io.host.wdata(2, 0)
+        ropStencilRef := io.host.wdata(10, 3)
+        ropStencilReadMask := io.host.wdata(18, 11)
+        ropStencilWriteMask := io.host.wdata(26, 19)
+      }
+      is(HostRegs.ROP_STENCIL_OPS.U(16.W)) {
+        ropStencilSfail := io.host.wdata(2, 0)
+        ropStencilZfail := io.host.wdata(5, 3)
+        ropStencilZpass := io.host.wdata(8, 6)
+      }
+      is(HostRegs.ROP_STENCIL_BASE.U(16.W)) { ropStencilBase := io.host.wdata }
+      is(HostRegs.ROP_CLEAR.U(16.W)) { ropClearMask := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_CLEAR_COLOR0.U(16.W)) { ropClearColor0 := io.host.wdata }
+      is(HostRegs.ROP_CLEAR_COLOR1.U(16.W)) { ropClearColor1 := io.host.wdata }
+      is(HostRegs.ROP_CLEAR_DEPTH.U(16.W)) { ropClearDepth := io.host.wdata }
+      is(HostRegs.ROP_CLEAR_STENCIL.U(16.W)) { ropClearStencil := io.host.wdata(7, 0) }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -990,6 +1044,25 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.depthFunc := Mux(cpEnableSrc, cp.io.rop.depthFunc, ropDepthFunc)
   rop.io.cfg.blendMode := Mux(cpEnableSrc, cp.io.rop.blendMode, ropBlendMode)
   rop.io.cfg.writeMask := Mux(cpEnableSrc, cp.io.rop.writeMask, ropWriteMask)
+  // G6.4 formats/stencil/clear are host-MMIO only; the CP DRAW descriptor
+  // still carries the legacy RGBA8/D24/blend subset.
+  rop.io.cfg.colorFormat := Mux(cpEnableSrc, 0.U, ropColorFormat)
+  rop.io.cfg.depthFormat := Mux(cpEnableSrc, 0.U, ropDepthFormat)
+  rop.io.cfg.stencilEnable := Mux(cpEnableSrc, false.B, ropStencilEnable)
+  rop.io.cfg.stencilFunc := Mux(cpEnableSrc, 0.U, ropStencilFunc)
+  rop.io.cfg.stencilRef := Mux(cpEnableSrc, 0.U, ropStencilRef)
+  rop.io.cfg.stencilReadMask := Mux(cpEnableSrc, 0.U, ropStencilReadMask)
+  rop.io.cfg.stencilWriteMask := Mux(cpEnableSrc, 0.U, ropStencilWriteMask)
+  rop.io.cfg.stencilSfail := Mux(cpEnableSrc, 0.U, ropStencilSfail)
+  rop.io.cfg.stencilZfail := Mux(cpEnableSrc, 0.U, ropStencilZfail)
+  rop.io.cfg.stencilZpass := Mux(cpEnableSrc, 0.U, ropStencilZpass)
+  rop.io.cfg.stencilBase := Mux(cpEnableSrc, 0.U,
+                                Cat(0.U((c.addrBits - 32).W), ropStencilBase))
+  rop.io.cfg.clearMask := Mux(cpEnableSrc, 0.U, ropClearMask)
+  rop.io.cfg.clearColor0 := Mux(cpEnableSrc, 0.U, ropClearColor0)
+  rop.io.cfg.clearColor1 := Mux(cpEnableSrc, 0.U, ropClearColor1)
+  rop.io.cfg.clearDepth := Mux(cpEnableSrc, 0.U, ropClearDepth)
+  rop.io.cfg.clearStencil := Mux(cpEnableSrc, 0.U, ropClearStencil)
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault
