@@ -8,8 +8,10 @@ Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 212 mock check
 plus a simulator vecadd integration. RTL module-level testbenches cover
 `SharedMem` atomics, MMU, ROP, the CP, the standalone `MMAUnit`, and the G3
 Chisel benches for the warp scheduler, per-warp scoreboard and shared-memory
-bank probe; ALU/FPU/LSU/L1/L2 benches, random ISA differential, formal,
-coverage and CI are still absent.
+bank probe; dedicated ALU/FPU/LSU/L1/L2 benches, formal, coverage and CI are
+still absent. The random ISA differential covers integer ALU/SETP/MISC, finite
+FP32 and 32-bit `LDG`/`STG` with a compared memory window; control flow, faults
+and wider memory types remain open.
 
 This is the **bring-up baseline** verification status. The production
 verification plan is layered (`V0`–`V5`: calibrated gem5 timing/cycle model,
@@ -94,6 +96,10 @@ python3 tests/run_g3_sim.py
 
 # Seeded random integer-ALU/SETP/MISC differential (emulator vs RTL)
 python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300
+
+# Seeded random finite-FP32 and global-memory (LDG/STG) differentials
+python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp
+python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem
 
 # G5 MMA-enabled RTL system (opt-in, serial, 28 GB cap). The default build
 # stays MMA-free; this rebuilds 1 CU x 2 warps with useMMA=true.
@@ -198,6 +204,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G3.3b subgroup/warp ops + per-lane EXIT codes | `python3 tests/run_g3_subgroup_sim.py` | `g3_subgroup` 2,040 cycles: full 32-lane mask, a divergent even/odd path mask and a post-`KILL` 16-lane mask; every word matches the emulator (`BALLOT.SYNC` 0xffff/0x00ff, `MATCH.ANY` 0xffff0000/0x000f..0xf000, `REDUX.ADD` 496/120/376, signed `MIN` -20/-8, `MAX` 11/7, `AND` 0, `OR` 31/15, `XOR` 0); `g3_exitcode` 1,016 cycles: lanes 0..15 exit with codes 1..16, running lanes read `%exitcode`=0 and the dump matches the emulator; an undefined `REDUX` selector, a split-warp `BALLOT.SYNC` and ten raw reserved-field/operand vectors all fault with code 1 |
 | Random int ISA differential (ALU/SETP/MISC) | `python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300` | PASS: seeds 0..63 × 300 random body instructions, every GPR/predicate dump word matches the emulator; RTL execution count equals the assembled instruction count; max 12,551 RTL cycles |
 | Random FP32 differential (finite normals) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp` | PASS: seeds 0..31 × 200 FADD/FSUB/FMUL/FMIN/FMAX/FSETP instructions, every GPR/predicate word matches the emulator; max 12,031 RTL cycles. The first FP run found and fixed real FPU bugs (FMIN/FMAX signed zero, FADD zero sign, FP32Mul subnormal normalization and overflow) |
+| Random memory differential (G8.2c, 32-bit LDG/STG) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem` | PASS: seeds 0..31 × 200 seeded `LDG`/`STG` `.U32`/`.S32` instructions (aligned word offsets, optional predication, load→ALU/store reuse) over an initialized 8 KiB window; every GPR/predicate word and all 2,048 data words match the emulator; RTL execution count equals the assembled count; max 42,515 RTL cycles. Deferred: 64/128-bit, unaligned/byte/half-word, atomics, shared/constant/local, cache operators, MMU, coalescing/miss stress, control flow and faults |
 | FPU/MmuPortArbiter unit benches | `scripts/sbt.sh hw "testOnly aurora.FPUSpec aurora.MmuArbiterSpec"` | 5/5 pass: FMIN/FMAX signed-zero rules, FADD/FSUB zero sign, FMUL subnormal/normal/overflow, and the single-outstanding arbiter's owner routing, backpressure and round-robin |
 | G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); the scheduler/scoreboard unit benches already run at 4 warps. Not simulation-regressed at 4 warps. |
 | G5 MMA-enabled system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | PASS: `smem_wide` + four fault cases unchanged; `gemm_mma_f16` 5,112 cycles / 40 issued / 2 MMA, `gemm_mma` INT8 3,064 / 53 / 2, `coopmat_gemm_f16` 7,160 / 144 / 2, `coopmat_gemm_int8` 7,160 / 143 / 2; every 0x1000..0x25ff dump matches the emulator word-for-word. Build: 4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS, 121 MB SV, 372 C++ files, 29.8 MB binary. |
