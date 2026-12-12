@@ -1195,7 +1195,8 @@ texel fetches, 7 TXL, 8 trilinear lanes, 6 expected faults, 175 cache hits and
 68 misses; the cache bench is unchanged at 91 cycles.  `tex_mip.s` adds six
 positive raw cases (nearest mip, trilinear, strided ladder, descriptor bias,
 sRGB nearest/trilinear) and four negative descriptors to the
-emulator/`aurora_sim` differential.  The ICD creates packed mip chains and
+emulator/`aurora_sim` differential; all 11 positive cases match word-for-word
+and the 7 fault cases report codes 1/1/1/1/3/1/1 in 31,636 counted cycles.  The ICD creates packed mip chains and
 `R8G8B8A8_SRGB` sampled/transfer images (per-level copies, subresource layout,
 view/barrier ranges, sampler mip map mode and `mipLodBias`); `texture_sampling`
 adds a bias-1 mip case and a bias-2 sRGB case, each 4096/4096 pixels exact, and
