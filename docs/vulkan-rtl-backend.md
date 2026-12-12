@@ -175,7 +175,7 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
 | Primitive assembly (lists), near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1) |
 | Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records |
-| Varying interpolation, scissor | host | temporarily host-side until G6.2; it reads the RTL transformed vertices, so it no longer re-derives clip→screen |
+| Varying interpolation, scissor | host | temporarily host-side until G6.2; it uses the same double-precision viewport math as the host reference so both backends interpolate identically. Coverage is the RTL fixed-point path. |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
 | Depth test/write, colour mask | **RTL** | `O`; 24-bit unsigned depth, four compare functions |
@@ -585,7 +585,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, cull, framebuffers up to 128×128. No MSAA, RTL textures, geometry, early-Z, far-plane clipping, top-left fill rule or blending; primitives crossing the near plane are dropped. Larger framebuffers and other depth comparisons fail loudly (no host fallback). The host RefBackend texture path (`TEX`/`TLD`, one sampled RGBA8 image) is not available here. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, RTL culling (G6.1), near/far + 2w guard-band clipping (G6.1), framebuffers up to 128×128. No MSAA, RTL textures, geometry, early-Z, top-left fill rule or blending. Triangle lists only. Larger framebuffers and other depth comparisons fail loudly (no host fallback). The host RefBackend texture path (`TEX`/`TLD`, one sampled RGBA8 image) is not available here. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

@@ -292,17 +292,20 @@ no far-plane clip. The render pass supports sample count 1 or fixed-pattern 4
 ### RTL graphics path (G6)
 
 With `AURORA_VK_BACKEND=sim`, `vkCmdDraw` for the subset above runs the vertex
-shader, the A20 rasterizer, the fragment shader and the ROP on the RTL model.
-The host performs only the fixed-function work the A20 does not implement
-(input assembly, clip→screen 16.16, culling, scissor, perspective-correct
-varying interpolation, float colour packing, D32↔24-bit depth).  The
-`demo_triangle_rtl` and `demo_cube_rtl` CTests run each demo through the loader
-at 64×64 with both backends and compare the images pixel for pixel; the cube
-demo additionally checks its CPU reference coverage, face colours, hidden-face
-rejection and depth buffer.  The exact subset, the four simulator passes per
-draw, the loud-failure table, measured cycles and the limitations (no MSAA,
-textures, geometry, early-Z, far-plane clip or top-left rule; 128×128 maximum
-framebuffer; 24-bit RTL depth) are in
+shader, the G6.1 primitive assembler, the A20 rasterizer, the fragment shader
+and the ROP on the RTL model. The host performs only the work the RTL does not:
+vertex attribute fetch, scissor, perspective-correct varying/depth
+interpolation (G6.2), float colour packing and D32↔24-bit depth staging.
+Triangle-list assembly, near/far + guard-band clipping, culling, the
+perspective divide and the viewport transform execute in
+`PrimitiveAssembler.scala`. The `demo_triangle_rtl` and `demo_cube_rtl` CTests
+run each demo through the loader at 64×64 with both backends and compare the
+images pixel for pixel; the cube demo additionally checks its CPU reference
+coverage, face colours, hidden-face rejection and depth buffer.  The exact
+subset, the four simulator passes per draw, the loud-failure table, measured
+cycles and the limitations (no MSAA, textures, geometry, early-Z or top-left
+rule; triangle lists only; 128×128 maximum framebuffer; 24-bit RTL depth) are
+in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 
 The raw A20 pipeline (no ICD) remains available for stage-level checks:

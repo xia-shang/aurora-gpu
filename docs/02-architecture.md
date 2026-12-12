@@ -38,9 +38,10 @@
 > accesses are serialised 32-bit transactions).
 > A discrete PCIe/VRAM host is **not** in the plan: the GPU
 > is SoC-integrated and shares system memory with the CPU. The RTL rasterizer
-> is intentionally simple: no top-left fill rule, no back-face culling, no
-> perspective-correct interpolation, no far-plane clip and no early-Z; the ROP
-> does depth test/write and blending after shading. See `docs/07-roadmap.md` §3.
+> is intentionally simple: no top-left fill rule, no perspective-correct
+> interpolation and no early-Z. The G6.1 primitive assembler in front of it
+> does the near/far + guard-band clipping and back-face culling; the ROP does
+> depth test/write and blending after shading. See `docs/07-roadmap.md` §3.
 >
 > The current MMIO map is in `docs/04-driver-api.md` §3 and the current CP
 > register map in `docs/cp-abi.md` §9; the CP/ring map in §6 below is the older

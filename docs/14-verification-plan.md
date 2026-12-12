@@ -307,7 +307,7 @@ exists.
 | RTL compute: vecadd | 1,020 cycles, C[0..31]=0..31, `STATUS.done` (`docs/06` §9) | V2 (partial) | One fixed config, directed test |
 | RTL atomics | `atomic_sum` 3,068 cycles, 1,344/1,344 words vs emulator | V2 (partial) | 32-bit only; SoC-scope atomicity is best-effort RMW |
 | RTL coalescer | 7 kernels, coalesced vs serialised byte-identical; 64→4 requests / 36→6 transactions | V1/V2 (partial) | 4-byte-aligned groups only; wide accesses serialised |
-| RTL graphics | Triangle 101,374 cycles; depth/blend 5,832 fragments pixel-checked; depth-tested cube and 32×32 SoC triangle 392 fragments | V2 (partial) | Bring-up rasterizer: no top-left rule, quads, perspective-correct, culling, far clip, early-Z |
+| RTL graphics | G6.1 assembler differential (11 cases word/pixel-exact), Vulkan cull/winding, triangle 1,352 pixels, depth/blend 5,832 fragments pixel-checked, depth-tested cube 1,663 pixels | V2 (partial) | Bring-up rasterizer: no top-left rule, quads or perspective-correct interpolation; early-Z open. G6.1 covers culling and near/far/guard-band clip |
 | CP ring | CP unit 0 failures, 131 cycles, 8 launches; SoC ring DISPATCH/DRAW pass | V1/V2 (partial) | Single 16-byte ring; no contexts/preemption |
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
