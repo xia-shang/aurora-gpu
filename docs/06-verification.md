@@ -177,6 +177,11 @@ The Khronos validation layer is external; tests run with
 failures. Fault injection covers illegal instruction, misaligned access, page
 fault, divergent branch, barrier deadlock, trap, watchdog (ISA codes 1–7), and
 AXI errors once the SoC bridge/controller is exercised under fault injection.
+Since G7.6b every CU fault also latches a precise first-fault record (PC, fault
+code, lane/warp, virtual address, load/store/fetch access) that the directed CP
+bench, the SoC `--ring-multi` CU-fault stage and the four `--mmu`
+instruction-fetch fault cases check exactly; the CP mirrors it per context with
+the command opcode and context id.
 
 ## 8. CI plan
 No CI file is checked in. Target jobs: Python (`unittest`, assembler
@@ -266,8 +271,9 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM):
 | Test | Result |
 |---|---|
 | CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
-| CP multi-context bench (G7) | `CP context test: 0 failure(s), 338 cycles, 2 mem writes, 57 ctx0 active, 252 ctx1 active — PASS` |
-| SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 19,115 cycles; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44 |
+| CP multi-context bench (G7) | `CP context test: 0 failure(s), 1344 cycles, 2 mem writes, 83 ctx0 active, 609 ctx1 active — PASS` (G7.6b adds directed CU-fault evidence phases 10/11) |
+| SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
+| SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 210,942 cycles |
 | SoC vecadd, MMIO path (regression) | PASS, `errors=0`, ~11.5k cycles |
 | SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, ~12.7k cycles, `CP_IRQ_STATUS=0x5`, head==tail |
 | SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, ~146k cycles |
