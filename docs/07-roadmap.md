@@ -13,14 +13,14 @@ as clearly-labelled bring-up history and mapping.
 the shipped shader set, G3 has a first partial slice (G3.1/G3.3/G3.6/G3.7, including
 RTL divergence/reconvergence), and G8 has its first
 increment (release gate + conformance plan); G4–G7 have bring-up foundations
-only (Sv39 data-path MMU, INT8/FP16 MMA, raster/ROP, four-context MCU
+only (Sv39 data-path MMU, general compute, raster/ROP, four-context MCU
 firmware) and none meets its exit gate. "Implemented" below means the
 documented bring-up workload runs at a fixed configuration; it is not a
 production claim. The normative G8 status is
 [roadmap §G8](13-real-gpu-roadmap.md#g8--validation-performance-conformance-and-release).
 
-Counts on this revision: **389 Python tests (5 skipped)**, **29 CTest entries**
-(18 core + 2 Python-driven; 3 skip without `aurora_sim`), plus the Verilator
+Counts on this revision: **391 Python tests (5 skipped)**, **31 CTest entries**
+(8 skip without `aurora_sim`), plus the Verilator
 system/unit tests recorded in [verification §9](06-verification.md#9-measured-bring-up-results-simulator).
 Dates are deliberately absent: the plan is ordered by dependency and by the
 architecture gate in §4, not by calendar time.
@@ -55,11 +55,11 @@ explicit deferrals for every phase.
 | Phase | Status | Focus | Exit gate | V-levels |
 |---|---|---|---|---|
 | **G0** Baseline freeze, measurement, relabelling | **done** | Freeze the bring-up baseline: manifest, gate re-run, counter baseline, relabel; **no architecture change** | Manifest + evidence table; reproducible counters; no unsupported claim | V0/V1 current + gem5 L0 |
-| **G1** AISA v2, memory model, reference semantics | in progress | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/FP8/TF32/INT8/INT4, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
-| **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy, cooperative-matrix lowering; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
+| **G1** AISA v2, memory model, reference semantics | in progress | 128-bit warp-SIMT ISA, 64+ registers, uniform datapath, divergence/reconvergence, FP16/BF16/INT8 numerics, 64-bit flat addressing, scoped memory model; assembler, emulator, gem5 interpreter | Spec frozen; assembler round-trip; divergence + litmus vectors; gem5 L0 gate `--strict`; no RTL change needed | V0 + L0 |
+| **G2** LLVM shader compiler | done for the shipped shader set | SPIR-V → LLVM IR → AISA backend; liveness RA, uniform-branch policy; legacy compiler removed | All loader/CTest entries run on LLVM; differential evidence recorded before legacy removal; pinned LLVM 18 toolchain | V0 + V5 CTest |
 | **G3** Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice) | 4 schedulers/SM, GTO, scoreboards, operand collector, banked 256 KiB/SM RF, 16–32 warps, mask-stack reconvergence, MSHR/sectored L1, 64/128-bit LSU, banked shared memory, PMU | Unit/subsystem/system tests; calibrated model; occupancy/stall counters explain cycles; area/timing trial | V0/V1/V2 + V3 L1 |
 | **G4** Memory/UMA, MMU/IOMMU, coherence | partial | Sliced write-back L2 + controller + ECC + zero/constant compression; I/O-coherent L2, non-coherent L1; shared GPU MMU + PASID/ASID + I-fetch translation (32-bit code VA, shared per-CU port) + shootdown; RISC-V IOMMU; 48-bit VA/PA | Litmus on gem5+RTL; IOMMU isolation; UMA boot; I-fetch/shootdown; ECC injection | V1/V2 + formal + V3 L1 |
-| **G5** Compute/tensor + LLM | partial | FP16/BF16/FP8/TF32/INT8/INT4 MMA, FP32 accumulate, `ldmatrix`, TMA-class async copy + `mbarrier`, cooperative matrix on the RTL path, LLM kernels; standard extensions only | Numerics per advertised shape/type; cooperative-matrix CTS subset; LLM kernels on RTL/gem5 with counters; compiler lowers the same shaders | V0/V1/V2 + V5 |
+| **G5** General Vulkan compute | partial | Storage buffers/images, atomics, shared memory, barriers, 64-bit integer/float where required, compute/graphics interop and robust feature validation; no matrix or AI accelerator | General-compute workloads on RTL and gem5 with counters; validation errors are failures; no host-only compute claim | V0/V1/V2 + V5 |
 | **G6** Graphics v2 on the RTL path | partial | Primitive assembly/clip/cull, top-left + 2×2 quads + perspective-correct, early-Z/Hi-Z, 4× MSAA, ROP resolve/compression, real TMUs/texture cache, geometry staging; graphics on the RTL ICD | Pixel-exact triangle/cube/textured/MSAA on RTL; graphics CTS subset; no host-only graphics claim | V1/V2 + V5 |
 | **G7** Front-end, contexts, preemption, firmware | partial | RISC-V GSP firmware, multi-ring CP, per-process contexts/ASID/VMID, doorbells, boundary-first preemption, save/restore, per-context reset, power/clock gating | Multi-context isolation; bounded preemption latency; save/restore correct; reset recovers a hang; gem5 full-system context test | V1/V2 + V3 L1 |
 | **G8** Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan) | UVM/random/formal, random ISA differential RTL-vs-emulator, coverage, PMU/perf tooling, tracked dEQP-VK CTS subset, stress/soak, release criteria; **consumes [`14-verification-plan.md`](14-verification-plan.md)** | V0–V5 green for the release config; every earlier gate re-runs from clean; CTS expected-failure list; release evidence bundle | V0–V5 + release gate |
@@ -103,8 +103,7 @@ continues the work in G0–G8.
 | M1 SIMT core | ✅ bring-up | ALU/FP/MEM/CTRL/MISC subset matches the emulator for the tested kernels; vecadd and branch_loop complete with `STATUS.done` |
 | M2 Compute | ✅ bring-up (1-D dispatch) | Workgroup dispatch, 32 KiB shared memory, `BAR.SYNC`, 32-bit atomics, conservative coalescer; vecadd/SAXPY/reduction/atomics pass in RTL |
 | M3 Graphics | ✅ bring-up core path | VS → rasterizer → FS → ROP with depth/blend, triangle and depth/cube demos, 32×32 SoC triangle; rasterizer gaps in §5 |
-| M4 Vulkan | ✅ bring-up subset | ICD through the system loader, compute + headless graphics, `SimBackend` compute on RTL, LLM extensions, cooperative matrix lowered to AISA MMA (executed by the RefBackend), timeline/sync2, tracing |
-| M5 AI | 🟡 partial | INT8 + FP16 `MMA.M16N8K16` in assembler/emulator/gem5/RTL; tiled GEMM kernels; numerics and RTL/emulator differentials; 64/128-bit shared staging. Open: BF16/FP8/TF32/INT4, `ldmatrix`/swizzle, async copies, RTL cooperative matrix, multi-warp MMA |
+| M4 Vulkan | ✅ bring-up subset | ICD through the system loader, compute + headless graphics, `SimBackend` compute on RTL, FP16/INT8 storage and arithmetic, timeline/sync2, tracing |
 | M6 Host / SoC | 🟡 partial | RV32I + GPU SoC (4 MiB SRAM) passes vecadd, triangle, CP ring and Sv39 MMU; in-GPU PicoRV32 firmware processor RTL-verified (contexts, CP ownership, command-boundary preemption). Target: UMA system memory; PCIe/DRM are not planned |
 
 Milestone tags (`m1-compute`, `m2-compute`, `m3-graphics`, `m3-rop`, `m4-*`,
@@ -127,7 +126,7 @@ document is [`10-gem5.md`](10-gem5.md); the layered plan is
 2. **Pass the gem5 L0 architecture gate.** Run
    `thirdparty/aurora-gem5/tests/run_arch_gate.sh` against the native gem5
    model. Current vectors: vecadd, saxpy_f32, relu, shared_reduce, atomic_sum,
-   isa_alu, isa_fp, isa_misc, mma_f16. The gate is pinned to
+   isa_alu, isa_fp, isa_misc. The gate is pinned to
    `thirdparty/gem5` (`fed0e07`); evidence is in [`10-gem5.md`](10-gem5.md) §10.
 3. **Then change and test the RTL/SoC.** RTL implementation, Verilator system
    tests, standalone module benches where they exist, and an SoC run if the
@@ -136,8 +135,7 @@ document is [`10-gem5.md`](10-gem5.md); the layered plan is
 A change without gem5-gate evidence is **not accepted**, even if the emulator
 and RTL tests pass. Docs-only corrections are exempt. The gate applies to new
 ISA instructions, MMU/coalescer/cache protocol changes, memory-model changes,
-SoC-bus/UMA/memory-map changes, and new accelerator blocks (MMA/cooperative
-matrix, texture, DMA). Pure bug fixes that restore documented behaviour still
+SoC-bus/UMA/memory-map changes, and new blocks (texture, DMA). Pure bug fixes that restore documented behaviour still
 need the existing test commands but not a new gate run.
 
 The functional gate (P0) stays mandatory in G0/G1. The calibrated timing model
@@ -151,7 +149,7 @@ phases build on. It is not the forward plan; use §2 for that.
 | Phase | Work | State (bring-up) | Continues as |
 |---|---|---|---|
 | P0. gem5 architecture gate | Pinned gem5 submodule + native `AuroraGPU` SimObject, config, firmware, `run_arch_gate.sh` | ✅ implemented; still mandatory | G0/G1 gate; V3 calibration added by G8 |
-| P1. LLM / matrix | Cooperative-matrix lowering; FP16 MMA RTL; tiled kernels | 🟡 partial (INT8+FP16; wider shapes/types open) | G1 (encodings), G2 (lowering), G5 (implementation) |
+| P1. Legacy accelerator path | Retained as unmaintained regression assets | 🟡 legacy only | none (out of product scope; see §8) |
 | P2. Memory and MMU | I-fetch translation (32-bit code VA, shared per-CU port), ASIDs/privilege, hardware A/D, wide/unaligned coalescing | 🟡 partial (Sv39 on global data + fetch; wide accesses serialised; no shared MMU/fetch uTLB) | G1 (semantics), G3/G4 (implementation) |
 | P3. Vulkan graphics on RTL | Graphics in `SimBackend`; top-left, perspective-correct, culling, far clip, early-Z | 🟡 partial (RTL demo path; ICD graphics on host) | G6 |
 | P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | 🟡 partial (RTL TMU increment 1: `TEX`/`TLD`, nearest/bilinear, clamp/repeat, 4 KiB 2-way cache; host RefBackend texture increment; RTL MSAA, mips/sRGB/anisotropy/BC-ASTC and 4 TMUs open) | G6 |
@@ -165,7 +163,7 @@ work, P1 was the nearest product-facing gap, P2 removed memory-model limits,
 P3/P4 were meant to make RTL graphics real, P6 changed the memory map, and P7
 was deliberately additive. The G plan reorders the *production* work: ISA and
 compiler first (G1/G2), then microarchitecture and memory (G3/G4), then
-tensor/graphics/front-end (G5–G7), with verification closing each phase.
+general compute/graphics/front-end (G5–G7), with verification closing each phase.
 
 ## 5. Bring-up gaps (current state, not the full production gap list)
 
@@ -183,8 +181,8 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 | 6 | Textures / MSAA | **RTL TMU increment 1 (G6.6b):** class-5 `TEX`/`TLD` execute on a per-CU TMU with a 4 KiB 2-way read-only cache (2 MSHRs), RGBA8 nearest/bilinear, clamp/repeat and the exact Q16.16 contract; raw and ICD tests compare against the fixed-point model. Mipmaps/LOD, trilinear/anisotropy, sRGB, integer/compare/BC-ASTC formats, 4 TMUs/SM and RTL MSAA remain open |
 | 7 | Vulkan graphics on RTL | **Landed for the triangle/cube subset (G6):** `vkCmdDraw` on `AURORA_VK_BACKEND=sim` drives the A20 rasterizer, AISA VS/FS and RTL ROP (64×64 demos, pixel-checked). Textures, MSAA, geometry and early-Z remain; the non-ICD `tests/graphics/` demos still exercise the raw stage scripts |
 | 8 | Rasterizer features | No top-left fill rule, back-face culling, perspective-correct interpolation, far-plane clip or early-Z; depth is copied from v0 and tested in the ROP (G6) |
-| 9 | MMA | INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a 16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no packed INT8 destination; MMA stays gated out of the default Verilator config (G5) |
-| 10 | Cooperative matrix | `VK_KHR_cooperative_matrix` is advertised for 16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops; the Vulkan runtime executes the lowering on the RefBackend. The RTL `SimBackend` path, packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain open (G5) |
+| 9 | Legacy matrix acceleration | Out of product scope; the bring-up ISA/RTL detail is retained in §8 and is not a roadmap driver |
+| 10 | Legacy matrix API path | Out of product scope; detail is retained in §8 and the RTL path is not implemented |
 | 11 | Atomics/fences | 32-bit only in RTL; the SoC AXI bridge does a best-effort RMW, so device-scope atomicity across masters is phase 2; `MEMBAR` is a no-op (G4) |
 | 12 | L2 integration | Shared 256 KiB **4-way set-associative** write-back L2 integrated in `AuroraTop` (G4.2): exact LRU, four MSHR fill entries (merge + hit-under-miss), all device masters merge into one stream, atomics are forwarded, MMU/CP/raster/ROP traffic passes through, dirty lines flush at host-visible boundaries, `L2_*`/MSHR counters; hashed slices/banks, ECC, sectors and a memory controller remain G4.2 |
 | 13 | Host platform / UMA | The SoC shares 4 MiB on-chip SRAM; general-purpose system memory (DRAM/UMA), its coherence policy and the SoC interrupt controller are not implemented (G4/G7) |
@@ -211,7 +209,7 @@ analysis (what a real GPU does instead, and the tradeoffs) is
 
 Full CTS conformance (a tracked subset is the target), ray tracing, mesh
 shaders, video, multi-GPU, chiplets, per-thread-PC independent thread
-scheduling, TBDR, sparse tensor formats, FP64 and vendor-specific extensions.
+scheduling, TBDR, sparse matrix formats, FP64 and vendor-specific extensions.
 The full list is
 [`13-real-gpu-roadmap.md` §6.1](13-real-gpu-roadmap.md#61-non-goals-for-the-real-gpu-v2-program).
 
@@ -219,7 +217,7 @@ The full list is
 
 The explicit failure-mode list is
 [`13-real-gpu-roadmap.md` §6.2](13-real-gpu-roadmap.md#62-what-would-make-it-a-toy):
-scalar-only cooperative matrix, no divergence, no L2/MSHRs, no coherence story,
+a scalar-only matrix API, no divergence, no L2/MSHRs, no coherence story,
 no contexts/preemption, host-only graphics, no texture/MSAA, a functional-only
 gem5 model used for performance claims, an LLVM-based shader compiler as the
 only compiler, claims without CTS/workload/counters, and no implementation
@@ -235,3 +233,24 @@ target.
 - Current vs target architecture: [`02-architecture.md`](02-architecture.md).
 - SoC/UMA contract: [`09-host-integration.md`](09-host-integration.md).
 - Why gem5 gates ISA changes: §4 above.
+
+## 8. Legacy, out of product scope
+
+The bring-up accelerator path is retained as unmaintained regression history.
+It does not gate this roadmap, is not advertised and is not developed further.
+
+- **M5 AI (legacy):** INT8 + FP16 `MMA.M16N8K16` in assembler/emulator/gem5/RTL;
+  tiled GEMM kernels; numerics and RTL/emulator differentials; 64/128-bit
+  shared staging. Open legacy items: BF16/FP8/TF32/INT4, `ldmatrix`/swizzle,
+  async copies, RTL cooperative matrix, multi-warp MMA.
+- **MMA gap (legacy):** INT8 and FP16 `M16N8K16` in RTL and gem5 (FP16 is a
+  16-cycle FP32 chain); TF32/`MMA.SYNC`/`WMMA.LOAD`/`WMMA.STORE` reserved; no
+  packed INT8 destination; the unit stays gated out of the default Verilator
+  config.
+- **Cooperative matrix (legacy):** `VK_KHR_cooperative_matrix` is advertised
+  for 16×16×16 Subgroup tiles and lowered to two `MMA.M16N8K16` ops; the Vulkan
+  runtime executes the lowering on the RefBackend. The RTL `SimBackend` path,
+  packed-fragment staging (`LDSM`/`WMMA.LOAD`) and wider-K encodings remain
+  open and are not planned.
+- **gem5 gate (legacy):** the `mma_f16` vector is a legacy regression vector and
+  is not part of the product gate list in §4.1.

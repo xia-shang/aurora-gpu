@@ -18,8 +18,8 @@ Every run recorded as evidence must state:
 
 1. **Revision** — commit and any worktree/tag, plus submodule SHAs when the
    test uses `thirdparty/picorv32` or `thirdparty/gem5`.
-2. **Configuration** — CU/warp counts, `useMmu`, `useMMA`, coalescer state,
-   cache sizes, memory size/latency, gem5 CPU/GPU parameters.
+2. **Configuration** — CU/warp counts, `useMmu`, accelerator-unit state,
+   coalescer state, cache sizes, memory size/latency, gem5 CPU/GPU parameters.
 3. **Command** — the exact script/command line, copied from §5 or the owning
    document.
 4. **Seed/iteration** — for random or soak tests, the seed set, instruction
@@ -54,13 +54,13 @@ Authority for the sources of truth:
 | V2 | SoC full-system RTL | Verilator `AuroraSoC` TB, firmware, fault injection, soak | partial |
 | V3 | Calibrated gem5 timing | gem5 L0/L1/L2, stats, RTL PMU traces | L0 + L1 calibration v1 (8 fit kernels, snapshot) and v2 (refit on current RTL, worst 7.7%) + held-out v1/v2 (v2: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%); open on structural gaps (no timing DMA/MSHR/DRAM, no divergence coverage) |
 | V4 | FPGA/emulation | synthesis + FPGA flow, long soak | not started |
-| V5 | Vulkan CTS/conformance + LLM | dEQP-VK subset, loader, validation layers, LLM workloads | not started (CTest only) |
+| V5 | Vulkan CTS/conformance | dEQP-VK subset, loader, validation layers | not started (CTest only) |
 
 ### V0 — Unit/block testbenches
 
 | Field | Plan |
 |---|---|
-| Scope | Every RTL block with independent state or a protocol: ALU, FPU (FP32/FP16/FP8), LSU/coalescer, L1I/L1D, L2 slice, shared memory (banks/swizzle), MMA/`ldmatrix`, scheduler/scoreboard/RF, MMU/TLB/walker, IOMMU, CP/rings, rasterizer, ROP, TMU/texture cache, MCU. |
+| Scope | Every RTL block with independent state or a protocol: ALU, FPU (FP32/FP16), LSU/coalescer, L1I/L1D, L2 slice, shared memory (banks/swizzle), scheduler/scoreboard/RF, MMU/TLB/walker, IOMMU, CP/rings, rasterizer, ROP, TMU/texture cache, MCU. |
 | Tools | Verilator C++ directed + random TBs; Chisel `assert`; the Python models under `tests/` as golden; formal (SymbiYosys-style) for small arbiters, TLB replacement and ring-pointer arithmetic. No UVM framework is checked in yet. |
 | Entry gate | Interface and semantics frozen in a document; a reference model or formal contract exists; the TB builds in the normal `scripts/build_sim.sh` flow. |
 | Exit gate | Every block in the scope list has a TB; directed corner cases plus N random seeds (N fixed per block); assertions enabled; no X/unknown propagation in TB checks; a coverage report is archived. |
@@ -68,7 +68,7 @@ Authority for the sources of truth:
 | Pass criteria | Zero mismatches against the reference over directed + random corpora; fault codes match the ISA/ABI; no timeout; reset returns the block to its documented state. |
 | Can validate | Block function, corner cases, encode/decode, fault codes, local protocols. |
 | Cannot validate | Integration, system deadlock, real timing, area/power, software interaction. |
-| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench; directed `FPUSpec` (signed zero, subnormal, overflow) and `MmuArbiterSpec` (single-outstanding owner routing/backpressure/round-robin) Chisel benches exist. The G6.6b TMU/texture-cache bench covers TEX/TLD fixed-point sampling, cache hit/miss/merge/MSHR-full/invalidate (`tests/tmu/`). The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC, finite FP32 and 32-bit global memory (LDG/STG, registers plus the data window) through the full RTL against the emulator (64×300 int, 32×200 FP, 32×200 mem pass). MISSING: full ALU/FPU unit TBs, wider LSU/coalescer random corpora, L1I/L1D, scheduler/scoreboard/RF, IOMMU. Coverage is disabled (`VM_COVERAGE=0`). |
+| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; directed `FPUSpec` (signed zero, subnormal, overflow) and `MmuArbiterSpec` (single-outstanding owner routing/backpressure/round-robin) Chisel benches exist. The G6.6b TMU/texture-cache bench covers TEX/TLD fixed-point sampling, cache hit/miss/merge/MSHR-full/invalidate (`tests/tmu/`). The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC, finite FP32 and 32-bit global memory (LDG/STG, registers plus the data window) through the full RTL against the emulator (64×300 int, 32×200 FP, 32×200 mem pass). MISSING: full ALU/FPU unit TBs, wider LSU/coalescer random corpora, L1I/L1D, scheduler/scoreboard/RF, IOMMU. Coverage is disabled (`VM_COVERAGE=0`). |
 
 ### V1 — Subsystem verification
 
@@ -110,7 +110,7 @@ This table is the verification gate around it.
 | Tools | gem5 `RiscvTimingSimpleCPU` + `AuroraGPU` SimObject, stats, timing DMA, cache/MSHR/DRAM models, RTL PMU traces for calibration. |
 | Entry gate | L0 arch gate green on the same ISA revision; RTL PMU baseline exists for the calibration suite. |
 | Exit gate | A calibration report per RTL revision: fixed microbenchmark suite, held-out benchmarks, per-metric error table, versioned `model vN ↔ RTL commit`; the model and RTL move in the same direction on changes that alter the model. |
-| Coverage metrics | Microbenchmark suite: pointer chase, streaming copy/triad, strided/coalesced access, bank-conflict matrix, divergent branch mix, occupancy sweep, atomic contention, GEMM/attention tiles. |
+| Coverage metrics | Microbenchmark suite: pointer chase, streaming copy/triad, strided/coalesced access, bank-conflict matrix, divergent branch mix, occupancy sweep, atomic contention, matrix-multiply tiles. |
 | Pass criteria | Start with targets of ±15% on kernel cycles and ±10% on memory throughput; tighten only when justified. A held-out benchmark outside budget is a model defect, not an accepted result. |
 | Can validate | Queueing, outstanding requests, cache/MSHR pressure, occupancy, bandwidth, relative effects of architecture changes. |
 | Cannot validate | Exact RTL pipeline hazards, clock frequency, area/power, analog/DRAM protocol details, silicon. |
@@ -130,19 +130,19 @@ This table is the verification gate around it.
 | Cannot validate | Tapeout signoff, PDK corners, full thermal/electrical characterisation, production yield. |
 | Current status | Not started. No synthesis target, no FPGA flow, no power/area report. |
 
-### V5 — Vulkan CTS/conformance and LLM workloads
+### V5 — Vulkan CTS/conformance
 
 | Field | Plan |
 |---|---|
-| Scope | The Vulkan 1.3 subset and the standard extensions in [D14](13-real-gpu-roadmap.md#d14--software-vulkan-13-core-subset--standard-extensions-cts-subset); compute and graphics pipelines; LLM GEMV/GEMM/attention kernels. |
+| Scope | The Vulkan 1.3 subset and the standard extensions in [D14](13-real-gpu-roadmap.md#d14--software-vulkan-13-core-subset--standard-extensions-cts-subset); compute and graphics pipelines. |
 | Tools | dEQP-VK subset, system Vulkan loader, `VK_LAYER_KHRONOS_validation` (errors are failures), the Aurora ICD, the RTL `SimBackend`, `aurora-prof`. |
 | Entry gate | A feature is advertised only when the RTL path executes it; the CTest suite is green for both compiler paths (G2); no host-only graphics feature is advertised. |
-| Exit gate | A tracked CTS subset passes with an explicit expected-failure list and no unexplained failure; validation layers are clean; LLM kernels pass correctness tolerances on the RTL and report performance with counters. |
-| Coverage metrics | Feature × CTS test mapping; extensions advertised vs executed; shader stage/opcode coverage; LLM shape/tiling/quantization matrix. |
-| Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id); every LLM kernel has a correctness gate and a stated measurement method. |
-| Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the LLM path. |
-| Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-model performance, display/swapchain behaviour. |
-| Current status | No CTS. 29 CTest entries (5 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); cooperative matrix executes on the RefBackend, not the RTL `SimBackend`; no LLM performance claim. |
+| Exit gate | A tracked CTS subset passes with an explicit expected-failure list and no unexplained failure; validation layers are clean. |
+| Coverage metrics | Feature × CTS test mapping; extensions advertised vs executed; shader stage/opcode coverage. |
+| Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id). |
+| Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the graphics and compute paths. |
+| Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-workload performance, display/swapchain behaviour. |
+| Current status | No CTS. 31 CTest entries (8 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); no performance claim. |
 
 ## 3. Cross-cutting methods
 
@@ -243,7 +243,7 @@ This table is the verification gate around it.
 | G2 | V0 differential + V5 CTest | Compiler differential, pinned toolchain |
 | G3 | V0/V1/V2 + V3 L1 | Calibration report, area/timing trial, PMU explanation |
 | G4 | V1/V2 + formal + V3 L1 | Litmus on gem5+RTL, IOMMU isolation, ECC injection, UMA boot |
-| G5 | V0/V1/V2 + V5 | Numerics per shape/type, cooperative-matrix CTS subset, LLM run |
+| G5 | V0/V1/V2 + V5 | General-compute workloads on RTL, validation clean, no host-only claim |
 | G6 | V1/V2 + V5 | Pixel-exact demos, graphics CTS subset, bandwidth counters |
 | G7 | V1/V2 + V3 L1 | Context isolation, preemption latency, reset recovery |
 | G8 | V0–V5 | Release matrix, CTS expected-failure list, calibration bundle, FPGA report |
@@ -254,14 +254,14 @@ verdict: each phase re-runs the gates it depends on at its own revision.
 ## 5. Current stage: what is verified today
 
 **As of this revision.** The Python suite was run for this docs change:
-**227 tests, 5 skipped, OK** in a checkout with the pinned submodules present.
+**391 tests, 5 skipped, OK** in a checkout with the pinned submodules present.
 The CTest count is derived from `sw/vulkan/CMakeLists.txt` (it needs a
 configured Vulkan build to run); the RTL, SoC, MCU and gem5 numbers below are
 **recorded evidence** from the cited documents, not re-run for this docs
 change. Re-running them on the G0 manifest is G0.2 work.
 
 The numbers in this section are the G0-era baseline snapshot. The current
-executable matrix — 389 Python tests (5 skipped), 20 CTest entries, 32 gem5
+executable matrix — 391 Python tests (5 skipped), 31 CTest entries, 32 gem5
 vectors — is recorded by the release gate in
 [`17-release-gate.md` §5](17-release-gate.md#5-current-matrix). The old table
 is kept as the historical seed of the G0 manifest, not as today's count.
@@ -273,9 +273,9 @@ is kept as the historical seed of the G0 manifest, not as today's count.
 | Code base | master `055332a` (this docs change is on top of it) |
 | Submodules | gem5 `fed0e07e930fecf1e73dce94dd44e69a5bf70c46`; picorv32 `ef203c2b0a3fb793280f5114941416c425c5b461` |
 | Toolchain | JDK 21, sbt 1.10.7, Chisel 6.7.0, Verilator 5.032, g++ 15.2, Python 3.12+ (`docs/08-build.md` §1) |
-| Verilator config | `numCU=1`, `warpsPerCU=2`, `useMMA=false`; SoC adds `useMmu=true`; 256 MiB flat image, 512-bit ports, 4-cycle abstract latency |
-| Python suite | 227 tests, 5 skipped, `OK` |
-| Vulkan CTest | 29 entries, 5 skip without `aurora_sim` |
+| Verilator config | `numCU=1`, `warpsPerCU=2`, accelerator unit disabled; SoC adds `useMmu=true`; 256 MiB flat image, 512-bit ports, 4-cycle abstract latency |
+| Python suite | 391 tests, 5 skipped, `OK` |
+| Vulkan CTest | 31 entries, 8 skip without `aurora_sim` |
 | gem5 gate | L0, 9 vectors, `run_arch_gate.sh`; recorded result in `10-gem5.md` §10 |
 | Claim status | **partial verification only**; no performance, conformance or total-system claim |
 
@@ -303,7 +303,7 @@ exists.
 
 | Area | Evidence | Level | Honest limits |
 |---|---|---|---|
-| Python assembler/emulator/ISA | 227 tests, 5 skipped, `OK`; `docs/06` §2 | V0 | Emulator vs independent model, not RTL; skipped tests need the pinned submodules |
+| Python assembler/emulator/ISA | 391 tests, 5 skipped, `OK`; `docs/06` §2 | V0 | Emulator vs independent model, not RTL; skipped tests need the pinned submodules |
 | RTL compute: vecadd | 1,020 cycles, C[0..31]=0..31, `STATUS.done` (`docs/06` §9) | V2 (partial) | One fixed config, directed test |
 | RTL atomics | `atomic_sum` 3,068 cycles, 1,344/1,344 words vs emulator | V2 (partial) | 32-bit only; SoC-scope atomicity is best-effort RMW |
 | RTL coalescer | 7 kernels, coalesced vs serialised byte-identical; 64→4 requests / 36→6 transactions | V1/V2 (partial) | 4-byte-aligned groups only; wide accesses serialised |
@@ -312,7 +312,7 @@ exists.
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
 | gem5 calibrated timing | v2 fit kernels worst 7.7% (`docs/10` §5.4); 5 held-out kernels on current RTL: 4 PASS/1 WARN/0 FAIL, MAPE 6.7%, worst −14.2% (`docs/10` §5.4); v1 snapshot tables retained in §5.2/§5.3 | V3 **L1 (v2)** | Refit on current RTL, icache/control-flow terms measured; ±15% met on five kernels; no timing DMA/MSHR/DRAM, no bank-aware shared timing, no divergent-branch coverage |
-| Vulkan CTest | 29 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
+| Vulkan CTest | 31 entries, 8 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
 ### 5.2 Not verified today
@@ -328,14 +328,12 @@ exists.
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
 - **Formal and coverage**: no formal properties checked in, coverage disabled.
 - **Fault injection**: AXI/ECC/IOMMU/hang paths not exercised.
-- **Vulkan CTS**: no CTS run; cooperative matrix on the RTL `SimBackend` is open
-  and graphics runs on the host rasterizer.
+- **Vulkan CTS**: no CTS run; graphics runs on the host rasterizer plus the RTL
+  triangle/cube subset.
 - **FPGA/emulation**: not started.
 - **Preemption latency, multi-process isolation, contexts**: not implemented.
 - **Graphics v2**: no top-left rule, quads, perspective-correct interpolation,
   clipping/culling, early-Z, MSAA or texture unit.
-- **Tensor v2**: no BF16/FP8/TF32/INT4, `ldmatrix`, async copies or multi-warp
-  `MMA.SYNC`; the FP16 full-top Verilator build exceeds the host budget.
 - **Compiler**: LLVM-only (SPIR-V → LLVM IR → `opt` → AISA); LLVM 18 is required and a missing `opt` fails loudly.
 
 ## 6. Plan to reach total-system verification
@@ -355,7 +353,7 @@ conformance or silicon/tapeout qualification.
 | MV3 | V2 full-system (UMA, IOMMU, contexts, preemption) | Workload × fault × soak matrix, latency report | G4, G7 |
 | MV4 | V3 calibration v2 | Report `model v2 ↔ RTL commit`, error table, held-out set | G3, G4 — **partial**: `g8timing-v2` report (`model v2 ↔ master c6ce681`) + 8-kernel fit table (worst 7.7%) + 5-kernel held-out table (4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%); v1 tables retained; timing DMA/MSHR/DRAM, bank-aware shared timing and divergence coverage remain |
 | MV5 | V4 FPGA/emulation trial | Bitstream, frequency/utilization/power estimate, 24 h soak | G8 |
-| MV6 | V5 CTS subset + LLM + release gate | CTS results + expected failures, LLM correctness/perf, release checklist | G2, G5, G6, G8 |
+| MV6 | V5 CTS subset + release gate | CTS results + expected failures, release checklist | G2, G5, G6, G8 |
 
 Ordering: MV1 can start now and is a prerequisite for a credible G8; MV2/MV3
 need the G3/G4/G7 RTL; MV4 needs the G3 model plus RTL counters; MV5/MV6 are
@@ -376,7 +374,21 @@ commands, artifacts), not just a passing log in a build directory.
   snapshot tables still fail on the current RTL, and the model has no timing
   DMA/MSHR/DRAM, bank-aware shared timing or divergent-branch coverage.
 - It does not allow a host reference implementation to stand in for an RTL
-  feature: graphics, cooperative matrix and LLM results must name the RTL
+  feature: graphics and compute results must name the RTL
   command that produced them.
 - It does not treat "tests pass" as coverage; V0/V1 require the coverage and
   formal evidence listed above.
+
+## 8. Legacy, out of product scope
+
+The accelerator path is retained as unmaintained regression history and is not
+part of the verification target:
+
+- **Unit bench (legacy):** `MMAUnit` still has a standalone Verilator bench;
+  it is not a V0/V1 product block and has no exit-gate commitment.
+- **Tensor v2 (legacy):** no BF16/FP8/TF32/INT4, `ldmatrix`, async copies or
+  multi-warp `MMA.SYNC`; the FP16 full-top Verilator build exceeds the host
+  budget. These are not tracked gaps for the graphics GPU.
+- **V5 (legacy):** cooperative matrix runs on the RefBackend, not the RTL
+  `SimBackend`; no cooperative-matrix or LLM CTS/performance result is required
+  or claimed.

@@ -3,10 +3,10 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (29 CTest entries with 6 RTL tests skipped when `aurora_sim` is
-absent; vecadd + saxpy + triangle + depth-tested cube + textured cube + LLM
-GEMV + cooperative-matrix GEMM demos, plus compute **and a 64×64 triangle/cube
-graphics slice** on the Verilator RTL model when `aurora_sim` is available).
+Vulkan loader (31 CTest entries with 8 RTL tests skipped when `aurora_sim` is
+absent; vecadd + saxpy + triangle + depth-tested cube + textured cube demos,
+plus compute **and a 64×64 triangle/cube graphics slice** on the Verilator RTL
+model when `aurora_sim` is available).
 The graphics subset is
 one linear RGBA8 colour attachment plus an optional linear D32_SFLOAT depth
 attachment, triangle list, replace blend, depth test/write, (G6 software
@@ -16,16 +16,14 @@ nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
 `vkCmdResolveImage`. Storage images, blending beyond replace, 8× MSAA,
 mipmaps and conformance remain open.
 
-The LLM-oriented subset is implemented and advertised only where it executes:
-FP16 (shaderFloat16) and INT8 arithmetic, 16/8-bit storage buffers, packed
-INT8 dot products (`OpSDot`/`OpUDot` and saturating variants),
-`VK_KHR_cooperative_matrix` (16x16x16, Subgroup scope; INT8->INT32 on the AISA
-`MMA.M16N8K16` path and FP16->FP32 functional emulation on
-`MMA.M16N8K16.F16`), timeline semaphores and `synchronization2`. Descriptor
-indexing and buffer device address are **not** advertised; their feature
-queries report false. `AURORA_VK_TRACE` writes an API/GPU Chrome trace with a
-`tools/perf/aurora_api_trace.py` summary. See
-[`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix)
+The general-compute subset is implemented and advertised only where it
+executes: FP16 (`shaderFloat16`) and INT8 arithmetic, 16/8-bit storage buffers,
+packed INT8 dot products (`OpSDot`/`OpUDot` and saturating variants), atomics,
+shared memory, timeline semaphores and
+`synchronization2`. Descriptor indexing and buffer device address are **not**
+advertised; their feature queries report false. `AURORA_VK_TRACE` writes an
+API/GPU Chrome trace with a `tools/perf/aurora_api_trace.py` summary. See
+[`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix)
 for the exact extension matrix and emulation limits. Unsupported work fails at
 creation time; silent fallbacks are bugs.
 
@@ -33,10 +31,11 @@ creation time; silent fallbacks are bugs.
 production target is the Vulkan 1.3 core subset plus only the standard
 extensions selected in
 [D14](13-real-gpu-roadmap.md#d14--software-vulkan-13-core-subset--standard-extensions-cts-subset);
-an extension is advertised only when the RTL path executes it. Cooperative
-matrix, graphics v2 and LLM are G5/G6 in
-[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
-the CTS, validation-layer and end-to-end evidence required for them is V5 in
+an extension is advertised only when the RTL path executes it. Graphics v2 is
+G6 in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
+and general compute is G5; the CTS, validation-layer and end-to-end evidence
+required for them is V5 in
 [`14-verification-plan.md`](14-verification-plan.md).
 
 `AURORA_VK_BACKEND=sim` executes compute dispatches on the RTL simulator
@@ -59,7 +58,7 @@ graphics subset and measured cycle counts are in
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | blending, MSAA, quads/lines, early-Z |
 | Textures / samplers | **G6 software increment + RTL TMU increment 1:** one sampled RGBA8 2D image in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT, LOD 0; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD`. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV from the rasterizer; the RTL sampler uses the exact Q16.16 contract. | Mipmaps/LOD, trilinear/anisotropy, sRGB, more formats, compare, BC/ASTC, 4 TMUs/SM |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, cooperative matrix; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -85,9 +84,9 @@ core feature (`geometryShader`, `tessellationShader`, `sparseBinding`,
 `shaderFloat64`, `shaderInt64`, `shaderInt16`, `imageCubeArray`,
 `sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
 `samplerAnisotropy`, `occlusionQueryPrecise`, robust buffer access and
-vertex/fragment stage atomics/stores all report false).  The implemented LLM
-features are advertised through extension structures instead -- see the
-extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#llm-extensions-and-feature-matrix).
+vertex/fragment stage atomics/stores all report false).  The implemented
+optional features are advertised through extension structures instead -- see the
+extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix).
 
 Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D colour
 images (including `VK_IMAGE_USAGE_SAMPLED_BIT` textures), `D32_SFLOAT` for
@@ -152,9 +151,8 @@ The compiler is the LLVM pipeline documented in
    divergent warp branch.
 5. Lower LLVM IR to AISA (`sw/vulkan/llvm/llvm_ir_to_aisa.cpp`): builtins from
    `TID/CTAID/NTID/NCTAID`, address pairs from the constant bank, `LDS/STS` for
-   workgroup memory, `BAR.SYNC` for barriers, `MMA.M16N8K16` for cooperative
-   matrix, `TEX`/`TLD` for image sampling/fetch, `LDG`/`STG` for staging and
-   buffers.
+   workgroup memory, `BAR.SYNC` for barriers, `TEX`/`TLD` for image
+   sampling/fetch, `LDG`/`STG` for staging and buffers.
 6. Emit AISA plus the existing `CompileResult` metadata (bindings, local size,
    `smem_bytes`, `GraphicsInfo`).
 
@@ -375,3 +373,18 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 
 See [`docs/04-driver-api.md`](04-driver-api.md) and
 [`docs/07-roadmap.md`](07-roadmap.md).
+
+## 10. Legacy, out of product scope
+
+The tree still contains the bring-up accelerator path. It is retained as
+unmaintained regression history and is **not** part of the Vulkan product
+subset, roadmap or claims:
+
+- `VK_KHR_cooperative_matrix` (16×16×16, Subgroup scope) is still advertised by
+  the RefBackend and lowered to two `MMA.M16N8K16` ops; the RTL `SimBackend`
+  path is not implemented.
+- The INT8/FP16 GEMV and cooperative-matrix GEMM demos (`demo_llm`,
+  `demo_coopmat`) and the `llm_extensions`/`coopmat_lowering` CTests exist only
+  as legacy regression assets.
+- FP8/TF32/INT4 tensor formats, `ldmatrix`, asynchronous copies and multi-warp
+  MMA are not developed.
