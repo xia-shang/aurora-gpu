@@ -1382,8 +1382,11 @@ bool RefBackendImpl::step_ctrl(Ctx& ctx, Warp& w, const aisa::Instr& i,
     switch (op) {
         case aisa::ctrl::BRA:
         case aisa::ctrl::BRA_P: {
+            // Honour PE: a BRA.P word with PE=0 (legacy/raw encoding) is an
+            // unconditional branch, matching the reference emulator.  Builder-
+            // emitted BRA.P always sets PE=1; ignore PI in the PE=0 case.
             const uint32_t take =
-                (op == aisa::ctrl::BRA)
+                (op == aisa::ctrl::BRA || !i.pe)
                     ? (mask & w.active)
                     : ((w.p[i.pred] ^ (i.pi ? 0xFFFFFFFFu : 0u)) & w.active);
             if (take == w.active) {

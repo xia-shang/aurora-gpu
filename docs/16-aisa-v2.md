@@ -266,6 +266,13 @@ Static, enforced by `assembler.validate_divergence` (always on; disable with
 - a `PBREAK` is statically inside at least one open region;
 - at most 8 regions are open at any point in the instruction stream.
 
+The LLVM shader compiler performs the same structural checks while emitting a
+kernel (see [`12-llvm-compiler.md`](12-llvm-compiler.md)): it models the mask
+stack in emitted order, rejects a program that would exceed depth 8, rejects a
+region-less divergent branch, and rejects irreducible CFGs before lowering.
+The reference canonical shape has a distinct unconditional loop preheader; a
+conditional guard block cannot also be a divergent loop's preheader.
+
 Dynamic, enforced by the reference emulator and the gem5 interpreter:
 
 - mask-stack overflow (push at depth 8) and underflow (pop with no region);

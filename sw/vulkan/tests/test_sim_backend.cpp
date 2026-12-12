@@ -207,11 +207,14 @@ int main() {
     CHECK(!bad.ok);
     CHECK(bad.fault.message.find("IMAD.WIDE") != std::string::npos);
 
-    // G2.4: the same LLVM-compiled mask-stack code runs on the RTL model.
-    // Both vectors are structured SPIR-V; the loop exercises PBREAK and the
-    // nested if/else exercises BSSY/BSYNC reconvergence per lane.
+    // G2.4/G2.4b: the same shaders (recompiled with narrow addresses for the
+    // RTL backend) run on the RTL model.  The vectors are structured SPIR-V:
+    // the loop exercises PBREAK, the nested if/else exercises BSSY/BSYNC
+    // reconvergence per lane, and divergent_phi branches on a control-sensitive
+    // phi after a divergent merge.
     {
-        const char* names[] = {"divergent_nested.spv", "divergent_loop.spv"};
+        const char* names[] = {"divergent_nested.spv", "divergent_loop.spv",
+                               "divergent_phi.spv"};
         for (const char* name : names) {
             std::vector<uint8_t> dspv;
             const std::string dpath = std::string(AURORA_SPV_DIR) + "/" + name;
@@ -265,6 +268,10 @@ int main() {
                         (lane & 1u) ? ((lane & 2u) ? 0x11u : 0x12u)
                                     : ((lane & 2u) ? 0x21u : 0x22u);
                     if (got[lane] != want) ++bad_lanes;
+                } else if (std::strcmp(name, "divergent_phi.spv") == 0) {
+                    const bool odd = (lane & 1u) != 0u;
+                    if (got[lane] != (odd ? 0xAAu : 0xBBu)) ++bad_lanes;
+                    if (got[1024 + lane] != (odd ? 1u : 2u)) ++bad_lanes;
                 } else {
                     const uint32_t limit = 2u + (lane & 3u);
                     uint32_t j = 0, s = 0;

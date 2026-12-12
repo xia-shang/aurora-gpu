@@ -21,7 +21,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | LLVM optimization | **Working** | external `opt -passes=verify,mem2reg,instcombine,simplifycfg -S` |
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
 | Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC), LLM GEMV/dot kernels |
-| Divergence / reconvergence | **Working (G2.4)** | uniformity analysis on the optimized LLVM IR; structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else and per-lane break differential vectors run on RefBackend and the RTL sim |
+| Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
 | Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Cooperative matrix | **Working** | 16x16x16 INT8→INT32 and FP16→FP32 GEMM on `MMA.M16N8K16` |
@@ -164,11 +164,23 @@ A parser consumes the optimized IR and emits AISA v1 through
   A uniformity pass over the optimized IR classifies branch conditions.
   Uniform conditions keep the plain branch fast path.  Structured non-uniform
   branches open a `BSSY` region at the branch (or at the loop preheader for a
-  divergent loop), close it with `BSYNC` at the immediate post-dominator, and
-  use per-lane `PBREAK` for loop-exit conditions.  Nested branches that share a
-  merge coalesce into one region.  A divergent branch whose CFG has no
-  structured reconvergence block, or an irreducible/multi-entry loop, is still
-  rejected loudly rather than miscompiled.
+  divergent loop), close it with `BSYNC` at the post-dominator, and use per-lane
+  `PBREAK` for loop-exit conditions.  Nested branches that share a merge
+  coalesce into one region.  A divergent branch whose CFG has no structured
+  reconvergence block, or an irreducible/multi-entry loop, is rejected loudly
+  rather than miscompiled.
+  Phi uniformity is **control-sensitive**: operands being uniform is not enough
+  because lanes can arrive through different divergent edges.  A merge phi is
+  uniform only when its incoming pred edge is not control-dependent on a
+  non-uniform branch.  A loop-header phi keeps the operand rule only while all
+  its uses stay inside that loop (the mask-stack model runs the remaining
+  active lanes in lockstep); if the value escapes, lanes that exit after
+  different trip counts can observe different values, so it is treated as
+  lane-varying at those uses.
+  The emitter also models the mask stack in emitted order and rejects a program
+  that would exceed depth 8, emit a region-less divergent branch, or close
+  regions out of order.  The reference `assembler.validate_divergence` is run
+  on the emitted words by `divergence_structure`.
 - non-uniform `select i1` (commonly produced by `simplifycfg` when it merges a
   loop condition with a break) is lowered through `P2R`/`R2P` and integer
   logic.
@@ -177,6 +189,22 @@ A parser consumes the optimized IR and emits AISA v1 through
 - cooperative matrix → 1 KiB shared tiles, per-lane `LDG`/`STS`, then
   `MMA.M16N8K16` (INT8) or `.F16`; accumulator/result tiles are staged back
   with `LDS`/`STG`.
+
+**Structured loop-shape restrictions (G2.4b).**  The loop region is opened at
+the header's unique external predecessor.  That block must end in an
+unconditional branch to the header; a conditional guard block cannot also be
+the preheader.  In particular `if (c) { while (...) { ... } }`, where the loop
+is the first statement of the arm, is rejected with a diagnostic naming the
+preheader (the guard and loop would otherwise open `BSSY` regions in the wrong
+order and `PBREAK` could park in the wrong mask-stack entry).  Move the guard
+into the loop bound (`limit = c ? n : 0`) or restructure so the loop has a
+distinct preheader; `guard_loop_restructured.comp` is the positive test.
+Nested loops that share an exit are not currently coalesced when the preheader
+dominates the exit check runs first; they are rejected rather than miscompiled.
+A non-uniform `continue` (or a break target that is not the loop's unique merge
+exit) inside a divergent `if` is likewise rejected loudly.  Irreducible CFGs
+are detected by SCC coverage of natural loops and rejected before region
+planning; the compiler never accepts one silently.
 
 **Register allocation** is a real liveness allocator: registers are released
 at a value's last textual use, values used in another block and all phi
@@ -251,22 +279,31 @@ ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
   shared_rotate, all three LLM kernels, all six graphics stages, both
-  cooperative-matrix GEMMs and the two divergence vectors; checks pipeline
+  cooperative-matrix GEMMs and the divergence vectors; checks pipeline
   artifacts (`@aurora.buffer`, `mem2reg`, `@aurora.stage_in`,
   `@aurora.coop_load`, `@aurora.dot_i8`), metadata (local size, bindings,
   `GraphicsInfo`, `smem_bytes`), and executes vecadd/SAXPY on `RefBackend`
   with 1024/1024 correct elements.  Recorded on this revision: vecadd 42 AISA
   words / 1312 warp instructions; SAXPY 60 words / 4288; divergent nested
-  if/else 66 words; per-lane `PBREAK` loop 53 words.
-- G2.4 divergence differential: `divergent_nested.spv` (nested per-lane
-  if/else, branches kept by side-effecting stores) and `divergent_loop.spv`
-  (per-lane trip count plus data-dependent break) are compiled through the
-  LLVM pipeline, checked for `BSSY`/`BSYNC`/`PBREAK`, then run on RefBackend
-  and compared lane-by-lane against both a hand-written AISA kernel and the
-  CPU formula.  `test_sim_backend` runs the same compiled words on the RTL
-  `aurora_sim` model and checks all 32 lanes again.  The nested vector
-  coalesces its inner branches into the outer region; the loop emits
-  `PBREAK` at the header/break condition and reconverges at the loop merge.
+  if/else 66 words; per-lane `PBREAK` loop 53 words; divergent-constant phi
+  60 words; restructured guard+loop 32 words.
+- G2.4b divergence differential: `divergent_nested.spv` (nested per-lane
+  if/else, branches kept by side-effecting stores), `divergent_loop.spv`
+  (per-lane trip count plus data-dependent break) and `divergent_phi.spv`
+  (both phi operands are warp-uniform constants but arrive on different
+  divergent edges) are compiled through the LLVM pipeline, checked for
+  `BSSY`/`BSYNC`/`PBREAK`, then run on RefBackend and compared lane-by-lane
+  against the CPU formula (and a hand-written AISA kernel for the first two).
+  `test_sim_backend` runs the same shaders recompiled for the RTL backend's
+  `narrow_addresses=true` address lowering on the `aurora_sim` model and
+  checks all 32 lanes again.  `guard_loop.spv` must be rejected with a
+  preheader diagnostic; `guard_loop_restructured.spv` is the supported positive
+  shape.  `divergence_structure` feeds the emitted words of all of these to the
+  reference Python `assembler.validate_divergence`.
+- The C++ tests also cover deterministic raw-IR phi reproducers (sequential
+  merge, loop-exit escape, and break-exit control dependence), the
+  conditional-guard loop rejection, an irreducible SCC, and compile-time depth
+  (8 nested loops accepted, 9 rejected).
 - `spirv_compiler` (`test_compiler`): vecadd, SAXPY (including
   `spirv-opt -O` `OpPhi`), shared_rotate, llm_features — all values checked
   against the CPU reference; the legacy strict-divergence option now accepts
@@ -279,7 +316,10 @@ ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips
   `llvm_extensions`, `icd_lifetime`, `loader_enumeration`, `aisa_encoding`,
   `spirv2aisa_cli`, `spirv2aisa_rejects_unsupported`.
 - RTL: `demo_vecadd_sim`, `demo_saxpy_sim`, `sim_backend_unit` run the same
-  LLVM-compiled words on the Verilator model.
+  shaders on the Verilator model.  They are compiled separately with
+  `CompileOptions::narrow_addresses = true` (the RTL backend has no
+  `IMAD.WIDE`), so they are not the same 64-bit-addressing words as the
+  RefBackend vectors.
 
 G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
@@ -302,8 +342,10 @@ These are instruction counts and functional checks, not performance claims.
 3. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple.  Register caps are
    documented (R1–R23; R1–R15 for MMA kernels).  Divergence lowering covers
-   structured SPIR-V only; per-thread PCs, irreducible CFG and helper-function
-   divergence remain deferred.
+   structured SPIR-V only.  Per-thread PCs and helper-function divergence
+   remain deferred; irreducible CFGs, conditional-guard loop preheaders,
+   shared-exit nested-loop coalescing and non-uniform `continue`/non-merge
+   breaks are rejected loudly (see the loop-shape restrictions above).
 4. **SPIRV-LLVM-Translator** as an alternative front-end (see above).
 5. **Hermetic Bazel LLVM toolchain:** Bazel uses the same runtime `opt`
    discovery; no repository rule fetches LLVM.

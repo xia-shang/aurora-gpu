@@ -1,0 +1,20 @@
+// G2.4b H2 restructured variant: the guard becomes the loop bound instead of
+// wrapping the loop, giving the loop a distinct unconditional preheader.
+//
+// This is the supported workaround for `if (c) { while (...) ... }`: lanes
+// that fail the guard get a zero trip count, so the loop always has a plain
+// branch from the entry block to its header.
+#version 450
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer Out { uint v[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    uint j = 0u;
+    uint limit = ((i & 1u) != 0u) ? (i & 3u) : 0u;
+    while (j < limit) {
+        j += 1u;
+    }
+    v[i] = j;
+}
