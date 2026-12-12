@@ -664,8 +664,11 @@ loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
-`ctest --test-dir build/vulkan --output-on-failure` is 29/29 with
-`AURORA_SIM` set; `PYTHONPATH=sw python3 -m unittest discover -s tests` is
+`ctest --test-dir build/vulkan` now has 32 entries; the host slice is 23/23
+and the targeted RTL rows (`demo_*_sim`, `sim_backend_unit`,
+`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`,
+`graphics_breadth_sim`) pass.
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is
 391 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;

@@ -296,7 +296,7 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 31 entries (8 RTL skips)
+ctest --test-dir build/vulkan --output-on-failure        # 32 entries (9 RTL entries run when aurora_sim is available)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -352,8 +352,12 @@ ctest --test-dir build/vulkan --output-on-failure        # 31 entries (8 RTL ski
 
 G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
-**31/31 pass** (including the two new divergence vectors inside
-`sim_backend_unit`);
+**31/31 pass** in the previous revision; this increment's host run is
+**23/23 pass** (`ctest -E 'sim|rtl'`, 5.96 s) and the targeted RTL rows are
+`demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s,
+`sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl`
+483.5 s, `demo_textured_cube_rtl` 719.6 s and `graphics_breadth_sim` 707.7 s,
+all pass; `texture_sampling_sim` was not rerun in this increment.
 `PYTHONPATH=sw python3 -m unittest discover -s tests` is **391 tests OK, 5
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
