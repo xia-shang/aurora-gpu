@@ -228,5 +228,18 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.done.bits.wgId := curWg
   io.done.bits.fault := core.io.fault
   io.done.bits.faultCode := core.io.faultCode
+  io.done.bits.faultPc := core.io.faultPc
+  io.done.bits.faultLane := core.io.faultLane
+  io.done.bits.faultWarp := core.io.faultWarp
+  io.done.bits.faultAddr := core.io.faultAddr
+  io.done.bits.faultAccess := core.io.faultAccess
+  // G7.6b: the same record is exposed as a sticky host-visible window.
+  io.faultRecord.valid := core.io.fault
+  io.faultRecord.code := core.io.faultCode
+  io.faultRecord.pc := core.io.faultPc
+  io.faultRecord.lane := core.io.faultLane
+  io.faultRecord.warp := core.io.faultWarp
+  io.faultRecord.addr := core.io.faultAddr
+  io.faultRecord.access := core.io.faultAccess
   when(io.done.fire) { sent := true.B }
 }

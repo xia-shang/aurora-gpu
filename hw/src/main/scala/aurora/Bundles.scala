@@ -104,9 +104,25 @@ class KernelLaunch(c: AuroraConfig) extends Bundle {
   val entryPc = UInt(32.W)
 }
 
-/** One workgroup's completion. */
+/** One workgroup's completion.
+  *
+  * G7.6b: a faulted completion also carries the CU's precise first-fault
+  * record: the faulting instruction PC, the first faulting lane and its warp,
+  * the virtual address (0 when the fault is not address-related) and the
+  * access type (0 none, 1 load, 2 store, 3 fetch). The fields are meaningful
+  * only when `fault` is set; a non-fault completion drives them to zero.
+  */
 class WgDone extends Bundle {
   val wgId = UInt(32.W)
   val fault = Bool()
   val faultCode = UInt(8.W)
+  val faultPc = UInt(32.W)
+  /** Lane index within the warp (0..lanes-1). */
+  val faultLane = UInt(6.W)
+  /** Warp index within the CU (0..warpsPerCU-1). */
+  val faultWarp = UInt(4.W)
+  /** Faulting virtual address; 0 when the fault has no memory operand. */
+  val faultAddr = UInt(64.W)
+  /** 0 none, 1 load, 2 store, 3 fetch. */
+  val faultAccess = UInt(2.W)
 }

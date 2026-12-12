@@ -287,6 +287,24 @@ class CuDebug extends Bundle {
   val instHist = Vec(8, UInt(64.W))
 }
 
+/** Per-CU first-fault record (G7.6b).
+  *
+  * The CU latches the first fault of a launch and holds it until the next
+  * launch. `pc` is the faulting instruction's virtual PC, `lane`/`warp` name
+  * the first faulting thread, `addr` is the faulting virtual address (0 when
+  * the fault has no memory operand) and `access` is 0 none / 1 load / 2 store
+  * / 3 fetch. `code` is the existing ISA/WgDone fault code; no code changes.
+  */
+class CuFaultRecord extends Bundle {
+  val valid = Bool()
+  val code = UInt(8.W)
+  val pc = UInt(32.W)
+  val lane = UInt(6.W)
+  val warp = UInt(4.W)
+  val addr = UInt(64.W)
+  val access = UInt(2.W)
+}
+
 /** Named IO of the [[ComputeUnit]].
   *
   * One CU is one top-level block: it contains `SIMTCore` (scheduler, ALU, FPU,
@@ -304,6 +322,8 @@ class CuDebug extends Bundle {
 class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val launch = Flipped(Decoupled(new KernelLaunch(c)))
   val done = Decoupled(new WgDone)
+  /** Sticky first-fault record for this CU (G7.6b). */
+  val faultRecord = Output(new CuFaultRecord)
   val mem = new AuroraMemPort(c)
   // Page-table walk port (only with c.useMmu): one more single-outstanding
   // master, joined into the top-level arbiter so no top-level port is added.
