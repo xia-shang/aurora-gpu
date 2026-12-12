@@ -18,6 +18,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "srgb_lut.h"
 
 namespace aurora {
 
@@ -1178,10 +1179,11 @@ bool RefBackendImpl::step_mem(Ctx& ctx, Warp& w, const aisa::Instr& i,
 bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                               uint32_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
-    if (op != aisa::tex::TEX && op != aisa::tex::TLD) {
+    if (op != aisa::tex::TEX && op != aisa::tex::TXL &&
+        op != aisa::tex::TLD) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "texture op " + i.disasm(pc) +
-                         " is not implemented (TEX/TLD only)");
+                         " is not implemented (TEX/TXL/TLD only)");
     }
     const std::vector<uint8_t>& bank = ctx.kernel->constants;
     auto bank_u32 = [&](uint32_t off) -> uint32_t {
@@ -1222,13 +1224,59 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t wrap_u = bank_u32(desc_off + abi::TEXTURE_ADDRESS_U);
     const uint32_t wrap_v = bank_u32(desc_off + abi::TEXTURE_ADDRESS_V);
     const uint32_t format = bank_u32(desc_off + abi::TEXTURE_FORMAT);
+    const uint32_t mip_count_raw = bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
+    const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
+    const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
-        row_pitch < width * 4 || filter > 1 || wrap_u > 1 || wrap_v > 1 ||
-        format != 0) {
+        row_pitch < width * 4 || filter > 1 || wrap_u > 1 || wrap_v > 1) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX descriptor is invalid (RGBA8, 1..4096, filter 0/1, "
-                     "wrap 0/1)");
+                     "TEX descriptor is invalid (1..4096, filter 0/1, "
+                     "wrap 0/1, rowPitch >= width*4)");
     }
+    if (format != abi::TEXTURE_FORMAT_RGBA8_UNORM &&
+        format != abi::TEXTURE_FORMAT_RGBA8_SRGB) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX format " + std::to_string(format) +
+                         " is not supported (RGBA8_UNORM=0, RGBA8_SRGB=1; "
+                         "integer formats are deferred)");
+    }
+    const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
+    if (mips > abi::TEXTURE_MAX_MIPS) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX mip count " + std::to_string(mips) +
+                         " exceeds the 4096-level ladder (max 13)");
+    }
+    if (mip_stride != 0 && (mip_stride % 4) != 0) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX mip stride " + std::to_string(mip_stride) +
+                         " must be 0 or a multiple of 4");
+    }
+    if ((flags & ~abi::TEXTURE_FLAG_VALID) != 0) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX descriptor flags use reserved bits");
+    }
+    const bool srgb = format == abi::TEXTURE_FORMAT_RGBA8_SRGB ||
+                      (flags & abi::TEXTURE_FLAG_SRGB) != 0;
+    const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
+                           filter == 1 && mips > 1;
+    const int8_t bias_q44 =
+        static_cast<int8_t>((flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
+    const float lod_bias = static_cast<float>(bias_q44) / 16.0f;
+
+    auto level_width = [&](uint32_t l) {
+        return std::max(1u, width >> l);
+    };
+    auto level_height = [&](uint32_t l) {
+        return std::max(1u, height >> l);
+    };
+    auto level_pitch = [&](uint32_t l) {
+        return l == 0 ? row_pitch : level_width(l) * 4;
+    };
+    auto level_base = [&](uint32_t l) -> uint64_t {
+        if (mip_stride != 0)
+            return base + static_cast<uint64_t>(l) * mip_stride;
+        return base + abi::texture_mip_offset(width, height, row_pitch, l);
+    };
 
     // Wrap one normalized coordinate: repeat uses the fractional part, clamp
     // pins to [0,1] (edge texels are then selected by the index clamp).
@@ -1239,23 +1287,71 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         if (x > 1.0f) return 1.0f;
         return x;
     };
-    auto texel = [&](uint32_t x, uint32_t y, uint32_t lane, uint32_t* out) {
-        const uint64_t addr = base + static_cast<uint64_t>(y) * row_pitch +
+    auto load_texel = [&](uint32_t level, uint32_t x, uint32_t y,
+                          uint32_t lane, uint8_t* out) {
+        const uint64_t addr = level_base(level) +
+                              static_cast<uint64_t>(y) * level_pitch(level) +
                               static_cast<uint64_t>(x) * 4ull;
-        uint8_t rgba[4] = {0, 0, 0, 0};
         std::string err;
-        if (!ctx.memory->read(addr, rgba, sizeof rgba, &err)) {
+        if (!ctx.memory->read(addr, out, 4, &err)) {
             fault(ctx, w, pc, FaultCode::PageFault, lane,
                   "TEX texel read: " + err);
             return false;
         }
-        out[0] = as_bits(static_cast<float>(rgba[0]) / 255.0f);
-        out[1] = as_bits(static_cast<float>(rgba[1]) / 255.0f);
-        out[2] = as_bits(static_cast<float>(rgba[2]) / 255.0f);
-        out[3] = as_bits(static_cast<float>(rgba[3]) / 255.0f);
         return true;
     };
-    auto lerp = [](float a, float b, float t) { return a + (b - a) * t; };
+    auto wrap_byte = [&](float encoded) -> uint8_t {
+        if (!(encoded > 0.0f)) return 0;
+        if (encoded > 255.0f) return 255;
+        return static_cast<uint8_t>(std::lround(encoded));
+    };
+    // Filtered 8-bit colour at one mip level; sRGB decode is applied to this
+    // result (the same bounded contract as the RTL/emulator: filtering happens
+    // in encoded space).
+    auto filtered8 = [&](uint32_t level, float u, float v, uint32_t lane,
+                         uint8_t* out) {
+        const uint32_t lw = level_width(level);
+        const uint32_t lh = level_height(level);
+        auto clamp_index = [](float f, uint32_t n) -> uint32_t {
+            int64_t i = static_cast<int64_t>(std::floor(f));
+            if (i < 0) i = 0;
+            if (static_cast<uint64_t>(i) >= n) i = n - 1;
+            return static_cast<uint32_t>(i);
+        };
+        if (filter == 0) {
+            const uint32_t x = clamp_index(u * static_cast<float>(lw), lw);
+            const uint32_t y = clamp_index(v * static_cast<float>(lh), lh);
+            return load_texel(level, x, y, lane, out);
+        }
+        const float fx = u * static_cast<float>(lw) - 0.5f;
+        const float fy = v * static_cast<float>(lh) - 0.5f;
+        const float x0f = std::floor(fx);
+        const float y0f = std::floor(fy);
+        const float tx = fx - x0f;
+        const float ty = fy - y0f;
+        uint8_t c00[4], c10[4], c01[4], c11[4];
+        if (!load_texel(level, clamp_index(x0f, lw), clamp_index(y0f, lh),
+                        lane, c00) ||
+            !load_texel(level, clamp_index(x0f + 1.0f, lw),
+                        clamp_index(y0f, lh), lane, c10) ||
+            !load_texel(level, clamp_index(x0f, lw),
+                        clamp_index(y0f + 1.0f, lh), lane, c01) ||
+            !load_texel(level, clamp_index(x0f + 1.0f, lw),
+                        clamp_index(y0f + 1.0f, lh), lane, c11))
+            return false;
+        for (int c = 0; c < 4; ++c) {
+            const float top = static_cast<float>(c00[c]) *
+                                  (1.0f - tx) + static_cast<float>(c10[c]) * tx;
+            const float bot = static_cast<float>(c01[c]) *
+                                  (1.0f - tx) + static_cast<float>(c11[c]) * tx;
+            out[c] = wrap_byte(top * (1.0f - ty) + bot * ty);
+        }
+        return true;
+    };
+    auto encode = [&](uint8_t c) {
+        return srgb ? as_bits(tex::srgb8_to_linear(c))
+                    : as_bits(static_cast<float>(c) / 255.0f);
+    };
 
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
@@ -1271,51 +1367,43 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                                  std::to_string(width) + "x" +
                                  std::to_string(height));
             }
-            if (!texel(static_cast<uint32_t>(x), static_cast<uint32_t>(y),
-                       lane, r))
+            uint8_t c[4] = {0, 0, 0, 0};
+            if (!load_texel(0, static_cast<uint32_t>(x),
+                            static_cast<uint32_t>(y), lane, c))
                 return false;
+            for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         } else {
-            const float u = wrap_coord(
-                as_float(w.r[i.ra][lane]), wrap_u);
-            const float v = wrap_coord(
-                as_float(w.r[(i.ra + 1) & 31][lane]), wrap_v);
-            auto clamp_index = [](float f, uint32_t n) -> uint32_t {
-                int64_t i = static_cast<int64_t>(std::floor(f));
-                if (i < 0) i = 0;
-                if (static_cast<uint64_t>(i) >= n) i = n - 1;
-                return static_cast<uint32_t>(i);
-            };
-            if (filter == 0) {
-                const uint32_t x =
-                    clamp_index(u * static_cast<float>(width), width);
-                const uint32_t y =
-                    clamp_index(v * static_cast<float>(height), height);
-                if (!texel(x, y, lane, r)) return false;
-            } else {
-                const float fx = u * static_cast<float>(width) - 0.5f;
-                const float fy = v * static_cast<float>(height) - 0.5f;
-                const float x0f = std::floor(fx);
-                const float y0f = std::floor(fy);
-                const float tx = fx - x0f;
-                const float ty = fy - y0f;
-                const uint32_t x0 = clamp_index(x0f, width);
-                const uint32_t x1 = clamp_index(x0f + 1.0f, width);
-                const uint32_t y0 = clamp_index(y0f, height);
-                const uint32_t y1 = clamp_index(y0f + 1.0f, height);
-                uint32_t c00[4], c10[4], c01[4], c11[4];
-                if (!texel(x0, y0, lane, c00) ||
-                    !texel(x1, y0, lane, c10) ||
-                    !texel(x0, y1, lane, c01) ||
-                    !texel(x1, y1, lane, c11))
+            const float u = wrap_coord(as_float(w.r[i.ra][lane]), wrap_u);
+            const float v = wrap_coord(as_float(w.r[(i.ra + 1) & 31][lane]),
+                                        wrap_v);
+            float lodf = 0.0f;
+            if (op == aisa::tex::TXL)
+                lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
+            if (!std::isfinite(lodf)) lodf = 0.0f;
+            float lod = lodf + lod_bias;
+            if (lod < 0.0f) lod = 0.0f;
+            if (lod > static_cast<float>(mips - 1)) lod = mips - 1;
+            const int64_t lq =
+                static_cast<int64_t>(std::floor(lod * 65536.0f));
+            uint8_t c[4] = {0, 0, 0, 0};
+            if (trilinear) {
+                const uint32_t a = static_cast<uint32_t>(lq >> 16);
+                uint32_t wgt = static_cast<uint32_t>(lq & 0xffff);
+                const uint32_t b = std::min(a + 1, mips - 1);
+                if (a == b) wgt = 0;
+                uint8_t ca[4], cb[4];
+                if (!filtered8(a, u, v, lane, ca) ||
+                    !filtered8(b, u, v, lane, cb))
                     return false;
-                for (int c = 0; c < 4; ++c) {
-                    const float top = lerp(as_float(c00[c]),
-                                           as_float(c10[c]), tx);
-                    const float bot = lerp(as_float(c01[c]),
-                                           as_float(c11[c]), tx);
-                    r[c] = as_bits(lerp(top, bot, ty));
-                }
+                for (int n = 0; n < 4; ++n)
+                    c[n] = static_cast<uint8_t>(
+                        (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >> 16);
+            } else {
+                const uint32_t mip = std::min<uint32_t>(
+                    static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
+                if (!filtered8(mip, u, v, lane, c)) return false;
             }
+            for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         }
         for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
     }

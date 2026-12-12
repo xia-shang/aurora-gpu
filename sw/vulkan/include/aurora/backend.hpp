@@ -124,19 +124,55 @@ constexpr uint32_t GRAPHICS_OUT_STRIDE = GRAPHICS_ABI + 0x18; // u32
 //   TEXTURE_DESCRIPTOR_TABLE + slot_index * TEXTURE_DESCRIPTOR_BYTES
 // where slot_index = (const_bank_offset - DESCRIPTOR_TABLE) /
 // DESCRIPTOR_SLOT_BYTES.  That keeps the compiler and the ICD in agreement
-// without a second slot map.  Only RGBA8_UNORM, one mip level, linear host
-// memory and the CLAMP_TO_EDGE/REPEAT address modes are represented.
+// without a second slot map.  RGBA8_UNORM/RGBA8_SRGB with an optional packed
+// mip ladder, linear host memory and the CLAMP_TO_EDGE/REPEAT address modes are
+// represented.  Bytes 0x24..0x2f were reserved in G6.6b; zero there keeps the
+// increment-1 behaviour (one mip, UNORM, LOD 0).
 constexpr uint32_t TEXTURE_DESCRIPTOR_TABLE = 0x900;
 constexpr uint32_t TEXTURE_DESCRIPTOR_BYTES = 48;
 constexpr uint32_t TEXTURE_DESCRIPTOR_MAX = 32;
 constexpr uint32_t TEXTURE_TEXEL_BASE = 0x00;   // u64 device address
 constexpr uint32_t TEXTURE_WIDTH = 0x08;        // u32
 constexpr uint32_t TEXTURE_HEIGHT = 0x0c;       // u32
-constexpr uint32_t TEXTURE_ROW_PITCH = 0x10;    // u32 bytes per row
+constexpr uint32_t TEXTURE_ROW_PITCH = 0x10;    // u32 bytes per row (mip 0)
 constexpr uint32_t TEXTURE_FILTER = 0x14;       // u32 0 nearest, 1 linear
 constexpr uint32_t TEXTURE_ADDRESS_U = 0x18;    // u32 0 clamp, 1 repeat
 constexpr uint32_t TEXTURE_ADDRESS_V = 0x1c;    // u32 0 clamp, 1 repeat
-constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 = RGBA8_UNORM
+constexpr uint32_t TEXTURE_FORMAT = 0x20;       // u32 0 UNORM, 1 sRGB
+constexpr uint32_t TEXTURE_MIP_COUNT = 0x24;    // u32 0/1 = one level, <=13
+constexpr uint32_t TEXTURE_MIP_STRIDE = 0x28;   // u32 bytes/level, 0 = packed
+constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*
+
+constexpr uint32_t TEXTURE_FORMAT_RGBA8_UNORM = 0;
+constexpr uint32_t TEXTURE_FORMAT_RGBA8_SRGB = 1;
+// Values 2 (RGBA8_UINT) and 3 (RGBA8_SINT) are recognised and rejected
+// loudly: this increment has no integer texture formats.
+constexpr uint32_t TEXTURE_FORMAT_RGBA8_UINT = 2;
+constexpr uint32_t TEXTURE_FORMAT_RGBA8_SINT = 3;
+
+constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
+constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
+// Bits 8..15: signed Q4.4 LOD bias, added to the implicit/explicit LOD.
+constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x0000ff03u;
+// Maximum mip count for a 4096-wide base level (log2(4096)+1).
+constexpr uint32_t TEXTURE_MAX_MIPS = 13;
+
+// Byte offset of mip level `level` when the descriptor uses a packed ladder
+// (TEXTURE_MIP_STRIDE == 0).  Level 0 occupies TEXTURE_ROW_PITCH * height;
+// subsequent levels are tightly packed at (width >> i) * 4 bytes per row.
+// This is the layout the ICD produces for a mipmapped image.
+inline uint64_t texture_mip_offset(uint32_t width, uint32_t height,
+                                   uint32_t row_pitch, uint32_t level) {
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < level; ++i) {
+        const uint32_t w = width >> i ? width >> i : 1;
+        const uint32_t h = height >> i ? height >> i : 1;
+        const uint32_t pitch = i == 0 ? row_pitch : w * 4;
+        off += static_cast<uint64_t>(pitch) * h;
+    }
+    return off;
+}
 
 // Descriptor offset for the sampled-image binding at descriptor-table slot
 // `const_bank_offset` (the value returned in CompileResult::bindings).

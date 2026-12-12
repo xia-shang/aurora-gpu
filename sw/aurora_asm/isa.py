@@ -1248,7 +1248,8 @@ SUBGROUP_MISC_OPS: dict[str, int] = {
     "REDUX": 22,
 }
 
-#: Opcode tables for the instruction classes.  TEX is still decode-only; the
+#: Opcode tables for the instruction classes.  G6.6b/c implements TEX/TXL/TLD
+#: in the emulator and RTL; the other class-5 ops stay decode-only.  The
 #: class-6 MMA ops below are implemented by the emulator and (INT8) by the RTL.
 TEX_OPS: dict[int, str] = {
     0: "TEX", 1: "TXL", 2: "TXB", 3: "TLD", 4: "TXQ", 5: "TEX.1D",
@@ -1298,11 +1299,16 @@ _MMA_INFOS: list[OpInfo] = [
 _TEX_INFOS: list[OpInfo] = [
     OpInfo(
         "TEX", CLS_TEX, 0, (RD, RA, RB), default_typ=TYP_F32,
-        notes="sample 2D RGBA8 (nearest/bilinear, clamp/repeat, LOD 0); "
+        notes="sample 2D RGBA8 (nearest/bilinear, clamp/repeat, mips); "
+              "implicit LOD = descriptor bias; rd..rd+3 = RGBA F32"),
+    OpInfo(
+        "TXL", CLS_TEX, 1, (RD, RA, RB), default_typ=TYP_F32,
+        notes="sample like TEX with explicit F32 LOD in ra+2; "
               "rd..rd+3 = RGBA F32"),
     OpInfo(
         "TLD", CLS_TEX, 3, (RD, RA, RB), default_typ=TYP_U32,
-        notes="integer texel fetch (x,y in ra/ra+1); rd..rd+3 = RGBA F32"),
+        notes="integer texel fetch (x,y in ra/ra+1, mip 0); "
+              "rd..rd+3 = RGBA F32"),
 ]
 
 #: AISA v2 64-bit compatibility-class instructions (class 7 = SYS).

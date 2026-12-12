@@ -13,6 +13,10 @@
 //     that was never transitioned to SHADER_READ_ONLY_OPTIMAL.
 #include <vulkan/vulkan.h>
 
+#include "../src/backend/srgb_lut.h"
+
+#include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -116,14 +120,20 @@ struct Image {
     VkImageView view = VK_NULL_HANDLE;
 };
 
+VkBuffer make_buffer(Ctx& ctx, VkDeviceSize size, VkBufferUsageFlags usage,
+                     VkDeviceMemory* mem);
+void destroy_buffer(Ctx& ctx, VkBuffer b, VkDeviceMemory m);
+
 bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
-                         VkImageUsageFlags usage) {
+                         VkImageUsageFlags usage,
+                         VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
+                         uint32_t mips = 1) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
-    ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+    ii.format = format;
     ii.extent = {w, h, 1};
-    ii.mipLevels = 1;
+    ii.mipLevels = mips;
     ii.arrayLayers = 1;
     ii.samples = VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
@@ -144,8 +154,79 @@ bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
     vi.image = out->image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = ii.format;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
     VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
+    return true;
+}
+
+// Uploads one solid colour per mip level of an 8x8 image (levels 1.. are
+// 4x4/2x2/1x1).  This makes the sampled level identifiable from the rendered
+// colour alone, independent of the filtering path.
+bool upload_mip_colors(Ctx& ctx, const Image& tex,
+                       const std::vector<std::array<uint8_t, 4>>& colors) {
+    std::vector<uint8_t> pixels;
+    struct Region {
+        VkBufferImageCopy copy{};
+        size_t offset = 0;
+    };
+    std::vector<Region> regions;
+    uint32_t w = kTex, h = kTex;
+    for (size_t level = 0; level < colors.size(); ++level) {
+        Region r;
+        r.offset = pixels.size();
+        for (uint32_t y = 0; y < h; ++y)
+            for (uint32_t x = 0; x < w; ++x)
+                pixels.insert(pixels.end(), colors[level].begin(),
+                              colors[level].end());
+        r.copy.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT,
+                                   static_cast<uint32_t>(level), 0, 1};
+        r.copy.imageExtent = {w, h, 1};
+        regions.push_back(r);
+        w = std::max(1u, w >> 1);
+        h = std::max(1u, h >> 1);
+    }
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    VkBuffer staging = make_buffer(ctx, pixels.size(),
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   &staging_mem);
+    if (!staging) return false;
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, staging_mem, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, pixels.data(), pixels.size());
+    vkUnmapMemory(ctx.device, staging_mem);
+
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    for (Region& r : regions) {
+        r.copy.bufferOffset = r.offset;
+        vkCmdCopyBufferToImage(ctx.cb, staging, tex.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1,
+                               &r.copy);
+    }
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.image = tex.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0,
+                                static_cast<uint32_t>(colors.size()), 0, 1};
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &barrier);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    destroy_buffer(ctx, staging, staging_mem);
     return true;
 }
 
@@ -906,6 +987,106 @@ int main() {
             if (mismatches == 0)
                 std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u "
                             "pixels match\n", kW * kH, kW * kH);
+        }
+
+        // 6b. Mip selection, LOD bias and sRGB decode (G6.6c).  Every mip
+        // level is a solid colour, so the rendered attachment identifies the
+        // selected level exactly; the sRGB case additionally proves the linear
+        // decode (an encoded-looking result would not match).
+        if (case_on("mips")) {
+            const std::array<std::array<uint8_t, 4>, 4> colors = {{
+                {200, 10, 10, 255}, {100, 150, 200, 255},
+                {30, 60, 90, 255}, {250, 240, 230, 255}}};
+            auto run_mip = [&](VkFormat fmt, float bias, uint32_t level,
+                               bool srgb, const char* what) {
+                Image mip_tex{}, mip_target{};
+                VkFramebuffer mip_fb = VK_NULL_HANDLE;
+                VkSampler mip_s = VK_NULL_HANDLE;
+                bool good = create_image_format(
+                    ctx, &mip_tex, kTex, kTex,
+                    VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                        VK_IMAGE_USAGE_SAMPLED_BIT, fmt, 4);
+                good = good && create_image_format(
+                    ctx, &mip_target, kW, kH,
+                    VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                        VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+                good = good && create_framebuffer(ctx, rp, mip_target,
+                                                  &mip_fb);
+                good = good && upload_mip_colors(
+                    ctx, mip_tex,
+                    std::vector<std::array<uint8_t, 4>>(colors.begin(),
+                                                       colors.end()));
+                VkSamplerCreateInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+                si.magFilter = si.minFilter = VK_FILTER_NEAREST;
+                si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+                si.addressModeU = si.addressModeV = si.addressModeW =
+                    VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+                si.minLod = 0.0f;
+                si.maxLod = 3.0f;
+                si.mipLodBias = bias;
+                good = good &&
+                       vkCreateSampler(ctx.device, &si, nullptr, &mip_s) ==
+                           VK_SUCCESS;
+                std::vector<uint8_t> got;
+                VkResult mip_submit = VK_SUCCESS;
+                good = good && draw_textured(ctx, &sample_pipe, rp, mip_fb,
+                                             mip_target, mip_tex, mip_s, vb,
+                                             rb, rb_mem, &got, &mip_submit);
+                good = good && mip_submit == VK_SUCCESS;
+                uint8_t want[4] = {0, 0, 0, 255};
+                for (int c = 0; c < 3; ++c) {
+                    float lin = srgb
+                        ? aurora::tex::srgb8_to_linear(colors[level][c])
+                        : static_cast<float>(colors[level][c]) / 255.0f;
+                    lin = std::min(1.0f, std::max(0.0f, lin));
+                    want[c] = static_cast<uint8_t>(std::lround(lin * 255.0f));
+                }
+                uint32_t mismatches = 0;
+                for (size_t i = 0; good && i < got.size(); i += 4)
+                    if (got[i] != want[0] || got[i + 1] != want[1] ||
+                        got[i + 2] != want[2] || got[i + 3] != want[3])
+                        ++mismatches;
+                EXPECT(good && mismatches == 0, what);
+                if (good && mismatches == 0)
+                    std::printf("ok   %s: %u/%u pixels -> %u,%u,%u\n", what,
+                                kW * kH, kW * kH, want[0], want[1], want[2]);
+                if (mip_s) vkDestroySampler(ctx.device, mip_s, nullptr);
+                if (mip_fb) vkDestroyFramebuffer(ctx.device, mip_fb, nullptr);
+                destroy_image(ctx, &mip_tex);
+                destroy_image(ctx, &mip_target);
+            };
+            run_mip(VK_FORMAT_R8G8B8A8_UNORM, 1.0f, 1, false,
+                    "mips: LOD bias 1 selects mip 1");
+            run_mip(VK_FORMAT_R8G8B8A8_SRGB, 2.0f, 2, true,
+                    "sRGB mip decode: bias 2 selects mip 2");
+
+            // sRGB is sampled/transfer only (no ROP encode); invalid mip
+            // counts and attachment use fail loudly.
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.extent = {kTex, kTex, 1};
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            VkImage img = VK_NULL_HANDLE;
+            ii.format = VK_FORMAT_R8G8B8A8_SRGB;
+            ii.mipLevels = 1;
+            ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            const VkResult srgb_rt =
+                vkCreateImage(ctx.device, &ii, nullptr, &img);
+            EXPECT(srgb_rt == VK_ERROR_FORMAT_NOT_SUPPORTED ||
+                       srgb_rt == VK_ERROR_FEATURE_NOT_PRESENT,
+                   "sRGB render target rejected loudly");
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
+            ii.format = VK_FORMAT_R8G8B8A8_UNORM;
+            ii.mipLevels = 14;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "mip count above the 8x8 ladder rejected");
         }
 
         // 7. Sampler validation.

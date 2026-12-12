@@ -8,6 +8,9 @@
 #include "VTextureUnit.h"
 #include "verilated.h"
 
+#include "../../sw/vulkan/src/backend/srgb_lut.h"
+
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -74,6 +77,7 @@ struct Desc {
   uint64_t base = 0x1000;
   uint32_t width = 4, height = 4, pitch = 16;
   uint32_t filter = 0, wrapU = 0, wrapV = 0, format = 0;
+  uint32_t mipCount = 0, mipStride = 0, flags = 0;
 };
 static void writeDesc(uint64_t addr, const Desc &d) {
   put64(addr + 0x00, d.base);
@@ -84,6 +88,36 @@ static void writeDesc(uint64_t addr, const Desc &d) {
   put32(addr + 0x18, d.wrapU);
   put32(addr + 0x1c, d.wrapV);
   put32(addr + 0x20, d.format);
+  put32(addr + 0x24, d.mipCount);
+  put32(addr + 0x28, d.mipStride);
+  put32(addr + 0x2c, d.flags);
+}
+
+// Mip level geometry, matching the RTL/emulator contract: level 0 uses the
+// descriptor width/height/pitch; each next level halves the dimensions and is
+// tightly packed.  A non-zero mipStride places level i at base + i*stride.
+struct Level {
+  uint64_t base = 0;
+  uint32_t w = 1, h = 1, pitch = 4;
+};
+static Level levelOf(const Desc &d, uint32_t i) {
+  Level l;
+  l.w = std::max(1u, d.width >> i);
+  l.h = std::max(1u, d.height >> i);
+  l.pitch = i == 0 ? d.pitch : l.w * 4;
+  if (d.mipStride) {
+    l.base = d.base + static_cast<uint64_t>(i) * d.mipStride;
+  } else {
+    uint64_t off = 0;
+    for (uint32_t j = 0; j < i; j++) {
+      const uint32_t w = std::max(1u, d.width >> j);
+      const uint32_t h = std::max(1u, d.height >> j);
+      const uint32_t p = j == 0 ? d.pitch : w * 4;
+      off += static_cast<uint64_t>(p) * h;
+    }
+    l.base = d.base + off;
+  }
+  return l;
 }
 static void putTexel(uint64_t base, uint32_t pitch, uint32_t x, uint32_t y,
                      uint8_t r, uint8_t g, uint8_t b, uint8_t a) {
@@ -96,52 +130,92 @@ static std::array<uint8_t, 4> getTexel(uint64_t base, uint32_t pitch,
   return {mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
 }
 
-// Exact fixed-point sample for one lane.  `texels` returns RGBA8.
-static std::array<uint8_t, 4> modelSample(const Desc &d, bool tld, bool bilinear,
-                                          uint32_t uBits, uint32_t vBits) {
-  auto fetch = [&](uint32_t x, uint32_t y) {
-    return getTexel(d.base, d.pitch, x, y);
+// Exact fixed-point sample for one lane.  op: 0 TEX, 1 TXL, 3 TLD.
+// Returns RGBA F32 bits (sRGB images decode the filtered 8-bit result).
+static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
+                                           uint32_t uBits, uint32_t vBits,
+                                           uint32_t lodBits = 0) {
+  const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
+  const bool srgb = d.format == 1 || (d.flags & 1u) != 0;
+  auto encode = [&](uint8_t c) -> uint32_t {
+    if (srgb) return aurora::tex::kSrgb8ToLinearBits[c];
+    return f2b(c / 255.0f);
   };
-  if (tld) {
-    return fetch(static_cast<uint32_t>(static_cast<int32_t>(uBits)),
-                 static_cast<uint32_t>(static_cast<int32_t>(vBits)));
+  auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y) {
+    Level l = levelOf(d, mip);
+    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + 4ull * x;
+    return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
+  };
+  if (op == 3) {
+    auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
+                   static_cast<uint32_t>(static_cast<int32_t>(vBits)));
+    return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
   }
   float u, v;
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
   const uint32_t qu = d.wrapU ? q16_frac(u) : q16_clamped(u);
   const uint32_t qv = d.wrapV ? q16_frac(v) : q16_clamped(v);
-  const uint64_t sx = static_cast<uint64_t>(qu) * d.width;
-  const uint64_t sy = static_cast<uint64_t>(qv) * d.height;
-  if (!bilinear) {
-    uint32_t x = clampIndex(static_cast<int64_t>(sx >> 16), d.width);
-    uint32_t y = clampIndex(static_cast<int64_t>(sy >> 16), d.height);
-    return fetch(x, y);
+
+  auto sampleMip = [&](uint32_t mip) {
+    Level l = levelOf(d, mip);
+    const uint64_t sx = static_cast<uint64_t>(qu) * l.w;
+    const uint64_t sy = static_cast<uint64_t>(qv) * l.h;
+    if (!bilinear) {
+      uint32_t x = clampIndex(static_cast<int64_t>(sx >> 16), l.w);
+      uint32_t y = clampIndex(static_cast<int64_t>(sy >> 16), l.h);
+      return fetch(mip, x, y);
+    }
+    const int64_t fxs = static_cast<int64_t>(sx) - 32768;
+    const int64_t fys = static_cast<int64_t>(sy) - 32768;
+    int64_t x0 = fxs >> 16;  // arithmetic floor
+    int64_t y0 = fys >> 16;
+    uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+    uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+    auto c00 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0, l.h));
+    auto c10 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0, l.h));
+    auto c01 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0 + 1, l.h));
+    auto c11 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0 + 1, l.h));
+    std::array<uint8_t, 4> out{};
+    const int64_t invx = 65536 - tx, invy = 65536 - ty;
+    for (int c = 0; c < 4; c++) {
+      int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
+                   static_cast<int64_t>(c10[c]) * tx;
+      int64_t h1 = static_cast<int64_t>(c01[c]) * invx +
+                   static_cast<int64_t>(c11[c]) * tx;
+      uint64_t val = static_cast<uint64_t>(h0) * invy +
+                     static_cast<uint64_t>(h1) * ty;
+      out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+    }
+    return out;
+  };
+
+  float lodf = 0.0f;
+  if (op == 1) std::memcpy(&lodf, &lodBits, 4);
+  if (!std::isfinite(lodf)) lodf = 0.0f;
+  lodf = std::min(std::max(lodf, 0.0f), 32.0f);
+  const int32_t biasQ = static_cast<int8_t>((d.flags >> 8) & 0xff) * 4096;
+  int64_t lq = static_cast<int64_t>(std::floor(static_cast<double>(lodf) *
+                                              65536.0)) + biasQ;
+  lq = std::min<int64_t>(std::max<int64_t>(lq, 0),
+                         static_cast<int64_t>(mips - 1) << 16);
+  const bool tri = (d.flags & 2u) && bilinear && mips > 1;
+  std::array<uint8_t, 4> c{};
+  if (tri) {
+    const uint32_t a = static_cast<uint32_t>(lq >> 16);
+    uint32_t w = static_cast<uint32_t>(lq & 0xffff);
+    const uint32_t b = std::min(a + 1, mips - 1);
+    if (a == b) w = 0;
+    auto ca = sampleMip(a), cb = sampleMip(b);
+    for (int ch = 0; ch < 4; ch++)
+      c[ch] = static_cast<uint8_t>((ca[ch] * (65536 - w) + cb[ch] * w +
+                                    32768) >> 16);
+  } else {
+    const uint32_t mip = std::min<uint32_t>(
+        static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
+    c = sampleMip(mip);
   }
-  const int64_t fxs = static_cast<int64_t>(sx) - 32768;
-  const int64_t fys = static_cast<int64_t>(sy) - 32768;
-  int64_t x0 = fxs >> 16;  // arithmetic floor
-  int64_t y0 = fys >> 16;
-  uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
-  uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
-  uint32_t ix0 = clampIndex(x0, d.width);
-  uint32_t ix1 = clampIndex(x0 + 1, d.width);
-  uint32_t iy0 = clampIndex(y0, d.height);
-  uint32_t iy1 = clampIndex(y0 + 1, d.height);
-  auto c00 = fetch(ix0, iy0), c10 = fetch(ix1, iy0);
-  auto c01 = fetch(ix0, iy1), c11 = fetch(ix1, iy1);
-  std::array<uint8_t, 4> out{};
-  const int64_t invx = 65536 - tx, invy = 65536 - ty;
-  for (int c = 0; c < 4; c++) {
-    int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
-                 static_cast<int64_t>(c10[c]) * tx;
-    int64_t h1 = static_cast<int64_t>(c01[c]) * invx +
-                 static_cast<int64_t>(c11[c]) * tx;
-    uint64_t val = static_cast<uint64_t>(h0) * invy +
-                   static_cast<uint64_t>(h1) * ty;
-    out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
-  }
-  return out;
+  return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
 }
 
 // ------------------------------------------------------------- memory pipeline
@@ -182,6 +256,7 @@ static void memAfterEdge(bool reqFire, uint64_t reqAddr, bool respFire) {
 // ------------------------------------------------------------------ TMU driver
 static uint32_t *uregs[32];
 static uint32_t *vregs[32];
+static uint32_t *lregs[32];
 static uint32_t *rregs[32];
 static uint32_t *gregs[32];
 static uint32_t *bregs[32];
@@ -210,6 +285,7 @@ static uint32_t *aregs[32];
 static void initPointers() {
   PTRS(uregs, req_bits_u);
   PTRS(vregs, req_bits_v);
+  PTRS(lregs, req_bits_lod);
   PTRS(rregs, resp_bits_r);
   PTRS(gregs, resp_bits_g);
   PTRS(bregs, resp_bits_b);
@@ -225,14 +301,17 @@ struct Sample {
 
 static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t u[32], const uint32_t v[32],
-                     uint64_t maxCycles = 200000) {
+                     uint64_t maxCycles = 200000, bool txl = false,
+                     const uint32_t *lod = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
+  dut->io_req_bits_txl = txl;
   dut->io_req_bits_descAddr = descAddr;
   dut->io_req_bits_laneMask = mask;
   for (int l = 0; l < 32; l++) {
     *uregs[l] = u[l];
     *vregs[l] = v[l];
+    *lregs[l] = lod ? lod[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -243,9 +322,13 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     if (!fired) {
       dut->io_req_valid = 1;
       dut->io_req_bits_tld = tld;
+      dut->io_req_bits_txl = txl;
       dut->io_req_bits_descAddr = descAddr;
       dut->io_req_bits_laneMask = mask;
-      for (int l = 0; l < 32; l++) { *uregs[l] = u[l]; *vregs[l] = v[l]; }
+      for (int l = 0; l < 32; l++) {
+        *uregs[l] = u[l]; *vregs[l] = v[l];
+        *lregs[l] = lod ? lod[l] : 0;
+      }
     } else {
       dut->io_req_valid = 0;
     }
@@ -293,22 +376,21 @@ static void expectLaneExact(const char *name, const Sample &s, uint32_t lane,
 
 static void runModelCase(const char *name, const Desc &d, bool tld,
                          bool bilinear, uint32_t mask, const uint32_t u[32],
-                         const uint32_t v[32]) {
-  Sample got = runTmu(tld, 0x900, mask, u, v);
+                         const uint32_t v[32], bool txl = false,
+                         const uint32_t *lod = nullptr) {
+  Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod);
   check(!got.fault, name);
+  const int op = tld ? 3 : (txl ? 1 : 0);
   bool all = true;
   for (int l = 0; l < 32; l++) {
     if (!(mask & (1u << l))) continue;
-    auto want = modelSample(d, tld, bilinear, u[l], v[l]);
-    if (got.r[l] != f2b(want[0] / 255.0f) ||
-        got.g[l] != f2b(want[1] / 255.0f) ||
-        got.b[l] != f2b(want[2] / 255.0f) ||
-        got.a[l] != f2b(want[3] / 255.0f)) {
+    auto want = modelSample(d, op, bilinear, u[l], v[l], lod ? lod[l] : 0);
+    if (got.r[l] != want[0] || got.g[l] != want[1] ||
+        got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
                   "(%08x %08x %08x %08x)\n", name, l,
                   got.r[l], got.g[l], got.b[l], got.a[l],
-                  f2b(want[0] / 255.0f), f2b(want[1] / 255.0f),
-                  f2b(want[2] / 255.0f), f2b(want[3] / 255.0f));
+                  want[0], want[1], want[2], want[3]);
       all = false;
       break;
     }
@@ -438,6 +520,146 @@ int main(int argc, char **argv) {
   writeDesc(0x900, d);
   pulseInvalidate();
 
+  // ------------------------------------------------------------------
+  // G6.6c: mip selection, trilinear, descriptor LOD bias, sRGB, rejection.
+  // ------------------------------------------------------------------
+  Desc dm = d;
+  dm.base = 0x4000; dm.width = 8; dm.height = 8; dm.pitch = 32;
+  dm.mipCount = 4; dm.mipStride = 0;
+  // Distinct content per level so a wrong mip selection cannot pass.
+  for (uint32_t y = 0; y < 8; y++)
+    for (uint32_t x = 0; x < 8; x++)
+      putTexel(dm.base, dm.pitch, x, y,
+               static_cast<uint8_t>(20 + x * 4 + y * 2),
+               static_cast<uint8_t>(200 - x * 3 - y),
+               static_cast<uint8_t>(x * 16 + y * 8), 255);
+  {
+    Level l1 = levelOf(dm, 1), l2 = levelOf(dm, 2), l3 = levelOf(dm, 3);
+    for (uint32_t y = 0; y < l1.h; y++)
+      for (uint32_t x = 0; x < l1.w; x++)
+        putTexel(l1.base, l1.pitch, x, y,
+                 static_cast<uint8_t>(80 + x), static_cast<uint8_t>(90 + y),
+                 120, 200);
+    for (uint32_t y = 0; y < l2.h; y++)
+      for (uint32_t x = 0; x < l2.w; x++)
+        putTexel(l2.base, l2.pitch, x, y,
+                 static_cast<uint8_t>(160 + x), 170,
+                 static_cast<uint8_t>(180 + y), 190);
+    putTexel(l3.base, l3.pitch, 0, 0, 240, 241, 242, 243);
+  }
+  writeDesc(0x900, dm);
+  pulseInvalidate();
+
+  float mlod[10] = {0.0f, 0.4f, 0.6f, 1.0f, 1.4f, 1.6f, 2.0f, 2.6f, 3.0f,
+                    3.7f};
+  uint32_t lodBits[32]{};
+  for (int l = 0; l < 10; l++) std::memcpy(&lodBits[l], &mlod[l], 4);
+  float mu = 0.3f, mv = 0.7f;
+  for (int l = 0; l < 10; l++) {
+    std::memcpy(&u[l], &mu, 4);
+    std::memcpy(&v[l], &mv, 4);
+  }
+  runModelCase("TXL nearest mip selection", dm, false, false, 0x3ff, u, v,
+               true, lodBits);
+
+  Desc dmt = dm;
+  dmt.filter = 1; dmt.flags = 2u;  // trilinear
+  writeDesc(0x900, dmt);
+  pulseInvalidate();
+  runModelCase("TXL trilinear mip blend", dmt, false, true, 0x3ff, u, v, true,
+               lodBits);
+
+  // Same ladder with a non-zero level stride (0x400 bytes apart).
+  Desc dms = dm;
+  dms.mipStride = 0x400;
+  dms.base = 0x6000;
+  for (uint32_t level = 0; level < 4; level++) {
+    Level l = levelOf(dms, level);
+    for (uint32_t y = 0; y < l.h; y++)
+      for (uint32_t x = 0; x < l.w; x++)
+        putTexel(l.base, l.pitch, x, y,
+                 static_cast<uint8_t>(30 + level * 50 + x),
+                 static_cast<uint8_t>(40 + level * 40 + y),
+                 static_cast<uint8_t>(60 + level * 30), 255);
+  }
+  writeDesc(0x900, dms);
+  pulseInvalidate();
+  runModelCase("TXL strided mip ladder", dms, false, false, 0x3ff, u, v, true,
+               lodBits);
+
+  // Descriptor LOD bias: TEX with +1.0 bias and nearest filtering picks mip 1
+  // without a TXL operand.  Zero bias is the unchanged increment-1 path.
+  Desc dmb = dm;
+  dmb.flags = (0x10u << 8);  // Q4.4 +1.0
+  writeDesc(0x900, dmb);
+  pulseInvalidate();
+  runModelCase("TEX descriptor LOD bias", dmb, false, false, 0xf, u, v);
+  dmb.flags = (0xf0u << 8);  // Q4.4 -1.0 clamps to mip 0
+  writeDesc(0x900, dmb);
+  pulseInvalidate();
+  runModelCase("TEX negative LOD bias clamps", dmb, false, false, 0xf, u, v);
+
+  // sRGB decode: nearest, bilinear (encoded-space filter, documented bound)
+  // and TLD all return the canonical linear F32 table value.
+  Desc ds = d;
+  ds.format = 1;
+  writeDesc(0x900, ds);
+  pulseInvalidate();
+  for (int l = 0; l < 4; l++) {
+    float su = 0.1f + 0.2f * l, sv = 0.9f - 0.15f * l;
+    std::memcpy(&u[l], &su, 4);
+    std::memcpy(&v[l], &sv, 4);
+  }
+  runModelCase("sRGB nearest decode", ds, false, false, 0xf, u, v);
+  Desc dsb = ds; dsb.filter = 1;
+  writeDesc(0x900, dsb);
+  pulseInvalidate();
+  runModelCase("sRGB bilinear decode", dsb, false, true, 0xf, u, v);
+  for (int l = 0; l < 4; l++) {
+    int x = l, y = 3 - l;
+    std::memcpy(&u[l], &x, 4);
+    std::memcpy(&v[l], &y, 4);
+  }
+  writeDesc(0x900, ds);
+  pulseInvalidate();
+  runModelCase("sRGB TLD decode", ds, true, false, 0xf, u, v);
+
+  // Loud rejection of unsupported formats, mip counts, strides and flags.
+  struct Bad { Desc d; const char *what; };
+  Desc df = d; df.format = 2;  // RGBA8_UINT is recognised but unsupported.
+  Desc dmi = d; dmi.mipCount = 14;
+  Desc dst = d; dst.mipStride = 2;
+  Desc dfl = d; dfl.flags = 4;
+  Bad bads[] = {{df, "unsupported integer format faults"},
+                {dmi, "mip count above 13 faults"},
+                {dst, "unaligned mip stride faults"},
+                {dfl, "reserved descriptor flag faults"}};
+  for (const Bad &b : bads) {
+    writeDesc(0x900, b.d);
+    pulseInvalidate();
+    Sample r = runTmu(false, 0x900, 0x1, u, v);
+    check(r.fault && r.code == 1, b.what);
+  }
+  writeDesc(0x900, dm);
+  pulseInvalidate();
+
+  // Cache behaviour across mips: two TXL passes at different LODs fill
+  // different lines; repeating the same instruction hits both.
+  {
+    uint32_t two[32]{};
+    float lo[2] = {0.0f, 2.0f};
+    for (int l = 0; l < 2; l++) std::memcpy(&two[l], &lo[l], 4);
+    float cu = 0.5f;
+    std::memcpy(&u[0], &cu, 4);
+    std::memcpy(&v[0], &cu, 4);
+    (void)runTmu(false, 0x900, 0x1, u, v, 200000, true, two);
+    (void)runTmu(false, 0x900, 0x2, u, v, 200000, true, two);
+    uint64_t before = memReqs;
+    (void)runTmu(false, 0x900, 0x1, u, v, 200000, true, two);
+    (void)runTmu(false, 0x900, 0x2, u, v, 200000, true, two);
+    check(memReqs == before, "cache hits across mip levels");
+  }
+
   // Cache behaviour: the same texel twice hits, invalidate forces a miss.
   uint64_t memBefore = memReqs;
   uint32_t hitMask = 0x1;
@@ -456,11 +678,12 @@ int main(int argc, char **argv) {
   check(memReqs > afterSecond, "invalidate drops the line (next sample misses)");
 
   std::printf("tmu-tb summary: cycles=%llu mem=%llu insts=%u tlds=%u "
-              "texels=%u bilinear=%u faults=%u hits=%u misses=%u "
-              "memReqs=%u\n",
+              "txl=%u texels=%u bilinear=%u trilinear=%u faults=%u hits=%u "
+              "misses=%u memReqs=%u\n",
               (unsigned long long)cycles, (unsigned long long)memReqs,
-              dut->io_stats_insts, dut->io_stats_tlds, dut->io_stats_texels,
-              dut->io_stats_bilinear, dut->io_stats_faults,
+              dut->io_stats_insts, dut->io_stats_tlds, dut->io_stats_txl,
+              dut->io_stats_texels, dut->io_stats_bilinear,
+              dut->io_stats_trilinear, dut->io_stats_faults,
               dut->io_stats_cache_hits, dut->io_stats_cache_misses,
               dut->io_stats_cache_memReqs);
 

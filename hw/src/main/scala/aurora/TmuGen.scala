@@ -2,7 +2,7 @@ package aurora
 
 import circt.stage.ChiselStage
 
-/** Elaborate the G6.6b texture unit and its cache on their own.
+/** Elaborate the G6.6b/c texture unit and its cache on their own.
   *
   * `TextureUnit.sv` is the sampler datapath + cache used by `tests/tmu/tmu_tb`.
   * `TextureCache.sv` is emitted separately so the directed MSHR merge/full
