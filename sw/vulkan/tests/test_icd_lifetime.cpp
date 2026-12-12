@@ -162,7 +162,25 @@ int main() {
     EXPECT(vkWaitForFences(dev, 1, &fence, VK_TRUE, 0) == VK_TIMEOUT,
            "wait on unsignaled fence times out");
 
-    // Descriptor layout with an unsupported type fails.
+    // Descriptor layout with an unsupported type fails.  STORAGE_IMAGE is
+    // supported by the G5 storage-image increment, so use a texel buffer.
+    {
+        VkDescriptorSetLayoutBinding lb{};
+        lb.binding = 0;
+        lb.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+        lb.descriptorCount = 1;
+        lb.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorSetLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount = 1;
+        li.pBindings = &lb;
+        VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &li, nullptr, &dsl) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "unsupported descriptor type rejected");
+    }
+
+    // STORAGE_IMAGE descriptor layouts are accepted by the G5 increment.
     {
         VkDescriptorSetLayoutBinding lb{};
         lb.binding = 0;
@@ -175,8 +193,10 @@ int main() {
         li.pBindings = &lb;
         VkDescriptorSetLayout dsl = VK_NULL_HANDLE;
         EXPECT(vkCreateDescriptorSetLayout(dev, &li, nullptr, &dsl) ==
-                   VK_ERROR_FEATURE_NOT_PRESENT,
-               "storage image descriptor rejected");
+                   VK_SUCCESS,
+               "storage image descriptor layout accepted");
+        if (dsl != VK_NULL_HANDLE)
+            vkDestroyDescriptorSetLayout(dev, dsl, nullptr);
     }
 
     // Full compute pipeline creation from the demo shader.
