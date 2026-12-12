@@ -1845,7 +1845,9 @@ class _Sim:
                         lodf = 0.0
                 lodf = min(max(lodf, 0.0), 32.0)
                 lq = int(math.floor(lodf * 65536.0))
-                lq += int(round(lod_bias * 4096.0))
+                # The descriptor bias is Q4.4: value/16 in real units, so
+                # convert to Q16.16 by multiplying by 65536 (not 4096).
+                lq += int(round(lod_bias * 65536.0))
                 lq = min(max(lq, 0), (mips - 1) << 16)
                 if trilinear:
                     a = lq >> 16
