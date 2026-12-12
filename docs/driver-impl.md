@@ -20,15 +20,17 @@ V1/V2 full-system evidence is in
 |---|---|---|
 | Public C API | `sw/libaurora/include/aurora.h` | Device/BO/launch/raster/script API |
 | Core | `sw/libaurora/src/aurora.c` | Device lifecycle, 256 MiB memory, BO allocator, bounds checks, launch/raster script construction, script validation, errors |
+| Context/VM/queue ABI | `sw/libaurora/src/aurora_context.c` | G7.5 contexts, ASID/VMID, per-context VA maps, private BOs, queues/rings, timeline fences, reset/fault query |
 | Simulator backend | `sw/libaurora/src/backend_sim.c` | Runs `aurora_sim --image … --script … --save …` once per submission and reloads `device.bin` |
 | Mock backend | `sw/libaurora/src/backend_mock.c` | Pure C in-memory model for unit tests (no simulator) |
 | CLI | `sw/libaurora/src/aurora_run.c` | `info`, `vecadd`, `triangle`, raw image+script mode, dumps |
 | Embedded kernel | `sw/libaurora/src/embedded_kernels.h` | Pre-assembled `vecadd` from `tests/programs/vecadd.s` |
 | Build | `sw/libaurora/Makefile` | `make`, `make test`, `make test-unit`, `make test-integration` |
-| Unit tests | `tests/driver/test_libaurora.c` | 212 checks over the mock API |
-| Integration test | `tests/driver/test_vecadd.c` | Runs vecadd on the simulator; exits 77 when unavailable |
+| Unit tests | `tests/driver/test_libaurora.c` | 415 checks over the mock API (including G7.5 isolation) |
+| Integration test | `tests/driver/test_vecadd.c` | Runs vecadd on the simulator; checks the G7.5 loud-fail; exits 77 when unavailable |
 
-ABI version: `AURORA_ABI_VERSION == 1`.  The device-memory size is
+ABI version: `AURORA_ABI_VERSION == 2` (G7.5 added contexts/VM/queues/fences).
+The device-memory size is
 `AURORA_DEVICE_MEMORY_BYTES == 256 MiB`, matching `sim/main.cpp` and the RTL
 bring-up memory.
 
@@ -70,6 +72,41 @@ freed BO's page-rounded range is returned to the free list and coalesced with
 adjacent free ranges.  Device-only BOs are mappable in the simulation backends
 (the whole memory image is host-shared); a future OS/ioctl backend will reject
 `aurora_bo_map()` for them per `04-driver-api.md`.
+
+### 2.1 G7.5 contexts, VM, queues and fences
+
+`aurora_context.c` implements the public ABI from
+[`04-driver-api.md`](04-driver-api.md) §2.1. Handles, the per-context VA map
+and the isolation rules live in the core; the backend supplies only
+`aurora_backend_ops.queue_submit()` (doorbell/retire) and advertises
+`supports_contexts`.
+
+* **Context** — opaque handle, auto/explicit 8-bit ASID, monotonic context id,
+  fault/reset/fence state, owner of maps, queues, fences and private BOs.
+* **VM** — sorted per-context map of 4 KiB-aligned VA ranges to BO ranges with
+  READ/WRITE/EXEC permissions, 40-bit VA limit. Overlapping maps are
+  `AURORA_ERR_BUSY`; unmap is exact and per-context (`ENOENT`).
+* **BO ownership** — `aurora_bo_alloc_ctx()` marks a BO private to one context;
+  other contexts get `EPERM`. A BO cannot be freed while a host map or a
+  context VM map references it (`EBUSY`).
+* **Queue** — internal host-visible ring BO, power-of-two size, priority 0..3,
+  per-queue counters/reset. Submit validates the work, writes the 16-byte
+  `AuroraCmd` header, advances tail/head and retires synchronously on the mock.
+* **Fences** — one timeline per context. Every successful submit returns a
+  signaled `aurora_fence_obj` with a sequence number; wait/query is only valid
+  through the owning context (`EPERM` otherwise). A future sequence times out.
+* **Reset/fault** — an unmapped or cross-context descriptor/timestamp VA latches
+  CP code `0x41` on that context and returns `EFAULT`; further submits return
+  `EBUSY` until `aurora_context_reset()`, which clears only that context's
+  fault/timeline. Queue reset touches only that queue.
+
+The mock implements the doorbell deterministically and counts context submits.
+The Verilator backend sets `supports_contexts = false`; context creation fails
+with `AURORA_ERR_NOSYS` and an error string naming the missing `CP_CTX`
+program/doorbell/poll/readback script hook. This is deliberate: the RTL
+`CP_CTX_*` bank exists, but the simulator transport cannot drive it and MMIO is
+not persisted across runs (§3.4), so faking isolation would be wrong. No
+kernel module or DRM is provided.
 
 ## 3. Simulator backend protocol
 
@@ -296,6 +333,11 @@ The public API is deliberately backend-agnostic.  A `linux` backend replaces
 | `aurora_launch` writes script `L` | build `AuroraCmd{DISPATCH}` + `aurora_dispatch_desc` in a BO, write `RING_TAIL`, wait for `FENCE_ACK`/IRQ |
 | `aurora_raster_start` writes `R` | `AuroraCmd{DRAW}` + draw descriptor |
 | `aurora_fence`/`aurora_wait` | timeline fence object; `WAIT`/IRQ; timeout in ms converted to ns |
+| `aurora_context_create/destroy/reset/query` | `AURORA_IOCTL_CTX_*`; ASID/page-table root allocation; `CP_CTX_RESET`/`CP_CTX_CLEAR_FAULT` |
+| `aurora_vm_map/unmap` | `AURORA_IOCTL_VM_MAP/UNMAP`; update the per-context GPU page table (G4.4/G4.5) |
+| `aurora_bo_alloc_ctx` | GEM-like private handle tied to the context; owner check in the shim |
+| `aurora_queue_create/submit/reset/set_priority` | `AURORA_IOCTL_QUEUE_*`; `CP_CTX_BASE/SIZE/TAIL/PRIORITY/RESET` |
+| `aurora_fence_*`/`aurora_context_timeline*` | `CP_CTX_FENCE_SEQ/ACK`, `CP_CTX_IRQ_STATUS/MASK`; fence handles owner-scoped in the shim |
 | `aurora_submit` raw script | debug-only ioctl (`AURORA_IOCTL_SUBMIT_SCRIPT`), compiled out in production |
 | simulator exit code → error | ioctl errno + `IRQ_STATUS`/fault-code mapping to `-EIO`/`-EFAULT`/… |
 
@@ -327,23 +369,24 @@ Current results (this worktree):
 
 ```
 $ make test-unit
-test_libaurora: PASS (212 checks)
+test_libaurora: PASS (415 checks)
 
 $ make test SIM=/home/aq/ws/gpu/build/obj_dir/aurora_sim
-test_libaurora: PASS (212 checks)
+test_libaurora: PASS (415 checks)
+test_vecadd: G7.5 context ABI loud-fail PASS (missing CP_CTX hook)
 test_vecadd: first launch PASS (C[0..7] = 0 1 2 3 4 5 6 7)
 test_vecadd: second launch PASS (state persisted)
 test_vecadd: raw script S/pass-through PASS
 test_vecadd: LF (count-driven launch) PASS
 test_vecadd: strict indexed-load PASS (C[i] = A[i] + B[i])
 test_vecadd: raster subtest SKIP: opt-in probe (set AURORA_TEST_RASTER=1)
-test_vecadd: PASS (109 checks)
+test_vecadd: PASS (112 checks)
 ```
 
 Without the simulator (`build/obj_dir/aurora_sim` absent in this worktree):
 
 ```
-test_libaurora: PASS (212 checks)
+test_libaurora: PASS (415 checks)
 test_vecadd: SKIP: simulator not found at '.../build/obj_dir/aurora_sim'
 integration test skipped (simulator missing or backend contract not implemented yet)
 ```

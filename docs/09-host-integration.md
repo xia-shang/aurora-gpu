@@ -26,6 +26,9 @@ isolation or coherence test. The UMA/IOMMU exit gates are G4/G7 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and the evidence layers are V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
+G7.5 now defines the user-space context/VM/queue handoff (§3.1) and the mock
+backend enforces its isolation rules, but this is not an OS/IOMMU isolation
+test and no kernel module or DRM is included.
 
 ## 1. Status
 
@@ -39,6 +42,7 @@ and the evidence layers are V2 in
 | Interrupts | Level `irq` output + CP `IRQ_STATUS`/`IRQ_MASK` | SoC interrupt controller (PLIC/CLINT-class) |
 | Coherence | No hardware coherence; explicit fences | I/O-coherent L2 with a non-coherent L1 (G4); acquire/release + kernel-boundary maintenance |
 | Linux / DRM | None | Not near-term; userspace `libaurora`/Vulkan only |
+| Contexts / VM / queues (G7.5) | User-space ABI in `libaurora`, enforced by the mock backend; no kernel/DRM | Kernel shim + shared GPU page tables/IOMMU on the SoC |
 | Firmware | Bare-metal RV32I loads kernels and rings the CP | SoC boot firmware + memory-map/DT description |
 
 ## 2. Block diagram
@@ -88,6 +92,46 @@ ordinary system-memory allocations.
   framebuffer lives. A framebuffer row is `width × 4` bytes of 32-bit BGRA8,
   little-endian; the base is 64-byte aligned.
 
+### 3.1 G7.5 user-space context/VM handoff
+
+The context/VM/queue ABI in [`04-driver-api.md`](04-driver-api.md) §2.1 is the
+UMA handoff contract between an application and a future SoC kernel shim. In
+the current tree it is implemented entirely in user space by `libaurora`'s
+mock backend; **no kernel module, DRM, ioctl or hardware page-table root is
+included**.
+
+What the ABI fixes for the SoC path:
+
+- **Context identity.** `aurora_context_create()` allocates an opaque context
+  and an 8-bit ASID/VMID (explicit or automatic). A future shim maps that to a
+  per-process GPU page-table root; the RTL currently has no shared GPU
+  MMU/PASID, so nothing programs a root yet.
+- **UMA mapping.** `aurora_vm_map()` gives each context its own GPU
+  virtual-address map over system-memory BOs. Device-global BOs are shareable;
+  a private BO (`aurora_bo_alloc_ctx`) is owner-only. Mapping a BO in one
+  context does not make it addressable in another, which is the user-space
+  half of UMA isolation.
+- **Queues.** `aurora_queue_create()` reserves a power-of-two ring BO in
+  shared system memory. `aurora_queue_submit()` is the doorbell: it validates
+  descriptor VAs against the submitting context's map, publishes a 16-byte
+  `AuroraCmd` header and advances the ring. A kernel shim maps this to
+  `CP_CTX_BASE/SIZE/TAIL`, as in [`cp-abi.md`](cp-abi.md) §9.4.
+- **Fences and reset.** A context has a monotonic sequence timeline. Fence
+  objects are owner-scoped (cross-context wait/query is `EPERM`), and
+  per-context/queue reset destroys only that context's fault/timeline. A shim
+  maps them to `CP_CTX_FENCE_SEQ/ACK`, `CP_CTX_IRQ_*`, `CP_CTX_RESET` and
+  `CP_CTX_CLEAR_FAULT`.
+- **Coherence.** The ABI adds no cache hardware. CPU writes to a ring or BO
+  still need the §3 uncached/`MEMBAR`/host-write-aperture rules; the doorbell
+  is the release point per `cp-abi.md` §9.2.
+
+The Verilator script backend does not have the `CP_CTX` doorbell/wait/readback
+hook and therefore rejects context creation with `AURORA_ERR_NOSYS` instead of
+pretending to isolate contexts. The next step for real SoC evidence is a
+kernel shim (or a simulator script command) that programs the existing
+`CP_CTX_*` bank and reports fences/faults; that is explicitly **not** a Linux
+DRM deliverable in this revision.
+
 ## 4. SoC bus contract
 
 - **AXI4-Lite slave (CSR):** 32-bit data, 16-bit address within the 64 KiB CSR
@@ -116,9 +160,10 @@ ordinary system-memory allocations.
   registers (legacy path) or the ring registers (`CP_ENABLE`), rings the
   doorbell and waits for completion/fence. `tests/soc/` exercises both paths.
 - Userspace accesses the GPU through `libaurora` and the Vulkan ICD; both
-  currently use the simulator backend. A future OS port would add an ioctl
-  backend behind the same API (`docs/driver-impl.md` §8), but DRM/KMS is not a
-  near-term deliverable.
+  currently use the simulator backend. The G7.5 context/VM/queue calls are the
+  user-space side of the future SoC kernel shim; a future OS port would add an
+  ioctl backend behind the same API (`docs/driver-impl.md` §8), but DRM/KMS is
+  not a near-term deliverable and is not part of G7.5.
 
 ## 6. gem5 gate for SoC/UMA changes
 

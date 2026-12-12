@@ -82,8 +82,8 @@ then rerun the gate.
 |---|---|---|---|---|
 | `python-suite` | `PYTHONPATH=sw python3 -m unittest discover -s tests` | — | 900 s | `OK`; `Ran N tests`, skips recorded |
 | `vulkan-ctest` | `ctest --test-dir build/vulkan --output-on-failure` | `build/vulkan/CTestTestfile.cmake`, `ctest` | 1800 s | all CTest entries pass |
-| `libaurora-unit` | `make -C sw/libaurora test-unit` | `make`, `gcc` | 300 s | 212 mock checks |
-| `libaurora-integration` | `make -C sw/libaurora test-integration SIM=…` | `aurora_sim` | 900 s | 109 checks (a missing raster path is an in-test SKIP) |
+| `libaurora-unit` | `make -C sw/libaurora test-unit` | `make`, `gcc` | 300 s | 415 mock checks |
+| `libaurora-integration` | `make -C sw/libaurora test-integration SIM=…` | `aurora_sim` | 900 s | 112 checks (a missing raster path is an in-test SKIP) |
 | `rtl-vecadd` | assemble `tests/programs/vecadd.s`, run `aurora_sim`, check `C[0..31]=0..31` | `aurora_sim` | 600 s | 32/32 words |
 | `rtl-atomics` | `python3 tests/run_atomics_sim.py` | `aurora_sim` | 900 s | 1344/1344 words match the emulator |
 | `rtl-coalesce` | `python3 tests/run_coalesce_sim.py` | `aurora_sim` | 1200 s | 7 kernels, coalesced vs serialised byte-identical |
@@ -184,8 +184,8 @@ useMMA=false, useMmu=true`.
 |---|---|---|
 | `python-suite` | **PASS** | 227 tests, 5 skipped, `OK` |
 | `vulkan-ctest` | **PASS** | 19/19 CTest entries passed (on prebuilt CTest binaries) |
-| `libaurora-unit` | **PASS** | 212 mock checks |
-| `libaurora-integration` | **PASS** | 109 checks; the in-test raster subtest SKIPs by design |
+| `libaurora-unit` | **PASS** | 415 mock checks |
+| `libaurora-integration` | **PASS** | 112 checks; the in-test raster subtest SKIPs by design |
 | `rtl-vecadd` | **PASS** | 32/32 words, 1,020 cycles |
 | `rtl-atomics` | **PASS** | 1,344/1,344 words vs emulator, 3,068 cycles |
 | `rtl-coalesce` | **PASS** | 7 kernels, byte-identical coalesced/serialised, 64→4 L1 requests on the contiguous kernel |
@@ -271,7 +271,7 @@ no `gaps`, and `revision.dirty: false`. Commit the manifest (or its hash and the
 
 - 14/14 steps PASS, 0 FAIL, 0 SKIP, verdict **PASS (complete=true)**;
 - manifest: `build/g0/20261203T160702Z/manifest.json`;
-- includes Python 227, CTest 19, libaurora 212/109, RTL vecadd/atomics/coalesce/MCU,
+- includes Python 227, CTest 19, libaurora 415/112, RTL vecadd/atomics/coalesce/MCU,
   RTL triangle (5,832 fragments), RTL cube (13,300 fragments), SoC default/ring/MMU,
   gem5 arch gate.
 

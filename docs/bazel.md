@@ -96,7 +96,7 @@ Run from the repository root. `bazel` below is the wrapper installed by
 | Command | Result |
 |---|---|
 | `bazel build //sw/libaurora/...` | **PASS** — 6 targets, 28 actions on the first clean build |
-| `bazel test //sw/libaurora/...` | **PASS** — 2/2; `test_libaurora` runs 212 checks, `test_vecadd` prints `SKIP` without `AURORA_SIM`/`AURORA_VECADD_BIN` |
+| `bazel test //sw/libaurora/...` | **PASS** — 2/2; `test_libaurora` runs 415 checks, `test_vecadd` prints `SKIP` without `AURORA_SIM`/`AURORA_VECADD_BIN` |
 | `bazel build //tools/perf:aurora-prof` | **PASS** — `bazel-bin/tools/perf/aurora-prof` |
 | `bazel test //tests:test_perf //tests:test_asm_sim` | **PASS** — 2/2 (12 + 57 Python tests) |
 | `bazel build //...` | **PASS** — 26/26 targets |
@@ -111,7 +111,7 @@ Coexistence checks (no existing command changed):
 | Command | Result |
 |---|---|
 | `make test` | **PASS** — 210 tests, 3 skipped |
-| `make -C sw/libaurora test-unit` | **PASS** — 212 checks |
+| `make -C sw/libaurora test-unit` | **PASS** — 415 checks |
 | `source scripts/env.sh && scripts/sbt.sh hw compile` | **PASS** — 28 Scala sources |
 | `cmake -S sw/vulkan -B build/vulkan && cmake --build build/vulkan -j8` | **PASS** |
 | `ctest --test-dir build/vulkan --output-on-failure` | **PASS** — 19 tests: 16 pass, 3 skip without `aurora_sim` |
