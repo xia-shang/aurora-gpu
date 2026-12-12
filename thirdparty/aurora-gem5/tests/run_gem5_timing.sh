@@ -15,17 +15,21 @@
 #       instruction-fetch/icache and control-flow terms.  The default is a
 #       live measurement on the current RTL build; pass --baseline to replay a
 #       recorded table instead.
+#   v3  g8timing-v3: the queued L1/L2/MSHR/queue/DRAM hierarchy (V3/P5).  The
+#       default replays the recorded current-RTL fit table; pass --live to
+#       measure a fresh RTL build.
 #
 # This is a regression bound on the measured set, not a generalization claim:
 # the calibrated coefficients were fit on these kernels.  See docs/10-gem5.md
-# §5.2/§5.4 and docs/14-verification-plan.md (V3).  Held-out kernels are a
+# §5.2/§5.4/§5.5 and docs/14-verification-plan.md (V3).  Held-out kernels are a
 # separate check: thirdparty/aurora-gem5/tests/run_gem5_holdout.sh.
 #
 # Usage:
-#   thirdparty/aurora-gem5/tests/run_gem5_timing.sh [--model v1|v2] [options]
+#   thirdparty/aurora-gem5/tests/run_gem5_timing.sh [--model v1|v2|v3] [options]
 #
 # Options:
-#   --model v1|v2       timing model (default v1)
+#   --model v1|v2|v3    timing model (default v1)
+#   --live              v3: measure the RTL simulator instead of replaying
 #   --strict            turn SKIP into a failure
 #   --bound N           regression bound in percent (default 10)
 #   --sim PATH          RTL simulator for a live v2 measurement
@@ -51,12 +55,14 @@ MODEL=v1
 BOUND=10.0
 BASELINE=""
 TIMING_JSON=""
+LIVE_FLAG=0
 AURORA_SIM_MMA="$ROOT/build/obj_dir_mma/aurora_sim_mma"
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --model) MODEL="$2"; shift ;;
         --model=*) MODEL="${1#*=}" ;;
         --strict|-s) STRICT=1 ;;
+        --live) LIVE_FLAG=1 ;;
         --bound) BOUND="$2"; shift ;;
         --bound=*) BOUND="${1#*=}" ;;
         --sim) AURORA_SIM="$2"; shift ;;
@@ -78,10 +84,12 @@ case "$MODEL" in
         BASELINE="${BASELINE:-$AURORA/tests/timing_baseline.json}"
         WARPS=4
         LIVE=0
+        GPU_TIMING=calibrated
         ;;
     v2)
         TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline_v2.json}"
         WARPS=2
+        GPU_TIMING=calibrated
         if [[ -n "$BASELINE" ]]; then
             LIVE=0
         else
@@ -91,7 +99,21 @@ case "$MODEL" in
             LIVE=1
         fi
         ;;
-    *) echo "error: --model must be v1 or v2 (got '$MODEL')" >&2; exit 2 ;;
+    v3)
+        TIMING_JSON="${TIMING_JSON:-$AURORA/tests/timing_baseline_v3.json}"
+        WARPS=2
+        GPU_TIMING=queued
+        if [[ $LIVE_FLAG == 1 ]]; then
+            BASELINE="${BASELINE:-$AURORA/tests/timing_baseline_v3.json}"
+            LIVE=1
+        else
+            # The checked-in V3 table was calibrated against the recorded
+            # current-RTL counters; replay it unless --live is requested.
+            BASELINE="${BASELINE:-$AURORA/tests/timing_baseline_v3.json}"
+            LIVE=0
+        fi
+        ;;
+    *) echo "error: --model must be v1, v2 or v3 (got '$MODEL')" >&2; exit 2 ;;
 esac
 for file in "$TIMING_JSON" "$BASELINE"; do
     if [[ ! -f "$file" ]]; then
@@ -141,7 +163,7 @@ timeout 1800 "$GEM5_OPT" --outdir="$OUT" \
     --cpu timing --caches \
     --gpu-cus 1 --gpu-warps "$WARPS" \
     --gpu-cycle 1ns \
-    --gpu-timing calibrated \
+    --gpu-timing "$GPU_TIMING" \
     --gpu-timing-json "$TIMING_JSON" \
     --stats \
     --max-ticks 20000000000 \
@@ -178,7 +200,7 @@ python3 "$AURORA/tests/timing_report.py" "$OUT/run.log" \
     --baseline "$BASELINE" --bound "$BOUND" "${RTL_ARGS[@]}"
 
 echo "== gem5 device timing stats =="
-grep -E "auroraGPU\.(launches|workgroups|warpInstructions|modeledCycles|memoryStallCycles|gem5MissCycles|globalLineOps|sharedLineOps)" \
+grep -E "auroraGPU\.(launches|workgroups|warpInstructions|modeledCycles|memoryStallCycles|gem5MissCycles|globalLineOps|sharedLineOps|l1Hits|l1Misses|l2Hits|l2Misses|dramRequests|l1MshrStallCycles|l2MshrStallCycles|queueStallCycles|scoreboardStallCycles|dramBusyCycles)" \
     "$OUT/stats.txt" || true
 
 echo "PASS: gem5 calibrated timing ($MODEL) within +/-${BOUND}% on the measured set"

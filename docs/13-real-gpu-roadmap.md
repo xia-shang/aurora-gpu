@@ -1439,10 +1439,13 @@ control-flow term, worst error 7.7%; v1 remains available for snapshot
 comparison. The **held-out v1/v2** set (five kernels not used to fit,
 `run_gem5_holdout.sh`) gives 4 PASS / 1 WARN / 0 FAIL on the current RTL
 (worst −14.2%, `holdout_strided`; MAPE 6.7%), so the ±15% kernel-cycles target
-is met on this five-kernel set. It is a fit and a small held-out check, not a
-general or performance claim; the model still has no timing DMA/MSHR/DRAM,
-no bank-aware shared timing and no divergent-branch coverage, so V3 stays open
-on those structural gaps. The RTL/SoC rows are SKIP because the
+is met on this five-kernel set. **Queued v3 (`g8timing-v3`)** adds configurable
+L1/L2 latency, L1/L2 MSHRs, queue depth and DRAM latency/bandwidth/concurrency:
+8-kernel fit worst 7.9% / MAPE 3.5%, held-out 4 PASS / 1 WARN / 0 FAIL
+(MAPE 7.6%, worst −13.2%). It is a fit and a small held-out check, not a
+general or performance claim; the model has no full gem5 cache event
+hierarchy, no bank-aware shared timing and no divergent-branch coverage, so V3
+stays open on those structural gaps. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
@@ -1456,7 +1459,7 @@ G8.2–G8.7 remain open.
 | G8.1 | Adopt [14-verification-plan.md](14-verification-plan.md) as the gate matrix; map every V0–V5 test to an owner, command and evidence path. | Gate matrix + scripts. | Partial: the release gate and V0–V5 rows exist; every layer has an entry/exit criterion, but V1–V5 closure is not recorded. |
 | G8.2 | V0/V1 closure: constrained-random (UVM-style) and formal for caches, coherence, MMU/IOMMU, arbiters and preemption; functional coverage closure. | TBs + properties + coverage reports. | **Partial:** seeded random ISA differential (64×300 integer ALU/SETP/MISC and 32×200 finite FP32, every GPR/predicate word vs emulator; G8.2c adds 32×200 32-bit `LDG`/`STG` with the data window also compared), directed `FPUSpec` and `MmuArbiterSpec` benches exist; formal, coverage reports and wider memory/control/fault random corpora remain (64/128-bit, unaligned, atomics, shared, MMU, coalescing stress). |
 | G8.3 | V2 closure: SoC full-system workloads plus the fault matrix and long soak. | SoC suite + soak logs. | The workload/fault/soak matrix is green. |
-| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. Timing DMA/MSHR/DRAM, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage and direction checks remain. |
+| G8.4 | V3 closure: calibrated timing/cycle model, versioned per RTL revision, with held-out benchmarks and an error budget. | Calibration report `model vN ↔ RTL commit`. | Partial: `g8timing-v2` (8 fit kernels on current RTL, worst error 7.7%, `run_gem5_timing.sh --model v2`) and held-out v2 (5 unseen kernels: 4 PASS / 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2%, `run_gem5_holdout.sh --model v2`) exist; v1 snapshot tables are retained. **v3 (`g8timing-v3`, the queued hierarchy)** adds configurable L1/L2 latency, L1/L2 MSHRs, request-queue depth and DRAM latency/bandwidth/concurrency, with the memory stall derived from outstanding requests instead of the fitted per-instruction adder: 8-kernel fit worst 7.9% / MAPE 3.5% and 5-kernel held-out worst −13.2% / MAPE 7.6% (4 PASS / 1 WARN / 0 FAIL), both on the recorded current-RTL tables (`--model v3`). Remaining: a full gem5 cache event hierarchy, bank-aware shared timing (the RTL bank probe is observational), divergent-branch coverage, direction checks and wider benchmark coverage. |
 | G8.5 | V4: synthesis + FPGA/emulation trial with frequency/utilization/power estimates and a 24-hour soak. | Bitstream + report. | The design runs real workloads on the board; the report is recorded. |
 | G8.6 | V5: tracked dEQP-VK CTS subset, expected-failure list, validation-layer errors as failures; LLM end-to-end workloads. | CTS results + expected-failure file + LLM report. | The tracked subset passes with no unexplained failure. |
 | G8.7 | Release gate: re-run every phase gate from a clean tree; release checklist, evidence table, documentation/link check. | Release checklist + evidence bundle. | Every G phase gate is green from clean; no §6.2 toy failure remains on the supported path. |
@@ -1523,11 +1526,13 @@ terms; [`10-gem5.md` §5.4](10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl
 A **held-out v2** validation (five kernels not used to fit; [`10-gem5.md`
 §5.4](10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl)) gives 4 PASS /
 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2% (`holdout_strided`). The v1 snapshot
-tables are retained in §5.2/§5.3 and stay selectable with `--model v1`. L1's
-small-suite kernel-cycle question is answered on this build, but the model has
-no timing DMA/MSHR/queue/DRAM model, no bank-aware shared timing (the RTL bank
-probe is observational), no divergent-branch coverage and only per-warp
-serialisation; L2 is not started and no performance claim rests on the model.
+tables are retained in §5.2/§5.3 and stay selectable with `--model v1`. **Queued
+v3** (`g8timing-v3`) adds the analytical L1/L2/MSHR/queue/DRAM hierarchy
+(8-kernel fit worst 7.9%, held-out worst −13.2%). L1's small-suite
+kernel-cycle question is answered on this build, but the model has no full
+gem5 cache event hierarchy, no bank-aware shared timing (the RTL bank probe is
+observational), no divergent-branch coverage and only per-warp serialisation;
+L2 is not started and no performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 

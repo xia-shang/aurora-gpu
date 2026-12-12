@@ -463,6 +463,14 @@ Kernel::Kernel(GuestMem &mem, const LaunchConfig &config,
                                                     : 32, 0);
         curSharedSeen.reserve(64);
     }
+    if (opt.timing == TimingMode::Queued) {
+        const uint32_t assoc = std::max<uint32_t>(1, opt.timingL2Assoc);
+        const uint32_t lines = std::max<uint32_t>(assoc, opt.timingL2Lines);
+        const uint32_t sets = std::max<uint32_t>(1, lines / assoc);
+        l2.assign(static_cast<size_t>(sets) * assoc, L1Line{});
+        l2NextWay.assign(sets, 0);
+        memPipes.resize(std::max<uint32_t>(1, opt.numCus));
+    }
 }
 
 uint64_t
@@ -982,6 +990,15 @@ Kernel::resetWorkgroup(uint32_t wgId)
     warpCycles.assign(nwarps, 0);
     wgInsts = 0;
     wgBarriers = 0;
+    if (opt.timing == TimingMode::Queued) {
+        // The interpreter executes one workgroup at a time; per-warp cycle
+        // paths restart at zero for each workgroup, so the per-CU completion
+        // queue is drained at the same boundary.  The L2 tags persist across
+        // workgroups (as in hardware), but no cross-workgroup overlap is
+        // claimed by this analytical model.
+        for (MemPipe &p : memPipes)
+            p.l1MshrStall = p.l2MshrStall = p.queueStall = 0;
+    }
     for (L1Line &line : l1)
         line = L1Line{};
     curWarp = -1;
@@ -1235,9 +1252,166 @@ Kernel::l1Lookup(uint64_t line, bool store)
     return false;
 }
 
+bool
+Kernel::l2Lookup(uint64_t line, bool store)
+{
+    if (l2.empty())
+        return false;
+    const uint32_t assoc = std::max<uint32_t>(1, opt.timingL2Assoc);
+    const uint32_t sets = std::max<uint32_t>(1, opt.timingL2Lines / assoc);
+    const uint32_t set = static_cast<uint32_t>(line % sets);
+    const uint64_t tag = line / sets;
+    L1Line *base = &l2[static_cast<size_t>(set) * assoc];
+    for (uint32_t way = 0; way < assoc; way++) {
+        if (base[way].valid && base[way].tag == tag)
+            return true;
+    }
+    // Write-through stores that do not allocate still consult the tags but do
+    // not evict a resident line (the RTL L2 allocates on line fill).
+    if (store && !opt.timingL2WriteAllocate)
+        return false;
+    uint32_t victim = assoc;
+    for (uint32_t way = 0; way < assoc; way++) {
+        if (!base[way].valid) {
+            victim = way;
+            break;
+        }
+    }
+    if (victim == assoc) {
+        victim = l2NextWay[set] % assoc;
+        l2NextWay[set] = (l2NextWay[set] + 1) % assoc;
+    }
+    base[victim].valid = true;
+    base[victim].tag = tag;
+    return false;
+}
+
+uint32_t
+Kernel::queuedMemCost()
+{
+    uint32_t cost = 0;
+
+    if (!curGlobalLines.empty()) {
+        stats.globalMemInsts++;
+        if (curAtomic) {
+            stats.globalAtomicInsts++;
+            cost += opt.timingGlobalAtomicCost;
+        }
+        if (curStore)
+            stats.globalStoreLines += curGlobalLines.size();
+        else
+            stats.globalLoadLines += curGlobalLines.size();
+
+        const uint32_t cu = opt.numCus ? (wg % opt.numCus) : 0;
+        MemPipe &pipe = memPipes[std::min<size_t>(cu, memPipes.size() - 1)];
+
+        // Analytical pipeline: the first outstanding request exposes the stage
+        // latency (L1 hit, L2 hit or DRAM); the remaining lines stream at the
+        // configured line-fill/DRAM bandwidth.  The effective concurrency is
+        // bounded by the DRAM channels, both MSHR files and the request queue, so
+        // a small MSHR file or queue depth directly lengthens the warp stall.
+        uint64_t pipeline = 0;
+        uint64_t misses = 0;
+        for (uint64_t line : curGlobalLines) {
+            stats.globalLineOps++;
+            const bool store = curStore;
+            if (l1Lookup(line, store)) {
+                stats.l1Hits++;
+                stats.globalLineHits++;
+                pipeline = std::max<uint64_t>(pipeline, opt.timingL1HitLatency);
+                continue;
+            }
+            stats.l1Misses++;
+            stats.globalLineMisses++;
+            misses++;
+            if (l2Lookup(line, store)) {
+                stats.l2Hits++;
+                pipeline = std::max<uint64_t>(pipeline, opt.timingL2HitLatency);
+            } else {
+                stats.l2Misses++;
+                stats.dramRequests++;
+                pipeline = std::max<uint64_t>(pipeline, opt.timingDramLatency);
+            }
+        }
+
+        const uint64_t lineBytes = std::max<uint32_t>(1, opt.timingL2LineBytes);
+        const uint64_t bandwidth = std::max<uint32_t>(1, opt.timingDramBandwidth);
+        const uint64_t channels = std::max<uint32_t>(1, opt.timingDramConcurrency);
+        const uint64_t mshrLimit = std::max<uint32_t>(
+            1, std::min(opt.timingL1Mshrs, opt.timingL2Mshrs));
+        const uint64_t queueLimit = std::max<uint32_t>(1, opt.timingQueueDepth);
+        const uint64_t effective =
+            std::min<uint64_t>(channels, std::min(mshrLimit, queueLimit));
+        auto transferCycles = [&](uint64_t lines, uint64_t conc) {
+            if (lines == 0)
+                return uint64_t{0};
+            return (lines * lineBytes + bandwidth * conc - 1) /
+                   (bandwidth * conc);
+        };
+        const uint64_t streamed = transferCycles(misses, effective);
+        const uint64_t ideal = transferCycles(misses, channels);
+        const uint64_t limited = streamed > ideal ? streamed - ideal : 0;
+        if (limited) {
+            if (mshrLimit <= queueLimit)
+                pipe.l2MshrStall += limited;
+            else
+                pipe.queueStall += limited;
+        }
+        stats.dramBusyCycles += streamed;
+
+        const uint64_t stall = pipeline + streamed;
+        stats.scoreboardStallCycles += stall;
+        stats.l1MshrStallCycles += pipe.l1MshrStall;
+        stats.l2MshrStallCycles += pipe.l2MshrStall;
+        stats.queueStallCycles += pipe.queueStall;
+        pipe.l1MshrStall = pipe.l2MshrStall = pipe.queueStall = 0;
+
+        // The calibrated non-memory overheads still apply (wide-store word cost,
+        // per-word global traffic), but the fitted per-instruction and per-line
+        // memory adders are deliberately not used in this mode.
+        cost += stall;
+        cost += opt.timingGlobalWordCost * curGlobalWords;
+        cost += (curGlobalWords * opt.timingGlobalWordMilli + 999) / 1000;
+        cost += opt.timingWideStoreWordCost * curGlobalWideStoreWords;
+        cost += (curGlobalWideStoreWords * opt.timingWideStoreWordMilli + 999) /
+                1000;
+
+        stats.globalLaneWords += curGlobalWords;
+        stats.globalStoreLaneWords += curGlobalStoreWords;
+        stats.globalWideStoreLaneWords += curGlobalWideStoreWords;
+    }
+
+    if (!curSharedLines.empty()) {
+        // Shared memory is not part of the L1/L2 hierarchy: keep the measured
+        // per-line/per-word RTL terms used by v2.  The bank probe stays
+        // observational (its coefficient is zero in the current RTL).
+        stats.sharedMemInsts++;
+        stats.sharedLineOps += curSharedLines.size();
+        stats.sharedLaneWords += curSharedWords;
+        cost += opt.timingSharedLineCost *
+                static_cast<uint32_t>(curSharedLines.size());
+        cost += opt.timingSharedWordCost * curSharedWords;
+        cost += (curSharedWords * opt.timingSharedWordMilli + 999) / 1000;
+
+        uint32_t bankCycles = 0;
+        for (uint32_t demand : curSharedBanks)
+            bankCycles = std::max(bankCycles, demand);
+        const uint32_t conflicts = bankCycles ? bankCycles - 1 : 0;
+        stats.sharedBankCycles += bankCycles;
+        stats.sharedBankConflicts += conflicts;
+        cost += (conflicts * opt.timingSharedBankMilli + 999) / 1000;
+    }
+
+    stats.memoryStallCycles += cost;
+    return cost;
+}
+
 uint32_t
 Kernel::calibratedMemCost()
 {
+    if (opt.timing == TimingMode::Queued)
+        return queuedMemCost();
+
     uint32_t cost = 0;
 
     if (!curGlobalLines.empty()) {

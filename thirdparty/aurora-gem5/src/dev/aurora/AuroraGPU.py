@@ -59,7 +59,7 @@ class AuroraGPU(DmaDevice):
     #   analytical  structural issue/class/memory model with defaults.
     #   calibrated  same model with the RTL-calibrated parameters below.
     timing_mode = Param.String(
-        "functional", "functional | analytical | calibrated"
+        "functional", "functional | analytical | calibrated | queued"
     )
     timing_inst_cost = Param.Unsigned(
         2, "Kernel cycles per warp instruction (issue + execute)"
@@ -134,4 +134,38 @@ class AuroraGPU(DmaDevice):
     )
     timing_shared_banks = Param.Unsigned(
         32, "Shared-memory banks used by the warp bank probe"
+    )
+
+    # ------------------------------------------------- V3 queued hierarchy
+    timing_l1_hit_latency = Param.Unsigned(
+        4, "Queued model: L1 data hit latency in GPU cycles"
+    )
+    timing_l2_hit_latency = Param.Unsigned(
+        12, "Queued model: L2 hit latency in GPU cycles"
+    )
+    timing_l2_lines = Param.Unsigned(
+        1024, "Queued model: shared L2 tag lines (0 disables L2 hits)"
+    )
+    timing_l2_assoc = Param.Unsigned(4, "Queued model: L2 set associativity")
+    timing_l2_line_bytes = Param.Unsigned(64, "Queued model: L2 line size")
+    timing_l2_write_allocate = Param.Bool(
+        True, "Queued model: allocate an L2 line on a store miss"
+    )
+    timing_l1_mshrs = Param.Unsigned(
+        8, "Queued model: outstanding L1 line fills (MSHR entries)"
+    )
+    timing_l2_mshrs = Param.Unsigned(
+        4, "Queued model: outstanding L2 misses (MSHR entries)"
+    )
+    timing_queue_depth = Param.Unsigned(
+        16, "Queued model: per-CU request queue depth"
+    )
+    timing_dram_latency = Param.Unsigned(
+        60, "Queued model: DRAM access latency in GPU cycles"
+    )
+    timing_dram_bandwidth = Param.Unsigned(
+        32, "Queued model: DRAM streaming bandwidth in bytes per GPU cycle"
+    )
+    timing_dram_concurrency = Param.Unsigned(
+        4, "Queued model: independent DRAM requests in flight"
     )

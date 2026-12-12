@@ -172,6 +172,22 @@ constexpr uint32_t REG_GEM5_LAST_GLOBAL_REQUEST_HITS = 0x4bc;
 constexpr uint32_t REG_GEM5_LAST_GLOBAL_REQUEST_MISSES = 0x4c0;
 constexpr uint32_t REG_GEM5_LAST_GLOBAL_STORE_REQUESTS = 0x4c4;
 
+// V3 queued-hierarchy diagnostics (docs/10-gem5.md §5.5).
+constexpr uint32_t REG_GEM5_LAST_L1_HITS = 0x4c8;
+constexpr uint32_t REG_GEM5_LAST_L1_MISSES = 0x4cc;
+constexpr uint32_t REG_GEM5_LAST_L2_HITS = 0x4d0;
+constexpr uint32_t REG_GEM5_LAST_L2_MISSES = 0x4d4;
+constexpr uint32_t REG_GEM5_LAST_DRAM_REQUESTS = 0x4d8;
+constexpr uint32_t REG_GEM5_LAST_L1_MSHR_STALL_LO = 0x4dc;
+constexpr uint32_t REG_GEM5_LAST_L1_MSHR_STALL_HI = 0x4e0;
+constexpr uint32_t REG_GEM5_LAST_L2_MSHR_STALL_LO = 0x4e4;
+constexpr uint32_t REG_GEM5_LAST_L2_MSHR_STALL_HI = 0x4e8;
+constexpr uint32_t REG_GEM5_LAST_QUEUE_STALL_LO = 0x4ec;
+constexpr uint32_t REG_GEM5_LAST_QUEUE_STALL_HI = 0x4f0;
+constexpr uint32_t REG_GEM5_LAST_SCOREBOARD_STALL_LO = 0x4f4;
+constexpr uint32_t REG_GEM5_LAST_SCOREBOARD_STALL_HI = 0x4f8;
+constexpr uint32_t REG_GEM5_LAST_DRAM_BUSY = 0x4fc;
+
 enum CpOpcode : uint32_t
 {
     CP_NOP = 0,
@@ -267,10 +283,24 @@ AuroraGPU::applyTimingOptions(const Params &p)
     kernelOptions.timingGlobalStoreCost = p.timing_global_store;
     kernelOptions.timingSharedBankMilli = p.timing_shared_bank_milli;
     kernelOptions.timingSharedBanks = p.timing_shared_banks;
+    kernelOptions.timingL1HitLatency = p.timing_l1_hit_latency;
+    kernelOptions.timingL2HitLatency = p.timing_l2_hit_latency;
+    kernelOptions.timingL2Lines = p.timing_l2_lines;
+    kernelOptions.timingL2Assoc = p.timing_l2_assoc;
+    kernelOptions.timingL2LineBytes = p.timing_l2_line_bytes;
+    kernelOptions.timingL2WriteAllocate = p.timing_l2_write_allocate;
+    kernelOptions.timingL1Mshrs = p.timing_l1_mshrs;
+    kernelOptions.timingL2Mshrs = p.timing_l2_mshrs;
+    kernelOptions.timingQueueDepth = p.timing_queue_depth;
+    kernelOptions.timingDramLatency = p.timing_dram_latency;
+    kernelOptions.timingDramBandwidth = p.timing_dram_bandwidth;
+    kernelOptions.timingDramConcurrency = p.timing_dram_concurrency;
     kernelOptions.cycleTicks = gpuCycle ? gpuCycle : 1;
 
     if (timingModeName == "calibrated") {
         kernelOptions.timing = aurora::TimingMode::Calibrated;
+    } else if (timingModeName == "queued") {
+        kernelOptions.timing = aurora::TimingMode::Queued;
     } else if (timingModeName == "analytical") {
         // First-principles defaults: one issue+execute cycle pair per warp
         // instruction, the gem5 DMA latency for a miss, and a cheap
@@ -305,9 +335,21 @@ AuroraGPU::applyTimingOptions(const Params &p)
         kernelOptions.timingGlobalStoreCost = 0;
         kernelOptions.timingSharedBankMilli = 0;
         kernelOptions.timingSharedBanks = 32;
+        kernelOptions.timingL1HitLatency = 4;
+        kernelOptions.timingL2HitLatency = 12;
+        kernelOptions.timingL2Lines = 1024;
+        kernelOptions.timingL2Assoc = 4;
+        kernelOptions.timingL2LineBytes = 64;
+        kernelOptions.timingL2WriteAllocate = true;
+        kernelOptions.timingL1Mshrs = 8;
+        kernelOptions.timingL2Mshrs = 4;
+        kernelOptions.timingQueueDepth = 16;
+        kernelOptions.timingDramLatency = 60;
+        kernelOptions.timingDramBandwidth = 32;
+        kernelOptions.timingDramConcurrency = 4;
     } else {
-        fatal("AuroraGPU: timing_mode must be functional, analytical or "
-              "calibrated (got '%s')", timingModeName);
+        fatal("AuroraGPU: timing_mode must be functional, analytical, "
+              "calibrated or queued (got '%s')", timingModeName);
     }
 }
 
@@ -372,7 +414,27 @@ AuroraGPU::AuroraGPUStats::AuroraGPUStats(AuroraGPU *parent)
       ADD_STAT(gem5MissCycles, statistics::units::Tick::get(),
                "Timing model: miss cycles taken from gem5 DMA latency"),
       ADD_STAT(launchCycles, statistics::units::Tick::get(),
-               "Timing model: fixed launch overhead attributed")
+               "Timing model: fixed launch overhead attributed"),
+      ADD_STAT(l1Hits, statistics::units::Count::get(),
+               "Queued model: L1 data hits"),
+      ADD_STAT(l1Misses, statistics::units::Count::get(),
+               "Queued model: L1 data misses"),
+      ADD_STAT(l2Hits, statistics::units::Count::get(),
+               "Queued model: L2 hits"),
+      ADD_STAT(l2Misses, statistics::units::Count::get(),
+               "Queued model: L2 misses (DRAM requests)"),
+      ADD_STAT(dramRequests, statistics::units::Count::get(),
+               "Queued model: DRAM line requests"),
+      ADD_STAT(l1MshrStallCycles, statistics::units::Tick::get(),
+               "Queued model: L1 MSHR backpressure cycles"),
+      ADD_STAT(l2MshrStallCycles, statistics::units::Tick::get(),
+               "Queued model: L2 MSHR backpressure cycles"),
+      ADD_STAT(queueStallCycles, statistics::units::Tick::get(),
+               "Queued model: DRAM request queue stall cycles"),
+      ADD_STAT(scoreboardStallCycles, statistics::units::Tick::get(),
+               "Queued model: per-warp memory scoreboard stall cycles"),
+      ADD_STAT(dramBusyCycles, statistics::units::Tick::get(),
+               "Queued model: DRAM channel busy cycles")
 {
 }
 
@@ -653,6 +715,35 @@ AuroraGPU::readReg32(uint32_t offset)
         return static_cast<uint32_t>(lastKernelStats.globalRequestMisses);
       case REG_GEM5_LAST_GLOBAL_STORE_REQUESTS:
         return static_cast<uint32_t>(lastKernelStats.globalStoreRequests);
+      case REG_GEM5_LAST_L1_HITS:
+        return static_cast<uint32_t>(lastKernelStats.l1Hits);
+      case REG_GEM5_LAST_L1_MISSES:
+        return static_cast<uint32_t>(lastKernelStats.l1Misses);
+      case REG_GEM5_LAST_L2_HITS:
+        return static_cast<uint32_t>(lastKernelStats.l2Hits);
+      case REG_GEM5_LAST_L2_MISSES:
+        return static_cast<uint32_t>(lastKernelStats.l2Misses);
+      case REG_GEM5_LAST_DRAM_REQUESTS:
+        return static_cast<uint32_t>(lastKernelStats.dramRequests);
+      case REG_GEM5_LAST_L1_MSHR_STALL_LO:
+        return static_cast<uint32_t>(lastKernelStats.l1MshrStallCycles);
+      case REG_GEM5_LAST_L1_MSHR_STALL_HI:
+        return static_cast<uint32_t>(lastKernelStats.l1MshrStallCycles >> 32);
+      case REG_GEM5_LAST_L2_MSHR_STALL_LO:
+        return static_cast<uint32_t>(lastKernelStats.l2MshrStallCycles);
+      case REG_GEM5_LAST_L2_MSHR_STALL_HI:
+        return static_cast<uint32_t>(lastKernelStats.l2MshrStallCycles >> 32);
+      case REG_GEM5_LAST_QUEUE_STALL_LO:
+        return static_cast<uint32_t>(lastKernelStats.queueStallCycles);
+      case REG_GEM5_LAST_QUEUE_STALL_HI:
+        return static_cast<uint32_t>(lastKernelStats.queueStallCycles >> 32);
+      case REG_GEM5_LAST_SCOREBOARD_STALL_LO:
+        return static_cast<uint32_t>(lastKernelStats.scoreboardStallCycles);
+      case REG_GEM5_LAST_SCOREBOARD_STALL_HI:
+        return static_cast<uint32_t>(lastKernelStats.scoreboardStallCycles >>
+                                     32);
+      case REG_GEM5_LAST_DRAM_BUSY:
+        return static_cast<uint32_t>(lastKernelStats.dramBusyCycles);
       default: return 0;
     }
 }
@@ -1031,6 +1122,16 @@ AuroraGPU::recordKernel(const aurora::KernelStats &ks)
     stats.memoryStallCycles += ks.memoryStallCycles;
     stats.gem5MissCycles += ks.gem5MissCycles;
     stats.launchCycles += ks.launchCycles;
+    stats.l1Hits += ks.l1Hits;
+    stats.l1Misses += ks.l1Misses;
+    stats.l2Hits += ks.l2Hits;
+    stats.l2Misses += ks.l2Misses;
+    stats.dramRequests += ks.dramRequests;
+    stats.l1MshrStallCycles += ks.l1MshrStallCycles;
+    stats.l2MshrStallCycles += ks.l2MshrStallCycles;
+    stats.queueStallCycles += ks.queueStallCycles;
+    stats.scoreboardStallCycles += ks.scoreboardStallCycles;
+    stats.dramBusyCycles += ks.dramBusyCycles;
 
     gpuCyclesTotal += ks.cycles;
     gpuInstructionsTotal += ks.instructions;

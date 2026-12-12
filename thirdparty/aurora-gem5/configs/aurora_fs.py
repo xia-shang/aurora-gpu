@@ -96,7 +96,8 @@ parser.add_argument("--gpu-mem-cost", type=int, default=24)
 parser.add_argument("--gpu-smem-cost", type=int, default=8)
 parser.add_argument("--gpu-fp-cost", type=int, default=4)
 parser.add_argument("--gpu-timing",
-                    choices=["functional", "analytical", "calibrated"],
+                    choices=["functional", "analytical", "calibrated",
+                             "queued"],
                     default="functional",
                     help="GPU timing model (default: functional)")
 parser.add_argument("--gpu-inst-cost", type=int, default=None,
@@ -141,6 +142,28 @@ parser.add_argument("--gpu-shared-bank-milli", type=int, default=None,
                     help="calibrated: shared bank-conflict cost (milli-cycles)")
 parser.add_argument("--gpu-i-lines", type=int, default=None,
                     help="calibrated: per-CU direct-mapped L1I lines")
+parser.add_argument("--gpu-l1-hit-latency", type=int, default=None,
+                    help="queued: L1 data hit latency (cycles)")
+parser.add_argument("--gpu-l2-hit-latency", type=int, default=None,
+                    help="queued: L2 hit latency (cycles)")
+parser.add_argument("--gpu-l2-lines", type=int, default=None,
+                    help="queued: shared L2 tag lines")
+parser.add_argument("--gpu-l2-assoc", type=int, default=None,
+                    help="queued: L2 set associativity")
+parser.add_argument("--gpu-l2-line-bytes", type=int, default=None,
+                    help="queued: L2 line size in bytes")
+parser.add_argument("--gpu-l1-mshrs", type=int, default=None,
+                    help="queued: outstanding L1 line fills")
+parser.add_argument("--gpu-l2-mshrs", type=int, default=None,
+                    help="queued: outstanding L2 misses")
+parser.add_argument("--gpu-queue-depth", type=int, default=None,
+                    help="queued: per-CU request queue depth")
+parser.add_argument("--gpu-dram-latency", type=int, default=None,
+                    help="queued: DRAM latency (cycles)")
+parser.add_argument("--gpu-dram-bandwidth", type=int, default=None,
+                    help="queued: DRAM bandwidth (bytes per GPU cycle)")
+parser.add_argument("--gpu-dram-concurrency", type=int, default=None,
+                    help="queued: independent DRAM requests in flight")
 parser.add_argument("--gpu-timing-json", default="",
                     help="baseline JSON whose timing_* parameters configure "
                          "the calibrated model (e.g. timing_baseline_v2.json)")
@@ -256,7 +279,18 @@ for arg, param in (
         ("gpu_global_atomic", "timing_global_atomic"),
         ("gpu_global_store", "timing_global_store"),
         ("gpu_shared_bank_milli", "timing_shared_bank_milli"),
-        ("gpu_i_lines", "timing_i_lines")):
+        ("gpu_i_lines", "timing_i_lines"),
+        ("gpu_l1_hit_latency", "timing_l1_hit_latency"),
+        ("gpu_l2_hit_latency", "timing_l2_hit_latency"),
+        ("gpu_l2_lines", "timing_l2_lines"),
+        ("gpu_l2_assoc", "timing_l2_assoc"),
+        ("gpu_l2_line_bytes", "timing_l2_line_bytes"),
+        ("gpu_l1_mshrs", "timing_l1_mshrs"),
+        ("gpu_l2_mshrs", "timing_l2_mshrs"),
+        ("gpu_queue_depth", "timing_queue_depth"),
+        ("gpu_dram_latency", "timing_dram_latency"),
+        ("gpu_dram_bandwidth", "timing_dram_bandwidth"),
+        ("gpu_dram_concurrency", "timing_dram_concurrency")):
     if getattr(args, arg) is not None:
         timing[param] = getattr(args, arg)
 if args.gpu_global_request_model:
