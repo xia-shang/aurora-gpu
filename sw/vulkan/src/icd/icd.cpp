@@ -1546,7 +1546,13 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (img.sampler &&
                 img.sampler->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
                 flags |= aurora::abi::TEXTURE_FLAG_TRILINEAR;
+            // The shader path has no derivative source, so the implicit LOD
+            // is 0 + mipLodBias clamped by the sampler's [minLod, maxLod].
             float bias = img.sampler ? img.sampler->mip_lod_bias : 0.0f;
+            if (img.sampler) {
+                if (bias < img.sampler->min_lod) bias = img.sampler->min_lod;
+                if (bias > img.sampler->max_lod) bias = img.sampler->max_lod;
+            }
             if (!(bias >= -8.0f)) bias = -8.0f;  // also maps NaN to -8
             if (bias > 7.9375f) bias = 7.9375f;
             const int32_t bias_q44 = static_cast<int32_t>(std::lround(bias * 16.0f));
