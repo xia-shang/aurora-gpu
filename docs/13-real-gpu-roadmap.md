@@ -1131,29 +1131,26 @@ extensions, multi-GPU.
 
 ### G6 — Graphics v2 on the RTL path
 
-**Status:** partial (RTL triangle/cube slice landed; RTL ROP v2 and
-texture-unit increment 1 landed; host texture increment; host 4× MSAA landed).
-The **G6.4 increment** upgrades the fixed-function ROP from a single
-late-Z/blend unit to a configurable ROP v2: RGBA8, RGB10A2, sRGB8_ALPHA8 and
-64-bit RGBA16 colour with per-channel write masks and nine blend modes;
-D24/D24S8/D32 depth with an 8-bit stencil test and ops; and a byte-strobed
-fast clear. The bring-up RTL runs
-VS→rasterizer→FS→ROP for a single triangle (101,374 total cycles at 128×128),
-a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
-depth-tested cube and a 32×32 SoC triangle.  **G6 increment:** the ICD now
-lowers `vkCmdDraw` for a documented triangle/cube subset to that RTL pipeline
-(`AURORA_VK_BACKEND=sim`): `demo_triangle_rtl` and `demo_cube_rtl` render
-64×64 through the system loader with pixel-exact agreement against the host
-reference, 1,352/1,663 covered pixels and the RTL depth test.  The host
-performs only the fixed-function work the A20 does not implement (clip/viewport
-transform, culling, scissor, varying interpolation, float→RGBA8 packing,
-D32↔24-bit depth), documented in
-[`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
-There is still no top-left fill rule, 2×2 quads, RTL perspective-correct
-interpolation, RTL back-face culling, far-plane clipping, early-Z/Hi-Z,
-derivative-based LOD, integer/compare/anisotropy/BC/ASTC texture support, four
-TMUs/SM, RTL MSAA or CTS.  The **G6.6b/c increments 1+2** now run class-5
-`TEX`/`TXL`/`TLD` on the RTL path: a per-CU texture unit with a 4 KiB 2-way
+**Status:** partial (RTL triangle/cube slice; **G6.1 primitive assembly**,
+**G6.4 ROP v2**, and **G6.6b/c TMU** landed; host MSAA). The bring-up RTL
+runs VS→primitive-assembly→rasterizer→FS→ROP for a single triangle at
+128×128, a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
+depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
+`PrimitiveAssembler.scala`: triangle-list near/far + 2w guard-band clipping,
+Vulkan front/back culling, Q32.32 perspective divide, fixed-point viewport and
+last/first provoking vertex; the ICD no longer performs clip/cull/divide/pack
+on the host. **G6.4** turns the ROP into a configurable v2: RGBA8, RGB10A2,
+sRGB8_ALPHA8 and 64-bit RGBA16 colour, nine blend modes, D24/D24S8/D32 depth
+with an 8-bit stencil and ops, and byte-strobed fast clear. The ICD
+`vkCmdDraw` path drives the RTL triangle/cube pipeline at 64×64
+(`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`, `cull_rtl`)
+pixel-exactly; the host still does vertex attribute fetch, scissor,
+perspective-correct varying/depth interpolation and float→RGBA8 packing
+(G6.2 owns the raster rule/quads). Still open: top-left rule, 2×2 quads,
+perspective-correct interpolation, strips/fans/index fetch, early-Z/Hi-Z,
+RTL MSAA, geometry, ICD selection of the ROP v2 formats/blends/stencil, and
+CTS. The **G6.6b/c increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
+path: a per-CU texture unit with a 4 KiB 2-way
 read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
 UNORM/sRGB sampling with the exact Q16.16 contract, CLAMP_TO_EDGE and REPEAT,
 integer texel fetch, packed mip levels with nearest-mip or trilinear
@@ -1170,7 +1167,7 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
-| G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | Vulkan clip/cull/provoking-vertex tests pass pixel-exactly. |
+| G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (triangle lists):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, and last/first provoking-vertex selection; the ICD's RTL path no longer performs any of them on the host. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model; `cull_rtl` runs Vulkan cull/winding cases through the loader. Strips/fans, index fetch and `VK_EXT_provoking_vertex` remain. |
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | Shared edges are owned once; quads and derivatives are correct; random corpus matches the reference. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. Still deferred: 4–8 pixels/cycle throughput, resolve, compression, Hi-Z/early-Z. |

@@ -1,0 +1,303 @@
+"""Fixed-point reference model for the G6.1 RTL primitive assembler.
+
+This mirrors ``hw/src/main/scala/aurora/PrimitiveAssembler.scala`` exactly in
+integer arithmetic: float32 -> Q32.32 conversion, Sutherland-Hodgman clipping
+against the Vulkan depth range and an axis-aligned guard band, the fixed-point
+perspective divide + viewport transform, Vulkan winding culling and the
+provoking-vertex flat payload.
+
+The model is used by ``tests/graphics/run_assembler.py`` for pixel-exact RTL
+comparison and by the unit tests below. It deliberately does not parse the
+RTL; it is an independent behavioural reference.
+"""
+
+from __future__ import annotations
+
+import struct
+import unittest
+from dataclasses import dataclass
+
+M32 = (1 << 32) - 1
+M64 = (1 << 64) - 1
+M128 = (1 << 128) - 1
+
+
+def s64(value: int) -> int:
+    value &= M64
+    return value - (1 << 64) if value & (1 << 63) else value
+
+
+def s32(value: int) -> int:
+    value &= M32
+    return value - (1 << 32) if value & (1 << 31) else value
+
+
+def f32(value: float) -> float:
+    return struct.unpack("<f", struct.pack("<f", value))[0]
+
+
+def f32_to_q32(value: float) -> int | None:
+    """IEEE-754 binary32 -> signed Q32.32, matching the RTL conversion.
+
+    Returns ``None`` for NaN/Inf (the RTL drops the primitive).
+    """
+    bits = struct.unpack("<I", struct.pack("<f", value))[0]
+    exp = (bits >> 23) & 0xFF
+    frac = bits & 0x7FFFFF
+    sign = (bits >> 31) & 1
+    if exp == 0xFF:
+        return None
+    if exp == 0:
+        mag = 0
+    else:
+        sig = (1 << 23) | frac
+        shift = exp - 118
+        mag = sig << shift if shift >= 0 else sig >> (-shift)
+        if mag >> 63:
+            mag = 1 << 62
+    return -mag if sign else mag
+
+
+def _trunc_div(a: int, b: int) -> int:
+    """Chisel SInt '/' truncates toward zero (Python // floors)."""
+    q = abs(a) // abs(b)
+    return -q if (a < 0) != (b < 0) else q
+
+
+@dataclass(frozen=True)
+class ClipVertex:
+    x: int
+    y: int
+    z: int
+    w: int
+    payload: int = 0
+
+
+@dataclass(frozen=True)
+class ScreenVertex:
+    sx: int
+    sy: int
+    depth: int
+    invw: int
+    payload: int
+
+
+@dataclass(frozen=True)
+class Viewport:
+    x: int = 0      # 16.16
+    y: int = 0
+    width: int = 32 << 16
+    height: int = 32 << 16
+    depth_min: int = 0
+    depth_max: int = 1 << 16
+
+
+def clip_vertex(f: tuple[float, float, float, float], payload: int = 0) -> ClipVertex | None:
+    q = [f32_to_q32(v) for v in f]
+    if any(v is None for v in q):
+        return None
+    return ClipVertex(q[0], q[1], q[2], q[3], payload)
+
+
+def _plane_value(p: int, v: ClipVertex, guard: int) -> int:
+    gw = s64(v.w * guard)
+    return [v.z, v.w - v.z, v.x + gw, gw - v.x, v.y + gw, gw - v.y][p]
+
+
+def _interp(a: int, b: int, t: int) -> int:
+    diff = b - a
+    prod = diff * t
+    return s64(a + (prod >> 32))
+
+
+def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
+    for plane in range(6):
+        out: list[ClipVertex] = []
+        n = len(poly)
+        if n == 0:
+            return []
+        for i in range(n):
+            a = poly[i]
+            b = poly[(i + 1) % n]
+            da = _plane_value(plane, a, guard)
+            db = _plane_value(plane, b, guard)
+            ina = da >= 0
+            inb = db >= 0
+            if ina:
+                out.append(a)
+            if ina != inb:
+                t = s64(_trunc_div(da << 32, da - db))
+                out.append(
+                    ClipVertex(
+                        _interp(a.x, b.x, t),
+                        _interp(a.y, b.y, t),
+                        _interp(a.z, b.z, t),
+                        _interp(a.w, b.w, t),
+                        0,
+                    )
+                )
+        poly = out
+    return poly
+
+
+def to_screen(v: ClipVertex, vp: Viewport) -> ScreenVertex:
+    w = v.w if v.w > 0 else (1 << 32)
+
+    def ndc_q32(x: int) -> int:
+        # The RTL slices the quotient to 64 bits; reproduce the wrap.
+        return s64(_trunc_div(x << 32, w))
+
+    def ndc16(x: int) -> int:
+        return ndc_q32(x) >> 16  # arithmetic shift
+
+    def clamp32(x: int) -> int:
+        return max(-(1 << 31), min((1 << 31) - 1, x))
+
+    def map_axis(n: int, size: int, off: int) -> int:
+        t = (n >> 1) + 32768
+        return s32(clamp32((t * size >> 16) + off))
+
+    sx = map_axis(ndc16(v.x), vp.width, vp.x)
+    sy = map_axis(ndc16(v.y), vp.height, vp.y)
+    drange = vp.depth_max - vp.depth_min
+    dz = (s64(drange * ndc16(v.z)) >> 16) + vp.depth_min
+    scaled = s64(dz * 16777215) >> 16
+    depth = max(0, min(0xFFFFFF, scaled))
+    invw = min(0xFFFFFFFF, (1 << 48) // w)
+    return ScreenVertex(sx, sy, depth, invw, v.payload)
+
+
+@dataclass
+class Assembled:
+    triangles: list[tuple[ScreenVertex, ScreenVertex, ScreenVertex]]
+    primitive_ids: list[int]
+    transformed: list[ScreenVertex]
+    provoking_payload: list[int]
+
+
+def assemble(
+    vertices: list[tuple[float, float, float, float]],
+    *,
+    payloads: list[int] | None = None,
+    vp: Viewport = Viewport(),
+    guard: int = 2,
+    cull_front: bool = False,
+    cull_back: bool = False,
+    front_ccw: bool = False,
+    provoking_last: bool = True,
+) -> Assembled:
+    raw = [
+        clip_vertex(v, 0 if payloads is None else payloads[i])
+        for i, v in enumerate(vertices)
+    ]
+    transformed: list[ScreenVertex] = []
+    for v in raw:
+        if v is None:
+            transformed.append(ScreenVertex(0, 0, 0, 0, 0))
+        else:
+            transformed.append(to_screen(v, vp))
+
+    triangles: list[tuple[ScreenVertex, ScreenVertex, ScreenVertex]] = []
+    prim_ids: list[int] = []
+    provoking: list[int] = []
+    for t in range(len(vertices) // 3):
+        tri = raw[3 * t : 3 * t + 3]
+        if any(v is None for v in tri):
+            continue
+        prov = tri[2].payload if provoking_last else tri[0].payload
+        poly = clip_polygon([ClipVertex(v.x, v.y, v.z, v.w, 0) for v in tri],
+                            guard)
+        provoking.append(prov)
+        if len(poly) < 3:
+            continue
+        screen = [to_screen(p, vp) for p in poly]
+        for k in range(1, len(screen) - 1):
+            v0, v1, v2 = screen[0], screen[k], screen[k + 1]
+            v0 = ScreenVertex(v0.sx, v0.sy, v0.depth, v0.invw, prov)
+            v1 = ScreenVertex(v1.sx, v1.sy, v1.depth, v1.invw, prov)
+            v2 = ScreenVertex(v2.sx, v2.sy, v2.depth, v2.invw, prov)
+            area2 = (v1.sx - v0.sx) * (v2.sy - v0.sy) - (
+                v1.sy - v0.sy
+            ) * (v2.sx - v0.sx)
+            front = area2 < 0 if front_ccw else area2 > 0
+            if area2 == 0:
+                continue
+            if (not front and cull_back) or (front and cull_front):
+                continue
+            triangles.append((v0, v1, v2))
+            prim_ids.append(t)
+    return Assembled(triangles, prim_ids, transformed, provoking)
+
+
+# ---------------------------------------------------------------------------
+# Unit tests for the model's own invariants
+# ---------------------------------------------------------------------------
+
+
+class TestConversion(unittest.TestCase):
+    def test_q32_round_trip(self) -> None:
+        for value in (0.0, 0.5, -0.5, 1.0, -2.0, 3.25):
+            q = f32_to_q32(value)
+            self.assertEqual(q, round(value * (1 << 32)))
+
+    def test_nan(self) -> None:
+        self.assertIsNone(f32_to_q32(float("nan")))
+        self.assertIsNone(f32_to_q32(float("inf")))
+
+
+class TestViewport(unittest.TestCase):
+    def test_center(self) -> None:
+        v = clip_vertex((0.0, 0.0, 0.5, 1.0))
+        s = to_screen(v, Viewport())
+        self.assertEqual((s.sx >> 16, s.sy >> 16), (16, 16))
+        self.assertEqual(s.depth, 0x7FFFFF)
+        self.assertEqual(s.invw, 1 << 16)
+
+    def test_ndc_corners(self) -> None:
+        s = to_screen(clip_vertex((1.0, -1.0, 0.0, 1.0)), Viewport())
+        self.assertEqual(s.sx, 32 << 16)
+        self.assertEqual(s.sy, 0)
+
+
+class TestClip(unittest.TestCase):
+    def test_near_plane_cut(self) -> None:
+        tri = [
+            clip_vertex((-0.5, -0.5, 0.5, 1.0)),
+            clip_vertex((0.5, -0.5, 0.5, 1.0)),
+            clip_vertex((0.0, 0.5, -0.5, 1.0)),
+        ]
+        poly = clip_polygon([ClipVertex(v.x, v.y, v.z, v.w) for v in tri], 2)
+        self.assertEqual(len(poly), 4)
+        self.assertTrue(all(p.z >= 0 for p in poly))
+
+    def test_guard_band_rejects(self) -> None:
+        tri = [
+            ClipVertex(3 << 32, -3 << 32, 0, 1 << 32),
+            ClipVertex(4 << 32, -3 << 32, 0, 1 << 32),
+            ClipVertex(3 << 32, -4 << 32, 0, 1 << 32),
+        ]
+        self.assertEqual(clip_polygon(tri, 2), [])
+
+    def test_culling(self) -> None:
+        # Screen-space positive area (front when the front face is CW).
+        cw = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+              (0.0, 0.5, 0.5, 1.0)]
+        ccw = list(reversed(cw))
+        a = assemble(cw, cull_back=True, front_ccw=False)
+        self.assertEqual(len(a.triangles), 1)
+        b = assemble(cw, cull_back=True, front_ccw=True)
+        self.assertEqual(len(b.triangles), 0)
+        c = assemble(ccw, cull_back=True, front_ccw=False)
+        self.assertEqual(len(c.triangles), 0)
+
+    def test_provoking_vertex(self) -> None:
+        tri = [(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+               (0.0, 0.5, 0.5, 1.0)]
+        last = assemble(tri, payloads=[0x11, 0x22, 0x33], provoking_last=True)
+        first = assemble(tri, payloads=[0x11, 0x22, 0x33], provoking_last=False)
+        self.assertEqual(last.triangles[0][0].payload, 0x33)
+        self.assertEqual(first.triangles[0][0].payload, 0x11)
+
+
+if __name__ == "__main__":
+    unittest.main()

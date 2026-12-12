@@ -173,6 +173,33 @@ object HostRegs {
   // this W1P bit lets the host drop cached texels between launches.
   val TMU_CTL = 0x01d8          // W1P bit0: invalidate the per-CU texture caches
 
+  // G6.1 primitive assembler window (0x2000..0x2050). This is deliberately
+  // outside every existing block window: the 16-bit host bus has no other
+  // user above 0x13f4. All viewport/depth values are signed 16.16 fixed
+  // point. See docs/vulkan-rtl-backend.md §5.2.
+  val ASM_BASE = 0x2000
+  val ASM_IN_BASE = 0x2000        // clip-space vertex-shader output base
+  val ASM_VCOUNT = 0x2004
+  val ASM_IN_STRIDE = 0x2008
+  val ASM_TRI_BASE = 0x200c       // packed 128-byte triangle-record output
+  val ASM_PRIM_COUNT_ADDR = 0x2010// u32 triangle count written at completion
+  val ASM_TV_BASE = 0x2014        // 32-byte transformed original vertices
+  val ASM_VP_X = 0x2018           // 16.16
+  val ASM_VP_Y = 0x201c           // 16.16
+  val ASM_VP_W = 0x2020           // 16.16, > 0
+  val ASM_VP_H = 0x2024           // 16.16, > 0
+  val ASM_DEPTH_MIN = 0x2028      // 16.16
+  val ASM_DEPTH_MAX = 0x202c      // 16.16
+  val ASM_CULL = 0x2030           // bit0 front, bit1 back
+  val ASM_FRONT_CCW = 0x2034      // bit0: counter-clockwise is front
+  val ASM_PROVOKING = 0x2038      // bit0: 1 = last vertex (Vulkan default)
+  val ASM_GUARD = 0x203c          // guard-band multiplier 1..4
+  val ASM_PAYLOAD_OFF = 0x2040    // flat pending-vertex payload byte offset
+  val ASM_START = 0x2044          // write bit0=1 to start
+  val ASM_STATUS = 0x2048         // RO bit0 busy, bit1 done, bit2 fault
+  val ASM_TRI_COUNT = 0x204c      // RO generated triangle records
+  val ASM_DBG = 0x2050            // RO assembler FSM state
+
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)
   // completes, exactly like a profiler reading a PMU snapshot. `PERF_CTL` is

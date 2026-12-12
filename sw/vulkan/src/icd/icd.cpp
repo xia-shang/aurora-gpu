@@ -1853,12 +1853,13 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
 // RTL graphics path: the A20 fixed-function rasterizer and ROP driven by
 // aurora_sim, with both shader stages lowered to AISA and executed on the RTL.
 //
-// The host performs the fixed-function work the A20 does not implement: the
-// input assembler, the clip/viewport transform, primitive culling, near-plane
-// rejection, varying interpolation (the A20 rasterizer forwards only v0) and
-// the scissor test (the A20 rasterizer/ROP have no scissor).  Coverage,
-// fragment shading, depth test/write and the colour write mask all execute on
-// the RTL.
+// Since G6.1 the RTL PrimitiveAssembler performs triangle-list assembly,
+// near/far + guard-band clipping, Vulkan culling, the perspective divide and
+// the fixed-point viewport transform. The host keeps only the input attribute
+// fetch, scissor, perspective-correct varying/depth interpolation (the A20
+// rasterizer forwards only v0; G6.2 owns RTL interpolation) and the
+// float->RGBA8 packing. Coverage, fragment shading, depth test/write and the
+// colour write mask all execute on the RTL.
 // ---------------------------------------------------------------------------
 
 // A bring-up limit, not an architectural one: the harness moves a 256 MiB
@@ -1866,24 +1867,6 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
 constexpr uint32_t kRtlMaxDimension = 128;
 constexpr uint32_t kRtlFragStride = 64;
 constexpr uint32_t kRtlRasterBlock = 32;
-
-struct RtlVertex {
-    double sx = 0.0;
-    double sy = 0.0;
-    double ndc_z = 0.0;
-    double invw = 1.0;
-    std::vector<double> vary;  // 4 doubles per fragment input location
-};
-
-struct RtlTriangle {
-    RtlVertex v[3];
-};
-
-float u32_as_float(uint32_t bits) {
-    float value = 0.0f;
-    std::memcpy(&value, &bits, 4);
-    return value;
-}
 
 int32_t fixed16_16(double pixels) {
     if (!(pixels == pixels)) return 0;  // NaN
@@ -2130,103 +2113,35 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- primitive assembly: clip -> screen, cull, pack the RTL records ----
+    // ---- primitive assembly on the RTL: near/far + guard-band clip, ------
+    // culling, perspective divide and viewport transform all execute in the
+    // PrimitiveAssembler. The host only validates the shader interface here.
     const VkViewport& vp = p->graphics.viewport;
     const VkRect2D& sc = p->graphics.scissor;
     const bool cull_front = (p->graphics.cull_mode & VK_CULL_MODE_FRONT_BIT) != 0;
     const bool cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
     const bool front_ccw =
         p->graphics.front_face == VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    const double eps = 1e-7;
     const std::vector<uint32_t>& frag_locs = fi.input_locations;
-    std::vector<RtlTriangle> tris;
+    for (uint32_t loc : frag_locs) {
+        if (std::find(vi.output_locations.begin(), vi.output_locations.end(),
+                      loc) == vi.output_locations.end()) {
+            *error = "vkCmdDraw: fragment input location " +
+                     std::to_string(loc) +
+                     " is not written by the vertex stage";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
     const uint32_t input_tris = vcount / 3;
-    tris.reserve(input_tris);
-    for (uint32_t t = 0; t < input_tris; ++t) {
-        RtlTriangle tri;
-        bool usable = true;
-        for (int k = 0; k < 3; ++k) {
-            const uint8_t* rec =
-                vdata.data() + static_cast<size_t>(3 * t + k) * out_stride;
-            float clip[4];
-            std::memcpy(clip, rec, 16);
-            if (!(std::isfinite(clip[0]) && std::isfinite(clip[1]) &&
-                  std::isfinite(clip[2]) && std::isfinite(clip[3]))) {
-                usable = false;
-                break;
-            }
-            const double w = clip[3];
-            // No guard-band/near-plane clipping in this slice: a primitive
-            // touching or crossing the near plane is dropped.
-            if (!(w >= eps)) {
-                usable = false;
-                break;
-            }
-            const double invw = 1.0 / w;
-            RtlVertex& v = tri.v[k];
-            v.sx = static_cast<double>(vp.x) +
-                   (static_cast<double>(clip[0]) * invw * 0.5 + 0.5) *
-                       static_cast<double>(vp.width);
-            v.sy = static_cast<double>(vp.y) +
-                   (static_cast<double>(clip[1]) * invw * 0.5 + 0.5) *
-                       static_cast<double>(vp.height);
-            v.ndc_z = static_cast<double>(clip[2]) * invw;
-            v.invw = invw;
-            v.vary.assign(4 * frag_locs.size(), 0.0);
-            for (size_t li = 0; li < frag_locs.size(); ++li) {
-                const uint32_t loc = frag_locs[li];
-                const bool produced =
-                    std::find(vi.output_locations.begin(),
-                              vi.output_locations.end(),
-                              loc) != vi.output_locations.end();
-                if (!produced) {
-                    *error = "vkCmdDraw: fragment input location " +
-                             std::to_string(loc) +
-                             " is not written by the vertex stage";
-                    return VK_ERROR_INITIALIZATION_FAILED;
-                }
-                const uint8_t* src = rec + 16 + 16 * loc;
-                for (int c = 0; c < 4; ++c) {
-                    float value = 0.0f;
-                    std::memcpy(&value, src + 4 * c, 4);
-                    v.vary[4 * li + c] = value;
-                }
-            }
-        }
-        if (!usable) continue;
-        const double area2 =
-            (tri.v[1].sx - tri.v[0].sx) * (tri.v[2].sy - tri.v[0].sy) -
-            (tri.v[1].sy - tri.v[0].sy) * (tri.v[2].sx - tri.v[0].sx);
-        const bool front = front_ccw ? (area2 < 0.0) : (area2 > 0.0);
-        if ((!front && cull_back) || (front && cull_front)) continue;
-        if (!(std::fabs(area2) >= 1e-12)) continue;
-        tris.push_back(std::move(tri));
-    }
-
-    // ---- packed 128-byte-stride triangle records for the RTL rasterizer ----
-    std::vector<uint8_t> tri_data(tris.size() * 128, 0);
-    for (size_t t = 0; t < tris.size(); ++t) {
-        for (int k = 0; k < 3; ++k) {
-            const RtlVertex& v = tris[t].v[k];
-            const int32_t sx = fixed16_16(v.sx);
-            const int32_t sy = fixed16_16(v.sy);
-            const uint32_t depth = depth24_from_float(
-                static_cast<float>(viewport_depth(vp, v.ndc_z)));
-            const int32_t invw = fixed16_16(v.invw);
-            const uint32_t words[8] = {static_cast<uint32_t>(sx),
-                                       static_cast<uint32_t>(sy), depth,
-                                       static_cast<uint32_t>(invw), 0, 0, 0,
-                                       0};
-            std::memcpy(tri_data.data() + t * 128 + k * 32, words, 32);
-        }
-    }
-
-    if (tris.empty()) return VK_SUCCESS;
-
+    // Sutherland-Hodgman against six planes can produce at most 3+6 vertices,
+    // i.e. seven fan triangles, per input triangle.
+    const uint32_t max_out_tris = input_tris * 8u;
     const uint64_t pixels = static_cast<uint64_t>(width) * height;
-    uint64_t frag_cap =
-        std::min<uint64_t>(1u << 20, static_cast<uint64_t>(tris.size()) * pixels);
+    uint64_t frag_cap = std::min<uint64_t>(
+        1u << 20, static_cast<uint64_t>(max_out_tris ? max_out_tris : 1u) *
+                      pixels);
     if (frag_cap == 0) frag_cap = 1;
+
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
@@ -2241,37 +2156,73 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
-    ScratchAllocation tri_buf, frag_buf, count_buf, fin, depth_scratch;
-    if (!tri_buf.alloc(&device->memory, tri_data.size(), &err, 64) ||
+    ScratchAllocation tri_buf, tv_buf, prim_count_buf, frag_buf, count_buf, fin,
+        depth_scratch;
+    const size_t tri_bytes = std::max<size_t>(
+        static_cast<size_t>(max_out_tris) * 128u, 128u);
+    // The assembler writes 64-byte lines with a half-line strobe, so the last
+    // transformed-vertex record can touch the rest of its line.
+    const size_t tv_bytes = std::max<size_t>(
+        (static_cast<size_t>(vcount) * 32u + 63u) & ~size_t(63u), 64u);
+    if (!tri_buf.alloc(&device->memory, tri_bytes, &err, 64) ||
+        !tv_buf.alloc(&device->memory, tv_bytes, &err, 64) ||
+        !prim_count_buf.alloc(&device->memory, 4, &err, 64) ||
         !frag_buf.alloc(&device->memory, frag_cap * kRtlFragStride, &err, 64) ||
         !count_buf.alloc(&device->memory, 4, &err) ||
         !fin.alloc(&device->memory, fs_slots * fs_stride, &err)) {
         *error = "RTL graphics staging: " + err;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    if (!device->memory.write(tri_buf.base, tri_data.data(), tri_data.size(),
-                              &err)) {
-        *error = "RTL triangle staging: " + err;
-        return VK_ERROR_DEVICE_LOST;
-    }
     const uint32_t zero = 0;
-    if (!device->memory.write(count_buf.base, &zero, 4, &err)) {
-        *error = "RTL fragment count staging: " + err;
+    if (!device->memory.write(count_buf.base, &zero, 4, &err) ||
+        !device->memory.write(prim_count_buf.base, &zero, 4, &err)) {
+        *error = "RTL graphics count staging: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- fixed-function rasterizer on the RTL ----
+    // ---- primitive assembly + rasterization on the RTL ----
     aurora::RasterJob rj;
-    rj.vertex_base = tri_buf.base;
-    rj.triangle_count = static_cast<uint32_t>(tris.size());
+    rj.assemble = true;
+    rj.vertex_base = vout.base;
+    rj.vertex_count = vcount;
+    rj.in_stride = out_stride;
+    rj.triangle_base = tri_buf.base;
+    rj.triangle_count_addr = prim_count_buf.base;
+    rj.tv_base = tv_buf.base;
     rj.fragment_base = frag_buf.base;
     rj.count_addr = count_buf.base;
     rj.width = width;
     rj.height = height;
+    rj.viewport_x = fixed16_16(vp.x);
+    rj.viewport_y = fixed16_16(vp.y);
+    rj.viewport_w = fixed16_16(vp.width);
+    rj.viewport_h = fixed16_16(vp.height);
+    rj.depth_min = fixed16_16(vp.minDepth);
+    rj.depth_max = fixed16_16(vp.maxDepth);
+    rj.cull_front = cull_front;
+    rj.cull_back = cull_back;
+    rj.front_ccw = front_ccw;
+    rj.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX (Vulkan default)
+    rj.guard = 2;
+    rj.payload_offset =
+        frag_locs.empty() ? 0u : 16u + 16u * frag_locs.front();
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
-        *error = "RTL rasterizer: " + raster_result.fault.message;
+        *error = "RTL primitive assembly/rasterizer: " +
+                 raster_result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint32_t assembled_tris = 0;
+    if (!device->memory.read(prim_count_buf.base, &assembled_tris, 4, &err)) {
+        *error = "RTL assembled triangle count readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (assembled_tris > max_out_tris) {
+        *error = "RTL primitive assembler produced " +
+                 std::to_string(assembled_tris) +
+                 " triangles but the staging buffer holds " +
+                 std::to_string(max_out_tris);
         return VK_ERROR_DEVICE_LOST;
     }
     uint32_t produced = 0;
@@ -2304,21 +2255,40 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     uint32_t kept_count = 0;
     for (uint32_t i = 0; i < produced; ++i) {
         const uint8_t* rec = frags.data() + static_cast<size_t>(i) * kRtlFragStride;
-        uint32_t x = 0, y = 0, tri_index = 0;
+        uint32_t x = 0, y = 0, prim_index = 0;
         std::memcpy(&x, rec + 0, 4);
         std::memcpy(&y, rec + 4, 4);
-        std::memcpy(&tri_index, rec + 12, 4);
+        std::memcpy(&prim_index, rec + 28, 4);
         if (x >= width || y >= height) continue;
         if (static_cast<int64_t>(x) < sx0 || static_cast<int64_t>(x) >= sx1 ||
             static_cast<int64_t>(y) < sy0 || static_cast<int64_t>(y) >= sy1)
             continue;  // scissor: the A20 rasterizer/ROP have none
-        if (tri_index >= tris.size()) {
-            *error = "RTL rasterizer emitted fragment with invalid triangle "
+        if (prim_index >= input_tris) {
+            *error = "RTL rasterizer emitted fragment with invalid primitive "
                      "index " +
-                     std::to_string(tri_index);
+                     std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
-        const RtlTriangle& tri = tris[tri_index];
+        // Perspective-correct varying/depth interpolation is host-side until
+        // G6.2. It uses the original clip-space attributes and the same
+        // double-precision viewport math as the host reference so the two
+        // backends interpolate identically; coverage still comes from the RTL
+        // assembler/rasterizer fixed-point path.
+        double sx[3], sy[3], iw[3], nz[3];
+        for (int k = 0; k < 3; ++k) {
+            const size_t vtx = static_cast<size_t>(3 * prim_index + k);
+            float clip[4] = {0, 0, 0, 1};
+            std::memcpy(clip, vdata.data() + vtx * out_stride, 16);
+            const double w = clip[3];
+            iw[k] = (std::fabs(w) >= 1e-12) ? 1.0 / w : 0.0;
+            nz[k] = static_cast<double>(clip[2]) * iw[k];
+            sx[k] = static_cast<double>(vp.x) +
+                    (static_cast<double>(clip[0]) * iw[k] * 0.5 + 0.5) *
+                        static_cast<double>(vp.width);
+            sy[k] = static_cast<double>(vp.y) +
+                    (static_cast<double>(clip[1]) * iw[k] * 0.5 + 0.5) *
+                        static_cast<double>(vp.height);
+        }
         const double px = static_cast<double>(x) + 0.5;
         const double py = static_cast<double>(y) + 0.5;
         auto edge = [](double ax, double ay, double bx, double by, double qx,
@@ -2326,21 +2296,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
         };
         const double area2 =
-            edge(tri.v[0].sx, tri.v[0].sy, tri.v[1].sx, tri.v[1].sy, tri.v[2].sx,
-                 tri.v[2].sy);
+            edge(sx[0], sy[0], sx[1], sy[1], sx[2], sy[2]);
         if (!(std::fabs(area2) >= 1e-12)) continue;
         const double l0 =
-            edge(tri.v[1].sx, tri.v[1].sy, tri.v[2].sx, tri.v[2].sy, px, py) /
-            area2;
+            edge(sx[1], sy[1], sx[2], sy[2], px, py) / area2;
         const double l1 =
-            edge(tri.v[2].sx, tri.v[2].sy, tri.v[0].sx, tri.v[0].sy, px, py) /
-            area2;
+            edge(sx[2], sy[2], sx[0], sy[0], px, py) / area2;
         const double l2 = 1.0 - l0 - l1;
-        const double denom =
-            l0 * tri.v[0].invw + l1 * tri.v[1].invw + l2 * tri.v[2].invw;
+        const double denom = l0 * iw[0] + l1 * iw[1] + l2 * iw[2];
         if (!(std::fabs(denom) >= 1e-12)) continue;
-        const double ndc_z =
-            l0 * tri.v[0].ndc_z + l1 * tri.v[1].ndc_z + l2 * tri.v[2].ndc_z;
+        const double ndc_z = l0 * nz[0] + l1 * nz[1] + l2 * nz[2];
         const double depth = viewport_depth(vp, ndc_z);
         // The host reference rejects fragments outside the [0, 1] depth
         // range when depth is used; mirror that so the RTL depth test sees
@@ -2356,15 +2321,22 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
         std::memcpy(fin_rec + 0, &x, 4);
         std::memcpy(fin_rec + 4, &y, 4);
-        for (size_t li = 0; li < frag_locs.size(); ++li) {
+        for (uint32_t loc : frag_locs) {
+            float v[3][4];
+            for (int k = 0; k < 3; ++k) {
+                const size_t vtx = static_cast<size_t>(3 * prim_index + k);
+                std::memcpy(v[k], vdata.data() + vtx * out_stride + 16 +
+                                      16u * loc,
+                            16);
+            }
             float value[4];
             for (int c = 0; c < 4; ++c) {
-                const double a = l0 * tri.v[0].invw * tri.v[0].vary[4 * li + c];
-                const double b = l1 * tri.v[1].invw * tri.v[1].vary[4 * li + c];
-                const double d = l2 * tri.v[2].invw * tri.v[2].vary[4 * li + c];
+                const double a = l0 * iw[0] * v[0][c];
+                const double b = l1 * iw[1] * v[1][c];
+                const double d = l2 * iw[2] * v[2][c];
                 value[c] = static_cast<float>((a + b + d) / denom);
             }
-            std::memcpy(fin_rec + 16 + 16 * frag_locs[li], value, 16);
+            std::memcpy(fin_rec + 16 + 16 * loc, value, 16);
         }
         ++kept_count;
     }
@@ -2503,10 +2475,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     std::fprintf(stderr,
-                 "aurora-gfx-rtl: draw %u vertices, %zu/%u triangles, "
+                 "aurora-gfx-rtl: draw %u vertices, %u/%u triangles, "
                  "%u fragments (%llu passed), vs=%llu raster=%llu "
                  "fs=%llu rop=%llu cycles\n",
-                 vcount, tris.size(), input_tris, kept_count,
+                 vcount, assembled_tris, input_tris, kept_count,
                  static_cast<unsigned long long>(rop_result.passed),
                  static_cast<unsigned long long>(vs_result.cycles),
                  static_cast<unsigned long long>(raster_result.cycles),

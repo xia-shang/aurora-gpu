@@ -33,8 +33,8 @@ Vulkan app
    ▼
 libvulkan_aurora.so                     ← unchanged ICD object model
    │  SPIR-V → AISA (narrow 32-bit addressing for the RTL)
-   │  graphics: host input assembler / clip / interpolation, then
-   │            VS → R → FS → O scripts (see §5)
+   │  graphics: host attribute fetch + varying interpolation, then
+   │            VS → A(assemble+raster) → FS → O scripts (see §5)
    ▼
 SimBackend                              ← src/backend/sim_backend.cpp
    │  relocate device memory → image.bin, emit script.sim
@@ -171,11 +171,11 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 
 | Stage | Executes on | Notes |
 |---|---|---|
-| Input assembler | host | attributes → canonical 16-byte-per-location record |
+| Input attribute fetch | host | attributes → canonical 16-byte-per-location record (no primitive work) |
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
-| Clip → screen 16.16, culling, near-plane reject | host | the A20 rasterizer consumes packed fixed point and does not cull |
-| Rasterization (coverage) | **RTL** | `R`; 128-byte triangle records → 64-byte fragment records |
-| Varying interpolation, scissor | host | the A20 rasterizer forwards only v0 and has no scissor |
+| Primitive assembly (lists), near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1) |
+| Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records |
+| Varying interpolation, scissor | host | temporarily host-side until G6.2; it uses the same double-precision viewport math as the host reference so both backends interpolate identically. Coverage is the RTL fixed-point path. |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
 | Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD currently programs RGBA8/D24/replace, the full G6.4 set is host-configurable (§5.9) |
@@ -183,18 +183,27 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 
 The A20 rasterizer's v1 contract is unchanged (`hw/src/main/scala/aurora/
 Rasterizer.scala`): no top-left fill rule, both windings accepted, no
-culling, no interpolation, depth/invw/colour forwarded from v0.  The backend
-compensates on the host for the parts Vulkan requires (cull, scissor,
-perspective-correct varyings, per-fragment depth).  The RTL still owns every
-pixel decision it implements: coverage, fragment shading, depth comparison/
-write and the colour write mask.
+culling, no interpolation, depth/invw/colour forwarded from v0.  The new
+G6.1 `PrimitiveAssembler` in front of it performs the primitive work: it
+clips triangle lists against `0 <= z <= w` and a guard band `|x|,|y| <= 2w`,
+culls back/front faces with the Vulkan winding rule, performs the perspective
+divide and viewport transform in fixed point, and applies the provoking-vertex
+rule to the flat payload.  The rasterizer itself additionally forwards a
+per-primitive id to fragment-record word 7 so the host can map a covered
+fragment to the original clip-space triangle for interpolation.  The host
+still owns scissor, perspective-correct varyings/depth and float→RGBA8
+packing until G6.2.  The RTL still owns every pixel decision it implements:
+coverage, fragment shading, depth comparison/write and the colour write mask.
 
 ### 5.2 One draw, four simulator passes
 
 ```
 pass 1  L <VS code> <grid> <block> <const> <entry>       vertex shader
 pass 2  L <EXIT> 1 1 <const> 0
-        R <vertex base> <tri count> <frag base> <count addr> <w> <h>
+        A <clip base> <vcount> <in stride> <tri base> <prim count> <tv base>
+          <vp x> <vp y> <vp w> <vp h> <depth min> <depth max> <cull>
+          <front ccw> <provoking> <guard> <payload offset>
+          <frag base> <count addr> <w> <h>
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
 pass 4  L <EXIT> 1 1 <const> 0
         O <frag base> <color base> <depth base> <count addr> <w> <h>
@@ -209,17 +218,18 @@ keep the legacy RGBA8/D24/no-stencil/no-clear defaults. The ICD emits only
 the first eleven fields (replace blend), so its draws are unchanged. §5.9 is
 the host/no-ICD path that exercises the full set.
 
-(`R` and `O` are the existing `aurora_sim` script commands used by
-`tests/graphics/run_triangle.py`; the fragment `L` replaces the `LF`
+`A` runs the primitive assembler and then the rasterizer in the same
+simulator pass; `R` and `O` are the existing `aurora_sim` script commands used
+by `tests/graphics/run_triangle.py`; the fragment `L` replaces the `LF`
 convenience command because the host compacts the scissor-filtered fragment
-list first.)
+list first.  All viewport/depth arguments to `A` are signed 16.16.)
 
 Between passes the ICD relocates device memory into the image, runs
 `aurora_sim --save`, and copies every live allocation back — exactly the
-compute dispatch path.  The host work between passes is: clip→screen and
-triangle record packing (after pass 1), scissor filtering, interpolation and
-fragment-depth patching (after pass 2), and float→RGBA8 packing (after
-pass 3).  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
+compute dispatch path.  The host work between passes is: scissor filtering,
+perspective-correct varying/depth interpolation using the RTL transformed
+vertices (after pass 2), and float→RGBA8 packing (after pass 3).  No host
+stage clips, culls, divides by W or builds triangle records.  The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
 rasterizer and ROP have no completion status of their own; the harness exits
 non-zero for a script that launches no kernel.
 
@@ -234,7 +244,10 @@ RGBA8 source word for pass 4.
 
 - topology `TRIANGLE_LIST`, one static viewport and scissor, `FILL`,
   `lineWidth = 1`, no depth bias/clamp/discard;
-- cull `NONE`/`FRONT`/`BACK` and both front-face windings (host-side, exact);
+- cull `NONE`/`FRONT`/`BACK` and both front-face windings (RTL, G6.1, exact);
+- triangle lists only, near (`z >= 0`) / far (`z <= w`) clip and a symmetric
+  guard band `|x|,|y| <= 2w`; provoking vertex is Vulkan's default last
+  vertex (the first fragment-output word is the flat payload);
 - colour: one linear `R8G8B8A8_UNORM` attachment, replace blend (no blending),
   any `colorWriteMask`;
 - depth: `D32_SFLOAT` attachment, no stencil, test and/or write, compare
@@ -268,7 +281,8 @@ draw on the host.
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_SIM=$PWD/build/obj_dir/aurora_sim
 cmake --build build/vulkan -j2
-ctest --test-dir build/vulkan -R 'demo_triangle_rtl|demo_cube_rtl' \
+ctest --test-dir build/vulkan \
+      -R 'demo_triangle_rtl|demo_cube_rtl|assembler_rtl|cull_rtl' \
       --output-on-failure
 ```
 
@@ -287,22 +301,25 @@ Observed triangle output (cycles are RTL properties and change with `hw/`):
 
 ```
 physical device: Aurora GPU (AISA SimBackend)
-aurora-rtl: raster 1 triangle(s) 64x64: 1352 fragment(s), 10227 cycles
-aurora-rtl: shade 1376 invocation(s), 38889 cycles
-aurora-rtl: rop 1352 fragment(s), passed=1352, 28649 cycles
+aurora-rtl: raster 1 triangle(s) 64x64: 1352 fragment(s), 11250 cycles
+aurora-rtl: shade 1376 invocation(s), 44009 cycles
+aurora-rtl: rop 1352 fragment(s), passed=1352, 35817 cycles
 aurora-gfx-rtl: draw 3 vertices, 1/1 triangles, 1352 fragments (1352 passed),
-                vs=2025 raster=10227 fs=38889 rop=28649 cycles
+                vs=3049 raster=12239 fs=44009 rop=35817 cycles
 triangle: PASS
 ```
+
+The `raster=` figure now includes the primitive-assembly pass (the `A`
+command runs assembler then rasterizer in one simulator pass).
 
 The cube draws twice (six camera-facing triangles, then six hidden ones) and
 produces 1,663 covered pixels per draw:
 
 ```
 aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (1663 passed),
-                vs=4073 raster=12275 fs=47081 rop=51177 cycles
+                vs=4073 raster=15311 fs=53225 rop=69609 cycles
 aurora-gfx-rtl: draw 18 vertices, 6/6 triangles, 1663 fragments (0 passed),
-                vs=4073 raster=13299 fs=47081 rop=20457 cycles
+                vs=4073 raster=16335 fs=53225 rop=32745 cycles
 cube: depth buffer 64x64, centre z=0.803939, corner z=1.000000,
       written=1663, sampled=33 mismatches=0
 cube: PASS
@@ -324,7 +341,28 @@ scene.
 run the same demo twice through the loader — `AURORA_VK_BACKEND=ref` first,
 then `sim` — require the SimBackend device name and one `raster`/`shade`/`rop`
 stage run per draw, and compare the two 64×64 PNGs pixel for pixel (1%
-mismatch budget; sampled points must match exactly).  The demo itself asserts
+mismatch budget; sampled points must match exactly).  Both currently match
+exactly (0 mismatches): the host interpolation uses the same double-precision
+viewport math as the reference, while coverage comes from the fixed-point RTL
+assembler/rasterizer.
+
+`assembler_rtl` (`tests/graphics/run_assembler.py`) is the directed G6.1
+differential: eleven 32×32 cases cover front/back culling under both winding
+conventions, near- and far-plane crossings, a vertex behind the camera, a
+triangle outside the guard band, a partially guard-band-clipped triangle,
+first/last provoking vertex and a two-triangle list with one culled
+primitive. Every 128-byte triangle record and 32-byte transformed vertex is
+compared word-for-word against `tests/test_primitive_assembler_model.py`, and
+the fragment stream pixel-for-pixel against
+`tests/test_rasterizer_model.py`. A representative `A` job takes 988–989
+assembler + ~4,000 raster cycles; the whole eleven-case script is 49,147
+cycles.
+
+`cull_rtl` (`sw/vulkan/tests/run_cull_rtl.py`) drives the triangle demo
+through the loader with `AURORA_VK_CULL=back` and both front-face conventions:
+clockwise front draws on RefBackend and SimBackend with matching images,
+counter-clockwise front is back-facing and the RTL assembler emits
+`raster 0 triangle(s)` (the reference also reports the empty draw).  The demo itself asserts
 its internal consistency: the triangle checks the three corner colours, the
 cube checks CPU-reference coverage, face colours, hidden-face rejection and
 the depth buffer against its CPU model.  Measured on the reference host with
@@ -338,17 +376,21 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
 - No MSAA, derivative LOD, anisotropy, cube/array/3D, integer/deep/compare or
-  BC-ASTC textures, sRGB render targets, geometry/tessellation, early-Z,
-  guard-band or far-plane clipping.  The RTL TMU implements the G6.6c subset
-  (RGBA8 UNORM/sRGB `TEX`/`TXL`/`TLD`, packed mips with a fixed LOD/bias,
-  nearest/bilinear/trilinear, clamp/repeat); a class-5 op outside it and a
-  sampler feature the ICD cannot represent fail loudly.  A primitive with a
-  vertex at or behind the near plane is dropped (documented, not clipped).
+  BC-ASTC textures, geometry/tessellation, early-Z. The RTL TMU implements the
+  G6.6c subset (RGBA8 UNORM/sRGB `TEX`/`TXL`/`TLD`, packed mips with a fixed
+  LOD/bias, nearest/bilinear/trilinear, clamp/repeat); a class-5 op outside it
+  and a sampler feature the ICD cannot represent fail loudly.
 - The ICD graphics lowering still programs only RGBA8 colour, D24 depth and
-  replace blending.  The ROP v2 formats (RGB10A2, sRGB8_ALPHA8, RGBA16),
-  nine blend modes, stencil and fast clear are implemented in the RTL and
-  reachable through the host window (and the pixel-exact differential in
-  §5.9), but `vkCmdDraw` does not yet select them.
+  replace blending. The ROP v2 formats (RGB10A2, sRGB8_ALPHA8, RGBA16), nine
+  blend modes, stencil and fast clear are implemented in the RTL and reachable
+  through the host window (§5.9), but `vkCmdDraw` does not yet select them.
+- G6.1 primitive assembly covers triangle lists only: strips/fans,
+  `vkCmdDrawIndexed` and dynamic primitive-restart state remain unsupported.
+  The Q32.32 clip/perspective divides are combinational in this increment.
+  Clipping is exact against the Vulkan depth range and a fixed `2w` guard
+  band; provoking vertex is fixed to the default last vertex
+  (`VK_EXT_provoking_vertex` is not exposed), and clipped polygons are
+  fan-triangulated (one input triangle can produce up to seven outputs).
 - No top-left fill rule: shared edges can be produced twice.  With a depth
   test the strict compare rejects the duplicate; without one the replace
   writes are identical, so the image matches, but a conformant rasterizer may
@@ -608,7 +650,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, cull, framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU (§5.8): RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. No MSAA, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry, early-Z, far-plane clipping, top-left fill rule or blending; primitives crossing the near plane are dropped. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, RTL culling, near/far + 2w guard-band clipping (G6.1), framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. The ROP v2 formats/blends/stencil/fast-clear are reachable only through the host window (§5.9), not the ICD draw yet. No MSAA, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry, early-Z or top-left fill rule; triangle lists only. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

@@ -240,6 +240,31 @@ struct RasterJob {
     uint64_t count_addr = 0;
     uint32_t width = 0;
     uint32_t height = 0;
+
+    // G6.1 primitive assembly: when `assemble` is set the RTL first runs the
+    // PrimitiveAssembler over `vertex_count` clip-space vertex-shader records
+    // (stride `in_stride`) at `vertex_base`, writing packed triangle records
+    // to `triangle_base`, the generated count to `triangle_count_addr`, and
+    // transformed original vertices to `tv_base`. `triangle_count` is ignored
+    // on input in that mode; the rasterizer then runs over `triangle_base`.
+    bool assemble = false;
+    uint64_t triangle_base = 0;
+    uint64_t triangle_count_addr = 0;
+    uint64_t tv_base = 0;
+    uint32_t vertex_count = 0;
+    uint32_t in_stride = 0;
+    int32_t viewport_x = 0;       // 16.16
+    int32_t viewport_y = 0;       // 16.16
+    int32_t viewport_w = 0;       // 16.16
+    int32_t viewport_h = 0;       // 16.16
+    int32_t depth_min = 0;        // 16.16
+    int32_t depth_max = 0;        // 16.16
+    bool cull_front = false;
+    bool cull_back = false;
+    bool front_ccw = false;
+    bool provoking_last = true;
+    uint32_t guard = 2;
+    uint32_t payload_offset = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid

@@ -861,7 +861,8 @@ DispatchResult SimBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
 // ---------------------------------------------------------------------------
 
 DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
-    if (job.triangle_count == 0) return DispatchResult::success(0, 0);
+    if (!job.assemble && job.triangle_count == 0)
+        return DispatchResult::success(0, 0);
     if (job.width == 0 || job.height == 0 || job.width > 4096 ||
         job.height > 4096) {
         return failure(FaultCode::IllegalInstruction,
@@ -872,10 +873,47 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     if (!build_relocated(memory, &rel, &err))
         return failure(FaultCode::PageFault, err);
     uint64_t vb = 0, frag = 0, count = 0;
-    if (!map_address(rel, job.vertex_base,
-                     static_cast<uint64_t>(job.triangle_count) * 128u, &vb,
-                     &err)) {
-        return failure(FaultCode::PageFault, "raster vertex buffer: " + err);
+    uint64_t tri = 0, tri_count = 0, tv = 0;
+    uint32_t assembled = job.triangle_count;
+    if (job.assemble) {
+        if (job.vertex_count == 0 || job.in_stride < 16 ||
+            (job.in_stride % 16) != 0) {
+            return failure(FaultCode::IllegalInstruction,
+                           "primitive assembly needs a vertex count and a "
+                           "16-byte-multiple vertex stride");
+        }
+        const uint64_t max_tris =
+            static_cast<uint64_t>(job.vertex_count / 3u) * 8u;
+        if (!map_address(rel, job.vertex_base,
+                         static_cast<uint64_t>(job.vertex_count) *
+                             job.in_stride,
+                         &vb, &err)) {
+            return failure(FaultCode::PageFault,
+                           "assembler vertex buffer: " + err);
+        }
+        if (max_tris &&
+            !map_address(rel, job.triangle_base, max_tris * 128u, &tri,
+                         &err)) {
+            return failure(FaultCode::PageFault,
+                           "assembler triangle buffer: " + err);
+        }
+        if (!map_address(rel, job.triangle_count_addr, 4, &tri_count, &err)) {
+            return failure(FaultCode::PageFault,
+                           "assembler triangle count: " + err);
+        }
+        if (!map_address(rel, job.tv_base,
+                         static_cast<uint64_t>(job.vertex_count) * 32u, &tv,
+                         &err)) {
+            return failure(FaultCode::PageFault,
+                           "assembler transformed vertices: " + err);
+        }
+    } else {
+        if (!map_address(rel, job.vertex_base,
+                         static_cast<uint64_t>(job.triangle_count) * 128u, &vb,
+                         &err)) {
+            return failure(FaultCode::PageFault,
+                           "raster vertex buffer: " + err);
+        }
     }
     if (!map_address(rel, job.fragment_base, 64, &frag, &err))
         return failure(FaultCode::PageFault, "raster fragment buffer: " + err);
@@ -888,27 +926,55 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     const uint64_t exit_word = aisa::make_exit().encode();
     std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
 
-    const std::string script =
-        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
-        "R " + hex64(vb) + " " + std::to_string(job.triangle_count) + " " +
-        hex64(frag) + " " + hex64(count) + " " + std::to_string(job.width) +
-        " " + std::to_string(job.height) + "\n";
+    std::string script = "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) +
+                         " 0\n";
+    if (job.assemble) {
+        script += "A " + hex64(vb) + " " + std::to_string(job.vertex_count) +
+                  " " + std::to_string(job.in_stride) + " " + hex64(tri) + " " +
+                  hex64(tri_count) + " " + hex64(tv) + " " +
+                  std::to_string(job.viewport_x) + " " +
+                  std::to_string(job.viewport_y) + " " +
+                  std::to_string(job.viewport_w) + " " +
+                  std::to_string(job.viewport_h) + " " +
+                  std::to_string(job.depth_min) + " " +
+                  std::to_string(job.depth_max) + " " +
+                  std::to_string((job.cull_front ? 1u : 0u) |
+                                 (job.cull_back ? 2u : 0u)) + " " +
+                  std::to_string(job.front_ccw ? 1 : 0) + " " +
+                  std::to_string(job.provoking_last ? 1 : 0) + " " +
+                  std::to_string(job.guard) + " " +
+                  std::to_string(job.payload_offset) + " " + hex64(frag) + " " +
+                  hex64(count) + " " + std::to_string(job.width) + " " +
+                  std::to_string(job.height) + "\n";
+    } else {
+        script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
+                  " " + hex64(frag) + " " + hex64(count) + " " +
+                  std::to_string(job.width) + " " +
+                  std::to_string(job.height) + "\n";
+    }
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
         return failure(run_code, err);
 
-    uint64_t cycles = 0, frags = 0;
+    if (job.assemble) {
+        if (!memory.read(job.triangle_count_addr, &assembled, 4, &err))
+            return failure(FaultCode::PageFault,
+                           "assembler triangle count readback: " + err);
+    }
+
+    uint64_t cycles = 0, frags = 0, asm_cycles = 0;
+    (void)find_u64_after(log, "assemble done in ", &asm_cycles);
     (void)find_u64_after(log, "raster done in ", &cycles);
     (void)find_u64_after(log, "frags=", &frags);
     std::fprintf(stderr,
                  "aurora-rtl: raster %u triangle(s) %ux%u: %llu fragment(s), "
                  "%llu cycles\n",
-                 job.triangle_count, job.width, job.height,
+                 assembled, job.width, job.height,
                  static_cast<unsigned long long>(frags),
                  static_cast<unsigned long long>(cycles));
-    DispatchResult result = DispatchResult::success(cycles, 1);
-    result.cycles = cycles;
+    DispatchResult result = DispatchResult::success(cycles + asm_cycles, 1);
+    result.cycles = cycles + asm_cycles;
     result.fragments = frags;
     return result;
 }
