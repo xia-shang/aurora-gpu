@@ -323,7 +323,7 @@ ctest --test-dir build/vulkan --output-on-failure        # 28 entries (RTL skips
 
 G2.4 evidence run (commands and results recorded together):
 `ctest --test-dir build/vulkan --output-on-failure` with `AURORA_SIM` set is
-**28/28 pass** (including the two new divergence vectors inside
+**29/29 pass** (including the two new divergence vectors inside
 `sim_backend_unit`);
 `PYTHONPATH=sw python3 -m unittest discover -s tests` is **388 tests OK, 5
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the

@@ -142,7 +142,7 @@ This table is the verification gate around it.
 | Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id); every LLM kernel has a correctness gate and a stated measurement method. |
 | Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the LLM path. |
 | Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-model performance, display/swapchain behaviour. |
-| Current status | No CTS. 22 CTest entries (5 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); cooperative matrix executes on the RefBackend, not the RTL `SimBackend`; no LLM performance claim. |
+| Current status | No CTS. 29 CTest entries (5 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); cooperative matrix executes on the RefBackend, not the RTL `SimBackend`; no LLM performance claim. |
 
 ## 3. Cross-cutting methods
 
@@ -268,7 +268,7 @@ is kept as the historical seed of the G0 manifest, not as today's count.
 | Toolchain | JDK 21, sbt 1.10.7, Chisel 6.7.0, Verilator 5.032, g++ 15.2, Python 3.12+ (`docs/08-build.md` §1) |
 | Verilator config | `numCU=1`, `warpsPerCU=2`, `useMMA=false`; SoC adds `useMmu=true`; 256 MiB flat image, 512-bit ports, 4-cycle abstract latency |
 | Python suite | 227 tests, 5 skipped, `OK` |
-| Vulkan CTest | 22 entries, 5 skip without `aurora_sim` |
+| Vulkan CTest | 29 entries, 5 skip without `aurora_sim` |
 | gem5 gate | L0, 9 vectors, `run_arch_gate.sh`; recorded result in `10-gem5.md` §10 |
 | Claim status | **partial verification only**; no performance, conformance or total-system claim |
 
@@ -305,7 +305,7 @@ exists.
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
 | gem5 calibrated timing | v2 fit kernels worst 7.7% (`docs/10` §5.4); 5 held-out kernels on current RTL: 4 PASS/1 WARN/0 FAIL, MAPE 6.7%, worst −14.2% (`docs/10` §5.4); v1 snapshot tables retained in §5.2/§5.3 | V3 **L1 (v2)** | Refit on current RTL, icache/control-flow terms measured; ±15% met on five kernels; no timing DMA/MSHR/DRAM, no bank-aware shared timing, no divergent-branch coverage |
-| Vulkan CTest | 22 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
+| Vulkan CTest | 29 entries, 5 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
 ### 5.2 Not verified today
