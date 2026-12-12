@@ -154,6 +154,7 @@ CU_SOURCES=(
   "$SCALA/FPU.scala"
   "$SCALA/MMA.scala"
   "$SCALA/Memory.scala"
+  "$SCALA/TextureUnit.scala"
   "$SCALA/SmemBank.scala"
   "$SCALA/Atomic.scala"
   "$SCALA/ISA.scala"

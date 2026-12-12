@@ -144,6 +144,11 @@ class TextureCache(c: AuroraConfig) extends Module {
     val mem = new AuroraMemPort(c)
     val invalidate = Input(Bool())
     val perfClear = Input(Bool())
+    /** Combinational hit bypass for the sampler's tap loop: a hit is returned
+      * on `hitLine` and is *not* pushed into the response queue. */
+    val hitBypass = Input(Bool())
+    val hitValid = Output(Bool())
+    val hitLine = Output(UInt(c.dataBits.W))
     val stats = Output(new TexCacheStats)
   })
 
@@ -189,6 +194,8 @@ class TextureCache(c: AuroraConfig) extends Module {
   val hit1 = vbits(w1) === "b1111".U && tags(w1) === reqTag
   val hit = hit0 || hit1
   val hitData = Mux(hit0, data(w0).asUInt, data(w1).asUInt)
+  io.hitValid := io.req.valid && io.req.ready && hit
+  io.hitLine := hitData
 
   val merge0 = mshrValid(0) && mshrAddr(0) === reqLine
   val merge1 = mshrValid(1) && mshrAddr(1) === reqLine
@@ -206,7 +213,7 @@ class TextureCache(c: AuroraConfig) extends Module {
   val missNew = io.req.fire && !hit && !merge
   val missMerge = io.req.fire && !hit && merge
 
-  val pushHit = hitFire
+  val pushHit = hitFire && !io.hitBypass
   val pushFill = fillValid && fillCount =/= 0.U && qSpace
   val pushData = Mux(pushHit, hitData, fillData)
   val doPush = pushHit || pushFill
@@ -399,6 +406,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val addrBits = c.addrBits
   val sIdle :: sDesc0 :: sDescW0 :: sDesc1 :: sDescW1 :: sDecode :: sLane :: sTapAddr :: sTapWait :: sBlend :: sResp :: Nil = Enum(11)
   val state = RegInit(sIdle)
+  cache.io.hitBypass := state === sTapAddr
 
   val reqReg = Reg(new TexReq(c))
   val descAddr = Reg(UInt(addrBits.W))
@@ -466,7 +474,10 @@ class TextureUnit(c: AuroraConfig) extends Module {
       stInsts := stInsts + 1.U
       when(io.req.bits.tld) { stTlds := stTlds + 1.U }
     }
-    when(state === sTapWait && cache.io.resp.valid) { stTexels := stTexels + 1.U }
+    when((state === sTapAddr && cache.io.hitValid) ||
+         (state === sTapWait && cache.io.resp.valid)) {
+      stTexels := stTexels + 1.U
+    }
     when(state === sResp && io.resp.valid && io.resp.ready && respFault) {
       stFaults := stFaults + 1.U
     }
@@ -505,11 +516,6 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val wide = texBase.pad(64) + y.pad(64) * texRowPitch.pad(64) +
       (x << 2).pad(64)
     wide(addrBits - 1, 0)
-  }
-
-  def descField(hi: Int, lo: Int): UInt = {
-    val desc = (Cat(line1, line0) >> (descAddr(5, 0) * 8.U))(383, 0)
-    desc(hi, lo)
   }
 
   // ---------------------------------------------------------------------
@@ -609,14 +615,18 @@ class TextureUnit(c: AuroraConfig) extends Module {
       }
     }
     is(sDecode) {
-      val base = descField(63, 0)
-      val width = descField(95, 64)
-      val height = descField(127, 96)
-      val rowPitch = descField(159, 128)
-      val filter = descField(191, 160)
-      val wrapU = descField(223, 192)
-      val wrapV = descField(255, 224)
-      val format = descField(287, 256)
+      // One 384-bit packed descriptor: the 48-byte record can straddle the two
+      // 64-byte lines fetched above.  Build the dynamic shift once instead of
+      // re-elaborating it for every field.
+      val desc = (Cat(line1, line0) >> (descAddr(5, 0) * 8.U))(383, 0)
+      val base = desc(63, 0)
+      val width = desc(95, 64)
+      val height = desc(127, 96)
+      val rowPitch = desc(159, 128)
+      val filter = desc(191, 160)
+      val wrapU = desc(223, 192)
+      val wrapV = desc(255, 224)
+      val format = desc(287, 256)
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
         height > 4096.U || rowPitch < (width << 2) || filter > 1.U ||
         wrapU > 1.U || wrapV > 1.U || format =/= 0.U
@@ -674,7 +684,22 @@ class TextureUnit(c: AuroraConfig) extends Module {
     is(sTapAddr) {
       cacheReqValid := true.B
       cacheReqAddr := curTapAddr
-      when(cache.io.req.ready) { state := sTapWait }
+      val hitWord = (cache.io.hitLine >> (curTapAddr(5, 2) * 32.U))(31, 0)
+      when(cache.io.hitValid) {
+        // The common case: a hit is returned combinationally, so a tap costs
+        // one cycle instead of a request/response round trip.
+        cR(tapIdx(1, 0)) := hitWord(7, 0)
+        cG(tapIdx(1, 0)) := hitWord(15, 8)
+        cB(tapIdx(1, 0)) := hitWord(23, 16)
+        cA(tapIdx(1, 0)) := hitWord(31, 24)
+        when(tapIdx + 1.U === tapCount) {
+          state := sBlend
+        }.otherwise {
+          tapIdx := tapIdx + 1.U
+        }
+      }.elsewhen(cache.io.req.ready) {
+        state := sTapWait
+      }
     }
     is(sTapWait) {
       cacheRespReady := true.B

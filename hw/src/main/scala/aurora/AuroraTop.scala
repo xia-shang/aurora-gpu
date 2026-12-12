@@ -183,6 +183,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // and the PC hotspot tables. None of this state feeds the functional path.
   val perfClear = RegInit(false.B)
   perfClear := false.B
+  val tmuInvalidate = RegInit(false.B)
+  tmuInvalidate := false.B
   val kernelSeq = RegInit(0.U(8.W))
   val perfGridStart = RegInit(0.U(64.W))
   val perfGridCycles = RegInit(0.U(32.W))
@@ -195,6 +197,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cuPcIdx = RegInit(VecInit(Seq.fill(c.numCU)(0.U(6.W))))
   for (i <- 0 until c.numCU) {
     cus(i).io.perfClear := perfClear
+    cus(i).io.tmuInvalidate := tmuInvalidate
     cus(i).io.kernelId := kernelSeq
     cus(i).io.perfTraceIndex := cuTraceIdx(i)
     cus(i).io.perfPcIndex := cuPcIdx(i)
@@ -624,6 +627,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ENTRY.U(16.W)) { entryReg := io.host.wdata }
       is(HostRegs.FENCE_SEQ.U(16.W)) { fenceSeq := io.host.wdata }
       is(HostRegs.COALESCE_CTL.U(16.W)) { coalesceEn := io.host.wdata(0) }
+      is(HostRegs.TMU_CTL.U(16.W)) { when(io.host.wdata(0)) { tmuInvalidate := true.B } }
       is(HostRegs.FB_BASE.U(16.W)) { fbBase := io.host.wdata }
       is(HostRegs.FB_WIDTH.U(16.W)) { fbWidth := io.host.wdata }
       is(HostRegs.FB_HEIGHT.U(16.W)) { fbHeight := io.host.wdata }
@@ -1147,6 +1151,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(HostRegs.PERF_CU_SMEM_BANK_ACCESSES.U(8.W)) { perfRdata := cu.smemBankAccesses }
         is(HostRegs.PERF_CU_SMEM_BANK_CYCLES.U(8.W)) { perfRdata := cu.smemBankCycles }
         is(HostRegs.PERF_CU_SMEM_WARP_ACCESSES.U(8.W)) { perfRdata := cu.smemWarpAccesses }
+        is(HostRegs.PERF_CU_TMU_REQS.U(8.W)) { perfRdata := cu.tmuReqs }
+        is(HostRegs.PERF_CU_TMU_HITS.U(8.W)) { perfRdata := cu.tmuHits }
+        is(HostRegs.PERF_CU_TMU_MISSES.U(8.W)) { perfRdata := cu.tmuMisses }
+        is(HostRegs.PERF_CU_TMU_TEXELS.U(8.W)) { perfRdata := cu.tmuTexels }
       }
       // The per-warp issue counters are a small array after WG_DONE.
       when(perfCuReg >= HostRegs.PERF_CU_WARP_ISSUED.U(8.W) &&

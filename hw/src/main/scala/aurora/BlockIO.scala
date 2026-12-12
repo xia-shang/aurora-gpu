@@ -236,6 +236,11 @@ class CuPerfCounters(c: AuroraConfig) extends Bundle {
   val iHits = UInt(32.W)
   val iMemReqs = UInt(32.W)
   val iMemBytes = UInt(32.W)
+  // G6.6b texture-unit counters (per-CU window 0x00f0..0x00fc).
+  val tmuReqs = UInt(32.W)
+  val tmuHits = UInt(32.W)
+  val tmuMisses = UInt(32.W)
+  val tmuTexels = UInt(32.W)
 }
 
 /** Per-CU post-mortem/debug registers (`DBG_*` host window). */
@@ -285,6 +290,8 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val coalesceEn = Input(Bool())
   /** One-cycle perf-counter clear pulse (host `PERF_CTL`). */
   val perfClear = Input(Bool())
+  /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */
+  val tmuInvalidate = Input(Bool())
   /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
   val kernelId = Input(UInt(8.W))
   /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */

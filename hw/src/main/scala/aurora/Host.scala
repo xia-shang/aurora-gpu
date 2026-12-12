@@ -150,6 +150,9 @@ object HostRegs {
   val MMU_FAULT_ADDR_LO = 0x01f4 // RO faulting virtual address, low 32 bits
   val MMU_FAULT_ADDR_HI = 0x01f8 // RO faulting virtual address, high 32 bits
   val MMU_FLUSH_ASID = 0x01fc   // W: flush the non-global TLB/PWC entries of wdata[8:0]
+  // G6.6b texture-unit control. The cache is also invalidated on every launch;
+  // this W1P bit lets the host drop cached texels between launches.
+  val TMU_CTL = 0x01d8          // W1P bit0: invalidate the per-CU texture caches
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)
@@ -388,6 +391,11 @@ object HostRegs {
   val PERF_CU_SMEM_BANK_ACCESSES = 0x00e4
   val PERF_CU_SMEM_BANK_CYCLES = 0x00e8
   val PERF_CU_SMEM_WARP_ACCESSES = 0x00ec
+  // G6.6b per-CU texture-unit counters.
+  val PERF_CU_TMU_REQS = 0x00f0
+  val PERF_CU_TMU_HITS = 0x00f4
+  val PERF_CU_TMU_MISSES = 0x00f8
+  val PERF_CU_TMU_TEXELS = 0x00fc
 
   val MAGIC_VALUE = 0x4155524fL // "AURO"
   val VERSION_VALUE = 0x00010000L

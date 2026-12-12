@@ -15,6 +15,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     val iresp = Flipped(Decoupled(new ICacheResp))
     val dreq = Decoupled(new L1Req(c))
     val dresp = Flipped(Decoupled(new L1Resp(c)))
+    /** Texture-unit request/response (one warp instruction in flight). */
+    val treq = Decoupled(new TexReq(c))
+    val tresp = Flipped(Decoupled(new TexResp(c)))
     val sreq = Decoupled(new SmemReq(c))
     val sresp = Flipped(Decoupled(new SmemResp))
 
@@ -177,8 +180,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // Warps parked because they decoded a memory instruction while the LSU was
   // busy. Cleared when the in-flight access retires.
   val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
+  // G6.6b: the texture unit is a second single-outstanding unit. A warp that
+  // decodes TEX/TLD while it is busy is parked and re-fetched on completion.
+  val texActive = RegInit(false.B)
+  val texWarp = Reg(UInt(log2Ceil(W).W))
+  val texIssued = RegInit(false.B)
+  val texBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
-  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: Nil = Enum(8)
+  val sIdle :: sFetch :: sExec :: sMem :: sMma :: sXlate :: sPath :: sIFXlate :: sTex :: Nil = Enum(9)
   // NOTE: `sXlate` and `sIFXlate` are appended so the encoding of the original
   // states (and this 3-bit register) is unchanged when `useMmu=false`.
   // `sPath` walks the mask stack after a path reaches its region boundary;
@@ -221,7 +230,9 @@ class SIMTCore(c: AuroraConfig) extends Module {
     memActive := false.B
     memPhase := 0.U
     memBankCounted := false.B
-    for (w <- 0 until W) { memBlocked(w) := false.B }
+    texActive := false.B
+    texIssued := false.B
+    for (w <- 0 until W) { memBlocked(w) := false.B; texBlocked(w) := false.B }
     state := sIdle
     for (w <- 0 until W) {
       pc(w) := io.launch.bits.codeAddr + io.launch.bits.entryPc
@@ -256,7 +267,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // reconvergence region / in-flight path walk. `sPath` can show active=0 for a
   // cycle while it unwinds a region, so it must not trip the launch-done latch.
   val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
-  when(started && !doneReg && !io.launch.fire && !memActive &&
+  when(started && !doneReg && !io.launch.fire && !memActive && !texActive &&
     (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
     doneReg := true.B
   }
@@ -270,7 +281,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // the round-robin / GTO policy and the pipeline enable.
   val warpEligible = VecInit((0 until W).map { w =>
     started && !doneReg && !faultReg && active(w) =/= 0.U && !barWait(w) &&
-      sb.io.ready(w) && !memBlocked(w)
+      sb.io.ready(w) && !memBlocked(w) && !texBlocked(w)
   })
   sched.io.enable :=
     (if (c.backgroundMemory) state === sIdle else state === sIdle && !memActive)
@@ -383,7 +394,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // parked (the warp is re-fetched when the LSU frees). It does not retire and
   // is not counted as an executed instruction.
   val memBusyReject = memActive && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
-  val execValid = state === sExec && !memBusyReject
+  val texBusyReject = texActive && d.cls === ISA.CLS_TEX.U
+  val execValid = state === sExec && !memBusyReject && !texBusyReject
   when(execValid) {
     retired := retired + 1.U
     for (i <- 7 to 1 by -1) {
@@ -1050,7 +1062,45 @@ class SIMTCore(c: AuroraConfig) extends Module {
           faultCodeThis := 1.U
         }
       }
-      is(ISA.CLS_TEX.U) { faultThis := true.B; faultCodeThis := 1.U }
+      is(ISA.CLS_TEX.U) {
+        val isTex = d.opBase === ISA.Tex.TEX.U
+        val isTld = d.opBase === ISA.Tex.TLD.U
+        val rdOk = d.rd <= 28.U && !d.rdUni
+        when(!isTex && !isTld) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(!rdOk) {
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(execMask === 0.U) {
+          pc(w) := nextPc
+          state := sIdle
+        }.elsewhen(c.useMmu.B) {
+          // Increment 1 samples physical image addresses only. With the MMU
+          // enabled the texture path would need its own translation port; fail
+          // loudly instead of reading the wrong address space.
+          faultThis := true.B
+          faultCodeThis := 1.U
+        }.elsewhen(texActive) {
+          texBlocked(w) := true.B
+          state := sIdle
+        }.otherwise {
+          val firstLane = PriorityEncoder(execMask)
+          val descFirst = bVal(firstLane)
+          val nonUniform = (0 until L).map(l =>
+            execMask(l) && bVal(l) =/= descFirst).reduce(_ || _)
+          when(nonUniform) {
+            faultThis := true.B
+            faultCodeThis := 1.U
+          }.otherwise {
+            texActive := true.B
+            texWarp := w
+            texIssued := false.B
+            sbDispatch(w) := true.B
+            state := sTex
+          }
+        }
+      }
       is(ISA.CLS_MMA.U) {
         if (c.useMMA) {
           // Register blocks: A ra..ra+7, B rb..rb+3, C rc..rc+3, D rd..rd+3.
@@ -1109,8 +1159,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
 
     // PC advance for non-control, non-memory, non-branching instructions.
+    // TEX/TLD advance in sTex when the TMU returns (or parks if it is busy);
+    // advancing here would retire the instruction before sampling completes.
     when(!faultThis && d.cls =/= ISA.CLS_CTRL.U && d.cls =/= ISA.CLS_MEM.U &&
-      d.cls =/= ISA.CLS_MMA.U && !wrEn) {
+      d.cls =/= ISA.CLS_MMA.U && d.cls =/= ISA.CLS_TEX.U && !wrEn) {
       pc(w) := nextPc
       state := sIdle
     }
@@ -1158,6 +1210,63 @@ class SIMTCore(c: AuroraConfig) extends Module {
             state := sIdle
           }
         }
+      }
+    }
+  }
+
+  // Texture execution state --------------------------------------------------
+  // The TMU owns descriptor fetch, filtering and the cache. One warp
+  // instruction is in flight; completion writes rd..rd+3 and advances PC.
+  io.treq.valid := false.B
+  io.treq.bits.tld := false.B
+  io.treq.bits.descAddr := 0.U
+  io.treq.bits.laneMask := 0.U
+  for (l <- 0 until L) { io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U }
+  io.tresp.ready := false.B
+  when(state === sTex) {
+    io.treq.valid := !texIssued
+    io.treq.bits.tld := d.opBase === ISA.Tex.TLD.U
+    io.treq.bits.descAddr := launchReg.constAddr + bVal(d.rb).pad(c.addrBits)
+    io.treq.bits.laneMask := execMask
+    for (l <- 0 until L) {
+      io.treq.bits.u(l) := aVal(l)
+      io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
+    }
+    io.tresp.ready := true.B
+    when(io.treq.fire) { texIssued := true.B }
+    when(io.tresp.valid) {
+      texActive := false.B
+      texIssued := false.B
+      sbComplete(texWarp) := true.B
+      for (wb <- 0 until W) { texBlocked(wb) := false.B }
+      when(io.tresp.bits.fault) {
+        faultReg := true.B
+        faultCodeReg := io.tresp.bits.faultCode
+        for (wb <- 0 until W) {
+          exited(wb) := exited(wb) | active(wb)
+          active(wb) := 0.U
+          maskDepth(wb) := 0.U
+        }
+        state := sIdle
+      }.otherwise {
+        for (l <- 0 until L) {
+          when(execMask(l)) {
+            when((d.rd +& 0.U)(4, 0) =/= 0.U) {
+              regs(texWarp)(l.U)((d.rd +& 0.U)(4, 0)) := io.tresp.bits.r(l)
+            }
+            when((d.rd +& 1.U)(4, 0) =/= 0.U) {
+              regs(texWarp)(l.U)((d.rd +& 1.U)(4, 0)) := io.tresp.bits.g(l)
+            }
+            when((d.rd +& 2.U)(4, 0) =/= 0.U) {
+              regs(texWarp)(l.U)((d.rd +& 2.U)(4, 0)) := io.tresp.bits.b(l)
+            }
+            when((d.rd +& 3.U)(4, 0) =/= 0.U) {
+              regs(texWarp)(l.U)((d.rd +& 3.U)(4, 0)) := io.tresp.bits.a(l)
+            }
+          }
+        }
+        pc(texWarp) := pc(texWarp) + 8.U
+        state := sIdle
       }
     }
   }
