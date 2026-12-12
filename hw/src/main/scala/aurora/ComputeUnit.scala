@@ -22,6 +22,7 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   val l1d = Module(new L1D(c))
   val l1i = Module(new L1I(c))
   val smem = Module(new SharedMem(c))
+  val tmu = Module(new TextureUnit(c))
   // Renamed module so `CU.sv` does not define a second `MemArbiter`
   // (the top has its own); see Memory.scala.
   val arb = Module(new CuMemArbiter(c))
@@ -38,10 +39,15 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   core.io.iresp <> l1i.io.resp
   core.io.sreq <> smem.io.req
   core.io.sresp <> smem.io.resp
+  core.io.treq <> tmu.io.req
+  core.io.tresp <> tmu.io.resp
 
   arb.io.in(0) <> l1d.io.mem
   arb.io.in(1) <> l1i.io.mem
+  arb.io.in(2) <> tmu.io.mem
   io.mem <> arb.io.out
+  tmu.io.invalidate := io.launch.fire || io.tmuInvalidate
+  tmu.io.perfClear := io.perfClear
 
   // Coalescer counters (docs/03-memory-model.md §3.2): one L1D request per
   // line or per lane, and one L1D -> L2 request per fill/strobed write.
@@ -157,6 +163,10 @@ class ComputeUnit(c: AuroraConfig) extends Module with ComputeUnitPorts {
   io.perf.iHits := l1i.io.stats.hits
   io.perf.iMemReqs := l1i.io.stats.memReqs
   io.perf.iMemBytes := l1i.io.stats.memBytes
+  io.perf.tmuReqs := tmu.io.stats.cache.reqs
+  io.perf.tmuHits := tmu.io.stats.cache.hits
+  io.perf.tmuMisses := tmu.io.stats.cache.misses
+  io.perf.tmuTexels := tmu.io.stats.texels
 
   if (c.useMmu) {
     val mmu = Module(new MMU(c))

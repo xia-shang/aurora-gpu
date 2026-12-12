@@ -329,12 +329,13 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
 - Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
-- No MSAA, RTL textures, geometry/tessellation, blending beyond replace,
-  early-Z, guard-band or far-plane clipping.  The host `RefBackend` supports
-  one sampled RGBA8 texture (`TEX`/`TLD`); a graphics pipeline that binds a
-  sampled image is rejected on this backend at `vkCreateGraphicsPipelines`.  A
-  primitive with a vertex at or behind the near plane is dropped (documented,
-  not clipped).
+- No MSAA, mipmaps/LOD, sRGB, integer/compare/anisotropy/BC-ASTC textures,
+  geometry/tessellation, blending beyond replace, early-Z, guard-band or
+  far-plane clipping.  The RTL TMU implements the G6.6b increment 1 subset
+  (RGBA8 `TEX`/`TLD`, nearest/bilinear, clamp/repeat); a class-5 op outside it
+  and a sampler feature the ICD cannot represent fail loudly.  A primitive
+  with a vertex at or behind the near plane is dropped (documented, not
+  clipped).
 - No top-left fill rule: shared edges can be produced twice.  With a depth
   test the strict compare rejects the duplicate; without one the replace
   writes are identical, so the image matches, but a conformant rasterizer may
@@ -347,6 +348,72 @@ the `-O0` Verilator build in one CTest run: triangle 163.8 s, cube 394.2 s
   because the ROP walks the same fragment stream; the host reference uses 64.
 - `vkCmdDrawIndexed`, strips/fans, multiple colour attachments and dynamic
   state remain unsupported by the graphics subset itself.
+
+### 5.8 RTL texture unit (G6.6b increment 1)
+
+Status: **implemented and verified for the frozen increment-1 subset.**  A
+class-5 `TEX`/`TLD` no longer faults on the RTL path.  Each CU owns one
+`TextureUnit` (`hw/src/main/scala/aurora/TextureUnit.scala`) and its memory
+port is the third input of the CU's `CuMemArbiter`; no top-level memory port
+was added.  The SIMT core treats it as a second single-outstanding unit beside
+the LSU (`texActive`, per-warp `texBlocked`, scoreboard dispatch/complete, and
+a done latch that waits for it).
+
+**Supported.**  One sampled 2D RGBA8_UNORM image, LOD 0, a 48-byte descriptor
+at constant-bank offset `rb` (`0x900 + slot*48` from the ICD), warp-uniform
+`rb`, `TEX` filtered sample and `TLD` integer fetch, nearest/bilinear,
+CLAMP_TO_EDGE/REPEAT, and per-lane RGBA F32 in `rd..rd+3`.  The descriptor is
+validated (width/height 1..4096, `rowPitch >= width*4`, filter/wrap 0/1,
+format 0); a bad descriptor faults with code 1, TLD outside the image with
+code 3, non-uniform `rb` with code 1.  `useMmu=true` faults loudly because
+increment 1 samples physical image addresses.
+
+**Fixed-point contract (normative).**  UV is converted to Q16.16 with exact
+integer arithmetic (`FloatToQ16`): clamp saturates to `[0, 0x10000]`, and
+repeat uses the fractional part (`floor(x*65536) mod 65536`).  Nearest uses
+`floor(u*width)` clamped; bilinear uses `fx = u*width*65536 - 0x8000`, floor
+for `x0`, 16-bit `tx`, index-clamped `x0/x1`, then
+`h = c0*(65536-t) + c1*t`, `v = h0*(65536-ty) + h1*ty`,
+`out8 = (v + (1<<31)) >> 32`.  RGBA8 becomes F32 through a 256-entry exact
+`float(c)/255.0f` ROM, so the sampling result is bit-exact against the Python
+fixed-point model.  The host float reference is only allowed a one-LSB
+difference on bilinear edges.
+
+**Texture cache.**  4 KiB per CU, 64-byte lines, 2-way, 32 sets
+(`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,
+read-only.  A miss issues exactly one 64-byte line read to L2; two MSHR entries
+merge same-line misses, and a third distinct miss stalls (`req.ready` low) and
+increments `mshrFull`.  The cache is invalidated on every launch and by a
+`TMU_CTL` write (W1P bit 0, host `0x01d8`).
+
+**Counters.**  Per-CU `PERF_CU_TMU_REQS/HITS/MISSES/TEXELS`
+(`0x00f0..0x00fc`); the global `PERF_TEX_INSTS` counts executed TEX-class
+instructions.  The TMU also exposes fills, evictions, merges, MSHR-full cycles,
+invalidations and busy cycles through `TexStats` (used by `tests/tmu`).
+
+**Where the host stops.**  The host still performs fixed-function
+clip/viewport/culling/interpolation and image upload.  It does not sample,
+pre-filter or fall back to the RefBackend: on `AURORA_VK_BACKEND=sim` the
+fragment shader's `TEX`/`TLD` executes in the TMU.
+
+**Evidence.**  `tests/tmu/run.sh` builds `TmuGen`'s `TextureUnit`/`TextureCache`
+and runs the fixed-point sampling and cache benches; on the current revision
+the sampling bench finishes in 441 cycles with 61 texel fetches (57 cache hits,
+26 misses) and the cache bench in 91 cycles (12 requests, 1 merge, 4
+MSHR-full cycles, 2 evictions).  `tests/run_tex_sim.py` runs
+`tests/programs/tex_sample.s` (five nearest/bilinear/clamp/repeat/TLD cases,
+word-for-word) and `tex_nonuniform.s` on `aurora_sim` and the fixed-point
+emulator: five positive cases match exactly and three negative cases fault
+with codes 3 (TLD OOB), 1 (invalid descriptor) and 1 (non-uniform `rb`),
+13,264 counted cycles.  CTest adds `texture_sampling_sim` (nearest, bilinear,
+REPEAT and TLD at 64x64 through the ICD; the raw kernel covers the full matrix)
+and `demo_textured_cube_rtl` at 64x64.  `texture_sampling_sim` passed in
+3,441 s with 4096/4096 pixels matching in every selected case (nearest,
+linear, REPEAT, clamp-wrap and texelFetch; RTL shade cycles 184,297 /
+235,497 / 195,561 / 195,561 / 190,441).  `demo_textured_cube_rtl` passed in
+678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663 covered
+pixels, 0 CPU-reference mismatches and 44 pixels differing from the host float
+reference by one 8-bit LSB.
 
 ## 6. Build and simulator discovery
 

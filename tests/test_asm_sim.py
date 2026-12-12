@@ -283,11 +283,26 @@ class TestEncoding(unittest.TestCase):
             isa.parse_special_register("%bogus")
 
     def test_disasm_unknown_word(self) -> None:
-        # Class 5 (TEX) is decode-only: the assembler has no TEX mnemonics.
-        word = (isa.CLS_TEX << isa.SHIFT_CLASS) | (1 << isa.SHIFT_PE)
+        # TEX/TLD now have assembler opcodes (G6.6b); the rest of class 5
+        # (TEX.CUBE here) is still decode-only and must render as a .dword.
+        word = ((isa.CLS_TEX << isa.SHIFT_CLASS) |
+                (9 << isa.SHIFT_OP) | (1 << isa.SHIFT_PE))
         text = isa.disasm(word, 0)
         self.assertTrue(text.startswith(".dword 0x"))
         self.assertEqual(assembler.assemble(text).text_words[0], word)
+
+    def test_tex_encoding(self) -> None:
+        # G6.6b: TEX/TLD have real assembler opcodes now (the rest of class 5
+        # remains decode-only).  ra/ra+1 is the implicit coordinate pair.
+        for text, op in (("TEX R4, R6, R3", 0), ("TLD R4, R6, R3", 3)):
+            word = assembler.assemble(text).text_words[0]
+            inst = isa.decode(word)
+            self.assertEqual(inst.cls, isa.CLS_TEX)
+            self.assertEqual(inst.op_base, op)
+            self.assertEqual(inst.rd, 4)
+            self.assertEqual(inst.ra, 6)
+            self.assertEqual(inst.rb, 3)
+            self.assertIn(text.split()[0], isa.disasm(word, 0))
 
     def test_disasm_readable_forms(self) -> None:
         cases = {

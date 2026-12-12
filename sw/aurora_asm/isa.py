@@ -1292,6 +1292,19 @@ _MMA_INFOS: list[OpInfo] = [
               "ra=A base (4 regs), rb=B base (2), rc=C base (4), rd=D base (4)"),
 ]
 
+#: Class-5 texture ops implemented by the reference emulator and the RTL
+#: (G6.6b increment 1: TEX and TLD only).  ra/ra+1 hold (u,v) or (x,y) and
+#: rb holds the warp-uniform descriptor offset in the constant bank.
+_TEX_INFOS: list[OpInfo] = [
+    OpInfo(
+        "TEX", CLS_TEX, 0, (RD, RA, RB), default_typ=TYP_F32,
+        notes="sample 2D RGBA8 (nearest/bilinear, clamp/repeat, LOD 0); "
+              "rd..rd+3 = RGBA F32"),
+    OpInfo(
+        "TLD", CLS_TEX, 3, (RD, RA, RB), default_typ=TYP_U32,
+        notes="integer texel fetch (x,y in ra/ra+1); rd..rd+3 = RGBA F32"),
+]
+
 #: AISA v2 64-bit compatibility-class instructions (class 7 = SYS).
 #:
 #: Class 7 was reserved in AISA v1, so every class-7 word is unambiguously
@@ -1590,7 +1603,7 @@ def long_opinfo_for_instruction(inst: LongInstruction) -> LongOpInfo | None:
 
 ALL_OP_INFOS: tuple[OpInfo, ...] = tuple(
     _ALU_INFOS + _FP_INFOS + _MEM_INFOS + _CTRL_INFOS + _MISC_INFOS +
-    _MMA_INFOS + _SYS_INFOS + _SCOPED_MEM_INFOS
+    _TEX_INFOS + _MMA_INFOS + _SYS_INFOS + _SCOPED_MEM_INFOS
 )
 
 MNEMONICS: dict[str, OpInfo] = {}

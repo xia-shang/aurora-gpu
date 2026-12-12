@@ -1127,8 +1127,20 @@ int main(int argc, char** argv) {
     uint32_t cpu_covered = 0;
     cpu_reference(&mvp, cpu_rgb, &cpu_covered);
 
+    // The RTL TMU uses the exact Q16.16 bilinear contract from G6.6b; on
+    // bilinear edges that can differ from this host float reference by one
+    // 8-bit LSB.  The default stays exact for the RefBackend.
+    int tex_lsb = 0;
+    {
+        const char* lsb = getenv("AURORA_VK_TEXTURE_LSB");
+        if (lsb && lsb[0]) {
+            long v = strtol(lsb, NULL, 10);
+            if (v >= 0 && v <= 2) tex_lsb = (int)v;
+        }
+    }
     uint64_t gpu_covered = 0;
     uint64_t mismatches = 0;
+    uint64_t max_delta = 0;
     uint64_t light_pixels = 0, dark_pixels = 0;
     uint32_t first_bad_x = 0, first_bad_y = 0;
     for (int y = 0; y < g_height; ++y) {
@@ -1145,10 +1157,14 @@ int main(int argc, char** argv) {
             const uint8_t* c = cpu_rgb + i * 3;
             const bool cpu_bg = c[0] == 0 && c[1] == 0 && c[2] == 0;
             if (!background && !cpu_bg) {
-                const int dr = (int)g[0] - (int)c[0];
-                const int dg = (int)g[1] - (int)c[1];
-                const int db = (int)g[2] - (int)c[2];
-                if (dr || dg || db) {
+                const int dr = abs((int)g[0] - (int)c[0]);
+                const int dg = abs((int)g[1] - (int)c[1]);
+                const int db = abs((int)g[2] - (int)c[2]);
+                const int delta = dr > dg ? (dr > db ? dr : db)
+                                          : (dg > db ? dg : db);
+                if ((uint64_t)delta > max_delta)
+                    max_delta = (uint64_t)delta;
+                if (delta > tex_lsb) {
                     if (!mismatches) {
                         first_bad_x = (uint32_t)x;
                         first_bad_y = (uint32_t)y;
@@ -1193,7 +1209,12 @@ int main(int argc, char** argv) {
            "the textured cube covers at least a quarter of the image");
     EXPECT(mismatches == 0,
            "every covered GPU pixel matches the CPU reference");
-    EXPECT(light_pixels > 1000 && dark_pixels > 1000,
+    // The 1000-pixel tone threshold is calibrated for the default 512x512
+    // image; scale it for the 64x64 RTL graphics target.
+    const uint64_t min_tone =
+        1000ull * (uint64_t)g_width * (uint64_t)g_height / (512ull * 512ull);
+    EXPECT(light_pixels > (min_tone ? min_tone : 1) &&
+               dark_pixels > (min_tone ? min_tone : 1),
            "both checker tones are visible");
 
     if (!write_ppm(ppm_path, gpu_rgba, g_width, g_height)) {

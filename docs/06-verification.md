@@ -29,7 +29,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 |---|---|---|
 | Python unit/ISA tests | 389, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/cache benches |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP (`tests/rop/`), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`); rasterizer/ROP Python reference models | ALU/FPU/LSU/other cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→raster→FS→ROP), CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels (`tests/run_g3_sim.py`), G3.3b subgroup/warp + exit-code kernels (`tests/run_g3_subgroup_sim.py`) | Wider ISA differential |
 | Driver tests | libaurora mock 212 checks + Verilator vecadd | ioctl + SoC/UMA backend |
 | Vulkan tests | 29 CTest entries (5 skip without `aurora_sim`) | CTS subset |
@@ -53,7 +53,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 4. **Module testbenches:** Verilator benches for `SharedMem` atomics, MMU, ROP
    and the CP; Chisel/Verilator benches for the G3 scheduler, scoreboard and
    shared-memory bank probe (`scripts/sbt.sh hw test`). Chisel `assert`s plus
-   benches for `ALU`, `FPU`, `L1D` and `MemArbiter` remain target (the shared `L2` gained a standalone bench in G4.2: `tests/l2/`).
+   benches for `ALU`, `FPU`, `L1D` and `MemArbiter` remain target (the shared `L2` gained a standalone bench in G4.2: `tests/l2/`; the G6.6b TMU and texture cache have directed benches in `tests/tmu/`).
 5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
    `HostBus`, services the 512-bit ports with 4-cycle latency, runs scripted
    launches/raster/ROP, and dumps memory or a PPM. The SoC adds CPU+GPU, CP
@@ -206,6 +206,8 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | Random FP32 differential (finite normals) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp` | PASS: seeds 0..31 × 200 FADD/FSUB/FMUL/FMIN/FMAX/FSETP instructions, every GPR/predicate word matches the emulator; max 12,031 RTL cycles. The first FP run found and fixed real FPU bugs (FMIN/FMAX signed zero, FADD zero sign, FP32Mul subnormal normalization and overflow) |
 | Random memory differential (G8.2c, 32-bit LDG/STG) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem` | PASS: seeds 0..31 × 200 seeded `LDG`/`STG` `.U32`/`.S32` instructions (aligned word offsets, optional predication, load→ALU/store reuse) over an initialized 8 KiB window; every GPR/predicate word and all 2,048 data words match the emulator; RTL execution count equals the assembled count; max 42,515 RTL cycles. Deferred: 64/128-bit, unaligned/byte/half-word, atomics, shared/constant/local, cache operators, MMU, coalescing/miss stress, control flow and faults |
 | FPU/MmuPortArbiter unit benches | `scripts/sbt.sh hw "testOnly aurora.FPUSpec aurora.MmuArbiterSpec"` | 5/5 pass: FMIN/FMAX signed-zero rules, FADD/FSUB zero sign, FMUL subnormal/normal/overflow, and the single-outstanding arbiter's owner routing, backpressure and round-robin |
+| G6.6b TMU/texture-cache unit benches | `tests/tmu/run.sh` | sampling: 441 cycles, 26 memory line reads, 61 texel fetches, 57 cache hits / 26 misses, 17 checks pass (nearest/bilinear, clamp/repeat, TLD, invalid descriptor, hit/invalidate); cache: 91 cycles, 12 requests, 1 same-line merge, 4 MSHR-full cycles, 2 evictions, 12 checks pass |
+| G6.6b raw TEX/TLD differential | `python3 tests/run_tex_sim.py --sim build/obj_dir/aurora_sim` | five positive cases (nearest clamp/repeat, bilinear clamp/repeat, TLD) match the fixed-point emulator word-for-word; TLD OOB, invalid descriptor and non-uniform `rb` fault with codes 3/1/1; 13,264 counted cycles, 0 mismatched words |
 | G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); the scheduler/scoreboard unit benches already run at 4 warps. Not simulation-regressed at 4 warps. |
 | G5 MMA-enabled system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | PASS: `smem_wide` + four fault cases unchanged; `gemm_mma_f16` 5,112 cycles / 40 issued / 2 MMA, `gemm_mma` INT8 3,064 / 53 / 2, `coopmat_gemm_f16` 7,160 / 144 / 2, `coopmat_gemm_int8` 7,160 / 143 / 2; every 0x1000..0x25ff dump matches the emulator word-for-word. Build: 4.25 min elaboration + 18 min Verilator, 9.6 GiB peak RSS, 121 MB SV, 372 C++ files, 29.8 MB binary. |
 | G5 MMA-enabled system build on the default config | `scripts/build_sim.sh` | Unchanged: MMA-free `build/obj_dir/aurora_sim`; the G5 differential SKIPs when `build/obj_dir_mma/aurora_sim_mma` is absent |
@@ -214,6 +216,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
+| G6.6b Vulkan RTL texture | `ctest -R '^texture_sampling_sim$'`; `demo_textured_cube_rtl` | `texture_sampling_sim` PASS in 3,441 s: all 4096/4096 pixels match for nearest, linear, REPEAT, clamp-wrap and texelFetch (shade cycles 184,297 / 235,497 / 195,561 / 195,561 / 190,441); `demo_textured_cube_rtl` PASS in 678 s: raster 28,659 / shade 222,185 / ROP 99,305 cycles, 1,663/1,663 covered pixels passed the depth test, 0 CPU-reference mismatches and 44/4,096 pixels differing from the host float reference by exactly one 8-bit LSB. The raw kernel is the exact fixed-point comparator. |
 | Vulkan suite | `ctest --test-dir build/vulkan` | 29 entries; 6 skip without `aurora_sim`; final merged run **29/29 pass** in 776 s (`demo_cube_rtl` 455 s, `demo_triangle_rtl` 165 s); `demo_vecadd_sim`/`demo_saxpy_sim` run on the RTL (19,437 / 46,061 cycles) and the RTL triangle/cube render 64×64 graphics |
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

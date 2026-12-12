@@ -14,7 +14,7 @@ import chisel3.util._
   * (function, ports and hierarchy are unchanged); the top keeps `MemArbiter`
   * for its own arbiter. See docs/20-block-elaboration.md §7.
   */
-class CuMemArbiter(c: AuroraConfig) extends MemArbiter(c, 2) {
+class CuMemArbiter(c: AuroraConfig) extends MemArbiter(c, 3) {
   override def desiredName = "CuMemArbiter"
 }
 

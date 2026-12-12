@@ -727,6 +727,15 @@ uint32_t image_difference(const std::vector<uint8_t>& a,
     return diff;
 }
 
+// Limiting the RTL end-to-end run is a wall-clock choice: the -O0 Verilator
+// fragment pass is slow.  Unset (the host RefBackend default) runs every case;
+// AURORA_VK_TEXTURE_ONLY=nearest,linear,repeat,fetch selects a comma list.
+bool case_on(const char* name) {
+    const char* only = std::getenv("AURORA_VK_TEXTURE_ONLY");
+    if (!only || !*only) return true;
+    return std::strstr(only, name) != nullptr;
+}
+
 }  // namespace
 
 int main() {
@@ -811,81 +820,93 @@ int main() {
         uint32_t mismatches = 0;
 
         // 1. Nearest + clamp.
-        ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
-                           nearest_clamp, vb, rb, rb_mem, &got) &&
-             ok;
-        want = cpu_reference(0, false, false);
-        ok = compare_images(got, want, 0, "nearest/clamp", &mismatches) && ok;
-        EXPECT(mismatches == 0, "nearest/clamp matches the CPU reference");
-        if (mismatches == 0)
-            std::printf("ok   nearest sample (8x8, CLAMP_TO_EDGE): %u/%u "
-                        "pixels match\n", kW * kH, kW * kH);
+        if (case_on("nearest")) {
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                               nearest_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(0, false, false);
+            ok = compare_images(got, want, 0, "nearest/clamp", &mismatches) && ok;
+            EXPECT(mismatches == 0, "nearest/clamp matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   nearest sample (8x8, CLAMP_TO_EDGE): %u/%u "
+                            "pixels match\n", kW * kH, kW * kH);
+        }
 
         // 2. Linear + clamp.
-        ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
-                           linear_clamp, vb, rb, rb_mem, &got) &&
-             ok;
-        want = cpu_reference(0, true, false);
-        ok = compare_images(got, want, 1, "linear/clamp", &mismatches) && ok;
-        EXPECT(mismatches == 0, "linear/clamp matches the CPU reference");
-        {
-            const std::vector<uint8_t> nearest_ref = cpu_reference(0, false,
-                                                                   false);
-            EXPECT(image_difference(want, nearest_ref) > 1000,
-                   "linear filtering differs from nearest over the image");
+        if (case_on("linear")) {
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                               linear_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(0, true, false);
+            ok = compare_images(got, want, 1, "linear/clamp", &mismatches) && ok;
+            EXPECT(mismatches == 0, "linear/clamp matches the CPU reference");
+            {
+                const std::vector<uint8_t> nearest_ref = cpu_reference(
+                    0, false, false);
+                EXPECT(image_difference(want, nearest_ref) > 1000,
+                       "linear filtering differs from nearest over the image");
+            }
+            if (mismatches == 0)
+                std::printf("ok   linear sample (8x8, CLAMP_TO_EDGE): %u/%u "
+                            "pixels match\n", kW * kH, kW * kH);
         }
-        if (mismatches == 0)
-            std::printf("ok   linear sample (8x8, CLAMP_TO_EDGE): %u/%u "
-                        "pixels match\n", kW * kH, kW * kH);
 
         // 3/4. Out-of-range UV with REPEAT and CLAMP_TO_EDGE.
-        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
-                           nearest_repeat, vb, rb, rb_mem, &got) &&
-             ok;
-        std::vector<uint8_t> repeat_img = got;
-        want = cpu_reference(1, false, true);
-        ok = compare_images(got, want, 0, "nearest/repeat", &mismatches) && ok;
-        EXPECT(mismatches == 0, "nearest/repeat matches the CPU reference");
-        if (mismatches == 0)
-            std::printf("ok   REPEAT address mode (uv*3-1): %u/%u pixels "
-                        "match\n", kW * kH, kW * kH);
+        if (case_on("repeat")) {
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               nearest_repeat, vb, rb, rb_mem, &got) &&
+                 ok;
+            std::vector<uint8_t> repeat_img = got;
+            want = cpu_reference(1, false, true);
+            ok = compare_images(got, want, 0, "nearest/repeat", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0, "nearest/repeat matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   REPEAT address mode (uv*3-1): %u/%u pixels "
+                            "match\n", kW * kH, kW * kH);
 
-        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
-                           nearest_clamp, vb, rb, rb_mem, &got) &&
-             ok;
-        want = cpu_reference(1, false, false);
-        ok = compare_images(got, want, 0, "nearest/clamp-wrap", &mismatches) &&
-             ok;
-        EXPECT(mismatches == 0,
-               "nearest/clamp with out-of-range UV matches the reference");
-        EXPECT(image_difference(repeat_img, got) > 1000,
-               "REPEAT and CLAMP_TO_EDGE produce different images");
-        if (mismatches == 0)
-            std::printf("ok   CLAMP_TO_EDGE address mode (uv*3-1): %u/%u "
-                        "pixels match\n", kW * kH, kW * kH);
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               nearest_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, false, false);
+            ok = compare_images(got, want, 0, "nearest/clamp-wrap",
+                                &mismatches) && ok;
+            EXPECT(mismatches == 0,
+                   "nearest/clamp with out-of-range UV matches the reference");
+            EXPECT(image_difference(repeat_img, got) > 1000,
+                   "REPEAT and CLAMP_TO_EDGE produce different images");
+            if (mismatches == 0)
+                std::printf("ok   CLAMP_TO_EDGE address mode (uv*3-1): %u/%u "
+                            "pixels match\n", kW * kH, kW * kH);
+        }
 
         // 5. Linear filtering with REPEAT (the wrapped bilinear path).
-        ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
-                           linear_repeat, vb, rb, rb_mem, &got) &&
-             ok;
-        want = cpu_reference(1, true, true);
-        ok = compare_images(got, want, 1, "linear/repeat", &mismatches) && ok;
-        EXPECT(mismatches == 0,
-               "linear/repeat matches the CPU reference");
-        if (mismatches == 0)
-            std::printf("ok   linear REPEAT (uv*3-1): %u/%u pixels match\n",
-                        kW * kH, kW * kH);
+        if (case_on("linear_repeat")) {
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               linear_repeat, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, true, true);
+            ok = compare_images(got, want, 1, "linear/repeat", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0,
+                   "linear/repeat matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   linear REPEAT (uv*3-1): %u/%u pixels match\n",
+                            kW * kH, kW * kH);
+        }
 
         // 6. Texel fetch (OpImageFetch -> TLD), no filtering.
-        ok = draw_textured(ctx, &fetch_pipe, rp, fb, target, tex,
-                           nearest_clamp, vb, rb, rb_mem, &got) &&
-             ok;
-        want = cpu_reference(2, false, false);
-        ok = compare_images(got, want, 0, "texelFetch", &mismatches) && ok;
-        EXPECT(mismatches == 0, "texelFetch matches the CPU reference");
-        if (mismatches == 0)
-            std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u pixels "
-                        "match\n", kW * kH, kW * kH);
+        if (case_on("fetch")) {
+            ok = draw_textured(ctx, &fetch_pipe, rp, fb, target, tex,
+                               nearest_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(2, false, false);
+            ok = compare_images(got, want, 0, "texelFetch", &mismatches) && ok;
+            EXPECT(mismatches == 0, "texelFetch matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u "
+                            "pixels match\n", kW * kH, kW * kH);
+        }
 
         // 7. Sampler validation.
         {
