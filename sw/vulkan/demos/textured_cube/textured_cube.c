@@ -1209,7 +1209,12 @@ int main(int argc, char** argv) {
            "the textured cube covers at least a quarter of the image");
     EXPECT(mismatches == 0,
            "every covered GPU pixel matches the CPU reference");
-    EXPECT(light_pixels > 1000 && dark_pixels > 1000,
+    // The 1000-pixel tone threshold is calibrated for the default 512x512
+    // image; scale it for the 64x64 RTL graphics target.
+    const uint64_t min_tone =
+        1000ull * (uint64_t)g_width * (uint64_t)g_height / (512ull * 512ull);
+    EXPECT(light_pixels > (min_tone ? min_tone : 1) &&
+               dark_pixels > (min_tone ? min_tone : 1),
            "both checker tones are visible");
 
     if (!write_ppm(ppm_path, gpu_rgba, g_width, g_height)) {
