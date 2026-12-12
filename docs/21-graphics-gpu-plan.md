@@ -186,3 +186,43 @@ docs/13 §8 still apply: revision, configuration, exact command, seed/iterations
 pass criterion, artifact path; a skip is not a pass. Graphics claims must name
 an RTL command and a pixel/reference comparison. General-compute claims must
 name a workload and counters. Tensor/LLM results are not product evidence.
+
+## 9. v1 graphics gap matrix (must-have)
+
+| # | Area | Current | Acceptance evidence |
+|---|---|---|---|
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | Host-only; RTL triangle list, no cull/clip/index | PA TB + Vulkan clip/cull/provoking-vertex pixel tests; `vkCmdDrawIndexed` |
+| M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
+| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
+| M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
+| M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
+| M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, 4 TMUs/SM | RGBA8 LOD0 nearest/bilinear clamp/repeat, 1 TMU/CU | TMU format/filter/LOD matrix, mip-chain and BC decode differentials |
+| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | Single colour + optional depth, one subpass | `vkCmdBeginRendering`/MRT/subpass tests |
+| M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | `descriptorCount==1` | CTS descriptor-indexing subset |
+| M10 | Buffer device address | Not advertised | CTS BDA subset |
+| M11 | Multiple queues/contexts, async compute/transfer, queue ownership | One queue, synchronous submit | Multi-queue + context-isolation tests |
+| M12 | Robust access, null descriptors, image robustness | Core feature false; backend bounds-checks | CTS robustness subset + feature query |
+| M13 | Query/timestamp/occlusion/pipeline-statistics pools | None; `timestampValidBits=0` | Query pool tests, timestamp monotonicity |
+| M14 | Real synchronization/memory model/barriers | Host-synchronous; RTL `MEMBAR` no-op | Litmus on RTL, barrier/event tests |
+| M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Rejected by compiler | Per-feature compile+execute + CTS shader subset |
+| M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | No instancing; float only; static | Instanced draw + dynamic-state tests |
+| M17 | Indirect draw/dispatch, multi-draw indirect | Unsupported | Indirect draw/dispatch tests |
+| M18 | Correct format/limit feature queries | Partial; core features false | Format-property matrix test |
+| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Partial CP contexts/watchdog; no full save/restore | Isolation, bounded preemption, reset recovery |
+| M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters only | V3 report per RTL revision |
+
+## 10. Parallel conflict rules
+
+- **W3 graphics and W4 texture are disjoint**: Rasterizer/ROP/PA vs
+  `TextureUnit`/`tests/tmu`.
+- **W1 SM and W2 memory both touch `AuroraTop`**: keep the owners separate and
+  let the integrator merge; never run two agents on `SIMTCore` at once.
+- **W5 Vulkan and W6 front-end are disjoint** (ICD/compiler vs CP/firmware),
+  except `icd.cpp`: one W5 agent owns it at a time.
+- **W7 owns scripts/tests except `tests/tmu`**, which stays with W4.
+- Cross-cutting `AuroraTop`, `BlockIO`, `Host`, `Config` and the product docs
+  are integrator-owned.
+- Every slice must name its owned files and run the existing graphics +
+  compute regression before merge; no host-only graphics/compute claim.
+
