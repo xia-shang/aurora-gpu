@@ -150,6 +150,21 @@ enum : uint8_t {
 };
 }  // namespace mem
 
+// Atomic RMW selector (imm18[2:0] of ATOM/ATOMS/RED), shared with the
+// assembler, reference emulator and RTL.
+namespace atom {
+enum : uint8_t {
+    ADD = 0,
+    MIN = 1,
+    MAX = 2,
+    AND = 3,
+    OR = 4,
+    XOR = 5,
+    EXCH = 6,
+    CAS = 7,
+};
+}  // namespace atom
+
 namespace ctrl {
 enum : uint8_t {
     BRA = 0,
@@ -310,6 +325,13 @@ Instr make_exit(int rd);
 Instr make_kill();
 Instr make_bar_sync();
 Instr make_membar(uint32_t scope);
+// Atomic RMW (`docs/01-isa.md` §6).  `selector` is an `aisa::atom` value.
+// `typ` carries the 32-bit width/signedness (TYP_U32/TYP_S32; the RTL faults
+// on other atomic widths).  `rb` is the operand, `rc` the CAS compare value;
+// ATOM/ATOMS return the pre-update word in `rd`, RED writes no destination.
+Instr make_red(int ra, int rb, int rc, uint8_t typ, uint8_t selector);
+Instr make_atom(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
+Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
 Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc);
 Instr make_fsetp(uint8_t op, int pred, int ra, int rb);
