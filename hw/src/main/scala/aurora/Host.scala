@@ -133,6 +133,14 @@ object HostRegs {
   val ROP_CLEAR_LINES = 0x0430    // RO 64-byte lines written by the last clear
   val ROP_CYCLES = 0x0434         // RO cycles of the last ROP job
 
+  // G6.2 rasterizer scissor window (0x0500..0x050c). The rectangle is a
+  // signed framebuffer offset plus a non-negative extent, like VkRect2D; the
+  // rasterizer intersects it with the viewport. Defaults to full-screen.
+  val RASTER_SCISSOR_X = 0x0500   // signed framebuffer x
+  val RASTER_SCISSOR_Y = 0x0504   // signed framebuffer y
+  val RASTER_SCISSOR_W = 0x0508   // width in pixels (0 => empty)
+  val RASTER_SCISSOR_H = 0x050c   // height in pixels (0 => empty)
+
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

@@ -11,9 +11,10 @@
 // shader kernel executed on RefBackend.  The rasterizer itself has no depth
 // buffer: it computes the per-fragment depth (NDC z after the viewport depth
 // transform) and the ICD's ROP performs the depth test/write against the
-// depth attachment.  No blending or top-left rule: triangles are filled with
-// replace semantics and shared edges may be covered twice (the depth test
-// resolves the duplicate write deterministically).
+// depth attachment.  Coverage uses the Vulkan top-left fill rule at the pixel
+// centre (both windings canonicalise to the same positive-area traversal, so
+// shared edges are owned exactly once).  No blending: triangles are filled
+// with replace semantics, so overlapping pixels simply take the last write.
 //
 // MSAA (G6.5): `RasterConfig::samples` selects 1x or 4x.  At 4x the
 // rasterizer uses four fixed sub-pixel sample positions (the standard Vulkan

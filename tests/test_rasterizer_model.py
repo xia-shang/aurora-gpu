@@ -12,9 +12,12 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
   u32 pad[3]``;
 * positions are signed 16.16 fixed point, pixel centers are
   ``(x << 16) + 0x8000``;
-* bounding box is ``floor(sx), floor(sy)`` clamped to the viewport;
-* a pixel is covered when all three edge values are ``>= 0`` or all are
-  ``<= 0`` (both windings fill, no top-left rule);
+* bounding box is ``floor(sx), floor(sy)`` clamped to the viewport and
+  intersected with the optional scissor rectangle
+  (signed ``x``/``y`` offset, non-negative width/height);
+* a pixel is covered when all three edge values are inside under the Vulkan
+  top-left rule, evaluated in the canonical positive-area direction; both
+  windings produce the same coverage and a shared edge is owned exactly once;
 * fragments are scanned row-major and carry ``x, y, depth, tri, color,
   invw`` with ``depth/color/invw`` taken from v0;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
@@ -120,9 +123,20 @@ def edge(ax: int, ay: int, bx: int, by: int, px: int, py: int) -> int:
 
 
 def triangle_bbox(
-    v0: Vertex, v1: Vertex, v2: Vertex, width: int, height: int
+    v0: Vertex,
+    v1: Vertex,
+    v2: Vertex,
+    width: int,
+    height: int,
+    scissor: tuple[int, int, int, int] | None = None,
 ) -> tuple[int, int, int, int] | None:
-    """Clamped bounding box, or None when it does not intersect the viewport."""
+    """Clamped bounding box, or None when it does not intersect the viewport.
+
+    ``scissor`` is ``(x, y, width, height)`` in framebuffer coordinates: the
+    offset may be negative and the extent may be zero, matching VkRect2D after
+    the explicit Vulkan extent validation. The rectangle is intersected with
+    the viewport.
+    """
     if not (0 < width <= MAX_DIM and 0 < height <= MAX_DIM):
         raise ValueError("viewport dimensions must be in 1..4096")
     xs = (v0.sx >> 16, v1.sx >> 16, v2.sx >> 16)
@@ -131,6 +145,14 @@ def triangle_bbox(
     max_x = min(max(xs), width - 1)
     min_y = max(min(ys), 0)
     max_y = min(max(ys), height - 1)
+    if scissor is not None:
+        sx, sy, sw, sh = scissor
+        if sw <= 0 or sh <= 0:
+            return None
+        min_x = max(min_x, max(sx, 0))
+        max_x = min(max_x, min(sx + sw - 1, width - 1))
+        min_y = max(min_y, max(sy, 0))
+        max_y = min(max_y, min(sy + sh - 1, height - 1))
     if min_x > max_x or min_y > max_y:
         return None
     return min_x, max_x, min_y, max_y
@@ -145,11 +167,37 @@ def edge_values(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> tuple[int
     )
 
 
+def top_left(ax: int, ay: int, bx: int, by: int) -> bool:
+    """Vulkan top-left rule for a canonical positive-area (clockwise) edge.
+
+    The screen coordinate system is x right / y down as in the RTL. A
+    horizontal edge that advances to the right is a top edge; an edge that
+    advances upward (``by < ay``) is a left edge.
+    """
+    dx = _s64(bx - ax)
+    dy = _s64(by - ay)
+    return (dy == 0 and dx > 0) or dy < 0
+
+
+def edge_inside(e: int, ax: int, ay: int, bx: int, by: int) -> bool:
+    return e > 0 or (e == 0 and top_left(ax, ay, bx, by))
+
+
 def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
     e0, e1, e2 = edge_values(v0, v1, v2, x, y)
-    return (e0 >= 0 and e1 >= 0 and e2 >= 0) or (
-        e0 <= 0 and e1 <= 0 and e2 <= 0
+    positive = (
+        edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
+        and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
+        and edge_inside(e2, v2.sx, v2.sy, v0.sx, v0.sy)
     )
+    if positive:
+        return True
+    negative = (
+        edge_inside(-e0, v1.sx, v1.sy, v0.sx, v0.sy)
+        and edge_inside(-e1, v2.sx, v2.sy, v1.sx, v1.sy)
+        and edge_inside(-e2, v0.sx, v0.sy, v2.sx, v2.sy)
+    )
+    return negative
 
 
 # ---------------------------------------------------------------------------
@@ -183,6 +231,7 @@ def rasterize(
     height: int,
     *,
     max_fragments: int = MAX_FRAGMENTS,
+    scissor: tuple[int, int, int, int] | None = None,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order."""
     if width <= 0 or width > MAX_DIM or height <= 0 or height > MAX_DIM:
@@ -190,7 +239,7 @@ def rasterize(
 
     fragments: list[Fragment] = []
     for tri_index, (v0, v1, v2) in enumerate(triangles):
-        box = triangle_bbox(v0, v1, v2, width, height)
+        box = triangle_bbox(v0, v1, v2, width, height, scissor)
         if box is None:
             continue
         min_x, max_x, min_y, max_y = box
@@ -300,7 +349,7 @@ class TestBoundingBox(unittest.TestCase):
 
 class TestCoverage(unittest.TestCase):
     def test_expected_pixels(self) -> None:
-        v0, v1, v2 = _v(0, 0), _v(2, 0), _v(0, 2)
+        v0, v1, v2 = _v(0, 0), _v(3, 0), _v(0, 3)
         result = rasterize([(v0, v1, v2)], 8, 8)
         self.assertEqual(result.fault, FAULT_NONE)
         self.assertEqual(_pixels(result), [(0, 0), (1, 0), (0, 1)])
@@ -314,18 +363,29 @@ class TestCoverage(unittest.TestCase):
         self.assertEqual(_pixels(cw), _pixels(ccw))
         self.assertGreater(cw.frag_count, 0)
 
-    def test_pixel_center_on_edge_is_covered(self) -> None:
-        # Hypotenuse x + y = 1 passes exactly through pixel (0, 0)'s center
-        # (0.5, 0.5): the >= 0 test must include it, and the adjacent center
-        # (1.5, 0.5) is outside.
+    def test_top_left_edge_excludes_non_owner(self) -> None:
+        # The hypotenuse x + y = 1 passes exactly through pixel (0, 0)'s
+        # centre (0.5, 0.5). It is a bottom/right edge of this triangle, so
+        # the top-left rule leaves it to the triangle on the other side.
         result = rasterize([(_v(0, 0), _v(1, 0), _v(0, 1))], 8, 8)
-        self.assertEqual(_pixels(result), [(0, 0)])
+        self.assertEqual(_pixels(result), [])
 
-    def test_degenerate_triangle_covers_its_bbox(self) -> None:
-        # A zero-area triangle has all edge values 0 inside the bbox; v1
-        # accepts it (documented absence of degeneracy rejection).
+    def test_top_left_edge_owner_and_complement(self) -> None:
+        # The quad [0,4)x[0,4) split along y = x: the lower-right triangle
+        # owns the diagonal centres, the upper-left triangle excludes them.
+        owner = (_v(0, 0), _v(4, 0), _v(4, 4))
+        result = rasterize([owner], 8, 8)
+        for p in ((0, 0), (1, 1), (2, 2), (3, 3)):
+            self.assertIn(p, _pixels(result))
+        other = rasterize([(_v(0, 0), _v(4, 4), _v(0, 4))], 8, 8)
+        for p in ((0, 0), (1, 1), (2, 2), (3, 3)):
+            self.assertNotIn(p, _pixels(other))
+
+    def test_degenerate_triangle_covers_nothing(self) -> None:
+        # Zero-area triangles have no top/left-directed boundary at a sample,
+        # so they produce no fragments (Vulkan does not rasterize them).
         result = rasterize([(_v(1, 1), _v(1, 1), _v(1, 1))], 4, 4)
-        self.assertEqual(_pixels(result), [(1, 1)])
+        self.assertEqual(_pixels(result), [])
 
     def test_row_major_scan_order(self) -> None:
         result = rasterize([(_v(0, 0), _v(3, 0), _v(0, 3))], 8, 8)
@@ -347,6 +407,106 @@ class TestCoverage(unittest.TestCase):
                 self.assertTrue(covered(v0, v1, v2, frag.x, frag.y))
 
 
+class TestSharedEdges(unittest.TestCase):
+    """A quad split along a diagonal: the diagonal is owned exactly once."""
+
+    A = (_v(0, 0), _v(4, 0), _v(4, 4))  # lower-right half
+    B = (_v(0, 0), _v(4, 4), _v(0, 4))  # upper-left half
+    DIAGONAL = {(0, 0), (1, 1), (2, 2), (3, 3)}
+
+    def test_diagonal_owned_by_exactly_one_triangle(self) -> None:
+        a = _pixels(rasterize([self.A], 8, 8))
+        b = _pixels(rasterize([self.B], 8, 8))
+        self.assertEqual(set(a) & set(b), set(), "no pixel is shaded twice")
+        self.assertEqual(self.DIAGONAL & set(a), self.DIAGONAL)
+        self.assertEqual(self.DIAGONAL & set(b), set())
+        union = rasterize([self.A, self.B], 8, 8)
+        self.assertEqual(len(_pixels(union)), 16, "no cracks in the 4x4 quad")
+
+    def test_both_windings_own_the_same_diagonal(self) -> None:
+        for a in (self.A, tuple(reversed(self.A))):
+            for b in (self.B, tuple(reversed(self.B))):
+                with self.subTest(a=a, b=b):
+                    pa = set(_pixels(rasterize([a], 8, 8)))
+                    pb = set(_pixels(rasterize([b], 8, 8)))
+                    self.assertEqual(pa & pb, set())
+                    self.assertEqual(self.DIAGONAL & pa, self.DIAGONAL)
+                    union = rasterize([a, b], 8, 8)
+                    self.assertEqual(len(_pixels(union)), 16)
+
+    def test_random_quads_shared_edge_owned_once(self) -> None:
+        rng = random.Random(0x6_62)
+        for _ in range(60):
+            x0 = rng.randrange(0, 16)
+            y0 = rng.randrange(0, 16)
+            w = rng.randrange(1, 16 - x0 + 1)
+            h = rng.randrange(1, 16 - y0 + 1)
+            a = (_v(x0, y0), _v(x0 + w, y0), _v(x0 + w, y0 + h))
+            b = (_v(x0, y0), _v(x0 + w, y0 + h), _v(x0, y0 + h))
+            if rng.random() < 0.5:
+                a = tuple(reversed(a))
+            if rng.random() < 0.5:
+                b = tuple(reversed(b))
+            with self.subTest(x0=x0, y0=y0, w=w, h=h):
+                pa = set(_pixels(rasterize([a], 16, 16)))
+                pb = set(_pixels(rasterize([b], 16, 16)))
+                self.assertEqual(pa & pb, set())
+                self.assertEqual(len(pa | pb), w * h)
+
+
+class TestScissor(unittest.TestCase):
+    TRI = (_v(0, 0), _v(8, 0), _v(0, 8))
+
+    def _coords(self, scissor):
+        # Use a triangle that covers the whole 8x8 target.
+        tri = (_v(-8, -8), _v(24, -8), _v(-8, 24))
+        return set(_pixels(rasterize([tri], 8, 8, scissor=scissor)))
+
+    def test_scissor_intersection(self) -> None:
+        got = self._coords((2, 3, 4, 2))
+        self.assertEqual(got, {(x, y) for y in (3, 4) for x in range(2, 6)})
+
+    def test_negative_offset_clips_to_viewport(self) -> None:
+        got = self._coords((-2, -3, 5, 6))
+        self.assertEqual(got, {(x, y) for y in range(0, 3) for x in range(0, 3)})
+
+    def test_empty_extent_draws_nothing(self) -> None:
+        self.assertEqual(self._coords((2, 2, 0, 4)), set())
+        self.assertEqual(self._coords((2, 2, 4, 0)), set())
+
+    def test_offscreen_scissor_draws_nothing(self) -> None:
+        self.assertEqual(self._coords((8, 0, 4, 4)), set())
+        self.assertEqual(self._coords((-4, 0, 4, 4)), set())
+        self.assertEqual(self._coords((0, 8, 4, 4)), set())
+
+    def test_scissor_does_not_change_unclipped_pixels(self) -> None:
+        tri = (_v(0, 0), _v(4, 0), _v(0, 4))
+        full = rasterize([tri], 8, 8)
+        clipped = rasterize([tri], 8, 8, scissor=(0, 0, 2, 2))
+        self.assertEqual(
+            _pixels(clipped),
+            [p for p in _pixels(full) if p[0] < 2 and p[1] < 2],
+        )
+
+    def test_random_scissors_match_rectangle_intersection(self) -> None:
+        rng = random.Random(0x5C1)
+        tri = (_v(-8, -8), _v(24, -8), _v(-8, 24))
+        full = [(f.x, f.y) for f in rasterize([tri], 8, 8).fragments]
+        for _ in range(80):
+            sx = rng.randrange(-8, 12)
+            sy = rng.randrange(-8, 12)
+            sw = rng.randrange(0, 16)
+            sh = rng.randrange(0, 16)
+            got = _pixels(rasterize([tri], 8, 8, scissor=(sx, sy, sw, sh)))
+            want = [
+                (x, y) for x, y in full
+                if sw > 0 and sh > 0
+                and sx <= x < sx + sw and sy <= y < sy + sh
+            ]
+            with self.subTest(scissor=(sx, sy, sw, sh)):
+                self.assertEqual(got, want)
+
+
 class TestFragmentRecords(unittest.TestCase):
     def test_fields_come_from_v0(self) -> None:
         v0 = _v(0, 0, depth=0x123456, invw=0x00008000, color=0x11223344)
@@ -362,8 +522,8 @@ class TestFragmentRecords(unittest.TestCase):
         self.assertEqual(first.tri, 0)
 
     def test_multiple_triangles_indices(self) -> None:
-        tri0 = (_v(0, 0), _v(2, 0), _v(0, 2))
-        tri1 = (_v(4, 4), _v(6, 4), _v(4, 6))
+        tri0 = (_v(0, 0), _v(3, 0), _v(0, 3))
+        tri1 = (_v(4, 4), _v(7, 4), _v(4, 7))
         result = rasterize([tri0, tri1], 8, 8)
         self.assertEqual(result.frag_count, 6)
         self.assertEqual([f.tri for f in result.fragments], [0, 0, 0, 1, 1, 1])

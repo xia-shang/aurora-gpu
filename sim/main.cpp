@@ -23,6 +23,11 @@ static constexpr int MEM_LATENCY = 4;
 // Host register map (keep in sync with hw/src/main/scala/aurora/Host.scala).
 static constexpr uint16_t REG_RASTER_STATUS = 0x009c;
 static constexpr uint16_t REG_RASTER_COUNT = 0x00a8;
+// G6.2 rasterizer scissor window (Host.scala 0x0500..0x050c).
+static constexpr uint16_t REG_RASTER_SCISSOR_X = 0x0500;
+static constexpr uint16_t REG_RASTER_SCISSOR_Y = 0x0504;
+static constexpr uint16_t REG_RASTER_SCISSOR_W = 0x0508;
+static constexpr uint16_t REG_RASTER_SCISSOR_H = 0x050c;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -1090,6 +1095,26 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       auto s32 = [](const std::string& s) {
         return (uint32_t)std::strtol(s.c_str(), nullptr, 0);
       };
+      std::string scx, scy, scw, sch;
+      if (ss >> scx) {
+        if (!(ss >> scy >> scw >> sch)) {
+          fprintf(stderr, "script %d: bad A scissor\n", lineno);
+          return false;
+        }
+        host_write(REG_RASTER_SCISSOR_X,
+                   (uint32_t)std::strtol(scx.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_Y,
+                   (uint32_t)std::strtol(scy.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_W,
+                   (uint32_t)std::strtoul(scw.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_H,
+                   (uint32_t)std::strtoul(sch.c_str(), nullptr, 0));
+      } else {
+        host_write(REG_RASTER_SCISSOR_X, 0);
+        host_write(REG_RASTER_SCISSOR_Y, 0);
+        host_write(REG_RASTER_SCISSOR_W, 0xFFFFu);
+        host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
+      }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
       host_write(REG_ASM_IN_STRIDE, (uint32_t)std::strtoul(is.c_str(), nullptr, 0));
@@ -1128,6 +1153,28 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
     } else if (cmd == "R") {
       std::string vb, tc, fb, ca, w, h;
       if (!(ss >> vb >> tc >> fb >> ca >> w >> h)) { fprintf(stderr, "script %d: bad R\n", lineno); return false; }
+      std::string scx, scy, scw, sch;
+      if (ss >> scx) {
+        if (!(ss >> scy >> scw >> sch)) {
+          fprintf(stderr, "script %d: bad R scissor\n", lineno);
+          return false;
+        }
+        host_write(REG_RASTER_SCISSOR_X,
+                   (uint32_t)std::strtol(scx.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_Y,
+                   (uint32_t)std::strtol(scy.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_W,
+                   (uint32_t)std::strtoul(scw.c_str(), nullptr, 0));
+        host_write(REG_RASTER_SCISSOR_H,
+                   (uint32_t)std::strtoul(sch.c_str(), nullptr, 0));
+      } else {
+        // An explicit R without scissor arguments means the full viewport;
+        // do not inherit a rectangle from an earlier job.
+        host_write(REG_RASTER_SCISSOR_X, 0);
+        host_write(REG_RASTER_SCISSOR_Y, 0);
+        host_write(REG_RASTER_SCISSOR_W, 0xFFFFu);
+        host_write(REG_RASTER_SCISSOR_H, 0xFFFFu);
+      }
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));
       host_write(0x88, std::strtoul(fb.c_str(), nullptr, 0));

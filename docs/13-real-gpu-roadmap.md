@@ -119,7 +119,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
 | Primitive assembly | Per-triangle setup for a list; near clip; no strip, no culling, no far clip | Full primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band + near/far clipping, perspective divide, viewport transform, provoking-vertex rules | A list-only rasterizer cannot run real content. Clipping and provoking-vertex rules are correctness-critical and Vulkan-specified |
-| Rasterization | Edge functions at pixel centers, clamped bbox; no top-left rule, no 2×2 quads, no perspective-correct interpolation, no early-Z | Fixed-point edge setup, top-left fill rule, 2×2 pixel quads, perspective-correct barycentrics, sample coverage, scissor, early-Z/Hi-Z, depth bounds, stencil | Without the fill rule, adjacent triangles double-shade or leave cracks; without quads, derivatives and texture LOD are wrong. Hi-Z is a bandwidth optimization, not optional at scale |
+| Rasterization | Edge functions at pixel centers, clamped bbox; top-left fill rule + scissor (G6.2 increment 1); no 2×2 quads, no perspective-correct interpolation, no early-Z | Fixed-point edge setup, top-left fill rule, 2×2 pixel quads, perspective-correct barycentrics, sample coverage, scissor, early-Z/Hi-Z, depth bounds, stencil | Without the fill rule, adjacent triangles double-shade or leave cracks; without quads, derivatives and texture LOD are wrong. Hi-Z is a bandwidth optimization, not optional at scale |
 | ROP | Late depth test + blend, 24-bit depth, one fragment stream | 4–8 pixels/cycle ROP, 32-bit depth + 8-bit stencil, MSAA resolve, 64-bit color, sRGB, blend modes, write masks, fast clear, compression | A single late-Z ROP cannot meet bandwidth or MSAA requirements. ROP is also where framebuffer compression and resolve live |
 | Textures | `TEX`/`TXL`/`TLD` fault; no sampler, no texture cache | 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropic filtering, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression, format conversion | Texturing is a datapath plus a cache plus a format zoo. There is no shortcut that is both correct and fast |
 | MSAA | None | 4×/8× MSAA with sample positions, coverage masks, per-sample shading, resolve, sample-rate shading control | MSAA multiplies raster/ROP/cache state. Post-processing AA is not a substitute for API sample counts |
@@ -1164,21 +1164,28 @@ extensions, multi-GPU.
 ### G6 — Graphics v2 on the RTL path
 
 **Status:** partial (RTL triangle/cube slice; **G6.1 primitive assembly**,
-**G6.4 ROP v2**, and **G6.6b/c TMU** landed; host MSAA). The bring-up RTL
+**G6.2 raster-rule increment**, **G6.4 ROP v2**, and **G6.6b/c TMU** landed;
+host MSAA). The bring-up RTL
 runs VS→primitive-assembly→rasterizer→FS→ROP for a single triangle at
 128×128, a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
 `PrimitiveAssembler.scala`: triangle-list near/far + 2w guard-band clipping,
 Vulkan front/back culling, Q32.32 perspective divide, fixed-point viewport and
 last/first provoking vertex; the ICD no longer performs clip/cull/divide/pack
-on the host. **G6.4** turns the ROP into a configurable v2: RGBA8, RGB10A2,
+on the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
+the RTL rasterizer (sample-at-pixel-centre, both windings canonicalised to the
+same positive-area traversal, so a shared edge is owned exactly once) and a
+signed-offset/non-negative-extent scissor rectangle applied in the RTL raster
+path; the ICD no longer filters fragments by scissor on the host. 2×2 quads,
+perspective-correct varyings/depth and sample coverage/MSAA remain next.
+**G6.4** turns the ROP into a configurable v2: RGBA8, RGB10A2,
 sRGB8_ALPHA8 and 64-bit RGBA16 colour, nine blend modes, D24/D24S8/D32 depth
 with an 8-bit stencil and ops, and byte-strobed fast clear. The ICD
 `vkCmdDraw` path drives the RTL triangle/cube pipeline at 64×64
 (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`, `cull_rtl`)
-pixel-exactly; the host still does vertex attribute fetch, scissor,
+pixel-exactly; the host still does vertex attribute fetch,
 perspective-correct varying/depth interpolation and float→RGBA8 packing
-(G6.2 owns the raster rule/quads). Still open: top-left rule, 2×2 quads,
+(the remaining G6.2 slice owns quads and perspective-correct varyings). Still open: 2×2 quads,
 perspective-correct interpolation, strips/fans/index fetch, early-Z/Hi-Z,
 RTL MSAA, geometry, ICD selection of the ROP v2 formats/blends/stencil, and
 CTS. The **G6.6b/c increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
@@ -1200,7 +1207,7 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
 | G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (triangle lists):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, and last/first provoking-vertex selection; the ICD's RTL path no longer performs any of them on the host. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model; `cull_rtl` runs Vulkan cull/winding cases through the loader. Strips/fans, index fetch and `VK_EXT_provoking_vertex` remain. |
-| G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | Shared edges are owned once; quads and derivatives are correct; random corpus matches the reference. |
+| G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | **Partial (first bounded increment):** the RTL rasterizer now implements the Vulkan top-left fill rule at pixel centres (both windings canonicalised, shared edges owned exactly once) and applies a signed-offset/non-negative-extent scissor rectangle; the ICD's host scissor filter is removed. The independent Python model and the host reference software rasterizer follow the same rule. `tests/graphics/run_assembler.py` adds shared-diagonal and subrect/negative/empty-scissor cases, and the new `raster_rules_rtl` Vulkan pixel test covers shared edges (both windings) plus subrect/bottom-right scissor. Still next: 2×2 quads, perspective-correct barycentrics/varyings, sample coverage/MSAA. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. Still deferred: 4–8 pixels/cycle throughput, resolve, compression, Hi-Z/early-Z. |
 | G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage and depth test, colour resolve via a resolve attachment and `vkCmdResolveImage` with exact average; `msaa_pipeline` + `demo_msaa` pass. RTL MSAA/8×/per-sample shading and a depth resolve path remain; resolve has no bleeding. |
@@ -1228,6 +1235,25 @@ reference); `texture_sampling_sim` and `demo_textured_cube_rtl` at 64×64 run
 the same shaders on the RTL TMU. The fixed-point contract is the normative
 comparator (`tests/tmu`, `tests/run_tex_sim.py`); the float reference is only
 allowed a one-LSB difference on bilinear edges.
+
+**RTL raster-rule increment (G6.2 evidence).** `python3 -m unittest
+tests.test_rasterizer_model` passes 29 tests, including top-left ownership in
+both windings, a seeded 60-quad shared-edge corpus (no double-owned pixel),
+80 random scissor intersections and negative/empty/off-screen scissors.
+`tests/graphics/run_assembler.py` runs 16 directed `A` jobs in 69,729 cycles
+(15,681 assemble + 54,048 raster); the shared diagonal emits 136+120
+fragments with an empty intersection and a 256/256 union, and subrect /
+negative / empty scissors emit 88 / 44 / 0 fragments, all word- and
+pixel-exact against the Python model. The Vulkan/ICD test
+(`ctest -R '^raster_rules_rtl$'`) draws the diagonal quad and two scissor
+cases on RefBackend and SimBackend for both windings: 2,304/2,304, 256/256
+and 256/256 covered pixels with 0 colour or depth mismatches and 0
+byte differences between the backends. The full 64×64 RTL draw took
+raster 20,423 (assembler+raster) / FS 72,681 / ROP 93,141 cycles with
+2,304/2,304 fragments depth-passed. `run_triangle.py` remains pixel-exact
+at 128×128 (single 5,832 fragments; depth demo 6,382 fragments, 5,832
+depth-passed). The six graphics CTest rows (graphics_pipeline, RTL
+triangle/cube, assembler_rtl, cull_rtl and raster_rules_rtl) pass 6/6.
 
 **RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
 standalone ROP and runs 34 directed jobs plus a seeded randomised

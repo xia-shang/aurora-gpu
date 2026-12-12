@@ -214,10 +214,28 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             const double invw1 = 1.0 / sv[1].w;
             const double invw2 = 1.0 / sv[2].w;
             const bool positive = area2 > 0.0;
-            auto inside_test = [positive](double e0, double e1, double e2) {
-                return positive
-                           ? (e0 >= 0.0 && e1 >= 0.0 && e2 >= 0.0)
-                           : (e0 <= 0.0 && e1 <= 0.0 && e2 <= 0.0);
+            // Vulkan top-left rule, evaluated in the canonical positive-area
+            // direction so both windings agree and a shared edge is owned by
+            // exactly one triangle.
+            auto is_top_left = [](const ScreenVertex& a,
+                                  const ScreenVertex& b) {
+                const double dx = b.x - a.x;
+                const double dy = b.y - a.y;
+                return (dy == 0.0 && dx > 0.0) || dy < 0.0;
+            };
+            auto edge_inside = [&is_top_left](double e, const ScreenVertex& a,
+                                             const ScreenVertex& b) {
+                return e > 0.0 || (e == 0.0 && is_top_left(a, b));
+            };
+            auto inside_test = [&](double e0, double e1, double e2) {
+                if (positive) {
+                    return edge_inside(e0, sv[1], sv[2]) &&
+                           edge_inside(e1, sv[2], sv[0]) &&
+                           edge_inside(e2, sv[0], sv[1]);
+                }
+                return edge_inside(-e0, sv[2], sv[1]) &&
+                       edge_inside(-e1, sv[0], sv[2]) &&
+                       edge_inside(-e2, sv[1], sv[0]);
             };
             auto viewport_depth = [&config](double ndc_z) {
                 // NDC z is affine in screen space for a perspective

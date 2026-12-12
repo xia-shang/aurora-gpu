@@ -153,18 +153,28 @@ workgroup trace ring and a 64-entry PC hotspot table, sampled through the
 `0x0200..0x12ff` MMIO window (docs/perf.md); this is a counter snapshot, not an
 instruction trace or PMU sampling.
 
-## 5. Rasterizer coverage rules (target, M3)
-- Edge functions in fixed point (1/256 subpixel) at pixel centers, inside the
-  bounding box, in 2×2 quads.
-- Top-left fill rule: a sample on an edge is inside iff it is top or left. For
-  edge `(dx,dy)`, top-left iff `dy > 0 || (dy == 0 && dx < 0)`
-  (sign-adjusted for winding).
-- Shared edges are owned by exactly one triangle: rasterize two adjacent
-  triangles and assert `coverage(T1) + coverage(T2)` equals the union once,
-  with no double shading.
-- Degenerate, zero-area, and off-screen triangles produce zero fragments and
-  no faults; compare pixel-exact against a scalar reference rasterizer for a
-  random corpus including near-edge samples.
+## 5. Rasterizer coverage rules (G6.2 increment 1 + target)
+Implemented in the RTL rasterizer, the Python model and the host reference:
+- 16.16 edge functions sampled at pixel centres (the 2×2-quad version is the
+  next slice), inside the viewport- and scissor-clamped bounding box.
+- Vulkan top-left fill rule evaluated in the canonical positive-area
+  direction (screen y down): top iff `dy == 0 && dx > 0`, left iff `dy < 0`.
+  Both input windings canonicalise to the same traversal.
+- Shared edges are owned by exactly one triangle: `run_assembler.py` emits
+  the two halves of a quad and asserts the diagonal pixels appear in one
+  fragment stream only (`coverage(T1) ∩ coverage(T2) == ∅`, union = 256
+  pixels); `raster_rules_rtl` asserts the same at the Vulkan/ICD pixel level,
+  including depth (a duplicate would lose the depth test).
+- Scissor: signed offset plus non-negative extent intersected with the
+  viewport. Negative offsets, zero extents and off-screen rectangles produce
+  an empty fragment stream. Directed cases cover subrect, negative and empty
+  scissor in `run_assembler.py`; the Vulkan/ICD test covers a subrect and a
+  rectangle clipped by the framebuffer.
+- Degenerate, zero-area and off-screen triangles produce zero fragments and
+  no faults; the reference differential uses a seeded random corpus and both
+  windings.
+- Deferred to the next G6.2 slices: 2×2 quads, perspective-correct
+  barycentrics/varyings, sample coverage/MSAA and early-Z.
 
 ## 6. FP corner cases
 Vectors for every FP op: `+0`, `-0`, `1.0`, `-1.0`, smallest/largest normal,
@@ -221,23 +231,28 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.6c TMU mip/trilinear/sRGB benches | `tests/tmu/run.sh` | sampling: 1,092 cycles, 68 memory line reads, 189 texel fetches, 7 TXL / 3 TLD, 5 bilinear + 8 trilinear lanes, 6 faults, 175 cache hits / 68 misses; new checks cover TXL nearest-mip selection at 4 LODs, trilinear weights, a strided ladder, descriptor LOD bias, sRGB nearest/bilinear/TLD decode, four loud descriptor rejections and cache hits across mips. Backward-compatible LOD-0 subset unchanged |
 | G6.6c raw TEX/TXL mip differential | `python3 tests/run_tex_sim.py --sim build/obj_dir/aurora_sim` | `tex_mip.s` executes TEX + TXL per lane over an 8x8/4x4/2x2/1x1 ladder: six positive cases match the fixed-point emulator word-for-word; four negative descriptors fault with code 1; 31,636 counted cycles, 0 mismatched words |
 | G6.6c Vulkan mip/sRGB (host RefBackend) | `ctest -R '^texture_sampling$'` | PASS in 0.4 s: 23/23 host cases, including mips LOD bias 1 and sRGB mip decode; the same two cases pass on `AURORA_VK_BACKEND=sim` with 4096/4096 pixels each (shade 184,297 / raster 33,779 / ROP 109,545 per 64x64 draw) |
-| G6.1 primitive assembly directed RTL | `PYTHONPATH=sw:tests python3 tests/graphics/run_assembler.py` | PASS: 11 cases (both windings/culling, near/far crossing, behind-camera, guard-band reject/partial clip, first/last provoking vertex, mixed lists). Packed 128-byte records and transformed vertices are word-exact; fragments pixel-exact. Representative job 988–989 assembler + ~4,082 raster cycles; 49,147 cycles for the script |
+| G6.1 primitive assembly directed RTL | `PYTHONPATH=sw:tests python3 tests/graphics/run_assembler.py` | PASS: 16 cases (both windings/culling, near/far crossing, behind-camera, guard-band reject/partial clip, first/last provoking vertex, mixed lists, G6.2 shared-edge and scissor cases). Packed 128-byte records and transformed vertices are word-exact; fragments pixel-exact |
+| G6.2 rasterizer model differential | `python3 -m unittest tests.test_rasterizer_model` | PASS: 29 tests. Top-left/shared-edge ownership for both windings, a seeded 60-quad corpus (every pixel owned once), 80 random scissor rectangles matching the viewport intersection, negative/empty/off-screen scissor, and degenerate triangles producing no fragments |
+| G6.2 directed RTL scissor/shared edge | `PYTHONPATH=sw:tests python3 tests/graphics/run_assembler.py` | PASS: 16 jobs, 69,729 cycles (15,681 assemble + 54,048 raster). Shared-edge halves emit 136+120 fragments with an empty intersection and 256/256 union (diagonal owned by one winding); subrect/negative/empty scissor emit 88/44/0 fragments, all (x,y,primitive) pixel-exact |
+| G6.2 Vulkan/ICD shared edge + scissor | `ctest -R '^raster_rules_rtl$'` | PASS: both windings on RefBackend and SimBackend with 0 byte differences; 64x64 quad 2304/2304 covered pixels, subrect 256/256, bottom-right clip 256/256; RTL full draw raster 20,423 (assembler+raster) / FS 72,681 / ROP 93,141 cycles, 2304/2304 ROP-passed |
 | G6.1 Vulkan cull/winding | `ctest -R '^cull_rtl$'` | PASS 196.2 s: CW/front+cull-back draws match on RefBackend and SimBackend; CCW/back cull produces `raster 0 triangle(s)` on both |
 | G3 4-warp elaboration | `AURORA_WARPS=4 scripts/sbt.sh hw "runMain aurora.Generator build/rtl4"` | 1 CU x 4 warps elaborates (421 s); unit benches run at 4 warps; not simulation-regressed at 4 warps |
 | G5 legacy MMA system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | Legacy/out of product scope; retained as regression: INT8/FP16/BF16 GEMM kernels word-match the emulator |
-| triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | PASS after G6.1: single triangle VS 1,001 · raster 48,115 (5,832 frags) · FS 220,146 · ROP 148,457; depth/blend demo raster 52,211 (6,382 frags) · FS 240,626 · ROP 239,593 (5,832 depth-passed). All colour pixels, depth words and packed vertices match the models |
+| triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | PASS after G6.2: single triangle VS 1,001 · raster 48,107 (5,832 frags) · FS 220,146 · ROP 154,581 (all 5,832 passed); depth/blend demo raster 52,203 (6,382 frags) · FS 240,626 · ROP 239,573 (5,832 depth-passed). All 16,384 colour pixels, depth words and packed vertices match the models |
 | cube pipeline, 128×128 | `python3 tests/graphics/run_cube.py` | PASS after G6.1: all 16,384 pixels match, 6,650 covered, no hidden-face colour wins |
 | G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 34/34 directed + 500/500 seeded random jobs; 6,423 ROP cycles; RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear |
 | G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7 through the host window; colour/depth/stencil byte-identical; 40×30 clear = 1,200 pixels/169 line writes |
 | G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline|msaa_pipeline|demo_triangle_rtl|demo_cube_rtl'` | 4/4 pass in 596 s; triangle/cube pixel-exact with ROP v2 |
 | G6.1 graphics CTest rows | `demo_triangle_rtl`/`demo_cube_rtl`/`demo_textured_cube_rtl`/`cull_rtl` | PASS; triangle 1,352/1,352, cube 1,663/1,663, textured cube 0 CPU mismatches, cull/winding cases pass |
+| G6.2 graphics CTest rows | `ctest --test-dir build/vulkan -R '^(graphics_pipeline|demo_triangle_rtl|demo_cube_rtl|assembler_rtl|cull_rtl|raster_rules_rtl)$'` | PASS 6/6 in 2,166 s: graphics_pipeline 0.09 s, demo_triangle_rtl 208.21 s, demo_cube_rtl 482.57 s, assembler_rtl 135.76 s, cull_rtl 219.26 s, raster_rules_rtl 1,120.21 s |
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 208 grid cycles, 205 SM-active, 16 issued; 65.9% long-scoreboard, 18.5% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write; scoreboard 135 pending warp-cycles, 16 eligible/16 grants, 0 bank conflicts |
 | perf: triangle trace | `run_triangle.py --perf-trace ...` | 184 workgroups in 2 kernels (VS 563 cycles, FS 142,876), 30,148-cycle raster/host gap, 173,587-cycle GPU window; 83.5% long-scoreboard; L1D 67.1% hit |
 | perf: analyzer/tests | `python3 tests/perf/run_perf_sim.py`, `tests/test_perf.py` | end-to-end PASS, 12 analyzer unit tests; 348-test Python suite green |
 | SoC MMU (Sv39) regression | `scripts/build_soc.sh`; `build/soc_obj/aurora_soc_sim --mmu` | PASS: vecadd through real page tables, `VECADD OK`, injected fault `0x03000201` reported, `ptes_ok=1`, 70,826 cycles |
 | G6.6b/c Vulkan RTL texture | `ctest -R '^texture_sampling_sim$'`; `demo_textured_cube_rtl`; `texture_sampling` | `texture_sampling_sim` PASS in 3,441 s: all 4096/4096 pixels match for nearest, linear, REPEAT, clamp-wrap and texelFetch; `demo_textured_cube_rtl` PASS in 678 s: 0 CPU-reference mismatches, 44/4,096 pixels one 8-bit LSB; the G6.6c host run is 23/23 in 12.35 s, including mip-LOD-bias and sRGB mip decode 4096/4096 on both RefBackend and `AURORA_VK_BACKEND=sim` (shade 184,297 / raster 33,779 / ROP 109,545 per 64x64 draw). **Merged-master rerun:** triangle/cube/textured RTL 3/3 pass in 1,187 s (textured cube 613.87 s). |
-| Vulkan suite | `ctest --test-dir build/vulkan` | 34 entries; 11 skip without `aurora_sim`. This increment: host `ctest -E 'sim|rtl'` 23/23 in 5.96 s; RTL rows `demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s, `sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl` 483.5 s, `demo_textured_cube_rtl` 719.6 s, `graphics_breadth_sim` 707.7 s, all pass. `texture_sampling_sim` not rerun in this increment |
-| G2 shader breadth: GLSL.std.450, discard/FragCoord/FrontFacing, flat varyings, OpSwitch | `ctest -R '^llvm_compiler$'`; `sim_backend_unit`; `ctest -R '^graphics_breadth_sim$'` | RefBackend: `glsl_math` 82 AISA words (clamp/min/max/sqrt/abs/floor/ceil/trunc/fract, 32/32 values), `glsl_int` 28 words (SAbs + signed clamp, 32/32), uniform `OpSwitch` 49 words (6/6 workgroups); RTL `sim_backend_unit`: `glsl_math_rtl` 1,001 cycles, `glsl_int` 1,001, `switch` 2,025; RTL graphics: discard kills the left 2,048 pixels while keeping 676 right-half pixels (VS 3,049 / raster 11,251 / FS 55,273 / ROP 19,413 cycles), `gl_FrontFacing` CCW/CW both polarities (FS 37,865 / ROP 37,845), flat integer varying red=459/green=459 (VS 2,025 / raster 8,179 / FS 28,649 / ROP 27,605). `FSqrt` is RefBackend-only until the RTL FPU model implements div/sqrt |
+| Vulkan suite | `ctest --test-dir build/vulkan` | 34 entries; 11 skip without `aurora_sim`. This increment: host `ctest -E 'sim|rtl'` 23/23 in 5.96 s; RTL rows `demo_vecadd_sim` 27.4 s, `demo_saxpy_sim` 50.8 s, `demo_matmul_sim` 43.5 s, `sim_backend_unit` 63.8 s, `demo_triangle_rtl` 221.0 s, `demo_cube_rtl` 483.5 s, `demo_textured_cube_rtl` 719.6 s, `graphics_breadth_sim` 707.7 s, all pass; G6.2 `raster_rules_rtl` 1,120.2 s passes both windings and scissor cases (full quad 2,304/2,304 pixels) |
+| G2 shader breadth: GLSL.std.450, discard/FragCoord/FrontFacing, flat varyings, OpSwitch | `ctest -R '^llvm_compiler$'`; `sim_backend_unit`; `ctest -R '^graphics_breadth_sim$'` | RefBackend: `glsl_math` 82 AISA words (clamp/min/max/sqrt/abs/floor/ceil/trunc/fract, 32/32 values), `glsl_int` 28 words (SAbs + signed clamp, 32/32), uniform `OpSwitch` 49 words (6/6 workgroups); RTL `sim_backend_unit`: `glsl_math_rtl` 1,001 cycles, `glsl_int` 1,001, `switch` 2,025; RTL graphics: discard kills the left 2,048 pixels while keeping 676 right-half pixels, `gl_FrontFacing` CCW/CW both polarities, flat integer varying red=459/green=459. `FSqrt` is RefBackend-only until the RTL FPU model implements div/sqrt |
+| G6.2 raster top-left/scissor | `tests/test_rasterizer_model.py`; `tests/graphics/run_assembler.py`; `raster_rules_rtl` | Model 29 tests + 60-quad/80-scissor corpus; assembler 16 jobs/69,729 cycles, shared-edge halves 136+120 fragments with 256/256 union, scissor 88/44/0; `raster_rules_rtl` full quad 2,304/2,304, subrect 256/256, bottom-right clip 256/256; triangle/cube regressions pass |
 
 
 The triangle image is written to `build/triangle.ppm`; `build/triangle.png` is

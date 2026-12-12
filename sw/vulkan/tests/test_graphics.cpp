@@ -11,6 +11,7 @@
 #include <vulkan/vulkan.h>
 
 #include <cmath>
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -449,7 +450,8 @@ bool create_depth_render_pass(GfxContext& ctx, VkRenderPass* out) {
 bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            VkPipeline* out, bool depth_test, bool depth_write,
                            VkCompareOp compare, bool stencil_test = false,
-                           bool depth_bounds = false) {
+                           bool depth_bounds = false,
+                           VkRect2D scissor = {{0, 0}, {kW, kH}}) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -487,7 +489,7 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
                   static_cast<float>(kH), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkRect2D sc = scissor;
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vps.viewportCount = 1;
@@ -1325,6 +1327,171 @@ bool test_depth_draw(GfxContext& ctx, VkRenderPass rp) {
     return true;
 }
 
+struct RuleVertex {
+    float pos[3];
+    float color[3];
+};
+
+// G6.2 raster-rule pixel test. Two triangles form a square split along its
+// diagonal; A owns the diagonal (top-left rule) and is placed farther away
+// than B. If the shared edge were shaded twice, B's nearer depth would win
+// and both the colour and depth of every diagonal pixel would be wrong.
+// Scissor cases verify that the rectangle is applied by the rasterizer rather
+// than the host. `AURORA_VK_TEST_WINDING=reverse` reverses both triangles to
+// exercise the opposite winding with the same expected image.
+bool test_raster_rules(GfxContext& ctx, VkRenderPass rp) {
+    const RuleVertex base[6] = {
+        // A: lower-right half (x >= y), far (0.75), green.
+        {{-0.75f, -0.75f, 0.75f}, {0.0f, 1.0f, 0.0f}},
+        {{0.75f, -0.75f, 0.75f}, {0.0f, 1.0f, 0.0f}},
+        {{0.75f, 0.75f, 0.75f}, {0.0f, 1.0f, 0.0f}},
+        // B: upper-left half (x <= y), near (0.25), red.
+        {{-0.75f, -0.75f, 0.25f}, {1.0f, 0.0f, 0.0f}},
+        {{-0.75f, 0.75f, 0.25f}, {1.0f, 0.0f, 0.0f}},
+        {{0.75f, 0.75f, 0.25f}, {1.0f, 0.0f, 0.0f}},
+    };
+    RuleVertex verts[6];
+    std::memcpy(verts, base, sizeof verts);
+    const char* winding = std::getenv("AURORA_VK_TEST_WINDING");
+    if (winding && std::strcmp(winding, "reverse") == 0) {
+        for (int t = 0; t < 2; ++t) {
+            RuleVertex tmp = verts[3 * t + 1];
+            verts[3 * t + 1] = verts[3 * t + 2];
+            verts[3 * t + 2] = tmp;
+        }
+    }
+
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof verts,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, verts, sizeof verts);
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    struct Case {
+        const char* name;
+        VkRect2D scissor;
+    };
+    const Case cases[] = {
+        {"full", {{0, 0}, {kW, kH}}},
+        {"subrect", {{12, 12}, {16, 16}}},
+        {"right_bottom_clip", {{40, 40}, {40, 40}}},
+    };
+    bool ok = true;
+    for (const Case& c : cases) {
+        VkPipeline pipeline = VK_NULL_HANDLE;
+        if (!create_depth_pipeline(ctx, rp, &pipeline, true, true,
+                                   VK_COMPARE_OP_LESS, false, false,
+                                   c.scissor)) {
+            ok = false;
+            break;
+        }
+        if (!run_commands(ctx)) { ok = false; break; }
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 2;
+        rbi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit(ctx)) { ok = false; break; }
+
+        void* cmap = nullptr;
+        void* dmap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                             &cmap));
+        VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0,
+                             &dmap));
+        const uint8_t* cp = static_cast<const uint8_t*>(cmap);
+        const float* dp = static_cast<const float*>(dmap);
+        const int64_t sx0 = std::max<int64_t>(c.scissor.offset.x, 0);
+        const int64_t sy0 = std::max<int64_t>(c.scissor.offset.y, 0);
+        const int64_t sx1 = std::min<int64_t>(
+            kW, static_cast<int64_t>(c.scissor.offset.x) +
+                    c.scissor.extent.width);
+        const int64_t sy1 = std::min<int64_t>(
+            kH, static_cast<int64_t>(c.scissor.offset.y) +
+                    c.scissor.extent.height);
+        int covered = 0;
+        int bad_color = 0;
+        int bad_depth = 0;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const size_t i = static_cast<size_t>(y) * kW + x;
+                const bool in_square = x >= 8 && x < 56 && y >= 8 && y < 56;
+                const bool in_scissor = static_cast<int64_t>(x) >= sx0 &&
+                                        static_cast<int64_t>(x) < sx1 &&
+                                        static_cast<int64_t>(y) >= sy0 &&
+                                        static_cast<int64_t>(y) < sy1;
+                if (!(in_square && in_scissor)) {
+                    if (cp[4 * i] || cp[4 * i + 1] || cp[4 * i + 2])
+                        ++bad_color;
+                    if (std::fabs(dp[i] - 1.0f) > 1e-6f) ++bad_depth;
+                    continue;
+                }
+                ++covered;
+                const bool owner_a = x >= y;  // ties belong to A (top-left)
+                const uint8_t want_r = owner_a ? 0 : 255;
+                const uint8_t want_g = owner_a ? 255 : 0;
+                const float want_d = owner_a ? 0.75f : 0.25f;
+                if (cp[4 * i] != want_r || cp[4 * i + 1] != want_g ||
+                    cp[4 * i + 2] != 0)
+                    ++bad_color;
+                if (std::fabs(dp[i] - want_d) > 1e-4f) ++bad_depth;
+            }
+        }
+        const int64_t ix0 = std::max<int64_t>(sx0, 8);
+        const int64_t iy0 = std::max<int64_t>(sy0, 8);
+        const int64_t ix1 = std::min<int64_t>(sx1, 56);
+        const int64_t iy1 = std::min<int64_t>(sy1, 56);
+        const int expected = static_cast<int>(
+            std::max<int64_t>(0, ix1 - ix0) *
+            std::max<int64_t>(0, iy1 - iy0));
+        const char* out = std::getenv("AURORA_VK_RASTER_RULES_OUT");
+        if (out && std::strcmp(c.name, "full") == 0) {
+            std::ofstream f(out, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(cp),
+                    static_cast<std::streamsize>(kW) * kH * 4);
+        }
+        vkUnmapMemory(ctx.device, depth.memory);
+        vkUnmapMemory(ctx.device, color.memory);
+        std::printf("raster_rules %s: %d covered (expected %d), "
+                    "%d colour/%d depth mismatches\n", c.name, covered,
+                    expected, bad_color, bad_depth);
+        EXPECT(covered == expected, "scissor defines the covered pixel count");
+        EXPECT(bad_color == 0, "shared edge / scissor colours are exact");
+        EXPECT(bad_depth == 0, "shared edge depth is owned once");
+        if (covered != expected || bad_color || bad_depth) ok = false;
+        vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    }
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return ok;
+}
+
 bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
     // Optimal tiling.
     {
@@ -1556,14 +1723,32 @@ int main() {
         std::fprintf(stderr, "test_graphics: setup failed\n");
         return 1;
     }
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    std::printf("physical device: %s\n", props.deviceName);
     VkRenderPass rp = VK_NULL_HANDLE;
     bool ok = create_render_pass(ctx, &rp);
     VkRenderPass depth_rp = VK_NULL_HANDLE;
     const char* breadth_only = std::getenv("AURORA_GRAPHICS_BREADTH_ONLY");
+    ok = ok && create_depth_render_pass(ctx, &depth_rp);
+    if (std::getenv("AURORA_VK_RASTER_RULES")) {
+        // G6.2 fast path: only the top-left/scissor pixel test. The RTL CTest
+        // driver runs this with AURORA_VK_BACKEND=ref and =sim.
+        ok = ok && test_raster_rules(ctx, depth_rp);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics raster_rules: PASS\n");
+        return 0;
+    }
     if (breadth_only && breadth_only[0] && breadth_only[0] != '0') {
         ok = ok && test_shader_breadth(ctx, rp);
     } else {
-        ok = ok && create_depth_render_pass(ctx, &depth_rp);
         ok = ok && test_clear_and_readback(ctx);
         ok = ok && test_render_pass_clear(ctx, rp);
         ok = ok && test_draw_and_readback(ctx, rp);

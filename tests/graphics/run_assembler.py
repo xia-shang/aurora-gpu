@@ -84,7 +84,9 @@ def tv_bytes(model: Assembled, count: int) -> bytes:
     return bytes(out)
 
 
-def model_fragments(model: Assembled) -> list[tuple[int, int, int]]:
+def model_fragments(model: Assembled,
+                    scissor: tuple[int, int, int, int] | None = None
+                    ) -> list[tuple[int, int, int]]:
     verts = [
         (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
                 color=a.payload),
@@ -94,7 +96,7 @@ def model_fragments(model: Assembled) -> list[tuple[int, int, int]]:
                 color=c.payload))
         for a, b, c in model.triangles
     ]
-    result = rasterize(verts, WIDTH, HEIGHT)
+    result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor)
     return [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
 
 
@@ -158,6 +160,21 @@ def main() -> int:
              provoking_last=False),
         dict(name="two_tri_cull_one", verts=cw + ccw, cull_back=True,
              front_ccw=False),
+        # G6.2 pixels exactly on the shared diagonal: the top-left rule must
+        # give each of the four pixels to exactly one triangle.
+        dict(name="shared_edge_lower",
+             verts=[(-0.5, -0.5, 0.5, 1.0), (0.5, -0.5, 0.5, 1.0),
+                    (0.5, 0.5, 0.5, 1.0)]),
+        dict(name="shared_edge_upper",
+             verts=[(-0.5, -0.5, 0.5, 1.0), (-0.5, 0.5, 0.5, 1.0),
+                    (0.5, 0.5, 0.5, 1.0)]),
+        # G6.2 scissor rectangle, including a negative offset and an empty
+        # extent. The rasterizer, not the host, clips the fragment stream.
+        dict(name="scissor_subrect", verts=cw,
+             scissor=(4, 5, 20, 10)),
+        dict(name="scissor_negative", verts=cw,
+             scissor=(-4, -5, 20, 20)),
+        dict(name="scissor_empty", verts=cw, scissor=(4, 5, 0, 10)),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -187,7 +204,8 @@ def main() -> int:
             front_ccw=case.get("front_ccw", False),
             provoking_last=case.get("provoking_last", True),
         )
-        frags = model_fragments(model)
+        scissor = case.get("scissor")
+        frags = model_fragments(model, scissor)
         expected[case["name"]] = (model, frags, n)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
@@ -208,6 +226,8 @@ def main() -> int:
             f"{1 if case.get('provoking_last', True) else 0} 2 {PAYLOAD_OFFSET} "
             f"0x{frag_base:x} 0x{FRAG_COUNT:x} {WIDTH} {HEIGHT}"
         )
+        if scissor is not None:
+            script[-1] += " " + " ".join(str(v) for v in scissor)
         script.append(f"D 0x{PRIM_COUNT:x} 4 {args.out}/{cname}_tris.bin")
         script.append(f"D 0x{tri_base:x} {max(1, (n // 3) * 8) * 128} "
                       f"{args.out}/{cname}_records.bin")
@@ -274,6 +294,28 @@ def main() -> int:
           "flat payload comes from the last vertex")
     check("provoking vertex first", struct.unpack_from("<I", first, 16)[0] == 0x11,
           "flat payload comes from the first vertex")
+    lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
+    upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
+    diagonal = {(i, i) for i in range(8, 24)}
+    check("shared edge owned once", lower & upper == set(),
+          f"{len(lower)} + {len(upper)} fragments, no overlap")
+    check("shared edge has no cracks", len(lower | upper) == 16 * 16,
+          f"union covers {len(lower | upper)}/256 pixels")
+    check("shared edge belongs to the top-left owner",
+          diagonal <= lower and diagonal & upper == set(),
+          "diagonal pixels emitted by one winding only")
+    sub = {(x, y) for x, y, _ in expected["scissor_subrect"][1]}
+    check("scissor subrect clips the fragment stream",
+          len(sub) > 0 and all(4 <= x < 24 and 5 <= y < 15 for x, y in sub),
+          f"{len(sub)} fragments inside [4,24)x[5,15)")
+    neg = {(x, y) for x, y, _ in expected["scissor_negative"][1]}
+    check("negative scissor offset still clips",
+          len(neg) > 0 and all(0 <= x < 16 and 0 <= y < 15 for x, y in neg),
+          f"{len(neg)} fragments inside the clamped rectangle")
+    check("empty scissor emits no fragments",
+          expected["scissor_empty"][1] == []
+          and read_u32(f"{args.out}/scissor_empty_count.bin") == 0,
+          "zero-width scissor produced an empty fragment stream")
     print("assembler_rtl: PASS")
     return 0
 

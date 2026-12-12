@@ -765,7 +765,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:aurora_vk_triangle>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
-  set_tests_properties(assembler_rtl cull_rtl PROPERTIES
+  # G6.2: Vulkan/ICD top-left shared-edge and scissor pixel test, host vs RTL.
+  add_test(NAME raster_rules_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_raster_rules_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

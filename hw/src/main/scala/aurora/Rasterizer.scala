@@ -20,6 +20,14 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val countAddr  = Input(UInt(c.addrBits.W))
   val widthIn    = Input(UInt(16.W))
   val heightIn   = Input(UInt(16.W))
+  // Scissor rectangle in framebuffer coordinates (VkRect2D): a signed
+  // offset plus a non-negative extent. The rasterizer intersects it with the
+  // viewport; a negative offset, an empty extent or an off-screen rectangle
+  // simply produces no fragments.
+  val scissorX   = Input(SInt(32.W))
+  val scissorY   = Input(SInt(32.W))
+  val scissorW   = Input(UInt(32.W))
+  val scissorH   = Input(UInt(32.W))
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -40,6 +48,10 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "countAddr"  -> countAddr,
     "width"      -> widthIn,
     "height"     -> heightIn,
+    "scissorX"   -> scissorX,
+    "scissorY"   -> scissorY,
+    "scissorW"   -> scissorW,
+    "scissorH"   -> scissorH,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -69,12 +81,17 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   *   word 3  triangle index
   * }}}
   *
-  * v1 scope (deliberate simplifications, documented for the pipeline):
-  *  - no top-left fill rule: an edge passing exactly through a pixel center
-  *    counts as covered, and both windings are accepted (``all edges >= 0`` or
-  *    ``all edges <= 0``),
+  * v2 increment (G6.2): the Vulkan top-left fill rule decides which triangle
+  * owns a pixel centre that lies exactly on an edge. Edges are evaluated in a
+  * canonical positive-area direction, so both windings fill identically and a
+  * shared edge is covered by exactly one of its two triangles. A scissor
+  * rectangle (signed offset + non-negative extent) is intersected with the
+  * viewport before the scan. Pixel centres are sampled; 2x2 quads,
+  * perspective-correct varyings and MSAA are deliberately still out of scope.
+  *
+  * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
-  *  - no back-face culling,
+  *  - no back-face culling (the PrimitiveAssembler culls before this block),
   *  - no perspective-correct interpolation in hardware: color/invw/depth are
   *    copied from v0 and the fragment shader re-derives its interpolants.
   *
@@ -116,6 +133,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val countAddr = RegInit(0.U(c.addrBits.W))
   val width = RegInit(0.U(16.W))
   val height = RegInit(0.U(16.W))
+  val scissorX = RegInit(0.S(32.W))
+  val scissorY = RegInit(0.S(32.W))
+  val scissorW = RegInit(0xFFFF.U(32.W))  // full-screen until programmed
+  val scissorH = RegInit(0xFFFF.U(32.W))
   val tri = RegInit(0.U(32.W))
 
   val line0 = RegInit(0.U(c.dataBits.W))
@@ -194,10 +215,22 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val rawMinY = minS(minS(v0y >> 16, v1y >> 16), v2y >> 16)
   val rawMaxY = maxS(maxS(v0y >> 16, v1y >> 16), v2y >> 16)
 
-  val boxMinX = clampS(rawMinX, hiX)
-  val boxMaxX = clampS(rawMaxX, hiX)
-  val boxMinY = clampS(rawMinY, hiY)
-  val boxMaxY = clampS(rawMaxY, hiY)
+  val viewMinX = clampS(rawMinX, hiX)
+  val viewMaxX = clampS(rawMaxX, hiX)
+  val viewMinY = clampS(rawMinY, hiY)
+  val viewMaxY = clampS(rawMaxY, hiY)
+
+  // Scissor == intersection with the viewport. A negative offset clamps the
+  // lower bound to 0; an empty or off-screen extent makes the box empty.
+  val scMinX = Mux(scissorX < 0.S(32.W), 0.S(64.W), scissorX.pad(64))
+  val scMinY = Mux(scissorY < 0.S(32.W), 0.S(64.W), scissorY.pad(64))
+  val scEndX = scissorX.pad(64) + scissorW.pad(64).asSInt
+  val scEndY = scissorY.pad(64) + scissorH.pad(64).asSInt
+
+  val boxMinX = maxS(viewMinX, scMinX)
+  val boxMaxX = minS(viewMaxX, scEndX - 1.S(64.W))
+  val boxMinY = maxS(viewMinY, scMinY)
+  val boxMaxY = minS(viewMaxY, scEndY - 1.S(64.W))
 
   val emptyBox = (boxMinX > boxMaxX) || (boxMinY > boxMaxY)
 
@@ -217,9 +250,26 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val e1 = edgeValue(v1x, v1y, v2x, v2y)
   val e2 = edgeValue(v2x, v2y, v0x, v0y)
 
-  val allNonNeg = (e0 >= 0.S(64.W)) && (e1 >= 0.S(64.W)) && (e2 >= 0.S(64.W))
-  val allNonPos = (e0 <= 0.S(64.W)) && (e1 <= 0.S(64.W)) && (e2 <= 0.S(64.W))
-  val covered = allNonNeg || allNonPos
+  /** Vulkan top-left rule for an edge directed along the canonical
+    * positive-area (clockwise on screen) traversal: a horizontal edge going
+    * right is a top edge, and an upward edge is a left edge.
+    */
+  def isTopLeft(ax: SInt, ay: SInt, bx: SInt, by: SInt): Bool = {
+    val dx = (bx - ax)(63, 0).asSInt
+    val dy = (by - ay)(63, 0).asSInt
+    ((dy === 0.S(64.W)) && (dx > 0.S(64.W))) || (dy < 0.S(64.W))
+  }
+
+  def edgeInside(e: SInt, ax: SInt, ay: SInt, bx: SInt, by: SInt): Bool =
+    (e > 0.S(64.W)) || ((e === 0.S(64.W)) && isTopLeft(ax, ay, bx, by))
+
+  val posCov = edgeInside(e0, v0x, v0y, v1x, v1y) &&
+               edgeInside(e1, v1x, v1y, v2x, v2y) &&
+               edgeInside(e2, v2x, v2y, v0x, v0y)
+  val negCov = edgeInside(0.S(64.W) - e0, v1x, v1y, v0x, v0y) &&
+               edgeInside(0.S(64.W) - e1, v2x, v2y, v1x, v1y) &&
+               edgeInside(0.S(64.W) - e2, v0x, v0y, v2x, v2y)
+  val covered = posCov || negCov
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
@@ -271,6 +321,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
         countAddr := io.countAddr
         width := io.widthIn
         height := io.heightIn
+        scissorX := io.scissorX
+        scissorY := io.scissorY
+        scissorW := io.scissorW
+        scissorH := io.scissorH
         fault := 0.U
         fragCount := 0.U
         tri := 0.U
