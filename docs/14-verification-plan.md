@@ -68,7 +68,7 @@ Authority for the sources of truth:
 | Pass criteria | Zero mismatches against the reference over directed + random corpora; fault codes match the ISA/ABI; no timeout; reset returns the block to its documented state. |
 | Can validate | Block function, corner cases, encode/decode, fault codes, local protocols. |
 | Cannot validate | Integration, system deadlock, real timing, area/power, software interaction. |
-| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench. The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC through the full RTL against the emulator (64×300 pass). MISSING: ALU/FPU unit TBs, LSU/coalescer (random), L1I/L1D, scheduler/scoreboard/RF, IOMMU, TU, texture cache. Coverage is disabled (`VM_COVERAGE=0`). |
+| Current status | `SharedMem` atomics, MMU, ROP, the CP and (G4.2) the shared `L2` (`tests/l2/`: MSHR merge/full, hit-under-miss, associativity, writeback/flush/invalidate, atomics) have standalone Verilator benches; `MMAUnit` has a standalone bench. The seeded random ISA differential (`tests/random_isa/run_random_isa.py`) exercises ALU/SETP/MISC through the full RTL against the emulator (64×300 pass). MISSING: ALU/FPU unit TBs, LSU/coalescer (random), L1I/L1D, scheduler/scoreboard/RF, IOMMU. The G6.6b TMU/texture-cache bench now covers TEX/TLD fixed-point sampling, cache hit/miss/merge/MSHR-full/invalidate (tests/tmu). Coverage is disabled (`VM_COVERAGE=0`). |
 
 ### V1 — Subsystem verification
 

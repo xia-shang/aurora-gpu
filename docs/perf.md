@@ -280,6 +280,10 @@ Nsight PC-sampling replacement.
 | `0x0e4` | smem bank accesses | RO | lane-word accesses observed |
 | `0x0e8` | smem bank cycles | RO | bank cycles the 32-bank array would need |
 | `0x0ec` | smem warp accesses | RO | shared-memory instructions observed |
+| `0x0f0` | texture requests | RO | TMU line lookups accepted (G6.6b) |
+| `0x0f4` | texture hits | RO | TMU cache hits |
+| `0x0f8` | texture misses | RO | TMU cache line allocations |
+| `0x0fc` | texture texels | RO | TEX/TLD texel fetches |
 
 Reading a trace entry: write the entry index to `0x074`, then read
 `0x078..0x08c`. Reading a PC entry: write `0x090`, read `0x094/0x098`.

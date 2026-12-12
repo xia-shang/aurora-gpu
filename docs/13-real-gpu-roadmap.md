@@ -516,7 +516,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.6/G3.7 first slice: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, 32-bank smem + conflict counters) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
-| G6 Graphics v2 | partial (RTL triangle/cube slice; host texture/sampler increment) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
+| G6 Graphics v2 | partial (RTL triangle/cube/texture-TMU slice; host texture/sampler increment) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 | G8 Validation, performance, conformance, release | partial (G8.1 release gate + conformance plan; V0 gate rows pass, V1–V5 open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
@@ -1079,8 +1079,8 @@ extensions, multi-GPU.
 
 ### G6 — Graphics v2 on the RTL path
 
-**Status:** partial (RTL triangle/cube slice landed; host texture increment
-landed; host 4× MSAA landed). The bring-up RTL runs
+**Status:** partial (RTL triangle/cube slice landed; RTL texture-unit
+increment 1 landed; host texture increment; host 4× MSAA landed). The bring-up RTL runs
 VS→rasterizer→FS→ROP for a single triangle (101,374 total cycles at 128×128),
 a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle.  **G6 increment:** the ICD now
@@ -1094,12 +1094,17 @@ D32↔24-bit depth), documented in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 There is still no top-left fill rule, 2×2 quads, RTL perspective-correct
 interpolation, RTL back-face culling, far-plane clipping, early-Z/Hi-Z,
-**RTL** texture unit, MSAA or CTS.  The G6 texture increment is implemented on
-the **host RefBackend/ICD** only: one sampled RGBA8 2D image, a combined image
-sampler (nearest/linear, clamp/repeat, LOD 0), `OpImageSampleImplicitLod`/
-`OpImageFetch` lowering to class-5 `TEX`/`TLD`, and a textured-cube demo with
-zero CPU-reference mismatches.  It exercises the same Vulkan/compiler surface
-the RTL TMU will need, but it is **not** an RTL texture claim.  The G6.5 MSAA
+mipmaps/LOD, sRGB, integer/compare/anisotropy/BC/ASTC texture support, four
+TMUs/SM, RTL MSAA or CTS.  The **G6.6b increment 1** now runs class-5
+`TEX`/`TLD` on the RTL path: a per-CU texture unit with a 4 KiB 2-way
+read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
+nearest/bilinear sampling with the exact Q16.16 contract, CLAMP_TO_EDGE and
+REPEAT, and integer texel fetch.  The host still performs only
+fixed-function clip/viewport/culling/interpolation and image upload; it does
+not sample or pre-filter.  The host RefBackend/ICD texture increment remains
+the reference for the Vulkan surface (one sampled RGBA8 image, combined image
+sampler, LOD 0, `OpImageSampleImplicitLod`/`OpImageFetch`, textured-cube
+demo).  The G6.5 MSAA
 increment is likewise host-RefBackend/ICD only: fixed-pattern 4× colour/depth,
 per-sample coverage and depth test, and resolve to 1× via a resolve attachment
 or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
@@ -1112,9 +1117,9 @@ or `vkCmdResolveImage`; the RTL rasterizer/ROP still reject 4×.
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | Every advertised format/blend mode matches the reference; fast clear is correct. |
 | G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage and depth test, colour resolve via a resolve attachment and `vkCmdResolveImage` with exact average; `msaa_pipeline` + `demo_msaa` pass. RTL MSAA/8×/per-sample shading and a depth resolve path remain; resolve has no bleeding. |
-| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (host RefBackend):** sampled RGBA8, nearest/linear, clamp/repeat, LOD 0, `TEX`/`TLD`, textured cube + CPU-reference test. RTL TMU/cache, mipmaps/LOD, sRGB, integer formats, compare, anisotropy and BC/ASTC remain; format/filter/derivative tests and counted cache remain. |
+| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increment 1 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 TEX/TLD, nearest/bilinear, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor, host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/cache/MSHR/invalidate; raw `tex_sample.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: mips/LOD/trilinear, derivatives/anisotropy, sRGB, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T and MMU-translated texture addresses. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
-| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`); the textured cube runs on the host RefBackend (`demo_textured_cube`), and RTL texture/MSAA demos plus removing the host-reference claim remain. |
+| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`) and `texture_sampling_sim` executes TEX/TLD on the RTL TMU. RTL MSAA, geometry and removing the host-reference claim remain. |
 
 **Host texture increment (G6.6 partial).** `VK_IMAGE_USAGE_SAMPLED_BIT`,
 `VkImageView`, `VkSampler` (nearest/linear, clamp/repeat), combined image
@@ -1123,11 +1128,29 @@ implemented in `sw/vulkan`. `OpImageSampleImplicitLod`/`OpImageFetch` lower to
 class-5 `TEX`/`TLD`; the RefBackend executes them as the texture unit with
 perspective-correct UV supplied by the software rasterizer. Limits: one
 RGBA8 image, LOD 0, no mipmaps, no cube/array/multisample images, no separate
-samplers, no comparison/anisotropy. The RTL A20 has no TMU, so a graphics
-pipeline that binds a sampled image is rejected on `AURORA_VK_BACKEND=sim`.
-Evidence: `texture_sampling` (nearest/linear, clamp/repeat, texel fetch,
-descriptor validation) and `demo_textured_cube` (512×512, 106414/106414
-covered pixels matching the CPU reference), both in the CTest suite.
+samplers, no comparison/anisotropy. On `AURORA_VK_BACKEND=sim` the same
+Vulkan surface now reaches the RTL TMU; unsupported class-5 ops and sampler
+features still fail loudly. Evidence: `texture_sampling` (host) and
+`demo_textured_cube` (512×512, 106414/106414 covered pixels matching the CPU
+reference); `texture_sampling_sim` and `demo_textured_cube_rtl` at 64×64 run
+the same shaders on the RTL TMU. The fixed-point contract is the normative
+comparator (`tests/tmu`, `tests/run_tex_sim.py`); the float reference is only
+allowed a one-LSB difference on bilinear edges.
+
+**RTL TMU increment 1 (G6.6b) evidence.** `tests/tmu/run.sh` builds the
+standalone `TextureUnit`/`TextureCache` benches: sampling (nearest/bilinear,
+clamp/repeat, TLD, descriptor faults, cache hit/invalidate) passes with 441
+cycles and 61 texel fetches; the cache bench passes hit/miss, same-line merge,
+MSHR-full, invalidate and LRU with 91 cycles. `tests/run_tex_sim.py` runs
+`tests/programs/tex_sample.s` on `aurora_sim` and the fixed-point emulator:
+five descriptor/filter/wrap cases match word-for-word and three negative cases
+(TLD out of range, invalid descriptor, non-uniform `rb`) fault with codes 3/1/1
+(13,264 counted cycles). CTest adds `texture_sampling_sim` and
+`demo_textured_cube_rtl` at 64x64; `texture_sampling_sim` passed in 3,441 s
+with 4096/4096 pixels matching for nearest, linear, REPEAT, clamp-wrap and
+texelFetch (shade 184,297 / 235,497 / 195,561 / 195,561 / 190,441 cycles).
+The raw kernel is the exact comparator; the host float reference is allowed one
+8-bit LSB on bilinear edges.
 
 **MSAA (G6.5 partial, host RefBackend/ICD).** `samples = 4` is accepted for
 linear RGBA8 colour and D32 depth render-pass attachments; the linear image

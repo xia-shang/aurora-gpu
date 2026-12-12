@@ -43,7 +43,7 @@ LLM-oriented shader features (FP16 arithmetic, 16/8-bit storage, packed INT8
 dot products, and `VK_KHR_cooperative_matrix` lowered onto the existing AISA
 MMA path), a quantized GEMV demo and a tiled cooperative-matrix GEMM demo,
 sampled 2D images with nearest/linear filtering and clamp/repeat addressing
-(the G6 software texture increment), timeline semaphores and
+(the G6 software texture increment and the G6.6b RTL TMU increment), timeline semaphores and
 `synchronization2`, and an Nsight-Systems-style API/GPU trace
 (`AURORA_VK_TRACE`).  Everything outside the documented subset fails loudly
 (`VK_ERROR_FEATURE_NOT_PRESENT` / `VK_ERROR_INITIALIZATION_FAILED` + a log
@@ -68,7 +68,7 @@ none of the emulated FP16/INT8/cooperative features imply one.
 | Images | 2D linear `VK_FORMAT_R8G8B8A8_UNORM` colour/sampled and `VK_FORMAT_D32_SFLOAT` depth images at 1×, plus 1×/fixed-pattern 4× colour and depth render-pass attachments (sample-contiguous linear storage), memory binding, views, `VK_IMAGE_USAGE_SAMPLED_BIT`, `vkCmdClearColorImage`, `vkCmdClearDepthStencilImage`, validated no-op layout transitions (including `SHADER_READ_ONLY_OPTIMAL`) |
 | Render passes | one colour attachment plus an optional D32 depth attachment and an optional 1× colour resolve attachment (clear/load, store/dont-care, single subpass), framebuffers with colour/depth/resolve views, begin/end, clear at pass start, automatic 4×→1× resolve at pass end |
 | Graphics pipelines | vertex + fragment SPIR-V → AISA, vertex input (float 1–4 components, per-vertex bindings), viewport/scissor, triangle list, cull front/back/none, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL), replace-blend color write mask, push constants, combined image sampler descriptors |
-| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube subset, no textures or MSAA) |
+| Graphics draw | `vkCmdBindVertexBuffers`, `vkCmdDraw`; host path: software rasterizer (near-plane clip, perspective divide, edge functions, perspective-correct varying interpolation, perspective-correct NDC-z depth, fixed-pattern 4× coverage and per-sample depth) + host ROP; fragment `sampler2D` sampling through the `TEX` texture unit; RTL path: A20 rasterizer + AISA VS/FS + RTL TMU + RTL ROP via `AURORA_VK_BACKEND=sim` (64×64 triangle/cube/textured-cube subset; RGBA8 TEX/TLD nearest/bilinear clamp/repeat, no MSAA or mipmaps) |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), or mapped image memory (all memory is host visible/coherent); 4× images are not directly copyable |
 | Demos | `vecadd` (SSBO + push constants), `saxpy` (4-iteration loop), `matmul` (plain 16×16×16 FP32 GEMM, no cooperative matrix), `triangle` (256×256 RGBA8, per-vertex colors, PNG output), `cube` (512×512 depth-tested 3D cube, per-face colors, depth buffer + CPU reference verification, PNG/PPM), `textured_cube` (512×512 depth-tested cube with a 64×64 procedural checker sampled through a combined image sampler; CPU reference reproduces the TEX math exactly), `msaa_triangle` (256×256 1× vs 4× resolve comparison, edge pixel counts, PNGs), `llm` (INT8 + FP16 GEMV, M=1 decode shape, CPU reference and latency) and `gemm` (INT8 and FP16 cooperative-matrix 64×64×64 GEMM, CPU reference, latency and Gop/s) compiled from GLSL with `glslangValidator`, executed through the loader |
 | RTL backend | `AURORA_VK_BACKEND=sim` maps device memory into the Verilator model's 256 MiB image and runs the same `vecadd`/`saxpy` pipelines plus the G6 64×64 triangle/cube graphics path on `build/obj_dir/aurora_sim` (see [docs/vulkan-rtl-backend.md](../../docs/vulkan-rtl-backend.md)); the A20 has no TMU, so a graphics pipeline that binds a sampled image is rejected loudly |
@@ -215,7 +215,7 @@ Expected (28 tests):
   re-parses the PNG (signature/IHDR/IDAT/CRC), checks the 512×512 RGBA8
   dimensions, coverage and that only the three camera-facing face colours
   appear (a hidden-face colour anywhere fails the test).
-- `demo_textured_cube` — runs `aurora_vk_textured_cube` through the loader; it
+- `demo_textured_cube` / `demo_textured_cube_rtl` — runs `aurora_vk_textured_cube` through the loader (host RefBackend and, at 64×64, the RTL TMU); it
   builds a 64×64 procedural checkerboard, uploads it with
   `vkCmdCopyBufferToImage`, binds it as a linear/CLAMP_TO_EDGE combined image
   sampler and renders a 512×512 depth-tested cube with per-face UVs.  The CPU
