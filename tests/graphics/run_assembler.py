@@ -131,6 +131,11 @@ def main() -> int:
             (0.5, -0.5, 0.5, 1.0),
             (0.0, 0.5, -0.5, 1.0),
         ]),
+        dict(name="far_cross", verts=[
+            (-0.5, -0.5, 1.5, 1.0),
+            (0.5, -0.5, 1.5, 1.0),
+            (0.0, 0.5, 0.5, 1.0),
+        ]),
         dict(name="behind_camera", verts=[
             (-0.5, -0.5, 0.5, 1.0),
             (0.5, -0.5, 0.5, 1.0),
@@ -258,6 +263,9 @@ def main() -> int:
     check("near-plane crossing is clipped, not dropped",
           read_u32(f"{args.out}/near_cross_count.bin") > 0,
           "near-crossing triangle produced fragments")
+    check("far-plane crossing is clipped, not dropped",
+          read_u32(f"{args.out}/far_cross_tris.bin") > 0,
+          "far-crossing triangle produced records")
     check("guard-band rejection", read_u32(f"{args.out}/guard_out_tris.bin") == 0,
           "triangle outside the guard band produced no records")
     last = open(f"{args.out}/prov_last_records.bin", "rb").read()
