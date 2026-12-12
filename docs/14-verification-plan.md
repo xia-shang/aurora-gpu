@@ -371,8 +371,10 @@ commands, artifacts), not just a passing log in a build directory.
   kernels on the current RTL within ±7.7% and the five held-out kernels at
   4 PASS / 1 WARN / 0 FAIL (MAPE 6.7%, worst −14.2%), but those are
   regressions on measured sets, not a generalization claim; the retained v1
-  snapshot tables still fail on the current RTL, and the model has no timing
-  DMA/MSHR/DRAM, bank-aware shared timing or divergent-branch coverage.
+  snapshot tables still fail on the current RTL. The queued v3 model adds the
+  analytical L1/L2/MSHR/queue/DRAM hierarchy (fit worst 7.9%, held-out worst
+  −13.2%) but has no full gem5 cache event hierarchy, bank-aware shared timing
+  or divergent-branch coverage.
 - It does not allow a host reference implementation to stand in for an RTL
   feature: graphics and compute results must name the RTL
   command that produced them.

@@ -1421,10 +1421,13 @@ control-flow term, worst error 7.7%; v1 remains available for snapshot
 comparison. The **held-out v1/v2** set (five kernels not used to fit,
 `run_gem5_holdout.sh`) gives 4 PASS / 1 WARN / 0 FAIL on the current RTL
 (worst −14.2%, `holdout_strided`; MAPE 6.7%), so the ±15% kernel-cycles target
-is met on this five-kernel set. It is a fit and a small held-out check, not a
-general or performance claim; the model still has no timing DMA/MSHR/DRAM,
-no bank-aware shared timing and no divergent-branch coverage, so V3 stays open
-on those structural gaps. The RTL/SoC rows are SKIP because the
+is met on this five-kernel set. **Queued v3 (`g8timing-v3`)** adds configurable
+L1/L2 latency, L1/L2 MSHRs, queue depth and DRAM latency/bandwidth/concurrency:
+8-kernel fit worst 7.9% / MAPE 3.5%, held-out 4 PASS / 1 WARN / 0 FAIL
+(MAPE 7.6%, worst −13.2%). It is a fit and a small held-out check, not a
+general or performance claim; the model has no full gem5 cache event
+hierarchy, no bank-aware shared timing and no divergent-branch coverage, so V3
+stays open on those structural gaps. The RTL/SoC rows are SKIP because the
 worktree has no in-tree simulator/SoC build, and the gate rejects project
 artifacts from another checkout. A diagnostic execution of the shared stale
 MCU image fails on the current 48-stage list, which is the artifact gap already recorded in
@@ -1505,11 +1508,13 @@ terms; [`10-gem5.md` §5.4](10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl
 A **held-out v2** validation (five kernels not used to fit; [`10-gem5.md`
 §5.4](10-gem5.md#54-calibration-v2-g8timing-v2-current-rtl)) gives 4 PASS /
 1 WARN / 0 FAIL, MAPE 6.7%, worst −14.2% (`holdout_strided`). The v1 snapshot
-tables are retained in §5.2/§5.3 and stay selectable with `--model v1`. L1's
-small-suite kernel-cycle question is answered on this build, but the model has
-no timing DMA/MSHR/queue/DRAM model, no bank-aware shared timing (the RTL bank
-probe is observational), no divergent-branch coverage and only per-warp
-serialisation; L2 is not started and no performance claim rests on the model.
+tables are retained in §5.2/§5.3 and stay selectable with `--model v1`. **Queued
+v3** (`g8timing-v3`) adds the analytical L1/L2/MSHR/queue/DRAM hierarchy
+(8-kernel fit worst 7.9%, held-out worst −13.2%). L1's small-suite
+kernel-cycle question is answered on this build, but the model has no full
+gem5 cache event hierarchy, no bank-aware shared timing (the RTL bank probe is
+observational), no divergent-branch coverage and only per-warp serialisation;
+L2 is not started and no performance claim rests on the model.
 
 ### L0 — Functional (current; keep forever)
 
