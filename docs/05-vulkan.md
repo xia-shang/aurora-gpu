@@ -3,7 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (31 CTest entries with 8 RTL tests skipped when `aurora_sim` is
+Vulkan loader (37 CTest entries with 13 RTL tests skipped when `aurora_sim` is
 absent; vecadd + saxpy + triangle + depth-tested cube + textured cube demos,
 plus compute **and a 64×64 triangle/cube graphics slice** on the Verilator RTL
 model when `aurora_sim` is available).
@@ -13,8 +13,11 @@ attachment, triangle list, replace blend, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
 nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
 4× MSAA colour/depth attachments with a resolve attachment or
-`vkCmdResolveImage`. Storage images, blending beyond replace, 8× MSAA,
-mipmaps and conformance remain open.
+`vkCmdResolveImage`.  General-compute **storage images** (G5 increment) are
+implemented for a single-layer RGBA8 2D image via `OpImageRead`/`OpImageWrite`/
+`OpImageQuerySize` lowered to the ordinary AISA memory path, on both the host
+RefBackend and the RTL SimBackend. Blending beyond replace, 8× MSAA, mipmapped
+storage images and conformance remain open.
 
 The general-compute subset is implemented and advertised only where it
 executes: FP16 (`shaderFloat16`) and INT8 arithmetic, 16/8-bit storage buffers,
@@ -53,12 +56,12 @@ graphics subset and measured cycle counts are in
 |---|---|---|
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
-| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images (colour / transfer / **sampled**) | BO-backed, tiling, more formats |
-| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
+| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
+| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | blending, MSAA, quads/lines, early-Z |
 | Textures / samplers | **G6 software + RTL TMU increments 1/2:** sampled RGBA8 2D images (UNORM or sRGB) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT, packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV from the rasterizer; the RTL sampler uses the exact Q16.16 contract. | Derivative LOD, anisotropy, cube/array/3D, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`); vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -102,12 +105,18 @@ extension returns `VK_ERROR_EXTENSION_NOT_PRESENT`. There is no "nearest
 supported" substitution.
 
 Image usage is the union of the implemented paths: colour images accept
-`COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST | SAMPLED`; depth images accept
-`DEPTH_STENCIL_ATTACHMENT` only (there is no depth transfer path). A sampled
-image must be transitioned to `SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`) before
-it is bound for sampling; the ICD validates the tracked layout at draw/
-dispatch time and fails with `VK_ERROR_INITIALIZATION_FAILED` instead of
-reading stale memory.
+`COLOR_ATTACHMENT | TRANSFER_SRC | TRANSFER_DST | SAMPLED | STORAGE`; depth
+images accept `DEPTH_STENCIL_ATTACHMENT` only (there is no depth transfer
+path). A sampled image must be transitioned to `SHADER_READ_ONLY_OPTIMAL` (or
+`GENERAL`) before it is bound for sampling. A storage image must be a 1×,
+`mipLevels=1`, `R8G8B8A8_UNORM` image created with `VK_IMAGE_USAGE_STORAGE_BIT`
+and transitioned to `GENERAL`; the ICD validates usage, format, mip/sample
+count and the tracked layout at dispatch time and fails with
+`VK_ERROR_INITIALIZATION_FAILED` instead of reading or writing stale memory.
+Storage images and sampled images share the descriptor-table/constant-bank
+mechanism but take different descriptor tables, so a shader cannot silently
+treat one as the other: the compiler records each binding's kind and pipeline
+creation checks it against the `VkPipelineLayout` descriptor type.
 
 ## 3. Loader / ICD discovery
 `libvulkan_aurora.so` exports:
@@ -216,12 +225,40 @@ result (filtering happens in encoded space), so bilinear sRGB edges are a
 documented approximation; linear-space filtering and ROP sRGB encode are
 deferred. The fragment UV comes from the rasterizer's existing
 perspective-correct varying interpolation; TEX only performs the lookup.
-MSAA is implemented by the separate G6.5 increment described in §5.2. The
+MSAA is implemented by the separate G6.5 increment described in §5.3. The
 texture increment itself still samples only 1× images. The exact commands,
 test results and the textured-cube evidence are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#textures-and-samplers).
 
-### 5.2 4× MSAA (G6.5)
+### 5.2 Storage images (G5 general-compute increment)
+
+This increment adds `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE` for a **single 2D
+layer** and the RGBA8 texel format, read and written by compute shaders.
+There is no sampled-image shortcut: the compiler records the binding as
+`StorageImage`, the pipeline layout must declare `STORAGE_IMAGE`, and the ICD
+fills a separate storage-image descriptor rather than a TEX descriptor.
+
+| Piece | Implemented subset |
+|---|---|
+| Image | 2D, linear, `VK_FORMAT_R8G8B8A8_UNORM`, `mipLevels=1`, `arrayLayers=1`, 1×, `VK_IMAGE_USAGE_STORAGE_BIT` (optionally with transfer/attachment usage); must be in `VK_IMAGE_LAYOUT_GENERAL` at dispatch |
+| View | `VK_IMAGE_VIEW_TYPE_2D`, full subresource, no swizzle |
+| Descriptor | `VK_DESCRIPTOR_TYPE_STORAGE_IMAGE`; a sampler is forbidden; update-time validation requires STORAGE usage, RGBA8 and 1×/one mip |
+| SPIR-V | `OpTypeImage` with `Sampled=2`, dim 2D, non-array, non-MS, format `Rgba8` (SPIR-V `Unknown` is mapped to RGBA8 because the ICD only creates RGBA8 storage images); `OpImageRead`, `OpImageWrite`, `OpImageQuerySize`. `OpImageTexelPointer` (image atomics), `OpImageQuerySizeLod`, `OpImageQueryLevels`, `OpImageQuerySamples` and 32-bit-float/integer formats are rejected with a diagnostic at pipeline creation |
+| Lowering | The shader gets the storage-image descriptor's constant-bank byte offset. `imageLoad` emits a guarded 32-bit `LDG` of `base + y*rowPitch + x*4`, then expands the four UNORM bytes with `uitofp`/`fmul(1/255)`; `imageStore` converts each float with clamp → `×255` → `+0.5` → `F2I.U32` and emits a guarded 32-bit `STG`; `imageSize` loads width/height with `LDC`. No new instruction class is introduced |
+| Robust access | Coordinates are clamped into `[0,width)×[0,height)` for addressing; an out-of-range read returns `(0,0,0,0)` and an out-of-range write is discarded. The AISA guard is a `SETP.EQ` on the clamp difference plus a predicated `STG` (and a predicated zero `MOV` after the `LDG`), so both RefBackend and the RTL execute the same words |
+| ABI | Storage-image descriptor at `0x1000 + slot*32`: u64 texel base, u32 width, u32 height, u32 row pitch, u32 format (0 = RGBA8_UNORM), u32 flags (0). The ordinary descriptor-table slot still carries `{base,size}` |
+| RTL | Executes through the ordinary memory path. The Verilator host-launch path is Nx1x1, so the RTL evidence uses a 64×1 variant of the test shader; the storage-image lowering itself is identical to the 2D-block host test |
+
+**Limits and deferrals.** Only RGBA8_UNORM, one layer, one mip level, 1×.
+RGBA32F/RGBA8_UINT/SINT, arrayed/3D/cube images, mipmapped storage images,
+image atomics (`OpImageTexelPointer`), sparse images and formatless
+(`Unknown` with non-RGBA8 layout) descriptors are deferred and rejected
+loudly. The UNORM write contract clamps to `[0,1]` and rounds; NaN maps to
+zero through the saturating conversion (documented as
+implementation-defined for this bounded increment). The 4× MSAA subset is in
+§5.3.
+
+### 5.3 4× MSAA (G6.5)
 
 The host `RefBackend`/ICD implements **fixed-pattern 4× MSAA** for colour and
 depth render-pass attachments. The `samples` field of `VkImageCreateInfo` and
@@ -298,7 +335,7 @@ The stages follow `docs/02-architecture.md §3` (VS, primitive assembly,
 rasterization, FS, ROP), with the deviations stated above: the current ICD
 rasterizer has no top-left rule, no early-Z (the ROP tests after shading) and
 no far-plane clip. The render pass supports sample count 1 or fixed-pattern 4
-(§5.2); MSAA does not change the 1× path.
+(§5.3); MSAA does not change the 1× path.
 
 ### RTL graphics path (G6)
 
