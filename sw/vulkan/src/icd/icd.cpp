@@ -1766,12 +1766,13 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
 // RTL graphics path: the A20 fixed-function rasterizer and ROP driven by
 // aurora_sim, with both shader stages lowered to AISA and executed on the RTL.
 //
-// The host performs the fixed-function work the A20 does not implement: the
-// input assembler, the clip/viewport transform, primitive culling, near-plane
-// rejection, varying interpolation (the A20 rasterizer forwards only v0) and
-// the scissor test (the A20 rasterizer/ROP have no scissor).  Coverage,
-// fragment shading, depth test/write and the colour write mask all execute on
-// the RTL.
+// Since G6.1 the RTL PrimitiveAssembler performs triangle-list assembly,
+// near/far + guard-band clipping, Vulkan culling, the perspective divide and
+// the fixed-point viewport transform. The host keeps only the input attribute
+// fetch, scissor, perspective-correct varying/depth interpolation (the A20
+// rasterizer forwards only v0; G6.2 owns RTL interpolation) and the
+// float->RGBA8 packing. Coverage, fragment shading, depth test/write and the
+// colour write mask all execute on the RTL.
 // ---------------------------------------------------------------------------
 
 // A bring-up limit, not an architectural one: the harness moves a 256 MiB
