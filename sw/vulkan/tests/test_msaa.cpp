@@ -768,8 +768,11 @@ bool test_edge_and_average(GfxContext& ctx) {
             if (!is_green && !is_black) ++intermediate;
         }
     }
-    EXPECT(green1 == 33u * kH,
-           "1x path fills columns 0..32 with the flat green colour");
+    // 1x comparison: the rectangle's right edge is at x=32.5, so the pixel
+    // centre of column 32 lies exactly on a non-top-left (right) edge and is
+    // excluded by the Vulkan top-left rule. Columns 0..31 are fully green.
+    EXPECT(green1 == 32u * kH,
+           "1x path fills columns 0..31 with the flat green colour");
     EXPECT(intermediate == 0, "1x path has no intermediate edge colours");
     std::printf("msaa: 1x comparison: green=%u intermediate=%u\n", green1,
                 intermediate);
