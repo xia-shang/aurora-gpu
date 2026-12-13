@@ -65,7 +65,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch) | Shared GPU MMU + per-process PASID, two-stage translation, fetch uTLB, hardware A/D, remote shootdown |
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
-| L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
+| L1D | **G3.5 v2 first increment:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, sector-fill MSHRs, tag/data banking |
 | L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same single external ABI. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and lossy compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths; cache operators; weak/TSO visibility and per-line coherence protocol |
@@ -135,10 +135,12 @@ and `RED` matches them; a CP `FENCE` is an implicit `MEMBAR.GPU` before
 `FENCE_ACK`; a command boundary and doorbell are CP ordering boundaries.
 The exact fence guarantee and its remaining weak-model gap are in §3.4.
 
-Current RTL: L1D is a direct-mapped 64-byte-line cache with 512-bit (64-byte)
-transfers, write-through and no write-allocate: a store hit invalidates and
-sends the strobed write to the memory port; a store miss goes straight to the
-port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
+Current RTL: L1D is a 32 KiB, 2-way set-associative cache with 64-byte lines
+and two 32-byte sector-valid bits per way (§3.5). It keeps the 512-bit
+(64-byte) transfer ABI, is write-through/no-write-allocate, and has four MSHR
+fill entries with same-line merging and hit-under-miss. A store hit invalidates
+and sends the strobed write to the memory port; a store miss goes straight to
+the port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
 rasterizer and ROP) are merged into one round-robin arbiter and then the
 shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
 The L2 is one shared **256 KiB, 4-way set-associative** array of 64-byte lines
@@ -558,6 +560,49 @@ illegal scope/reserved-field faults against the reference model. Measured
 numbers are in [`06-verification.md`](06-verification.md) §9. The full 54
 variant emulator corpus remains in `tests/litmus/`; the RTL runner covers the
 subset the current CU can execute.
+
+### 3.5 L1D v2 (G3.5 first increment)
+
+`L1D` in `Memory.scala` is now **32 KiB, 2-way set-associative** (256 sets at
+64 B x 2), with exact LRU replacement, **two 32-byte sectors** per line and a
+per-sector valid mask. The line is deliberately kept at **64 B**: the existing
+L1/L2 ABI moves exactly one 512-bit line per fill or strobed line write, so a
+128 B L1 line would need two external line transactions and a new L2-side
+contract. The rest of the G3.5 target is in place:
+
+* **Misses and MSHRs.** `AuroraConfig.l1MshrEntries` (default 4, minimum 2)
+  tracks full-line fills. A miss to a line already covered by an MSHR merges
+  into that entry; a request that hits while any fill is outstanding is
+  serviced as hit-under-miss. A queued miss that cannot allocate an MSHR, or
+  whose set has both ways reserved by in-flight fills, waits and counts
+  `L1_MSHR_FULL` cycles. The external stream stays single-outstanding with one
+  in-order fill/store/atomic at a time.
+* **Request concurrency and reply order.** A small request queue lets the L1
+  accept a new request while a fill is outstanding. `L1Resp` has no request
+  id, so a small reply queue buffers out-of-order completions and returns them
+  in request order; this preserves the existing LSU contract.
+* **Sectors.** A fill installs both sectors (the backing store always returns
+  a full line). A read requires the sector(s) it touches to be valid, and the
+  sector read/hit/miss counters expose the granularity even though fills are
+  full-line. Sector-fill MSHRs remain open.
+* **Write-through and hazards.** Stores stay write-through and
+  no-write-allocate. A write/atomic hit invalidates its line. If a line has a
+  fill in flight, a later write/atomic/flush marks that fill *poisoned*: the
+  fill still returns its data to the requests that precede the write, but it
+  does not install the line in the array. A subsequent access therefore misses
+  and issues a fresh fill after the write, so a stale line cannot survive.
+* **Counters.** Read misses, write hits, sector reads/hits/misses, evictions,
+  MSHR allocations/merges/full cycles and hit-under-miss are in the aggregate
+  `0x1500` host window and in `aurora-prof`; the per-CU traffic counters stay
+  in `0x0278..0x028c`. See [perf](perf.md).
+
+The directed `tests/l1/` bench covers hit/miss, both sectors, 2-way LRU
+eviction, same-line merge, hit-under-miss, MSHR-full, write-through/write-hit
+invalidation, the 512-bit line ABI, an atomic RMW and flush. Integrated
+vecadd/SAXPY/shared-reduce/coalescer/L2/random-memory runs are unchanged in
+data; the larger L1 is why `l2_bench` now uses a 48 KiB working set (§6.1 of
+docs/perf).
+
 
 ## 4. Memory map
 Bring-up/test layout (flat, physical; the Verilator TB supplies 256 MiB):

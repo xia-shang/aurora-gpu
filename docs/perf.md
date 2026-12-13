@@ -31,7 +31,8 @@ pending cycles are the real latency the owning warp waits).
 AuroraTop
  ├─ SIMTCore  ── cycle counters, stall classes, instruction mix, per-warp issue,
  │              64-entry PC hotspot table                        (per CU)
- ├─ L1D / L1I ── request/hit/miss and L1->memory byte counters   (per CU)
+ ├─ L1D / L1I ── request/hit/miss, L1D sector/MSHR and memory-byte
+ │              counters                                         (per CU + aggregate)
  ├─ ComputeUnit─ per-workgroup trace ring (start/end/CU/kernel)  (per CU)
  ├─ L2        ── requests, read hits/misses, write hits/misses, atomics,
  │              writebacks and external-memory bytes              (shared)
@@ -48,7 +49,9 @@ AuroraTop
   resident, otherwise it replaces the next round-robin slot. Counts are exact
   for resident PCs and the reporter says so. See §8.
 * **Not measured.** There is no PMU, no clock-domain sampling and no
-  per-instruction traced timestamp. The L2 is 4-way set-associative with four
+  per-instruction traced timestamp. The L1D is 32 KiB / 2-way with two 32-byte
+  sectors and four MSHR fill entries (G3.5); its sector/MSHR counters are
+  exact event counts. The L2 is 4-way set-associative with four
   MSHRs (G4.2), 32-byte sectors, SECDED ECC per 32-bit word and zero/constant
   sector compression (G4.2b); G4.2c optionally elaborates 1, 2 or 4 hashed
   slices with per-slice request/hit/miss/fill/eviction counters, but all slices
@@ -58,6 +61,7 @@ AuroraTop
   `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
+`0x1500..0x1538` (aggregate L1D v2),
 `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df` and `0x14e0..0x14f4`
 MMIO windows,
 are cleared by
@@ -132,6 +136,14 @@ but are counted as executed.
 | `l1tex__t_mem_requests_pipe_lsu` | L1D -> memory requests (line fills, write-through stores, atomics). |
 | `l1tex__t_bytes_pipe_lsu` | Bytes of those requests: 64 per fill/line write, strobe count per word write, 4 per atomic. |
 | `l1tex__t_sectors_pipe_lsu` | `bytes / 32` (Nsight sector). |
+| `l1tex__t_miss_count_pipe_lsu` | L1D read misses. |
+| `l1tex__t_write_hit_count_pipe_lsu` | L1D write requests that hit a cached line. |
+| `l1tex__t_sector_reads_pipe_lsu` / `_hits` / `_misses` | 32-byte sectors touched by L1D reads, and the hit/miss split. |
+| `l1tex__t_evictions_pipe_lsu` | Valid L1D lines evicted by a fill (clean; no writeback). |
+| `l1tex__t_mshr_allocs_pipe_lsu` / `_merges` / `_full_cycles` | MSHR fill allocations, same-line merges, and cycles a miss waited for an entry. |
+| `l1tex__t_hit_under_miss_pipe_lsu` | L1D hits serviced while any fill was outstanding. |
+| `l1tex__data_sets_pipe_lsu` / `_ways` / `_mshr_entries` | L1D geometry (256 / 2 / 4). |
+| `l1tex__data_sector_bytes_pipe_lsu` / `_line_bytes` | L1D sector and line size (32 / 64 B). |
 | `smsp__inst_fetch_requests` / `_hits` / `_hit_rate` | L1I fetch requests, hits and hit rate. |
 | `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
 | `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy; G3.4 allows up to two warps concurrently). |
@@ -229,6 +241,21 @@ Nsight PC-sampling replacement.
 | `0x0294` | `PERF_I_HITS` | RO | L1I hits |
 | `0x0298` | `PERF_I_MEM_REQS` | RO | L1I line fills |
 | `0x029c` | `PERF_I_MEM_BYTES` | RO | L1I fill bytes |
+| `0x1500` | `L1_READ_MISSES` | RO | L1D read misses (all CUs) |
+| `0x1504` | `L1_WRITE_HITS` | RO | L1D write hits (all CUs) |
+| `0x1508` | `L1_SECTOR_READS` | RO | L1D 32-byte sectors read |
+| `0x150c` | `L1_SECTOR_HITS` | RO | L1D sector reads that hit |
+| `0x1510` | `L1_SECTOR_MISSES` | RO | L1D sector reads that missed |
+| `0x1514` | `L1_EVICTIONS` | RO | valid L1D lines evicted by fills |
+| `0x1518` | `L1_MSHR_ALLOCS` | RO | L1D MSHR fill allocations |
+| `0x151c` | `L1_MSHR_MERGES` | RO | L1D misses merged into an in-flight fill |
+| `0x1520` | `L1_MSHR_FULL` | RO | cycles a miss waited for an MSHR entry |
+| `0x1524` | `L1_HIT_UNDER_MISS` | RO | L1D hits during an outstanding fill |
+| `0x1528` | `L1_SETS` | RO | L1D sets (256) |
+| `0x152c` | `L1_WAYS` | RO | L1D ways/set (2) |
+| `0x1530` | `L1_MSHR_ENTRIES` | RO | L1D MSHR fill entries (4) |
+| `0x1534` | `L1_SECTOR_BYTES` | RO | L1D sector size (32) |
+| `0x1538` | `L1_LINE_BYTES` | RO | L1D line size (64) |
 | `0x02a0` | `PERF_TRACE_CAP` | RO | trace entries per CU (512) |
 | `0x02a4` | `PERF_TRACE_OVERFLOW` | RO | any CU trace overflowed |
 | `0x02a8` | `PERF_TEX_INSTS` | RO | TEX-class instructions |
@@ -632,10 +659,10 @@ the 2 stores write 128 bytes.
 
 ## 6.1 Shared-L2 hit/miss microbenchmark (measured)
 
-`tests/programs/l2_bench.s` reads 512 consecutive 64-byte lines (32 KiB) twice
-with 16 active lanes. The 16 KiB direct-mapped L1D holds 256 lines, so line
-`i` and `i+256` alias and every access misses L1D; the 256 KiB L2 holds all
-512 lines, so pass 1 is cold and pass 2 hits. Command:
+`tests/programs/l2_bench.s` reads 768 consecutive 64-byte lines (48 KiB) twice
+with 16 active lanes. The G3.5 v2 L1D is 32 KiB / 2-way / 256 sets, so three
+lines per set exceed its capacity and every pass misses L1D; the 256 KiB L2
+holds all 768 lines, so pass 1 is cold and pass 2 hits. Command:
 
 ```sh
 python3 tests/run_l2_sim.py
@@ -645,21 +672,21 @@ Measured on the rebuilt model (one CU, 2 warps, `block=16`):
 
 | Counter | Value |
 |---|---|
-| L2 requests / reads | 1029 / 1028 |
-| Read hits / misses | 512 / 516 |
-| External line fills | 516 |
-| External read bytes | 33,024 (516 x 64 B) |
-| External requests / write bytes | 517 / 64 |
+| L2 requests / reads | 1541 / 1540 |
+| Read hits / misses | 768 / 772 |
+| External line fills | 772 |
+| External read bytes | 49,408 (772 x 64 B) |
+| External requests / write bytes | 773 / 64 |
 | Writebacks | 0 |
-| MSHR fills (allocations) | 516 (one per miss) |
-| Cycles, L2 on / bypassed | 78,842 / 73,722 |
-| L2 read hits + misses | 1028 (two passes + code fills) |
+| MSHR fills (allocations) | 772 (one per miss) |
+| Cycles, L2 on / bypassed | 115,706 / 108,538 |
+| L2 read hits + misses | 1540 (two passes + code fills) |
 
-The 516 misses are the 512 cold data lines plus ~4 code lines; pass 2 turns all
-512 data reads into hits, and the 517 external *requests* are 516 64-byte line
-fills plus one 64-byte output store. With `--l2 0` the same kernel issues 1028
+The 772 misses are the 768 cold data lines plus ~4 code lines; pass 2 turns all
+768 data reads into hits, and the 773 external *requests* are 772 64-byte line
+fills plus one 64-byte output store. With `--l2 0` the same kernel issues 1540
 line reads to the harness memory. The measured cycles are *higher* with the
-L2 (about +5.1k, ~5 cycles per request): the integrated device stream is
+L2 (about +7.2k, ~4.7 cycles per request): the integrated device stream is
 single-outstanding and there is no banking, and the G4.2 slot/MSHR engine adds
 a pipeline stage per access; the gain is in external traffic, not latency. No
 calibrated bandwidth claim follows from this table.
@@ -667,10 +694,10 @@ calibrated bandwidth claim follows from this table.
 ### 6.2 G4.2 associativity and MSHR evidence (measured)
 
 `tests/programs/l2_assoc.s` reads four lines at `0x207D00 + k*0x40000` 32
-times with 16 active lanes. All four map to L2 set 500 and to L1D line 244, so
-the direct-mapped L1D misses on every access and the L2 sees every request.
-The old direct-mapped 4096-line L2 also aliased all four on line index 500; the
-4-way geometry holds them together.
+times with 16 active lanes. All four map to L2 set 500 and to the same L1D
+set, which has only two ways, so the L1D thrashes and the L2 sees every
+request. The old direct-mapped 4096-line L2 also aliased all four on line
+index 500; the 4-way geometry holds them together.
 
 | Counter | Value |
 |---|---|
@@ -705,7 +732,7 @@ from the same source; the default build is 4-way, which is what
 `tests/run_l2_sim.py` asserts. `AURORA_L2_SLICES=2` (or `4`) elaborates the
 hashed sliced wrapper; 1 (the default) is the monolithic cache. On the
 9-kernel integration the 2-slice build keeps every dump byte-identical and the
-external request counts identical; `l2_bench` spreads 1029 requests 515/514
+external request counts identical; `l2_bench` spreads its sequential requests near-evenly
 across the two slices and `l2_assoc` still reports 124 hits / 9 misses / 0
 evictions. The measured `cycles=` field is unchanged except when the host's
 1024-cycle STATUS poll boundary shifts (`l2_zero`, `saxpy`); `L2_FLUSH_CYCLES`
@@ -801,6 +828,30 @@ request. `shared_reduce` returns to **3,066** cycles on both the 2-slot and
 1-slot builds, with long-scoreboard 2,186, and the dual-slot A/B above still
 reaches `max_pending=2`. Global requests get the same one-cycle saving
 (`g43_fence_mp` also drops from 4,088 to 3,064 cycles).
+
+### 6.5 G3.5 L1D v2 counters and directed bench (measured)
+
+`tests/l1/run.sh` elaborates the same 32 KiB / 2-way / 4-MSHR L1D the CU uses
+and drives a directed request stream the integrated single-outstanding LSU
+cannot produce. It passes 58/58 checks in 410 cycles. Summary:
+
+```text
+l1: sets=256 ways=2 mshr=4 line_bytes=64 sector_bytes=32
+l1-tb summary: cycles=410 read_req=29 hit=6 miss=49 sector_r=57 sector_h=7
+sector_m=50 evict=2 mshr_alloc=22 mshr_merge=1 mshr_full=26 hum=1 wr=3 wh=2
+atom=1 mem_req=26 mem_bytes=1484 ext_reads=22 ext_writes=3 ext_atomics=1
+```
+
+The directed cases isolate: one cold fill then a warm hit; both sectors valid
+after a full-line fill; LRU keeping the refreshed line and evicting the clean
+victim; two same-line misses merging into one external fill; a hit accepted
+while a 40-cycle fill is outstanding (`hum=1`); a fifth distinct-line miss
+waiting for a free MSHR (`mshr_full=26` cycles); write-through/no-write-allocate
+plus write-hit invalidation; the 512-bit line read/write ABI; atomic-RMW
+invalidation; and flush. Integrated smoke/coalescer cycles are unchanged
+(vecadd 1,018, shared_reduce 3,066, coalescer cases 1,018 on/off); the L2
+integration remains byte-identical and `l2_bench` moves to the 48 KiB working
+set in §6.1 because the larger L1 now absorbs a 32 KiB set.
 
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
@@ -988,7 +1039,7 @@ stall categories partition the 1,255 active cycles exactly.
 | Path | Purpose |
 |---|---|
 | `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
-| `hw/src/main/scala/aurora/Memory.scala` | L1D/L1I request, hit and byte counters |
+| `hw/src/main/scala/aurora/Memory.scala` | L1D v2 sector/MSHR + L1I request/hit/byte counters |
 | `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush |
@@ -999,5 +1050,5 @@ stall categories partition the 1,255 active cycles exactly.
 | `tests/test_perf.py` | synthetic analyzer unit tests |
 | `tests/perf/run_perf_sim.py`, `run_perf.sh` | end-to-end vecadd + triangle test |
 | `tests/run_l2_sim.py` | L2 on/off differential + hit/miss microbenchmark |
-| `tests/programs/l2_bench.s` | 512-line cold/warm L2 microbenchmark |
+| `tests/programs/l2_bench.s` | 768-line (48 KiB) cold/warm L2 microbenchmark |
 | `tests/graphics/run_triangle.py` | optional `--perf-trace` for the demo |
