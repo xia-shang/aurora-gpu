@@ -214,6 +214,12 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val zShaded = Output(UInt(32.W))
   /** G6.3 early-Z: clock cycles of the last early-Z pass (0 for other jobs). */
   val zCycles = Output(UInt(32.W))
+  /** G6.3b Hi-Z: tiles built, distinct tiles rejected, fragments skipped by a
+    * tile rejection, and the early-Z pass cycles (0 when Hi-Z is disabled). */
+  val zHzTiles = Output(UInt(32.W))
+  val zHzTilesRejected = Output(UInt(32.W))
+  val zHzFragsSkipped = Output(UInt(32.W))
+  val zHzCycles = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 

@@ -172,6 +172,18 @@ object HostRegs {
   val ROP_EZ_REJECTED = 0x14ec    // RO fragments rejected before FS
   val ROP_EZ_SHADED = 0x14f0      // RO fragments surviving to FS
   val ROP_EZ_CYCLES = 0x14f4      // RO cycles of the last early-Z pass
+  // G6.3b depth bounds / constant bias / Hi-Z (0x150c..0x151c control, counters
+  // in the free 0x15a0 window after the aggregate L1D v2 counters). Bounds are
+  // raw attachment values, inclusive. Bias is a signed integer depth offset.
+  val ROP_DEPTH_BOUNDS = 0x150c       // RW bit0 enable
+  val ROP_DEPTH_BOUNDS_MIN = 0x1510   // RW inclusive lower bound (raw units)
+  val ROP_DEPTH_BOUNDS_MAX = 0x1514   // RW inclusive upper bound (raw units)
+  val ROP_DEPTH_BIAS = 0x1518         // RW signed constant bias in depth units
+  val ROP_HIZ = 0x151c                // RW bit0 enable conservative 8x8 Hi-Z
+  val ROP_HIZ_TILES = 0x15a0          // RO tiles built by the last early-Z job
+  val ROP_HIZ_TILES_REJECTED = 0x15a4 // RO distinct tiles rejected by Hi-Z
+  val ROP_HIZ_FRAGS_SKIPPED = 0x15a8  // RO fragments skipped by a tile reject
+  val ROP_HIZ_CYCLES = 0x15ac         // RO early-Z cycles with Hi-Z enabled
 
   // G6.2 rasterizer scissor window (0x0500..0x050c). The rectangle is a
   // signed framebuffer offset plus a non-negative extent, like VkRect2D; the

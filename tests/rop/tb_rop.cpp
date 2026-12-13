@@ -155,6 +155,11 @@ static void clear_cfg() {
   dut->io_cfg_resolveEnable = 0;
   dut->io_cfg_earlyZ = 0;
   dut->io_cfg_countOut = 0;
+  dut->io_cfg_depthBoundsEnable = 0;
+  dut->io_cfg_depthBoundsMin = 0;
+  dut->io_cfg_depthBoundsMax = 0xFFFFFFFFu;
+  dut->io_cfg_depthBias = 0;
+  dut->io_cfg_hizEnable = 0;
 }
 
 static void reset_dut() {
@@ -204,12 +209,19 @@ struct Job {
   uint32_t resolve_enable = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
+  uint32_t depth_bounds_enable = 0;
+  uint32_t depth_bounds_min = 0;
+  uint32_t depth_bounds_max = 0xFFFFFFFFu;
+  int32_t depth_bias = 0;
+  uint32_t hiz_enable = 0;
 };
 
 static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
                     uint32_t &cleared, uint32_t &lines, uint64_t &job_cycles,
                     uint32_t &z_tested, uint32_t &z_rejected,
-                    uint32_t &z_shaded, uint32_t &z_cycles) {
+                    uint32_t &z_shaded, uint32_t &z_cycles,
+                    uint32_t &hz_tiles, uint32_t &hz_tiles_rejected,
+                    uint32_t &hz_frags_skipped, uint32_t &hz_cycles) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -243,6 +255,11 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_resolveEnable = job.resolve_enable;
   dut->io_cfg_earlyZ = job.early_z;
   dut->io_cfg_countOut = job.count_out;
+  dut->io_cfg_depthBoundsEnable = job.depth_bounds_enable;
+  dut->io_cfg_depthBoundsMin = job.depth_bounds_min;
+  dut->io_cfg_depthBoundsMax = job.depth_bounds_max;
+  dut->io_cfg_depthBias = job.depth_bias;
+  dut->io_cfg_hizEnable = job.hiz_enable;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -259,6 +276,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       z_rejected = dut->io_zRejected;
       z_shaded = dut->io_zShaded;
       z_cycles = dut->io_zCycles;
+      hz_tiles = dut->io_zHzTiles;
+      hz_tiles_rejected = dut->io_zHzTilesRejected;
+      hz_frags_skipped = dut->io_zHzFragsSkipped;
+      hz_cycles = dut->io_zHzCycles;
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -327,6 +348,13 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.resolve_enable; opt_u64(ss, v); job.resolve_enable = (uint32_t)v;
   v = job.early_z; opt_u64(ss, v); job.early_z = (uint32_t)v;
   opt_u64(ss, job.count_out);
+  v = job.depth_bounds_enable; opt_u64(ss, v);
+  job.depth_bounds_enable = (uint32_t)v;
+  v = job.depth_bounds_min; opt_u64(ss, v); job.depth_bounds_min = (uint32_t)v;
+  v = job.depth_bounds_max; opt_u64(ss, v); job.depth_bounds_max = (uint32_t)v;
+  uint64_t bias = 0;
+  if (ss >> bias) job.depth_bias = (int32_t)bias;
+  v = job.hiz_enable; opt_u64(ss, v); job.hiz_enable = (uint32_t)v;
   return true;
 }
 
@@ -376,17 +404,21 @@ int main(int argc, char **argv) {
       }
       uint32_t passed = 0, fault = 0, cleared = 0, lines = 0;
       uint32_t z_tested = 0, z_rejected = 0, z_shaded = 0, z_cycles = 0;
+      uint32_t hz_tiles = 0, hz_tiles_rejected = 0, hz_skipped = 0,
+               hz_cycles = 0;
       uint64_t job_cycles = 0;
       if (!run_job(job, passed, fault, cleared, lines, job_cycles,
-                   z_tested, z_rejected, z_shaded, z_cycles)) {
+                   z_tested, z_rejected, z_shaded, z_cycles, hz_tiles,
+                   hz_tiles_rejected, hz_skipped, hz_cycles)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
       std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
-                  "ez=%u/%u/%u ezcycles=%u\n",
+                  "ez=%u/%u/%u ezcycles=%u hz=%u/%u/%u/%u\n",
                   job_index, passed, fault, cleared, lines,
                   (unsigned long long)job_cycles, z_tested, z_rejected,
-                  z_shaded, z_cycles);
+                  z_shaded, z_cycles, hz_tiles, hz_tiles_rejected, hz_skipped,
+                  hz_cycles);
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {

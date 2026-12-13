@@ -104,6 +104,15 @@ static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
 static constexpr uint16_t REG_ROP_EZ_REJECTED = 0x14ec;
 static constexpr uint16_t REG_ROP_EZ_SHADED = 0x14f0;
 static constexpr uint16_t REG_ROP_EZ_CYCLES = 0x14f4;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS = 0x150c;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS_MIN = 0x1510;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS_MAX = 0x1514;
+static constexpr uint16_t REG_ROP_DEPTH_BIAS = 0x1518;
+static constexpr uint16_t REG_ROP_HIZ = 0x151c;
+static constexpr uint16_t REG_ROP_HIZ_TILES = 0x15a0;
+static constexpr uint16_t REG_ROP_HIZ_TILES_REJECTED = 0x15a4;
+static constexpr uint16_t REG_ROP_HIZ_FRAGS_SKIPPED = 0x15a8;
+static constexpr uint16_t REG_ROP_HIZ_CYCLES = 0x15ac;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -1608,6 +1617,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_RESOLVE_ENABLE, (uint32_t)num(30, 0) & 1u);
       host_write(REG_ROP_EZ_COUNT_OUT, (uint32_t)num(32, 0));
       host_write(REG_ROP_EARLY_Z, (uint32_t)num(31, 0) & 1u);
+      host_write(REG_ROP_DEPTH_BOUNDS, (uint32_t)num(33, 0) & 1u);
+      host_write(REG_ROP_DEPTH_BOUNDS_MIN, (uint32_t)num(34, 0));
+      host_write(REG_ROP_DEPTH_BOUNDS_MAX, (uint32_t)num(35, 0xFFFFFFFFu));
+      host_write(REG_ROP_DEPTH_BIAS, (uint32_t)num(36, 0));
+      host_write(REG_ROP_HIZ, (uint32_t)num(37, 0) & 1u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -1616,11 +1630,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         return false;
       }
       fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
-              "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u\n",
+              "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u "
+              "hz=%u/%u/%u/%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
               host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES),
               host_read(REG_ROP_EZ_TESTED), host_read(REG_ROP_EZ_REJECTED),
-              host_read(REG_ROP_EZ_SHADED), host_read(REG_ROP_EZ_CYCLES));
+              host_read(REG_ROP_EZ_SHADED), host_read(REG_ROP_EZ_CYCLES),
+              host_read(REG_ROP_HIZ_TILES),
+              host_read(REG_ROP_HIZ_TILES_REJECTED),
+              host_read(REG_ROP_HIZ_FRAGS_SKIPPED),
+              host_read(REG_ROP_HIZ_CYCLES));
     } else if (cmd == "T") {
       // Commit a CP TIMESTAMP into device memory:
       //   T <destImageAddr> <ringImageAddr>

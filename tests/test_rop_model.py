@@ -338,6 +338,12 @@ class RopConfig:
     # survivor count when non-zero.
     early_z: bool = False
     count_out: int = 0
+    # G6.3b depth bounds / constant bias / Hi-Z.
+    depth_bounds_enable: bool = False
+    depth_bounds_min: int = 0
+    depth_bounds_max: int = 0xFFFFFFFF
+    depth_bias: int = 0
+    hiz_enable: bool = False
 
 
 @dataclass
@@ -349,6 +355,10 @@ class RopResult:
     z_tested: int = 0
     z_rejected: int = 0
     z_shaded: int = 0
+    hz_tiles: int = 0
+    hz_tiles_rejected: int = 0
+    hz_frags_skipped: int = 0
+    hz_cycles: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
@@ -374,12 +384,63 @@ def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
     if cfg.early_z and (cfg.stencil_enable or cfg.clear_mask):
         return True
+    if cfg.hiz_enable:
+        tiles_x = (cfg.width + 7) // 8
+        tiles_y = (cfg.height + 7) // 8
+        hiz_ok = (cfg.early_z and cfg.depth_enable and not cfg.depth_write and
+                  getattr(cfg, "samples", 1) == 1 and not cfg.stencil_enable and
+                  not cfg.clear_mask and not getattr(cfg, "resolve_enable", False) and
+                  cfg.depth_func not in (DEPTH_NEVER, DEPTH_EQUAL,
+                                         DEPTH_NOTEQUAL) and
+                  tiles_x * tiles_y <= 256)
+        if not hiz_ok:
+            return True
     return ((cfg.stencil_enable or (cfg.clear_mask & 0x4)) and
             cfg.depth_format == DEPTH_D24)
 
 
 def _depth_max(cfg: RopConfig) -> int:
     return 0xFFFFFFFF if cfg.depth_format == DEPTH_D32 else 0xFFFFFF
+
+
+def final_depth_value(cfg: RopConfig, src: int) -> int:
+    """Format-masked, constant-biased, saturated attachment depth."""
+    max_value = _depth_max(cfg)
+    value = (src & max_value) + cfg.depth_bias
+    if value < 0:
+        return 0
+    if value > max_value:
+        return max_value
+    return value
+
+
+def depth_test_passes(cfg: RopConfig, src: int, dst: int) -> bool:
+    """Vulkan depth bounds + monotone/compare depth test on the final depth."""
+    value = final_depth_value(cfg, src)
+    if cfg.depth_bounds_enable:
+        if value < cfg.depth_bounds_min or value > cfg.depth_bounds_max:
+            return False
+    return depth_passes(cfg.depth_func, value, dst, _depth_max(cfg))
+
+
+def _hiz_tiles(cfg: RopConfig, mem: bytearray) -> tuple[list[int], list[int], int, int]:
+    """Build the 8x8 tile min/max table and return (mins, maxs, tx, ty)."""
+    tx = (cfg.width + 7) // 8
+    ty = (cfg.height + 7) // 8
+    mins: list[int] = []
+    maxs: list[int] = []
+    for tyi in range(ty):
+        for txi in range(tx):
+            lo = None
+            hi = None
+            for y in range(tyi * 8, min(tyi * 8 + 8, cfg.height)):
+                for x in range(txi * 8, min(txi * 8 + 8, cfg.width)):
+                    d = _read_depth(mem, cfg, y * cfg.width + x)
+                    lo = d if lo is None or d < lo else lo
+                    hi = d if hi is None or d > hi else hi
+            mins.append(0 if lo is None else lo)
+            maxs.append(0 if hi is None else hi)
+    return mins, maxs, tx, ty
 
 
 def depth_passes(mode: int, src: int, dst: int, max_value: int = 0xFFFFFF) -> bool:
@@ -657,6 +718,12 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         # Depth-test only: compact the surviving records in stream order. No
         # colour/depth/stencil write; the caller's normal ROP pass still owns
         # every write, so the image is unchanged.
+        mins = maxs = None
+        tx = ty = 0
+        hz_rejected: set[int] = set()
+        hz_skipped = 0
+        if cfg.hiz_enable:
+            mins, maxs, tx, ty = _hiz_tiles(cfg, mem)
         for i in range(cfg.frag_count):
             record = mem[cfg.frag_base + i * FRAG_STRIDE:
                          cfg.frag_base + (i + 1) * FRAG_STRIDE]
@@ -667,13 +734,32 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
                 return RopResult(passed, FAULT_OUT_OF_RANGE,
                                  z_tested=cfg.frag_count,
                                  z_rejected=cfg.frag_count - passed,
-                                 z_shaded=passed)
+                                 z_shaded=passed,
+                                 hz_tiles=0 if mins is None else len(mins),
+                                 hz_tiles_rejected=len(hz_rejected),
+                                 hz_frags_skipped=hz_skipped)
             pixel = frag.y * cfg.width + frag.x
+            hz_hit = False
+            if cfg.hiz_enable:
+                ti = (frag.y // 8) * tx + (frag.x // 8)
+                src = final_depth_value(cfg, frag.depth)
+                if cfg.depth_func == DEPTH_LESS:
+                    hz_hit = src >= maxs[ti]
+                elif cfg.depth_func == DEPTH_LEQUAL:
+                    hz_hit = src > maxs[ti]
+                elif cfg.depth_func == DEPTH_GREATER:
+                    hz_hit = src <= mins[ti]
+                elif cfg.depth_func == DEPTH_GEQUAL:
+                    hz_hit = src < mins[ti]
+                if hz_hit:
+                    hz_skipped += 1
+                    hz_rejected.add(ti)
+            if hz_hit:
+                continue
             depth_ok = True
-            if cfg.depth_enable:
+            if cfg.depth_enable and not hz_hit:
                 dst_depth = _read_depth(mem, cfg, pixel)
-                depth_ok = depth_passes(cfg.depth_func, frag.depth, dst_depth,
-                                        depth_max)
+                depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
             if not depth_ok:
                 continue
             dst = cfg.frag_base + passed * FRAG_STRIDE
@@ -682,7 +768,10 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         if cfg.count_out:
             _put_u32(mem, cfg.count_out, passed)
         return RopResult(passed, FAULT_NONE, z_tested=cfg.frag_count,
-                         z_rejected=cfg.frag_count - passed, z_shaded=passed)
+                         z_rejected=cfg.frag_count - passed, z_shaded=passed,
+                         hz_tiles=0 if mins is None else len(mins),
+                         hz_tiles_rejected=len(hz_rejected),
+                         hz_frags_skipped=hz_skipped)
 
     for i in range(cfg.frag_count):
         record = mem[cfg.frag_base + i * FRAG_STRIDE:
@@ -713,7 +802,7 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         depth_ok = True
         if cfg.depth_enable:
             dst_depth = _read_depth(mem, cfg, pixel)
-            depth_ok = depth_passes(cfg.depth_func, frag.depth, dst_depth, depth_max)
+            depth_ok = depth_test_passes(cfg, frag.depth, dst_depth)
 
         new_stencil = None
         if cfg.stencil_enable:
@@ -735,7 +824,7 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
         if new_stencil is not None:
             put_pixel_stencil(mem, cfg, frag.x, frag.y, new_stencil)
         if cfg.depth_enable and cfg.depth_write:
-            _write_depth(mem, cfg, pixel, frag.depth)
+            _write_depth(mem, cfg, pixel, final_depth_value(cfg, frag.depth))
 
         color_addr = cfg.color_base + color_stride(cfg.color_format) * pixel
         if cfg.color_format == COLOR_RGBA16:
@@ -1027,6 +1116,122 @@ class TestEarlyZ(unittest.TestCase):
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
         cfg = _cfg(frag_count=0, early_z=True, clear_mask=0x1)
         self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+
+
+class TestDepthBoundsBiasHz(unittest.TestCase):
+    def test_depth_bounds_are_inclusive(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=4, width=8, height=8, depth_enable=True,
+                   depth_func=DEPTH_ALWAYS, depth_bounds_enable=True,
+                   depth_bounds_min=100, depth_bounds_max=150)
+        write_fragments(mem, 0, [
+            Fragment(0, 0, depth=99), Fragment(1, 0, depth=100),
+            Fragment(2, 0, depth=150), Fragment(3, 0, depth=151),
+        ])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertEqual(res.passed, 2)
+
+    def test_depth_bounds_early_z(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=4, width=8, height=8, depth_enable=True,
+                   depth_func=DEPTH_LESS, early_z=True,
+                   depth_bounds_enable=True, depth_bounds_min=100,
+                   depth_bounds_max=150, count_out=0x100)
+        dcfg = _cfg(width=8, height=8)
+        for x in range(8):
+            put_pixel_depth(mem, dcfg, x, 1, 200)
+        write_fragments(mem, 0, [
+            Fragment(x, 1, depth=d) for x, d in enumerate((50, 100, 150, 151))
+        ])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.z_shaded, 2)
+        self.assertEqual(_get_u32(mem, 0x100), 2)
+
+    def test_bias_is_applied_once_before_the_write(self) -> None:
+        mem = _mem()
+        for x in range(8):
+            put_pixel_depth(mem, _cfg(width=8, height=8), x, 0, 100)
+        cfg = _cfg(frag_count=1, width=8, height=8, depth_enable=True,
+                   depth_write=True, depth_func=DEPTH_LEQUAL, depth_bias=-5)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=105)])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 1)
+        self.assertEqual(get_pixel_depth(mem, cfg, 0, 0) & 0xFFFFFF, 100)
+        # Without LEQUAL the biased 100 fails LESS against the same value.
+        mem2 = _mem()
+        for x in range(8):
+            put_pixel_depth(mem2, _cfg(width=8, height=8), x, 0, 100)
+        write_fragments(mem2, 0, [Fragment(0, 0, depth=105)])
+        cfgless = _cfg(frag_count=1, width=8, height=8, depth_enable=True,
+                       depth_write=True, depth_func=DEPTH_LESS, depth_bias=-5)
+        self.assertEqual(run_rop(mem2, cfgless).passed, 0)
+
+    def test_negative_bias_saturates_at_zero(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, width=8, height=8, depth_enable=True,
+                   depth_write=True, depth_func=DEPTH_ALWAYS, depth_bias=-10)
+        write_fragments(mem, 0, [Fragment(0, 0, depth=0)])
+        self.assertEqual(run_rop(mem, cfg).passed, 1)
+        self.assertEqual(get_pixel_depth(mem, cfg, 0, 0) & 0xFFFFFF, 0)
+
+    def _seed_tile(self, mem: bytearray, value: int) -> None:
+        dcfg = _cfg(width=8, height=8)
+        for y in range(8):
+            for x in range(8):
+                put_pixel_depth(mem, dcfg, x, y, value)
+
+    def test_hiz_rejects_a_fully_occluded_tile(self) -> None:
+        mem = _mem()
+        self._seed_tile(mem, 50)
+        cfg = _cfg(frag_count=4, width=8, height=8, depth_enable=True,
+                   depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+                   count_out=0x100)
+        write_fragments(mem, 0, [Fragment(x, 0, depth=80) for x in range(4)])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 0)
+        self.assertEqual(res.z_tested, 4)
+        self.assertEqual(res.z_rejected, 4)
+        self.assertEqual(res.hz_tiles, 1)
+        self.assertEqual(res.hz_tiles_rejected, 1)
+        self.assertEqual(res.hz_frags_skipped, 4)
+
+    def test_hiz_keeps_visible_fragments_in_a_mixed_tile(self) -> None:
+        mem = _mem()
+        self._seed_tile(mem, 100)
+        cfg = _cfg(frag_count=4, width=8, height=8, depth_enable=True,
+                   depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+                   count_out=0x100)
+        write_fragments(mem, 0, [
+            Fragment(0, 0, depth=50), Fragment(1, 0, depth=50),
+            Fragment(2, 0, depth=150), Fragment(3, 0, depth=150),
+        ])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 2)
+        self.assertEqual(res.z_shaded, 2)
+        self.assertEqual(res.hz_tiles_rejected, 1)
+        self.assertEqual(res.hz_frags_skipped, 2)
+        self.assertEqual(fragment_from_record(bytes(mem[0:64])).x, 0)
+
+    def test_hiz_rejects_non_monotone_and_writing_combinations(self) -> None:
+        for kwargs in (
+            dict(depth_func=DEPTH_EQUAL),
+            dict(depth_func=DEPTH_NOTEQUAL),
+            dict(depth_func=DEPTH_NEVER),
+            dict(stencil_enable=True),
+            dict(clear_mask=0x2),
+            dict(depth_write=True),
+            dict(early_z=False),
+        ):
+            args = dict(frag_count=1, width=8, height=8, depth_enable=True,
+                        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True)
+            args.update(kwargs)
+            cfg = _cfg(**args)
+            self.assertEqual(run_rop(_mem(), cfg).fault, FAULT_UNSUPPORTED,
+                             kwargs)
+        cfg = _cfg(frag_count=1, width=512, height=512, depth_enable=True,
+                   depth_func=DEPTH_LESS, early_z=True, hiz_enable=True)
+        self.assertEqual(run_rop(_mem(), cfg).fault, FAULT_UNSUPPORTED)
 
 
 class TestBlending(unittest.TestCase):
