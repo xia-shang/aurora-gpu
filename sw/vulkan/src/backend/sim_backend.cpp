@@ -1169,6 +1169,11 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                        "(got " +
                            std::to_string(job.samples) + ")");
     }
+    if (job.early_z &&
+        (job.samples != 1 || job.stencil_enable || (job.clear_mask & 7u) != 0)) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL early-Z pass is 1x, no-stencil, no-clear only");
+    }
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
@@ -1249,7 +1254,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.samples) + " " +
         std::to_string(job.sample_mask & 0xFu) + " " +
         hex64(job.resolve_enable ? resolve_img : 0) + " " +
-        (job.resolve_enable ? "1" : "0") + "\n";
+        (job.resolve_enable ? "1" : "0") + " " +
+        (job.early_z ? "1" : "0") + " " +
+        (job.early_z ? hex64(count_img) : "0x0") + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -1275,6 +1282,19 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     result.cycles = cycles;
     result.fragments = total;
     result.passed = passed;
+    {
+        const size_t at = log.rfind("ez=");
+        if (at != std::string::npos) {
+            unsigned long long zt = 0, zr = 0, zs = 0, zc = 0;
+            if (std::sscanf(log.c_str() + at, "ez=%llu/%llu/%llu ezcycles=%llu",
+                            &zt, &zr, &zs, &zc) == 4) {
+                result.ez_tested = zt;
+                result.ez_rejected = zr;
+                result.ez_shaded = zs;
+                result.ez_cycles = zc;
+            }
+        }
+    }
     return result;
 }
 

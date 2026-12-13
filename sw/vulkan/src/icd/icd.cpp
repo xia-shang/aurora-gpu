@@ -23,6 +23,7 @@
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <map>
@@ -737,9 +738,16 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
     }
 }
 
+// G6.3: early-Z is enabled by default for the supported 1x depth path. The
+// environment switch exists only for A/B testing/diagnostics; it is not a
+// Vulkan-visible feature toggle.
+bool rtl_graphics_early_z() {
+    const char* v = std::getenv("AURORA_VK_EARLY_Z");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
 // ROP v2 colour-format encoding (hw/src/main/scala/aurora/ROP.scala).
-bool rtl_color_format(VkFormat format, uint32_t* out) {
-    switch (format) {
+bool rtl_color_format(VkFormat format, uint32_t* out) {    switch (format) {
         case VK_FORMAT_R8G8B8A8_UNORM:
             *out = 0;
             return true;
@@ -3396,6 +3404,111 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  std::to_string(frag_cap);
         return VK_ERROR_DEVICE_LOST;
     }
+
+    // ---- RTL depth/stencil staging ----------------------------------------
+    // D24S8 is already the packed ROP layout, so it is used in place. D32 is
+    // compared as a 24-bit integer (legacy path) or as a full u32 with a
+    // separate u8 stencil scratch (D32_SFLOAT_S8_UINT). Staging runs before
+    // the early-Z pass, which reads the depth attachment.
+    if (depth_used) {
+        const size_t depth_values =
+            static_cast<size_t>(pixels) * samples;
+        if (depth_format == 0) {
+            std::vector<uint32_t> d24(depth_values);
+            const float* src = reinterpret_cast<const float*>(
+                image_pixels(device, depth_image, &err));
+            if (!src) {
+                *error = "RTL depth staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            for (size_t i = 0; i < d24.size(); ++i)
+                d24[i] = depth24_from_float(src[i]);
+            if (!depth_scratch.alloc(&device->memory, d24.size() * 4, &err) ||
+                !device->memory.write(depth_scratch.base, d24.data(),
+                                      d24.size() * 4, &err)) {
+                *error = "RTL depth staging: " + err;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+        } else if (depth_format == 2) {
+            const uint8_t* src = image_pixels(device, depth_image, &err);
+            if (!src) {
+                *error = "RTL D32S8 staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            std::vector<uint32_t> d32(depth_values);
+            std::vector<uint8_t> st(depth_values);
+            for (size_t i = 0; i < depth_values; ++i) {
+                float d = 0.0f;
+                std::memcpy(&d, src + i * 8, 4);
+                d32[i] = depth32_from_float(d);
+                st[i] = src[i * 8 + 4];
+            }
+            if (!depth_scratch.alloc(&device->memory, d32.size() * 4, &err) ||
+                !stencil_scratch.alloc(&device->memory, st.size(), &err) ||
+                !device->memory.write(depth_scratch.base, d32.data(),
+                                      d32.size() * 4, &err) ||
+                !device->memory.write(stencil_scratch.base, st.data(),
+                                      st.size(), &err)) {
+                *error = "RTL D32S8 staging: " + err;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+        }
+    }
+
+    // ---- early-Z: depth-test-only pass before the fragment shader ---------
+    // The supported 1x depth path runs a test-only ROP pass over the
+    // rasterized fragments. It compacts the survivors in place (survivor
+    // count in count_buf) and never writes colour or depth, so the normal ROP
+    // below still owns every write and the image is unchanged. EQUAL and
+    // NOTEQUAL are excluded: they are not monotone, so an earlier fragment in
+    // the same draw could make a later one pass after early-Z rejected it.
+    uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
+    bool early_z_used = false;
+    const bool ez_eligible =
+        produced != 0 && samples == 1 && depth_image != nullptr &&
+        p->graphics.depth_test_enable && !stencil_used &&
+        depth_func != 6u && depth_func != 7u && rtl_graphics_early_z();
+    if (ez_eligible) {
+        aurora::RopJob ez;
+        ez.early_z = true;
+        ez.fragment_base = frag_buf.base;
+        ez.count_addr = count_buf.base;
+        ez.color_base = image->device_address;
+        ez.width = width;
+        ez.height = height;
+        ez.depth_enable = true;
+        ez.depth_write = false;
+        ez.depth_func = depth_func;
+        ez.depth_format = depth_format;
+        ez.samples = 1;
+        ez.sample_mask = 1;
+        ez.depth_base = (depth_format == 1) ? depth_image->device_address
+                                           : depth_scratch.base;
+        const aurora::DispatchResult ez_result =
+            device->backend->rop(ez, device->memory);
+        if (!ez_result.ok) {
+            *error = "RTL early-Z: " + ez_result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        ez_tested = ez_result.ez_tested;
+        ez_rejected = ez_result.ez_rejected;
+        ez_shaded = ez_result.ez_shaded;
+        ez_cycles = ez_result.ez_cycles;
+        produced = static_cast<uint32_t>(ez_result.passed);
+        early_z_used = true;
+        if (produced > frag_cap) {
+            *error = "RTL early-Z reported " + std::to_string(produced) +
+                     " survivors but the staging buffer holds " +
+                     std::to_string(frag_cap);
+            return VK_ERROR_DEVICE_LOST;
+        }
+    } else if (produced != 0 && samples == 4 && depth_test_used) {
+        std::fprintf(stderr,
+                     "aurora-gfx-rtl: early-Z deferred for 4x MSAA depth "
+                     "(depth compare %u); shading every covered pixel\n",
+                     depth_func);
+    }
+
     if (produced == 0) return VK_SUCCESS;
     std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
     if (!device->memory.read(frag_buf.base, frags.data(), frags.size(), &err)) {
@@ -3553,55 +3666,6 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                               &err)) {
         *error = "RTL fragment staging: " + err;
         return VK_ERROR_DEVICE_LOST;
-    }
-
-    // ---- RTL depth/stencil staging ----------------------------------------
-    // D24S8 is already the packed ROP layout, so it is used in place. D32 is
-    // compared as a 24-bit integer (legacy path) or as a full u32 with a
-    // separate u8 stencil scratch (D32_SFLOAT_S8_UINT).
-    if (depth_used) {
-        const size_t depth_values =
-            static_cast<size_t>(pixels) * samples;
-        if (depth_format == 0) {
-            std::vector<uint32_t> d24(depth_values);
-            const float* src = reinterpret_cast<const float*>(
-                image_pixels(device, depth_image, &err));
-            if (!src) {
-                *error = "RTL depth staging: " + err;
-                return VK_ERROR_DEVICE_LOST;
-            }
-            for (size_t i = 0; i < d24.size(); ++i)
-                d24[i] = depth24_from_float(src[i]);
-            if (!depth_scratch.alloc(&device->memory, d24.size() * 4, &err) ||
-                !device->memory.write(depth_scratch.base, d24.data(),
-                                      d24.size() * 4, &err)) {
-                *error = "RTL depth staging: " + err;
-                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            }
-        } else if (depth_format == 2) {
-            const uint8_t* src = image_pixels(device, depth_image, &err);
-            if (!src) {
-                *error = "RTL D32S8 staging: " + err;
-                return VK_ERROR_DEVICE_LOST;
-            }
-            std::vector<uint32_t> d32(depth_values);
-            std::vector<uint8_t> st(depth_values);
-            for (size_t i = 0; i < depth_values; ++i) {
-                float d = 0.0f;
-                std::memcpy(&d, src + i * 8, 4);
-                d32[i] = depth32_from_float(d);
-                st[i] = src[i * 8 + 4];
-            }
-            if (!depth_scratch.alloc(&device->memory, d32.size() * 4, &err) ||
-                !stencil_scratch.alloc(&device->memory, st.size(), &err) ||
-                !device->memory.write(depth_scratch.base, d32.data(),
-                                      d32.size() * 4, &err) ||
-                !device->memory.write(stencil_scratch.base, st.data(),
-                                      st.size(), &err)) {
-                *error = "RTL D32S8 staging: " + err;
-                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
-            }
-        }
     }
 
     // ---- fragment shader on the RTL ----
@@ -3799,13 +3863,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     std::fprintf(stderr,
                  "aurora-gfx-rtl: draw %u vertices, %u/%u triangles, "
                  "%u fragments (%llu passed), vs=%llu raster=%llu "
-                 "fs=%llu rop=%llu cycles\n",
+                 "fs=%llu fs_invocations=%u rop=%llu cycles, "
+                 "early_z=%s tested=%llu rejected=%llu shaded=%llu ez_cycles=%llu\n",
                  vcount, assembled_tris, input_tris, kept_count,
                  static_cast<unsigned long long>(rop_result.passed),
                  static_cast<unsigned long long>(vs_result.cycles),
                  static_cast<unsigned long long>(raster_result.cycles),
                  static_cast<unsigned long long>(shade_result.cycles),
-                 static_cast<unsigned long long>(rop_result.cycles));
+                 invocations,
+                 static_cast<unsigned long long>(rop_result.cycles),
+                 early_z_used ? "on" : "off",
+                 static_cast<unsigned long long>(ez_tested),
+                 static_cast<unsigned long long>(ez_rejected),
+                 static_cast<unsigned long long>(ez_shaded),
+                 static_cast<unsigned long long>(ez_cycles));
     return VK_SUCCESS;
 }
 

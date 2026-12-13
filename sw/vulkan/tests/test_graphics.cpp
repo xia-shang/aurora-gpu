@@ -1421,6 +1421,20 @@ const DepthVertex kDepthVertices[6] = {
     {{0.0f, 0.9f, 0.75f}, {1.0f, 0.0f, 0.0f}},
 };
 
+// G6.3 early-Z geometry: a small near triangle inside a large far one, so
+// the far draw is only partially occluded (a wholly occluded draw would take
+// the empty-survivor path and prove nothing about partial rejection).
+const DepthVertex kEarlyZVertices[6] = {
+    // near, green (NDC +-0.5)
+    {{-0.5f, -0.5f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    {{0.5f, -0.5f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    {{0.0f, 0.5f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    // far, red (NDC +-0.95)
+    {{-0.95f, -0.95f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+    {{0.95f, -0.95f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+    {{0.0f, 0.95f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+};
+
 bool read_color_buffer(GfxContext& ctx, VkDeviceMemory memory,
                        std::vector<uint8_t>* out) {
     void* mapped = nullptr;
@@ -1532,6 +1546,93 @@ bool test_depth_draw(GfxContext& ctx, VkRenderPass rp) {
            "vkCmdClearDepthStencilImage filled the depth image");
     printf("depth: clear depth image -> z=%.3f\n", cd[0]);
     vkUnmapMemory(ctx.device, depth.memory);
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return true;
+}
+
+// G6.3 early-Z: draw the near triangle, then the far one as a second draw.
+// On the RTL backend the second draw's occluded fragments are rejected by a
+// depth-test-only ROP pass before the fragment shader. The final colour image
+// must be identical to the plain late-Z reference, so the driver compares the
+// dump from both backends; the RTL log carries the early-Z counters.
+bool test_earlyz(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_depth_pipeline(ctx, rp, &pipeline, true, true,
+                               VK_COMPARE_OP_LESS))
+        return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kEarlyZVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, static_cast<VkDeviceSize>(kW) * kH * 4,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kEarlyZVertices, sizeof(kEarlyZVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    if (!run_commands(ctx)) return false;
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 2;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);  // near (green, z=0.25) writes depth
+    vkCmdDraw(ctx.cb, 3, 1, 3, 0);  // far (red, z=0.75): early-Z rejects
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, color.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &region);
+    if (!submit(ctx)) return false;
+
+    std::vector<uint8_t> px;
+    if (!read_color_buffer(ctx, rb_mem, &px)) return false;
+    const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2) * 4;
+    const size_t corner = (static_cast<size_t>(5) * kW + 5) * 4;
+    EXPECT(px[center + 1] > 200 && px[center + 0] < 40,
+           "early-Z keeps the near (green) fragment in the overlap");
+    EXPECT(px[corner + 0] > 200 && px[corner + 1] < 40,
+           "far (red) fragment survives outside the near triangle");
+    std::printf("earlyz: centre = %u,%u,%u,%u corner = %u,%u,%u,%u\n",
+                px[center + 0], px[center + 1], px[center + 2], px[center + 3],
+                px[corner + 0], px[corner + 1], px[corner + 2], px[corner + 3]);
+    if (out_path) {
+        FILE* f = std::fopen(out_path, "wb");
+        if (!f) {
+            EXPECT(false, "early-Z image dump opens");
+        } else {
+            std::fwrite(px.data(), 1, px.size(), f);
+            std::fclose(f);
+        }
+    }
 
     vkDestroyBuffer(ctx.device, vb, nullptr);
     vkFreeMemory(ctx.device, vb_mem, nullptr);
@@ -3035,8 +3136,25 @@ int main() {
         std::printf("test_graphics raster_rules: PASS\n");
         return 0;
     }
-    if (std::getenv("AURORA_VK_PERSPECTIVE2")) {
-        // G6.2 multi-varying + noperspective + depth-gradient pixel test; the
+    if (std::getenv("AURORA_VK_EARLYZ")) {
+        // G6.3 early-Z: near draw then far draw with LESS depth. The RTL
+        // driver runs this on ref and sim and compares the colour dumps byte
+        // for byte; the RTL log must show rejected fragments.
+        const char* out = std::getenv("AURORA_VK_EARLYZ_OUT");
+        if (!out) out = "earlyz.bin";
+        ok = ok && test_earlyz(ctx, depth_rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics earlyz: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_PERSPECTIVE2")) {        // G6.2 multi-varying + noperspective + depth-gradient pixel test; the
         // RTL driver runs this on both backends and compares byte for byte.
         ok = ok && test_perspective2(ctx, depth_rp);
         if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
