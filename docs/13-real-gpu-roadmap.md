@@ -1698,14 +1698,26 @@ with CP-fault opcode/context evidence) are implemented for CP and CU state;
 CU/raster/ROP drain/reset and replay from a fault record are still missing.
 G7.5 is **partial**: the user-space context/VM/queue/fence
 ABI and its mock-backend isolation tests are implemented (G7.5a), but there is
-no kernel module/DRM, no hardware page-table root, and the simulator/gem5
-full-system sequence has not run. G7.2/G7.4 remain at their prior
-foundation/bring-up levels. The remaining named work for this phase is: nested
-MCU IRQ handling, an IOMMU / per-process page-table aperture, a kernel shim and
-a simulator/gem5 `CP_CTX` submission path, per-context reset/drain of
-in-flight CU/raster/ROP state, context save/restore of RF/shared/scoreboards,
-replay from a first-fault record, and host-coherent (or uncached) ring
-publication.
+no kernel module/DRM and the simulator/gem5 full-system sequence has not run.
+G7.2 is **partial (first increment)**: each hardware CP context carries a GPU
+page-table record (satp root/MODE/ASID, enable, VMID tag) programmed through
+`CP_CTX_PT_*`. At a command-boundary context switch the CP muxes the incoming
+context's satp onto the per-CU MMUs and uses a small ASID→satp shadow to pulse
+flush-by-ASID when cached entries for an incoming ASID cannot be proven to
+match its root. `cp_ctx_tb` checks the selection/shootdown
+semantics, and `tests/soc/run_soc.sh --ring-multi` runs the same kernel over
+the same GPU VAs in two contexts with private page tables (same VA → different
+PA) and shows that a page fault in one context does not disturb the other.
+Context 0 resets to the legacy physical-address ABI; the global `MMU_*` window
+still owns the MMUs when no ring context requests translation. Remaining G7.2 work: a shared
+GPU MMU/PASID beyond the per-CU MMU, two-stage translation, remote/device TLB
+shootdown, per-context U/S/SUM/MXR, and full save/restore of RF/shared/
+scoreboards/CP state. G7.4 remains at its prior bring-up level. The remaining
+named work for this phase is: nested MCU IRQ handling, a shared GPU
+MMU/PASID and two-stage translation, a kernel shim and a simulator/gem5
+`CP_CTX` submission path, per-context reset/drain of in-flight CU/raster/ROP
+state, full context save/restore, replay from a first-fault record, and
+host-coherent (or uncached) ring publication.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

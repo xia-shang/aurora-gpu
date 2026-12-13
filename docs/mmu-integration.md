@@ -15,6 +15,10 @@ single-outstanding round-robin `MmuPortArbiter`; fetch faults report ISA code
 3 and set `MMU_FAULT` bit 17 (`exec`). This slice is **partial**: the code VA
 is 32 bits (`codeAddr + entryPc`), and there is still no fetch uTLB, shared
 GPU MMU/PASID, two-stage translation or remote/device TLB shootdown.
+The **G7.2 first increment** moves `satp`/`enable` into the hardware CP
+contexts (§3.6), so two contexts can run the same kernel over the same VAs
+with private page tables; it does not add the missing shared-MMU/PASID or
+two-stage features.
 **G4.4c** adds integration-level contention evidence: a real `block=64`
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
@@ -402,6 +406,57 @@ host must program `SATP`/`MMU_ENABLE`/`MMU_PRIV` and pulse `MMU_FLUSH` or
 `MMU_FLUSH_ASID` while the CUs are quiescent. `MMU_PRIV` is a per-CU execution
 mode, not a per-warp field; a kernel runs entirely in one mode.
 
+### 3.6 Per-context page tables (G7.2 first increment)
+
+The G7 hardware CP now carries a page-table record per ring context:
+`ptSatp` (MODE/ASID/root PPN), `ptEnable` and an 8-bit `ptVmid`. The host
+programs the selected context through `CP_CTX_PT_ENABLE`, `CP_CTX_PT_SATP_LO`,
+`CP_CTX_PT_SATP_HI` and `CP_CTX_PT_VMID` (BAR0 `0x13b0..0x13bc`, see
+[`cp-abi.md` §9.4](cp-abi.md#94-per-context-bar0-register-bank-135013ac)); the
+MCU sees the same state at aperture offsets `0xd8..0xe4`. Context 0 resets to
+`ptEnable=0`, `ptSatp=0`, which is the legacy physical-address path.
+
+When a hardware ring is enabled and at least one context has `ptEnable=1`,
+the CP owns the CU MMU address space: `AuroraTop` muxes the executing
+context's record onto every CU's `mmuCfg` instead of the global `MMU_*`
+window. The mux uses the CP scheduler's `curCtx`, which changes in the idle
+state before the incoming context's first header is fetched, so the
+satp/enable are stable before any command can launch. Otherwise (all rings
+disabled, or no context requests translation) the legacy global window is
+still in effect; `--mmu`, the host-path tests and a single-ring driver that
+used `MMU_ENABLE` with the CP are unchanged.
+
+Switch rule: the TLB and page-walk cache are ASID-tagged, so cached entries
+are reusable exactly while their ASID is still bound to the satp that filled
+them. The CP keeps a small direct-mapped ASID→satp shadow. A hit (the incoming
+ASID is still bound to the incoming satp) needs no maintenance; a miss (same
+ASID repointed at a different root, first use of that ASID, or a shadow
+collision) raises a one-cycle `flushAsid` for the incoming ASID before the new
+context executes. A collision only adds a safe extra flush, never an alias.
+The CP does not issue a full flush, and it cannot fix an ASID the host
+repointed behind its back: the host must still use `MMU_FLUSH_ASID` after
+changing a page table that an inactive context may have cached.
+
+Isolation property: two contexts may map the same GPU VA to different PAs.
+The `--ring-multi` SoC firmware builds two private Sv39 trees, runs the same
+`vecadd_mmu` kernel at the same virtual addresses in contexts 0 and 1, and
+checks each C buffer against its own A page. The second context deliberately
+reuses ASID 3 with a different root, which only works if the CP shoots the
+incoming ASID down. A follow-up stage invalidates one context's A leaf: that
+context faults with ISA code 3 at its head, while the other context drains and
+its output is correct. Evidence is published in the ring evidence block
+(offsets `54..71`).
+
+**Still open (not in this increment):** the MMU remains per-CU, so a large
+GPU would need a shared GPU MMU/PASID with device TLB shootdown; there is no
+two-stage (first-level + second-level) translation, no remote/IOMMU shootdown,
+no per-context U/S mode (the global `MMU_PRIV` still applies), and no full
+context save/restore of RF/shared/scoreboards. The CP only switches at command
+boundaries and issues flush-by-ASID (not a full flush); a driver that needs a
+flush-all must quiesce/disable the rings and use `MMU_FLUSH`. `ptVmid` is
+stored and visible but not consumed by the walker. CP metadata traffic stays
+physical.
+
 ## 4. SoC firmware test (`SOC_MMU`)
 
 `sw/soc/main.c` built with `-DSOC_MMU` (produced by `make -C sw/soc` as
@@ -485,15 +540,20 @@ leaf and the two G4.4c two-warp leaves.
 - The ASID is a 9-bit cache tag, not a PASID: there is no per-warp/per-process
   PASID field, no two-stage translation and no shared GPU MMU. Each CU keeps
   its own TLB/PWC, so a shootdown is broadcast to every CU in the SoC but
-  there is no remote/device TLB protocol.
+  there is no remote/device TLB protocol. G7.2 makes `satp`/`enable` per CP
+  context and switches them at command boundaries, but it does not add a
+  shared TLB, a PASID table, second-level translation or remote invalidation.
 - `A`/`D` use the fault-and-software-manage policy: the walker never writes a
   PTE. The full `MMU_FAULT` detail (code 7) lets a kernel set the bit and
   retry after `MMU_FLUSH_ASID`; the RTL and the reference model agree.
 - `MMU_PRIV` (U/S, SUM, MXR) is a per-CU global mode programmed while the GPU
   is quiescent, not a per-dispatch field. A kernel runs entirely in one mode.
 - The page-walk cache is per-MMU (per CU), not shared across CUs.
-- `satp`/`enable` are global CSRs, not per-dispatch descriptor fields; a
-  context switch between kernels is only safe while quiescent.
+- `satp`/`enable` are no longer only global CSRs: the hardware CP applies the
+  active context's record at a command boundary (G7.2). They are still not
+  per-dispatch descriptor fields, the CP only switches at command boundaries,
+  and the host must quiesce a context to reprogram its record. Full save and
+  restore of CU/RF/shared/scoreboard state is not implemented.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
   LSU, so they are not translated.
 - Global `ATOM`/`RED` now issue the MMU request with `write=1` (an RMW needs

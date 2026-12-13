@@ -15,11 +15,24 @@ bring-up driver/firmware ABI is unchanged. Contexts 1..3 are reached through
 the per-context CSR bank in §9.4 (host) or `CP_CTX_SEL` (MCU, §10 of
 [`11-gpu-mcu.md`](11-gpu-mcu.md)).
 
-Still G7 target, not in this slice: per-process GPU page tables/ASIDs, an
-IOMMU in front of the aperture, mid-command (instruction/warp/triangle)
-preemption, nested IRQ handling, per-context hang detection/watchdogs and
-full context save/restore of RF/shared/scores. The policy and remaining work
-are in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
+**G7.2 first increment.** Each hardware context now owns a GPU page-table
+record (satp root/MODE/ASID, translation enable and a software VMID tag). The
+CP muxes the active context's record onto the CU MMUs before that context's
+first command can launch, and pulses flush-by-ASID when an incoming context
+reuses the same ASID with a different root. Two contexts can map the same GPU
+virtual address to different physical pages; context 0 resets to the legacy
+`ptEnable=0` physical-address ABI. The record is programmed through the
+`CP_CTX_PT_*` registers (§9.4) or the MCU aperture; the end-to-end proof is the
+`--ring-multi` SoC stage that runs the same vecadd kernel over the same VAs in
+two contexts with private page tables.
+
+Still G7 target, not in this slice: a shared GPU MMU/PASID beyond the per-CU
+MMU, two-stage (first-level/second-level) translation, remote/device TLB
+shootdown, mid-command (instruction/warp/triangle) preemption and full context
+save/restore of RF/shared/scores. CP ring/descriptor reads and the CP memory
+master remain physical; the per-context page tables translate CU kernel
+accesses only. The policy and remaining work are in
+[`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
 
@@ -35,9 +48,13 @@ Files:
 - `tests/cp/cp_ctx_tb.cpp` — G7 multi-context Verilator bench: independent
   heads/fences, priority/preemption, per-context fault isolation/reset.
 
-The CP assumes **physical device addresses**. There is no MMU/TLB in this
-block; a future IOMMU/page-table front end must translate before the memory
-master or be placed in front of it.
+The CP's own ring/descriptor/TIMESTAMP memory master assumes **physical
+device addresses**; there is no MMU/TLB inside this block. G7.2 adds
+per-context page-table *state* that the CP applies to the CU MMUs, so a
+launched kernel's instruction and data accesses are translated. CP metadata
+and descriptor pointers remain physical. A future IOMMU/page-table front end
+must translate the CP master separately (or the ABI must move to virtual
+descriptors).
 
 ## 1. Top-level interfaces
 
@@ -622,8 +639,16 @@ live hand-over.
   a clean restart is required. `reset(i)` clears the same CP runtime state
   and aborts its in-flight CP command, but still does not cancel launches that
   the CUs/rasterizer/ROP may be executing.
-- **No MMU.** All addresses are physical device addresses. Translation must
-  happen in front of the memory master.
+- **MMU scope.** When at least one ring context has `CP_CTX_PT_ENABLE=1`, the
+  CP applies the active context's `CP_CTX_PT_*` record to the per-CU MMUs
+  (G7.2). Kernel instruction fetch and global data accesses are translated;
+  the CP's own ring, descriptor, TIMESTAMP and scratch traffic stays physical,
+  and there is no shared GPU MMU/PASID, two-stage translation or remote
+  shootdown yet. The host must reprogram the record only while the context is
+  idle, and must flush by ASID if it repoints an ASID outside the CP (the CP
+  only detects the root change it sees on a schedule). Otherwise the legacy
+  global `MMU_*` window still drives the CU MMUs unchanged, so a single-ring
+  driver that used `MMU_ENABLE` with the CP keeps its old behaviour.
 - **No memory error response.** `AuroraMemPort` has no error channel; a
   non-responding or malformed memory target is detected only by the watchdog.
 - **Fence sampling.** `fenceSeq` is sampled when the fence is retired (DRAW
@@ -708,6 +733,10 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13a4` | `CP_CTX_ACTIVE` | RO | context executing a command (stale when idle) |
 | `0x13a8` | `CP_CTX_COUNT` | RO | number of hardware contexts (4) |
 | `0x13ac` | `CP_CTX_PUBLISHED` | RO | doorbells rung for the selected context (G4.3 publication evidence) |
+| `0x13b0` | `CP_CTX_PT_ENABLE` | R/W | bit0: 1 = this context runs with CU translation (G7.2) |
+| `0x13b4` | `CP_CTX_PT_SATP_LO` | R/W | `satp[31:0]`: root PPN for the selected context |
+| `0x13b8` | `CP_CTX_PT_SATP_HI` | R/W | `satp[63:32]`: MODE `[31:28]`, ASID `[27:12]` |
+| `0x13bc` | `CP_CTX_PT_VMID` | R/W | software VMID tag `[7:0]`; not consumed by the per-CU MMU |
 | `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
 | `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
 | `0x13f4` | `CP_CTX_HANG_OPCODE` | RO | opcode at that head; 0 = header never arrived |
@@ -729,16 +758,32 @@ The evidence rows sit after the L2 sector/ECC window but are still addressed by
   runnable contexts and, among equal priorities, the next context after the
   last served one (round-robin). With the default priority 0 this is plain
   round-robin; priority 3 can starve lower priorities.
-- Head, fence ack, IRQ status, fault latch/status and scratch are per-context
-  registers, so a context switch never loses ring state; a YIELD only needs
-  the scheduler to choose another runnable context.
+- Head, fence ack, IRQ status, fault latch/status, scratch and the GPU
+  page-table record are per-context registers, so a context switch never loses
+  ring or address-space state; a YIELD only needs the scheduler to choose
+  another runnable context.
+- **Page tables (G7.2).** `CP_CTX_PT_ENABLE/SATP_LO/SATP_HI/VMID` hold the
+  selected context's Sv39 `satp` and enable. The CP drives the CU MMU with the
+  executing context's record, so the satp is stable before that context's
+  first command can launch. A small direct-mapped ASID→satp shadow remembers
+  which satp filled the cached entries for recent ASIDs. If the incoming
+  ASID's shadow entry still matches its satp, the TLB/PWC entries are reusable
+  and the switch needs no flush; otherwise (same ASID repointed at a new root,
+  first use of the ASID, or a shadow collision) the CP pulses `flushAsid` for
+  the incoming ASID before the command executes. A collision only adds a safe
+  extra flush, never an alias. The VMID is stored for future PASID/second-level
+  work but has no hardware effect yet. Program the record while the context is disabled or idle. A
+  kernel in each context can map the same GPU VA to a different PA; the SoC
+  `--ring-multi` mode proves this and a page-fault in one context does not
+  disturb the other.
 - A fault removes only the active context from the runnable set, leaves its
   head at the faulting command and sets its IRQ fault bit. Others keep
   draining. `clearFault(i)` resumes that context at the same head.
 - `reset(i)` clears context `i`'s head/fence/IRQ/fault/scratch and aborts its
   in-flight CP command (including the launch the shared `DrawEngine` is
   waiting on), but does not touch any other context and does not reset the
-  base/size/tail configuration. Already-launched CU/rasterizer/ROP work is
+  base/size/tail configuration or the `CP_CTX_PT_*` page-table record.
+  Already-launched CU/rasterizer/ROP work is
   **not** cancelled; drain it separately. The host should disable the context
   or set `tail = 0` first if the reset ring should not replay.
 - `preempt(i)` is boundary-first: the current command finishes, the context is
@@ -766,7 +811,7 @@ JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh
 tests/soc/run_soc.sh --ring
-tests/soc/run_soc.sh --ring-multi
+tests/soc/run_soc.sh --ring-multi   # multi-ring + per-context page tables
 tests/soc/run_soc.sh --ring --triangle32
 ```
 

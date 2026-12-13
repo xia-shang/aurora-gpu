@@ -153,12 +153,22 @@ the same UMA path as every other GPU master.
 | `0x4098` | `CP_CTX_PREEMPT` | RW | bit0 boundary-first preempt of `CP_CTX_SEL` |
 | `0x409c` | `CP_CTX_RESET` | W1P | reset `CP_CTX_SEL`'s runtime state only |
 | `0x40a0` | `CP_CTX_COUNT` | RO | number of hardware CP contexts (4) |
+| `0x40d8` | `CP_CTX_PT_ENABLE` | RW | bit0: `CP_CTX_SEL` runs with CU translation (G7.2) |
+| `0x40dc`/`0x40e0` | `CP_CTX_PT_SATP_LO/HI` | RW | `satp` root PPN / MODE+ASID for `CP_CTX_SEL` |
+| `0x40e4` | `CP_CTX_PT_VMID` | RW | software VMID tag `[7:0]` (no MMU effect yet) |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
 registers then address context 0 exactly as before. `CP_STATUS` bit0 is the
 global "any context busy" flag (used by the firmware's command-boundary
-preemption wait), while bits1..3 describe the selected context.
+preemption wait), while bits1..3 describe the selected context. The
+`CP_CTX_PT_*` rows program the selected context's GPU page table; the CP
+applies it to the CU MMUs at the next schedule and the legacy global `MMU_*`
+window is only used when no ring context requests translation (see
+[`cp-abi.md` §9.5](cp-abi.md#95-context-scheduler-isolation-and-preemption)).
+The current bring-up firmware does not yet program them, but the aperture
+exposes the full record so a GSP scheduler can manage per-process address
+spaces.
 
 ### 3.4 Device IOMMU (G4.5)
 
