@@ -24,10 +24,12 @@ two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
 landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
 and the SoC UMA DRAM aperture. RTL 4× MSAA coverage/per-sample ROP/resolve,
 SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
-and RTL MEMBAR/FENCE litmus are merged, and G6.8 now selects the ROP v2
-formats/blends/stencil/fast clear from `vkCmdDraw`. Next:
-derivatives/early-Z/Hi-Z, strips/fans/index, multi-outstanding LSU, and P1
-SM/memory scale-out. The checked-in default remains 1 CU × 2 warps.
+RTL MEMBAR/FENCE litmus, two-slot LSU, RTL 4× MSAA, L2 compression, SoC UMA,
+and G6.8 ROP v2 selection through `vkCmdDraw` are merged; a tracked dEQP-VK
+CTS harness exists but has no real run yet. Next:
+derivatives/early-Z/Hi-Z, strips/fans/index, per-context page tables,
+context save/restore, and P1 SM/memory scale-out. The checked-in default
+remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
