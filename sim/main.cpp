@@ -1377,6 +1377,67 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               "cleared=%u lines=%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
               host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES));
+    } else if (cmd == "T") {
+      // Commit a CP TIMESTAMP into device memory:
+      //   T <destImageAddr> <ringImageAddr>
+      // The ring is one TIMESTAMP command followed by FENCE 1; the host CP
+      // window (context 0) is configured, the tail doorbell rung, and the run
+      // ends when the CP retires both 16-byte commands (head == 32).  This is
+      // the same CP path the GPU firmware uses; the value is io.clockCount.
+      std::string ds, rs;
+      if (!(ss >> ds >> rs)) { fprintf(stderr, "script %d: bad T\n", lineno); return false; }
+      const uint64_t dest = std::strtoull(ds.c_str(), nullptr, 0);
+      const uint64_t ring = std::strtoull(rs.c_str(), nullptr, 0);
+      constexpr uint16_t REG_CP_ENABLE = 0x0180;
+      constexpr uint16_t REG_CP_RING_BASE = 0x0184;
+      constexpr uint16_t REG_CP_RING_SIZE = 0x0188;
+      constexpr uint16_t REG_CP_RING_TAIL = 0x018c;
+      constexpr uint16_t REG_CP_RING_HEAD = 0x0190;
+      constexpr uint16_t REG_CP_FENCE_SEQ_LO = 0x0194;
+      constexpr uint16_t REG_CP_FENCE_SEQ_HI = 0x0198;
+      constexpr uint16_t REG_CP_FENCE_ACK_LO = 0x019c;
+      constexpr uint16_t REG_CP_FENCE_ACK_HI = 0x01a0;
+      constexpr uint16_t REG_CP_IRQ_CLEAR = 0x01ac;
+      constexpr uint16_t REG_CP_CLEAR_FAULT = 0x01b8;
+      host_write(REG_CP_ENABLE, 0);
+      host_write(REG_CP_CLEAR_FAULT, 1);
+      host_write(REG_CP_IRQ_CLEAR, 0x7);
+      // Stage TIMESTAMP then FENCE 1.  The ring must not alias a device
+      // allocation; SimBackend reserves the scratch region for this command.
+      put_word64(dest, 0);
+      put_word(ring + 0, 7);                 // TIMESTAMP
+      put_word(ring + 4, 0);
+      put_word64(ring + 8, dest);
+      put_word(ring + 16, 5);                // FENCE
+      put_word(ring + 20, 0);
+      put_word64(ring + 24, 1);
+      host_write(REG_CP_RING_BASE, (uint32_t)ring);
+      host_write(REG_CP_RING_SIZE, 64);
+      host_write(REG_CP_FENCE_SEQ_LO, 1);
+      host_write(REG_CP_FENCE_SEQ_HI, 0);
+      host_write(REG_CP_ENABLE, 1);
+      host_write(REG_CP_RING_TAIL, 32);
+      uint64_t t0 = cycle_count;
+      bool done = false;
+      while (cycle_count - t0 < max_cycles) {
+        step();
+        if ((cycle_count & 0x3f) == 0 &&
+            host_read(REG_CP_RING_HEAD) >= 32u) {
+          done = true;
+          break;
+        }
+      }
+      if (!done) {
+        fprintf(stderr, "script: timestamp TIMEOUT after %llu cycles (head=0x%x status=0x%x)\n",
+                (unsigned long long)(cycle_count - t0),
+                host_read(REG_CP_RING_HEAD), host_read(0x01b0));
+        return false;
+      }
+      host_write(REG_CP_ENABLE, 0);
+      l2_sync();
+      fprintf(stderr, "script: timestamp done in %llu cycles (head=0x%x ack=%u)\n",
+              (unsigned long long)(cycle_count - t0), host_read(REG_CP_RING_HEAD),
+              host_read(REG_CP_FENCE_ACK_LO));
     } else if (cmd == "D") {
       std::string a, n, p;
       if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }

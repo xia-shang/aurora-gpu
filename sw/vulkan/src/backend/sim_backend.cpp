@@ -69,6 +69,9 @@ constexpr uint64_t kCodeBase = 0x00100000ull;       // 1 MiB
 constexpr uint64_t kConstBase = 0x00180000ull;      // 1.5 MiB, 64 KiB bank
 constexpr uint64_t kCodeLimit = kConstBase;         // code region ends here
 constexpr uint64_t kBufferBase = 0x00200000ull;     // 2 MiB
+// Scratch command ring for the CP TIMESTAMP script command.  It lives below
+// the code region (1 MiB) and outside every device allocation.
+constexpr uint64_t kTimestampRing = 0x00080000ull;  // 512 KiB
 // 64-byte placement: the RTL rasterizer/ROP address 64-byte lines, so their
 // staging buffers must stay 64-byte aligned after relocation.
 constexpr uint64_t kAllocAlign = 64;
@@ -418,6 +421,8 @@ public:
     DispatchResult rasterize(const RasterJob& job, Memory& memory) override;
     DispatchResult shade(const ShadeJob& job, Memory& memory) override;
     DispatchResult rop(const RopJob& job, Memory& memory) override;
+    bool write_timestamp(Memory& memory, uint64_t dest,
+                         std::string* error) override;
 
 private:
     DispatchResult failure(FaultCode code, const std::string& msg) const;
@@ -441,6 +446,10 @@ private:
                     FaultCode* code, std::string* log, std::string* error);
 
     SimPaths p_;
+    // Each simulator invocation starts its CP cycle counter at zero, but the
+    // emulated device is one timeline.  Carry the last emitted tick so a
+    // timestamp never goes backwards across invocations.
+    uint64_t last_timestamp_ = 0;
 };
 
 DispatchResult SimBackendImpl::failure(FaultCode code,
@@ -1276,6 +1285,73 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     result.fragments = total;
     result.passed = passed;
     return result;
+}
+
+bool SimBackendImpl::write_timestamp(Memory& memory, uint64_t dest,
+                                     std::string* error) {
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err)) {
+        if (error) *error = err;
+        return false;
+    }
+    uint64_t dest_img = 0;
+    if (!map_address(rel, dest, 8, &dest_img, &err)) {
+        if (error) *error = "timestamp destination: " + err;
+        return false;
+    }
+    const uint64_t ring_img = kTimestampRing;
+    // The harness exits with the CU STATUS word; prime it with a one-word EXIT
+    // kernel exactly like the ROP path so a timestamp-only script reports a
+    // successful run.
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script = "L " + hex64(kCodeBase) + " 1 1 " +
+                               hex64(kConstBase) + " 0\n" + "T " +
+                               hex64(dest_img) + " " + hex64(ring_img) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP TIMESTAMP: " + err;
+        return false;
+    }
+    uint64_t cycles = 0;
+    if (!find_u64_after(log, "script: timestamp done in ", &cycles)) {
+        if (error)
+            *error = "the RTL CP TIMESTAMP command did not report completion";
+        return false;
+    }
+    // The CP wrote its cycle counter into the relocated image, and
+    // run_script() copied that image back to device memory.  Fold it into the
+    // device timeline: use the CP value when it advances, otherwise advance
+    // by one tick so timestamps stay monotonic across simulator invocations.
+    uint64_t raw = 0;
+    if (!memory.read(dest, &raw, sizeof raw, &err)) {
+        if (error) *error = "timestamp readback: " + err;
+        return false;
+    }
+    uint64_t value = raw;
+    if (value <= last_timestamp_) {
+        value = last_timestamp_ + 1;
+        std::fprintf(stderr,
+                     "aurora-rtl: timestamp epoch %llu -> %llu (simulator "
+                     "cycle counter restarted)\n",
+                     static_cast<unsigned long long>(raw),
+                     static_cast<unsigned long long>(value));
+    }
+    last_timestamp_ = value;
+    if (!memory.write(dest, &value, sizeof value, &err)) {
+        if (error) *error = "timestamp writeback: " + err;
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: timestamp query at image 0x%llx, cp=%llu, "
+                 "tick=%llu, %llu cycles\n",
+                 static_cast<unsigned long long>(dest_img),
+                 static_cast<unsigned long long>(raw),
+                 static_cast<unsigned long long>(value),
+                 static_cast<unsigned long long>(cycles));
+    return true;
 }
 
 }  // namespace

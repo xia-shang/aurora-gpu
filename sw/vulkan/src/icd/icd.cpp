@@ -109,6 +109,7 @@ enum class ObjType : uint32_t {
     Fence,
     Semaphore,
     Event,
+    QueryPool,
 };
 
 struct ObjHeader {
@@ -373,6 +374,13 @@ struct VkPipeline_T {
     // vkCreateGraphicsPipelines time; vkCmdDraw runs them through RefBackend
     // with the software rasterizer between them).
     VkRenderPass_T* render_pass = nullptr;
+    // Dynamic-rendering pipelines carry no render pass; the attachment formats
+    // from VkPipelineRenderingCreateInfo are checked against the active
+    // VkRenderingInfo at draw time.
+    bool dynamic_rendering = false;
+    VkFormat dynamic_color_format = VK_FORMAT_UNDEFINED;
+    VkFormat dynamic_depth_format = VK_FORMAT_UNDEFINED;
+    VkSampleCountFlagBits dynamic_samples = VK_SAMPLE_COUNT_1_BIT;
     GraphicsPipelineState graphics;
     aurora::Kernel vertex_kernel;
     aurora::Kernel fragment_kernel;
@@ -407,7 +415,11 @@ struct Cmd {
         ResolveImage,
         BeginRenderPass,
         EndRenderPass,
+        BeginRendering,
+        EndRendering,
         Draw,
+        WriteTimestamp,
+        ResetQueryPool,
     } kind = Kind::Dispatch;
 
     // Dispatch snapshot (push constants are captured at record time, matching
@@ -435,9 +447,22 @@ struct Cmd {
     VkImage_T* resolve_src = nullptr;
     VkImage_T* resolve_dst = nullptr;
 
-    // Render pass / draw.
+    // Render pass / dynamic rendering / draw.
     VkRenderPass_T* render_pass = nullptr;
     VkFramebuffer_T* framebuffer = nullptr;
+    // Dynamic rendering (VkRenderingInfo): the attachments replace the
+    // render-pass/framebuffer pair and are validated against the same backend
+    // subset.  has_depth also covers a pipeline-created depth attachment.
+    bool dynamic_rendering = false;
+    VkImageView_T* color_view = nullptr;
+    VkImageView_T* depth_view = nullptr;
+    bool has_depth = false;
+    VkFormat color_format = VK_FORMAT_UNDEFINED;
+    VkFormat depth_format = VK_FORMAT_UNDEFINED;
+    VkAttachmentLoadOp color_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_LOAD;
+    VkAttachmentStoreOp color_store_op = VK_ATTACHMENT_STORE_OP_STORE;
+    VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     VkClearValue clear_value{};
     VkClearValue depth_clear{};  // clear value for the depth attachment
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
@@ -452,6 +477,12 @@ struct Cmd {
     uint32_t index_count = 0;
     uint32_t first_index = 0;
     int32_t vertex_offset = 0;
+
+    // Query commands.  A pool result is a u64 at base + query * 8.
+    VkQueryPool_T* query_pool = nullptr;
+    uint32_t query_index = 0;
+    uint32_t query_count = 0;
+    VkPipelineStageFlags timestamp_stage = 0;
 };
 
 struct VkCommandBuffer_T {
@@ -469,6 +500,12 @@ struct VkCommandBuffer_T {
     VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
+    bool active_dynamic_rendering = false;
+    VkImageView_T* active_color_view = nullptr;
+    VkImageView_T* active_depth_view = nullptr;
+    bool active_has_depth = false;
+    VkFormat active_color_format = VK_FORMAT_UNDEFINED;
+    VkFormat active_depth_format = VK_FORMAT_UNDEFINED;
     VkClearValue active_clear{};
     VkClearValue active_depth_clear{};
     std::vector<Cmd> cmds;
@@ -494,6 +531,20 @@ struct VkEvent_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     bool signaled = false;
+};
+
+// A query pool is a device-memory array of 64-bit results.  Only timestamp
+// queries are implemented; the RTL CP TIMESTAMP command is the execution path
+// on the simulator, the host steady clock on the reference backend.  Query
+// availability is tracked per index because submission is synchronous: a
+// query becomes available when the command buffer that writes it completes.
+struct VkQueryPool_T {
+    ObjHeader h;
+    VkDevice_T* device = nullptr;
+    VkQueryType type = VK_QUERY_TYPE_TIMESTAMP;
+    uint32_t count = 0;
+    uint64_t base = 0;  // device address of the result array
+    std::vector<uint8_t> available;
 };
 
 struct VkDevice_T {
@@ -618,8 +669,12 @@ VkPhysicalDevice_T* physical_device() {
         l.sampledImageStencilSampleCounts = 0;
         l.storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxSampleMaskWords = 1;
-        l.timestampComputeAndGraphics = VK_FALSE;
-        l.timestampPeriod = 0;
+        // Timestamp queries execute on the graphics/compute queue: the host
+        // steady clock on RefBackend and the RTL CP TIMESTAMP counter on the
+        // simulator.  The model treats one tick as one nanosecond (1 GHz
+        // nominal timestamp clock), so timestampPeriod is 1.0.
+        l.timestampComputeAndGraphics = VK_TRUE;
+        l.timestampPeriod = 1.0f;
         l.maxClipDistances = 0;
         l.maxCullDistances = 0;
         l.maxCombinedClipAndCullDistances = 0;
@@ -655,7 +710,8 @@ VkPhysicalDevice_T* physical_device() {
         q.queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                        VK_QUEUE_TRANSFER_BIT;
         q.queueCount = 1;
-        q.timestampValidBits = 0;
+        // 64-bit CP TIMESTAMP results / host steady-clock nanoseconds.
+        q.timestampValidBits = 64;
         q.minImageTransferGranularity = {1, 1, 1};
         g_physical_initialized = true;
     }
@@ -1325,6 +1381,25 @@ VKAPI_ATTR void VKAPI_CALL vkDestroyEvent(VkDevice, VkEvent,
 VKAPI_ATTR VkResult VKAPI_CALL vkGetEventStatus(VkDevice, VkEvent);
 VKAPI_ATTR VkResult VKAPI_CALL vkSetEvent(VkDevice, VkEvent);
 VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice, VkEvent);
+VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
+    VkDevice, const VkQueryPoolCreateInfo*, const VkAllocationCallbacks*,
+    VkQueryPool*);
+VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(VkDevice, VkQueryPool,
+                                              const VkAllocationCallbacks*);
+VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(VkDevice, VkQueryPool, uint32_t,
+                                            uint32_t);
+VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
+    VkDevice, VkQueryPool, uint32_t, uint32_t, size_t, void*, VkDeviceSize,
+    VkQueryResultFlags);
+VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(VkCommandBuffer, VkQueryPool,
+                                               uint32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(VkCommandBuffer,
+                                               VkPipelineStageFlagBits,
+                                               VkQueryPool, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer, VkQueryPool,
+                                           uint32_t, VkQueryControlFlags);
+VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer, VkQueryPool,
+                                         uint32_t);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance,
                                                                const char*);
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
@@ -1354,6 +1429,9 @@ VKAPI_ATTR void VKAPI_CALL vkGetImageSubresourceLayout(
 VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
     VkCommandBuffer, const VkRenderPassBeginInfo*, VkSubpassContents);
 VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginRendering(VkCommandBuffer,
+                                               const VkRenderingInfo*);
+VKAPI_ATTR void VKAPI_CALL vkCmdEndRendering(VkCommandBuffer);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
     const VkDeviceSize*);
@@ -1489,6 +1567,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdDrawIndexed),
     AURORA_FN(vkCmdBeginRenderPass),
     AURORA_FN(vkCmdEndRenderPass),
+    AURORA_FN(vkCmdBeginRendering),
+    AURORA_FN(vkCmdEndRendering),
     AURORA_FN(vkCmdClearColorImage),
     AURORA_FN(vkCmdClearDepthStencilImage),
     AURORA_FN(vkCmdCopyImageToBuffer),
@@ -1514,6 +1594,14 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetEventStatus),
     AURORA_FN(vkSetEvent),
     AURORA_FN(vkResetEvent),
+    AURORA_FN(vkCreateQueryPool),
+    AURORA_FN(vkDestroyQueryPool),
+    AURORA_FN(vkResetQueryPool),
+    AURORA_FN(vkGetQueryPoolResults),
+    AURORA_FN(vkCmdResetQueryPool),
+    AURORA_FN(vkCmdWriteTimestamp),
+    AURORA_FN(vkCmdBeginQuery),
+    AURORA_FN(vkCmdEndQuery),
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeatures),
 };
 
@@ -3022,6 +3110,78 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
 }
 
 
+// One draw target: either the render-pass framebuffer or the attachments of
+// the active VkRenderingInfo.  Both feed the identical RTL/RefBackend path.
+struct RenderTarget {
+    VkImage_T* color = nullptr;
+    VkImage_T* depth = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+    bool has_depth = false;
+};
+
+bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
+                           std::string* error) {
+    if (cmd.dynamic_rendering) {
+        if (!cmd.color_view ||
+            !is_obj(&cmd.color_view->h, ObjType::ImageView) ||
+            !cmd.color_view->image ||
+            !is_obj(&cmd.color_view->image->h, ObjType::Image)) {
+            *error = "vkCmdDraw: dynamic rendering has no valid colour "
+                     "attachment view";
+            return false;
+        }
+        t->color = cmd.color_view->image;
+        if (!t->color->bound) {
+            *error = "vkCmdDraw: dynamic colour attachment image is not bound";
+            return false;
+        }
+        t->width = t->color->info.extent.width;
+        t->height = t->color->info.extent.height;
+        t->has_depth = cmd.has_depth;
+        if (t->has_depth) {
+            if (!cmd.depth_view ||
+                !is_obj(&cmd.depth_view->h, ObjType::ImageView) ||
+                !cmd.depth_view->image ||
+                !is_obj(&cmd.depth_view->image->h, ObjType::Image)) {
+                *error = "vkCmdDraw: dynamic rendering has no valid depth "
+                         "attachment view";
+                return false;
+            }
+            t->depth = cmd.depth_view->image;
+            if (!t->depth->bound) {
+                *error = "vkCmdDraw: dynamic depth attachment image is not "
+                         "bound";
+                return false;
+            }
+        }
+        return true;
+    }
+    VkFramebuffer_T* fb = cmd.framebuffer;
+    if (!fb || !is_obj(&fb->h, ObjType::Framebuffer)) {
+        *error = "vkCmdDraw: invalid framebuffer";
+        return false;
+    }
+    t->color = fb->color_view ? fb->color_view->image : nullptr;
+    if (!t->color || !is_obj(&t->color->h, ObjType::Image) ||
+        !t->color->bound) {
+        *error = "vkCmdDraw: framebuffer attachment image is not bound";
+        return false;
+    }
+    t->width = fb->width;
+    t->height = fb->height;
+    t->has_depth = fb->render_pass && fb->render_pass->has_depth;
+    if (t->has_depth) {
+        t->depth = fb->depth_view ? fb->depth_view->image : nullptr;
+        if (!t->depth || !is_obj(&t->depth->h, ObjType::Image) ||
+            !t->depth->bound) {
+            *error = "vkCmdDraw: framebuffer has no bound depth attachment";
+            return false;
+        }
+    }
+    return true;
+}
+
 // vkCmdDraw on the RTL: vertex shader on the RTL, rasterizer on the RTL,
 // fragment shader on the RTL, ROP on the RTL.  The host moves data between the
 // stages because the A20 rasterizer forwards only v0 (no interpolation);
@@ -3034,18 +3194,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         *error = "vkCmdDraw without a bound graphics pipeline";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkFramebuffer_T* fb = cmd.framebuffer;
-    if (!fb || !is_obj(&fb->h, ObjType::Framebuffer)) {
-        *error = "vkCmdDraw: invalid framebuffer";
+    RenderTarget target;
+    if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    VkImage_T* image = fb->color_view ? fb->color_view->image : nullptr;
-    if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound) {
-        *error = "vkCmdDraw: framebuffer attachment image is not bound";
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    const uint32_t width = image->info.extent.width;
-    const uint32_t height = image->info.extent.height;
+    VkImage_T* image = target.color;
+    const uint32_t width = target.width;
+    const uint32_t height = target.height;
     if (width == 0 || height == 0 || width > kRtlMaxDimension ||
         height > kRtlMaxDimension) {
         *error = "vkCmdDraw: the RTL graphics backend is limited to " +
@@ -3056,19 +3210,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "); use AURORA_VK_BACKEND=ref for larger targets";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    VkImage_T* depth_image = nullptr;
-    if (fb->render_pass && fb->render_pass->has_depth) {
-        depth_image = fb->depth_view ? fb->depth_view->image : nullptr;
-        if (!depth_image || !is_obj(&depth_image->h, ObjType::Image) ||
-            !depth_image->bound) {
-            *error = "vkCmdDraw: framebuffer has no bound depth attachment";
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-    }
+    VkImage_T* depth_image = target.has_depth ? target.depth : nullptr;
     if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
         !depth_image) {
         *error = "vkCmdDraw: the pipeline enables depth testing but the "
-                 "render pass has no depth attachment";
+                 "active rendering has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     uint32_t color_format = 0;
@@ -3741,9 +3887,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // The render-pass resolve attachment is produced by the RTL ROP from the
     // per-sample colour storage (the host duplicates the same exact average
     // for vkCmdResolveImage only).
-    if (samples == 4 && fb->render_pass && fb->render_pass->has_resolve &&
-        fb->resolve_view && fb->resolve_view->image) {
-        rj2.resolve_base = fb->resolve_view->image->device_address;
+    if (samples == 4 && !cmd.dynamic_rendering && cmd.framebuffer &&
+        cmd.framebuffer->render_pass &&
+        cmd.framebuffer->render_pass->has_resolve &&
+        cmd.framebuffer->resolve_view && cmd.framebuffer->resolve_view->image) {
+        rj2.resolve_base = cmd.framebuffer->resolve_view->image->device_address;
         rj2.resolve_enable = true;
     }
     const aurora::DispatchResult rop_result =
@@ -3866,29 +4014,15 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         *error = "vkCmdDraw without a bound graphics pipeline";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    VkFramebuffer_T* fb = cmd.framebuffer;
-    if (!fb || !is_obj(&fb->h, ObjType::Framebuffer)) {
-        *error = "vkCmdDraw: invalid framebuffer";
+    RenderTarget target;
+    if (!resolve_render_target(cmd, &target, error))
         return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    VkImage_T* image = fb->color_view ? fb->color_view->image : nullptr;
-    if (!image || !is_obj(&image->h, ObjType::Image) || !image->bound) {
-        *error = "vkCmdDraw: framebuffer attachment image is not bound";
-        return VK_ERROR_INITIALIZATION_FAILED;
-    }
-    VkImage_T* depth_image = nullptr;
-    if (fb->render_pass && fb->render_pass->has_depth) {
-        depth_image = fb->depth_view ? fb->depth_view->image : nullptr;
-        if (!depth_image || !is_obj(&depth_image->h, ObjType::Image) ||
-            !depth_image->bound) {
-            *error = "vkCmdDraw: framebuffer has no bound depth attachment";
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-    }
+    VkImage_T* image = target.color;
+    VkImage_T* depth_image = target.has_depth ? target.depth : nullptr;
     if ((p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
         !depth_image) {
         *error = "vkCmdDraw: the pipeline enables depth testing but the "
-                 "render pass has no depth attachment";
+                 "active rendering has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     uint32_t color_format = 0;
@@ -4029,9 +4163,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     int64_t sx0 = std::max<int64_t>(sc.offset.x, 0);
     int64_t sy0 = std::max<int64_t>(sc.offset.y, 0);
     int64_t sx1 = std::min<int64_t>(
-        static_cast<int64_t>(sc.offset.x) + sc.extent.width, fb->width);
+        static_cast<int64_t>(sc.offset.x) + sc.extent.width, target.width);
     int64_t sy1 = std::min<int64_t>(
-        static_cast<int64_t>(sc.offset.y) + sc.extent.height, fb->height);
+        static_cast<int64_t>(sc.offset.y) + sc.extent.height, target.height);
     cfg.scissor_x = static_cast<int32_t>(sx0);
     cfg.scissor_y = static_cast<int32_t>(sy0);
     cfg.scissor_width = static_cast<uint32_t>(std::max<int64_t>(0, sx1 - sx0));
@@ -4482,6 +4616,87 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 break;
             }
+            case Cmd::Kind::BeginRendering: {
+                if (!c.color_view ||
+                    !is_obj(&c.color_view->h, ObjType::ImageView) ||
+                    !c.color_view->image ||
+                    !is_obj(&c.color_view->image->h, ObjType::Image)) {
+                    *error = "vkCmdBeginRendering: invalid colour attachment "
+                             "view";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                VkImage_T* img = c.color_view->image;
+                if (!img->bound) {
+                    *error = "vkCmdBeginRendering: colour attachment image is "
+                             "not bound";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (c.color_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                    VkResult r;
+                    if (device->backend->rtl_graphics() &&
+                        image_sample_count(img) == 1) {
+                        r = execute_rtl_clear_color(device, img, c.clear_value.color,
+                                                    error);
+                    } else {
+                        r = execute_clear_color(device, img, c.clear_value.color,
+                                                error);
+                    }
+                    if (r != VK_SUCCESS) return r;
+                }
+                img->layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                if (c.has_depth) {
+                    if (!c.depth_view ||
+                        !is_obj(&c.depth_view->h, ObjType::ImageView) ||
+                        !c.depth_view->image ||
+                        !is_obj(&c.depth_view->image->h, ObjType::Image)) {
+                        *error = "vkCmdBeginRendering: invalid depth attachment "
+                                 "view";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    VkImage_T* depth_img = c.depth_view->image;
+                    if (!depth_img->bound) {
+                        *error = "vkCmdBeginRendering: depth attachment image "
+                                 "is not bound";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    if (c.depth_load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
+                        const float depth = c.depth_clear.depthStencil.depth;
+                        const uint8_t stencil = static_cast<uint8_t>(
+                            c.depth_clear.depthStencil.stencil);
+                        VkResult r;
+                        if (device->backend->rtl_graphics() &&
+                            image_sample_count(depth_img) == 1) {
+                            r = execute_rtl_clear_depth(device, depth_img, depth,
+                                                        stencil, true, false,
+                                                        error);
+                        } else {
+                            r = execute_clear_depth(device, depth_img, depth,
+                                                    stencil, true, false, error);
+                        }
+                        if (r != VK_SUCCESS) return r;
+                    }
+                    depth_img->layout =
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                }
+                break;
+            }
+            case Cmd::Kind::EndRendering: {
+                if (c.color_view &&
+                    is_obj(&c.color_view->h, ObjType::ImageView) &&
+                    c.color_view->image &&
+                    is_obj(&c.color_view->image->h, ObjType::Image)) {
+                    c.color_view->image->layout =
+                        VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+                }
+                if (c.has_depth && c.depth_view &&
+                    is_obj(&c.depth_view->h, ObjType::ImageView) &&
+                    c.depth_view->image &&
+                    is_obj(&c.depth_view->image->h, ObjType::Image)) {
+                    c.depth_view->image->layout =
+                        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+                }
+                break;
+            }
             case Cmd::Kind::ResolveImage: {
                 VkImage_T* src = c.resolve_src;
                 VkImage_T* dst = c.resolve_dst;
@@ -4495,10 +4710,72 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 if (r != VK_SUCCESS) return r;
                 break;
             }
+            case Cmd::Kind::WriteTimestamp: {
+                const uint64_t start = gpu_start();
+                VkQueryPool_T* q = c.query_pool;
+                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+                    q->device != device) {
+                    *error = "vkCmdWriteTimestamp: the query pool was destroyed "
+                             "before submission";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
+                    *error = "vkCmdWriteTimestamp: the pool is not a timestamp "
+                             "pool";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (c.query_index >= q->count) {
+                    *error = "vkCmdWriteTimestamp: query index is outside the "
+                             "pool";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::string ts_err;
+                if (!device->backend->write_timestamp(
+                        device->memory,
+                        q->base + static_cast<uint64_t>(c.query_index) * 8,
+                        &ts_err)) {
+                    *error = "vkCmdWriteTimestamp: " + ts_err;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                q->available[c.query_index] = 1;
+                gpu_event("WriteTimestamp", start,
+                          aurora::trace::Args()
+                              .num("query", c.query_index)
+                              .num("stage", static_cast<int>(c.timestamp_stage)));
+                break;
+            }
+            case Cmd::Kind::ResetQueryPool: {
+                VkQueryPool_T* q = c.query_pool;
+                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+                    q->device != device) {
+                    *error = "vkCmdResetQueryPool: the query pool was destroyed "
+                             "before submission";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint32_t first = c.query_index;
+                const uint32_t count = c.query_count;
+                if (first > q->count || count > q->count - first) {
+                    *error = "vkCmdResetQueryPool: range is outside the pool";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::string err;
+                if (count) {
+                    std::vector<uint64_t> zero(count, 0);
+                    if (!device->memory.write(q->base + first * 8ull,
+                                              zero.data(),
+                                              zero.size() * sizeof(uint64_t),
+                                              &err)) {
+                        *error = "vkCmdResetQueryPool: " + err;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                }
+                for (uint32_t i = 0; i < count; ++i)
+                    q->available[first + i] = 0;
+                break;
+            }
             case Cmd::Kind::Draw: {
                 const uint64_t start = gpu_start();
-                VkResult r = execute_draw(device, c, error);
-                aurora::trace::Args args;
+                VkResult r = execute_draw(device, c, error);                aurora::trace::Args args;
                 args.num("vertexCount", c.vertex_count);
                 args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
                                        ? c.pipeline->kernel.name.c_str()
@@ -4832,6 +5109,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
                 f->synchronization2 = VK_TRUE;
                 f->shaderIntegerDotProduct = VK_TRUE;
+                f->dynamicRendering = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES: {
@@ -4887,6 +5165,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES;
                 f->synchronization2 = VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceDynamicRenderingFeatures*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES;
+                f->dynamicRendering = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
@@ -5385,6 +5672,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceVulkan13Features allowed{};
                 allowed.synchronization2 = VK_TRUE;
                 allowed.shaderIntegerDotProduct = VK_TRUE;
+                allowed.dynamicRendering = VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->robustImageAccess);
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -5428,6 +5716,10 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES:
+                // Exactly one supported flag; any true value is the
+                // advertised dynamicRendering feature.
+                break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
@@ -7452,10 +7744,96 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         VkRenderPass_T* rp = reinterpret_cast<VkRenderPass_T*>(ci.renderPass);
         VkPipelineLayout_T* layout =
             reinterpret_cast<VkPipelineLayout_T*>(ci.layout);
-        if (!is_obj(&rp->h, ObjType::RenderPass) ||
-            !is_obj(&layout->h, ObjType::PipelineLayout)) {
-            ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass or "
-                      "pipeline layout");
+        const bool dynamic_pipeline = ci.renderPass == VK_NULL_HANDLE;
+        VkFormat pipeline_color_format = VK_FORMAT_UNDEFINED;
+        VkFormat pipeline_depth_format = VK_FORMAT_UNDEFINED;
+        bool pipeline_has_depth = false;
+        if (dynamic_pipeline) {
+            const VkPipelineRenderingCreateInfo* ri = nullptr;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
+                    ri = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(
+                        b);
+            }
+            if (!ri) {
+                ICD_ERROR("vkCreateGraphicsPipelines: a pipeline with no "
+                          "render pass requires VkPipelineRenderingCreateInfo "
+                          "in pNext");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (ri->viewMask != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering does "
+                          "not support multiview (viewMask 0x%x)",
+                          ri->viewMask);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (ri->colorAttachmentCount != 1 ||
+                !ri->pColorAttachmentFormats) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
+                          "supports exactly one colour attachment (got %u)",
+                          ri->colorAttachmentCount);
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            pipeline_color_format = ri->pColorAttachmentFormats[0];
+            if (!is_color_attachment_format(pipeline_color_format)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic colour format "
+                          "%d is not a ROP v2 colour attachment",
+                          static_cast<int>(pipeline_color_format));
+                overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                continue;
+            }
+            if (ri->stencilAttachmentFormat != VK_FORMAT_UNDEFINED) {
+                ICD_ERROR("vkCreateGraphicsPipelines: dynamic rendering "
+                          "stencil attachments are not supported in this "
+                          "increment");
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (ri->depthAttachmentFormat != VK_FORMAT_UNDEFINED) {
+                if (ri->depthAttachmentFormat != VK_FORMAT_D32_SFLOAT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: dynamic depth format "
+                              "%d is not supported (D32_SFLOAT only; combined "
+                              "depth/stencil formats are rejected loudly)",
+                              static_cast<int>(ri->depthAttachmentFormat));
+                    overall = VK_ERROR_FORMAT_NOT_SUPPORTED;
+                    continue;
+                }
+                pipeline_depth_format = ri->depthAttachmentFormat;
+                pipeline_has_depth = true;
+            }
+        } else {
+            bool has_rendering_info = false;
+            for (const VkBaseInStructure* b =
+                     reinterpret_cast<const VkBaseInStructure*>(ci.pNext);
+                 b; b = b->pNext) {
+                if (b->sType ==
+                    VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO)
+                    has_rendering_info = true;
+            }
+            if (has_rendering_info) {
+                ICD_ERROR("vkCreateGraphicsPipelines: "
+                          "VkPipelineRenderingCreateInfo must not be chained "
+                          "when the pipeline names a render pass");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            if (!is_obj(&rp->h, ObjType::RenderPass)) {
+                ICD_ERROR("vkCreateGraphicsPipelines: invalid render pass");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                continue;
+            }
+            pipeline_color_format = rp->format;
+            pipeline_depth_format = rp->depth_format;
+            pipeline_has_depth = rp->has_depth;
+        }
+        if (!is_obj(&layout->h, ObjType::PipelineLayout)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: invalid pipeline layout");
             overall = VK_ERROR_INITIALIZATION_FAILED;
             continue;
         }
@@ -7665,10 +8043,19 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         const VkPipelineMultisampleStateCreateInfo& ms = *ci.pMultisampleState;
-        if (ms.rasterizationSamples != rp->samples) {
+        const VkSampleCountFlagBits pipeline_samples = ms.rasterizationSamples;
+        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT &&
+            pipeline_samples != VK_SAMPLE_COUNT_4_BIT) {
+            ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d is "
+                      "outside the 1x/4x subset",
+                      pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (!dynamic_pipeline && pipeline_samples != rp->samples) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d "
                       "does not match the render pass sample count %d",
-                      ms.rasterizationSamples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
+                      pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
                       rp->samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
@@ -7696,15 +8083,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             if (ds.stencilTestEnable != VK_FALSE) {
-                if (!rp->has_depth ||
-                    !is_stencil_image_format(rp->depth_format)) {
+                if (!pipeline_has_depth ||
+                    !is_stencil_image_format(pipeline_depth_format)) {
                     ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
                               "requires a D24_UNORM_S8_UINT or "
                               "D32_SFLOAT_S8_UINT depth attachment");
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
                     continue;
                 }
-                if (rp->samples == VK_SAMPLE_COUNT_4_BIT) {
+                if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: stencil testing is "
                               "not supported with 4x MSAA in this increment");
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -7743,9 +8130,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            if (depth_used && !rp->has_depth) {
+            if (depth_used && !pipeline_has_depth) {
                 ICD_ERROR("vkCreateGraphicsPipelines: depth testing is "
-                          "enabled but the render pass has no depth "
+                          "enabled but the pipeline has no depth "
                           "attachment");
                 overall = VK_ERROR_FEATURE_NOT_PRESENT;
                 continue;
@@ -7771,7 +8158,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (rp->samples == VK_SAMPLE_COUNT_4_BIT && cba.blendEnable != VK_FALSE) {
+        if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT &&
+            cba.blendEnable != VK_FALSE) {
             ICD_ERROR("vkCreateGraphicsPipelines: colour blending is not "
                       "supported with 4x MSAA in this increment");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
@@ -7889,7 +8277,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->kind = PipelineKind::Graphics;
         p->device = d;
         p->layout = layout;
-        p->render_pass = rp;
+        p->render_pass = dynamic_pipeline ? nullptr : rp;
+        p->dynamic_rendering = dynamic_pipeline;
+        p->dynamic_color_format = pipeline_color_format;
+        p->dynamic_depth_format = pipeline_depth_format;
+        p->dynamic_samples = pipeline_samples;
         p->graphics.bindings.assign(vis.pVertexBindingDescriptions,
                                     vis.pVertexBindingDescriptions +
                                         vis.vertexBindingDescriptionCount);
@@ -7906,14 +8298,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
         if (ms.pSampleMask) {
             p->graphics.sample_mask = ms.pSampleMask[0];
-            if (rp->samples == VK_SAMPLE_COUNT_4_BIT)
+            if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT)
                 p->graphics.sample_mask &= 0xFu;
             else
                 p->graphics.sample_mask =
                     (p->graphics.sample_mask & 1u) ? 1u : 0u;
         } else {
             p->graphics.sample_mask =
-                rp->samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u;
+                pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u;
         }
         if (ci.pDepthStencilState) {
             p->graphics.depth_test_enable =
@@ -8204,6 +8596,72 @@ bool check_recording(VkCommandBuffer cb, const char* what) {
     }
     return true;
 }
+
+// Both render-pass and dynamic-rendering draws require the pipeline to be
+// compatible with the active attachments.  Dynamic pipelines carry the
+// formats from VkPipelineRenderingCreateInfo instead of a VkRenderPass.
+bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
+                                   const char* what) {
+    if (cb->active_dynamic_rendering) {
+        if (!p->dynamic_rendering) {
+            ICD_ERROR("%s: the bound pipeline was created with a render pass, "
+                      "but dynamic rendering is active",
+                      what);
+            return false;
+        }
+        if (p->dynamic_color_format != cb->active_color_format) {
+            ICD_ERROR("%s: pipeline colour format %d does not match the "
+                      "dynamic colour attachment format %d",
+                      what, static_cast<int>(p->dynamic_color_format),
+                      static_cast<int>(cb->active_color_format));
+            return false;
+        }
+        const VkFormat want_depth = cb->active_has_depth
+                                        ? cb->active_depth_format
+                                        : VK_FORMAT_UNDEFINED;
+        if (p->dynamic_depth_format != want_depth) {
+            ICD_ERROR("%s: pipeline depth format %d does not match the dynamic "
+                      "depth attachment format %d",
+                      what, static_cast<int>(p->dynamic_depth_format),
+                      static_cast<int>(want_depth));
+            return false;
+        }
+        if (cb->active_color_view && cb->active_color_view->image &&
+            cb->active_color_view->image->info.samples != p->dynamic_samples) {
+            ICD_ERROR("%s: pipeline sample count %d does not match the dynamic "
+                      "colour attachment sample count %d",
+                      what,
+                      p->dynamic_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
+                      cb->active_color_view->image->info.samples ==
+                              VK_SAMPLE_COUNT_4_BIT
+                          ? 4
+                          : 1);
+            return false;
+        }
+        return true;
+    }
+    if (p->dynamic_rendering || p->render_pass != cb->active_render_pass) {
+        ICD_ERROR("%s: the bound pipeline was not created for the active "
+                  "render pass",
+                  what);
+        return false;
+    }
+    return true;
+}
+
+// Copies the active render-pass or dynamic-rendering target into a draw
+// command.  The execution path resolves it again through
+// resolve_render_target().
+void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
+    c->render_pass = cb->active_render_pass;
+    c->framebuffer = cb->active_framebuffer;
+    c->dynamic_rendering = cb->active_dynamic_rendering;
+    c->color_view = cb->active_color_view;
+    c->depth_view = cb->active_depth_view;
+    c->has_depth = cb->active_has_depth;
+    c->color_format = cb->active_color_format;
+    c->depth_format = cb->active_depth_format;
+}
 }  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
@@ -8485,8 +8943,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
         ICD_ERROR("vkCmdBeginRenderPass: invalid render pass or framebuffer");
         return;
     }
-    if (commandBuffer->active_render_pass) {
-        ICD_ERROR("vkCmdBeginRenderPass: a render pass is already active");
+    if (commandBuffer->active_render_pass ||
+        commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdBeginRenderPass: a render pass or dynamic rendering is "
+                  "already active");
         return;
     }
     if (contents != VK_SUBPASS_CONTENTS_INLINE) {
@@ -8534,6 +8994,251 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
     commandBuffer->cmds.push_back(std::move(c));
     commandBuffer->active_render_pass = nullptr;
     commandBuffer->active_framebuffer = nullptr;
+}
+
+// Dynamic rendering is a second front end onto the same attachment machinery:
+// a colour view, an optional D32 depth view, load/store ops and the clear
+// values are validated here and executed by the BeginRendering/EndRendering
+// commands.  The render area must cover the whole attachment because the
+// existing RTL/RefBackend path renders the full framebuffer extent.
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdBeginRendering(VkCommandBuffer commandBuffer,
+                    const VkRenderingInfo* pRenderingInfo) {
+    aurora::trace::Span trace_span(
+        "vkCmdBeginRendering",
+        aurora::trace::Args().num(
+            "colorAttachmentCount",
+            pRenderingInfo ? pRenderingInfo->colorAttachmentCount : 0));
+    if (!check_recording(commandBuffer, "vkCmdBeginRendering")) return;
+    if (!pRenderingInfo ||
+        pRenderingInfo->sType != VK_STRUCTURE_TYPE_RENDERING_INFO) {
+        ICD_ERROR("vkCmdBeginRendering: bad or null pRenderingInfo");
+        return;
+    }
+    if (commandBuffer->active_render_pass ||
+        commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdBeginRendering: a render pass or dynamic rendering is "
+                  "already active");
+        return;
+    }
+    if (pRenderingInfo->flags != 0) {
+        ICD_ERROR("vkCmdBeginRendering: flags 0x%x are not supported "
+                  "(secondary command buffers, suspend/resume and fragment "
+                  "shading rate are outside the subset)",
+                  static_cast<unsigned>(pRenderingInfo->flags));
+        return;
+    }
+    if (pRenderingInfo->viewMask != 0) {
+        ICD_ERROR("vkCmdBeginRendering: multiview (viewMask 0x%x) is not "
+                  "supported",
+                  pRenderingInfo->viewMask);
+        return;
+    }
+    if (pRenderingInfo->layerCount != 1) {
+        ICD_ERROR("vkCmdBeginRendering: layerCount must be 1 (got %u)",
+                  pRenderingInfo->layerCount);
+        return;
+    }
+    if (pRenderingInfo->colorAttachmentCount != 1 ||
+        !pRenderingInfo->pColorAttachments) {
+        ICD_ERROR("vkCmdBeginRendering: exactly one colour attachment is "
+                  "supported (got %u)",
+                  pRenderingInfo->colorAttachmentCount);
+        return;
+    }
+    const VkRenderingAttachmentInfo& ca =
+        pRenderingInfo->pColorAttachments[0];
+    if (ca.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO) {
+        ICD_ERROR("vkCmdBeginRendering: bad colour attachment sType");
+        return;
+    }
+    VkImageView_T* color_view =
+        reinterpret_cast<VkImageView_T*>(ca.imageView);
+    if (!is_obj(&color_view->h, ObjType::ImageView) || !color_view->image ||
+        !is_obj(&color_view->image->h, ObjType::Image)) {
+        ICD_ERROR("vkCmdBeginRendering: invalid colour attachment view");
+        return;
+    }
+    VkImage_T* color_image = color_view->image;
+    if (!color_image->bound) {
+        ICD_ERROR("vkCmdBeginRendering: colour attachment image is not bound");
+        return;
+    }
+    if (ca.resolveMode != VK_RESOLVE_MODE_NONE ||
+        ca.resolveImageView != VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdBeginRendering: dynamic-resolve attachments are not "
+                  "supported");
+        return;
+    }
+    if (ca.imageLayout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) {
+        ICD_ERROR("vkCmdBeginRendering: colour layout %d is outside the "
+                  "subset (COLOR_ATTACHMENT_OPTIMAL only)",
+                  static_cast<int>(ca.imageLayout));
+        return;
+    }
+    if (ca.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+        ca.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+        ca.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+        ICD_ERROR("vkCmdBeginRendering: unsupported colour loadOp %d",
+                  static_cast<int>(ca.loadOp));
+        return;
+    }
+    if (ca.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+        ca.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+        ICD_ERROR("vkCmdBeginRendering: unsupported colour storeOp %d",
+                  static_cast<int>(ca.storeOp));
+        return;
+    }
+    if (!is_color_attachment_format(color_image->info.format)) {
+        ICD_ERROR("vkCmdBeginRendering: colour format %d is not a ROP v2 "
+                  "colour attachment",
+                  static_cast<int>(color_image->info.format));
+        return;
+    }
+    if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
+        color_image->info.samples != VK_SAMPLE_COUNT_4_BIT) {
+        ICD_ERROR("vkCmdBeginRendering: colour sample count %d is outside the "
+                  "1x/4x subset",
+                  static_cast<int>(color_image->info.samples));
+        return;
+    }
+    if (pRenderingInfo->renderArea.offset.x != 0 ||
+        pRenderingInfo->renderArea.offset.y != 0 ||
+        pRenderingInfo->renderArea.extent.width !=
+            color_image->info.extent.width ||
+        pRenderingInfo->renderArea.extent.height !=
+            color_image->info.extent.height) {
+        ICD_ERROR("vkCmdBeginRendering: renderArea %dx%d+%d+%d must cover the "
+                  "whole %ux%u attachment (the backend renders the framebuffer "
+                  "extent)",
+                  pRenderingInfo->renderArea.extent.width,
+                  pRenderingInfo->renderArea.extent.height,
+                  pRenderingInfo->renderArea.offset.x,
+                  pRenderingInfo->renderArea.offset.y,
+                  color_image->info.extent.width,
+                  color_image->info.extent.height);
+        return;
+    }
+    VkImageView_T* depth_view = nullptr;
+    VkImage_T* depth_image = nullptr;
+    if (pRenderingInfo->pDepthAttachment &&
+        pRenderingInfo->pDepthAttachment->imageView != VK_NULL_HANDLE) {
+        const VkRenderingAttachmentInfo& da =
+            *pRenderingInfo->pDepthAttachment;
+        if (da.sType != VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO) {
+            ICD_ERROR("vkCmdBeginRendering: bad depth attachment sType");
+            return;
+        }
+        depth_view = reinterpret_cast<VkImageView_T*>(da.imageView);
+        if (!is_obj(&depth_view->h, ObjType::ImageView) || !depth_view->image ||
+            !is_obj(&depth_view->image->h, ObjType::Image)) {
+            ICD_ERROR("vkCmdBeginRendering: invalid depth attachment view");
+            return;
+        }
+        depth_image = depth_view->image;
+        if (!depth_image->bound) {
+            ICD_ERROR("vkCmdBeginRendering: depth attachment image is not "
+                      "bound");
+            return;
+        }
+        if (da.resolveMode != VK_RESOLVE_MODE_NONE ||
+            da.resolveImageView != VK_NULL_HANDLE) {
+            ICD_ERROR("vkCmdBeginRendering: dynamic depth resolve is not "
+                      "supported");
+            return;
+        }
+        if (da.imageLayout !=
+            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL) {
+            ICD_ERROR("vkCmdBeginRendering: depth layout %d is outside the "
+                      "subset (DEPTH_STENCIL_ATTACHMENT_OPTIMAL only)",
+                      static_cast<int>(da.imageLayout));
+            return;
+        }
+        if (depth_image->info.format != VK_FORMAT_D32_SFLOAT) {
+            ICD_ERROR("vkCmdBeginRendering: depth format %d is not supported "
+                      "(D32_SFLOAT only; combined depth/stencil formats are "
+                      "rejected loudly)",
+                      static_cast<int>(depth_image->info.format));
+            return;
+        }
+        if (depth_image->info.extent.width != color_image->info.extent.width ||
+            depth_image->info.extent.height !=
+                color_image->info.extent.height ||
+            depth_image->info.samples != color_image->info.samples) {
+            ICD_ERROR("vkCmdBeginRendering: depth attachment extent/samples "
+                      "must match the colour attachment");
+            return;
+        }
+        if (da.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+            da.loadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+            da.loadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported depth loadOp %d",
+                      static_cast<int>(da.loadOp));
+            return;
+        }
+        if (da.storeOp != VK_ATTACHMENT_STORE_OP_STORE &&
+            da.storeOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCmdBeginRendering: unsupported depth storeOp %d",
+                      static_cast<int>(da.storeOp));
+            return;
+        }
+    }
+    if (pRenderingInfo->pStencilAttachment &&
+        pRenderingInfo->pStencilAttachment->imageView != VK_NULL_HANDLE) {
+        ICD_ERROR("vkCmdBeginRendering: stencil attachments are not supported "
+                  "in this increment");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::BeginRendering;
+    c.dynamic_rendering = true;
+    c.color_view = color_view;
+    c.depth_view = depth_view;
+    c.has_depth = depth_image != nullptr;
+    c.color_format = color_image->info.format;
+    c.depth_format = depth_image ? depth_image->info.format
+                                 : VK_FORMAT_UNDEFINED;
+    c.color_load_op = ca.loadOp;
+    c.depth_load_op = depth_image && pRenderingInfo->pDepthAttachment
+                          ? pRenderingInfo->pDepthAttachment->loadOp
+                          : VK_ATTACHMENT_LOAD_OP_LOAD;
+    c.color_store_op = ca.storeOp;
+    c.depth_store_op = depth_image && pRenderingInfo->pDepthAttachment
+                           ? pRenderingInfo->pDepthAttachment->storeOp
+                           : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    c.clear_value = ca.clearValue;
+    if (c.has_depth) c.depth_clear = pRenderingInfo->pDepthAttachment->clearValue;
+    commandBuffer->active_dynamic_rendering = true;
+    commandBuffer->active_color_view = color_view;
+    commandBuffer->active_depth_view = depth_view;
+    commandBuffer->active_has_depth = c.has_depth;
+    commandBuffer->active_color_format = c.color_format;
+    commandBuffer->active_depth_format = c.depth_format;
+    commandBuffer->active_clear = c.clear_value;
+    commandBuffer->active_depth_clear = c.depth_clear;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdEndRendering(VkCommandBuffer commandBuffer) {
+    if (!check_recording(commandBuffer, "vkCmdEndRendering")) return;
+    if (!commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdEndRendering: no dynamic rendering is active");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::EndRendering;
+    c.dynamic_rendering = true;
+    c.color_view = commandBuffer->active_color_view;
+    c.depth_view = commandBuffer->active_depth_view;
+    c.has_depth = commandBuffer->active_has_depth;
+    c.color_format = commandBuffer->active_color_format;
+    c.depth_format = commandBuffer->active_depth_format;
+    commandBuffer->cmds.push_back(std::move(c));
+    commandBuffer->active_dynamic_rendering = false;
+    commandBuffer->active_color_view = nullptr;
+    commandBuffer->active_depth_view = nullptr;
+    commandBuffer->active_has_depth = false;
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
@@ -8611,9 +9316,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
                                                  ? commandBuffer->pipeline
                                                  : nullptr)));
     if (!check_recording(commandBuffer, "vkCmdDraw")) return;
-    if (!commandBuffer->active_render_pass ||
-        !commandBuffer->active_framebuffer) {
-        ICD_ERROR("vkCmdDraw: no render pass is active");
+    if (!commandBuffer->active_render_pass &&
+        !commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdDraw: no render pass or dynamic rendering is active");
         return;
     }
     if (!commandBuffer->pipeline ||
@@ -8621,12 +9326,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
         ICD_ERROR("vkCmdDraw: no graphics pipeline is bound");
         return;
     }
-    if (commandBuffer->pipeline->render_pass !=
-        commandBuffer->active_render_pass) {
-        ICD_ERROR("vkCmdDraw: the bound pipeline was not created for the "
-                  "active render pass");
+    if (!check_pipeline_matches_target(commandBuffer,
+                                       commandBuffer->pipeline, "vkCmdDraw"))
         return;
-    }
     if (instanceCount != 1 || firstInstance != 0) {
         ICD_ERROR("vkCmdDraw: instancing is not supported "
                   "(instanceCount=%u, firstInstance=%u)",
@@ -8637,8 +9339,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     Cmd c;
     c.kind = Cmd::Kind::Draw;
     c.pipeline = commandBuffer->pipeline;
-    c.render_pass = commandBuffer->active_render_pass;
-    c.framebuffer = commandBuffer->active_framebuffer;
+    capture_draw_target(commandBuffer, &c);
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
@@ -8661,9 +9362,10 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
             .num("vertexOffset", vertexOffset)
             .num("firstInstance", firstInstance));
     if (!check_recording(commandBuffer, "vkCmdDrawIndexed")) return;
-    if (!commandBuffer->active_render_pass ||
-        !commandBuffer->active_framebuffer) {
-        ICD_ERROR("vkCmdDrawIndexed: no render pass is active");
+    if (!commandBuffer->active_render_pass &&
+        !commandBuffer->active_dynamic_rendering) {
+        ICD_ERROR("vkCmdDrawIndexed: no render pass or dynamic rendering is "
+                  "active");
         return;
     }
     if (!commandBuffer->pipeline ||
@@ -8671,12 +9373,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
         ICD_ERROR("vkCmdDrawIndexed: no graphics pipeline is bound");
         return;
     }
-    if (commandBuffer->pipeline->render_pass !=
-        commandBuffer->active_render_pass) {
-        ICD_ERROR("vkCmdDrawIndexed: the bound pipeline was not created for "
-                  "the active render pass");
+    if (!check_pipeline_matches_target(
+            commandBuffer, commandBuffer->pipeline, "vkCmdDrawIndexed"))
         return;
-    }
     if (instanceCount != 1 || firstInstance != 0) {
         ICD_ERROR("vkCmdDrawIndexed: instancing is not supported "
                   "(instanceCount=%u, firstInstance=%u)",
@@ -8704,8 +9403,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     Cmd c;
     c.kind = Cmd::Kind::Draw;
     c.pipeline = commandBuffer->pipeline;
-    c.render_pass = commandBuffer->active_render_pass;
-    c.framebuffer = commandBuffer->active_framebuffer;
+    capture_draw_target(commandBuffer, &c);
     c.sets = commandBuffer->bound_sets;
     std::memcpy(c.push, commandBuffer->push, sizeof c.push);
     c.vertex_buffers = commandBuffer->vertex_buffers;
@@ -9516,6 +10214,304 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetEvent(VkDevice device,
     VkEvent_T* e = reinterpret_cast<VkEvent_T*>(event);
     if (is_obj(&e->h, ObjType::Event)) e->signaled = false;
     return VK_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// Query pools (timestamp)
+// ---------------------------------------------------------------------------
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
+    VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
+    const VkAllocationCallbacks* pAllocator, VkQueryPool* pQueryPool) {
+    (void)pAllocator;
+    if (!valid_device(device) || !pCreateInfo || !pQueryPool)
+        return VK_ERROR_INITIALIZATION_FAILED;
+    if (pCreateInfo->sType != VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO) {
+        ICD_ERROR("vkCreateQueryPool: bad sType");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP) {
+        ICD_ERROR("vkCreateQueryPool: query type %d is not implemented; only "
+                  "VK_QUERY_TYPE_TIMESTAMP is bounded by an implemented "
+                  "counter (occlusion/pipeline-statistics pools are rejected)",
+                  static_cast<int>(pCreateInfo->queryType));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->queryCount == 0) {
+        ICD_ERROR("vkCreateQueryPool: queryCount must be non-zero");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (pCreateInfo->pipelineStatistics != 0) {
+        ICD_ERROR("vkCreateQueryPool: pipelineStatistics are not supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    const uint64_t bytes = static_cast<uint64_t>(pCreateInfo->queryCount) * 8ull;
+    if (bytes > kHeapSize) {
+        ICD_ERROR("vkCreateQueryPool: query pool is too large");
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    std::string err;
+    const uint64_t base = d->memory.allocate(static_cast<size_t>(bytes), 16,
+                                             &err);
+    if (!base) {
+        ICD_ERROR("vkCreateQueryPool: %s", err.c_str());
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    VkQueryPool_T* q = new_obj<VkQueryPool_T>();
+    q->h.type = ObjType::QueryPool;
+    q->device = d;
+    q->type = pCreateInfo->queryType;
+    q->count = pCreateInfo->queryCount;
+    q->base = base;
+    q->available.assign(q->count, 0);
+    *pQueryPool = reinterpret_cast<VkQueryPool>(q);
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkDestroyQueryPool(
+    VkDevice device, VkQueryPool queryPool,
+    const VkAllocationCallbacks* pAllocator) {
+    (void)pAllocator;
+    if (!valid_device(device) || !queryPool) return;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) return;
+    if (q->device && q->base) {
+        std::string err;
+        q->device->memory.release(q->base, &err);
+        q->base = 0;
+    }
+    free_obj(q);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkResetQueryPool(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount) {
+    if (!valid_device(device)) return;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkResetQueryPool: invalid query pool");
+        return;
+    }
+    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+        ICD_ERROR("vkResetQueryPool: range [%u, %u) is outside the %u-query "
+                  "pool",
+                  firstQuery, firstQuery + queryCount, q->count);
+        return;
+    }
+    std::string err;
+    std::vector<uint64_t> zero(queryCount, 0);
+    if (queryCount &&
+        !q->device->memory.write(q->base + static_cast<uint64_t>(firstQuery) * 8,
+                                 zero.data(), zero.size() * sizeof(uint64_t),
+                                 &err)) {
+        ICD_ERROR("vkResetQueryPool: %s", err.c_str());
+        return;
+    }
+    for (uint32_t i = 0; i < queryCount; ++i) q->available[firstQuery + i] = 0;
+}
+
+extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
+    VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride,
+    VkQueryResultFlags flags) {
+    if (!valid_device(device) || !pData) return VK_ERROR_INITIALIZATION_FAILED;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkGetQueryPoolResults: invalid query pool");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+        ICD_ERROR("vkGetQueryPoolResults: range [%u, %u) is outside the "
+                  "%u-query pool",
+                  firstQuery, firstQuery + queryCount, q->count);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (queryCount == 0) return VK_SUCCESS;
+    const bool with_availability =
+        (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+    const bool wide = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+    const size_t value_bytes = wide ? 8u : 4u;
+    const size_t elem_bytes = value_bytes + (with_availability ? 4u : 0u);
+    if (stride < elem_bytes) {
+        ICD_ERROR("vkGetQueryPoolResults: stride %llu is smaller than the "
+                  "%zu-byte result element",
+                  static_cast<unsigned long long>(stride), elem_bytes);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (queryCount > 0 &&
+        dataSize < stride * (queryCount - 1) + elem_bytes) {
+        ICD_ERROR("vkGetQueryPoolResults: dataSize %zu is too small for %u "
+                  "queries at stride %llu",
+                  dataSize, queryCount, static_cast<unsigned long long>(stride));
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (flags & ~(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                  VK_QUERY_RESULT_PARTIAL_BIT)) {
+        ICD_ERROR("vkGetQueryPoolResults: unsupported flags 0x%x",
+                  static_cast<unsigned>(flags));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    bool any_available = false;
+    bool all_available = true;
+    for (uint32_t i = 0; i < queryCount; ++i) {
+        const uint32_t index = firstQuery + i;
+        uint8_t* out = static_cast<uint8_t*>(pData) +
+                       static_cast<size_t>(i) * static_cast<size_t>(stride);
+        const bool avail = q->available[index] != 0;
+        any_available = any_available || avail;
+        all_available = all_available && avail;
+        uint64_t value = 0;
+        if (avail) {
+            std::string err;
+            if (!q->device->memory.read(q->base + static_cast<uint64_t>(index) * 8,
+                                        &value, sizeof value, &err)) {
+                ICD_ERROR("vkGetQueryPoolResults: %s", err.c_str());
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        if (wide) {
+            std::memcpy(out, &value, 8);
+        } else {
+            const uint32_t lo = static_cast<uint32_t>(value);
+            std::memcpy(out, &lo, 4);
+        }
+        if (with_availability) {
+            const uint32_t a = avail ? 1u : 0u;
+            std::memcpy(out + value_bytes, &a, 4);
+        }
+    }
+    if (with_availability) {
+        // The availability flag itself reports unwritten queries; the call
+        // still succeeds, as required for this flag.
+        if (!all_available && (flags & VK_QUERY_RESULT_WAIT_BIT))
+            ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
+                     "yet written; reporting availability 0 instead of "
+                     "blocking forever");
+        return VK_SUCCESS;
+    }
+    if (!all_available && !(flags & VK_QUERY_RESULT_PARTIAL_BIT)) {
+        if (flags & VK_QUERY_RESULT_WAIT_BIT) {
+            // Submission is synchronous, so an unwritten query can only mean
+            // the writer has not been submitted yet.  Report it instead of
+            // blocking forever (the same policy as vkWaitForFences).
+            ICD_WARN("vkGetQueryPoolResults: WAIT_BIT on a query that is not "
+                     "yet written; returning VK_NOT_READY");
+        }
+        return VK_NOT_READY;
+    }
+    if (flags & VK_QUERY_RESULT_PARTIAL_BIT) {
+        return any_available ? VK_SUCCESS : VK_NOT_READY;
+    }
+    return VK_SUCCESS;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t firstQuery,
+    uint32_t queryCount) {
+    if (!check_recording(commandBuffer, "vkCmdResetQueryPool")) return;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkCmdResetQueryPool: invalid query pool");
+        return;
+    }
+    if (commandBuffer->active_render_pass) {
+        ICD_ERROR("vkCmdResetQueryPool: a query pool cannot be reset inside a "
+                  "render pass");
+        return;
+    }
+    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+        ICD_ERROR("vkCmdResetQueryPool: range [%u, %u) is outside the %u-query "
+                  "pool",
+                  firstQuery, firstQuery + queryCount, q->count);
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::ResetQueryPool;
+    c.query_pool = q;
+    c.query_index = firstQuery;
+    c.query_count = queryCount;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
+    VkCommandBuffer commandBuffer, VkPipelineStageFlagBits pipelineStage,
+    VkQueryPool queryPool, uint32_t query) {
+    aurora::trace::Span trace_span(
+        "vkCmdWriteTimestamp",
+        aurora::trace::Args()
+            .num("stage", static_cast<int>(pipelineStage))
+            .u64("queryPool", reinterpret_cast<uintptr_t>(queryPool))
+            .num("query", query));
+    if (!check_recording(commandBuffer, "vkCmdWriteTimestamp")) return;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkCmdWriteTimestamp: invalid query pool");
+        return;
+    }
+    if (q->type != VK_QUERY_TYPE_TIMESTAMP) {
+        ICD_ERROR("vkCmdWriteTimestamp: only timestamp query pools are "
+                  "supported");
+        return;
+    }
+    if (query >= q->count) {
+        ICD_ERROR("vkCmdWriteTimestamp: query %u is outside the %u-query pool",
+                  query, q->count);
+        return;
+    }
+    if (pipelineStage != VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_ALL_COMMANDS_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_VERTEX_SHADER_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT &&
+        pipelineStage != VK_PIPELINE_STAGE_TRANSFER_BIT) {
+        ICD_ERROR("vkCmdWriteTimestamp: stage 0x%x is not a supported "
+                  "timestamp stage",
+                  static_cast<unsigned>(pipelineStage));
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::WriteTimestamp;
+    c.query_pool = q;
+    c.query_index = query;
+    c.query_count = 1;
+    c.timestamp_stage = pipelineStage;
+    commandBuffer->cmds.push_back(std::move(c));
+}
+
+// Occlusion and pipeline-statistics queries have no bounded hardware counter in
+// this increment, so creation fails above; these entry points exist only to
+// reject misuse loudly instead of silently counting nothing.
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
+    VkQueryControlFlags flags) {
+    if (!check_recording(commandBuffer, "vkCmdBeginQuery")) return;
+    (void)query;
+    (void)flags;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkCmdBeginQuery: invalid query pool");
+        return;
+    }
+    ICD_ERROR("vkCmdBeginQuery: query type %d is not implemented (no bounded "
+              "occlusion/pipeline-statistics counter)",
+              static_cast<int>(q->type));
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
+    if (!check_recording(commandBuffer, "vkCmdEndQuery")) return;
+    (void)query;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool)) {
+        ICD_ERROR("vkCmdEndQuery: invalid query pool");
+        return;
+    }
+    ICD_ERROR("vkCmdEndQuery: query type %d is not implemented (no bounded "
+              "occlusion/pipeline-statistics counter)",
+              static_cast<int>(q->type));
 }
 
 // ---------------------------------------------------------------------------

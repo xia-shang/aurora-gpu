@@ -12,6 +12,7 @@
 
 #include <cmath>
 #include <algorithm>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -20,6 +21,7 @@
 #include <fstream>
 #include <map>
 #include <string>
+#include <thread>
 #include <vector>
 
 extern "C" int aurora_icd_live_objects(void);
@@ -317,7 +319,12 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
                               VkPrimitiveTopology topology =
                                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
                               bool primitive_restart = false,
-                              bool expect_reject = false) {
+                              bool expect_reject = false,
+                              bool dynamic_rendering = false,
+                              VkFormat dynamic_color_format =
+                                  VK_FORMAT_R8G8B8A8_UNORM,
+                              VkFormat dynamic_depth_format =
+                                  VK_FORMAT_UNDEFINED) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
@@ -403,7 +410,17 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     ci.pMultisampleState = &ms;
     ci.pColorBlendState = &cbs;
     ci.layout = layout;
-    ci.renderPass = rp;
+    VkPipelineRenderingCreateInfo rendering{};
+    if (dynamic_rendering) {
+        rendering.sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO;
+        rendering.colorAttachmentCount = 1;
+        rendering.pColorAttachmentFormats = &dynamic_color_format;
+        rendering.depthAttachmentFormat = dynamic_depth_format;
+        ci.pNext = &rendering;
+        ci.renderPass = VK_NULL_HANDLE;
+    } else {
+        ci.renderPass = rp;
+    }
     VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
                                            nullptr, out);
     vkDestroyShaderModule(ctx.device, vs, nullptr);
@@ -811,6 +828,149 @@ bool submit(GfxContext& ctx) {
     return true;
 }
 
+struct QueryResult64 {
+    uint64_t value;
+    uint32_t available;
+    uint32_t pad;
+};
+
+QueryResult64 read_query64(GfxContext& ctx, VkQueryPool pool, uint32_t query) {
+    QueryResult64 r{};
+    VkResult res = vkGetQueryPoolResults(
+        ctx.device, pool, query, 1, sizeof r, &r, sizeof r,
+        VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+    EXPECT(res == VK_SUCCESS, "vkGetQueryPoolResults returned VK_SUCCESS");
+    return r;
+}
+
+bool record_timestamp(GfxContext& ctx, VkQueryPool pool, uint32_t query,
+                      bool reset_first) {
+    if (!run_commands(ctx)) return false;
+    if (reset_first) vkCmdResetQueryPool(ctx.cb, pool, query, 1);
+    vkCmdWriteTimestamp(ctx.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool,
+                        query);
+    return submit(ctx);
+}
+
+// Query-pool increment: timestamp creation/reset/results, monotonicity across
+// submissions, availability tracking and the loud negative paths.  Timestamps
+// execute on whichever backend the device uses (host steady clock on
+// RefBackend, RTL CP TIMESTAMP on SimBackend).
+bool test_queries(GfxContext& ctx) {
+    constexpr uint32_t kQueries = 4;
+    VkQueueFamilyProperties qf{};
+    uint32_t qn = 1;
+    vkGetPhysicalDeviceQueueFamilyProperties(ctx.phys, &qn, &qf);
+    EXPECT(qf.timestampValidBits == 64,
+           "the queue family advertises 64-bit timestamps");
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(props.limits.timestampComputeAndGraphics == VK_TRUE,
+           "timestampComputeAndGraphics is advertised");
+    EXPECT(props.limits.timestampPeriod > 0.0f,
+           "timestampPeriod is non-zero");
+    VkQueryPoolCreateInfo qci{};
+    qci.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    qci.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    qci.queryCount = kQueries;
+    VkQueryPool pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateQueryPool(ctx.device, &qci, nullptr, &pool));
+
+    // Occlusion and pipeline-statistics queries have no bounded counter in
+    // this increment: creation must fail loudly, not count nothing.
+    VkQueryPool bad_pool = VK_NULL_HANDLE;
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION;
+    EXPECT(vkCreateQueryPool(ctx.device, &qci, nullptr, &bad_pool) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "occlusion query pools are rejected loudly");
+    qci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
+    qci.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
+    EXPECT(vkCreateQueryPool(ctx.device, &qci, nullptr, &bad_pool) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "pipeline-statistics query pools are rejected loudly");
+
+    // Before submission the query is unavailable.  The availability bit
+    // reports 0 and the call still succeeds.
+    QueryResult64 before = read_query64(ctx, pool, 0);
+    EXPECT(before.available == 0, "an unwritten query is unavailable");
+    uint64_t range_value = 0;
+    EXPECT(vkGetQueryPoolResults(ctx.device, pool, kQueries - 1, 2,
+                                 sizeof range_value, &range_value, 8,
+                                 VK_QUERY_RESULT_64_BIT) ==
+               VK_ERROR_INITIALIZATION_FAILED,
+           "an out-of-range query read fails loudly");
+
+    // Reset then two timestamps separated by a real host delay so the
+    // monotonic relation is unambiguous even at coarse clock resolution.
+    if (!run_commands(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 0, 2);
+    vkCmdWriteTimestamp(ctx.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pool, 0);
+    if (!submit(ctx)) return false;
+    QueryResult64 q0 = read_query64(ctx, pool, 0);
+    EXPECT(q0.available == 1, "the first timestamp is available after submit");
+    EXPECT(q0.value != 0, "the first timestamp is non-zero");
+
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    if (!record_timestamp(ctx, pool, 1, false)) return false;
+    QueryResult64 q1 = read_query64(ctx, pool, 1);
+    EXPECT(q1.available == 1, "the second timestamp is available");
+    EXPECT(q1.value > q0.value, "timestamps are monotonically increasing");
+    std::printf("queries: timestamp[0]=%llu timestamp[1]=%llu\n",
+                static_cast<unsigned long long>(q0.value),
+                static_cast<unsigned long long>(q1.value));
+
+    // A 32-bit read is accepted for the same result.
+    uint32_t lo = 0;
+    EXPECT(vkGetQueryPoolResults(ctx.device, pool, 1, 1, sizeof lo, &lo,
+                                 sizeof lo, 0) == VK_SUCCESS,
+           "32-bit query results are supported");
+    EXPECT(lo == static_cast<uint32_t>(q1.value),
+           "the 32-bit result is the low word");
+
+    // Reset through the command buffer: both queries become unavailable and
+    // their values read as zero.
+    if (!run_commands(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, pool, 0, 2);
+    if (!submit(ctx)) return false;
+    QueryResult64 r0 = read_query64(ctx, pool, 0);
+    QueryResult64 r1 = read_query64(ctx, pool, 1);
+    EXPECT(r0.available == 0 && r1.available == 0,
+           "vkCmdResetQueryPool makes queries unavailable again");
+    EXPECT(r0.value == 0 && r1.value == 0,
+           "vkCmdResetQueryPool zeroes the query results");
+
+    // A timestamp written after the reset is newer than either earlier value.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!record_timestamp(ctx, pool, 2, false)) return false;
+    QueryResult64 q2 = read_query64(ctx, pool, 2);
+    EXPECT(q2.available == 1 && q2.value > q1.value,
+           "a timestamp after reset keeps increasing");
+
+    // Host reset (Vulkan 1.2 core) has the same effect.
+    vkResetQueryPool(ctx.device, pool, 2, 1);
+    QueryResult64 h2 = read_query64(ctx, pool, 2);
+    EXPECT(h2.available == 0 && h2.value == 0,
+           "vkResetQueryPool makes the query unavailable");
+
+    // Out-of-range write/read: the recorder rejects it loudly (no command) and
+    // the pool stays usable, so a later valid timestamp still works.
+    if (!run_commands(ctx)) return false;
+    vkCmdWriteTimestamp(ctx.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pool,
+                        kQueries);
+    if (!submit(ctx)) return false;
+    QueryResult64 out_of_range = read_query64(ctx, pool, 2);
+    EXPECT(out_of_range.available == 0,
+           "an out-of-range timestamp write records nothing");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (!record_timestamp(ctx, pool, 3, false)) return false;
+    QueryResult64 q3 = read_query64(ctx, pool, 3);
+    EXPECT(q3.available == 1 && q3.value >= q2.value,
+           "the pool remains usable after a rejected write");
+
+    vkDestroyQueryPool(ctx.device, pool, nullptr);
+    return true;
+}
+
 bool test_clear_and_readback(GfxContext& ctx) {
     Image img;
     if (!create_image(ctx, &img, kW, kH)) return false;
@@ -881,6 +1041,221 @@ bool test_render_pass_clear(GfxContext& ctx, VkRenderPass rp) {
     vkDestroyImageView(ctx.device, img.view, nullptr);
     vkDestroyImage(ctx.device, img.image, nullptr);
     vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
+}
+
+std::vector<uint8_t> read_image_pixels(GfxContext& ctx, const Image& img) {
+    void* mapped = nullptr;
+    std::vector<uint8_t> out;
+    VkResult r = vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0,
+                             &mapped);
+    EXPECT(r == VK_SUCCESS, "vkMapMemory(image) succeeds");
+    if (r != VK_SUCCESS) return out;
+    const size_t bytes = static_cast<size_t>(kW) * kH * 4;
+    out.assign(static_cast<const uint8_t*>(mapped),
+               static_cast<const uint8_t*>(mapped) + bytes);
+    vkUnmapMemory(ctx.device, img.memory);
+    return out;
+}
+
+void dynamic_begin(GfxContext& ctx, const Image& color,
+                   const VkClearValue& clear, bool clear_color = true,
+                   int32_t area_w = static_cast<int32_t>(kW),
+                   int32_t area_h = static_cast<int32_t>(kH)) {
+    VkRenderingAttachmentInfo ca{};
+    ca.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+    ca.imageView = color.view;
+    ca.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    ca.loadOp = clear_color ? VK_ATTACHMENT_LOAD_OP_CLEAR
+                            : VK_ATTACHMENT_LOAD_OP_LOAD;
+    ca.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    ca.clearValue = clear;
+    VkRenderingInfo ri{};
+    ri.sType = VK_STRUCTURE_TYPE_RENDERING_INFO;
+    ri.renderArea = {{0, 0},
+                     {static_cast<uint32_t>(area_w),
+                      static_cast<uint32_t>(area_h)}};
+    ri.layerCount = 1;
+    ri.colorAttachmentCount = 1;
+    ri.pColorAttachments = &ca;
+    vkCmdBeginRendering(ctx.cb, &ri);
+}
+
+bool test_dynamic_rendering(GfxContext& ctx, VkRenderPass rp) {
+    Image ref_img, dyn_img, clear_ref, clear_dyn, neg_img;
+    if (!create_image(ctx, &ref_img, kW, kH)) return false;
+    if (!create_image(ctx, &dyn_img, kW, kH)) return false;
+    if (!create_image(ctx, &clear_ref, kW, kH)) return false;
+    if (!create_image(ctx, &clear_dyn, kW, kH)) return false;
+    if (!create_image(ctx, &neg_img, kW, kH)) return false;
+
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, ref_img, &fb)) return false;
+    VkFramebuffer clear_fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, clear_ref, &clear_fb)) return false;
+
+    VkPipeline rp_pipe = VK_NULL_HANDLE;
+    VkPipeline dyn_pipe = VK_NULL_HANDLE;
+    VkPipeline wrong_fmt_pipe = VK_NULL_HANDLE;
+    if (!create_graphics_pipeline(ctx, rp, &rp_pipe)) return false;
+    if (!create_graphics_pipeline(ctx, VK_NULL_HANDLE, &dyn_pipe,
+                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false,
+                                  false, true)) {
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyPipeline(ctx.device, rp_pipe, nullptr);
+        return false;
+    }
+    if (!create_graphics_pipeline(
+            ctx, VK_NULL_HANDLE, &wrong_fmt_pipe,
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, false, false, true,
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32)) {
+        vkDestroyFramebuffer(ctx.device, fb, nullptr);
+        vkDestroyPipeline(ctx.device, rp_pipe, nullptr);
+        vkDestroyPipeline(ctx.device, dyn_pipe, nullptr);
+        return false;
+    }
+
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kVertices, sizeof(kVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    VkClearValue clear{};
+    clear.color.float32[0] = 0.05f;
+    clear.color.float32[1] = 0.10f;
+    clear.color.float32[2] = 0.20f;
+    clear.color.float32[3] = 1.0f;
+
+    // ---- render-pass triangle -------------------------------------------------
+    if (!run_commands(ctx)) return false;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rp_pipe);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    // ---- dynamic-rendering triangle ------------------------------------------
+    if (!run_commands(ctx)) return false;
+    dynamic_begin(ctx, dyn_img, clear);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    const std::vector<uint8_t> ref = read_image_pixels(ctx, ref_img);
+    const std::vector<uint8_t> dyn = read_image_pixels(ctx, dyn_img);
+    size_t diff = 0;
+    size_t nonblack = 0;
+    for (size_t i = 0; i + 3 < ref.size(); i += 4) {
+        // The clear colour is non-black; count pixels the triangle changed.
+        if (ref[i] != 13 || ref[i + 1] != 26 || ref[i + 2] != 51) ++nonblack;
+        for (int b = 0; b < 4; ++b)
+            if (ref[i + b] != dyn[i + b]) ++diff;
+    }
+    EXPECT(nonblack > 600, "the dynamic-rendering triangle covers pixels");
+    EXPECT(diff == 0, "dynamic-rendering triangle matches the render-pass image");
+    std::printf("dynamic_rendering: triangle %zu covered pixels, %zu byte "
+                "differences\n", nonblack, diff);
+
+    // ---- clear-only path ------------------------------------------------------
+    if (!run_commands(ctx)) return false;
+    VkRenderPassBeginInfo crbi{};
+    crbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    crbi.renderPass = rp;
+    crbi.framebuffer = clear_fb;
+    crbi.renderArea = {{0, 0}, {kW, kH}};
+    crbi.clearValueCount = 1;
+    crbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &crbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+    if (!run_commands(ctx)) return false;
+    dynamic_begin(ctx, clear_dyn, clear);
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> cref = read_image_pixels(ctx, clear_ref);
+    const std::vector<uint8_t> cdyn = read_image_pixels(ctx, clear_dyn);
+    size_t clear_diff = 0;
+    for (size_t i = 0; i < cref.size(); ++i)
+        if (cref[i] != cdyn[i]) ++clear_diff;
+    EXPECT(clear_diff == 0, "dynamic-rendering clear matches the render pass");
+    EXPECT(cref[0] == 13 && cref[1] == 26 && cref[2] == 51 && cref[3] == 255,
+           "the shared clear colour is packed as expected");
+    std::printf("dynamic_rendering: clear %zu byte differences\n", clear_diff);
+
+    // ---- negative: format and pipeline-kind mismatches -----------------------
+    VkClearValue red{};
+    red.color.float32[0] = 1.0f;
+    red.color.float32[3] = 1.0f;
+    if (!run_commands(ctx)) return false;
+    dynamic_begin(ctx, neg_img, red);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, wrong_fmt_pipe);
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);  // rejected: format mismatch
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, rp_pipe);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);  // rejected: render-pass pipeline
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> neg = read_image_pixels(ctx, neg_img);
+    bool untouched = true;
+    for (size_t i = 0; i + 3 < neg.size(); i += 4)
+        if (neg[i] != 255 || neg[i + 1] != 0 || neg[i + 2] != 0 ||
+            neg[i + 3] != 255)
+            untouched = false;
+    EXPECT(untouched, "mismatched dynamic pipelines draw nothing");
+
+    // ---- negative: render area must cover the attachment ---------------------
+    if (!run_commands(ctx)) return false;
+    dynamic_begin(ctx, neg_img, red, true, 32, 32);  // rejected
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, dyn_pipe);
+    vkCmdDraw(ctx.cb, kVertexCount, 1, 0, 0);  // no active rendering
+    vkCmdEndRendering(ctx.cb);                 // no active rendering
+    if (!submit(ctx)) return false;
+    const std::vector<uint8_t> neg2 = read_image_pixels(ctx, neg_img);
+    EXPECT(neg2 == neg, "a rejected renderArea leaves the attachment untouched");
+
+    // ---- negative: double begin and a render pass inside dynamic rendering --
+    if (!run_commands(ctx)) return false;
+    dynamic_begin(ctx, neg_img, red);
+    dynamic_begin(ctx, neg_img, clear);  // rejected: already active
+    vkCmdEndRendering(ctx.cb);
+    dynamic_begin(ctx, neg_img, clear, false);
+    VkRenderPassBeginInfo nrbi{};
+    nrbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    nrbi.renderPass = rp;
+    nrbi.framebuffer = fb;
+    nrbi.renderArea = {{0, 0}, {kW, kH}};
+    nrbi.clearValueCount = 1;
+    nrbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &nrbi, VK_SUBPASS_CONTENTS_INLINE);  // rejected
+    vkCmdEndRendering(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, wrong_fmt_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, dyn_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, rp_pipe, nullptr);
+    vkDestroyFramebuffer(ctx.device, clear_fb, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    for (Image* img : {&ref_img, &dyn_img, &clear_ref, &clear_dyn, &neg_img}) {
+        vkDestroyImageView(ctx.device, img->view, nullptr);
+        vkDestroyImage(ctx.device, img->image, nullptr);
+        vkFreeMemory(ctx.device, img->memory, nullptr);
+    }
     return true;
 }
 
@@ -3097,6 +3472,37 @@ int main() {
         std::printf("test_graphics indexed: PASS\n");
         return 0;
     }
+    if (std::getenv("AURORA_VK_DYNAMIC_RENDERING")) {
+        // Dynamic-rendering triangle/clear vs the render-pass path, plus the
+        // format/pipeline/renderArea/state negative matrix.  The RTL driver
+        // runs this mode on both backends.
+        ok = ok && test_dynamic_rendering(ctx, rp);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics dynamic_rendering: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_QUERIES")) {
+        // Timestamp query pool + negative creation/read matrix.  The RTL
+        // driver runs this mode on both backends.
+        ok = ok && test_queries(ctx);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics queries: PASS\n");
+        return 0;
+    }
     if (breadth_only && breadth_only[0] && breadth_only[0] != '0') {
         ok = ok && test_shader_breadth(ctx, rp);
     } else {
@@ -3105,6 +3511,8 @@ int main() {
         ok = ok && test_draw_and_readback(ctx, rp);
         ok = ok && test_shader_breadth(ctx, rp);
         ok = ok && test_depth_draw(ctx, depth_rp);
+        ok = ok && test_dynamic_rendering(ctx, rp);
+        ok = ok && test_queries(ctx);
         ok = ok && test_unsupported(ctx, rp);
     }
 
