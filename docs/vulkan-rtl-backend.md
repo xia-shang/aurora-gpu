@@ -773,7 +773,10 @@ The host `texture_sampling` row passes in 0.25 s with 4096/4096 pixels for
 MIRRORED_REPEAT nearest/linear, transparent and opaque-black border, BC1
 nearest/bilinear and BC3 nearest; BC1/BC3 uploads use full-mip compressed
 copies and the negative matrix rejects BC attachments and integer sampled
-formats loudly.
+formats loudly.  On the RTL path `texture_sampling_sim` passes in 4,347.58 s
+with the same five 64x64 draws (nearest, linear, REPEAT, clamp-wrap and
+texelFetch) still 4096/4096; the CTest bound was raised to 7200 s because the
+old 3600 s value expired on a loaded host.
 
 **Increment 4 (G6.6e) evidence.**  `tests/tmu/run.sh` reports the sampling
 bench at 6,695 cycles / 361 line reads / 1,918 texel fetches / 36 bilinear +
