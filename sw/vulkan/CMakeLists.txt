@@ -415,7 +415,7 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
-foreach(shader texture_sample texture_wrap texture_fetch discard frontfacing
+foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfacing
                rop_style)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
@@ -636,7 +636,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
-  shader_texture_sample_frag shader_texture_wrap_frag
+  shader_texture_sample_frag shader_texture_wrap_frag shader_shadow_frag
   shader_texture_fetch_frag shader_divergent_nested shader_divergent_loop
   shader_discard_frag shader_frontfacing_frag shader_flat_varying_vert
   shader_flat_varying_frag
@@ -715,7 +715,7 @@ target_link_libraries(test_textures PRIVATE vulkan_aurora)
 target_compile_definitions(test_textures PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
-  shader_texture_wrap_frag shader_texture_fetch_frag)
+  shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag)
 add_test(NAME texture_sampling COMMAND test_textures)
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
@@ -1068,6 +1068,16 @@ if(Python3_Interpreter_FOUND)
             "${AURORA_SIM_BIN}"
             "$<TARGET_FILE:test_textures>")
   set_tests_properties(texture_sampling_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
+  # G6.6e: the raw TEX/TXL/TLD differential also exercises depth compare and
+  # bounded anisotropy word-for-word against the fixed-point emulator.
+  add_test(NAME texture_tmu_diff_sim
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/run_tex_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(texture_tmu_diff_sim PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 

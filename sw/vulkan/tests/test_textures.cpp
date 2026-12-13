@@ -155,7 +155,10 @@ bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
     vi.image = out->image;
     vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
     vi.format = ii.format;
-    vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, mips, 0, 1};
+    vi.subresourceRange = {
+        ii.format == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
+                                          : VK_IMAGE_ASPECT_COLOR_BIT,
+        0, mips, 0, 1};
     VK_CHECK(vkCreateImageView(ctx.device, &vi, nullptr, &out->view));
     return true;
 }
@@ -480,7 +483,10 @@ void destroy_pipeline(Ctx& ctx, Pipeline* p) {
 bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
                     VkSampler* out,
                     VkBorderColor border =
-                        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) {
+                        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                    bool compare = false,
+                    VkCompareOp compare_op = VK_COMPARE_OP_NEVER,
+                    bool aniso_enable = false, float max_aniso = 1.0f) {
     VkSamplerCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     si.magFilter = filter;
@@ -491,6 +497,10 @@ bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
     si.addressModeW = wrap;
     si.borderColor = border;
     si.maxLod = 0.0f;
+    si.compareEnable = compare ? VK_TRUE : VK_FALSE;
+    si.compareOp = compare_op;
+    si.anisotropyEnable = aniso_enable ? VK_TRUE : VK_FALSE;
+    si.maxAnisotropy = aniso_enable ? max_aniso : 1.0f;
     VK_CHECK(vkCreateSampler(ctx.device, &si, nullptr, out));
     return true;
 }
@@ -787,6 +797,266 @@ std::vector<uint8_t> cpu_reference(uint32_t frag_kind, bool linear,
     return out;
 }
 
+
+// G6.6e: upload a scalar (R8/R16/D16/D32) image for depth-compare sampling.
+bool upload_scalar(Ctx& ctx, const Image& tex, VkFormat fmt,
+                   const std::vector<uint8_t>& pixels, uint32_t w,
+                   uint32_t h) {
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    VkBuffer staging = make_buffer(ctx, pixels.size(),
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   &staging_mem);
+    if (!staging) return false;
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, staging_mem, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, pixels.data(), pixels.size());
+    vkUnmapMemory(ctx.device, staging_mem);
+    const bool depth = fmt == VK_FORMAT_D32_SFLOAT;
+    const VkImageAspectFlags aspect =
+        depth ? VK_IMAGE_ASPECT_DEPTH_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    VkBufferImageCopy region{};
+    region.imageSubresource = {aspect, 0, 0, 1};
+    region.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(ctx.cb, staging, tex.image,
+                           depth ? VK_IMAGE_LAYOUT_GENERAL
+                                 : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &region);
+    if (!depth) {
+        VkImageMemoryBarrier barrier{};
+        barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+        barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.image = tex.image;
+        barrier.subresourceRange = {aspect, 0, 1, 0, 1};
+        vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                             VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                             0, nullptr, 0, nullptr, 1, &barrier);
+    }
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    destroy_buffer(ctx, staging, staging_mem);
+    return true;
+}
+
+// Exact G6.6e fixed-point model shared with the RTL TB and Python emulator.
+uint32_t q16c(float x) {
+    if (std::isnan(x)) return 0;
+    if (x <= 0.0f) return 0;
+    if (x >= 1.0f) return 1u << 16;
+    return static_cast<uint32_t>(std::floor(static_cast<double>(x) * 65536.0));
+}
+uint32_t q16m(float x, int mode) {
+    if (std::isnan(x) || std::isinf(x)) return 0;
+    if (mode == 1) {
+        const double f = static_cast<double>(x) -
+                         std::floor(static_cast<double>(x));
+        return static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+    }
+    if (mode == 2) {
+        const double f = static_cast<double>(x) -
+                         std::floor(static_cast<double>(x));
+        const uint32_t frac =
+            static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+        const int64_t period =
+            static_cast<int64_t>(std::floor(static_cast<double>(x)));
+        return (period & 1) ? 65536u - frac : frac;
+    }
+    return q16c(x);
+}
+bool cmp_i(uint32_t op, uint64_t a, uint64_t b) {
+    switch (op) {
+        case 1: return a < b;
+        case 2: return a == b;
+        case 3: return a <= b;
+        case 4: return a > b;
+        case 5: return a != b;
+        case 6: return a >= b;
+        case 7: return true;
+        default: return false;
+    }
+}
+uint8_t shadow_cmp_u32(uint32_t op, uint32_t ref_bits, uint32_t raw,
+                       uint32_t maxv) {
+    const uint64_t q = q16c([](uint32_t b) {
+        float f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    }(ref_bits));
+    const uint32_t refi = static_cast<uint32_t>((q * maxv + 32768) >> 16);
+    return cmp_i(op, refi, raw) ? 255 : 0;
+}
+uint8_t shadow_cmp_f32(uint32_t op, uint32_t ref_bits, uint32_t raw) {
+    const bool an = (ref_bits & 0x7f800000u) == 0x7f800000u &&
+                    (ref_bits & 0x007fffffu) != 0;
+    const bool bn = (raw & 0x7f800000u) == 0x7f800000u &&
+                    (raw & 0x007fffffu) != 0;
+    const bool az = (ref_bits & 0x7fffffffu) == 0;
+    const bool bz = (raw & 0x7fffffffu) == 0;
+    const bool eq = ref_bits == raw || (az && bz);
+    const bool sa = (ref_bits >> 31) != 0, sb = (raw >> 31) != 0;
+    const bool lt = (sa != sb)
+                        ? (sa && !(az && bz))
+                        : (sa ? (ref_bits & 0x7fffffffu) >
+                                    (raw & 0x7fffffffu)
+                              : (ref_bits & 0x7fffffffu) <
+                                    (raw & 0x7fffffffu));
+    const bool ordered = !an && !bn;
+    switch (op) {
+        case 1: return (ordered && lt) ? 255 : 0;
+        case 2: return (ordered && eq) ? 255 : 0;
+        case 3: return (ordered && (lt || eq)) ? 255 : 0;
+        case 4: return (ordered && !lt && !eq) ? 255 : 0;
+        case 5: return (!ordered || !eq) ? 255 : 0;
+        case 6: return (ordered && !lt) ? 255 : 0;
+        case 7: return 255;
+        default: return 0;
+    }
+}
+uint8_t shadow_cmp(uint32_t op, bool is_f32, uint32_t ref_bits,
+                   uint32_t raw, uint32_t maxv) {
+    return is_f32 ? shadow_cmp_f32(op, ref_bits, raw)
+                  : shadow_cmp_u32(op, ref_bits, raw, maxv);
+}
+std::vector<uint8_t> cpu_shadow_reference(
+    const std::vector<uint32_t>& raw, bool is_f32, uint32_t maxv, int bpp,
+    bool linear, uint32_t op, int wrap_mode, int border_mode) {
+    const float refv = 0.5f;
+    uint32_t ref_bits = 0;
+    std::memcpy(&ref_bits, &refv, 4);
+    std::vector<uint8_t> out(kW * kH * 4, 0);
+    auto at = [&](int64_t x, int64_t y) -> uint32_t {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x >= static_cast<int64_t>(kTex)) x = kTex - 1;
+        if (y >= static_cast<int64_t>(kTex)) y = kTex - 1;
+        return raw[static_cast<size_t>(y) * kTex +
+                   static_cast<size_t>(x)];
+    };
+    (void)bpp;
+    for (uint32_t py = 0; py < kH; ++py) {
+        for (uint32_t px = 0; px < kW; ++px) {
+            const UV uv = interp_uv(px, py);
+            uint8_t v = 0;
+            const bool outside =
+                wrap_mode == 3 && (!(uv.u == uv.u) || !(uv.v == uv.v) ||
+                                   uv.u < 0.0f || uv.u > 1.0f ||
+                                   uv.v < 0.0f || uv.v > 1.0f);
+            if (outside) {
+                const uint32_t white = border_mode == 2 ? 1u : 0u;
+                uint32_t raw_b = is_f32
+                                     ? (white ? 0x3f800000u : 0u)
+                                     : (white ? maxv : 0u);
+                v = shadow_cmp(op, is_f32, ref_bits, raw_b, maxv);
+            } else {
+                const uint32_t qu = q16m(uv.u, wrap_mode);
+                const uint32_t qv = q16m(uv.v, wrap_mode);
+                if (!linear) {
+                    v = shadow_cmp(op, is_f32, ref_bits,
+                                   at((qu * kTex) >> 16, (qv * kTex) >> 16),
+                                   maxv);
+                } else {
+                    const int64_t sx = static_cast<int64_t>(qu) * kTex;
+                    const int64_t sy = static_cast<int64_t>(qv) * kTex;
+                    const int64_t fxs = sx - 32768, fys = sy - 32768;
+                    const int64_t x0 = fxs >> 16, y0 = fys >> 16;
+                    const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+                    const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+                    const uint32_t c00 = shadow_cmp(
+                        op, is_f32, ref_bits, at(x0, y0), maxv);
+                    const uint32_t c10 = shadow_cmp(
+                        op, is_f32, ref_bits, at(x0 + 1, y0), maxv);
+                    const uint32_t c01 = shadow_cmp(
+                        op, is_f32, ref_bits, at(x0, y0 + 1), maxv);
+                    const uint32_t c11 = shadow_cmp(
+                        op, is_f32, ref_bits, at(x0 + 1, y0 + 1), maxv);
+                    const uint64_t h0 = static_cast<uint64_t>(c00) *
+                                            (65536 - tx) +
+                                        static_cast<uint64_t>(c10) * tx;
+                    const uint64_t h1 = static_cast<uint64_t>(c01) *
+                                            (65536 - tx) +
+                                        static_cast<uint64_t>(c11) * tx;
+                    const uint64_t val = h0 * (65536 - ty) + h1 * ty;
+                    v = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
+                }
+            }
+            const size_t off = (static_cast<size_t>(py) * kW + px) * 4;
+            out[off + 0] = out[off + 1] = out[off + 2] = out[off + 3] = v;
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> cpu_aniso_reference(uint32_t aniso, bool linear) {
+    const int32_t offs2[2] = {-16384, 16384};
+    const int32_t offs4[4] = {-24576, -8192, 8192, 24576};
+    auto texel = [](int64_t x, int64_t y, uint8_t out[4]) {
+        if (x < 0) x = 0;
+        if (y < 0) y = 0;
+        if (x >= static_cast<int64_t>(kTex)) x = kTex - 1;
+        if (y >= static_cast<int64_t>(kTex)) y = kTex - 1;
+        cpu_texel(static_cast<uint32_t>(x), static_cast<uint32_t>(y), out);
+    };
+    std::vector<uint8_t> out(kW * kH * 4, 0);
+    for (uint32_t py = 0; py < kH; ++py) {
+        for (uint32_t px = 0; px < kW; ++px) {
+            const UV uv = interp_uv(px, py);
+            const uint32_t qu = q16c(uv.u), qv = q16c(uv.v);
+            uint32_t sum[4] = {0, 0, 0, 0};
+            const uint32_t n = aniso;
+            for (uint32_t s = 0; s < n; ++s) {
+                const int32_t off =
+                    aniso == 2 ? offs2[s] : (aniso == 4 ? offs4[s] : 0);
+                const int64_t sx = static_cast<int64_t>(qu) * kTex + off;
+                const int64_t sy = static_cast<int64_t>(qv) * kTex;
+                uint8_t c[4] = {0, 0, 0, 0};
+                if (!linear) {
+                    texel(sx >> 16, sy >> 16, c);
+                } else {
+                    const int64_t fxs = sx - 32768, fys = sy - 32768;
+                    const int64_t x0 = fxs >> 16, y0 = fys >> 16;
+                    const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+                    const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+                    uint8_t c00[4], c10[4], c01[4], c11[4];
+                    texel(x0, y0, c00);
+                    texel(x0 + 1, y0, c10);
+                    texel(x0, y0 + 1, c01);
+                    texel(x0 + 1, y0 + 1, c11);
+                    for (int ch = 0; ch < 4; ++ch) {
+                        const uint64_t h0 = static_cast<uint64_t>(c00[ch]) *
+                                                (65536 - tx) +
+                                            static_cast<uint64_t>(c10[ch]) * tx;
+                        const uint64_t h1 = static_cast<uint64_t>(c01[ch]) *
+                                                (65536 - tx) +
+                                            static_cast<uint64_t>(c11[ch]) * tx;
+                        const uint64_t val = h0 * (65536 - ty) + h1 * ty;
+                        c[ch] = static_cast<uint8_t>(
+                            (val + (1ull << 31)) >> 32);
+                    }
+                }
+                for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
+            }
+            const size_t off = (static_cast<size_t>(py) * kW + px) * 4;
+            for (int ch = 0; ch < 4; ++ch)
+                out[off + ch] =
+                    static_cast<uint8_t>((sum[ch] + n / 2) / n);
+        }
+    }
+    return out;
+}
+
 bool compare_images(const std::vector<uint8_t>& got,
                     const std::vector<uint8_t>& want, int tolerance,
                     const char* what, uint32_t* mismatches) {
@@ -1051,6 +1321,48 @@ int main() {
         bc1_blocks, 4, kTex, kTex);
     std::vector<uint8_t> bc3_texels = decode_bc_image(
         bc3_blocks, 8, kTex, kTex);
+    // G6.6e: depth-compare (R8/R16/D16/D32) and bounded anisotropy.
+    Image shadow_r8{}, shadow_r16{}, shadow_d16{}, shadow_d32{};
+    const VkImageUsageFlags shadow_usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ok = ok && create_image_format(ctx, &shadow_r8, kTex, kTex, shadow_usage,
+                                   VK_FORMAT_R8_UNORM);
+    ok = ok && create_image_format(ctx, &shadow_r16, kTex, kTex, shadow_usage,
+                                   VK_FORMAT_R16_UNORM);
+    ok = ok && create_image_format(ctx, &shadow_d16, kTex, kTex, shadow_usage,
+                                   VK_FORMAT_D16_UNORM);
+    ok = ok && create_image_format(ctx, &shadow_d32, kTex, kTex, shadow_usage,
+                                   VK_FORMAT_D32_SFLOAT);
+    std::vector<uint32_t> raw8(kTex * kTex), raw16(kTex * kTex),
+        raw32(kTex * kTex);
+    if (ok) {
+        auto encode = [&](const std::vector<uint32_t>& raw, uint32_t bpp) {
+            std::vector<uint8_t> bytes(raw.size() * bpp);
+            for (size_t i = 0; i < raw.size(); ++i)
+                for (uint32_t b = 0; b < bpp; ++b)
+                    bytes[i * bpp + b] = (raw[i] >> (8 * b)) & 0xff;
+            return bytes;
+        };
+        for (uint32_t y = 0; y < kTex; ++y) {
+            for (uint32_t x = 0; x < kTex; ++x) {
+                const size_t i = y * kTex + x;
+                raw8[i] = 20 + 20 * x + 5 * y;
+                raw16[i] = 4000 + 3000 * x + 1000 * y;
+                const float d = 0.05f + 0.10f * static_cast<float>(x) +
+                                0.05f * static_cast<float>(y);
+                std::memcpy(&raw32[i], &d, 4);
+            }
+        }
+        ok = ok && upload_scalar(ctx, shadow_r8, VK_FORMAT_R8_UNORM,
+                                 encode(raw8, 1), kTex, kTex);
+        ok = ok && upload_scalar(ctx, shadow_r16, VK_FORMAT_R16_UNORM,
+                                 encode(raw16, 2), kTex, kTex);
+        ok = ok && upload_scalar(ctx, shadow_d16, VK_FORMAT_D16_UNORM,
+                                 encode(raw16, 2), kTex, kTex);
+        ok = ok && upload_scalar(ctx, shadow_d32, VK_FORMAT_D32_SFLOAT,
+                                 encode(raw32, 4), kTex, kTex);
+    }
+
     if (!ok) {
         ctx.destroy();
         return 1;
@@ -1073,9 +1385,10 @@ int main() {
         }
     }
 
-    Pipeline sample_pipe, wrap_pipe, fetch_pipe;
+    Pipeline sample_pipe, wrap_pipe, fetch_pipe, shadow_pipe;
     ok = ok && create_texture_pipeline(ctx, rp, "texture_sample",
                                        &sample_pipe);
+    ok = ok && create_texture_pipeline(ctx, rp, "shadow", &shadow_pipe);
     ok = ok && create_texture_pipeline(ctx, rp, "texture_wrap", &wrap_pipe);
     ok = ok && create_texture_pipeline(ctx, rp, "texture_fetch", &fetch_pipe);
 
@@ -1112,6 +1425,48 @@ int main() {
     ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
                               &linear_border, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
+    VkSampler shadow_op_sampler[8]{};
+    for (uint32_t op = 0; op < 8; ++op) {
+        char name[32];
+        std::snprintf(name, sizeof name, "shadow op %u", op);
+        ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                                  &shadow_op_sampler[op],
+                                  VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                  true, static_cast<VkCompareOp>(op));
+        (void)name;
+    }
+    VkSampler shadow_linear = VK_NULL_HANDLE, shadow_border = VK_NULL_HANDLE;
+    VkSampler aniso2 = VK_NULL_HANDLE, aniso4 = VK_NULL_HANDLE;
+    VkSampler aniso2_lin = VK_NULL_HANDLE, aniso4_lin = VK_NULL_HANDLE;
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &shadow_linear,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, true,
+                              VK_COMPARE_OP_LESS_OR_EQUAL);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                              &shadow_border,
+                              VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE, true,
+                              VK_COMPARE_OP_LESS_OR_EQUAL);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &aniso2,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                              VK_COMPARE_OP_NEVER, true, 2.0f);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, &aniso4,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                              VK_COMPARE_OP_NEVER, true, 4.0f);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &aniso2_lin,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                              VK_COMPARE_OP_NEVER, true, 2.0f);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+                              &aniso4_lin,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK, false,
+                              VK_COMPARE_OP_NEVER, true, 4.0f);
     if (ok) {
         std::vector<uint8_t> got, want;
         uint32_t mismatches = 0;
@@ -1468,6 +1823,109 @@ int main() {
                    "integer sampled format rejected loudly");
         }
 
+        // 10. G6.6e depth compare and bounded anisotropy.  The RTL CTest
+        // (texture_sampling_sim) keeps its existing pixel rows: the new
+        // features are proven on the RTL by tests/tmu and run_tex_sim.py and
+        // on the host here.
+        const char* backend = std::getenv("AURORA_VK_BACKEND");
+        const bool rtl_sim = backend && std::string(backend) == "sim";
+        if (!rtl_sim) {
+            auto run_shadow = [&](const char* name, const Image& img,
+                                  VkSampler smp,
+                                  const std::vector<uint32_t>& raw,
+                                  bool is_f32, uint32_t maxv, bool linear,
+                                  uint32_t op, int wrap_mode,
+                                  int border_mode) {
+                std::vector<uint8_t> got_s;
+                VkResult submit = VK_SUCCESS;
+                bool g = draw_textured(ctx, &shadow_pipe, rp, fb, target, img,
+                                       smp, vb, rb, rb_mem, &got_s, &submit);
+                const std::vector<uint8_t> want_s = cpu_shadow_reference(
+                    raw, is_f32, maxv, is_f32 ? 4 : 2, linear, op, wrap_mode,
+                    border_mode);
+                uint32_t mm = 0;
+                g = g && submit == VK_SUCCESS &&
+                    compare_images(got_s, want_s, 0, name, &mm) && mm == 0;
+                EXPECT(g, name);
+                if (g)
+                    std::printf("ok   %s: %u/%u pixels exact\n", name,
+                                kW * kH, kW * kH);
+                ok = ok && g;
+            };
+            for (uint32_t op = 0; op < 8; op++) {
+                char name[96];
+                std::snprintf(name, sizeof name,
+                              "shadow D16 compare op %u (nearest)", op);
+                run_shadow(name, shadow_d16, shadow_op_sampler[op], raw16, false,
+                           65535, false, op, 0, 0);
+            }
+            run_shadow("shadow D16 LEQUAL linear", shadow_d16, shadow_linear,
+                       raw16, false, 65535, true, 3, 0, 0);
+            run_shadow("shadow D32 LEQUAL linear", shadow_d32, shadow_linear,
+                       raw32, true, 0, true, 3, 0, 0);
+            run_shadow("shadow R16 LESS nearest", shadow_r16, shadow_op_sampler[1],
+                       raw16, false, 65535, false, 1, 0, 0);
+            run_shadow("shadow R8 GREATER nearest", shadow_r8, shadow_op_sampler[4],
+                       raw8, false, 255, false, 4, 0, 0);
+            run_shadow("shadow D16 border white LEQUAL", shadow_d16,
+                       shadow_border, raw16, false, 65535, false, 3, 3, 2);
+            run_shadow("shadow D16 border transparent LEQUAL", shadow_d16,
+                       shadow_border, raw16, false, 65535, false, 3, 3, 0);
+
+            auto run_aniso = [&](const char* name, VkSampler smp,
+                                 uint32_t aniso, bool linear) {
+                std::vector<uint8_t> got_a;
+                VkResult submit = VK_SUCCESS;
+                bool g = draw_textured(ctx, &sample_pipe, rp, fb, target, tex,
+                                       smp, vb, rb, rb_mem, &got_a, &submit);
+                const std::vector<uint8_t> want_a =
+                    cpu_aniso_reference(aniso, linear);
+                uint32_t mm = 0;
+                g = g && submit == VK_SUCCESS &&
+                    compare_images(got_a, want_a, 0, name, &mm) && mm == 0;
+                EXPECT(g, name);
+                if (g)
+                    std::printf("ok   %s: %u/%u pixels exact\n", name,
+                                kW * kH, kW * kH);
+                ok = ok && g;
+            };
+            run_aniso("aniso 2x nearest", aniso2, 2, false);
+            run_aniso("aniso 4x nearest", aniso4_lin, 4, false);
+            run_aniso("aniso 2x linear", aniso2_lin, 2, true);
+            run_aniso("aniso 4x linear", aniso4, 4, true);
+
+            // Limits and loud rejection of unsupported combinations.
+            VkPhysicalDeviceProperties props{};
+            vkGetPhysicalDeviceProperties(ctx.phys, &props);
+            EXPECT(props.limits.maxSamplerAnisotropy == 4.0f,
+                   "maxSamplerAnisotropy reports 4x");
+            EXPECT(props.limits.maxSamplerLodBias == 8.0f,
+                   "maxSamplerLodBias reports 8");
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            VkSampler bad = VK_NULL_HANDLE;
+            si.anisotropyEnable = VK_TRUE;
+            si.maxAnisotropy = 8.0f;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "maxAnisotropy above 4 rejected loudly");
+            si.maxAnisotropy = 2.0f;
+            si.compareEnable = VK_TRUE;
+            si.compareOp = VK_COMPARE_OP_LESS;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &bad) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "compare + anisotropy rejected loudly");
+            VkSampler ok_cmp = VK_NULL_HANDLE;
+            si.anisotropyEnable = VK_FALSE;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &ok_cmp) ==
+                       VK_SUCCESS,
+                   "compare-only sampler accepted");
+            if (ok_cmp) vkDestroySampler(ctx.device, ok_cmp, nullptr);
+        }
         // 8. An image that was never transitioned to SHADER_READ_ONLY must
         // fail at draw time instead of sampling stale memory.
         {
@@ -1507,6 +1965,17 @@ int main() {
     if (linear_mirror) vkDestroySampler(ctx.device, linear_mirror, nullptr);
     if (nearest_border) vkDestroySampler(ctx.device, nearest_border, nullptr);
     if (linear_border) vkDestroySampler(ctx.device, linear_border, nullptr);
+    for (VkSampler s : shadow_op_sampler)
+        if (s) vkDestroySampler(ctx.device, s, nullptr);
+    if (shadow_linear)
+        vkDestroySampler(ctx.device, shadow_linear, nullptr);
+    if (shadow_border)
+        vkDestroySampler(ctx.device, shadow_border, nullptr);
+    if (aniso2) vkDestroySampler(ctx.device, aniso2, nullptr);
+    if (aniso4) vkDestroySampler(ctx.device, aniso4, nullptr);
+    if (aniso2_lin) vkDestroySampler(ctx.device, aniso2_lin, nullptr);
+    if (aniso4_lin) vkDestroySampler(ctx.device, aniso4_lin, nullptr);
+    destroy_pipeline(ctx, &shadow_pipe);
     destroy_pipeline(ctx, &sample_pipe);
     destroy_pipeline(ctx, &wrap_pipe);
     destroy_pipeline(ctx, &fetch_pipe);
@@ -1516,6 +1985,10 @@ int main() {
     destroy_image(ctx, &uninit_tex);
     destroy_image(ctx, &bc1_tex);
     destroy_image(ctx, &bc3_tex);
+    destroy_image(ctx, &shadow_r8);
+    destroy_image(ctx, &shadow_r16);
+    destroy_image(ctx, &shadow_d16);
+    destroy_image(ctx, &shadow_d32);
     destroy_image(ctx, &tex);
     destroy_image(ctx, &target);
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);

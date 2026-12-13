@@ -32,6 +32,7 @@ from aurora_asm import assembler, bc, emu, srgb  # noqa: E402
 
 SRC = os.path.join(ROOT, "tests/programs/tex_sample.s")
 MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
+DREF_SRC = os.path.join(ROOT, "tests/programs/tex_dref.s")
 NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
 DESC_BANK = 0x900         # rb value (const+0x900)
@@ -39,6 +40,8 @@ CONST_RTL = 0x700         # --const so 0x700 + 0x900 == DESC_IMAGE
 UV_ADDR = 0x1100
 XY_ADDR = 0x1200
 LOD_ADDR = 0x1300
+REF_ADDR = 0x1280
+DEPTH_BASES = {12: 0x4200, 13: 0x4300, 14: 0x4000, 15: 0x4100}
 TEX_ADDR = 0x1400
 STRIDED_BASE = 0x1600     # level 1 of the strided ladder (stride 0x200)
 MIP_STRIDE = 0x200
@@ -139,6 +142,48 @@ def fill_mips(image: bytearray) -> None:
                          240 - level * 50 - x,
                          20 + level * 40 + y,
                          80 + level * 30, 128 + level)
+
+
+
+
+def fill_depth(image: bytearray) -> None:
+    """4x4 depth images for R8/R16/D16/D32 at the DEPTH_BASES addresses."""
+    for y in range(4):
+        for x in range(4):
+            raw16 = 1000 + x * 4000 + y * 8000
+            image[DEPTH_BASES[12] + y * 4 + x] = (10 + x * 40 + y * 80) & 0xFF
+            off = DEPTH_BASES[13] + y * 8 + 2 * x
+            struct.pack_into("<H", image, off, raw16)
+            off = DEPTH_BASES[14] + y * 8 + 2 * x
+            struct.pack_into("<H", image, off, raw16)
+            off = DEPTH_BASES[15] + y * 16 + 4 * x
+            struct.pack_into("<f", image, off,
+                             0.05 + 0.10 * x + 0.20 * y)
+    # NaN texel for the unordered compare contract.
+    struct.pack_into("<I", image, DEPTH_BASES[15] + 3 * 16 + 4 * 3,
+                     0x7FC00000)
+
+
+def build_dref_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
+    prog = assembler.assemble_file(DREF_SRC)
+    image = bytearray(prog.image())
+    need = max(OUT_TEX + DUMP_SIZE, max(DEPTH_BASES.values()) + 0x100)
+    if len(image) < need:
+        image.extend(b"\0" * (need - len(image)))
+    uvs = [(0.05, 0.1), (0.2, 0.3), (0.35, 0.5), (0.5, 0.7),
+           (0.65, 0.9), (0.8, 0.2), (0.95, 0.6), (0.99, 0.4)] * 4
+    refs = [0.0, 0.05, 0.2, 0.4, 0.6, 0.8, 1.0, 0.333] * 4
+    for i, ((u, v), ref) in enumerate(zip(uvs[:32], refs[:32])):
+        struct.pack_into("<II", image, UV_ADDR + i * 8, f32_bits(u),
+                         f32_bits(v))
+        struct.pack_into("<I", image, REF_ADDR + i * 4, f32_bits(ref))
+    struct.pack_into("<I", image, REF_ADDR + 6 * 4, 0x7FC00000)  # NaN ref
+    fill_depth(image)
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+    return prog, bytes(image), bank
 
 
 def bc1_block(c0: int, c1: int, indices: int) -> bytes:
@@ -430,11 +475,27 @@ def main() -> int:
                                          flags=(0x10 << 8))),
         ("sRGB nearest mip decode", dict(filt=0, mip_count=4, fmt=1)),
         ("sRGB trilinear decode", dict(filt=1, mip_count=4, fmt=1, flags=2)),
+        ("aniso 2x nearest", dict(filt=0, mip_count=1, wu=0, wv=0,
+                                  flags=1 << 4)),
+        ("aniso 4x nearest repeat", dict(filt=0, mip_count=1, wu=1, wv=1,
+                                         flags=2 << 4)),
+        ("aniso 2x linear", dict(filt=1, mip_count=1, wu=0, wv=0,
+                                 flags=1 << 4)),
+        ("aniso 4x linear", dict(filt=1, mip_count=1, wu=0, wv=0,
+                                 flags=2 << 4)),
+        ("aniso 4x border white", dict(filt=0, mip_count=1, wu=3, wv=3,
+                                       flags=(2 << 4) | (2 << 2))),
+        ("aniso 2x trilinear", dict(filt=1, mip_count=4,
+                                    flags=2 | (1 << 4))),
+        ("aniso 4x trilinear", dict(filt=1, mip_count=4,
+                                    flags=2 | (2 << 4))),
     ]
     for name, desc in mip_cases:
         image = bytearray(mbase_image)
         bank = bytearray(mbase_bank)
-        put_desc(image, bank, wu=0, wv=0, **desc)
+        kw = dict(wu=0, wv=0)
+        kw.update(desc)
+        put_desc(image, bank, **kw)
         ref = run_emulator(mprog, bytes(image), bank, expect_fault=False,
                            tld_oob=False)
         dump = os.path.join(build, "tex_mip.dump")
@@ -486,19 +547,115 @@ def main() -> int:
           f"0x{len(got):x} bytes match the fixed model")
     positive += 1
 
+    # G6.6e: depth-compare differential (R8/R16/D16/D32, all compare ops,
+    # nearest and 2x2 weighted linear PCF, border interaction).
+    dprog, dbase_image, dbase_bank = build_dref_data()
+    depth_pitch = {12: 4, 13: 8, 14: 8, 15: 16}
+    dref_cases = []
+    for fmt in (12, 13, 14, 15):
+        for op in (1, 3, 6, 7):
+            dref_cases.append((f"format {fmt} cmp{op} nearest",
+                               dict(filt=0, wu=0, wv=0, fmt=fmt,
+                                    width=4, height=4,
+                                    base=DEPTH_BASES[fmt],
+                                    pitch=depth_pitch[fmt],
+                                    flags=(1 << 6) | (op << 16))))
+    for fmt in (14, 15):
+        for op in (1, 3, 4, 5):
+            dref_cases.append((f"format {fmt} cmp{op} linear",
+                               dict(filt=1, wu=0, wv=0, fmt=fmt,
+                                    width=4, height=4,
+                                    base=DEPTH_BASES[fmt],
+                                    pitch=depth_pitch[fmt],
+                                    flags=(1 << 6) | (op << 16))))
+    for border in (0, 1, 2):
+        dref_cases.append((f"compare border {border}",
+                           dict(filt=0, wu=3, wv=3, fmt=14,
+                                width=4, height=4,
+                                base=DEPTH_BASES[14], pitch=8,
+                                flags=(1 << 6) | (border << 2) | (3 << 16))))
+    for name, desc in dref_cases:
+        image = bytearray(dbase_image)
+        bank = bytearray(dbase_bank)
+        put_desc(image, bank, **desc)
+        ref = run_emulator(dprog, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, "tex_dref.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+        total_cycles += cycles
+        check(name + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {name}: RTL/emulator mismatch at "
+                        f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+        check(name + " exact", True,
+              f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
+
+    dref_bad = [
+        ("depth without compare", dict(filt=0, fmt=14, width=4, height=4,
+                                       base=DEPTH_BASES[14], pitch=8)),
+        ("linear depth without compare", dict(filt=1, fmt=14, width=4,
+                                              height=4,
+                                              base=DEPTH_BASES[14],
+                                              pitch=8)),
+        ("compare on RGBA8", dict(filt=0, flags=1 << 6)),
+        ("anisotropy code 3", dict(filt=0, flags=3 << 4)),
+        ("anisotropy on integer", dict(filt=0, fmt=2, flags=1 << 4)),
+        ("compare plus anisotropy", dict(filt=0, fmt=14, width=4, height=4,
+                                         base=DEPTH_BASES[14], pitch=8,
+                                         flags=(1 << 6) | (1 << 4))),
+    ]
+    for name, desc in dref_bad:
+        image = bytearray(dbase_image)
+        bank = bytearray(dbase_bank)
+        put_desc(image, bank, wu=0, wv=0, **desc)
+        run_emulator(dprog, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, "tex_dref_bad.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+        total_cycles += cycles
+        check(name + " faults", status & 0x4 != 0 and code == 1,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        faults += 1
+
+    # Compare is TEX-only: TLD with a compare descriptor faults at decode.
+    image = bytearray(base_image)
+    bank = bytearray(base_bank)
+    put_desc(image, bank, filt=0, wu=0, wv=0, fmt=14, width=4, height=4,
+             base=DEPTH_BASES[14], pitch=8, flags=1 << 6)
+    run_emulator(prog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(build, "tex_cmp_tld.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("compare with TLD faults", status & 0x4 != 0 and code == 1,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    faults += 1
+
     # Negative mip/format descriptors must fault loudly (code 1).
     bad_mip = [
         ("unsupported format", dict(filt=0, fmt=12)),
         ("integer format with linear filtering", dict(filt=1, fmt=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
-        ("reserved descriptor flags", dict(filt=0, flags=16)),
+        ("reserved descriptor flags", dict(filt=0, flags=0x80)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
     ]
     for name, desc in bad_mip:
         image = bytearray(mbase_image)
         bank = bytearray(mbase_bank)
-        put_desc(image, bank, wu=0, wv=0, **desc)
+        kw = dict(wu=0, wv=0)
+        kw.update(desc)
+        put_desc(image, bank, **kw)
         run_emulator(mprog, bytes(image), bank, expect_fault=True,
                      tld_oob=False)
         dump = os.path.join(build, "tex_mip_bad.dump")
@@ -529,6 +686,19 @@ def main() -> int:
     total_cycles += cycles
     check("invalid descriptor faults", status & 0x4 != 0 and code == 1,
           f"cycles={cycles} status=0x{status:x} fault={code}")
+
+    # Anisotropy does not apply to TLD: the TEX kernel faults when the same
+    # descriptor is used by the unfiltered texel fetch.
+    image = bytearray(base_image)
+    bank = bytearray(base_bank)
+    put_desc(image, bank, filt=0, wu=0, wv=0, flags=1 << 4)
+    run_emulator(prog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(build, "tex_aniso_tld.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("anisotropy with TLD faults", status & 0x4 != 0 and code == 1,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    faults += 1
 
     # Non-uniform descriptor offset: the AISA v1 TEX operand is warp-uniform.
     nprog = assembler.assemble_file(NONUNIF_SRC)

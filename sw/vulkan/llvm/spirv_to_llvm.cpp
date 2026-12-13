@@ -89,6 +89,8 @@ enum SpvOp : uint16_t {
     OpSampledImage = 86,
     OpImageSampleImplicitLod = 87,
     OpImageSampleExplicitLod = 88,
+    OpImageSampleDrefImplicitLod = 89,
+    OpImageSampleDrefExplicitLod = 90,
     OpImageFetch = 95,
     OpImageRead = 98,
     OpImageWrite = 99,
@@ -1215,7 +1217,7 @@ private:
                         break;
                     }
                     if (pt->kind == Type::Image) {
-                        if (pt->image_dim != 1 || pt->image_depth != 0 ||
+                        if (pt->image_dim != 1 || pt->image_depth > 1 ||
                             pt->image_arrayed != 0 || pt->image_ms != 0 ||
                             pt->image_sampled != 1)
                             return fail(error,
@@ -1228,7 +1230,7 @@ private:
                             return fail(error,
                                         "sampled image '" + label +
                                             "' has a bad image type");
-                        if (it->image_dim != 1 || it->image_depth != 0 ||
+                        if (it->image_dim != 1 || it->image_depth > 1 ||
                             it->image_arrayed != 0 || it->image_ms != 0 ||
                             it->image_sampled != 1)
                             return fail(error,
@@ -1906,6 +1908,8 @@ private:
                  "declare void @aurora.coop_store(i32, i32, i32, i32, i32, i32, i32)",
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
+                 "declare float @aurora.texture_sample_dref"
+                 "(i32, float, float, float)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
@@ -2203,6 +2207,8 @@ private:
             case OpCooperativeMatrixLengthKHR:
             case OpImageRead:
             case OpImageQuerySize:
+            case OpImageSampleDrefImplicitLod:
+            case OpImageSampleDrefExplicitLod:
                 return true;
             default:
                 return false;
@@ -4119,6 +4125,61 @@ private:
         return true;
     }
 
+    bool image_sample_dref(const Insn& ins, bool explicit_lod,
+                           std::string* error) {
+        const char* what = explicit_lod ? "OpImageSampleDrefExplicitLod"
+                                        : "OpImageSampleDrefImplicitLod";
+        if (ins.args.size() < 5)
+            return fail(error, std::string("malformed ") + what);
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt || rt->kind != Type::Float || rt->width != 32)
+            return fail(error, std::string(what) +
+                                   " result must be a 32-bit float scalar");
+        const uint32_t result_id = ins.args[1];
+        Emitted image, coord, dref;
+        if (!operand(ins.args[2], &image, error) ||
+            !operand(ins.args[3], &coord, error) ||
+            !operand(ins.args[4], &dref, error))
+            return false;
+        if (!image.sampled_image || image.image_only)
+            return fail(error, std::string(what) +
+                                   " requires a loaded combined "
+                                   "`sampler2DShadow`");
+        if (!coord.is_vector() || coord.count() < 2)
+            return fail(error, std::string(what) +
+                                   " coordinate must be a vec2");
+        if (dref.ty != "float")
+            return fail(error, std::string(what) +
+                                   " reference must be a float");
+        if (explicit_lod) {
+            if (ins.args.size() < 7 || ins.args[5] != 2) {
+                *error = std::string(what) +
+                         " requires an explicit Lod operand (no derivatives)";
+                return false;
+            }
+            uint32_t lod = 0;
+            if (!constant_u32(ins.args[6], &lod) || lod != 0)
+                return fail(error,
+                            "explicit-LOD Dref sampling supports only Lod 0");
+        } else if (ins.args.size() > 5) {
+            if (ins.args[5] != 0)
+                return fail(error,
+                            std::string(what) +
+                                " image operands (bias/gradients/offsets) "
+                                "are not supported");
+        }
+        Emitted out;
+        out.ty = "float";
+        out.uniform = false;
+        out.text = tmp_expr(
+            "call float @aurora.texture_sample_dref(i32 " +
+            std::to_string(image.tex_desc) + ", float " +
+            coord.comp(0).text + ", float " + coord.comp(1).text +
+            ", float " + dref.text + ")");
+        values_[result_id] = out;
+        return true;
+    }
+
     bool image_fetch(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4) return fail(error, "malformed OpImageFetch");
         if (!image_result_type(ins.args[0], "OpImageFetch", error)) return false;
@@ -5199,6 +5260,10 @@ private:
                 return image_sample(ins, false, error);
             case OpImageSampleExplicitLod:
                 return image_sample(ins, true, error);
+            case OpImageSampleDrefImplicitLod:
+                return image_sample_dref(ins, false, error);
+            case OpImageSampleDrefExplicitLod:
+                return image_sample_dref(ins, true, error);
             case OpImageFetch:
                 return image_fetch(ins, error);
             case OpImage:

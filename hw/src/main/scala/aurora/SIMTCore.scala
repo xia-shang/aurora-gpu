@@ -1495,7 +1495,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.treq.bits.laneMask := 0.U
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
-    io.treq.bits.lod(l) := 0.U
+    io.treq.bits.lod(l) := 0.U; io.treq.bits.dref(l) := 0.U
   }
   io.tresp.ready := false.B
   when(state === sTex) {
@@ -1508,6 +1508,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
       io.treq.bits.u(l) := aVal(l)
       io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
       io.treq.bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
+      // Compare reference: ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
+      io.treq.bits.dref(l) := Mux(d.opBase === ISA.Tex.TXL.U,
+        srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
+        srcVal((d.ra +& 2.U)(4, 0), d.raUni, l))
     }
     io.tresp.ready := true.B
     when(io.treq.fire) { texIssued := true.B }

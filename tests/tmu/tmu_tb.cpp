@@ -118,6 +118,15 @@ struct Level {
   uint32_t w = 1, h = 1, pitch = 4, rows = 1;
 };
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
+static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
+static uint32_t fmt_bpp(uint32_t fmt) {
+  return fmt == 12 ? 1 : (fmt == 13 || fmt == 14) ? 2 : 4;
+}
+static uint32_t aniso_n(const Desc &d) { return 1u << ((d.flags >> 4) & 3u); }
+static bool compare_enabled(const Desc &d) {
+  return is_depth(d.format) && ((d.flags >> 6) & 1u) != 0;
+}
+static uint32_t compare_op(const Desc &d) { return (d.flags >> 16) & 7u; }
 static uint32_t block_bytes(uint32_t fmt) {
   return (fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 || fmt == 11) ? 16 : 8;
 }
@@ -129,7 +138,8 @@ static Level levelOf(const Desc &d, uint32_t i) {
   if (i == 0) {
     l.pitch = d.pitch;
   } else {
-    l.pitch = bc ? ((l.w + 3) / 4) * block_bytes(d.format) : l.w * 4;
+    l.pitch = bc ? ((l.w + 3) / 4) * block_bytes(d.format)
+                 : l.w * fmt_bpp(d.format);
   }
   l.rows = bc ? (l.h + 3) / 4 : l.h;
   if (d.mipStride) {
@@ -141,7 +151,7 @@ static Level levelOf(const Desc &d, uint32_t i) {
       const uint32_t h = std::max(1u, d.height >> j);
       const uint32_t p = j == 0 ? d.pitch
                                 : (bc ? ((w + 3) / 4) * block_bytes(d.format)
-                                      : w * 4);
+                                      : w * fmt_bpp(d.format));
       const uint32_t rows = bc ? (h + 3) / 4 : h;
       off += static_cast<uint64_t>(p) * rows;
     }
@@ -173,18 +183,75 @@ static std::array<uint8_t, 4> getTexel(uint64_t base, uint32_t pitch,
 }
 
 // Exact fixed-point sample for one lane.  op: 0 TEX, 1 TXL, 3 TLD.
-// Returns RGBA bits: F32 for colour/sRGB formats, raw integer for RGBA8
-// UINT/SINT.  BC formats decode to RGBA8 before filtering.
+// Returns RGBA bits: F32 for colour/sRGB/depth-compare formats, raw integer
+// for RGBA8 UINT/SINT.  BC formats decode to RGBA8 before filtering.
+static bool is_nan32(uint32_t x) {
+  return (x & 0x7f800000u) == 0x7f800000u && (x & 0x007fffffu) != 0;
+}
+static bool cmp_int(uint32_t op, uint64_t a, uint64_t b) {
+  switch (op) {
+    case 1: return a < b;
+    case 2: return a == b;
+    case 3: return a <= b;
+    case 4: return a > b;
+    case 5: return a != b;
+    case 6: return a >= b;
+    case 7: return true;
+    default: return false;
+  }
+}
+static bool cmp_float(uint32_t op, uint32_t a, uint32_t b) {
+  const bool an = is_nan32(a), bn = is_nan32(b);
+  const bool az = (a & 0x7fffffffu) == 0, bz = (b & 0x7fffffffu) == 0;
+  const bool eq = (a == b) || (az && bz);
+  const bool sa = (a >> 31) != 0, sb = (b >> 31) != 0;
+  const bool lt = (sa != sb) ? (sa && !(az && bz))
+                             : (sa ? (a & 0x7fffffffu) > (b & 0x7fffffffu)
+                                   : (a & 0x7fffffffu) < (b & 0x7fffffffu));
+  const bool ordered = !an && !bn;
+  switch (op) {
+    case 1: return ordered && lt;
+    case 2: return ordered && eq;
+    case 3: return ordered && (lt || eq);
+    case 4: return ordered && !lt && !eq;
+    case 5: return !ordered || !eq;
+    case 6: return ordered && !lt;
+    case 7: return true;
+    default: return false;
+  }
+}
+static uint32_t ref_unorm(uint32_t refBits, uint32_t maxv) {
+  float f;
+  std::memcpy(&f, &refBits, 4);
+  const uint64_t q = q16_clamped(f);
+  return static_cast<uint32_t>((q * maxv + 32768) >> 16);
+}
+static uint32_t cmp_bit(const Desc &d, uint32_t raw, uint32_t refBits) {
+  bool pass;
+  if (d.format == 15) {
+    pass = cmp_float(compare_op(d), refBits, raw);
+  } else {
+    const uint32_t maxv = d.format == 12 ? 255u : 65535u;
+    pass = cmp_int(compare_op(d), ref_unorm(refBits, maxv), raw);
+  }
+  return pass ? 255u : 0u;
+}
+
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
-                                           uint32_t lodBits = 0) {
+                                           uint32_t lodBits = 0,
+                                           uint32_t refBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
   const bool integer_fmt = d.format == 2 || d.format == 3;
+  const bool depth = is_depth(d.format);
+  const bool cmp = compare_enabled(d);
+  const uint32_t bpp = fmt_bpp(d.format);
   const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
                     d.format == 9 || (d.flags & 1u) != 0;
   const uint32_t bb = bc ? block_bytes(d.format) : 0;
   auto encode = [&](uint8_t c) -> uint32_t {
+    if (cmp) return f2b(c / 255.0f);
     if (integer_fmt) {
       if (d.format == 3)
         return static_cast<uint32_t>(static_cast<int32_t>(
@@ -205,8 +272,15 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
           aurora::tex::decode_bc(d.format, block, (y & 3) * 4 + (x & 3));
       return std::array<uint8_t, 4>{c.r, c.g, c.b, c.a};
     }
-    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + 4ull * x;
+    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
+  };
+  auto fetch_raw = [&](uint32_t mip, uint32_t x, uint32_t y) -> uint32_t {
+    Level l = levelOf(d, mip);
+    uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
+    if (bpp == 1) return mem[p];
+    if (bpp == 2) return mem[p] | (static_cast<uint32_t>(mem[p + 1]) << 8);
+    return mem32(p);
   };
   if (op == 3) {
     auto c = fetch(0, static_cast<uint32_t>(static_cast<int32_t>(uBits)),
@@ -217,6 +291,16 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
   if ((d.wrapU == 3 && outside01(u)) || (d.wrapV == 3 && outside01(v))) {
+    if (cmp) {
+      const uint32_t border = (d.flags >> 2) & 0x3;
+      const uint32_t white = border == 2 ? 1u : 0u;
+      uint32_t raw;
+      if (d.format == 15) raw = white ? f2b(1.0f) : 0u;
+      else raw = white ? (d.format == 12 ? 255u : 65535u) : 0u;
+      const uint32_t b = cmp_bit(d, raw, refBits);
+      const uint32_t e = f2b(static_cast<float>(b) / 255.0f);
+      return {e, e, e, e};
+    }
     const uint32_t one = f2b(1.0f), zero = f2b(0.0f);
     const uint32_t border = (d.flags >> 2) & 0x3;
     if (border == 2) return {one, one, one, one};
@@ -225,25 +309,49 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   const uint32_t qu = coord_q16(u, d.wrapU);
   const uint32_t qv = coord_q16(v, d.wrapV);
 
-  auto sampleMip = [&](uint32_t mip) {
+  // Bounded fixed-LOD anisotropy: N sub-samples along U inside one texel.
+  int32_t offsets[4] = {0, 0, 0, 0};
+  const uint32_t an = aniso_n(d);
+  if (an == 2) { offsets[0] = -16384; offsets[1] = 16384; }
+  if (an == 4) { offsets[0] = -24576; offsets[1] = -8192;
+                 offsets[2] = 8192; offsets[3] = 24576; }
+  auto sampleMip = [&](uint32_t mip, int32_t off) {
     Level l = levelOf(d, mip);
-    const uint64_t sx = static_cast<uint64_t>(qu) * l.w;
-    const uint64_t sy = static_cast<uint64_t>(qv) * l.h;
+    const int64_t sx = static_cast<int64_t>(qu) * l.w + off;
+    const int64_t sy = static_cast<int64_t>(qv) * l.h;
     if (!bilinear) {
-      uint32_t x = clampIndex(static_cast<int64_t>(sx >> 16), l.w);
-      uint32_t y = clampIndex(static_cast<int64_t>(sy >> 16), l.h);
+      uint32_t x = clampIndex(sx >> 16, l.w);
+      uint32_t y = clampIndex(sy >> 16, l.h);
+      if (cmp) {
+        const uint32_t b = cmp_bit(d, fetch_raw(mip, x, y), refBits);
+        return std::array<uint8_t, 4>{static_cast<uint8_t>(b),
+                                      static_cast<uint8_t>(b),
+                                      static_cast<uint8_t>(b), 255};
+      }
       return fetch(mip, x, y);
     }
-    const int64_t fxs = static_cast<int64_t>(sx) - 32768;
-    const int64_t fys = static_cast<int64_t>(sy) - 32768;
+    const int64_t fxs = sx - 32768;
+    const int64_t fys = sy - 32768;
     int64_t x0 = fxs >> 16;  // arithmetic floor
     int64_t y0 = fys >> 16;
     uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
     uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
-    auto c00 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0, l.h));
-    auto c10 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0, l.h));
-    auto c01 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0 + 1, l.h));
-    auto c11 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0 + 1, l.h));
+    std::array<uint8_t, 4> c00, c10, c01, c11;
+    if (cmp) {
+      auto bit = [&](int64_t xi, int64_t yi) {
+        const uint8_t b = static_cast<uint8_t>(
+            cmp_bit(d, fetch_raw(mip, clampIndex(xi, l.w),
+                                 clampIndex(yi, l.h)), refBits));
+        return std::array<uint8_t, 4>{b, b, b, 255};
+      };
+      c00 = bit(x0, y0); c10 = bit(x0 + 1, y0);
+      c01 = bit(x0, y0 + 1); c11 = bit(x0 + 1, y0 + 1);
+    } else {
+      c00 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0, l.h));
+      c10 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0, l.h));
+      c01 = fetch(mip, clampIndex(x0, l.w), clampIndex(y0 + 1, l.h));
+      c11 = fetch(mip, clampIndex(x0 + 1, l.w), clampIndex(y0 + 1, l.h));
+    }
     std::array<uint8_t, 4> out{};
     const int64_t invx = 65536 - tx, invy = 65536 - ty;
     for (int c = 0; c < 4; c++) {
@@ -255,6 +363,17 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                      static_cast<uint64_t>(h1) * ty;
       out[c] = static_cast<uint8_t>((val + (1ull << 31)) >> 32);
     }
+    return out;
+  };
+  auto anisoMip = [&](uint32_t mip) {
+    std::array<uint8_t, 4> out{};
+    uint32_t sum[4] = {0, 0, 0, 0};
+    for (uint32_t s = 0; s < an; s++) {
+      auto c = sampleMip(mip, offsets[s]);
+      for (int ch = 0; ch < 4; ch++) sum[ch] += c[ch];
+    }
+    for (int ch = 0; ch < 4; ch++)
+      out[ch] = static_cast<uint8_t>((sum[ch] + an / 2) / an);
     return out;
   };
 
@@ -274,14 +393,19 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
     uint32_t w = static_cast<uint32_t>(lq & 0xffff);
     const uint32_t b = std::min(a + 1, mips - 1);
     if (a == b) w = 0;
-    auto ca = sampleMip(a), cb = sampleMip(b);
+    auto ca = anisoMip(a), cb = anisoMip(b);
     for (int ch = 0; ch < 4; ch++)
       c[ch] = static_cast<uint8_t>((ca[ch] * (65536 - w) + cb[ch] * w +
                                     32768) >> 16);
   } else {
     const uint32_t mip = std::min<uint32_t>(
         static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
-    c = sampleMip(mip);
+    c = anisoMip(mip);
+  }
+  (void)depth;
+  if (cmp) {
+    const uint32_t e = encode(c[0]);
+    return {e, e, e, e};
   }
   return {encode(c[0]), encode(c[1]), encode(c[2]), encode(c[3])};
 }
@@ -325,6 +449,7 @@ static void memAfterEdge(bool reqFire, uint64_t reqAddr, bool respFire) {
 static uint32_t *uregs[32];
 static uint32_t *vregs[32];
 static uint32_t *lregs[32];
+static uint32_t *dregs[32];
 static uint32_t *rregs[32];
 static uint32_t *gregs[32];
 static uint32_t *bregs[32];
@@ -354,6 +479,7 @@ static void initPointers() {
   PTRS(uregs, req_bits_u);
   PTRS(vregs, req_bits_v);
   PTRS(lregs, req_bits_lod);
+  PTRS(dregs, req_bits_dref);
   PTRS(rregs, resp_bits_r);
   PTRS(gregs, resp_bits_g);
   PTRS(bregs, resp_bits_b);
@@ -370,7 +496,8 @@ struct Sample {
 static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t u[32], const uint32_t v[32],
                      uint64_t maxCycles = 200000, bool txl = false,
-                     const uint32_t *lod = nullptr) {
+                     const uint32_t *lod = nullptr,
+                     const uint32_t *dref = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
@@ -380,6 +507,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *uregs[l] = u[l];
     *vregs[l] = v[l];
     *lregs[l] = lod ? lod[l] : 0;
+    *dregs[l] = dref ? dref[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -396,6 +524,7 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
       for (int l = 0; l < 32; l++) {
         *uregs[l] = u[l]; *vregs[l] = v[l];
         *lregs[l] = lod ? lod[l] : 0;
+        *dregs[l] = dref ? dref[l] : 0;
       }
     } else {
       dut->io_req_valid = 0;
@@ -445,14 +574,16 @@ static void expectLaneExact(const char *name, const Sample &s, uint32_t lane,
 static void runModelCase(const char *name, const Desc &d, bool tld,
                          bool bilinear, uint32_t mask, const uint32_t u[32],
                          const uint32_t v[32], bool txl = false,
-                         const uint32_t *lod = nullptr) {
-  Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod);
+                         const uint32_t *lod = nullptr,
+                         const uint32_t *dref = nullptr) {
+  Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref);
   check(!got.fault, name);
   const int op = tld ? 3 : (txl ? 1 : 0);
   bool all = true;
   for (int l = 0; l < 32; l++) {
     if (!(mask & (1u << l))) continue;
-    auto want = modelSample(d, op, bilinear, u[l], v[l], lod ? lod[l] : 0);
+    auto want = modelSample(d, op, bilinear, u[l], v[l], lod ? lod[l] : 0,
+                            dref ? dref[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -899,12 +1030,216 @@ int main(int argc, char **argv) {
   writeDesc(0x900, d);
   pulseInvalidate();
 
+  // ------------------------------------------------------------------
+  // G6.6e: depth-compare sampling (R8/R16/D16/D32).
+  // ------------------------------------------------------------------
+  const char *cmp_names[8] = {"never", "less", "equal", "lequal",
+                              "greater", "notequal", "gequal", "always"};
+  {
+    // 4x4 depth images with distinct raw values.
+    Desc dr8; dr8.base = 0x10000; dr8.width = 4; dr8.height = 4;
+    dr8.pitch = 4; dr8.format = 12;
+    Desc dr16 = dr8; dr16.base = 0x10800; dr16.pitch = 8; dr16.format = 13;
+    Desc dd16 = dr8; dd16.base = 0x11000; dd16.pitch = 8; dd16.format = 14;
+    Desc dd32 = dr8; dd32.base = 0x11800; dd32.pitch = 16; dd32.format = 15;
+    for (uint32_t y = 0; y < 4; y++) {
+      for (uint32_t x = 0; x < 4; x++) {
+        mem[dr8.base + y * dr8.pitch + x] =
+            static_cast<uint8_t>(10 + x * 40 + y * 80);
+        const uint16_t v16 = static_cast<uint16_t>(1000 + x * 4000 + y * 8000);
+        mem[dr16.base + y * dr16.pitch + 2 * x] = v16 & 0xff;
+        mem[dr16.base + y * dr16.pitch + 2 * x + 1] = v16 >> 8;
+        mem[dd16.base + y * dd16.pitch + 2 * x] = v16 & 0xff;
+        mem[dd16.base + y * dd16.pitch + 2 * x + 1] = v16 >> 8;
+        const float depth = 0.05f + 0.10f * static_cast<float>(x) +
+                            0.20f * static_cast<float>(y);
+        put32(dd32.base + y * dd32.pitch + 4 * x, f2b(depth));
+      }
+    }
+    // One NaN texel and a NaN reference exercise the unordered contract.
+    put32(dd32.base + 3 * dd32.pitch + 4 * 3, 0x7fc00000u);
+
+    float cu[8] = {0.05f, 0.2f, 0.35f, 0.5f, 0.65f, 0.8f, 0.95f, 0.99f};
+    float cv[8] = {0.1f, 0.3f, 0.5f, 0.7f, 0.9f, 0.2f, 0.6f, 0.4f};
+    float cr[8] = {0.0f, 0.05f, 0.2f, 0.4f, 0.6f, 0.8f, 1.0f, 0.333f};
+    uint32_t refs[32]{};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &cu[l], 4);
+      std::memcpy(&v[l], &cv[l], 4);
+      std::memcpy(&refs[l], &cr[l], 4);
+    }
+    refs[6] = 0x7fc00000u;  // NaN reference lane
+
+    struct FmtCase { Desc d; const char *name; };
+    FmtCase fmts[4] = {{dr8, "R8_UNORM"}, {dr16, "R16_UNORM"},
+                       {dd16, "D16_UNORM"}, {dd32, "D32_SFLOAT"}};
+    for (const FmtCase &f : fmts) {
+      for (uint32_t op = 0; op < 8; op++) {
+        Desc dc = f.d;
+        dc.flags = (1u << 6) | (op << 16);
+        writeDesc(0x900, dc);
+        pulseInvalidate();
+        char name[128];
+        std::snprintf(name, sizeof name, "%s compare %s nearest",
+                      f.name, cmp_names[op]);
+        runModelCase(name, dc, false, false, 0x7f, u, v, false, nullptr,
+                     refs);
+      }
+    }
+    for (const FmtCase &f : fmts) {
+      Desc dc = f.d;
+      for (uint32_t op = 1; op <= 6; op++) {
+        dc.flags = (1u << 6) | (op << 16);
+        dc.filter = 1;
+        writeDesc(0x900, dc);
+        pulseInvalidate();
+        char name[128];
+        std::snprintf(name, sizeof name, "%s compare %s linear",
+                      f.name, cmp_names[op]);
+        runModelCase(name, dc, false, true, 0x7f, u, v, false, nullptr,
+                     refs);
+      }
+    }
+
+    // CLAMP_TO_BORDER interaction: compare against the border depth.
+    for (uint32_t border = 0; border < 3; border++) {
+      Desc db = dd16;
+      db.wrapU = 3;
+      db.wrapV = 3;
+      db.flags = (1u << 6) | (border << 2) | (3u << 16);  // LEQUAL
+      writeDesc(0x900, db);
+      pulseInvalidate();
+      float bou[4] = {-0.1f, 1.1f, 0.5f, 2.0f};
+      float bov[4] = {0.5f, 0.5f, -0.2f, 0.5f};
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &bou[l], 4);
+        std::memcpy(&v[l], &bov[l], 4);
+      }
+      const char *bn[3] = {"compare transparent border",
+                           "compare opaque black border",
+                           "compare opaque white border"};
+      runModelCase(bn[border], db, false, false, 0xf, u, v, false, nullptr,
+                   refs);
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // G6.6e: bounded fixed-LOD anisotropy (1/2/4 taps along U).
+  // ------------------------------------------------------------------
+  {
+    float au[8] = {0.0f, 0.13f, 0.27f, 0.41f, 0.55f, 0.69f, 0.83f, 0.97f};
+    float av[8] = {0.07f, 0.23f, 0.39f, 0.51f, 0.67f, 0.79f, 0.91f, 0.15f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &au[l], 4);
+      std::memcpy(&v[l], &av[l], 4);
+    }
+    // RGBA8 8x8 at 0x20000, distinct texels.
+    Desc da; da.base = 0x20000; da.width = 8; da.height = 8; da.pitch = 32;
+    for (uint32_t y = 0; y < 8; y++)
+      for (uint32_t x = 0; x < 8; x++)
+        putTexel(da.base, da.pitch, x, y,
+                 static_cast<uint8_t>(17 + x * 21 + y * 5),
+                 static_cast<uint8_t>(203 - x * 7 - y * 11),
+                 static_cast<uint8_t>(x * 30 + y), 200 + y);
+    for (uint32_t code = 1; code <= 2; code++) {
+      for (uint32_t filt = 0; filt <= 1; filt++) {
+        Desc dan = da;
+        dan.flags = code << 4;
+        dan.filter = filt;
+        writeDesc(0x900, dan);
+        pulseInvalidate();
+        char name[96];
+        std::snprintf(name, sizeof name, "aniso %ux %s clamp",
+                      1u << code, filt ? "linear" : "nearest");
+        runModelCase(name, dan, false, filt != 0, 0xff, u, v);
+      }
+    }
+    for (uint32_t code = 1; code <= 2; code++) {
+      Desc dan = da;
+      dan.flags = code << 4;
+      dan.wrapU = 1;
+      dan.wrapV = 1;
+      writeDesc(0x900, dan);
+      pulseInvalidate();
+      char name[96];
+      std::snprintf(name, sizeof name, "aniso %ux nearest repeat", 1u << code);
+      runModelCase(name, dan, false, false, 0xff, u, v);
+    }
+    for (uint32_t code = 1; code <= 2; code++) {
+      Desc dan = da;
+      dan.flags = (code << 4) | (2u << 2);
+      dan.wrapU = 3;
+      dan.wrapV = 3;
+      writeDesc(0x900, dan);
+      pulseInvalidate();
+      float bou[4] = {-0.2f, 1.2f, 0.4f, 0.6f};
+      float bov[4] = {0.4f, 0.4f, -0.3f, 1.3f};
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &bou[l], 4);
+        std::memcpy(&v[l], &bov[l], 4);
+      }
+      char name[96];
+      std::snprintf(name, sizeof name, "aniso %ux border white", 1u << code);
+      runModelCase(name, dan, false, false, 0xf, u, v);
+    }
+
+    // Anisotropy + trilinear over the existing 8x8 mip ladder.
+    for (uint32_t code = 1; code <= 2; code++) {
+      Desc dat = dm;
+      dat.filter = 1;
+      dat.flags = 2u | (code << 4);
+      writeDesc(0x900, dat);
+      pulseInvalidate();
+      float tl[8] = {0.0f, 0.3f, 0.7f, 1.0f, 1.3f, 1.7f, 2.2f, 2.8f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&u[l], &mu, 4);
+        std::memcpy(&v[l], &mv, 4);
+        std::memcpy(&lodBits[l], &tl[l], 4);
+      }
+      char name[96];
+      std::snprintf(name, sizeof name, "aniso %ux trilinear", 1u << code);
+      runModelCase(name, dat, false, true, 0xff, u, v, true, lodBits);
+    }
+  }
+  writeDesc(0x900, d);
+  pulseInvalidate();
+
+  // G6.6e loud rejections.
+  {
+    Desc dcmp = d; dcmp.flags = 1u << 6;  // compare on RGBA8
+    Desc dnc; dnc.base = 0x11000; dnc.width = 4; dnc.height = 4;
+    dnc.pitch = 8; dnc.format = 14;        // depth without compare enable
+    Desc dlc = dnc; dlc.filter = 1;        // linear depth without compare
+    Desc dac = d; dac.flags = (1u << 6) | (1u << 4);  // compare + aniso
+    Desc dan3 = d; dan3.flags = 3u << 4;   // reserved anisotropy code
+    Desc dint = d; dint.format = 2; dint.flags = 1u << 4;  // integer + aniso
+    Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
+    Desc dctld = dnc; dctld.flags = 1u << 6;  // compare + TLD/TXL
+    struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
+    Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
+                    {dnc, false, false, "depth without compare faults"},
+                    {dlc, false, false, "linear depth without compare faults"},
+                    {dac, false, false, "compare with anisotropy faults"},
+                    {dan3, false, false, "anisotropy code 3 faults"},
+                    {dint, false, false, "anisotropy on integer format faults"},
+                    {daniso, true, false, "anisotropy with TLD faults"},
+                    {dctld, true, false, "compare with TLD faults"},
+                    {dctld, false, true, "compare with TXL faults"}};
+    for (const Bad2 &b : bads2) {
+      writeDesc(0x900, b.d);
+      pulseInvalidate();
+      Sample r = runTmu(b.tld, 0x900, 0x1, u, v, 200000, b.txl, nullptr,
+                        nullptr);
+      check(r.fault && r.code == 1, b.what);
+    }
+  }
+
   // Loud rejection of unsupported formats, mip counts, strides and flags.
   struct Bad { Desc d; const char *what; };
   Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
-  Desc dfl = d; dfl.flags = 16;  // reserved bit 4
+  Desc dfl = d; dfl.flags = 0x80;  // reserved bit 7
   Desc dfl2 = d; dfl2.flags = 3u << 2;  // border colour 3 is unsupported
   Desc dil = d; dil.format = 2; dil.filter = 1;  // integer + linear
   Bad bads[] = {{df, "unsupported format faults"},
