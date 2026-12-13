@@ -44,6 +44,10 @@ struct RingCfg {
   bool clearFault = false;
   bool irqClear = false;
   uint32_t watchdog = 0;
+  // G7.2 per-context page-table state.
+  uint32_t ptEnable = 0;
+  uint64_t ptSatp = 0;
+  uint32_t ptVmid = 0;
 };
 
 static VCommandProcessor *dut;
@@ -63,6 +67,12 @@ static int memWrites = 0;
 static uint64_t activeCycles[CFG_COUNT] = {0};
 static int activeSwitches = 0;
 static int lastActive = -1;
+
+// G7.2 page-table switch evidence. The CP pulses flush-by-ASID only when an
+// incoming context reuses the ASID of the previous context with a different
+// satp root.
+static int flushAsidPulses = 0;
+static uint32_t lastFlushAsid = 0xffffffffu;
 
 // A CU completion fault with explicit evidence, driven into the CP. The CP must
 // enter its launch-wait state before the WgDone is valid; the drive stays
@@ -86,6 +96,12 @@ static void armWgFault(const CuFault &f, uint32_t wgId) {
   wgFaultId = wgId;
 }
 static void disarmWgFault() { wgFaultDrive = false; }
+
+// Sv39 satp: MODE=8, 9-bit ASID, root PPN.
+static uint64_t makeSatp(uint64_t root, uint32_t asid) {
+  return (uint64_t(8) << 60) | (uint64_t(asid & 0x1ffu) << 44) |
+         ((root >> 12) & 0xffffffffffull);
+}
 
 static void check(bool cond, const std::string &what) {
   if (!cond) {
@@ -139,6 +155,9 @@ static void driveInputs() {
   dut->io_rings_0_clearFault = cfg[0].clearFault;
   dut->io_rings_0_irqClear = cfg[0].irqClear;
   dut->io_rings_0_watchdog = cfg[0].watchdog;
+  dut->io_rings_0_ptEnable = cfg[0].ptEnable;
+  dut->io_rings_0_ptSatp = cfg[0].ptSatp;
+  dut->io_rings_0_ptVmid = cfg[0].ptVmid;
 
   dut->io_rings_1_enable = cfg[1].enable;
   dut->io_rings_1_base = cfg[1].base;
@@ -152,6 +171,9 @@ static void driveInputs() {
   dut->io_rings_1_clearFault = cfg[1].clearFault;
   dut->io_rings_1_irqClear = cfg[1].irqClear;
   dut->io_rings_1_watchdog = cfg[1].watchdog;
+  dut->io_rings_1_ptEnable = cfg[1].ptEnable;
+  dut->io_rings_1_ptSatp = cfg[1].ptSatp;
+  dut->io_rings_1_ptVmid = cfg[1].ptVmid;
 
   dut->io_rings_2_enable = cfg[2].enable;
   dut->io_rings_2_base = cfg[2].base;
@@ -165,6 +187,9 @@ static void driveInputs() {
   dut->io_rings_2_clearFault = cfg[2].clearFault;
   dut->io_rings_2_irqClear = cfg[2].irqClear;
   dut->io_rings_2_watchdog = cfg[2].watchdog;
+  dut->io_rings_2_ptEnable = cfg[2].ptEnable;
+  dut->io_rings_2_ptSatp = cfg[2].ptSatp;
+  dut->io_rings_2_ptVmid = cfg[2].ptVmid;
 
   dut->io_rings_3_enable = cfg[3].enable;
   dut->io_rings_3_base = cfg[3].base;
@@ -178,6 +203,9 @@ static void driveInputs() {
   dut->io_rings_3_clearFault = cfg[3].clearFault;
   dut->io_rings_3_irqClear = cfg[3].irqClear;
   dut->io_rings_3_watchdog = cfg[3].watchdog;
+  dut->io_rings_3_ptEnable = cfg[3].ptEnable;
+  dut->io_rings_3_ptSatp = cfg[3].ptSatp;
+  dut->io_rings_3_ptVmid = cfg[3].ptVmid;
 
   dut->io_clockCount = cycles;
 
@@ -244,6 +272,10 @@ static void step() {
   if (active >= 0 && active != lastActive) {
     activeSwitches++;
     lastActive = active;
+  }
+  if (dut->io_mmuFlushAsid) {
+    flushAsidPulses++;
+    lastFlushAsid = dut->io_mmuFlushAsidVal;
   }
 
   dut->clock = 1;
@@ -480,6 +512,11 @@ int main(int argc, char **argv) {
   cfg[2].irqMask = 0xF; cfg[2].enable = true;
 
   resetDut();
+
+  // Context 0 (and every other context) resets to the legacy physical-address
+  // ABI: translation disabled, satp 0. A single-ring driver is unaffected.
+  check(!dut->io_mmuEnable && dut->io_mmuSatp == 0 && dut->io_mmuVmid == 0,
+        "contexts default to the legacy MMU-bypass ABI");
 
   // ---- phase 1: priority schedules ctx1, preempt at a command boundary ---
   bool preempted = false;
@@ -855,6 +892,125 @@ int main(int argc, char **argv) {
   pulseClearFault(1);
   check(!fault(1) && !evValid(1) && evPc(1) == 0,
         "clearFault cleared context 1 evidence");
+
+  // ---- phase 11: per-context page tables and switch shootdown -------------
+  // Two contexts use the same ASID with different satp roots. The CP must
+  // present the incoming satp/VMID before that context's first command and
+  // pulse flush-by-ASID exactly once on the repointing switch. Two contexts
+  // with distinct ASIDs need no flush: the TLB/PWC tags already isolate them.
+  cfg[0].enable = false;
+  cfg[1].enable = false;
+  cfg[0].tail = 0;
+  cfg[1].tail = 0;
+  cfg[0].watchdog = 0;
+  cfg[1].watchdog = 0;
+  cfg[0].preempt = false;
+  cfg[1].preempt = false;
+  pulseReset(0);
+  pulseReset(1);
+
+  const uint64_t satpA = makeSatp(0x10000u, 3u);
+  const uint64_t satpB = makeSatp(0x20000u, 3u);
+  cfg[0].ptEnable = 1;
+  cfg[0].ptSatp = satpA;
+  cfg[0].ptVmid = 0x11;
+  cfg[1].ptEnable = 1;
+  cfg[1].ptSatp = satpB;
+  cfg[1].ptVmid = 0x22;
+  putCmd(B0, 0x00, 0, 0, 0, 0);
+  putCmd(B0, 0x10, 0, 0, 0, 0);
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 0, 0, 0, 0);
+  cfg[0].fenceSeq = 0;
+  cfg[1].fenceSeq = 0;
+  cfg[0].priority = 3;
+  cfg[1].priority = 0;
+  cfg[0].tail = 0x20;
+  cfg[1].tail = 0x20;
+
+  // Context 0 runs alone. Its address space is visible while it owns the CP.
+  const int flushBefore0 = flushAsidPulses;
+  cfg[0].enable = true;
+  bool ctx0PtBusy = false;
+  for (uint64_t i = 0; i < 40000 && head(0) != 0x20; i++) {
+    step();
+    if (dut->io_ringStatus_0_busy && !ctx0PtBusy) {
+      ctx0PtBusy = true;
+      check(dut->io_mmuEnable, "ctx0 translation is enabled before its command");
+      check(dut->io_mmuSatp == satpA, "ctx0 satp is presented before its command");
+      check(dut->io_mmuVmid == 0x11, "ctx0 VMID is presented with its satp");
+    }
+  }
+  check(head(0) == 0x20, "ctx0 drained under its page table");
+  check(flushAsidPulses == flushBefore0,
+        "entering a fresh translated context needs no flush");
+
+  // Context 1 reuses ASID 3 with a different root: the CP must shoot that
+  // ASID down before ctx1 executes, or a cached ctx0 translation would alias.
+  cfg[0].enable = false;
+  const int flushBefore1 = flushAsidPulses;
+  cfg[1].enable = true;
+  bool ctx1PtBusy = false;
+  for (uint64_t i = 0; i < 40000 && head(1) != 0x20; i++) {
+    step();
+    if (dut->io_ringStatus_1_busy && !ctx1PtBusy) {
+      ctx1PtBusy = true;
+      check(dut->io_mmuSatp == satpB, "ctx1 satp is presented before its command");
+      check(dut->io_mmuVmid == 0x22, "ctx1 VMID is presented with its satp");
+    }
+  }
+  check(head(1) == 0x20, "ctx1 drained under its own page table");
+  check(flushAsidPulses == flushBefore1 + 1,
+        "same-ASID root change pulses flush-by-ASID exactly once");
+  check(lastFlushAsid == 3u, "switch flush names the incoming ASID");
+
+  // Distinct ASIDs are isolated by the MMU tags; no shootdown is required.
+  cfg[0].enable = false;
+  cfg[1].enable = false;
+  cfg[0].tail = 0;
+  cfg[1].tail = 0;
+  pulseReset(0);
+  pulseReset(1);
+  cfg[0].ptSatp = makeSatp(0x30000u, 4u);
+  cfg[0].ptVmid = 0x33;
+  cfg[1].ptSatp = makeSatp(0x40000u, 5u);
+  cfg[1].ptVmid = 0x44;
+  putCmd(B0, 0x00, 0, 0, 0, 0);
+  putCmd(B0, 0x10, 0, 0, 0, 0);
+  putCmd(B1, 0x00, 0, 0, 0, 0);
+  putCmd(B1, 0x10, 0, 0, 0, 0);
+  cfg[0].tail = 0x20;
+  cfg[1].tail = 0x20;
+  // First use of each ASID after reset is unknown to the CP's shadow, so a
+  // safe flush-by-ASID is expected once per ASID.
+  const int flushBefore2 = flushAsidPulses;
+  cfg[0].enable = true;
+  for (uint64_t i = 0; i < 40000 && head(0) != 0x20; i++) step();
+  check(head(0) == 0x20, "ctx0 drained with its fresh ASID");
+  cfg[0].enable = false;
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 40000 && head(1) != 0x20; i++) step();
+  check(head(1) == 0x20, "ctx1 drained with its fresh ASID");
+  check(flushAsidPulses == flushBefore2 + 2,
+        "each unseen ASID is shot down once on first use");
+
+  // Replay both rings with the same ASIDs/roots. The shadow now binds each
+  // ASID to its satp, so interleaved switches need no further shootdown.
+  cfg[0].enable = false;
+  cfg[1].enable = false;
+  pulseReset(0);
+  pulseReset(1);
+  cfg[0].tail = 0x20;
+  cfg[1].tail = 0x20;
+  const int flushBefore3 = flushAsidPulses;
+  cfg[0].enable = true;
+  cfg[1].enable = true;
+  for (uint64_t i = 0; i < 40000 && !(head(0) == 0x20 && head(1) == 0x20); i++)
+    step();
+  check(head(0) == 0x20 && head(1) == 0x20,
+        "both stable-ASID contexts drained");
+  check(flushAsidPulses == flushBefore3,
+        "stable distinct ASIDs switch without a shootdown");
 
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
               "%llu ctx0 active, %llu ctx1 active\n",
