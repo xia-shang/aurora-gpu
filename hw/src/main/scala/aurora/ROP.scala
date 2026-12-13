@@ -405,12 +405,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val hzLineAddr = RegInit(0.U(c.addrBits.W))
   val hzLine = RegInit(0.U(c.dataBits.W))
   val hzHaveLine = RegInit(false.B)
-  val hzLookupIdx = RegInit(0.U(32.W))
-  // 64 bits: {tile max, tile min}. A small distributed register file keeps
-  // the tile lookup combinational, which is enough for the bounded 128x128
-  // (256-tile) capacity. A parallel flag vector counts distinct rejected
-  // tiles without a read-modify-write of the bounds.
-  val hizMem = RegInit(VecInit(Seq.fill(HzTileCapacity)(0.U(64.W))))
+  // 64 bits: {tile max, tile min}. A one-read/one-write synchronous RAM keeps
+  // the bounded 128x128 (256-tile) table out of the flip-flop/mux budget.
+  // `hzReadAddr` is presented one cycle before `hzReadData` is consumed.
+  val hizMem = SyncReadMem(HzTileCapacity, UInt(64.W))
+  val hzReadAddr = RegInit(0.U(8.W))
+  val hzReadData = hizMem.read(hzReadAddr)
   val hzRejectedMask = RegInit(0.U(HzTileCapacity.W))
 
   val idx = RegInit(0.U(32.W))
@@ -972,9 +972,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         fragColor64 := Cat(wordOf(line, 8), wordOf(line, 7))
         val fx = wordOf(line, 0)
         val fy = wordOf(line, 1)
-        hzLookupIdx := Mux(hzActive &&
+        hzReadAddr := Mux(hzActive &&
           (fx < io.cfg.widthIn.pad(32)) && (fy < io.cfg.heightIn.pad(32)),
-          ((fy >> 3) * hzTilesX.pad(32) + (fx >> 3))(31, 0), 0.U)
+          ((fy >> 3) * hzTilesX.pad(32) + (fx >> 3))(7, 0), 0.U)
         state := Mux(msaa, sSampleReq,
           Mux(hzActive, sHzLookup, sFragCheck))
       }
@@ -1196,7 +1196,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val lastPix = hzPix === 63.U
       when(!valid) {
         when(lastPix) {
-          hizMem(hzTile(7, 0)) := Cat(hzMax, hzMin)
+          hizMem.write(hzTile(7, 0), Cat(hzMax, hzMin))
           hzTile := hzTile + 1.U
           hzPix := 0.U
           hzHaveLine := false.B
@@ -1213,7 +1213,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         hzMin := lo
         hzMax := hi
         when(lastPix) {
-          hizMem(hzTile(7, 0)) := Cat(hi, lo)
+          hizMem.write(hzTile(7, 0), Cat(hi, lo))
           hzTile := hzTile + 1.U
           hzPix := 0.U
           hzHaveLine := false.B
@@ -1248,7 +1248,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         hzMin := lo
         hzMax := hi
         when(hzPix === 63.U) {
-          hizMem(hzTile(7, 0)) := Cat(hi, lo)
+          hizMem.write(hzTile(7, 0), Cat(hi, lo))
           hzTile := hzTile + 1.U
           hzPix := 0.U
           hzHaveLine := false.B
@@ -1266,10 +1266,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
 
     is(sHzCheck) {
-      val entry = hizMem(hzLookupIdx(7, 0))
+      val entry = hzReadData
       val tileMax = entry(63, 32)
       val tileMin = entry(31, 0)
-      val already = hzRejectedMask(hzLookupIdx(7, 0))
+      val already = hzRejectedMask(hzReadAddr)
       val src = finalDepth(fragDepth)
       // Monotone compares only (EQUAL/NOTEQUAL/NEVER are rejected up front).
       // LESS/LEQUAL reject when the source is at/above the tile maximum;
@@ -1286,7 +1286,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         zHzFragsSkipped := zHzFragsSkipped + 1.U
         when(!already) {
           zHzTilesRejected := zHzTilesRejected + 1.U
-          hzRejectedMask := hzRejectedMask | (1.U(HzTileCapacity.W) << hzLookupIdx(7, 0))
+          hzRejectedMask := hzRejectedMask | (1.U(HzTileCapacity.W) << hzReadAddr)
         }
         // No depth read and no compaction: the tile bound proves every
         // fragment in it fails, so the record is simply skipped.
