@@ -705,6 +705,19 @@ add_test(NAME rop_v2_host COMMAND test_graphics)
 set_tests_properties(rop_v2_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ROP_V2=1")
 
+add_executable(test_indirect tests/test_indirect.cpp)
+target_include_directories(test_indirect PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_indirect PRIVATE vulkan_aurora)
+target_compile_definitions(test_indirect PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_indirect shader_triangle_vert shader_triangle_frag
+  shader_vecadd)
+add_test(NAME indirect_host COMMAND test_indirect graphics)
+add_test(NAME indirect_compute_host COMMAND test_indirect compute)
+add_test(NAME indirect_negative_host COMMAND test_indirect negative)
+add_test(NAME indirect_compute_negative_host
+  COMMAND test_indirect compute-negative)
+
 add_executable(test_msaa tests/test_msaa.cpp)
 target_include_directories(test_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_msaa PRIVATE vulkan_aurora)
@@ -1050,6 +1063,15 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # Indirect draw/dispatch: direct-vs-indirect image/output differential on the
+  # RefBackend and the RTL SimBackend, plus the validation matrix.  Skips
+  # without AURORA_SIM.
+  add_test(NAME indirect_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_indirect_rtl.py"
+            "$<TARGET_FILE:test_indirect>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # Vulkan 1.3 increment: dynamic rendering and timestamp query pools on the
   # RTL path.  The executable performs the host-vs-RTL-relevant comparison
   # internally (dynamic output vs the render-pass output on the same backend).
@@ -1074,7 +1096,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl
-                       msaa_pipeline_rtl rop_v2_rtl PROPERTIES
+                       msaa_pipeline_rtl rop_v2_rtl indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
