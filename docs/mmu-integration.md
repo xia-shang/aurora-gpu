@@ -50,8 +50,8 @@ Verification status (this branch):
 | MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
-| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 210,410 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
-| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--triangle32` / `--ring --triangle32` | PASS: default 10,697 cycles (`VECADD OK`), `--ring` 12,004 (`VECADD OK (ring)`), `--ring-multi` 231,565 (`CP RING MULTI OK`), `--triangle32` 108,786 (`TRIANGLE OK`), `--ring --triangle32` 106,051 (`TRIANGLE OK (ring)`) |
+| SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
+| SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--uma` / `--triangle32` / `--ring --triangle32` | PASS: default 10,700 cycles (`VECADD OK`), `--ring` 11,998 (`VECADD OK (ring)`), `--ring-multi` 489,466 (`CP RING MULTI OK`, two contexts + private page tables), `--uma` 18,795 (`UMA OK`), `--triangle32` 111,014 (`TRIANGLE OK`), `--ring --triangle32` 108,258 (`TRIANGLE OK (ring)`) |
 
 The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
 aperture (see §7). The MCU aperture is the first device DMA path to leave the
@@ -610,12 +610,13 @@ Measured SoC cycles (including firmware load and CPU polling):
 
 | Mode | Cycles | Result |
 |---|---|---|
-| `--mmu` (Sv39 vecadd + data/fetch faults + ASID/privilege) | 198,946 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK`, `IFETCH OK`, `IFETCH FAULT OK` |
-| default vecadd (bypass) | 10,697 | `VECADD OK` |
-| `--ring` vecadd (bypass) | 12,004 | `VECADD OK (ring)` |
-| `--ring-multi` (bypass, two CP contexts) | 231,565 | `CP RING MULTI OK` |
-| `--triangle32` (bypass) | 108,530 | `TRIANGLE OK` |
-| `--ring --triangle32` (bypass) | 106,051 | `TRIANGLE OK (ring)` |
+| `--mmu` (Sv39 vecadd + data/fetch faults + ASID/privilege) | 211,244 | `VECADD OK (mmu)`, `MMU FAULT OK`, `MMU CTX OK`, `IFETCH OK`, `IFETCH FAULT OK`, `MMU 2WARP OK` |
+| default vecadd (bypass) | 10,700 | `VECADD OK` |
+| `--ring` vecadd (bypass) | 11,998 | `VECADD OK (ring)` |
+| `--ring-multi` (two CP contexts, private page tables) | 489,466 | `CP RING MULTI OK` (same VA → different PA, fault isolated) |
+| `--uma` (CPU+GPU DRAM aperture) | 18,795 | `UMA OK` |
+| `--triangle32` (bypass) | 111,014 | `TRIANGLE OK` |
+| `--ring --triangle32` (bypass) | 108,258 | `TRIANGLE OK (ring)` |
 
 The fetch-fault evidence words are exact: `X=0` → `0x0302_0301`,
 `A=0` → `0x0302_0701`, invalid PTE → `0x0302_0201`, S-mode fetch of U code →
