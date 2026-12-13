@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -442,6 +443,15 @@ struct Cmd {
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     uint32_t vertex_count = 0;
     uint32_t first_vertex = 0;
+
+    // G6.1b indexed draw state captured at record time.
+    bool indexed = false;
+    VkBuffer_T* index_buffer = nullptr;
+    VkDeviceSize index_offset = 0;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT16;
+    uint32_t index_count = 0;
+    uint32_t first_index = 0;
+    int32_t vertex_offset = 0;
 };
 
 struct VkCommandBuffer_T {
@@ -454,6 +464,9 @@ struct VkCommandBuffer_T {
     std::vector<std::pair<uint32_t, VkDescriptorSet_T*>> bound_sets;
     uint8_t push[kMaxPushConstantBytes] = {0};
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
+    VkBuffer_T* index_buffer = nullptr;
+    VkDeviceSize index_offset = 0;
+    VkIndexType index_type = VK_INDEX_TYPE_UINT16;
     VkRenderPass_T* active_render_pass = nullptr;
     VkFramebuffer_T* active_framebuffer = nullptr;
     VkClearValue active_clear{};
@@ -1344,6 +1357,8 @@ VKAPI_ATTR void VKAPI_CALL vkCmdEndRenderPass(VkCommandBuffer);
 VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     VkCommandBuffer, uint32_t, uint32_t, const VkBuffer*,
     const VkDeviceSize*);
+VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(VkCommandBuffer, VkBuffer,
+                                                VkDeviceSize, VkIndexType);
 VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer, uint32_t, uint32_t,
                                      uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t,
@@ -1466,6 +1481,7 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdBindPipeline),
     AURORA_FN(vkCmdBindDescriptorSets),
     AURORA_FN(vkCmdBindVertexBuffers),
+    AURORA_FN(vkCmdBindIndexBuffer),
     AURORA_FN(vkCmdPushConstants),
     AURORA_FN(vkCmdDispatch),
     AURORA_FN(vkCmdDispatchIndirect),
@@ -2788,17 +2804,22 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
 
 // Fixed-function input assembler shared by the host and RTL graphics paths:
 // fetches every vertex's attributes into the canonical 16-byte-per-location
-// staging record the vertex shader reads.
-VkResult fetch_vertex_input(VkDevice_T* device, VkPipeline_T* p,
-                            const Cmd& cmd, uint32_t vcount, uint32_t vpadded,
-                            uint32_t in_stride, std::vector<uint8_t>* fetched,
-                            std::string* error) {
+// staging record the vertex shader reads. `first_vertex` is the effective
+// vertex index of staging record 0 (the draw's firstVertex for a non-indexed
+// draw, or the minimum referenced index for an indexed draw).
+VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
+                                  const Cmd& cmd, uint32_t first_vertex,
+                                  uint32_t count, uint32_t vpadded,
+                                  uint32_t in_stride,
+                                  std::vector<uint8_t>* fetched,
+                                  std::string* error) {
     fetched->clear();
     if (in_stride == 0) return VK_SUCCESS;
     fetched->assign(static_cast<size_t>(vpadded) * in_stride, 0);
     std::string err;
-    for (uint32_t i = 0; i < vcount; ++i) {
-        const uint32_t vertex_index = cmd.first_vertex + i;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t vertex_index =
+            static_cast<uint64_t>(first_vertex) + i;
         uint8_t* rec = fetched->data() + static_cast<size_t>(i) * in_stride;
         for (const VkVertexInputAttributeDescription& ad :
              p->graphics.attributes) {
@@ -2826,7 +2847,7 @@ VkResult fetch_vertex_input(VkDevice_T* device, VkPipeline_T* p,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint64_t element_offset =
-                static_cast<uint64_t>(vertex_index) * bd->stride + ad.offset;
+                vertex_index * bd->stride + ad.offset;
             if (element_offset + comps * 4ull > buf->size) {
                 *error = "vkCmdDraw: vertex " +
                          std::to_string(vertex_index) + " attribute " +
@@ -2846,6 +2867,160 @@ VkResult fetch_vertex_input(VkDevice_T* device, VkPipeline_T* p,
     }
     return VK_SUCCESS;
 }
+
+// Number of primitives a draw produces for a supported triangle topology.
+uint32_t topology_primitive_count(VkPrimitiveTopology topology,
+                                  uint32_t count) {
+    if (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) return count / 3u;
+    return count >= 3u ? count - 2u : 0u;
+}
+
+// Topology position of component `k` (0..2) of primitive `prim`. Strips swap
+// the first two vertices of every odd triangle so the winding matches the
+// first triangle; fans always start at vertex 0. The last component is the
+// provoking vertex for Vulkan's default LAST_VERTEX mode.
+void topology_positions(VkPrimitiveTopology topology, uint32_t prim,
+                        uint32_t p[3]) {
+    if (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+        p[0] = 3u * prim;
+        p[1] = 3u * prim + 1u;
+        p[2] = 3u * prim + 2u;
+    } else if (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+        p[0] = prim + (prim & 1u);
+        p[1] = prim + ((prim & 1u) ^ 1u);
+        p[2] = prim + 2u;
+    } else {
+        p[0] = 0u;
+        p[1] = prim + 1u;
+        p[2] = prim + 2u;
+    }
+}
+
+bool index_element_bytes(VkIndexType type, uint32_t* out) {
+    switch (type) {
+        case VK_INDEX_TYPE_UINT16:
+            *out = 2;
+            return true;
+        case VK_INDEX_TYPE_UINT32:
+            *out = 4;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// Reads the draw's index values and validates the bound index buffer range.
+VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
+                           std::vector<uint32_t>* indices,
+                           std::string* error) {
+    indices->clear();
+    uint32_t element = 0;
+    if (!index_element_bytes(cmd.index_type, &element)) {
+        *error = "vkCmdDrawIndexed: only UINT16 and UINT32 index buffers are "
+                 "supported";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    VkBuffer_T* buf = cmd.index_buffer;
+    if (!buf || !is_obj(&buf->h, ObjType::Buffer) || !buf->bound) {
+        *error = "vkCmdDrawIndexed: no index buffer is bound";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    const uint64_t begin =
+        (static_cast<uint64_t>(cmd.first_index) * element);
+    const uint64_t bytes =
+        static_cast<uint64_t>(cmd.index_count) * element;
+    if (cmd.index_offset > buf->size || begin > buf->size - cmd.index_offset ||
+        bytes > buf->size - cmd.index_offset - begin) {
+        *error = "vkCmdDrawIndexed: index range [" +
+                 std::to_string(cmd.first_index) + ", +" +
+                 std::to_string(cmd.index_count) +
+                 ") is outside the bound index buffer (" +
+                 std::to_string(buf->size) + " bytes)";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string err;
+    const void* src = device->memory.host_pointer(
+        buf->device_address + cmd.index_offset + begin, bytes ? bytes : 1u,
+        &err);
+    if (!src) {
+        *error = "vkCmdDrawIndexed: index fetch: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    indices->resize(cmd.index_count);
+    if (element == 2) {
+        const uint16_t* p = static_cast<const uint16_t*>(src);
+        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+    } else {
+        const uint32_t* p = static_cast<const uint32_t*>(src);
+        for (uint32_t i = 0; i < cmd.index_count; ++i) (*indices)[i] = p[i];
+    }
+    return VK_SUCCESS;
+}
+
+// Host-side draw preparation shared by both backends: reads the index buffer
+// (if any), validates the effective vertex range and derives the primitive
+// count. The RTL assembler receives the same topology/primitive/base-index
+// values and refetches the indices itself.
+struct DrawInputs {
+    uint32_t fetch_first = 0;   // effective index of staging record 0
+    uint32_t staged_count = 0;  // vertex records the host stages
+    uint32_t base_vertex = 0;   // RTL vertexBaseIndex (indexed draws)
+    uint32_t prim_count = 0;
+    std::vector<uint32_t> indices;
+};
+
+// Bring-up bound on the vertex range an indexed draw may touch. Sparse index
+// buffers are staged as one contiguous range, so a huge spread is rejected
+// loudly instead of allocating an unbounded record array.
+constexpr uint32_t kMaxIndexedStagedVertices = 1u << 16;
+
+VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
+                             VkPipeline_T* p, DrawInputs* out,
+                             std::string* error) {
+    *out = DrawInputs{};
+    const VkPrimitiveTopology topology = p->graphics.topology;
+    if (!cmd.indexed) {
+        out->fetch_first = cmd.first_vertex;
+        out->staged_count = cmd.vertex_count;
+        out->base_vertex = 0;
+        out->prim_count = topology_primitive_count(topology,
+                                                   cmd.vertex_count);
+        return VK_SUCCESS;
+    }
+    VkResult vr = read_draw_indices(device, cmd, &out->indices, error);
+    if (vr != VK_SUCCESS) return vr;
+    out->prim_count = topology_primitive_count(topology, cmd.index_count);
+    if (out->prim_count == 0) return VK_SUCCESS;
+    int64_t min_eff = std::numeric_limits<int64_t>::max();
+    int64_t max_eff = std::numeric_limits<int64_t>::min();
+    for (uint32_t raw : out->indices) {
+        const int64_t eff =
+            static_cast<int64_t>(cmd.vertex_offset) + raw;
+        if (eff < 0 || eff > static_cast<int64_t>(0xFFFFFFFFu)) {
+            *error = "vkCmdDrawIndexed: index " + std::to_string(raw) +
+                     " with vertexOffset " +
+                     std::to_string(cmd.vertex_offset) +
+                     " is outside the 32-bit vertex index range";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        min_eff = std::min(min_eff, eff);
+        max_eff = std::max(max_eff, eff);
+    }
+    const uint64_t staged =
+        static_cast<uint64_t>(max_eff) - static_cast<uint64_t>(min_eff) + 1u;
+    if (staged == 0 || staged > kMaxIndexedStagedVertices) {
+        *error = "vkCmdDrawIndexed: the referenced vertex range spans " +
+                 std::to_string(staged) +
+                 " vertices; the RTL backend stages a contiguous range of "
+                 "at most " + std::to_string(kMaxIndexedStagedVertices);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    out->fetch_first = static_cast<uint32_t>(min_eff);
+    out->base_vertex = static_cast<uint32_t>(min_eff);
+    out->staged_count = static_cast<uint32_t>(staged);
+    return VK_SUCCESS;
+}
+
 
 // vkCmdDraw on the RTL: vertex shader on the RTL, rasterizer on the RTL,
 // fragment shader on the RTL, ROP on the RTL.  The host moves data between the
@@ -2948,7 +3123,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
-    if (cmd.vertex_count == 0) return VK_SUCCESS;
+    if (cmd.indexed ? cmd.index_count == 0 : cmd.vertex_count == 0)
+        return VK_SUCCESS;
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
@@ -2964,7 +3140,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     std::string err;
-    const uint32_t vcount = cmd.vertex_count;
+    DrawInputs din;
+    VkResult vr = prepare_draw_inputs(device, cmd, p, &din, error);
+    if (vr != VK_SUCCESS) return vr;
+    const uint32_t vcount = din.staged_count;
+    if (din.prim_count == 0) return VK_SUCCESS;
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
                                 ? p->vertex_kernel.launch.block[0]
                                 : kRtlRasterBlock;
@@ -2974,8 +3154,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
 
     // ---- fixed-function input assembler ----
     std::vector<uint8_t> fetched;
-    VkResult vr = fetch_vertex_input(device, p, cmd, vcount, vpadded, in_stride,
-                                     &fetched, error);
+    vr = fetch_vertex_input_range(device, p, cmd, din.fetch_first, vcount,
+                                  vpadded, in_stride, &fetched, error);
     if (vr != VK_SUCCESS) return vr;
 
     // ---- vertex stage on the RTL ----
@@ -3054,9 +3234,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             return VK_ERROR_INITIALIZATION_FAILED;
         }
     }
-    const uint32_t input_tris = vcount / 3;
+    const uint32_t input_tris = din.prim_count;
     // Sutherland-Hodgman against six planes can produce at most 3+6 vertices,
-    // i.e. seven fan triangles, per input triangle.
+    // i.e. seven fan triangles, per input primitive.
     const uint32_t max_out_tris = input_tris * 8u;
     const uint64_t pixels = static_cast<uint64_t>(width) * height;
     uint64_t frag_cap = std::min<uint64_t>(
@@ -3113,6 +3293,22 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.vertex_base = vout.base;
     rj.vertex_count = vcount;
     rj.in_stride = out_stride;
+    rj.topology = p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                      ? 1u
+                      : (p->graphics.topology ==
+                                 VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN
+                             ? 2u
+                             : 0u);
+    rj.prim_count = din.prim_count;
+    rj.indexed = cmd.indexed;
+    rj.vertex_base_index = din.base_vertex;
+    rj.vertex_offset = cmd.vertex_offset;
+    rj.index_first = cmd.first_index;
+    rj.index_count = cmd.index_count;
+    rj.index_format = cmd.index_type == VK_INDEX_TYPE_UINT32 ? 1u : 0u;
+    if (cmd.indexed) {
+        rj.index_base = cmd.index_buffer->device_address + cmd.index_offset;
+    }
     rj.triangle_base = tri_buf.base;
     rj.triangle_count_addr = prim_count_buf.base;
     rj.tv_base = tv_buf.base;
@@ -3224,6 +3420,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
+        uint32_t prim_pos[3];
+        topology_positions(p->graphics.topology, prim_index, prim_pos);
+        auto prim_slot = [&](int k) -> uint32_t {
+            if (!cmd.indexed) return prim_pos[k];
+            const int64_t eff =
+                static_cast<int64_t>(cmd.vertex_offset) +
+                din.indices[prim_pos[k]];
+            return static_cast<uint32_t>(eff - din.base_vertex);
+        };
         // The RTL rasterizer owns coverage and now also interpolates the
         // 24-bit viewport depth and up to two non-flat varying blocks. The
         // host only rewrites the fields the fragment staging ABI fills from
@@ -3231,7 +3436,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // beyond the two RTL blocks.
         double sx[3], sy[3], iw[3];
         for (int k = 0; k < 3; ++k) {
-            const size_t vtx = static_cast<size_t>(3 * prim_index + k);
+            const size_t vtx = prim_slot(k);
             float clip[4] = {0, 0, 0, 1};
             std::memcpy(clip, vdata.data() + vtx * out_stride, 16);
             const double w = clip[3];
@@ -3310,7 +3515,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             }
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
-                const size_t vtx = static_cast<size_t>(3 * prim_index + k);
+                const size_t vtx = prim_slot(k);
                 std::memcpy(v[k], vdata.data() + vtx * out_stride + 16 +
                                       16u * loc,
                             16);
@@ -3713,7 +3918,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         *error = "vkCmdDraw: depth comparison is not encodable by the ROP";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (cmd.vertex_count == 0) return VK_SUCCESS;
+    if (cmd.indexed ? cmd.index_count == 0 : cmd.vertex_count == 0)
+        return VK_SUCCESS;
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
@@ -3722,7 +3928,11 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     std::string err;
-    const uint32_t vcount = cmd.vertex_count;
+    DrawInputs din;
+    VkResult prep = prepare_draw_inputs(device, cmd, p, &din, error);
+    if (prep != VK_SUCCESS) return prep;
+    if (din.prim_count == 0) return VK_SUCCESS;
+    const uint32_t vcount = din.staged_count;
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
                                 ? p->vertex_kernel.launch.block[0]
                                 : 64;
@@ -3732,8 +3942,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
 
     // ---- fixed-function input assembler: attr[] -> canonical vec4 record ----
     std::vector<uint8_t> fetched;
-    VkResult fetch_result = fetch_vertex_input(device, p, cmd, vcount, vpadded,
-                                               in_stride, &fetched, error);
+    VkResult fetch_result = fetch_vertex_input_range(
+        device, p, cmd, din.fetch_first, vcount, vpadded, in_stride, &fetched,
+        error);
     if (fetch_result != VK_SUCCESS) return fetch_result;
 
     // ---- vertex stage on RefBackend ----
@@ -3765,28 +3976,47 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- primitive assembly: gather interpolated inputs per fragment ----
+    // ---- primitive assembly: expand the topology into a triangle list and
+    // gather the interpolated inputs per fragment ----
     const std::vector<uint32_t>& frag_locs = fi.input_locations;
-    std::vector<aurora::RasterVertex> rverts(vcount);
-    for (uint32_t i = 0; i < vcount; ++i) {
-        const uint8_t* rec =
-            vdata.data() + static_cast<size_t>(i) * out_stride;
-        std::memcpy(rverts[i].clip, rec, 16);
-        rverts[i].vary.assign(4ull * frag_locs.size(), 0.0f);
-        for (size_t k = 0; k < frag_locs.size(); ++k) {
-            const uint32_t loc = frag_locs[k];
-            const bool produced =
-                std::find(vi.output_locations.begin(),
-                          vi.output_locations.end(),
-                          loc) != vi.output_locations.end();
-            if (!produced) {
-                *error = "vkCmdDraw: fragment input location " +
-                         std::to_string(loc) +
-                         " is not written by the vertex stage";
+    auto prim_slot = [&](uint32_t prim, uint32_t k) -> uint32_t {
+        uint32_t pos[3];
+        topology_positions(p->graphics.topology, prim, pos);
+        if (!cmd.indexed) return pos[k];
+        const int64_t eff =
+            static_cast<int64_t>(cmd.vertex_offset) + din.indices[pos[k]];
+        return static_cast<uint32_t>(eff - din.base_vertex);
+    };
+    std::vector<aurora::RasterVertex> rverts(3ull * din.prim_count);
+    for (uint32_t t = 0; t < din.prim_count; ++t) {
+        for (uint32_t k = 0; k < 3; ++k) {
+            const uint32_t slot = prim_slot(t, k);
+            if (slot >= vcount) {
+                *error = "vkCmdDrawIndexed: assembled vertex index " +
+                         std::to_string(slot) +
+                         " is outside the staged vertex range";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            std::memcpy(rverts[i].vary.data() + 4ull * k,
-                        rec + 16ull + 16ull * loc, 16);
+            aurora::RasterVertex& rv = rverts[3ull * t + k];
+            const uint8_t* rec =
+                vdata.data() + static_cast<size_t>(slot) * out_stride;
+            std::memcpy(rv.clip, rec, 16);
+            rv.vary.assign(4ull * frag_locs.size(), 0.0f);
+            for (size_t li = 0; li < frag_locs.size(); ++li) {
+                const uint32_t loc = frag_locs[li];
+                const bool produced =
+                    std::find(vi.output_locations.begin(),
+                              vi.output_locations.end(),
+                              loc) != vi.output_locations.end();
+                if (!produced) {
+                    *error = "vkCmdDraw: fragment input location " +
+                             std::to_string(loc) +
+                             " is not written by the vertex stage";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::memcpy(rv.vary.data() + 4ull * li,
+                            rec + 16ull + 16ull * loc, 16);
+            }
         }
     }
 
@@ -3834,7 +4064,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     std::vector<aurora::RasterSampleInfo> sample_info;
     sample_info.reserve(cfg.samples == 4 ? 4096u : 0u);
     aurora::RasterStats stats;
-    if (!aurora::rasterize_triangle_list(rverts, vcount, varying_offsets, cfg,
+    if (!aurora::rasterize_triangle_list(rverts, static_cast<uint32_t>(
+                                                     rverts.size()),
+                                         varying_offsets, cfg,
                                          frag_stride, &fragments,
                                          cfg.samples == 4 ? &sample_info
                                                           : nullptr,
@@ -7379,10 +7611,15 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineInputAssemblyStateCreateInfo& ias =
             *ci.pInputAssemblyState;
-        if (ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST ||
+        if ((ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ||
             ias.primitiveRestartEnable != VK_FALSE) {
-            ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST without "
-                      "primitive restart is supported");
+            ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST, "
+                      "TRIANGLE_STRIP and TRIANGLE_FAN without primitive "
+                      "restart are supported (topology %d, restart %d)",
+                      static_cast<int>(ias.topology),
+                      static_cast<int>(ias.primitiveRestartEnable));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -7832,6 +8069,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->pipeline = nullptr;
         cb->bound_sets.clear();
         cb->vertex_buffers.clear();
+        cb->index_buffer = nullptr;
+        cb->index_offset = 0;
+        cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
         std::memset(cb->push, 0, sizeof cb->push);
@@ -7897,6 +8137,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->pipeline = nullptr;
     cb->bound_sets.clear();
     cb->vertex_buffers.clear();
+    cb->index_buffer = nullptr;
+    cb->index_offset = 0;
+    cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
     std::memset(cb->push, 0, sizeof cb->push);
@@ -7939,6 +8182,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->pipeline = nullptr;
     cb->bound_sets.clear();
     cb->vertex_buffers.clear();
+    cb->index_buffer = nullptr;
+    cb->index_offset = 0;
+    cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
     std::memset(cb->push, 0, sizeof cb->push);
@@ -8311,6 +8557,46 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindVertexBuffers(
     }
 }
 
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindIndexBuffer(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkIndexType indexType) {
+    aurora::trace::Span trace_span(
+        "vkCmdBindIndexBuffer",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("indexType", static_cast<int>(indexType)));
+    if (!check_recording(commandBuffer, "vkCmdBindIndexBuffer")) return;
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
+    if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+        ICD_ERROR("vkCmdBindIndexBuffer: buffer is not bound");
+        return;
+    }
+    uint32_t element = 0;
+    if (!index_element_bytes(indexType, &element)) {
+        ICD_ERROR("vkCmdBindIndexBuffer: index type %d is not supported "
+                  "(UINT16/UINT32 only)",
+                  static_cast<int>(indexType));
+        return;
+    }
+    if ((offset % element) != 0) {
+        ICD_ERROR("vkCmdBindIndexBuffer: offset %llu is not aligned to the "
+                  "%u-byte index size",
+                  static_cast<unsigned long long>(offset), element);
+        return;
+    }
+    if (offset > b->size) {
+        ICD_ERROR("vkCmdBindIndexBuffer: offset %llu is outside the %llu-byte "
+                  "buffer",
+                  static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(b->size));
+        return;
+    }
+    commandBuffer->index_buffer = b;
+    commandBuffer->index_offset = offset;
+    commandBuffer->index_type = indexType;
+}
+
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     VkCommandBuffer commandBuffer, uint32_t vertexCount,
     uint32_t instanceCount, uint32_t firstVertex, uint32_t firstInstance) {
@@ -8366,13 +8652,73 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     VkCommandBuffer commandBuffer, uint32_t indexCount, uint32_t instanceCount,
     uint32_t firstIndex, int32_t vertexOffset, uint32_t firstInstance) {
-    (void)commandBuffer;
-    (void)indexCount;
-    (void)instanceCount;
-    (void)firstIndex;
-    (void)vertexOffset;
-    (void)firstInstance;
-    unsupported("vkCmdDrawIndexed (only non-indexed vkCmdDraw is supported)");
+    aurora::trace::Span trace_span(
+        "vkCmdDrawIndexed",
+        aurora::trace::Args()
+            .num("indexCount", indexCount)
+            .num("instanceCount", instanceCount)
+            .num("firstIndex", firstIndex)
+            .num("vertexOffset", vertexOffset)
+            .num("firstInstance", firstInstance));
+    if (!check_recording(commandBuffer, "vkCmdDrawIndexed")) return;
+    if (!commandBuffer->active_render_pass ||
+        !commandBuffer->active_framebuffer) {
+        ICD_ERROR("vkCmdDrawIndexed: no render pass is active");
+        return;
+    }
+    if (!commandBuffer->pipeline ||
+        commandBuffer->pipeline->kind != PipelineKind::Graphics) {
+        ICD_ERROR("vkCmdDrawIndexed: no graphics pipeline is bound");
+        return;
+    }
+    if (commandBuffer->pipeline->render_pass !=
+        commandBuffer->active_render_pass) {
+        ICD_ERROR("vkCmdDrawIndexed: the bound pipeline was not created for "
+                  "the active render pass");
+        return;
+    }
+    if (instanceCount != 1 || firstInstance != 0) {
+        ICD_ERROR("vkCmdDrawIndexed: instancing is not supported "
+                  "(instanceCount=%u, firstInstance=%u)",
+                  instanceCount, firstInstance);
+        return;
+    }
+    if (indexCount == 0) return;
+    VkBuffer_T* ib = commandBuffer->index_buffer;
+    uint32_t element = 0;
+    if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
+        ICD_ERROR("vkCmdDrawIndexed: no index buffer is bound with "
+                  "vkCmdBindIndexBuffer");
+        return;
+    }
+    if (!index_element_bytes(commandBuffer->index_type, &element)) {
+        ICD_ERROR("vkCmdDrawIndexed: index type %d is not supported "
+                  "(UINT16/UINT32 only)",
+                  static_cast<int>(commandBuffer->index_type));
+        return;
+    }
+    if ((commandBuffer->index_offset % element) != 0) {
+        ICD_ERROR("vkCmdDrawIndexed: index buffer offset is not aligned");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::Draw;
+    c.pipeline = commandBuffer->pipeline;
+    c.render_pass = commandBuffer->active_render_pass;
+    c.framebuffer = commandBuffer->active_framebuffer;
+    c.sets = commandBuffer->bound_sets;
+    std::memcpy(c.push, commandBuffer->push, sizeof c.push);
+    c.vertex_buffers = commandBuffer->vertex_buffers;
+    c.indexed = true;
+    c.index_buffer = ib;
+    c.index_offset = commandBuffer->index_offset;
+    c.index_type = commandBuffer->index_type;
+    c.index_count = indexCount;
+    c.first_index = firstIndex;
+    c.vertex_offset = vertexOffset;
+    trace_span.arg(aurora::trace::Args().str(
+        "kernel", commandBuffer->pipeline->kernel.name.c_str()));
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(

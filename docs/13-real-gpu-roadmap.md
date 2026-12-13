@@ -1365,7 +1365,8 @@ host MSAA). The bring-up RTL
 runs VS→primitive-assembly→rasterizer→FS→ROP for a single triangle at
 128×128, a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
-`PrimitiveAssembler.scala`: triangle-list near/far + 2w guard-band clipping,
+`PrimitiveAssembler.scala`: triangle-list/strip/fan near/far + 2w guard-band
+clipping, optional UINT16/UINT32 index fetch (`firstIndex`/`vertexOffset`),
 Vulkan front/back culling, Q32.32 perspective divide, fixed-point viewport and
 last/first provoking vertex; the ICD no longer performs clip/cull/divide/pack
 on the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
@@ -1393,7 +1394,7 @@ forwarding, interpolation of any varying location beyond the two RTL blocks,
 and float→RGBA8 packing, while 1/w, depth and two varying blocks interpolate
 in the RTL rasterizer. The G6.5 increment now covers fixed-pattern 4× MSAA on
 both the host reference and the RTL path. Still open: 8×, per-sample shading,
-derivatives, strips/fans/index fetch, early-Z/Hi-Z, geometry, ICD selection of
+derivatives, early-Z/Hi-Z, geometry, ICD selection of
 the ROP v2 formats/blends/stencil, and CTS. The **G6.6b/c increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
 path: a per-CU texture unit with a 4 KiB 2-way
 read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
@@ -1415,7 +1416,7 @@ and a depth-resolve attachment remain out of scope.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
-| G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (triangle lists):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, and last/first provoking-vertex selection; the ICD's RTL path no longer performs any of them on the host. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model; `cull_rtl` runs Vulkan cull/winding cases through the loader. Strips/fans, index fetch and `VK_EXT_provoking_vertex` remain. |
+| G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (lists/strips/fans + indexed):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, last/first provoking-vertex selection, triangle-list/strip/fan topology (odd strip triangles swap the first two vertices) and optional UINT16/UINT32 index fetch with `firstIndex`/`vertexOffset`; the ICD's RTL path no longer performs any of them on the host. `vkCmdBindIndexBuffer`/`vkCmdDrawIndexed` and strips/fans are supported with loud rejection of adjacency/primitive restart/invalid index types/out-of-range indices. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model for lists, strips, fans and indexed draws; `indexed_rtl` compares indexed list/strip/fan images RefBackend vs RTL byte-exactly; `cull_rtl` runs Vulkan cull/winding cases through the loader. `VK_EXT_provoking_vertex` and primitive restart remain. |
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | **Partial (three bounded increments):** (1) Vulkan top-left fill rule at pixel centres (both windings canonicalised, shared edges owned exactly once) plus signed-offset/non-negative-extent scissor, with the ICD host scissor filter removed; `raster_rules_rtl` covers shared edges and scissor on both backends. (2) 2×2 pixel-quad scanning with an explicit partial-quad mask (box/viewport edges masked, coverage and top-left ownership unchanged) and perspective-correct RTL interpolation of 1/w plus one four-component Q8.24 varying carried through the assembler ABI; the ICD stops interpolating that first perspective location. (3) RTL-interpolated 24-bit viewport depth and up to two smooth/noperspective varying blocks (the second in a 192-byte triangle-record extension); the ICD stops mapping NDC z and stops interpolating the carried locations. `run_assembler.py` adds perspective, clipping, offset-48, two-block and noperspective cases; `perspective_rtl` and `perspective2_rtl` compare RefBackend and RTL byte-exactly, including a depth-gradient triangle. Still next: MSAA/sample coverage, derivatives (ddx/ddy), flat component forwarding beyond the 32-bit payload, and a third RTL-interpolated location. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. G6.8 now reaches the same surface from `vkCmdDraw` (formats/blend/stencil/write masks/fast clear, ref-vs-RTL exact). Still deferred: 4–8 pixels/cycle throughput, MSAA+stencil, resolve of depth/stencil, compression, Hi-Z/early-Z. |
@@ -1483,6 +1484,22 @@ triangle emits 5,832 fragments with raster 48,105 / FS 220,146 / ROP 154,581
 cycles, and the depth/blend demo emits 6,382 fragments with 5,832 depth-passed
 and raster 52,201 / FS 240,626 / ROP 239,573 cycles; every colour pixel and
 all 16,384 depth words match the models.
+
+**G6.1b strip/fan + indexed input assembly (evidence).** The directed
+`assembler_rtl` row is now 31 `A` jobs (29,637 assemble + 115,278 raster
+cycles, 4,663 fragments): it adds a shared-vertex strip (both provoking
+vertices), a culled strip, a fan, and UINT16/UINT32 indexed lists plus an
+indexed strip and a `vertexOffset` fan. Packed records, transformed vertices
+and fragments stay word-exact. `indexed_rtl` runs four shared-vertex draws
+(UINT16/UINT32 lists with non-zero `firstIndex`, a strip, and a
+`vertexOffset` fan) on both backends: 912/912/912/1364 covered pixels and 0
+RefBackend-vs-RTL byte differences. The list/strip draws take vs 3,049 /
+raster 9,135 / FS 32,745 / ROP 25,549 cycles; the fan takes raster 12,207 /
+FS 48,105 / ROP 37,837. The negative matrix rejects adjacency and primitive
+restart at pipeline creation, drops a draw with a missing/invalid index
+buffer, and fails the submit for an out-of-range index. In the same run
+`raster_rules_rtl` (1,204.5 s), `demo_triangle_rtl` (244.0 s) and
+`demo_cube_rtl` (579.5 s) all PASS with unchanged list-path pixels.
 
 **RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
 standalone ROP and runs 34 directed jobs plus a seeded randomised

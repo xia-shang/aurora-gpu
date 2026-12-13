@@ -24,12 +24,12 @@ two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
 landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
 and the SoC UMA DRAM aperture. RTL 4× MSAA coverage/per-sample ROP/resolve,
 SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
-RTL MEMBAR/FENCE litmus, two-slot LSU, RTL 4× MSAA, L2 compression, SoC UMA,
-and G6.8 ROP v2 selection through `vkCmdDraw` are merged; a tracked dEQP-VK
-CTS harness exists but has no real run yet. Next:
-derivatives/early-Z/Hi-Z, strips/fans/index, per-context page tables,
-context save/restore, and P1 SM/memory scale-out. The checked-in default
-remains 1 CU × 2 warps.
+RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
+`vkCmdDraw`, and strips/fans + indexed primitive assembly are merged; a
+tracked dEQP-VK CTS harness exists but has no real run yet. Next:
+derivatives/early-Z/Hi-Z, per-context page tables, context save/restore,
+primitive restart/adjacency, and P1 SM/memory scale-out. The checked-in
+default remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
@@ -215,7 +215,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | Host-only; RTL triangle list, no cull/clip/index | PA TB + Vulkan clip/cull/provoking-vertex pixel tests; `vkCmdDrawIndexed` |
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`; primitive restart/adjacency still open | `assembler_rtl` list/strip/fan/indexed differential + `indexed_rtl` byte-exact pixel test + negative index/type/range matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |

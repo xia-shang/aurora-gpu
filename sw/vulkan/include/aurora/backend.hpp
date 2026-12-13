@@ -323,6 +323,24 @@ struct RasterJob {
     // carries the 4-bit coverage mask (word 16) plus four 24-bit sample
     // depths (words 17..20). Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
+
+    // G6.1b input assembly. `topology` is 0 triangle list, 1 triangle strip,
+    // 2 triangle fan. `prim_count` is the host-derived primitive count for the
+    // draw (vertex_count/3 or vertex_count-2 for a non-indexed draw, and the
+    // index-count equivalent when indexed). When `indexed` is set the
+    // assembler reads UINT16/UINT32 indices from `index_base` starting at
+    // `index_first`, adds `vertex_offset`, and subtracts `vertex_base_index`
+    // to address the staged vertex records (which the host fetched for the
+    // effective index range [vertex_base_index, +vertex_count)).
+    uint32_t topology = 0;
+    uint32_t prim_count = 0;
+    bool indexed = false;
+    uint64_t index_base = 0;
+    uint32_t index_format = 0;  // 0 UINT16, 1 UINT32
+    uint32_t index_first = 0;
+    uint32_t index_count = 0;
+    int32_t vertex_offset = 0;
+    uint32_t vertex_base_index = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid

@@ -15,6 +15,21 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val start = Input(Bool())
   val inBase = Input(UInt(c.addrBits.W))
   val vertexCount = Input(UInt(32.W))
+  // Number of primitives to assemble. The host derives it from the vertex or
+  // index count and the topology, so the block only has to iterate.
+  val primCount = Input(UInt(32.W))
+  // Input-assembly topology: 0 triangle list, 1 triangle strip, 2 triangle fan.
+  val topology = Input(UInt(2.W))
+  // Optional index buffer (G6.1b). When `indexed` is set each input vertex
+  // index is fetched from `indexBase + (indexFirst + position) * size`, the
+  // vertex offset is added, and `vertexBaseIndex` is subtracted to address the
+  // staged vertex records.
+  val indexed = Input(Bool())
+  val indexBase = Input(UInt(c.addrBits.W))
+  val indexFormat = Input(Bool()) // 0 = UINT16, 1 = UINT32
+  val indexFirst = Input(UInt(32.W))
+  val vertexOffset = Input(SInt(32.W))
+  val vertexBaseIndex = Input(UInt(32.W))
   val inStride = Input(UInt(16.W))
   val triBase = Input(UInt(c.addrBits.W))
   val primCountAddr = Input(UInt(c.addrBits.W))
@@ -44,15 +59,17 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val done = Output(Bool())
   val triCount = Output(UInt(32.W))
   val fault = Output(UInt(8.W))
-  val dbgState = Output(UInt(5.W))
+  val dbgState = Output(UInt(6.W))
   val mem = new AuroraMemPort(c)
 }
 
 /** Fixed-function primitive assembly for the supported RTL graphics subset.
   *
-  * For each input triangle (a triangle list: three consecutive vertex-shader
-  * records) the block
+  * For each input primitive (a triangle list, strip or fan) the block
   *
+  *  - fetches up to three vertex indices (directly or through an optional
+  *    UINT16/UINT32 index buffer) and the corresponding vertex-shader
+  *    records,
   *  - converts the IEEE-754 clip-space `x,y,z,w` to signed Q32.32,
   *  - clips the triangle against the Vulkan depth range (`0 <= z <= w`) and
   *    an axis-aligned guard band (`|x|,|y| <= guard*w`), interpolating new
@@ -91,7 +108,8 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   * later area/timing optimisation.
   *
   * Faults: 0 none, 1 output-triangle overflow, 2 bad configuration (stride,
-  * guard, viewport, alignment, payload offset).
+  * guard, viewport, alignment, payload offset, topology), 3 vertex index out
+  * of the staged range.
   */
 class PrimitiveAssembler(c: AuroraConfig) extends Module {
   require(c.dataBits == 512, "PrimitiveAssembler expects a 512-bit memory port")
@@ -103,6 +121,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val TrisPerInput = 8
   val MaxFaultOverflow = 1
   val MaxFaultConfig = 2
+  val MaxFaultIndex = 3
 
   class ClipVertex extends Bundle {
     val x = SInt(64.W)
@@ -137,7 +156,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr2_3 = SInt(32.W)
   }
 
-  private val stEnc = Enum(30)
+  private val stEnc = Enum(33)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -168,6 +187,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sAttr2Wait = stEnc(27)
   val sWr2 = stEnc(28)
   val sWr2Wait = stEnc(29)
+  val sVertStart = stEnc(30)
+  val sIdxReq = stEnc(31)
+  val sIdxWait = stEnc(32)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -177,6 +199,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   val inBase = RegInit(0.U(c.addrBits.W))
   val vertexCount = RegInit(0.U(32.W))
+  val primCount = RegInit(0.U(32.W))
+  val topology = RegInit(0.U(2.W))
+  val indexed = RegInit(false.B)
+  val indexBase = RegInit(0.U(c.addrBits.W))
+  val indexFormat = RegInit(false.B)
+  val indexFirst = RegInit(0.U(32.W))
+  val vertexOffset = RegInit(0.S(32.W))
+  val vertexBaseIndex = RegInit(0.U(32.W))
   val inStride = RegInit(0.U(16.W))
   val triBase = RegInit(0.U(c.addrBits.W))
   val primCountAddr = RegInit(0.U(c.addrBits.W))
@@ -202,6 +232,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val maxOutTris = RegInit(0.U(32.W))
   val tri = RegInit(0.U(32.W))
   val vfetch = RegInit(0.U(2.W))
+  // Vertex index of the record currently being fetched for this primitive.
+  // Non-indexed draws use the topology position directly; indexed draws map
+  // the fetched index through vertexOffset/vertexBaseIndex.
+  val fetchStage = RegInit(0.U(32.W))
   val inV = Reg(Vec(3, new ClipVertex))
   val provPayload = RegInit(0.U(32.W))
 
@@ -249,6 +283,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def wordOf(bits: UInt, i: Int): UInt = bits(32 * i + 31, 32 * i)
 
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
+    (io.topology > 2.U) ||
+    (io.indexed && (io.indexBase(0) =/= 0.U ||
+      (io.indexFormat && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
     (io.vpW <= 0.S) || (io.vpH <= 0.S) ||
     (io.triBase(5, 0) =/= 0.U) || (io.tvBase(5, 0) =/= 0.U) ||
@@ -395,9 +432,33 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def inAddr(idx: UInt): UInt =
     inBase + (idx * inStride(15, 0).pad(c.addrBits))(c.addrBits - 1, 0)
 
-  val curVertAddr = inAddr((tri << 1) + tri + vfetch)  // tri*3 + vfetch
+  // Topology position for the vertex currently being fetched. Triangle strips
+  // swap the first two vertices of every odd triangle so the winding matches
+  // the first one; fans always start at vertex 0.
+  val primPos = Wire(UInt(32.W))
+  primPos := 0.U
+  switch(topology) {
+    is(0.U) { primPos := (tri << 1) + tri + vfetch }
+    is(1.U) {
+      primPos := Mux(vfetch === 0.U,
+        Mux(tri(0), tri + 1.U, tri),
+        Mux(vfetch === 1.U, Mux(tri(0), tri, tri + 1.U), tri + 2.U))
+    }
+    is(2.U) {
+      primPos := Mux(vfetch === 0.U, 0.U, tri + vfetch)
+    }
+  }
+
+  val idxSlot = indexFirst + primPos
+  val idxShift = Mux(indexFormat, 2.U, 1.U)
+  val idxAddr = (indexBase.pad(c.addrBits + 4) +
+    (idxSlot.pad(c.addrBits + 4) << idxShift))(c.addrBits - 1, 0)
+
+  val curVertAddr = inAddr(fetchStage)
   val posLineAddr = alignDown64(curVertAddr)
   val posOff = curVertAddr(5, 0)
+  val idxLineAddr = alignDown64(idxAddr)
+  val idxOff = idxAddr(5, 0)
   val payAddr = curVertAddr + payloadOffset.pad(c.addrBits)
   val payLineAddr = alignDown64(payAddr)
   val payOff = payAddr(5, 0)
@@ -438,6 +499,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       when(io.start && !busy) {
         inBase := io.inBase
         vertexCount := io.vertexCount
+        primCount := io.primCount
+        topology := io.topology
+        indexed := io.indexed
+        indexBase := io.indexBase
+        indexFormat := io.indexFormat
+        indexFirst := io.indexFirst
+        vertexOffset := io.vertexOffset
+        vertexBaseIndex := io.vertexBaseIndex
         inStride := io.inStride
         triBase := io.triBase
         primCountAddr := io.primCountAddr
@@ -456,11 +525,12 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         payloadOffset := io.payloadOffset
         attrOffset := io.attrOffset
         attr2Offset := io.attr2Offset
-        inTris := io.vertexCount / 3.U
-        maxOutTris := (io.vertexCount / 3.U) * TrisPerInput.U
+        inTris := io.primCount
+        maxOutTris := io.primCount * TrisPerInput.U
         outTris := 0.U
         tri := 0.U
         vfetch := 0.U
+        fetchStage := 0.U
         tvIdx := 0.U
         fault := 0.U
         done := false.B
@@ -468,9 +538,41 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(badConfig) {
           fault := MaxFaultConfig.U
           state := sAbort
-        }.elsewhen(io.vertexCount < 3.U) {
+        }.elsewhen(io.primCount === 0.U) {
           state := sTvStart
         }.otherwise {
+          state := sVertStart
+        }
+      }
+    }
+
+    is(sVertStart) {
+      when(indexed) {
+        state := sIdxReq
+      }.otherwise {
+        fetchStage := primPos
+        state := sPosReq
+      }
+    }
+
+    is(sIdxReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := idxLineAddr
+      when(io.mem.req.ready) { state := sIdxWait }
+    }
+
+    is(sIdxWait) {
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        val raw = Mux(indexFormat, extractWord(line, idxOff),
+          (line >> (idxOff << 3))(15, 0).pad(32))
+        val effective = vertexOffset.pad(64) + raw.zext.asSInt.pad(64)
+        val staged = effective - vertexBaseIndex.pad(64).asSInt
+        when(staged < 0.S || staged >= vertexCount.pad(64).asSInt) {
+          fault := MaxFaultIndex.U
+          state := sAbort
+        }.otherwise {
+          fetchStage := staged(31, 0)
           state := sPosReq
         }
       }
@@ -564,7 +666,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         state := sClipStart
       }.otherwise {
         vfetch := vfetch + 1.U
-        state := sPosReq
+        state := sVertStart
       }
     }
 
@@ -754,7 +856,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       }.otherwise {
         tri := tri + 1.U
         vfetch := 0.U
-        state := sPosReq
+        state := sVertStart
       }
     }
 
