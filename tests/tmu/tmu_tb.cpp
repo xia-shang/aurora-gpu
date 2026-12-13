@@ -1213,6 +1213,7 @@ int main(int argc, char **argv) {
     Desc dac = d; dac.flags = (1u << 6) | (1u << 4);  // compare + aniso
     Desc dan3 = d; dan3.flags = 3u << 4;   // reserved anisotropy code
     Desc dint = d; dint.format = 2; dint.flags = 1u << 4;  // integer + aniso
+    Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
     Desc dctld = dnc; dctld.flags = 1u << 6;  // compare + TLD/TXL
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
     Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
@@ -1221,6 +1222,7 @@ int main(int argc, char **argv) {
                     {dac, false, false, "compare with anisotropy faults"},
                     {dan3, false, false, "anisotropy code 3 faults"},
                     {dint, false, false, "anisotropy on integer format faults"},
+                    {daniso, true, false, "anisotropy with TLD faults"},
                     {dctld, true, false, "compare with TLD faults"},
                     {dctld, false, true, "compare with TXL faults"}};
     for (const Bad2 &b : bads2) {

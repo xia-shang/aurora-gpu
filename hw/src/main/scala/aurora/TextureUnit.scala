@@ -1183,6 +1183,7 @@ class TextureUnit(c: AuroraConfig) extends Module {
         (flags(6) && anisoCode =/= 0.U) ||
         (flags(6) && (reqReg.tld || reqReg.txl)) ||
         (anisoCode =/= 0.U && (integer || compressed || depth)) ||
+        (anisoCode =/= 0.U && reqReg.tld) ||
         // Anisotropy is bounded to 1/2/4 taps (code 3 is reserved).
         anisoCode === 3.U ||
         mipCountRaw > 13.U || (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||

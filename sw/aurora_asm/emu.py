@@ -1763,6 +1763,9 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX anisotropy needs a colour format and no "
                          "compare/integer/BC sampling")
+        if aniso_code != 0 and tld:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX anisotropy does not apply to TLD fetches")
         if compare and (tld or txl):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX depth compare supports TEX only (no TLD/TXL)")
@@ -2060,7 +2063,10 @@ class _Sim:
                     ref_float = _f32(ref_bits)
                 if ((wrap_u == 3 and outside01(u)) or
                         (wrap_v == 3 and outside01(v))):
-                    out = [encode(v) for v in border_rgba()]
+                    if compare:
+                        out = [encode(v) for v in border_rgba()]
+                    else:
+                        out = list(border_rgba())
                 else:
                     qu = coord_q16(u, wrap_u)
                     qv = coord_q16(v, wrap_v)

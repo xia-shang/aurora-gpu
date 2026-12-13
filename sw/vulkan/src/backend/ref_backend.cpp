@@ -1385,6 +1385,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX anisotropy needs a colour format and no "
                      "compare/integer/BC sampling");
     }
+    if (aniso_code != 0 && op == aisa::tex::TLD) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX anisotropy does not apply to TLD fetches");
+    }
     if (compare && op != aisa::tex::TEX) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX depth compare supports TEX only (no TLD/TXL)");

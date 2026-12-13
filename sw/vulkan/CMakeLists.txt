@@ -1055,6 +1055,16 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
 
+  # G6.6e: the raw TEX/TXL/TLD differential also exercises depth compare and
+  # bounded anisotropy word-for-word against the fixed-point emulator.
+  add_test(NAME texture_tmu_diff_sim
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/../../tests/run_tex_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(texture_tmu_diff_sim PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
+
   # G2 breadth: discard/FragCoord, FrontFacing and flat integer varyings on
   # the RTL fragment stage.  The same pixel checks run on RefBackend in
   # graphics_pipeline; this row restricts itself to those three draws so the
