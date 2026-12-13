@@ -7101,6 +7101,16 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if ((pCreateInfo->format == VK_FORMAT_R8_UNORM ||
+         pCreateInfo->format == VK_FORMAT_R16_UNORM ||
+         pCreateInfo->format == VK_FORMAT_D16_UNORM) &&
+        (pCreateInfo->usage &
+         ~(VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+           VK_IMAGE_USAGE_TRANSFER_DST_BIT)) != 0) {
+        ICD_ERROR("vkCreateImage: R8/R16/D16_UNORM are shadow-sampled formats "
+                  "only (no depth-attachment usage)");
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
     if (!is_supported_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
