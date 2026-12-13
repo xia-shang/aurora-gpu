@@ -14,6 +14,8 @@ dEQP-VK.api.copy_and_blit.core.buffer_to_buffer
 dEQP-VK.api.smoke.*
 dEQP-VK.compute.basic.*
 dEQP-VK.ssbo.*
+dEQP-VK.descriptor_indexing.*
+dEQP-VK.binding_model.buffer_device_address.*
 dEQP-VK.pipeline.*.compute.*
 dEQP-VK.synchronization.*
 #
@@ -29,6 +31,7 @@ dEQP-VK.image.*
 dEQP-VK.compute.*
 dEQP-VK.ssbo.*
 dEQP-VK.ubo.*
+dEQP-VK.descriptor_indexing.*
 dEQP-VK.synchronization.*
 #
 # Excluded: tensor cores, MMA.*, VK_KHR_cooperative_matrix, FP8/TF32/INT4

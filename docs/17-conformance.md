@@ -73,6 +73,12 @@ semantics. Candidate families:
 - `dEQP-VK.api.smoke.*` — smoke initialization where the case exists;
 - `dEQP-VK.compute.basic.*` — simple compute dispatch with storage buffers;
 - `dEQP-VK.ssbo.*` — storage-buffer read/write cases;
+- `dEQP-VK.descriptor_indexing.*` — the implemented fixed/variable-count
+  storage-buffer descriptor-array, partial-binding and update-after-bind slice
+  (runtime and image arrays are not advertised and their cases stay out);
+- `dEQP-VK.binding_model.buffer_device_address.*` — host RefBackend only
+  (`VK_KHR_buffer_device_address`); these cases are not Tier B RTL evidence
+  because the RTL AISA subset has no 64-bit address arithmetic and hides BDA;
 - `dEQP-VK.pipeline.*.compute.*` — compute pipeline creation/binding subset;
 - `dEQP-VK.synchronization.*` — only the timeline/synchronization2 cases that
   match the advertised feature set.
@@ -96,6 +102,9 @@ work as the advertised path. Candidate families:
   wrap modes and TEX/TLD paths;
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
+- `dEQP-VK.descriptor_indexing.*` — the storage-buffer descriptor-array slice
+  (the RTL descriptor-array test executes through the same LDC/SETP/MOV
+  lowering; buffer device address is not part of this tier);
 - `dEQP-VK.synchronization.*` — timeline-semaphore/synchronization2 cases on
   the same queue submit path;
 - `dEQP-VK.query_pool.*` — timestamp create/reset/results and availability

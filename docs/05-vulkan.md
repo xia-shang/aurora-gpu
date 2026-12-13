@@ -29,9 +29,14 @@ storage images and conformance remain open.
 The general-compute subset is implemented and advertised only where it
 executes: FP16 (`shaderFloat16`) and INT8 arithmetic, 16/8-bit storage buffers,
 packed INT8 dot products (`OpSDot`/`OpUDot` and saturating variants), atomics,
-shared memory, timeline semaphores and
-`synchronization2`. Descriptor indexing and buffer device address are **not**
-advertised; their feature queries report false. `AURORA_VK_TRACE` writes an
+shared memory, timeline semaphores and `synchronization2`. **Descriptor arrays**
+(`VK_EXT_descriptor_indexing`, bounded fixed or variable count) are implemented
+for storage buffers and execute on both the RefBackend and the RTL SimBackend.
+**Buffer device address** (`VK_KHR_buffer_device_address`) is implemented on
+the RefBackend via `PhysicalStorageBuffer`/`OpConvertUToPtr`; the RTL
+narrow-address backend cannot express 64-bit pointers, so the extension/feature
+is hidden on `AURORA_VK_BACKEND=sim` and a BDA pipeline is rejected with a
+diagnostic. `AURORA_VK_TRACE` writes an
 API/GPU Chrome trace with a `tools/perf/aurora_api_trace.py` summary. See
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix)
 for the exact extension matrix and emulation limits. Unsupported work fails at
@@ -63,13 +68,13 @@ graphics subset and measured cycle counts are in
 |---|---|---|
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
-| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
-| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
+| Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
+| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT/subpasses, dynamic resolve, blending, MSAA, quads/lines, early-Z |
 | Textures / samplers | **G6 software + RTL TMU increments 1–3:** sampled 2D images (RGBA8 UNORM/sRGB or BC1..BC5) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, anisotropy, cube/array/3D, Vulkan integer/deep formats, compare, ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp pools only: create/destroy, host and command-buffer reset, 32/64-bit results with availability; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion and pipeline-statistics pools are rejected loudly because no bounded counter exists | Occlusion/pipeline statistics with hardware counters |
-| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`); vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
+| SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
 ## 2. Exposed subset
@@ -90,13 +95,15 @@ display engine.
 | `maxMemoryAllocationCount` | 4096 | driver limit |
 | `maxStorageBufferRange` | 256 MiB | device window |
 
-Core `VkPhysicalDeviceFeatures` are all false: the ICD implements no optional
+Core `VkPhysicalDeviceFeatures` are all false except
+`shaderStorageBufferArrayDynamicIndexing`, which is required for the
+implemented storage-buffer descriptor-array indexing.  Every other optional
 core feature (`geometryShader`, `tessellationShader`, `sparseBinding`,
 `shaderFloat64`, `shaderInt64`, `shaderInt16`, `imageCubeArray`,
 `sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
 `samplerAnisotropy`, `occlusionQueryPrecise`, robust buffer access and
-vertex/fragment stage atomics/stores all report false).  The implemented
-optional features are advertised through extension structures instead -- see the
+vertex/fragment stage atomics/stores) reports false.  The implemented
+optional features are advertised through extension structures too -- see the
 extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix).
 
 Formats implemented by `sw/vulkan` v1: `R8G8B8A8_UNORM` for linear 2D colour
@@ -313,6 +320,50 @@ no alpha-to-coverage, no sample shading/centroid interpolation, no
 multisampled sampling or copy paths, and **no RTL MSAA** (a 4× pipeline is
 rejected on `AURORA_VK_BACKEND=sim`). Exact commands and results are in
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md#multisample-antialiasing-g65).
+
+### 5.4 Buffer device address and descriptor arrays (G5 increment)
+
+**Buffer device address.** `VK_KHR_buffer_device_address` is advertised on the
+host RefBackend, and `VkPhysicalDeviceBufferDeviceAddressFeatures
+::bufferDeviceAddress` is true there.  A buffer must be created with
+`VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`; `vkGetBufferDeviceAddress`
+returns its 16-byte-aligned device address (the memory model is flat host
+address space, so the address is the mapped pointer).  Capture-replay and
+multi-device are false.  On the RTL SimBackend the extension is not enumerated
+and the feature is false; `vkCreateDevice`/`vkGetBufferDeviceAddress` and the
+compiler reject BDA loudly instead of emitting 32-bit addressing for a 64-bit
+pointer.
+
+The compiler maps SPIR-V `PhysicalStorageBuffer` pointers to the ordinary
+64-bit AISA global pointer pair: `OpConvertUToPtr` emits `inttoptr i64 -> ptr`
+(which the AISA backend lowers to a 64-bit address pair), `OpConvertPtrToU`
+emits `ptrtoint`, `OpAccessChain` becomes `getelementptr`/`IMAD.WIDE` (the
+AISA 64-bit LEA), and `OpLoad`/`OpStore` become `LDG`/`STG` with the full
+64-bit address.  Pointer values can also be loaded from and stored to
+Function/private variables and memory, so `buffer_reference` temporaries and
+linked-list node pointers lower without a special case.
+
+**Descriptor arrays.** `VK_EXT_descriptor_indexing` is advertised for the
+implemented slice only: `shaderStorageBufferArrayNonUniformIndexing`,
+`descriptorBindingStorageBufferUpdateAfterBind`,
+`descriptorBindingPartiallyBound` and
+`descriptorBindingVariableDescriptorCount`.  A descriptor-set layout may
+declare a storage/uniform-buffer `descriptorCount` of 1..32; the pipeline
+layout reserves that many consecutive 16-byte constant-bank slots.  The
+compiler detects a fixed-size array in the descriptor variable and lowers a
+dynamic index to `@aurora.buffer_array`: bounded `LDC` pairs selected by
+`SETP.EQ` + predicated `MOV`, which keeps the RTL path valid (no `IMAD.WIDE`).
+A variable-count binding must be the highest binding; allocation may request
+1..descriptorCount elements, and unwritten/partially-bound slots stay zero
+(the RefBackend then faults rather than reading an unrelated allocation).
+Runtime descriptor arrays, image/texel-buffer arrays, `update-unused-while-
+pending` and non-buffer partial binding are rejected at layout creation.
+
+| Piece | Implemented | Rejected loudly |
+|---|---|---|
+| BDA query/usage | `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, 16-byte alignment, unbound/without-usage query returns 0 | capture replay, multi-device, RTL SimBackend |
+| SPIR-V | `OpConvertUToPtr`, `OpConvertPtrToU`, `OpBitcast` pointer forms, `OpLoad`/`OpStore` through `PhysicalStorageBuffer`, `buffer_reference` access chains | non-Physical pointer conversion, 32-bit address mode |
+| Descriptor arrays | fixed 1..32 storage/uniform buffers, dynamic uniform/non-uniform index, variable count, partially bound, update-after-bind storage buffers | runtime arrays, image arrays, variable count on a non-last binding, >32 elements |
 
 ## 6. Render-pass mapping
 Implemented by `sw/vulkan` for one colour attachment plus an optional
