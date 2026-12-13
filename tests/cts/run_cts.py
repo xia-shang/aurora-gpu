@@ -389,6 +389,9 @@ def classify(cases: list[dict], runs: list[dict], expected: list[dict],
     validation = [{"backend": run["backend"], "line": line}
                   for run in runs for line in run["validation_errors"]]
     counts["validation_errors"] = len(validation)
+    for run in runs:
+        if run["timed_out"]:
+            errors.append(f"backend {run['backend']} timed out")
 
     if counts["unexpected_failures"] or counts["not_run"] or validation:
         verdict = "FAIL"
