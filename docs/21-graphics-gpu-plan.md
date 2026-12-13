@@ -27,13 +27,14 @@ SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
 RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
 `vkCmdDraw`, strips/fans + indexed primitive assembly, and bounded fragment
 derivatives (G6.2d), bounded 1× early-Z (G6.3), BC1–BC5/integer/mirror/border
-textures (G6.6d), dynamic rendering + timestamp query pools (G6.9), and
-per-context page tables (G7.2b) are merged; a tracked dEQP-VK CTS harness
-exists but has no real run yet. The two-slot LSU has flow-through queues
-(shared_reduce back to 3,066 cycles). Next: Hi-Z, texture-LOD integration,
-descriptor indexing/BDA, geometry, context save/restore/preemption, primitive
-restart/adjacency, and P1 SM/memory scale-out. The checked-in default remains
-1 CU × 2 warps.
+textures (G6.6d), dynamic rendering + timestamp query pools (G6.9), host-side
+buffer device address with bounded storage-buffer descriptor indexing (G6.8d),
+per-context page tables (G7.2b), and the G7.4 MCU nested-IRQ/idle/safe-boot
+firmware increment are merged; a tracked dEQP-VK CTS harness exists but has no
+real run yet. The two-slot LSU has flow-through queues (shared_reduce back to
+3,066 cycles). Next: Hi-Z, texture-LOD integration, 8× MSAA, geometry, context
+save/restore/preemption, primitive restart/adjacency, and P1 SM/memory
+scale-out. The checked-in default remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
