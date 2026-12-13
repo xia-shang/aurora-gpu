@@ -38,7 +38,7 @@ static constexpr uint32_t MMU_L0 = 0x00052000u;
 // firmware evidence block. The debug port reaches both apertures.
 static constexpr uint32_t UMA_A = 0x40000100u;
 static constexpr uint32_t UMA_C = 0x40000400u;
-static constexpr uint32_t UMA_EVIDENCE = 0x00003180u;
+static constexpr uint32_t UMA_EVIDENCE = 0x00003400u;
 static constexpr uint32_t UMA_ELEMS = 32u;
 static uint32_t tri_w = 128u;
 static uint32_t tri_h = 128u;

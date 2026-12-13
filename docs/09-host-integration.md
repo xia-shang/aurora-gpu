@@ -2,12 +2,14 @@
 
 Status: the implemented host platform is the simulated RV32I + GPU SoC
 (`AuroraSoC`): an AXI4-Lite path into the GPU BAR0 CSR window, two AXI4 memory
-masters, and 4 MiB of on-chip SRAM shared by the CPU and GPU. The target is an
-**SoC-integrated GPU using general-purpose system memory**: the GPU is a master
-on the SoC interconnect and reads/writes the same system memory as the CPU
-(unified/shared memory), instead of being a discrete PCIe card with its own
-VRAM. PCIe, MSI/MSI-X and a Linux DRM driver are **not** near-term roadmap
-items; §8 records them only as an explicitly optional long-term transport.
+masters, 4 MiB of on-chip SRAM, and — since the G4.6 first increment — a
+16 MiB general-purpose system-memory (DRAM/UMA) aperture at `0x4000_0000`
+shared by the CPU and GPU. The target is an **SoC-integrated GPU using
+general-purpose system memory**: the GPU is a master on the SoC interconnect
+and reads/writes the same system memory as the CPU (unified/shared memory),
+instead of being a discrete PCIe card with its own VRAM. PCIe, MSI/MSI-X and a
+Linux DRM driver are **not** near-term roadmap items; §8 records them only as
+an explicitly optional long-term transport.
 
 > **Direction.** The earlier PCIe/BAR1/DMA/MSI/DRM plan is replaced by the
 > SoC/UMA target. AXI4-Lite and AXI4 bridge RTL written for that plan is reused
@@ -20,9 +22,12 @@ items; §8 records them only as an explicitly optional long-term transport.
 > a permanent restriction.
 
 **Verification status:** the simulated SoC runs fixed bring-up workloads
-(vecadd, 32×32 triangle, CP ring, Sv39 MMU) against 4 MiB of on-chip SRAM. It is
-not a general-purpose UMA/DRAM system: there is no IOMMU isolation, context
-isolation or coherence test. The UMA/IOMMU exit gates are G4/G7 in
+(vecadd, 32×32 triangle, CP ring, Sv39 MMU) against the 4 MiB SRAM, and a
+CPU-initialised / GPU-computed / CPU-read-back vecadd against the 16 MiB UMA
+aperture (`tests/soc/run_soc.sh --uma`). It is not a general-purpose UMA/DRAM
+system: the memory is a flat model, and there is no CPU cache/coherent fabric,
+IOMMU isolation for general buffers, or context isolation. The UMA/IOMMU exit
+gates are G4/G7 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and the evidence layers are V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
@@ -36,7 +41,7 @@ test and no kernel module or DRM is included.
 |---|---|---|
 | Host link | AXI4-Lite CSR + two AXI4 memory masters | Same SoC interconnect; no discrete PCIe link |
 | CSR window | 64 KiB BAR0-style window at `0x8000_0000` over AXI4-Lite | Same window in the SoC address map |
-| GPU memory | 4 MiB on-chip SRAM shared with the CPU | General-purpose system memory (DRAM/UMA) over the interconnect |
+| GPU memory | 4 MiB on-chip SRAM + 16 MiB DRAM/UMA model shared with the CPU | General-purpose system memory (DRAM/UMA) over the interconnect |
 | Device memory / VRAM | None (no VRAM concept) | None: buffers, framebuffer and ring live in system memory |
 | DMA | GPU is a bus master; no separate DMA engine | GPU masters system memory; an SoC DMA engine is optional |
 | Interrupts | Level `irq` output + CP `IRQ_STATUS`/`IRQ_MASK` | SoC interrupt controller (PLIC/CLINT-class) |
@@ -72,8 +77,12 @@ ordinary system-memory allocations.
 ## 3. Unified memory model
 
 - **One physical memory.** The CPU and GPU address the same system memory (UMA).
-  The current SoC uses a 4 MiB 64-bit-word SRAM; the target replaces it with
-  general-purpose system memory behind the SoC interconnect.
+  The current SoC keeps the 4 MiB 64-bit-word SRAM (firmware, kernels,
+  framebuffer) and adds a 16 MiB general-purpose aperture at `0x4000_0000`
+  (`0x4000_0000`–`0x40ff_ffff`) that both masters address with the same
+  physical addresses. The aperture is a flat functional/timing model, not a
+  DDR controller: no banks, refresh, ECC or QoS. The memory map is in
+  [`soc.md`](soc.md) §2.
 - **No VRAM split.** `aurora_bo_*` allocations are system-memory ranges with a
   GPU-visible device address. There is no separate local-memory pool to copy
   into or out of.
@@ -83,10 +92,16 @@ ordinary system-memory allocations.
   the code VA is 32-bit; without the MMU, addresses are physical. Fetch
   translation still uses the per-CU MMU (no shared GPU MMU, fetch uTLB or
   remote shootdown yet).
-- **Coherence.** v1 has no hardware CPU↔GPU cache coherence. The first UMA
-  implementation must use uncached/write-combined mappings for shared buffers or
-  explicit `MEMBAR.GPU` plus CPU cache maintenance at command boundaries. A
-  coherent interconnect is a later option, not an assumption.
+- **Coherence.** v1 has no hardware CPU↔GPU cache coherence. The implemented
+  G4.6 policy is maintenance at submission boundaries, and it is explicit:
+  the CPU has no data cache, every CPU store into SRAM **or** the UMA aperture
+  is announced on the G4.3 host-write aperture (the L2 cleans and invalidates
+  the matching line before the store commits), `AuroraTop` invalidates the
+  selected CU's non-coherent L1D at each kernel launch, and a kernel
+  completion is released only after the L2 flush. No hardware-coherent L1 or
+  fabric is claimed. `MEMBAR.GPU` remains available for intra-kernel
+  acquire/release. A coherent interconnect and a real CPU cache are later
+  options, not assumptions.
 - **Memory attributes.** The SoC must define which system-memory regions are
   cacheable by the CPU, which are device/uncached for the GPU, and where the
   framebuffer lives. A framebuffer row is `width × 4` bytes of 32-bit BGRA8,
@@ -143,6 +158,9 @@ DRM deliverable in this revision.
   address, INCR bursts, byte strobes. `AuroraSoC` currently has two (the CU/CP
   primary port and the rasterizer/ROP graphics port); `Axi4Master` converts a
   512-bit line request into eight 8-byte beats and reassembles read responses.
+  The matching `Axi4Ram` selects the SRAM or DRAM backing port from the
+  64-byte line base; both apertures are line-aligned, so a burst never
+  straddles them.
 - **Clock domain:** one clock in v1. If the SoC interconnect runs at a different
   clock, a simple asynchronous bridge with a synchronous handshake is required;
   no cache-coherent AXI connection is assumed.
@@ -183,7 +201,7 @@ gate evidence is not accepted.
 | Phase | Deliverable | Exit |
 |---|---|---|
 | S0 | SoC bus + CSR bridge | **Done:** RV32I writes/reads BAR0, GPU masters SRAM, MMIO and CP-ring workloads pass |
-| S1 | General-purpose system memory (UMA) | GPU and CPU share a system-memory image; framebuffer/BOs/ring live there; memory attributes documented; gem5 gate first |
+| S1 | General-purpose system memory (UMA) | **First increment (G4.6):** CPU+GPU share a 16 MiB aperture with no copy; map and maintenance policy documented; SRAM path still passes. **Remaining:** real DDR controller (banks/refresh/QoS), CPU cache/coherent fabric, IOMMU over general buffers, gem5 memory-system evidence |
 | S2 | Interrupt controller + boot firmware | SoC routes GPU IRQ/fence events; firmware sets up the memory map and page tables |
 | S3 | OS/userspace backend (optional) | An ioctl backend behind `libaurora` if an OS port is in scope; DRM/KMS only if display support is added |
 | — | PCIe/DRM (not scheduled) | See §8; not part of the current roadmap |

@@ -1136,6 +1136,56 @@ vector change: the gem5 MCU model and the AISA emulator do not execute this
 path, so no gem5 model update or arch-gate evidence is claimed. Full G4 is
 still open (two-stage/ATS/shared IOMMU, coherent fabric, UMA boot, ECC).
 
+**G4.6 status (first increment: CPU+GPU shared buffers in a UMA aperture).**
+`AuroraSoC` now has a general-purpose system-memory model next to the 4 MiB
+SRAM, and a real firmware/test path that shares a buffer between the CPU and
+GPU without a copy:
+
+- **Memory map.** `0x0000_0000`–`0x003f_ffff` is the existing 4 MiB SRAM;
+  `0x4000_0000`–`0x40ff_ffff` is a **16 MiB flat DRAM/UMA model**, addressed
+  by the RV32I CPU and by the GPU's 40-bit AXI masters. The aperture is a
+  separate array, so it cannot alias SRAM. The GPU's two `Axi4Ram` slaves
+  select SRAM or DRAM per 64-byte line; CPU and debug traffic use the same
+  decoder. The model has byte strobes and a fixed timing stand-in (8-cycle
+  read, 4-cycle acknowledged write, one outstanding request).
+- **Shared buffer.** The `SOC_UMA` firmware copies `vecadd_uma.s` to SRAM,
+  initialises A/B/C at `0x4000_0100/0200/0400` with CPU stores, launches the
+  GPU on those same physical addresses, and checks C in place. A second
+  submission rewrites A in place (`3*i+100`) and checks `4*i+107`, so the
+  test covers host-written data after the first launch cached the line, not
+  just a cold buffer. An SRAM/DRAM alias probe writes distinct values at
+  `0x70000` and `0x4007_0000` and reads both back.
+- **Coherence policy (explicit, no hidden L1 claim).** The CPU has no data
+  cache. Every CPU store into shared memory goes through the G4.3 host-write
+  aperture: the L2 cleans and invalidates the matching line before the store
+  commits to the SRAM/DRAM backing port. The GPU L1D is non-coherent and is
+  invalidated at every kernel launch in `AuroraTop`, before the CU's first
+  fetch. Kernel completion is already released only after the L2 flush. GPU
+  writes are therefore visible to the CPU after `STATUS.done`; CPU writes are
+  visible to the next launch. `MEMBAR.GPU` still provides intra-kernel
+  acquire/release.
+
+Evidence: `tests/soc/run_soc.sh --uma` passes with `UMA OK` and
+`soc_tb: PASS (mode=uma ... C_errors=0 A_errors=0 ev=554d4101/32/7/131
+alias=5a5a5a5a/a5a5a5a5 ev2=554d4102/100/107/231 dram_acc=440 dram_wr=193
+cycles=18795)`. The testbench re-reads A/C from the DRAM model through the
+debug port and requires nonzero DRAM access/write counters. The unchanged SRAM
+paths still pass in the same build: default vecadd 10,697 cycles, CP ring
+12,004, two-context ring 238,237, Sv39 MMU 211,097, and the 32×32 triangle
+109,529 (full VS→raster→FS→ROP). The full `scripts/build_soc.sh` runs
+`-DSOC_UMA` in the firmware `make`.
+
+Deliberately **not** claimed: this is not a real DDR controller — there are no
+banks/rows, refresh, ECC, compression, FR-FCFS scheduling or QoS, and the
+latency is fixed. There is no CPU cache or cache-coherent fabric and no
+general IOMMU over CPU/GPU shared buffers (G4.5's device IOMMU covers only the
+MCU aperture). The map is 32-bit from the CPU's side (RV32I) and 40-bit on the
+GPU bus, not the 48-bit G4.1 target. The framebuffer/BO/ring still use SRAM in
+the shipped workloads; moving them to the UMA aperture is follow-up work. No
+gem5 memory-system evidence is claimed for this increment: it is an SoC
+memory-map/bus change with a flat RTL model, not an AISA instruction or golden
+vector change.
+
 **Deliverables:** L2 + memory controller; coherence protocol and litmus suite;
 MMU v2; IOMMU; UMA boot; error-injection suite. **Exit criteria:** (a) litmus
 tests pass on gem5 and RTL; (b) IOMMU isolation test; (c) UMA boot with CPU+GPU

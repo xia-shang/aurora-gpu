@@ -1042,7 +1042,7 @@ static u32 wait_gpu_done(u32 limit) {
 #define UMA_ALIAS_OFF 0x00070000u
 /* Firmware-published evidence block read by the testbench through the debug
  * port (SRAM, next to the status/ring evidence words). */
-#define UMA_EVIDENCE_ADDR 0x00003180u
+#define UMA_EVIDENCE_ADDR 0x00003400u
 #endif
 
 #ifdef SOC_MMU
