@@ -248,6 +248,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "coalescer" "fast" python3 tests/run_coalesce_sim.py --sim "$SIM"
   run_step "l2-on-off" "fast" python3 tests/run_l2_sim.py --sim "$SIM"
   run_step "g3-scoreboard-smem" "fast" python3 tests/run_g3_sim.py --sim "$SIM"
+  run_step "g4-fence-litmus" "fast" python3 tests/run_fence_sim.py --sim "$SIM"
   run_step "random-isa" "fast" python3 tests/random_isa/run_random_isa.py \
     --sim "$SIM" --seeds 16 --instructions 150
   run_step "random-isa-fp" "fast" python3 tests/random_isa/run_random_isa.py \

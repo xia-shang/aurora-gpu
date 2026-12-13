@@ -838,7 +838,7 @@ command-ring and doorbell publication (see the G4.3 status below).
 |---|---|---|---|
 | G4.1 | Address map: 48-bit VA/PA (four-level page tables), UMA memory map, QoS policy; update [host integration](09-host-integration.md) and [memory model](03-memory-model.md). | Spec + config. | Every consumer uses one documented map; no 39-bit truncation. |
 | G4.2 | L2 and controller: 16+ hashed slices, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression; FR-FCFS controller with refresh and QoS (D5). | L2/controller RTL + TB + formal on arbitration. | Traffic passes; ECC inject/correct; queue and bandwidth stats are reported. |
-| G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). **Partial:** coherent host-write aperture + real bounded CTA/GPU/SYS RTL fences landed; the fabric protocol, weak visibility and RTL litmus runner remain. | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
+| G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). **Partial:** coherent host-write aperture + bounded CTA/GPU/SYS RTL fences + a passing two-warp RTL MP/SB fence runner; the fabric protocol, weak visibility and a full RTL litmus runner over all six shapes remain. | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
 | G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA) landed; shared MMU/PASID and fetch uTLB remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
 | G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional ATS. | IOMMU integration + fault-injection tests. | One context cannot DMA another's memory; faults are precise and contained. |
 | G4.6 | UMA boot on general-purpose system memory; CPU/GPU shared buffers and coherent handoff at submission boundaries. | SoC + firmware changes + boot test. | CPU+GPU share buffers without copy; the memory map is documented. |
@@ -970,22 +970,24 @@ with GPU fences, a directed producer/consumer store + `ATOM.ADD` + fence
 program (and its CTA twin), legal raw order/scope words, and illegal
 scope/reserved-field words. It checks the `tests/litmus/corpus.py` permitted/
 forbidden outcome sets, exact visibility of the writer's data and atomic, the
-new top-level `smsp__membar_gpu_ops`/`smsp__membar_gpu_wait_cycles` counters,
-and the reference fault code. The fence request/flush itself is observable
-(MP `(0,1)`, `smsp__membar_gpu_ops=2`, wait 268 cycles, L2 flush 273), but the
-runner currently **fails** on SB `(256,256)`: a post-fence store carries
-corrupted data. This is an integration bug in the fence-wait/PC-handoff path,
-so this increment is reported as **partial**, not a PASS. The 54-variant
-emulator corpus (`tests/litmus/`) remains the model-side gate; a full RTL
-runner over all six shapes is still missing.
+top-level `smsp__membar_gpu_ops`/`smsp__membar_gpu_wait_cycles` counters, and
+the reference fault code. **PASS**: MP `(0,1)` and SB `(1,1)` are permitted,
+MP/SB run 2,040 cycles, the directed program runs 3,064 cycles with
+`smsp__membar_gpu_ops=3`, wait 532 cycles and L2 flush 532, and the legal/
+illegal raw words match. The earlier SB `(256,256)` failure was a PC-handoff
+bug: the fence advanced the PC at the end of the wait, so the fetch pipeline
+re-fetched the MEMBAR and skipped the first post-fence instructions. The fix
+makes the fence own the memory FSM (`memIsFence`) and advances the PC when the
+fence starts, using the proven memory retire path. All legal scopes still take
+the conservative GPU handshake. The 54-variant emulator corpus
+(`tests/litmus/`) remains the model-side gate; a full RTL runner over all six
+shapes is still missing.
 
 Deliberately **not** claimed by this fence increment: weak visibility,
 store-buffer/TSO outcomes, per-scope visibility windows, acquire/release
 without a whole-L2 flush, class-7 RTL decode, 8/16/64-bit atomics, and a
 multi-CU/multi-slice coherence protocol. The L1D invalidate is a whole-CU
 broadcast, not a per-line acquire; a GPU fence is O(L2) in the worst case.
-The post-fence instruction-stream corruption must be fixed before the G4.3
-litmus gate can pass.
 
 **G4.4 status (first increment: ASIDs, privilege, A/D policy, shootdown).**
 The per-CU Sv39 MMU now has the context-isolation half of MMU v2:

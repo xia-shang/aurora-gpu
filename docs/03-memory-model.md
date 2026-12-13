@@ -8,9 +8,8 @@ before RTL (`docs/07-roadmap.md` §4, `docs/10-gem5.md`).
 
 **Verification status:** this is a description of the bring-up model, not a
 proof of it. RTL `MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS ordering path (G4.3
-second increment, §3.4), but the post-fence instruction-stream integration is
-still failing its SB litmus (see §3.4), so this increment is **partial**. RTL
-atomics are 32-bit and the SoC bridge's RMW is best-effort.  The AISA v2
+second increment, §3.4) and passes the RTL MP/SB fence gate. RTL atomics are
+32-bit and the SoC bridge's RMW is best-effort.  The AISA v2
 scoped-memory *operations* are implemented in the reference assembler/emulator
 and the gem5 interpreter, and the G1.4 litmus corpus (`tests/litmus/`) runs
 there, but both models are sequentially consistent: they do not model weak
@@ -465,17 +464,17 @@ legal scope through the GPU handshake (a stronger fence), so a CTA fence also
 pays the L2 flush. A GPU/SYS fence request that arrives while another L2 flush
 is in flight stays pending and is covered by a second flush.
 
-> **Known limitation in this increment (not claimed as passing).** The RTL
-> fence wait is not fully integrated with the instruction stream yet. The
-> GPU-scope request itself works — `run_fence_sim.py` observes the expected
-> `smsp__membar_gpu_ops`/wait counters and an L2 flush of the dirty line — and
-> the MP litmus observes only a permitted outcome, but the SB program produced
-> `(256, 256)` instead of a permitted `(0/1, 0/1)` tuple: stores issued after
-> a fence can carry corrupted data. This is a real integration bug in the
-> fence-wait/PC-handoff path, not a modelling choice. Until it is fixed, the
-> RTL fence increment is **partial**: CTA/GPU ordering and the GPU flush are
-> present and observable, but the multi-instruction post-fence path is not
-> correct. See `docs/06-verification.md` §9 for the exact failure.
+**Status.** This increment passes the RTL fence gate. The earlier integration
+bug was the PC handoff happening at the *end* of the wait: the fetch pipeline
+saw the old PC, re-fetched the MEMBAR, and skipped or mis-executed the first
+post-fence instructions (SB observed `(256,256)`). The fix routes the fence
+through the existing single-outstanding memory FSM (`memIsFence`) and advances
+the PC when the fence starts, so the memory retire path releases the next
+instruction at the correct address with no re-fetch race. `MEMBAR` now owns
+`memActive` exactly like a memory op, so a concurrent warp access parks the
+warp until the LSU is free. MP/SB both observe permitted outcomes; the fence
+request, L2 flush and counters are visible. The 16-bit timeout remains as a
+bounded fail-safe.
 
 **What this is not.** The L2 is still a single write-back cache, not a MESI
 protocol; L1Ds are invalidated on a GPU fence rather than kept coherent, and
@@ -534,10 +533,9 @@ The ring base is 64-byte aligned and a power-of-two size. Framebuffer base is
   see [`docs/01-isa.md`](01-isa.md) §6.
 
 ## 6. Current RTL gaps
-`MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS request/flush path but the
-post-fence instruction stream is still buggy (§3.4): the SB RTL litmus observed
-`(256, 256)`, so this increment is **partial**. The RTL still has no weak-model
-visibility (no store buffers or scope-aware per-line windows), no class-7
+`MEMBAR`/`FENCE` has a bounded CTA/GPU/SYS request/flush path and passes the
+RTL MP/SB gate (§3.4); all scopes still take the conservative GPU handshake.
+The RTL still has no weak-model visibility (no store buffers or scope-aware per-line windows), no class-7
 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` decode, and GPU/SYS fences invalidate
 L1Ds and flush the whole L2 rather than tracking per-line ownership. 8/16/64-bit
 atomics and SoC-scope atomicity are phase 2; no `LDGSTS`, `LDL`/`STL`. The
