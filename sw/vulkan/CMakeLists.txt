@@ -664,6 +664,11 @@ target_include_directories(test_extensions PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_extensions PRIVATE vulkan_aurora)
 add_test(NAME llm_extensions COMMAND test_extensions)
 
+add_executable(test_timeline tests/test_timeline.cpp)
+target_include_directories(test_timeline PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_timeline PRIVATE vulkan_aurora)
+add_test(NAME timeline_semaphores COMMAND test_timeline)
+
 add_executable(test_loader tests/test_loader.cpp)
 target_include_directories(test_loader PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_loader PRIVATE "${VULKAN_LOADER_LIBRARY}")
@@ -826,6 +831,18 @@ set_tests_properties(storage_images_rtl PROPERTIES
   SKIP_RETURN_CODE 77
   TIMEOUT 3600
   ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+# Timeline semaphores on the RTL path: device creation and queue submit use
+# AURORA_VK_BACKEND=sim, and each timeline signal is committed by a real CP
+# FENCE command before vkGetSemaphoreCounterValue observes it.  The same test
+# executable also runs the host coverage as `timeline_semaphores`.
+set(AURORA_TIMELINE_SIM_ENV ${AURORA_SIM_TEST_ENV})
+list(APPEND AURORA_TIMELINE_SIM_ENV "AURORA_VK_BACKEND=sim")
+add_test(NAME timeline_semaphores_sim COMMAND test_timeline --sim)
+set_tests_properties(timeline_semaphores_sim PROPERTIES
+  SKIP_RETURN_CODE 77
+  TIMEOUT 1200
+  ENVIRONMENT "${AURORA_TIMELINE_SIM_ENV}")
 
 # ----- API trace test -------------------------------------------------------
 # Runs the vecadd demo through the loader with AURORA_VK_TRACE and validates
