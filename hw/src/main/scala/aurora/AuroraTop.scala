@@ -516,9 +516,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val gpuFencePend = RegInit(0.U(c.numCU.W))
   val gpuFenceAck = WireInit(0.U(c.numCU.W))
   val gpuFenceMask = RegInit(0.U(c.numCU.W))
+  // G4.6 submission-boundary invalidation. The L1D is deliberately
+  // non-coherent, so a new kernel launch drops the selected CU's L1D before
+  // its first fetch. Host stores into shared memory have already been cleaned
+  // and invalidated in the L2 by the host-write aperture, so this closes the
+  // last stale-copy window without claiming a coherent L1.
+  val submissionInvalidate = WireDefault(0.U(c.numCU.W))
   for (i <- 0 until c.numCU) {
     cus(i).io.gpuFenceAck := gpuFenceAck(i)
-    cus(i).io.l1Invalidate := gpuFenceAck.asUInt.orR
+    cus(i).io.l1Invalidate := gpuFenceAck.asUInt.orR || submissionInvalidate(i)
   }
   val l2InFlight = RegInit(false.B)
   val l2FlushMask = RegInit(0.U(5.W))
@@ -1055,6 +1061,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   val launchReady = VecInit((0 until c.numCU).map(i => cus(i).io.launch.ready))(sel)
   val launchFire = canLaunch && launchReady
+  // Drop the selected CU's non-coherent L1D at the submission boundary (G4.6).
+  when(launchFire) {
+    submissionInvalidate :=
+      VecInit((0 until c.numCU).map(i => sel === i.U)).asUInt
+  }
   launchSrc.ready := launchFire
   cp.io.launch.ready := cpEnableSrc && launchFire
   hostLaunch.ready := !cpEnableSrc && launchFire

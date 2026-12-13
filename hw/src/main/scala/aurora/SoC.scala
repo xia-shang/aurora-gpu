@@ -10,6 +10,23 @@ object SoCParams {
   val memWords = memBytes / 8 // 524288
   val wordBits = 19
   val byteBits = 22
+
+  // G4.6: general-purpose system memory (UMA/DRAM) model. A 16 MiB aperture
+  // above the SRAM, addressed by both the CPU (32-bit RV32I) and the GPU
+  // (40-bit AXI device addresses). It is a separate flat array, so it is not
+  // an alias of the SRAM. See docs/soc.md §2 for the memory map.
+  val dramBase = 0x40000000L
+  val dramBytes = 16 * 1024 * 1024L
+  val dramWords = (dramBytes / 8).toInt // 2097152
+  val dramWordBits = 21
+  val dramByteBits = 24
+  // Fixed timing model: a read visits one "open row" and returns after
+  // `dramReadLatency` cycles; a write is accepted and acknowledged after
+  // `dramWriteLatency`. No banks, row misses, refresh or QoS are modelled
+  // (documented gap).
+  val dramReadLatency = 8
+  val dramWriteLatency = 4
+
   val gpuBase = 0x80000000L
   val gpuSize = 0x10000L
   val mmioBase = 0xf0000000L
@@ -18,6 +35,9 @@ object SoCParams {
   val exitOffset = 0x4
   val cyclesLoOffset = 0x8
   val cyclesHiOffset = 0xc
+
+  def inDram(addr: UInt): Bool =
+    addr >= dramBase.U && addr < (dramBase + dramBytes).U
 }
 
 /** One 64-bit SRAM transaction. `word` is a word index, not a byte address. */
@@ -35,6 +55,24 @@ class SramResp extends Bundle {
 class SramPort extends Bundle {
   val req = Decoupled(new SramReq)
   val resp = Flipped(Decoupled(new SramResp))
+}
+
+/** One 64-bit DRAM/UMA transaction. `word` is an index within the aperture,
+  * not a system byte address. */
+class DramReq extends Bundle {
+  val write = Bool()
+  val word = UInt(SoCParams.dramWordBits.W)
+  val wdata = UInt(64.W)
+  val wstrb = UInt(8.W)
+}
+
+class DramResp extends Bundle {
+  val rdata = UInt(64.W)
+}
+
+class DramPort extends Bundle {
+  val req = Decoupled(new DramReq)
+  val resp = Flipped(Decoupled(new DramResp))
 }
 
 /** Single-port 64-bit SRAM shared by the CPU, the two GPU AXI masters and the
@@ -107,6 +145,102 @@ class SramArbiter extends Module {
   when(fire) { rr := (sel + 1.U)(1, 0) }
 }
 
+/** Single-port 64-bit DRAM/UMA model shared by the CPU, the two GPU AXI
+  * masters and the testbench debug port.
+  *
+  * This is a bounded functional/timing stand-in for general-purpose system
+  * memory, not a controller: one flat 16 MiB array with a fixed latency (8
+  * cycles for a read, 4 for an acknowledged write) and byte strobes. There is
+  * no bank/row state, refresh, ECC or QoS; those remain documented gaps. Like
+  * the SRAM, one transaction is issued and its response delivered before the
+  * next is accepted, and round-robin arbitration keeps CPU fetch from starving
+  * GPU line traffic.
+  */
+class DramArbiter extends Module {
+  val io = IO(new Bundle {
+    val reqs = Vec(4, Flipped(Decoupled(new DramReq)))
+    val resps = Vec(4, Decoupled(new DramResp))
+    val dbgBusy = Output(Bool())
+    val dbgPending = Output(Bool())
+    val dbgOwner = Output(UInt(2.W))
+    val dbgSel = Output(UInt(2.W))
+    val dbgAccesses = Output(UInt(32.W))
+    val dbgWrites = Output(UInt(32.W))
+  })
+
+  val maxLat = math.max(SoCParams.dramReadLatency, SoCParams.dramWriteLatency)
+  val latBits = math.max(log2Ceil(maxLat + 1), 1)
+
+  val mem = SyncReadMem(SoCParams.dramWords, Vec(8, UInt(8.W)))
+
+  val rr = RegInit(0.U(2.W))
+  val busy = RegInit(false.B)
+  val pending = RegInit(false.B)
+  val owner = RegInit(0.U(2.W))
+  val isRead = RegInit(false.B)
+  val respData = RegInit(0.U(64.W))
+  val count = RegInit(0.U(latBits.W))
+  val rdData = RegInit(0.U(64.W))
+  val rdLatched = RegInit(false.B)
+  val accesses = RegInit(0.U(32.W))
+  val writes = RegInit(0.U(32.W))
+
+  val order = VecInit(Seq.tabulate(4)(i => io.reqs((rr + i.U)(1, 0)).valid))
+  val anyValid = VecInit(io.reqs.map(_.valid)).asUInt.orR
+  val selOff = PriorityEncoder(order)
+  val sel = (rr + selOff)(1, 0)
+  val canAccept = !busy && !pending
+
+  io.dbgBusy := busy
+  io.dbgPending := pending
+  io.dbgOwner := owner
+  io.dbgSel := sel
+  io.dbgAccesses := accesses
+  io.dbgWrites := writes
+
+  for (i <- 0 until 4) {
+    io.reqs(i).ready := canAccept && anyValid && sel === i.U
+    io.resps(i).valid := pending && owner === i.U
+    io.resps(i).bits.rdata := respData
+  }
+
+  val fire = io.reqs(sel).fire
+  val req = io.reqs(sel).bits
+  val rd = mem.read(req.word, fire && !req.write).asUInt
+
+  when(fire) {
+    owner := sel
+    isRead := !req.write
+    busy := true.B
+    count := Mux(req.write, SoCParams.dramWriteLatency.U,
+      SoCParams.dramReadLatency.U)
+    rdLatched := false.B
+    accesses := accesses + 1.U
+    when(req.write) {
+      val wvec = VecInit(Seq.tabulate(8)(i => req.wdata(8 * i + 7, 8 * i)))
+      mem.write(req.word, wvec, req.wstrb.asBools)
+      writes := writes + 1.U
+    }
+  }
+  when(busy) {
+    // SyncReadMem registers the read data for the cycle after `fire`, which is
+    // the first busy cycle.
+    when(!rdLatched) {
+      rdData := rd
+      rdLatched := true.B
+    }
+    when(count === 1.U) {
+      busy := false.B
+      pending := true.B
+      respData := Mux(isRead, rdData, 0.U)
+    }.otherwise {
+      count := count - 1.U
+    }
+  }
+  when(pending && io.resps(owner).ready) { pending := false.B }
+  when(fire) { rr := (sel + 1.U)(1, 0) }
+}
+
 /** AXI4-Lite master used by the CPU to reach the Aurora BAR0 CSR window.
   *
   * Sequential but fully handshaked: AW/W/B for writes and AR/R for reads. The
@@ -166,15 +300,19 @@ class Axi4LiteMaster extends Module {
   }
 }
 
-/** AXI4 slave backed by the SoC SRAM. Supports the INCR bursts produced by
-  * [[Axi4Master]]: one 8-byte word per beat, 64-bit data, byte strobes.
-  * Only one read or write transaction is in flight at a time; the Aurora
-  * masters themselves have a single outstanding line request.
+/** AXI4 slave backed by the SoC SRAM and the DRAM/UMA aperture. Supports the
+  * INCR bursts produced by [[Axi4Master]]: one 8-byte word per beat, 64-bit
+  * data, byte strobes. The aperture is selected from the line base address at
+  * transaction start; both apertures are 64-byte aligned and larger than a
+  * line, so an AXI line burst never straddles them. Only one read or write
+  * transaction is in flight at a time; the Aurora masters themselves have a
+  * single outstanding line request.
   */
 class Axi4Ram extends Module {
   val io = IO(new Bundle {
     val axi = Flipped(new Axi4MasterPort)
     val mem = new SramPort
+    val dram = new DramPort
     val dbgState = Output(UInt(4.W))
     val dbgBeat = Output(UInt(8.W))
   })
@@ -192,12 +330,19 @@ class Axi4Ram extends Module {
   val beatLast = Reg(Bool())
   val beatLastReg = Reg(Bool())
   val rdataReg = Reg(UInt(64.W))
+  // Aperture selected at transaction start. The whole 64-byte line is in one
+  // aperture (both bases are line-aligned), so this stays valid for every beat.
+  val dramReg = RegInit(false.B)
 
   io.dbgState := state
   io.dbgBeat := beat
 
-  def wordOf(addr: UInt, beatIdx: UInt): UInt =
+  def sramWordOf(addr: UInt, beatIdx: UInt): UInt =
     (addr + (beatIdx << 3))(SoCParams.byteBits - 1, 3)
+
+  def dramWordOf(addr: UInt, beatIdx: UInt): UInt =
+    ((addr - SoCParams.dramBase.U) + (beatIdx << 3))(
+      SoCParams.dramByteBits - 1, 3)
 
   io.axi.aw.ready := state === sIdle && io.axi.aw.valid
   io.axi.ar.ready := state === sIdle && !io.axi.aw.valid && io.axi.ar.valid
@@ -217,17 +362,25 @@ class Axi4Ram extends Module {
   io.mem.req.bits.wdata := 0.U
   io.mem.req.bits.wstrb := 0.U
   io.mem.resp.ready := false.B
+  io.dram.req.valid := false.B
+  io.dram.req.bits.write := false.B
+  io.dram.req.bits.word := 0.U
+  io.dram.req.bits.wdata := 0.U
+  io.dram.req.bits.wstrb := 0.U
+  io.dram.resp.ready := false.B
 
   when(io.axi.aw.fire) {
     idReg := io.axi.aw.bits.id
     addrReg := io.axi.aw.bits.addr
     lenReg := io.axi.aw.bits.len
+    dramReg := SoCParams.inDram(io.axi.aw.bits.addr)
     beat := 0.U
     state := sWBeat
   }.elsewhen(io.axi.ar.fire) {
     idReg := io.axi.ar.bits.id
     addrReg := io.axi.ar.bits.addr
     lenReg := io.axi.ar.bits.len
+    dramReg := SoCParams.inDram(io.axi.ar.bits.addr)
     beat := 0.U
     state := sRMem
   }
@@ -242,21 +395,42 @@ class Axi4Ram extends Module {
       }
     }
     is(sWMem) {
-      io.mem.req.valid := true.B
-      io.mem.req.bits.write := true.B
-      io.mem.req.bits.word := wordOf(addrReg, beat)
-      io.mem.req.bits.wdata := beatData
-      io.mem.req.bits.wstrb := beatStrb
-      when(io.mem.req.fire) { state := sWWait }
+      when(dramReg) {
+        io.dram.req.valid := true.B
+        io.dram.req.bits.write := true.B
+        io.dram.req.bits.word := dramWordOf(addrReg, beat)
+        io.dram.req.bits.wdata := beatData
+        io.dram.req.bits.wstrb := beatStrb
+        when(io.dram.req.fire) { state := sWWait }
+      }.otherwise {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := true.B
+        io.mem.req.bits.word := sramWordOf(addrReg, beat)
+        io.mem.req.bits.wdata := beatData
+        io.mem.req.bits.wstrb := beatStrb
+        when(io.mem.req.fire) { state := sWWait }
+      }
     }
     is(sWWait) {
-      io.mem.resp.ready := true.B
-      when(io.mem.resp.valid) {
-        when(beatLastReg) {
-          state := sB
-        }.otherwise {
-          beat := beat + 1.U
-          state := sWBeat
+      when(dramReg) {
+        io.dram.resp.ready := true.B
+        when(io.dram.resp.valid) {
+          when(beatLastReg) {
+            state := sB
+          }.otherwise {
+            beat := beat + 1.U
+            state := sWBeat
+          }
+        }
+      }.otherwise {
+        io.mem.resp.ready := true.B
+        when(io.mem.resp.valid) {
+          when(beatLastReg) {
+            state := sB
+          }.otherwise {
+            beat := beat + 1.U
+            state := sWBeat
+          }
         }
       }
     }
@@ -264,16 +438,31 @@ class Axi4Ram extends Module {
       when(io.axi.b.fire) { state := sIdle }
     }
     is(sRMem) {
-      io.mem.req.valid := true.B
-      io.mem.req.bits.write := false.B
-      io.mem.req.bits.word := wordOf(addrReg, beat)
-      when(io.mem.req.fire) { state := sRWait }
+      when(dramReg) {
+        io.dram.req.valid := true.B
+        io.dram.req.bits.write := false.B
+        io.dram.req.bits.word := dramWordOf(addrReg, beat)
+        when(io.dram.req.fire) { state := sRWait }
+      }.otherwise {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := false.B
+        io.mem.req.bits.word := sramWordOf(addrReg, beat)
+        when(io.mem.req.fire) { state := sRWait }
+      }
     }
     is(sRWait) {
-      io.mem.resp.ready := true.B
-      when(io.mem.resp.valid) {
-        rdataReg := io.mem.resp.bits.rdata
-        state := sRData
+      when(dramReg) {
+        io.dram.resp.ready := true.B
+        when(io.dram.resp.valid) {
+          rdataReg := io.dram.resp.bits.rdata
+          state := sRData
+        }
+      }.otherwise {
+        io.mem.resp.ready := true.B
+        when(io.mem.resp.valid) {
+          rdataReg := io.mem.resp.bits.rdata
+          state := sRData
+        }
       }
     }
     is(sRData) {
@@ -350,17 +539,24 @@ class DbgPort extends Bundle {
   val resp = Decoupled(new SramResp)
 }
 
-/** Aurora SoC: RV32I host CPU + 4 MiB shared SRAM + Aurora GPU.
+/** Aurora SoC: RV32I host CPU + 4 MiB shared SRAM + 16 MiB DRAM/UMA model +
+  * Aurora GPU.
   *
   * CPU memory map:
   *   0x0000_0000 - 0x003f_ffff  4 MiB SRAM (firmware, GPU code/data, framebuffer)
+  *   0x4000_0000 - 0x40ff_ffff  16 MiB general-purpose system memory (UMA/DRAM)
   *   0x8000_0000 - 0x8000_ffff  Aurora BAR0 (16-bit CSR window, via AXI4-Lite)
   *   0xf000_0000 + 0x0          UART TX (write byte)
   *   0xf000_0000 + 0x4          simulation exit (write status)
   *   0xf000_0000 + 0x8/0xc      cycle counter low/high (read)
+  * Unmapped CPU addresses complete with zero data (the bring-up bus has no
+  * error channel).
   *
   * The GPU's two AuroraMemPort masters are converted to AXI4 and served by two
-  * AXI4 RAM slaves sharing the SRAM with the CPU.
+  * AXI4 RAM slaves. Each slave routes a 64-byte line burst to either the SRAM
+  * or the DRAM aperture from the line base address. CPU and debug traffic is
+  * routed the same way; the two apertures are separate arrays, so they cannot
+  * alias each other.
   *
   * The SoC top elaborates `AuroraTop` monolithically. The block-elaboration
   * flow cannot serve this top yet: it needs the `useMmu = true` CU, while
@@ -388,6 +584,10 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
     val dbgMemBridgeBeat = Output(UInt(3.W))
     val dbgMemRamState = Output(UInt(4.W))
     val dbgMemRamBeat = Output(UInt(8.W))
+    // G4.6 DRAM/UMA model activity: accepted transactions and writes.
+    val dbgDramBusy = Output(Bool())
+    val dbgDramAccesses = Output(UInt(32.W))
+    val dbgDramWrites = Output(UInt(32.W))
     // G4.3 coherent host-write aperture debug.
     val dbgCohPend = Output(Bool())
     val dbgCohDoneSeen = Output(Bool())
@@ -398,6 +598,7 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
 
   val cpu = Module(new Rv32iCore)
   val arb = Module(new SramArbiter)
+  val dram = Module(new DramArbiter)
   val gpu = Module(new AuroraTop(c, monolithic))
   val memBridge = Module(new Axi4Master(c))
   val mem2Bridge = Module(new Axi4Master(c))
@@ -416,6 +617,9 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
   io.dbgMemBridgeBeat := memBridge.io.dbgBeat
   io.dbgMemRamState := memRam.io.dbgState
   io.dbgMemRamBeat := memRam.io.dbgBeat
+  io.dbgDramBusy := dram.io.dbgBusy
+  io.dbgDramAccesses := dram.io.dbgAccesses
+  io.dbgDramWrites := dram.io.dbgWrites
 
   val cycles = RegInit(0.U(64.W))
   cycles := cycles + 1.U
@@ -430,6 +634,10 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
   memRam.io.mem.resp <> arb.io.resps(1)
   arb.io.reqs(2) <> mem2Ram.io.mem.req
   mem2Ram.io.mem.resp <> arb.io.resps(2)
+  dram.io.reqs(1) <> memRam.io.dram.req
+  memRam.io.dram.resp <> dram.io.resps(1)
+  dram.io.reqs(2) <> mem2Ram.io.dram.req
+  mem2Ram.io.dram.resp <> dram.io.resps(2)
 
   // GPU MMIO side: CPU -> AXI4-Lite master -> AXI4-Lite slave -> HostBus.
   mmioMaster.io.axi <> mmioSlave.io.axi
@@ -450,10 +658,14 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
 
   val addr = cpuReq.bits.addr
   val isSram = addr < SoCParams.memBytes.U
+  val isDram = SoCParams.inDram(addr)
   val isGpu = addr >= SoCParams.gpuBase.U &&
     addr < (SoCParams.gpuBase + SoCParams.gpuSize).U
   val isSimple = addr >= SoCParams.mmioBase.U &&
     addr < (SoCParams.mmioBase + SoCParams.mmioSize).U
+  val isShared = isSram || isDram
+  val isBad = !isShared && !isGpu && !isSimple
+  // 0 = SRAM, 1 = GPU BAR0, 2 = UART/exit/cycles, 3 = DRAM/UMA (or unmapped).
   val route = Mux(
     isSram,
     0.U(2.W),
@@ -461,39 +673,45 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
   )
 
   val routeReg = RegInit(0.U(2.W))
+  val badReg = RegInit(false.B)
   val halfReg = RegInit(false.B)
   val badPending = RegInit(false.B)
   when(cpuReq.fire) {
     routeReg := route
+    badReg := isBad
     halfReg := addr(2)
-    when(route === 3.U) { badPending := true.B }
+    when(isBad) { badPending := true.B }
   }
 
-  // ------------------------------------------------- G4.3 host coherence
-  // The CPU writes the shared SRAM directly while every GPU master reads it
-  // through the L2. A CPU store can therefore be hidden behind an already
-  // cached line (the command ring is the important case). Announce each SRAM
-  // store on the GPU's coherent host-write aperture and hold the store until
-  // the L2 has cleaned and invalidated the matching line; the store then
-  // commits to SRAM while the L2 is still quiesced, and the aperture is
-  // released only after the SRAM transaction has completed. The next GPU line
-  // fetch therefore always misses and observes the host data.
-  val cpuSramWrite = cpuReq.valid && isSram && cpuReq.bits.write
+  // ------------------------------------------------- G4.3/G4.6 host coherence
+  // The CPU writes shared memory (SRAM or the DRAM/UMA aperture) directly
+  // while every GPU master reads it through the L2. A CPU store can therefore
+  // be hidden behind an already cached line (the command ring is the important
+  // case). Announce each shared-memory store on the GPU's coherent host-write
+  // aperture and hold the store until the L2 has cleaned and invalidated the
+  // matching line; the store then commits to the backing aperture while the L2
+  // is still quiesced, and the aperture is released only after the store's
+  // response has returned. The next GPU line fetch therefore always misses and
+  // observes the host data. This is the submission-boundary policy: the CPU
+  // store is uncached from the GPU's point of view, there is no hidden CPU
+  // cache and no hardware-coherent L1.
+  val cpuSharedWrite = cpuReq.valid && isShared && cpuReq.bits.write
   val cohPend = RegInit(false.B)
   val cohAddrReg = RegInit(0.U(32.W))
   val cohDoneSeen = RegInit(false.B)
   val cohStoreIssued = RegInit(false.B)
-  when(cpuSramWrite && !cohPend) {
+  when(cpuSharedWrite && !cohPend) {
     cohPend := true.B
     cohAddrReg := cpuReq.bits.addr
     cohDoneSeen := false.B
     cohStoreIssued := false.B
   }
   when(cohPend && gpu.io.coh.done) { cohDoneSeen := true.B }
-  when(cohPend && cpuReq.fire && isSram && cpuReq.bits.write) {
+  when(cohPend && cpuReq.fire && isShared && cpuReq.bits.write) {
     cohStoreIssued := true.B
   }
-  when(cohPend && cohStoreIssued && cpuResp.fire && routeReg === 0.U) {
+  when(cohPend && cohStoreIssued && cpuResp.fire &&
+       (routeReg === 0.U || (routeReg === 3.U && !badReg))) {
     cohPend := false.B
   }
   // The testbench parks the CPU after firmware exit; do not leave the GPU
@@ -530,6 +748,25 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
   )
   arb.io.reqs(0) <> sramReq
 
+  // DRAM/UMA path. `word` is local to the aperture, so the model does not need
+  // the system base in its address.
+  val dramReq = Wire(Decoupled(new DramReq))
+  dramReq.valid := cpuReq.valid && isDram &&
+    (!cpuReq.bits.write || (cohPend && cohDoneSeen))
+  dramReq.bits.write := cpuReq.bits.write
+  dramReq.bits.word := (addr - SoCParams.dramBase.U)(SoCParams.dramByteBits - 1, 3)
+  dramReq.bits.wdata := Mux(
+    hiHalf,
+    Cat(cpuReq.bits.wdata, 0.U(32.W)),
+    Cat(0.U(32.W), cpuReq.bits.wdata)
+  )
+  dramReq.bits.wstrb := Mux(
+    hiHalf,
+    Cat(cpuReq.bits.wstrb, 0.U(4.W)),
+    Cat(0.U(4.W), cpuReq.bits.wstrb)
+  )
+  dram.io.reqs(0) <> dramReq
+
   // GPU MMIO path.
   val gpuReq = Wire(Decoupled(new CpuMemReq))
   gpuReq.valid := cpuReq.valid && isGpu
@@ -545,17 +782,27 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
   cpuReq.ready := Mux(
     route === 0.U,
     sramReq.ready,
-    Mux(route === 1.U, gpuReq.ready, Mux(route === 2.U, simpleReq.ready, true.B))
+    Mux(
+      route === 1.U,
+      gpuReq.ready,
+      Mux(route === 2.U, simpleReq.ready,
+        Mux(isBad, true.B, dramReq.ready))
+    )
   )
 
   val sramWord = arb.io.resps(0).bits.rdata
+  val dramWord = dram.io.resps(0).bits.rdata
   cpuResp.valid := Mux(
     routeReg === 0.U,
     arb.io.resps(0).valid,
     Mux(
       routeReg === 1.U,
       mmioMaster.io.resp.valid,
-      Mux(routeReg === 2.U, simple.io.resp.valid, badPending)
+      Mux(
+        routeReg === 2.U,
+        simple.io.resp.valid,
+        Mux(badReg, badPending, dram.io.resps(0).valid)
+      )
     )
   )
   cpuResp.bits.rdata := Mux(
@@ -564,26 +811,47 @@ class AuroraSoC(c: AuroraConfig = AuroraConfig.default,
     Mux(
       routeReg === 1.U,
       mmioMaster.io.resp.bits.rdata,
-      Mux(routeReg === 2.U, simple.io.resp.bits.rdata, 0.U)
+      Mux(
+        routeReg === 2.U,
+        simple.io.resp.bits.rdata,
+        Mux(badReg, 0.U, Mux(halfReg, dramWord(63, 32), dramWord(31, 0)))
+      )
     )
   )
   arb.io.resps(0).ready := cpuResp.ready && routeReg === 0.U
   mmioMaster.io.resp.ready := cpuResp.ready && routeReg === 1.U
   simple.io.resp.ready := cpuResp.ready && routeReg === 2.U
-  when(cpuResp.fire && routeReg === 3.U) { badPending := false.B }
+  dram.io.resps(0).ready := cpuResp.ready && routeReg === 3.U && !badReg
+  when(cpuResp.fire && routeReg === 3.U && badReg) { badPending := false.B }
 
   // ----------------------------------------------------------- debug port
+  // The debug port reaches both apertures so the testbench can load firmware
+  // into SRAM and inspect UMA buffers/results in DRAM without the CPU.
+  val dbgIsDram = SoCParams.inDram(io.dbg.req.bits.addr)
   val dbgReq = Wire(Decoupled(new SramReq))
-  dbgReq.valid := io.dbg.req.valid
+  dbgReq.valid := io.dbg.req.valid && !dbgIsDram
   dbgReq.bits.write := io.dbg.req.bits.write
   dbgReq.bits.word := io.dbg.req.bits.addr(SoCParams.byteBits - 1, 3)
   dbgReq.bits.wdata := io.dbg.req.bits.wdata
   dbgReq.bits.wstrb := io.dbg.req.bits.wstrb
-  io.dbg.req.ready := dbgReq.ready
   arb.io.reqs(3) <> dbgReq
-  io.dbg.resp.valid := arb.io.resps(3).valid
-  io.dbg.resp.bits := arb.io.resps(3).bits
-  arb.io.resps(3).ready := io.dbg.resp.ready
+
+  val dbgDramReq = Wire(Decoupled(new DramReq))
+  dbgDramReq.valid := io.dbg.req.valid && dbgIsDram
+  dbgDramReq.bits.write := io.dbg.req.bits.write
+  dbgDramReq.bits.word :=
+    (io.dbg.req.bits.addr - SoCParams.dramBase.U)(SoCParams.dramByteBits - 1, 3)
+  dbgDramReq.bits.wdata := io.dbg.req.bits.wdata
+  dbgDramReq.bits.wstrb := io.dbg.req.bits.wstrb
+  dram.io.reqs(3) <> dbgDramReq
+
+  io.dbg.req.ready := Mux(dbgIsDram, dbgDramReq.ready, dbgReq.ready)
+  io.dbg.resp.valid := Mux(dbgIsDram, dram.io.resps(3).valid,
+    arb.io.resps(3).valid)
+  io.dbg.resp.bits.rdata := Mux(dbgIsDram, dram.io.resps(3).bits.rdata,
+    arb.io.resps(3).bits.rdata)
+  arb.io.resps(3).ready := io.dbg.resp.ready && !dbgIsDram
+  dram.io.resps(3).ready := io.dbg.resp.ready && dbgIsDram
 
   io.uart := simple.io.uart
   io.exit := simple.io.exit
