@@ -1426,7 +1426,7 @@ bool SimBackendImpl::signal_timeline(uint64_t value, std::string* error) {
     // Prime it with a one-instruction EXIT kernel (AISA CTRL.EXIT) exactly like
     // the CP TIMESTAMP path; the FENCE command that follows is the actual
     // device-side timeline signal.
-    const uint64_t exit_word = 0x30c0000000000000ull;  // aisa::make_exit()
+    const uint64_t exit_word = aisa::make_exit().encode();
     std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
     const std::string script = "L " + hex64(kCodeBase) + " 1 1 " +
                                hex64(kConstBase) + " 0\n" + "F " +
