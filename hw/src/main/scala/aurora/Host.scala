@@ -491,6 +491,30 @@ object HostRegs {
                               //    bit1 acknowledged
   val MCU_END = 0x0300
 
+  // G7.4 MCU idle/power and interrupt-diagnostics window (0x14e0..0x151f).
+  // The original 16-register MCU window above is full and the G7.4 evidence
+  // needs full 32-bit counters, so this second small aperture follows the L2
+  // slice window (which ends at 0x14e0). It is RTL/firmware only; the gem5
+  // functional MCU model keeps the original window. See docs/11-gpu-mcu.md §3.5.
+  val MCU_EXT_BASE = 0x14e0
+  val MCU_EXT_IDLE_CTL = 0x14e0       // RW bit0 enable, [15:8] quiet threshold
+  val MCU_EXT_IDLE_STATUS = 0x14e4    // RO bit0 idle, bit1 wake pending,
+                                      //    bit2 clock-gated model, [7:4] state
+  val MCU_EXT_IDLE_COUNT = 0x14e8     // RO idle entries
+  val MCU_EXT_WAKE_COUNT = 0x14ec     // RO idle exits caused by a wake event
+  val MCU_EXT_IDLE_CYCLES = 0x14f0    // RO MCU cycles spent idle
+  val MCU_EXT_WAKE_LAT_LAST = 0x14f4  // RO cycles from wake event to idle exit
+  val MCU_EXT_WAKE_LAT_MAX = 0x14f8   // RO worst observed wake latency
+  val MCU_EXT_IRQ_NEST_MAX = 0x14fc   // RO deepest software nested IRQ depth
+  val MCU_EXT_IRQ_COUNT = 0x1500      // RO handler entries
+  val MCU_EXT_IRQ_PENDING_NEST = 0x1504 // RO IRQs that arrived during a handler
+  val MCU_EXT_IRQ_LOST = 0x1508       // RO commands/IRQs dropped (must stay 0)
+  val MCU_EXT_IRQ_ORDER = 0x150c      // RO last four IRQ sources, 2 bits each
+  val MCU_EXT_CP_BUSY_MASK = 0x1510   // RO context-activity bitmask (per CP ring)
+  val MCU_EXT_IRQ_NESTED_TOTAL = 0x1514 // RO nested dispatches serviced
+  val MCU_EXT_BOOT_INFO = 0x1518      // RO firmware version / update status
+  val MCU_EXT_END = 0x151c
+
   // Per-CU window offsets (relative to PERF_CU_BASE + 0x100*cu).
   val PERF_CU_CYCLES = 0x0000
   val PERF_CU_WARPS_ACTIVE = 0x0004

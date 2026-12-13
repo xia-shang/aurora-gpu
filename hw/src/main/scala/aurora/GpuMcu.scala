@@ -85,6 +85,19 @@ object McuMmio {
   val CP_CTX_PT_SATP_LO = 0xdc    // RW satp[31:0] (root PPN)
   val CP_CTX_PT_SATP_HI = 0xe0    // RW satp[63:32] (MODE[31:28], ASID[27:12])
   val CP_CTX_PT_VMID = 0xe4       // RW software VMID tag (MMU does not consume)
+
+  // G7.4 firmware power/idle policy and interrupt diagnostics. The idle
+  // state itself is a functional clock-gating model: firmware declares idle,
+  // the RTL counts gated cycles and wake latency, and a mailbox/doorbell/CP
+  // IRQ wakes it. See docs/11-gpu-mcu.md §4.6.
+  val PWR_CTL = 0xe8              // RW bit0 enable, [15:8] quiet threshold
+  val PWR_STATE = 0xec            // W: bit0 1 = enter idle, 0 = leave idle
+  val IRQ_STATS0 = 0xf0           // RW [7:0] max depth, [15:8] pending nested,
+                                  //    [23:16] lost, [31:24] trap events
+  val IRQ_STATS1 = 0xf4           // RW [15:0] handler entries, [31:16] nested
+  val IRQ_ORDER = 0xf8            // RW last four IRQ sources (2 bits each)
+  val BOOT_INFO = 0xfc            // RW [7:0] version, [15:8] update status,
+                                  //    [31:16] staged image length
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -179,6 +192,23 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val cpResetPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val gpuLaunchPulse = RegInit(false.B)
 
+  // G7.4 idle/clock-gating functional model and IRQ diagnostics. All counters
+  // are cycle-exact but the "gated" state does not stop the clock in RTL; it
+  // is the observable model a clock controller would use.
+  val pwrCtl = RegInit(0.U(32.W))
+  val fwIdle = RegInit(false.B)
+  val idleEntries = RegInit(0.U(32.W))
+  val wakeCount = RegInit(0.U(32.W))
+  val idleCycles = RegInit(0.U(32.W))
+  val wakeLatLast = RegInit(0.U(32.W))
+  val wakeLatMax = RegInit(0.U(32.W))
+  val wakePending = RegInit(false.B)
+  val wakeCycleCount = RegInit(0.U(32.W))
+  val irqStats0 = RegInit(0.U(32.W))
+  val irqStats1 = RegInit(0.U(32.W))
+  val irqOrder = RegInit(0.U(32.W))
+  val bootInfo = RegInit(0.U(32.W))
+
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
   val hostRamWe = WireDefault(false.B)
@@ -191,7 +221,19 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   core.io.pcpi_rd := 0.U(32.W)
   core.io.pcpi_wait := false.B
   core.io.pcpi_ready := false.B
-  core.io.irq := Cat(mboxInValid && irqMask(0), 0.U(31.W))
+
+  // G7.4 IRQ sources: command mailbox (bit0), any CP fence/fault IRQ (bit1),
+  // PicoRV32 trap latch (bit2, fatal/diagnostic) and host preemption (bit3).
+  // Each is gated by MCU_IRQ_MASK so the historical command-only mode is bit0
+  // exactly as before. The trap bit never deasserts by itself; firmware keeps
+  // it masked during normal operation and the hardware latch stays readable.
+  val cpIrqPending = io.cpStatus.rings.map(_.irqStatus.orR).reduce(_ || _)
+  val cpBusyMask = VecInit(io.cpStatus.rings.map(_.busy)).asUInt
+  core.io.irq := Cat(0.U(28.W),
+    preemptReq && irqMask(5),
+    trapSeen && irqMask(4),
+    cpIrqPending && irqMask(3),
+    mboxInValid && irqMask(0))
 
   trapSeen := trapSeen || core.io.trap
   for (i <- 0 until nCpCtx) {
@@ -238,6 +280,13 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   // ------------------------------------------------------------- host decode
   val hostSel = io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_END.U(16.W)
+  val hostExtSel = io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
+    io.host.addr < HostRegs.MCU_EXT_END.U(16.W)
+
+  val idleState = Mux(!fwIdle, 0.U(4.W),
+    Mux(wakePending, 2.U(4.W), 1.U(4.W)))
+  val idleStatus = Cat(0.U(21.W), cpBusyMask, idleState, fwIdle,
+    wakePending, fwIdle)
 
   val hostRdata = WireDefault(0.U(32.W))
   when(hostSel) {
@@ -255,7 +304,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.MCU_MBOX_OUT_CTL.U(16.W) ->
         Cat(0.U(16.W), mboxOutStatus, 0.U(6.W), mboxOutError, mboxOutValid),
       HostRegs.MCU_IRQ_STATUS.U(16.W) ->
-        Cat(0.U(29.W), trapSeen, irqToHost, mboxInValid),
+        Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
+            mboxInValid),
       HostRegs.MCU_IRQ_MASK.U(16.W) -> irqMask,
       HostRegs.MCU_RAM_ADDR.U(16.W) -> hostRamAddr,
       HostRegs.MCU_RAM_DATA.U(16.W) -> hostRamData,
@@ -266,8 +316,41 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.MCU_PREEMPT.U(16.W) -> Cat(0.U(30.W), preemptAck, preemptReq)
     ))
   }
+  when(hostExtSel) {
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
+      HostRegs.MCU_EXT_IDLE_CTL.U(16.W) -> pwrCtl,
+      HostRegs.MCU_EXT_IDLE_STATUS.U(16.W) -> idleStatus,
+      HostRegs.MCU_EXT_IDLE_COUNT.U(16.W) -> idleEntries,
+      HostRegs.MCU_EXT_WAKE_COUNT.U(16.W) -> wakeCount,
+      HostRegs.MCU_EXT_IDLE_CYCLES.U(16.W) -> idleCycles,
+      HostRegs.MCU_EXT_WAKE_LAT_LAST.U(16.W) -> wakeLatLast,
+      HostRegs.MCU_EXT_WAKE_LAT_MAX.U(16.W) -> wakeLatMax,
+      HostRegs.MCU_EXT_IRQ_NEST_MAX.U(16.W) ->
+        Cat(0.U(24.W), irqStats0(7, 0)),
+      HostRegs.MCU_EXT_IRQ_COUNT.U(16.W) ->
+        Cat(0.U(16.W), irqStats1(15, 0)),
+      HostRegs.MCU_EXT_IRQ_PENDING_NEST.U(16.W) ->
+        Cat(0.U(24.W), irqStats0(15, 8)),
+      HostRegs.MCU_EXT_IRQ_LOST.U(16.W) ->
+        Cat(0.U(24.W), irqStats0(23, 16)),
+      HostRegs.MCU_EXT_IRQ_ORDER.U(16.W) -> irqOrder,
+      HostRegs.MCU_EXT_CP_BUSY_MASK.U(16.W) ->
+        Cat(0.U(28.W), cpBusyMask),
+      HostRegs.MCU_EXT_IRQ_NESTED_TOTAL.U(16.W) ->
+        Cat(0.U(16.W), irqStats1(31, 16)),
+      HostRegs.MCU_EXT_BOOT_INFO.U(16.W) -> bootInfo
+    ))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
+
+  // The idle policy control is writable from the host (threshold changes at
+  // runtime); all counters and IRQ evidence are firmware-owned/read-only.
+  when(io.host.valid && io.host.write && hostExtSel) {
+    when(io.host.addr === HostRegs.MCU_EXT_IDLE_CTL.U(16.W)) {
+      pwrCtl := io.host.wdata
+    }
+  }
 
   when(io.host.valid && io.host.write && hostSel) {
     switch(io.host.addr) {
@@ -285,6 +368,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           preemptReq := false.B
           preemptAck := false.B
           cpOwner := false.B
+          fwIdle := false.B
+          wakePending := false.B
+          idleEntries := 0.U
+          wakeCount := 0.U
+          idleCycles := 0.U
+          wakeLatLast := 0.U
+          wakeLatMax := 0.U
+          wakeCycleCount := 0.U
+          irqStats0 := 0.U
+          irqStats1 := 0.U
+          irqOrder := 0.U
+          bootInfo := 0.U
         }
         when(io.host.wdata(2)) { trapSeen := false.B }
         cpOwner := io.host.wdata(3)
@@ -366,7 +461,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     McuMmio.MBOX_IN_CTL.U(8.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
     McuMmio.MBOX_OUT.U(8.W) -> mboxOutData,
     McuMmio.IRQ_STATUS.U(8.W) ->
-      Cat(0.U(28.W), preemptReq, trapSeen, irqToHost, mboxInValid),
+      Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
+          mboxInValid),
     McuMmio.MEM_BASE_LO.U(8.W) -> memBase(31, 0),
     McuMmio.MEM_BASE_HI.U(8.W) ->
       Cat(0.U((32 - hiBaseBits).W), memBase(c.addrBits - 1, 32)),
@@ -419,7 +515,13 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     McuMmio.IOMMU_FAULT_ADDR_HI.U(8.W) ->
       Cat(0.U((32 - hiBaseBits).W), iommu.io.fault.addr(c.addrBits - 1, 32)),
     McuMmio.IOMMU_FAULT_CLEAR.U(8.W) -> 0.U(32.W),
-    McuMmio.IOMMU_TEST_RESULT.U(8.W) -> iommuTestResult
+    McuMmio.IOMMU_TEST_RESULT.U(8.W) -> iommuTestResult,
+    McuMmio.PWR_CTL.U(8.W) -> pwrCtl,
+    McuMmio.PWR_STATE.U(8.W) -> Cat(0.U(31.W), fwIdle),
+    McuMmio.IRQ_STATS0.U(8.W) -> irqStats0,
+    McuMmio.IRQ_STATS1.U(8.W) -> irqStats1,
+    McuMmio.IRQ_ORDER.U(8.W) -> irqOrder,
+    McuMmio.BOOT_INFO.U(8.W) -> bootInfo
   ))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
@@ -543,6 +645,50 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       }
       is(McuMmio.IOMMU_TEST_RESULT.U(8.W)) {
         iommuTestResult := core.io.mem_wdata
+      }
+      is(McuMmio.PWR_CTL.U(8.W)) { pwrCtl := core.io.mem_wdata }
+      is(McuMmio.PWR_STATE.U(8.W)) {
+        when(core.io.mem_wdata(0)) {
+          when(!fwIdle) {
+            fwIdle := true.B
+            wakePending := false.B
+            wakeCycleCount := 0.U
+            idleEntries := idleEntries + 1.U
+          }
+        }.otherwise {
+          when(fwIdle) {
+            fwIdle := false.B
+            when(wakePending) {
+              wakeCount := wakeCount + 1.U
+              wakeLatLast := wakeCycleCount
+              when(wakeCycleCount > wakeLatMax) {
+                wakeLatMax := wakeCycleCount
+              }
+            }
+            wakePending := false.B
+          }
+        }
+      }
+      is(McuMmio.IRQ_STATS0.U(8.W)) { irqStats0 := core.io.mem_wdata }
+      is(McuMmio.IRQ_STATS1.U(8.W)) { irqStats1 := core.io.mem_wdata }
+      is(McuMmio.IRQ_ORDER.U(8.W)) { irqOrder := core.io.mem_wdata }
+      is(McuMmio.BOOT_INFO.U(8.W)) { bootInfo := core.io.mem_wdata }
+    }
+  }
+
+  // G7.4 functional idle/clock-gating counters. Firmware declares idle through
+  // PWR_STATE; a mailbox command (including DOORBELL), host preemption or a CP
+  // IRQ is a wake event. `wakeCycleCount` measures from first event to the
+  // firmware clearing PWR_STATE, so the host can see a real wake latency.
+  val wakeEvent = mboxInValid || preemptReq || cpIrqPending
+  when(fwIdle) {
+    idleCycles := idleCycles + 1.U
+    when(wakeEvent) {
+      when(!wakePending) {
+        wakePending := true.B
+        wakeCycleCount := 0.U
+      }.otherwise {
+        wakeCycleCount := wakeCycleCount + 1.U
       }
     }
   }
