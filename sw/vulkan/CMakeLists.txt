@@ -944,6 +944,11 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:aurora_vk_triangle>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G3.5: 32 KiB 2-way sectored L1D unit bench (LRU, MSHR merge/full,
+  # hit-under-miss, write-through, 512-bit line ABI, atomics, flush).
+  add_test(NAME l1_rtl
+    COMMAND "${AURORA_ROOT}/tests/l1/run.sh")
+  set_tests_properties(l1_rtl PROPERTIES TIMEOUT 1800)
   # G6.2: Vulkan/ICD top-left shared-edge and scissor pixel test, host vs RTL.
   add_test(NAME raster_rules_rtl
     COMMAND Python3::Interpreter
