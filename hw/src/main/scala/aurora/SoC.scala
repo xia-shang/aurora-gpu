@@ -20,10 +20,9 @@ object SoCParams {
   val dramWords = (dramBytes / 8).toInt // 2097152
   val dramWordBits = 21
   val dramByteBits = 24
-  // Fixed timing model: a read visits one "open row" and returns after
-  // `dramReadLatency` cycles; a write is accepted and acknowledged after
-  // `dramWriteLatency`. No banks, row misses, refresh or QoS are modelled
-  // (documented gap).
+  // Fixed timing model: a read returns after `dramReadLatency` cycles; a write
+  // is accepted and acknowledged after `dramWriteLatency`. No banks, rows,
+  // row misses, refresh or QoS are modelled (documented gap).
   val dramReadLatency = 8
   val dramWriteLatency = 4
 
