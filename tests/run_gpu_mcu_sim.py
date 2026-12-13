@@ -5,7 +5,9 @@ Builds the RV32I firmware image, then runs the self-checking `--mcu-test`
 inside `aurora_sim`.  The test covers firmware boot from local SRAM, heartbeat
 and mailbox, the GPU-memory aperture, MCU-driven CP ring configuration,
 doorbell, TIMESTAMP+FENCE completion, head writeback, CP status, mailbox and
-hardware preemption, context save/restore and a second ring submission.
+hardware preemption, context save/restore, a second ring submission, nested
+IRQ delivery/tail-chaining, idle→wake counters/latency and the safe-boot
+update handshake.
 
 The runner checks every named stage, not just the final banner, so a stage that
 silently regresses (or is removed) fails the test.
@@ -84,6 +86,33 @@ REQUIRED_STAGES = [
     "mcu-irq-ping",
     "mcu-irq-count",
     "mcu-irq-disarm",
+    "mcu-irq-rearm",
+    "mcu-irq-nested-hold",
+    "mcu-irq-nested-ping",
+    "mcu-irq-pending-nest",
+    "mcu-irq-nested-launch",
+    "mcu-irq-nested-output",
+    "mcu-irq-nest-max",
+    "mcu-irq-nested-total",
+    "mcu-irq-order",
+    "mcu-irq-lost",
+    "mcu-irq-no-trap",
+    "mcu-irq-redisarm",
+    "mcu-idle-enter",
+    "mcu-idle-count",
+    "mcu-idle-cycles",
+    "mcu-idle-cp-mask",
+    "mcu-idle-wake-ping",
+    "mcu-idle-wake-count",
+    "mcu-idle-latency",
+    "mcu-idle-wake-doorbell",
+    "mcu-idle-wake-doorbell-count",
+    "mcu-idle-disabled",
+    "mcu-idle-final-counters",
+    "mcu-boot-info",
+    "mcu-update-bad",
+    "mcu-update-good",
+    "mcu-update-status",
 ]
 
 
