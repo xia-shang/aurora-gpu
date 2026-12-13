@@ -285,7 +285,12 @@ Executed and tested (all through the LLVM path):
   matrix values passed by pointer or scalar struct; `opt`'s `always-inline`
   pass expands them into `@main` and `globaldce` removes the definitions, since
   AISA has no call/return instruction.  Scalar, vector and matrix parameters
-  and returns, nested calls and loop-containing helpers are supported;
+  and returns, nested calls and loop-containing helpers are supported.
+  Vector/matrix parameters are read-in copies (glslang passes a Function
+  pointer; aggregate arguments are packed into a contiguous temporary), so
+  writing to one is rejected: an `out`/`inout` aggregate can never be
+  silently lost.  Scalar `out`/`inout` parameters use the caller's alloca and
+  do propagate;
 - specialization constants: `OpSpecConstant`, `OpSpecConstantTrue`,
   `OpSpecConstantFalse` and `OpSpecConstantComposite` are compiled at their
   declared default values (the pipeline has no specialization-info map yet);

@@ -458,6 +458,9 @@ struct Ptr {
     // list of scalar allocas; `scalar_element` is the flattened element index.
     std::vector<std::string> scalars;
     uint32_t scalar_element = 0;
+    // This pointer came from a vector/matrix helper parameter.  Reads are
+    // fine; writes would only update the caller's copy, so they are rejected.
+    bool helper_aggregate = false;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -1742,6 +1745,9 @@ private:
                 p.space = Ptr::Space::Function;
                 p.llvm = arg;
                 p.cur_type = t->elem;
+                p.helper_aggregate =
+                    pointee->kind == Type::Vector ||
+                    pointee->kind == Type::Matrix;
                 ptrs_[id] = p;
                 continue;
             }
@@ -2810,6 +2816,11 @@ private:
         if (!operand(value_id, &v, error)) return false;
         if (p.space == Ptr::Space::Push || p.space == Ptr::Space::InputBuiltin)
             return fail(error, "store to a read-only storage class");
+        if (p.helper_aggregate)
+            return fail(error,
+                        "writes to vector/matrix helper parameters are not "
+                        "supported (the caller's aggregate is passed as a "
+                        "read-in copy; use out scalars or a buffer pointer)");
         if (p.space == Ptr::Space::Coop) {
             if (!v.coop)
                 return fail(error,
