@@ -158,6 +158,16 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
     cores.map(core => f(core.io.stats))
       .foldLeft(0.U(32.W))((a, b) => (a +& b)(31, 0))
 
+  // The flush counter keeps its original wall-clock meaning: count cycles the
+  // sliced cache is flushing, not the sum of each slice's busy cycles (both
+  // slices flush concurrently). Event counters below are true sums.
+  val stFlushCycles = RegInit(0.U(32.W))
+  when(io.perfClear) {
+    stFlushCycles := 0.U
+  }.elsewhen(io.flushBusy) {
+    stFlushCycles := stFlushCycles + 1.U
+  }
+
   io.stats.requests := sumField(_.requests)
   io.stats.reads := sumField(_.reads)
   io.stats.readHits := sumField(_.readHits)
@@ -172,7 +182,7 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.memWrites := sumField(_.memWrites)
   io.stats.memReadBytes := sumField(_.memReadBytes)
   io.stats.memWriteBytes := sumField(_.memWriteBytes)
-  io.stats.flushCycles := sumField(_.flushCycles)
+  io.stats.flushCycles := stFlushCycles
   // The ABI reports the global set geometry (per-slice sets x slices) so a
   // sliced build keeps the same `L2_SETS` line count; each slice owns
   // `totalSets / slices`.
