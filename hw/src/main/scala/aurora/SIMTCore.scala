@@ -193,6 +193,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // owner; `memWarp` is the warp whose access is in flight. Instruction issue
   // proceeds independently unless `backgroundMemory` is disabled.
   val memActive = RegInit(false.B)
+  val memIsFence = RegInit(false.B)
   val memWarp = Reg(UInt(log2Ceil(W).W))
   val memPhase = RegInit(0.U(1.W)) // 0 = access, 1 = MMU translate
   val memInst = Reg(UInt(64.W))
@@ -207,18 +208,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val texIssued = RegInit(false.B)
   val texBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
-  // G4.3 in-flight fence state. A MEMBAR/FENCE parks the issuing warp in
-  // `sFence`; `fenceWait(w)` holds the instruction live until its scope's
-  // ordering point is reached. The scope is re-decoded from the live
-  // instruction word while the warp is parked.
-  val fenceWait = RegInit(VecInit(Seq.fill(W)(false.B)))
-  // Bounded GPU fence wait: a request pulse to the top plus a conservative
-  // timeout. The top's `gpuFenceAck` normally ends the wait; the timeout is the
-  // global fail-safe if the top-level sequencer is unavailable, so a fence can
-  // never hang the kernel.
+  // G4.3 in-flight fence state. A MEMBAR/FENCE takes ownership of the
+  // single-outstanding memory FSM (`memIsFence`) and holds the generating warp
+  // live until the top-level L2 flush + L1D invalidate handshake completes.
+  // The request is a short pulse; the top's `gpuFenceAck` normally ends the
+  // wait, and a 16-bit timeout is the bounded fail-safe.
+  // The PC is advanced when the fence starts, so the memory FSM retire releases
+  // the following instruction at the correct address without a re-fetch race.
   val fenceReq = RegInit(VecInit(Seq.fill(W)(false.B)))
   val fenceHold = RegInit(VecInit(Seq.fill(W)(0.U(16.W))))
-  val fenceDoneFlag = RegInit(VecInit(Seq.fill(W)(false.B)))
   // G4.3 post-mortem evidence, visible in `DBG_FLAGS[7:5]`: bit5 = a GPU/SYS
   // fence was decoded, bit6 = its top-level handshake request was asserted,
   // bit7 = an ack was observed. Sticky until the next launch.
@@ -272,15 +270,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
     mmuFaultExec := false.B
     if (c.useMmu) { ifPaddrValid.get := false.B }
     memActive := false.B
+    memIsFence := false.B
     memPhase := 0.U
     memBankCounted := false.B
     texActive := false.B
     texIssued := false.B
     for (w <- 0 until W) {
       memBlocked(w) := false.B; texBlocked(w) := false.B
-      fenceWait(w) := false.B
       fenceReq(w) := false.B; fenceHold(w) := 0.U
-      fenceDoneFlag(w) := false.B
     }
     fenceDbgSeen := 0.U
     state := sIdle
@@ -759,30 +756,6 @@ class SIMTCore(c: AuroraConfig) extends Module {
   }
 
   when(state === sExec) {
-    // G4.3 fence wait: the MEMBAR/FENCE instruction stays in this state and is
-    // not re-decoded while `fenceWait(w)` is set. The wait ends on the top's
-    // ack or on the bounded 16-bit timeout, and always after the per-CU LSU/TEX
-    // path and the warp's scoreboard entry have drained.
-    when(fenceWait(w)) {
-      fenceDbgSeen := fenceDbgSeen | 2.U
-      when(io.gpuFenceReq) { fenceDbgSeen := fenceDbgSeen | 4.U }
-      val fenceDrained = !memActive && !texActive && sb.io.ready(w)
-      io.gpuFenceReq := fenceReq(w)
-      fenceReq(w) := fenceHold(w) > 32764.U
-      when(fenceDrained && (io.gpuFenceAck || fenceHold(w) === 0.U)) {
-        // Drop the request and hand the PC to the next instruction, but clear
-        // `fenceWait` on the following cycle so the decode switch cannot see
-        // the clear and re-enter the fence in the same cycle.
-        fenceReq(w) := false.B
-        fenceHold(w) := 0.U
-        fenceWait(w) := false.B
-        fenceDoneFlag(w) := true.B
-        state := sIdle
-      }.otherwise {
-        fenceHold(w) := fenceHold(w) - 1.U
-      }
-    }
-    when(!fenceWait(w)) {
     switch(d.cls) {
       is(ISA.CLS_ALU.U) {
         when(d.opBase === ISA.Alu.IMAD_WIDE.U || d.opBase === ISA.Alu.IADD64.U ||
@@ -909,23 +882,27 @@ class SIMTCore(c: AuroraConfig) extends Module {
             when(badMembar) {
               faultThis := true.B
               faultCodeThis := 1.U // ILLEGAL_INSTRUCTION (docs/16 §9.6)
-            }.elsewhen(fenceDoneFlag(w)) {
-              // The fence wait completed: this is the re-fetched MEMBAR, so
-              // retire it now. Keeping the PC handoff on the decode path
-              // avoids racing the decode switch with the wait-state clear.
-              fenceDoneFlag(w) := false.B
-              pc(w) := nextPc
-              state := sIdle
             }.otherwise {
-              // Enter the fence wait unconditionally, even when the predicate
-              // masks every lane: a fence has no architectural result, and
-              // performing a stronger fence is always permitted.
-              fenceWait(w) := true.B
-              fenceReq(w) := true.B
-              fenceHold(w) := 32767.U
-              fenceDbgSeen := fenceDbgSeen | 1.U
-              // Stay in `sExec`: the fence-wait block above the decode switch
-              // holds this instruction live until the ordering point is reached.
+              // A fence owns the single-outstanding LSU like a memory
+              // instruction. If another access is in flight, park this warp and
+              // retry; otherwise start the bounded GPU flush wait in the memory
+              // FSM, which provides the proven PC/scoreboard retire path.
+              when(memActive) {
+                memBlocked(w) := true.B
+                state := sIdle
+              }.otherwise {
+                memActive := true.B
+                memWarp := w
+                memLane := 0.U
+                memBusy := false.B
+                memIsFence := true.B
+                fenceReq(w) := true.B
+                fenceHold(w) := 32767.U
+                fenceDbgSeen := fenceDbgSeen | 1.U
+                sbDispatch(w) := true.B
+                pc(w) := nextPc
+                state := sIdle
+              }
             }
           }
           is(ISA.Ctrl.YIELD.U) {}
@@ -1279,7 +1256,6 @@ class SIMTCore(c: AuroraConfig) extends Module {
       }
       is(ISA.CLS_SYS.U) { faultThis := true.B; faultCodeThis := 1.U }
     }
-    }
 
     when(faultThis) {
       when(!faultReg) {
@@ -1297,11 +1273,10 @@ class SIMTCore(c: AuroraConfig) extends Module {
         exited(wb) := exited(wb) | active(wb)
         active(wb) := 0.U
         maskDepth(wb) := 0.U
-        fenceWait(wb) := false.B
         fenceReq(wb) := false.B
         fenceHold(wb) := 0.U
-        fenceDoneFlag(wb) := false.B
       }
+      memIsFence := false.B
       state := sIdle
     }
 
@@ -1519,7 +1494,22 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // every other case falls back to the original one-lane-per-request path,
   // which keeps the pre-coalescer RTL behaviour bit-identical.
   val memDone = WireDefault(false.B)
-  when(memActive && !faultReg) {
+  when(memActive && !faultReg && memIsFence) {
+    val mw = memWarp
+    io.gpuFenceReq := fenceReq(mw)
+    fenceReq(mw) := fenceHold(mw) > 32764.U
+    fenceDbgSeen := fenceDbgSeen | 2.U
+    when(io.gpuFenceReq) { fenceDbgSeen := fenceDbgSeen | 4.U }
+    when(io.gpuFenceAck || fenceHold(mw) === 0.U) {
+      fenceReq(mw) := false.B
+      fenceHold(mw) := 0.U
+      memIsFence := false.B
+      memDone := true.B
+    }.otherwise {
+      fenceHold(mw) := fenceHold(mw) - 1.U
+    }
+  }
+  when(memActive && !faultReg && !memIsFence) {
     val mw = memWarp
     val lane = memLane
     val laneIdx = lane(log2Ceil(L) - 1, 0)
@@ -1847,6 +1837,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // mark the scoreboard entry complete.
   when(memDone) {
     memActive := false.B
+    memIsFence := false.B
     memPhase := 0.U
     memBankCounted := false.B
     sbComplete(memWarp) := true.B
@@ -1872,7 +1863,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.dbg.state := state
   io.dbg.inst := instReg
   io.dbg.active := active(0)
-  io.dbg.flags := Cat(0.U(5.W), fenceDbgSeen)
+  io.dbg.flags := Cat(started, doneReg, faultReg, io.launch.ready, barWait(0), fenceDbgSeen)
   io.dbg.gpr1 := regs(0)(0)(1)
   io.dbg.gpr2 := regs(0)(0)(2)
   io.dbg.gpr8 := regs(0)(0)(8)
