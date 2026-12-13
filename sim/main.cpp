@@ -97,12 +97,12 @@ static constexpr uint16_t REG_ROP_SAMPLES = 0x0438;
 static constexpr uint16_t REG_ROP_SAMPLE_MASK = 0x043c;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE = 0x0440;
 static constexpr uint16_t REG_ROP_RESOLVE_ENABLE = 0x0444;
-static constexpr uint16_t REG_ROP_EARLY_Z = 0x1460;
-static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x1464;
-static constexpr uint16_t REG_ROP_EZ_TESTED = 0x1468;
-static constexpr uint16_t REG_ROP_EZ_REJECTED = 0x146c;
-static constexpr uint16_t REG_ROP_EZ_SHADED = 0x1470;
-static constexpr uint16_t REG_ROP_EZ_CYCLES = 0x1474;
+static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
+static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
+static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
+static constexpr uint16_t REG_ROP_EZ_REJECTED = 0x14ec;
+static constexpr uint16_t REG_ROP_EZ_SHADED = 0x14f0;
+static constexpr uint16_t REG_ROP_EZ_CYCLES = 0x14f4;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host

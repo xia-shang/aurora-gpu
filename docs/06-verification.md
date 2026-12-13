@@ -374,7 +374,7 @@ All ten attachment dumps compare byte-for-byte between RefBackend and RTL.
 
 **G6.3 early-Z.** The ROP has a depth-test-only `earlyZ` mode that reads each
 fragment's depth, applies the configured compare, compacts survivors in place
-and reports tested/rejected/shaded/cycle counters (`0x1460..0x1474`); it never
+and reports tested/rejected/shaded/cycle counters (`0x14e0..0x14f4`); it never
 writes colour or depth, so the normal late-Z job still owns every write. The
 standalone bench runs an early-Z pass followed by a normal pass and requires a
 byte-identical image plus exact counters (37 directed + 60 randomised jobs).

@@ -275,7 +275,7 @@ write, so the image is unchanged.  The pass is enabled for `LESS`, `LEQUAL`,
 `GREATER`, `GEQUAL` and `ALWAYS`; `EQUAL`/`NOTEQUAL` are excluded because they
 are not monotone within a draw.  It is skipped for stencil and 4× MSAA (a
 one-line loud fallback names the deferred MSAA case).  Counters
-(`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`, `0x1460..0x1474`, see
+(`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`, `0x14e0..0x14f4`, see
 [perf](perf.md) §3.5) appear in the `aurora-gfx-rtl: draw` line.
 `earlyz_rtl` runs a 32×32 near then far draw on both backends (the full-GPU
 model is limited to a few hundred cycles/s) and requires a byte-identical

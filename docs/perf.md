@@ -58,7 +58,7 @@ AuroraTop
   `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
-`0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df` and `0x1460..0x1474`
+`0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df` and `0x14e0..0x14f4`
 MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
@@ -433,20 +433,20 @@ or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
 
-### 3.5 Early-Z pass (`0x1460..0x1474`, G6.3)
+### 3.5 Early-Z pass (`0x14e0..0x14f4`, G6.3)
 
 The ROP's depth-test-only early-Z pass has its own control/counter window.
-It sits at `0x1460` because the `0x0300..0x1300` per-CU perf aperture shadows
+It sits at `0x14e0` because the earlier windows are occupied
 reads in the `0x4xx` range; the G6.4 ROP v2 registers there stay write-only.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
-| `0x1460` | `ROP_EARLY_Z` | RW | bit0: next ROP job is a depth-test-only early-Z pass |
-| `0x1464` | `ROP_EZ_COUNT_OUT` | RW | u32 address receiving the survivor count (0 = none) |
-| `0x1468` | `ROP_EZ_TESTED` | RO | fragments depth-tested by the last early-Z pass |
-| `0x146c` | `ROP_EZ_REJECTED` | RO | fragments rejected before fragment shading |
-| `0x1470` | `ROP_EZ_SHADED` | RO | fragments surviving to the fragment shader |
-| `0x1474` | `ROP_EZ_CYCLES` | RO | cycles of the last early-Z pass |
+| `0x14e0` | `ROP_EARLY_Z` | RW | bit0: next ROP job is a depth-test-only early-Z pass |
+| `0x14e4` | `ROP_EZ_COUNT_OUT` | RW | u32 address receiving the survivor count (0 = none) |
+| `0x14e8` | `ROP_EZ_TESTED` | RO | fragments depth-tested by the last early-Z pass |
+| `0x14ec` | `ROP_EZ_REJECTED` | RO | fragments rejected before fragment shading |
+| `0x14f0` | `ROP_EZ_SHADED` | RO | fragments surviving to the fragment shader |
+| `0x14f4` | `ROP_EZ_CYCLES` | RO | cycles of the last early-Z pass |
 
 The pass reads each 64-byte fragment record, depth-tests it against the
 current depth attachment, compacts survivors in place, and writes the
