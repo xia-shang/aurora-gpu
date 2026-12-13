@@ -662,8 +662,9 @@ comp_avoid_r=13`):
 | Sector data-array writes elided | 16 |
 | Line data-array reads elided (all sectors metadata) | 13 |
 
-The 66 pre-existing checks still take the same 504 cycles; the full 105-check
-run takes 1047 cycles because of the six added compression phases. Compression
+The 66 pre-existing checks are unchanged in behaviour and run the same phases;
+the full 105-check run takes 1047 cycles because of the six added compression
+phases (the pre-compression suite measured 504). Compression
 therefore adds no per-access latency: the classification is combinational on
 fill/write and the tag rides in the set word that the hit path already reads.
 
