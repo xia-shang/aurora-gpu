@@ -1074,7 +1074,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
           when(d.opBase =/= ISA.Ctrl.BRA.U && d.opBase =/= ISA.Ctrl.BRA_P.U &&
             d.opBase =/= ISA.Ctrl.JMP.U && d.opBase =/= ISA.Ctrl.JMP_IND.U &&
             d.opBase =/= ISA.Ctrl.EXIT.U && d.opBase =/= ISA.Ctrl.KILL.U &&
-            d.opBase =/= ISA.Ctrl.BSYNC.U) {
+            d.opBase =/= ISA.Ctrl.BSYNC.U && d.opBase =/= ISA.Ctrl.MEMBAR.U) {
             pc(w) := nextPc
           }
           state := sIdle

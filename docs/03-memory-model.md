@@ -474,7 +474,11 @@ through the existing memory FSM (`fenceActive`, which owns every LSU slot) and
 advances the PC when the fence starts, so the memory retire path releases the
 next instruction at the correct address with no re-fetch race. `MEMBAR` now
 waits for every slot (and the queue/in-flight request) to drain, so a
-concurrent warp access parks the warp until the LSU is free. MP/SB both observe permitted outcomes; the fence
+concurrent warp access parks the warp until the LSU is free. A second bug
+surfaced with the two-slot LSU: the park path fell through to the generic
+control PC advance, silently skipping the fence. `MEMBAR` is now excluded from
+that epilogue, so a parked fence keeps its PC and retries until every slot has
+drained. MP/SB both observe permitted outcomes; the fence
 request, L2 flush and counters are visible. The 16-bit timeout remains as a
 bounded fail-safe.
 
