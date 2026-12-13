@@ -56,7 +56,7 @@ AuroraTop
   the L2 boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
-`0x13f8..0x140c` and `0x1440..0x1450` MMIO windows,
+`0x13f8..0x140c`, `0x1440..0x1450` and `0x1460..0x1474` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -415,6 +415,30 @@ instead of a host memset. A pipeline that asks for a format, blend factor/op
 or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
+
+### 3.5 Early-Z pass (`0x1460..0x1474`, G6.3)
+
+The ROP's depth-test-only early-Z pass has its own control/counter window.
+It sits at `0x1460` because the `0x0300..0x1300` per-CU perf aperture shadows
+reads in the `0x4xx` range; the G6.4 ROP v2 registers there stay write-only.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1460` | `ROP_EARLY_Z` | RW | bit0: next ROP job is a depth-test-only early-Z pass |
+| `0x1464` | `ROP_EZ_COUNT_OUT` | RW | u32 address receiving the survivor count (0 = none) |
+| `0x1468` | `ROP_EZ_TESTED` | RO | fragments depth-tested by the last early-Z pass |
+| `0x146c` | `ROP_EZ_REJECTED` | RO | fragments rejected before fragment shading |
+| `0x1470` | `ROP_EZ_SHADED` | RO | fragments surviving to the fragment shader |
+| `0x1474` | `ROP_EZ_CYCLES` | RO | cycles of the last early-Z pass |
+
+The pass reads each 64-byte fragment record, depth-tests it against the
+current depth attachment, compacts survivors in place, and writes the
+survivor count to `ROP_EZ_COUNT_OUT` when non-zero. It writes no colour or
+depth, so the normal ROP job still owns every write (late-Z policy) and the
+image is unchanged. It is restricted to 1×, no stencil, no fast clear/resolve
+(fault 3 otherwise). The counters persist across a following normal ROP job
+so the host can read them after the draw completes; they are replaced by the
+next early-Z job.
 
 ---
 

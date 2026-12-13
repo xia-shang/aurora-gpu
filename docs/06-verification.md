@@ -353,9 +353,26 @@ rasterizes 338 fragments (vs 3,049 / raster 4,031 / fs 7,145) with ROP 14,285
 cycles for the blend+stencil pass and 12,237 for the R-only write-mask pass.
 All ten attachment dumps compare byte-for-byte between RefBackend and RTL.
 
+**G6.3 early-Z.** The ROP has a depth-test-only `earlyZ` mode that reads each
+fragment's depth, applies the configured compare, compacts survivors in place
+and reports tested/rejected/shaded/cycle counters (`0x1460..0x1474`); it never
+writes colour or depth, so the normal late-Z job still owns every write. The
+standalone bench runs an early-Z pass followed by a normal pass and requires a
+byte-identical image plus exact counters (37 directed + 60 randomised jobs).
+`tests/graphics/run_triangle.py` adds a near then far draw: the far draw's
+early-Z pass rejects 550 occluded far fragments, the FS grid drops from 183 to 166, and the
+colour and depth buffers match the late-Z reference exactly.
+`earlyz_rtl` drives a 64x64 Vulkan near/far pair through the ICD on both
+backends: 1800 fragments tested, 512 rejected, 1288 shaded, 1312 FS
+invocations instead of 1824, 0 byte differences. 4× MSAA skips the pass with
+a loud one-line fallback. Hi-Z, depth bounds/bias/clamp and stencil are not
+part of this increment.
+
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
 outstanding memory request), 8×/per-sample-shading MSAA and depth/stencil
-resolve attachments (G6.5), early-Z/Hi-Z (G6.3), compression, 4× MSAA combined
+resolve attachments (G6.5), Hi-Z and depth bounds/bias/clamp (G6.3; the
+bounded 1× early-Z depth-test-only pass is implemented),
+compression, 4× MSAA combined
 with stencil or a non-RGBA8 colour format, and Vulkan blend factor/op pairs
 outside the nine ROP modes.
 
