@@ -83,6 +83,13 @@
 #define MCU_REG_IOMMU_FAULT_ADDR_HI  0xccu  /* RO faulting IOVA [39:32] */
 #define MCU_REG_IOMMU_FAULT_CLEAR    0xd0u  /* W1P: clear the sticky fault */
 #define MCU_REG_IOMMU_TEST_RESULT    0xd4u  /* RW firmware self-test bitmap */
+/* G7.4 power/idle policy and interrupt diagnostics (docs/11-gpu-mcu.md §3.5). */
+#define MCU_REG_PWR_CTL              0xe8u  /* RW bit0 enable, [15:8] threshold */
+#define MCU_REG_PWR_STATE            0xecu  /* W: bit0 1=idle, 0=active */
+#define MCU_REG_IRQ_STATS0           0xf0u  /* RW depth/pending/lost/trap stats */
+#define MCU_REG_IRQ_STATS1           0xf4u  /* RW handler/nested totals */
+#define MCU_REG_IRQ_ORDER            0xf8u  /* RW last four IRQ sources */
+#define MCU_REG_BOOT_INFO            0xfcu  /* RW version/update status/len */
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -101,6 +108,23 @@
 #define MCU_HOST_MEM_BASE_HI    0x02f4u
 #define MCU_HOST_CONTEXT        0x02f8u
 #define MCU_HOST_PREEMPT        0x02fcu
+
+/* G7.4 second MCU host window (idle/wake and IRQ evidence). */
+#define MCU_HOST_EXT_IDLE_CTL       0x14e0u
+#define MCU_HOST_EXT_IDLE_STATUS    0x14e4u
+#define MCU_HOST_EXT_IDLE_COUNT     0x14e8u
+#define MCU_HOST_EXT_WAKE_COUNT     0x14ecu
+#define MCU_HOST_EXT_IDLE_CYCLES    0x14f0u
+#define MCU_HOST_EXT_WAKE_LAT_LAST  0x14f4u
+#define MCU_HOST_EXT_WAKE_LAT_MAX   0x14f8u
+#define MCU_HOST_EXT_IRQ_NEST_MAX   0x14fcu
+#define MCU_HOST_EXT_IRQ_COUNT      0x1500u
+#define MCU_HOST_EXT_IRQ_PENDING_NEST 0x1504u
+#define MCU_HOST_EXT_IRQ_LOST       0x1508u
+#define MCU_HOST_EXT_IRQ_ORDER      0x150cu
+#define MCU_HOST_EXT_CP_BUSY_MASK   0x1510u
+#define MCU_HOST_EXT_IRQ_NESTED_TOTAL 0x1514u
+#define MCU_HOST_EXT_BOOT_INFO      0x1518u
 
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
@@ -139,6 +163,32 @@
 #define MCU_CMD_IRQ_STATS       0x19u  /* return the IRQ handler entry count */
 #define MCU_CMD_IOMMU_REG       0x1au  /* arg = IOMMU MMIO offset (0xa4..0xd4); return it */
 #define MCU_CMD_IOMMU_CLEAR     0x1bu  /* clear the sticky IOMMU fault */
+#define MCU_CMD_IRQ_HOLD        0x1cu  /* arg = bounded loop count; test nested IRQ */
+#define MCU_CMD_BOOT_INFO       0x1du  /* return boot/version/update word */
+#define MCU_CMD_UPDATE_CHECK    0x1eu  /* arg = 8-word image header; validate */
+
+/* MCU_CMD_UPDATE_CHECK header (8 words in GPU memory). */
+#define MCU_UPD_MAGIC           0x47505546u  /* "GPUF" */
+#define MCU_UPD_HDR_MAGIC       0u
+#define MCU_UPD_HDR_VERSION     1u
+#define MCU_UPD_HDR_LENGTH      2u
+#define MCU_UPD_HDR_ENTRY       3u
+#define MCU_UPD_HDR_CHECKSUM    4u
+#define MCU_UPD_HDR_WORDS       8u
+#define MCU_UPD_OK              0u
+#define MCU_UPD_BAD_MAGIC       1u
+#define MCU_UPD_BAD_LENGTH      2u
+#define MCU_UPD_BAD_CHECKSUM    3u
+
+/* MCU_REG_BOOT_INFO fields. */
+#define MCU_BOOT_VERSION        0x74u   /* G7.4 firmware version */
+#define MCU_BOOT_STATUS_SHIFT   8u
+#define MCU_BOOT_LEN_SHIFT      16u
+
+/* MCU_REG_IRQ_STATS event codes (2 bits each in IRQ_ORDER). */
+#define MCU_IRQ_EV_MAILBOX      1u
+#define MCU_IRQ_EV_FENCE        2u
+#define MCU_IRQ_EV_PREEMPT      3u
 
 /* Context descriptor in GPU memory (MCU_CMD_CTX_CONFIG reads these words
  * through the 0x8000_0000 aperture). */
