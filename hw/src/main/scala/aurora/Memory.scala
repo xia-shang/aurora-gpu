@@ -80,6 +80,11 @@ class L1D(c: AuroraConfig) extends Module {
     val resp = Decoupled(new L1Resp(c))
     val mem = new AuroraMemPort(c)
     val perfClear = Input(Bool())
+    /** Drop every clean line and block an in-flight pre-flush fill from
+      * re-validating. The L1D is write-through, so a flush never loses data;
+      * G4.3 uses it as the L1 half of a GPU-scope fence (non-coherent L1Ds are
+      * invalidated at the GPU point of coherence). */
+    val flush = Input(Bool())
     /** Cycle-accurate L1D traffic counters for the perf window (docs/perf.md).
       * `readHits` counts read requests that hit; a write hit is still
       * write-through and is counted as a memory request, not as a read hit. */
@@ -106,6 +111,10 @@ class L1D(c: AuroraConfig) extends Module {
   val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sAtomic :: sResp :: Nil = Enum(7)
   val state = RegInit(sIdle)
   val reqReg = Reg(new L1Req(c))
+  // Fill epoch: a request accepted before a flush is not allowed to validate
+  // its line when the fill returns (the fill may carry pre-fence data).
+  val flushEpoch = RegInit(0.U(8.W))
+  val reqEpoch = RegInit(0.U(8.W))
   val readIdx = Mux(state === sIdle,
     io.req.bits.addr(offBits + idxBits - 1, offBits),
     reqReg.addr(offBits + idxBits - 1, offBits))
@@ -152,6 +161,7 @@ class L1D(c: AuroraConfig) extends Module {
     is(sIdle) {
       when(io.req.valid) {
         reqReg := io.req.bits
+        reqEpoch := flushEpoch
         when(io.req.bits.atomic) {
           when(isHit) { valid(idx) := false.B }
           state := sAtomic
@@ -178,9 +188,11 @@ class L1D(c: AuroraConfig) extends Module {
     }
     is(sMissFill) {
       when(io.mem.resp.valid) {
-        data.write(lineIdx, fillWords)
-        tags(lineIdx) := tag
-        valid(lineIdx) := true.B
+        when(!io.flush && reqEpoch === flushEpoch) {
+          data.write(lineIdx, fillWords)
+          tags(lineIdx) := tag
+          valid(lineIdx) := true.B
+        }
         respData := fillWords(wordIdx)
         lineRespData := io.mem.resp.bits.data
         state := sResp
@@ -203,6 +215,13 @@ class L1D(c: AuroraConfig) extends Module {
     is(sResp) {
       when(io.resp.ready) { state := sIdle }
     }
+  }
+
+  // Flush: drop every line and bump the epoch. This is the last connect, so it
+  // also wins over a fill in the same cycle (the fill is epoch-gated above).
+  when(io.flush) {
+    for (i <- 0 until lines) { valid(i) := false.B }
+    flushEpoch := flushEpoch + 1.U
   }
 
   // Performance counters (docs/perf.md).

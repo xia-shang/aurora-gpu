@@ -187,6 +187,8 @@ static constexpr uint16_t REG_PERF_KERNEL_ID = 0x02b0;
 static constexpr uint16_t REG_PERF_SB_PENDING_CYCLES = 0x02b4;
 static constexpr uint16_t REG_PERF_SCHED_ELIGIBLE = 0x02b8;
 static constexpr uint16_t REG_PERF_SMEM_BANK_CONFLICTS = 0x02bc;
+static constexpr uint16_t REG_PERF_GPU_FENCE_OPS = 0x1434;
+static constexpr uint16_t REG_PERF_GPU_FENCE_WAIT_CYCLES = 0x1438;
 // Shared-L2 control/status and counters (docs/perf.md §3.3). The window is
 // present only when the RTL build has AuroraConfig.useL2.
 static constexpr uint16_t REG_L2_CTL = 0x1300;
@@ -1475,6 +1477,8 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_sb_pending = host_read(REG_PERF_SB_PENDING_CYCLES);
   const uint32_t g_sched_eligible = host_read(REG_PERF_SCHED_ELIGIBLE);
   const uint32_t g_smem_bank_conflicts = host_read(REG_PERF_SMEM_BANK_CONFLICTS);
+  const uint32_t g_gpu_fence_ops = host_read(REG_PERF_GPU_FENCE_OPS);
+  const uint32_t g_gpu_fence_wait = host_read(REG_PERF_GPU_FENCE_WAIT_CYCLES);
 
   std::vector<PerfCu> cus(num_cu);
   std::vector<PerfWg> wgs;
@@ -1663,6 +1667,8 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"dram__bytes_write\": " << g_mem_write_bytes << ",\n";
   o << "    \"smsp__scoreboard_pending_cycles\": " << g_sb_pending << ",\n";
   o << "    \"smsp__scheduler_eligible_warp_cycles\": " << g_sched_eligible << ",\n";
+  o << "    \"smsp__membar_gpu_ops\": " << g_gpu_fence_ops << ",\n";
+  o << "    \"smsp__membar_gpu_wait_cycles\": " << g_gpu_fence_wait << ",\n";
   o << "    \"l1tex__data_bank_conflicts_pipe_lsu\": " << g_smem_bank_conflicts << "\n";
   o << "  },\n";
   o << "  \"l2\": {\n";

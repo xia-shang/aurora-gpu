@@ -506,12 +506,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2PendRaster = RegInit(false.B)
   val l2PendRop = RegInit(false.B)
   val l2PendFence = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  // G4.3 GPU-scope fence requests. Each CU has at most one warp in `sFence`
+  // (a fence blocks all warp issue in that CU), so a per-CU pending bit is
+  // sufficient. A request that arrives while a flush is in flight stays
+  // pending and is covered by a second flush.
+  val gpuFenceReq = VecInit((0 until c.numCU).map(i => cus(i).io.gpuFenceReq)).asUInt
+  val gpuFenceReqPrev = RegNext(gpuFenceReq, 0.U(c.numCU.W))
+  val gpuFenceReqEdge = gpuFenceReq & ~gpuFenceReqPrev
+  val gpuFencePend = RegInit(0.U(c.numCU.W))
+  val gpuFenceAck = WireInit(0.U(c.numCU.W))
+  val gpuFenceMask = RegInit(0.U(c.numCU.W))
+  for (i <- 0 until c.numCU) {
+    cus(i).io.gpuFenceAck := gpuFenceAck(i)
+    cus(i).io.l1Invalidate := gpuFenceAck.asUInt.orR
+  }
   val l2InFlight = RegInit(false.B)
-  val l2FlushMask = RegInit(0.U(4.W))
+  val l2FlushMask = RegInit(0.U(5.W))
   val l2FenceMask = RegInit(0.U(nCpCtx.W))
   val l2FlushDoneSticky = RegInit(false.B)
   val l2AnyPend = l2PendKernel || l2PendRaster || l2PendRop ||
-    l2PendFence.asUInt.orR
+    l2PendFence.asUInt.orR || gpuFencePend.orR
   val l2Active = c.useL2.B && l2En
   val l2FlushStart = WireDefault(false.B)
   val l2HostFlush = WireDefault(false.B)
@@ -1211,14 +1225,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         .otherwise { cpFenceVisible(i) := cp.io.ringStatus(i).fenceAck }
     }
   }
+  // GPU-scope fence pending/ack. A rising request edge is latched so a CU that
+  // holds `gpuFenceReq` until ack cannot start a second operation. With the L2
+  // bypassed the backing store is already the GPU point of coherence, so the
+  // request only needs the L1D invalidate and an ack; with the L2 enabled it
+  // joins the single-outstanding L2 flush sequencer.
+  val gpuFenceClear = WireDefault(0.U(c.numCU.W))
+  when(!l2Active && gpuFencePend.orR) {
+    gpuFenceAck := gpuFencePend
+    gpuFenceClear := gpuFencePend
+  }
   // Issue one flush for the events currently pending. `l2InFlight` keeps it
   // single-outstanding; an event arriving during the flush stays pending and
   // is covered by a second flush.
   when(l2Active && l2AnyPend && !l2InFlight) {
     l2FlushStart := true.B
     l2InFlight := true.B
-    l2FlushMask := Cat(l2PendFence.asUInt.orR, l2PendRop, l2PendRaster, l2PendKernel)
+    l2FlushMask := Cat(gpuFencePend.orR, l2PendFence.asUInt.orR,
+      l2PendRop, l2PendRaster, l2PendKernel)
     l2FenceMask := l2PendFence.asUInt
+    gpuFenceMask := gpuFencePend
   }
   when(l2FlushDone) {
     l2FlushDoneSticky := true.B
@@ -1239,7 +1265,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         l2PendFence(i) := false.B
       }
     }
+    when(l2FlushMask(4)) {
+      gpuFenceAck := gpuFenceMask
+      gpuFenceClear := gpuFenceMask
+    }
     l2InFlight := false.B
+  }
+  // Keep a request that arrived during the flush pending for the next pass.
+  gpuFencePend := (gpuFencePend | gpuFenceReqEdge) & ~gpuFenceClear
+
+  // G4.3 fence evidence: count completed GPU/SYS fences and the cycles a
+  // request waited for the L2 flush + L1D invalidate. CTA-only fences never
+  // reach this handshake, so these counters distinguish the two scopes.
+  val perfGpuFenceOps = RegInit(0.U(32.W))
+  val perfGpuFenceWaitCycles = RegInit(0.U(32.W))
+  when(perfClear) {
+    perfGpuFenceOps := 0.U
+    perfGpuFenceWaitCycles := 0.U
+  }.otherwise {
+    when(gpuFenceAck.orR) {
+      perfGpuFenceOps := perfGpuFenceOps + 1.U
+    }
+    when(gpuFencePend.orR) {
+      perfGpuFenceWaitCycles := perfGpuFenceWaitCycles + 1.U
+    }
   }
   l2.foreach { m =>
     m.io.perfClear := perfClear
@@ -1410,6 +1459,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G4.2b sector/ECC control + counters (`0x13f8..0x140c`).
   val l2EccInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_ECC_CTL.U &&
     io.host.addr < (HostRegs.L2_ECC_FAULT + 4).U
+  // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
+  // aperture, so these live after the precise-fault evidence window.
+  val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
+    io.host.addr < (HostRegs.GPU_FENCE_WAIT_CYCLES + 4).U
+  val gpuFenceRdata = WireDefault(0.U(32.W))
+  when(gpuFenceInGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0x34.U) { gpuFenceRdata := perfGpuFenceOps }
+      is(0x38.U) { gpuFenceRdata := perfGpuFenceWaitCycles }
+    }
+  }
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
@@ -1478,7 +1538,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
-      Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal, l2Rdata, hostRdata)))
+      Mux(gpuFenceInGlobal, gpuFenceRdata,
+        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal, l2Rdata, hostRdata))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

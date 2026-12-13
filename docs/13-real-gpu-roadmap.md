@@ -75,7 +75,7 @@ names the shortcut, the production technique, and the tradeoff.
 | FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 MMA now in RTL and gem5 (FP32 accumulate); BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
 | Integer/tensor | INT8 and FP16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16 is a 16-step binary32 chain) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
 | Addressing | 64-bit VA container, Sv39 only (39 translated bits), 40-bit PA; per-lane addresses serialised through the LSU; I-fetch VA is 32-bit | Flat 64-bit VA, 48-bit PA (4-level radix), global/shared/constant/private spaces, base+offset and descriptor addressing, unaligned access policy, vector 64/128-bit accesses | Sv39-only, 32-bit code VA and the per-CU MMU block large allocations and real contexts. 48-bit page tables cost more walker levels and TLB reach |
-| Memory model | `MEMBAR` is a no-op; atomics 32-bit and best-effort across the SoC bridge; no acquire/release semantics | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A no-op fence is a correctness bug in any multi-warp program. A real model needs protocol support in L1/L2 and a litmus suite; it cannot be bolted on by the compiler alone |
+| Memory model | `MEMBAR`/`FENCE` implements bounded CTA/GPU/SYS ordering over the single write-back L2 (G4.3); atomics are 32-bit and best-effort across the SoC bridge; no weak visibility or class-7 scoped-op RTL | Weak memory model with scoped acquire/release (`.cta`/`.gpu`/`.sys`), cache operators (`.ca`/`.cg`/`.cs`/`.cv`/`.wt`), device-scope SC atomics for all widths, litmus-tested ordering | A real fence is now present, but a weak model needs per-line/scope visibility in L1/L2 and a broader litmus runner; it cannot be bolted on by the compiler alone |
 | ISA identity | Custom AISA, custom assembler/emulator, no external ABI | Keep AISA as a *GPU* ISA but make it RISC-V-adjacent for ELF/ABI, debug and tooling; not a wholesale RVV switch | A fully custom ISA has no upstream compiler/debugger ecosystem. Adopting RVV wholesale imports a CPU vector model that fits warp-SIMT poorly (see D1) |
 
 ### 2.2 Microarchitecture
@@ -851,7 +851,7 @@ command-ring and doorbell publication (see the G4.3 status below).
 |---|---|---|---|
 | G4.1 | Address map: 48-bit VA/PA (four-level page tables), UMA memory map, QoS policy; update [host integration](09-host-integration.md) and [memory model](03-memory-model.md). | Spec + config. | Every consumer uses one documented map; no 39-bit truncation. |
 | G4.2 | L2 and controller: 16+ hashed slices, 64 B lines, set-associative, MSHRs, write-back, ECC, zero/constant compression; FR-FCFS controller with refresh and QoS (D5). | L2/controller RTL + TB + formal on arbitration. | Traffic passes; ECC inject/correct; queue and bandwidth stats are reported. |
-| G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
+| G4.3 | Coherence: I/O-coherent L2 over the SoC fabric, non-coherent write-through L1, acquire/release at kernel boundaries, coherent page walks (D6). **Partial:** coherent host-write aperture + bounded CTA/GPU/SYS RTL fences + a passing two-warp RTL MP/SB fence runner; the fabric protocol, weak visibility and a full RTL litmus runner over all six shapes remain. | Protocol RTL + litmus runner on gem5 and RTL. | Litmus tests observe only allowed outcomes on both models. |
 | G4.4 | MMU v2: shared GPU MMU, per-process page tables, PASID/ASID, I-fetch translation, two-stage translation, hardware A/D, TLB shootdown. | MMU RTL + TB + formal on the walker/TLB. **Partial:** per-CU I-fetch translation + faults (32-bit code VA) landed; shared MMU/PASID and fetch uTLB remain. | Multi-process isolation, I-fetch faults and shootdown tests pass. |
 | G4.5 | RISC-V IOMMU on the SoC aperture; device contexts, PASID, optional ATS. | IOMMU integration + fault-injection tests. | One context cannot DMA another's memory; faults are precise and contained. |
 | G4.6 | UMA boot on general-purpose system memory; CPU/GPU shared buffers and coherent handoff at submission boundaries. | SoC + firmware changes + boot test. | CPU+GPU share buffers without copy; the memory map is documented. |
@@ -954,9 +954,53 @@ protocol. Device-device coherence still relies on one single-outstanding L2
 being the only GPU point of coherence; there are no hashed slices or peer
 devices. The SoC CPU has no data cache, so no CPU-cache coherence is needed or
 implemented. The GPU L1D/L1I stay non-coherent/write-through; there is no
-coherent page walk, IOMMU/ATS, UMA boot or weak-model acquire/release
-(`MEMBAR` remains a no-op). Host *reads* are not announced; they rely on the
+coherent page walk, IOMMU/ATS or UMA boot; the first-increment scope had no
+weak-model acquire/release and `MEMBAR` was still a no-op (the second increment
+below replaces that). Host *reads* are not announced; they rely on the
 kernel/raster/ROP/CP-fence boundary flush.
+
+**G4.3 status (second increment: real scoped RTL fences).** `MEMBAR`/`FENCE`
+is now a bounded ordering operation in the CU and top. The class-3 op-6 word
+decodes `imm18[2:0]` scope, `imm18[4:3]` order and the reserved upper field;
+scope 3, a non-zero reserved `imm18` field, or non-zero `typ`/`sat`/`abs`/`neg`
+bits fault with `ILLEGAL_INSTRUCTION` (code 1). All legal orders are
+conservatively treated as `ACQ_REL`. A `CTA` fence parks the issuing warp in
+`sFence` until the single-outstanding LSU/TEX path and its scoreboard entry
+drain, which also orders shared-memory operations at the `SharedMem` port. A
+`GPU`/`SYS` fence then asserts `gpuFenceReq`; the top joins the existing
+single-outstanding L2 flush sequencer (stop accepting, drain slots/MSHRs/
+external writes, write back dirty lines), pulses `gpuFenceAck`, and broadcasts
+an L1D invalidate with a fill epoch so a pre-fence fill cannot revalidate a
+stale line. `SYS` is identical to `GPU` in this single-device domain. The
+design stays honest about its limits: one write-back L2 with no per-line
+sharing state, non-coherent L1Ds (invalidated, not kept coherent), a
+single-outstanding CU/arbiter stream, and no store-buffer/scope-window weak
+model. Class-7 scoped `LDG`/`STG`/`ATOM`/`RED`/`ATOMS` words still fault in the
+RTL, so the RTL litmus uses v1 accesses plus `MEMBAR`.
+
+Evidence: `python3 tests/run_fence_sim.py` runs two-warp MP and SB programs
+with GPU fences, a directed producer/consumer store + `ATOM.ADD` + fence
+program (and its CTA twin), legal raw order/scope words, and illegal
+scope/reserved-field words. It checks the `tests/litmus/corpus.py` permitted/
+forbidden outcome sets, exact visibility of the writer's data and atomic, the
+top-level `smsp__membar_gpu_ops`/`smsp__membar_gpu_wait_cycles` counters, and
+the reference fault code. **PASS**: MP `(0,1)` and SB `(1,1)` are permitted,
+MP/SB run 2,040 cycles, the directed program runs 3,064 cycles with
+`smsp__membar_gpu_ops=3`, wait 532 cycles and L2 flush 532, and the legal/
+illegal raw words match. The earlier SB `(256,256)` failure was a PC-handoff
+bug: the fence advanced the PC at the end of the wait, so the fetch pipeline
+re-fetched the MEMBAR and skipped the first post-fence instructions. The fix
+makes the fence own the memory FSM (`memIsFence`) and advances the PC when the
+fence starts, using the proven memory retire path. All legal scopes still take
+the conservative GPU handshake. The 54-variant emulator corpus
+(`tests/litmus/`) remains the model-side gate; a full RTL runner over all six
+shapes is still missing.
+
+Deliberately **not** claimed by this fence increment: weak visibility,
+store-buffer/TSO outcomes, per-scope visibility windows, acquire/release
+without a whole-L2 flush, class-7 RTL decode, 8/16/64-bit atomics, and a
+multi-CU/multi-slice coherence protocol. The L1D invalidate is a whole-CU
+broadcast, not a per-line acquire; a GPU fence is O(L2) in the worst case.
 
 **G4.4 status (first increment: ASIDs, privilege, A/D policy, shootdown).**
 The per-CU Sv39 MMU now has the context-isolation half of MMU v2:

@@ -343,6 +343,12 @@ class ComputeUnitIO(c: AuroraConfig) extends Bundle {
   val perfClear = Input(Bool())
   /** One-cycle texture-cache invalidate pulse (host `TMU_CTL`). */
   val tmuInvalidate = Input(Bool())
+  /** G4.3 GPU-scope fence handshake: request from the core, ack from the top
+    * after the L2 drain/writeback and the L1D invalidate have completed. */
+  val gpuFenceReq = Output(Bool())
+  val gpuFenceAck = Input(Bool())
+  /** One-cycle L1D invalidate pulse (the top broadcasts it on a GPU fence). */
+  val l1Invalidate = Input(Bool())
   /** Kernel sequence number, so a trace entry can be grouped into a kernel. */
   val kernelId = Input(UInt(8.W))
   /** Trace-ring read index selected by `PERF_CU_TRACE_INDEX`. */

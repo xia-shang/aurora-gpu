@@ -98,6 +98,15 @@ python3 tests/run_coalesce_sim.py
 # divergence/reconvergence (mask stack BSSY/BSYNC/PBREAK) counters
 python3 tests/run_g3_sim.py
 
+# G4.3 real RTL fences: two-warp MP/SB litmus, store+ATOM producer/consumer,
+# CTA-vs-GPU fence costs and illegal scope/reserved-field faults
+python3 tests/run_fence_sim.py
+
+# Build note: a full scripts/build_sim.sh regenerates stale blocks. `SKIP_RTL=1`
+# reuses the SV by design, so after a SIMTCore/Memory edit use a full build or
+# force the CU block before a SKIP_RTL rebuild:
+#   scripts/sbt.sh hw "runMain aurora.GenBlocks build/rtl-blocks cu"
+
 # Seeded random integer-ALU/SETP/MISC differential (emulator vs RTL)
 python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300
 
@@ -225,6 +234,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G3 two-warp scoreboard + bank-conflict RTL | `python3 tests/run_g3_sim.py` | `g3_warp_dual` (block 64, 2 warps) 1,016 cycles: C[i]=2i+3, 4 dispatch / 4 complete, max_pending 1, 180 pending warp-cycles, 47 eligible vs 31 grants; `g3_smem_bank` 1,016 cycles: data matches the emulator, 6 warp accesses / 192 lane-word accesses / 70 bank cycles / 64 conflict cycles |
 | G3.3 divergence/reconvergence RTL | `python3 tests/run_g3_sim.py` | `g3_divergence` 1,016 cycles: nested data-dependent if/else + per-lane `PBREAK` loop, every lane value and both reconverged `%lanemask` words match the emulator; `g3_divergence_peel` 1,016 cycles: ten pending continuations in one region drain LIFO and reconverge; `g3_divergence_fault` faults with ISA code 1 as the emulator does |
 | G3.3b subgroup/warp ops + per-lane EXIT codes | `python3 tests/run_g3_subgroup_sim.py` | `g3_subgroup` 2,040 cycles: full 32-lane mask, a divergent even/odd path mask and a post-`KILL` 16-lane mask; every word matches the emulator (`BALLOT.SYNC` 0xffff/0x00ff, `MATCH.ANY` 0xffff0000/0x000f..0xf000, `REDUX.ADD` 496/120/376, signed `MIN` -20/-8, `MAX` 11/7, `AND` 0, `OR` 31/15, `XOR` 0); `g3_exitcode` 1,016 cycles: lanes 0..15 exit with codes 1..16, running lanes read `%exitcode`=0 and the dump matches the emulator; an undefined `REDUX` selector, a split-warp `BALLOT.SYNC` and ten raw reserved-field/operand vectors all fault with code 1 |
+| G4.3 RTL fence increment | `python3 tests/run_fence_sim.py` | PASS: MP `(0,1)` and SB `(1,1)` are permitted, forbidden outcomes rejected; MP/SB 2,040 cycles (MP L2 flush 269, SB 9), directed producer/consumer 3,064 cycles with `smsp__membar_gpu_ops=3`, wait=532, L2 flush=532; legal raw `RELAXED.CTA`/`REL.SYS` words execute and scope 3 / reserved `imm18`/`typ`/`sat`/`abs` fields fault with code 1 against the reference. The fence now owns the memory FSM (`memIsFence`) and advances the PC at start; the previous post-fence skip was a PC-handoff/re-fetch race. |
 | Random int ISA differential (ALU/SETP/MISC) | `python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300` | PASS: seeds 0..63 × 300 random body instructions, every GPR/predicate dump word matches the emulator; RTL execution count equals the assembled instruction count; max 12,551 RTL cycles |
 | Random FP32 differential (finite normals) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp` | PASS: seeds 0..31 × 200 FADD/FSUB/FMUL/FMIN/FMAX/FSETP instructions, every GPR/predicate word matches the emulator; max 12,031 RTL cycles. The first FP run found and fixed real FPU bugs (FMIN/FMAX signed zero, FADD zero sign, FP32Mul subnormal normalization and overflow) |
 | Random memory differential (G8.2c, 32-bit LDG/STG) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem` | PASS: seeds 0..31 × 200 seeded `LDG`/`STG` `.U32`/`.S32` instructions (aligned word offsets, optional predication, load→ALU/store reuse) over an initialized 8 KiB window; every GPR/predicate word and all 2,048 data words match the emulator; RTL execution count equals the assembled count; max 42,515 RTL cycles. Deferred: 64/128-bit, unaligned/byte/half-word, atomics, shared/constant/local, cache operators, MMU, coalescing/miss stress, control flow and faults |

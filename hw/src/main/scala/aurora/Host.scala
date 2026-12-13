@@ -276,6 +276,9 @@ object HostRegs {
   val PERF_SB_PENDING_CYCLES = 0x02b4 // RO sum of outstanding memory instructions per warp-cycle
   val PERF_SCHED_ELIGIBLE = 0x02b8    // RO eligible warp-cycles (sum of ready-mask popcount)
   val PERF_SMEM_BANK_CONFLICTS = 0x02bc // RO extra bank cycles from shared-memory conflicts
+  // G4.3 GPU-scope fence counters (top-level, all CUs).
+  val PERF_GPU_FENCE_OPS = 0x02c0    // RO completed GPU/SYS-scope fences
+  val PERF_GPU_FENCE_WAIT_CYCLES = 0x02c4 // RO cycles a GPU/SYS fence waited for the L2
   val PERF_CU_BASE = 0x0300      // per-CU window base, stride 0x100, up to 16 CUs
   val PERF_CU_STRIDE = 0x0100
   val PERF_CU_END = 0x1300
@@ -360,6 +363,12 @@ object HostRegs {
   val CU_FAULT_PC = 0x1428          // RO CU0 faulting instruction PC
   val CU_FAULT_ADDR_LO = 0x142c     // RO CU0 faulting virtual address [31:0]
   val CU_FAULT_ADDR_HI = 0x1430     // RO CU0 faulting virtual address [63:32]
+
+  // G4.3 GPU-scope fence counters. They live in the free slots after the
+  // precise-fault evidence window; the 0x02c0..0x02ff range is the MCU
+  // aperture and cannot carry top-level perf registers.
+  val GPU_FENCE_OPS = 0x1434         // RO completed GPU/SYS-scope fences
+  val GPU_FENCE_WAIT_CYCLES = 0x1438 // RO cycles GPU/SYS fences waited for the L2
 
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any

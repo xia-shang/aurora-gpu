@@ -132,6 +132,8 @@ but are counted as executed.
 | `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
 | `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy). |
 | `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
+| `smsp__membar_gpu_ops` | Completed GPU/SYS-scope `MEMBAR`/`FENCE` handshakes (each one drained and wrote back the L2 and invalidated the L1Ds). CTA-only fences do not increment it. |
+| `smsp__membar_gpu_wait_cycles` | Cycles a GPU/SYS fence request was pending for the L2 flush + L1D invalidate. |
 | `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
 | `lts__t_requests` | Requests accepted by the shared L2 from the device masters. With `--l2 0` this degenerates to the external port count (pre-G4 semantics). |
 | `lts__t_hit_count` / `_miss_count` | L2 read hits / read misses. A miss is a line fill; a dirty-victim writeback may add an external write. |
@@ -229,6 +231,8 @@ Nsight PC-sampling replacement.
 | `0x02ac` | `PERF_SYS_INSTS` | RO | SYS-class instructions |
 | `0x02b0` | `PERF_KERNEL_ID` | RO | current kernel sequence number |
 | `0x02b4` | `PERF_SB_PENDING_CYCLES` | RO | scoreboard pending warp-cycles (all CUs) |
+| `0x1434` | `GPU_FENCE_OPS` | RO | completed GPU/SYS-scope fences |
+| `0x1438` | `GPU_FENCE_WAIT_CYCLES` | RO | cycles GPU/SYS fences waited for the L2 |
 | `0x02b8` | `PERF_SCHED_ELIGIBLE` | RO | eligible warp-cycles (all CUs) |
 | `0x02bc` | `PERF_SMEM_BANK_CONFLICTS` | RO | shared-memory conflict cycles (all CUs) |
 

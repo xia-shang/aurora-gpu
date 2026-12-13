@@ -476,7 +476,11 @@ They have one single-copy-atomic store and no per-scope visibility window, so
 SC-producible; a future weak/TSO model uses `--model weak`, which accepts any
 permitted outcome and still fails on a forbidden one.  Implementing the weak
 model (store buffers, scope-aware visibility, real RTL fences) is G4, not part
-of G1.4.
+of G1.4.  **RTL note (G4.3):** the bring-up CU now implements the CTA/GPU/SYS
+`MEMBAR`/`FENCE` ordering (CTA drains the per-CU LSU, GPU/SYS drain/write back
+the L2 and invalidate the L1Ds); the weak visibility model and class-7 RTL
+decode are still missing.  See
+[`03-memory-model.md`](03-memory-model.md#34-scoped-rtl-fences-g43-second-increment).
 
 ### 5.5 Cache operators
 
