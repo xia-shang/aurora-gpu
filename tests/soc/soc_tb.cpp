@@ -34,6 +34,12 @@ static constexpr uint32_t TRI_FB = 0x00200000u;
 static constexpr uint32_t MMU_ROOT = 0x00050000u;
 static constexpr uint32_t MMU_L1 = 0x00051000u;
 static constexpr uint32_t MMU_L0 = 0x00052000u;
+// G4.6 UMA/DRAM aperture: CPU-initialised, GPU-read/written buffers and the
+// firmware evidence block. The debug port reaches both apertures.
+static constexpr uint32_t UMA_A = 0x40000100u;
+static constexpr uint32_t UMA_C = 0x40000400u;
+static constexpr uint32_t UMA_EVIDENCE = 0x00003180u;
+static constexpr uint32_t UMA_ELEMS = 32u;
 static uint32_t tri_w = 128u;
 static uint32_t tri_h = 128u;
 
@@ -142,6 +148,7 @@ int main(int argc, char **argv) {
   bool ring = false;
   bool ring_multi = false;
   bool mmu = false;
+  bool uma = false;
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
     if ((a == "--firmware" || a == "-f") && i + 1 < argc) {
@@ -162,6 +169,8 @@ int main(int argc, char **argv) {
       ring_multi = true;
     } else if (a == "--mmu") {
       mmu = true;
+    } else if (a == "--uma") {
+      uma = true;
     }
   }
   if (triangle32) {
@@ -180,6 +189,8 @@ int main(int argc, char **argv) {
       firmware = "build/soc/soc_ring.bin";
     } else if (mmu) {
       firmware = "build/soc/soc_mmu.bin";
+    } else if (uma) {
+      firmware = "build/soc/soc_uma.bin";
     }
   }
 
@@ -282,6 +293,10 @@ int main(int argc, char **argv) {
                  unsigned(dut->io_dbgArbSel), unsigned(dut->io_dbgMemBridgeState),
                  int(dut->io_dbgMemBridgeAwDone), unsigned(dut->io_dbgMemBridgeBeat),
                  unsigned(dut->io_dbgMemRamState), unsigned(dut->io_dbgMemRamBeat));
+    std::fprintf(stderr, "soc_tb: dram busy=%d acc=%u wr=%u\n",
+                 int(dut->io_dbgDramBusy),
+                 unsigned(dut->io_dbgDramAccesses),
+                 unsigned(dut->io_dbgDramWrites));
     std::fprintf(stderr,
                  "soc_tb: coh p=%d doneSeen=%d storeIssued=%d done=%d l2state=%u\n",
                  int(dut->io_dbgCohPend), int(dut->io_dbgCohDoneSeen),
@@ -371,6 +386,61 @@ int main(int argc, char **argv) {
                 (unsigned long long)cycles,
                 ev[40], ev[41], ev[42], ev[43], ev[46], ev[47],
                 ev[48], ev[49]);
+    std::printf("soc_tb: uart=%s\n", uart.c_str());
+    delete dut;
+    return ok ? 0 : 1;
+  }
+
+  if (uma) {
+    // The firmware publishes what the CPU observed after each launch; the
+    // testbench independently reads the final C[] and A[] straight out of the
+    // DRAM aperture through the debug port (no CPU copy involved).
+    uint64_t e01 = dbg_read_value(UMA_EVIDENCE);
+    uint64_t e23 = dbg_read_value(UMA_EVIDENCE + 8);
+    uint64_t e45 = dbg_read_value(UMA_EVIDENCE + 16);
+    uint64_t e67 = dbg_read_value(UMA_EVIDENCE + 24);
+    uint64_t e89 = dbg_read_value(UMA_EVIDENCE + 32);
+    uint32_t ev[10] = {
+        uint32_t(e01 & 0xffffffffu), uint32_t(e01 >> 32),
+        uint32_t(e23 & 0xffffffffu), uint32_t(e23 >> 32),
+        uint32_t(e45 & 0xffffffffu), uint32_t(e45 >> 32),
+        uint32_t(e67 & 0xffffffffu), uint32_t(e67 >> 32),
+        uint32_t(e89 & 0xffffffffu), uint32_t(e89 >> 32)};
+    unsigned errors = 0;
+    for (uint32_t i = 0; i < UMA_ELEMS; ++i) {
+      uint32_t got = dbg_read_u32(UMA_C + i * 4);
+      uint32_t expected = (i << 2) + 107u; // (3*i + 100) + (i + 7)
+      if (got != expected) {
+        if (errors < 8) {
+          std::fprintf(stderr, "soc_tb: UMA C[%u] = 0x%08x, expected 0x%08x\n",
+                       i, got, expected);
+        }
+        ++errors;
+      }
+    }
+    unsigned a_errors = 0;
+    for (uint32_t i = 0; i < UMA_ELEMS; ++i) {
+      uint32_t got = dbg_read_u32(UMA_A + i * 4);
+      if (got != (i * 3u + 100u)) ++a_errors;
+    }
+    bool ok = got_exit && exit_code == 0x554D0000u &&
+              ((status >> 16) == 0x554Du) &&
+              uart.find("UMA OK") != std::string::npos &&
+              ev[0] == 0x554d4101u && ev[1] == UMA_ELEMS &&
+              ev[2] == 7u && ev[3] == 131u &&
+              ev[4] == 0x5a5a5a5au && ev[5] == 0xa5a5a5a5u &&
+              ev[6] == 0x554d4102u && ev[7] == 100u &&
+              ev[8] == 107u && ev[9] == 231u &&
+              errors == 0 && a_errors == 0 &&
+              dut->io_dbgDramAccesses != 0 && dut->io_dbgDramWrites != 0;
+    std::printf("soc_tb: %s (mode=uma exit=0x%08x status=0x%08x "
+                "C_errors=%u A_errors=%u ev=%08x/%u/%u/%u "
+                "alias=%08x/%08x ev2=%08x/%u/%u/%u dram_acc=%u dram_wr=%u "
+                "cycles=%llu)\n",
+                ok ? "PASS" : "FAIL", exit_code, status, errors, a_errors,
+                ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], ev[8],
+                ev[9], unsigned(dut->io_dbgDramAccesses),
+                unsigned(dut->io_dbgDramWrites), (unsigned long long)cycles);
     std::printf("soc_tb: uart=%s\n", uart.c_str());
     delete dut;
     return ok ? 0 : 1;
