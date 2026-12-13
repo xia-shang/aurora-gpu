@@ -959,6 +959,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.3: early-Z depth-test-only pass on the RTL 1x depth path. A near then
+  # far draw must produce a byte-identical image and a real FS-invocation drop.
+  add_test(NAME earlyz_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_earlyz_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.5: raw RTL 4x MSAA edge/interior/per-sample-depth/resolve test, plus
   # an ICD SimBackend draw (4x attachment allocation + ROP resolve), the 1x
   # regression and the loud 2x/8x/sample-shading rejection matrix.
@@ -1000,11 +1008,14 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
-                       indexed_rtl msaa_rtl msaa_pipeline_rtl rop_v2_rtl
-                       PROPERTIES
+                       indexed_rtl earlyz_rtl msaa_rtl msaa_pipeline_rtl
+                       rop_v2_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.3 is a directed 32x32 pair with a 600k-cycle per-simulator bound, so a
+  # stuck script fails in minutes rather than consuming the generic 2 h row.
+  set_tests_properties(earlyz_rtl PROPERTIES TIMEOUT 1800)
   # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth
   # proof, so the ICD row runs one 4x draw plus the rejection matrix.
   set_tests_properties(msaa_pipeline_rtl PROPERTIES

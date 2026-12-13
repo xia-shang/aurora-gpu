@@ -153,6 +153,8 @@ static void clear_cfg() {
   dut->io_cfg_sampleMask = 0xF;
   dut->io_cfg_resolveBase = 0;
   dut->io_cfg_resolveEnable = 0;
+  dut->io_cfg_earlyZ = 0;
+  dut->io_cfg_countOut = 0;
 }
 
 static void reset_dut() {
@@ -200,10 +202,14 @@ struct Job {
   uint32_t sample_mask = 0xF;
   uint64_t resolve_base = 0;
   uint32_t resolve_enable = 0;
+  uint32_t early_z = 0;
+  uint64_t count_out = 0;
 };
 
 static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
-                    uint32_t &cleared, uint32_t &lines, uint64_t &job_cycles) {
+                    uint32_t &cleared, uint32_t &lines, uint64_t &job_cycles,
+                    uint32_t &z_tested, uint32_t &z_rejected,
+                    uint32_t &z_shaded, uint32_t &z_cycles) {
   dut->io_cfg_fragBase = job.frag_base;
   dut->io_cfg_colorBase = job.color_base;
   dut->io_cfg_depthBase = job.depth_base;
@@ -235,6 +241,8 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_sampleMask = job.sample_mask;
   dut->io_cfg_resolveBase = job.resolve_base;
   dut->io_cfg_resolveEnable = job.resolve_enable;
+  dut->io_cfg_earlyZ = job.early_z;
+  dut->io_cfg_countOut = job.count_out;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -247,6 +255,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
       fault = dut->io_fault;
       cleared = dut->io_cleared;
       lines = dut->io_clearLines;
+      z_tested = dut->io_zTested;
+      z_rejected = dut->io_zRejected;
+      z_shaded = dut->io_zShaded;
+      z_cycles = dut->io_zCycles;
       job_cycles = cycle_count - start;
       step();  // consume the one-cycle done pulse, settle back in idle
       return true;
@@ -313,6 +325,8 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.sample_mask; opt_u64(ss, v); job.sample_mask = (uint32_t)v;
   opt_u64(ss, job.resolve_base);
   v = job.resolve_enable; opt_u64(ss, v); job.resolve_enable = (uint32_t)v;
+  v = job.early_z; opt_u64(ss, v); job.early_z = (uint32_t)v;
+  opt_u64(ss, job.count_out);
   return true;
 }
 
@@ -361,14 +375,18 @@ int main(int argc, char **argv) {
         return 2;
       }
       uint32_t passed = 0, fault = 0, cleared = 0, lines = 0;
+      uint32_t z_tested = 0, z_rejected = 0, z_shaded = 0, z_cycles = 0;
       uint64_t job_cycles = 0;
-      if (!run_job(job, passed, fault, cleared, lines, job_cycles)) {
+      if (!run_job(job, passed, fault, cleared, lines, job_cycles,
+                   z_tested, z_rejected, z_shaded, z_cycles)) {
         std::printf("job %d timeout\n", job_index);
         return 3;
       }
-      std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu\n",
+      std::printf("job %d passed=%u fault=%u cleared=%u lines=%u cycles=%llu "
+                  "ez=%u/%u/%u ezcycles=%u\n",
                   job_index, passed, fault, cleared, lines,
-                  (unsigned long long)job_cycles);
+                  (unsigned long long)job_cycles, z_tested, z_rejected,
+                  z_shaded, z_cycles);
       std::fflush(stdout);
       job_index++;
     } else if (cmd == "dump") {

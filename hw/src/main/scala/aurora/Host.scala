@@ -138,6 +138,19 @@ object HostRegs {
   val ROP_SAMPLE_MASK = 0x043c    // RW bits 3:0
   val ROP_RESOLVE_BASE = 0x0440   // RW 1x RGBA8 resolve attachment
   val ROP_RESOLVE_ENABLE = 0x0444 // RW bit0
+  // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
+  // the depth attachment, compacts survivors in place, and writes the pass
+  // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.
+  //
+  // These registers live at 0x1460.., after the L2 compression window: the
+  // 0x0300..0x1300 per-CU perf aperture (and therefore 0x4xx) shadows reads,
+  // so a read-back counter must sit outside it.
+  val ROP_EARLY_Z = 0x1460        // RW bit0: run a depth-test-only pass
+  val ROP_EZ_COUNT_OUT = 0x1464   // RW u32 address for the survivor count
+  val ROP_EZ_TESTED = 0x1468      // RO fragments depth-tested by early-Z
+  val ROP_EZ_REJECTED = 0x146c    // RO fragments rejected before FS
+  val ROP_EZ_SHADED = 0x1470      // RO fragments surviving to FS
+  val ROP_EZ_CYCLES = 0x1474      // RO cycles of the last early-Z pass
 
   // G6.2 rasterizer scissor window (0x0500..0x050c). The rectangle is a
   // signed framebuffer offset plus a non-negative extent, like VkRect2D; the

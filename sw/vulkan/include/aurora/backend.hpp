@@ -288,6 +288,11 @@ struct DispatchResult {
     // fragments that survived the RTL ROP depth test.
     uint64_t fragments = 0;
     uint64_t passed = 0;
+    // G6.3 early-Z pass counters (fragments tested/rejected/shaded and cycles).
+    uint64_t ez_tested = 0;
+    uint64_t ez_rejected = 0;
+    uint64_t ez_shaded = 0;
+    uint64_t ez_cycles = 0;
     Fault fault;
 
     static DispatchResult success(uint64_t instructions, uint32_t workgroups);
@@ -441,6 +446,10 @@ struct RopJob {
     uint32_t sample_mask = 0xF;
     uint64_t resolve_base = 0;
     bool resolve_enable = false;
+    // G6.3: depth-test-only pass. The ROP compacts surviving fragment records
+    // in place and writes the survivor count to `count_addr`. The normal ROP
+    // job must still run to write colour/depth (late-Z policy).
+    bool early_z = false;
 };
 
 struct AuroraBackend {

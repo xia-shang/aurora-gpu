@@ -61,6 +61,13 @@ class RopConfig(c: AuroraConfig) extends Record {
   val sampleMask = UInt(4.W)
   val resolveBase = UInt(c.addrBits.W)
   val resolveEnable = Bool()
+  // G6.3 early-Z (bounded, 1x, no stencil/clear): depth-test only, compact the
+  // surviving fragment records in place and report the pass count. No depth or
+  // colour is written, so the existing late-Z pass still owns all writes.
+  val earlyZ = Bool()
+  // Optional u32 word that receives the early-Z survivor count. Zero leaves it
+  // unwritten (the engine reads the `passed` port instead).
+  val countOut = UInt(c.addrBits.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -93,7 +100,9 @@ class RopConfig(c: AuroraConfig) extends Record {
     "samples"          -> samples,
     "sampleMask"       -> sampleMask,
     "resolveBase"      -> resolveBase,
-    "resolveEnable"    -> resolveEnable
+    "resolveEnable"    -> resolveEnable,
+    "earlyZ"           -> earlyZ,
+    "countOut"         -> countOut
   )
 }
 
@@ -177,6 +186,19 @@ class RopConfig(c: AuroraConfig) extends Record {
   * MSAA+stencil, MSAA+fast-clear, RGBA16 colour and D24S8 are rejected as
   * unsupported in this increment.
   *
+  * ## Early-Z (G6.3)
+  *
+  * `earlyZ` selects a depth-test-only pass over the existing fragment stream:
+  * every fragment is depth-tested against the depth attachment but no colour,
+  * depth or stencil is written. Surviving fragment records are compacted in
+  * place in stream order (`fragBase + passed*64`), so the caller can launch
+  * the fragment shader over only `passed` records. When `countOut` is
+  * non-zero the survivor count is also written there as a u32 (4-byte strobe).
+  * The pass is deliberately restricted to `samples = 1`, no stencil and no
+  * fast clear; those combinations fault with code 3. `zTested`, `zRejected`,
+  * `zShaded` and `zCycles` report the pass. The later normal ROP job remains
+  * the write-back owner, so results are unchanged.
+  *
   * ## Fast clear
   *
   * When `clearMask` is non-zero the fragment stream is ignored and the
@@ -215,7 +237,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(27)
+  private val stEnc = Enum(31)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -243,6 +265,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sClearWr = stEnc(24)
   val sClearWait = stEnc(25)
   val sClearNext = stEnc(26)
+  val sEzWr = stEnc(27)
+  val sEzWrWait = stEnc(28)
+  val sEzCountWr = stEnc(29)
+  val sEzCountWrWait = stEnc(30)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -285,6 +311,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sampleMask = RegInit(0xF.U(4.W))
   val resolveBase = RegInit(0.U(c.addrBits.W))
   val resolveEnable = RegInit(false.B)
+  // G6.3 early-Z mode and its counters.
+  val earlyZ = RegInit(false.B)
+  val countOut = RegInit(0.U(c.addrBits.W))
+  val zTested = RegInit(0.U(32.W))
+  val zRejected = RegInit(0.U(32.W))
+  val zShaded = RegInit(0.U(32.W))
+  val zCycles = RegInit(0.U(32.W))
 
   val idx = RegInit(0.U(32.W))
   val resolvePix = RegInit(0.U(32.W))
@@ -295,6 +328,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val fragDepth = RegInit(0.U(32.W))
   val fragColor = RegInit(0.U(32.W))    // shaded RGBA8 from word 6
   val fragColor64 = RegInit(0.U(64.W))  // shaded RGBA16 from words 7/8
+  val fragLine = RegInit(0.U(c.dataBits.W)) // full record for early-Z compaction
   val fragPass = RegInit(false.B)
   // G6.5: coverage and per-sample depth from the MSAA side record.
   val fragCoverage = RegInit(0.U(4.W))
@@ -333,6 +367,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.cleared := cleared
   io.clearLines := clearLines
   io.cycles := cycles
+  io.zTested := zTested
+  io.zRejected := zRejected
+  io.zShaded := zShaded
+  io.zCycles := zCycles
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -597,7 +635,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (cfgMsaa && io.cfg.clearMask.orR) ||
     (cfgMsaa && io.cfg.colorFormat =/= 0.U) ||
     (cfgMsaa && io.cfg.depthFormat === 1.U) ||
-    (io.cfg.resolveEnable && !cfgMsaa)
+    (io.cfg.resolveEnable && !cfgMsaa) ||
+    // G6.3 early-Z is the bounded 1x, no-stencil, no-clear/no-resolve pass.
+    (io.cfg.earlyZ &&
+      (io.cfg.samples =/= 1.U || io.cfg.stencilEnable ||
+       io.cfg.clearMask.orR || io.cfg.resolveEnable))
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.fill(16)(clrColor0)).asUInt
@@ -679,6 +721,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         sampleMask := io.cfg.sampleMask
         resolveBase := io.cfg.resolveBase
         resolveEnable := io.cfg.resolveEnable
+        earlyZ := io.cfg.earlyZ
+        countOut := io.cfg.countOut
+        when(io.cfg.earlyZ) {
+          zTested := io.cfg.fragCount
+          zRejected := 0.U
+          zShaded := 0.U
+          zCycles := 0.U
+        }
+        fragLine := 0.U
         resolvePix := 0.U
         fragCoverage := 0.U
         samplePass := 0.U
@@ -739,6 +790,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         val line = io.mem.resp.bits.data
+        fragLine := line
         fragX := wordOf(line, 0)
         fragY := wordOf(line, 1)
         fragDepth := wordOf(line, 2)
@@ -837,7 +889,12 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       val anyPass = samplePassBits.orR
       val msaaDepthDirty = depthEnable && depthWrite && anyPass
 
-      when(msaa) {
+      when(earlyZ) {
+        // Depth-test only. No colour/depth/stencil write: the later normal
+        // ROP job re-tests and writes the survivors, so results are unchanged.
+        fragPass := depthOk
+        state := Mux(depthOk, sEzWr, sNext)
+      }.elsewhen(msaa) {
         samplePass := samplePassBits
         fragPass := anyPass
         stencilDirty := false.B
@@ -892,6 +949,42 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         when(depthDirty) { state := sDepthWr }
           .otherwise { state := Mux(fragPass, sColorReq, sNext) }
       }
+    }
+
+    // --------------------------------------------------- early-Z compaction
+    // Write the surviving record to the next output slot (in place: the
+    // destination index never runs ahead of the source index, so an unread
+    // record is never overwritten). This is a full 64-byte line write.
+    is(sEzWr) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := fragBase + (passed << 6)
+      io.mem.req.bits.data := fragLine
+      io.mem.req.bits.strb := Fill(64, 1.U)
+      when(io.mem.req.ready) { state := sEzWrWait }
+    }
+
+    is(sEzWrWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        passed := passed + 1.U
+        state := sNext
+      }
+    }
+
+    is(sEzCountWr) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := alignDown64(countOut)
+      io.mem.req.bits.data := VecInit(Seq.fill(16)(passed)).asUInt
+      io.mem.req.bits.strb :=
+        (0xF.U(64.W) << (countOut(5, 2) << 2))(63, 0)
+      when(io.mem.req.ready) { state := sEzCountWrWait }
+    }
+
+    is(sEzCountWrWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) { state := sFinish }
     }
 
     // ---------------------------------------------------------- depth write
@@ -1031,7 +1124,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // ----------------------------------------------------------------- next
     is(sNext) {
       when(idx + 1.U === fragCount) {
-        when(msaa && resolveEnable) {
+        when(earlyZ && countOut =/= 0.U) {
+          state := sEzCountWr
+        }.elsewhen(msaa && resolveEnable) {
           resolvePix := 0.U
           state := sResolveReq
         }.otherwise {
@@ -1137,6 +1232,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sFinish) {
       busy := false.B
       done := true.B
+      when(earlyZ) {
+        zShaded := passed
+        zRejected := fragCount - passed
+        zCycles := cycles
+      }
       state := sIdle
     }
   }
