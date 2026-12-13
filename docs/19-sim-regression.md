@@ -156,7 +156,7 @@ functional RTL cycles, not performance claims.
 | smoke-shared-reduce | PASS | 3066 |
 | atomics | PASS | 3066 |
 | coalescer (7 kernels) | PASS | 1018–3066 per kernel |
-| l2-on-off (8 kernels) | PASS | `l2_bench` 78842 on / 73722 off |
+| l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
 | mcu (57 stages) | PASS | 55977 |
@@ -164,7 +164,7 @@ functional RTL cycles, not performance claims.
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |
 | iommu-unit | PASS | 937 (150 requests, 88 fault cases) |
-| l2-unit | PASS | 349 |
+| l2-unit | PASS | 1047 (105 checks; incl. compression) |
 | smem-unit | PASS | 240 request cycles (120 requests) |
 | perf (vecadd + triangle) | PASS | vecadd 1016; triangle 219714/240916 grid cycles |
 | vulkan-api (6 CTests) | PASS | — |

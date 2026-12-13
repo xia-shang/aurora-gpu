@@ -66,7 +66,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, zero/constant compression, memory controller with FR-FCFS/QoS |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and lossy compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -190,9 +190,46 @@ request closed with zero data. A later access refills the line. Host registers
 `L2_ECC_CTL` (`0x13f8`, bit0 arm / bit1 double / bit2 clear fault / [11:3]
 line bit index) and `L2_ECC_ADDR` (`0x13fc`) inject a bit flip into the next
 read of a chosen line, which is how the unit bench exercises both paths.
-Sliced/hashed banks, ECC scrubbing on read, sector-fill MSHRs, zero/constant
-compression and MESI are **not** built; `L2_BANKS` remains the documented
+Sliced/hashed banks, ECC scrubbing on read, sector-fill MSHRs, MESI and a
+compressed backing store are **not** built; `L2_BANKS` remains the documented
 zero stub.
+
+**Zero/constant sector compression (G4.2b).** Each 32-byte sector carries a
+2-bit compression tag inside the set-state macro: `0` raw (the data array
+holds the SECDED codewords), `1` all-zero, `2` all-one-repeated-word. For a
+constant sector one 32-bit value is kept in a small value memory (`compVal`,
+one word per sector) that is read in parallel with the line. The
+representation is deliberately bounded and memory-side only:
+
+* **Fill.** The two sectors of an incoming line are classified. A compressed
+  sector stores no codewords: the masked data-array write elides its eight
+  words and its tag/value is the canonical copy. A fully compressed line is
+  counted in `L2_COMP_LINES`.
+* **Read.** A hit reconstructs a compressed sector from the tag/value and
+  skips ECC decode for it (the stale array words must not raise phantom
+  single/double-bit errors). When every sector of a line is compressed the
+  data-array read itself is suppressed and the line is served from metadata
+  (`L2_COMP_AVOIDED_READS`).
+* **Write.** A store to a compressed sector decompresses it first
+  (`L2_COMP_DECOMPRESSIONS`), merges the strobes, and re-classifies the
+  merged sector; a store that writes the same zero/constant back keeps the
+  sector compressed and elides the array write. Untouched sectors are never
+  rewritten (`L2_COMP_AVOIDED_WRITES`).
+* **Writeback/atomics/coherence.** Flush, dirty eviction, the pre-atomic
+  clean writeback and the host-coherence writeback all use the reconstructed
+  line, so a dirty compressed sector expands to its full 32 bytes in the
+  backing store. Atomics therefore keep the uncached RMW fallback: a dirty
+  compressed line is expanded and written back before the RMW, a clean one is
+  invalidated (its backing-store copy is already identical).
+* **Interaction with ECC.** Compressed sectors have no stored codewords, so
+  an injected fault aimed at one is not observed; the injection registers
+  exercise the raw path. A corrupted raw sector still drops the line, and a
+  compressed sector can never be "double stored" (metadata plus corrupt
+  codewords), because decode skips it.
+
+Because the backing store stays uncompressed, compression saves data-array
+writes/reads (SRAM traffic and energy), not external bytes. A compressed
+backing store, framebuffer/DCC metadata and lossy formats are **deferred**.
 
 **Store-strobe convention.** Two forms reach the L2. Line-mode writes
 (coalescer 512-bit stores, rasterizer fragment lines) and the ROP/MCU/CP paths
