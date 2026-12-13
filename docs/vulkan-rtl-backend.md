@@ -21,7 +21,7 @@ implements both INT8 `MMA.M16N8K16` and `MMA.M16N8K16.F16`, and the 128/64-bit
 reference backend remains the executor until that lowering lands (stretch
 item, docs/mma.md §11).
 
-The remaining production backend gates (8×/per-sample-shading MSAA, geometry,
+The remaining production backend gates (per-sample-shading MSAA, geometry,
 Hi-Z, cooperative matrix on the RTL, CTS) are G5/G6 in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan)
 and V5 in [`14-verification-plan.md`](14-verification-plan.md). This document
@@ -174,8 +174,8 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Input attribute fetch | host | attributes → canonical 16-byte-per-location record (no primitive work) |
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
 | Primitive assembly (lists/strips/fans), optional UINT16/UINT32 index fetch, near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b); indexed draws fetch indices in the assembler |
-| Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records (128 bytes at 4×), scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges |
-| MSAA (G6.5) | **RTL** | fixed-pattern 4× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4-bit coverage mask and four per-sample depths in the second 64-byte line |
+| Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records (128 bytes at 4×/8×), scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges |
+| MSAA (G6.5) | **RTL** | fixed-pattern 4×/8× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4- or 8-bit coverage mask and four/eight per-sample depths in the second 64-byte line |
 | Derivatives (G6.2d) | **RTL** | `ddx`/`ddy` for both interpolated varying blocks in a second 64-byte line (words 16..31), as forward differences to the helper-extrapolated `(x+1, y)`/`(x, y+1)` pixel centres; the fragment shader reads them through the staging derivative area |
 | Varying interpolation | **RTL** (up to two non-flat locations) | the assembler carries four signed Q8.24 attributes per vertex (plus a second block in the 192-byte record); the rasterizer emits perspective-correct 1/w (fragment word 5), RTL-interpolated depth (word 2) and two blocks (words 8..11 and 12..15). Each block is smooth or noperspective per the pipeline metadata; flat inputs still use the provoking payload, and any further location remains host-side in this bounded slice |
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
@@ -203,19 +203,20 @@ screen-linear (noperspective) according to the pipeline metadata.  No
 per-pixel barycentric divide is needed because the area cancels in N/S.  The
 24-bit viewport depth is interpolated in the same scan (Vulkan viewport depth
 is affine in screen space), so the ICD no longer maps NDC z on the host for
-the supported RTL path.  With `RASTER_SAMPLES = 4` (G6.5) the same quad scan
-evaluates the four fixed sample positions and raises a pixel's quad bit when
-any sample is covered; the fragment record grows to 128 bytes, whose second
-line carries the coverage mask and four per-sample depths.  The ROP tests and
-writes depth per sample, writes the per-sample RGBA8 colour, and resolves
-4×→1× with the exact average.  With `RASTER_DERIV = 1` (G6.2d, MSAA off) the
+the supported RTL path.  With `RASTER_SAMPLES = 4` or `8` (G6.5) the same
+quad scan evaluates the fixed sample positions and raises a pixel's quad bit
+when any sample is covered; the fragment record grows to 128 bytes, whose
+second line carries the 4- or 8-bit coverage mask and the four/eight
+per-sample depths.  The ROP tests and writes depth per sample, writes the
+per-sample RGBA8 colour, and resolves N×→1× with the exact average.  With
+`RASTER_DERIV = 1` (G6.2d, MSAA off) the
 rasterizer appends a second 64-byte line with `ddx`/`ddy` for both varying
 blocks (words 16..31: ddx0, ddy0, ddx1, ddy1).  Each value is the forward
 difference of the same Q8.24 slot in fragment words 8..15 to the `(x+1, y)` or
 `(x, y+1)` pixel centre.  A neighbour outside the triangle is the Vulkan
 helper invocation: the interpolation plane is extrapolated to that centre, a
 deterministic documented choice for partial/edge quads.  The derivative line
-and the MSAA side line share the same address, so derivatives with 4× MSAA
+and the MSAA side line share the same address, so derivatives with 4×/8× MSAA
 fault (and the ICD rejects the pipeline before the job).  The G6.1
 `PrimitiveAssembler` in front of it performs the primitive work: it
 clips triangle lists against `0 <= z <= w` and a guard band `|x|,|y| <= 2w`,
@@ -255,10 +256,10 @@ pass 4  L <EXIT> 1 1 <const> 0
            early-Z count-out-address]
 ```
 
-`<samples>` is 1 (default) or 4.  At 4× the rasterizer consumes the same
-triangle records and emits 128-byte fragment records (the A20 record plus the
-MSAA side line), the fragment shader still runs once per pixel, and the ROP
-uses 16-byte-per-pixel colour/depth arrays plus the optional 1× resolve
+`<samples>` is 1 (default), 4 or 8.  At 4×/8× the rasterizer consumes the
+same triangle records and emits 128-byte fragment records (the A20 record plus
+the MSAA side line), the fragment shader still runs once per pixel, and the
+ROP uses N×4-byte-per-pixel colour/depth arrays plus the optional 1× resolve
 address.  Unsupported sample counts fault instead of falling back to 1×.
 `<derivative flag>` (G6.2d) is 1 to append the derivative line; it is only
 valid with `<samples> = 1` and requires interpolation mode.
@@ -273,7 +274,7 @@ over `ceil(shaded/32)` workgroups instead of `ceil(rasterized/32)`, and the
 normal `O` still runs over the surviving records and owns every colour/depth
 write, so the image is unchanged.  The pass is enabled for `LESS`, `LEQUAL`,
 `GREATER`, `GEQUAL` and `ALWAYS`; `EQUAL`/`NOTEQUAL` are excluded because they
-are not monotone within a draw.  It is skipped for stencil and 4× MSAA (a
+are not monotone within a draw.  It is skipped for stencil and 4×/8× MSAA (a
 one-line loud fallback names the deferred MSAA case).  Counters
 (`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`, `0x1460..0x1474`, see
 [perf](perf.md) §3.5) appear in the `aurora-gfx-rtl: draw` line.
@@ -313,7 +314,7 @@ per input location: `ddx` then `ddy`, Q8.24 → float).  The host work between
 passes is then:
 flat component forwarding, interpolation of any varying location beyond the two
 carried blocks, float→RGBA8 packing (after pass 3), and rejecting derivative
-requests for flat, third, or 4× MSAA inputs.  No host stage clips,
+requests for flat, third, or 4×/8× MSAA inputs.  No host stage clips,
 culls, divides by W, builds triangle records, filters fragments by scissor,
 interpolates depth, or interpolates the RTL-carried varying blocks.
 The `P` block selects the G6.1b input-assembly mode. `<topology>` is 0
@@ -359,13 +360,13 @@ RGBA8 source word for pass 4.
 - bounded `dFdx`/`dFdy`/`fwidth` (G6.2d) for those two non-flat inputs,
   computed in the rasterizer from helper-extrapolated quad neighbours; the
   front-end lowers the ops to staging loads and rejects non-input expressions,
-  flat inputs, third locations, and 4× MSAA derivatives loudly.  Implicit
+  flat inputs, third locations, and 4×/8× MSAA derivatives loudly.  Implicit
   texture LOD is still the descriptor's fixed LOD/bias (TMU LOD integration is
   next);
-- fixed-pattern 4× MSAA (G6.5) for RGBA8 colour + D32 depth attachments, with
-  one fragment/pixel shaded at the pixel centre, per-sample depth test/write,
-  per-sample colour storage and an exact-average ROP resolve; 8×, per-sample
-  shading, MSAA+stencil/clear and depth resolve are rejected;
+- fixed-pattern 4×/8× MSAA (G6.5) for RGBA8 colour + D32 depth attachments,
+  with one fragment/pixel shaded at the pixel centre, per-sample depth
+  test/write, per-sample colour storage and an exact-average ROP resolve;
+  per-sample shading, MSAA+stencil/clear and depth resolve are rejected;
 - lists/strips/fans, near (`z >= 0`) / far (`z <= w`) clip and a symmetric
   guard band `|x|,|y| <= 2w`; strips swap the first two vertices of every odd
   triangle so culling sees a consistent winding, and the provoking vertex is
@@ -397,7 +398,7 @@ RGBA8 source word for pass 4.
 | ISA the RTL cannot execute (texture, MMA, 64/128-bit) | `VK_ERROR_DEVICE_LOST` naming the code word |
 | device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
 | more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
-| derivative of a flat input, a third varying location, a non-input expression, or any derivative with 4× MSAA | `VK_ERROR_FEATURE_NOT_PRESENT` (front-end/ICD) naming the location/feature; raw RTL jobs fault 2 |
+| derivative of a flat input, a third varying location, a non-input expression, or any derivative with 4×/8× MSAA | `VK_ERROR_FEATURE_NOT_PRESENT` (front-end/ICD) naming the location/feature; raw RTL jobs fault 2 |
 
 `AURORA_VK_BACKEND=ref` remains the only path for anything outside the subset
 (including framebuffers larger than 128×128).  Nothing re-renders a rejected
@@ -535,7 +536,7 @@ have a 3600 s timeout.
 - Four simulator passes per draw; a synchronous `fork`/`exec` and a 256 MiB
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
-- MSAA is fixed-pattern 4× only: no 8×, per-sample shading, MSAA+stencil,
+- MSAA is fixed-pattern 4×/8× only: no per-sample shading, MSAA+stencil,
   MSAA fast clear or a depth-resolve attachment. No derivative LOD,
   anisotropy, cube/array/3D, depth-compare or ASTC textures, geometry/
   tessellation, Hi-Z, depth bounds/bias/clamp. The 1× depth path has early-Z
@@ -572,11 +573,12 @@ have a 3600 s timeout.
   represents every binary32 value in [-128,128) exactly at or below 24
   fractional bits, which covers colour/UV/normal attributes (a 16.16 attribute
   would truncate values such as 0.9f across an 8-bit rounding boundary).
-  G6.5 adds fixed-pattern 4× MSAA on this path: the quad scan evaluates the
-  four sample positions, the ROP tests/writes depth and colour per sample, and
-  resolves exactly into the render-pass resolve attachment.  Per-sample
-  shading and 8× remain absent; bounded derivatives (G6.2d) are implemented,
-  and wiring them into implicit texture LOD is the next raster slice.
+  G6.5 adds fixed-pattern 4×/8× MSAA on this path: the quad scan evaluates
+  the four or eight sample positions, the ROP tests/writes depth and colour
+  per sample, and resolves exactly into the render-pass resolve attachment.
+  Per-sample shading remains absent; bounded derivatives (G6.2d) are
+  implemented, and wiring them into implicit texture LOD is the next raster
+  slice.
 - Depth is quantised to 24 bits; a depth-writing draw rewrites the whole
   `D32_SFLOAT` attachment from the 24-bit buffer (`q / 16777215`).
 - The colour write mask, top-left/scissor coverage, first varying
@@ -885,7 +887,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z, fixed-pattern 4× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB and BC1..BC5, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border. Render-pass/explicit clears use the ROP fast-clear. No 8×, per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with 4×, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, depth-compare/ASTC, geometry, Hi-Z, depth bounds/bias/clamp or primitive restart/adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB and BC1..BC5, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, depth-compare/ASTC, geometry, Hi-Z, depth bounds/bias/clamp or primitive restart/adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

@@ -119,10 +119,10 @@ names the shortcut, the production technique, and the tradeoff.
 | Area | Bring-up baseline | Production-grade technique | Tradeoff / consequence |
 |---|---|---|---|
 | Primitive assembly | Per-triangle setup for a list; near clip; no strip, no culling, no far clip | Full primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band + near/far clipping, perspective divide, viewport transform, provoking-vertex rules | A list-only rasterizer cannot run real content. Clipping and provoking-vertex rules are correctness-critical and Vulkan-specified |
-| Rasterization | Edge functions at pixel centers, clamped bbox; top-left fill rule + scissor + 2×2 quads and perspective-correct 1/w/two varyings with bounded dFdx/dFdy (G6.2); fixed-pattern 4× sample coverage at one fragment/pixel (G6.5); no per-sample shading or early-Z | Fixed-point edge setup, top-left fill rule, 2×2 pixel quads, perspective-correct barycentrics, sample coverage, scissor, derivatives, early-Z/Hi-Z, depth bounds, stencil | Without the fill rule, adjacent triangles double-shade or leave cracks; without quads, derivatives and texture LOD are wrong. Hi-Z is a bandwidth optimization, not optional at scale |
+| Rasterization | Edge functions at pixel centers, clamped bbox; top-left fill rule + scissor + 2×2 quads and perspective-correct 1/w/two varyings with bounded dFdx/dFdy (G6.2); fixed-pattern 4×/8× sample coverage at one fragment/pixel (G6.5); no per-sample shading or early-Z | Fixed-point edge setup, top-left fill rule, 2×2 pixel quads, perspective-correct barycentrics, sample coverage, scissor, derivatives, early-Z/Hi-Z, depth bounds, stencil | Without the fill rule, adjacent triangles double-shade or leave cracks; without quads, derivatives and texture LOD are wrong. Hi-Z is a bandwidth optimization, not optional at scale |
 | ROP | Late depth test + blend, 24-bit depth, one fragment stream | 4–8 pixels/cycle ROP, 32-bit depth + 8-bit stencil, MSAA resolve, 64-bit color, sRGB, blend modes, write masks, fast clear, compression | A single late-Z ROP cannot meet bandwidth or MSAA requirements. ROP is also where framebuffer compression and resolve live |
 | Textures | `TEX`/`TXL`/`TLD` fault; no sampler, no texture cache | 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropic filtering, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression, format conversion | Texturing is a datapath plus a cache plus a format zoo. There is no shortcut that is both correct and fast |
-| MSAA | Fixed-pattern 4× sample positions, coverage masks, per-sample depth/colour and exact 4×→1× resolve on the RTL rasterizer/ROP and host reference (G6.5); no 8×, per-sample shading or depth resolve | 4×/8× MSAA with sample positions, coverage masks, per-sample shading, resolve, sample-rate shading control | MSAA multiplies raster/ROP/cache state. Post-processing AA is not a substitute for API sample counts |
+| MSAA | Fixed-pattern 4×/8× sample positions, coverage masks, per-sample depth/colour and exact N×→1× resolve on the RTL rasterizer/ROP and host reference (G6.5); no per-sample shading or depth resolve | 4×/8× MSAA with sample positions, coverage masks, per-sample shading, resolve, sample-rate shading control | MSAA multiplies raster/ROP/cache state. Post-processing AA is not a substitute for API sample counts |
 | Geometry/tessellation | None | Hardware tessellator (hull/domain) or compute-based geometry first; mesh shaders later; well-defined patch/primitive distribution | Geometry/tessellation is a large block. Compute-based geometry is a credible staging step, but Vulkan tessellation features require the real stages |
 | Tiling | Immediate-mode only | Immediate-mode raster is the v2 choice; render-pass tiling/binning is introduced only if measured UMA bandwidth requires it; TBDR is deferred | TBDR helps bandwidth/power on mobile-class UMA but changes synchronization, memory layout and the driver. Do not mix it in before the IMR path is correct |
 
@@ -342,7 +342,7 @@ requires tighter latency than boundary preemption provides.
 
 **Decision.** Keep an immediate-mode renderer: full primitive assembly and
 clipping, top-left fill rule, 2×2 quads, perspective-correct interpolation,
-early-Z/Hi-Z, stencil, 4× MSAA, ROP with resolve and compression, and a real
+early-Z/Hi-Z, stencil, 4×/8× MSAA, ROP with resolve and compression, and a real
 texture unit. Add render-pass tile binning only if measured UMA bandwidth
 demands it. TBDR is deferred.
 
@@ -527,7 +527,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
 | G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4 hashed slices with per-slice counters, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 16+ slices/framebuffer-DCC-lossy compression/controller/ECC-scrub/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
-| G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, RTL 4× MSAA; rasterizer/ROP v2, 8×/per-sample shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
+| G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, RTL 4×/8× MSAA; rasterizer/ROP v2, per-sample shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
 | G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 29/29 CTest; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
@@ -1441,9 +1441,9 @@ LSB on ~4% of pixels because interpolation uses the RTL's 16.16 screen
 positions. The host still does vertex attribute fetch, flat component
 forwarding, interpolation of any varying location beyond the two RTL blocks,
 and float→RGBA8 packing, while 1/w, depth and two varying blocks interpolate
-in the RTL rasterizer. The G6.5 increment now covers fixed-pattern 4× MSAA on
-both the host reference and the RTL path. The G6.3 increment adds a bounded
-1× early-Z depth-test-only pass before fragment shading. Still open: 8×,
+in the RTL rasterizer. The G6.5 increment now covers fixed-pattern 4×/8×
+MSAA on both the host reference and the RTL path. The G6.3 increment adds a
+bounded 1× early-Z depth-test-only pass before fragment shading. Still open:
 per-sample shading, texture-LOD integration of derivatives, Hi-Z, depth
 bounds/bias/clamp, geometry, primitive restart/adjacency, and CTS. The
 **G6.6b/c/d increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
@@ -1462,11 +1462,11 @@ not sample or pre-filter.  The host RefBackend/ICD texture increment remains
 the reference for the Vulkan surface (combined image sampler, RGBA8
 UNORM/sRGB and BC1..BC5 with packed mips, `OpImageSampleImplicitLod`/
 `OpImageFetch`, textured-cube demo).  The G6.5 MSAA
-increment now runs on both paths: the 2×2 rasterizer evaluates the four fixed
-sample positions over 4× colour/depth attachments, the ROP does per-sample
-depth test/write and colour writes, and the ROP resolves to 1× with the exact
-average.  The host RefBackend keeps the reference implementation for
-`vkCmdResolveImage` and the host demo.  Per-sample shading, 8×, MSAA+stencil
+increment now runs on both paths: the 2×2 rasterizer evaluates the four or
+eight fixed sample positions over 4×/8× colour/depth attachments, the ROP does
+per-sample depth test/write and colour writes, and the ROP resolves to 1× with
+the exact average.  The host RefBackend keeps the reference implementation for
+`vkCmdResolveImage` and the host demo.  Per-sample shading, MSAA+stencil
 and a depth-resolve attachment remain out of scope.
 **Verification:** V1/V2 + V5. **Depends on:** G2, G3, G4.
 
@@ -1476,10 +1476,10 @@ and a depth-resolve attachment remain out of scope.
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | **Partial (four bounded increments):** (1) top-left fill/shared-edge ownership + scissor; (2) 2×2 quads with partial masks and perspective-correct 1/w + one Q8.24 varying; (3) RTL-interpolated 24-bit depth and two smooth/noperspective varying blocks; (4) bounded dFdx/dFdy/fwidth computed from the quad interpolation planes, lowered to staging loads, with flat/third-location/4× derivatives rejected loudly. `raster_rules_rtl`, `perspective_rtl`, `perspective2_rtl`, `derivatives_rtl` and the assembler corpus are byte/pixel exact. Still next: texture-LOD integration, per-sample shading, flat forwarding beyond 32 bits, and a third RTL-interpolated location. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | **Partial (early-Z, 1× depth-test-only):** `ROP.scala` has an `earlyZ` mode that reads each fragment's depth, applies the configured monotone compare, compacts survivors in place and reports tested/rejected/shaded/cycles (`0x1460..0x1474`); it never writes, so the late-Z ROP job stays bit-identical. `DrawEngine` runs it before FS and shades only `ceil(shaded/32)` workgroups; the ICD enables it for the 1× depth path. `earlyz_rtl` (32×32: 450 tested → 128 rejected → 322 shaded, 352 vs 480 FS invocations, 0 byte diffs) and the raw 32×32 demo cover it. 4× MSAA defers early-Z loudly; Hi-Z, depth bounds/bias/clamp and stencil are untouched. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear; matches the Python reference in the standalone ROP bench (34 directed + 500 randomised) and the system host-register differential. G6.8 reaches the same surface from `vkCmdDraw`. Still deferred: 4–8 px/cycle throughput, MSAA+stencil, resolve of depth/stencil, compression, Hi-Z. |
-| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (RTL + host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage from the 2×2 quad rasterizer, one fragment per covered pixel shaded at the pixel centre, ROP per-sample depth test/write and per-sample RGBA8 colour storage over 4× colour/depth attachments, and exact-average 4×→1× ROP resolve via a resolve attachment; `vkCmdResolveImage` uses the same average. `msaa_rtl` covers edge/interior/per-sample depth/resolve against the host reference model, `msaa_pipeline_rtl` runs the full ICD suite on `AURORA_VK_BACKEND=sim`, and `msaa_pipeline`/`demo_msaa` cover the host path. 8×, per-sample shading, 2×/8×, MSAA+stencil/clear and depth-resolve attachments remain explicitly unsupported. |
+| G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (RTL + host RefBackend/ICD):** fixed-pattern 4×/8× sample positions, per-sample coverage from the 2×2 quad rasterizer, one fragment per covered pixel shaded at the pixel centre, ROP per-sample depth test/write and per-sample RGBA8 colour storage over 4×/8× colour/depth attachments, and exact-average N×→1× ROP resolve via a resolve attachment; `vkCmdResolveImage` uses the same average. `msaa_rtl` covers edge/interior/per-sample depth/resolve for both counts against the host reference model, `msaa_pipeline_rtl` runs the full ICD suite on `AURORA_VK_BACKEND=sim`, and `msaa_pipeline`/`demo_msaa` cover the host path. Per-sample shading, MSAA+stencil/clear, MSAA with a non-RGBA8 colour format and depth-resolve attachments remain explicitly unsupported. |
 | G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increments 1–3 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 UNORM/sRGB and BC1/BC2/BC3/BC4/BC5 TEX/TXL/TLD, nearest/bilinear/trilinear, packed/strided mips with nearest-mip selection and a fixed LOD/bias, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (transparent/opaque black/opaque white), exact Q16.16 weights, exact integer BC decode, AISA-only RGBA8 UINT/SINT fetches (nearest), warp-uniform 48-byte descriptor (format/address extension, border colour), host-visible counters and `TMU_CTL` invalidate. The Vulkan surface accepts RGBA8 and BC1..BC5 sampled/transfer images and mirrored/border samplers, rejecting integer sampled formats loudly. `tests/tmu` covers sampling/mips/trilinear/sRGB/BC/address modes/cache/MSHR/invalidate; raw `tex_sample.s`/`tex_mip.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: derivative LOD, anisotropy, depth compare, ASTC, 4 TMUs/SM, shared L1T, MMU-translated texture addresses and sRGB render targets. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
-| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`), `texture_sampling_sim` executes TEX/TLD on the RTL TMU, and `msaa_pipeline_rtl` runs 4× MSAA through the RTL rasterizer/ROP. This increment exposes ROP v2 from `vkCmdDraw`: RGBA8/RGB10A2/sRGB/RGBA16 colour, D24S8/D32S8 depth+stencil, all eight depth compares, nine blend modes, per-channel masks and ROP fast clear for render-pass/explicit clears (`rop_v2_host`, `rop_v2_rtl`). Geometry and removing the host-reference claim remain. |
+| G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`), `texture_sampling_sim` executes TEX/TLD on the RTL TMU, and `msaa_pipeline_rtl` runs 4×/8× MSAA through the RTL rasterizer/ROP. This increment exposes ROP v2 from `vkCmdDraw`: RGBA8/RGB10A2/sRGB/RGBA16 colour, D24S8/D32S8 depth+stencil, all eight depth compares, nine blend modes, per-channel masks and ROP fast clear for render-pass/explicit clears (`rop_v2_host`, `rop_v2_rtl`). Geometry and removing the host-reference claim remain. |
 | G6.9 | Vulkan 1.3 dynamic rendering and timestamp queries through the same ICD/backend path. | ICD + RTL CP `TIMESTAMP`; host and RTL tests. | **Partial:** `vkCmdBeginRendering`/`vkCmdEndRendering` map `VkRenderingInfo` (one colour + optional D32 depth, clear/load/store, full-extent render area) onto the existing render-pass attachment path; `VkPipelineRenderingCreateInfo` pipelines are checked for colour/depth format and sample-count compatibility at draw time, with secondary-command-buffer/suspend-resume/MRT/stencil/dynamic-resolve paths rejected loudly. Timestamp query pools create/reset/read 64-bit results; on `AURORA_VK_BACKEND=sim` each timestamp is a real CP `TIMESTAMP` command writing the model clock, on RefBackend it is the host steady clock. `dynamic_rendering_host`, `queries_host`, `dynamic_rendering_rtl` and `queries_rtl` cover the triangle/clear differential, timestamp monotonicity/reset and the negative mismatches. Occlusion and pipeline-statistics queries remain rejected (no bounded counter), as do `vkCmdWriteTimestamp2` and `vkCmdWaitEvents2`. |
 
 **Host texture increment (G6.6 partial).** `VK_IMAGE_USAGE_SAMPLED_BIT`,
@@ -1643,33 +1643,43 @@ draw) with `AURORA_SIM_TIMEOUT_MS=900000`.  A standalone mip/sRGB demo is
 deferred in favour of this loader/ICD case, which is the same command path a
 demo would use.
 
-**MSAA (G6.5 partial, RTL + host RefBackend/ICD).** `samples = 4` is accepted
-for linear RGBA8 colour and D32 depth render-pass attachments; the linear image
-layout stores four samples per pixel (`rowPitch = width*4*4`). The host
-rasterizer and the RTL 2×2 rasterizer use the same four fixed sample positions
-`(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)`, emit one fragment per
-covered pixel, shade it once at the pixel centre (no sample shading), and the
-ROP performs per-sample depth test/write and colour writes. On the RTL path a
-4× fragment record is two 64-byte lines: the A20 record plus coverage and four
-per-sample depths. The RTL ROP resolves 4×→1× into the resolve attachment with
-`round((s0+s1+s2+s3)/4)` per channel; `vkCmdResolveImage` uses the same exact
-average. Uncovered samples keep the clear value, so edges blend with the
-background without bleeding. `sampleRateShading`, alpha-to-coverage/alpha-to-
-one, 2×/8×, multisampled sampling/copy and 4× transfer usage are rejected
-loudly; the RTL path further rejects non-RGBA8 4× colour, non-D32 depth,
-MSAA+stencil/clear and an empty sample mask. Depth resolve is not part of core
-Vulkan, so `test_msaa` inspects the per-sample 4× depth attachment directly.
+**MSAA (G6.5 partial, RTL + host RefBackend/ICD).** `samples = 4` and
+`samples = 8` are accepted for linear RGBA8 colour and D32 depth render-pass
+attachments; the linear image layout stores N samples per pixel
+(`rowPitch = width*N*4`). The host rasterizer and the RTL 2×2 rasterizer use
+the same fixed sample positions — 4× `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`,
+`(5/8,7/8)` and the standard 8× pattern in sixteenths `(9,5)`, `(7,11)`,
+`(13,9)`, `(5,3)`, `(3,13)`, `(1,7)`, `(11,15)`, `(15,1)` — emit one fragment
+per covered pixel, shade it once at the pixel centre (no sample shading), and
+the ROP performs per-sample depth test/write and colour writes. On the RTL
+path an MSAA fragment record is two 64-byte lines: the A20 record plus the
+4-/8-bit coverage mask and four/eight per-sample depths. The RTL ROP resolves
+N×→1× into the resolve attachment with `round((s0+...+sN-1)/N)` per channel;
+`vkCmdResolveImage` uses the same exact average. Uncovered samples keep the
+clear value, so edges blend with the background without bleeding.
+`sampleRateShading`, alpha-to-coverage/alpha-to-one, 2×/16×, multisampled
+sampling/copy and multisample transfer usage are rejected loudly; the RTL
+path further rejects non-RGBA8 MSAA colour, non-D32 MSAA depth,
+MSAA+stencil/clear, derivatives with MSAA and an empty sample mask. Depth
+resolve is not part of core Vulkan, so `test_msaa` inspects the per-sample
+N× depth attachment directly.
 Evidence: `msaa_rtl` (raw RTL edge/interior/per-sample-depth/exact-resolve
-differential plus 2×/8× faults: 6,328 fragments, raster 89,052 / FS 187,379 /
-ROP 379,853 cycles, every 4× colour/depth and 1× resolve byte exact),
-`msaa_pipeline_rtl` (one 4× ICD draw plus the 1× and rejection matrix on
-`AURORA_VK_BACKEND=sim`: `test_msaa: PASS`, 4× ROP 137,165 cycles, 2,168
-fragments, 1× ROP 57,293), `msaa_pipeline` (host fixed sample pattern,
-edge/interior coverage, per-sample depth, exact average, explicit resolve, 1×
-regression, validation) and `demo_msaa` (256×256 1×/4× PNG comparison, 409
-intermediate edge pixels, 0 intermediate pixels at 1×, 0 resolve-average
-mismatches). Remaining G6 MSAA work: 8×, per-sample shading, MSAA+stencil and
-a depth-resolve extension path.
+differential at both counts plus the loud-fault matrix: 4× 6,328 fragments,
+raster 89,050 / FS 188,403 / ROP 379,853 cycles; 8× 6,344 fragments, raster
+89,050 / FS 189,427 / ROP 406,477 cycles; every 4× colour/depth word
+(65,536 B each), 8× colour/depth word (131,072 B each) and 1× resolve
+(16,384 B) byte exact; column 32 keeps near samples 0/2 at depth `0x400000`
+and 1/3/4/5 at 8×, resolves to (128,128,0,255) at both counts),
+`msaa_pipeline_rtl` (4× and 8× ICD draws plus the 1× and rejection matrix on
+`AURORA_VK_BACKEND=sim`: `test_msaa: PASS`; 4× edge raster 31,661 / FS 75,753 /
+ROP 137,165 (2,168 fragments), 8× far+near raster 59,309+31,661 /
+FS 145,385+77,801 / ROP 286,669+179,149 (4,160+2,184 fragments), 1× regression
+raster 18,349 / FS 71,657 / ROP 56,269 (2,048 fragments)),
+`msaa_pipeline` (host fixed patterns, edge/interior coverage, per-sample depth,
+exact average, explicit resolve, 1× regression, validation: PASS including the
+8× sample-1,3,4,5 split) and `demo_msaa` (256×256 1×/4× PNG comparison
+unchanged). Remaining G6 MSAA work: per-sample shading, MSAA+stencil and a
+depth-resolve extension path.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
 RTL graphics through the ICD. **Exit criteria:** (a) triangle/cube/textured/
