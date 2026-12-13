@@ -133,7 +133,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Matrix | INT8 and FP16 `MMA.M16N8K16` in RTL (FP16 is a sequential FP32 chain); the default Verilator system config stays MMA-free, with an opt-in MMA system model that builds inside the 28 GB cap | Warp MMA with multiple shapes/types, FP32 accumulate, register/shared operands, `ldmatrix`, async pipeline; cooperative matrix lowered to MMA | One shape and one type is a demo. Tensor throughput comes from the pipeline, not the MAC array alone |
 | Async data movement | Ordinary loads; no async copy | `cp.async`/TMA-class bulk copies with `mbarrier`, multi-stage shared-memory pipeline, prefetch, async group commit/wait | Synchronous copies serialise memory and math. Async copies need barriers, scoreboards and careful shared-memory lifetime rules |
 | Cooperative matrix | Lowered to two MMA ops for both advertised types; FP16/INT8 datapaths and 128/64-bit staging exist in RTL. The RTL `SimBackend` cooperative-matrix execution path is still open | `VK_KHR_cooperative_matrix` lowered to warp MMA, with defined shapes/types and subgroup ops; scalar fallback only for correctness, never advertised as acceleration | A "cooperative matrix" implemented as a scalar loop is the canonical toy. The API must map to hardware MMA to be real |
-| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`) | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images/matrices/64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence is lowered now; scheduling/spill and per-thread PCs remain open |
+| Compiler | LLVM pipeline for every shipped shader: scalarised SPIR-V→LLVM IR front-end, `opt`, isolated LLVM-IR→AISA emitter; liveness RA, cooperative-matrix lowering and structured divergence (`BSSY`/`BSYNC`/`PBREAK`), matrices/helper functions/specialization constants | LLVM + SPIRV-LLVM-Translator with an AISA backend; wider uniform analysis, scheduling, subgroup/cooperative-matrix lowering; wider SPIR-V (images, 64-bit ALU) | A hand-written emitter cannot scale to real shaders. The legacy emitter has been deleted; LLVM is the only compiler and coverage is tested per shader category. Structured divergence and matrix/helper lowering are in place; scheduling/spill, 64-bit ALU and per-thread PCs remain open |
 | LLM kernels | Hand-written GEMV/GEMM, INT8/FP16 storage+math, INT8 dot | Cooperative-matrix GEMM/GEMV/attention, quantization (INT8/FP8) with defined scales, async pipeline, tiling chosen by the compiler | Hand-tuned demos do not generalise. Standard Vulkan extensions only; no invented capability bits |
 
 ### 2.7 Validation, performance and software
@@ -656,7 +656,18 @@ abs/floor/ceil/trunc/fract, integer abs/min/max/clamp), and uniform
 pixel-checked on RefBackend and on the RTL graphics path
 (`graphics_breadth_sim`); the GLSL/int kernels are executed on both backends,
 while the RTL math vector omits `FSqrt` because the current RTL FPU model
-reports it unsupported.  G2.4 adds a uniformity analysis over the
+reports it unsupported.  The shader-breadth increment adds column-major
+`mat2/3/4` lowering (`OpMatrixTimesVector`/`VectorTimesMatrix`/
+`MatrixTimesMatrix`/`MatrixTimesScalar`/`OpTranspose`, std430 `MatrixStride`,
+`OpDot` and constant `OpVectorShuffle`), GLSL helper functions
+(`OpFunctionCall` emitted as internal LLVM functions and expanded by
+`always-inline`+`globaldce`, so helper loops and nested calls survive to
+inlining), and default-valued specialization constants.  `matrix_ops`,
+`helper_functions`, `spec_const` and the vertex-stage `mat_transform.vert`
+are differential-tested on RefBackend and the RTL model; matrix values are
+scalar SSA, so shapes whose live set exceeds the 23-GPR budget (for example a
+live `mat4*mat4`) are rejected instead of spilled.  G2.4 adds a uniformity
+analysis over the
 optimized IR: uniform branch conditions keep the old `BRA`/`BRA.P` fast path;
 structured non-uniform selections open `BSSY` regions closed by `BSYNC` at the
 immediate post-dominator, and divergent loop exits use `PBREAK` inside the
@@ -664,24 +675,24 @@ loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
 same words on the RTL `aurora_sim` model.  Evidence/commands:
-`ctest --test-dir build/vulkan` now has 37 entries; the host slice is 24/24
+`ctest --test-dir build/vulkan` now has 39 entries; the host slice is 24/24
 and the targeted RTL rows (`demo_*_sim`, `sim_backend_unit`,
 `demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`,
 `graphics_breadth_sim`) pass.
 `PYTHONPATH=sw python3 -m unittest discover -s tests` is
-391 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
+457 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
 `--reject-divergent-branches` flag is now a deprecated compatibility knob;
 truly unstructured divergent CFG still fails loudly.  The
 pre-removal differential test proved metadata parity for every category and
 bit-identical vecadd/SAXPY output.  Remaining gaps (mipmapped sampling/other
-storage-image formats and image atomics, matrices, the rest of GLSL.std.450,
-lane-varying `OpSwitch`, helper functions, 64-bit ALU, atomics, RTL FPU
+storage-image formats and image atomics, the rest of GLSL.std.450,
+lane-varying `OpSwitch`, 64-bit ALU, atomics, RTL FPU
 div/sqrt, SPIRV-LLVM-Translator, object/ELF emission, scheduling/spill,
 per-thread PCs, irreducible CFG) are documented in
 [LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler tests
 (`llvm_compiler`, `spirv_compiler`, `coopmat_lowering`, `graphics_pipeline`) +
-V5 CTest/loader (28 entries; the RTL tests run when `aurora_sim` is
+V5 CTest/loader (39 entries; the RTL tests run when `aurora_sim` is
 available).  **Depends on:** G1 ABI freeze.  **Unblocks:** G5/G6 shader
 lowering quality.
 
@@ -691,20 +702,20 @@ lowering quality.
 | G2.2 | AISA backend skeleton: isolated LLVM-IR→AISA emitter; AISA ABI and object/ELF emission. | Backend source + ABI document. | Emitter + `CompileResult` ABI done; object/ELF emission and a standalone ABI document remain. |
 | G2.3 | Compute coverage: vecadd, SAXPY, reduction, GEMV, GEMM, cooperative matrix. | Compiler + differential tests vs emulator. | Done for vecadd/SAXPY/shared_rotate/LLM GEMV/dot/coopmat; reduction not exercised. |
 | G2.4 | Divergence/reconvergence lowering, uniform-datapath analysis, register allocation, list scheduling, occupancy heuristics. | Backend passes + targeted shaders. | **Divergence lowering done:** optimized-IR uniformity analysis, structured selections → `BSSY`/`BSYNC`, divergent loop exits → `PBREAK`, nested regions coalesced, `P2R`/`R2P` for `select i1`; nested-if/else and per-lane-break vectors match a hand-written AISA kernel on RefBackend and the RTL sim. Liveness RA is done; scheduling/spill and occupancy numbers remain. |
-| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. |
-| G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 29 CTest entries, missing LLVM fails loudly. |
+| G2.5 | Subgroup and cooperative-matrix intrinsics lower to AISA MMA; vertex/fragment shaders for the graphics path. | Lowering tests + pixel-exact triangle/cube. | Done on RefBackend: MMA.M16N8K16 INT8/FP16 GEMM and pixel-checked triangle/cube/depth. Vertex/fragment stages now also execute on the RTL (G6), so the compile path is exercised on both backends. Graphics breadth: `discard`/`FragCoord`/`FrontFacing`, flat/integer varyings and uniform `OpSwitch`, with RefBackend and RTL pixel/differential tests. Shader breadth: `mat2/3/4`, `OpTranspose`, `OpDot`, `OpVectorShuffle`, helper functions and default specialization constants, differential-tested on RefBackend and the RTL (`matrix_ops`, `helper_functions`, `spec_const`). |
+| G2.6 | Make LLVM the only compiler; integrate into loader tests. | CMake/CTest wiring + docs. | Done: legacy deleted, `AURORA_VK_COMPILER` removed, 39 CTest entries, missing LLVM fails loudly. |
 
 **Deliverables:** LLVM-only compiler (done); pinned toolchain (done); liveness
 RA, structured divergence lowering and cooperative-matrix lowering (done);
 wider SPIR-V and scheduling/spill (remaining). **Exit criteria:** (a) the
-documented shader set compiles and passes the same loader/CTest suite (done, 28
+documented shader set compiles and passes the same loader/CTest suite (done, 39
 entries); (b) differential evidence was recorded before deleting the legacy
 lowering (done); (c) divergence policy and cooperative-matrix shaders are
 handled (done for the shipped set, including structured per-lane divergence);
 (d) the build is pinned and reproducible (LLVM 18.1.8); (e) performance is
 reported only with a workload and counters. **Risks:** LLVM toolchain size,
-wider SPIR-V coverage. **Explicitly deferred:** images/samplers, matrices,
-helper functions, 64-bit ALU, atomics, object/ELF emission, per-thread PCs,
+wider SPIR-V coverage. **Explicitly deferred:** images/samplers, 64-bit ALU,
+atomics, object/ELF emission, per-thread PCs,
 irreducible CFG and an LLVM toolchain for GPU firmware.
 
 ### G3 — Microarchitecture v2

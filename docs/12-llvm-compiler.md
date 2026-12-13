@@ -30,9 +30,10 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | `OpSwitch` | **Working (uniform selector)** | lowered to an equality/branch chain; `switch.comp` differential |
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
-| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, matrices, helper functions, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
+| Matrix types, helper functions, specialization constants | **Working (G2.5 breadth)** | `mat2/3/4` column-major values from storage buffers, push constants and Function locals; `OpMatrixTimesVector`/`VectorTimesMatrix`/`MatrixTimesMatrix`/`MatrixTimesScalar`/`Transpose` scalarised to FP32; GLSL helper functions (`OpFunctionCall`) emitted as internal LLVM functions and expanded by AlwaysInliner; `OpSpecConstant`/`True`/`False`/`Composite` at their default values; `OpDot`/`OpVectorShuffle`; RefBackend + RTL `matrix_ops`, `helper_functions`, `spec_const` |
+| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
-CTest: **37 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
+CTest: **39 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
 13 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
 are listed under [Legacy](#legacy-out-of-product-scope)).
 
@@ -271,6 +272,25 @@ Executed and tested (all through the LLVM path):
   integer `ATOM`/`ATOMS` only);
 - uniform `OpSwitch` (the selector chain is emitted as `SETP.EQ` + `BRA.P`);
   lane-varying switch selectors are rejected;
+- matrices (`OpTypeMatrix`, `mat2/mat3/mat4`): `OpLoad`/`OpStore` from storage
+  buffers, push constants and Function variables, constant/dynamic column
+  access chains, and `OpMatrixTimesVector`, `OpVectorTimesMatrix`,
+  `OpMatrixTimesMatrix`, `OpMatrixTimesScalar`, `OpTranspose`, componentwise
+  matrix arithmetic plus `OpDot`/`OpVectorShuffle`.  SPIR-V's column-major
+  layout is preserved; std430 `MatrixStride` (16 for `mat3`/`mat4`, 8 for
+  `mat2`) is honoured from the struct member decoration.  Every element is a
+  scalar AISA SSA value (no matrix instruction exists);
+- GLSL helper functions (`OpFunctionParameter`/`OpFunctionCall`): the front end
+  emits each non-entry function as an internal LLVM function with scalar/vector/
+  matrix values passed by pointer or scalar struct; `opt`'s `always-inline`
+  pass expands them into `@main` and `globaldce` removes the definitions, since
+  AISA has no call/return instruction.  Scalar, vector and matrix parameters
+  and returns, nested calls and loop-containing helpers are supported;
+- specialization constants: `OpSpecConstant`, `OpSpecConstantTrue`,
+  `OpSpecConstantFalse` and `OpSpecConstantComposite` are compiled at their
+  declared default values (the pipeline has no specialization-info map yet);
+  `OpSpecConstantOp` and specialization-constant `LocalSize`
+  (`OpExecutionModeId`) are rejected;
 - `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS,
   sampled=1), `UniformConstant` loads, `OpImageSampleImplicitLod`,
   `OpImageSampleExplicitLod` with Lod 0, `OpImageFetch`/`OpImage`,
@@ -286,8 +306,45 @@ Executed and tested (all through the LLVM path):
   `OpImageQuerySizeLod`/`Levels`/`Samples` and other texel formats are
   rejected with a diagnostic;
 - `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
-  `OpMatrix`, helper functions, 64-bit ALU and lane-varying `OpSwitch` remain
-  **rejected** with a diagnostic.
+  64-bit ALU and lane-varying `OpSwitch` remain **rejected** with a
+  diagnostic.
+
+### Matrices, helper functions and the scalar GPR budget
+
+Matrix lowering is deliberately shape-preserving but scalar underneath: a
+`mat4` value is 16 float SSA values stored column-major, so
+`OpMatrixTimesVector` becomes four dot-product chains of `fmul`/`fadd`.
+`OpMatrixTimesMatrix` expands the same way over the inner dimension.  This
+keeps uniformity/divergence analysis unchanged and runs on both backends, but
+the AISA liveness allocator has a hard R1–R23 budget and there is no spill.
+The peak live set therefore bounds the matrix shapes a shader may hold at
+once: `mat4 * vec4` (16 + 4 elements), `vec4 * mat4`, `mat3 * mat3`
+(9 + 9), `transpose(mat4)` and `matrix * scalar` fit; a live `mat4 * mat4`
+(32 elements plus the result) does not and is rejected by the register
+allocator rather than silently spilled.  Write each result to memory before
+computing the next one when a shader needs several large matrices.  Function
+local matrices/vectors are promoted by `sroa`+`mem2reg`; helper pointer
+parameters are passed through temporary contiguous allocas that the same
+passes remove.
+
+Helper-function calls disappear before the AISA backend.  The front end emits
+real LLVM calls (so the SPIR-V control flow, including helper loops and
+branches, is preserved), marks every helper `internal` + `alwaysinline`, and
+the pipeline runs `always-inline,globaldce` ahead of `sroa,mem2reg`.  If a
+future pass leaves a call or an alloca behind, the AISA backend fails loudly
+instead of miscompiling.
+
+**64-bit integer ALU is deferred.**  AISA v1 defines `IADD64`, `ISUB64` and
+`SETP.EQ64`, and the reference emulator/RefBackend implement them, but the
+RTL `SimBackend` rejects all three, there is no 64-bit multiply, shift or
+ordered compare, and the backend's i64 values are currently address pairs
+(single-register phis/sexts are pointer-oriented).  Shader-level 64-bit
+integer arithmetic is therefore rejected with a diagnostic naming the gap;
+32-bit integer arithmetic remains fully supported.  Implementing a
+RefBackend-only i64 slice would add back-end pair plumbing (phis, edges,
+selects, constants) without an RTL target, so it is scheduled with the wider
+integer-width work rather than this graphics breadth increment.
+
 
 Explicitly rejected with a diagnostic (no partial lowering):
 
@@ -295,9 +352,9 @@ Explicitly rejected with a diagnostic (no partial lowering):
 - atomics outside the 32-bit integer RMW set: `OpAtomicLoad`/`OpAtomicStore`,
   `OpAtomicIIncrement`/`IDecrement`, flag atomics, 8/16/64-bit widths and
   floating-point atomics (the AISA RTL has 32-bit `ATOM`/`ATOMS` only);
-- specialization constants, matrices, mipmapped sampling, storage-image
-  atomics and non-RGBA8 storage formats, function calls/parameters,
-  lane-varying `OpSwitch`;
+- specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
+  sampling, storage-image atomics and non-RGBA8 storage formats,
+  lane-varying `OpSwitch`, and 64-bit integer arithmetic (see above);
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
   rounding modes, mix/step, pack/unpack, frexp/ldexp);
 - non-uniform branches whose CFG has no structured reconvergence block
@@ -305,8 +362,7 @@ Explicitly rejected with a diagnostic (no partial lowering):
   `CompileOptions::reject_non_uniform_branches` is a deprecated compatibility
   knob: it no longer rejects the supported structured path, and truly
   unstructured divergent CFG fails in the AISA backend either way;
-- 8/16-bit workgroup or graphics-stage storage, vector local variables,
-  vector `OpPhi`.
+- 8/16-bit workgroup or graphics-stage storage, vector `OpPhi`.
 
 ## Front-end choice: in-tree parser, not SPIRV-LLVM-Translator
 
@@ -326,7 +382,7 @@ current, bounded opcode list (storage images/mipmapped sampling/matrices/
 ```sh
 cmake -S sw/vulkan -B build/vulkan -DAURORA_LLVM_DIR="$PWD/.tools/llvm"
 cmake --build build/vulkan -j
-ctest --test-dir build/vulkan --output-on-failure        # 37 entries (13 RTL entries run when aurora_sim is available)
+ctest --test-dir build/vulkan --output-on-failure        # 39 entries (13 RTL entries run when aurora_sim is available)
 ```
 
 - `llvm_compiler` (`tests/test_llvm_compiler.cpp`): compiles vecadd, SAXPY,
@@ -409,7 +465,7 @@ G2.4 evidence run (commands and results recorded together):
 187.8 s, `demo_cube_rtl` 532.0 s, `demo_textured_cube_rtl` 667.5 s and
 `graphics_breadth_sim` 679.0 s, all pass; this increment adds `storage_images`
 (host) and `storage_images_rtl` (2,025 cycles, exact bytes).
-`PYTHONPATH=sw python3 -m unittest discover -s tests` is **443 tests OK, 7
+`PYTHONPATH=sw python3 -m unittest discover -s tests` is **457 tests OK, 5
 skipped**; `tests/run_g3_sim.py` passes the mask-stack RTL slice.  On the
 compiler test the differential vectors report nested if/else 66 AISA words and
 the per-lane `PBREAK` loop 53 words, all 32/32 lanes matching.
@@ -424,28 +480,48 @@ FrontFacing CCW/CW, and flat varying red=459/green=459 on the RTL.
 `FSqrt` executes on RefBackend but the current RTL FPU model reports it as
 unsupported, so the RTL math vector omits sqrt; the RTL FPU gap is deferred.
 
+Matrix/helper/specialization-constant evidence (this increment):
+`llvm_compiler` reports `matrix_ops` 771 AISA words / 771 warp instructions
+(the full `mat4`/`mat3` differential: transpose, matrix*vector,
+vector*matrix, `mat3*mat3`, matrix*scalar, std430 stride-16 `mat3` loads and
+element access), `helper_functions` 101 words / 138 instructions (scalar,
+vector and matrix helpers, nested call, loop helper; `always-inline` leaves
+only `@main` and SROA removes every alloca) and `spec_const` 33 words.  The
+vertex-stage `mat_transform.vert` compiles a push-constant `mat3 * vec3`
+through the staging ABI (92 words; 184 RefBackend warp instructions for 64
+vertex records).  `sim_backend_unit` executes the same
+three compute kernels on the RTL model: `matrix_ops` 22,505 cycles,
+`helper_functions` 1,001 cycles and `spec_const` 1,001 cycles, with every
+differential value matching the CPU reference; the vertex stage runs on the
+RTL too (64 staging records, 5,097 cycles).
+
 These are instruction counts and functional checks, not performance claims.
 
 ## Remaining gaps
 
 1. **Front-end breadth:** storage-image formats beyond RGBA8, image atomics,
-   mipmaps/LOD selection, matrices, helper functions, 64-bit ALU,
-   specialization constants, the remaining GLSL.std.450 ops (transcendentals,
+   mipmaps/LOD selection, 64-bit ALU, `OpSpecConstantOp`, the remaining
+   GLSL.std.450 ops (transcendentals,
    rounding modes, mix/step, pack/unpack), and lane-varying `OpSwitch`.  These
-   are rejected rather than miscompiled.  32-bit integer RMW atomics are
+   are rejected rather than miscompiled.  Matrices, helper functions,
+   default-valued specialization constants, `OpDot` and constant
+   `OpVectorShuffle` are implemented.  32-bit integer RMW atomics are
    implemented; atomic load/store/flag ops, 64-bit atomics, floating-point
    atomics and scoped (AISA v2 class-7) atomic encodings remain deferred to the
    weak-memory increment (G4).
 2. **Graphics v2:** `InstanceIndex`, clip/cull distance, centroid/sample
    interpolation, and 8/16-bit varyings.  Integer and flat/noperspective
-   varyings, `FragCoord`, `FrontFacing` and `discard` are implemented.
+   varyings, `FragCoord`, `FrontFacing` and `discard` are implemented, and a
+   vertex stage can apply a push-constant `mat3` to its position.
 3. **RTL model gap:** the current `FPU` marks `FSQRT`/`FDIV`/`FRCP`/`FRSQ` as
    unsupported; the compiler emits them for RefBackend and the RTL math test
-   omits sqrt until the FPU model gains them.
+   omits sqrt until the FPU model gains them.  The RTL also implements no
+   64-bit ALU, which is why shader-level 64-bit arithmetic stays deferred.
 4. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple. Register caps are
-   documented (R1–R23; the legacy matrix path has a narrower window).  Divergence
-   lowering covers
+   documented (R1–R23; the legacy matrix path has a narrower window).  Matrix
+   shapes that exceed the scalar live set fail at compile time rather than
+   spill.  Divergence lowering covers
    structured SPIR-V only.  Per-thread PCs and helper-function divergence
    remain deferred; irreducible CFGs, conditional-guard loop preheaders,
    shared-exit nested-loop coalescing and non-uniform `continue`/non-merge
@@ -456,7 +532,7 @@ These are instruction counts and functional checks, not performance claims.
 
 ## Gates
 
-- Existing Vulkan loader/CTest suite stays green (verified: 37 entries; 13 RTL-simulator
+- Existing Vulkan loader/CTest suite stays green (verified: 39 entries; 13 RTL-simulator
   tests skip without `aurora_sim`).
 - Every new ISA instruction or ABI change introduced for the backend must first
   pass `thirdparty/aurora-gem5/tests/run_arch_gate.sh` (see
