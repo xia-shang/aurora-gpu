@@ -559,22 +559,22 @@ remain deferred.
 
 ### Textures and samplers (G6 software increment)
 
-One sampled RGBA8 2D image can be bound through a combined image sampler and
+One sampled 2D image can be bound through a combined image sampler and
 sampled from a fragment or compute shader on the host `RefBackend`.  This is
 the "texture unit": the fragment stage supplies a perspective-correct UV from
 the rasterizer's varying interpolation, and the class-5 `TEX`/`TLD`
 instructions perform nearest/linear lookup in device memory.  On
 `AURORA_VK_BACKEND=sim` the same `TEX`/`TXL`/`TLD` ops execute in the per-CU
-RTL TMU (G6.6b/c).
+RTL TMU (G6.6b/c/d).
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, 1..13 packed mip levels, array layer 0, `VK_FORMAT_R8G8B8A8_UNORM` or `_SRGB`, sampled/transfer usage; per-level `vkCmdCopyBufferToImage`; barriers track the layout |
+| Image | 2D, linear, 1..13 packed mip levels, array layer 0, `R8G8B8A8_UNORM`/`_SRGB` or BC1/BC2/BC3 (`_UNORM`/`_SRGB`) and BC4/BC5 `_UNORM`; sampled/transfer usage; per-level `vkCmdCopyBufferToImage` (compressed copies must cover the full level); barriers track the layout |
 | View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
-| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT` on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]`, no anisotropy, no compare, no unnormalized coordinates |
+| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT`/`MIRRORED_REPEAT`/`CLAMP_TO_BORDER` (transparent black, opaque black, opaque white) on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]`, no anisotropy, no compare, no unnormalized coordinates |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (GLSL `sampler2D`), `SAMPLED_IMAGE`; `SAMPLER` alone is accepted but separate `texture2D`+`sampler` lowering is rejected |
-| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`; gradient/explicit-LOD shaders are still rejected at pipeline creation |
-| AISA | `TEX` (filtered 2D sample, implicit LOD = bias), `TXL` (explicit F32 LOD in `ra+2`), `TLD` (unfiltered mip-0 fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 |
+| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageSampleExplicitLod` with Lod 0 (how `glslang` lowers `texture()` in compute), `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`; gradient/explicit-LOD shaders are still rejected at pipeline creation. Vulkan integer sampled formats are rejected at image creation |
+| AISA | `TEX` (filtered 2D sample, implicit LOD = bias), `TXL` (explicit F32 LOD in `ra+2`), `TLD` (unfiltered mip-0 fetch); `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 (raw integer words for the AISA-only UINT/SINT formats) |
 
 The TEX descriptor (48 bytes) is filled by the ICD for every
 `combined image sampler` binding at
@@ -582,22 +582,25 @@ The TEX descriptor (48 bytes) is filled by the ICD for every
 
 | Offset | Field |
 |---|---|
-| `0x00` | `u64` device address of texel (0,0) |
+| `0x00` | `u64` device address of texel (0,0) / first block |
 | `0x08` | `u32` width (1..4096) |
 | `0x0c` | `u32` height (1..4096) |
-| `0x10` | `u32` row pitch in bytes |
+| `0x10` | `u32` row pitch in bytes (BC: bytes per 4-row block line) |
 | `0x14` | `u32` filter (0 nearest, 1 linear) |
-| `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat) |
+| `0x18` | `u32` address mode U (0 clamp, 1 repeat, 2 mirrored repeat, 3 clamp-to-border) |
 | `0x1c` | `u32` address mode V |
-| `0x20` | `u32` format (0 = `R8G8B8A8_UNORM`, 1 = `R8G8B8A8_SRGB`; integer values are rejected loudly) |
+| `0x20` | `u32` format (0/1 RGBA8 UNORM/SRGB, 2/3 RGBA8 UINT/SINT, 4..11 BC1..BC5) |
 | `0x24` | `u32` mip count (0/1 = one level, up to 13) |
 | `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride) |
-| `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear, bits 8..15 signed Q4.4 LOD bias |
+| `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear, bits 2..3 border colour, bits 8..15 signed Q4.4 LOD bias |
 
-The `samplerAnisotropy` feature stays false, `vkGetPhysicalDeviceFormatProperties`
-advertises `SAMPLED_IMAGE_BIT | SAMPLED_IMAGE_FILTER_LINEAR_BIT` for
-`R8G8B8A8_UNORM` and `R8G8B8A8_SRGB`, and format properties still report only
-what executes (sRGB has no colour-attachment bit).
+Compressed formats decode to RGBA8 with the exact shared integer contract in
+`src/backend/bc_decode.h` before filtering; level *i* uses
+`ceil(width_i/4)*blockBytes` bytes per block line and `ceil(height_i/4)`
+lines.  The `samplerAnisotropy` feature stays false,
+`vkGetPhysicalDeviceFormatProperties` advertises
+`SAMPLED_IMAGE_BIT | SAMPLED_IMAGE_FILTER_LINEAR_BIT` for RGBA8 and BC, and
+format properties still report only what executes.
 
 **Layout validation.** Sampling requires the image to be in
 `VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL` (or `GENERAL`); the ICD validates
@@ -609,14 +612,15 @@ destination and `VK_IMAGE_USAGE_TRANSFER_DST_BIT`;
 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
 
 **Limits.** No derivative-based LOD (the shader path has no derivative source;
-implicit LOD is the descriptor/sampler bias), no integer formats, no
+implicit LOD is the descriptor/sampler bias), no Vulkan integer formats (the
+AISA raw-kernel path implements UINT/SINT nearest fetch), no
 cube/3D/array/multisample images, no separate samplers, no depth compare, no
-anisotropy.  sRGB is sampled/transfer only (no ROP encode) and is decoded
-after 8-bit filtering, so bilinear sRGB edges are a documented approximation.
-The fragment shader receives the rasterizer's perspective-correct UV; TEX only
-does the lookup.  A `vec4` `texture()` becomes four TEX instructions (the
-compiler scalarises components), so the interpreter cost is one lookup per
-component.
+anisotropy, no ASTC.  sRGB is sampled/transfer only (no ROP encode) and is
+decoded after 8-bit filtering, so bilinear sRGB edges are a documented
+approximation.  The fragment shader receives the rasterizer's
+perspective-correct UV; TEX only does the lookup.  A `vec4` `texture()`
+becomes four TEX instructions (the compiler scalarises components), so the
+interpreter cost is one lookup per component.
 
 The texture path itself samples only 1× images; 4× MSAA attachments are a
 separate G6.5 increment described below and cannot be bound to a sampler.

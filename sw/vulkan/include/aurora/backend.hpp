@@ -145,18 +145,39 @@ constexpr uint32_t TEXTURE_FLAGS = 0x2c;        // u32 see TEXTURE_FLAG_*
 
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_UNORM = 0;
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_SRGB = 1;
-// Values 2 (RGBA8_UINT) and 3 (RGBA8_SINT) are recognised and rejected
-// loudly: this increment has no integer texture formats.
+// Integer formats are implemented by the RTL/emulator class-5 contract
+// (TLD/TEX with nearest filtering) but not exposed by the Vulkan ICD yet:
+// the SPIR-V path has no integer sampler type, so image creation rejects them.
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_UINT = 2;
 constexpr uint32_t TEXTURE_FORMAT_RGBA8_SINT = 3;
+// G6.6d block-compressed formats (BC2/BC3/BC5 carry two 8-byte halves).
+constexpr uint32_t TEXTURE_FORMAT_BC1_UNORM = 4;
+constexpr uint32_t TEXTURE_FORMAT_BC1_SRGB = 5;
+constexpr uint32_t TEXTURE_FORMAT_BC2_UNORM = 6;
+constexpr uint32_t TEXTURE_FORMAT_BC2_SRGB = 7;
+constexpr uint32_t TEXTURE_FORMAT_BC3_UNORM = 8;
+constexpr uint32_t TEXTURE_FORMAT_BC3_SRGB = 9;
+constexpr uint32_t TEXTURE_FORMAT_BC4_UNORM = 10;
+constexpr uint32_t TEXTURE_FORMAT_BC5_UNORM = 11;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 11;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
+// Bits 2..3: CLAMP_TO_BORDER colour (0 transparent black, 1 opaque black,
+// 2 opaque white).
+constexpr uint32_t TEXTURE_BORDER_SHIFT = 2;
+constexpr uint32_t TEXTURE_BORDER_MASK = 0x3u;
 // Bits 8..15: signed Q4.4 LOD bias, added to the implicit/explicit LOD.
 constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x0000ff03u;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x0000ff0fu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
+
+// Address modes in the descriptor (TEXTURE_ADDRESS_U/V).
+constexpr uint32_t TEXTURE_ADDRESS_CLAMP = 0;
+constexpr uint32_t TEXTURE_ADDRESS_REPEAT = 1;
+constexpr uint32_t TEXTURE_ADDRESS_MIRROR = 2;
+constexpr uint32_t TEXTURE_ADDRESS_BORDER = 3;
 
 // Byte offset of mip level `level` when the descriptor uses a packed ladder
 // (TEXTURE_MIP_STRIDE == 0).  Level 0 occupies TEXTURE_ROW_PITCH * height;
@@ -170,6 +191,25 @@ inline uint64_t texture_mip_offset(uint32_t width, uint32_t height,
         const uint32_t h = height >> i ? height >> i : 1;
         const uint32_t pitch = i == 0 ? row_pitch : w * 4;
         off += static_cast<uint64_t>(pitch) * h;
+    }
+    return off;
+}
+
+// Block-compressed mip offset: level 0 uses the descriptor row pitch (bytes
+// per 4-row block line); every level packs ceil(w/4) blocks per line and
+// ceil(h/4) block lines.  `block_bytes` is 8 or 16.
+inline uint64_t texture_mip_offset_bc(uint32_t width, uint32_t height,
+                                      uint32_t row_pitch,
+                                      uint32_t block_bytes, uint32_t level) {
+    uint64_t off = 0;
+    for (uint32_t i = 0; i < level; ++i) {
+        const uint32_t w = width >> i ? width >> i : 1;
+        const uint32_t h = height >> i ? height >> i : 1;
+        const uint32_t blocks_x = (w + 3) / 4;
+        const uint32_t pitch =
+            i == 0 ? row_pitch
+                   : blocks_x * block_bytes;
+        off += static_cast<uint64_t>(pitch) * ((h + 3) / 4);
     }
     return off;
 }
