@@ -30,6 +30,8 @@ static constexpr uint16_t REG_RASTER_SCISSOR_W = 0x0508;
 static constexpr uint16_t REG_RASTER_SCISSOR_H = 0x050c;
 static constexpr uint16_t REG_RASTER_INTERP = 0x0510;
 static constexpr uint16_t REG_RASTER_SAMPLES = 0x0514;
+// G6.2d derivative line request (bit0); shares line 1 with 4x MSAA.
+static constexpr uint16_t REG_RASTER_DERIV = 0x0518;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -1108,6 +1110,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       // <vpX> <vpY> <vpW> <vpH> <dMin> <dMax> <cull> <frontCcw> <provoking>
       // <guard> <payloadOff> <fragBase> <fragCountAddr> <width> <height>
       // Viewport/depth values are signed 16.16 fixed point.
+      // Optional tails: scissor, attribute/second-attribute offsets + mode +
+      // sample count + derivative flag, then the P topology block.
       std::string ib, vc, is, tb, tc, tv, vx, vy, vw, vh, dmin, dmax, cull,
           fccw, prov, guard, poff, fb, ca, w, h;
       if (!(ss >> ib >> vc >> is >> tb >> tc >> tv >> vx >> vy >> vw >> vh >>
@@ -1148,6 +1152,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         // G6.5 sample count.
         std::string attr2, mode;
         uint32_t attr2_off = 0, interp_mode = 0, sample_count = 1;
+        uint32_t deriv = 0;
         if (ss >> attr2) {
           attr2_off =
               (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
@@ -1155,9 +1160,19 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             interp_mode =
                 (uint32_t)std::strtoul(mode.c_str(), nullptr, 0) & 0xFu;
             std::string samples;
-            if (ss >> samples)
+            if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
+              // G6.2d optional derivative flag follows the sample count.
+              // Only consume a numeric token: cases without the flag go
+              // straight to the optional `P` topology block.
+              std::string deriv_tok;
+              ss >> std::ws;
+              if (ss.peek() != 'P' && ss.peek() != EOF &&
+                  (ss >> deriv_tok))
+                deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
+                        & 1u;
+            }
           }
         }
         host_write(REG_ASM_ATTR2_OFF, attr2_off);
@@ -1167,11 +1182,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                        ((interp_mode & 1u) ? 4u : 0u) |
                        ((interp_mode & 2u) ? 8u : 0u));
         host_write(REG_RASTER_SAMPLES, sample_count);
+        host_write(REG_RASTER_DERIV, deriv);
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
         host_write(REG_ASM_ATTR2_OFF, 0);
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
+        host_write(REG_RASTER_DERIV, 0);
       }
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
@@ -1282,6 +1299,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
         std::string interp2, mode;
         uint32_t sample_count = 1;
+        uint32_t deriv = 0;
         if (ss >> interp2) {
           if (std::strtoul(interp2.c_str(), nullptr, 0) != 0) bits |= 2u;
           if (ss >> mode) {
@@ -1290,16 +1308,23 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (m & 1u) bits |= 4u;
             if (m & 2u) bits |= 8u;
             std::string samples;
-            if (ss >> samples)
+            if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
+              std::string deriv_tok;
+              if (ss >> deriv_tok)
+                deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
+                        & 1u;
+            }
           }
         }
         host_write(REG_RASTER_INTERP, bits);
         host_write(REG_RASTER_SAMPLES, sample_count);
+        host_write(REG_RASTER_DERIV, deriv);
       } else {
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
+        host_write(REG_RASTER_DERIV, 0);
       }
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));

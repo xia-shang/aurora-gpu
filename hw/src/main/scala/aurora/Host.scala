@@ -155,6 +155,10 @@ object HostRegs {
   // G6.5: 1 (legacy) or 4 (fixed-pattern MSAA). Other values fault the
   // rasterizer (fault 2) instead of silently falling back to 1x.
   val RASTER_SAMPLES = 0x0514
+  // G6.2d: bit0 requests ddx/ddy for both interpolated varying blocks in the
+  // fragment record's second 64-byte line. 4x MSAA also owns that line, so
+  // the combination faults (2); the ICD rejects it before the job.
+  val RASTER_DERIV = 0x0518
 
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the

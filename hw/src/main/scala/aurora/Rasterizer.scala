@@ -41,6 +41,10 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // G6.5: fixed-pattern sample count. Only 1x and 4x are implemented; any
   // other value faults with code 2 rather than silently rasterizing 1x.
   val samples    = Input(UInt(3.W))
+  // G6.2d: emit a second 64-byte line with ddx/ddy for the two interpolated
+  // varying blocks. 4x MSAA already owns the second line, so the combination
+  // is rejected (fault 2) rather than silently dropping derivatives.
+  val derivatives = Input(Bool())
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -70,6 +74,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "noPersp0"   -> noPersp0,
     "noPersp1"   -> noPersp1,
     "samples"    -> samples,
+    "derivatives" -> derivatives,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -133,6 +138,26 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * 4-bit coverage mask plus four per-sample 24-bit depths. Shading stays at
   * the pixel centre; per-sample shading is deliberately deferred.
   *
+  * G6.2d derivatives: when `derivatives` is set (and MSAA is off) the
+  * rasterizer appends a second 64-byte line with ddx/ddy for both Q8.24
+  * varying blocks:
+  *
+  * {{{
+  *   word 16..19  ddx block 0 (four Q8.24 components)
+  *   word 20..23  ddy block 0
+  *   word 24..27  ddx block 1
+  *   word 28..31  ddy block 1
+  * }}}
+  *
+  * Each derivative is a forward difference of the same quantised slot value
+  * carried in fragment words 8..15: ddx = slot(x+1, y) - slot(x, y) and
+  * ddy = slot(x, y+1) - slot(x, y).  A neighbour outside the triangle or
+  * framebuffer is the Vulkan helper invocation; the interpolation plane is
+  * extrapolated to that pixel centre, which is the documented conservative
+  * value for partial/edge quads (there is no neighbour-value feedback in this
+  * fixed-function block).  The derivative line and the MSAA line share the
+  * same address, so requesting derivatives with `samples == 4` faults (2).
+  *
   * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
   *  - no back-face culling (the PrimitiveAssembler culls before this block),
@@ -177,6 +202,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val width = RegInit(0.U(16.W))
   val height = RegInit(0.U(16.W))
   val samples = RegInit(1.U(3.W))
+  val derivEn = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
   val scissorW = RegInit(0xFFFF.U(32.W))  // full-screen until programmed
@@ -243,7 +269,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // fragment fields unchanged, line 1 carries the coverage mask (word 16)
   // and the four per-sample 24-bit depths (words 17..20).
   val msaa = samples === 4.U
-  val fragOff: UInt = (fragCount << Mux(msaa, 7.U, 6.U)).pad(c.addrBits)
+  // G6.2d derivatives use the same second 64-byte line (line 1) as MSAA, so a
+  // job is either MSAA or derivative-producing. The host rejects the
+  // combination; badConfig below also faults it defensively.
+  val derivMode = derivEn
+  val twoLine = msaa || derivMode
+  val fragOff: UInt =
+    (fragCount << Mux(twoLine, 7.U, 6.U)).pad(c.addrBits)
   val fragAddr = fragBase + fragOff
 
   // -------------------------------------------------------- vertex records
@@ -400,6 +432,25 @@ class Rasterizer(c: AuroraConfig) extends Module {
   def u32S(v: UInt): SInt = v.pad(128).asSInt
   def mul128(a: SInt, b: SInt): SInt = (a.pad(128) * b.pad(128))(127, 0).asSInt
 
+  /** Signed 128-bit division with an explicit zero-denominator fallback.
+    *
+    * Chisel's `Mux(den =/= 0, n / den, 0.S)` emits `cond ? $signed(n) /
+    * $signed(den) : 129'h0`, and Verilator evaluates that division as
+    * unsigned because the zero branch is unsigned.  For negative Q8.24
+    * varyings every negative value then saturated to INT_MAX.  Divide the
+    * magnitudes as unsigned values and apply the sign explicitly, so the
+    * division itself has no signed context to lose.
+    */
+  def signedDiv(n: SInt, d: SInt): SInt = {
+    val nNeg = n < 0.S
+    val dNeg = d < 0.S
+    val nAbs = Mux(nNeg, 0.U(128.W) - n.asUInt, n.asUInt)
+    val dAbs = Mux(dNeg, 0.U(128.W) - d.asUInt, d.asUInt)
+    val qMag = nAbs.pad(129) / dAbs.pad(129)
+    val q = Mux(nNeg =/= dNeg, 0.U(129.W) - qMag, qMag)
+    Mux(d =/= 0.S, q.asSInt, 0.S(129.W))
+  }
+
   // v0/v1 in line 0, v2 in line 1; attributes occupy words 4..7 when the
   // assembler ran in interpolation mode.  The extended layout puts the second
   // attribute block for v0/v1 in line 1 words 8..15 and for v2 in line 2
@@ -447,23 +498,84 @@ class Rasterizer(c: AuroraConfig) extends Module {
     VecInit(Seq.tabulate(4) { k =>
       val perspN = (mul128(w0, a0(k)) + mul128(w1, a1(k)) +
                     mul128(w2, a2(k)))(127, 0).asSInt
-      val perspQ = Mux(S =/= 0.S, perspN / S, 0.S(128.W))
+      val perspQ = signedDiv(perspN, S)
       val linearN = (mul128(E1, a0(k)) + mul128(E2, a1(k)) +
                      mul128(E0, a2(k)))(127, 0).asSInt
-      val linearQ = Mux(area =/= 0.S, linearN / area, 0.S(128.W))
+      val linearQ = signedDiv(linearN, area)
       Mux(noPersp, satS32(linearQ), satS32(perspQ))
     })
   }
 
-  val interpInvw = satU32(Mux(area =/= 0.S, S / area, 0.S(128.W)))
+  val interpInvw = satU32(signedDiv(S, area))
   val interpAttrs = interpSlot(io.noPersp0, av0, av1, av2)
   val interpAttrs2 = interpSlot(io.noPersp1, bv0, bv1, bv2)
+
+  // ---------------------------------------------- G6.2d fragment derivatives
+  // Vulkan fine derivatives from the 2x2 quad neighbours: ddx is the forward
+  // difference to (x+1, y) and ddy to (x, y+1).  A neighbour that is not
+  // covered by the triangle is the helper invocation: the interpolation plane
+  // is simply evaluated at that pixel centre (an extrapolation outside the
+  // triangle), exactly as the partial-quad helper rule requires.  The
+  // derivative store is the difference of the same Q8.24 slot values the
+  // fragment record carries, so dFdx/dFdy operate on the shaded value.
+  def interpSlotAt(ee0: SInt, ee1: SInt, ee2: SInt, noPersp: Bool,
+                   a0: Vec[SInt], a1: Vec[SInt],
+                   a2: Vec[SInt]): Vec[UInt] = {
+    // Canonicalise with this triangle's orientation; `area` is constant and
+    // already canonical, so the neighbour's scaled weights use it directly.
+    val nE0 = Mux(selPositive, ee0, neg64(ee0))
+    val nE1 = Mux(selPositive, ee1, neg64(ee1))
+    val nE2 = Mux(selPositive, ee2, neg64(ee2))
+    val nw0 = mul128(nE1, iw0)
+    val nw1 = mul128(nE2, iw1)
+    val nw2 = mul128(nE0, iw2)
+    val nS = (nw0 + nw1 + nw2)(127, 0).asSInt
+    VecInit(Seq.tabulate(4) { k =>
+      val perspN = (mul128(nw0, a0(k)) + mul128(nw1, a1(k)) +
+                    mul128(nw2, a2(k)))(127, 0).asSInt
+      val perspQ = signedDiv(perspN, nS)
+      val linearN = (mul128(nE1, a0(k)) + mul128(nE2, a1(k)) +
+                     mul128(nE0, a2(k)))(127, 0).asSInt
+      val linearQ = signedDiv(linearN, area)
+      Mux(noPersp, satS32(linearQ), satS32(perspQ))
+    })
+  }
+
+  val (rx0, rx1, rx2) = edgeValues(fragX + 1.U, fragY)
+  val (by0, by1, by2) = edgeValues(fragX, fragY + 1.U)
+  val zeroAttrs = VecInit(Seq.fill(4)(0.U(32.W)))
+  val attrsRight = Mux(io.interp,
+    interpSlotAt(rx0, rx1, rx2, io.noPersp0, av0, av1, av2), zeroAttrs)
+  val attrsBelow = Mux(io.interp,
+    interpSlotAt(by0, by1, by2, io.noPersp0, av0, av1, av2), zeroAttrs)
+  val attrs2Right = Mux(io.interp2,
+    interpSlotAt(rx0, rx1, rx2, io.noPersp1, bv0, bv1, bv2), zeroAttrs)
+  val attrs2Below = Mux(io.interp2,
+    interpSlotAt(by0, by1, by2, io.noPersp1, bv0, bv1, bv2), zeroAttrs)
+
+  /** Signed Q8.24 difference, saturating to the 32-bit store range. */
+  def qDiff(a: UInt, b: UInt): UInt =
+    satS32(a.asSInt.pad(64) - b.asSInt.pad(64))
+  def derivSlot(cur: Vec[UInt], neighbour: Vec[UInt]): Vec[UInt] =
+    VecInit(Seq.tabulate(4)(k => qDiff(neighbour(k), cur(k))))
+
+  val deriv0 = Mux(io.interp, derivSlot(interpAttrs, attrsRight), zeroAttrs)
+  val deriv0Y = Mux(io.interp, derivSlot(interpAttrs, attrsBelow), zeroAttrs)
+  val deriv1 = Mux(io.interp2, derivSlot(interpAttrs2, attrs2Right), zeroAttrs)
+  val deriv1Y = Mux(io.interp2, derivSlot(interpAttrs2, attrs2Below), zeroAttrs)
+  val fragDerivWords = VecInit(Seq(
+    deriv0(0), deriv0(1), deriv0(2), deriv0(3),
+    deriv0Y(0), deriv0Y(1), deriv0Y(2), deriv0Y(3),
+    deriv1(0), deriv1(1), deriv1(2), deriv1(3),
+    deriv1Y(0), deriv1Y(1), deriv1Y(2), deriv1Y(3)
+  ))
+  val fragDerivData = fragDerivWords.asUInt
 
   // Vulkan viewport depth is affine in screen space, so the per-vertex
   // 24-bit depths interpolate with the same area-scaled barycentrics.  This
   // removes the host NDC-z mapping from the supported RTL path.
   val depthN = (mul128(E1, d0) + mul128(E2, d1) + mul128(E0, d2))(127, 0).asSInt
-  val interpDepth = satU24(Mux(area =/= 0.S, depthN / area, 0.S(128.W)))
+  val interpDepth = satU24(signedDiv(depthN, area))
 
   // Per-sample viewport depth. The area-scaled barycentrics are evaluated at
   // the sample position; the triangle area (and its orientation) is shared
@@ -474,7 +586,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
     val sE1 = Mux(selPositive, a1, neg64(a1))
     val sE2 = Mux(selPositive, a2, neg64(a2))
     val n = (mul128(sE1, d0) + mul128(sE2, d1) + mul128(sE0, d2))(127, 0).asSInt
-    satU24(Mux(area =/= 0.S, n / area, 0.S(128.W)))
+    satU24(signedDiv(n, area))
   }
 
   val fragCoverage = sampleMaskAt(fragX, fragY)
@@ -520,7 +632,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
                   (io.heightIn === 0.U) || (io.heightIn > MaxDim.U) ||
-                  (io.samples =/= 1.U && io.samples =/= 4.U)
+                  (io.samples =/= 1.U && io.samples =/= 4.U) ||
+                  (io.derivatives && io.samples === 4.U)
 
   def nextTriangle(): Unit = {
     tri := tri + 1.U
@@ -564,6 +677,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
         width := io.widthIn
         height := io.heightIn
         samples := io.samples
+        derivEn := io.derivatives
         scissorX := io.scissorX
         scissorY := io.scissorY
         scissorW := io.scissorW
@@ -679,7 +793,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
     is(sFragResp) {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
-        when(msaa) {
+        when(twoLine) {
           state := sFrag2
         }.otherwise {
           fragCount := fragCount + 1.U
@@ -698,7 +812,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := fragAddr + 64.U
-      io.mem.req.bits.data := fragData2
+      // Line 1 is either the MSAA coverage/sample-depth record or the
+      // G6.2d derivative block; the two modes are mutually exclusive.
+      io.mem.req.bits.data := Mux(msaa, fragData2, fragDerivData)
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sFrag2Resp }
     }
