@@ -54,7 +54,7 @@ PRIM_COUNT = 0x3000
 FRAG_COUNT = 0x3004
 INDEX_BASE = 0x2c000
 INDEX_CASE_STRIDE = 0x100
-TRI_BASE = 0x8000
+TRI_BASE = 0x30000
 TV_BASE = 0x20000
 FRAG_BASE = 0x40000
 IMAGE_BYTES = FRAG_BASE + (24 * WIDTH * HEIGHT * 64)
@@ -362,6 +362,54 @@ def main() -> int:
                     (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
                     (0.0, 0.7, 0.5, 1.0)],
              indices=[0, 1, 2, 3, 4]),
+        # G6.1c primitive restart: two shared-vertex strip segments per draw,
+        # with UINT16/UINT32 reset values, degenerate/empty segments, a reset
+        # at the end, and a segment-local provoking vertex. The second segment
+        # must restart its winding parity, not continue the first's.
+        dict(name="restart_strip_u16", topology="strip", index_format=0,
+             restart=True,
+             verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
+                    (-0.8, 0.6, 0.5, 1.0), (-0.1, 0.6, 0.5, 1.0),
+                    (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0),
+                    (0.1, 0.6, 0.5, 1.0), (0.8, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+        dict(name="restart_strip_u32", topology="strip", index_format=1,
+             restart=True,
+             verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
+                    (-0.8, 0.6, 0.5, 1.0), (-0.1, 0.6, 0.5, 1.0),
+                    (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0),
+                    (0.1, 0.6, 0.5, 1.0), (0.8, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFFFFFF, 4, 5, 6, 7]),
+        dict(name="restart_strip_degenerate", topology="strip",
+             index_format=0, restart=True,
+             verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
+                    (-0.8, 0.6, 0.5, 1.0), (-0.1, 0.6, 0.5, 1.0),
+                    (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0)],
+             indices=[0, 1, 0xFFFF, 0xFFFF, 0, 1, 2, 3, 0xFFFF, 4, 5],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+        dict(name="restart_strip_prov_first", topology="strip",
+             index_format=0, restart=True, provoking_last=False,
+             verts=[(-0.8, -0.6, 0.5, 1.0), (-0.1, -0.6, 0.5, 1.0),
+                    (-0.8, 0.6, 0.5, 1.0), (-0.1, 0.6, 0.5, 1.0),
+                    (0.1, -0.6, 0.5, 1.0), (0.8, -0.6, 0.5, 1.0),
+                    (0.1, 0.6, 0.5, 1.0), (0.8, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]),
+        dict(name="restart_fan_u16", topology="fan", index_format=0,
+             restart=True,
+             verts=[(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                    (0.0, -0.7, 0.5, 1.0), (0.0, 0.0, 0.5, 1.0),
+                    (0.7, 0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                    (0.0, 0.7, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFF, 0, 4, 5, 6],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77]),
+        dict(name="restart_fan_u32_end", topology="fan", index_format=1,
+             restart=True,
+             verts=[(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                    (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFFFFFF],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -397,10 +445,17 @@ def main() -> int:
         first_index = case.get("first_index", 0)
         vertex_offset = case.get("vertex_offset", 0)
         vertex_base_index = case.get("vertex_base_index", 0)
-        prim_count = case.get(
-            "prim_count",
-            primitive_count(topology,
-                            len(indices) - first_index if indexed else n))
+        restart = bool(case.get("restart", False))
+        if restart:
+            prim_count = case["prim_count"] if "prim_count" in case else \
+                primitive_count(topology, 0, restart=True, indices=indices,
+                                first_index=first_index,
+                                index_format=index_format)
+        else:
+            prim_count = case.get(
+                "prim_count",
+                primitive_count(topology,
+                                len(indices) - first_index if indexed else n))
         index_base = INDEX_BASE + ci * INDEX_CASE_STRIDE
         if indexed:
             fmt = "<H" if index_format == 0 else "<I"
@@ -427,6 +482,8 @@ def main() -> int:
             first_index=first_index,
             vertex_offset=vertex_offset,
             vertex_base_index=vertex_base_index,
+            restart=restart,
+            index_format=index_format,
         )
         scissor = case.get("scissor")
         frags, frag_records = model_fragments(
@@ -467,7 +524,7 @@ def main() -> int:
                      prim_count, 1 if indexed else 0,
                      f"0x{index_base:x}" if indexed else 0,
                      1 if index_format else 0, first_index, vertex_offset,
-                     vertex_base_index]
+                     vertex_base_index, 1 if restart else 0]
         else:
             if scissor is not None:
                 tail += list(scissor)
@@ -570,6 +627,24 @@ def main() -> int:
           struct.unpack_from("<I", strip_first, 16)[0] == 0x11
           and struct.unpack_from("<I", strip_first, 128 + 16)[0] == 0x33,
           "the odd strip triangle starts at the shared previous vertex")
+    restart_last = open(f"{args.out}/restart_strip_u16_records.bin",
+                        "rb").read()
+    restart_first = open(f"{args.out}/restart_strip_prov_first_records.bin",
+                         "rb").read()
+    restart_fan = open(f"{args.out}/restart_fan_u16_records.bin",
+                       "rb").read()
+    check("restart strip resets winding and provoking per segment",
+          struct.unpack_from("<I", restart_last, 16)[0] == 0x33
+          and struct.unpack_from("<I", restart_last, 2 * 128 + 16)[0] == 0x77
+          and struct.unpack_from("<I", restart_first, 16)[0] == 0x11
+          and struct.unpack_from("<I", restart_first, 128 + 16)[0] == 0x33
+          and struct.unpack_from("<I", restart_first,
+                                 2 * 128 + 16)[0] == 0x55,
+          "second segment is an even-parity strip again")
+    check("restart fan resets the origin per segment",
+          struct.unpack_from("<I", restart_fan, 16)[0] == 0x33
+          and struct.unpack_from("<I", restart_fan, 2 * 128 + 16)[0] == 0x66,
+          "the segment's first index is the new fan origin")
     lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
     upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
     diagonal = {(i, i) for i in range(8, 24)}

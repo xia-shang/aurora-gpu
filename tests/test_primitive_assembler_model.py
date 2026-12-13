@@ -219,7 +219,66 @@ def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
     raise ValueError(f"unknown topology {topology!r}")
 
 
-def primitive_count(topology: str, count: int) -> int:
+def index_reset_value(index_format: int) -> int:
+    """Primitive-restart reset value for UINT16/UINT32 (model formats 0/1)."""
+    if index_format == 0:
+        return 0xFFFF
+    if index_format == 1:
+        return 0xFFFFFFFF
+    raise ValueError(f"unknown index format {index_format!r}")
+
+
+def primitive_slots(
+    topology: str,
+    count: int | None = None,
+    *,
+    indices: list[int] | None = None,
+    first_index: int = 0,
+    restart: bool = False,
+    index_format: int = 0,
+) -> list[tuple[int, int, int]]:
+    """Topology positions of every output primitive.
+
+    Positions are relative to ``first_index`` for indexed draws. Primitive
+    restart splits the index list into segments; each segment restarts the
+    strip winding parity and the fan origin, and reset values are never vertex
+    references.
+    """
+    if not restart:
+        if count is None:
+            count = primitive_count(
+                topology,
+                (len(indices) - first_index) if indices is not None else 0)
+        return [topology_positions(topology, t) for t in range(count)]
+    if topology == "list":
+        raise ValueError("primitive restart is defined for strips/fans")
+    if indices is None:
+        raise ValueError("primitive restart needs an index list")
+    reset = index_reset_value(index_format)
+    slots: list[tuple[int, int, int]] = []
+    begin = first_index
+    for i in range(first_index, len(indices) + 1):
+        if i != len(indices) and indices[i] != reset:
+            continue
+        length = i - begin
+        for j in range(max(0, length - 2)):
+            if topology == "strip":
+                slots.append((begin + j + (j & 1),
+                              begin + j + ((j & 1) ^ 1),
+                              begin + j + 2))
+            else:
+                slots.append((begin, begin + j + 1, begin + j + 2))
+        begin = i + 1
+    return slots
+
+
+def primitive_count(topology: str, count: int, *,
+                    restart: bool = False, indices: list[int] | None = None,
+                    first_index: int = 0, index_format: int = 0) -> int:
+    if restart:
+        return len(primitive_slots(
+            topology, indices=indices, first_index=first_index,
+            restart=True, index_format=index_format))
     if topology == "list":
         return count // 3
     return max(0, count - 2)
@@ -243,6 +302,8 @@ def assemble(
     first_index: int = 0,
     vertex_offset: int = 0,
     vertex_base_index: int = 0,
+    restart: bool = False,
+    index_format: int = 0,
 ) -> Assembled:
     raw = [
         clip_vertex(
@@ -263,13 +324,22 @@ def assemble(
             transformed.append(to_screen(v, vp))
 
     indexed = indices is not None
-    if prim_count is None:
-        prim_count = primitive_count(
-            topology, (len(indices) - first_index) if indexed
-            else len(vertices))
+    if restart:
+        slots = [p for triple in primitive_slots(
+            topology, indices=indices, first_index=first_index,
+            restart=True, index_format=index_format) for p in triple]
+        if prim_count is None:
+            prim_count = len(slots) // 3
+    else:
+        if prim_count is None:
+            prim_count = primitive_count(
+                topology, (len(indices) - first_index) if indexed
+                else len(vertices))
+        slots = [p for t in range(prim_count)
+                 for p in topology_positions(topology, t)]
 
     def slot(prim: int, k: int) -> int:
-        pos = topology_positions(topology, prim)[k]
+        pos = slots[3 * prim + k]
         if not indexed:
             return pos
         return vertex_offset + indices[first_index + pos] - vertex_base_index
@@ -468,6 +538,46 @@ class TestTopology(unittest.TestCase):
         model = assemble(verts, topology="fan", indices=[0, 1, 2, 3, 4],
                          vertex_offset=1, vertex_base_index=1)
         self.assertEqual(len(model.triangles), 3)
+
+    def test_restart_slots(self) -> None:
+        # Two strip segments; the second restarts winding parity at j=0. The
+        # reset occupies an index slot, so the second segment starts at slot 5.
+        indices = [0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7]
+        slots = primitive_slots("strip", indices=indices, restart=True)
+        self.assertEqual(slots, [(0, 1, 2), (2, 1, 3),
+                                 (5, 6, 7), (7, 6, 8)])
+        self.assertEqual(len(slots), primitive_count(
+            "strip", 0, restart=True, indices=indices))
+        # Degenerate/empty segments generate nothing.
+        degenerate = [0, 1, 0xFFFF, 0xFFFF, 2, 3, 4, 0xFFFF, 5, 6]
+        self.assertEqual(
+            primitive_slots("strip", indices=degenerate, restart=True),
+            [(4, 5, 6)])
+        # UINT32 uses 0xFFFFFFFF as the reset value; 0xFFFF is a normal index.
+        u32 = primitive_slots("strip", indices=[0, 1, 2, 0xFFFF, 3, 4],
+                              restart=True, index_format=1)
+        self.assertEqual(len(u32), 4)
+        u32_split = primitive_slots(
+            "strip", indices=[0, 1, 2, 0xFFFFFFFF, 3, 4],
+            restart=True, index_format=1)
+        self.assertEqual(len(u32_split), 1)
+        # firstIndex offsets every returned slot; leading entries are ignored.
+        shifted = primitive_slots(
+            "strip", indices=[9, 9, 0, 1, 2, 3, 0xFFFF, 4, 5],
+            first_index=2, restart=True)
+        self.assertEqual(shifted, [(2, 3, 4), (4, 3, 5)])
+
+    def test_restart_fan_and_provoking(self) -> None:
+        verts = [(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                 (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                 (0.7, 0.7, 0.5, 1.0), (0.0, 0.7, 0.5, 1.0)]
+        model = assemble(verts, topology="fan",
+                         indices=[0, 1, 2, 3, 0xFFFF, 0, 4, 5],
+                         payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66],
+                         restart=True)
+        self.assertEqual(model.primitive_ids, [0, 1, 2])
+        self.assertEqual([t[0].payload for t in model.triangles],
+                         [0x33, 0x44, 0x66])
 
 
 if __name__ == "__main__":

@@ -30,6 +30,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val indexFirst = Input(UInt(32.W))
   val vertexOffset = Input(SInt(32.W))
   val vertexBaseIndex = Input(UInt(32.W))
+  // G6.1c primitive restart for triangle strips/fans. The reset value comes
+  // from the index format (0xFFFF for UINT16, 0xFFFFFFFF for UINT32); a
+  // reset index ends the current strip/fan segment and is not a vertex.
+  val restartEnable = Input(Bool())
   val inStride = Input(UInt(16.W))
   val triBase = Input(UInt(c.addrBits.W))
   val primCountAddr = Input(UInt(c.addrBits.W))
@@ -70,6 +74,10 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   *  - fetches up to three vertex indices (directly or through an optional
   *    UINT16/UINT32 index buffer) and the corresponding vertex-shader
   *    records,
+  *  - for indexed strips/fans with `restartEnable`, treats the index type's
+  *    reset value (0xFFFF/0xFFFFFFFF) as a segment boundary, restarting the
+  *    strip winding parity and the fan origin, and never fetches it as a
+  *    vertex,
   *  - converts the IEEE-754 clip-space `x,y,z,w` to signed Q32.32,
   *  - clips the triangle against the Vulkan depth range (`0 <= z <= w`) and
   *    an axis-aligned guard band (`|x|,|y| <= guard*w`), interpolating new
@@ -207,6 +215,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val indexFirst = RegInit(0.U(32.W))
   val vertexOffset = RegInit(0.S(32.W))
   val vertexBaseIndex = RegInit(0.U(32.W))
+  val restartEnable = RegInit(false.B)
   val inStride = RegInit(0.U(16.W))
   val triBase = RegInit(0.U(c.addrBits.W))
   val primCountAddr = RegInit(0.U(c.addrBits.W))
@@ -236,6 +245,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   // Non-indexed draws use the topology position directly; indexed draws map
   // the fetched index through vertexOffset/vertexBaseIndex.
   val fetchStage = RegInit(0.U(32.W))
+  // Restart-aware topology cursor. `slotBase` is the index slot (relative to
+  // `indexFirst`) where the current strip/fan segment starts; `segPrim` is the
+  // number of primitives already processed in that segment. Both reset on a
+  // restart index so strip winding parity and the fan origin restart with the
+  // new segment. Without restart slotBase stays 0 and segPrim tracks `tri`.
+  val slotBase = RegInit(0.U(32.W))
+  val segPrim = RegInit(0.U(32.W))
   val inV = Reg(Vec(3, new ClipVertex))
   val provPayload = RegInit(0.U(32.W))
 
@@ -284,6 +300,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
     (io.topology > 2.U) ||
+    // Vulkan forbids primitive restart for list topologies; strips and fans
+    // may enable it (a non-indexed draw simply ignores the setting).
+    (io.restartEnable && io.topology === 0.U) ||
     (io.indexed && (io.indexBase(0) =/= 0.U ||
       (io.indexFormat && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
@@ -434,18 +453,22 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
   // Topology position for the vertex currently being fetched. Triangle strips
   // swap the first two vertices of every odd triangle so the winding matches
-  // the first one; fans always start at vertex 0.
+  // the first one; fans always start at the segment's first vertex. The
+  // segment cursor (slotBase/segPrim) restarts at every primitive-restart
+  // index, so both the strip parity and the fan origin are segment-local.
   val primPos = Wire(UInt(32.W))
   primPos := 0.U
   switch(topology) {
     is(0.U) { primPos := (tri << 1) + tri + vfetch }
     is(1.U) {
+      val base = slotBase + segPrim
       primPos := Mux(vfetch === 0.U,
-        Mux(tri(0), tri + 1.U, tri),
-        Mux(vfetch === 1.U, Mux(tri(0), tri, tri + 1.U), tri + 2.U))
+        base + (segPrim & 1.U),
+        Mux(vfetch === 1.U, base + ((segPrim(0) ^ 1.U)),
+          base + 2.U))
     }
     is(2.U) {
-      primPos := Mux(vfetch === 0.U, 0.U, tri + vfetch)
+      primPos := Mux(vfetch === 0.U, slotBase, slotBase + segPrim + vfetch)
     }
   }
 
@@ -507,6 +530,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         indexFirst := io.indexFirst
         vertexOffset := io.vertexOffset
         vertexBaseIndex := io.vertexBaseIndex
+        restartEnable := io.restartEnable
         inStride := io.inStride
         triBase := io.triBase
         primCountAddr := io.primCountAddr
@@ -531,6 +555,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         tri := 0.U
         vfetch := 0.U
         fetchStage := 0.U
+        slotBase := 0.U
+        segPrim := 0.U
         tvIdx := 0.U
         fault := 0.U
         done := false.B
@@ -566,9 +592,20 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         val line = io.mem.resp.bits.data
         val raw = Mux(indexFormat, extractWord(line, idxOff),
           (line >> (idxOff << 3))(15, 0).pad(32))
+        // Primitive restart is defined only for strip/fan topologies. The
+        // reset value depends on the index type and is never a vertex index:
+        // it ends the current segment and the assembler retries the same
+        // output primitive from the index after the reset.
+        val resetValue = Mux(indexFormat, "hffffffff".U(32.W), "hffff".U(32.W))
+        val isRestart = restartEnable && topology =/= 0.U && raw === resetValue
         val effective = vertexOffset.pad(64) + raw.zext.asSInt.pad(64)
         val staged = effective - vertexBaseIndex.pad(64).asSInt
-        when(staged < 0.S || staged >= vertexCount.pad(64).asSInt) {
+        when(isRestart) {
+          slotBase := primPos + 1.U
+          segPrim := 0.U
+          vfetch := 0.U
+          state := sVertStart
+        }.elsewhen(staged < 0.S || staged >= vertexCount.pad(64).asSInt) {
           fault := MaxFaultIndex.U
           state := sAbort
         }.otherwise {
@@ -855,6 +892,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         tvIdx := 0.U
       }.otherwise {
         tri := tri + 1.U
+        segPrim := segPrim + 1.U
         vfetch := 0.U
         state := sVertStart
       }
