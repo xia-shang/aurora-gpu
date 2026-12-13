@@ -1,0 +1,14 @@
+#version 450
+// Specialization constants compiled at their declared default values.  The
+// compiler has no pipeline-time specialization map, so OpSpecConstant /
+// True / False / Composite behave like the corresponding constants.
+layout(constant_id = 0) const int kScale = 3;
+layout(constant_id = 1) const float kBias = 1.25;
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer B { float v[]; } b;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    b.v[i] = b.v[i] * float(kScale) + kBias;
+}

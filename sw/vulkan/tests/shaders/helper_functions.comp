@@ -1,0 +1,54 @@
+#version 450
+// Non-entry GLSL helper functions.  glslang keeps these as real SPIR-V
+// functions (OpFunctionCall); the Aurora pipeline emits them as internal LLVM
+// functions and AlwaysInliner expands them into @main, because AISA has no
+// call/return instruction.  The helpers deliberately cover scalar, vector and
+// matrix parameters/returns plus control flow.
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer B { float v[]; } b;
+
+float sat(float x) {
+    return clamp(x, 0.0, 1.0);
+}
+
+vec3 tint(vec3 c, float k) {
+    float s = sat(k);
+    return c * s + vec3(s);
+}
+
+mat3 basis(vec3 n) {
+    return mat3(vec3(n.x, 0.0, 0.0),
+                vec3(0.0, n.y, 0.0),
+                vec3(0.0, 0.0, n.z));
+}
+
+// Matrix by-value parameter, vector result, and a matrix builtin inside.
+vec4 project(mat4 m, vec4 p) {
+    return transpose(m) * p;
+}
+
+// Helper with a loop and a call to another helper.
+float accum(float x, int n) {
+    float s = 0.0;
+    for (int i = 0; i < n; ++i) {
+        s += sat(x * float(i));
+    }
+    return s;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    float x = b.v[i];
+    vec3 n = vec3(x, 1.0, 2.0);
+    mat3 b3 = basis(n);
+    mat4 m = mat4(vec4(1.0, 0.0, 0.0, 0.0),
+                  vec4(0.0, 2.0, 0.0, 0.0),
+                  vec4(0.0, 0.0, 3.0, 0.0),
+                  vec4(0.1, 0.2, 0.3, 1.0));
+    vec4 p = vec4(x, 0.5, -1.0, 1.0);
+    vec4 q = project(m, p);
+    vec3 c = tint(q.xyz, x);
+    b.v[i] = sat(c.x) + c.y * 0.5 + c.z * 0.25 + b3[0][1] +
+             accum(x, 3) * 0.0;
+}

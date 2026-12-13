@@ -104,6 +104,7 @@ enum SpvOp : uint16_t {
     OpCompositeConstruct = 80,
     OpCompositeExtract = 81,
     OpCopyObject = 83,
+    OpTranspose = 84,
     OpConvertFToU = 109,
     OpConvertFToS = 110,
     OpConvertSToF = 111,
@@ -157,6 +158,11 @@ enum SpvOp : uint16_t {
     OpBitwiseAnd = 199,
     OpNot = 200,
     OpVectorTimesScalar = 142,
+    OpMatrixTimesScalar = 143,
+    OpVectorTimesMatrix = 144,
+    OpMatrixTimesVector = 145,
+    OpMatrixTimesMatrix = 146,
+    OpDot = 148,
     OpControlBarrier = 224,
     OpMemoryBarrier = 225,
     // Atomics (32-bit integer subset implemented; see atomic()).
@@ -211,7 +217,10 @@ enum SpvOp : uint16_t {
 enum SpvDecoration : uint32_t {
     DecBlock = 2,
     DecBufferBlock = 3,
+    DecRowMajor = 4,
+    DecColMajor = 5,
     DecArrayStride = 6,
+    DecMatrixStride = 7,
     DecBuiltIn = 11,
     DecNoPerspective = 13,
     DecFlat = 14,
@@ -293,6 +302,7 @@ struct Type {
         Int,
         Float,
         Vector,
+        Matrix,
         RuntimeArray,
         Array,
         Struct,
@@ -341,6 +351,12 @@ struct Decoration {
     uint32_t location = 0;
     std::map<uint32_t, uint32_t> member_offsets;
     std::map<uint32_t, uint32_t> member_builtins;
+    // MatrixStride for struct members (std430/std140 column stride).
+    std::map<uint32_t, uint32_t> member_matrix_strides;
+    std::set<uint32_t> member_row_major;
+    // MatrixStride on a pointer/array element type (rare but legal).
+    bool has_matrix_stride = false;
+    uint32_t matrix_stride = 0;
 };
 
 struct Variable {
@@ -363,6 +379,9 @@ struct Block {
 struct Function {
     uint32_t id = 0;
     uint32_t return_type = 0;
+    std::vector<uint32_t> param_types;
+    std::vector<uint32_t> param_ids;
+    std::map<uint32_t, Variable> vars;
     std::vector<Block> blocks;
 };
 
@@ -387,13 +406,20 @@ struct Emitted {
     bool storage_image = false;
     uint32_t storage_desc = 0;
     std::vector<Emitted> comps;
+    // Matrix values are scalarised column-major into `comps` with `rows`
+    // entries per column.  `matrix` keeps them distinct from vectors: the
+    // AISA data path is scalar either way, but matrix operations need shape.
+    bool matrix = false;
+    uint32_t rows = 0;
 
-    bool is_vector() const { return !comps.empty(); }
+    bool is_vector() const { return !comps.empty() && !matrix; }
+    bool is_matrix() const { return matrix; }
     uint32_t count() const {
+        if (is_matrix()) return static_cast<uint32_t>(comps.size());
         return is_vector() ? static_cast<uint32_t>(comps.size()) : 1;
     }
     const Emitted& comp(uint32_t i) const {
-        return is_vector() ? comps[i] : *this;
+        return (is_vector() || is_matrix()) ? comps[i] : *this;
     }
 };
 
@@ -425,6 +451,13 @@ struct Ptr {
     uint32_t coop_tile = 0;
     uint32_t tex_desc = 0;
     uint32_t storage_desc = 0;
+    // Matrix stride when this pointer addresses a matrix (set from the struct
+    // member's MatrixStride).  Zero means "packed columns" (local storage).
+    uint32_t matrix_stride = 0;
+    // Function-storage aggregate lowering: a matrix or vector variable is a
+    // list of scalar allocas; `scalar_element` is the flattened element index.
+    std::vector<std::string> scalars;
+    uint32_t scalar_element = 0;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -603,6 +636,7 @@ private:
             case OpTypeInt:
             case OpTypeFloat:
             case OpTypeVector:
+            case OpTypeMatrix:
             case OpTypeRuntimeArray:
             case OpTypeArray:
             case OpTypeStruct:
@@ -610,10 +644,6 @@ private:
             case OpTypeFunction:
             case OpTypeCooperativeMatrixKHR:
                 return handle_type(op, a, error);
-            case OpTypeMatrix:
-                return fail(error,
-                            "matrix types are not supported (copy the rows "
-                            "as vectors, like the cube demo)");
             case OpTypeImage:
             case OpTypeSampler:
             case OpTypeSampledImage:
@@ -626,14 +656,16 @@ private:
             case OpConstantFalse:
             case OpConstantComposite:
             case OpConstantNull:
-                return handle_constant(op, a, error);
             case OpSpecConstant:
             case OpSpecConstantTrue:
             case OpSpecConstantFalse:
             case OpSpecConstantComposite:
+                return handle_constant(op, a, error);
             case OpSpecConstantOp:
                 return fail(error,
-                            "specialization constants are not supported");
+                            "OpSpecConstantOp is not supported (specialization "
+                            "constants are compiled at their default values; "
+                            "move arithmetic on them into the shader body)");
             case OpDecorate:
             case OpMemberDecorate:
                 return handle_decoration(op, a, error);
@@ -649,7 +681,10 @@ private:
                         return fail(error,
                                     "only Function storage-class variables are "
                                     "allowed inside a function");
-                    function_vars_[a[1]] = v;
+                    if (!cur_fn_)
+                        return fail(error, "function variable outside a "
+                                           "function");
+                    cur_fn_->vars[a[1]] = v;
                 } else {
                     variables_[a[1]] = v;
                 }
@@ -657,27 +692,34 @@ private:
             }
             case OpFunction: {
                 if (in_function_)
-                    return fail(error, "only one function is supported");
+                    return fail(error, "nested OpFunction is malformed");
                 if (a.size() < 4) return fail(error, "malformed OpFunction");
                 in_function_ = true;
-                fn_.id = a[1];
-                fn_.return_type = a[0];
+                Function f;
+                f.id = a[1];
+                f.return_type = a[0];
+                functions_.push_back(std::move(f));
+                cur_fn_ = &functions_.back();
                 return true;
             }
-            case OpFunctionParameter:
-                return fail(error,
-                            "function parameters/helper functions are not "
-                            "supported");
+            case OpFunctionParameter: {
+                if (!in_function_ || !cur_fn_ || a.size() < 2)
+                    return fail(error, "malformed OpFunctionParameter");
+                cur_fn_->param_types.push_back(a[0]);
+                cur_fn_->param_ids.push_back(a[1]);
+                return true;
+            }
             case OpFunctionEnd:
                 if (!in_function_) return fail(error, "stray OpFunctionEnd");
                 in_function_ = false;
+                cur_fn_ = nullptr;
                 return true;
             case OpLabel: {
-                if (!in_function_ || a.empty())
+                if (!in_function_ || !cur_fn_ || a.empty())
                     return fail(error, "stray OpLabel");
                 Block b;
                 b.id = a[0];
-                fn_.blocks.push_back(b);
+                cur_fn_->blocks.push_back(b);
                 return true;
             }
             default:
@@ -687,11 +729,11 @@ private:
     }
 
     bool append(uint16_t op, const std::vector<uint32_t>& args) {
-        if (fn_.blocks.empty()) return false;
+        if (!cur_fn_ || cur_fn_->blocks.empty()) return false;
         Insn i;
         i.op = op;
         i.args = args;
-        fn_.blocks.back().insns.push_back(std::move(i));
+        cur_fn_->blocks.back().insns.push_back(std::move(i));
         return true;
     }
 
@@ -717,6 +759,12 @@ private:
             case OpTypeVector:
                 if (a.size() < 3) return fail(error, "malformed OpTypeVector");
                 t.kind = Type::Vector;
+                t.elem = a[1];
+                t.count = a[2];
+                break;
+            case OpTypeMatrix:
+                if (a.size() < 3) return fail(error, "malformed OpTypeMatrix");
+                t.kind = Type::Matrix;
                 t.elem = a[1];
                 t.count = a[2];
                 break;
@@ -790,9 +838,12 @@ private:
         if (a.size() < 2) return fail(error, "malformed constant");
         Constant c;
         c.type = a[0];
-        c.composite = (op == OpConstantComposite);
-        if (op == OpConstantTrue || op == OpConstantFalse) {
-            c.words = {op == OpConstantTrue ? 1u : 0u};
+        c.composite = (op == OpConstantComposite ||
+                       op == OpSpecConstantComposite);
+        if (op == OpConstantTrue || op == OpConstantFalse ||
+            op == OpSpecConstantTrue || op == OpSpecConstantFalse) {
+            c.words = {(op == OpConstantTrue || op == OpSpecConstantTrue) ? 1u
+                                                                         : 0u};
         } else if (op == OpConstantNull) {
             c.words = {0u};
         } else {
@@ -814,6 +865,10 @@ private:
                 decorations_[target].member_offsets[member] = a[3];
             else if (dec == DecBuiltIn && a.size() >= 4)
                 decorations_[target].member_builtins[member] = a[3];
+            else if (dec == DecMatrixStride && a.size() >= 4)
+                decorations_[target].member_matrix_strides[member] = a[3];
+            else if (dec == DecRowMajor)
+                decorations_[target].member_row_major.insert(member);
             return true;
         }
         const uint32_t dec = a[1];
@@ -824,6 +879,10 @@ private:
             case DecArrayStride:
                 d.has_stride = true;
                 d.array_stride = a.size() >= 3 ? a[2] : 0;
+                break;
+            case DecMatrixStride:
+                d.has_matrix_stride = true;
+                d.matrix_stride = a.size() >= 3 ? a[2] : 0;
                 break;
             case DecBuiltIn:
                 d.has_builtin = true;
@@ -880,6 +939,33 @@ private:
             return size_bytes(t->elem);
         return 0;
     }
+    // Matrix shape helpers.  A matrix type's `elem` is its column vector type
+    // and `count` is the number of columns.
+    uint32_t matrix_rows(uint32_t type_id) const {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Matrix) return 0;
+        const Type* col = type_of(t->elem);
+        return col && col->kind == Type::Vector ? col->count : 0;
+    }
+    uint32_t matrix_cols(uint32_t type_id) const {
+        const Type* t = type_of(type_id);
+        return t && t->kind == Type::Matrix ? t->count : 0;
+    }
+    // Column stride of a matrix in memory.  An explicit MatrixStride/ArrayStride
+    // wins; otherwise std430's natural stride is used (vec2 -> 8, vec3/vec4 ->
+    // 16).  Local matrices are packed and never use this path.
+    uint32_t matrix_stride(uint32_t type_id) const {
+        auto dit = decorations_.find(type_id);
+        if (dit != decorations_.end()) {
+            if (dit->second.has_matrix_stride && dit->second.matrix_stride)
+                return dit->second.matrix_stride;
+            if (dit->second.has_stride && dit->second.array_stride)
+                return dit->second.array_stride;
+        }
+        const uint32_t rows = matrix_rows(type_id);
+        if (rows == 0) return 0;
+        return rows <= 2 ? rows * 4 : 16;
+    }
     uint32_t size_bytes(uint32_t type_id) const {
         const Type* t = type_of(type_id);
         if (!t) return 0;
@@ -888,6 +974,8 @@ private:
             case Type::Int:
             case Type::Float: return t->width / 8;
             case Type::Vector: return t->count * size_bytes(t->elem);
+            case Type::Matrix:
+                return matrix_cols(type_id) * matrix_stride(type_id);
             case Type::Array: {
                 auto it = array_lengths_.find(type_id);
                 const uint32_t n = it == array_lengths_.end() ? 0 : it->second;
@@ -905,7 +993,15 @@ private:
                         off = dit->second.member_offsets.at(mi);
                     else
                         off = total;
-                    const uint32_t sz = size_bytes(t->members[m]);
+                    const uint32_t sz = [&] {
+                        const Type* mt = type_of(t->members[m]);
+                        if (mt && mt->kind == Type::Matrix && dit !=
+                            decorations_.end() &&
+                            dit->second.member_matrix_strides.count(mi))
+                            return mt->count *
+                                   dit->second.member_matrix_strides.at(mi);
+                        return size_bytes(t->members[m]);
+                    }();
                     const uint32_t align = sz >= 16 ? 16 : (sz == 0 ? 1 : sz);
                     uint32_t next = off + sz;
                     if (m + 1 < t->members.size())
@@ -985,12 +1081,28 @@ private:
 
     // ----- preparation -----------------------------------------------------
     bool prepare(std::string* error) {
-        const Type* rt = type_of(fn_.return_type);
-        if (!rt || rt->kind != Type::Void)
-            return fail(error, "the entry point must return void");
-        if (fn_.id != entry_id_)
+        for (const Function& f : functions_) {
+            if (f.id != entry_id_) continue;
+            if (entry_fn_) return fail(error, "duplicate entry function");
+            entry_fn_ = &f;
+        }
+        if (!entry_fn_)
             return fail(error, "OpEntryPoint does not name the module's "
                                "function");
+        const Type* rt = type_of(entry_fn_->return_type);
+        if (!rt || rt->kind != Type::Void)
+            return fail(error, "the entry point must return void");
+        if (!entry_fn_->param_types.empty())
+            return fail(error, "the entry point must not take parameters");
+        for (const Function& f : functions_) {
+            if (f.id == entry_id_) continue;
+            for (const Type* bad : {type_of(f.return_type)})
+                if (!bad) return fail(error, "helper function has an unknown "
+                                             "return type");
+            for (uint32_t ptid : f.param_types)
+                if (!type_of(ptid))
+                    return fail(error, "helper parameter has an unknown type");
+        }
         graphics_ = exec_model_ != ExecutionModelGLCompute;
         // Resolve OpTypeArray lengths first (needed by size_bytes).
         for (const auto& kv : types_) {
@@ -1001,6 +1113,12 @@ private:
             array_lengths_[kv.first] = n;
         }
         if (!resolve_coop_types(error)) return false;
+        for (const auto& kv : decorations_) {
+            if (!kv.second.member_row_major.empty())
+                return fail(error,
+                            "row-major matrix layout (RowMajor) is not "
+                            "supported; declare the block column-major");
+        }
         if (!assign_bindings(error)) return false;
 
         for (const auto& kv : variables_) {
@@ -1125,21 +1243,22 @@ private:
                                            "' is not supported");
             }
         }
-        for (const auto& kv : function_vars_) {
-            const Variable& v = kv.second;
-            const Type* vt = type_of(v.type);
-            const Type* pt = vt && vt->kind == Type::Pointer
-                                 ? type_of(vt->elem)
-                                 : nullptr;
-            if (!pt) return fail(error, "function variable has a bad type");
-            if (pt->kind == Type::Vector)
-                return fail(error,
-                            "vector function variables are not supported");
-            if (pt->kind != Type::Coop && size_bytes(vt->elem) == 0)
-                return fail(error, "function variable has an unsized type");
+        for (const Function& f : functions_) {
+            for (const auto& kv : f.vars) {
+                const Variable& v = kv.second;
+                const Type* vt = type_of(v.type);
+                const Type* pt = vt && vt->kind == Type::Pointer
+                                     ? type_of(vt->elem)
+                                     : nullptr;
+                if (!pt)
+                    return fail(error, "function variable has a bad type");
+                if (pt->kind != Type::Coop && size_bytes(vt->elem) == 0)
+                    return fail(error,
+                                "function variable has an unsized type");
+            }
         }
         if (graphics_) {
-            for (const Block& b : fn_.blocks)
+            for (const Block& b : entry_fn_->blocks)
                 for (const Insn& ins : b.insns)
                     if (ins.op == OpKill ||
                         ins.op == OpDemoteToHelperInvocation)
@@ -1488,6 +1607,167 @@ private:
     }
 
     // ----- LLVM IR emission ------------------------------------------------
+    // ----- function signatures (helper functions are inlined by `opt`) ----
+    // Scalar members of a vector/matrix signature, or 1 for a scalar and 0
+    // for void.  Matrix columns are flattened column-major.
+    uint32_t value_scalars(const Type* t) const {
+        if (!t) return 0;
+        if (t->kind == Type::Vector) return t->count;
+        if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            return col && col->kind == Type::Vector
+                       ? t->count * col->count
+                       : 0;
+        }
+        return t->kind == Type::Void ? 0 : 1;
+    }
+
+    const Type* scalar_of(const Type* t) const {
+        if (!t) return nullptr;
+        if (t->kind == Type::Vector) return type_of(t->elem);
+        if (t->kind == Type::Matrix) {
+            const Type* col = type_of(t->elem);
+            return col && col->kind == Type::Vector ? type_of(col->elem)
+                                                    : nullptr;
+        }
+        return t;
+    }
+
+    // LLVM type used for a by-value helper-function parameter or return.
+    // Scalars keep their promoted type; vectors and matrices become a literal
+    // struct of scalars.  AlwaysInliner + instcombine remove the packaging.
+    bool signature_type(const Type* t, std::string* out, std::string* error) {
+        out->clear();
+        if (!t) return fail(error, "signature has an unknown type");
+        if (t->kind == Type::Void) {
+            *out = "void";
+            return true;
+        }
+        if (t->kind == Type::Pointer) {
+            *out = "ptr";
+            return true;
+        }
+        const Type* st = scalar_of(t);
+        if (!st) return fail(error, "signature has no scalar element type");
+        const std::string sty = promoted_ty(*st);
+        if (sty.empty())
+            return fail(error, "signature scalar type is not supported");
+        const uint32_t n = value_scalars(t);
+        if (n == 0)
+            return fail(error, "signature type has zero scalar elements");
+        if (n == 1) {
+            *out = sty;
+            return true;
+        }
+        *out = "{ ";
+        for (uint32_t i = 0; i < n; ++i) {
+            if (i) *out += ", ";
+            *out += sty;
+        }
+        *out += " }";
+        return true;
+    }
+
+    bool emit_function(const Function& f, bool entry, std::string* error) {
+        values_.clear();
+        ptrs_.clear();
+        alloca_names_.clear();
+        aggregate_slots_.clear();
+        coop_var_tiles_.clear();
+        forward_ids_.clear();
+        switch_blocks_.clear();
+        emit_fn_ = &f;
+
+        const Type* ret = type_of(f.return_type);
+        std::string ret_ty;
+        if (!signature_type(ret, &ret_ty, error)) return false;
+
+        std::vector<std::string> param_tys;
+        for (uint32_t ptid : f.param_types) {
+            std::string pty;
+            if (!signature_type(type_of(ptid), &pty, error)) return false;
+            param_tys.push_back(pty);
+        }
+
+        os_ << "define " << (entry ? "" : "internal ") << ret_ty
+            << " @" << (entry ? "main" : ("fn" + std::to_string(f.id)))
+            << "(";
+        for (size_t i = 0; i < f.param_ids.size(); ++i) {
+            if (i) os_ << ", ";
+            os_ << param_tys[i] << " %p" << f.param_ids[i];
+        }
+        os_ << ")" << (entry ? "" : " alwaysinline") << " {\n";
+
+        bind_parameters(f, param_tys, error);
+
+        bool first = true;
+        for (const Block& b : f.blocks) {
+            os_ << "bb" << b.id << ":\n";
+            if (first) {
+                if (!emit_function_prologue(f, error)) return false;
+                first = false;
+            }
+            for (const Insn& ins : b.insns) {
+                if (ins.op == OpVariable) continue;
+                if (!lower_insn(ins, error)) return false;
+                if (produces_result(ins.op) && ins.args.size() > 1)
+                    alias_forward_result(ins.args[1]);
+            }
+        }
+        for (const std::string& block : switch_blocks_) os_ << block;
+        os_ << "}\n";
+        return true;
+    }
+
+    // Materialise helper-function parameters as the scalarised SSA values the
+    // rest of the front-end uses.
+    bool bind_parameters(const Function& f,
+                         const std::vector<std::string>& param_tys,
+                         std::string* error) {
+        for (size_t i = 0; i < f.param_ids.size(); ++i) {
+            const uint32_t id = f.param_ids[i];
+            const Type* t = type_of(f.param_types[i]);
+            if (!t) return fail(error, "helper parameter has a bad type");
+            Emitted e;
+            const std::string arg = "%p" + std::to_string(id);
+            if (param_tys[i] == "void")
+                return fail(error, "helper parameter cannot be void");
+            if (t->kind == Type::Pointer) {
+                const Type* pointee = type_of(t->elem);
+                if (!pointee || t->width != StorageFunction)
+                    return fail(error,
+                                "helper pointer parameters must point at "
+                                "Function storage");
+                Ptr p;
+                p.space = Ptr::Space::Function;
+                p.llvm = arg;
+                p.cur_type = t->elem;
+                ptrs_[id] = p;
+                continue;
+            }
+            if (t->kind == Type::Vector || t->kind == Type::Matrix) {
+                const Type* st = scalar_of(t);
+                e.ty = promoted_ty(*st);
+                e.matrix = t->kind == Type::Matrix;
+                if (e.matrix) e.rows = matrix_rows(f.param_types[i]);
+                for (uint32_t k = 0; k < value_scalars(t); ++k) {
+                    Emitted ce;
+                    ce.ty = e.ty;
+                    ce.text = tmp_expr("extractvalue " + param_tys[i] + " " +
+                                       arg + ", " + std::to_string(k));
+                    e.comps.push_back(ce);
+                }
+                e.uniform = false;
+            } else {
+                e.ty = promoted_ty(*t);
+                e.text = arg;
+                e.uniform = false;
+            }
+            values_[id] = e;
+        }
+        return true;
+    }
+
     bool emit(std::string* error) {
         os_ << "; Aurora SPIR-V -> LLVM IR front-end\n";
         os_ << "; entry point: " << entry_name_ << "\n";
@@ -1549,28 +1829,24 @@ private:
             os_ << decl << "\n";
         }
         os_ << "\n";
-        os_ << "define void @main() {\n";
-        bool first = true;
-        for (const Block& b : fn_.blocks) {
-            os_ << "bb" << b.id << ":\n";
-            if (first) {
-                if (!emit_entry_prologue(error)) return false;
-                first = false;
-            }
-            for (const Insn& ins : b.insns) {
-                if (ins.op == OpVariable) continue;
-                if (!lower_insn(ins, error)) return false;
-                if (produces_result(ins.op) && ins.args.size() > 1)
-                    alias_forward_result(ins.args[1]);
-            }
+        // Helper functions first (in any order; calls may be forward).
+        for (const Function& f : functions_) {
+            if (f.id == entry_id_) continue;
+            if (!emit_function(f, false, error)) return false;
+            os_ << "\n";
         }
-        for (const std::string& block : switch_blocks_) os_ << block;
-        os_ << "}\n";
+        for (const Function& f : functions_) {
+            if (f.id != entry_id_) continue;
+            if (!emit_function(f, true, error)) return false;
+        }
         return true;
     }
 
-    bool emit_entry_prologue(std::string* error) {
-        for (const auto& kv : function_vars_) {
+    // Function-storage prologue.  Scalars use a single alloca; vectors and
+    // matrices become one alloca per scalar element so mem2reg can promote
+    // them (LLVM's mem2reg does not promote aggregate allocas).
+    bool emit_function_prologue(const Function& f, std::string* error) {
+        for (const auto& kv : f.vars) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
             const Type* pt = vt && vt->kind == Type::Pointer
@@ -1595,6 +1871,28 @@ private:
                 emit_line("call void @aurora.coop_fill(i32 " +
                           std::to_string(tile) + ", i32 " +
                           std::to_string(bits) + ")");
+                continue;
+            }
+            if (pt->kind == Type::Vector || pt->kind == Type::Matrix) {
+                const Type* st = scalar_of(pt);
+                const std::string sty = st ? promoted_ty(*st) : "";
+                if (sty.empty() || sty == "ptr")
+                    return fail(error, "unsupported aggregate variable type");
+                const uint32_t n = value_scalars(pt);
+                std::vector<std::string> slots;
+                slots.reserve(n);
+                for (uint32_t k = 0; k < n; ++k) {
+                    const std::string name =
+                        "%var" + std::to_string(kv.first) + "_" +
+                        std::to_string(k);
+                    slots.push_back(name);
+                    os_ << "  " << name << " = alloca " << sty << ", align "
+                        << align_of(sty) << "\n";
+                    os_ << "  store " << sty << " " << zero_literal(sty)
+                        << ", ptr " << name << ", align " << align_of(sty)
+                        << "\n";
+                }
+                aggregate_slots_[kv.first] = std::move(slots);
                 continue;
             }
             const std::string ty = promoted_ty(*pt);
@@ -1709,7 +2007,7 @@ private:
             }
             ptrs_[kv.first] = p;
         }
-        for (const auto& kv : function_vars_) {
+        for (const auto& kv : f.vars) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
             const Type* pt = vt && vt->kind == Type::Pointer
@@ -1722,6 +2020,10 @@ private:
             if (pt->kind == Type::Coop) {
                 p.space = Ptr::Space::Coop;
                 p.coop_tile = coop_var_tiles_.at(kv.first);
+            } else if (pt->kind == Type::Vector ||
+                       pt->kind == Type::Matrix) {
+                p.space = Ptr::Space::Function;
+                p.scalars = aggregate_slots_.at(kv.first);
             } else {
                 p.space = Ptr::Space::Function;
                 p.llvm = alloca_names_.at(kv.first);
@@ -1747,6 +2049,13 @@ private:
             case OpCompositeConstruct:
             case OpCompositeExtract:
             case OpVectorShuffle:
+            case OpTranspose:
+            case OpMatrixTimesScalar:
+            case OpMatrixTimesVector:
+            case OpVectorTimesMatrix:
+            case OpMatrixTimesMatrix:
+            case OpDot:
+            case OpFunctionCall:
             case OpSelect:
             case OpIAdd: case OpFAdd: case OpISub: case OpFSub:
             case OpIMul: case OpFMul: case OpUDiv: case OpSDiv:
@@ -1838,7 +2147,8 @@ private:
         auto cit = constants_.find(id);
         if (cit == constants_.end())
             return fail(error, "value %" + std::to_string(id) +
-                                   " has no definition");
+                                   " has no definition (in opcode " +
+                                   std::to_string(current_op_) + ")");
         const Constant& c = cit->second;
         const Type* t = type_of(c.type);
         if (!t) return fail(error, "constant has an unknown type");
@@ -1883,7 +2193,47 @@ private:
                 *out = e;
                 return true;
             }
-            return fail(error, "composite constant is not a vector");
+            if (t->kind == Type::Matrix) {
+                const Type* col = type_of(t->elem);
+                if (!col || col->kind != Type::Vector)
+                    return fail(error, "matrix constant has a bad column type");
+                e.matrix = true;
+                e.rows = col->count;
+                e.ty = llvm_scalar(*type_of(col->elem));
+                for (uint32_t word : c.words) {
+                    Emitted ce;
+                    if (!operand(word, &ce, error)) return false;
+                    if (!ce.is_vector() || ce.count() != e.rows)
+                        return fail(error,
+                                    "matrix constant column width mismatch");
+                    for (const Emitted& part : ce.comps)
+                        e.comps.push_back(part);
+                    e.uniform = e.uniform && ce.uniform;
+                }
+                if (e.comps.size() != t->count * e.rows)
+                    return fail(error, "matrix constant column count "
+                                       "mismatch");
+                *out = e;
+                return true;
+            }
+            return fail(error, "composite constant is not a vector or matrix");
+        }
+        if (t->kind == Type::Matrix) {
+            // OpConstantNull on a matrix.
+            const Type* col = type_of(t->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "matrix constant has a bad column type");
+            e.matrix = true;
+            e.rows = col->count;
+            e.ty = llvm_scalar(*type_of(col->elem));
+            for (uint32_t k = 0; k < t->count * e.rows; ++k) {
+                Emitted ce;
+                ce.ty = e.ty;
+                ce.text = zero_literal(e.ty);
+                e.comps.push_back(ce);
+            }
+            *out = e;
+            return true;
         }
         if (t->kind == Type::Float) {
             if (t->width == 16) {
@@ -1994,6 +2344,16 @@ private:
                     }
                 p.const_offset += off;
                 p.cur_type = cur->members.at(member);
+                p.matrix_stride = 0;
+                const Type* mt = type_of(p.cur_type);
+                if (mt && mt->kind == Type::Matrix) {
+                    if (dit != decorations_.end() &&
+                        dit->second.member_matrix_strides.count(member))
+                        p.matrix_stride =
+                            dit->second.member_matrix_strides.at(member);
+                    else
+                        p.matrix_stride = matrix_stride(p.cur_type);
+                }
                 continue;
             }
             if (cur->kind == Type::Array || cur->kind == Type::RuntimeArray) {
@@ -2006,6 +2366,39 @@ private:
                 else if (!append_dynamic_index(&p, idx_id, stride, error))
                     return false;
                 p.cur_type = cur->elem;
+                const Type* et = type_of(p.cur_type);
+                if (et && et->kind == Type::Matrix)
+                    p.matrix_stride = matrix_stride(p.cur_type);
+                continue;
+            }
+            if (cur->kind == Type::Matrix) {
+                const uint32_t rows = matrix_rows(p.cur_type);
+                uint32_t idx = 0;
+                if (!constant_u32(idx_id, &idx)) {
+                    if (!p.scalars.empty())
+                        return fail(error,
+                                    "dynamic matrix column indexing of a "
+                                    "function variable is not supported");
+                    const uint32_t stride = p.matrix_stride
+                                                ? p.matrix_stride
+                                                : matrix_stride(p.cur_type);
+                    if (stride == 0)
+                        return fail(error, "matrix column stride is unknown");
+                    if (!append_dynamic_index(&p, idx_id, stride, error))
+                        return false;
+                } else {
+                    if (idx >= cur->count)
+                        return fail(error, "matrix column out of range");
+                    if (!p.scalars.empty())
+                        p.scalar_element += idx * rows;
+                    else
+                        p.const_offset += static_cast<int64_t>(idx) *
+                                          (p.matrix_stride
+                                               ? p.matrix_stride
+                                               : matrix_stride(p.cur_type));
+                }
+                p.cur_type = cur->elem;
+                p.matrix_stride = 0;
                 continue;
             }
             if (cur->kind == Type::Vector) {
@@ -2018,6 +2411,8 @@ private:
                     return fail(error, "vector component out of range");
                 if (p.space == Ptr::Space::InputBuiltin)
                     p.component = idx;
+                else if (!p.scalars.empty())
+                    p.scalar_element += idx;
                 else
                     p.const_offset +=
                         static_cast<int64_t>(idx) * size_bytes(cur->elem);
@@ -2061,6 +2456,77 @@ private:
     }
 
     // ----- loads and stores ------------------------------------------------
+    // Load one scalar from a Function-storage aggregate slot (an alloca that
+    // mem2reg will promote).
+    bool load_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
+                   Emitted* out, std::string* error) {
+        if (flat >= p.scalars.size())
+            return fail(error, "function aggregate load is out of range");
+        Ptr q;
+        q.space = Ptr::Space::Function;
+        q.llvm = p.scalars[flat];
+        q.cur_type = type_id;
+        return load_scalar(q, type_id, out, error);
+    }
+
+    bool store_slot(const Ptr& p, uint32_t flat, uint32_t type_id,
+                    const Emitted& v, std::string* error) {
+        if (flat >= p.scalars.size())
+            return fail(error, "function aggregate store is out of range");
+        Ptr q;
+        q.space = Ptr::Space::Function;
+        q.llvm = p.scalars[flat];
+        q.cur_type = type_id;
+        return store_scalar(q, type_id, v, error);
+    }
+
+    bool load_matrix(const Ptr& p, uint32_t type_id, Emitted* out,
+                     std::string* error) {
+        const Type* t = type_of(type_id);
+        const uint32_t rows = matrix_rows(type_id);
+        const uint32_t cols = matrix_cols(type_id);
+        const Type* col = t ? type_of(t->elem) : nullptr;
+        if (!t || !col || col->kind != Type::Vector || rows == 0 || cols == 0)
+            return fail(error, "OpLoad has a malformed matrix type");
+        const uint32_t scalar_id = col->elem;
+        const Type* st = type_of(scalar_id);
+        if (!st) return fail(error, "matrix element type is unknown");
+        Emitted e;
+        e.matrix = true;
+        e.rows = rows;
+        e.ty = llvm_scalar(*st);
+        e.uniform = p.space == Ptr::Space::Push;
+        const uint32_t stride =
+            p.matrix_stride ? p.matrix_stride : matrix_stride(type_id);
+        if (stride == 0) return fail(error, "matrix column stride is unknown");
+        for (uint32_t c = 0; c < cols; ++c) {
+            for (uint32_t r = 0; r < rows; ++r) {
+                Emitted ce;
+                if (!p.scalars.empty()) {
+                    if (!load_slot(p, c * rows + r, scalar_id, &ce, error))
+                        return false;
+                } else if (p.space == Ptr::Space::Push) {
+                    if (!load_push_scalar(scalar_id,
+                                          p.const_offset +
+                                              static_cast<int64_t>(c) * stride +
+                                              static_cast<int64_t>(r) * 4,
+                                          &ce, error))
+                        return false;
+                } else {
+                    Ptr q = p;
+                    q.const_offset += static_cast<int64_t>(c) * stride +
+                                      static_cast<int64_t>(r) *
+                                          size_bytes(scalar_id);
+                    if (!load_scalar(q, scalar_id, &ce, error)) return false;
+                    e.uniform = e.uniform && ce.uniform;
+                }
+                e.comps.push_back(ce);
+            }
+        }
+        *out = e;
+        return true;
+    }
+
     bool load(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3) return fail(error, "malformed OpLoad");
         const uint32_t result_type = ins.args[0];
@@ -2106,6 +2572,12 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::Push) {
+            if (rt->kind == Type::Matrix) {
+                Emitted e;
+                if (!load_matrix(p, result_type, &e, error)) return false;
+                values_[result_id] = e;
+                return true;
+            }
             if (rt->kind == Type::Vector) {
                 Emitted v;
                 v.ty = llvm_scalar(*type_of(rt->elem));
@@ -2207,12 +2679,26 @@ private:
             values_[result_id] = e;
             return true;
         }
+        if (rt->kind == Type::Matrix) {
+            Emitted e;
+            if (!load_matrix(p, result_type, &e, error)) return false;
+            values_[result_id] = e;
+            return true;
+        }
         if (rt->kind == Type::Vector) {
-            if (p.space == Ptr::Space::Function)
-                return fail(error, "vector function variables are not "
-                                   "supported");
             Emitted v;
             v.ty = llvm_scalar(*type_of(rt->elem));
+            if (!p.scalars.empty()) {
+                for (uint32_t c = 0; c < rt->count; ++c) {
+                    Emitted ce;
+                    if (!load_slot(p, p.scalar_element + c, rt->elem, &ce,
+                                   error))
+                        return false;
+                    v.comps.push_back(ce);
+                }
+                values_[result_id] = v;
+                return true;
+            }
             for (uint32_t c = 0; c < rt->count; ++c) {
                 Ptr q = p;
                 q.const_offset +=
@@ -2223,6 +2709,13 @@ private:
                 v.uniform = v.uniform && ce.uniform;
             }
             values_[result_id] = v;
+            return true;
+        }
+        if (!p.scalars.empty()) {
+            Emitted e;
+            if (!load_slot(p, p.scalar_element, result_type, &e, error))
+                return false;
+            values_[result_id] = e;
             return true;
         }
         Emitted e;
@@ -2309,12 +2802,53 @@ private:
                       std::to_string(v.coop_tile) + ")");
             return true;
         }
+        if (v.is_matrix()) {
+            const Type* vt = type_of(p.cur_type);
+            if (!vt || vt->kind != Type::Matrix)
+                return fail(error, "matrix value stored to a non-matrix");
+            const uint32_t rows = matrix_rows(p.cur_type);
+            const uint32_t cols = matrix_cols(p.cur_type);
+            if (v.rows != rows || v.comps.size() != rows * cols)
+                return fail(error, "matrix store shape mismatch");
+            const Type* ct = type_of(vt->elem);
+            if (!ct) return fail(error, "matrix store has a bad column type");
+            const uint32_t stride =
+                p.matrix_stride ? p.matrix_stride : matrix_stride(p.cur_type);
+            if (stride == 0)
+                return fail(error, "matrix column stride is unknown");
+            for (uint32_t c = 0; c < cols; ++c) {
+                for (uint32_t r = 0; r < rows; ++r) {
+                    if (!p.scalars.empty()) {
+                        if (!store_slot(p, c * rows + r, ct->elem,
+                                        v.comp(c * rows + r), error))
+                            return false;
+                    } else {
+                        Ptr q = p;
+                        q.const_offset =
+                            p.const_offset +
+                            static_cast<int64_t>(c) * stride +
+                            static_cast<int64_t>(r) * size_bytes(ct->elem);
+                        if (!store_scalar(q, ct->elem,
+                                          v.comp(c * rows + r), error))
+                            return false;
+                    }
+                }
+            }
+            return true;
+        }
         if (v.is_vector()) {
             const Type* vt = type_of(p.cur_type);
             if (!vt || vt->kind != Type::Vector)
                 return fail(error, "vector value stored to a non-vector");
             if (v.count() != vt->count)
                 return fail(error, "vector store width mismatch");
+            if (!p.scalars.empty()) {
+                for (uint32_t c = 0; c < v.count(); ++c)
+                    if (!store_slot(p, p.scalar_element + c, vt->elem,
+                                    v.comp(c), error))
+                        return false;
+                return true;
+            }
             for (uint32_t c = 0; c < v.count(); ++c) {
                 Ptr q = p;
                 q.const_offset +=
@@ -2323,6 +2857,8 @@ private:
             }
             return true;
         }
+        if (!p.scalars.empty())
+            return store_slot(p, p.scalar_element, p.cur_type, v, error);
         return store_scalar(p, p.cur_type, v, error);
     }
 
@@ -2511,6 +3047,30 @@ private:
             return false;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "binary op has an unknown type");
+        if (rt->kind == Type::Matrix) {
+            const Type* col = type_of(rt->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "matrix arithmetic has a bad column type");
+            if (!a.is_matrix() || !b.is_matrix() ||
+                a.comps.size() != rt->count * col->count ||
+                b.comps.size() != a.comps.size())
+                return fail(error, "matrix arithmetic shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = col->count;
+            out.ty = llvm_scalar(*type_of(col->elem));
+            out.uniform = a.uniform && b.uniform;
+            for (size_t c = 0; c < a.comps.size(); ++c) {
+                Emitted ce;
+                if (!binary_scalar(ins.op, col->elem, a.comps[c], b.comps[c],
+                                   &ce, error))
+                    return false;
+                out.comps.push_back(ce);
+                out.uniform = out.uniform && ce.uniform;
+            }
+            values_[result_id] = out;
+            return true;
+        }
         if (rt->kind == Type::Vector) {
             Emitted out;
             out.ty = llvm_scalar(*type_of(rt->elem));
@@ -2566,6 +3126,12 @@ private:
         }
         const char* iop = nullptr;
         const bool is_float = t->kind == Type::Float;
+        if (!is_float && t->kind == Type::Int && t->width == 64)
+            return fail(error,
+                        "64-bit integer arithmetic is not supported: AISA v1 "
+                        "provides only IADD64/ISUB64/SETP.EQ64 in the "
+                        "reference emulator, the RTL implements no 64-bit ALU, "
+                        "and there is no 64-bit multiply/shift/ordered compare");
         switch (op) {
             case OpIAdd: iop = "add"; break;
             case OpISub: iop = "sub"; break;
@@ -2644,6 +3210,11 @@ private:
         }
         if (a.is_vector() || b.is_vector())
             return fail(error, "vector comparisons are not supported");
+        if (a.ty == "i64" || b.ty == "i64")
+            return fail(error,
+                        "64-bit integer comparisons are not supported (AISA "
+                        "v1 has SETP.EQ64 only in the reference emulator and "
+                        "no ordered 64-bit compare; the RTL implements none)");
         std::string at = a.text, bt = b.text;
         std::string aty = a.ty;
         if (is_float && aty == "i16") {
@@ -2765,6 +3336,10 @@ private:
                 return true;
             }
             case OpSNegate:
+                if (a.ty == "i64")
+                    return fail(error,
+                                "64-bit OpSNegate is not supported (deferred "
+                                "with shader-level 64-bit integer ALU)");
                 out->ty = "i32";
                 out->text = tmp_expr("sub i32 0, " + a.text);
                 return true;
@@ -2841,19 +3416,32 @@ private:
         const uint32_t result_type = ins.args[0];
         const uint32_t result_id = ins.args[1];
         const Type* rt = type_of(result_type);
-        if (!rt || rt->kind != Type::Vector)
-            return fail(error, "OpCompositeConstruct supports vectors only");
+        if (!rt || (rt->kind != Type::Vector && rt->kind != Type::Matrix))
+            return fail(error,
+                        "OpCompositeConstruct supports vectors and matrices");
         Emitted out;
-        out.ty = llvm_scalar(*type_of(rt->elem));
+        if (rt->kind == Type::Matrix) {
+            const Type* col = type_of(rt->elem);
+            if (!col || col->kind != Type::Vector)
+                return fail(error, "matrix constructor has a bad column type");
+            out.matrix = true;
+            out.rows = col->count;
+            out.ty = llvm_scalar(*type_of(col->elem));
+        } else {
+            out.ty = llvm_scalar(*type_of(rt->elem));
+        }
         for (size_t k = 2; k < ins.args.size(); ++k) {
             Emitted c;
             if (!operand(ins.args[k], &c, error)) return false;
-            if (c.is_vector())
+            if (c.is_vector() || c.is_matrix())
                 for (const Emitted& part : c.comps) out.comps.push_back(part);
             else
                 out.comps.push_back(c);
         }
-        if (out.comps.size() != rt->count)
+        const uint32_t expect = rt->kind == Type::Matrix
+                                    ? rt->count * out.rows
+                                    : rt->count;
+        if (out.comps.size() != expect)
             return fail(error, "OpCompositeConstruct component count "
                                "mismatch");
         out.uniform = true;
@@ -2871,14 +3459,77 @@ private:
         if (!operand(ins.args[2], &cur, error)) return false;
         for (size_t k = 3; k < ins.args.size(); ++k) {
             const uint32_t idx = ins.args[k];
+            if (cur.is_matrix()) {
+                if (idx >= cur.comps.size() / cur.rows)
+                    return fail(error, "matrix extract column out of range");
+                Emitted col;
+                col.ty = cur.ty;
+                col.uniform = cur.uniform;
+                const uint32_t rows = cur.rows;
+                for (uint32_t r = 0; r < rows; ++r) {
+                    col.comps.push_back(cur.comps[idx * rows + r]);
+                    col.uniform = col.uniform && col.comps.back().uniform;
+                }
+                cur = col;
+                continue;
+            }
             if (!cur.is_vector())
                 return fail(error,
-                            "OpCompositeExtract path is not a vector");
+                            "OpCompositeExtract path is not a vector/matrix");
             if (idx >= cur.comps.size())
                 return fail(error, "composite extract index out of range");
             cur = cur.comps[idx];
         }
         values_[result_id] = cur;
+        return true;
+    }
+
+    // OpVectorShuffle with constant component selectors.  glslang emits this
+    // for swizzles such as `.xyz` and for vector construction from mixed
+    // sources; a 0xFFFFFFFF selector is an undefined component and becomes
+    // zero (the shader must not branch on it).
+    bool vector_shuffle(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 5)
+            return fail(error, "malformed OpVectorShuffle");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Vector)
+            return fail(error, "OpVectorShuffle result must be a vector");
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error) ||
+            !operand(ins.args[3], &b, error))
+            return false;
+        if (!a.is_vector() || !b.is_vector())
+            return fail(error, "OpVectorShuffle operands must be vectors");
+        Emitted out;
+        out.ty = llvm_scalar(*type_of(rt->elem));
+        out.uniform = a.uniform && b.uniform;
+        for (size_t k = 4; k < ins.args.size(); ++k) {
+            const uint32_t sel = ins.args[k];
+            if (sel == 0xFFFFFFFFu) {
+                Emitted zero;
+                zero.ty = out.ty;
+                zero.text = zero_literal(out.ty);
+                out.comps.push_back(zero);
+                continue;
+            }
+            const Emitted* src = nullptr;
+            uint32_t idx = 0;
+            if (sel < a.comps.size()) {
+                src = &a;
+                idx = sel;
+            } else if (sel - a.comps.size() < b.comps.size()) {
+                src = &b;
+                idx = sel - static_cast<uint32_t>(a.comps.size());
+            } else {
+                return fail(error, "OpVectorShuffle selector out of range");
+            }
+            out.comps.push_back(src->comps[idx]);
+        }
+        if (out.comps.size() != rt->count)
+            return fail(error, "OpVectorShuffle component count mismatch");
+        values_[result_id] = out;
         return true;
     }
 
@@ -3455,6 +4106,355 @@ private:
         return true;
     }
 
+    // ----- matrix arithmetic ----------------------------------------------
+    // SPIR-V matrices are column-major: `comps[c*rows + r]` is column c,
+    // row r.  All operations scalarise to fmul/fadd SSA; the AISA backend
+    // then sees plain float arithmetic (no matrix instruction exists).
+    bool matrix_math(const Insn& ins, std::string* error) {
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const Type* rt = type_of(result_type);
+        if (!rt) return fail(error, "matrix op has an unknown result type");
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error)) return false;
+        if (ins.op != OpTranspose)
+            if (!operand(ins.args[3], &b, error)) return false;
+
+        auto fmul = [&](const Emitted& x, const Emitted& y) {
+            return tmp_expr("fmul float " + x.text + ", " + y.text);
+        };
+        auto sum_terms = [&](std::vector<std::string> terms) {
+            std::string acc = terms.front();
+            for (size_t i = 1; i < terms.size(); ++i)
+                acc = tmp_expr("fadd float " + acc + ", " + terms[i]);
+            return acc;
+        };
+
+        if (ins.op == OpTranspose) {
+            const uint32_t rows = a.rows;
+            const uint32_t cols = a.is_matrix()
+                                      ? static_cast<uint32_t>(a.comps.size()) /
+                                            (rows ? rows : 1)
+                                      : 0;
+            if (!a.is_matrix() || rows == 0 || cols == 0)
+                return fail(error, "OpTranspose operand is not a matrix");
+            if (matrix_rows(result_type) != cols ||
+                matrix_cols(result_type) != rows)
+                return fail(error, "OpTranspose result shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = cols;  // transposed rows = original columns
+            out.ty = a.ty;
+            out.uniform = a.uniform;
+            for (uint32_t j = 0; j < rows; ++j)
+                for (uint32_t i = 0; i < cols; ++i)
+                    out.comps.push_back(a.comps[i * rows + j]);
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesScalar) {
+            if (!a.is_matrix() || rt->kind != Type::Matrix)
+                return fail(error,
+                            "OpMatrixTimesScalar needs matrix operands");
+            if (matrix_rows(result_type) != a.rows ||
+                matrix_cols(result_type) * a.rows != a.comps.size())
+                return fail(error, "OpMatrixTimesScalar shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = a.rows;
+            out.ty = a.ty;
+            out.uniform = a.uniform;
+            for (const Emitted& c : a.comps) {
+                Emitted ce;
+                ce.ty = "float";
+                ce.uniform = a.uniform;
+                ce.text = fmul(c, b);
+                out.comps.push_back(ce);
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesVector ||
+            ins.op == OpVectorTimesMatrix) {
+            if (rt->kind != Type::Vector)
+                return fail(error, "matrix*vector result must be a vector");
+            const bool vec_left = ins.op == OpVectorTimesMatrix;
+            if (vec_left ? (!a.is_vector() || !b.is_matrix())
+                         : (!a.is_matrix() || !b.is_vector()))
+                return fail(error, "matrix*vector operand shape mismatch");
+            const Emitted& v = vec_left ? a : b;
+            const Emitted& m = vec_left ? b : a;
+            const uint32_t mrows = m.rows;
+            const uint32_t mcols = m.comps.size() / (mrows ? mrows : 1);
+            Emitted out;
+            out.ty = "float";
+            out.uniform = a.uniform && b.uniform;
+            if (!vec_left) {
+                if (v.count() != mcols || rt->count != mrows)
+                    return fail(error, "matrix*vector shape mismatch");
+                for (uint32_t r = 0; r < mrows; ++r) {
+                    std::vector<std::string> terms;
+                    for (uint32_t c = 0; c < mcols; ++c)
+                        terms.push_back(
+                            fmul(m.comps[c * mrows + r], v.comps[c]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            } else {
+                if (v.count() != mrows || rt->count != mcols)
+                    return fail(error, "vector*matrix shape mismatch");
+                for (uint32_t c = 0; c < mcols; ++c) {
+                    std::vector<std::string> terms;
+                    for (uint32_t r = 0; r < mrows; ++r)
+                        terms.push_back(
+                            fmul(v.comps[r], m.comps[c * mrows + r]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+
+        if (ins.op == OpMatrixTimesMatrix) {
+            if (rt->kind != Type::Matrix || !a.is_matrix() || !b.is_matrix())
+                return fail(error, "OpMatrixTimesMatrix needs matrix operands");
+            const uint32_t arows = a.rows;
+            const uint32_t acols =
+                a.comps.size() / (arows ? arows : 1);
+            const uint32_t brows = b.rows;
+            const uint32_t bcols =
+                b.comps.size() / (brows ? brows : 1);
+            if (acols != brows)
+                return fail(error, "OpMatrixTimesMatrix inner shape mismatch");
+            if (matrix_rows(result_type) != arows ||
+                matrix_cols(result_type) != bcols)
+                return fail(error,
+                            "OpMatrixTimesMatrix result shape mismatch");
+            Emitted out;
+            out.matrix = true;
+            out.rows = arows;
+            out.ty = a.ty;
+            out.uniform = a.uniform && b.uniform;
+            for (uint32_t c = 0; c < bcols; ++c) {
+                for (uint32_t r = 0; r < arows; ++r) {
+                    std::vector<std::string> terms;
+                    for (uint32_t k = 0; k < acols; ++k)
+                        terms.push_back(fmul(a.comps[k * arows + r],
+                                             b.comps[c * brows + k]));
+                    Emitted ce;
+                    ce.ty = "float";
+                    ce.uniform = out.uniform;
+                    ce.text = sum_terms(std::move(terms));
+                    out.comps.push_back(ce);
+                }
+            }
+            values_[result_id] = out;
+            return true;
+        }
+        return fail(error, "unsupported matrix opcode");
+    }
+
+    // OpDot: GLSL `dot()` inside helper functions and shader bodies.
+    bool dot_product(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 4) return fail(error, "malformed OpDot");
+        const uint32_t result_id = ins.args[1];
+        Emitted a, b;
+        if (!operand(ins.args[2], &a, error) ||
+            !operand(ins.args[3], &b, error))
+            return false;
+        if (!a.is_vector() || !b.is_vector() ||
+            a.comps.size() != b.comps.size())
+            return fail(error, "OpDot operand shape mismatch");
+        if (a.comps.empty()) return fail(error, "OpDot of a zero-width vector");
+        std::string acc = tmp_expr("fmul float " + a.comps[0].text + ", " +
+                                   b.comps[0].text);
+        for (size_t i = 1; i < a.comps.size(); ++i) {
+            const std::string term = tmp_expr(
+                "fmul float " + a.comps[i].text + ", " + b.comps[i].text);
+            acc = tmp_expr("fadd float " + acc + ", " + term);
+        }
+        Emitted e;
+        e.ty = "float";
+        e.uniform = a.uniform && b.uniform;
+        e.text = acc;
+        values_[result_id] = e;
+        return true;
+    }
+
+    // OpFunctionCall.  The callee stays a real LLVM function here; `opt`'s
+    // AlwaysInliner expands every helper into @main before the AISA backend,
+    // which has no call/return instruction.  Vectors and matrices cross the
+    // signature as scalar structs.
+    bool function_call(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpFunctionCall");
+        const uint32_t result_type = ins.args[0];
+        const uint32_t result_id = ins.args[1];
+        const uint32_t callee_id = ins.args[2];
+        const Function* callee = nullptr;
+        for (const Function& f : functions_)
+            if (f.id == callee_id) callee = &f;
+        if (!callee)
+            return fail(error, "OpFunctionCall names an unknown function");
+        if (callee->id == entry_id_)
+            return fail(error,
+                        "recursive/cross-entry OpFunctionCall is not "
+                        "supported");
+        if (result_type != callee->return_type)
+            return fail(error,
+                        "OpFunctionCall result type does not match the callee");
+        if (callee->param_ids.size() != ins.args.size() - 3)
+            return fail(error, "OpFunctionCall argument count mismatch");
+
+        const Type* ret = type_of(callee->return_type);
+        std::string ret_sig;
+        if (!signature_type(ret, &ret_sig, error)) return false;
+
+        std::string call = "call " + ret_sig + " @fn" +
+                           std::to_string(callee->id) + "(";
+        for (size_t i = 0; i < callee->param_ids.size(); ++i) {
+            const uint32_t ptid = callee->param_types[i];
+            const Type* pt = type_of(ptid);
+            std::string sig;
+            if (!signature_type(pt, &sig, error)) return false;
+            Emitted arg;
+            std::string text;
+            if (pt && pt->kind == Type::Pointer) {
+                if (!pointer_argument(ins.args[3 + i], pt, &text, error))
+                    return false;
+            } else {
+                if (!operand(ins.args[3 + i], &arg, error)) return false;
+                if (!pack_value(pt, arg, &text, error)) return false;
+            }
+            if (i) call += ", ";
+            call += sig + " " + text;
+        }
+        call += ")";
+        if (ret->kind == Type::Void) {
+            emit_line(call);
+            return true;
+        }
+        const std::string res = tmp_expr(call);
+        Emitted out;
+        if (ret->kind == Type::Vector || ret->kind == Type::Matrix) {
+            const Type* st = scalar_of(ret);
+            out.ty = promoted_ty(*st);
+            out.matrix = ret->kind == Type::Matrix;
+            if (out.matrix) out.rows = matrix_rows(callee->return_type);
+            out.uniform = false;
+            for (uint32_t k = 0; k < value_scalars(ret); ++k) {
+                Emitted ce;
+                ce.ty = out.ty;
+                ce.text = tmp_expr("extractvalue " + ret_sig + " " + res +
+                                   ", " + std::to_string(k));
+                out.comps.push_back(ce);
+            }
+        } else {
+            out.ty = promoted_ty(*ret);
+            out.text = res;
+            out.uniform = false;
+        }
+        values_[result_id] = out;
+        return true;
+    }
+
+    // Pointer argument to an LLVM helper.  glslang passes function parameters
+    // as pointers into Function storage.  Scalars already have one alloca;
+    // vectors/matrices are stored scalar-wise, so they are packed into a
+    // fresh contiguous alloca that SROA removes after inlining.
+    bool pointer_argument(uint32_t ptr_id, const Type* ptr_type,
+                          std::string* out, std::string* error) {
+        if (!ptr_type || ptr_type->kind != Type::Pointer)
+            return fail(error, "helper pointer argument has a bad type");
+        auto pit = ptrs_.find(ptr_id);
+        if (pit == ptrs_.end())
+            return fail(error, "helper pointer argument is not a pointer");
+        Ptr p = pit->second;
+        if (p.space != Ptr::Space::Function)
+            return fail(error, "helper pointer argument must be Function "
+                               "storage");
+        if (p.scalars.empty() && p.llvm.empty())
+            return fail(error, "helper pointer argument has no address");
+        if (p.scalars.empty()) {
+            Ptr q = p;
+            flush_ptr(&q);
+            *out = q.llvm;
+            return true;
+        }
+        const uint32_t pointee = ptr_type->elem;
+        const Type* t = type_of(pointee);
+        if (!t || (t->kind != Type::Vector && t->kind != Type::Matrix))
+            return fail(error, "unsupported aggregate helper argument");
+        // Load the aggregate through the normal load path (it emits loads
+        // from the per-element allocas).
+        const uint32_t saved = temp_value_id_;
+        Insn li;
+        li.op = OpLoad;
+        li.args = {pointee, saved, ptr_id};
+        if (!load(li, error)) return false;
+        Emitted v;
+        auto vit = values_.find(saved);
+        if (vit == values_.end())
+            return fail(error, "aggregate helper argument load failed");
+        v = vit->second;
+        values_.erase(saved);
+
+        const bool mat = t->kind == Type::Matrix;
+        const uint32_t rows = mat ? matrix_rows(pointee) : 0;
+        const uint32_t cols = mat ? matrix_cols(pointee) : 0;
+        const uint32_t stride =
+            mat ? (matrix_stride(pointee) ? matrix_stride(pointee) : 4 * rows)
+                : 4;
+        const uint32_t words =
+            mat ? cols * (stride / 4) : static_cast<uint32_t>(v.comps.size());
+        const std::string elem_ty = v.ty.empty() ? "float" : v.ty;
+        const std::string slot = new_tmp();
+        os_ << "  " << slot << " = alloca [" << words << " x " << elem_ty
+            << "], align 16\n";
+        for (uint32_t k = 0; k < v.comps.size(); ++k) {
+            const uint32_t word =
+                mat ? (k / rows) * (stride / 4) + (k % rows) : k;
+            const std::string at = new_tmp();
+            os_ << "  " << at << " = getelementptr i8, ptr " << slot
+                << ", i64 " << (word * 4u) << "\n";
+            os_ << "  store " << elem_ty << " " << v.comps[k].text
+                << ", ptr " << at << ", align 4\n";
+        }
+        *out = slot;
+        return true;
+    }
+
+    // Package a scalarised Emitted value into the LLVM type used by a helper
+    // signature (scalar passthrough, or an insertvalue struct).
+    bool pack_value(const Type* t, const Emitted& v, std::string* text,
+                    std::string* error) {
+        std::string sig;
+        if (!signature_type(t, &sig, error)) return false;
+        if (t->kind != Type::Vector && t->kind != Type::Matrix) {
+            *text = v.text;
+            return true;
+        }
+        const uint32_t n = value_scalars(t);
+        if (v.comps.size() != n)
+            return fail(error, "helper call argument shape mismatch");
+        std::string cur = "undef";
+        for (uint32_t k = 0; k < n; ++k)
+            cur = tmp_expr("insertvalue " + sig + " " + cur + ", " +
+                           v.comps[k].ty + " " + v.comps[k].text + ", " +
+                           std::to_string(k));
+        *text = cur;
+        return true;
+    }
+
     // ----- GLSL.std.450 extended instructions ------------------------------
     //
     // Only the operations that map directly onto an AISA instruction (or a
@@ -3672,6 +4672,7 @@ private:
 
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
+        current_op_ = ins.op;
         switch (ins.op) {
             case OpVariable:
                 return true;  // prologue
@@ -3713,6 +4714,10 @@ private:
             case OpNot: {
                 Emitted a;
                 if (!operand(ins.args[2], &a, error)) return false;
+                if (a.ty == "i64")
+                    return fail(error,
+                                "64-bit OpNot is not supported (deferred with "
+                                "shader-level 64-bit integer ALU)");
                 Emitted e;
                 e.ty = "i32";
                 e.text = tmp_expr("xor i32 " + a.text + ", 4294967295");
@@ -3759,7 +4764,17 @@ private:
             case OpCompositeExtract:
                 return composite_extract(ins, error);
             case OpVectorShuffle:
-                return fail(error, "OpVectorShuffle is not supported");
+                return vector_shuffle(ins, error);
+            case OpTranspose:
+            case OpMatrixTimesScalar:
+            case OpMatrixTimesVector:
+            case OpVectorTimesMatrix:
+            case OpMatrixTimesMatrix:
+                return matrix_math(ins, error);
+            case OpDot:
+                return dot_product(ins, error);
+            case OpFunctionCall:
+                return function_call(ins, error);
             case OpSDot:
                 return dot(ins, true, true, false, false, error);
             case OpUDot:
@@ -3901,9 +4916,26 @@ private:
             case OpSwitch:
                 return lower_switch(ins, error);
             case OpReturn:
-            case OpReturnValue:
                 emit_line("ret void");
                 return true;
+            case OpReturnValue: {
+                if (ins.args.empty())
+                    return fail(error, "malformed OpReturnValue");
+                const Function* cur = emit_fn_;
+                if (!cur)
+                    return fail(error, "OpReturnValue outside a function");
+                const Type* rt = type_of(cur->return_type);
+                if (!rt || rt->kind == Type::Void)
+                    return fail(error, "OpReturnValue in a void function");
+                Emitted v;
+                if (!operand(ins.args[0], &v, error)) return false;
+                std::string text;
+                if (!pack_value(rt, v, &text, error)) return false;
+                std::string sig;
+                if (!signature_type(rt, &sig, error)) return false;
+                emit_line("ret " + sig + " " + text);
+                return true;
+            }
             case OpUnreachable:
                 emit_line("unreachable");
                 return true;
@@ -3950,7 +4982,6 @@ private:
     std::map<uint32_t, Constant> constants_;
     std::map<uint32_t, Decoration> decorations_;
     std::map<uint32_t, Variable> variables_;
-    std::map<uint32_t, Variable> function_vars_;
     std::map<uint32_t, std::string> names_;
     std::map<uint32_t, uint32_t> input_builtins_;
     std::map<uint32_t, std::string> ext_imports_;
@@ -3969,7 +5000,10 @@ private:
     uint32_t local_size_[3] = {1, 1, 1};
     uint32_t push_var_ = 0;
     uint32_t push_bytes_ = 0;
-    Function fn_;
+    std::vector<Function> functions_;
+    Function* cur_fn_ = nullptr;
+    const Function* entry_fn_ = nullptr;
+    const Function* emit_fn_ = nullptr;
 
     bool graphics_ = false;
     bool has_coop_ = false;
@@ -3992,10 +5026,15 @@ private:
     std::ostringstream os_;
     std::vector<std::string> switch_blocks_;
     uint32_t switch_counter_ = 0;
+    uint16_t current_op_ = 0;
+    // Synthetic SPIR-V id used to re-enter the OpLoad lowering for helper
+    // pointer arguments; never a real module id.
+    static constexpr uint32_t temp_value_id_ = 0xFFFFFFF0u;
     std::map<uint32_t, Emitted> values_;
     std::set<uint32_t> forward_ids_;
     std::map<uint32_t, Ptr> ptrs_;
     std::map<uint32_t, std::string> alloca_names_;
+    std::map<uint32_t, std::vector<std::string>> aggregate_slots_;
     std::vector<BindingSlot> bindings_;
     uint32_t temp_ = 0;
 };

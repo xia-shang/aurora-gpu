@@ -1,0 +1,51 @@
+#version 450
+// GLSL matrix breadth: mat2/mat3/mat4 values in std430 storage buffers,
+// function-local matrix variables, matrix*vector, vector*matrix,
+// matrix*matrix, transpose and matrix*scalar.  The front-end scalarises every
+// column-major element; the AISA image is plain FP32 arithmetic.
+//
+// Results are stored as soon as they are computed: the AISA backend has no
+// spill, so keeping several matrices live at once would exceed its 23-GPR
+// scalar budget.  Each statement therefore loads its operands, computes one
+// result and stores it.
+layout(local_size_x = 32) in;
+
+layout(std430, binding = 0) buffer Inputs0 {
+    mat4 A;
+    mat4 B;
+    vec4 v;
+} in0;
+
+// mat3 has a 16-byte std430 column stride: the padding between columns is
+// part of the storage layout the front-end must honour.
+layout(std430, binding = 1) buffer Inputs1 {
+    mat3 N;
+    mat3 M;
+    vec3 w;
+} in1;
+
+layout(std430, binding = 2) buffer Outputs {
+    mat4 tm;    // transpose(A)
+    mat3 nn;    // N * M
+    vec4 mv;    // A * v
+    vec4 vm;    // v * A
+    vec4 nw;    // N * w
+    vec4 ntw;   // transpose(N) * w
+    vec4 scale; // (A * 2.0) * v
+    float diag; // diag(N)
+} outb;
+
+void main() {
+    // Function-local matrix: loaded, used through an access chain, and then
+    // dead before the next statement.
+    mat3 n = in1.N;
+    outb.diag = n[0][0] + n[1][1] + n[2][2];
+
+    outb.tm = transpose(in0.A);
+    outb.nn = in1.N * in1.M;
+    outb.mv = in0.A * in0.v;
+    outb.vm = in0.v * in0.A;
+    outb.scale = (in0.A * 2.0) * in0.v;
+    outb.nw = vec4(in1.N * in1.w, 0.0);
+    outb.ntw = vec4(transpose(in1.N) * in1.w, 0.0);
+}

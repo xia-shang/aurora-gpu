@@ -1,4 +1,6 @@
 // Orchestration for the LLVM shader compiler pipeline.
+#include <cstdlib>
+#include <fstream>
 #include <string>
 
 #include "aurora/compiler_llvm.hpp"
@@ -8,11 +10,13 @@ namespace aurora {
 namespace {
 
 // mem2reg promotes the Function-storage allocas emitted by the front-end and
-// builds SSA/loop phis; instcombine and simplifycfg canonicalise the address
-// arithmetic before the AISA emitter consumes it.  LOOP-VECTORIZE/SLP are not
-// run because the AISA backend consumes scalarised IR on purpose.
+// builds SSA/loop phis; always-inline expands GLSL helper functions (SPIR-V
+// OpFunctionCall) into @main because AISA has no call instruction; instcombine
+// and simplifycfg canonicalise the address arithmetic before the AISA emitter
+// consumes it.  LOOP-VECTORIZE/SLP are not run because the AISA backend
+// consumes scalarised IR on purpose.
 constexpr const char* kOptPasses =
-    "verify,mem2reg,instcombine,simplifycfg";
+    "verify,always-inline,globaldce,sroa,mem2reg,instcombine,simplifycfg";
 
 }  // namespace
 
@@ -22,6 +26,13 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
     llvm_backend::FrontendResult fe =
         llvm_backend::spirv_to_llvm(data, size, options);
     out.spirv_ir = fe.ir;
+    if (const char* dump = std::getenv("AURORA_LLVM_DUMP_DIR")) {
+        if (dump[0] && !fe.ir.empty()) {
+            std::ofstream f(std::string(dump) + "/frontend.ll",
+                            std::ios::binary);
+            f << fe.ir;
+        }
+    }
     if (!fe.ok) {
         out.result.error = "LLVM front-end: " + fe.error;
         return out;
@@ -41,6 +52,13 @@ LlvmCompileResult compile_spirv_llvm(const uint8_t* data, size_t size,
         return out;
     }
     out.optimized_ir = opt.output_ir;
+    if (const char* dump = std::getenv("AURORA_LLVM_DUMP_DIR")) {
+        if (dump[0]) {
+            std::ofstream f(std::string(dump) + "/optimized.ll",
+                            std::ios::binary);
+            f << opt.output_ir;
+        }
+    }
 
     llvm_backend::BackendResult be = llvm_backend::llvm_ir_to_aisa(
         opt.output_ir, options, fe.graphics, fe.smem_bytes);
