@@ -174,8 +174,15 @@ the status outputs, excluding the ROP's memory port:
 | `rop.writeMask` | out | 4 | Per-channel write mask (bits 9:6) |
 | `rop.busy` | in | 1 | ROP busy |
 | `rop.done` | in | 1 | One-cycle completion pulse |
-| `rop.fault` | in | 8 | 0 none, 1 bad config, 2 out-of-range fragment |
+| `rop.fault` | in | 8 | 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config |
 | `rop.passed` | in | 32 | Fragments that passed the depth test |
+
+The CP DRAW descriptor drives the legacy 1x path (`samples = 1`, full sample
+mask, no resolve). G6.5 4x MSAA is selected through the host MMIO window
+(`RASTER_SAMPLES 0x0514`, `ROP_SAMPLES 0x0438`, `ROP_SAMPLE_MASK 0x043c`,
+`ROP_RESOLVE_BASE 0x0440`, `ROP_RESOLVE_ENABLE 0x0444`), as used by the ICD
+SimBackend; the CP path still programs `samples = 1` when ring control is
+enabled.
 
 ## 2. Ring format
 

@@ -173,10 +173,15 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
 - Degenerate, zero-area and off-screen triangles produce zero fragments and
   no faults; the reference differential uses a seeded random corpus and both
   windings.
-- Deferred to the next G6.2 slices: sample coverage/MSAA, derivatives
-  (ddx/ddy), and more than two RTL-interpolated non-flat varying locations.
-  RTL depth and 2×2 quads are implemented; the 2×2 scan is the emission order
-  and the quad mask is explicit at box/viewport edges.
+- G6.5 adds fixed-pattern 4× MSAA on the RTL rasterizer/ROP: per-sample
+  coverage, per-sample depth test/write, per-sample RGBA8 colour and an exact
+  4×→1× resolve. `msaa_rtl` checks edge/interior coverage, the per-sample
+  depth split and the resolve average against the host reference model;
+  `msaa_pipeline_rtl` runs the ICD suite on `AURORA_VK_BACKEND=sim`.
+- Still deferred: 8×, per-sample shading, derivatives (ddx/ddy), and more
+  than two RTL-interpolated non-flat varying locations. RTL depth and 2×2
+  quads are implemented; the 2×2 scan is the emission order and the quad mask
+  is explicit at box/viewport edges.
 
 ## 6. FP corner cases
 Vectors for every FP op: `+0`, `-0`, `1.0`, `-1.0`, smallest/largest normal,
@@ -247,6 +252,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 34/34 directed + 500/500 seeded random jobs; 6,423 ROP cycles; RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear |
 | G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7 through the host window; colour/depth/stencil byte-identical; 40×30 clear = 1,200 pixels/169 line writes |
 | G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline|msaa_pipeline|demo_triangle_rtl|demo_cube_rtl'` | 4/4 pass in 596 s; triangle/cube pixel-exact with ROP v2 |
+| G6.5 RTL 4× MSAA | `PYTHONPATH=sw:tests python3 tests/graphics/run_msaa.py`; `ctest -R '^(msaa_rtl\|msaa_pipeline_rtl)$'` | PASS `msaa_rtl`: 6,328 fragments (far 4,160 + near 2,168 triangle-record emissions), raster 89,052 / FS 187,379 / ROP 379,853 cycles; the full 4× colour (65,536 B), 4× D24 depth (65,536 B) and 1× resolve (16,384 B) match the fixed-pattern model byte-for-byte. Column 32 keeps samples 0/2 at depth `0x400000` and 1/3 at `0xc00000` and resolves to (128,128,0,255); columns 31/33 resolve to pure green/red. 8× raster and 2× ROP jobs fault loudly. `msaa_pipeline_rtl` runs the complete `test_msaa` suite (attachment allocation, edge/interior, per-sample depth, render-pass and explicit resolve, 1× regression, 2×/8×/sample-shading/usage rejections) on SimBackend. Both rows skip (77) without `aurora_sim`. |
 | G6.1 graphics CTest rows | `demo_triangle_rtl`/`demo_cube_rtl`/`demo_textured_cube_rtl`/`cull_rtl` | PASS; triangle 1,352/1,352, cube 1,663/1,663, textured cube 0 CPU mismatches, cull/winding cases pass |
 | G6.2 graphics CTest rows | `ctest --test-dir build/vulkan -R '^(demo_triangle_rtl|demo_cube_rtl|assembler_rtl|raster_rules_rtl|perspective_rtl|perspective2_rtl)$'` | PASS 6/6 in 1,155.5 s (parallel -j3): demo_triangle_rtl 213.03 s, demo_cube_rtl 516.80 s, assembler_rtl 194.81 s, raster_rules_rtl 1,155.47 s, perspective_rtl 285.82 s, perspective2_rtl 281.14 s |
 | perf: vecadd counters | `aurora_sim ... --perf --perf-trace` | 208 grid cycles, 205 SM-active, 16 issued; 65.9% long-scoreboard, 18.5% icache; 4 L1D reads (0% hit), 6 L1D→mem (384 B), top port 8 req / 384 B read + 128 B write; scoreboard 135 pending warp-cycles, 16 eligible/16 grants, 0 bank conflicts |
@@ -313,8 +319,9 @@ mismatches). The ICD `vkCmdDraw` path still programs the legacy
 RGBA8/D24/replace subset (see `docs/vulkan-rtl-backend.md` §5).
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
-outstanding memory request), MSAA/resolve (G6.5), early-Z/Hi-Z (G6.3),
-compression, and an ICD lowering that selects the v2 formats/blends/stencil.
+outstanding memory request), 8×/per-sample-shading MSAA and depth-resolve
+attachments (G6.5), early-Z/Hi-Z (G6.3), compression, and an ICD lowering
+that selects the v2 formats/blends/stencil.
 
 
 

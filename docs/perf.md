@@ -379,6 +379,10 @@ The ROP exposes the outcome and cost of its last job. The counters reset on
 | `0x042c` | `ROP_CLEARED` | RO | pixels filled by the last fast-clear job |
 | `0x0430` | `ROP_CLEAR_LINES` | RO | 64-byte line writes issued by that clear |
 | `0x0434` | `ROP_CYCLES` | RO | cycles from `start` to `done` |
+| `0x0438` | `ROP_SAMPLES` | RW | 1 (legacy) or 4 (fixed-pattern MSAA) |
+| `0x043c` | `ROP_SAMPLE_MASK` | RW | enabled sample bits `[3:0]` |
+| `0x0440` | `ROP_RESOLVE_BASE` | RW | 1× RGBA8 resolve attachment base |
+| `0x0444` | `ROP_RESOLVE_ENABLE` | RW | bit0: resolve 4×→1× after the fragment stream |
 
 `ROP_CLEARED`/`ROP_CLEAR_LINES` measure the clear's batching: a `P`-pixel
 clear of `B` bytes/pixel issues `ceil((base mod 64 + P*B)/64)` line writes
@@ -387,7 +391,11 @@ and no reads, instead of `P` fragment iterations. In the directed
 846 cycles and 169 line writes, i.e. 1.42 target-pixels/cycle including all
 three attachments; the per-fragment path costs 8–10 cycles/pixel. The
 delivered fragment-path throughput is still one pixel per iteration (the
-4–8 px/cycle target is open, §9).
+4–8 px/cycle target is open, §9). With `ROP_SAMPLES = 4` the colour and depth
+arrays are 16 bytes/pixel (four interleaved u32 samples), one fragment record
+is 128 bytes (the 64-byte A20 record plus a coverage/sample-depth side line),
+and `ROP_RESOLVE_*` appends one exact-average read/write pass over the
+`width × height` resolve target.
 
 ---
 
