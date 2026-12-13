@@ -1069,7 +1069,9 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_textures>")
   set_tests_properties(texture_sampling_sim PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 3600)
+    # The five 64x64 draws need ~55-75 min on the -O0 model, so keep the
+    # 2 h bound (the other RTL graphics rows stay at 3600 s).
+    TIMEOUT 7200)
 
   # G6.6e: the raw TEX/TXL/TLD differential also exercises depth compare and
   # bounded anisotropy word-for-word against the fixed-point emulator.
