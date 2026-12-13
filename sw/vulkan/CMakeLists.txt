@@ -883,11 +883,27 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.5: raw RTL 4x MSAA edge/interior/per-sample-depth/resolve test, plus
+  # an ICD SimBackend draw (4x attachment allocation + ROP resolve), the 1x
+  # regression and the loud 2x/8x/sample-shading rejection matrix.
+  add_test(NAME msaa_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/graphics/run_msaa.py")
+  add_test(NAME msaa_pipeline_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_msaa>")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
-                       perspective_rtl perspective2_rtl PROPERTIES
+                       perspective_rtl perspective2_rtl
+                       msaa_rtl msaa_pipeline_rtl PROPERTIES
     SKIP_RETURN_CODE 77
-    TIMEOUT 3600
+    TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth
+  # proof, so the ICD row runs one 4x draw plus the rejection matrix.
+  set_tests_properties(msaa_pipeline_rtl PROPERTIES
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_MSAA_ONLY=edge")
 
   # G6.6b: the G6 texture test (nearest/linear, clamp/repeat, TLD) on the RTL
   # backend.  The linear comparisons already allow one 8-bit LSB.

@@ -53,6 +53,14 @@ class RopConfig(c: AuroraConfig) extends Record {
   val clearColor1 = UInt(32.W)  // raw storage word (RGBA16: B|A<<16)
   val clearDepth = UInt(32.W)
   val clearStencil = UInt(8.W)
+  // G6.5 fixed-pattern 4x MSAA. 1 is the legacy path; 4 selects four
+  // interleaved samples per pixel for colour and depth. `sampleMask` gates
+  // the samples; `resolveEnable` writes the exact 4x->1x average to
+  // `resolveBase` after the fragment stream.
+  val samples = UInt(3.W)
+  val sampleMask = UInt(4.W)
+  val resolveBase = UInt(c.addrBits.W)
+  val resolveEnable = Bool()
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -81,7 +89,11 @@ class RopConfig(c: AuroraConfig) extends Record {
     "clearColor0"      -> clearColor0,
     "clearColor1"      -> clearColor1,
     "clearDepth"       -> clearDepth,
-    "clearStencil"     -> clearStencil
+    "clearStencil"     -> clearStencil,
+    "samples"          -> samples,
+    "sampleMask"       -> sampleMask,
+    "resolveBase"      -> resolveBase,
+    "resolveEnable"    -> resolveEnable
   )
 }
 
@@ -151,6 +163,20 @@ class RopConfig(c: AuroraConfig) extends Record {
   * 3 INCR_SAT, 4 DECR_SAT, 5 INVERT, 6 INCR_WRAP, 7 DECR_WRAP; the result is
   * merged as `(op & writeMask) | (old & ~writeMask)`.
   *
+  * ## 4x MSAA (G6.5)
+  *
+  * `samples = 4` selects fixed-pattern MSAA. Fragment records are 128 bytes:
+  * line 0 is the A20 record above and line 1 starts with the 4-bit coverage
+  * mask (word 16) and four per-sample depths (words 17..20). Colour and depth
+  * arrays are 16 bytes/pixel (four interleaved u32 samples; row pitch =
+  * `width*16`). Every covered sample in `sampleMask` is depth-tested against
+  * its own depth word and, if it passes and `depthWrite` is set, written back
+  * with the sample's own depth. The colour write changes exactly the passing
+  * samples. After the last fragment, `resolveEnable` reads the 4x RGBA8 colour
+  * and writes `round((s0+s1+s2+s3)/4)` per channel to `resolveBase`.
+  * MSAA+stencil, MSAA+fast-clear, RGBA16 colour and D24S8 are rejected as
+  * unsupported in this increment.
+  *
   * ## Fast clear
   *
   * When `clearMask` is non-zero the fragment stream is ignored and the
@@ -187,10 +213,36 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   val MaxDim = 4096
 
-  val (sIdle :: sFragReq :: sFragWait :: sFragCheck :: sAuxReq :: sAuxWait ::
-    sTest :: sStencilWr :: sStencilWrWait :: sDepthWr :: sDepthWrWait ::
-    sColorReq :: sColorWait :: sColorCheck :: sColorWr :: sColorWrWait ::
-    sNext :: sFinish :: sClearWr :: sClearWait :: sClearNext :: Nil) = Enum(21)
+  // More than 22 states no longer fit Scala's pattern arity, so index the
+  // Enum explicitly (the same style PrimitiveAssembler uses).
+  private val stEnc = Enum(27)
+  val sIdle = stEnc(0)
+  val sFragReq = stEnc(1)
+  val sFragWait = stEnc(2)
+  val sSampleReq = stEnc(3)
+  val sSampleWait = stEnc(4)
+  val sFragCheck = stEnc(5)
+  val sAuxReq = stEnc(6)
+  val sAuxWait = stEnc(7)
+  val sTest = stEnc(8)
+  val sStencilWr = stEnc(9)
+  val sStencilWrWait = stEnc(10)
+  val sDepthWr = stEnc(11)
+  val sDepthWrWait = stEnc(12)
+  val sColorReq = stEnc(13)
+  val sColorWait = stEnc(14)
+  val sColorCheck = stEnc(15)
+  val sColorWr = stEnc(16)
+  val sColorWrWait = stEnc(17)
+  val sNext = stEnc(18)
+  val sResolveReq = stEnc(19)
+  val sResolveWait = stEnc(20)
+  val sResolveWr = stEnc(21)
+  val sResolveWrWait = stEnc(22)
+  val sFinish = stEnc(23)
+  val sClearWr = stEnc(24)
+  val sClearWait = stEnc(25)
+  val sClearNext = stEnc(26)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -229,8 +281,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val clearColor1 = RegInit(0.U(32.W))
   val clearDepth = RegInit(0.U(32.W))
   val clearStencil = RegInit(0.U(8.W))
+  val samples = RegInit(1.U(3.W))
+  val sampleMask = RegInit(0xF.U(4.W))
+  val resolveBase = RegInit(0.U(c.addrBits.W))
+  val resolveEnable = RegInit(false.B)
 
   val idx = RegInit(0.U(32.W))
+  val resolvePix = RegInit(0.U(32.W))
 
   // Current fragment, decoded from its 64-byte record.
   val fragX = RegInit(0.U(32.W))
@@ -239,6 +296,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val fragColor = RegInit(0.U(32.W))    // shaded RGBA8 from word 6
   val fragColor64 = RegInit(0.U(64.W))  // shaded RGBA16 from words 7/8
   val fragPass = RegInit(false.B)
+  // G6.5: coverage and per-sample depth from the MSAA side record.
+  val fragCoverage = RegInit(0.U(4.W))
+  val fragSampleDepth = RegInit(VecInit(Seq.fill(4)(0.U(32.W))))
+  val samplePass = RegInit(0.U(4.W))
 
   val colorLine = RegInit(0.U(c.dataBits.W))
   val depthLine = RegInit(0.U(c.dataBits.W))
@@ -373,12 +434,15 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     Mux(useUpper, idx, Mux(idx === 0.U, 0.U, idx - 1.U))
   }
 
-  val fragAddr = fragBase + (idx << 6)
+  val msaa = samples === 4.U
+  val strideShift = Mux(msaa, 7.U, 6.U)
+  val fragAddr = fragBase + (idx << strideShift)
 
   val pixel = (fragY * width.pad(32) + fragX)(31, 0)
-  val colorShift = Mux(colorFormat === 3.U, 3.U, 2.U)
-  val pixelColorOff = (pixel << colorShift).pad(c.addrBits)
-  val pixelOff: UInt = (pixel << 2).pad(c.addrBits)
+  val colorPixelBytes =
+    Mux(msaa, 16.U, Mux(colorFormat === 3.U, 8.U, 4.U))
+  val pixelColorOff = (pixel * colorPixelBytes).pad(c.addrBits)
+  val pixelOff: UInt = Mux(msaa, (pixel << 4), (pixel << 2)).pad(c.addrBits)
   val colorAddr = colorBase + pixelColorOff
   val depthAddr = depthBase + pixelOff
   val stencilAddr = stencilBase + pixel.pad(c.addrBits)
@@ -519,11 +583,21 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val badConfig =
     (io.cfg.widthIn === 0.U) || (io.cfg.widthIn > MaxDim.U) ||
     (io.cfg.heightIn === 0.U) || (io.cfg.heightIn > MaxDim.U) ||
+    (io.cfg.samples =/= 1.U && io.cfg.samples =/= 4.U) ||
     colorAlignBad ||
     (depthUsed && (io.cfg.depthBase(1, 0) =/= 0.U)) ||
     (!isClear && io.cfg.fragBase(5, 0) =/= 0.U)
-  val unsupported =
-    (io.cfg.stencilEnable || io.cfg.clearMask(2)) && io.cfg.depthFormat === 0.U
+  val cfgMsaa = io.cfg.samples === 4.U
+  // This increment owns RGBA8 colour and D24/D32 depth at 4x. Stencil,
+  // fast-clear, RGBA16 and a resolve that is not a 4x RGBA8 colour pass are
+  // rejected instead of silently using the 1x layout.
+  val unsupported = ((io.cfg.stencilEnable || io.cfg.clearMask(2)) &&
+                     io.cfg.depthFormat === 0.U) ||
+    (cfgMsaa && io.cfg.stencilEnable) ||
+    (cfgMsaa && io.cfg.clearMask.orR) ||
+    (cfgMsaa && io.cfg.colorFormat =/= 0.U) ||
+    (cfgMsaa && io.cfg.depthFormat === 1.U) ||
+    (io.cfg.resolveEnable && !cfgMsaa)
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.fill(16)(clrColor0)).asUInt
@@ -601,6 +675,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         clearColor1 := io.cfg.clearColor1
         clearDepth := io.cfg.clearDepth
         clearStencil := io.cfg.clearStencil
+        samples := io.cfg.samples
+        sampleMask := io.cfg.sampleMask
+        resolveBase := io.cfg.resolveBase
+        resolveEnable := io.cfg.resolveEnable
+        resolvePix := 0.U
+        fragCoverage := 0.U
+        samplePass := 0.U
         clrNpix := npix
         clrMask := io.cfg.clearMask
         clrColor0 := io.cfg.clearColor0
@@ -639,7 +720,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
             startClear(2.U, stBase, stBytes)
           }
         }.elsewhen(io.cfg.fragCount === 0.U) {
-          state := sFinish
+          // An empty MSAA draw still resolves the (cleared) 4x colour target.
+          state := Mux(cfgMsaa && io.cfg.resolveEnable, sResolveReq, sFinish)
         }.otherwise {
           state := sFragReq
         }
@@ -662,6 +744,26 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         fragDepth := wordOf(line, 2)
         fragColor := wordOf(line, 6)
         fragColor64 := Cat(wordOf(line, 8), wordOf(line, 7))
+        state := Mux(samples === 4.U, sSampleReq, sFragCheck)
+      }
+    }
+
+    // MSAA side record: coverage plus the four per-sample depths.
+    is(sSampleReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := fragAddr + 64.U
+      when(io.mem.req.ready) { state := sSampleWait }
+    }
+
+    is(sSampleWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        fragCoverage := wordOf(line, 0)(3, 0)
+        fragSampleDepth(0) := wordOf(line, 1)
+        fragSampleDepth(1) := wordOf(line, 2)
+        fragSampleDepth(2) := wordOf(line, 3)
+        fragSampleDepth(3) := wordOf(line, 4)
         state := sFragCheck
       }
     }
@@ -673,6 +775,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
         fault := 2.U
         state := sFinish
+      }.elsewhen(samples === 4.U && (fragCoverage & sampleMask).orR === false.B) {
+        state := sNext
       }.elsewhen(needDepthRead) {
         auxPhase := 0.U
         state := sAuxReq
@@ -715,29 +819,59 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
                            readByte(stencilLine, stencilByteIdx), depthWord(31, 24))
       val stencilOk = Mux(stencilEnable, stencilPass(stencilVal), true.B)
       val depthOk = Mux(depthEnable, depthPass(srcDepth, dstDepth), true.B)
-      val op = Mux(!stencilOk, stencilSfail, Mux(depthOk, stencilZpass, stencilZfail))
-      val raw = stencilApply(op, stencilVal)
-      val merged = (raw & stencilWriteMask) | (stencilVal & ~stencilWriteMask)
-      val sDirty = stencilEnable && (merged =/= stencilVal)
-      val dDirty = depthEnable && depthWrite && stencilOk && depthOk
-      val packed = depthFormat === 1.U
-      val sepStencilWrite = (depthFormat === 2.U) && sDirty
-      val packedWrite = packed && (sDirty || dDirty)
-      val plainDepthWrite = (depthFormat =/= 1.U) && dDirty
       val pass = stencilOk && depthOk
 
-      stencilOld := stencilVal
-      stencilNew := merged
-      stencilDirty := sDirty
-      depthDirty := dDirty
-      fragPass := pass
+      // ---- 4x: per-sample depth test -------------------------------------
+      val maskCov = fragCoverage & sampleMask
+      def sampleSrc(s: Int): UInt = Mux(depthFormat === 2.U,
+        fragSampleDepth(s), fragSampleDepth(s)(23, 0).pad(32))
+      def sampleDst(s: Int): UInt = {
+        val w = readWord(depthLine, depthWordIdx + s.U)
+        Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
+      }
+      val sampleOk = VecInit((0 until 4).map { s =>
+        val ok = Mux(depthEnable, depthPass(sampleSrc(s), sampleDst(s)), true.B)
+        ok && maskCov(s)
+      })
+      val samplePassBits = sampleOk.asUInt
+      val anyPass = samplePassBits.orR
+      val msaaDepthDirty = depthEnable && depthWrite && anyPass
 
-      when(sepStencilWrite) {
-        state := sStencilWr
-      }.elsewhen(packedWrite || plainDepthWrite) {
-        state := sDepthWr
+      when(msaa) {
+        samplePass := samplePassBits
+        fragPass := anyPass
+        stencilDirty := false.B
+        depthDirty := msaaDepthDirty
+        when(msaaDepthDirty) {
+          state := sDepthWr
+        }.otherwise {
+          state := Mux(anyPass, sColorReq, sNext)
+        }
       }.otherwise {
-        state := Mux(pass, sColorReq, sNext)
+        val op = Mux(!stencilOk, stencilSfail,
+                     Mux(depthOk, stencilZpass, stencilZfail))
+        val raw = stencilApply(op, stencilVal)
+        val merged = (raw & stencilWriteMask) | (stencilVal & ~stencilWriteMask)
+        val sDirty = stencilEnable && (merged =/= stencilVal)
+        val dDirty = depthEnable && depthWrite && stencilOk && depthOk
+        val packed = depthFormat === 1.U
+        val sepStencilWrite = (depthFormat === 2.U) && sDirty
+        val packedWrite = packed && (sDirty || dDirty)
+        val plainDepthWrite = (depthFormat =/= 1.U) && dDirty
+
+        stencilOld := stencilVal
+        stencilNew := merged
+        stencilDirty := sDirty
+        depthDirty := dDirty
+        fragPass := pass
+
+        when(sepStencilWrite) {
+          state := sStencilWr
+        }.elsewhen(packedWrite || plainDepthWrite) {
+          state := sDepthWr
+        }.otherwise {
+          state := Mux(pass, sColorReq, sNext)
+        }
       }
     }
 
@@ -762,29 +896,56 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     // ---------------------------------------------------------- depth write
     is(sDepthWr) {
-      val depthWord = readWord(depthLine, depthWordIdx)
-      val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
-      val srcDepthLow = srcDepth(23, 0)
-      val newDepth = Mux(depthDirty, srcDepthLow, depthWord(23, 0))
-      val newStencil = Mux(stencilDirty, stencilNew, stencilOld)
-      val packedWord = Cat(newStencil, newDepth)
-      val packedMask = Mux(depthDirty, 0x7.U(4.W), 0.U(4.W)) |
-        Mux(stencilDirty, 0x8.U(4.W), 0.U(4.W))
-      val data = MuxLookup(depthFormat, Cat(depthWord(31, 24), srcDepthLow))(
-        Seq(
-          0.U -> Cat(depthWord(31, 24), srcDepthLow),
-          1.U -> packedWord,
-          2.U -> srcDepth
+      when(msaa) {
+        // Update only the samples that passed and were covered. Each sample
+        // owns its own word inside the 16-byte-per-pixel 4x depth array.
+        val words = Wire(Vec(16, UInt(32.W)))
+        for (i <- 0 until 16) { words(i) := wordOf(depthLine, i) }
+        val byteBytes = Mux(depthFormat === 2.U, 0xF.U(4.W), 0x7.U(4.W))
+        for (s <- 0 until 4) {
+          when(samplePass(s)) {
+            val widx = depthWordIdx + s.U
+            val old = readWord(depthLine, widx)
+            val nd = Mux(depthFormat === 2.U, fragSampleDepth(s),
+                         Cat(old(31, 24), fragSampleDepth(s)(23, 0)))
+            words(widx) := nd
+          }
+        }
+        val strbs = (0 until 4).map { s =>
+          Mux(samplePass(s),
+              (byteBytes.pad(64) << ((depthWordIdx + s.U) << 2))(63, 0),
+              0.U(64.W))
+        }
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := true.B
+        io.mem.req.bits.addr := depthLineAddr
+        io.mem.req.bits.data := words.asUInt
+        io.mem.req.bits.strb := strbs.reduce(_ | _)
+      }.otherwise {
+        val depthWord = readWord(depthLine, depthWordIdx)
+        val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
+        val srcDepthLow = srcDepth(23, 0)
+        val newDepth = Mux(depthDirty, srcDepthLow, depthWord(23, 0))
+        val newStencil = Mux(stencilDirty, stencilNew, stencilOld)
+        val packedWord = Cat(newStencil, newDepth)
+        val packedMask = Mux(depthDirty, 0x7.U(4.W), 0.U(4.W)) |
+          Mux(stencilDirty, 0x8.U(4.W), 0.U(4.W))
+        val data = MuxLookup(depthFormat, Cat(depthWord(31, 24), srcDepthLow))(
+          Seq(
+            0.U -> Cat(depthWord(31, 24), srcDepthLow),
+            1.U -> packedWord,
+            2.U -> srcDepth
+          )
         )
-      )
-      val bytes = MuxLookup(depthFormat, 0x7.U(4.W))(
-        Seq(0.U -> 0x7.U(4.W), 1.U -> packedMask, 2.U -> 0xF.U(4.W))
-      )
-      io.mem.req.valid := true.B
-      io.mem.req.bits.write := true.B
-      io.mem.req.bits.addr := depthLineAddr
-      io.mem.req.bits.data := replaceWord(depthLine, depthWordIdx, data)
-      io.mem.req.bits.strb := pixelStrb(bytes, depthWordIdx)
+        val bytes = MuxLookup(depthFormat, 0x7.U(4.W))(
+          Seq(0.U -> 0x7.U(4.W), 1.U -> packedMask, 2.U -> 0xF.U(4.W))
+        )
+        io.mem.req.valid := true.B
+        io.mem.req.bits.write := true.B
+        io.mem.req.bits.addr := depthLineAddr
+        io.mem.req.bits.data := replaceWord(depthLine, depthWordIdx, data)
+        io.mem.req.bits.strb := pixelStrb(bytes, depthWordIdx)
+      }
       when(io.mem.req.ready) { state := sDepthWrWait }
     }
 
@@ -817,23 +978,44 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     is(sColorWr) {
       val idxWord = colorWordIdx
-      when(colorFormat === 3.U) {
-        val d0 = readWord(colorLine, idxWord)
-        val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
-        val (n0, n1) = blend16Words(fragColor64, Cat(d1, d0))
-        io.mem.req.bits.data := replaceWordPair(colorLine, idxWord, n0, n1)
-        io.mem.req.bits.strb :=
-          (bytePairMask(writeMask).pad(64) << (idxWord << 2))(63, 0)
+      when(msaa) {
+        // One RGBA8 word per sample. Only passing covered samples change;
+        // the write is a single line with their byte strobes ORed together.
+        val words = Wire(Vec(16, UInt(32.W)))
+        for (i <- 0 until 16) { words(i) := wordOf(colorLine, i) }
+        for (s <- 0 until 4) {
+          when(samplePass(s)) {
+            val widx = idxWord + s.U
+            val dst = readWord(colorLine, widx)
+            words(widx) := blend8Word(fragColor, dst)
+          }
+        }
+        val strbs = (0 until 4).map { s =>
+          Mux(samplePass(s),
+              (writeMask.pad(64) << ((idxWord + s.U) << 2))(63, 0),
+              0.U(64.W))
+        }
+        io.mem.req.bits.data := words.asUInt
+        io.mem.req.bits.strb := strbs.reduce(_ | _)
       }.otherwise {
-        val dst = readWord(colorLine, idxWord)
-        val blended = Mux(colorFormat === 1.U, blend10Word(fragColor, dst),
-                          blend8Word(fragColor, dst))
-        // The 10:10:10:2 fields are not byte-aligned, so an enabled field
-        // writes the whole 32-bit pixel word (disabled fields carry the
-        // destination value).
-        val strbMask = Mux(colorFormat === 1.U, 0xF.U(4.W), writeMask)
-        io.mem.req.bits.data := replaceWord(colorLine, idxWord, blended)
-        io.mem.req.bits.strb := pixelStrb(strbMask, idxWord)
+        when(colorFormat === 3.U) {
+          val d0 = readWord(colorLine, idxWord)
+          val d1 = readWord(colorLine, (idxWord + 1.U)(3, 0))
+          val (n0, n1) = blend16Words(fragColor64, Cat(d1, d0))
+          io.mem.req.bits.data := replaceWordPair(colorLine, idxWord, n0, n1)
+          io.mem.req.bits.strb :=
+            (bytePairMask(writeMask).pad(64) << (idxWord << 2))(63, 0)
+        }.otherwise {
+          val dst = readWord(colorLine, idxWord)
+          val blended = Mux(colorFormat === 1.U, blend10Word(fragColor, dst),
+                            blend8Word(fragColor, dst))
+          // The 10:10:10:2 fields are not byte-aligned, so an enabled field
+          // writes the whole 32-bit pixel word (disabled fields carry the
+          // destination value).
+          val strbMask = Mux(colorFormat === 1.U, 0xF.U(4.W), writeMask)
+          io.mem.req.bits.data := replaceWord(colorLine, idxWord, blended)
+          io.mem.req.bits.strb := pixelStrb(strbMask, idxWord)
+        }
       }
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
@@ -849,10 +1031,65 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // ----------------------------------------------------------------- next
     is(sNext) {
       when(idx + 1.U === fragCount) {
-        state := sFinish
+        when(msaa && resolveEnable) {
+          resolvePix := 0.U
+          state := sResolveReq
+        }.otherwise {
+          state := sFinish
+        }
       }.otherwise {
         idx := idx + 1.U
         state := sFragReq
+      }
+    }
+
+    // ------------------------------------------------------ 4x->1x resolve
+    // Exact average of the four stored RGBA8 samples:
+    // round((s0+s1+s2+s3)/4) per channel.
+    is(sResolveReq) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := alignDown64(colorBase + (resolvePix << 4))
+      when(io.mem.req.ready) { state := sResolveWait }
+    }
+
+    is(sResolveWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        colorLine := io.mem.resp.bits.data
+        state := sResolveWr
+      }
+    }
+
+    is(sResolveWr) {
+      val base = (colorBase + (resolvePix << 4))(5, 2)
+      def avgCh(shift: Int): UInt = {
+        val sum =
+          readWord(colorLine, base)(shift + 7, shift) +&
+          readWord(colorLine, (base + 1.U)(3, 0))(shift + 7, shift) +&
+          readWord(colorLine, (base + 2.U)(3, 0))(shift + 7, shift) +&
+          readWord(colorLine, (base + 3.U)(3, 0))(shift + 7, shift)
+        ((sum + 2.U) >> 2)(7, 0)
+      }
+      val out = Cat(avgCh(24), avgCh(16), avgCh(8), avgCh(0))
+      val addr = resolveBase + (resolvePix << 2)
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := alignDown64(addr)
+      io.mem.req.bits.data := VecInit(Seq.fill(16)(out)).asUInt
+      io.mem.req.bits.strb :=
+        (0xF.U(64.W) << (addr(5, 2) << 2))(63, 0)
+      when(io.mem.req.ready) { state := sResolveWrWait }
+    }
+
+    is(sResolveWrWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        when(resolvePix + 1.U === (width.pad(32) * height.pad(32))) {
+          state := sFinish
+        }.otherwise {
+          resolvePix := resolvePix + 1.U
+          state := sResolveReq
+        }
       }
     }
 

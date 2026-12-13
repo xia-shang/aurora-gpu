@@ -29,6 +29,7 @@ static constexpr uint16_t REG_RASTER_SCISSOR_Y = 0x0504;
 static constexpr uint16_t REG_RASTER_SCISSOR_W = 0x0508;
 static constexpr uint16_t REG_RASTER_SCISSOR_H = 0x050c;
 static constexpr uint16_t REG_RASTER_INTERP = 0x0510;
+static constexpr uint16_t REG_RASTER_SAMPLES = 0x0514;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -82,6 +83,10 @@ static constexpr uint16_t REG_ROP_CLEAR_STENCIL = 0x0428;
 static constexpr uint16_t REG_ROP_CLEARED = 0x042c;
 static constexpr uint16_t REG_ROP_CLEAR_LINES = 0x0430;
 static constexpr uint16_t REG_ROP_CYCLES = 0x0434;
+static constexpr uint16_t REG_ROP_SAMPLES = 0x0438;
+static constexpr uint16_t REG_ROP_SAMPLE_MASK = 0x043c;
+static constexpr uint16_t REG_ROP_RESOLVE_BASE = 0x0440;
+static constexpr uint16_t REG_ROP_RESOLVE_ENABLE = 0x0444;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -1131,15 +1136,21 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         const uint32_t attr_off =
             (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
         host_write(REG_ASM_ATTR_OFF, attr_off);
-        // Optional G6.2 second block and interpolation-mode bits.
+        // Optional G6.2 second block and interpolation-mode bits, then the
+        // G6.5 sample count.
         std::string attr2, mode;
-        uint32_t attr2_off = 0, interp_mode = 0;
+        uint32_t attr2_off = 0, interp_mode = 0, sample_count = 1;
         if (ss >> attr2) {
           attr2_off =
               (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
-          if (ss >> mode)
+          if (ss >> mode) {
             interp_mode =
                 (uint32_t)std::strtoul(mode.c_str(), nullptr, 0) & 0xFu;
+            std::string samples;
+            if (ss >> samples)
+              sample_count =
+                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
+          }
         }
         host_write(REG_ASM_ATTR2_OFF, attr2_off);
         host_write(REG_RASTER_INTERP,
@@ -1147,10 +1158,12 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                        (attr2_off != 0 ? 2u : 0u) |
                        ((interp_mode & 1u) ? 4u : 0u) |
                        ((interp_mode & 2u) ? 8u : 0u));
+        host_write(REG_RASTER_SAMPLES, sample_count);
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
         host_write(REG_ASM_ATTR2_OFF, 0);
         host_write(REG_RASTER_INTERP, 0);
+        host_write(REG_RASTER_SAMPLES, 1);
       }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
@@ -1216,6 +1229,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       if (ss >> attr) {
         uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
         std::string interp2, mode;
+        uint32_t sample_count = 1;
         if (ss >> interp2) {
           if (std::strtoul(interp2.c_str(), nullptr, 0) != 0) bits |= 2u;
           if (ss >> mode) {
@@ -1223,11 +1237,17 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                 (uint32_t)std::strtoul(mode.c_str(), nullptr, 0);
             if (m & 1u) bits |= 4u;
             if (m & 2u) bits |= 8u;
+            std::string samples;
+            if (ss >> samples)
+              sample_count =
+                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
           }
         }
         host_write(REG_RASTER_INTERP, bits);
+        host_write(REG_RASTER_SAMPLES, sample_count);
       } else {
         host_write(REG_RASTER_INTERP, 0);
+        host_write(REG_RASTER_SAMPLES, 1);
       }
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));
@@ -1286,6 +1306,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_CLEAR_COLOR1, (uint32_t)num(24, 0));
       host_write(REG_ROP_CLEAR_DEPTH, (uint32_t)num(25, 0));
       host_write(REG_ROP_CLEAR_STENCIL, (uint32_t)num(26, 0) & 0xFFu);
+      host_write(REG_ROP_SAMPLES, (uint32_t)num(27, 1) & 7u);
+      host_write(REG_ROP_SAMPLE_MASK, (uint32_t)num(28, 0xF) & 0xFu);
+      host_write(REG_ROP_RESOLVE_BASE, (uint32_t)num(29, 0));
+      host_write(REG_ROP_RESOLVE_ENABLE, (uint32_t)num(30, 0) & 1u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

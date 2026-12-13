@@ -317,6 +317,12 @@ struct RasterJob {
     // (noperspective) interpolation for block 0/1.
     uint32_t attr2_offset = 0;
     uint32_t interp_mode = 0;
+
+    // G6.5: fixed-pattern sample count (1 or 4). At 4x the rasterizer writes
+    // a 128-byte fragment record: line 0 is the A20 record above and line 1
+    // carries the 4-bit coverage mask (word 16) plus four 24-bit sample
+    // depths (words 17..20). Unsupported counts are rejected by the backend.
+    uint32_t samples = 1;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid
@@ -366,6 +372,13 @@ struct RopJob {
     uint32_t clear_color1 = 0;
     uint32_t clear_depth = 0;
     uint32_t clear_stencil = 0;
+    // G6.5 fixed-pattern 4x. `samples` is 1 or 4; at 4x colour and depth are
+    // four interleaved u32 samples per pixel and the ROP writes the exact
+    // average into `resolve_base` when `resolve_enable` is set.
+    uint32_t samples = 1;
+    uint32_t sample_mask = 0xF;
+    uint64_t resolve_base = 0;
+    bool resolve_enable = false;
 };
 
 struct AuroraBackend {

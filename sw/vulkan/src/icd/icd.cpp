@@ -2154,6 +2154,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "render pass has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    const uint32_t samples = image_sample_count(image);
+    if (samples != 1 && samples != 4) {
+        *error = "vkCmdDraw: the RTL graphics backend supports 1x and "
+                 "fixed-pattern 4x only";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (samples == 4) {
+        if (image->info.format != VK_FORMAT_R8G8B8A8_UNORM) {
+            *error = "vkCmdDraw: RTL 4x MSAA supports only "
+                     "VK_FORMAT_R8G8B8A8_UNORM colour attachments";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (depth_image &&
+            (depth_image->info.format != VK_FORMAT_D32_SFLOAT ||
+             image_sample_count(depth_image) != 4)) {
+            *error = "vkCmdDraw: RTL 4x MSAA requires a matching 4x "
+                     "VK_FORMAT_D32_SFLOAT depth attachment";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (p->graphics.sample_mask == 0) {
+            *error = "vkCmdDraw: a 4x pipeline with an empty sample mask is "
+                     "not supported";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+    }
     if (cmd.vertex_count == 0) return VK_SUCCESS;
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
@@ -2270,6 +2295,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                       pixels);
     if (frag_cap == 0) frag_cap = 1;
 
+    // 4x MSAA uses a 128-byte record: the A20 record plus coverage and four
+    // per-sample depths in the side line.
+    const uint32_t frag_stride = samples == 4 ? 128u : 64u;
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
@@ -2296,7 +2324,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (!tri_buf.alloc(&device->memory, tri_bytes, &err, 64) ||
         !tv_buf.alloc(&device->memory, tv_bytes, &err, 64) ||
         !prim_count_buf.alloc(&device->memory, 4, &err, 64) ||
-        !frag_buf.alloc(&device->memory, frag_cap * kRtlFragStride, &err, 64) ||
+        !frag_buf.alloc(&device->memory, frag_cap * frag_stride, &err, 64) ||
         !count_buf.alloc(&device->memory, 4, &err) ||
         !fin.alloc(&device->memory, fs_slots * fs_stride, &err)) {
         *error = "RTL graphics staging: " + err;
@@ -2371,6 +2399,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.attr2_offset = rtl_interp2 ? 16u + 16u * rtl_locs[1] : 0u;
     rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
                    | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1);
+    rj.samples = samples;
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -2402,18 +2431,18 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
     if (produced == 0) return VK_SUCCESS;
-    std::vector<uint8_t> frags(static_cast<size_t>(produced) * kRtlFragStride);
+    std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
     if (!device->memory.read(frag_buf.base, frags.data(), frags.size(), &err)) {
         *error = "RTL fragment readback: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
 
     // ---- host glue: interpolated depth and varyings, compaction -----------
-    std::vector<uint8_t> kept(static_cast<size_t>(produced) * kRtlFragStride);
+    std::vector<uint8_t> kept(static_cast<size_t>(produced) * frag_stride);
     std::vector<uint8_t> fin_data(static_cast<size_t>(fs_slots) * fs_stride, 0);
     uint32_t kept_count = 0;
     for (uint32_t i = 0; i < produced; ++i) {
-        const uint8_t* rec = frags.data() + static_cast<size_t>(i) * kRtlFragStride;
+        const uint8_t* rec = frags.data() + static_cast<size_t>(i) * frag_stride;
         uint32_t x = 0, y = 0, prim_index = 0;
         std::memcpy(&x, rec + 0, 4);
         std::memcpy(&y, rec + 4, 4);
@@ -2466,8 +2495,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(&rtl_depth, rec + 8, 4);
         const uint32_t d24 = rtl_depth & 0xFFFFFFu;
 
-        uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * kRtlFragStride;
-        std::memcpy(out, rec, kRtlFragStride);
+        uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * frag_stride;
+        std::memcpy(out, rec, frag_stride);
         std::memset(out + 24, 0, 16);  // fragment shader writes the colour
 
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
@@ -2542,7 +2571,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (kept_count == 0) return VK_SUCCESS;
     // Compact the surviving fragment records so the ROP sees exactly them.
     if (!device->memory.write(frag_buf.base, kept.data(),
-                              static_cast<size_t>(kept_count) * kRtlFragStride,
+                              static_cast<size_t>(kept_count) * frag_stride,
                               &err) ||
         !device->memory.write(count_buf.base, &kept_count, 4, &err) ||
         !device->memory.write(fin.base, fin_data.data(), fin_data.size(),
@@ -2553,7 +2582,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
 
     // ---- RTL depth staging: the A20 ROP compares 24-bit integers ----
     if (depth_used) {
-        std::vector<uint32_t> d24(static_cast<size_t>(pixels));
+        const size_t depth_values =
+            static_cast<size_t>(pixels) * samples;
+        std::vector<uint32_t> d24(depth_values);
         const float* src = reinterpret_cast<const float*>(
             image_pixels(device, depth_image, &err));
         if (!src) {
@@ -2623,7 +2654,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // fragments before the ROP sees them, exactly like the host reference
     // ROP does.
     std::vector<uint8_t> visible;
-    visible.reserve(static_cast<size_t>(kept_count) * kRtlFragStride);
+    visible.reserve(static_cast<size_t>(kept_count) * frag_stride);
     uint32_t visible_count = 0;
     for (uint32_t i = 0; i < kept_count; ++i) {
         const uint8_t* crec = colors.data() + static_cast<size_t>(i) * fout_stride;
@@ -2633,8 +2664,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (discarded != 0) continue;
         }
         const uint8_t* rec =
-            kept.data() + static_cast<size_t>(i) * kRtlFragStride;
-        visible.insert(visible.end(), rec, rec + kRtlFragStride);
+            kept.data() + static_cast<size_t>(i) * frag_stride;
+        visible.insert(visible.end(), rec, rec + frag_stride);
         float color[4];
         std::memcpy(color, crec, 16);
         const uint32_t packed =
@@ -2643,7 +2674,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             (static_cast<uint32_t>(unorm8(color[2])) << 16) |
             (static_cast<uint32_t>(unorm8(color[3])) << 24);
         std::memcpy(visible.data() +
-                        static_cast<size_t>(visible_count) * kRtlFragStride +
+                        static_cast<size_t>(visible_count) * frag_stride +
                         24,
                     &packed, 4);
         ++visible_count;
@@ -2673,6 +2704,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.depth_write = depth_used && p->graphics.depth_write_enable;
     rj2.depth_func = depth_func;
     rj2.write_mask = p->graphics.color_write_mask;
+    rj2.samples = samples;
+    rj2.sample_mask = p->graphics.sample_mask & (samples == 4 ? 0xFu : 0x1u);
+    // The render-pass resolve attachment is produced by the RTL ROP from the
+    // per-sample colour storage (the host duplicates the same exact average
+    // for vkCmdResolveImage only).
+    if (samples == 4 && fb->render_pass && fb->render_pass->has_resolve &&
+        fb->resolve_view && fb->resolve_view->image) {
+        rj2.resolve_base = fb->resolve_view->image->device_address;
+        rj2.resolve_enable = true;
+    }
     const aurora::DispatchResult rop_result =
         device->backend->rop(rj2, device->memory);
     if (!rop_result.ok) {
@@ -2682,7 +2723,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
 
     // ---- dequantise the RTL depth buffer back into the float attachment ----
     if (depth_used && p->graphics.depth_write_enable) {
-        std::vector<uint32_t> d24(static_cast<size_t>(pixels));
+        std::vector<uint32_t> d24(static_cast<size_t>(pixels) * samples);
         if (!device->memory.read(depth_scratch.base, d24.data(),
                                  d24.size() * 4, &err)) {
             *error = "RTL depth readback: " + err;
@@ -3263,10 +3304,17 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "attachments";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    VkResult r =
-                        execute_resolve_color(device, color_img, resolve_img,
-                                              error);
-                    if (r != VK_SUCCESS) return r;
+                    // On the RTL backend the ROP has already written the
+                    // exact per-sample average into the resolve attachment as
+                    // part of the draw job. Re-resolving on the host would be
+                    // the same bytes, but skipping it keeps the resolve in
+                    // the hardware pipeline.
+                    if (!device->backend->rtl_graphics()) {
+                        VkResult r =
+                            execute_resolve_color(device, color_img,
+                                                  resolve_img, error);
+                        if (r != VK_SUCCESS) return r;
+                    }
                     resolve_img->layout = c.render_pass->resolve_final_layout;
                 }
                 if (c.framebuffer && c.framebuffer->color_view &&
@@ -6421,13 +6469,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (d->backend->rtl_graphics() &&
-            rp->samples != VK_SAMPLE_COUNT_1_BIT) {
-            ICD_ERROR("vkCreateGraphicsPipelines: the RTL graphics path does "
-                      "not implement 4x MSAA (use AURORA_VK_BACKEND=ref)");
-            overall = VK_ERROR_FEATURE_NOT_PRESENT;
-            continue;
-        }
+        // G6.5: the RTL path implements fixed-pattern 4x for the same RGBA8
+        // colour / D32 depth attachments as the host reference. The format
+        // combination is checked when the draw runs (the pipeline object does
+        // not retain the render-pass attachment formats).
+
         if (ms.sampleShadingEnable != VK_FALSE ||
             ms.alphaToCoverageEnable != VK_FALSE ||
             ms.alphaToOneEnable != VK_FALSE) {

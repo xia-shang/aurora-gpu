@@ -231,7 +231,8 @@ Subsystem windows in the same BAR0 CSR space (all 32-bit):
 | `0x0060–0x00d0` | debug registers, coalescer control/counters |
 | `0x0080–0x00a8` | rasterizer launch/status/count |
 | `0x0140–0x0178` | ROP depth/blend configuration, status, passed/fault |
-| `0x0400–0x0434` | ROP v2 formats, stencil, fast clear and job counters (G6.4, `docs/perf.md` §3.4) |
+| `0x0400–0x0444` | ROP v2 formats, stencil, fast clear, job counters and 4× MSAA samples/resolve (G6.4/G6.5, `docs/perf.md` §3.4) |
+| `0x0500–0x0514` | rasterizer scissor, interpolation mode and sample count (G6.2/G6.5) |
 | `0x0180–0x01bc` | command processor (`docs/cp-abi.md` §9) |
 | `0x01c0–0x01d4` | rasterizer/arbiter debug, coalescer memory counter |
 | `0x01e0–0x01f8` | MMU enable/SATP/flush/fault (`docs/mmu-integration.md` §3.5) |

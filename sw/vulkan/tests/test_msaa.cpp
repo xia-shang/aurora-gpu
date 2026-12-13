@@ -22,6 +22,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <string>
@@ -1124,10 +1125,18 @@ int main() {
         std::fprintf(stderr, "test_msaa: setup failed\n");
         return 1;
     }
+    // The RTL SimBackend is a functional validation path, not a throughput
+    // path. Keep its CTest row to one 4x draw (edge/interior/resolve), the
+    // 1x regression and the validation matrix; the raw msaa_rtl row covers
+    // the per-sample depth split. Unset runs the complete host suite.
+    const char* only = std::getenv("AURORA_VK_MSAA_ONLY");
+    const bool edge_only = only && std::strcmp(only, "edge") == 0;
     bool ok = test_capabilities(ctx);
     ok = ok && test_edge_and_average(ctx);
-    ok = ok && test_depth_resolve(ctx);
-    ok = ok && test_explicit_resolve(ctx);
+    if (!edge_only) {
+        ok = ok && test_depth_resolve(ctx);
+        ok = ok && test_explicit_resolve(ctx);
+    }
     ok = ok && test_validation(ctx);
 
     vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
