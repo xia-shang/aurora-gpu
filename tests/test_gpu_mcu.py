@@ -142,7 +142,7 @@ class TestHostMcpWindow(unittest.TestCase):
         self.assertIn("MCU_EXT_IDLE_CTL", ext)
         self.assertIn("MCU_EXT_BOOT_INFO", ext)
         self.assertLess(ext["MCU_EXT_IDLE_CTL"], ext["MCU_EXT_END"])
-        self.assertEqual(ext["MCU_EXT_IDLE_CTL"], 0x14E0)
+        self.assertEqual(ext["MCU_EXT_IDLE_CTL"], 0x1520)
         hdr = read(FW_HEADER)
         hdr_ext = {
             name: int(value, 16)
