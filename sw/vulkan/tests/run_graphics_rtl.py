@@ -160,7 +160,6 @@ def main() -> int:
                    if "aurora-rtl: rop " in line
                    and "rop 0 fragment" not in line)
     print(f"info: {draws} RTL draw(s), raster={rasters} shade={shades} "
-    print(f"info: {draws} RTL draw(s), raster={rasters} shade={shades} "
           f"rop={rops} (fragment rops={rop_frag})")
     # G6.3 early-Z inserts a depth-test-only ROP job before the normal one,
     # and a draw whose fragments are all rejected by that pass launches no FS
