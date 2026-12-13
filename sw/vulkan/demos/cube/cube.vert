@@ -1,10 +1,12 @@
 #version 450
 // Aurora cube demo vertex shader.
 //
-// The Aurora SPIR-V subset has no matrix types, so the model-view-projection
-// transform is passed as four vec4 push constants (16 floats, 64 bytes) and
-// expanded into dot products by the shader.  The C host computes the matrix
-// with the Vulkan convention (right-handed, clip-space z in [0, 1]).
+// The demo keeps the model-view-projection transform as four vec4 push
+// constants (16 floats, 64 bytes) and expands it into dot products by the
+// shader: matrix types are supported by the compiler, but a mat4 push constant
+// plus the staging-address pairs would not fit the AISA 23-GPR scalar budget.
+// The C host computes the matrix with the Vulkan convention (right-handed,
+// clip-space z in [0, 1]).
 layout(location = 0) in vec3 aPos;
 layout(location = 1) in vec3 aColor;
 

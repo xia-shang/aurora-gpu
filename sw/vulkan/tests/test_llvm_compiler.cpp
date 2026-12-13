@@ -52,6 +52,9 @@ void put_u32(std::vector<uint8_t>& v, uint32_t off, uint32_t value) {
 void put_u64(std::vector<uint8_t>& v, uint32_t off, uint64_t value) {
     std::memcpy(v.data() + off, &value, 8);
 }
+void put_f32(std::vector<uint8_t>& v, uint32_t off, float value) {
+    std::memcpy(v.data() + off, &value, 4);
+}
 float get_f32(const std::vector<uint8_t>& v, uint32_t off) {
     float x = 0;
     std::memcpy(&x, v.data() + off, 4);
@@ -805,6 +808,391 @@ void test_switch() {
 }
 
 
+// ---------------------------------------------------------------------------
+// Matrix / helper-function / specialization-constant breadth (G2)
+// ---------------------------------------------------------------------------
+
+static float read_f32(const std::vector<uint8_t>& v, size_t off) {
+    float f = 0.0f;
+    std::memcpy(&f, v.data() + off, 4);
+    return f;
+}
+
+static void write_f32(std::vector<uint8_t>* v, size_t off, float f) {
+    std::memcpy(v->data() + off, &f, 4);
+}
+
+// Run a compute shader with three storage buffers (the matrix kernel).
+static bool run_three_buffer_kernel(const aurora::CompileResult& cr,
+                                    const std::vector<uint8_t>& in0,
+                                    const std::vector<uint8_t>& in1,
+                                    size_t out_bytes,
+                                    std::vector<uint8_t>* out,
+                                    uint64_t* instructions) {
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t a = mem.allocate(in0.size(), 16, &err);
+    const uint64_t b = mem.allocate(in1.size(), 16, &err);
+    const uint64_t c = mem.allocate(std::max<size_t>(out_bytes, 16), 16,
+                                    &err);
+    if (!a || !b || !c) return false;
+    if (!mem.write(a, in0.data(), in0.size(), &err) ||
+        !mem.write(b, in1.data(), in1.size(), &err))
+        return false;
+    std::vector<uint8_t> zero(std::max<size_t>(out_bytes, 16), 0);
+    if (!mem.write(c, zero.data(), zero.size(), &err)) return false;
+    aurora::Kernel k;
+    k.code = cr.code;
+    k.entry_pc = cr.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = cr.smem_bytes;
+    k.num_gprs = cr.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = cr.local_size[0];
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    const uint64_t addrs[3] = {a, b, c};
+    for (size_t i = 0; i < cr.bindings.size() && i < 3; ++i) {
+        put_u64(k.constants, cr.bindings[i].const_bank_offset, addrs[i]);
+        put_u64(k.constants, cr.bindings[i].const_bank_offset + 8,
+                in0.size());
+    }
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    if (!r.ok) {
+        std::fprintf(stderr, "matrix dispatch: %s\n",
+                     r.fault.message.c_str());
+        return false;
+    }
+    if (instructions) *instructions = r.instructions;
+    out->assign(out_bytes, 0);
+    return mem.read(c, out->data(), out->size(), &err);
+}
+
+void test_matrices() {
+    aurora::LlvmCompileResult lr = llvm_compile(shader("matrix_ops.spv"));
+    CHECK(lr.result.ok, ("matrix_ops: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    maybe_dump("matrix_ops.before.ll", lr.spirv_ir);
+    maybe_dump("matrix_ops.after.ll", lr.optimized_ir);
+    CHECK(lr.result.bindings.size() == 3, "matrix_ops binding count");
+    CHECK(lr.spirv_ir.find("fmul float") != std::string::npos,
+          "matrix lowering scalarises to fmul");
+    CHECK(lr.optimized_ir.find("alloca") == std::string::npos,
+          "SROA/mem2reg removed matrix function variables");
+    CHECK(lr.spirv_ir.find("load float") != std::string::npos,
+          "matrix loads are scalar");
+    check_llvm_ok(shader("matrix_ops.spv"), "matrix_ops");
+
+    // std430 layouts from the SPIR-V member offsets:
+    //   Inputs0: A@0 (mat4, stride 16), B@64, v@128
+    //   Inputs1: N@0 (mat3, stride 16), M@48, w@96
+    //   Outputs: tm@0, nn@64, mv@112, vm@128, nw@144, ntw@160,
+    //            scale@176, diag@192
+    std::vector<uint8_t> in0(4096, 0), in1(4096, 0), out;
+    auto put_mat = [](std::vector<uint8_t>* buf, size_t base, int cols,
+                      int rows, int stride, auto value) {
+        for (int c = 0; c < cols; ++c)
+            for (int r = 0; r < rows; ++r)
+                write_f32(buf, base + static_cast<size_t>(c) * stride +
+                                    static_cast<size_t>(r) * 4,
+                          value(c, r));
+    };
+    auto A = [](int c, int r) {
+        return static_cast<float>(0.5 + c * 1.0 + r * 0.25);
+    };
+    auto B = [](int c, int r) {
+        return static_cast<float>(-0.25 + c * 0.5 - r * 0.75);
+    };
+    auto N = [](int c, int r) {
+        return static_cast<float>(0.1 + c * 0.3 + r * 0.2);
+    };
+    auto Mm = [](int c, int r) {
+        return static_cast<float>(0.7 - c * 0.15 + r * 0.05);
+    };
+    put_mat(&in0, 0, 4, 4, 16, A);
+    put_mat(&in0, 64, 4, 4, 16, B);
+    const float v[4] = {0.25f, -1.5f, 2.0f, 0.75f};
+    for (int c = 0; c < 4; ++c) write_f32(&in0, 128 + 4 * c, v[c]);
+    put_mat(&in1, 0, 3, 3, 16, N);
+    put_mat(&in1, 48, 3, 3, 16, Mm);
+    const float w[3] = {1.5f, -0.5f, 2.5f};
+    for (int c = 0; c < 3; ++c) write_f32(&in1, 96 + 4 * c, w[c]);
+
+    uint64_t insns = 0;
+    CHECK(run_three_buffer_kernel(lr.result, in0, in1, 4096, &out, &insns),
+          "matrix_ops dispatch");
+
+    auto out_at = [&](size_t word) { return read_f32(out, word * 4); };
+    int bad = 0;
+    // transpose(A): tm(col r, row c) = A(col c, row r)
+    for (int r = 0; r < 4; ++r)
+        for (int c = 0; c < 4; ++c) {
+            const float want = A(c, r);
+            const float got = out_at(static_cast<size_t>(r) * 4 + c);
+            if (got != want) ++bad;
+        }
+    // N * M
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r) {
+            float want = 0.0f;
+            for (int k = 0; k < 3; ++k)
+                want = (k == 0) ? N(k, r) * Mm(c, k)
+                                : want + N(k, r) * Mm(c, k);
+            const float got = out_at(16 + static_cast<size_t>(c) * 4 + r);
+            if (got != want) ++bad;
+        }
+    // A * v
+    for (int r = 0; r < 4; ++r) {
+        float want = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const float term = A(c, r) * v[c];
+            want = (c == 0) ? term : want + term;
+        }
+        if (out_at(28 + r) != want) ++bad;
+    }
+    // v * A
+    for (int c = 0; c < 4; ++c) {
+        float want = 0.0f;
+        for (int r = 0; r < 4; ++r) {
+            const float term = v[r] * A(c, r);
+            want = (r == 0) ? term : want + term;
+        }
+        if (out_at(32 + c) != want) ++bad;
+    }
+    // N * w
+    for (int r = 0; r < 3; ++r) {
+        float want = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float term = N(c, r) * w[c];
+            want = (c == 0) ? term : want + term;
+        }
+        if (out_at(36 + r) != want) ++bad;
+    }
+    // transpose(N) * w
+    for (int r = 0; r < 3; ++r) {
+        float want = 0.0f;
+        for (int c = 0; c < 3; ++c) {
+            const float term = N(r, c) * w[c];
+            want = (c == 0) ? term : want + term;
+        }
+        if (out_at(40 + r) != want) ++bad;
+    }
+    // (A * 2) * v
+    for (int r = 0; r < 4; ++r) {
+        float want = 0.0f;
+        for (int c = 0; c < 4; ++c) {
+            const float term = (A(c, r) * 2.0f) * v[c];
+            want = (c == 0) ? term : want + term;
+        }
+        if (out_at(44 + r) != want) ++bad;
+    }
+    // diag(N)
+    const float diag = N(0, 0) + N(1, 1) + N(2, 2);
+    if (out_at(48) != diag) ++bad;
+    CHECK(bad == 0, ("matrix_ops differential mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  matrix_ops/LLVM: %zu AISA words, %llu warp instructions, "
+                "mat4/mat3 differential\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
+void test_helper_functions() {
+    aurora::LlvmCompileResult lr = llvm_compile(shader("helper_functions.spv"));
+    CHECK(lr.result.ok, ("helper_functions: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    maybe_dump("helper_functions.before.ll", lr.spirv_ir);
+    maybe_dump("helper_functions.after.ll", lr.optimized_ir);
+    CHECK(lr.spirv_ir.find("call ") != std::string::npos,
+          "front-end emits LLVM helper calls");
+    CHECK(lr.spirv_ir.find("define internal") != std::string::npos,
+          "helper functions are emitted as internal definitions");
+    CHECK(lr.optimized_ir.find("@fn") == std::string::npos,
+          "always-inline expanded every helper call");
+    CHECK(lr.optimized_ir.find("define void @main") != std::string::npos &&
+              lr.optimized_ir.find("define internal") == std::string::npos,
+          "globaldce removed helper definitions");
+    CHECK(lr.optimized_ir.find("alloca") == std::string::npos,
+          "SROA removed helper argument/alloca traffic");
+    check_llvm_ok(shader("helper_functions.spv"), "helper_functions");
+
+    const float values[8] = {-2.0f, -1.5f, -0.75f, 0.0f,
+                             0.25f, 0.5f,  1.0f,   2.0f};
+    std::vector<uint8_t> in(32 * 4, 0), out;
+    for (uint32_t i = 0; i < 32; ++i)
+        write_f32(&in, 4 * i, values[i % 8]);
+    uint64_t insns = 0;
+    CHECK(run_buffer_kernel(lr.result, in, &out, &insns),
+          "helper_functions dispatch");
+    auto sat = [](float x) { return std::fmin(1.0f, std::fmax(0.0f, x)); };
+    int bad = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const float x = values[i % 8];
+        const float s = sat(x);
+        // q = transpose(m) * p, m columns are (1,0,0,0), (0,2,0,0),
+        // (0,0,3,0), (0.1,0.2,0.3,1); p = (x,0.5,-1,1).
+        const float q0 = x;
+        const float q1 = 1.0f;
+        const float q2 = -3.0f;
+        const float c0 = q0 * s + s;
+        const float c1 = q1 * s + s;
+        const float c2 = q2 * s + s;
+        const float want = sat(c0) + c1 * 0.5f + c2 * 0.25f;
+        const float got = read_f32(out, 4 * i);
+        if (got != want) ++bad;
+    }
+    CHECK(bad == 0, ("helper_functions mismatches: " +
+                     std::to_string(bad)).c_str());
+    std::printf("  helper_functions/LLVM: %zu AISA words, %llu warp "
+                "instructions, 32/32 ok (scalar/vector/matrix helpers)\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
+void test_spec_constants() {
+    aurora::LlvmCompileResult lr = llvm_compile(shader("spec_const.spv"));
+    CHECK(lr.result.ok, ("spec_const: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    const float values[8] = {-2.0f, -1.0f, 0.0f, 0.5f,
+                             1.0f,  2.0f,  3.5f, 10.0f};
+    std::vector<uint8_t> in(32 * 4, 0), out;
+    for (uint32_t i = 0; i < 32; ++i)
+        write_f32(&in, 4 * i, values[i % 8]);
+    uint64_t insns = 0;
+    CHECK(run_buffer_kernel(lr.result, in, &out, &insns),
+          "spec_const dispatch");
+    int bad = 0;
+    for (uint32_t i = 0; i < 32; ++i) {
+        const float want = values[i % 8] * 3.0f + 1.25f;
+        if (read_f32(out, 4 * i) != want) ++bad;
+    }
+    CHECK(bad == 0,
+          ("spec_const mismatches: " + std::to_string(bad)).c_str());
+    std::printf("  spec_const/LLVM: %zu AISA words, %llu warp instructions, "
+                "default specialization values\n",
+                lr.result.code.size(),
+                static_cast<unsigned long long>(insns));
+}
+
+void test_matrix_graphics() {
+    aurora::LlvmCompileResult lr =
+        llvm_compile(shader("mat_transform.vert.spv"));
+    CHECK(lr.result.ok,
+          ("mat_transform.vert: " + lr.result.error).c_str());
+    if (!lr.result.ok) return;
+    CHECK(static_cast<uint32_t>(lr.result.graphics.stage) ==
+              aurora::GraphicsInfo::Vertex,
+          "mat_transform is a vertex stage");
+    CHECK(lr.result.graphics.has_position, "mat_transform writes gl_Position");
+    CHECK(lr.result.graphics.push_constant_bytes == 48,
+          "mat3 push constant is 48 bytes with std430 stride");
+    CHECK(lr.result.graphics.input_stride == 32,
+          "mat_transform vertex input stride");
+    CHECK(lr.spirv_ir.find("@aurora.push_f32") != std::string::npos,
+          "push-constant matrix loads use the scalar push path");
+    CHECK(lr.spirv_ir.find("fmul float") != std::string::npos,
+          "push-constant matrix*vector scalarised");
+    check_llvm_ok(shader("mat_transform.vert.spv"), "mat_transform.vert");
+    std::printf("  mat_transform.vert: vertex-stage mat3 * vec3, 92-word "
+                "staging path\n");
+
+    // Execute the vertex stage directly through the graphics staging ABI.
+    constexpr uint32_t kThreads = 64;
+    constexpr uint32_t kRecord = 32;
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t in_base = mem.allocate(kThreads * kRecord, 16, &err);
+    const uint64_t out_base = mem.allocate(kThreads * kRecord, 16, &err);
+    CHECK(in_base && out_base, "mat_transform staging allocations");
+    if (!in_base || !out_base) return;
+    std::vector<uint8_t> staged(kThreads * kRecord, 0);
+    for (uint32_t tid = 0; tid < kThreads; ++tid) {
+        const float pos[3] = {static_cast<float>(tid % 5) - 2.0f,
+                              static_cast<float>(tid % 7) - 3.0f, 0.5f};
+        const float col[3] = {0.25f * static_cast<float>(tid % 3),
+                              0.5f * static_cast<float>(tid % 4),
+                              1.0f - 0.125f * static_cast<float>(tid % 5)};
+        for (int i = 0; i < 3; ++i) {
+            write_f32(&staged, tid * kRecord + 4 * i, pos[i]);
+            write_f32(&staged, tid * kRecord + 16 + 4 * i, col[i]);
+        }
+    }
+    CHECK(mem.write(in_base, staged.data(), staged.size(), &err),
+          "mat_transform input staging");
+    std::fill(staged.begin(), staged.end(), 0);
+    CHECK(mem.write(out_base, staged.data(), staged.size(), &err),
+          "mat_transform output staging");
+
+    aurora::Kernel vk;
+    vk.code = lr.result.code;
+    vk.entry_pc = lr.result.entry_pc[0];
+    vk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    vk.smem_bytes = lr.result.smem_bytes;
+    vk.num_gprs = lr.result.num_gprs;
+    vk.launch.grid[0] = 1;
+    vk.launch.grid[1] = 1;
+    vk.launch.grid[2] = 1;
+    vk.launch.block[0] = kThreads;
+    vk.launch.block[1] = 1;
+    vk.launch.block[2] = 1;
+    put_u64(vk.constants, aurora::abi::GRAPHICS_IN_BASE, in_base);
+    put_u32(vk.constants, aurora::abi::GRAPHICS_IN_STRIDE, kRecord);
+    put_u64(vk.constants, aurora::abi::GRAPHICS_OUT_BASE, out_base);
+    put_u32(vk.constants, aurora::abi::GRAPHICS_OUT_STRIDE, kRecord);
+    put_u32(vk.constants, aurora::abi::HEADER_GRID, 1);
+    put_u32(vk.constants, aurora::abi::HEADER_GRID + 4, 1);
+    put_u32(vk.constants, aurora::abi::HEADER_GRID + 8, 1);
+    put_u32(vk.constants, aurora::abi::HEADER_BLOCK, kThreads);
+    put_u32(vk.constants, aurora::abi::HEADER_BLOCK + 4, 1);
+    put_u32(vk.constants, aurora::abi::HEADER_BLOCK + 8, 1);
+    put_u32(vk.constants, aurora::abi::HEADER_SMEM, 0);
+    auto M = [](int c, int r) {
+        return static_cast<float>(0.5 + c * 0.1 + r * 0.25);
+    };
+    for (int c = 0; c < 3; ++c)
+        for (int r = 0; r < 3; ++r)
+            put_f32(vk.constants, aurora::abi::PUSH_CONSTANT + c * 16 + r * 4,
+                    M(c, r));
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult vr = backend->dispatch(vk, mem);
+    CHECK(vr.ok, ("mat_transform vertex dispatch: " +
+                  vr.fault.message).c_str());
+    if (vr.ok) {
+        std::vector<uint8_t> out(kThreads * kRecord, 0);
+        CHECK(mem.read(out_base, out.data(), out.size(), &err),
+              "mat_transform output readback");
+        int bad = 0;
+        for (uint32_t tid = 0; tid < kThreads; ++tid) {
+            const float pos[3] = {static_cast<float>(tid % 5) - 2.0f,
+                                  static_cast<float>(tid % 7) - 3.0f, 0.5f};
+            for (int r = 0; r < 3; ++r) {
+                float want = 0.0f;
+                for (int c = 0; c < 3; ++c) {
+                    const float term = M(c, r) * pos[c];
+                    want = c == 0 ? term : want + term;
+                }
+                if (read_f32(out, tid * kRecord + 4 * r) != want) ++bad;
+            }
+            if (read_f32(out, tid * kRecord + 12) != 1.0f) ++bad;
+            // vColor passes through at output location 0 (byte 16).
+            const float c0 = 0.25f * static_cast<float>(tid % 3);
+            const float c1 = 0.5f * static_cast<float>(tid % 4);
+            const float c2 = 1.0f - 0.125f * static_cast<float>(tid % 5);
+            if (read_f32(out, tid * kRecord + 16) != c0) ++bad;
+            if (read_f32(out, tid * kRecord + 20) != c1) ++bad;
+            if (read_f32(out, tid * kRecord + 24) != c2) ++bad;
+        }
+        CHECK(bad == 0, ("mat_transform vertex mismatches: " +
+                         std::to_string(bad)).c_str());
+    }
+    std::printf("  mat_transform.vert: %llu warp instructions, 64/64 vertex "
+                "records match\n",
+                static_cast<unsigned long long>(vr.instructions));
+}
+
 void test_graphics() {
     struct Case {
         const char* name;
@@ -1463,6 +1851,46 @@ void test_atomic_isub() {
     }
 }
 
+// Minimal module with a 64-bit integer add.  Shader-level 64-bit ALU is
+// deferred (no RTL support, no 64-bit multiply/shift/ordered compare), so the
+// front-end must reject it with a diagnostic rather than emit invalid IR.
+std::vector<uint8_t> i64_add_spirv() {
+    std::vector<uint32_t> w;
+    auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
+        w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
+        w.insert(w.end(), args.begin(), args.end());
+    };
+    w = {0x07230203u, 0x00010000u, 0u, 17u, 0u};
+    ins(17, {1});                       // OpCapability Shader
+    ins(14, {0, 1});                    // OpMemoryModel Logical GLSL450
+    ins(15, {5, 12, 0x6e69616du});      // OpEntryPoint GLCompute %main "main"
+    ins(16, {12, 17, 1, 1, 1});         // OpExecutionMode LocalSize 1 1 1
+    ins(19, {1});                       // OpTypeVoid
+    ins(33, {2, 1});                    // OpTypeFunction
+    ins(21, {3, 64, 0});                // OpTypeInt %u64 64 0
+    ins(43, {3, 5, 1, 0});              // OpConstant %u64 1
+    ins(43, {3, 6, 2, 0});              // OpConstant %u64 2
+    ins(54, {1, 12, 0, 2});             // OpFunction %main
+    ins(248, {13});                     // OpLabel
+    ins(128, {3, 14, 5, 6});            // OpIAdd %u64 %14 %5 %6
+    ins(253, {});                       // OpReturn
+    ins(56, {});                        // OpFunctionEnd
+    std::vector<uint8_t> bytes(w.size() * 4);
+    std::memcpy(bytes.data(), w.data(), bytes.size());
+    return bytes;
+}
+
+void test_i64_deferred() {
+    const std::vector<uint8_t> blob = i64_add_spirv();
+    aurora::LlvmCompileResult lr =
+        aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
+    CHECK(!lr.result.ok, "64-bit integer add rejected");
+    CHECK(lr.result.error.find("64-bit") != std::string::npos,
+          "64-bit diagnostic names the width");
+    CHECK(lr.result.error.find("not supported") != std::string::npos,
+          "64-bit diagnostic is explicit");
+}
+
 void test_sparse_layout() {
     const std::vector<uint8_t> blob = read_file(shader("vecadd.spv"));
     if (blob.empty()) return;
@@ -1661,6 +2089,10 @@ int main() {
     test_shared_memory();
     test_glsl_std450();
     test_switch();
+    test_matrices();
+    test_helper_functions();
+    test_spec_constants();
+    test_matrix_graphics();
     test_llm();
     test_graphics();
     test_textures();
@@ -1668,6 +2100,7 @@ int main() {
     test_diagnostics();
     test_atomics();
     test_atomic_isub();
+    test_i64_deferred();
     test_sparse_layout();
     test_storage_images();
     if (g_failures) {

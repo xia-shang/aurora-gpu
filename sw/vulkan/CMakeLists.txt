@@ -251,6 +251,32 @@ foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64)
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# Matrix, helper-function and specialization-constant breadth kernels.
+foreach(shader matrix_ops helper_functions spec_const)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+
+# Graphics-stage matrix lowering (push-constant mat3, matrix*vector).
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/mat_transform.vert.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mat_transform.vert"
+          -o "${DEMO_SPV_DIR}/mat_transform.vert.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mat_transform.vert"
+  COMMENT "glslangValidator mat_transform.vert (vertex)"
+  VERBATIM)
+add_custom_target(shader_mat_transform_vert ALL
+  DEPENDS "${DEMO_SPV_DIR}/mat_transform.vert.spv")
+
 # G2.4 divergence/reconvergence differential shaders.
 foreach(shader divergent_nested divergent_loop divergent_phi guard_loop
         guard_loop_restructured)
