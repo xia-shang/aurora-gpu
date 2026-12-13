@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Vulkan/ICD pixel test for G6.1b indexed and strip/fan input assembly.
+"""Vulkan/ICD pixel test for G6.1b indexed/strip/fan and G6.1c restart.
 
 Runs ``test_graphics`` in indexed mode (shared-vertex quads drawn through
-UINT16/UINT32 triangle lists, a triangle strip and a triangle fan with
-firstIndex/vertexOffset) once on the host RefBackend and once on the RTL
-SimBackend. The executable writes the concatenated colour images; this driver
-requires byte-identical output from the two backends and that the RTL run
-really used the SimBackend and the RTL assembler/rasterizer. A second process
-per backend runs the negative matrix (adjacency/primitive-restart rejection,
-missing/invalid index buffer, out-of-range index).
+UINT16/UINT32 triangle lists, triangle strips and fans with
+firstIndex/vertexOffset, plus primitive-restart strip/fan draws) once on the
+host RefBackend and once on the RTL SimBackend. The executable writes the
+concatenated colour images; this driver requires byte-identical output from
+the two backends and that the RTL run really used the SimBackend and the RTL
+assembler/rasterizer. A second process per backend runs the negative matrix
+(adjacency/list-restart rejection, missing/invalid index buffer, out-of-range
+index).
 
 Usage: run_indexed_rtl.py <test_graphics> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).
@@ -21,8 +22,8 @@ import subprocess
 import sys
 
 SIZE = 64
-CASES = 4
-TIMEOUT = 1800
+CASES = 6
+TIMEOUT = 3600
 
 
 def skip(message: str) -> "None":

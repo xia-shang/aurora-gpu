@@ -921,6 +921,11 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "primitive assembly supports triangle lists, strips "
                        "and fans only");
     }
+    if (job.primitive_restart && job.topology == 0) {
+        return failure(FaultCode::IllegalInstruction,
+                       "primitive restart is defined for strip/fan "
+                       "topologies, not triangle lists");
+    }
     if (job.indexed && job.index_format > 1) {
         return failure(FaultCode::IllegalInstruction,
                        "indexed primitive assembly supports UINT16/UINT32 "
@@ -1037,7 +1042,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.index_format) + " " +
                   std::to_string(job.index_first) + " " +
                   std::to_string(job.vertex_offset) + " " +
-                  std::to_string(job.vertex_base_index) + "\n";
+                  std::to_string(job.vertex_base_index) + " " +
+                  std::to_string(job.primitive_restart ? 1 : 0) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +

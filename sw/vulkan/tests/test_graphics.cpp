@@ -2772,12 +2772,14 @@ bool test_raster_rules(GfxContext& ctx, VkRenderPass rp) {
     return ok;
 }
 
-// G6.1b Vulkan pixel test: indexed triangle lists/strips/fans with shared
-// vertices, UINT16/UINT32 indices, firstIndex and vertexOffset. The executable
-// writes the concatenated colour images so the RTL driver can require
-// byte-identical output from RefBackend and SimBackend.
+// G6.1b/G6.1c Vulkan pixel test: indexed triangle lists/strips/fans with
+// shared vertices, UINT16/UINT32 indices, firstIndex, vertexOffset and
+// primitive-restart strip/fan segments. The executable writes the
+// concatenated colour images so the RTL driver can require byte-identical
+// output from RefBackend and SimBackend.
 bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     VkPipeline pipes[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    VkPipeline restart_pipes[2] = {VK_NULL_HANDLE, VK_NULL_HANDLE};
     const VkPrimitiveTopology topos[3] = {
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
@@ -2786,6 +2788,14 @@ bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     for (int i = 0; i < 3; ++i)
         if (!create_graphics_pipeline(ctx, rp, &pipes[i], topos[i]))
             return false;
+    // G6.1c: separate strip/fan pipelines with primitive restart enabled.
+    if (!create_graphics_pipeline(
+            ctx, rp, &restart_pipes[0],
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true) ||
+        !create_graphics_pipeline(
+            ctx, rp, &restart_pipes[1],
+            VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, true))
+        return false;
 
     const Vertex quad[4] = {
         {{-0.75f, -0.6f}, {1.0f, 0.0f, 0.0f}},
@@ -2814,16 +2824,23 @@ bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
         uint32_t first_index;
         uint32_t index_count;
         int32_t vertex_offset;
+        bool restart;
     };
     const Case cases[] = {
         {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_INDEX_TYPE_UINT16, quad, 4,
-         {0, 1, 2, 2, 1, 3}, 0, 6, 0},
+         {0, 1, 2, 2, 1, 3}, 0, 6, 0, false},
         {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_INDEX_TYPE_UINT32, quad, 4,
-         {0xFFFFFFFFu, 0, 1, 2, 2, 1, 3}, 1, 6, 0},
+         {0xFFFFFFFFu, 0, 1, 2, 2, 1, 3}, 1, 6, 0, false},
         {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_INDEX_TYPE_UINT16, quad, 4,
-         {0, 1, 2, 3}, 0, 4, 0},
+         {0, 1, 2, 3}, 0, 4, 0, false},
         {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_INDEX_TYPE_UINT32,
-         fan_shifted, 6, {0, 1, 2, 3, 4}, 0, 5, 1},
+         fan_shifted, 6, {0, 1, 2, 3, 4}, 0, 5, 1, false},
+        // G6.1c: restart splits each draw into two complete segments. The
+        // UINT16 reset is 0xFFFF and the UINT32 reset is 0xFFFFFFFF.
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_INDEX_TYPE_UINT16, quad, 4,
+         {0, 1, 2, 3, 0xFFFF, 0, 1, 2, 3}, 0, 9, 0, true},
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_INDEX_TYPE_UINT32, fan, 5,
+         {0, 1, 2, 3, 4, 0xFFFFFFFFu, 0, 1, 2, 3, 4}, 0, 11, 0, true},
     };
 
     Image color;
@@ -2877,8 +2894,9 @@ bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
             c.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
                 ? 1
                 : (c.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ? 2 : 0);
-        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                          pipes[topo_idx]);
+        VkPipeline pipe = c.restart ? restart_pipes[topo_idx - 1]
+                                    : pipes[topo_idx];
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
         VkDeviceSize offset = 0;
         vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
         vkCmdBindIndexBuffer(ctx.cb, ib, 0, c.type);
@@ -2914,6 +2932,8 @@ bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     vkDestroyImage(ctx.device, color.image, nullptr);
     vkFreeMemory(ctx.device, color.memory, nullptr);
     for (VkPipeline p : pipes) vkDestroyPipeline(ctx.device, p, nullptr);
+    for (VkPipeline p : restart_pipes)
+        vkDestroyPipeline(ctx.device, p, nullptr);
     if (!ok) return false;
 
     std::ofstream out(out_path, std::ios::binary);
@@ -2927,10 +2947,10 @@ bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     return true;
 }
 
-// G6.1b negative matrix: adjacency topologies and primitive restart are
-// rejected at pipeline creation; a draw without a valid index buffer is
-// dropped at record time; an out-of-range index fails the submit. The last
-// case loses the device, so it runs at the very end.
+// G6.1b/G6.1c negative matrix: adjacency topologies and list primitive
+// restart are rejected at pipeline creation; a draw without a valid index
+// buffer is dropped at record time; an out-of-range index fails the submit.
+// The last case loses the device, so it runs at the very end.
 bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
     bool ok = true;
     {
@@ -2941,10 +2961,18 @@ bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
                         false, true);
         EXPECT(p == VK_NULL_HANDLE, "triangle strip adjacency rejected");
         p = VK_NULL_HANDLE;
+        // G6.1c: restart is accepted for strips/fans but rejected for lists,
+        // where Vulkan requires primitiveRestartEnable to be VK_FALSE.
+        ok = ok && create_graphics_pipeline(
+                        ctx, rp, &p,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true);
+        EXPECT(p != VK_NULL_HANDLE, "primitive restart strip accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
         ok = ok && !create_graphics_pipeline(
                         ctx, rp, &p,
-                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, true, true);
-        EXPECT(p == VK_NULL_HANDLE, "primitive restart rejected");
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, true);
+        EXPECT(p == VK_NULL_HANDLE, "primitive restart list rejected");
     }
     Image color;
     if (!create_image(ctx, &color, kW, kH)) return false;

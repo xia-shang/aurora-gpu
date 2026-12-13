@@ -312,6 +312,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmIndexFirst = RegInit(0.U(32.W))
   val asmVertexOffset = RegInit(0.S(32.W))
   val asmVertexBaseIndex = RegInit(0.U(32.W))
+  val asmRestart = RegInit(false.B)
   val asmStart = RegInit(false.B)
   asmStart := false.B
   val asmDone = RegInit(false.B)
@@ -870,6 +871,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_INDEX_FIRST.U(16.W)) { asmIndexFirst := io.host.wdata }
       is(HostRegs.ASM_VERTEX_OFFSET.U(16.W)) { asmVertexOffset := io.host.wdata.asSInt }
       is(HostRegs.ASM_VERTEX_BASE_INDEX.U(16.W)) { asmVertexBaseIndex := io.host.wdata }
+      is(HostRegs.ASM_RESTART.U(16.W)) { asmRestart := io.host.wdata(0) }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -1268,6 +1270,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.indexFirst := asmIndexFirst
   asm.io.vertexOffset := asmVertexOffset
   asm.io.vertexBaseIndex := asmVertexBaseIndex
+  asm.io.restartEnable := asmRestart
   asm.io.inStride := asmInStride(15, 0)
   asm.io.triBase := Cat(0.U((c.addrBits - 32).W), asmTriBase)
   asm.io.primCountAddr := Cat(0.U((c.addrBits - 32).W), asmPrimCountAddr)

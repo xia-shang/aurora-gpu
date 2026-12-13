@@ -33,7 +33,7 @@ per-context page tables (G7.2b), and the G7.4 MCU nested-IRQ/idle/safe-boot
 firmware increment are merged; a tracked dEQP-VK CTS harness exists but has no
 real run yet. The two-slot LSU has flow-through queues (shared_reduce back to
 3,066 cycles). Next: Hi-Z, texture-LOD integration, 8× MSAA, geometry, context
-save/restore/preemption, primitive restart/adjacency, and P1 SM/memory
+save/restore/preemption, adjacency topologies, and P1 SM/memory
 scale-out. The checked-in default remains 1 CU × 2 warps.
 
 ## 1. Product scope
@@ -220,7 +220,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`; primitive restart/adjacency still open | `assembler_rtl` list/strip/fan/indexed differential + `indexed_rtl` byte-exact pixel test + negative index/type/range matrix |
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan primitive restart; adjacency still open | `assembler_rtl` list/strip/fan/indexed/restart differential + `indexed_rtl` byte-exact pixel test + negative index/type/range/restart-state matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
