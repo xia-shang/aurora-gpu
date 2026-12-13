@@ -145,7 +145,8 @@ $(TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(B
 $(RING_ELF): start.S main.c link.ld $(KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_CP_RING -T link.ld -o $@ start.S main.c
 
-$(RING_MULTI_ELF): start.S main.c link.ld $(KERNEL_HDR) $(CP_FAULT_KERNEL_HDR) check-toolchain | $(BUILD)
+$(RING_MULTI_ELF): start.S main.c link.ld $(KERNEL_HDR) $(CP_FAULT_KERNEL_HDR) \
+                   $(MMU_KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_CP_RING_MULTI -T link.ld -o $@ start.S main.c
 
 $(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain | $(BUILD)
