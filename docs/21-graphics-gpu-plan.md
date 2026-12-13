@@ -26,7 +26,7 @@ and the SoC UMA DRAM aperture. RTL 4× MSAA coverage/per-sample ROP/resolve,
 SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
 RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
 `vkCmdDraw`, strips/fans + indexed primitive assembly with strip/fan restart
-(G6.1c), and bounded fragment derivatives (G6.2d), bounded 1× early-Z (G6.3), BC1–BC5/integer/mirror/border
+(G6.1c), bounded fragment derivatives (G6.2d), bounded 1× early-Z plus one-level 8×8 Hi-Z and depth bounds/constant bias/clamp (G6.3/G6.3b), BC1–BC5/integer/mirror/border
 textures (G6.6d), dynamic rendering + timestamp query pools (G6.9), host-side
 buffer device address with bounded storage-buffer descriptor indexing (G6.8d),
 per-context page tables (G7.2b), the G7.4 MCU nested-IRQ/idle/safe-boot
@@ -34,7 +34,7 @@ firmware increment, and G7.7 compute workgroup-boundary preemption/restore
 (saved next-WG cursor + descriptor, bounded drain, two-context interleaving)
 are merged; a tracked dEQP-VK CTS harness exists but has no real run yet. The
 two-slot LSU has flow-through queues (shared_reduce back to 3,066 cycles).
-Next: Hi-Z, texture-LOD integration, 8× MSAA, geometry, instruction/warp-level
+Next: multi-level/per-sample Hi-Z, texture-LOD integration, 8× MSAA, geometry, instruction/warp-level
 and mid-DRAW preemption plus full RF/shared-memory save/restore, adjacency
 topologies, and P1 SM/memory scale-out. The checked-in default remains 1 CU ×
 2 warps.
@@ -225,7 +225,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 |---|---|---|---|
 | M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan primitive restart; adjacency still open | `assembler_rtl` list/strip/fan/indexed/restart differential + `indexed_rtl` byte-exact pixel test + negative index/type/range/restart-state matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
-| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
+| M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× early-Z + one-level 8×8 Hi-Z + inclusive bounds/constant bias/clamp landed; multi-level/per-sample Hi-Z and EQUAL/NOTEQUAL Hi-Z open | `earlyz_rtl`/`hiz_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |

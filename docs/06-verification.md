@@ -325,10 +325,11 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G5 legacy MMA system differential (opt-in) | `AURORA_MMA_SIM=1 JOBS=1 scripts/build_sim.sh`; `tests/run_g5_mma_system.sh` | Legacy/out of product scope; retained as regression: INT8/FP16/BF16 GEMM kernels word-match the emulator |
 | triangle pipeline, 128×128 | `python3 tests/graphics/run_triangle.py` | PASS after G6.2: single triangle VS 1,001 · raster 48,105 (5,832 frags) · FS 220,146 · ROP 154,581 (all 5,832 passed); depth/blend demo raster 52,201 (6,382 frags) · FS 240,626 · ROP 239,573 (5,832 depth-passed, 550 rejected). All 16,384 colour pixels, all 16,384 depth words and packed vertices match the models |
 | cube pipeline, 128×128 | `python3 tests/graphics/run_cube.py` | PASS after G6.1: all 16,384 pixels match, 6,650 covered, no hidden-face colour wins |
-| G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 34/34 directed + 500/500 seeded random jobs; 6,423 ROP cycles; RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear |
+| G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 45/45 directed (plus the optional seeded random differential); RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear, early-Z/Hi-Z, depth bounds and constant bias |
 | G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7 through the host window; colour/depth/stencil byte-identical; 40×30 clear = 1,200 pixels/169 line writes |
 | G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline|msaa_pipeline|demo_triangle_rtl|demo_cube_rtl'` | 4/4 pass in 596 s; triangle/cube pixel-exact with ROP v2 |
 | G6.8 ICD ROP v2 host | `ctest --test-dir build/vulkan -R '^rop_v2_host$'` | PASS: RGBA8/RGB10A2/sRGB8A8/RGBA16 fast clear with D24S8/D32S8, styled blend+stencil+write-mask triangle, loud rejection matrix |
+| G6.3b Hi-Z + depth state RTL | `ctest --test-dir build/vulkan -R '^hiz_rtl$'` | PASS: fully occluded far draw keeps colour byte-identical and adds no depth change (<=1 24-bit ULP vs the host, the pre-existing fixed-point viewport difference), `hiz_rejected=4` tiles / `hiz_skipped=256` fragments of 512 tested; partial draw keeps 322/450 survivors with 0 colour differences; depth-bound, clamp and constant-bias colour/depth dumps match the RefBackend |
 | G6.8 ICD ROP v2 RTL | `ctest --test-dir build/vulkan -R '^rop_v2_rtl$'` | PASS 201.3 s: ref and RTL attachments byte-identical; each 32×32 fast clear 973 ROP cycles, styled draw 338 fragments with ROP 14,285 (blend+stencil) and 12,237 (R-only mask) cycles |
 | Vulkan 1.3 dynamic rendering (host) | `ctest --test-dir build/vulkan -R '^dynamic_rendering_host$'` | PASS: `vkCmdBeginRendering`/`vkCmdEndRendering` triangle covers 1,352 pixels and matches the render-pass image byte-for-byte (0 differences); the clear-only path differs by 0 bytes; format, render-pass-pipeline, nested-begin, render-area and `vkCmdBeginRenderPass`-inside-dynamic mismatches are rejected loudly and draw nothing |
 | Vulkan 1.3 timestamp queries (host) | `ctest --test-dir build/vulkan -R '^queries_host$'` | PASS: queue family reports `timestampValidBits=64`/`timestampComputeAndGraphics`; timestamps increase across submissions, `vkCmdResetQueryPool` and `vkResetQueryPool` make results unavailable/zero, 32-bit and availability reads work, out-of-range reads/writes are rejected, and occlusion/pipeline-statistics pool creation fails with `VK_ERROR_FEATURE_NOT_PRESENT` |
@@ -420,7 +421,8 @@ fragment's depth, applies the configured compare, compacts survivors in place
 and reports tested/rejected/shaded/cycle counters (`0x14e0..0x14f4`); it never
 writes colour or depth, so the normal late-Z job still owns every write. The
 standalone bench runs an early-Z pass followed by a normal pass and requires a
-byte-identical image plus exact counters (37 directed + 60 randomised jobs).
+byte-identical image plus exact counters (45 directed jobs, with an optional
+seeded random differential).
 `tests/graphics/run_triangle.py` adds a 32x32 near then far draw (also
 reachable alone with `--only earlyz`): the far draw's early-Z pass tests 450
 fragments, rejects 128 occluded ones and shades 322, so the FS grid drops
@@ -434,13 +436,31 @@ differences (RTL run 205 s). A draw whose fragments are all rejected still
 emits one `aurora-gfx-rtl: draw` line with the early-Z counters (no FS, no
 normal ROP), so the graphics CTest stage accounting sees one raster per draw,
 at least one ROP and at most one FS launch. 4×/8× MSAA skips the pass with a
-loud one-line fallback. Hi-Z, depth bounds/bias/clamp and stencil are not
-part of this increment.
+loud one-line fallback.
+
+**G6.3b Hi-Z and depth state.**  The standalone ROP bench now also builds a
+one-level 8×8 tile min/max table at the start of an eligible early-Z job. The
+directed jobs prove a fully occluded 8×8 tile (`hz_tiles=1`,
+`hz_rejected=1`, `hz_skipped=4`, tested/rejected/shaded `4/4/0`) and an
+uncertain mixed tile where only the occluded half is skipped
+(tested/rejected/shaded `4/2/2`, `hz_skipped=2`); the model checks both. The
+same bench adds inclusive depth bounds (`min <= z <= max`, both endpoints
+kept) and a constant bias applied once before the late depth write, including
+negative-bias saturation at zero, and the 73-case `tests.test_rop_model`
+suite adds the loud rejection matrix (EQUAL/NOTEQUAL/NEVER, stencil,
+clear, depth write, non-early-Z, >256 tiles).  `hiz_rtl` drives the ICD on
+both backends at 32x32: a fully occluded far draw must produce byte-identical
+colour and no depth change (depth is compared within the one-ULP fixed-point
+viewport difference that predates Hi-Z) with Hi-Z tile rejections, a partially
+visible far draw must keep every survivor, and the depth-bounds plus clamp/bias
+image/depth dumps must match the RefBackend.  `AURORA_VK_HIZ=0` restores the per-fragment-only
+early-Z path; the existing `earlyz_rtl` row still runs with Hi-Z enabled and
+must remain byte-identical.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
 outstanding memory request), per-sample-shading MSAA and depth/stencil
-resolve attachments (G6.5), Hi-Z and depth bounds/bias/clamp (G6.3; the
-bounded 1× early-Z depth-test-only pass is implemented),
+resolve attachments (G6.5), multi-level and per-sample Hi-Z, the
+EQUAL/NOTEQUAL/NEVER Hi-Z compares, stencil+early-Z, slope-scaled depth bias,
 compression, MSAA combined
 with stencil or a non-RGBA8 colour format, and Vulkan blend factor/op pairs
 outside the nine ROP modes.
