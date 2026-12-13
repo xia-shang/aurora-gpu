@@ -1459,6 +1459,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G4.2b sector/ECC control + counters (`0x13f8..0x140c`).
   val l2EccInGlobal = c.useL2.B && io.host.addr >= HostRegs.L2_ECC_CTL.U &&
     io.host.addr < (HostRegs.L2_ECC_FAULT + 4).U
+  // G4.2b zero/constant compression counters (`0x1440..0x1450`).
+  val l2CompInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_COMP_BASE.U &&
+    io.host.addr < HostRegs.L2_COMP_END.U
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
@@ -1535,11 +1539,21 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0x0c.U) { l2Rdata := s.eccFault }
       }
     }
+    when(l2CompInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        is(0x40.U) { l2Rdata := s.compSectors }
+        is(0x44.U) { l2Rdata := s.compLines }
+        is(0x48.U) { l2Rdata := s.compDecompressions }
+        is(0x4c.U) { l2Rdata := s.compAvoidedWrites }
+        is(0x50.U) { l2Rdata := s.compAvoidedReads }
+      }
+    }
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
-        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal, l2Rdata, hostRdata))))
+        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+          l2CompInGlobal, l2Rdata, hostRdata))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
