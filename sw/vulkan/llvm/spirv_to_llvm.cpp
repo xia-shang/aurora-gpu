@@ -2462,6 +2462,17 @@ private:
                    Emitted* out, std::string* error) {
         if (flat >= p.scalars.size())
             return fail(error, "function aggregate load is out of range");
+        const Type* t = type_of(type_id);
+        if (t && t->kind == Type::Int && t->width < 32) {
+            // Sub-word integers are promoted to i32 in Function storage.
+            const std::string tmp = new_tmp();
+            os_ << "  " << tmp << " = load i32, ptr " << p.scalars[flat]
+                << ", align 4\n";
+            out->ty = "i32";
+            out->text = tmp;
+            out->uniform = false;
+            return true;
+        }
         Ptr q;
         q.space = Ptr::Space::Function;
         q.llvm = p.scalars[flat];
@@ -2473,6 +2484,12 @@ private:
                     const Emitted& v, std::string* error) {
         if (flat >= p.scalars.size())
             return fail(error, "function aggregate store is out of range");
+        const Type* t = type_of(type_id);
+        if (t && t->kind == Type::Int && t->width < 32) {
+            emit_line("store i32 " + v.text + ", ptr " + p.scalars[flat] +
+                      ", align 4");
+            return true;
+        }
         Ptr q;
         q.space = Ptr::Space::Function;
         q.llvm = p.scalars[flat];
