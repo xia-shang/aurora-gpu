@@ -209,6 +209,95 @@ int main() {
     CHECK(!bad.ok);
     CHECK(bad.fault.message.find("IMAD.WIDE") != std::string::npos);
 
+    // Descriptor arrays on the RTL: dynamic indexing lowers to bounded
+    // LDC + SETP + predicated MOV selection, which stays inside the RTL
+    // subset (no IMAD.WIDE).  The ICD/ABI puts the array in consecutive
+    // 16-byte constant-bank slots.
+    {
+        std::vector<uint8_t> dspv;
+        const std::string dpath =
+            std::string(AURORA_SPV_DIR) + "/descriptor_indexing.spv";
+        CHECK(read_file(dpath.c_str(), &dspv));
+        if (!dspv.empty()) {
+            aurora::CompileResult dcr =
+                aurora::compile_spirv(dspv.data(), dspv.size(), opts);
+            CHECK(dcr.ok);
+            if (dcr.ok) {
+                CHECK(dcr.bindings.size() == 2);
+                CHECK(dcr.bindings[0].count == 4);
+                CHECK(dcr.bindings[1].const_bank_offset ==
+                      dcr.bindings[0].const_bank_offset + 4 * 16);
+                uint64_t dbufs[4] = {};
+                for (uint32_t i = 0; i < 4; ++i) {
+                    CHECK((dbufs[i] = memory.allocate(64, 16, &err)) != 0);
+                    const float value = 10.0f * static_cast<float>(i + 1);
+                    CHECK(memory.write(dbufs[i], &value, 4, &err));
+                }
+                const uint64_t dout = memory.allocate(64, 16, &err);
+                CHECK(dout != 0);
+                aurora::Kernel dk;
+                dk.name = "descriptor_indexing";
+                dk.code = dcr.code;
+                dk.entry_pc = dcr.entry_pc[0];
+                dk.smem_bytes = dcr.smem_bytes;
+                dk.num_gprs = dcr.num_gprs;
+                dk.launch.grid[0] = 1;
+                dk.launch.grid[1] = 1;
+                dk.launch.grid[2] = 1;
+                dk.launch.block[0] = dcr.local_size[0];
+                dk.launch.block[1] = 1;
+                dk.launch.block[2] = 1;
+                dk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&dk.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&dk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&dk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&dk.constants, aurora::abi::HEADER_BLOCK,
+                    dk.launch.block[0]);
+                put(&dk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&dk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                for (uint32_t i = 0; i < 4; ++i) {
+                    const uint32_t off =
+                        dcr.bindings[0].const_bank_offset + 16 * i;
+                    put(&dk.constants, off, dbufs[i]);
+                    const uint64_t range = 64;
+                    put(&dk.constants, off + 8, range);
+                }
+                put(&dk.constants, dcr.bindings[1].const_bank_offset, dout);
+                const uint64_t orng = 64;
+                put(&dk.constants, dcr.bindings[1].const_bank_offset + 8,
+                    orng);
+                float result = 0.0f;
+                auto run = [&](uint32_t idx) {
+                    put(&dk.constants, aurora::abi::PUSH_CONSTANT, idx);
+                    aurora::DispatchResult rr = backend->dispatch(dk, memory);
+                    if (!rr.ok) return false;
+                    CHECK(rr.cycles > 0);
+                    CHECK(memory.read(dout, &result, 4, &err));
+                    return true;
+                };
+                CHECK(run(3));
+                CHECK(result == 43.0f);
+                CHECK(run(1));
+                CHECK(result == 21.0f);
+            }
+        }
+    }
+
+    // BDA cannot be expressed by the RTL narrow-address subset: the compiler
+    // must reject it loudly while the RefBackend executes the same shader.
+    {
+        std::vector<uint8_t> bspv;
+        const std::string bpath = std::string(AURORA_SPV_DIR) + "/bda.spv";
+        CHECK(read_file(bpath.c_str(), &bspv));
+        if (!bspv.empty()) {
+            aurora::CompileResult bcr =
+                aurora::compile_spirv(bspv.data(), bspv.size(), opts);
+            CHECK(!bcr.ok);
+            CHECK(bcr.error.find("PhysicalStorageBuffer") !=
+                  std::string::npos);
+        }
+    }
+
     // G2.4/G2.4b: the same shaders (recompiled with narrow addresses for the
     // RTL backend) run on the RTL model.  The vectors are structured SPIR-V:
     // the loop exercises PBREAK, the nested if/else exercises BSSY/BSYNC
