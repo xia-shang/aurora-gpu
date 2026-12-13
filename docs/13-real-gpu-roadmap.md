@@ -1403,8 +1403,9 @@ extensions, multi-GPU.
 ### G6 — Graphics v2 on the RTL path
 
 **Status:** partial (RTL triangle/cube slice; **G6.1 primitive assembly**,
-**G6.2 raster-rule increment**, **G6.4 ROP v2**, and **G6.6b/c TMU** landed;
-host MSAA). The bring-up RTL
+**G6.2 raster-rule increment**, **G6.4 ROP v2**, **G6.6b/c TMU**,
+**G6.8 ROP v2 through the ICD**, and **G6.9 dynamic rendering + timestamp
+queries** landed; host MSAA). The bring-up RTL
 runs VS→primitive-assembly→rasterizer→FS→ROP for a single triangle at
 128×128, a two-triangle depth/blend demo (5,832 fragments, pixel-checked), a
 depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
@@ -1467,6 +1468,7 @@ and a depth-resolve attachment remain out of scope.
 | G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increments 1+2 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 UNORM/sRGB TEX/TXL/TLD, nearest/bilinear/trilinear, packed mips with nearest-mip selection and a fixed LOD/bias, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor (mip count/stride/sRGB/format extension), host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/mips/trilinear/sRGB/cache/MSHR/invalidate; raw `tex_sample.s`/`tex_mip.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: derivative LOD, anisotropy, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T, MMU-translated texture addresses and sRGB render targets. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
 | G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`), `texture_sampling_sim` executes TEX/TLD on the RTL TMU, and `msaa_pipeline_rtl` runs 4× MSAA through the RTL rasterizer/ROP. This increment exposes ROP v2 from `vkCmdDraw`: RGBA8/RGB10A2/sRGB/RGBA16 colour, D24S8/D32S8 depth+stencil, all eight depth compares, nine blend modes, per-channel masks and ROP fast clear for render-pass/explicit clears (`rop_v2_host`, `rop_v2_rtl`). Geometry and removing the host-reference claim remain. |
+| G6.9 | Vulkan 1.3 dynamic rendering and timestamp queries through the same ICD/backend path. | ICD + RTL CP `TIMESTAMP`; host and RTL tests. | **Partial:** `vkCmdBeginRendering`/`vkCmdEndRendering` map `VkRenderingInfo` (one colour + optional D32 depth, clear/load/store, full-extent render area) onto the existing render-pass attachment path; `VkPipelineRenderingCreateInfo` pipelines are checked for colour/depth format and sample-count compatibility at draw time, with secondary-command-buffer/suspend-resume/MRT/stencil/dynamic-resolve paths rejected loudly. Timestamp query pools create/reset/read 64-bit results; on `AURORA_VK_BACKEND=sim` each timestamp is a real CP `TIMESTAMP` command writing the model clock, on RefBackend it is the host steady clock. `dynamic_rendering_host`, `queries_host`, `dynamic_rendering_rtl` and `queries_rtl` cover the triangle/clear differential, timestamp monotonicity/reset and the negative mismatches. Occlusion and pipeline-statistics queries remain rejected (no bounded counter), as do `vkCmdWriteTimestamp2` and `vkCmdWaitEvents2`. |
 
 **Host texture increment (G6.6 partial).** `VK_IMAGE_USAGE_SAMPLED_BIT`,
 `VkImageView`, `VkSampler` (nearest/linear, clamp/repeat), combined image
