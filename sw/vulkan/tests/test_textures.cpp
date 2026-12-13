@@ -1061,8 +1061,8 @@ int main() {
             run_mip(VK_FORMAT_R8G8B8A8_SRGB, 2.0f, 2, true,
                     "sRGB mip decode: bias 2 selects mip 2");
 
-            // sRGB is sampled/transfer only (no ROP encode); invalid mip
-            // counts and attachment use fail loudly.
+            // G6.8: sRGB is a valid ROP v2 render target (the ROP encodes on
+            // write); invalid mip counts still fail loudly.
             VkImageCreateInfo ii{};
             ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
             ii.imageType = VK_IMAGE_TYPE_2D;
@@ -1078,12 +1078,13 @@ int main() {
             ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
             const VkResult srgb_rt =
                 vkCreateImage(ctx.device, &ii, nullptr, &img);
-            EXPECT(srgb_rt == VK_ERROR_FORMAT_NOT_SUPPORTED ||
-                       srgb_rt == VK_ERROR_FEATURE_NOT_PRESENT,
-                   "sRGB render target rejected loudly");
+            EXPECT(srgb_rt == VK_SUCCESS,
+                   "sRGB render target accepted by the ROP v2 path");
+            if (srgb_rt == VK_SUCCESS) vkDestroyImage(ctx.device, img, nullptr);
             ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT;
             ii.format = VK_FORMAT_R8G8B8A8_UNORM;
             ii.mipLevels = 14;
+            img = VK_NULL_HANDLE;
             EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
                        VK_ERROR_FEATURE_NOT_PRESENT,
                    "mip count above the 8x8 ladder rejected");
