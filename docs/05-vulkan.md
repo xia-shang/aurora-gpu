@@ -59,7 +59,7 @@ graphics subset and measured cycle counts are in
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | blending, MSAA, quads/lines, early-Z |
-| Textures / samplers | **G6 software + RTL TMU increments 1/2:** sampled RGBA8 2D images (UNORM or sRGB) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT, packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV from the rasterizer; the RTL sampler uses the exact Q16.16 contract. | Derivative LOD, anisotropy, cube/array/3D, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, sRGB render targets |
+| Textures / samplers | **G6 software + RTL TMU increments 1–3:** sampled 2D images (RGBA8 UNORM/sRGB or BC1..BC5) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV from the rasterizer; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, anisotropy, cube/array/3D, Vulkan integer/deep formats (AISA-only UINT/SINT is implemented), compare, ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`); vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
@@ -178,52 +178,64 @@ binding additionally gets a 48-byte TEX descriptor at
 
 ### 5.1 Textures and samplers (G6 software increment)
 
-This increment makes sampled RGBA8 2D images (UNORM or sRGB, with an optional
-packed mip ladder) usable from a fragment or compute shader. The host
+This increment makes sampled 2D images (RGBA8 UNORM/sRGB or BC1..BC5, with an
+optional packed mip ladder) usable from a fragment or compute shader. The host
 `RefBackend` is the reference; on `AURORA_VK_BACKEND=sim` the same descriptor
-and `TEX`/`TXL`/`TLD` ops execute in the RTL TMU (G6.6b/c), with the exact
+and `TEX`/`TXL`/`TLD` ops execute in the RTL TMU (G6.6b/c/d), with the exact
 Q16.16 fixed-point contract.
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, mip levels 1..13 (a packed ladder), array layer 0, `VK_FORMAT_R8G8B8A8_UNORM` or `VK_FORMAT_R8G8B8A8_SRGB`; sampled/transfer usage (sRGB is not a render target), uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout |
+| Image | 2D, linear, mip levels 1..13 (a packed ladder), array layer 0. `VK_FORMAT_R8G8B8A8_UNORM`/`R8G8B8A8_SRGB`; block-compressed `BC1_RGBA_UNORM/SRGB`, `BC2_UNORM/SRGB`, `BC3_UNORM/SRGB`, `BC4_UNORM` and `BC5_UNORM` (sampled/transfer only; a compressed copy must cover the full mip level). Uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout |
 | View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
-| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`/`REPEAT` on U/V/W, `VK_SAMPLER_MIPMAP_MODE_NEAREST`/`LINEAR`, fixed `mipLodBias` in `[-8, 8]` (Q4.4 in the descriptor), no anisotropy (`samplerAnisotropy` stays false), no compare/unnormalized coordinates |
+| Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`, `REPEAT`, `MIRRORED_REPEAT` and `CLAMP_TO_BORDER` on U/V/W (`mipmapMode` nearest/linear, fixed `mipLodBias` in `[-8, 8]` as Q4.4). CLAMP_TO_BORDER accepts transparent black, opaque black and opaque white; custom border colours are rejected. No anisotropy (`samplerAnisotropy` stays false), no compare/unnormalized coordinates |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (shader `sampler2D`) and `SAMPLED_IMAGE`; `SAMPLER` is accepted but separate `texture2D`+`sampler` `OpSampledImage` lowering is rejected |
-| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`. Explicit-LOD/gradient ops are still rejected at pipeline creation |
-| AISA | class-5 `TEX` (implicit LOD = descriptor bias), `TXL` (explicit F32 LOD in `ra+2`) and `TLD` (unfiltered mip-0 fetch) executed by the RefBackend texture unit and the RTL TMU: `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 |
+| SPIR-V | `OpTypeImage`/`OpTypeSampler`/`OpTypeSampledImage` (2D, non-array, non-MS, sampled=1), `OpLoad` of `UniformConstant`, `OpImageSampleImplicitLod`, `OpImageFetch` (+ `OpImage` extraction), `OpVectorTimesScalar`. Explicit-LOD/gradient ops are still rejected at pipeline creation. Integer (`usampler2D`/`isampler2D`) sampling is not exposed: image creation rejects `R8G8B8A8_UINT/SINT` loudly |
+| AISA | class-5 `TEX` (implicit LOD = descriptor bias), `TXL` (explicit F32 LOD in `ra+2`) and `TLD` (unfiltered mip-0 fetch) executed by the RefBackend texture unit and the RTL TMU: `ra/ra+1` = (u,v) or (x,y), `rb` = constant-bank TEX descriptor offset, `rd..rd+3` = RGBA F32 (or raw integer words for the AISA-only `RGBA8_UINT/SINT` formats) |
 
 TEX descriptor ABI (48 bytes, little-endian, filled by the ICD at draw/
 dispatch time):
 
 | Offset | Field |
 |---|---|
-| `0x00` | `u64` device address of texel (0,0) |
+| `0x00` | `u64` device address of texel (0,0) / first block |
 | `0x08` | `u32` width (1..4096) |
 | `0x0c` | `u32` height (1..4096) |
-| `0x10` | `u32` row pitch in bytes |
+| `0x10` | `u32` row pitch in bytes (for BC: bytes per 4-row block line) |
 | `0x14` | `u32` filter (0 nearest, 1 linear) |
-| `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat) |
+| `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat, 2 mirrored repeat, 3 clamp-to-border) |
 | `0x1c` | `u32` address mode V |
-| `0x20` | `u32` format (0 = `R8G8B8A8_UNORM`, 1 = `R8G8B8A8_SRGB`; 2/3 integer formats are rejected loudly) |
+| `0x20` | `u32` format (0 RGBA8_UNORM, 1 RGBA8_SRGB, 2 RGBA8_UINT, 3 RGBA8_SINT, 4/5 BC1 UNORM/SRGB, 6/7 BC2, 8/9 BC3, 10 BC4, 11 BC5) |
 | `0x24` | `u32` mip count (0/1 = one level, up to 13) |
-| `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride) |
-| `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear mip blend, bits 8..15 signed Q4.4 LOD bias |
+| `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride; BC strides must be block-aligned) |
+| `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear mip blend, bits 2..3 border colour (0 transparent black, 1 opaque black, 2 opaque white), bits 8..15 signed Q4.4 LOD bias |
 
 Level 0 uses `width/height/row pitch`; level *i* has `max(1, width>>i)` ×
-`max(1, height>>i)` and a tightly packed row pitch of `width_i*4` in the packed
-layout. The ICD writes exactly this ladder; bytes `0x24..0x2f` were reserved in
-G6.6b, so zero there is the unchanged one-mip, UNORM, LOD-0 descriptor.
+`max(1, height>>i)` and a tightly packed row pitch of `width_i*4` (or
+`ceil(width_i/4)*blockBytes` for BC) in the packed layout. The ICD writes
+exactly this ladder. Out-of-range formats, unaligned BC bases/pitches/strides,
+integer formats with linear filtering, and reserved flags fault loudly with
+descriptor code 1; TLD out-of-range coordinates fault with code 3.
+
+BC decode is an exact integer contract shared by the RTL, the Python emulator
+and the RefBackend (`sw/vulkan/src/backend/bc_decode.h`): RGB565 expands by bit
+replication; BC1/BC2/BC3 colour interpolation is truncating
+`(2*c0+c1)/3`/`(c0+2*c1)/3`, BC2/BC3 always four-colour, BC1 three-colour with
+transparent black when `color0 <= color1`; BC3/BC4 alpha uses the 8-value
+(`a0>a1`) or 6-value+0/255 mode with truncating `/7` and `/5`; BC2 alpha is
+four nibbles expanded as `a*17`; BC4 returns R only and BC5 R/G. Filtering
+operates on the decoded RGBA8 values, and sRGB BC formats decode the filtered
+8-bit result exactly like the RGBA8 sRGB path.
 
 Limits are deliberate and documented rather than silent: the shader path has
 no derivatives, so `OpImageSampleExplicitLod`, gradient and offset sampling are
 still rejected at pipeline creation; implicit LOD is the descriptor/sampler
 bias (a bounded stand-in until a derivative source exists). There are no
-cube/3D/array/multisample images, no integer formats, no separate samplers, no
-depth compare and no anisotropy. sRGB decode is applied to the filtered 8-bit
-result (filtering happens in encoded space), so bilinear sRGB edges are a
-documented approximation; linear-space filtering and ROP sRGB encode are
-deferred. The fragment UV comes from the rasterizer's existing
+cube/3D/array/multisample images, no Vulkan integer formats, no separate
+samplers, no depth compare and no anisotropy. sRGB decode is applied to the
+filtered 8-bit result, all four channels including alpha (filtering happens in
+encoded space), so bilinear sRGB edges are a documented approximation;
+linear-space filtering and ROP sRGB encode are deferred. The fragment UV comes from the rasterizer's existing
 perspective-correct varying interpolation; TEX only performs the lookup.
 MSAA is implemented by the separate G6.5 increment described in §5.3. The
 texture increment itself still samples only 1× images. The exact commands,
