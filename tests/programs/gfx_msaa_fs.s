@@ -1,5 +1,5 @@
 ; gfx_msaa_fs.s -- fragment shader for the G6.5 raw MSAA ROP demo.
-; Each thread handles one 128-byte 4x fragment record at 0x10000. The
+; Each thread handles one 128-byte 4x/8x fragment record at 0x10000. The
 ; fragment count is at 0x800. This shader is deliberately flat: it copies the
 ; analysing vertex colour (fragment word 4, byte offset 16) into the shaded
 ; colour slot (word 6, byte offset 24) so the ROP can perform the per-sample

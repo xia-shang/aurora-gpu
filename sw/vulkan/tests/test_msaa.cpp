@@ -1,20 +1,20 @@
-// G6.5 4x MSAA tests for the Aurora host RefBackend/ICD.
+// G6.5 4x/8x MSAA tests for the Aurora host RefBackend/ICD.
 //
 // Links directly against libvulkan_aurora.so so the ICD's own image, render
 // pass, pipeline, rasterizer, ROP and resolve paths are exercised:
-//   * 4x capability advertisement (limits + image format properties);
-//   * fixed sample positions: a vertical edge at screen x = 32.5 leaves
-//     exactly samples 0 and 2 of pixel 32 covered (the standard 4x pattern);
-//   * interior coverage (all four samples) and exterior coverage (none);
+//   * 4x/8x capability advertisement (limits + image format properties);
+//   * fixed sample positions: a vertical edge at screen x = 32.5 leaves a
+//     deterministic sample split of pixel 32 at each count;
+//   * interior coverage (all samples) and exterior coverage (none);
 //   * per-sample depth test with two overlapping triangles: pixel 32 keeps
-//     near depth in samples 0/2 and far depth in samples 1/3 ("depth
-//     resolve" evidence, read from the linear 4x depth attachment);
+//     near/far depth per sample ("depth resolve" evidence, read from the
+//     linear Nx depth attachment);
 //   * resolve correctness: every resolved texel equals
-//     round((s0+s1+s2+s3)/4) of the four stored samples, for every channel;
+//     round((s0+...+sN-1)/N) of the stored samples, for every channel;
 //   * the render-pass resolve attachment and vkCmdResolveImage produce
 //     byte-identical 1x images;
 //   * the 1x path is unchanged (a hard edge with no intermediate pixels);
-//   * loud rejection of 2x, attachment-only restrictions, sample-count
+//   * loud rejection of 2x/16x, attachment-only restrictions, sample-count
 //     mismatches and unsupported multisample pipeline state.
 #include <vulkan/vulkan.h>
 
@@ -125,6 +125,14 @@ struct Image {
     VkImageAspectFlags aspect = VK_IMAGE_ASPECT_COLOR_BIT;
 };
 
+VkSampleCountFlagBits sample_bits(uint32_t samples) {
+    switch (samples) {
+        case 8: return VK_SAMPLE_COUNT_8_BIT;
+        case 4: return VK_SAMPLE_COUNT_4_BIT;
+        default: return VK_SAMPLE_COUNT_1_BIT;
+    }
+}
+
 bool create_image(GfxContext& ctx, Image* out, VkFormat format,
                   uint32_t samples, VkImageUsageFlags usage,
                   VkImageAspectFlags aspect) {
@@ -135,7 +143,7 @@ bool create_image(GfxContext& ctx, Image* out, VkFormat format,
     ii.extent = {kW, kH, 1};
     ii.mipLevels = 1;
     ii.arrayLayers = 1;
-    ii.samples = samples == 4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+    ii.samples = sample_bits(samples);
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.usage = usage;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -145,7 +153,7 @@ bool create_image(GfxContext& ctx, Image* out, VkFormat format,
     VkMemoryRequirements req{};
     vkGetImageMemoryRequirements(ctx.device, out->image, &req);
     EXPECT(req.size == static_cast<VkDeviceSize>(kW) * kH * 4 * samples,
-           "linear MSAA image is tightly packed with 4 samples per pixel");
+           "linear MSAA image is tightly packed with N samples per pixel");
     VkMemoryAllocateInfo mai{};
     mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
     mai.allocationSize = req.size;
@@ -206,8 +214,7 @@ struct RenderPassOptions {
 bool create_render_pass(GfxContext& ctx, const RenderPassOptions& o,
                         VkRenderPass* out) {
     VkAttachmentDescription att[3]{};
-    const VkSampleCountFlagBits samples =
-        o.samples == 4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+    const VkSampleCountFlagBits samples = sample_bits(o.samples);
     att[0].format = VK_FORMAT_R8G8B8A8_UNORM;
     att[0].samples = samples;
     att[0].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
@@ -424,8 +431,7 @@ VkResult create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples =
-        o.samples == 4 ? VK_SAMPLE_COUNT_4_BIT : VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = sample_bits(o.samples);
     ms.sampleShadingEnable = o.sample_shading ? VK_TRUE : VK_FALSE;
     VkPipelineDepthStencilStateCreateInfo ds{};
     ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
@@ -539,13 +545,13 @@ struct ObjectSet {
 
 bool setup_msaa_pass(GfxContext& ctx, const RenderPassOptions& rpo,
                      const PipelineOptions& po, ObjectSet* o) {
-    if (!create_image(ctx, &o->color, VK_FORMAT_R8G8B8A8_UNORM, 4,
+    if (!create_image(ctx, &o->color, VK_FORMAT_R8G8B8A8_UNORM, rpo.samples,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
                       VK_IMAGE_ASPECT_COLOR_BIT))
         return false;
     std::vector<const Image*> views{&o->color};
     if (rpo.depth) {
-        if (!create_image(ctx, &o->depth, VK_FORMAT_D32_SFLOAT, 4,
+        if (!create_image(ctx, &o->depth, VK_FORMAT_D32_SFLOAT, rpo.samples,
                           VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
                           VK_IMAGE_ASPECT_DEPTH_BIT))
             return false;
@@ -604,9 +610,9 @@ bool draw_pass(GfxContext& ctx, const ObjectSet& o, uint32_t vertices,
 }
 
 const uint8_t* pixel(const std::vector<uint8_t>& px, uint32_t x, uint32_t y,
-                     uint32_t sample) {
-    return px.data() + (static_cast<size_t>(y) * kW * 4 + x * 4) * 4 +
-           sample * 4;
+                     uint32_t sample, uint32_t samples = 4) {
+    return px.data() +
+           ((static_cast<size_t>(y) * kW + x) * 4 * samples) + sample * 4;
 }
 
 bool test_capabilities(GfxContext& ctx) {
@@ -615,9 +621,15 @@ bool test_capabilities(GfxContext& ctx) {
     EXPECT((props.limits.framebufferColorSampleCounts &
             VK_SAMPLE_COUNT_4_BIT) != 0,
            "framebufferColorSampleCounts advertises 4x");
+    EXPECT((props.limits.framebufferColorSampleCounts &
+            VK_SAMPLE_COUNT_8_BIT) != 0,
+           "framebufferColorSampleCounts advertises 8x");
     EXPECT((props.limits.framebufferDepthSampleCounts &
             VK_SAMPLE_COUNT_4_BIT) != 0,
            "framebufferDepthSampleCounts advertises 4x");
+    EXPECT((props.limits.framebufferDepthSampleCounts &
+            VK_SAMPLE_COUNT_8_BIT) != 0,
+           "framebufferDepthSampleCounts advertises 8x");
     VkPhysicalDeviceFeatures features{};
     vkGetPhysicalDeviceFeatures(ctx.phys, &features);
     EXPECT(features.sampleRateShading == VK_FALSE,
@@ -628,15 +640,17 @@ bool test_capabilities(GfxContext& ctx) {
         ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 0, &ifp);
     EXPECT(r == VK_SUCCESS &&
-               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0,
-           "colour attachment image format properties advertise 4x");
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "colour attachment image format properties advertise 4x/8x");
     r = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_D32_SFLOAT, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, 0,
         &ifp);
     EXPECT(r == VK_SUCCESS &&
-               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0,
-           "depth attachment image format properties advertise 4x");
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) != 0 &&
+               (ifp.sampleCounts & VK_SAMPLE_COUNT_8_BIT) != 0,
+           "depth attachment image format properties advertise 4x/8x");
     r = vkGetPhysicalDeviceImageFormatProperties(
         ctx.phys, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TYPE_2D,
         VK_IMAGE_TILING_LINEAR,
@@ -645,7 +659,7 @@ bool test_capabilities(GfxContext& ctx) {
     EXPECT(r == VK_SUCCESS &&
                (ifp.sampleCounts & VK_SAMPLE_COUNT_4_BIT) == 0,
            "sampled image format properties advertise 1x only");
-    std::printf("msaa: caps: colour/depth 4x advertised, sampleRateShading "
+    std::printf("msaa: caps: colour/depth 4x+8x advertised, sampleRateShading "
                 "false\n");
     return true;
 }
@@ -873,6 +887,111 @@ bool test_depth_resolve(GfxContext& ctx) {
     return true;
 }
 
+// G6.5 8x: the same depth-tested edge at 8x.  The standard 8x pattern keeps
+// samples 1,3,4,5 of column 32 inside the near (green) rectangle and samples
+// 0,2,6,7 inside the far (red) one, so the edge resolves 4:4 to (128,128,0).
+// Every per-sample colour and depth attachment byte is compared against the
+// fixed pattern.
+bool test_edge_8x(GfxContext& ctx) {
+    ObjectSet o;
+    RenderPassOptions rpo;
+    rpo.samples = 8;
+    rpo.depth = true;
+    rpo.resolve = true;
+    PipelineOptions po;
+    po.depth_tri = true;
+    po.samples = 8;
+    po.depth_test = true;
+    po.depth_write = true;
+    if (!setup_msaa_pass(ctx, rpo, po, &o)) return false;
+    if (!begin(ctx)) return false;
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = o.rp;
+    rbi.framebuffer = o.fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 2;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, o.pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &o.vb, &offset);
+    vkCmdDraw(ctx.cb, kRectVerts, 1, 0, 0);           // far red z=0.75
+    vkCmdDraw(ctx.cb, kRectVerts, 1, kRectVerts, 0);  // near green z=0.25
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    std::vector<uint8_t> color, resolved;
+    if (!read_image(ctx, o.color, &color) ||
+        !read_image(ctx, o.resolve, &resolved))
+        return false;
+    void* depth_mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, o.depth.memory, 0, VK_WHOLE_SIZE, 0,
+                         &depth_mapped));
+    const float* dp = static_cast<const float*>(depth_mapped);
+
+    // Samples of column 32 covered by the near rectangle (x < 32.5).
+    const bool near_sample[8] = {false, true, false, true,
+                                 true,  true, false, false};
+    bool colour_ok = true, depth_ok = true, resolve_ok = true;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t s = 0; s < 8; ++s) {
+            const uint8_t* p = pixel(color, 32, y, s, 8);
+            const bool is_green = p[0] == 0 && p[1] == 255 && p[2] == 0;
+            const bool is_red = p[0] == 255 && p[1] == 0 && p[2] == 0;
+            if (is_green != near_sample[s]) colour_ok = false;
+            if (is_red == near_sample[s]) colour_ok = false;
+            const float d = dp[(static_cast<size_t>(y) * kW + 32) * 8 + s];
+            const float want = near_sample[s] ? 0.25f : 0.75f;
+            if (std::fabs(d - want) > 1e-5f) depth_ok = false;
+            // Interior column 31 is fully near, column 33 fully far.
+            const float d31 = dp[(static_cast<size_t>(y) * kW + 31) * 8 + s];
+            const float d33 = dp[(static_cast<size_t>(y) * kW + 33) * 8 + s];
+            if (std::fabs(d31 - 0.25f) > 1e-5f ||
+                std::fabs(d33 - 0.75f) > 1e-5f)
+                depth_ok = false;
+            const uint8_t* p31 = pixel(color, 31, y, s, 8);
+            const uint8_t* p33 = pixel(color, 33, y, s, 8);
+            if (!(p31[1] == 255 && p31[0] == 0 && p31[2] == 0))
+                colour_ok = false;
+            if (!(p33[0] == 255 && p33[1] == 0 && p33[2] == 0))
+                colour_ok = false;
+        }
+        const uint8_t* r32 =
+            resolved.data() + (static_cast<size_t>(y) * kW + 32) * 4;
+        if (r32[0] != 128 || r32[1] != 128 || r32[2] != 0 || r32[3] != 255)
+            resolve_ok = false;
+        for (int c = 0; c < 4; ++c) {
+            uint32_t sum = 0;
+            for (uint32_t s = 0; s < 8; ++s)
+                sum += pixel(color, 32, y, s, 8)[c];
+            if (r32[c] != static_cast<uint8_t>((sum + 4) / 8))
+                resolve_ok = false;
+        }
+    }
+    vkUnmapMemory(ctx.device, o.depth.memory);
+    EXPECT(colour_ok,
+           "8x per-sample colour: edge keeps near samples 1,3,4,5 and far "
+           "samples 0,2,6,7; interiors uniform");
+    EXPECT(depth_ok,
+           "8x per-sample depth: near samples 0.25, far 0.75, interiors "
+           "uniform");
+    EXPECT(resolve_ok,
+           "8x depth-tested edge resolves green/red 4:4 to (128,128,0,255) "
+           "with round((sum of 8)/8)");
+    std::printf("msaa: 8x edge: resolved=(%u,%u,%u,%u), near samples "
+                "1,3,4,5; interior 31 green, 33 red\n",
+                resolved[(32 * kW + 32) * 4 + 0],
+                resolved[(32 * kW + 32) * 4 + 1],
+                resolved[(32 * kW + 32) * 4 + 2],
+                resolved[(32 * kW + 32) * 4 + 3]);
+    o.destroy(ctx);
+    return true;
+}
+
 // Explicit vkCmdResolveImage must produce exactly the same 1x image as the
 // render-pass resolve attachment for the same draw.
 bool test_explicit_resolve(GfxContext& ctx) {
@@ -970,10 +1089,18 @@ bool test_validation(GfxContext& ctx) {
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
            "2x image rejected");
-    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_16_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
-           "8x image rejected");
+           "16x image rejected");
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) == VK_SUCCESS,
+           "8x RGBA8 colour attachment accepted");
+    EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_8_BIT,
+                      VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                          VK_IMAGE_USAGE_SAMPLED_BIT) ==
+               VK_ERROR_FEATURE_NOT_PRESENT,
+           "8x sampled image rejected (no multisampled sampling)");
     EXPECT(make_image(VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
                       VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                           VK_IMAGE_USAGE_SAMPLED_BIT) ==
@@ -988,6 +1115,10 @@ bool test_validation(GfxContext& ctx) {
                       VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ==
                VK_SUCCESS,
            "4x D32 depth attachment accepted");
+    EXPECT(make_image(VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_8_BIT,
+                      VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) ==
+               VK_SUCCESS,
+           "8x D32 depth attachment accepted");
 
     // Depth sample count must match the colour sample count.
     {
@@ -1112,7 +1243,7 @@ bool test_validation(GfxContext& ctx) {
         destroy_image(ctx, &one);
         vkDestroyRenderPass(ctx.device, rp_ms, nullptr);
     }
-    std::printf("msaa: validation: 2x/8x, 4x sampled/transfer, sample "
+    std::printf("msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample "
                 "mismatch and sample shading rejected loudly\n");
     return true;
 }
@@ -1133,6 +1264,7 @@ int main() {
     const bool edge_only = only && std::strcmp(only, "edge") == 0;
     bool ok = test_capabilities(ctx);
     ok = ok && test_edge_and_average(ctx);
+    ok = ok && test_edge_8x(ctx);
     if (!edge_only) {
         ok = ok && test_depth_resolve(ctx);
         ok = ok && test_explicit_resolve(ctx);
