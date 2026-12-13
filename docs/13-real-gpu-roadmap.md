@@ -723,7 +723,8 @@ irreducible CFG and an LLVM toolchain for GPU firmware.
 **Status:** partial (second microarchitecture slice). The SM still issues one
 warp instruction per cycle, but it now has an explicit ready-mask scheduler
 (round-robin default, GTO/age hook), a per-warp memory scoreboard and a
-decoupled LSU, so only the warp that owns an outstanding access is blocked;
+decoupled LSU with two independent memory-instruction slots, so up to two
+warps can have an access outstanding and only the owning warps are blocked;
 the shared-memory array is physically banked (32 banks x 4 B) and reports
 warp-level bank conflicts.  G3.3's first increment adds warp divergence and
 reconvergence in RTL: a per-warp mask stack of depth 8, `BSSY`/`BSYNC`/
@@ -752,19 +753,19 @@ overlap G2.
   is a ready-mask picker; the default `RoundRobin` policy reproduces the pre-G3
   issue order, and `AuroraConfig.gto=true` selects an age-since-last-issue
   greedy-then-oldest policy (ties: lowest warp index). `WarpScoreboard` counts
-  outstanding memory instructions per warp (two-bit saturating, sized for the
-  future multi-outstanding LSU) and drives issue eligibility. With
-  `backgroundMemory=true` (default) the single-outstanding LSU runs behind
+  outstanding memory instructions per warp (two-bit saturating) and drives
+  issue eligibility. With `backgroundMemory=true` (default) the LSU runs behind
   issue: another ready warp can issue while one warp waits, and only the owner
-  warp is scoreboard-blocked. Directed Chisel benches and a two-warp RTL kernel
-  (`g3_warp_dual.s`, block 64) check the counters and the result. **Not done:**
-  four sub-partition schedulers, operand collector, 16-32 resident warps,
-  per-warp out-of-order execution. `warpsPerCU=4` elaborates (scheduler and
-  scoreboard unit benches run at 4 warps; a 1-CU x 4-warp `AuroraTop`
-  elaboration was run, but the simulation regression stays at 2 warps); the
-  checked-in Verilator model remains 2 warps. Because translation now runs in
-  the background memory FSM, the SoC Sv39 path was re-elaborated and
-  `aurora_soc_sim --mmu` re-run (PASS).
+  warp is scoreboard-blocked. Since G3.4 two warps can be waiting on their own
+  memory instruction at once (two LSU slots). Directed Chisel benches and a
+  two-warp RTL kernel (`g3_warp_dual.s`, block 64) check the counters and the
+  result. **Not done:** four sub-partition schedulers, operand collector, 16-32
+  resident warps, per-warp out-of-order execution. `warpsPerCU=4` elaborates
+  (scheduler and scoreboard unit benches run at 4 warps; a 1-CU x 4-warp
+  `AuroraTop` elaboration was run, but the simulation regression stays at 2
+  warps); the checked-in Verilator model remains 2 warps. Because translation
+  now runs in the background memory FSM, the SoC Sv39 path was re-elaborated
+  and `aurora_soc_sim --mmu` re-run (PASS).
 * **G3.3 partial (mask stack / divergence).** `SIMTCore` now implements the
   frozen G1 mask-stack semantics: one stack per warp (depth 8) with
   `BSSY`, `BSYNC` and `PBREAK`; a divergent `BRA`/`BRA.P` appends the
@@ -800,6 +801,34 @@ overlap G2.
   the subgroup ops, per-thread-PC independent scheduling (spec-only), and
   unstructured/irreducible CFG (the G2.4 front-end still rejects it).
   `warpsPerCU=4` is unchanged.
+* **G3.4 partial (multiple outstanding requests, first increment).**
+  `SIMTCore` now elaborates `AuroraConfig.lsuSlots` (default 2) independent
+  memory-instruction slots. Each slot owns one warp access from decode to
+  retire: owner warp, opcode/width, captured per-lane address/store/compare
+  words, and its own lane/word walk. Small in-order request queues in front of
+  the L1D and shared-memory ports carry `{owner slot, owner warp, lane,
+  request id}` metadata, so a response is routed to the owning slot and only
+  that warp's scoreboard entry is released. The per-warp scoreboard therefore
+  reports real concurrency: `max_pending` is the peak number of warps with a
+  live memory instruction (2 on `g3_dual_mem`), and `pending_cycles` sums their
+  occupancy. Atomics and MMU translation deliberately keep the old
+  single-outstanding contract: an atomic is admitted only when every slot is
+  empty, no new memory instruction is admitted while an atomic is live, and
+  `useMmu=true` folds the LSU to one slot (the MMU port and its fault/retire
+  path are unchanged). A `MEMBAR`/`FENCE` also owns the whole LSU. The L1D,
+  shared-memory array, top `MemArbiter` and L2 remain single-outstanding, so
+  the slots overlap the decode/lane-walk/queue gap between two warps rather
+  than adding cache MSHRs. Evidence: `tests/run_g3_sim.py` adds
+  `g3_dual_mem.s` (block 64, two warps x two global loads) and requires
+  `max_pending >= 2`; A/B against an `AURORA_LSU_SLOTS=1` build gives 311
+  kernel grid cycles / `max_pending` 2 / 360 pending warp-cycles / 154
+  long-scoreboard stall cycles for two slots versus 457 grid cycles /
+  `max_pending` 1 / 350 pending warp-cycles / 272 long-scoreboard cycles for
+  one slot (same image, same block 64, byte-identical results). **Still open:**
+  sector masks, same-word store merge,
+  1/2/8/16-byte lane accesses, per-sector MSHRs, true multiple outstanding
+  requests through the L1D/L2, and per-warp multiple requests (the scoreboard
+  still blocks a warp on its first access).
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
@@ -818,7 +847,9 @@ overlap G2.
 * **Still missing for the G3 exit gate:** G3.2 (64+ GPRs, 256 KiB/SM banked
   RF, uniform file, wide operand reads), G3.3 remainder (v2 subgroup ops in
   RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
-  requests, sector masks, store merge, per-sector MSHRs), G3.5 (L1 v2
+  requests across warps is done; sector masks, same-word store merge,
+  1/2/8/16-byte lanes, per-sector MSHRs and true L1D/L2 request concurrency
+  remain), G3.5 (L1 v2
   set-associative/sectored/MSHR), G3.8 (calibrated gem5 model, area/timing
   trial), the four-scheduler SM shell and the unit benches for RF/L1/L2. The
   G3 claim remains **partial**.

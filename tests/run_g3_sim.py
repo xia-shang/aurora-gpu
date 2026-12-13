@@ -4,8 +4,13 @@
 Two directed kernels exercise the new pipeline on the Verilator model:
 
 * ``g3_warp_dual.s`` -- block 64 (two resident warps). Checks the emulator
-  golden result and that the per-warp scoreboard tracks exactly the expected
-  number of outstanding memory instructions;
+  golden result and that the per-warp scoreboard tracks the expected
+  outstanding memory instructions;
+* ``g3_dual_mem.s`` -- block 64: every thread issues two global loads. Checks
+  the emulator result and that the multi-slot LSU reaches ``max_pending >= 2``
+  (two warps with a live memory instruction). With ``--baseline-sim`` the same
+  image is run on a single-slot A/B build and the runner requires the multi-slot
+  build to use fewer cycles and no more long-scoreboard stall cycles;
 * ``g3_smem_bank.s`` -- block 32: a conflict-free, a 2-way and a 32-way
   shared-memory pattern. Checks the data against the emulator and the exact
   bank-probe counters (6 warp accesses, 192 lane-word accesses, 70 bank
@@ -144,6 +149,8 @@ def check(name: str, condition: bool, detail: str) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
+    ap.add_argument("--baseline-sim",
+                    help="optional single-slot (AURORA_LSU_SLOTS=1) A/B binary")
     ap.add_argument("--max-cycles", default="200000")
     args = ap.parse_args()
 
@@ -168,13 +175,49 @@ def main() -> int:
     sb, _ = cu_counters(dual["perf"])
     check("scoreboard dispatches retire", sb["dispatches"] == sb["completes"],
           f"{sb['dispatches']} dispatch / {sb['completes']} complete")
-    check("scoreboard single-outstanding", sb["max_pending"] == 1,
-          f"max_pending={sb['max_pending']}")
     check("scoreboard tracked latency", sb["pending_cycles"] > 0,
           f"pending_cycles={sb['pending_cycles']}")
     check("scheduler counted eligible warps", sb["sched_eligible"] > 0,
           f"eligible_warp_cycles={sb['sched_eligible']}, "
           f"grants={sb['sched_grants']}")
+
+    # -- multi-slot LSU: two warps, two global loads ------------------------
+    src = os.path.join(ROOT, "tests/programs/g3_dual_mem.s")
+    img = os.path.join(build, "g3_dual_mem.img")
+    assemble(src, os.path.join(build, "g3_dual_mem.hex"), img)
+    dualmem = run_sim(args.sim, img, 64,
+                      os.path.join(build, "g3_dual_mem.out"),
+                      os.path.join(build, "g3_dual_mem_perf.json"),
+                      int(args.max_cycles))
+    program = assembler.assemble_file(src)
+    check_emulator("g3_dual_mem", program, 64, dualmem["dump"])
+    dm = [u32(dualmem["dump"], 0x2000 + 4 * i) for i in range(64)]
+    check("g3_dual_mem values", dm == [1000 + 2 * i for i in range(64)],
+          f"C[0..3]={dm[:4]} C[63]={dm[63]}")
+    sbd, _ = cu_counters(dualmem["perf"])
+    check("g3_dual_mem dispatches retire", sbd["dispatches"] == sbd["completes"],
+          f"{sbd['dispatches']} dispatch / {sbd['completes']} complete")
+    check("multi-slot outstanding warps", sbd["max_pending"] >= 2,
+          f"max_pending={sbd['max_pending']} (need >= 2)")
+    check("multi-slot tracked latency", sbd["pending_cycles"] > 0,
+          f"pending_cycles={sbd['pending_cycles']}")
+    dm_cycles = int(dualmem["perf"]["metrics"]["sm__cycles_grid"])
+    if args.baseline_sim:
+        baseline = run_sim(args.baseline_sim, img, 64,
+                           os.path.join(build, "g3_dual_mem_base.out"),
+                           os.path.join(build, "g3_dual_mem_base_perf.json"),
+                           int(args.max_cycles))
+        check_emulator("g3_dual_mem baseline", program, 64, baseline["dump"])
+        # Compare kernel grid cycles, not the simulator's fixed setup overhead.
+        main_cycles = int(dualmem["perf"]["metrics"]["sm__cycles_grid"])
+        base_cycles = int(baseline["perf"]["metrics"]["sm__cycles_grid"])
+        check("multi-slot cycles", main_cycles < base_cycles,
+              f"{main_cycles} < {base_cycles} kernel grid cycles (single-slot)")
+        key = "smsp__warp_issue_stalled_long_scoreboard"
+        main_stall = int(dualmem["perf"]["metrics"][key])
+        base_stall = int(baseline["perf"]["metrics"][key])
+        check("multi-slot long-scoreboard stalls", main_stall < base_stall,
+              f"{main_stall} < {base_stall} (single-slot)")
 
     # -- shared-memory bank conflicts --------------------------------------
     src = os.path.join(ROOT, "tests/programs/g3_smem_bank.s")
@@ -268,6 +311,8 @@ def main() -> int:
           f"code={code} (ILLEGAL_INSTRUCTION)")
 
     print(f"\nPASS G3 RTL slice: g3_warp_dual ({dual['cycles']} cycles), "
+          f"g3_dual_mem ({dm_cycles} grid cycles, "
+          f"max_pending={sbd['max_pending']}), "
           f"g3_smem_bank ({bank['cycles']} cycles), "
           f"g3_divergence ({div['cycles']} cycles), "
           f"g3_divergence_peel ({peel['cycles']} cycles), "
