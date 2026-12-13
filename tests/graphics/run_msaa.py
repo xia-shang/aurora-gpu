@@ -124,16 +124,12 @@ def expected_fragments():
         for y in range(HEIGHT):
             for x in range(WIDTH):
                 mask = 0
-                fills = []
                 for s, (ox, oy) in enumerate(SAMPLES):
                     if shaped_triangle(tri[0], tri[1], tri[2],
                                        x + ox, y + oy):
                         mask |= 1 << s
-                        fills.append(depth)
-                    else:
-                        fills.append(0)
                 if mask:
-                    frags.append((mask, fills, color))
+                    frags.append((mask, depth, color))
     return frags
 
 
@@ -246,7 +242,7 @@ def main() -> int:
     fs_img = os.path.join(args.out, "msaa_fs.img")
     assemble(fs_src, os.path.join(args.out, "msaa_fs.hex"), fs_img)
     fs_code = open(fs_img, "rb").read()
-    image, vb_bytes = build_image(fs_code)
+    image, _vb_bytes = build_image(fs_code)
     fs_grid = (len(frags) + 31) // 32
 
     # O fields: 11 legacy fields + colorFormat depthFormat stencilEnable

@@ -1391,8 +1391,9 @@ Vulkan, so `test_msaa` inspects the per-sample 4× depth attachment directly.
 Evidence: `msaa_rtl` (raw RTL edge/interior/per-sample-depth/exact-resolve
 differential plus 2×/8× faults: 6,328 fragments, raster 89,052 / FS 187,379 /
 ROP 379,853 cycles, every 4× colour/depth and 1× resolve byte exact),
-`msaa_pipeline_rtl` (the full ICD suite on `AURORA_VK_BACKEND=sim`),
-`msaa_pipeline` (host fixed sample pattern,
+`msaa_pipeline_rtl` (one 4× ICD draw plus the 1× and rejection matrix on
+`AURORA_VK_BACKEND=sim`: `test_msaa: PASS`, 4× ROP 137,165 cycles, 2,168
+fragments, 1× ROP 57,293), `msaa_pipeline` (host fixed sample pattern,
 edge/interior coverage, per-sample depth, exact average, explicit resolve, 1×
 regression, validation) and `demo_msaa` (256×256 1×/4× PNG comparison, 409
 intermediate edge pixels, 0 intermediate pixels at 1×, 0 resolve-average
