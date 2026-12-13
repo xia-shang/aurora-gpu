@@ -28,6 +28,8 @@ Contract reproduced here (see ``hw/src/main/scala/aurora/Rasterizer.scala``):
   are four Q8.24 attributes, computed with area-scaled barycentrics exactly as
   the RTL does.  ``interpolate2`` adds a second block in words 12..15;
   ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot;
+  ``derivatives`` adds the line-1 ddx/ddy blocks as forward differences to the
+  helper-extrapolated ``(x+1, y)`` and ``(x, y+1)`` pixel centres;
 * fragment writes stop with fault 1 when the ``2**20`` fragment cap is hit;
 * width/height of 0 or greater than 4096 are fault 2.
 
@@ -286,12 +288,11 @@ def _interpolate(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int,
     128-bit two's-complement with truncating division.
     """
     e0, e1, e2 = edge_values(v0, v1, v2, x, y)
-    positive = (
-        edge_inside(e0, v0.sx, v0.sy, v1.sx, v1.sy)
-        and edge_inside(e1, v1.sx, v1.sy, v2.sx, v2.sy)
-        and edge_inside(e2, v2.sx, v2.sy, v0.sx, v0.sy)
-    )
-    sign = 1 if positive else -1
+    # The orientation is the sign of the triangle's signed area, which is
+    # constant at every point; this also canonicalises helper pixels outside
+    # the triangle, where the coverage-based test does not apply.
+    area2 = e0 + e1 + e2
+    sign = 1 if area2 > 0 else -1
     E0, E1, E2 = _s64(sign * e0), _s64(sign * e1), _s64(sign * e2)
     area = _s128(E0 + E1 + E2)
     iw = [v0.invw, v1.invw, v2.invw]
@@ -369,6 +370,12 @@ class Fragment:
     interp_invw: int | None = None
     attrs: tuple[int, int, int, int] | None = None
     attrs2: tuple[int, int, int, int] | None = None
+    # G6.2d: ddx/ddy of both blocks (forward difference to (x+1, y) and
+    # (x, y+1), Q8.24, helper-extrapolated outside the triangle).
+    deriv0: tuple[int, int, int, int] | None = None
+    deriv0y: tuple[int, int, int, int] | None = None
+    deriv1: tuple[int, int, int, int] | None = None
+    deriv1y: tuple[int, int, int, int] | None = None
 
 
 @dataclass
@@ -391,6 +398,7 @@ def rasterize(
     interpolate: bool = False,
     interpolate2: bool = False,
     varying_modes: tuple[int, int] = (0, 0),
+    derivatives: bool = False,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
@@ -399,6 +407,9 @@ def rasterize(
     interpolated 1/w (word 5) and four Q8.24 attributes (words 8..11);
     ``interpolate2`` carries a second four-component block (words 12..15).
     ``varying_modes`` selects 0 = perspective, 2 = noperspective per slot.
+    ``derivatives`` appends line 1: ddx0/ddy0/ddx1/ddy1, the Q8.24 forward
+    differences to (x+1, y) and (x, y+1) evaluated at the neighbour pixel
+    centre even when it is not covered (helper invocation).
     """
     if width <= 0 or width > MAX_DIM or height <= 0 or height > MAX_DIM:
         return RasterResult([], FAULT_BAD_CONFIG)
@@ -421,9 +432,25 @@ def rasterize(
                     invw, attrs = None, None
                 if not interpolate2:
                     attrs2 = None
+                d0 = d0y = d1 = d1y = None
+                if derivatives:
+                    def diff(cur, other):
+                        return tuple(_sat_s32(o - c)
+                                     for c, o in zip(cur, other))
+
+                    right = _interpolate(v0, v1, v2, x + 1, y,
+                                         varying_modes)
+                    below = _interpolate(v0, v1, v2, x, y + 1,
+                                         varying_modes)
+                    if interpolate:
+                        d0 = diff(attrs, right[2])
+                        d0y = diff(attrs, below[2])
+                    if interpolate2:
+                        d1 = diff(attrs2, right[3])
+                        d1y = diff(attrs2, below[3])
                 fragments.append(
                     Fragment(x, y, depth, tri_index, v0.color, v0.invw,
-                             invw, attrs, attrs2)
+                             invw, attrs, attrs2, d0, d0y, d1, d1y)
                 )
     return RasterResult(fragments, FAULT_NONE)
 
@@ -442,6 +469,16 @@ def fragment_words(fragment: Fragment) -> list[int]:
         return words + [0] * (FRAG_WORDS - len(words))
     attrs2 = fragment.attrs2 if fragment.attrs2 is not None else (0, 0, 0, 0)
     return words + [0, 0] + list(fragment.attrs) + list(attrs2)
+
+
+def fragment_derivative_words(fragment: Fragment) -> list[int]:
+    """16 u32 words of the G6.2d derivative line (fragment words 16..31)."""
+    zero = (0, 0, 0, 0)
+    words: list[int] = []
+    for block in (fragment.deriv0 or zero, fragment.deriv0y or zero,
+                  fragment.deriv1 or zero, fragment.deriv1y or zero):
+        words.extend(int(v) & _M32 for v in block)
+    return words
 
 
 def fragment_record(fragment: Fragment) -> bytes:
@@ -779,6 +816,79 @@ class TestPerspectiveInterpolation(unittest.TestCase):
                                          E2 * tri[1].attrs[0] +
                                          E0 * tri[2].attrs[0]), area))
         self.assertEqual(l.attrs[0], want)
+
+
+class TestDerivatives(unittest.TestCase):
+    """G6.2d forward-difference derivatives for both varying blocks."""
+
+    def test_full_quad_plane_derivatives(self) -> None:
+        # A 4x4 right triangle with an exactly linear varying: v1's attribute
+        # is 0.25 over four pixels, so ddx/ddy are 0.0625 per pixel in Q8.24.
+        step = 0x040000  # 0.25 in Q8.24
+        tri = (_v(0, 0, attrs=(0, 0, 0, 0), attrs2=(0, 0, 0, 0)),
+               _v(4, 0, attrs=(step, 0, 0, 0), attrs2=(step, 0, 0, 0)),
+               _v(0, 4, attrs=(0, step, 0, 0), attrs2=(0, step, 0, 0)))
+        result = rasterize([tri], 8, 8, interpolate=True, interpolate2=True,
+                           varying_modes=(2, 2), derivatives=True)
+        self.assertGreater(result.frag_count, 0)
+        want = 0x010000  # step / 4 pixels
+        for f in result.fragments:
+            self.assertIsNotNone(f.deriv0)
+            self.assertEqual(f.deriv0[0], want)
+            self.assertEqual(f.deriv0[1], 0)
+            self.assertEqual(f.deriv0y[1], want)
+            self.assertEqual(f.deriv1[0], want)
+            self.assertEqual(f.deriv1y[1], want)
+            words = fragment_derivative_words(f)
+            self.assertEqual(len(words), 16)
+            self.assertEqual(words[0], want & _M32)
+            self.assertEqual(words[5], want & _M32)   # ddy0 component 1
+            self.assertEqual(words[8], want & _M32)   # ddx1 component 0
+            self.assertEqual(words[13], want & _M32)  # ddy1 component 1
+
+    def test_partial_quad_helper_extrapolation(self) -> None:
+        # Bounding box is exactly one pixel, so the 2x2 quad has one covered
+        # pixel. The right/below neighbours are helper invocations: the
+        # plane is extrapolated rather than returning zero.
+        tri = (_v(1.1, 1.1, attrs=(0, 0, 0, 0)),
+               _v(1.9, 1.2, attrs=(0x800000, 0, 0, 0)),
+               _v(1.2, 1.9, attrs=(0, 0x800000, 0, 0)))
+        result = rasterize([tri], 8, 8, interpolate=True,
+                           varying_modes=(2, 0), derivatives=True)
+        self.assertEqual(result.frag_count, 1)
+        f = result.fragments[0]
+        self.assertEqual((f.x, f.y), (1, 1))
+        self.assertIsNotNone(f.deriv0)
+        self.assertNotEqual(f.deriv0[0], 0,
+                            "helper neighbour must extrapolate the plane")
+        self.assertNotEqual(f.deriv0y[1], 0)
+        # The difference equals an independent evaluation at (x+1, y)/(x, y+1).
+        right = _interpolate(*tri, 2, 1, (2, 0))[2]
+        below = _interpolate(*tri, 1, 2, (2, 0))[2]
+        self.assertEqual(f.deriv0, tuple(_sat_s32(o - c)
+                                         for c, o in zip(f.attrs, right)))
+        self.assertEqual(f.deriv0y, tuple(_sat_s32(o - c)
+                                          for c, o in zip(f.attrs, below)))
+
+    def test_perspective_derivative_is_neighbour_difference(self) -> None:
+        tri = (_v(0, 0, invw=0x10000, attrs=(0, 0x1000000, 0, 0)),
+               _v(8, 0, invw=0x08000, attrs=(0x1000000, 0, 0, 0)),
+               _v(0, 8, invw=0x04000, attrs=(0, 0, 0x800000, 0)))
+        result = rasterize([tri], 8, 8, interpolate=True, derivatives=True)
+        self.assertGreater(result.frag_count, 0)
+        for f in result.fragments:
+            right = _interpolate(*tri, f.x + 1, f.y)[2]
+            below = _interpolate(*tri, f.x, f.y + 1)[2]
+            self.assertEqual(f.deriv0, tuple(_sat_s32(o - c)
+                                             for c, o in zip(f.attrs, right)))
+            self.assertEqual(f.deriv0y, tuple(_sat_s32(o - c)
+                                              for c, o in zip(f.attrs, below)))
+
+    def test_derivatives_do_not_change_coverage(self) -> None:
+        tri = (_v(0, 0), _v(5, 1), _v(1, 6))
+        plain = rasterize([tri], 8, 8, interpolate=True)
+        deriv = rasterize([tri], 8, 8, interpolate=True, derivatives=True)
+        self.assertEqual(_pixels(plain), _pixels(deriv))
 
 
 class TestSharedEdges(unittest.TestCase):

@@ -767,6 +767,113 @@ bool create_persp2_pipeline(GfxContext& ctx, VkRenderPass rp,
     return true;
 }
 
+struct DerivVertex {
+    float pos[4];
+    float smooth[4];
+    float linear[4];
+};
+
+// G6.2d derivative pipeline: smooth vec4 at location 0, noperspective vec4 at
+// location 1, glslang-built deriv.vert/deriv.frag.
+bool create_deriv_pipeline(GfxContext& ctx, VkRenderPass rp,
+                           VkPipeline* out) {
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/deriv.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/deriv.frag.spv");
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{
+        0, sizeof(DerivVertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attrs[3]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                static_cast<uint32_t>(offsetof(DerivVertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                static_cast<uint32_t>(offsetof(DerivVertex, smooth))};
+    attrs[2] = {2, 0, VK_FORMAT_R32G32B32A32_SFLOAT,
+                static_cast<uint32_t>(offsetof(DerivVertex, linear))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &binding;
+    vis.vertexAttributeDescriptionCount = 3;
+    vis.pVertexAttributeDescriptions = attrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    // Bounded derivative window (16x16): partial quads at every window
+    // edge without a 4,096-invocation -O0 Verilator fragment run.
+    VkRect2D sc{{24, 24}, {16, 16}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_FALSE;
+    ds.depthWriteEnable = VK_FALSE;
+    ds.depthCompareOp = VK_COMPARE_OP_ALWAYS;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.blendEnable = VK_FALSE;
+    cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT |
+                         VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pDepthStencilState = &ds;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        std::fprintf(stderr, "vkCreateGraphicsPipelines(deriv) -> %d\n",
+                     static_cast<int>(r));
+        return false;
+    }
+    return true;
+}
+
 VkBuffer make_buffer(GfxContext& ctx, VkDeviceSize size,
                      VkBufferUsageFlags usage, VkDeviceMemory* mem) {
     VkBufferCreateInfo bi{};
@@ -1842,6 +1949,188 @@ bool test_perspective2(GfxContext& ctx, VkRenderPass rp) {
     vkFreeMemory(ctx.device, depth.memory, nullptr);
     return ok;
 }
+
+// G6.2d derivative pixel test. A screen-aligned quad with w = 1 everywhere is
+// split into two triangles with distinct varying slopes. The fragment shader
+// bands |dFdx|, |dFdy|, fwidth and a noperspective derivative sum, so the
+// expected image is an exact per-triangle model. Pixels centred on the shared
+// diagonal are skipped (ownership is the rasterizer's top-left rule); every
+// other pixel inside the 16x16 scissor window is checked. The window edges are
+// partial quads and their derivative neighbours come from covered area outside
+// the scissor; run_assembler.py deriv_partial owns the bbox-edge helper case.
+bool test_derivatives(GfxContext& ctx, VkRenderPass rp) {
+    const float pos[4][4] = {
+        {-1.0f, -1.0f, 0.0f, 1.0f},
+        {1.0f, -1.0f, 0.0f, 1.0f},
+        {-1.0f, 1.0f, 0.0f, 1.0f},
+        {1.0f, 1.0f, 0.0f, 1.0f},
+    };
+    const float smooth[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {12.0f, 12.0f, 0.0f, 0.0f},
+        {0.0f, 12.0f, 0.0f, 0.0f},
+        {20.0f, 20.0f, 12.0f, 0.0f},
+    };
+    const float linear[4][4] = {
+        {0.0f, 0.0f, 0.0f, 0.0f},
+        {8.0f, 8.0f, 8.0f, 0.0f},
+        {0.0f, 8.0f, 0.0f, 0.0f},
+        {16.0f, 16.0f, 20.0f, 0.0f},
+    };
+    DerivVertex verts[6];
+    auto fill = [&](int dst, int src) {
+        std::memcpy(verts[dst].pos, pos[src], sizeof verts[dst].pos);
+        std::memcpy(verts[dst].smooth, smooth[src],
+                    sizeof verts[dst].smooth);
+        std::memcpy(verts[dst].linear, linear[src],
+                    sizeof verts[dst].linear);
+    };
+    fill(0, 0);
+    fill(1, 1);
+    fill(2, 2);
+    fill(3, 1);
+    fill(4, 3);
+    fill(5, 2);
+
+    Image color;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, color, &fb)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof verts,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, verts, sizeof verts);
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_deriv_pipeline(ctx, rp, &pipeline)) return false;
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    void* cmap = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                         &cmap));
+    const uint8_t* cp = static_cast<const uint8_t*>(cmap);
+
+    // Screen-space triangles: lower (v0,v1,v2), upper (v1,v3,v2).
+    const double sx[4] = {0.0, static_cast<double>(kW), 0.0,
+                          static_cast<double>(kW)};
+    const double sy[4] = {0.0, 0.0, static_cast<double>(kH),
+                          static_cast<double>(kH)};
+    const int tri[2][3] = {{0, 1, 2}, {1, 3, 2}};
+    auto edge = [](double ax, double ay, double bx, double by, double qx,
+                   double qy) {
+        return (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
+    };
+    auto weights = [&](int t, double px, double py, double l[3]) -> bool {
+        const int* v = tri[t];
+        const double area = edge(sx[v[0]], sy[v[0]], sx[v[1]], sy[v[1]],
+                                 sx[v[2]], sy[v[2]]);
+        l[0] = edge(sx[v[1]], sy[v[1]], sx[v[2]], sy[v[2]], px, py) / area;
+        l[1] = edge(sx[v[2]], sy[v[2]], sx[v[0]], sy[v[0]], px, py) / area;
+        l[2] = 1.0 - l[0] - l[1];
+        return l[0] > 1e-9 && l[1] > 1e-9 && l[2] > 1e-9;
+    };
+    auto value = [&](const float vary[4][4], int t, int c, double px,
+                     double py) {
+        double l[3];
+        weights(t, px, py, l);
+        const int* v = tri[t];
+        return l[0] * vary[v[0]][c] + l[1] * vary[v[1]][c] +
+               l[2] * vary[v[2]][c];
+    };
+    auto band = [](double x) {
+        return (x > 0.15 ? 0.15 : 0.0) + (x > 0.30 ? 0.15 : 0.0) +
+               (x > 0.45 ? 0.15 : 0.0);
+    };
+    auto byte = [](double b) {
+        return static_cast<uint8_t>(std::lround(std::min(1.0, b) * 255.0));
+    };
+    int compared = 0;
+    int edge_pixels = 0;
+    int bad_color = 0;
+    // The pipeline scissor is [24,40)x[24,40); pixels outside it stay at the
+    // clear value and are not part of the derivative image comparison.
+    const uint32_t win0 = 24;
+    const uint32_t win1 = 40;
+    for (uint32_t y = win0; y < win1; ++y) {
+        for (uint32_t x = win0; x < win1; ++x) {
+            const double px = static_cast<double>(x) + 0.5;
+            const double py = static_cast<double>(y) + 0.5;
+            double l[3];
+            int t = -1;
+            if (weights(0, px, py, l))
+                t = 0;
+            else if (weights(1, px, py, l))
+                t = 1;
+            if (t < 0) continue;  // shared-diagonal pixel
+            ++compared;
+            if (x == win1 - 1 || y == win1 - 1) ++edge_pixels;
+            const double dx_x = value(smooth, t, 0, px + 1.0, py) -
+                                value(smooth, t, 0, px, py);
+            const double dy_y = value(smooth, t, 1, px, py + 1.0) -
+                                value(smooth, t, 1, px, py);
+            const double dx_z = value(smooth, t, 2, px + 1.0, py) -
+                                value(smooth, t, 2, px, py);
+            const double dy_z = value(smooth, t, 2, px, py + 1.0) -
+                                value(smooth, t, 2, px, py);
+            const double dx_l = value(linear, t, 2, px + 1.0, py) -
+                                value(linear, t, 2, px, py);
+            const double dy_l = value(linear, t, 2, px, py + 1.0) -
+                                value(linear, t, 2, px, py);
+            const uint8_t want[4] = {
+                byte(band(std::fabs(dx_x))),
+                byte(band(std::fabs(dy_y))),
+                byte(band(std::fabs(dx_z) + std::fabs(dy_z))),
+                byte(band(std::fabs(dx_l) + std::fabs(dy_l))),
+            };
+            const size_t i = static_cast<size_t>(y) * kW + x;
+            for (int c = 0; c < 4; ++c)
+                if (cp[4 * i + c] != want[c]) ++bad_color;
+        }
+    }
+    EXPECT(compared > 200,
+           "the derivative window covers most of the scissor");
+    EXPECT(edge_pixels > 25,
+           "derivative test covers scissor-edge partial quads");
+    EXPECT(bad_color == 0, "dFdx/dFdy/fwidth bands match the CPU model");
+    const char* out = std::getenv("AURORA_VK_DERIV_OUT");
+    if (out) {
+        std::ofstream f(out, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(cp),
+                static_cast<std::streamsize>(kW) * kH * 4);
+    }
+    std::printf("derivatives: %d pixels (%d scissor-edge), %d colour "
+                "mismatches\n", compared, edge_pixels, bad_color);
+    const bool ok = compared > 200 && edge_pixels > 25 && bad_color == 0;
+    vkUnmapMemory(ctx.device, color.memory);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    return ok;
+}
+
 
 // G6.2 raster-rule pixel test. Two triangles form a square split along its
 // diagonal; A owns the diagonal (top-left rule) and is placed farther away
@@ -3033,6 +3322,21 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics raster_rules: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_DERIV")) {
+        // G6.2d dFdx/dFdy/fwidth pixel test; the RTL driver runs this on both
+        // backends and compares the images byte for byte.
+        ok = ok && test_derivatives(ctx, rp);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics deriv: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_PERSPECTIVE2")) {
