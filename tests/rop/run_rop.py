@@ -7,9 +7,9 @@ The script:
   2. compiles ``tests/rop/tb_rop.cpp`` against it with Verilator,
   3. generates a 128 KiB (2048-line) memory image plus the job list, drives
      the ROP, and
-  4. compares every per-job memory dump, ``passed``, ``fault``, ``cleared``
-     and ``clear_lines`` against the independent model in
-     ``tests/test_rop_model.py``.
+  4. compares every per-job memory dump, ``passed``, ``fault``, ``cleared``,
+     ``clear_lines`` and the early-Z/Hi-Z counters against the independent
+     model in ``tests/test_rop_model.py``.
 
 Run from the repository root::
 

@@ -43,6 +43,10 @@ class TestHostMmioWindows(unittest.TestCase):
             "L2_SLICE_BASE", "L2_SLICE_STRIDE", "L2_SLICE_END",
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
+            "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MIN",
+            "ROP_DEPTH_BOUNDS_MAX", "ROP_DEPTH_BIAS", "ROP_HIZ",
+            "ROP_HIZ_TILES", "ROP_HIZ_TILES_REJECTED",
+            "ROP_HIZ_FRAGS_SKIPPED", "ROP_HIZ_CYCLES",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_RESUME", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
@@ -64,7 +68,14 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(slices & earlyz, "early-Z overlaps the L2 slices")
         self.assertFalse(slices & mcu, "the MCU window overlaps the L2 slices")
         self.assertFalse(earlyz & mcu, "the MCU window overlaps early-Z")
+        depth_state = set(range(self.regs["ROP_DEPTH_BOUNDS"],
+                                self.regs["ROP_HIZ"] + 4, 4))
+        hiz = set(range(self.regs["ROP_HIZ_TILES"],
+                        self.regs["ROP_HIZ_CYCLES"] + 4, 4))
+        self.assertFalse(depth_state & earlyz, "depth state overlaps early-Z")
+        self.assertFalse(depth_state & mcu, "depth state overlaps MCU_EXT")
         l1 = set(self.window("L1_V2_BASE", "L1_V2_END"))
+        self.assertFalse(hiz & l1, "Hi-Z counters overlap L1D v2")
         self.assertFalse(l1 & mcu, "the L1D counter window overlaps the MCU window")
         self.assertFalse(l1 & earlyz, "the L1D counter window overlaps early-Z")
         pre = set(range(self.regs["CP_CTX_WG_PROGRESS"],
@@ -99,6 +110,15 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_EZ_REJECTED": "ROP_EZ_REJECTED",
             "REG_ROP_EZ_SHADED": "ROP_EZ_SHADED",
             "REG_ROP_EZ_CYCLES": "ROP_EZ_CYCLES",
+            "REG_ROP_DEPTH_BOUNDS": "ROP_DEPTH_BOUNDS",
+            "REG_ROP_DEPTH_BOUNDS_MIN": "ROP_DEPTH_BOUNDS_MIN",
+            "REG_ROP_DEPTH_BOUNDS_MAX": "ROP_DEPTH_BOUNDS_MAX",
+            "REG_ROP_DEPTH_BIAS": "ROP_DEPTH_BIAS",
+            "REG_ROP_HIZ": "ROP_HIZ",
+            "REG_ROP_HIZ_TILES": "ROP_HIZ_TILES",
+            "REG_ROP_HIZ_TILES_REJECTED": "ROP_HIZ_TILES_REJECTED",
+            "REG_ROP_HIZ_FRAGS_SKIPPED": "ROP_HIZ_FRAGS_SKIPPED",
+            "REG_ROP_HIZ_CYCLES": "ROP_HIZ_CYCLES",
             "REG_MCU_EXT_IDLE_CTL": "MCU_EXT_IDLE_CTL",
             "REG_MCU_EXT_IDLE_STATUS": "MCU_EXT_IDLE_STATUS",
             "REG_MCU_EXT_IDLE_COUNT": "MCU_EXT_IDLE_COUNT",

@@ -488,7 +488,10 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
                            VkPipeline* out, bool depth_test, bool depth_write,
                            VkCompareOp compare, bool stencil_test = false,
                            bool depth_bounds = false,
-                           VkRect2D scissor = {{0, 0}, {kW, kH}}) {
+                           VkRect2D scissor = {{0, 0}, {kW, kH}},
+                           float bounds_min = 0.0f, float bounds_max = 1.0f,
+                           bool depth_clamp = false, bool bias_enable = false,
+                           float bias_constant = 0.0f) {
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/depth_tri.vert.spv");
     VkShaderModule fs =
@@ -539,6 +542,10 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     rs.cullMode = VK_CULL_MODE_NONE;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     rs.lineWidth = 1.0f;
+    rs.depthClampEnable = depth_clamp ? VK_TRUE : VK_FALSE;
+    rs.depthBiasEnable = bias_enable ? VK_TRUE : VK_FALSE;
+    rs.depthBiasConstantFactor = bias_constant;
+    rs.depthBiasSlopeFactor = 0.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -548,6 +555,8 @@ bool create_depth_pipeline(GfxContext& ctx, VkRenderPass rp,
     ds.depthWriteEnable = depth_write ? VK_TRUE : VK_FALSE;
     ds.depthCompareOp = compare;
     ds.depthBoundsTestEnable = depth_bounds ? VK_TRUE : VK_FALSE;
+    ds.minDepthBounds = bounds_min;
+    ds.maxDepthBounds = bounds_max;
     ds.stencilTestEnable = stencil_test ? VK_TRUE : VK_FALSE;
     VkPipelineColorBlendAttachmentState cba{};
     cba.blendEnable = VK_FALSE;
@@ -1921,6 +1930,24 @@ const DepthVertex kEarlyZVertices[6] = {
     {{0.0f, 0.95f, 0.75f}, {1.0f, 0.0f, 0.0f}},
 };
 
+// G6.3b Hi-Z: the near triangle covers a wide interior so at least one 8x8
+// tile is fully covered; the far triangle has exactly the same footprint.
+const DepthVertex kHiZFullVertices[6] = {
+    {{-0.98f, -0.98f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    {{0.98f, -0.98f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    {{0.0f, 0.98f, 0.25f}, {0.0f, 1.0f, 0.0f}},
+    {{-0.98f, -0.98f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+    {{0.98f, -0.98f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+    {{0.0f, 0.98f, 0.75f}, {1.0f, 0.0f, 0.0f}},
+};
+
+// G6.3b depth clamp: z outside [0,1] must be clamped, not clipped away.
+const DepthVertex kClampVertices[3] = {
+    {{-0.5f, -0.5f, 1.50f}, {0.0f, 0.0f, 1.0f}},
+    {{0.5f, -0.5f, 1.50f}, {0.0f, 0.0f, 1.0f}},
+    {{0.0f, 0.5f, 1.50f}, {0.0f, 0.0f, 1.0f}},
+};
+
 bool read_color_buffer(GfxContext& ctx, VkDeviceMemory memory,
                        std::vector<uint8_t>* out) {
     void* mapped = nullptr;
@@ -2135,10 +2162,253 @@ bool test_earlyz(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     return true;
 }
 
-struct RuleVertex {
-    float pos[3];
-    float color[3];
-};
+// G6.3b Hi-Z pixel test: draw a near triangle, then either an exactly
+// co-located far triangle (fully occluded) or the larger far triangle
+// (partially visible). The colour/depth images must match the host reference;
+// the RTL log must report Hi-Z tile rejections for the full case.
+bool test_hiz(GfxContext& ctx, VkRenderPass rp, const char* out_path,
+              const char* depth_path, bool full) {
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    if (!create_depth_pipeline(ctx, rp, &pipeline, true, true,
+                               VK_COMPARE_OP_LESS))
+        return false;
+    DepthVertex verts[6];
+    if (full) {
+        // Wide near triangle + the same footprint at z=0.75: every far
+        // fragment is occluded and several interior 8x8 tiles are fully
+        // covered, so Hi-Z must reject them.
+        std::memcpy(verts, kHiZFullVertices, sizeof(verts));
+    } else {
+        std::memcpy(verts, kEarlyZVertices, 3 * sizeof(DepthVertex));
+        std::memcpy(verts + 3, kEarlyZVertices + 3, 3 * sizeof(DepthVertex));
+    }
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(verts), VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                              &vb_mem);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, static_cast<VkDeviceSize>(kW) * kH * 4,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, verts, sizeof(verts));
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    if (!run_commands(ctx)) return false;
+    VkClearValue clears[2]{};
+    clears[0].color.float32[3] = 1.0f;
+    clears[1].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 2;
+    rbi.pClearValues = clears;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);  // near, writes depth
+    vkCmdDraw(ctx.cb, 3, 1, 3, 0);  // far, fully or partially occluded
+    vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, color.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1, &region);
+    if (!submit(ctx)) return false;
+
+    std::vector<uint8_t> px;
+    if (!read_color_buffer(ctx, rb_mem, &px)) return false;
+    const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2) * 4;
+    const size_t corner = full
+        ? (static_cast<size_t>(kH - 2) * kW + (kW - 2)) * 4
+        : (static_cast<size_t>(3) * kW + 3) * 4;
+    EXPECT(px[center + 1] > 200 && px[center + 0] < 40,
+           "Hi-Z keeps the near fragment in the overlap");
+    if (full) {
+        EXPECT(px[corner + 0] < 40 && px[corner + 1] < 40,
+               "fully occluded far draw changes no pixel");
+    } else {
+        EXPECT(px[corner + 0] > 200 && px[corner + 1] < 40,
+               "partially visible far fragment survives");
+    }
+    if (out_path) {
+        FILE* f = std::fopen(out_path, "wb");
+        if (!f) {
+            EXPECT(false, "Hi-Z colour dump opens");
+        } else {
+            std::fwrite(px.data(), 1, px.size(), f);
+            std::fclose(f);
+        }
+    }
+    if (depth_path) {
+        void* dm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0, &dm));
+        FILE* f = std::fopen(depth_path, "wb");
+        if (!f) {
+            EXPECT(false, "Hi-Z depth dump opens");
+        } else {
+            std::fwrite(dm, 1, static_cast<size_t>(kW) * kH * 4, f);
+            std::fclose(f);
+        }
+        vkUnmapMemory(ctx.device, depth.memory);
+    }
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyPipeline(ctx.device, pipeline, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return true;
+}
+
+// G6.3b depth-state pixel test: inclusive depth bounds, depth clamp and a
+// constant bias. Each stage clears the attachments and dumps one image.
+bool test_depthstate(GfxContext& ctx, VkRenderPass rp, const char* out_path,
+                     const char* depth_path, const char* clamp_out,
+                     const char* clamp_depth_path) {
+    Image color, depth;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    if (!create_depth_image(ctx, &depth, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_depth_framebuffer(ctx, rp, color, depth, &fb)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kEarlyZVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, static_cast<VkDeviceSize>(kW) * kH * 4,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    void* vb_map = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map));
+    std::memcpy(vb_map, kEarlyZVertices, sizeof(kEarlyZVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+
+    auto clear_and_draw = [&](VkPipeline pipeline, uint32_t first,
+                              uint32_t count, bool extra_draw,
+                              uint32_t first2) -> bool {
+        if (!run_commands(ctx)) return false;
+        VkClearValue clears[2]{};
+        clears[0].color.float32[3] = 1.0f;
+        clears[1].depthStencil.depth = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 2;
+        rbi.pClearValues = clears;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdDraw(ctx.cb, count, 1, first, 0);
+        if (extra_draw) vkCmdDraw(ctx.cb, count, 1, first2, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        VkBufferImageCopy region{};
+        region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+        region.imageExtent = {kW, kH, 1};
+        vkCmdCopyImageToBuffer(ctx.cb, color.image,
+                               VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, rb, 1,
+                               &region);
+        return submit(ctx);
+    };
+
+    // Bounds [0.5,1]: the near z=0.25 is outside, the far z=0.75 passes.
+    VkPipeline bounds_pipeline = VK_NULL_HANDLE;
+    if (!create_depth_pipeline(ctx, rp, &bounds_pipeline, true, true,
+                               VK_COMPARE_OP_LESS, false, true,
+                               {{0, 0}, {kW, kH}}, 0.5f, 1.0f))
+        return false;
+    if (!clear_and_draw(bounds_pipeline, 0, 3, true, 3)) return false;
+    std::vector<uint8_t> px;
+    if (!read_color_buffer(ctx, rb_mem, &px)) return false;
+    const size_t center = (static_cast<size_t>(kH / 2) * kW + kW / 2) * 4;
+    EXPECT(px[center + 0] > 200 && px[center + 1] < 40,
+           "depth bounds reject the near fragment below the lower bound");
+    if (out_path) {
+        FILE* f = std::fopen(out_path, "wb");
+        if (f) {
+            std::fwrite(px.data(), 1, px.size(), f);
+            std::fclose(f);
+        }
+    }
+    if (depth_path) {
+        void* dm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0, &dm));
+        FILE* f = std::fopen(depth_path, "wb");
+        if (f) {
+            std::fwrite(dm, 1, static_cast<size_t>(kW) * kH * 4, f);
+            std::fclose(f);
+        }
+        vkUnmapMemory(ctx.device, depth.memory);
+    }
+    vkDestroyPipeline(ctx.device, bounds_pipeline, nullptr);
+
+    // Clamp + constant bias: z=1.5 is clamped to 1.0 instead of clipped. The
+    // constant-factor bias is one raw ULP per unit; 1 MiB units = 1/16 in D24.
+    VkPipeline clamp_pipeline = VK_NULL_HANDLE;
+    if (!create_depth_pipeline(ctx, rp, &clamp_pipeline, true, true,
+                               VK_COMPARE_OP_LESS_OR_EQUAL, false, false,
+                               {{0, 0}, {kW, kH}}, 0.0f, 1.0f, true, true,
+                               1048576.0f))
+        return false;
+    // Reuse the clamp triangle by staging it over the first three vertices.
+    void* vm = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vm));
+    std::memcpy(vm, kClampVertices, sizeof(kClampVertices));
+    vkUnmapMemory(ctx.device, vb_mem);
+    if (!clear_and_draw(clamp_pipeline, 0, 3, false, 0)) return false;
+    std::vector<uint8_t> clamped;
+    if (!read_color_buffer(ctx, rb_mem, &clamped)) return false;
+    EXPECT(clamped[center + 2] > 200 && clamped[center + 0] < 40,
+           "depth clamp keeps a far-out z fragment and clamps it to 1.0");
+    if (clamp_out) {
+        FILE* f = std::fopen(clamp_out, "wb");
+        if (f) {
+            std::fwrite(clamped.data(), 1, clamped.size(), f);
+            std::fclose(f);
+        }
+    }
+    if (clamp_depth_path) {
+        void* dm = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, depth.memory, 0, VK_WHOLE_SIZE, 0, &dm));
+        FILE* f = std::fopen(clamp_depth_path, "wb");
+        if (f) {
+            std::fwrite(dm, 1, static_cast<size_t>(kW) * kH * 4, f);
+            std::fclose(f);
+        }
+        vkUnmapMemory(ctx.device, depth.memory);
+    }
+    vkDestroyPipeline(ctx.device, clamp_pipeline, nullptr);
+
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, rb, nullptr);
+    vkFreeMemory(ctx.device, rb_mem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyImageView(ctx.device, depth.view, nullptr);
+    vkDestroyImage(ctx.device, depth.image, nullptr);
+    vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return true;
+}
+
+
 
 // G6.2 perspective-interpolation pixel test. One triangle with per-vertex
 // 1/w = 1, 1/2, 1/4 and a different colour per vertex. The fragment shader
@@ -2619,6 +2889,11 @@ bool test_derivatives(GfxContext& ctx, VkRenderPass rp) {
 // Scissor cases verify that the rectangle is applied by the rasterizer rather
 // than the host. `AURORA_VK_TEST_WINDING=reverse` reverses both triangles to
 // exercise the opposite winding with the same expected image.
+struct RuleVertex {
+    float pos[3];
+    float color[3];
+};
+
 bool test_raster_rules(GfxContext& ctx, VkRenderPass rp) {
     const RuleVertex base[6] = {
         // A: lower-right half (x >= y), far (0.75), green.
@@ -3216,7 +3491,8 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         EXPECT(p == VK_NULL_HANDLE,
                "depth test without a depth attachment rejected");
     }
-    // Stencil testing and depth bounds testing are rejected.
+    // Stencil testing is rejected; depth bounds are supported (G6.3b), while
+    // an out-of-range bound must fail loudly.
     {
         VkRenderPass depth_rp = VK_NULL_HANDLE;
         if (!create_depth_render_pass(ctx, &depth_rp)) return false;
@@ -3226,8 +3502,15 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         EXPECT(p == VK_NULL_HANDLE, "stencil testing rejected");
         p = VK_NULL_HANDLE;
         create_depth_pipeline(ctx, depth_rp, &p, true, true,
-                              VK_COMPARE_OP_LESS, false, true);
-        EXPECT(p == VK_NULL_HANDLE, "depth bounds testing rejected");
+                              VK_COMPARE_OP_LESS, false, true,
+                              {{0, 0}, {kW, kH}}, 0.25f, 0.75f);
+        EXPECT(p != VK_NULL_HANDLE, "depth bounds pipeline accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
+        create_depth_pipeline(ctx, depth_rp, &p, true, true,
+                              VK_COMPARE_OP_LESS, false, true,
+                              {{0, 0}, {kW, kH}}, 0.9f, 0.1f);
+        EXPECT(p == VK_NULL_HANDLE, "inverted depth bounds rejected");
         vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
     }
     // Geometry shader stage in a graphics pipeline.
@@ -3877,6 +4160,43 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics earlyz: PASS\n");
+        return 0;
+    }
+    if (const char* mode = std::getenv("AURORA_VK_HIZ_MODE")) {
+        // G6.3b: fully occluded or partially visible far draw under Hi-Z.
+        const bool full = std::string(mode) == "full";
+        const char* out = std::getenv("AURORA_VK_HIZ_OUT");
+        const char* dout = std::getenv("AURORA_VK_HIZ_DEPTH_OUT");
+        if (!out) out = "hiz.bin";
+        ok = ok && test_hiz(ctx, depth_rp, out, dout, full);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics hiz: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_DEPTHSTATE")) {
+        // G6.3b: inclusive depth bounds + depth clamp/constant bias.
+        const char* out = std::getenv("AURORA_VK_DEPTHSTATE_OUT");
+        const char* dout = std::getenv("AURORA_VK_DEPTHSTATE_DEPTH_OUT");
+        const char* cout = std::getenv("AURORA_VK_DEPTHSTATE_CLAMP_OUT");
+        const char* cdout = std::getenv("AURORA_VK_DEPTHSTATE_CLAMP_DEPTH_OUT");
+        if (!out) out = "depthstate.bin";
+        ok = ok && test_depthstate(ctx, depth_rp, out, dout, cout, cdout);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics depthstate: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_PERSPECTIVE2")) {

@@ -286,6 +286,7 @@ object HostRegs {
   val ASM_VERTEX_OFFSET = 0x2074 // signed
   val ASM_VERTEX_BASE_INDEX = 0x2078
   val ASM_RESTART = 0x207c       // bit0: primitive restart for strips/fans
+  val ASM_DEPTH_CLAMP = 0x2080   // bit0: clamp depth instead of near/far clip
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

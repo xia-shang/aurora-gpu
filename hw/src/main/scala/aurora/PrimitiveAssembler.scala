@@ -44,6 +44,9 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   val vpH = Input(SInt(32.W))
   val depthMin = Input(SInt(32.W))
   val depthMax = Input(SInt(32.W))
+  // G6.3b: depthClampEnable skips the near/far depth clip planes; the
+  // viewport transform then saturates z into the attachment's [0,1] range.
+  val depthClamp = Input(Bool())
   val cullFront = Input(Bool())
   val cullBack = Input(Bool())
   val frontCcw = Input(Bool())
@@ -226,6 +229,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val vpH = RegInit(0.S(32.W))
   val depthMin = RegInit(0.S(32.W))
   val depthMax = RegInit(0.S(32.W))
+  val depthClamp = RegInit(false.B)
   val cullFront = RegInit(false.B)
   val cullBack = RegInit(false.B)
   val frontCcw = RegInit(false.B)
@@ -541,6 +545,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         vpH := io.vpH
         depthMin := io.depthMin
         depthMax := io.depthMax
+        depthClamp := io.depthClamp
         cullFront := io.cullFront
         cullBack := io.cullBack
         frontCcw := io.frontCcw
@@ -716,7 +721,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       srcSel := 0.U
       nPoly := 3.U
       iEdge := 0.U
-      plane := 0.U
+      // With depth clamp the two depth planes (near z>=0, far w-z>=0) are
+      // replaced by clamping the transformed depth; x/y guard-band clipping
+      // is unaffected.
+      plane := Mux(depthClamp, 2.U, 0.U)
       outPoly := 0.U
       when(!(inV(0).finite && inV(1).finite && inV(2).finite)) {
         state := sNextTri

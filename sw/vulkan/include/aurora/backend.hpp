@@ -293,6 +293,10 @@ struct DispatchResult {
     uint64_t ez_rejected = 0;
     uint64_t ez_shaded = 0;
     uint64_t ez_cycles = 0;
+    uint64_t ez_hz_tiles = 0;
+    uint64_t ez_hz_tiles_rejected = 0;
+    uint64_t ez_hz_frags_skipped = 0;
+    uint64_t ez_hz_cycles = 0;
     Fault fault;
 
     static DispatchResult success(uint64_t instructions, uint32_t workgroups);
@@ -391,6 +395,10 @@ struct RasterJob {
     uint32_t index_count = 0;
     int32_t vertex_offset = 0;
     uint32_t vertex_base_index = 0;
+    // G6.3b: clamp depth into [0,1] instead of clipping at the near/far
+    // depth planes. The assembler skips clip planes 0/1 and the viewport
+    // transform saturates z.
+    bool depth_clamp = false;
     // G6.1c: primitive restart for indexed strips/fans. The assembler treats
     // the format's reset value as a segment boundary and emits only primitives
     // fully inside one segment; `prim_count` is already the post-restart count.
@@ -455,6 +463,15 @@ struct RopJob {
     // in place and writes the survivor count to `count_addr`. The normal ROP
     // job must still run to write colour/depth (late-Z policy).
     bool early_z = false;
+    // G6.3b depth state. Bounds are raw attachment values and inclusive; the
+    // bias is a signed integer offset in depth-storage units applied once
+    // before the test/write. `hiz_enable` is only valid with `early_z` on the
+    // 1x, no-stencil, no-clear, monotone-less-than path.
+    bool depth_bounds_enable = false;
+    uint32_t depth_bounds_min = 0;
+    uint32_t depth_bounds_max = 0xFFFFFFFFu;
+    int32_t depth_bias = 0;
+    bool hiz_enable = false;
 };
 
 struct AuroraBackend {

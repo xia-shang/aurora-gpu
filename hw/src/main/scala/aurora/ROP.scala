@@ -221,6 +221,36 @@ class RopConfig(c: AuroraConfig) extends Record {
   * fast clear; those combinations fault with code 3. `zTested`, `zRejected`,
   * `zShaded` and `zCycles` report the pass. The later normal ROP job remains
   * the write-back owner, so results are unchanged.
+   *
+   * ## Conservative Hi-Z (G6.3b)
+   *
+   * `hizEnable` extends the same early-Z job with a one-level 8x8 tile
+   * min/max table built from the current depth attachment before the first
+   * fragment is examined. The table lives only for the job, so it is rebuilt
+   * at every early-Z boundary and a depth-attachment change or an earlier
+   * draw's depth write can never leave a stale bound. A whole tile is skipped
+   * only when the fragment's final (biased) depth proves that every depth in
+   * the tile fails the configured monotone compare:
+   *
+   *  - LESS: `src >= tileMax`; LEQUAL: `src > tileMax`;
+   *  - GREATER: `src <= tileMin`; GEQUAL: `src < tileMin`.
+   *
+   * Any other compare, stencil, clear/resolve, MSAA, a depth-writing job, or
+   * a tile grid larger than the 256-entry (128x128) table faults with code 3
+   * rather than silently disabling Hi-Z. Uncertain tiles fall back to the
+   * exact per-fragment test. `zHzTiles`, `zHzTilesRejected`, `zHzFragsSkipped`
+   * and `zHzCycles` report the build/rejection evidence; tested/rejected/
+   * shaded stay exact.
+   *
+   * ## Depth bounds and bias (G6.3b)
+   *
+   * `depthBoundsEnable` applies Vulkan's inclusive `min <= depth <= max`
+   * bounds test (raw attachment units) in early-Z and the late ROP.
+   * `depthBias` is a signed constant offset in storage units, added once to
+   * the fragment depth and saturated to `[0, max]` before the bounds/depth
+   * test and the late write. Depth clamp is a primitive-assembler policy that
+   * skips the near/far depth clip planes; the viewport transform then
+   * saturates z into `[0, 1]`.
   *
   * ## Fast clear
   *

@@ -361,6 +361,12 @@ struct GraphicsPipelineState {
     bool depth_test_enable = false;
     bool depth_write_enable = false;
     VkCompareOp depth_compare_op = VK_COMPARE_OP_ALWAYS;
+    // G6.3b depth state.
+    bool depth_bounds_enable = false;
+    float depth_bounds_min = 0.0f;
+    float depth_bounds_max = 1.0f;
+    bool depth_clamp_enable = false;
+    float depth_bias_constant = 0.0f;
     // G6.8 ROP v2 state. blend_mode uses the ROP encoding (0 none, 1
     // src-alpha, 2 additive, 3 min, 4 max, 5 subtract, 6 reverse-subtract,
     // 7 dst-alpha, 8 one-minus-src-alpha).
@@ -864,6 +870,13 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
 // Vulkan-visible feature toggle.
 bool rtl_graphics_early_z() {
     const char* v = std::getenv("AURORA_VK_EARLY_Z");
+    return !(v && v[0] == '0' && v[1] == '\0');
+}
+
+// G6.3b: conservative 8x8 Hi-Z is on by default for the eligible early-Z
+// path; AURORA_VK_HIZ=0 keeps the per-fragment early-Z A/B comparison.
+bool rtl_graphics_hiz() {
+    const char* v = std::getenv("AURORA_VK_HIZ");
     return !(v && v[0] == '0' && v[1] == '\0');
 }
 
@@ -2639,7 +2652,9 @@ void host_blend_words16(uint32_t s0, uint32_t s1, uint32_t d0, uint32_t d1,
 // or D32 float + separate stencil byte).
 void host_rop_1x(VkImage_T* color, VkImage_T* depth, uint32_t color_format,
                  uint32_t depth_format, bool depth_enable, bool depth_write,
-                 uint32_t depth_func, uint32_t blend_mode, uint32_t write_mask,
+                 uint32_t depth_func, bool depth_bounds_enable,
+                 uint32_t depth_bounds_min, uint32_t depth_bounds_max,
+                 int32_t depth_bias, uint32_t blend_mode, uint32_t write_mask,
                  bool stencil_enable, uint32_t stencil_func,
                  uint32_t stencil_ref, uint32_t stencil_read_mask,
                  uint32_t stencil_write_mask, uint32_t stencil_sfail,
@@ -2690,13 +2705,24 @@ void host_rop_1x(VkImage_T* color, VkImage_T* depth, uint32_t color_format,
         }
     }
 
+    if (has_depth) {
+        const uint32_t raw_max =
+            depth_format == 2 ? 0xFFFFFFFFu : 0xFFFFFFu;
+        int64_t biased = static_cast<int64_t>(src_depth) + depth_bias;
+        if (biased < 0) biased = 0;
+        if (biased > static_cast<int64_t>(raw_max)) biased = raw_max;
+        src_depth = static_cast<uint32_t>(biased);
+    }
+    const bool bounds_ok =
+        !(depth_enable && depth_bounds_enable) ||
+        ((src_depth >= depth_bounds_min) && (src_depth <= depth_bounds_max));
     const bool stencil_ok =
         !stencil_enable ||
         host_stencil_pass(stencil_func, stencil_ref, stencil_read_mask,
                           stencil_val);
     const bool depth_ok =
         !(depth_enable && has_depth) ||
-        host_depth_pass(depth_func, src_depth, dst_depth);
+        (bounds_ok && host_depth_pass(depth_func, src_depth, dst_depth));
     const bool pass = stencil_ok && depth_ok;
 
     if (has_depth && stencil_enable) {
@@ -3798,6 +3824,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.viewport_h = fixed16_16(vp.height);
     rj.depth_min = fixed16_16(vp.minDepth);
     rj.depth_max = fixed16_16(vp.maxDepth);
+    rj.depth_clamp = p->graphics.depth_clamp_enable;
     rj.cull_front = cull_front;
     rj.cull_back = cull_back;
     rj.front_ccw = front_ccw;
@@ -3954,6 +3981,25 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
     }
 
+    // G6.3b: bounds are Vulkan floats in [0,1] and the ROP compares raw
+    // attachment units, so quantise once here for both backends. The constant
+    // bias is one depth-storage unit per Vulkan r (the fixed-point ULP).
+    const bool depth32 = depth_format == 2;
+    auto depth_raw = [depth32](float v) -> uint32_t {
+        if (!(v >= 0.0f)) v = 0.0f;
+        if (v > 1.0f) v = 1.0f;
+        return depth32 ? depth32_from_float(v) : depth24_from_float(v);
+    };
+    const uint32_t depth_bounds_min_raw =
+        depth_raw(p->graphics.depth_bounds_min);
+    const uint32_t depth_bounds_max_raw =
+        depth_raw(p->graphics.depth_bounds_max);
+    const int32_t depth_bias_units =
+        p->graphics.depth_bias_constant == 0.0f
+            ? 0
+            : static_cast<int32_t>(
+                  std::llround(p->graphics.depth_bias_constant));
+
     // ---- early-Z: depth-test-only pass before the fragment shader ---------
     // The supported 1x depth path runs a test-only ROP pass over the
     // rasterized fragments. It compacts the survivors in place (survivor
@@ -3962,6 +4008,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // NOTEQUAL are excluded: they are not monotone, so an earlier fragment in
     // the same draw could make a later one pass after early-Z rejected it.
     uint64_t ez_tested = 0, ez_rejected = 0, ez_shaded = 0, ez_cycles = 0;
+    uint64_t ez_hz_tiles = 0, ez_hz_tiles_rejected = 0,
+             ez_hz_frags_skipped = 0, ez_hz_cycles = 0;
     bool early_z_used = false;
     const bool ez_eligible =
         produced != 0 && samples == 1 && depth_image != nullptr &&
@@ -3983,6 +4031,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez.sample_mask = 1;
         ez.depth_base = (depth_format == 1) ? depth_image->device_address
                                            : depth_scratch.base;
+        ez.depth_bounds_enable = p->graphics.depth_bounds_enable;
+        ez.depth_bounds_min = depth_bounds_min_raw;
+        ez.depth_bounds_max = depth_bounds_max_raw;
+        ez.depth_bias = depth_bias_units;
+        // Hi-Z is useful only for the four monotone compares; NEVER/ALWAYS
+        // stay on the per-fragment path (no tile can be proven).
+        ez.hiz_enable = rtl_graphics_hiz() &&
+                        (depth_func == 0u || depth_func == 1u ||
+                         depth_func == 4u || depth_func == 5u);
         const aurora::DispatchResult ez_result =
             device->backend->rop(ez, device->memory);
         if (!ez_result.ok) {
@@ -3993,6 +4050,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         ez_rejected = ez_result.ez_rejected;
         ez_shaded = ez_result.ez_shaded;
         ez_cycles = ez_result.ez_cycles;
+        ez_hz_tiles = ez_result.ez_hz_tiles;
+        ez_hz_tiles_rejected = ez_result.ez_hz_tiles_rejected;
+        ez_hz_frags_skipped = ez_result.ez_hz_frags_skipped;
+        ez_hz_cycles = ez_result.ez_hz_cycles;
         produced = static_cast<uint32_t>(ez_result.passed);
         early_z_used = true;
         if (produced > frag_cap) {
@@ -4018,7 +4079,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "0 fragments (0 passed), vs=%llu raster=%llu "
                      "fs=0 fs_invocations=0 rop=0 cycles, "
                      "early_z=%s tested=%llu rejected=%llu shaded=%llu "
-                     "ez_cycles=%llu\n",
+                     "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
+                     "hiz_skipped=%llu hiz_cycles=%llu\n",
                      vcount, assembled_tris, input_tris,
                      static_cast<unsigned long long>(vs_result.cycles),
                      static_cast<unsigned long long>(raster_result.cycles),
@@ -4026,7 +4088,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      static_cast<unsigned long long>(ez_tested),
                      static_cast<unsigned long long>(ez_rejected),
                      static_cast<unsigned long long>(ez_shaded),
-                     static_cast<unsigned long long>(ez_cycles));
+                     static_cast<unsigned long long>(ez_cycles),
+                     static_cast<unsigned long long>(ez_hz_tiles),
+                     static_cast<unsigned long long>(ez_hz_tiles_rejected),
+                     static_cast<unsigned long long>(ez_hz_frags_skipped),
+                     static_cast<unsigned long long>(ez_hz_cycles));
         return VK_SUCCESS;
     }
     std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
@@ -4318,6 +4384,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.samples = samples;
     rj2.sample_mask = p->graphics.sample_mask &
                       (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
+    rj2.depth_bounds_enable = p->graphics.depth_bounds_enable;
+    rj2.depth_bounds_min = depth_bounds_min_raw;
+    rj2.depth_bounds_max = depth_bounds_max_raw;
+    rj2.depth_bias = depth_bias_units;
     if (depth_image != nullptr) {
         if (depth_format == 1) {
             // Packed D24S8 is the ROP's native layout: operate in place.
@@ -4404,7 +4474,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "aurora-gfx-rtl: draw %u vertices, %u/%u triangles, "
                  "%u fragments (%llu passed), vs=%llu raster=%llu "
                  "fs=%llu fs_invocations=%u rop=%llu cycles, "
-                 "early_z=%s tested=%llu rejected=%llu shaded=%llu ez_cycles=%llu\n",
+                 "early_z=%s tested=%llu rejected=%llu shaded=%llu "
+                 "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
+                 "hiz_skipped=%llu hiz_cycles=%llu\n",
                  vcount, assembled_tris, input_tris, kept_count,
                  static_cast<unsigned long long>(rop_result.passed),
                  static_cast<unsigned long long>(vs_result.cycles),
@@ -4416,7 +4488,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  static_cast<unsigned long long>(ez_tested),
                  static_cast<unsigned long long>(ez_rejected),
                  static_cast<unsigned long long>(ez_shaded),
-                 static_cast<unsigned long long>(ez_cycles));
+                 static_cast<unsigned long long>(ez_cycles),
+                 static_cast<unsigned long long>(ez_hz_tiles),
+                 static_cast<unsigned long long>(ez_hz_tiles_rejected),
+                 static_cast<unsigned long long>(ez_hz_frags_skipped),
+                 static_cast<unsigned long long>(ez_hz_cycles));
     return VK_SUCCESS;
 }
 
@@ -4784,6 +4860,22 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                 return VK_ERROR_DEVICE_LOST;
             }
         }
+        const bool host_depth32 = depth_format == 2;
+        auto host_depth_raw = [host_depth32](float v) -> uint32_t {
+            if (!(v >= 0.0f)) v = 0.0f;
+            if (v > 1.0f) v = 1.0f;
+            return host_depth32 ? depth32_from_float(v)
+                                : depth24_from_float(v);
+        };
+        const uint32_t depth_bounds_min_raw =
+            host_depth_raw(p->graphics.depth_bounds_min);
+        const uint32_t depth_bounds_max_raw =
+            host_depth_raw(p->graphics.depth_bounds_max);
+        const int32_t depth_bias_units =
+            p->graphics.depth_bias_constant == 0.0f
+                ? 0
+                : static_cast<int32_t>(
+                      std::llround(p->graphics.depth_bias_constant));
         for (uint32_t i = 0; i < stats.fragments; ++i) {
             const uint8_t* rec =
                 fragments.data() + static_cast<size_t>(i) * frag_stride;
@@ -4815,7 +4907,12 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             if (samples == 1) {
                 float depth = 0.0f;
                 std::memcpy(&depth, rec + 8, 4);
-                if (depth < 0.0f || depth > 1.0f) continue;
+                if (p->graphics.depth_clamp_enable) {
+                    if (depth < 0.0f) depth = 0.0f;
+                    if (depth > 1.0f) depth = 1.0f;
+                } else if (depth < 0.0f || depth > 1.0f) {
+                    continue;
+                }
                 uint32_t word0 = 0, word1 = 0;
                 pack_color_storage(image->info.format, color, &word0, &word1);
                 const VkStencilOpState& st = p->graphics.stencil;
@@ -4823,6 +4920,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                     image, depth_image, color_format, depth_format,
                     p->graphics.depth_test_enable,
                     p->graphics.depth_write_enable, depth_func,
+                    p->graphics.depth_bounds_enable,
+                    depth_bounds_min_raw, depth_bounds_max_raw,
+                    depth_bias_units,
                     p->graphics.blend_enable ? p->graphics.blend_mode : 0,
                     mask, p->graphics.stencil_test_enable,
                     static_cast<uint32_t>(st.compareOp), st.reference,
@@ -4842,10 +4942,15 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                     info.coverage_mask & p->graphics.sample_mask;
                 for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
-                    const float depth = info.depth[s];
+                    float depth = info.depth[s];
                     if (depth_pixels) {
-                        // The same far-plane rule applies per covered sample.
-                        if (depth < 0.0f || depth > 1.0f) continue;
+                        // The same far-plane/clamp rule applies per sample.
+                        if (p->graphics.depth_clamp_enable) {
+                            if (depth < 0.0f) depth = 0.0f;
+                            if (depth > 1.0f) depth = 1.0f;
+                        } else if (depth < 0.0f || depth > 1.0f) {
+                            continue;
+                        }
                         const size_t depth_index =
                             static_cast<size_t>(y) *
                                 (depth_image->row_pitch / 4) +
@@ -8869,17 +8974,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineRasterizationStateCreateInfo& rs =
             *ci.pRasterizationState;
         const VkCullModeFlags cull = rs.cullMode;
-        if (rs.depthClampEnable != VK_FALSE ||
-            rs.rasterizerDiscardEnable != VK_FALSE ||
+        const bool bias_valid =
+            rs.depthBiasEnable == VK_FALSE ||
+            (std::isfinite(rs.depthBiasConstantFactor) &&
+             rs.depthBiasSlopeFactor == 0.0f);
+        if (rs.rasterizerDiscardEnable != VK_FALSE ||
             rs.polygonMode != VK_POLYGON_MODE_FILL ||
-            rs.depthBiasEnable != VK_FALSE ||
+            !bias_valid ||
             (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0 ||
             (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
              rs.frontFace != VK_FRONT_FACE_CLOCKWISE) ||
             rs.lineWidth != 1.0f) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterization state outside "
-                      "the Aurora subset (FILL, no depth bias/clamp/discard, "
-                      "cull NONE/FRONT/BACK, lineWidth 1.0)");
+                      "the Aurora subset (FILL, constant depth bias only (slope "
+                      "must be 0), optional depth clamp, discard off, cull "
+                      "NONE/FRONT/BACK, lineWidth 1.0)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -8919,10 +9028,17 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             const VkPipelineDepthStencilStateCreateInfo& ds =
                 *ci.pDepthStencilState;
             if (ds.depthBoundsTestEnable != VK_FALSE) {
-                ICD_ERROR("vkCreateGraphicsPipelines: depth bounds testing is "
-                          "not supported");
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
+                if (!pipeline_has_depth ||
+                    !std::isfinite(ds.minDepthBounds) ||
+                    !std::isfinite(ds.maxDepthBounds) ||
+                    ds.minDepthBounds < 0.0f ||
+                    ds.maxDepthBounds > 1.0f ||
+                    ds.minDepthBounds > ds.maxDepthBounds) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: depth bounds need a "
+                              "depth attachment and 0 <= min <= max <= 1");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
             }
             if (ds.stencilTestEnable != VK_FALSE) {
                 if (!pipeline_has_depth ||
@@ -9157,15 +9273,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     ? 0xFFu
                     : (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u);
         }
+        p->graphics.depth_clamp_enable = rs.depthClampEnable != VK_FALSE;
+        p->graphics.depth_bias_constant =
+            rs.depthBiasEnable != VK_FALSE ? rs.depthBiasConstantFactor : 0.0f;
         if (ci.pDepthStencilState) {
             p->graphics.depth_test_enable =
                 ci.pDepthStencilState->depthTestEnable != VK_FALSE;
             p->graphics.depth_write_enable =
                 ci.pDepthStencilState->depthWriteEnable != VK_FALSE;
             p->graphics.depth_compare_op = ci.pDepthStencilState->depthCompareOp;
+            p->graphics.depth_bounds_enable =
+                ci.pDepthStencilState->depthBoundsTestEnable != VK_FALSE;
+            p->graphics.depth_bounds_min = ci.pDepthStencilState->minDepthBounds;
+            p->graphics.depth_bounds_max = ci.pDepthStencilState->maxDepthBounds;
             p->graphics.stencil_test_enable =
                 ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
             p->graphics.stencil = ci.pDepthStencilState->front;
+        }
+        if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT &&
+            (p->graphics.depth_bounds_enable ||
+             p->graphics.depth_bias_constant != 0.0f)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: depth bounds and depth bias "
+                      "are 1x-only in this increment");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
         }
         auto fill_kernel = [](aurora::Kernel* k,
                               const aurora::CompileResult& cr) {

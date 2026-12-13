@@ -13,7 +13,9 @@
 //       [colorFormat depthFormat stencilEnable stencilFunc stencilRef
 //        stencilReadMask stencilWriteMask sfail zfail zpass stencilBase
 //        clearMask clearColor0 clearColor1 clearDepth clearStencil
-//        samples sampleMask resolveBase resolveEnable]
+//        samples sampleMask resolveBase resolveEnable
+//        earlyZ countOut depthBoundsEnable depthBoundsMin depthBoundsMax
+//        depthBias hizEnable]
 //   dump <path>             write the current 128 KiB memory image
 //
 // The optional job fields implement the G6.4 additions; missing fields keep

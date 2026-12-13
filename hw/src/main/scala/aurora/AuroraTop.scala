@@ -313,6 +313,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmVertexOffset = RegInit(0.S(32.W))
   val asmVertexBaseIndex = RegInit(0.U(32.W))
   val asmRestart = RegInit(false.B)
+  val asmDepthClamp = RegInit(false.B)
   val asmStart = RegInit(false.B)
   asmStart := false.B
   val asmDone = RegInit(false.B)
@@ -897,6 +898,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_VERTEX_OFFSET.U(16.W)) { asmVertexOffset := io.host.wdata.asSInt }
       is(HostRegs.ASM_VERTEX_BASE_INDEX.U(16.W)) { asmVertexBaseIndex := io.host.wdata }
       is(HostRegs.ASM_RESTART.U(16.W)) { asmRestart := io.host.wdata(0) }
+      is(HostRegs.ASM_DEPTH_CLAMP.U(16.W)) { asmDepthClamp := io.host.wdata(0) }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -1316,6 +1318,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.vpH := asmVpH
   asm.io.depthMin := asmDepthMin
   asm.io.depthMax := asmDepthMax
+  asm.io.depthClamp := asmDepthClamp
   asm.io.cullFront := asmCull(0)
   asm.io.cullBack := asmCull(1)
   asm.io.frontCcw := asmFrontCcw
