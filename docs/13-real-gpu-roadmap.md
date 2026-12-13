@@ -1548,7 +1548,7 @@ Limits: no derivative-based implicit LOD (the shader can compute `dFdx`/`dFdy`,
 but the TMU uses the fixed LOD/bias), sRGB is decoded after 8-bit filtering and
 is not a render-target
 format, no cube/array/3D/multisample images, no separate samplers, no
-comparison/anisotropy/ASTC, and Vulkan integer sampled formats are rejected
+derivative-based anisotropy or ASTC, and Vulkan integer sampled formats are rejected
 (the RTL/emulator AISA path does implement RGBA8 UINT/SINT nearest
 fetch/sample). On `AURORA_VK_BACKEND=sim` the same
 Vulkan surface now reaches the RTL TMU; unsupported class-5 ops and sampler

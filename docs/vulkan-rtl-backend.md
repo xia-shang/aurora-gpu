@@ -549,13 +549,15 @@ have a 3600 s timeout.
   `--save` per pass.  This is a functional validation path, not a throughput
   path (use `AURORA_VK_BACKEND=ref` for iteration).
 - MSAA is fixed-pattern 4×/8× only: no per-sample shading, MSAA+stencil,
-  MSAA fast clear or a depth-resolve attachment. No derivative LOD,
-  anisotropy, cube/array/3D, depth-compare or ASTC textures, geometry/
-  tessellation, Hi-Z, depth bounds/bias/clamp. The 1× depth path has early-Z
-  (depth-test-only before FS). The RTL TMU implements the G6.6b/c/d subset
-  (RGBA8 UNORM/sRGB, BC1..BC5, `TEX`/`TXL`/`TLD`, packed/strided mips with a
-  fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border and
-  AISA-only UINT/SINT); a class-5 op outside it and a sampler feature the ICD
+  MSAA fast clear or a depth-resolve attachment. No derivative LOD or
+  derivative-based (elliptical) anisotropy, cube/array/3D or ASTC textures,
+  geometry/tessellation, Hi-Z, depth bounds/bias/clamp. The 1× depth path has
+  early-Z (depth-test-only before FS). The RTL TMU implements the G6.6b/c/d/e
+  subset (RGBA8 UNORM/sRGB, BC1..BC5, R8/R16/D16/D32 shadow, `TEX`/`TXL`/`TLD`,
+  packed/strided mips with a fixed LOD/bias, nearest/bilinear/trilinear,
+  clamp/repeat/mirror/border, 2×2-linear compare PCF, fixed-LOD 1/2/4-tap
+  anisotropy and AISA-only UINT/SINT); a class-5 op outside it and a sampler
+  feature the ICD
   cannot represent fail loudly.
 - G6.8 exposes the ROP v2 surface through `vkCmdDraw`: RGBA8/RGB10A2/sRGB/
   RGBA16 colour, D24S8/D32S8 depth+stencil, the nine encodable blend modes,
@@ -942,7 +944,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB and BC1..BC5, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, depth-compare/ASTC, geometry, Hi-Z, depth bounds/bias/clamp, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, Hi-Z, depth bounds/bias/clamp, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

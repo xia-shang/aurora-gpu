@@ -154,7 +154,7 @@ phases build on. It is not the forward plan; use §2 for that.
 | P1. Legacy accelerator path | Retained as unmaintained regression assets | 🟡 legacy only | none (out of product scope; see §8) |
 | P2. Memory and MMU | I-fetch translation (32-bit code VA, shared per-CU port), ASIDs/privilege, hardware A/D, wide/unaligned coalescing | 🟡 partial (Sv39 on global data + fetch; wide accesses serialised; no shared MMU/fetch uTLB) | G1 (semantics), G3/G4 (implementation) |
 | P3. Vulkan graphics on RTL | Graphics in `SimBackend`; top-left, perspective-correct, culling, far clip, early-Z | 🟡 partial (RTL ICD path with G6.1 assembly/clip/cull; top-left/perspective-correct/early-Z open) | G6 |
-| P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | 🟡 partial (RTL TMU increment 1: `TEX`/`TLD`, nearest/bilinear, clamp/repeat, 4 KiB 2-way cache; host RefBackend texture increment; RTL MSAA, mips/sRGB/anisotropy/BC-ASTC and 4 TMUs open) | G6 |
+| P4. Textures / MSAA | Texture unit, samplers, texture cache, MSAA resolve, format expansion | 🟡 partial (RTL TMU increments 1–4: `TEX`/`TXL`/`TLD`, mips/LOD/bias, trilinear, sRGB, BC1–BC5, address modes, depth compare, bounded fixed-LOD 1/2/4-tap anisotropy, 4 KiB 2-way cache; host RefBackend; derivative-LOD anisotropy, ASTC, 4 TMUs and RTL MSAA open) | G6 |
 | P5. Performance | Complete counter set, trace, reproducible `aurora-prof` reports | 🟡 partial (functional counters) | G8 |
 | P6. SoC / UMA integration | General-purpose system memory, memory map/coherence policy, interrupt controller, gem5 full-system | 🟡 partial (4 MiB SRAM SoC; UMA target) | G4 + G7 |
 | P7. Build system | Additive Bazel path for host software | ✅ implemented (additive) | G0 (kept; not a G gate) |

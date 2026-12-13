@@ -71,7 +71,7 @@ graphics subset and measured cycle counts are in
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT/subpasses, dynamic resolve, blending, MSAA, quads/lines, early-Z |
-| Textures / samplers | **G6 software + RTL TMU increments 1–3:** sampled 2D images (RGBA8 UNORM/sRGB or BC1..BC5) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, anisotropy, cube/array/3D, Vulkan integer/deep formats, compare, ASTC, 4 TMUs/SM, sRGB render targets |
+| Textures / samplers | **G6 software + RTL TMU increments 1–4:** sampled 2D images (RGBA8 UNORM/sRGB, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, derivative-based (elliptical) anisotropy, cube/array/3D, Vulkan integer sampled formats, ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp pools only: create/destroy, host and command-buffer reset, 32/64-bit results with availability; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion and pipeline-statistics pools are rejected loudly because no bounded counter exists | Occlusion/pipeline statistics with hardware counters |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
@@ -261,10 +261,13 @@ Limits are deliberate and documented rather than silent: the shader can now
 compute `dFdx`/`dFdy`, but the TMU does not consume them, so
 `OpImageSampleExplicitLod`, gradient and offset sampling are still rejected at
 pipeline creation; implicit LOD is the descriptor/sampler bias (a bounded
-stand-in until derivative LOD is wired to the TMU). There are no
-cube/3D/array/multisample images, no Vulkan integer sampled formats (the AISA
-raw-kernel path implements RGBA8 UINT/SINT nearest), no separate samplers, no
-depth compare and no anisotropy. ASTC is deferred; BC1..BC5 are implemented.
+stand-in until derivative LOD is wired to the TMU). G6.6e adds depth compare
+(all `VkCompareOp`s, R8/R16/D16/D32, nearest/2×2-linear PCF) and the bounded
+fixed-LOD 1/2/4-tap U-axis anisotropy filter (there is still no
+derivative-based elliptical anisotropy). There are no cube/3D/array/multisample
+images, no Vulkan integer sampled formats (the AISA raw-kernel path implements
+RGBA8 UINT/SINT nearest) and no separate samplers. ASTC is deferred; BC1..BC5
+are implemented.
 sRGB decode is applied to the filtered 8-bit result (including alpha), so
 bilinear sRGB edges are a documented approximation; linear-space filtering
 and ROP sRGB encode are deferred.
