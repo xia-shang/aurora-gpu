@@ -10,13 +10,20 @@ import circt.stage.ChiselStage
   */
 object L2Gen extends App {
   val out = args.headOption.getOrElse("build/rtl-l2")
+  // `AURORA_L2_SLICES=2|4` elaborates the hashed sliced wrapper instead of the
+  // monolithic core, so tests/l2/run.sh can exercise the same bench against
+  // both geometries. The default 1 preserves the checked-in bench.
+  val slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
   val c = AuroraConfig.default.copy(
     numCU = 1,
     warpsPerCU = 2,
     l2Bytes = 16 * 1024,
     l2Ways = 4,
-    l2MshrEntries = 4)
+    l2MshrEntries = 4,
+    l2Slices = slices)
   println(s"[aurora] elaborating L2 -> $out (${c.l2Bytes} B, " +
-    s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs)")
-  ChiselStage.emitSystemVerilogFile(new L2(c), Array("--target-dir", out))
+    s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs, ${c.l2Slices} slice(s))")
+  ChiselStage.emitSystemVerilogFile(
+    if (slices == 1) new L2(c) else new L2Sliced(c),
+    Array("--target-dir", out))
 }

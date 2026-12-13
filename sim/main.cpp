@@ -245,6 +245,10 @@ static constexpr uint16_t REG_L2_COMP_LINES = 0x1444;
 static constexpr uint16_t REG_L2_COMP_DECOMPRESSIONS = 0x1448;
 static constexpr uint16_t REG_L2_COMP_AVOIDED_WRITES = 0x144c;
 static constexpr uint16_t REG_L2_COMP_AVOIDED_READS = 0x1450;
+
+static constexpr uint16_t REG_L2_SLICES = 0x1458;
+static constexpr uint16_t REG_L2_SLICE_BASE = 0x1460;
+static constexpr uint16_t REG_L2_SLICE_STRIDE = 0x20;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -2062,6 +2066,17 @@ int main(int argc, char **argv) {
     const uint32_t cdec = host_read(REG_L2_COMP_DECOMPRESSIONS);
     const uint32_t caw = host_read(REG_L2_COMP_AVOIDED_WRITES);
     const uint32_t car = host_read(REG_L2_COMP_AVOIDED_READS);
+    const uint32_t lnslices = host_read(REG_L2_SLICES);
+    uint32_t sreq[4], shit[4], smiss[4], sfill[4], sevict[4];
+    for (int i = 0; i < 4; i++) {
+      const uint16_t base = static_cast<uint16_t>(
+          REG_L2_SLICE_BASE + i * REG_L2_SLICE_STRIDE);
+      sreq[i] = host_read(base + 0x0);
+      shit[i] = host_read(base + 0x4);
+      smiss[i] = host_read(base + 0x8);
+      sfill[i] = host_read(base + 0xc);
+      sevict[i] = host_read(base + 0x10);
+    }
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
@@ -2071,12 +2086,20 @@ int main(int argc, char **argv) {
                     "sector_wb=%u sector_partial=%u sector_bytes=%u "
                     "ecc_corr=%u ecc_unc=%u ecc_fault=%u "
                     "comp_sect=%u comp_line=%u decomp=%u "
-                    "comp_avoid_w=%u comp_avoid_r=%u\n",
+                    "comp_avoid_w=%u comp_avoid_r=%u slices=%u "
+                    "slice_req=%u/%u/%u/%u slice_hit=%u/%u/%u/%u "
+                    "slice_miss=%u/%u/%u/%u slice_fill=%u/%u/%u/%u "
+                    "slice_evict=%u/%u/%u/%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
             mreq, mread, mwrite, br, bw, fcy,
             setc, wayc, mshr, mall, mmer, mful, hum, evic,
             secwb, secpw, secb, eccc, eccu, eccf,
-            csect, cline, cdec, caw, car);
+            csect, cline, cdec, caw, car, lnslices,
+            sreq[0], sreq[1], sreq[2], sreq[3],
+            shit[0], shit[1], shit[2], shit[3],
+            smiss[0], smiss[1], smiss[2], smiss[3],
+            sfill[0], sfill[1], sfill[2], sfill[3],
+            sevict[0], sevict[1], sevict[2], sevict[3]);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;
