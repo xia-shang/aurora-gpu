@@ -1,0 +1,71 @@
+# Aurora tracked dEQP-VK case selection (V5, Vulkan 1.3 graphics + general
+# compute).  This is a *subset*, not the full Vulkan CTS.  Every name below is
+# an exact leaf case from the Khronos VK-GL-CTS mustpass case lists; the
+# parameterized leaves are chosen explicitly so the tracked set is bounded and
+# reviewable.  dEQP is external and is never vendored by Aurora.
+#
+# The [host] section runs on the host RefBackend (AURORA_VK_BACKEND unset).
+# The [sim] section runs on the RTL SimBackend (AURORA_VK_BACKEND=sim) and
+# needs a fresh build/obj_dir/aurora_sim.  No cooperative-matrix, tensor or
+# MMA case is tracked: those features are not advertised (docs/21).
+#
+# The count of names in each section is part of the release-gate count
+# contract.  Adding or removing a case updates docs/17-release-gate.md and
+# scripts/release_gate.py in the same change.
+
+[host]
+# Instance/device properties and API version negotiation.
+dEQP-VK.api.info.instance.properties
+dEQP-VK.api.info.device.properties
+dEQP-VK.api.version_check.version
+# Object lifetime: allocation callbacks on a framebuffer.
+dEQP-VK.api.object_management.single_alloc_callbacks.framebuffer
+# Buffer copy path (whole/partial/regions/unaligned regions).
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.whole
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.partial
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.regions
+dEQP-VK.api.copy_and_blit.core.buffer_to_buffer.unaligned_regions
+# General compute: SSBO copy shapes and empty dispatch.
+dEQP-VK.compute.pipeline.basic.copy_ssbo_single_invocation
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_invocations
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups
+dEQP-VK.compute.pipeline.basic.empty_shader
+dEQP-VK.compute.pipeline.basic.empty_workgroup_x
+# Storage-buffer and uniform-buffer paths.
+dEQP-VK.ssbo.corner_case.long_shader_bitwise_and
+dEQP-VK.ssbo.layout.single_basic_type.scalar.bool
+dEQP-VK.ssbo.layout.single_basic_type.scalar.bvec4
+dEQP-VK.ubo.link_by_binding.per_block_buf_single_instance
+dEQP-VK.ubo.link_by_binding.single_buf_single_instance
+# Single-queue synchronization on the same submit path.
+dEQP-VK.synchronization.basic.binary_semaphore.one_queue
+dEQP-VK.synchronization.basic.binary_semaphore.chain
+dEQP-VK.synchronization.basic.event.host_set_reset
+dEQP-VK.synchronization.basic.event.device_set_reset
+
+[sim]
+# Primitive assembly and raster coverage through the RTL graphics path.
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_list.3
+dEQP-VK.draw.renderpass.basic_draw.draw.triangle_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_list.1
+dEQP-VK.draw.renderpass.basic_draw.draw.line_strip.1
+dEQP-VK.draw.renderpass.basic_draw.draw.point_list.1
+dEQP-VK.draw.renderpass.indexed_draw.draw_indexed_triangle_list
+dEQP-VK.draw.renderpass.indexed_draw.draw_indexed_triangle_list_with_bind_offset
+# Culling, flat shading and interpolation.
+dEQP-VK.rasterization.culling.back_triangles
+dEQP-VK.rasterization.culling.front_triangles
+dEQP-VK.rasterization.culling.both_triangles
+dEQP-VK.rasterization.flatshading.lines
+dEQP-VK.rasterization.flatshading.strict_lines
+dEQP-VK.rasterization.interpolation.basic.lines
+# Sampled-image / TEX/TLD paths: mip selection and explicit LOD.
+dEQP-VK.texture.mipmap.2d.affine.linear_linear_clamp
+dEQP-VK.texture.mipmap.2d.affine.linear_nearest_clamp
+dEQP-VK.texture.mipmap.2d.affine.linear_linear_repeat
+dEQP-VK.texture.explicit_lod.2d.derivatives.linear_linear_mipmap_linear
+# Compute, UBO and synchronization on the RTL submit path.
+dEQP-VK.compute.pipeline.basic.copy_ssbo_multiple_groups
+dEQP-VK.ubo.link_by_binding.single_buf_single_instance
+dEQP-VK.synchronization.basic.binary_semaphore.one_queue
