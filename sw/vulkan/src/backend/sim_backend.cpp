@@ -1143,20 +1143,42 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
 
     const uint64_t pixels = static_cast<uint64_t>(job.width) * job.height;
     uint64_t frag_img = 0, count_img = 0, color_img = 0, depth_img = 0;
-    uint64_t resolve_img = 0;
+    uint64_t stencil_img = 0, resolve_img = 0;
+    const bool clear = (job.clear_mask & 7u) != 0;
     const uint64_t record_bytes = job.samples == 4 ? 128u : 64u;
-    if (!map_address(rel, job.fragment_base, record_bytes, &frag_img, &err))
-        return failure(FaultCode::PageFault, "fragment records: " + err);
-    if (!map_address(rel, job.count_addr, 4, &count_img, &err))
-        return failure(FaultCode::PageFault, "fragment count word: " + err);
+    if (!clear) {
+        if (!map_address(rel, job.fragment_base, record_bytes, &frag_img,
+                         &err))
+            return failure(FaultCode::PageFault, "fragment records: " + err);
+        if (!map_address(rel, job.count_addr, 4, &count_img, &err))
+            return failure(FaultCode::PageFault, "fragment count word: " + err);
+    }
     const uint64_t sample_count = job.samples == 4 ? 4u : 1u;
-    if (!map_address(rel, job.color_base, pixels * 4 * sample_count,
+    // G6.8: colour formats other than RGBA8 are 1x render targets. RGBA16
+    // stores two u32 words per pixel.
+    const uint64_t color_bpp =
+        job.samples == 4 ? 4u : (job.color_format == 3u ? 8u : 4u);
+    if ((!clear || (job.clear_mask & 1u)) &&
+        !map_address(rel, job.color_base, pixels * color_bpp,
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
-    if (job.depth_enable &&
+    // D24S8 keeps the stencil byte beside the depth word, so a stencil-only
+    // draw/clear still needs the depth line mapped. D32 + separate stencil
+    // maps its own u8 buffer below.
+    const bool depth_mapped =
+        job.depth_enable || (clear && (job.clear_mask & 2u)) ||
+        (!clear && job.stencil_enable && job.depth_format == 1u) ||
+        (clear && (job.clear_mask & 4u) && job.depth_format == 1u);
+    if (depth_mapped &&
         !map_address(rel, job.depth_base, pixels * 4 * sample_count,
                      &depth_img, &err))
         return failure(FaultCode::PageFault, "depth attachment: " + err);
+    const bool stencil_mapped =
+        (!clear && job.stencil_enable && job.depth_format == 2u) ||
+        (clear && (job.clear_mask & 4u) && job.depth_format == 2u);
+    if (stencil_mapped &&
+        !map_address(rel, job.stencil_base, pixels, &stencil_img, &err))
+        return failure(FaultCode::PageFault, "stencil attachment: " + err);
     if (job.resolve_enable &&
         !map_address(rel, job.resolve_base, pixels * 4, &resolve_img, &err))
         return failure(FaultCode::PageFault, "resolve attachment: " + err);
@@ -1185,7 +1207,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.stencil_sfail & 7u) + " " +
         std::to_string(job.stencil_zfail & 7u) + " " +
         std::to_string(job.stencil_zpass & 7u) + " " +
-        hex64(job.stencil_base) + " " +
+        hex64(stencil_img) + " " +
         std::to_string(job.clear_mask & 7u) + " " +
         std::to_string(job.clear_color0) + " " +
         std::to_string(job.clear_color1) + " " +

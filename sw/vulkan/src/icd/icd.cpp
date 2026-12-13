@@ -243,6 +243,9 @@ struct VkRenderPass_T {
     VkFormat depth_format = VK_FORMAT_UNDEFINED;
     VkAttachmentLoadOp depth_load_op = VK_ATTACHMENT_LOAD_OP_CLEAR;
     VkAttachmentStoreOp depth_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    // G6.8: stencil load/store for D24S8 / D32_S8 attachments.
+    VkAttachmentLoadOp stencil_load_op = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    VkAttachmentStoreOp stencil_store_op = VK_ATTACHMENT_STORE_OP_DONT_CARE;
     VkImageLayout depth_initial_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     VkImageLayout depth_final_layout =
         VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
@@ -345,6 +348,13 @@ struct GraphicsPipelineState {
     bool depth_test_enable = false;
     bool depth_write_enable = false;
     VkCompareOp depth_compare_op = VK_COMPARE_OP_ALWAYS;
+    // G6.8 ROP v2 state. blend_mode uses the ROP encoding (0 none, 1
+    // src-alpha, 2 additive, 3 min, 4 max, 5 subtract, 6 reverse-subtract,
+    // 7 dst-alpha, 8 one-minus-src-alpha).
+    bool blend_enable = false;
+    uint32_t blend_mode = 0;
+    bool stencil_test_enable = false;
+    VkStencilOpState stencil{};
     // Fixed sample coverage mask (bit s = sample s enabled); 0xF for 4x.
     uint32_t sample_mask = 0xF;
 };
@@ -661,9 +671,27 @@ bool is_srgb_image_format(VkFormat format) {
 }
 
 bool is_color_image_format(VkFormat format) {
-    // Render targets/clear/ROP remain 8-bit RGBA UNORM: the ROP has no sRGB
-    // encode, so sRGB is a sampled/transfer-only format in this increment.
+    // Legacy 4-byte RGBA8 UNORM: the sampled/storage/transfer path. The ROP
+    // v2 render-target formats are listed by is_color_attachment_format().
     return format == VK_FORMAT_R8G8B8A8_UNORM;
+}
+
+// G6.8: the ROP v2 colour formats a render pass / pipeline can select.
+bool is_color_attachment_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+        case VK_FORMAT_R8G8B8A8_SRGB:
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_numeric_color_format(VkFormat format) {
+    return format == VK_FORMAT_A2B10G10R10_UNORM_PACK32 ||
+           format == VK_FORMAT_R16G16B16A16_UNORM;
 }
 
 // Formats the sampled-image path (TEX/TLD) accepts: UNORM and sRGB share the
@@ -673,13 +701,70 @@ bool is_sampled_color_format(VkFormat format) {
 }
 
 bool is_depth_image_format(VkFormat format) {
-    // One depth format only: 32-bit float.  D16/D24S8/D32FS8 and stencil
-    // formats are rejected loudly rather than silently reinterpreted.
-    return format == VK_FORMAT_D32_SFLOAT;
+    return format == VK_FORMAT_D32_SFLOAT ||
+           format == VK_FORMAT_D24_UNORM_S8_UINT ||
+           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+bool is_stencil_image_format(VkFormat format) {
+    return format == VK_FORMAT_D24_UNORM_S8_UINT ||
+           format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+}
+
+// Storage bytes per pixel for the linear image layout the ICD uses. The ROP
+// staging matches this layout for RGBA8/RGB10A2/sRGB (4) and RGBA16 (8);
+// D24S8 is a packed u32 and D32S8 is depth float + stencil byte (8).
+uint32_t format_bytes_per_pixel(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_R16G16B16A16_UNORM:
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            return 8;
+        default:
+            return 4;
+    }
+}
+
+// ROP v2 colour-format encoding (hw/src/main/scala/aurora/ROP.scala).
+bool rtl_color_format(VkFormat format, uint32_t* out) {
+    switch (format) {
+        case VK_FORMAT_R8G8B8A8_UNORM:
+            *out = 0;
+            return true;
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            *out = 1;
+            return true;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            *out = 2;
+            return true;
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            *out = 3;
+            return true;
+        default:
+            return false;
+    }
+}
+
+// ROP v2 depth-format encoding: D24, packed D24S8, or 32-bit depth with a
+// separate u8 stencil.
+bool rtl_depth_format(VkFormat format, uint32_t* out) {
+    switch (format) {
+        case VK_FORMAT_D32_SFLOAT:
+            *out = 0;
+            return true;
+        case VK_FORMAT_D24_UNORM_S8_UINT:
+            *out = 1;
+            return true;
+        case VK_FORMAT_D32_SFLOAT_S8_UINT:
+            *out = 2;
+            return true;
+        default:
+            return false;
+    }
 }
 
 bool is_supported_image_format(VkFormat format) {
-    return is_sampled_color_format(format) || is_depth_image_format(format);
+    return is_sampled_color_format(format) || is_numeric_color_format(format) ||
+           is_depth_image_format(format);
 }
 
 bool is_supported_color_layout(VkImageLayout layout) {
@@ -723,11 +808,18 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
         return (usage & ~allowed) == 0;
     }
     if (is_srgb_image_format(format)) {
-        // No sRGB encode in the ROP: sampled/transfer only.
+        // G6.8: the ROP encodes sRGB writes, so an sRGB attachment is now a
+        // legal render target in addition to sampled/transfer usage.
         const VkImageUsageFlags srgb_allowed =
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         return usage != 0 && (usage & ~srgb_allowed) == 0;
+    }
+    if (is_numeric_color_format(format)) {
+        // RGB10A2/RGBA16 are ROP v2 render targets only: the transfer and
+        // sampling paths assume 4-byte RGBA8 storage.
+        return usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
     }
     const VkImageUsageFlags allowed = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
                                       VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
@@ -796,6 +888,102 @@ uint8_t unorm8(float value) {
     if (!(value > 0.0f)) return 0;  // NaN and negative clamp to 0
     if (value >= 1.0f) return 255;
     return static_cast<uint8_t>(std::lround(value * 255.0f));
+}
+
+// Defined with the RTL staging helpers below; the host reference ROP and the
+// clear path need them earlier.
+uint32_t depth24_from_float(float depth);
+float depth_from_24(uint32_t depth);
+uint32_t depth32_from_float(float depth);
+float depth_from_32(uint32_t depth);
+
+uint16_t unorm16(float value) {
+    if (!(value > 0.0f)) return 0;
+    if (value >= 1.0f) return 65535;
+    return static_cast<uint16_t>(std::lround(value * 65535.0f));
+}
+
+uint32_t unorm10(float value) {
+    if (!(value > 0.0f)) return 0;
+    if (value >= 1.0f) return 1023;
+    return static_cast<uint32_t>(std::lround(value * 1023.0f));
+}
+
+uint32_t unorm2(float value) {
+    if (!(value > 0.0f)) return 0;
+    if (value >= 1.0f) return 3;
+    return static_cast<uint32_t>(std::lround(value * 3.0f));
+}
+
+// Exact IEC 61966-2-1 EOTF quantised to 16-bit linear, the same table the ROP
+// and tests/test_rop_model.py use. Built once from the standard formula.
+const uint16_t* srgb_decode16_table() {
+    static const std::vector<uint16_t> table = [] {
+        std::vector<uint16_t> t(256);
+        for (int i = 0; i < 256; ++i) {
+            const double c = i / 255.0;
+            const double lin = c <= 0.04045
+                                   ? c / 12.92
+                                   : std::pow((c + 0.055) / 1.055, 2.4);
+            t[static_cast<size_t>(i)] =
+                static_cast<uint16_t>(std::lround(lin * 65535.0));
+        }
+        return t;
+    }();
+    return table.data();
+}
+
+// Nearest 8-bit sRGB code for a 16-bit linear value (ties to the upper code),
+// matching ROP.srgbEncode / test_rop_model.srgb_encode16.
+uint8_t srgb_encode16(uint16_t linear) {
+    const uint16_t* dec = srgb_decode16_table();
+    uint32_t hi = 0;
+    while (hi < 256 && dec[hi] < linear) ++hi;
+    if (hi == 0) return 0;
+    if (hi >= 256) return 255;
+    const uint16_t upper = dec[hi];
+    const uint16_t lower = dec[hi - 1];
+    return static_cast<uint8_t>(
+        (static_cast<uint32_t>(upper) - linear <=
+         static_cast<uint32_t>(linear) - lower)
+            ? hi
+            : hi - 1);
+}
+
+uint8_t srgb_encode_linear(float value) {
+    return srgb_encode16(unorm16(value));
+}
+
+// Pack a clear/shaded linear colour into the ROP v2 storage layout.
+void pack_color_storage(VkFormat format, const float rgba[4], uint32_t* w0,
+                        uint32_t* w1) {
+    switch (format) {
+        case VK_FORMAT_A2B10G10R10_UNORM_PACK32:
+            *w0 = unorm10(rgba[0]) | (unorm10(rgba[1]) << 10) |
+                  (unorm10(rgba[2]) << 20) | (unorm2(rgba[3]) << 30);
+            *w1 = 0;
+            break;
+        case VK_FORMAT_R8G8B8A8_SRGB:
+            *w0 = static_cast<uint32_t>(srgb_encode_linear(rgba[0])) |
+                  (static_cast<uint32_t>(srgb_encode_linear(rgba[1])) << 8) |
+                  (static_cast<uint32_t>(srgb_encode_linear(rgba[2])) << 16) |
+                  (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
+            *w1 = 0;
+            break;
+        case VK_FORMAT_R16G16B16A16_UNORM:
+            *w0 = static_cast<uint32_t>(unorm16(rgba[0])) |
+                  (static_cast<uint32_t>(unorm16(rgba[1])) << 16);
+            *w1 = static_cast<uint32_t>(unorm16(rgba[2])) |
+                  (static_cast<uint32_t>(unorm16(rgba[3])) << 16);
+            break;
+        default:  // RGBA8 UNORM
+            *w0 = static_cast<uint32_t>(unorm8(rgba[0])) |
+                  (static_cast<uint32_t>(unorm8(rgba[1])) << 8) |
+                  (static_cast<uint32_t>(unorm8(rgba[2])) << 16) |
+                  (static_cast<uint32_t>(unorm8(rgba[3])) << 24);
+            *w1 = 0;
+            break;
+    }
 }
 
 bool device_lost(VkDevice_T* d) {
@@ -1802,44 +1990,75 @@ VkResult execute_clear_color(VkDevice_T* device, VkImage_T* image,
         *error = "vkCmdClearColorImage: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    const uint8_t rgba[4] = {unorm8(color.float32[0]), unorm8(color.float32[1]),
-                             unorm8(color.float32[2]),
-                             unorm8(color.float32[3])};
+    if (!is_color_attachment_format(image->info.format)) {
+        *error = "vkCmdClearColorImage: format " +
+                 std::to_string(static_cast<int>(image->info.format)) +
+                 " is not a ROP v2 colour attachment";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const uint32_t bpp = format_bytes_per_pixel(image->info.format);
+    uint32_t w0 = 0, w1 = 0;
+    pack_color_storage(image->info.format, color.float32, &w0, &w1);
     const uint32_t width = image->info.extent.width;
     const uint32_t height = image->info.extent.height;
     const uint32_t samples = image_sample_count(image);
     for (uint32_t y = 0; y < height; ++y) {
         uint8_t* row = pixels + static_cast<uint64_t>(y) * image->row_pitch;
-        for (uint32_t x = 0; x < width; ++x)
-            for (uint32_t s = 0; s < samples; ++s)
-                std::memcpy(row + 4ull * (static_cast<uint64_t>(x) * samples + s),
-                            rgba, 4);
+        for (uint32_t x = 0; x < width; ++x) {
+            for (uint32_t s = 0; s < samples; ++s) {
+                uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
+                                         bpp;
+                std::memcpy(dst, &w0, 4);
+                if (bpp == 8) std::memcpy(dst + 4, &w1, 4);
+            }
+        }
     }
     return VK_SUCCESS;
 }
 
 VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
-                             float depth, std::string* error) {
+                             float depth, uint8_t stencil, bool clear_depth,
+                             bool clear_stencil, std::string* error) {
     std::string err;
     uint8_t* pixels = image_pixels(device, image, &err);
     if (!pixels) {
         *error = "depth clear: " + err;
         return VK_ERROR_DEVICE_LOST;
     }
-    // VK_FORMAT_D32_SFLOAT is one 32-bit float per pixel; the clear value is
-    // clamped to the format range (Vulkan clamps depth clears to [0, 1]).
-    float value = depth;
-    if (!(value >= 0.0f)) value = 0.0f;  // also maps NaN to 0
-    if (value > 1.0f) value = 1.0f;
     const uint32_t width = image->info.extent.width;
     const uint32_t height = image->info.extent.height;
     const uint32_t samples = image_sample_count(image);
+    const VkFormat format = image->info.format;
+    // Vulkan clamps depth clears to [0, 1] before conversion.
+    float value = depth;
+    if (!(value >= 0.0f)) value = 0.0f;  // also maps NaN to 0
+    if (value > 1.0f) value = 1.0f;
     for (uint32_t y = 0; y < height; ++y) {
         uint8_t* row = pixels + static_cast<uint64_t>(y) * image->row_pitch;
-        for (uint32_t x = 0; x < width; ++x)
-            for (uint32_t s = 0; s < samples; ++s)
-                std::memcpy(row + 4ull * (static_cast<uint64_t>(x) * samples + s),
-                            &value, 4);
+        for (uint32_t x = 0; x < width; ++x) {
+            for (uint32_t s = 0; s < samples; ++s) {
+                uint8_t* dst = row + static_cast<uint64_t>(x * samples + s) *
+                                         format_bytes_per_pixel(format);
+                if (format == VK_FORMAT_D24_UNORM_S8_UINT) {
+                    uint32_t old = 0;
+                    std::memcpy(&old, dst, 4);
+                    const uint32_t depth_bits =
+                        clear_depth ? depth24_from_float(value) & 0xFFFFFFu
+                                    : (old & 0xFFFFFFu);
+                    const uint32_t stencil_byte =
+                        clear_stencil ? static_cast<uint32_t>(stencil)
+                                      : (old >> 24);
+                    const uint32_t packed =
+                        depth_bits | (stencil_byte << 24);
+                    std::memcpy(dst, &packed, 4);
+                } else if (format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+                    if (clear_depth) std::memcpy(dst, &value, 4);
+                    if (clear_stencil) dst[4] = stencil;
+                } else if (clear_depth) {
+                    std::memcpy(dst, &value, 4);
+                }
+            }
+        }
     }
     return VK_SUCCESS;
 }
@@ -1928,6 +2147,270 @@ bool depth_compare(VkCompareOp op, float src, float dst) {
             return true;
         default:
             return false;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host reference ROP v2 (the RefBackend equivalent of ROP.scala). It mirrors
+// the integer blend/stencil/depth rules byte for byte so a RefBackend image
+// and a SimBackend/RTL image can be compared exactly.
+// ---------------------------------------------------------------------------
+
+bool host_stencil_pass(uint32_t func, uint32_t ref, uint32_t read_mask,
+                       uint32_t value) {
+    const uint32_t r = ref & read_mask;
+    const uint32_t v = value & read_mask;
+    switch (func) {
+        case 0: return false;      // NEVER
+        case 1: return r < v;      // LESS
+        case 2: return r == v;     // EQUAL
+        case 3: return r <= v;     // LEQUAL
+        case 4: return r > v;      // GREATER
+        case 5: return r != v;     // NOTEQUAL
+        case 6: return r >= v;     // GEQUAL
+        default: return true;      // ALWAYS
+    }
+}
+
+uint8_t host_stencil_apply(uint32_t op, uint32_t ref, uint8_t value) {
+    switch (op) {
+        case 1: return 0;                       // ZERO
+        case 2: return static_cast<uint8_t>(ref);  // REPLACE
+        case 3: return value == 255 ? 255 : static_cast<uint8_t>(value + 1);
+        case 4: return value == 0 ? 0 : static_cast<uint8_t>(value - 1);
+        case 5: return static_cast<uint8_t>(~value);
+        case 6: return static_cast<uint8_t>(value + 1);
+        case 7: return static_cast<uint8_t>(value - 1);
+        default: return value;                  // KEEP
+    }
+}
+
+bool host_depth_pass(uint32_t func, uint32_t src, uint32_t dst) {
+    switch (func) {
+        case 0: return src < dst;
+        case 1: return src <= dst;
+        case 2: return true;
+        case 3: return false;
+        case 4: return src > dst;
+        case 5: return src >= dst;
+        case 6: return src == dst;
+        case 7: return src != dst;
+        default: return false;
+    }
+}
+
+uint32_t host_blend_ch(uint32_t mode, uint32_t s, uint32_t d, uint32_t a,
+                       uint32_t da, int maxv, int fmax, int w) {
+    const uint64_t S = s, D = d, A = a, DA = da;
+    const uint64_t FM = static_cast<uint64_t>(fmax);
+    const uint64_t MX = static_cast<uint64_t>(maxv);
+    auto div = [&](uint64_t x) {
+        return static_cast<uint32_t>(((x + FM / 2) / FM) &
+                                     ((1ull << w) - 1ull));
+    };
+    const uint64_t sum = S + D;
+    const uint32_t add = sum > MX ? static_cast<uint32_t>(MX)
+                                  : static_cast<uint32_t>(sum);
+    switch (mode) {
+        case 1: return div(S * A + D * (FM - A));
+        case 2: return add;
+        case 3: return s < d ? s : d;
+        case 4: return s > d ? s : d;
+        case 5: return d > s ? d - s : 0;
+        case 6: return s > d ? s - d : 0;
+        case 7: return div(S * (FM - DA) + D * DA);
+        case 8: return div(S * (FM - A) + D * A);
+        default: return s;
+    }
+}
+
+uint32_t host_blend_word8(uint32_t src, uint32_t dst, uint32_t mode,
+                          uint32_t mask, bool srgb) {
+    const uint32_t sa = (src >> 24) & 0xFF, da = (dst >> 24) & 0xFF;
+    uint32_t out = 0;
+    for (int c = 0; c < 3; ++c) {
+        const uint32_t s = (src >> (8 * c)) & 0xFF;
+        const uint32_t d = (dst >> (8 * c)) & 0xFF;
+        uint32_t blended;
+        if (srgb) {
+            const uint16_t* dec = srgb_decode16_table();
+            const uint32_t s16 = s * 257;
+            const uint32_t d16 = dec[d];
+            const uint32_t b16 =
+                host_blend_ch(mode, s16, d16, sa * 257, da * 257, 65535,
+                              65535, 16);
+            blended = srgb_encode16(static_cast<uint16_t>(b16));
+        } else {
+            blended = host_blend_ch(mode, s, d, sa, da, 255, 255, 8);
+        }
+        const uint32_t v = ((mask >> c) & 1u) ? blended : d;
+        out |= v << (8 * c);
+    }
+    const uint32_t alpha =
+        ((mask >> 3) & 1u) ? host_blend_ch(mode, sa, da, sa, da, 255, 255, 8)
+                           : da;
+    return (alpha << 24) | out;
+}
+
+uint32_t host_blend_word10(uint32_t src, uint32_t dst, uint32_t mode,
+                           uint32_t mask) {
+    auto unpack = [](uint32_t w, int off) { return (w >> off) & 0x3FF; };
+    const uint32_t src_a = (src >> 30) & 3u, dst_a = (dst >> 30) & 3u;
+    const uint32_t a8 = src_a * 85u, da8 = dst_a * 85u;
+    uint32_t out = 0;
+    for (int c = 0; c < 3; ++c) {
+        const uint32_t s = unpack(src, 10 * c);
+        const uint32_t d = unpack(dst, 10 * c);
+        const uint32_t blended =
+            host_blend_ch(mode, s, d, a8, da8, 1023, 255, 10);
+        const uint32_t v = ((mask >> c) & 1u) ? blended : d;
+        out |= v << (10 * c);
+    }
+    const uint32_t alpha =
+        ((mask >> 3) & 1u) ? host_blend_ch(mode, src_a, dst_a, a8, da8, 3, 255,
+                                           2)
+                           : dst_a;
+    return out | (alpha << 30);
+}
+
+void host_blend_words16(uint32_t s0, uint32_t s1, uint32_t d0, uint32_t d1,
+                        uint32_t mode, uint32_t mask, uint32_t* o0,
+                        uint32_t* o1) {
+    const uint64_t src = (static_cast<uint64_t>(s1) << 32) | s0;
+    const uint64_t dst = (static_cast<uint64_t>(d1) << 32) | d0;
+    const uint32_t sa = (src >> 48) & 0xFFFF;
+    const uint32_t da = (dst >> 48) & 0xFFFF;
+    uint64_t out = 0;
+    for (int c = 0; c < 4; ++c) {
+        const uint32_t s = (src >> (16 * c)) & 0xFFFF;
+        const uint32_t d = (dst >> (16 * c)) & 0xFFFF;
+        const uint32_t blended =
+            host_blend_ch(mode, s, d, sa, da, 65535, 65535, 16);
+        const uint64_t v = ((mask >> c) & 1u) ? blended : d;
+        out |= v << (16 * c);
+    }
+    *o0 = static_cast<uint32_t>(out);
+    *o1 = static_cast<uint32_t>(out >> 32);
+}
+
+// One 1x fragment through the reference ROP. `depth_ptr` is the depth
+// attachment base; the format selects the storage (D32 float, packed D24S8,
+// or D32 float + separate stencil byte).
+void host_rop_1x(VkImage_T* color, VkImage_T* depth, uint32_t color_format,
+                 uint32_t depth_format, bool depth_enable, bool depth_write,
+                 uint32_t depth_func, uint32_t blend_mode, uint32_t write_mask,
+                 bool stencil_enable, uint32_t stencil_func,
+                 uint32_t stencil_ref, uint32_t stencil_read_mask,
+                 uint32_t stencil_write_mask, uint32_t stencil_sfail,
+                 uint32_t stencil_zfail, uint32_t stencil_zpass, uint32_t x,
+                 uint32_t y, uint32_t color0, uint32_t color1,
+                 float frag_depth, uint8_t* color_pixels, uint8_t* depth_pixels) {
+    (void)color;
+    const uint32_t color_bpp = format_bytes_per_pixel(color->info.format);
+    uint8_t* cp = color_pixels + static_cast<uint64_t>(y) * color->row_pitch +
+                  static_cast<uint64_t>(x) * color_bpp;
+    uint32_t* depth32_ptr = nullptr;
+    uint8_t* stencil_ptr = nullptr;
+    if (depth) {
+        if (depth_format == 0) {
+            depth32_ptr = reinterpret_cast<uint32_t*>(
+                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                static_cast<uint64_t>(x) * 4);
+        } else if (depth_format == 1) {
+            depth32_ptr = reinterpret_cast<uint32_t*>(
+                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                static_cast<uint64_t>(x) * 4);
+        } else {
+            depth32_ptr = reinterpret_cast<uint32_t*>(
+                depth_pixels + static_cast<uint64_t>(y) * depth->row_pitch +
+                static_cast<uint64_t>(x) * 8);
+            stencil_ptr = reinterpret_cast<uint8_t*>(depth32_ptr) + 4;
+        }
+    }
+
+    uint32_t src_depth = 0, dst_depth = 0, stencil_val = 0;
+    float dst_depth_float = 0.0f;
+    bool has_depth = depth32_ptr != nullptr;
+    if (has_depth) {
+        if (depth_format == 0) {
+            std::memcpy(&dst_depth_float, depth32_ptr, 4);
+            src_depth = depth24_from_float(frag_depth);
+            dst_depth = depth24_from_float(dst_depth_float);
+        } else if (depth_format == 1) {
+            const uint32_t packed = *depth32_ptr;
+            src_depth = depth24_from_float(frag_depth);
+            dst_depth = packed & 0xFFFFFFu;
+            stencil_val = packed >> 24;
+        } else {
+            std::memcpy(&dst_depth_float, depth32_ptr, 4);
+            src_depth = depth32_from_float(frag_depth);
+            dst_depth = depth32_from_float(dst_depth_float);
+            stencil_val = *stencil_ptr;
+        }
+    }
+
+    const bool stencil_ok =
+        !stencil_enable ||
+        host_stencil_pass(stencil_func, stencil_ref, stencil_read_mask,
+                          stencil_val);
+    const bool depth_ok =
+        !(depth_enable && has_depth) ||
+        host_depth_pass(depth_func, src_depth, dst_depth);
+    const bool pass = stencil_ok && depth_ok;
+
+    if (has_depth && stencil_enable) {
+        const uint32_t op = !stencil_ok
+                                ? stencil_sfail
+                                : (depth_ok ? stencil_zpass : stencil_zfail);
+        const uint8_t raw = host_stencil_apply(op, stencil_ref,
+                                               static_cast<uint8_t>(stencil_val));
+        const uint8_t merged = static_cast<uint8_t>(
+            (raw & stencil_write_mask) |
+            (stencil_val & ~stencil_write_mask));
+        if (depth_format == 1) {
+            uint32_t packed = *depth32_ptr;
+            packed = (packed & 0xFFFFFFu) |
+                     (static_cast<uint32_t>(merged) << 24);
+            *depth32_ptr = packed;
+        } else if (depth_format == 2) {
+            *stencil_ptr = merged;
+        }
+    }
+    if (has_depth && depth_enable && depth_write && stencil_ok && depth_ok) {
+        if (depth_format == 0) {
+            const float d = depth_from_24(src_depth);
+            std::memcpy(depth32_ptr, &d, 4);
+        } else if (depth_format == 1) {
+            const uint32_t packed = (*depth32_ptr & 0xFF000000u) |
+                                    (src_depth & 0xFFFFFFu);
+            *depth32_ptr = packed;
+        } else {
+            const float d = depth_from_32(src_depth);
+            std::memcpy(depth32_ptr, &d, 4);
+        }
+    }
+
+    if (!pass) return;
+    if (color_format == 3) {
+        uint32_t d0 = 0, d1 = 0, o0 = 0, o1 = 0;
+        std::memcpy(&d0, cp, 4);
+        std::memcpy(&d1, cp + 4, 4);
+        host_blend_words16(color0, color1, d0, d1, blend_mode, write_mask, &o0,
+                           &o1);
+        if (write_mask & 0x3u) std::memcpy(cp, &o0, 4);
+        if (write_mask & 0xCu) std::memcpy(cp + 4, &o1, 4);
+        return;
+    }
+    uint32_t dst_word = 0;
+    std::memcpy(&dst_word, cp, 4);
+    uint32_t out = 0;
+    if (color_format == 1) {
+        out = host_blend_word10(color0, dst_word, blend_mode, write_mask);
+        if (write_mask) std::memcpy(cp, &out, 4);
+    } else {
+        out = host_blend_word8(color0, dst_word, blend_mode, write_mask,
+                               color_format == 2);
+        if (write_mask) std::memcpy(cp, &out, 4);
     }
 }
 
@@ -2024,8 +2507,22 @@ float depth_from_24(uint32_t depth) {
                               16777215.0);
 }
 
+uint32_t depth32_from_float(float depth) {
+    double d = depth;
+    if (!(d == d)) d = 0.0;  // NaN
+    if (d < 0.0) d = 0.0;
+    if (d > 1.0) d = 1.0;
+    return static_cast<uint32_t>(std::floor(d * 4294967295.0 + 0.5));
+}
+
+float depth_from_32(uint32_t depth) {
+    return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
+}
+
 // Maps a Vulkan compare op to the RTL 2-bit depth function.
 bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
+    // ROP v2 order: 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
+    // 5 GEQUAL, 6 EQUAL, 7 NOTEQUAL.
     switch (op) {
         case VK_COMPARE_OP_NEVER:
             *out = 3;
@@ -2033,8 +2530,20 @@ bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
         case VK_COMPARE_OP_LESS:
             *out = 0;
             return true;
+        case VK_COMPARE_OP_EQUAL:
+            *out = 6;
+            return true;
         case VK_COMPARE_OP_LESS_OR_EQUAL:
             *out = 1;
+            return true;
+        case VK_COMPARE_OP_GREATER:
+            *out = 4;
+            return true;
+        case VK_COMPARE_OP_NOT_EQUAL:
+            *out = 7;
+            return true;
+        case VK_COMPARE_OP_GREATER_OR_EQUAL:
+            *out = 5;
             return true;
         case VK_COMPARE_OP_ALWAYS:
             *out = 2;
@@ -2042,6 +2551,239 @@ bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
         default:
             return false;
     }
+}
+
+// Map a Vulkan colour-blend attachment to the ROP v2 mode. The ROP applies
+// the same factors/op to colour and alpha, so mixed colour/alpha state is
+// rejected instead of silently changed.
+bool rtl_blend_mode(const VkPipelineColorBlendAttachmentState& cba,
+                    uint32_t* out) {
+    if (cba.blendEnable == VK_FALSE) {
+        *out = 0;
+        return true;
+    }
+    if (cba.colorBlendOp != cba.alphaBlendOp) return false;
+    if (cba.srcColorBlendFactor != cba.srcAlphaBlendFactor ||
+        cba.dstColorBlendFactor != cba.dstAlphaBlendFactor)
+        return false;
+    const VkBlendFactor s = cba.srcColorBlendFactor;
+    const VkBlendFactor d = cba.dstColorBlendFactor;
+    switch (cba.colorBlendOp) {
+        case VK_BLEND_OP_ADD:
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ZERO) {
+                *out = 0;
+                return true;
+            }
+            if (s == VK_BLEND_FACTOR_SRC_ALPHA &&
+                d == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA) {
+                *out = 1;
+                return true;
+            }
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ONE) {
+                *out = 2;
+                return true;
+            }
+            if (s == VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA &&
+                d == VK_BLEND_FACTOR_DST_ALPHA) {
+                *out = 7;
+                return true;
+            }
+            if (s == VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA &&
+                d == VK_BLEND_FACTOR_SRC_ALPHA) {
+                *out = 8;
+                return true;
+            }
+            return false;
+        case VK_BLEND_OP_SUBTRACT:
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ONE) {
+                *out = 6;  // max(src - dst, 0)
+                return true;
+            }
+            return false;
+        case VK_BLEND_OP_REVERSE_SUBTRACT:
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ONE) {
+                *out = 5;  // max(dst - src, 0)
+                return true;
+            }
+            return false;
+        case VK_BLEND_OP_MIN:
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ONE) {
+                *out = 3;
+                return true;
+            }
+            return false;
+        case VK_BLEND_OP_MAX:
+            if (s == VK_BLEND_FACTOR_ONE && d == VK_BLEND_FACTOR_ONE) {
+                *out = 4;
+                return true;
+            }
+            return false;
+        default:
+            return false;
+    }
+}
+
+// G6.8 fast clear on the RTL ROP. Colour clears hit the attachment bytes
+// directly; D24S8 is already in the packed ROP layout, D32 depth is staged
+// through a u32 scratch (the ROP clears 24 or 32 bits) and D32+S8 also uses a
+// separate u8 stencil scratch. On failure the caller keeps the error text.
+VkResult execute_rtl_clear_color(VkDevice_T* device, VkImage_T* image,
+                                 const VkClearColorValue& color,
+                                 std::string* error) {
+    uint32_t color_format = 0;
+    if (!rtl_color_format(image->info.format, &color_format)) {
+        *error = "RTL colour clear: unsupported format " +
+                 std::to_string(static_cast<int>(image->info.format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    uint32_t w0 = 0, w1 = 0;
+    pack_color_storage(image->info.format, color.float32, &w0, &w1);
+    aurora::RopJob job;
+    job.width = image->info.extent.width;
+    job.height = image->info.extent.height;
+    job.color_base = image->device_address;
+    job.color_format = color_format;
+    job.clear_mask = 1;
+    job.clear_color0 = w0;
+    job.clear_color1 = w1;
+    const aurora::DispatchResult result =
+        device->backend->rop(job, device->memory);
+    if (!result.ok) {
+        *error = "RTL colour clear: " + result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
+                                 float depth, uint8_t stencil,
+                                 bool clear_depth, bool clear_stencil,
+                                 std::string* error) {
+    uint32_t depth_format = 0;
+    if (!rtl_depth_format(image->info.format, &depth_format)) {
+        *error = "RTL depth clear: unsupported format " +
+                 std::to_string(static_cast<int>(image->info.format));
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    float value = depth;
+    if (!(value >= 0.0f)) value = 0.0f;
+    if (value > 1.0f) value = 1.0f;
+    const uint32_t width = image->info.extent.width;
+    const uint32_t height = image->info.extent.height;
+    const uint64_t pixels = static_cast<uint64_t>(width) * height;
+    std::string err;
+    aurora::RopJob job;
+    job.width = width;
+    job.height = height;
+    job.depth_format = depth_format;
+    job.clear_stencil = stencil;
+    job.clear_mask = (clear_depth ? 2u : 0u) | (clear_stencil ? 4u : 0u);
+
+    if (depth_format == 1) {
+        // Packed D24S8: clear in place.
+        job.depth_base = image->device_address;
+        job.clear_depth = depth24_from_float(value);
+        const aurora::DispatchResult result =
+            device->backend->rop(job, device->memory);
+        if (!result.ok) {
+            *error = "RTL depth/stencil clear: " + result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        return VK_SUCCESS;
+    }
+
+    if (depth_format == 0) {
+        ScratchAllocation scratch;
+        if (!scratch.alloc(&device->memory, pixels * 4, &err, 4)) {
+            *error = "RTL depth clear staging: " + err;
+            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        }
+        std::vector<uint32_t> zeros(static_cast<size_t>(pixels), 0);
+        if (!device->memory.write(scratch.base, zeros.data(),
+                                  zeros.size() * 4, &err)) {
+            *error = "RTL depth clear staging: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        job.depth_base = scratch.base;
+        job.clear_depth = depth24_from_float(value);
+        const aurora::DispatchResult result =
+            device->backend->rop(job, device->memory);
+        if (!result.ok) {
+            *error = "RTL depth clear: " + result.fault.message;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        std::vector<uint32_t> d24(static_cast<size_t>(pixels));
+        if (!device->memory.read(scratch.base, d24.data(),
+                                 d24.size() * 4, &err)) {
+            *error = "RTL depth clear readback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        float* dst = reinterpret_cast<float*>(image_pixels(device, image,
+                                                           &err));
+        if (!dst) {
+            *error = "RTL depth clear writeback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        for (size_t i = 0; i < d24.size(); ++i)
+            dst[i] = depth_from_24(d24[i]);
+        return VK_SUCCESS;
+    }
+
+    // D32_SFLOAT_S8_UINT: interleaved image, separate u32 depth and u8
+    // stencil scratch for the ROP. Preserve whichever aspect is not cleared.
+    ScratchAllocation depth_scratch, stencil_scratch;
+    if (!depth_scratch.alloc(&device->memory, pixels * 4, &err, 4) ||
+        !stencil_scratch.alloc(&device->memory, pixels, &err, 4)) {
+        *error = "RTL D32S8 clear staging: " + err;
+        return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+    }
+    const uint8_t* src = image_pixels(device, image, &err);
+    if (!src) {
+        *error = "RTL D32S8 clear source: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    std::vector<uint32_t> d32(static_cast<size_t>(pixels));
+    std::vector<uint8_t> st(static_cast<size_t>(pixels));
+    for (uint64_t i = 0; i < pixels; ++i) {
+        float d = 0.0f;
+        std::memcpy(&d, src + i * 8, 4);
+        d32[static_cast<size_t>(i)] = depth32_from_float(d);
+        st[static_cast<size_t>(i)] = src[i * 8 + 4];
+    }
+    if (!device->memory.write(depth_scratch.base, d32.data(),
+                              d32.size() * 4, &err) ||
+        !device->memory.write(stencil_scratch.base, st.data(), st.size(),
+                              &err)) {
+        *error = "RTL D32S8 clear staging: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    job.depth_base = depth_scratch.base;
+    job.stencil_base = stencil_scratch.base;
+    job.clear_depth = depth32_from_float(value);
+    const aurora::DispatchResult result =
+        device->backend->rop(job, device->memory);
+    if (!result.ok) {
+        *error = "RTL D32S8 clear: " + result.fault.message;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    if (!device->memory.read(depth_scratch.base, d32.data(),
+                             d32.size() * 4, &err) ||
+        !device->memory.read(stencil_scratch.base, st.data(), st.size(),
+                             &err)) {
+        *error = "RTL D32S8 clear readback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    uint8_t* dst = image_pixels(device, image, &err);
+    if (!dst) {
+        *error = "RTL D32S8 clear writeback: " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    for (uint64_t i = 0; i < pixels; ++i) {
+        const float d = depth_from_32(d32[static_cast<size_t>(i)]);
+        std::memcpy(dst + i * 8, &d, 4);
+        dst[i * 8 + 4] = st[static_cast<size_t>(i)];
+    }
+    return VK_SUCCESS;
 }
 
 // Fixed-function input assembler shared by the host and RTL graphics paths:
@@ -2154,6 +2896,28 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "render pass has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    uint32_t color_format = 0;
+    if (!rtl_color_format(image->info.format, &color_format)) {
+        *error = "vkCmdDraw: colour format " +
+                 std::to_string(static_cast<int>(image->info.format)) +
+                 " is not a ROP v2 colour attachment";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    uint32_t depth_format = 0;
+    if (depth_image &&
+        !rtl_depth_format(depth_image->info.format, &depth_format)) {
+        *error = "vkCmdDraw: depth format " +
+                 std::to_string(static_cast<int>(depth_image->info.format)) +
+                 " is not a ROP v2 depth attachment";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    const bool stencil_used = p->graphics.stencil_test_enable;
+    if (stencil_used &&
+        !(depth_image && is_stencil_image_format(depth_image->info.format))) {
+        *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT or "
+                 "D32_SFLOAT_S8_UINT depth attachment";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const uint32_t samples = image_sample_count(image);
     if (samples != 1 && samples != 4) {
         *error = "vkCmdDraw: the RTL graphics backend supports 1x and "
@@ -2171,6 +2935,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
              image_sample_count(depth_image) != 4)) {
             *error = "vkCmdDraw: RTL 4x MSAA requires a matching 4x "
                      "VK_FORMAT_D32_SFLOAT depth attachment";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (stencil_used) {
+            *error = "vkCmdDraw: the RTL ROP does not support stencil with "
+                     "4x MSAA";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (p->graphics.sample_mask == 0) {
@@ -2302,19 +3071,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
     const uint32_t fout_stride = fi.output_stride ? fi.output_stride : 16;
-    const bool depth_used =
-        (p->graphics.depth_test_enable || p->graphics.depth_write_enable) &&
-        depth_image != nullptr;
+    const bool depth_test_used =
+        p->graphics.depth_test_enable || p->graphics.depth_write_enable;
+    const bool depth_used = depth_image != nullptr &&
+                            (depth_test_used || stencil_used);
     uint32_t depth_func = 2;  // ALWAYS
     if (p->graphics.depth_test_enable &&
         !rtl_depth_function(p->graphics.depth_compare_op, &depth_func)) {
-        *error = "vkCmdDraw: the RTL ROP supports only LESS, LESS_OR_EQUAL, "
-                 "ALWAYS and NEVER depth comparisons";
+        *error = "vkCmdDraw: the RTL ROP supports all eight depth "
+                 "comparisons; this one is not encodable";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
 
     ScratchAllocation tri_buf, tv_buf, prim_count_buf, frag_buf, count_buf, fin,
-        depth_scratch;
+        depth_scratch, stencil_scratch;
     const size_t tri_bytes = std::max<size_t>(
         static_cast<size_t>(max_out_tris) * 192u, 192u);
     // The assembler writes 64-byte lines with a half-line strobe, so the last
@@ -2580,24 +3350,52 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- RTL depth staging: the A20 ROP compares 24-bit integers ----
+    // ---- RTL depth/stencil staging ----------------------------------------
+    // D24S8 is already the packed ROP layout, so it is used in place. D32 is
+    // compared as a 24-bit integer (legacy path) or as a full u32 with a
+    // separate u8 stencil scratch (D32_SFLOAT_S8_UINT).
     if (depth_used) {
         const size_t depth_values =
             static_cast<size_t>(pixels) * samples;
-        std::vector<uint32_t> d24(depth_values);
-        const float* src = reinterpret_cast<const float*>(
-            image_pixels(device, depth_image, &err));
-        if (!src) {
-            *error = "RTL depth staging: " + err;
-            return VK_ERROR_DEVICE_LOST;
-        }
-        for (size_t i = 0; i < d24.size(); ++i)
-            d24[i] = depth24_from_float(src[i]);
-        if (!depth_scratch.alloc(&device->memory, d24.size() * 4, &err) ||
-            !device->memory.write(depth_scratch.base, d24.data(),
-                                  d24.size() * 4, &err)) {
-            *error = "RTL depth staging: " + err;
-            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (depth_format == 0) {
+            std::vector<uint32_t> d24(depth_values);
+            const float* src = reinterpret_cast<const float*>(
+                image_pixels(device, depth_image, &err));
+            if (!src) {
+                *error = "RTL depth staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            for (size_t i = 0; i < d24.size(); ++i)
+                d24[i] = depth24_from_float(src[i]);
+            if (!depth_scratch.alloc(&device->memory, d24.size() * 4, &err) ||
+                !device->memory.write(depth_scratch.base, d24.data(),
+                                      d24.size() * 4, &err)) {
+                *error = "RTL depth staging: " + err;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
+        } else if (depth_format == 2) {
+            const uint8_t* src = image_pixels(device, depth_image, &err);
+            if (!src) {
+                *error = "RTL D32S8 staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+            std::vector<uint32_t> d32(depth_values);
+            std::vector<uint8_t> st(depth_values);
+            for (size_t i = 0; i < depth_values; ++i) {
+                float d = 0.0f;
+                std::memcpy(&d, src + i * 8, 4);
+                d32[i] = depth32_from_float(d);
+                st[i] = src[i * 8 + 4];
+            }
+            if (!depth_scratch.alloc(&device->memory, d32.size() * 4, &err) ||
+                !stencil_scratch.alloc(&device->memory, st.size(), &err) ||
+                !device->memory.write(depth_scratch.base, d32.data(),
+                                      d32.size() * 4, &err) ||
+                !device->memory.write(stencil_scratch.base, st.data(),
+                                      st.size(), &err)) {
+                *error = "RTL D32S8 staging: " + err;
+                return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+            }
         }
     }
 
@@ -2642,7 +3440,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- pack the float fragment colours into the ROP's RGBA8 word 6 ----
+    // ---- pack the float fragment colours into the ROP record --------------
+    // Word 6 carries RGBA8 (linear for sRGB targets) or RGB10A2; RGBA16 uses
+    // words 7/8 for the 64-bit source colour.
     std::vector<uint8_t> colors(static_cast<size_t>(invocations) *
                                 fout_stride);
     if (!device->memory.read(color_out.base, colors.data(), colors.size(),
@@ -2665,18 +3465,20 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
         const uint8_t* rec =
             kept.data() + static_cast<size_t>(i) * frag_stride;
-        visible.insert(visible.end(), rec, rec + frag_stride);
+        visible.resize(static_cast<size_t>(visible_count + 1) * frag_stride);
+        uint8_t* dst_rec = visible.data() +
+                           static_cast<size_t>(visible_count) * frag_stride;
+        std::memcpy(dst_rec, rec, frag_stride);
         float color[4];
         std::memcpy(color, crec, 16);
-        const uint32_t packed =
-            static_cast<uint32_t>(unorm8(color[0])) |
-            (static_cast<uint32_t>(unorm8(color[1])) << 8) |
-            (static_cast<uint32_t>(unorm8(color[2])) << 16) |
-            (static_cast<uint32_t>(unorm8(color[3])) << 24);
-        std::memcpy(visible.data() +
-                        static_cast<size_t>(visible_count) * frag_stride +
-                        24,
-                    &packed, 4);
+        uint32_t word0 = 0, word1 = 0;
+        pack_color_storage(image->info.format, color, &word0, &word1);
+        if (color_format == 3) {
+            std::memcpy(dst_rec + 28, &word0, 4);
+            std::memcpy(dst_rec + 32, &word1, 4);
+        } else {
+            std::memcpy(dst_rec + 24, &word0, 4);
+        }
         ++visible_count;
     }
     if (visible_count == 0) {
@@ -2692,20 +3494,45 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- ROP on the RTL: depth test/write and the colour write mask ----
+    // ---- ROP on the RTL: formats, blend, stencil, depth and write mask ----
     aurora::RopJob rj2;
     rj2.fragment_base = frag_buf.base;
     rj2.count_addr = count_buf.base;
     rj2.color_base = image->device_address;
-    rj2.depth_base = depth_used ? depth_scratch.base : 0;
     rj2.width = width;
     rj2.height = height;
-    rj2.depth_enable = depth_used;
-    rj2.depth_write = depth_used && p->graphics.depth_write_enable;
+    rj2.depth_enable = depth_test_used && depth_image != nullptr;
+    rj2.depth_write = depth_test_used && depth_image != nullptr &&
+                      p->graphics.depth_write_enable;
     rj2.depth_func = depth_func;
+    rj2.blend_mode = p->graphics.blend_enable ? p->graphics.blend_mode : 0;
     rj2.write_mask = p->graphics.color_write_mask;
+    rj2.color_format = color_format;
+    rj2.depth_format = depth_format;
     rj2.samples = samples;
     rj2.sample_mask = p->graphics.sample_mask & (samples == 4 ? 0xFu : 0x1u);
+    if (depth_image != nullptr) {
+        if (depth_format == 1) {
+            // Packed D24S8 is the ROP's native layout: operate in place.
+            rj2.depth_base = depth_image->device_address;
+        } else if (depth_format == 2) {
+            rj2.depth_base = depth_scratch.base;
+            rj2.stencil_base = stencil_scratch.base;
+        } else {
+            rj2.depth_base = depth_scratch.base;
+        }
+    }
+    if (stencil_used) {
+        const VkStencilOpState& st = p->graphics.stencil;
+        rj2.stencil_enable = true;
+        rj2.stencil_func = static_cast<uint32_t>(st.compareOp);
+        rj2.stencil_ref = st.reference;
+        rj2.stencil_read_mask = st.compareMask;
+        rj2.stencil_write_mask = st.writeMask;
+        rj2.stencil_sfail = static_cast<uint32_t>(st.failOp);
+        rj2.stencil_zfail = static_cast<uint32_t>(st.depthFailOp);
+        rj2.stencil_zpass = static_cast<uint32_t>(st.passOp);
+    }
     // The render-pass resolve attachment is produced by the RTL ROP from the
     // per-sample colour storage (the host duplicates the same exact average
     // for vkCmdResolveImage only).
@@ -2721,8 +3548,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_DEVICE_LOST;
     }
 
-    // ---- dequantise the RTL depth buffer back into the float attachment ----
-    if (depth_used && p->graphics.depth_write_enable) {
+    // ---- dequantise the RTL depth/stencil buffers back into the image ------
+    if (depth_used && p->graphics.depth_write_enable && depth_format == 0) {
         std::vector<uint32_t> d24(static_cast<size_t>(pixels) * samples);
         if (!device->memory.read(depth_scratch.base, d24.data(),
                                  d24.size() * 4, &err)) {
@@ -2737,6 +3564,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         }
         for (size_t i = 0; i < d24.size(); ++i)
             dst[i] = depth_from_24(d24[i]);
+    } else if (depth_used && depth_format == 2) {
+        const size_t depth_values = static_cast<size_t>(pixels) * samples;
+        std::vector<uint32_t> d32(depth_values);
+        std::vector<uint8_t> st(depth_values);
+        if (!device->memory.read(depth_scratch.base, d32.data(),
+                                 d32.size() * 4, &err) ||
+            !device->memory.read(stencil_scratch.base, st.data(), st.size(),
+                                 &err)) {
+            *error = "RTL D32S8 readback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        uint8_t* dst = image_pixels(device, depth_image, &err);
+        if (!dst) {
+            *error = "RTL D32S8 writeback: " + err;
+            return VK_ERROR_DEVICE_LOST;
+        }
+        const bool write_depth =
+            p->graphics.depth_write_enable && depth_test_used;
+        for (size_t i = 0; i < depth_values; ++i) {
+            if (write_depth) {
+                const float d = depth_from_32(d32[i]);
+                std::memcpy(dst + i * 8, &d, 4);
+            }
+            dst[i * 8 + 4] = st[i];
+        }
     }
 
     std::fprintf(stderr,
@@ -2833,6 +3685,33 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
         *error = "vkCmdDraw: the pipeline enables depth testing but the "
                  "render pass has no depth attachment";
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    uint32_t color_format = 0;
+    if (!rtl_color_format(image->info.format, &color_format)) {
+        *error = "vkCmdDraw: colour format " +
+                 std::to_string(static_cast<int>(image->info.format)) +
+                 " is not a ROP v2 colour attachment";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    uint32_t depth_format = 0;
+    if (depth_image &&
+        !rtl_depth_format(depth_image->info.format, &depth_format)) {
+        *error = "vkCmdDraw: depth format " +
+                 std::to_string(static_cast<int>(depth_image->info.format)) +
+                 " is not a ROP v2 depth attachment";
+        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if (p->graphics.stencil_test_enable &&
+        !(depth_image && is_stencil_image_format(depth_image->info.format))) {
+        *error = "vkCmdDraw: stencil testing needs a D24_UNORM_S8_UINT or "
+                 "D32_SFLOAT_S8_UINT depth attachment";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    uint32_t depth_func = 2;  // ALWAYS
+    if (p->graphics.depth_test_enable &&
+        !rtl_depth_function(p->graphics.depth_compare_op, &depth_func)) {
+        *error = "vkCmdDraw: depth comparison is not encodable by the ROP";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (cmd.vertex_count == 0) return VK_SUCCESS;
     const aurora::GraphicsInfo& vi = p->vertex_info;
@@ -3052,24 +3931,22 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             if (samples == 1) {
                 float depth = 0.0f;
                 std::memcpy(&depth, rec + 8, 4);
-                if (depth_pixels) {
-                    const size_t depth_index =
-                        static_cast<size_t>(y) * (depth_image->row_pitch / 4) +
-                        x;
-                    // Vulkan clips the primitive to 0 <= z_ndc <= 1 (depth
-                    // clamp is disabled).  This subset performs no far-plane
-                    // clipping, so reject fragments outside the depth range
-                    // instead of letting them corrupt the depth buffer; see
-                    // the documented limitation in sw/vulkan/README.md.
-                    if (depth < 0.0f || depth > 1.0f) continue;
-                    if (p->graphics.depth_test_enable &&
-                        !depth_compare(p->graphics.depth_compare_op, depth,
-                                       depth_pixels[depth_index]))
-                        continue;
-                    if (p->graphics.depth_write_enable)
-                        depth_pixels[depth_index] = depth;
-                }
-                write_color(0);
+                if (depth < 0.0f || depth > 1.0f) continue;
+                uint32_t word0 = 0, word1 = 0;
+                pack_color_storage(image->info.format, color, &word0, &word1);
+                const VkStencilOpState& st = p->graphics.stencil;
+                host_rop_1x(
+                    image, depth_image, color_format, depth_format,
+                    p->graphics.depth_test_enable,
+                    p->graphics.depth_write_enable, depth_func,
+                    p->graphics.blend_enable ? p->graphics.blend_mode : 0,
+                    mask, p->graphics.stencil_test_enable,
+                    static_cast<uint32_t>(st.compareOp), st.reference,
+                    st.compareMask, st.writeMask,
+                    static_cast<uint32_t>(st.failOp),
+                    static_cast<uint32_t>(st.depthFailOp),
+                    static_cast<uint32_t>(st.passOp), x, y, word0, word1,
+                    depth, pixels, reinterpret_cast<uint8_t*>(depth_pixels));
             } else {
                 if (i >= sample_info.size()) {
                     *error = "ROP: missing per-sample coverage for fragment " +
@@ -3218,13 +4095,20 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     *error = "vkCmdClearColorImage: image is not bound";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                if (!is_color_image_format(c.image->info.format)) {
-                    *error = "vkCmdClearColorImage: image is not a colour "
-                             "image";
+                if (!is_color_attachment_format(c.image->info.format)) {
+                    *error = "vkCmdClearColorImage: image is not a ROP v2 "
+                             "colour attachment";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                VkResult r = execute_clear_color(device, c.image, c.clear_color,
-                                                 error);
+                VkResult r;
+                if (device->backend->rtl_graphics() &&
+                    image_sample_count(c.image) == 1) {
+                    r = execute_rtl_clear_color(device, c.image, c.clear_color,
+                                                error);
+                } else {
+                    r = execute_clear_color(device, c.image, c.clear_color,
+                                            error);
+                }
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -3239,8 +4123,19 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              "depth image";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                VkResult r = execute_clear_depth(
-                    device, c.image, c.depth_clear.depthStencil.depth, error);
+                // The recorded range only names the depth aspect, so the
+                // stencil byte is preserved; D24S8/D32S8 clears keep it.
+                VkResult r;
+                if (device->backend->rtl_graphics() &&
+                    image_sample_count(c.image) == 1) {
+                    r = execute_rtl_clear_depth(
+                        device, c.image, c.depth_clear.depthStencil.depth,
+                        c.depth_clear.depthStencil.stencil, true, false, error);
+                } else {
+                    r = execute_clear_depth(
+                        device, c.image, c.depth_clear.depthStencil.depth,
+                        c.depth_clear.depthStencil.stencil, true, false, error);
+                }
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -3262,8 +4157,15 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
                 if (c.render_pass->load_op == VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                    VkResult r = execute_clear_color(
-                        device, img, c.clear_value.color, error);
+                    VkResult r;
+                    if (device->backend->rtl_graphics() &&
+                        image_sample_count(img) == 1) {
+                        r = execute_rtl_clear_color(device, img,
+                                                    c.clear_value.color, error);
+                    } else {
+                        r = execute_clear_color(device, img,
+                                                c.clear_value.color, error);
+                    }
                     if (r != VK_SUCCESS) return r;
                 }
                 img->layout = c.render_pass->initial_layout;
@@ -3278,11 +4180,28 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                                  "image is not bound";
                         return VK_ERROR_INITIALIZATION_FAILED;
                     }
-                    if (c.render_pass->depth_load_op ==
-                        VK_ATTACHMENT_LOAD_OP_CLEAR) {
-                        VkResult r = execute_clear_depth(
-                            device, depth_img, c.depth_clear.depthStencil.depth,
-                            error);
+                    const bool clear_depth =
+                        c.render_pass->depth_load_op ==
+                        VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    const bool clear_stencil =
+                        c.render_pass->stencil_load_op ==
+                        VK_ATTACHMENT_LOAD_OP_CLEAR;
+                    if (clear_depth || clear_stencil) {
+                        const float depth =
+                            c.depth_clear.depthStencil.depth;
+                        const uint8_t stencil = static_cast<uint8_t>(
+                            c.depth_clear.depthStencil.stencil);
+                        VkResult r;
+                        if (device->backend->rtl_graphics() &&
+                            image_sample_count(depth_img) == 1) {
+                            r = execute_rtl_clear_depth(
+                                device, depth_img, depth, stencil, clear_depth,
+                                clear_stencil, error);
+                        } else {
+                            r = execute_clear_depth(
+                                device, depth_img, depth, stencil, clear_depth,
+                                clear_stencil, error);
+                        }
                         if (r != VK_SUCCESS) return r;
                     }
                     depth_img->layout = c.render_pass->depth_initial_layout;
@@ -3583,8 +4502,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if (is_numeric_color_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
     } else if (is_srgb_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT |
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
@@ -4931,9 +5854,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (!is_supported_image_format(pCreateInfo->format)) {
-        ICD_ERROR("vkCreateImage: format %d is not supported (only "
-                  "VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB and "
-                  "VK_FORMAT_D32_SFLOAT)",
+        ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
+                  "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
+                  "R16G16B16A16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT or "
+                  "D32_SFLOAT_S8_UINT)",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -4964,6 +5888,14 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                   pCreateInfo->extent.width, pCreateInfo->extent.height);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
+    if (pCreateInfo->mipLevels != 1 &&
+        (is_numeric_color_format(pCreateInfo->format) ||
+         is_depth_image_format(pCreateInfo->format))) {
+        ICD_ERROR("vkCreateImage: %d mip levels are not supported for "
+                  "numeric colour / depth images (mipLevels must be 1)",
+                  pCreateInfo->mipLevels);
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const bool multisampled =
         pCreateInfo->samples == VK_SAMPLE_COUNT_4_BIT;
     if (multisampled && pCreateInfo->mipLevels != 1) {
@@ -4983,8 +5915,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_usage(pCreateInfo->format, pCreateInfo->usage)) {
         ICD_ERROR("vkCreateImage: format %d with usage 0x%x is outside the "
                   "supported subset (colour: "
-                  "COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED|STORAGE; "
-                  "depth: DEPTH_STENCIL_ATTACHMENT only)",
+                  "RGBA8: COLOR_ATTACHMENT|TRANSFER_SRC|TRANSFER_DST|SAMPLED|"
+                  "STORAGE; sRGB: +COLOR_ATTACHMENT; RGB10A2/RGBA16: "
+                  "COLOR_ATTACHMENT only; depth: DEPTH_STENCIL_ATTACHMENT "
+                  "only)",
                   static_cast<int>(pCreateInfo->format),
                   static_cast<unsigned>(pCreateInfo->usage));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -5003,6 +5937,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         }
     }
     if (multisampled) {
+        const bool msaa_color = pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM;
+        const bool msaa_depth = pCreateInfo->format == VK_FORMAT_D32_SFLOAT;
+        if (!msaa_color && !msaa_depth) {
+            ICD_ERROR("vkCreateImage: 4x MSAA is implemented only for "
+                      "VK_FORMAT_R8G8B8A8_UNORM colour and "
+                      "VK_FORMAT_D32_SFLOAT depth (format %d)",
+                      static_cast<int>(pCreateInfo->format));
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
         const VkImageUsageFlags attachment_usage =
             is_depth_image_format(pCreateInfo->format)
                 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
@@ -5038,8 +5981,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->info.pNext = nullptr;  // do not retain caller-owned chain storage
     img->info.pQueueFamilyIndices = nullptr;
     const uint32_t samples = multisampled ? 4u : 1u;
-    img->row_pitch =
-        static_cast<VkDeviceSize>(pCreateInfo->extent.width) * 4 * samples;
+    img->row_pitch = static_cast<VkDeviceSize>(pCreateInfo->extent.width) *
+                     format_bytes_per_pixel(pCreateInfo->format) * samples;
     img->size = image_mip_size(img);
     img->layout = pCreateInfo->initialLayout;
     *pImage = reinterpret_cast<VkImage>(img);
@@ -5242,9 +6185,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     }
     const uint32_t resolve_index = has_depth ? 2u : 1u;
     const VkAttachmentDescription& a = pCreateInfo->pAttachments[0];
-    if (!is_color_image_format(a.format)) {
+    if (!is_color_attachment_format(a.format)) {
         ICD_ERROR("vkCreateRenderPass: colour attachment format %d is not "
-                  "supported (only VK_FORMAT_R8G8B8A8_UNORM)",
+                  "supported (RGBA8_UNORM, A2B10G10R10_UNORM_PACK32, "
+                  "R8G8B8A8_SRGB, R16G16B16A16_UNORM)",
                   static_cast<int>(a.format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -5272,7 +6216,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     }
     if (a.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
         a.stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-        ICD_ERROR("vkCreateRenderPass: stencil operations are not supported");
+        ICD_ERROR("vkCreateRenderPass: the colour attachment has no stencil "
+                  "aspect; stencil ops must be DONT_CARE");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!is_supported_color_layout(a.initialLayout) ||
@@ -5286,9 +6231,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
     const VkAttachmentDescription* depth_att = nullptr;
     if (has_depth) {
         depth_att = &pCreateInfo->pAttachments[1];
-        if (!is_depth_image_format(depth_att->format)) {
+        if (depth_att->format != VK_FORMAT_D32_SFLOAT &&
+            !is_stencil_image_format(depth_att->format)) {
             ICD_ERROR("vkCreateRenderPass: depth attachment format %d is not "
-                      "supported (only VK_FORMAT_D32_SFLOAT)",
+                      "supported (D32_SFLOAT, D24_UNORM_S8_UINT, "
+                      "D32_SFLOAT_S8_UINT)",
                       static_cast<int>(depth_att->format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
@@ -5313,10 +6260,28 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
                       static_cast<int>(depth_att->storeOp));
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        if (depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
-            depth_att->stencilStoreOp != VK_ATTACHMENT_STORE_OP_DONT_CARE) {
-            ICD_ERROR("vkCreateRenderPass: stencil operations are not "
-                      "supported");
+        if (is_stencil_image_format(depth_att->format)) {
+            if (depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+                depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_LOAD &&
+                depth_att->stencilLoadOp != VK_ATTACHMENT_LOAD_OP_DONT_CARE) {
+                ICD_ERROR("vkCreateRenderPass: unsupported stencil loadOp %d",
+                          static_cast<int>(depth_att->stencilLoadOp));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (depth_att->stencilStoreOp !=
+                    VK_ATTACHMENT_STORE_OP_STORE &&
+                depth_att->stencilStoreOp !=
+                    VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+                ICD_ERROR("vkCreateRenderPass: unsupported stencil storeOp %d",
+                          static_cast<int>(depth_att->stencilStoreOp));
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (depth_att->stencilLoadOp !=
+                       VK_ATTACHMENT_LOAD_OP_DONT_CARE ||
+                   depth_att->stencilStoreOp !=
+                       VK_ATTACHMENT_STORE_OP_DONT_CARE) {
+            ICD_ERROR("vkCreateRenderPass: the depth attachment has no "
+                      "stencil aspect; stencil ops must be DONT_CARE");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!is_supported_depth_layout(depth_att->initialLayout) ||
@@ -5442,6 +6407,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         rp->depth_format = depth_att->format;
         rp->depth_load_op = depth_att->loadOp;
         rp->depth_store_op = depth_att->storeOp;
+        rp->stencil_load_op = depth_att->stencilLoadOp;
+        rp->stencil_store_op = depth_att->stencilStoreOp;
         rp->depth_initial_layout = depth_att->initialLayout;
         rp->depth_final_layout = depth_att->finalLayout;
     }
@@ -6492,11 +7459,41 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
             if (ds.stencilTestEnable != VK_FALSE) {
-                ICD_ERROR("vkCreateGraphicsPipelines: stencil testing is not "
-                          "supported (only VK_FORMAT_D32_SFLOAT depth, no "
-                          "stencil aspect)");
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
+                if (!rp->has_depth ||
+                    !is_stencil_image_format(rp->depth_format)) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: stencil testing "
+                              "requires a D24_UNORM_S8_UINT or "
+                              "D32_SFLOAT_S8_UINT depth attachment");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (rp->samples == VK_SAMPLE_COUNT_4_BIT) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: stencil testing is "
+                              "not supported with 4x MSAA in this increment");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                const VkStencilOpState& f = ds.front;
+                const VkStencilOpState& b = ds.back;
+                if (f.failOp != b.failOp || f.passOp != b.passOp ||
+                    f.depthFailOp != b.depthFailOp ||
+                    f.compareOp != b.compareOp || f.compareMask != b.compareMask ||
+                    f.writeMask != b.writeMask || f.reference != b.reference) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: the RTL ROP has one "
+                              "stencil state; front and back must match");
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    continue;
+                }
+                if (f.compareOp < VK_COMPARE_OP_NEVER ||
+                    f.compareOp > VK_COMPARE_OP_ALWAYS ||
+                    f.failOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                    f.passOp > VK_STENCIL_OP_DECREMENT_AND_WRAP ||
+                    f.depthFailOp > VK_STENCIL_OP_DECREMENT_AND_WRAP) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: invalid stencil "
+                              "compare/op state");
+                    overall = VK_ERROR_INITIALIZATION_FAILED;
+                    continue;
+                }
             }
             const bool depth_used = ds.depthTestEnable != VK_FALSE ||
                                     ds.depthWriteEnable != VK_FALSE;
@@ -6517,23 +7514,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                 continue;
             }
         }
-        // The A20 ROP implements exactly four depth functions.  Reject the
-        // rest here rather than silently changing the comparison at draw time.
-        if (d->backend->rtl_graphics() && ci.pDepthStencilState &&
-            ci.pDepthStencilState->depthTestEnable != VK_FALSE) {
-            const VkCompareOp op = ci.pDepthStencilState->depthCompareOp;
-            if (op != VK_COMPARE_OP_NEVER && op != VK_COMPARE_OP_LESS &&
-                op != VK_COMPARE_OP_LESS_OR_EQUAL &&
-                op != VK_COMPARE_OP_ALWAYS) {
-                ICD_ERROR(
-                    "vkCreateGraphicsPipelines: depthCompareOp %d is not "
-                    "implemented by the RTL ROP (LESS, LESS_OR_EQUAL, ALWAYS "
-                    "or NEVER)",
-                    static_cast<int>(op));
-                overall = VK_ERROR_FEATURE_NOT_PRESENT;
-                continue;
-            }
-        }
         const VkPipelineColorBlendStateCreateInfo& cbs = *ci.pColorBlendState;
         if (cbs.logicOpEnable != VK_FALSE || cbs.attachmentCount != 1 ||
             !cbs.pAttachments) {
@@ -6543,9 +7523,20 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             continue;
         }
         const VkPipelineColorBlendAttachmentState& cba = cbs.pAttachments[0];
-        if (cba.blendEnable != VK_FALSE) {
+        uint32_t blend_mode = 0;
+        if (!rtl_blend_mode(cba, &blend_mode)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: blend factors/ops are not "
+                      "implemented by the RTL ROP (equal colour/alpha factors; "
+                      "ADD with SRC_ALPHA/ONE_MINUS_SRC_ALPHA, ONE/ONE, "
+                      "ONE_MINUS_DST_ALPHA/DST_ALPHA, "
+                      "ONE_MINUS_SRC_ALPHA/SRC_ALPHA, ONE/ZERO; SUBTRACT or "
+                      "REVERSE_SUBTRACT with ONE/ONE; MIN/MAX with ONE/ONE)");
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        if (rp->samples == VK_SAMPLE_COUNT_4_BIT && cba.blendEnable != VK_FALSE) {
             ICD_ERROR("vkCreateGraphicsPipelines: colour blending is not "
-                      "supported");
+                      "supported with 4x MSAA in this increment");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -6674,6 +7665,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.cull_mode = cull;
         p->graphics.front_face = rs.frontFace;
         p->graphics.color_write_mask = cba.colorWriteMask;
+        p->graphics.blend_enable = cba.blendEnable != VK_FALSE;
+        (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
         if (ms.pSampleMask) {
             p->graphics.sample_mask = ms.pSampleMask[0];
             if (rp->samples == VK_SAMPLE_COUNT_4_BIT)
@@ -6691,6 +7684,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             p->graphics.depth_write_enable =
                 ci.pDepthStencilState->depthWriteEnable != VK_FALSE;
             p->graphics.depth_compare_op = ci.pDepthStencilState->depthCompareOp;
+            p->graphics.stencil_test_enable =
+                ci.pDepthStencilState->stencilTestEnable != VK_FALSE;
+            p->graphics.stencil = ci.pDepthStencilState->front;
         }
         auto fill_kernel = [](aurora::Kernel* k,
                               const aurora::CompileResult& cr) {
@@ -7389,9 +8385,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
         ICD_ERROR("vkCmdClearColorImage: image is not a bound VkImage");
         return;
     }
-    if (!is_color_image_format(img->info.format)) {
-        ICD_ERROR("vkCmdClearColorImage: image format %d is not a colour "
-                  "format",
+    if (!is_color_attachment_format(img->info.format)) {
+        ICD_ERROR("vkCmdClearColorImage: image format %d is not a ROP v2 "
+                  "colour attachment format",
                   static_cast<int>(img->info.format));
         return;
     }
