@@ -339,7 +339,10 @@ The DRAW descriptor carries only the legacy subset: RGB8 colour, D24 depth,
 sRGB8_ALPHA8/RGBA16 colour, D24S8/D32 depth, nine blend modes, stencil and
 fast clear) is programmed through the host MMIO window `0x0400..0x0434`
 (`docs/perf.md` §3.4) while `CP_ENABLE` is clear; a CP DRAW leaves those
-registers at their legacy defaults. Extending the descriptor is deferred with
+registers at their legacy defaults. G6.8 makes the Vulkan ICD select the same
+fields per draw through the `SimBackend` ROP job (the job carries the same
+format/blend/stencil/clear words), so `vkCmdDraw` reaches the ROP v2 surface
+without changing the CP descriptor. Extending the descriptor is deferred with
 the G6.4 driver work.
 
 ## 6. Execution sequences

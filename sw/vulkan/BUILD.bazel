@@ -200,6 +200,7 @@ sh_test(
         "$(rootpath demos/triangle/triangle.frag)",
         "$(rootpath tests/shaders/depth_tri.vert)",
         "$(rootpath tests/shaders/depth_tri.frag)",
+        "$(rootpath tests/shaders/rop_style.frag)",
     ],
     data = [
         ":test_graphics_bin",
@@ -207,6 +208,7 @@ sh_test(
         "demos/triangle/triangle.vert",
         "tests/shaders/depth_tri.frag",
         "tests/shaders/depth_tri.vert",
+        "tests/shaders/rop_style.frag",
     ],
     tags = [
         "local",
