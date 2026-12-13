@@ -150,7 +150,7 @@ functional RTL cycles, not performance claims.
 
 | Step | Status | RTL cycles / evidence |
 |---|---|---|
-| python-suite (361 tests; legacy `test_mma_model.py` excluded) | PASS | — |
+| python-suite (428 tests; legacy `test_mma_model.py` excluded) | PASS | — |
 | smoke-vecadd | PASS | 1018 |
 | smoke-saxpy | PASS | 7162 |
 | smoke-shared-reduce | PASS | 3066 |

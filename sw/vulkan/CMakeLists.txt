@@ -793,6 +793,19 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "VK_LOADER_DEBUG=error")
   add_dependencies(aurora_vk_demo shader_vecadd)
 
+  # V5 conformance harness: runs the tracked dEQP-VK subset against a
+  # user-supplied, pinned deqp-vk (DEQP_VK_BIN).  The binary is not vendored;
+  # without it the harness exits 77 and CTest records a SKIP, not a pass.
+  add_test(NAME cts_deqp_api
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/cts/run_cts.py"
+            --backend host
+            --icd "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            --out "${CMAKE_CURRENT_BINARY_DIR}/cts-api")
+  set_tests_properties(cts_deqp_api PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200)
+
   # Runs the depth-tested cube demo through the loader and validates the PNG
   # it writes (dimensions, coverage, visible/hidden face colours).
   add_test(NAME demo_cube

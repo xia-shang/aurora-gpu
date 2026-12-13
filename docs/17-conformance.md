@@ -1,13 +1,19 @@
 # 17 — Vulkan conformance subset plan (V5, graphics + general compute)
 
-Status: **planning document; no CTS run exists.** This document defines the
-dEQP-VK subset for the Vulkan 1.3 **graphics + general-compute** product scope,
-the expected-failure policy and the command to run it when a dEQP build is
-available. It does **not** contain a CTS pass, a subset pass or a conformance
-claim. The release gate records the CTS row as `SKIP` until a real result log
-exists; a skip is not a pass. The current Vulkan evidence is the CTest suite and
-the LLVM-compiler gate described in [`05-vulkan.md`](05-vulkan.md) and
-[`17-release-gate.md`](17-release-gate.md).
+Status: **tracked harness exists; no CTS run exists.** This document defines
+the dEQP-VK subset for the Vulkan 1.3 **graphics + general-compute** product
+scope, the expected-failure policy, and the checked-in harness that runs the
+subset against a user-supplied pinned `deqp-vk`. It does **not** contain a CTS
+pass, a subset pass or a conformance claim. The release gate records the CTS
+rows as `SKIP` without a real result log; a skip is not a pass. The current
+Vulkan evidence is the CTest suite and the LLVM-compiler gate described in
+[`05-vulkan.md`](05-vulkan.md) and [`17-release-gate.md`](17-release-gate.md).
+
+The runnable selection is [`../tests/cts/cases.txt`](../tests/cts/cases.txt)
+(43 exact leaf cases: 22 `[host]`, 21 `[sim]`). It is a **tracked subset**, not
+the full Vulkan CTS. The harness is [`../tests/cts/run_cts.py`](../tests/cts/run_cts.py);
+its self-test uses [`../tests/cts/fake_deqp.py`](../tests/cts/fake_deqp.py) and
+needs no CTS binary.
 
 The advertised API is documented in [`05-vulkan.md`](05-vulkan.md) and
 [`../sw/vulkan/README.md`](../sw/vulkan/README.md): Vulkan 1.3 core subset,
@@ -35,21 +41,25 @@ capability still needs a separate RTL execution row, as required by
 
 ## 2. Subset selection
 
-The subset is deliberately small and is defined in
-[`conformance/subset.txt`](conformance/subset.txt). The selection rules are:
+The candidate families are listed in
+[`conformance/subset.txt`](conformance/subset.txt). The **tracked** selection
+that the harness actually runs is [`../tests/cts/cases.txt`](../tests/cts/cases.txt):
+exact leaf case names from the Khronos CTS case lists, bounded and
+reviewable. The selection rules are:
 
-1. every advertised extension or core feature has at least one candidate
-   case family, or the feature is not advertised;
-2. a family is included only when its prerequisites are implemented (graphics
+1. every advertised extension or core feature has at least one tracked case,
+   or the feature is not advertised;
+2. a case is included only when its prerequisites are implemented (graphics
    pipeline stages, formats, memory types, descriptor types, image operations);
 3. tensor cores, `MMA.*`, `VK_KHR_cooperative_matrix`, FP8/TF32/INT4 tensor
    formats and LLM kernels are out of scope; they are neither advertised nor
-   included as expected failures;
-4. no case is added because it is expected to pass; the candidate list is
+   included as expected failures, and the harness rejects such a case name;
+4. no case is added because it is expected to pass; the tracked list is
    generated from the feature matrix, not from a result table;
-5. the exact case names are resolved against the pinned dEQP build's case
-   list before a run. The patterns are prefixes, not a claim that every
-   matching case exists in every dEQP revision.
+5. the tracked names are resolved against the pinned dEQP build before a run.
+   A tracked case that does not run is a harness failure, not a silent skip.
+   The candidate families in `subset.txt` remain broader than the current
+   tracked set; an untracked family is not evidence.
 
 ### 2.1 Tier A — core API / loader (host `RefBackend`)
 
@@ -115,25 +125,39 @@ must not be read as "zero failures".
 Format, one entry per line:
 
 ```
-<case pattern> | <reason> | <upstream issue or decision id> | <expiry: commit or release tag>
+<case pattern> | <reason> | <owner> | <upstream issue or decision id> | <expiry: commit or release tag>
 ```
 
 Rules:
 
 1. An entry is allowed only for a real, reproducible failure with a filed
    issue (ICD bug, dEQP bug, or a documented unsupported-feature decision).
-   "Known failure" without a reason and an issue is rejected.
+   "Known failure" without a reason, an owner and an issue is rejected.
 2. A failure not listed is a gate failure. An expected failure that
-   unexpectedly passes is a maintenance failure: remove the entry in the same
-   change.
-3. Wildcards must not hide more than one test family. A wildcard that covers
-   an unbounded set is rejected.
-4. Every entry has an expiry (next release or a commit). An expired entry is a
-   gate failure until re-justified or removed.
+   unexpectedly passes is reported; `--strict` makes it a gate failure so the
+   stale entry is removed in the same change.
+3. Wildcards must not hide more than one test family or an unbounded set. The
+   harness rejects `*`, `dEQP-VK.*`, and a wildcard entry that matches cases
+   from more than one second-level family.
+4. Every entry has an expiry (a date, next release or a commit). An expired
+   entry is a harness error until re-justified or removed.
 5. A feature that is not advertised must not appear as an expected failure;
    remove the case from the subset instead.
 6. The list is checked in. Results logs are artifacts, not source: record the
    manifest/log path and hash, not a hand-written "PASS" table.
+
+These rules are enforced by `tests/cts/run_cts.py`, not by convention:
+
+| Condition | Result |
+|---|---|
+| tracked `Fail` / `NotSupported` / `QualityWarning` / `InternalError` / `Timeout` / `Crash` | `unexpected-failure` → FAIL |
+| the same status with a valid expected-failure entry | `expected-failure` → does not fail |
+| tracked case missing from dEQP output | `not_run` → FAIL |
+| expected entry matches no run case | reported as unused |
+| expected entry matches a passing case | `unexpected-pass` reported; `--strict` fails |
+| validation-layer error | FAIL even if every case passed |
+| no `deqp-vk` binary | SKIP (exit 77), never PASS |
+| invalid/expired/over-broad expected entry | harness error (exit 2) |
 
 No expected failure may be used to claim conformance. The release gate remains
 `SKIP` until the tracked subset has a real result with no unexplained failure.
@@ -161,97 +185,88 @@ cmake --build external/vk-gl-cts/build --target deqp-vk -j"$(nproc)"
 Validation layers are also external. Install `VK_LAYER_KHRONOS_validation`
 for the pinned loader; treat every validation error as a failure.
 
-### 4.2 Run Tier A (host/API)
+### 4.2 Run the tracked subset
+
+The harness is the supported entry point; it passes the checked-in list one
+case at a time, so there is no wildcard expansion and no silent "the family
+did not exist" pass.
 
 ```sh
+export DEQP_VK_BIN=/path/to/pinned/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk
 ICD="$PWD/build/vulkan/aurora_icd.x86_64.json"
-OUT="$PWD/build/cts/$(date -u +%Y%m%dT%H%M%SZ)"
-mkdir -p "$OUT"
 
-VK_ICD_FILENAMES="$ICD" \
-VK_LOADER_DEBUG=error \
-VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation \
-external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk \
-    --deqp-vk-icd="$ICD" \
-    --deqp-case='dEQP-VK.api.info.*' \
-    --deqp-case='dEQP-VK.api.version_check.*' \
-    --deqp-case='dEQP-VK.api.object_management.*' \
-    --deqp-case='dEQP-VK.api.copy_and_blit.core.buffer_to_buffer' \
-    --deqp-case='dEQP-VK.compute.basic.*' \
-    --deqp-case='dEQP-VK.ssbo.*' \
-    --deqp-case='dEQP-VK.pipeline.*.compute.*' \
-    --deqp-validation=enable \
-    --deqp-watchdog=enable \
-    --deqp-crashhandler=enable \
-    --deqp-log-filename="$OUT/TestResults.qpa"
+# Tier A: host RefBackend (22 tracked cases)
+python3 tests/cts/run_cts.py --backend host --icd "$ICD" --out build/cts/host
+
+# Tier B: RTL SimBackend (21 tracked cases); needs a fresh aurora_sim
+python3 tests/cts/run_cts.py --backend sim --sim build/obj_dir/aurora_sim \
+    --icd "$ICD" --out build/cts/sim
+
+# Both sections in one report.  If the sim is absent the sim section is not
+# run and the harness exits 77/SKIP: passing host cases do not turn the row
+# into a pass.
+python3 tests/cts/run_cts.py --backend all --out build/cts/all
 ```
 
-The exact `deqp-vk` path and option names differ between dEQP revisions; check
-`deqp-vk --help` for the pinned build. Do not silently drop an option: record
-the exact command line in the result manifest. If a case family does not exist
-in the pinned build, remove it from the subset file with a note; do not let the
-command fail open.
+`--deqp PATH` overrides `DEQP_VK_BIN`. The runner also accepts the documented
+external checkout path as a last resort
+(`external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk`), but an
+explicit `--deqp`/`DEQP_VK_BIN` is authoritative: a typo is a SKIP, not a
+silent fallback to another CTS build. `--deqp-arg` forwards an extra option to
+the pinned binary; the default invocation enables validation, the watchdog and
+the crash handler. If the pinned build does not accept one of those options,
+the run is a FAIL, not a silently narrowed command.
 
-### 4.3 Run Tier B (Vulkan 1.3 graphics + general compute, RTL)
+Exit codes: `0` PASS, `1` FAIL, `2` harness/configuration error, `77` SKIP
+(no binary, or a requested backend that could not run).
+
+The self-test proves the parser and policy without a real CTS binary:
 
 ```sh
-VK_ICD_FILENAMES="$ICD" \
-AURORA_VK_BACKEND=sim \
-external/vk-gl-cts/build/external/vulkancts/modules/vulkan/deqp-vk \
-    --deqp-vk-icd="$ICD" \
-    --deqp-case='dEQP-VK.draw.*' \
-    --deqp-case='dEQP-VK.rasterization.*' \
-    --deqp-case='dEQP-VK.fragment_operations.*' \
-    --deqp-case='dEQP-VK.pipeline.*.graphics.*' \
-    --deqp-case='dEQP-VK.texture.*' \
-    --deqp-case='dEQP-VK.image.*' \
-    --deqp-case='dEQP-VK.compute.*' \
-    --deqp-case='dEQP-VK.ssbo.*' \
-    --deqp-case='dEQP-VK.ubo.*' \
-    --deqp-case='dEQP-VK.synchronization.*' \
-    --deqp-validation=enable \
-    --deqp-watchdog=enable \
-    --deqp-crashhandler=enable \
-    --deqp-log-filename="$OUT/TestResults-sim.qpa"
+python3 -m unittest tests.cts.test_run_cts
+# CTest: cts_deqp_api uses the same harness and SKIPs (77) without DEQP_VK_BIN
+ctest --test-dir build/vulkan -R '^cts_deqp_api$'
 ```
 
-Tier B needs a fresh `aurora_sim`; a stale simulator makes the result a SKIP,
-not a pass (the same rule as the release gate). Tier B is a Vulkan 1.3
-graphics + general-compute functional check; cooperative-matrix/tensor cases
-are not run.
+### 4.3 Report and result handling
 
-### 4.4 Result handling
+The harness writes `report.json` (`aurora-cts-report/1`) plus the raw
+`deqp-<backend>.log` and `TestResults-<backend>.qpa` under `--out`. The report
+contains the binary path/SHA-256, cases-file and expected-failure hashes, the
+exact command and environment, per-case status, counts, expected-failure
+matches, unexpected passes and validation errors.
 
-1. Keep the QPA/XML log and the exact command line under
+1. Keep the report, QPA log and exact command line under
    `build/cts/<timestamp>/` (git-ignored). Record the path, SHA-256, dEQP
    revision, ICD revision, loader/layer versions and backend.
-2. Compare failures with [`conformance/expected-failures.txt`]. Every failure
-   must be listed; every listed failure that passes must be removed.
+2. The harness compares every non-pass result with
+   [`conformance/expected-failures.txt`]. Every failure must be listed; every
+   listed failure that passes is reported (and fails under `--strict`).
 3. A validation-layer error is a failure even if the case reports pass.
 4. A watchdog timeout or crash is a failure unless it is an already listed,
    reproducible driver bug with an expiry.
-5. Update [`17-release-gate.md`](17-release-gate.md) only from the real log;
-   the `deqp-vk` row stays `SKIP` until then.
-6. The release gate does not parse QPA in this increment. A future
-   `--deqp-result` mode should ingest a machine-readable summary and compare it
-   with the expected-failure file; until that exists, the CTS row is manual
-   evidence, not an automatic pass.
+5. An expected failure that has expired, or a wildcard that spans families, is
+   a harness error before any case runs.
+6. Update [`17-release-gate.md`](17-release-gate.md) only from a real report;
+   the `deqp-vk-api`/`deqp-vk-sim` rows stay `SKIP` until then. A SKIP is not
+   a pass, and the presence of the harness is not a CTS result.
 
 ## 5. Current status and V5 gap
 
 | Item | Current |
 |---|---|
 | dEQP-VK binary | not present in this environment; not downloaded by the gate |
+| CTS harness | `tests/cts/run_cts.py`; tracked 43 cases (22 host, 21 sim); self-test passes with the fake stub |
 | CTS result | **none**; no pass/fail is claimed |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 12/12 host API/compute + 7/7 host graphics + 8/8 RTL compute/graphics/TMU entries (release gate; RTL rows are stale in a no-rebuild run) |
+| CTest | 12/12 host API/compute + 7/7 host graphics + 8/8 RTL compute/graphics/TMU entries; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (release gate; RTL rows are stale in a no-rebuild run) |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
-| Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the subset and the release denominator |
+| Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
 
-V5 exit needs: a pinned dEQP build, a tracked **Vulkan 1.3 graphics +
-general-compute** subset with a result log, an expected-failure list with no
-unexplained failure, and validation-layer-clean runs. None of that exists
-today; [`17-release-gate.md`](17-release-gate.md) records the `deqp-vk` row as
-`SKIP`.
+V5 exit needs: a pinned dEQP build, a run of the tracked **Vulkan 1.3
+graphics + general-compute** subset with a result log, an expected-failure list
+with no unexplained failure, and validation-layer-clean runs. None of that
+exists today; [`17-release-gate.md`](17-release-gate.md) records the
+`deqp-vk-api`/`deqp-vk-sim` rows as `SKIP`.

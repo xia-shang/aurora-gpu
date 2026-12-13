@@ -25,8 +25,9 @@ The default run is deliberately non-destructive and never rebuilds:
   run whenever `build/obj_dir/aurora_sim` is present;
 * the standalone module testbenches rebuild RTL and are SKIP unless
   ``--module-tbs`` is passed;
-* no dEQP-VK binary is downloaded or executed.  The CTS row is a SKIP that
-  points at ``docs/17-conformance.md``; a SKIP is never a pass;
+* no dEQP-VK binary is downloaded.  The tracked subset runs only when the
+  operator supplies ``DEQP_VK_BIN``; otherwise the rows are SKIPs that point at
+  ``docs/17-conformance.md``.  A SKIP is never a pass;
 * legacy tensor/LLM/MMA/cooperative-matrix rows are listed as ``legacy`` and
   excluded from the required denominator and from ``--strict``.
 
@@ -61,7 +62,7 @@ SCHEMA = "aurora-release-manifest/1"
 LEVELS = ("V0", "V1", "V2", "V3", "V4", "V5")
 
 # G0 rows that the release gate replaces with a more precise row.
-G0_REPLACED = {"vulkan-ctest", "gem5-arch-gate"}
+G0_REPLACED = {"python-suite", "vulkan-ctest", "gem5-arch-gate"}
 
 LEVEL_SCOPE = {
     "V0": "unit/block testbenches: Python ISA suite, libaurora, module TBs",
@@ -267,6 +268,7 @@ class Spec:
     collect: tuple = ()
     note: tuple = ()
     skip_markers: tuple = ()
+    skip_return_codes: tuple = ()
     expect: dict = field(default_factory=dict)
     expect_min: dict = field(default_factory=dict)
     expect_text: tuple[str, ...] = ()
@@ -309,10 +311,18 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
         'MODULES+=("tests.$b"); done; '
         '"$G0_PYTHON" -m unittest "${MODULES[@]}"'
     )
-    specs.append(spec_from_g0(
-        base, "python-suite", ("V0",),
+    specs.append(Spec(
+        "python-suite", "Python ISA/emulator/model suite (legacy MMA excluded)",
+        ("V0",),
         cmd=py_modules,
-        expect={"tests": 361},
+        timeout=900,
+        parse=(
+            ("tests", r"Ran (\d+) tests", int),
+            ("failures", r"failures=(\d+)", int),
+            ("errors", r"errors=(\d+)", int),
+            ("skipped", r"skipped=(\d+)", int),
+        ),
+        expect={"tests": 428},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
@@ -600,10 +610,47 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
                "board soak",
     ))
     specs.append(Spec(
-        "deqp-vk", "V5 dEQP-VK CTS subset", ("V5",),
-        kind="meta",
-        reason="dEQP-VK is not present in this tree and is not downloaded by the "
-               "gate; no CTS result is claimed (docs/17-conformance.md)",
+        "deqp-vk-api",
+        "V5 dEQP-VK tracked API/general-compute subset (host RefBackend); "
+        "SKIP without a user-supplied DEQP_VK_BIN",
+        ("V5",),
+        cmd=(f'{py} tests/cts/run_cts.py --backend host '
+             '--icd "$BUILD/vulkan/aurora_icd.x86_64.json" '
+             '--out "$OUT/cts-api"'),
+        requires=("vulkan",),
+        timeout=7200,
+        skip_return_codes=(77,),
+        skip_markers=("CTS: SKIP",),
+        parse=(
+            ("selected", r"CTS: (?:PASS|FAIL) selected=(\d+)", int),
+            ("passed", r"CTS: (?:PASS|FAIL) .*?passed=(\d+)", int),
+        ),
+        expect={"selected": 22},
+        expect_min={"passed": 1},
+        expect_text=("CTS: PASS",),
+        collect=("build/release/*/cts-api/report.json",),
+    ))
+    specs.append(Spec(
+        "deqp-vk-sim",
+        "V5 dEQP-VK tracked graphics/compute subset (RTL SimBackend); SKIP "
+        "without DEQP_VK_BIN or aurora_sim",
+        ("V5",),
+        cmd=(f'{py} tests/cts/run_cts.py --backend sim '
+             '--sim "$SIM" '
+             '--icd "$BUILD/vulkan/aurora_icd.x86_64.json" '
+             '--out "$OUT/cts-sim"'),
+        requires=("vulkan", "sim"),
+        timeout=7200,
+        skip_return_codes=(77,),
+        skip_markers=("CTS: SKIP",),
+        parse=(
+            ("selected", r"CTS: (?:PASS|FAIL) selected=(\d+)", int),
+            ("passed", r"CTS: (?:PASS|FAIL) .*?passed=(\d+)", int),
+        ),
+        expect={"selected": 21},
+        expect_min={"passed": 1},
+        expect_text=("CTS: PASS",),
+        collect=("build/release/*/cts-sim/report.json",),
     ))
     return specs, base
 
@@ -690,18 +737,19 @@ def run_row(spec: Spec, env: dict, out_dir: Path, seq: int) -> dict:
             except OSError:
                 pass
 
-    entry["status"] = "SKIP" if timed_out else ("PASS" if rc == 0 else "FAIL")
+    entry["status"] = "SKIP" if (timed_out or rc in spec.skip_return_codes) else (
+        "PASS" if rc == 0 else "FAIL")
+    marker = next((m for m in spec.skip_markers if m in text), None)
     if timed_out:
         entry["reason"] = f"timeout after {spec.timeout}s"
-    elif rc != 0:
+    elif rc != 0 and rc not in spec.skip_return_codes:
         entry["reason"] = f"exit code {rc}"
-    else:
-        marker = next((m for m in spec.skip_markers if m in text), None)
-        if marker:
+    elif marker:
+        reason_lines = [line.strip() for line in text.splitlines()
+                        if marker in line]
+        entry["reason"] = reason_lines[-1] if reason_lines else marker
+        if entry["status"] != "SKIP":
             entry["status"] = "SKIP"
-            reason_lines = [line.strip() for line in text.splitlines()
-                            if marker in line]
-            entry["reason"] = reason_lines[-1] if reason_lines else marker
     return entry
 
 
@@ -1255,7 +1303,8 @@ def main(argv=None) -> int:
         entry = run_row(spec, env, out_dir, seq)
         entry["observed_status"] = entry["status"]
         text = read_log(entry)
-        apply_checks(spec, entry, text)
+        if entry["status"] != "SKIP":
+            apply_checks(spec, entry, text)
         entry["observed_status"] = entry["status"]
         if stale:
             entry["status"] = "SKIP"
@@ -1397,7 +1446,8 @@ def main(argv=None) -> int:
     if levels["V4"]["status"] != "PASS":
         gaps.append("V4: no FPGA/emulation evidence")
     if levels["V5"]["status"] != "PASS":
-        gaps.append("V5: no dEQP-VK CTS result; see docs/17-conformance.md")
+        gaps.append("V5: no dEQP-VK CTS result (the tracked harness SKIPs "
+                    "without DEQP_VK_BIN); see docs/17-conformance.md")
 
     manifest = {
         "schema": SCHEMA,

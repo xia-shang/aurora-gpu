@@ -1,0 +1,204 @@
+"""Self-tests for the dEQP-VK harness using tests/cts/fake_deqp.py.
+
+No real CTS binary is needed or fabricated.  The fake emits dEQP-shaped
+per-case result lines and a summary so the harness policy (pass/fail/skip,
+expected failures, unexpected passes, NotSupported, validation errors and
+missing cases) is exercised end to end.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+RUNNER = ROOT / "tests" / "cts" / "run_cts.py"
+FAKE = ROOT / "tests" / "cts" / "fake_deqp.py"
+
+
+class CtsHarnessTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        mode = FAKE.stat().st_mode
+        if not mode & stat.S_IXUSR:
+            os.chmod(FAKE, mode | stat.S_IXUSR)
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory(prefix="aurora-cts-")
+        self.tmp = Path(self._tmp.name)
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _run(self, cases: str, expected: str = "", *extra: str,
+             env_extra: dict | None = None, deqp: str | None = None) -> tuple:
+        cases_path = self.tmp / "cases.txt"
+        expected_path = self.tmp / "expected-failures.txt"
+        out = self.tmp / "out"
+        cases_path.write_text(cases)
+        expected_path.write_text(expected)
+        env = os.environ.copy()
+        env.pop("DEQP_VK_BIN", None)
+        env.pop("AURORA_SIM", None)
+        env.pop("FAKE_DEQP_VALIDATION", None)
+        if env_extra:
+            env.update(env_extra)
+        cmd = [
+            sys.executable, str(RUNNER),
+            "--deqp", deqp or str(FAKE),
+            "--cases", str(cases_path),
+            "--expected-failures", str(expected_path),
+            "--backend", "all",
+            "--out", str(out),
+            *extra,
+        ]
+        proc = subprocess.run(cmd, cwd=str(ROOT), env=env, text=True,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              timeout=120)
+        report = None
+        report_path = out / "report.json"
+        if report_path.is_file():
+            report = json.loads(report_path.read_text())
+        return proc, report
+
+    def test_pass_parses_same_line_and_two_line_formats(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\ndEQP-VK.fake.two_line\n")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["counts"]["passed"], 2)
+        self.assertEqual(report["counts"]["unexpected_failures"], 0)
+        self.assertIn("CTS: PASS", proc.stdout)
+
+    def test_fail_is_an_unexpected_failure(self) -> None:
+        proc, report = self._run("[host]\ndEQP-VK.fake.fail\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertEqual(report["counts"]["unexpected_failures"], 1)
+        bad = [o for o in report["observations"]
+               if o["classification"] == "unexpected-failure"]
+        self.assertEqual(bad[0]["name"], "dEQP-VK.fake.fail")
+        self.assertEqual(bad[0]["status"], "Fail")
+
+    def test_expected_failure_with_owner_and_issue_passes(self) -> None:
+        expected = (
+            "dEQP-VK.fake.fail | tracked ICD bug | aurora-vulkan | "
+            "AURORA-123 | 2030-01-01\n"
+        )
+        proc, report = self._run("[host]\ndEQP-VK.fake.fail\n", expected)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["counts"]["expected_failures"], 1)
+        self.assertEqual(report["expected_entries"][0]["owner"], "aurora-vulkan")
+
+    def test_unexpected_pass_is_reported_not_fatal_by_default(self) -> None:
+        expected = (
+            "dEQP-VK.fake.pass | stale entry | aurora-vulkan | "
+            "AURORA-9 | 2030-01-01\n"
+        )
+        proc, report = self._run("[host]\ndEQP-VK.fake.pass\n", expected)
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["counts"]["unexpected_passes"], 1)
+        self.assertIn("unexpected-pass", proc.stdout)
+
+        proc, report = self._run("[host]\ndEQP-VK.fake.pass\n", expected,
+                                 "--strict")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_not_supported_and_quality_warning_are_failures(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.not_supported\n"
+            "dEQP-VK.fake.quality_warning\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["counts"]["not_supported"], 1)
+        self.assertEqual(report["counts"]["quality_warning"], 1)
+        self.assertEqual(report["counts"]["unexpected_failures"], 2)
+
+    def test_missing_binary_is_skip_not_pass(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n",
+            deqp=str(self.tmp / "does-not-exist" / "deqp-vk"))
+        self.assertEqual(proc.returncode, 77, proc.stdout)
+        self.assertEqual(report["verdict"], "SKIP")
+        self.assertIn("CTS: SKIP", proc.stdout)
+        self.assertNotIn("CTS: PASS", proc.stdout)
+
+    def test_case_that_does_not_run_is_a_failure(self) -> None:
+        proc, report = self._run("[host]\ndEQP-VK.fake.unknown\n")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["counts"]["not_run"], 1)
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_validation_error_fails_even_when_cases_pass(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.pass\n",
+            env_extra={"FAKE_DEQP_VALIDATION": "1"})
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual(report["counts"]["validation_errors"], 1)
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_expected_failure_requires_five_fields(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.fail\n",
+            "dEQP-VK.fake.fail | reason | ISSUE-1 | 2030-01-01\n")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertIn("expected 5 fields", proc.stdout)
+
+    def test_expired_expected_failure_is_rejected(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.fake.fail\n",
+            "dEQP-VK.fake.fail | reason | owner | ISSUE-1 | 2000-01-01\n")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("expired", proc.stdout)
+
+    def test_tensor_case_is_rejected(self) -> None:
+        proc, report = self._run(
+            "[host]\ndEQP-VK.compute.pipeline.cooperative_matrix.fp16\n")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertIn("out of scope", proc.stdout)
+
+    def test_sim_backend_skips_without_simulator(self) -> None:
+        proc, report = self._run(
+            "[sim]\ndEQP-VK.fake.pass\n", "",
+            "--sim", str(self.tmp / "missing-aurora-sim"))
+        self.assertEqual(proc.returncode, 77, proc.stdout)
+        self.assertEqual(report["verdict"], "SKIP")
+        self.assertEqual(report["counts"]["passed"], 0)
+
+    def test_dry_run_does_not_invoke_deqp(self) -> None:
+        proc, report = self._run("[host]\ndEQP-VK.fake.pass\n", "", "--dry-run",
+                                 deqp=str(self.tmp / "missing-deqp"))
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        self.assertEqual(report["verdict"], "DRYRUN")
+        self.assertEqual(report["counts"], {})
+        self.assertIn("CTS: DRYRUN", proc.stdout)
+
+    def test_repo_tracked_list_is_bounded_and_in_scope(self) -> None:
+        proc, report = self._run("", "", "--dry-run")
+        # The empty temp case file is rejected; the real file is the subject.
+        self.assertEqual(proc.returncode, 2)
+        real = subprocess.run(
+            [sys.executable, str(RUNNER), "--dry-run", "--backend", "all",
+             "--out", str(self.tmp / "real")],
+            cwd=str(ROOT), text=True, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, timeout=120,
+            env={k: v for k, v in os.environ.items() if k != "DEQP_VK_BIN"})
+        self.assertEqual(real.returncode, 0, real.stdout)
+        data = json.loads((self.tmp / "real" / "report.json").read_text())
+        self.assertEqual(data["cases_file"]["counts"], {"host": 22, "sim": 21})
+        self.assertEqual(data["cases_file"]["selected"], 43)
+        text = (ROOT / "tests" / "cts" / "cases.txt").read_text()
+        for token in ("cooperative_matrix", ".tensor.", "mma"):
+            self.assertNotIn(token, text)
+
+
+if __name__ == "__main__":
+    unittest.main()

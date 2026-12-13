@@ -36,9 +36,10 @@ command-level form of the G8.1 row. On every run it:
    LLVM-compiler CTest gate, the emulator litmus outcome-set gate, the RTL
    triangle/cube graphics demos, the RTL texture differential
    (`tests/run_tex_sim.py`), the TMU module benches (`tests/tmu/run.sh`), the
-   G3 and L2 RTL differentials, the gem5 L0 architecture gate and the
-   V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `361` tests
+   G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
+   dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
+   the V3/V4/V5 level meta rows;
+5. checks a fixed **count contract** per row (for example Python `428` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -155,7 +156,7 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 361 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 428 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
@@ -174,6 +175,8 @@ same change.
 | `tmu-unit` | `tmu-tb summary:` + `cache-tb summary:` |
 | `soc-default` / `soc-ring` / `soc-mmu` | `soc_tb: PASS` |
 | `gem5-arch-gate` | 32 golden vectors (`0x20`) |
+| `deqp-vk-api` | 22 tracked host cases when `DEQP_VK_BIN` is set; SKIP otherwise |
+| `deqp-vk-sim` | 21 tracked sim cases when `DEQP_VK_BIN` and `aurora_sim` exist; SKIP otherwise |
 
 The four legacy tensor/LLM/MMA/cooperative-matrix entries
 (`llm_extensions`, `coopmat_lowering`, `demo_llm`, `demo_coopmat`) and the
@@ -220,7 +223,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 361-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 428-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
@@ -248,7 +251,8 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | `g5-mma-system` | V2/V5 | legacy | MMA system differential; no MMA build is required |
 | `v3-calibrated-timing` | V3 | meta | L1 calibration evidence exists, but the ±15% target is not met and the model is tied to an older RTL snapshot |
 | `fpga-emulation` | V4 | meta | no synthesis/FPGA/board evidence |
-| `deqp-vk` | V5 | meta | no Vulkan 1.3 graphics + general-compute CTS result; see [`17-conformance.md`](17-conformance.md) |
+| `deqp-vk-api` | V5 | core | tracked dEQP-VK host subset (22 cases); SKIP without a user-supplied `DEQP_VK_BIN` |
+| `deqp-vk-sim` | V5 | core | tracked dEQP-VK RTL graphics/compute subset (21 cases); SKIP without `DEQP_VK_BIN` or `aurora_sim` |
 
 ### 5.1 Level status
 
@@ -259,7 +263,7 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 | V2 | SKIP | no in-tree RTL/SoC artifacts; the SoC/RTL/graphics rows need a rebuild at this revision |
 | V3 | SKIP | gem5 **L0** passes 32 vectors; L1 calibration v1 and a 5-kernel held-out validation exist, so the ±15% target is not met and model v1 needs a refit |
 | V4 | SKIP | no FPGA/emulation work |
-| V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; RTL CTest, texture/MSAA coverage and the Vulkan 1.3 graphics + general-compute CTS are SKIPs |
+| V5 | SKIP | host API/graphics CTest and LLVM compiler rows are available; the dEQP-VK harness exists and SKIPs without `DEQP_VK_BIN`; RTL CTest, texture/MSAA coverage and a real Vulkan 1.3 graphics + general-compute CTS result are SKIPs |
 
 `V0 = PASS` here means the V0 rows that ran passed. It does **not** mean V0
 closure: the missing list in the manifest (`levels.V0.missing`) is the
@@ -275,7 +279,8 @@ authority.
   external binary, recorded by SHA-256 but not built here.
 - The legacy MMA model suite is excluded from the Python denominator; no MMA
   skip is counted as evidence.
-- V3 calibrated timing, V4 FPGA and V5 CTS are absent.
+- V3 calibrated timing, V4 FPGA and a real V5 CTS result are absent; the CTS
+  harness is present and SKIPs without a user-supplied `DEQP_VK_BIN`.
 - A development diagnostic against the shared main-checkout `build/` executed
   stale rows. The gate now (a) rejects foreign project artifacts unless
   `--allow-external-artifacts` is passed and (b) fails the run if any
@@ -306,7 +311,7 @@ authority.
 | V2 | Full-system UMA/DRAM, IOMMU, contexts/preemption, fault matrix (AXI/ECC/IOMMU/hang), 24 h soak; the current SoC is 4 MiB on-chip SRAM and a bring-up rasterizer |
 | V3 | L1/L2 timing model, calibration report `model vN ↔ RTL commit`, held-out benchmark error table; no performance claim is possible from L0 |
 | V4 | Synthesis target, FPGA flow, bitstream, frequency/utilization/power estimate, 24 h board soak |
-| V5 | Tracked dEQP-VK **Vulkan 1.3 graphics + general-compute** subset with expected-failure file, validation-layer run (errors as failures), RTL graphics/texture/MSAA coverage beyond the current ICD demos |
+| V5 | A real run of the tracked dEQP-VK **Vulkan 1.3 graphics + general-compute** subset with no unexplained failure, a validation-layer-clean result, and RTL graphics/texture/MSAA coverage beyond the current ICD demos; the harness and expected-failure policy exist, the result does not |
 
 G8.2–G8.7 remain open. This increment only makes the current evidence
 executable, count-checked, provenance-checked and honest about its gaps. The
