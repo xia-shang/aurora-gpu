@@ -1705,7 +1705,7 @@ compression.
 ### G7 — Front-end, contexts, preemption and firmware
 
 **Status:** partial (multi-ring + per-context hang watchdog + G7.5 user-space
-ABI slice). The `CommandProcessor` now
+ABI slice + G7.4a nested-IRQ/idle firmware). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -1777,7 +1777,7 @@ coherence); see cp-abi §9.2.
 | G7.1 | CP/queue engine v2: multiple hardware rings (graphics/compute/copy), doorbells, priorities, per-ring fences and IRQs (D7). | RTL + CP TB + ring-wrap tests. | Concurrent rings retire independently; fences are per-ring. |
 | G7.2 | Contexts: per-process GPU page tables (G4), ASID/VMID, context save/restore areas for RF, shared memory, scoreboards and CP state (D8). | RTL + firmware + save/restore tests. | Contexts restore bit-exactly across compute and graphics. |
 | G7.3 | Preemption: boundary-first, then warp/triangle boundaries; drain/abort; watchdog; measured latency budget. | RTL + firmware + latency test. | Preemption latency is measured and bounded; a hung context can be preempted. |
-| G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. |
+| G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; real clock/power gating, live update and I-cache/MPU/ECC open.** |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
 
@@ -1812,12 +1812,32 @@ Context 0 resets to the legacy physical-address ABI; the global `MMU_*` window
 still owns the MMUs when no ring context requests translation. Remaining G7.2 work: a shared
 GPU MMU/PASID beyond the per-CU MMU, two-stage translation, remote/device TLB
 shootdown, per-context U/S/SUM/MXR, and full save/restore of RF/shared/
-scoreboards/CP state. G7.4 remains at its prior bring-up level. The remaining
-named work for this phase is: nested MCU IRQ handling, a shared GPU
+scoreboards/CP state.
+G7.4's first increment (G7.4a) adds **bounded nested MCU interrupts and a
+functional idle/clock-gating policy**. `start.S` saves/restores q0..q3 as well
+as the caller-saved GPRs; `MCU_IRQ_MASK` gates CP fence/fault (bit3), trap
+(bit4) and preemption (bit5) sources. A fence IRQ that arrives while LAUNCH or
+FENCE_WAIT is active is dispatched at a safe point at depth 2
+(`IRQ_NEST_MAX`/`IRQ_NESTED_TOTAL`), while a mailbox command that arrives
+during an active handler is counted (`IRQ_PENDING_NEST`) and tail-chained after
+`retirq`; the in-flight command snapshots `MBOX_IN` before the ACK so the late
+command cannot corrupt it, and `IRQ_LOST` stays 0. The firmware enters a
+host-programmed idle state after a quiet period with no mailbox, preemption,
+CP IRQ or busy context, and a mailbox/doorbell/preemption/fence IRQ wakes it.
+The RTL models gating functionally: it counts idle cycles, idle entries, wakes
+and per-wake latency in the `0x1520` MCU evidence window. `UPDATE_CHECK`
+validates a staged image header (magic/length/checksum) as a safe-boot
+handshake; live/A/B/signed update, real clock or power-domain gating,
+per-context power states, MCU I-cache/MPU/ECC and a reset sequencer remain
+missing. Evidence: `--mcu-test` 84 stages, **65,376 cycles**, including
+nested hold/tail-chain, depth-2 fence dispatch, idle→wake latency/counters and
+update accept/reject; `tests/run_gpu_mcu_sim.py` asserts every stage.
+The remaining named work for this phase is: a shared GPU
 MMU/PASID and two-stage translation, a kernel shim and a simulator/gem5
 `CP_CTX` submission path, per-context reset/drain of in-flight CU/raster/ROP
-state, full context save/restore, replay from a first-fault record, and
-host-coherent (or uncached) ring publication.
+state, full context save/restore, replay from a first-fault record,
+host-coherent (or uncached) ring publication, real power/clock gating, and a
+live firmware-update/boot-ROM protocol.
 
 **Deliverables:** multi-ring CP; context save/restore; preemption; production
 firmware; driver ABI; per-context reset. **Exit criteria:** (a) multi-context

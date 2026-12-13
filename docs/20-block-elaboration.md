@@ -427,10 +427,10 @@ neither failure belongs to the macro:
 
 * **MCU/IOMMU/ctx1.** The failing run (`build/logs/mcu_revert.log`) booted a
   **2476-byte** `build/gpu-fw/gpu_fw.bin`, an image older than the
-  `sw/gpu-fw` sources (the current image is 3944 bytes). That image predates
+  `sw/gpu-fw` sources (the current image is 5876 bytes). That image predates
   `0761d21` ("route the MCU aperture through the device IOMMU"), so the
   `mcu-iommu-*` and ctx1 stages were simply not in the firmware. After
-  rebuilding the image, the same RTL passes all **57 stages / 55 977 cycles**
+  rebuilding the image, the same RTL passes all **84 stages / 65 376 cycles**
   — and the failing log was taken *after* the revert, i.e. on the reverted
   build. `tests/run_gpu_mcu_sim.py` now rebuilds an image that is older than
   its sources even when `--skip-build` is passed, and prints its size.
@@ -549,7 +549,7 @@ bench below. Evidence on the block-flow build:
 | Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 7 kernels, coalesced vs serialised byte-identical |
 | Smoke (vecadd/saxpy/shared reduce) | `python3 tests/run_smoke_sim.py` | **PASS**: 1 536 words each, 1 018/7 162/3 066 cycles |
 | G3 slice | `python3 tests/run_g3_sim.py` | **PASS**: two-warp scheduler and shared-bank probe counters |
-| MCU firmware (CP ring via MCU, IOMMU, preemption) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 57 stages, 55 977 cycles |
+| MCU firmware (CP ring via MCU, IOMMU, preemption) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 84 stages, 65 376 cycles |
 | CP unit bench (`CP.sv`'s module class) | `tests/cp/run.sh` | **PASS**: 0 failures, 131 cycles, 8 launches, 1 raster start, 1 ROP start |
 | ROP unit bench (`ROP.sv`'s module class) | `python3 tests/rop/run_rop.py` | **PASS**: 10/10 jobs match the reference model (depth/blend/viewport/fault cases) |
 

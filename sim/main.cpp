@@ -123,6 +123,22 @@ static constexpr uint16_t REG_MCU_MEM_BASE_LO = 0x02f0;
 static constexpr uint16_t REG_MCU_MEM_BASE_HI = 0x02f4;
 static constexpr uint16_t REG_MCU_CONTEXT = 0x02f8;
 static constexpr uint16_t REG_MCU_PREEMPT = 0x02fc;
+// G7.4 second MCU window: idle/wake counters and IRQ evidence.
+static constexpr uint16_t REG_MCU_EXT_IDLE_CTL = 0x1520;
+static constexpr uint16_t REG_MCU_EXT_IDLE_STATUS = 0x1524;
+static constexpr uint16_t REG_MCU_EXT_IDLE_COUNT = 0x1528;
+static constexpr uint16_t REG_MCU_EXT_WAKE_COUNT = 0x152c;
+static constexpr uint16_t REG_MCU_EXT_IDLE_CYCLES = 0x1530;
+static constexpr uint16_t REG_MCU_EXT_WAKE_LAT_LAST = 0x1534;
+static constexpr uint16_t REG_MCU_EXT_WAKE_LAT_MAX = 0x1538;
+static constexpr uint16_t REG_MCU_EXT_IRQ_NEST_MAX = 0x153c;
+static constexpr uint16_t REG_MCU_EXT_IRQ_COUNT = 0x1540;
+static constexpr uint16_t REG_MCU_EXT_IRQ_PENDING_NEST = 0x1544;
+static constexpr uint16_t REG_MCU_EXT_IRQ_LOST = 0x1548;
+static constexpr uint16_t REG_MCU_EXT_IRQ_ORDER = 0x154c;
+static constexpr uint16_t REG_MCU_EXT_CP_BUSY_MASK = 0x1550;
+static constexpr uint16_t REG_MCU_EXT_IRQ_NESTED_TOTAL = 0x1554;
+static constexpr uint16_t REG_MCU_EXT_BOOT_INFO = 0x1558;
 
 static constexpr uint32_t MCU_RAM_BYTES = 16 * 1024;
 static constexpr uint32_t MCU_STATUS_FW_READY = 0x2;
@@ -147,6 +163,9 @@ static constexpr uint32_t MCU_CMD_IRQ_MODE = 0x18;
 static constexpr uint32_t MCU_CMD_IRQ_STATS = 0x19;
 static constexpr uint32_t MCU_CMD_IOMMU_REG = 0x1a;
 static constexpr uint32_t MCU_CMD_IOMMU_CLEAR = 0x1b;
+static constexpr uint32_t MCU_CMD_IRQ_HOLD = 0x1c;
+static constexpr uint32_t MCU_CMD_BOOT_INFO = 0x1d;
+static constexpr uint32_t MCU_CMD_UPDATE_CHECK = 0x1e;
 
 // G4.5 MCU-internal device-IOMMU register offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_IOMMU_STATUS = 0x00c4;
@@ -849,6 +868,167 @@ static bool run_mcu_test() {
   all &= mcu_cmd(MCU_CMD_IRQ_MODE, 0u, &v, &st) &&
          report("mcu-irq-disarm", st == 0 && v == 0u, v, st);
   host_write(REG_MCU_IRQ_MASK, 0u);
+
+  // ---------------------------------------------------------- G7.4 nested IRQ
+  // Re-arm command + CP-fence IRQs. HOLD is a bounded command that services
+  // nested sources at safe points. While it runs the host deliberately posts a
+  // second command (violating single-outstanding) so the new command arrives
+  // during an active handler. The firmware cannot dispatch it nested without
+  // corrupting the in-flight reply, so it counts it and leaves it latched; the
+  // core tail-chains a second entry after retirq. Both replies must survive.
+  host_write(REG_MCU_IRQ_MASK, 1u | 8u);
+  all &= mcu_cmd(MCU_CMD_IRQ_MODE, 1u, &v, &st) &&
+         report("mcu-irq-rearm", st == 0 && v == 1u, v, st);
+
+  const uint32_t hold_arg = 0x5a5a00c8u;
+  host_write(REG_MCU_MBOX_IN, hold_arg);
+  host_write(REG_MCU_MBOX_IN_CTL, 1u | (MCU_CMD_IRQ_HOLD << 8));
+  const bool hold_consumed =
+      mcu_wait(REG_MCU_MBOX_IN_CTL, 1u, 0u, 500000, "irq-hold consumed");
+  host_write(REG_MCU_MBOX_IN, 0xfeedfaceu);
+  host_write(REG_MCU_MBOX_IN_CTL, 1u | (MCU_CMD_PING << 8));
+  const bool hold_reply =
+      mcu_wait(REG_MCU_MBOX_OUT_CTL, 1u, 1u, 40000, "irq-hold reply");
+  const uint32_t hold_out = host_read(REG_MCU_MBOX_OUT);
+  all &= report("mcu-irq-nested-hold",
+                hold_consumed && hold_reply && hold_out == hold_arg,
+                hold_out, hold_reply ? 0u : 1u);
+  // The reply slot is intentionally not released yet: the nested PING must
+  // overwrite it with its own data after the hold command returns.
+  uint32_t ping_out = 0;
+  bool ping_seen = false;
+  for (int i = 0; i < 100000 && !ping_seen; i++) {
+    step();
+    ping_out = host_read(REG_MCU_MBOX_OUT);
+    ping_seen = ping_out == 0xfeedfaceu;
+  }
+  // Let the second reply fully commit (data store then MBOX_OUT_SET) before
+  // releasing, and clear any late re-validation from that two-store sequence.
+  for (int i = 0; i < 100; i++) step();
+  const uint32_t ping_ctl = host_read(REG_MCU_MBOX_OUT_CTL);
+  host_write(REG_MCU_MBOX_OUT_CTL, 1u);
+  for (int i = 0; i < 20; i++) step();
+  host_write(REG_MCU_MBOX_OUT_CTL, 1u);
+  all &= report("mcu-irq-nested-ping",
+                ping_seen && (ping_ctl & 1u) != 0 &&
+                    ((ping_ctl >> 8) & 0xffu) == 0u,
+                ping_out, (ping_ctl >> 8) & 0xffu);
+  all &= report("mcu-irq-pending-nest",
+                (host_read(REG_MCU_EXT_IRQ_PENDING_NEST) & 0xffffu) >= 1u,
+                host_read(REG_MCU_EXT_IRQ_PENDING_NEST));
+
+  // A fence IRQ arrives while the LAUNCH command is waiting for its fence.
+  // The wait loop dispatches it at depth 2; the same kernel output is checked
+  // again, so nested delivery cannot have dropped the completion.
+  all &= mcu_cmd(MCU_CMD_LAUNCH, 0x3200u, &v, &st) &&
+         report("mcu-irq-nested-launch", st == 0 && v == 5u, v, st);
+  bool nested_out = true;
+  for (int i = 0; i < 32; i++) {
+    if (get_word(0x1200 + 4 * i) != 100u + 2u * (uint32_t)i)
+      nested_out = false;
+  }
+  all &= report("mcu-irq-nested-output", nested_out, get_word(0x1200), 0);
+  const uint32_t nest_max = host_read(REG_MCU_EXT_IRQ_NEST_MAX);
+  const uint32_t nested_total = host_read(REG_MCU_EXT_IRQ_NESTED_TOTAL);
+  all &= report("mcu-irq-nest-max", nest_max >= 2u, nest_max, 0);
+  all &= report("mcu-irq-nested-total", nested_total >= 1u, nested_total, 0);
+  const uint32_t irq_order = host_read(REG_MCU_EXT_IRQ_ORDER);
+  all &= report("mcu-irq-order",
+                (irq_order & 3u) != 0u && ((irq_order >> 2) & 3u) != 0u,
+                irq_order, 0);
+  all &= report("mcu-irq-lost", host_read(REG_MCU_EXT_IRQ_LOST) == 0u,
+                host_read(REG_MCU_EXT_IRQ_LOST), 0);
+  all &= report("mcu-irq-no-trap",
+                (host_read(REG_MCU_STATUS) & MCU_STATUS_TRAP) == 0u,
+                host_read(REG_MCU_STATUS), 0);
+  all &= mcu_cmd(MCU_CMD_IRQ_MODE, 0u, &v, &st) &&
+         report("mcu-irq-redisarm", st == 0 && v == 0u, v, st);
+  host_write(REG_MCU_IRQ_MASK, 0u);
+
+  // ------------------------------------------------------- G7.4 idle and wake
+  // Program a short quiet threshold. The firmware declares idle only after
+  // the mailbox, preemption, CP IRQ and CP-busy inputs are all quiet; a
+  // mailbox/doorbell command is the wake path and the RTL measures latency.
+  host_write(REG_MCU_EXT_IDLE_CTL, 1u | (1u << 8));
+  all &= mcu_wait(REG_MCU_EXT_IDLE_STATUS, 1u, 1u, 100000, "idle entry");
+  all &= report("mcu-idle-enter",
+                (host_read(REG_MCU_EXT_IDLE_STATUS) & 1u) != 0u,
+                host_read(REG_MCU_EXT_IDLE_STATUS), 0);
+  const uint32_t idle0 = host_read(REG_MCU_EXT_IDLE_COUNT);
+  const uint32_t ic0 = host_read(REG_MCU_EXT_IDLE_CYCLES);
+  for (int i = 0; i < 2000; i++) step();
+  const uint32_t ic1 = host_read(REG_MCU_EXT_IDLE_CYCLES);
+  all &= report("mcu-idle-count", idle0 >= 1u, idle0, 0);
+  all &= report("mcu-idle-cycles", ic1 > ic0, ic1, ic0);
+  all &= report("mcu-idle-cp-mask",
+                host_read(REG_MCU_EXT_CP_BUSY_MASK) == 0u,
+                host_read(REG_MCU_EXT_CP_BUSY_MASK), 0);
+
+  const uint32_t wake0 = host_read(REG_MCU_EXT_WAKE_COUNT);
+  all &= mcu_cmd(MCU_CMD_PING, 0x0badf00du, &v, &st) &&
+         report("mcu-idle-wake-ping", st == 0 && v == 0x0badf00du, v, st);
+  const uint32_t wake1 = host_read(REG_MCU_EXT_WAKE_COUNT);
+  const uint32_t lat_last = host_read(REG_MCU_EXT_WAKE_LAT_LAST);
+  const uint32_t lat_max = host_read(REG_MCU_EXT_WAKE_LAT_MAX);
+  all &= report("mcu-idle-wake-count", wake1 > wake0, wake1, wake0);
+  all &= report("mcu-idle-latency",
+                lat_max > 0u && lat_last <= lat_max && lat_max < 200000u,
+                lat_last, lat_max);
+
+  // A doorbell is the other wake path named by the G7.4 exit criteria.
+  all &= mcu_wait(REG_MCU_EXT_IDLE_STATUS, 1u, 1u, 100000, "idle re-entry");
+  const uint32_t head_before = host_read(0x0190);
+  const uint32_t wake2 = host_read(REG_MCU_EXT_WAKE_COUNT);
+  all &= mcu_cmd(MCU_CMD_DOORBELL, head_before, &v, &st) &&
+         report("mcu-idle-wake-doorbell",
+                st == 0 && v == (head_before & 0xfffffff0u), v, st);
+  all &= report("mcu-idle-wake-doorbell-count",
+                host_read(REG_MCU_EXT_WAKE_COUNT) > wake2,
+                host_read(REG_MCU_EXT_WAKE_COUNT), wake2);
+
+  // Disabling the policy returns the MCU to the always-on poll loop.
+  host_write(REG_MCU_EXT_IDLE_CTL, 0u);
+  for (int i = 0; i < 20000; i++) {
+    step();
+    if ((host_read(REG_MCU_EXT_IDLE_STATUS) & 1u) == 0u) break;
+  }
+  all &= report("mcu-idle-disabled",
+                (host_read(REG_MCU_EXT_IDLE_STATUS) & 1u) == 0u,
+                host_read(REG_MCU_EXT_IDLE_STATUS), 0);
+  all &= report("mcu-idle-final-counters",
+                host_read(REG_MCU_EXT_IDLE_COUNT) >= 2u &&
+                    host_read(REG_MCU_EXT_WAKE_COUNT) >= 2u &&
+                    host_read(REG_MCU_EXT_IDLE_CYCLES) > 0u,
+                host_read(REG_MCU_EXT_IDLE_COUNT),
+                host_read(REG_MCU_EXT_WAKE_COUNT));
+
+  // ------------------------------------------------ G7.4 boot/update handshake
+  all &= mcu_cmd(MCU_CMD_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-boot-info",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == 0u, v, st);
+  put_word(0x3600, 0u);                     // wrong magic
+  put_word(0x3604, 1u);
+  put_word(0x3608, 0x1000u);
+  put_word(0x360c, 0u);
+  put_word(0x3610, 0u);
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-update-bad",
+                st == 1u && ((v >> 8) & 0xffu) == 1u, v, st);
+  const uint32_t magic = 0x47505546u;
+  put_word(0x3600, magic);
+  put_word(0x3604, 1u);
+  put_word(0x3608, 0x1000u);
+  put_word(0x360c, 0u);
+  put_word(0x3610, magic + 1u + 0x1000u + 0u);
+  all &= mcu_cmd(MCU_CMD_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-update-good",
+                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
+                    ((v >> 8) & 0xffu) == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-update-status",
+                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
+                    ((v >> 8) & 0xffu) == 0u, v, st);
 
   return all;
 }

@@ -141,7 +141,8 @@ python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
 # save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
-# interrupt-driven mailbox handler. The runner asserts every stage.
+# interrupt-driven mailbox handler + G7.4 nested-IRQ/idle/update stages. The
+# runner asserts every stage (84 stages, 65,376 cycles).
 scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 python3 tests/run_gpu_mcu_sim.py
@@ -154,6 +155,16 @@ shadow, and the test poll-checks the host-visible MCU/CP registers and the
 backing-store timestamp words. The gem5 overlay models the MCU window
 functionally but does not execute RV32I or the aperture DMA path; it is not a
 cycle-accurate substitute for this test.
+
+G7.4 evidence markers in the same 65,376-cycle run: nested IRQs
+(`PASS mcu-irq-nested-hold`, `mcu-irq-nested-ping`, `mcu-irq-nest-max` >= 2,
+`mcu-irq-nested-launch`/`-output`, `mcu-irq-lost` = 0,
+`mcu-irq-no-trap`), idle/wake (`mcu-idle-enter`, `mcu-idle-cycles`,
+`mcu-idle-wake-ping`, `mcu-idle-wake-doorbell`, `mcu-idle-latency` with
+`WAKE_LAT_MAX` nonzero/bounded) and safe boot (`mcu-update-bad` rejected,
+`mcu-update-good` accepted, `mcu-update-status`). The RTL evidence registers
+live in the second MCU window `0x1520..0x1558`; the old host window is
+unchanged.
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values

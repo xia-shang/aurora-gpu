@@ -9,9 +9,13 @@ kernel, and reports `GPU MCU TEST PASS`. The **G4.5 first increment** moves
 the MCU aperture under a per-PASID device IOMMU (identity + remapped page
 tables, PASID isolation, precise faults, flush-by-PASID); the firmware sets it
 up and self-tests it at boot, and the host verifies it through new mailbox
-commands. The gem5
-overlay models the same host window functionally (it does not execute RV32I);
-the RTL firmware is the end-to-end implementation. See
+commands. **G7.4** adds bounded software-nested IRQ dispatch (fence IRQs at
+depth 2, mailbox tail-chaining, q0..q3 saved/restored) and a functional
+idle/clock-gating policy with host-visible idle/wake counters and wake
+latency. The gem5
+overlay models the original host window functionally (it does not execute
+RV32I and does not model the new 0x1520 evidence window); the RTL firmware is
+the end-to-end implementation. See
 [§9](#9-build-and-verification-status).
 
 **Scope.** This is the **G7 hardware multi-ring slice**: the CP now exposes
@@ -20,9 +24,10 @@ and the firmware selects a context through `CP_CTX_SEL` while keeping the
 four-entry software context table and command-boundary preemption. Production
 front-end work still missing: IOMMU coverage of the CP/DMA paths (the MCU
 aperture is translated since G4.5), two-stage/ATS translation, mid-command
-preemption, full CU state save/restore, nested IRQ handling, per-context hang
-detection, CU/raster/ROP drain on reset, host-coherent (or uncached) ring
-publication, MCU I-cache/MPU/ECC and power/clock gating. It is
+preemption, full CU state save/restore, per-context hang detection,
+CU/raster/ROP drain on reset, host-coherent (or uncached) ring publication,
+MCU I-cache/MPU/ECC, and real clock/power-domain gating (G7.4 provides the
+functional idle state and counters). It is
 defined in
 [`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
 its full-system evidence is V1/V2 in
@@ -92,8 +97,8 @@ The window lives in the free 0x02c0..0x02ff slot between the global perf block
 | `0x02d0` | `MCU_MBOX_IN_CTL` | RW | write bit0=1 to post a command; opcode in `[15:8]`; bit1=1 cancels |
 | `0x02d4` | `MCU_MBOX_OUT` | RO | MCU -> host reply argument |
 | `0x02d8` | `MCU_MBOX_OUT_CTL` | RO | bit0 valid, bit1 error, `[15:8]` status; write bit0=1 to release |
-| `0x02dc` | `MCU_IRQ_STATUS` | RO | bit0 command pending, bit1 reply, bit2 trap |
-| `0x02e0` | `MCU_IRQ_MASK` | RW | bit0 deliver command IRQ to the MCU, bit1 deliver reply IRQ to the host |
+| `0x02dc` | `MCU_IRQ_STATUS` | RO | bit0 command pending, bit1 reply, bit2 trap, bit3 preemption, bit4 any CP IRQ |
+| `0x02e0` | `MCU_IRQ_MASK` | RW | bit0 deliver command IRQ to the MCU, bit1 reply IRQ to the host, bit3 CP fence/fault IRQ to the MCU, bit4 trap IRQ, bit5 preemption IRQ |
 | `0x02e4` | `MCU_RAM_ADDR` | RW | firmware SRAM byte address (word aligned) |
 | `0x02e8` | `MCU_RAM_DATA` | RW | firmware SRAM load data |
 | `0x02ec` | `MCU_RAM_WE` | W1P | write `RAM_DATA` at `RAM_ADDR`, then auto-increment by 4 |
@@ -101,6 +106,30 @@ The window lives in the free 0x02c0..0x02ff slot between the global perf block
 | `0x02f4` | `MCU_MEM_BASE_HI` | RW | GPU aperture base `[39:32]` |
 | `0x02f8` | `MCU_CONTEXT` | RO | current context `[15:0]`, completed switches `[31:16]` |
 | `0x02fc` | `MCU_PREEMPT` | W1P/RO | write bit0=1 requests a context switch; read bit0 pending, bit1 acknowledged |
+
+### 3.1a G7.4 idle/IRQ evidence window (`0x1520..0x155b`)
+
+The original 16-register window is full, so G7.4 adds a second, read-mostly
+window after the L2 slice counters. It is RTL/firmware only; the gem5
+functional model keeps the original window.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1520` | `MCU_EXT_IDLE_CTL` | RW | bit0 enable idle policy, `[15:8]` quiet threshold in poll iterations |
+| `0x1524` | `MCU_EXT_IDLE_STATUS` | RO | bit0 idle, bit1 wake event pending, bit2 gated-state model, `[7:4]` state (0 active/1 idle/2 waking), `[11:8]` CP-busy mask |
+| `0x1528` | `MCU_EXT_IDLE_COUNT` | RO | idle entries |
+| `0x152c` | `MCU_EXT_WAKE_COUNT` | RO | idle exits caused by a wake event |
+| `0x1530` | `MCU_EXT_IDLE_CYCLES` | RO | MCU clock cycles spent in the idle state |
+| `0x1534` | `MCU_EXT_WAKE_LAT_LAST` | RO | cycles from the wake event to the firmware's idle-exit store |
+| `0x1538` | `MCU_EXT_WAKE_LAT_MAX` | RO | worst observed wake latency |
+| `0x153c` | `MCU_EXT_IRQ_NEST_MAX` | RO | deepest software nested-IRQ depth |
+| `0x1540` | `MCU_EXT_IRQ_COUNT` | RO | IRQ handler entries (low 16 bits) |
+| `0x1544` | `MCU_EXT_IRQ_PENDING_NEST` | RO | commands that arrived during an active handler |
+| `0x1548` | `MCU_EXT_IRQ_LOST` | RO | lost commands/IRQs; must stay 0 |
+| `0x154c` | `MCU_EXT_IRQ_ORDER` | RO | last four IRQ sources, 2 bits each (1 mailbox, 2 fence, 3 preempt) |
+| `0x1550` | `MCU_EXT_CP_BUSY_MASK` | RO | per-CP-context activity input (busy bits) |
+| `0x1554` | `MCU_EXT_IRQ_NESTED_TOTAL` | RO | nested dispatches serviced |
+| `0x1558` | `MCU_EXT_BOOT_INFO` | RO | `[7:0]` firmware version, `[15:8]` update status, `[31:16]` staged image length |
 
 ### 3.2 MCU (PicoRV32) address map
 
@@ -156,6 +185,12 @@ the same UMA path as every other GPU master.
 | `0x40d8` | `CP_CTX_PT_ENABLE` | RW | bit0: `CP_CTX_SEL` runs with CU translation (G7.2) |
 | `0x40dc`/`0x40e0` | `CP_CTX_PT_SATP_LO/HI` | RW | `satp` root PPN / MODE+ASID for `CP_CTX_SEL` |
 | `0x40e4` | `CP_CTX_PT_VMID` | RW | software VMID tag `[7:0]` (no MMU effect yet) |
+| `0x40e8` | `PWR_CTL` | RW | G7.4 idle policy: bit0 enable, `[15:8]` quiet threshold |
+| `0x40ec` | `PWR_STATE` | W | write bit0=1 to declare idle, bit0=0 to leave idle |
+| `0x40f0` | `IRQ_STATS0` | RW | `[7:0]` max depth, `[15:8]` pending-nested, `[23:16]` lost, `[31:24]` fence events |
+| `0x40f4` | `IRQ_STATS1` | RW | `[15:0]` handler entries, `[31:16]` nested dispatches |
+| `0x40f8` | `IRQ_ORDER` | RW | last four IRQ sources, 2 bits each |
+| `0x40fc` | `BOOT_INFO` | RW | version/update-status/staged-length word |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -233,6 +268,9 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x19` | `IRQ_STATS` | 0 | IRQ handler entry count |
 | `0x1a` | `IOMMU_REG` | MCU IOMMU MMIO offset (`0xa4..0xd4`) | the 32-bit IOMMU register, or `0xffff_ffff`/error for an out-of-range offset |
 | `0x1b` | `IOMMU_CLEAR` | 0 | 0, after clearing the sticky IOMMU fault record |
+| `0x1c` | `IRQ_HOLD` | bounded loop count (`& 0xffff`, 0 -> 1) | argument, after servicing nested sources at safe points |
+| `0x1d` | `BOOT_INFO` | 0 | boot/version/update word (`MCU_REG_BOOT_INFO`) |
+| `0x1e` | `UPDATE_CHECK` | GPU address of an 8-word image header | status word `[7:0]` version, `[15:8]` update status, `[31:16]` staged length |
 
 ### 4.1 Context descriptor
 
@@ -317,8 +355,30 @@ mailbox to the interrupt path:
 
 `IRQ_MODE 0` returns to polling; the host should also clear `MCU_IRQ_MASK.bit0`.
 `IRQ_STATS` returns the handler entry count, which the test uses to prove the
-command was serviced by the interrupt path rather than the poll loop. There is
-one non-nested handler and no per-command latency bound yet.
+command was serviced by the interrupt path rather than the poll loop.
+
+**G7.4 nested/re-entrant handling.** `MCU_IRQ_MASK` now also gates the CP
+fence/fault IRQ on bit3 (core IRQ line bit1), the fatal trap latch on bit4
+(line bit2) and host preemption on bit5 (line bit3). `start.S` saves q0..q3
+(return PC and EOI mask) in addition to the caller-saved GPRs and restores
+them before `retirq`, so a second entry cannot corrupt the outer return state.
+PicoRV32 serialises hardware entries while `irq_active` is set, so:
+
+- a *fence* IRQ that arrives during a long command (LAUNCH/FENCE_WAIT) is
+  dispatched at a safe point inside that command by `irq_service_nested()` at
+  depth 2, recorded in `IRQ_NEST_MAX`/`IRQ_NESTED_TOTAL`, and the command keeps
+  waiting on the same fence;
+- a *mailbox* command that arrives during an active handler is counted in
+  `IRQ_PENDING_NEST` and left latched; the core takes a second entry
+  immediately after `retirq` (tail-chaining) and services it then. The
+  in-flight command uses an argument snapshot taken before `MBOX_IN_ACK`, so
+  the late command cannot corrupt it;
+- an event seen by both the inner and outer handler is acknowledged exactly
+  once; `IRQ_LOST` stays 0.
+
+This is bounded cooperative nesting, not mid-command CU preemption: nested
+dispatch only happens at the command's wait safe points, and the handler does
+not interrupt arbitrary ring/descriptor updates.
 
 ### 4.5 Device-IOMMU boot self-test
 
@@ -344,6 +404,38 @@ translates them. The testbench preloads the remapped pages with sentinels
 (`0x1091_0000`, `0x1091_1000`, `0x1091_2000`); the self-test restores the
 read-only leaf and leaves PASID 0 selected, translation enabled and the fault
 record clear.
+
+### 4.6 G7.4 idle and functional clock gating
+
+Idle policy is host-controlled through `MCU_EXT_IDLE_CTL`/`PWR_CTL` (bit0
+enable, `[15:8]` quiet threshold). When enabled and the scheduler has no
+mailbox command, host preemption, CP IRQ or busy CP context for the threshold
+number of poll iterations, firmware writes `PWR_STATE=1`. One MCU-level state
+is used; the context-activity input is the per-CP-ring busy mask
+(`MCU_EXT_CP_BUSY_MASK`). Per-context power domains are explicitly deferred.
+
+The RTL models gating functionally rather than stopping the PicoRV32 clock:
+while `PWR_STATE.bit0` is set it counts `IDLE_CYCLES`, and on the first wake
+event (mailbox command, including `DOORBELL`, host preemption, or any CP IRQ)
+it starts measuring cycles until firmware writes `PWR_STATE=0`. That cycle
+count is `WAKE_LAT_LAST`/`WAKE_LAT_MAX`; `IDLE_COUNT`/`WAKE_COUNT` count
+entries and event-driven exits. No power or energy numbers are fabricated.
+Default policy is disabled, preserving the always-on heartbeat behaviour for
+older hosts; `--mcu-test` enables it explicitly.
+
+### 4.7 G7.4 safe-boot / update handshake
+
+`MCU_CMD_UPDATE_CHECK` validates an 8-word image header staged in GPU memory:
+magic `0x4750_5546` ("GPUF"), version, length (`1..16384`), entry and an
+additive checksum of the first four words. The verdict, version and accepted
+length are latched in `BOOT_INFO` (`0x40fc` and `MCU_EXT_BOOT_INFO`). Status 0
+means the image may be installed by the existing reset + RAM-window reload
+path; nonzero rejects it with `BAD_MAGIC`/`BAD_LENGTH`/`BAD_CHECKSUM`.
+
+This is a bounded *safe-boot handshake*, not a live firmware update: the
+running firmware never overwrites its own SRAM, there is no A/B slot, rollback
+counter or authenticated image signature yet. A genuine update protocol needs a
+boot ROM/loader and a persistent slot, both out of scope for G7.4.
 
 ## 5. Boot flow
 
@@ -438,10 +530,13 @@ without touching another context.
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
   DISPATCH descriptor is future work, as is a hardware doorbell per ring.
-- **Mailbox is single-outstanding; IRQ mode is one non-nested handler.** The
-  default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler for the
-  command line. There is no shared-memory multi-slot mailbox, no per-command
-  latency bound, and no nested/preemptible reply handling yet.
+- **Mailbox is single-outstanding; nesting is bounded and cooperative.** The
+  default path polls; `IRQ_MODE` installs a real PicoRV32 IRQ handler. G7.4
+  saves q0..q3, dispatches fence IRQs inside long commands at depth 2, and
+  tail-chains a mailbox command that arrives during a handler without losing
+  it. There is no arbitrary-depth hardware nesting (PicoRV32 holds
+  `irq_active`), no shared-memory multi-slot mailbox, and no per-command
+  latency bound. A trap is a fatal latched event, not a recoverable IRQ.
 - **SRAM is a combinational-read `Mem` in Chisel.** Verilator-correct and
   synthesizable as distributed RAM; production should use a registered-read
   block RAM (the PicoRV32 ready handshake already supports the extra cycle).
@@ -455,10 +550,13 @@ without touching another context.
   not execute the firmware or a CP dispatch); `IRQ_MODE` reports the requested
   mode and `IRQ_STATS` returns 0 because the model processes commands
   synchronously. The host MMIO window is unchanged.
-- **No power/clock gating, reset sequencer, watchdog or firmware update
-  protocol** yet. There is no per-context hang detection around a wedged
-  command; the CP watchdog is a global timeout (`timeoutCycles`) that faults
-  the executing context, not a scheduler-level hang policy.
+- **Idle/clock gating is a functional model, not a power domain.** G7.4
+  declares idle, counts gated cycles and measures wake latency, but the
+  PicoRV32 clock is not physically stopped and there is no power/thermal
+  telemetry or per-context power state. Firmware update is a header-validation
+  handshake only (no live SRAM update, A/B slot or signature). There is no
+  reset sequencer in firmware; the per-context hang detection lives in the CP
+  (G7.6), not in a scheduler-level policy.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
   kernel from firmware; it is ignored while the CP is enabled. Production
   firmware uses the CP ring.
@@ -483,31 +581,46 @@ without touching another context.
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/g4e`, based on master `e9ea75d`)
+Verified in this worktree (branch `feature/g74`, based on master `152a8e9`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 3944 B (16 KiB limit) |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 5876 B (16 KiB limit) |
 | Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
 | Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 258.6 s Verilator walltime (1.66 GB allocated); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 57 named stages, **55,977 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 57 stages |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 84 named stages, **65,376 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 84 stages |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
 | `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass, 25 tests |
 | SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | **PASS**: `--mmu` 198,946 cycles (`MMU FAULT OK`/`MMU CTX OK`/`IFETCH OK`/`IFETCH FAULT OK`), default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
 | gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
 
-The 57 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 84 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
-switch/head/fence), the firmware-built `DISPATCH` and the IRQ-mode group. The
-launch executes 32 threads of the `vecadd` kernel and the test checks all 32 output words
-(`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`). IRQ mode still uses the
-single non-nested PicoRV32 handler described in §7; the wall time is
-dominated by the `-O0` Verilator model, not by the firmware.
+switch/head/fence), the firmware-built `DISPATCH`, the original IRQ-mode
+group, and the G7.4 groups:
+
+- nested IRQ: `mcu-irq-nested-hold` (a second command posted during an active
+  handler survives), `mcu-irq-nested-ping` (tail-chained reply),
+  `mcu-irq-pending-nest`, `mcu-irq-nested-launch`/`-output` (fence IRQ
+  serviced at depth 2 during LAUNCH, 32 output words still exact),
+  `mcu-irq-nest-max` (>=2), `mcu-irq-nested-total`, `mcu-irq-order`,
+  `mcu-irq-lost` (0) and `mcu-irq-no-trap`;
+- idle/wake: `mcu-idle-enter`, `-count`, `-cycles` (counter advances while
+  idle), `-cp-mask` (no CP busy), `-wake-ping`/`-wake-count`, `-latency`
+  (`WAKE_LAT_MAX` nonzero and bounded), `-wake-doorbell` and
+  `-wake-doorbell-count`, `-disabled`, `-final-counters`;
+- safe boot: `mcu-boot-info`, `mcu-update-bad` (bad magic rejected),
+  `mcu-update-good` (length/checksum accepted) and `mcu-update-status`.
+
+The launch executes 32 threads of the `vecadd` kernel and the test checks all
+32 output words (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`). The wall
+time is dominated by the `-O0` Verilator model (~217 s for this 65,376-cycle
+run), not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

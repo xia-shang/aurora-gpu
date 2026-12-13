@@ -32,10 +32,13 @@ _boot:
     j       3b
 
 _irq_entry:
-    /* PicoRV32 jumps here with the interrupted PC saved in q0 (x32) because
-     * ENABLE_REGS_16_31/QREGS are on.  Save every caller-saved register the C
-     * handler may clobber, call it, then return with retirq. */
-    addi    sp, sp, -64
+    /* PicoRV32 jumps here with the interrupted PC saved in q0 (x32) and the
+     * serviced IRQ mask in q1 because ENABLE_REGS_16_31/QREGS are on.  Save
+     * every caller-saved register the C handler may clobber *and* all four q
+     * registers: the firmware supports nested/re-entrant IRQ dispatch, so a
+     * later entry or a handler helper may overwrite q0/q1.  The C handler
+     * restores q0/q1 before retirq, which is what makes nested delivery safe. */
+    addi    sp, sp, -80
     sw      ra, 60(sp)
     sw      t0, 56(sp)
     sw      t1, 52(sp)
@@ -52,7 +55,24 @@ _irq_entry:
     sw      t4, 8(sp)
     sw      t5, 4(sp)
     sw      t6, 0(sp)
+    /* Save the interrupt-controller q registers (getq t0, qN). */
+    .word   0x0000428b          /* getq t0, q0 */
+    sw      t0, 64(sp)
+    .word   0x0000c28b          /* getq t0, q1 */
+    sw      t0, 68(sp)
+    .word   0x0001428b          /* getq t0, q2 */
+    sw      t0, 72(sp)
+    .word   0x0001c28b          /* getq t0, q3 */
+    sw      t0, 76(sp)
     call    irq_handler
+    lw      t0, 64(sp)
+    .word   0x0202a00b          /* setq q0, t0 */
+    lw      t0, 68(sp)
+    .word   0x0202a08b          /* setq q1, t0 */
+    lw      t0, 72(sp)
+    .word   0x0202a10b          /* setq q2, t0 */
+    lw      t0, 76(sp)
+    .word   0x0202a18b          /* setq q3, t0 */
     lw      ra, 60(sp)
     lw      t0, 56(sp)
     lw      t1, 52(sp)
@@ -69,7 +89,7 @@ _irq_entry:
     lw      t4, 8(sp)
     lw      t5, 4(sp)
     lw      t6, 0(sp)
-    addi    sp, sp, 64
+    addi    sp, sp, 80
     .word   0x0400000b          /* retirq */
 
     .size _start, .-_start

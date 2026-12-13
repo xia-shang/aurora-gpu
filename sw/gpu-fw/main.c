@@ -68,12 +68,39 @@ struct gpu_ctx {
     u32 fence_hi;
 };
 
+/* IRQ_STATUS bits (MCU-internal MMIO). */
+#define IRQ_STATUS_CMD      0x1u
+#define IRQ_STATUS_CP       0x10u   /* bit4: any CP fence/fault IRQ */
+#define IRQ_STATUS_PREEMPT  0x8u    /* bit3: host preemption pending */
+
 static struct gpu_ctx ctx[NUM_CONTEXTS];
 static u32 current_ctx;
 static u32 ctx_switches;
 static u32 heartbeat;
+/* Snapshot of MBOX_IN taken before the ACK. A command that arrives while a
+ * handler is still running may overwrite MBOX_IN; the in-flight command must
+ * keep the argument it was dispatched with. */
+static u32 mbox_arg;
 static volatile u32 irq_count;
 static u32 irq_mode;
+
+/* G7.4 nested-IRQ accounting. `irq_depth` is > 1 only when a long command
+ * calls irq_service_nested() at a safe point; hardware entries are serialised
+ * by PicoRV32's irq_active latch, so a new command that arrives during a
+ * handler stays pending and is taken immediately after retirq (tail-chained,
+ * never lost). */
+static u32 irq_depth;
+static u32 irq_nest_max;
+static u32 irq_nested_total;
+static u32 irq_pending_nest;
+static u32 irq_pending_marked;
+static u32 irq_lost;
+static u32 irq_fence_count;
+static u32 irq_cmd_count;
+static u32 irq_order;
+static u32 boot_info;
+
+static void irq_service_nested(void);
 
 /* maskirq x0: clear the PicoRV32 IRQ mask so the mailbox IRQ can be taken.
  * The core resets with all IRQs masked. */
@@ -258,6 +285,80 @@ static void select_ctx(u32 id)
     MCU_MMIO(MCU_REG_CP_CTX_SEL) = id & (NUM_CONTEXTS - 1u);
 }
 
+/* ------------------------------------------------------------- G7.4 IRQ/PM
+ * Publish the firmware-owned interrupt evidence words the host reads from the
+ * second MCU window (0x1520..). Keeping the packing here means the RTL only
+ * mirrors registers and never invents counters. */
+static void irq_note(u32 event)
+{
+    irq_order = (irq_order << 2) | (event & 3u);
+}
+
+static void irq_publish(void)
+{
+    MCU_MMIO(MCU_REG_IRQ_STATS0) =
+        (irq_nest_max & 0xffu) |
+        ((irq_pending_nest & 0xffu) << 8) |
+        ((irq_lost & 0xffu) << 16) |
+        (0u << 24);                       /* reserved/trap-event count */
+    MCU_MMIO(MCU_REG_IRQ_STATS1) =
+        (irq_count & 0xffffu) | ((irq_nested_total & 0xffffu) << 16);
+    MCU_MMIO(MCU_REG_IRQ_ORDER) = irq_order;
+}
+
+/* Acknowledge the CP's sticky fence/fault IRQ in every context. The fence
+ * itself is read from CP_FENCE_ACK by the command that waits for it, so
+ * clearing the IRQ here cannot lose completion. */
+static void cp_irq_drain(u32 nested)
+{
+    for (u32 i = 0; i < NUM_CONTEXTS; i++) {
+        select_ctx(i);
+        if (MCU_MMIO(MCU_REG_CP_IRQ_STATUS) & 7u) {
+            MCU_MMIO(MCU_REG_CP_IRQ_CLEAR) = 1;
+            /* CP_IRQ_CLEAR is a W1P pulse latched per selected context; keep
+             * the selection stable for a few cycles so the pulse cannot land
+             * on the next context. */
+            delay(4);
+        }
+    }
+    select_ctx(current_ctx);
+    irq_fence_count++;
+    irq_note(MCU_IRQ_EV_FENCE);
+    if (nested)
+        irq_nested_total++;
+}
+
+/* Bounded cooperative nesting at command safe points. A mailbox command that
+ * arrives while a handler is active is only counted here: dispatching it would
+ * overwrite the in-flight reply. It stays latched in MBOX_IN and is serviced
+ * by the next hardware entry, so it is delayed, not lost. */
+static void irq_service_nested(void)
+{
+    if (!irq_mode || irq_depth == 0u)
+        return;
+
+    if (MCU_MMIO(MCU_REG_IRQ_STATUS) & IRQ_STATUS_CP) {
+        irq_depth++;
+        if (irq_depth > irq_nest_max)
+            irq_nest_max = irq_depth;
+        cp_irq_drain(1u);
+        irq_depth--;
+    }
+    if (MCU_MMIO(MCU_REG_IRQ_STATUS) & IRQ_STATUS_PREEMPT) {
+        irq_depth++;                      /* preemption is handled by the main loop */
+        if (irq_depth > irq_nest_max)
+            irq_nest_max = irq_depth;
+        irq_note(MCU_IRQ_EV_PREEMPT);
+        irq_depth--;
+    }
+    if ((MCU_MMIO(MCU_REG_MBOX_IN_CTL) & 1u) && !irq_pending_marked) {
+        irq_pending_marked = 1;
+        irq_pending_nest++;
+        irq_note(MCU_IRQ_EV_MAILBOX);
+    }
+    irq_publish();
+}
+
 static void respond(u32 value, u32 status)
 {
     MCU_MMIO(MCU_REG_MBOX_OUT) = value;
@@ -386,8 +487,14 @@ static int submit_dispatch(u32 code, u32 cbase, u32 grid, u32 block, u32 seq)
     program_cp(&lc);
 
     for (u32 i = 0; i < 5000000u; i++) {
-        if (fence_done(seq, 0u) && cp_idle())
+        irq_service_nested();
+        if (fence_done(seq, 0u) && cp_idle()) {
+            /* The completion IRQ may assert in the same cycle the fence
+             * becomes visible; service it once more so the nested-fence case
+             * is dispatched while this command is still active. */
+            irq_service_nested();
             return 1;
+        }
         if (MCU_MMIO(MCU_REG_CP_STATUS) & CP_STATUS_FAULT)
             return 0;
     }
@@ -417,7 +524,7 @@ static void do_preempt(void)
 
 static void handle_command(u32 ctl)
 {
-    u32 arg = MCU_MMIO(MCU_REG_MBOX_IN);
+    u32 arg = mbox_arg;
     u32 op = (ctl >> 8) & 0xffu;
 
     switch (op) {
@@ -469,7 +576,9 @@ static void handle_command(u32 ctl)
         u32 seq = arg;
         u32 ok = 0;
         for (u32 i = 0; i < 5000000u; i++) {
+            irq_service_nested();
             if (fence_done(seq, 0) && cp_idle()) {
+                irq_service_nested();
                 ok = 1;
                 break;
             }
@@ -535,6 +644,52 @@ static void handle_command(u32 ctl)
         respond(irq_count, 0);
         break;
 
+    case MCU_CMD_IRQ_HOLD: {
+        /* Bounded hold window: lets the host post a second command while an
+         * IRQ-mode command is active, and lets a CP fence IRQ nest at a safe
+         * point. The loop count is capped so a malformed host cannot wedge
+         * the firmware. */
+        u32 loops = arg & 0x0000ffffu;
+        if (loops == 0u)
+            loops = 1u;
+        for (u32 i = 0; i < loops; i++) {
+            if ((i & 31u) == 0u)
+                irq_service_nested();
+            __asm__ volatile("nop");
+        }
+        respond(arg, 0);
+        break;
+    }
+
+    case MCU_CMD_BOOT_INFO:
+        respond(boot_info, 0);
+        break;
+
+    case MCU_CMD_UPDATE_CHECK: {
+        /* Safe-boot handshake, not a live SRAM update: validate a staged image
+         * header in GPU memory, latch the verdict/len, and let the host reset
+         * and reload through the existing RAM window only when accepted. */
+        u32 hdr = arg & 0x0fffffffu;
+        u32 magic = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_MAGIC);
+        u32 version = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_VERSION);
+        u32 length = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_LENGTH);
+        u32 entry = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_ENTRY);
+        u32 checksum = MCU_APERTURE(hdr + 4u * MCU_UPD_HDR_CHECKSUM);
+        u32 status = MCU_UPD_OK;
+        if (magic != MCU_UPD_MAGIC)
+            status = MCU_UPD_BAD_MAGIC;
+        else if (length == 0u || length > MCU_RAM_BYTES)
+            status = MCU_UPD_BAD_LENGTH;
+        else if ((magic + version + length + entry) != checksum)
+            status = MCU_UPD_BAD_CHECKSUM;
+        boot_info = (boot_info & 0xffu) |
+                    ((status & 0xffu) << MCU_BOOT_STATUS_SHIFT) |
+                    ((length & 0xffffu) << MCU_BOOT_LEN_SHIFT);
+        MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
+        respond(boot_info, status == MCU_UPD_OK ? 0 : 1);
+        break;
+    }
+
     case MCU_CMD_IOMMU_REG: {
         u32 off = arg & 0xffu;
         if (off >= MCU_REG_IOMMU_CTL && off <= MCU_REG_IOMMU_TEST_RESULT)
@@ -555,17 +710,53 @@ static void handle_command(u32 ctl)
     }
 }
 
-/* Mailbox IRQ handler (entered from start.S at PROGADDR_IRQ).  It consumes the
- * command before dispatching it, exactly like the polled path, so a late ACK
- * cannot swallow the host's next command. */
+/* IRQ handler (entered from start.S at PROGADDR_IRQ). It consumes the command
+ * before dispatching it, exactly like the polled path, so a late ACK cannot
+ * swallow the host's next command.
+ *
+ * Nested delivery: start.S saves/restores q0..q3, so a second hardware entry
+ * after retirq is safe. While this handler runs, PicoRV32 holds irq_active and
+ * a new command stays latched in MBOX_IN; the handler detects that at safe
+ * points (irq_service_nested) and the core tail-chains the new entry after
+ * retirq. Fence IRQs are dispatched *inside* the active command at depth 2,
+ * which is the bounded nested case this increment implements. */
 void irq_handler(void)
 {
-    u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
-    irq_count++;
+    u32 ctl;
+    u32 irq_status;
+
+    irq_depth++;
+    irq_pending_marked = 0;
+    if (irq_depth > irq_nest_max)
+        irq_nest_max = irq_depth;
+    if (irq_depth > 1u)
+        irq_nested_total++;
+
+    /* Wake path: an interrupt is the fastest idle exit, so clear the idle
+     * declaration before doing any work. The RTL latches the wake latency at
+     * this store. */
+    if (MCU_MMIO(MCU_REG_PWR_CTL) & 1u)
+        MCU_MMIO(MCU_REG_PWR_STATE) = 0;
+
+    irq_status = MCU_MMIO(MCU_REG_IRQ_STATUS);
+    if (irq_status & IRQ_STATUS_CP)
+        cp_irq_drain(0u);
+    if (irq_status & IRQ_STATUS_PREEMPT) {
+        irq_note(MCU_IRQ_EV_PREEMPT);
+        do_preempt();
+    }
+
+    ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
     if (ctl & 1u) {
+        mbox_arg = MCU_MMIO(MCU_REG_MBOX_IN);
         MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
+        irq_count++;
+        irq_cmd_count++;
+        irq_note(MCU_IRQ_EV_MAILBOX);
         handle_command(ctl);
     }
+    irq_publish();
+    irq_depth--;
 }
 
 int main(void)
@@ -586,6 +777,13 @@ int main(void)
         iommu_bits = iommu_selftest();
     MCU_MMIO(MCU_REG_IOMMU_TEST_RESULT) = iommu_bits;
 
+    /* G7.4 boot/update identity. Boot is always the last-resort image; the
+     * host may stage and validate a replacement header with UPDATE_CHECK and
+     * only then reset/reload through the RAM window. */
+    boot_info = MCU_BOOT_VERSION | ((u32)MCU_UPD_OK << MCU_BOOT_STATUS_SHIFT);
+    MCU_MMIO(MCU_REG_BOOT_INFO) = boot_info;
+    irq_publish();
+
     /* Publish the first heartbeat before telling the host we are ready, so a
      * host that polls STATUS cannot observe READY with a zero heartbeat. */
     put_heartbeat();
@@ -593,31 +791,83 @@ int main(void)
     MCU_MMIO(MCU_REG_CONTEXT_ID) = current_ctx;
     MCU_MMIO(MCU_REG_CONTEXT_SWITCHES) = ctx_switches;
 
+    u32 quiet = 0;
     for (;;) {
-        if (MCU_MMIO(MCU_REG_PREEMPT) & 1u) {
-            do_preempt();
-        }
+        u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
+        u32 preempt = MCU_MMIO(MCU_REG_PREEMPT) & 1u;
+        u32 cpirq = MCU_MMIO(MCU_REG_IRQ_STATUS) & IRQ_STATUS_CP;
+        u32 cpbusy = MCU_MMIO(MCU_REG_CP_STATUS) & CP_STATUS_BUSY;
 
-        if (irq_mode) {
-            delay(500);
-            heartbeat++;
-            put_heartbeat();
+        if ((ctl & 1u) || preempt || cpirq || cpbusy) {
+            quiet = 0;
+            /* A polled wake: the RTL counted the event, now leave idle. */
+            if ((MCU_MMIO(MCU_REG_PWR_CTL) & 1u) &&
+                (MCU_MMIO(MCU_REG_PWR_STATE) & 1u))
+                MCU_MMIO(MCU_REG_PWR_STATE) = 0;
+
+            if (irq_mode) {
+                /* The core takes the IRQ; the poll loop must not consume the
+                 * same command (that would lose the reply ordering). */
+                delay(500);
+                heartbeat++;
+                put_heartbeat();
+                continue;
+            }
+            if (preempt)
+                do_preempt();
+            if (cpirq)
+                cp_irq_drain(0u);
+            if (ctl & 1u) {
+                /* Snapshot the argument, then consume the command before
+                 * acting on it.  MBOX_IN_ACK is a write-one-to-clear of the
+                 * valid bit shared with the host, so a late ACK races with the
+                 * host issuing its next command and can swallow it.  The
+                 * snapshot also keeps the in-flight argument intact if a
+                 * nested/late command overwrites MBOX_IN while this command's
+                 * handler is still running. */
+                mbox_arg = MCU_MMIO(MCU_REG_MBOX_IN);
+                MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
+                handle_command(ctl);
+            }
             continue;
         }
 
-        u32 ctl = MCU_MMIO(MCU_REG_MBOX_IN_CTL);
-        if (ctl & 1u) {
-            /* Consume the command before acting on it.  MBOX_IN_ACK is a
-             * write-one-to-clear of the valid bit shared with the host, so a
-             * late ACK races with the host issuing its next command and can
-             * swallow it (the host is single-outstanding and only issues the
-             * next command after seeing this reply). */
-            MCU_MMIO(MCU_REG_MBOX_IN_ACK) = 1;
-            handle_command(ctl);
+        /* G7.4 idle policy: after a quiet period with no mailbox, preemption,
+         * CP IRQ or busy context, declare the MCU idle. One MCU-level state is
+         * gated (not per-context yet); the CP busy mask is the context
+         * activity input. A mailbox/doorbell, preemption or fence IRQ wakes
+         * it. The threshold is host-programmed through MCU_EXT_IDLE_CTL. */
+        u32 pctl = MCU_MMIO(MCU_REG_PWR_CTL);
+        if (pctl & 1u) {
+            u32 threshold = (pctl >> 8) & 0xffu;
+            if (threshold == 0u)
+                threshold = 1u;
+            if (quiet < threshold)
+                quiet++;
+            if (quiet >= threshold) {
+                MCU_MMIO(MCU_REG_PWR_STATE) = 1;
+                while (MCU_MMIO(MCU_REG_PWR_STATE) & 1u) {
+                    if (MCU_MMIO(MCU_REG_MBOX_IN_CTL) & 1u)
+                        break;
+                    if (MCU_MMIO(MCU_REG_PREEMPT) & 1u)
+                        break;
+                    if (MCU_MMIO(MCU_REG_IRQ_STATUS) & IRQ_STATUS_CP)
+                        break;
+                    if (!(MCU_MMIO(MCU_REG_PWR_CTL) & 1u))
+                        break;
+                    delay(1);
+                }
+                if (MCU_MMIO(MCU_REG_PWR_STATE) & 1u)
+                    MCU_MMIO(MCU_REG_PWR_STATE) = 0;
+                quiet = 0;
+                continue;
+            }
         } else {
-            delay(500);
-            heartbeat++;
-            put_heartbeat();
+            quiet = 0;
         }
+
+        delay(500);
+        heartbeat++;
+        put_heartbeat();
     }
 }

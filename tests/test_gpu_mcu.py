@@ -117,8 +117,52 @@ class TestHostMcpWindow(unittest.TestCase):
         for op in ("MCU_CMD_CTX_CONFIG", "MCU_CMD_DOORBELL",
                    "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT",
                    "MCU_CMD_LAUNCH", "MCU_CMD_IRQ_MODE",
-                   "MCU_CMD_IRQ_STATS"):
+                   "MCU_CMD_IRQ_STATS", "MCU_CMD_IRQ_HOLD",
+                   "MCU_CMD_BOOT_INFO", "MCU_CMD_UPDATE_CHECK"):
             self.assertIn("#define " + op, text)
+
+    def test_mcu_ext_window(self):
+        """G7.4 idle/IRQ evidence window agrees between RTL and firmware."""
+        rtl = read(GPU_MCU)
+        rtl_values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (PWR_\w+|IRQ_STATS[01]|IRQ_ORDER|BOOT_INFO) = (0x[0-9a-fA-F]+)",
+                rtl,
+            )
+        }
+        # The window constants live in Host.scala; check them there.
+        hosts = read(HOST_SCALA)
+        ext = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (MCU_EXT_\w+) = (0x[0-9a-fA-F]+)", hosts
+            )
+        }
+        self.assertIn("MCU_EXT_IDLE_CTL", ext)
+        self.assertIn("MCU_EXT_BOOT_INFO", ext)
+        self.assertLess(ext["MCU_EXT_IDLE_CTL"], ext["MCU_EXT_END"])
+        self.assertEqual(ext["MCU_EXT_IDLE_CTL"], 0x14E0)
+        hdr = read(FW_HEADER)
+        hdr_ext = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"#define\s+(MCU_HOST_EXT_\w+)\s+(0x[0-9a-fA-F]+)u", hdr
+            )
+        }
+        for name, value in hdr_ext.items():
+            key = name.replace("MCU_HOST_", "MCU_", 1)
+            self.assertIn(key, ext, f"{key} missing from Host.scala")
+            self.assertEqual(ext[key], value, f"{key} offset mismatch")
+        # Firmware-visible power/IRQ registers must match the RTL MMIO map.
+        for name, value in rtl_values.items():
+            key = "MCU_REG_" + name
+            self.assertIn("#define " + key, hdr, f"{key} missing from gpu_mcu.h")
+            self.assertEqual(
+                int(re.search(
+                    r"#define\s+" + key + r"\s+(0x[0-9a-fA-F]+)u", hdr
+                ).group(1), 16),
+                value, f"{key} offset mismatch")
 
 
 class TestFirmwareSources(unittest.TestCase):
@@ -137,6 +181,18 @@ class TestFirmwareSources(unittest.TestCase):
                       "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO",
                       "submit_dispatch", "MCU_APERTURE(LAUNCH_DESC_ADDR"):
             self.assertIn(token, main_c)
+
+    def test_firmware_nested_irq_and_idle(self):
+        main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
+        for token in ("irq_service_nested", "irq_nest_max",
+                      "MCU_REG_PWR_STATE", "MCU_REG_PWR_CTL",
+                      "MCU_CMD_IRQ_HOLD", "MCU_CMD_UPDATE_CHECK"):
+            self.assertIn(token, main_c)
+        start_s = read(os.path.join(ROOT, "sw", "gpu-fw", "start.S"))
+        # Nested delivery needs the q0..q3 return/EOI state saved and restored.
+        self.assertIn("getq t0, q0", start_s)
+        self.assertIn("setq q0, t0", start_s)
+        self.assertIn("addi    sp, sp, -80", start_s)
 
     def test_firmware_consumes_command_before_handling(self):
         """The shared valid bit must be cleared before the reply is produced.
@@ -176,6 +232,11 @@ class TestFirmwareSources(unittest.TestCase):
             "mcu-preempt", "mcu-preempt-hook", "mcu-context-restore",
             "mcu-ring2-fence", "mcu-dispatch-launch", "mcu-dispatch-output",
             "mcu-irq-armed", "mcu-irq-ping", "mcu-irq-count",
+            "mcu-irq-nested-hold", "mcu-irq-nested-ping",
+            "mcu-irq-nest-max", "mcu-irq-lost",
+            "mcu-idle-enter", "mcu-idle-wake-ping",
+            "mcu-idle-wake-doorbell", "mcu-idle-latency",
+            "mcu-boot-info", "mcu-update-good",
         ):
             self.assertIn(f'"{stage}"', sim)
 
@@ -212,7 +273,7 @@ class TestFirmwareSources(unittest.TestCase):
         self.assertTrue(os.path.isfile(DOC))
         text = read(DOC)
         for token in ("PicoRV32", "ISC", "0x02c0", "Context descriptor",
-                      "limitations"):
+                      "limitations", "nested", "idle", "0x1520"):
             self.assertIn(token, text)
 
 

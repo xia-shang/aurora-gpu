@@ -58,8 +58,8 @@ AuroraTop
   `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
-`0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df` and `0x14e0..0x14f4`
-MMIO windows,
+`0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`, `0x14e0..0x14f4` and
+`0x1520..0x1558` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
