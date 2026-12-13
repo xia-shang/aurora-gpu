@@ -45,7 +45,9 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
-            "L1_V2_END",
+            "L1_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
+            "CP_CTX_PREEMPT_STATUS", "CP_CTX_PREEMPT_CYCLES",
+            "CP_CTX_RESUME",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -65,9 +67,17 @@ class TestHostMmioWindows(unittest.TestCase):
         l1 = set(self.window("L1_V2_BASE", "L1_V2_END"))
         self.assertFalse(l1 & mcu, "the L1D counter window overlaps the MCU window")
         self.assertFalse(l1 & earlyz, "the L1D counter window overlaps early-Z")
+        # G7.7 mid-grid preemption evidence sits after early-Z and before the
+        # G7.4 MCU extension.
+        g77 = set(range(self.regs["CP_CTX_WG_PROGRESS"],
+                        self.regs["CP_CTX_RESUME"] + 4, 4))
+        self.assertEqual(len(g77), 5)
+        self.assertFalse(g77 & earlyz, "the G7.7 preempt window overlaps early-Z")
+        self.assertFalse(g77 & mcu, "the G7.7 preempt window overlaps MCU_EXT")
+        self.assertFalse(g77 & l1, "the G7.7 preempt window overlaps L1D v2")
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1600
-                            for a in slices | earlyz | mcu | l1))
+                            for a in slices | earlyz | mcu | l1 | g77))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
