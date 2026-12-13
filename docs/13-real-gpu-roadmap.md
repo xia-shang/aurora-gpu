@@ -1858,8 +1858,12 @@ isolation deterministically (`tests/driver/test_libaurora.c`, 415 checks).
 `aurora_context_create()` with `AURORA_ERR_NOSYS`: the CP RTL already has the
 `CP_CTX_*` bank/fences/reset, but `sim/main.cpp` has no
 program-doorbell-poll/readback command for it and MMIO is not persisted across
-runs, so there is no honest simulator path yet. **No kernel module, DRM or
-ioctl layer is included.**
+runs, so there is no honest simulator path yet. On the Vulkan side the same
+CP fence sequence is now used for timeline semaphores: a queue-submission
+signal on `AURORA_VK_BACKEND=sim` runs a real `FENCE` command and publishes the
+Vulkan value only after `CP_FENCE_ACK` reaches it (`timeline_semaphores_sim`),
+while the host RefBackend publishes at submission completion. **No kernel
+module, DRM or ioctl layer is included.**
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
 ASID/VMID tagging, a kernel shim, the simulator driver `CP_CTX` submit hook,
 instruction/warp-level or mid-DRAW preemption, full CU/RF/shared-memory state

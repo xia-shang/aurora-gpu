@@ -117,7 +117,35 @@ Graphics cases are dispatched through the RTL path and compared with the host
 reference where the feature is labelled reference-only. Tensor/cooperative-
 matrix cases are not run and are not reported as RTL results.
 
-### 2.3 Explicitly out of scope
+### 2.3 Synchronization subset (timeline semaphores)
+
+`VK_KHR_timeline_semaphore` is advertised with `timelineSemaphore = VK_TRUE`
+and `maxTimelineSemaphoreValueDifference = UINT64_MAX`; the device reports
+Vulkan 1.3. The runnable subset that matches that claim is:
+
+- `dEQP-VK.synchronization.semaphore.timeline.*` — host
+  `vkSignalSemaphore`/`vkGetSemaphoreCounterValue`/`vkWaitSemaphores`,
+  initial values, monotonic signalling, ALL/ANY waits, finite/zero timeout;
+- `dEQP-VK.synchronization.timeline.submit.*` — core `vkQueueSubmit` with
+  `VkTimelineSemaphoreSubmitInfo` and `vkQueueSubmit2` with
+  `VkSemaphoreSubmitInfo`, wait-before-command / signal-after-command order,
+  multiple submits chained in one call, binary/timeline mix in one set;
+- `dEQP-VK.synchronization.basic.*` and `dEQP-VK.synchronization2.*` cases
+  that only use the implemented ordered fence/semaphore and barrier model.
+
+Excluded from the timeline subset: sparse/external semaphore import and
+export, swapchain/display semaphores, device-group semaphores, and any case
+that expects an asynchronous queue-side wait to remain pending after
+`vkQueueSubmit` returns (submission is synchronous here; a wait for a value no
+submission can reach fails with `VK_ERROR_DEVICE_LOST` after a 10 s cap). A
+binary semaphore passed to a timeline-only entry point, a non-zero binary
+`VkSemaphoreSubmitInfo` value, a missing `VkTimelineSemaphoreSubmitInfo`, or a
+non-advancing signal value is a loud failure, not an accepted no-op. These
+rules are covered by the host `timeline_semaphores` CTest; the same executable
+runs as `timeline_semaphores_sim` with `AURORA_VK_BACKEND=sim`, where each
+signal is acknowledged by a real CP `FENCE` before the counter is published.
+
+### 2.4 Explicitly out of scope
 
 - Full Vulkan CTS conformance, robustness/stress suites and CTS for
   capabilities that are not advertised.

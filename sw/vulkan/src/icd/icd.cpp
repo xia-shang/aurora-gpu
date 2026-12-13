@@ -577,6 +577,10 @@ struct VkDevice_T {
     VkQueue_T queue{};
     VkPhysicalDeviceProperties props{};
     std::set<std::string> enabled_extensions;
+    // VK_KHR_timeline_semaphore (Vulkan 1.2 core) is implemented, but a
+    // timeline semaphore may only be created when the application enabled the
+    // feature.  Binary semaphores are always available.
+    bool timeline_semaphore = false;
 };
 
 namespace {
@@ -6370,6 +6374,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             if (b[i] != 0) return true;
         return false;
     };
+    bool timeline_enabled = false;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -6414,6 +6419,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                     const VkPhysicalDeviceVulkan12Features*>(s);
                 VkPhysicalDeviceVulkan12Features allowed{};
                 allowed.timelineSemaphore = VK_TRUE;
+                if (f->timelineSemaphore) timeline_enabled = true;
                 allowed.shaderFloat16 = VK_TRUE;
                 allowed.shaderInt8 = VK_TRUE;
                 allowed.storageBuffer8BitAccess = VK_TRUE;
@@ -6495,11 +6501,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 // advertised dynamicRendering feature.
                 break;
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES:
-            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES:
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
                 // Exactly one supported flag in each of these structs; any
                 // non-zero value is the advertised feature.
                 break;
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceTimelineSemaphoreFeatures*>(s);
+                if (f->timelineSemaphore) timeline_enabled = true;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceCooperativeMatrixFeaturesKHR*>(s);
@@ -6579,6 +6590,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->instance = nullptr;
     dev->phys = physical_device();
     dev->props = g_physical.props;
+    dev->timeline_semaphore = timeline_enabled;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -6663,6 +6675,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetDeviceQueue2(
 namespace {
 // Timeline semaphore helpers.  Queue submission is synchronous, so a wait
 // normally returns immediately; a host signal from another thread wakes it.
+// The cap makes a queue-side wait on a value that no submission can produce
+// fail with VK_ERROR_DEVICE_LOST instead of hanging the process forever.
 constexpr auto kTimelineWaitLimit = std::chrono::seconds(10);
 
 bool timeline_wait(VkSemaphore_T* s, uint64_t value) {
@@ -6677,6 +6691,9 @@ bool timeline_wait(VkSemaphore_T* s, uint64_t value) {
     return true;
 }
 
+// Applies an already-validated signal.  A concurrent host signal can raise the
+// counter between validation and application; the counter never decreases and
+// the submission is still considered retired.
 void timeline_signal(VkSemaphore_T* s, uint64_t value) {
     {
         std::lock_guard<std::mutex> lock(s->mutex);
@@ -6695,15 +6712,42 @@ const VkTimelineSemaphoreSubmitInfo* timeline_submit_info(const void* pnext) {
     return nullptr;
 }
 
-VkResult check_semaphore(const VkSemaphore& sem, VkSemaphore_T** out,
-                         const char* what) {
+VkResult check_semaphore(const VkSemaphore& sem, VkDevice_T* device,
+                         VkSemaphore_T** out, const char* what) {
     VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(sem);
     if (!is_obj(&s->h, ObjType::Semaphore)) {
         ICD_ERROR("%s: invalid semaphore", what);
         return VK_ERROR_INITIALIZATION_FAILED;
     }
+    if (s->device != device) {
+        ICD_ERROR("%s: semaphore belongs to a different device", what);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     *out = s;
     return VK_SUCCESS;
+}
+
+// Applies one queue-submission signal.  On the RTL SimBackend a timeline
+// signal is committed through a real CP FENCE command before the host counter
+// advances; if that device-side signal fails, the submit fails and the host
+// value is not published.
+bool queue_signal(VkDevice_T* d, VkSemaphore_T* s, uint64_t value,
+                  const char* what) {
+    if (s->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+        std::string error;
+        if (d->backend && !d->backend->signal_timeline(value, &error)) {
+            ICD_ERROR("%s: device timeline signal %llu failed: %s", what,
+                      static_cast<unsigned long long>(value),
+                      error.c_str());
+            d->lost = true;
+            return false;
+        }
+        timeline_signal(s, value);
+    } else {
+        std::lock_guard<std::mutex> lock(s->mutex);
+        s->binary_signaled = true;
+    }
+    return true;
 }
 }  // namespace
 
@@ -6722,6 +6766,15 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
     VkDevice_T* d = queue->device;
     if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
     if (submitCount > 0 && !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
+    VkFence_T* fence_obj = nullptr;
+    if (fence) {
+        fence_obj = reinterpret_cast<VkFence_T*>(fence);
+        if (!is_obj(&fence_obj->h, ObjType::Fence) ||
+            fence_obj->device != d) {
+            ICD_ERROR("vkQueueSubmit: invalid fence");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
 
     uint64_t batch_commands = 0;
     uint32_t batch_wait_semaphores = 0, batch_signal_semaphores = 0;
@@ -6735,6 +6788,120 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
                             static_cast<int64_t>(batch_commands))
                        .num("waitSemaphoreCount", batch_wait_semaphores)
                        .num("signalSemaphoreCount", batch_signal_semaphores));
+
+    // Validate the whole call before touching the device.  In particular, a
+    // rejected timeline signal value must not run command buffers or signal
+    // any other semaphore.  `staged` carries the highest value a submission
+    // in this call has already promised to the same semaphore, so signalling
+    // 5 then 4 in one vkQueueSubmit is rejected as non-monotonic.
+    std::map<VkSemaphore_T*, uint64_t> staged;
+    auto stage_signal = [&](VkSemaphore_T* semp, uint64_t value) {
+        auto it = staged.find(semp);
+        if (it == staged.end()) {
+            uint64_t current = 0;
+            {
+                std::lock_guard<std::mutex> lock(semp->mutex);
+                current = semp->value;
+            }
+            it = staged.emplace(semp, current).first;
+        }
+        if (value <= it->second) {
+            ICD_ERROR("vkQueueSubmit: timeline signal value %llu for "
+                      "semaphore %p is not greater than the current/queued "
+                      "value %llu",
+                      static_cast<unsigned long long>(value), (void*)semp,
+                      static_cast<unsigned long long>(it->second));
+            return false;
+        }
+        it->second = value;
+        return true;
+    };
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const VkSubmitInfo& s = pSubmits[i];
+        if (s.waitSemaphoreCount > 0 && !s.pWaitSemaphores) {
+            ICD_ERROR("vkQueueSubmit: pWaitSemaphores is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s.signalSemaphoreCount > 0 && !s.pSignalSemaphores) {
+            ICD_ERROR("vkQueueSubmit: pSignalSemaphores is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s.commandBufferCount > 0 && !s.pCommandBuffers) {
+            ICD_ERROR("vkQueueSubmit: pCommandBuffers is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        const VkTimelineSemaphoreSubmitInfo* tsi =
+            timeline_submit_info(s.pNext);
+        if (tsi) {
+            if (tsi->waitSemaphoreValueCount != s.waitSemaphoreCount ||
+                tsi->signalSemaphoreValueCount != s.signalSemaphoreCount ||
+                (s.waitSemaphoreCount > 0 &&
+                 !tsi->pWaitSemaphoreValues) ||
+                (s.signalSemaphoreCount > 0 &&
+                 !tsi->pSignalSemaphoreValues)) {
+                ICD_ERROR("vkQueueSubmit: VkTimelineSemaphoreSubmitInfo value "
+                          "counts (%u/%u) do not match the semaphore counts "
+                          "(%u/%u)",
+                          tsi->waitSemaphoreValueCount,
+                          tsi->signalSemaphoreValueCount,
+                          s.waitSemaphoreCount, s.signalSemaphoreCount);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+        for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr = check_semaphore(s.pWaitSemaphores[w], d, &semp,
+                                          "vkQueueSubmit");
+            if (sr != VK_SUCCESS) return sr;
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE && !tsi) {
+                ICD_ERROR("vkQueueSubmit: a timeline wait requires "
+                          "VkTimelineSemaphoreSubmitInfo with a value for "
+                          "every wait semaphore");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+        std::set<VkSemaphore_T*> signals;
+        for (uint32_t sn = 0; sn < s.signalSemaphoreCount; ++sn) {
+            VkSemaphore_T* semp = nullptr;
+            VkResult sr = check_semaphore(s.pSignalSemaphores[sn], d, &semp,
+                                          "vkQueueSubmit");
+            if (sr != VK_SUCCESS) return sr;
+            if (!signals.insert(semp).second) {
+                ICD_ERROR("vkQueueSubmit: semaphore %p is signalled more than "
+                          "once in one submission", (void*)semp);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+                if (!tsi) {
+                    ICD_ERROR("vkQueueSubmit: a timeline signal requires "
+                              "VkTimelineSemaphoreSubmitInfo with a value for "
+                              "every signal semaphore");
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!stage_signal(semp, tsi->pSignalSemaphoreValues[sn]))
+                    return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+        for (uint32_t c = 0; c < s.commandBufferCount; ++c) {
+            VkCommandBuffer cb = s.pCommandBuffers[c];
+            if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
+                        ObjType::CommandBuffer)) {
+                ICD_ERROR("vkQueueSubmit: invalid command buffer");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
+            if (cmd->device != d) {
+                ICD_ERROR("vkQueueSubmit: command buffer belongs to a "
+                          "different device");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!cmd->executable) {
+                ICD_ERROR("vkQueueSubmit: command buffer was not ended");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
+
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo& s = pSubmits[i];
         aurora::trace::Span batch_span(
@@ -6748,71 +6915,50 @@ vkQueueSubmit(VkQueue queue, uint32_t submitCount,
             timeline_submit_info(s.pNext);
         for (uint32_t w = 0; w < s.waitSemaphoreCount; ++w) {
             VkSemaphore_T* semp = nullptr;
-            VkResult sr =
-                check_semaphore(s.pWaitSemaphores[w], &semp, "vkQueueSubmit");
+            VkResult sr = check_semaphore(s.pWaitSemaphores[w], d, &semp,
+                                          "vkQueueSubmit");
             if (sr != VK_SUCCESS) return sr;
             if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
                 const uint64_t wait_value =
-                    tsi && w < tsi->waitSemaphoreValueCount &&
-                            tsi->pWaitSemaphoreValues
-                        ? tsi->pWaitSemaphoreValues[w]
-                        : 0;
+                    tsi->pWaitSemaphoreValues[w];
                 if (!timeline_wait(semp, wait_value)) {
                     ICD_ERROR("vkQueueSubmit: timeline wait for value %llu "
                               "timed out; the value cannot be reached",
                               static_cast<unsigned long long>(wait_value));
+                    if (fence_obj) fence_obj->signaled = true;
                     return VK_ERROR_DEVICE_LOST;
                 }
             }
         }
         for (uint32_t c = 0; c < s.commandBufferCount; ++c) {
-            VkCommandBuffer cb = s.pCommandBuffers[c];
-            if (!is_obj(reinterpret_cast<ObjHeader*>(cb), ObjType::CommandBuffer)) {
-                ICD_ERROR("vkQueueSubmit: invalid command buffer");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
-            if (!cmd->executable) {
-                ICD_ERROR("vkQueueSubmit: command buffer was not ended");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
+            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(
+                s.pCommandBuffers[c]);
             std::string error;
             VkResult r = execute_command_buffer(d, cmd, &error);
             if (r != VK_SUCCESS) {
                 ICD_ERROR("%s", error.c_str());
                 d->lost = true;
-                if (fence) {
-                    VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-                    if (is_obj(&f->h, ObjType::Fence)) f->signaled = true;
-                }
+                if (fence_obj) fence_obj->signaled = true;
                 return r;
             }
         }
+        // Only a fully successful submission publishes its signals.  Earlier
+        // submissions in the same call have already retired, so their signals
+        // stay visible (and can satisfy a later wait in this batch).
         for (uint32_t sn = 0; sn < s.signalSemaphoreCount; ++sn) {
-            VkSemaphore_T* semp = nullptr;
-            VkResult sr = check_semaphore(s.pSignalSemaphores[sn], &semp,
-                                          "vkQueueSubmit");
-            if (sr != VK_SUCCESS) return sr;
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
-                uint64_t value = semp->value + 1;
-                if (tsi && sn < tsi->signalSemaphoreValueCount &&
-                    tsi->pSignalSemaphoreValues)
-                    value = tsi->pSignalSemaphoreValues[sn];
-                timeline_signal(semp, value);
-            } else {
-                std::lock_guard<std::mutex> lock(semp->mutex);
-                semp->binary_signaled = true;
+            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
+                s.pSignalSemaphores[sn]);
+            const uint64_t value =
+                (tsi && semp->type == VK_SEMAPHORE_TYPE_TIMELINE)
+                    ? tsi->pSignalSemaphoreValues[sn]
+                    : 0;
+            if (!queue_signal(d, semp, value, "vkQueueSubmit")) {
+                if (fence_obj) fence_obj->signaled = true;
+                return VK_ERROR_DEVICE_LOST;
             }
         }
     }
-    if (fence) {
-        VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-        if (!is_obj(&f->h, ObjType::Fence)) {
-            ICD_ERROR("vkQueueSubmit: invalid fence");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        f->signaled = true;
-    }
+    if (fence_obj) fence_obj->signaled = true;
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -6832,12 +6978,123 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
     VkDevice_T* d = queue->device;
     if (!d || device_lost(d)) return VK_ERROR_DEVICE_LOST;
     if (submitCount > 0 && !pSubmits) return VK_ERROR_INITIALIZATION_FAILED;
+    VkFence_T* fence_obj = nullptr;
+    if (fence) {
+        fence_obj = reinterpret_cast<VkFence_T*>(fence);
+        if (!is_obj(&fence_obj->h, ObjType::Fence) ||
+            fence_obj->device != d) {
+            ICD_ERROR("vkQueueSubmit2: invalid fence");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
 
     uint64_t batch_commands = 0;
     for (uint32_t i = 0; i < submitCount; ++i)
         batch_commands += pSubmits[i].commandBufferInfoCount;
     trace_span.arg(aurora::trace::Args().num(
         "batchSize", static_cast<int64_t>(batch_commands)));
+
+    std::map<VkSemaphore_T*, uint64_t> staged;
+    auto stage_signal = [&](VkSemaphore_T* semp, uint64_t value) {
+        auto it = staged.find(semp);
+        if (it == staged.end()) {
+            uint64_t current = 0;
+            {
+                std::lock_guard<std::mutex> lock(semp->mutex);
+                current = semp->value;
+            }
+            it = staged.emplace(semp, current).first;
+        }
+        if (value <= it->second) {
+            ICD_ERROR("vkQueueSubmit2: timeline signal value %llu for "
+                      "semaphore %p is not greater than the current/queued "
+                      "value %llu",
+                      static_cast<unsigned long long>(value), (void*)semp,
+                      static_cast<unsigned long long>(it->second));
+            return false;
+        }
+        it->second = value;
+        return true;
+    };
+    // A sync2 binary semaphore uses an implicit value and must pass 0.
+    // Timeline waits/signals may not name the host pipeline stage.
+    auto validate_info = [&](const VkSemaphoreSubmitInfo& info,
+                             bool wait) -> VkResult {
+        VkSemaphore_T* semp = nullptr;
+        VkResult sr = check_semaphore(info.semaphore, d, &semp,
+                                      "vkQueueSubmit2");
+        if (sr != VK_SUCCESS) return sr;
+        if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
+            if (info.stageMask & VK_PIPELINE_STAGE_2_HOST_BIT) {
+                ICD_ERROR("vkQueueSubmit2: a timeline semaphore %s may not "
+                          "use VK_PIPELINE_STAGE_2_HOST_BIT",
+                          wait ? "wait" : "signal");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        } else if (info.value != 0) {
+            ICD_ERROR("vkQueueSubmit2: binary semaphore %s has implicit value "
+                      "0 but %llu was supplied",
+                      wait ? "wait" : "signal",
+                      static_cast<unsigned long long>(info.value));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        return VK_SUCCESS;
+    };
+
+    for (uint32_t i = 0; i < submitCount; ++i) {
+        const VkSubmitInfo2& s = pSubmits[i];
+        if (s.waitSemaphoreInfoCount > 0 && !s.pWaitSemaphoreInfos) {
+            ICD_ERROR("vkQueueSubmit2: pWaitSemaphoreInfos is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s.signalSemaphoreInfoCount > 0 && !s.pSignalSemaphoreInfos) {
+            ICD_ERROR("vkQueueSubmit2: pSignalSemaphoreInfos is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (s.commandBufferInfoCount > 0 && !s.pCommandBufferInfos) {
+            ICD_ERROR("vkQueueSubmit2: pCommandBufferInfos is null");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t w = 0; w < s.waitSemaphoreInfoCount; ++w) {
+            VkResult sr = validate_info(s.pWaitSemaphoreInfos[w], true);
+            if (sr != VK_SUCCESS) return sr;
+        }
+        std::set<VkSemaphore_T*> signals;
+        for (uint32_t sn = 0; sn < s.signalSemaphoreInfoCount; ++sn) {
+            const VkSemaphoreSubmitInfo& info = s.pSignalSemaphoreInfos[sn];
+            VkResult sr = validate_info(info, false);
+            if (sr != VK_SUCCESS) return sr;
+            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
+                info.semaphore);
+            if (!signals.insert(semp).second) {
+                ICD_ERROR("vkQueueSubmit2: semaphore %p is signalled more than "
+                          "once in one submission", (void*)semp);
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE &&
+                !stage_signal(semp, info.value))
+                return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c) {
+            VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(
+                s.pCommandBufferInfos[c].commandBuffer);
+            if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
+                        ObjType::CommandBuffer)) {
+                ICD_ERROR("vkQueueSubmit2: invalid command buffer");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
+            if (cmd->device != d) {
+                ICD_ERROR("vkQueueSubmit2: command buffer belongs to a "
+                          "different device");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!cmd->executable) {
+                ICD_ERROR("vkQueueSubmit2: command buffer was not ended");
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+        }
+    }
 
     for (uint32_t i = 0; i < submitCount; ++i) {
         const VkSubmitInfo2& s = pSubmits[i];
@@ -6849,69 +7106,43 @@ vkQueueSubmit2(VkQueue queue, uint32_t submitCount,
                 .num("waitSemaphoreCount", s.waitSemaphoreInfoCount)
                 .num("signalSemaphoreCount", s.signalSemaphoreInfoCount));
         for (uint32_t w = 0; w < s.waitSemaphoreInfoCount; ++w) {
-            VkSemaphore_T* semp = nullptr;
-            VkResult sr = check_semaphore(s.pWaitSemaphoreInfos[w].semaphore,
-                                          &semp, "vkQueueSubmit2");
-            if (sr != VK_SUCCESS) return sr;
+            const VkSemaphoreSubmitInfo& info = s.pWaitSemaphoreInfos[w];
+            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
+                info.semaphore);
             if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE &&
-                !timeline_wait(semp, s.pWaitSemaphoreInfos[w].value)) {
+                !timeline_wait(semp, info.value)) {
                 ICD_ERROR("vkQueueSubmit2: timeline wait for value %llu timed "
                           "out",
-                          static_cast<unsigned long long>(
-                              s.pWaitSemaphoreInfos[w].value));
+                          static_cast<unsigned long long>(info.value));
+                if (fence_obj) fence_obj->signaled = true;
                 return VK_ERROR_DEVICE_LOST;
             }
         }
         for (uint32_t c = 0; c < s.commandBufferInfoCount; ++c) {
-            if (!s.pCommandBufferInfos) {
-                ICD_ERROR("vkQueueSubmit2: null command buffer array");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkCommandBuffer cb = reinterpret_cast<VkCommandBuffer>(
+            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(
                 s.pCommandBufferInfos[c].commandBuffer);
-            if (!is_obj(reinterpret_cast<ObjHeader*>(cb),
-                        ObjType::CommandBuffer)) {
-                ICD_ERROR("vkQueueSubmit2: invalid command buffer");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            VkCommandBuffer_T* cmd = reinterpret_cast<VkCommandBuffer_T*>(cb);
-            if (!cmd->executable) {
-                ICD_ERROR("vkQueueSubmit2: command buffer was not ended");
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
             std::string error;
             VkResult r = execute_command_buffer(d, cmd, &error);
             if (r != VK_SUCCESS) {
                 ICD_ERROR("%s", error.c_str());
                 d->lost = true;
-                if (fence) {
-                    VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-                    if (is_obj(&f->h, ObjType::Fence)) f->signaled = true;
-                }
+                if (fence_obj) fence_obj->signaled = true;
                 return r;
             }
         }
         for (uint32_t sn = 0; sn < s.signalSemaphoreInfoCount; ++sn) {
-            VkSemaphore_T* semp = nullptr;
-            VkResult sr = check_semaphore(s.pSignalSemaphoreInfos[sn].semaphore,
-                                          &semp, "vkQueueSubmit2");
-            if (sr != VK_SUCCESS) return sr;
-            if (semp->type == VK_SEMAPHORE_TYPE_TIMELINE) {
-                timeline_signal(semp, s.pSignalSemaphoreInfos[sn].value);
-            } else {
-                std::lock_guard<std::mutex> lock(semp->mutex);
-                semp->binary_signaled = true;
+            const VkSemaphoreSubmitInfo& info = s.pSignalSemaphoreInfos[sn];
+            VkSemaphore_T* semp = reinterpret_cast<VkSemaphore_T*>(
+                info.semaphore);
+            const uint64_t value =
+                semp->type == VK_SEMAPHORE_TYPE_TIMELINE ? info.value : 0;
+            if (!queue_signal(d, semp, value, "vkQueueSubmit2")) {
+                if (fence_obj) fence_obj->signaled = true;
+                return VK_ERROR_DEVICE_LOST;
             }
         }
     }
-    if (fence) {
-        VkFence_T* f = reinterpret_cast<VkFence_T*>(fence);
-        if (!is_obj(&f->h, ObjType::Fence)) {
-            ICD_ERROR("vkQueueSubmit2: invalid fence");
-            return VK_ERROR_INITIALIZATION_FAILED;
-        }
-        f->signaled = true;
-    }
+    if (fence_obj) fence_obj->signaled = true;
     trace_span.arg(aurora::trace::Args().str("result", "VK_SUCCESS"));
     return VK_SUCCESS;
 }
@@ -11177,19 +11408,50 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pSemaphore)
         return VK_ERROR_INITIALIZATION_FAILED;
-    VkSemaphore_T* s = new_obj<VkSemaphore_T>();
-    s->h.type = ObjType::Semaphore;
-    s->device = reinterpret_cast<VkDevice_T*>(device);
-    s->type = VK_SEMAPHORE_TYPE_BINARY;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    VkSemaphoreType type = VK_SEMAPHORE_TYPE_BINARY;
+    uint64_t initial_value = 0;
+    const VkSemaphoreTypeCreateInfo* type_info = nullptr;
     for (const VkBaseInStructure* b =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          b; b = b->pNext) {
-        if (b->sType == VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO) {
-            auto* t = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
-            s->type = t->semaphoreType;
-            s->value = t->initialValue;
+        if (b->sType != VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO)
+            continue;
+        if (type_info) {
+            ICD_ERROR("vkCreateSemaphore: duplicate "
+                      "VkSemaphoreTypeCreateInfo in the pNext chain");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        type_info = reinterpret_cast<const VkSemaphoreTypeCreateInfo*>(b);
+    }
+    if (type_info) {
+        type = type_info->semaphoreType;
+        initial_value = type_info->initialValue;
+        if (type != VK_SEMAPHORE_TYPE_BINARY &&
+            type != VK_SEMAPHORE_TYPE_TIMELINE) {
+            ICD_ERROR("vkCreateSemaphore: unsupported semaphore type %d",
+                      static_cast<int>(type));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (type == VK_SEMAPHORE_TYPE_BINARY && initial_value != 0) {
+            ICD_ERROR("vkCreateSemaphore: a binary semaphore must have "
+                      "initialValue 0, not %llu",
+                      static_cast<unsigned long long>(initial_value));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (type == VK_SEMAPHORE_TYPE_TIMELINE && !d->timeline_semaphore) {
+            ICD_ERROR("vkCreateSemaphore: a timeline semaphore requires the "
+                      "timelineSemaphore feature to be enabled at device "
+                      "creation");
+            return VK_ERROR_FEATURE_NOT_PRESENT;
         }
     }
+    VkSemaphore_T* s = new_obj<VkSemaphore_T>();
+    s->h.type = ObjType::Semaphore;
+    s->device = d;
+    s->type = type;
+    s->value = initial_value;
     *pSemaphore = reinterpret_cast<VkSemaphore>(s);
     return VK_SUCCESS;
 }
@@ -11206,8 +11468,10 @@ vkDestroySemaphore(VkDevice device, VkSemaphore semaphore,
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetSemaphoreCounterValue(
     VkDevice device, VkSemaphore semaphore, uint64_t* pValue) {
     if (!valid_device(device) || !pValue) return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     VkSemaphore_T* s = reinterpret_cast<VkSemaphore_T*>(semaphore);
-    if (!is_obj(&s->h, ObjType::Semaphore))
+    if (!is_obj(&s->h, ObjType::Semaphore) || s->device != d)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) {
         ICD_ERROR("vkGetSemaphoreCounterValue: only timeline semaphores have a "
@@ -11229,8 +11493,16 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
             .u64("timeout", timeout));
     if (!valid_device(device) || !pWaitInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
-    if (pWaitInfo->semaphoreCount > 0 && !pWaitInfo->pSemaphores)
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
+    if (pWaitInfo->semaphoreCount == 0) {
+        ICD_ERROR("vkWaitSemaphores: semaphoreCount must be non-zero");
         return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!pWaitInfo->pSemaphores || !pWaitInfo->pValues) {
+        ICD_ERROR("vkWaitSemaphores: pSemaphores and pValues must be non-null");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     if (pWaitInfo->flags & ~VK_SEMAPHORE_WAIT_ANY_BIT) {
         ICD_ERROR("vkWaitSemaphores: unsupported flags 0x%x",
                   static_cast<unsigned>(pWaitInfo->flags));
@@ -11240,7 +11512,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
     for (uint32_t i = 0; i < pWaitInfo->semaphoreCount; ++i) {
         VkSemaphore_T* s =
             reinterpret_cast<VkSemaphore_T*>(pWaitInfo->pSemaphores[i]);
-        if (!is_obj(&s->h, ObjType::Semaphore))
+        if (!is_obj(&s->h, ObjType::Semaphore) || s->device != d)
             return VK_ERROR_INITIALIZATION_FAILED;
         if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) {
             ICD_ERROR("vkWaitSemaphores: only timeline semaphores can be "
@@ -11249,7 +11521,6 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
         }
         sems[i] = s;
     }
-    const bool any = (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) != 0;
     auto satisfied = [&]() {
         bool all_ok = true, any_ok = false;
         for (uint32_t i = 0; i < sems.size(); ++i) {
@@ -11259,15 +11530,21 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkWaitSemaphores(
             else
                 all_ok = false;
         }
-        return any ? any_ok : all_ok;
+        return (pWaitInfo->flags & VK_SEMAPHORE_WAIT_ANY_BIT) ? any_ok
+                                                              : all_ok;
     };
     if (satisfied()) return VK_SUCCESS;
     if (timeout == 0) return VK_TIMEOUT;
-    const auto deadline =
-        timeout == UINT64_MAX
-            ? std::chrono::steady_clock::time_point::max()
-            : std::chrono::steady_clock::now() +
-                  std::chrono::nanoseconds(timeout);
+    auto deadline = std::chrono::steady_clock::time_point::max();
+    if (timeout != UINT64_MAX) {
+        // steady_clock's duration is signed; clamp a very large u64 timeout
+        // instead of overflowing the addition.
+        constexpr uint64_t kMaxWaitNs =
+            static_cast<uint64_t>(std::numeric_limits<int64_t>::max() / 4);
+        const auto ns = std::chrono::nanoseconds(
+            static_cast<int64_t>(std::min(timeout, kMaxWaitNs)));
+        deadline = std::chrono::steady_clock::now() + ns;
+    }
     while (std::chrono::steady_clock::now() < deadline) {
         std::this_thread::sleep_for(std::chrono::microseconds(50));
         if (satisfied()) return VK_SUCCESS;
@@ -11287,9 +11564,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
             .u64("value", pSignalInfo ? pSignalInfo->value : 0));
     if (!valid_device(device) || !pSignalInfo)
         return VK_ERROR_INITIALIZATION_FAILED;
+    VkDevice_T* d = reinterpret_cast<VkDevice_T*>(device);
+    if (device_lost(d)) return VK_ERROR_DEVICE_LOST;
     VkSemaphore_T* s =
         reinterpret_cast<VkSemaphore_T*>(pSignalInfo->semaphore);
-    if (!is_obj(&s->h, ObjType::Semaphore))
+    if (!is_obj(&s->h, ObjType::Semaphore) || s->device != d)
         return VK_ERROR_INITIALIZATION_FAILED;
     if (s->type != VK_SEMAPHORE_TYPE_TIMELINE) {
         ICD_ERROR("vkSignalSemaphore: only timeline semaphores can be "
@@ -11298,7 +11577,14 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkSignalSemaphore(
     }
     {
         std::lock_guard<std::mutex> lock(s->mutex);
-        if (pSignalInfo->value > s->value) s->value = pSignalInfo->value;
+        if (pSignalInfo->value <= s->value) {
+            ICD_ERROR("vkSignalSemaphore: value %llu is not greater than the "
+                      "current value %llu",
+                      static_cast<unsigned long long>(pSignalInfo->value),
+                      static_cast<unsigned long long>(s->value));
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        s->value = pSignalInfo->value;
     }
     s->cv.notify_all();
     return VK_SUCCESS;

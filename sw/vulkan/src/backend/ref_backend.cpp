@@ -2178,6 +2178,15 @@ bool AuroraBackend::write_timestamp(Memory& memory, uint64_t dest,
     return true;
 }
 
+bool AuroraBackend::signal_timeline(uint64_t value, std::string* error) {
+    // The reference backend retires submissions synchronously on the host and
+    // has no device-side fence engine to acknowledge.  The ICD publishes the
+    // value to the host counter immediately after this returns.
+    (void)value;
+    (void)error;
+    return true;
+}
+
 std::unique_ptr<AuroraBackend> make_ref_backend() {
     return std::unique_ptr<AuroraBackend>(new RefBackendImpl());
 }

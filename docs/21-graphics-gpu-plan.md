@@ -195,8 +195,9 @@ Safe parallel bundles:
   clamp/repeat) run through the ICD; no top-left rule, 2×2 quads,
   perspective-correct interpolation, culling, far/near clip, early-Z, RTL MSAA,
   geometry, stencil, sRGB or mipmaps yet.
-- Vulkan ICD: compute + headless graphics subset, dynamic rendering/sync2/
-  timeline/descriptor indexing/BDA partly shipped; no CTS result.
+- Vulkan ICD: compute + headless graphics subset, dynamic rendering/sync2,
+  timeline semaphores (host + CP-fence RTL signal path), descriptor indexing
+  and BDA partly shipped; no CTS result.
 - 1 CU × 2 warps in the checked-in model; target 4 CUs × 4 schedulers × 16
   warps; RF/L1/L2/MSHR/slices/ECC/UMA/contexts remain.
 - Tensor/MMA/cooperative-matrix/LLM paths exist as legacy; out of scope.

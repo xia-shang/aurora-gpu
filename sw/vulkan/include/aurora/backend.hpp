@@ -519,6 +519,12 @@ struct AuroraBackend {
     // *error set) instead of falling back to a different clock.
     virtual bool write_timestamp(Memory& memory, uint64_t dest,
                                  std::string* error);
+    // Publishes a queue-submission timeline-semaphore value on the device
+    // timeline.  Submission is synchronous on RefBackend, so the default
+    // implementation succeeds immediately; SimBackend drives a real CP FENCE
+    // command and requires FENCE_ACK to reach `value`.  Returns false (with
+    // *error set) if the device-side signal was not committed.
+    virtual bool signal_timeline(uint64_t value, std::string* error);
 };
 
 std::unique_ptr<AuroraBackend> make_ref_backend();
