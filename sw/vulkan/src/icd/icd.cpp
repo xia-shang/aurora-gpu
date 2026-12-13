@@ -276,6 +276,9 @@ struct VkSampler_T {
     float min_lod = 0.0f;
     float max_lod = 0.0f;
     float mip_lod_bias = 0.0f;
+    bool compare_enable = false;
+    VkCompareOp compare_op = VK_COMPARE_OP_NEVER;
+    uint32_t max_anisotropy = 1;
 };
 
 // One resolved image-sampler descriptor binding.  The TEX unit only supports
@@ -645,8 +648,8 @@ VkPhysicalDevice_T* physical_device() {
         l.mipmapPrecisionBits = 0;
         l.maxDrawIndexedIndexValue = 0;
         l.maxDrawIndirectCount = 0;
-        l.maxSamplerLodBias = 0;
-        l.maxSamplerAnisotropy = 0;
+        l.maxSamplerLodBias = 8.0f;
+        l.maxSamplerAnisotropy = 4.0f;
         l.maxViewportDimensions[0] = 4096;
         l.maxViewportDimensions[1] = 4096;
         l.viewportBoundsRange[0] = -8192.0f;
@@ -835,6 +838,14 @@ bool is_sampled_color_format(VkFormat format) {
            is_bc_image_format(format);
 }
 
+// G6.6e shadow-sampled formats: one depth/R channel compared against a
+// reference.  R8/R16 are colour-aspect, D16/D32 depth-aspect in Vulkan, but the
+// TEX unit treats them uniformly as a 1/2/4-byte scalar.
+bool is_shadow_sample_format(VkFormat format) {
+    return format == VK_FORMAT_R8_UNORM || format == VK_FORMAT_R16_UNORM ||
+           format == VK_FORMAT_D16_UNORM || format == VK_FORMAT_D32_SFLOAT;
+}
+
 bool is_depth_image_format(VkFormat format) {
     return format == VK_FORMAT_D32_SFLOAT ||
            format == VK_FORMAT_D24_UNORM_S8_UINT ||
@@ -854,6 +865,11 @@ uint32_t format_bytes_per_pixel(VkFormat format) {
         case VK_FORMAT_R16G16B16A16_UNORM:
         case VK_FORMAT_D32_SFLOAT_S8_UINT:
             return 8;
+        case VK_FORMAT_R8_UNORM:
+            return 1;
+        case VK_FORMAT_R16_UNORM:
+        case VK_FORMAT_D16_UNORM:
+            return 2;
         default:
             return 4;
     }
@@ -906,7 +922,7 @@ bool rtl_depth_format(VkFormat format, uint32_t* out) {
 
 bool is_supported_image_format(VkFormat format) {
     return is_sampled_color_format(format) || is_numeric_color_format(format) ||
-           is_depth_image_format(format);
+           is_shadow_sample_format(format) || is_depth_image_format(format);
 }
 
 bool is_supported_color_layout(VkImageLayout layout) {
@@ -941,6 +957,16 @@ bool is_supported_image_layout(VkImageLayout layout) {
 
 bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
     if (usage == 0) return false;
+    if (is_shadow_sample_format(format) &&
+        (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 &&
+        (usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT) == 0) {
+        // G6.6e: shadow-sampled scalar images may be uploaded and sampled.
+        const VkImageUsageFlags allowed =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return (usage & ~allowed) == 0;
+    }
     if (is_depth_image_format(format)) {
         // Depth images are depth attachments only: there is no DEPTH-aspect
         // image copy/blit path, so transfer usage is rejected instead of
@@ -2029,9 +2055,24 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "sampling";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (!is_sampled_color_format(image->info.format)) {
-                *error = "sampled image must be RGBA8 UNORM/SRGB or a "
-                         "BC1/BC2/BC3/BC4/BC5 block format";
+            const bool shadow_image =
+                is_shadow_sample_format(image->info.format);
+            const bool compare_on =
+                img.sampler && img.sampler->compare_enable;
+            if (compare_on && !shadow_image) {
+                *error = "sampler compareEnable requires an R8/R16/D16/D32 "
+                         "sampled image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (shadow_image && !compare_on) {
+                *error = "sampled R8/R16/D16/D32 images need a sampler with "
+                         "compareEnable";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (!is_sampled_color_format(image->info.format) && !shadow_image) {
+                *error = "sampled image must be RGBA8 UNORM/SRGB, "
+                         "BC1/BC2/BC3/BC4/BC5 or a shadow R8/R16/D16/D32 "
+                         "format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint32_t tex = aurora::abi::texture_descriptor_offset(
@@ -2114,6 +2155,18 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 case VK_FORMAT_BC5_UNORM_BLOCK:
                     format = aurora::abi::TEXTURE_FORMAT_BC5_UNORM;
                     break;
+                case VK_FORMAT_R8_UNORM:
+                    format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
+                    break;
+                case VK_FORMAT_R16_UNORM:
+                    format = aurora::abi::TEXTURE_FORMAT_R16_UNORM;
+                    break;
+                case VK_FORMAT_D16_UNORM:
+                    format = aurora::abi::TEXTURE_FORMAT_D16_UNORM;
+                    break;
+                case VK_FORMAT_D32_SFLOAT:
+                    format = aurora::abi::TEXTURE_FORMAT_D32_SFLOAT;
+                    break;
                 default:
                     *error =
                         "sampled image format has no TEX descriptor encoding";
@@ -2133,6 +2186,16 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (img.sampler &&
                 img.sampler->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
                 flags |= aurora::abi::TEXTURE_FLAG_TRILINEAR;
+            if (img.sampler && img.sampler->max_anisotropy > 1) {
+                const uint32_t code =
+                    img.sampler->max_anisotropy >= 4 ? 2u : 1u;
+                flags |= code << aurora::abi::TEXTURE_ANISO_SHIFT;
+            }
+            if (compare_on) {
+                flags |= aurora::abi::TEXTURE_FLAG_COMPARE;
+                flags |= static_cast<uint32_t>(img.sampler->compare_op)
+                         << aurora::abi::TEXTURE_COMPARE_OP_SHIFT;
+            }
             if (wrap_u == aurora::abi::TEXTURE_ADDRESS_BORDER ||
                 wrap_v == aurora::abi::TEXTURE_ADDRESS_BORDER) {
                 uint32_t border = 0;
@@ -4441,15 +4504,18 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
     const uint64_t mip_base = image_mip_offset(image, mip);
     const bool compressed = is_bc_image_format(image->info.format);
+    const uint32_t bpp = format_bytes_per_pixel(image->info.format);
     const uint64_t row_bytes =
         compressed ? format_row_bytes(image->info.format, width)
-                   : static_cast<uint64_t>(width) * 4ull;
+                   : static_cast<uint64_t>(width) * bpp;
     const uint64_t rows =
         compressed ? format_row_count(image->info.format, height) : height;
     const uint64_t buffer_row_bytes =
         compressed
             ? row_bytes
-            : (r.bufferRowLength ? r.bufferRowLength : width) * 4ull;
+            : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
+                                                      : width) *
+                  bpp;
     for (uint64_t y = 0; y < rows; ++y) {
         const uint64_t img_off =
             mip_base +
@@ -4458,7 +4524,7 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
                        static_cast<uint64_t>(r.imageOffset.x / 4) *
                            bc_block_bytes(image->info.format)
                  : static_cast<uint64_t>(r.imageOffset.y + y) * mip_pitch +
-                       static_cast<uint64_t>(r.imageOffset.x) * 4ull);
+                       static_cast<uint64_t>(r.imageOffset.x) * bpp);
         const uint64_t buf_off =
             r.bufferOffset + y * buffer_row_bytes;
         if (image_to_buffer) {
@@ -5526,7 +5592,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (!pFormatProperties) return;
     std::memset(pFormatProperties, 0, sizeof *pFormatProperties);
     if (!is_supported_image_format(format)) return;
-    if (is_depth_image_format(format)) {
+    if (is_shadow_sample_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            (is_depth_image_format(format)
+                 ? VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT
+                 : 0);
+    } else if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
     } else if (is_bc_image_format(format)) {
@@ -7832,11 +7907,33 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
                   static_cast<int>(pCreateInfo->mipmapMode));
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->anisotropyEnable != VK_FALSE ||
-        pCreateInfo->compareEnable != VK_FALSE ||
-        pCreateInfo->unnormalizedCoordinates != VK_FALSE) {
-        ICD_ERROR("vkCreateSampler: anisotropy, compare and unnormalized "
-                  "coordinates are not supported");
+    if (pCreateInfo->unnormalizedCoordinates != VK_FALSE) {
+        ICD_ERROR("vkCreateSampler: unnormalized coordinates are not "
+                  "supported");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    uint32_t max_aniso = 1;
+    if (pCreateInfo->anisotropyEnable != VK_FALSE) {
+        const float a = pCreateInfo->maxAnisotropy;
+        if (!(a >= 1.0f && a <= 4.0f)) {
+            ICD_ERROR("vkCreateSampler: maxAnisotropy %.3f is outside the "
+                      "[1, 4] bound",
+                      static_cast<double>(a));
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        max_aniso = a >= 4.0f ? 4u : (a >= 2.0f ? 2u : 1u);
+    }
+    if (pCreateInfo->compareEnable != VK_FALSE &&
+        pCreateInfo->anisotropyEnable != VK_FALSE) {
+        ICD_ERROR("vkCreateSampler: compareEnable and anisotropyEnable "
+                  "cannot be combined (the compare path is 1x only)");
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (pCreateInfo->compareEnable != VK_FALSE &&
+        (pCreateInfo->compareOp < VK_COMPARE_OP_NEVER ||
+         pCreateInfo->compareOp > VK_COMPARE_OP_ALWAYS)) {
+        ICD_ERROR("vkCreateSampler: invalid compareOp %d",
+                  static_cast<int>(pCreateInfo->compareOp));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!(pCreateInfo->maxLod >= pCreateInfo->minLod)) {
@@ -7861,6 +7958,9 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     s->min_lod = pCreateInfo->minLod;
     s->max_lod = pCreateInfo->maxLod;
     s->mip_lod_bias = pCreateInfo->mipLodBias;
+    s->compare_enable = pCreateInfo->compareEnable != VK_FALSE;
+    s->compare_op = pCreateInfo->compareOp;
+    s->max_anisotropy = max_aniso;
     *pSampler = reinterpret_cast<VkSampler>(s);
     return VK_SUCCESS;
 }
@@ -10399,7 +10499,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
         const VkBufferImageCopy& r = pRegions[i];
         const uint32_t mip = r.imageSubresource.mipLevel;
         const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
-        if (r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        const bool shadow_aspect =
+            is_shadow_sample_format(img->info.format) &&
+            (r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ||
+             r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+        if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
+             !shadow_aspect) ||
             mip >= mips ||
             r.imageSubresource.baseArrayLayer != 0 ||
             r.imageSubresource.layerCount != 1 ||
@@ -10421,8 +10526,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
         const uint64_t row_bytes =
             is_bc_image_format(img->info.format)
                 ? format_row_bytes(img->info.format, r.imageExtent.width)
-                : (r.bufferRowLength ? r.bufferRowLength
-                                     : r.imageExtent.width) * 4ull;
+                : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
+                                                          : r.imageExtent.width) *
+                      format_bytes_per_pixel(img->info.format);
         const uint64_t rows =
             is_bc_image_format(img->info.format)
                 ? format_row_count(img->info.format, r.imageExtent.height)
@@ -10489,7 +10595,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
         const VkBufferImageCopy& r = pRegions[i];
         const uint32_t mip = r.imageSubresource.mipLevel;
         const uint32_t mips = img->info.mipLevels ? img->info.mipLevels : 1;
-        if (r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT ||
+        const bool shadow_aspect =
+            is_shadow_sample_format(img->info.format) &&
+            (r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_COLOR_BIT ||
+             r.imageSubresource.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT);
+        if ((r.imageSubresource.aspectMask != VK_IMAGE_ASPECT_COLOR_BIT &&
+             !shadow_aspect) ||
             mip >= mips ||
             r.imageSubresource.baseArrayLayer != 0 ||
             r.imageSubresource.layerCount != 1 || r.imageOffset.z != 0 ||
@@ -10513,8 +10624,9 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
         const uint64_t row_bytes =
             is_bc_image_format(img->info.format)
                 ? format_row_bytes(img->info.format, r.imageExtent.width)
-                : (r.bufferRowLength ? r.bufferRowLength
-                                     : r.imageExtent.width) * 4ull;
+                : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
+                                                          : r.imageExtent.width) *
+                      format_bytes_per_pixel(img->info.format);
         const uint64_t rows =
             is_bc_image_format(img->info.format)
                 ? format_row_count(img->info.format, r.imageExtent.height)

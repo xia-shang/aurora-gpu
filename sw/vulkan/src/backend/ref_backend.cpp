@@ -9,6 +9,7 @@
 // The Python emulator (sw/aurora_asm/emu.py) remains the golden model; this
 // interpreter is the ICD's executable backend.
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -1332,12 +1333,29 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
     const bool compressed = tex::is_bc_format(format);
+    const bool depth_fmt =
+        format >= abi::TEXTURE_FORMAT_R8_UNORM &&
+        format <= abi::TEXTURE_FORMAT_D32_SFLOAT;
+    const uint32_t bpp = format == abi::TEXTURE_FORMAT_R8_UNORM
+                             ? 1
+                             : (format == abi::TEXTURE_FORMAT_R16_UNORM ||
+                                format == abi::TEXTURE_FORMAT_D16_UNORM)
+                                   ? 2
+                                   : 4;
+    const bool compare =
+        depth_fmt && (flags & abi::TEXTURE_FLAG_COMPARE) != 0;
+    const uint32_t cmp_op =
+        (flags >> abi::TEXTURE_COMPARE_OP_SHIFT) & 0x7u;
+    const uint32_t aniso_code =
+        (flags >> abi::TEXTURE_ANISO_SHIFT) & abi::TEXTURE_ANISO_MASK;
+    const uint32_t aniso =
+        aniso_code == 1 ? 2u : aniso_code == 2 ? 4u : 1u;
     const uint32_t block_bytes =
         compressed ? tex::bc_block_bytes(format) : 0;
     const uint32_t row_bytes =
         compressed
             ? ((width + 3) / 4) * block_bytes
-            : width * 4;
+            : width * bpp;
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
         row_pitch < row_bytes || filter > 1 || wrap_u > 3 || wrap_v > 3) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
@@ -1348,7 +1366,28 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX format " + std::to_string(format) +
                          " is not supported (RGBA8_UNORM/SRGB, RGBA8 "
-                         "UINT/SINT, BC1..BC5)");
+                         "UINT/SINT, BC1..BC5, R8/R16/D16/D32)");
+    }
+    if (depth_fmt && !compare) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX depth formats need compareEnable");
+    }
+    if (!depth_fmt && (flags & abi::TEXTURE_FLAG_COMPARE) != 0) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX compareEnable needs an R8/R16/D16/D32 format");
+    }
+    if (aniso_code == 3) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX anisotropy code 3 is reserved (use 1/2/4)");
+    }
+    if (aniso_code != 0 && (compare || integer_fmt || compressed || depth_fmt)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX anisotropy needs a colour format and no "
+                     "compare/integer/BC sampling");
+    }
+    if (compare && op != aisa::tex::TEX) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX depth compare supports TEX only (no TLD/TXL)");
     }
     if (compressed &&
         ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
@@ -1404,7 +1443,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     auto level_pitch = [&](uint32_t l) {
         if (l == 0) return row_pitch;
         const uint32_t lw = level_width(l);
-        return compressed ? ((lw + 3) / 4) * block_bytes : lw * 4;
+        return compressed ? ((lw + 3) / 4) * block_bytes : lw * bpp;
     };
     auto level_base = [&](uint32_t l) -> uint64_t {
         if (mip_stride != 0)
@@ -1441,7 +1480,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                  ? static_cast<uint64_t>(y >> 2) * level_pitch(level) +
                        static_cast<uint64_t>(x >> 2) * block_bytes
                  : static_cast<uint64_t>(y) * level_pitch(level) +
-                       static_cast<uint64_t>(x) * 4ull);
+                       static_cast<uint64_t>(x) * bpp);
         std::string err;
         if (compressed) {
             uint8_t block[16] = {0};
@@ -1464,6 +1503,184 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             return false;
         }
         return true;
+    };
+    // Exact G6.6e paths.  Depth compare and multi-tap anisotropy are defined
+    // by the same Q16.16 integer contract as the RTL TMU and the Python
+    // emulator, so host and RTL results are word-for-word equal.
+    auto load_raw = [&](uint32_t level, uint32_t x, uint32_t y,
+                        uint32_t lane, uint32_t* out) -> bool {
+        const uint64_t addr = level_base(level) +
+                              static_cast<uint64_t>(y) * level_pitch(level) +
+                              static_cast<uint64_t>(x) * bpp;
+        uint8_t bytes[4] = {0};
+        std::string err;
+        if (!ctx.memory->read(addr, bytes, bpp, &err)) {
+            fault(ctx, w, pc, FaultCode::PageFault, lane,
+                  "TEX depth read: " + err);
+            return false;
+        }
+        uint32_t v = 0;
+        for (uint32_t i = 0; i < bpp; ++i)
+            v |= static_cast<uint32_t>(bytes[i]) << (8 * i);
+        *out = v;
+        return true;
+    };
+    auto bits_to_float = [](uint32_t b) {
+        float f = 0.0f;
+        std::memcpy(&f, &b, 4);
+        return f;
+    };
+    auto q16_coord = [](float x, uint32_t mode) -> uint32_t {
+        if (std::isnan(x) || std::isinf(x)) return 0;
+        if (mode == abi::TEXTURE_ADDRESS_REPEAT) {
+            const double f = static_cast<double>(x) -
+                             std::floor(static_cast<double>(x));
+            return static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+        }
+        if (mode == abi::TEXTURE_ADDRESS_MIRROR) {
+            const double f = static_cast<double>(x) -
+                             std::floor(static_cast<double>(x));
+            const uint32_t frac =
+                static_cast<uint32_t>(std::floor(f * 65536.0)) & 0xffffu;
+            const int64_t period = static_cast<int64_t>(
+                std::floor(static_cast<double>(x)));
+            return (period & 1) ? 65536u - frac : frac;
+        }
+        if (x <= 0.0f) return 0;
+        if (x >= 1.0f) return 1u << 16;
+        return static_cast<uint32_t>(
+            std::floor(static_cast<double>(x) * 65536.0));
+    };
+    auto is_nan32 = [](uint32_t x) {
+        return (x & 0x7f800000u) == 0x7f800000u &&
+               (x & 0x007fffffu) != 0;
+    };
+    auto cmp_int = [](uint32_t op, uint64_t a, uint64_t b) {
+        switch (op) {
+            case 1: return a < b;
+            case 2: return a == b;
+            case 3: return a <= b;
+            case 4: return a > b;
+            case 5: return a != b;
+            case 6: return a >= b;
+            case 7: return true;
+            default: return false;
+        }
+    };
+    auto cmp_float = [&](uint32_t op, uint32_t a, uint32_t b) {
+        const bool an = is_nan32(a), bn = is_nan32(b);
+        const bool az = (a & 0x7fffffffu) == 0, bz = (b & 0x7fffffffu) == 0;
+        const bool eq = (a == b) || (az && bz);
+        const bool sa = (a >> 31) != 0, sb = (b >> 31) != 0;
+        const bool lt =
+            (sa != sb) ? (sa && !(az && bz))
+                       : (sa ? (a & 0x7fffffffu) > (b & 0x7fffffffu)
+                             : (a & 0x7fffffffu) < (b & 0x7fffffffu));
+        const bool ordered = !an && !bn;
+        switch (op) {
+            case 1: return ordered && lt;
+            case 2: return ordered && eq;
+            case 3: return ordered && (lt || eq);
+            case 4: return ordered && !lt && !eq;
+            case 5: return !ordered || !eq;
+            case 6: return ordered && !lt;
+            case 7: return true;
+            default: return false;
+        }
+    };
+    const uint32_t cmp_max =
+        format == abi::TEXTURE_FORMAT_R8_UNORM ? 255u : 65535u;
+    auto cmp_bit = [&](uint32_t raw, uint32_t ref_bits) -> uint8_t {
+        bool pass;
+        if (format == abi::TEXTURE_FORMAT_D32_SFLOAT) {
+            pass = cmp_float(cmp_op, ref_bits, raw);
+        } else {
+            const uint64_t q = q16_coord(bits_to_float(ref_bits),
+                                         abi::TEXTURE_ADDRESS_CLAMP);
+            const uint32_t refi =
+                static_cast<uint32_t>((q * cmp_max + 32768) >> 16);
+            pass = cmp_int(cmp_op, refi, raw);
+        }
+        return pass ? 255u : 0u;
+    };
+    auto exact_level = [&](uint32_t level, uint32_t qu, uint32_t qv,
+                           int32_t off, uint32_t lane,
+                           uint32_t ref_bits) -> std::array<uint8_t, 4> {
+        const uint32_t lw = level_width(level);
+        const uint32_t lh = level_height(level);
+        auto clamp_index = [](int64_t i, uint32_t n) -> uint32_t {
+            if (i < 0) i = 0;
+            if (static_cast<uint64_t>(i) >= n) i = n - 1;
+            return static_cast<uint32_t>(i);
+        };
+        const int64_t sx = static_cast<int64_t>(qu) * lw + off;
+        const int64_t sy = static_cast<int64_t>(qv) * lh;
+        if (filter == 0) {
+            const uint32_t x = clamp_index(sx >> 16, lw);
+            const uint32_t y = clamp_index(sy >> 16, lh);
+            if (compare) {
+                uint32_t raw = 0;
+                if (!load_raw(level, x, y, lane, &raw))
+                    return {0, 0, 0, 0};
+                const uint8_t b = cmp_bit(raw, ref_bits);
+                return {b, b, b, b};
+            }
+            uint8_t c[4];
+            if (!load_texel(level, x, y, lane, c)) return {0, 0, 0, 0};
+            return {c[0], c[1], c[2], c[3]};
+        }
+        const int64_t fxs = sx - 32768;
+        const int64_t fys = sy - 32768;
+        const int64_t x0 = fxs >> 16;
+        const int64_t y0 = fys >> 16;
+        const uint32_t tx = static_cast<uint32_t>(fxs) & 0xffffu;
+        const uint32_t ty = static_cast<uint32_t>(fys) & 0xffffu;
+        const uint32_t ix0 = clamp_index(x0, lw), ix1 = clamp_index(x0 + 1, lw);
+        const uint32_t iy0 = clamp_index(y0, lh), iy1 = clamp_index(y0 + 1, lh);
+        auto tap = [&](uint32_t x, uint32_t y) {
+            if (compare) {
+                uint32_t raw = 0;
+                if (!load_raw(level, x, y, lane, &raw)) return std::array<uint8_t, 4>{0,0,0,0};
+                const uint8_t b = cmp_bit(raw, ref_bits);
+                return std::array<uint8_t, 4>{b, b, b, b};
+            }
+            uint8_t c[4] = {0, 0, 0, 0};
+            if (!load_texel(level, x, y, lane, c)) return std::array<uint8_t, 4>{0,0,0,0};
+            return std::array<uint8_t, 4>{c[0], c[1], c[2], c[3]};
+        };
+        const auto c00 = tap(ix0, iy0), c10 = tap(ix1, iy0);
+        const auto c01 = tap(ix0, iy1), c11 = tap(ix1, iy1);
+        std::array<uint8_t, 4> out{};
+        const int64_t invx = 65536 - tx, invy = 65536 - ty;
+        for (int c = 0; c < 4; ++c) {
+            const int64_t h0 = static_cast<int64_t>(c00[c]) * invx +
+                               static_cast<int64_t>(c10[c]) * tx;
+            const int64_t h1 = static_cast<int64_t>(c01[c]) * invx +
+                               static_cast<int64_t>(c11[c]) * tx;
+            const uint64_t v = static_cast<uint64_t>(h0) * invy +
+                               static_cast<uint64_t>(h1) * ty;
+            out[c] = static_cast<uint8_t>((v + (1ull << 31)) >> 32);
+        }
+        return out;
+    };
+    const int32_t aniso_offsets[4] = {
+        aniso == 4 ? -24576 : aniso == 2 ? -16384 : 0,
+        aniso == 4 ? -8192 : aniso == 2 ? 16384 : 0,
+        aniso == 4 ? 8192 : 0,
+        aniso == 4 ? 24576 : 0};
+    auto exact_aniso = [&](uint32_t level, uint32_t qu, uint32_t qv,
+                           uint32_t lane,
+                           uint32_t ref_bits) -> std::array<uint8_t, 4> {
+        uint32_t sum[4] = {0, 0, 0, 0};
+        for (uint32_t s = 0; s < aniso; ++s) {
+            const auto c = exact_level(level, qu, qv, aniso_offsets[s], lane,
+                                       ref_bits);
+            for (int ch = 0; ch < 4; ++ch) sum[ch] += c[ch];
+        }
+        std::array<uint8_t, 4> out{};
+        for (int ch = 0; ch < 4; ++ch)
+            out[ch] = static_cast<uint8_t>((sum[ch] + aniso / 2) / aniso);
+        return out;
     };
     auto wrap_byte = [&](float encoded) -> uint8_t {
         if (!(encoded > 0.0f)) return 0;
@@ -1556,14 +1773,31 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         } else {
             const float raw_u = as_float(w.r[i.ra][lane]);
             const float raw_v = as_float(w.r[(i.ra + 1) & 31][lane]);
+            const uint32_t ref_bits =
+                compare ? w.r[(i.ra + 2) & 31][lane] : 0u;
             if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_v))) {
-                for (int n = 0; n < 4; ++n) r[n] = border_word(n);
+                if (compare) {
+                    const uint32_t white = border_mode == 2 ? 1u : 0u;
+                    uint32_t raw;
+                    if (format == abi::TEXTURE_FORMAT_D32_SFLOAT)
+                        raw = white ? as_bits(1.0f) : 0u;
+                    else
+                        raw = white ? cmp_max : 0u;
+                    const uint8_t b = cmp_bit(raw, ref_bits);
+                    const uint32_t e = as_bits(static_cast<float>(b) / 255.0f);
+                    for (int n = 0; n < 4; ++n) r[n] = e;
+                } else {
+                    for (int n = 0; n < 4; ++n) r[n] = border_word(n);
+                }
                 for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
                 continue;
             }
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
+            const bool exact = compare || aniso > 1;
+            const uint32_t qu = q16_coord(raw_u, wrap_u);
+            const uint32_t qv = q16_coord(raw_v, wrap_v);
             float lodf = 0.0f;
             if (op == aisa::tex::TXL)
                 lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
@@ -1579,17 +1813,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 uint32_t wgt = static_cast<uint32_t>(lq & 0xffff);
                 const uint32_t b = std::min(a + 1, mips - 1);
                 if (a == b) wgt = 0;
-                uint8_t ca[4], cb[4];
-                if (!filtered8(a, u, v, lane, ca) ||
-                    !filtered8(b, u, v, lane, cb))
-                    return false;
-                for (int n = 0; n < 4; ++n)
-                    c[n] = static_cast<uint8_t>(
-                        (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >> 16);
+                if (exact) {
+                    const auto ca = exact_aniso(a, qu, qv, lane, ref_bits);
+                    const auto cb = exact_aniso(b, qu, qv, lane, ref_bits);
+                    for (int n = 0; n < 4; ++n)
+                        c[n] = static_cast<uint8_t>(
+                            (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
+                            16);
+                } else {
+                    uint8_t ca[4], cb[4];
+                    if (!filtered8(a, u, v, lane, ca) ||
+                        !filtered8(b, u, v, lane, cb))
+                        return false;
+                    for (int n = 0; n < 4; ++n)
+                        c[n] = static_cast<uint8_t>(
+                            (ca[n] * (65536 - wgt) + cb[n] * wgt + 32768) >>
+                            16);
+                }
             } else {
                 const uint32_t mip = std::min<uint32_t>(
                     static_cast<uint32_t>((lq + 0x8000) >> 16), mips - 1);
-                if (!filtered8(mip, u, v, lane, c)) return false;
+                if (exact) {
+                    const auto e = exact_aniso(mip, qu, qv, lane, ref_bits);
+                    for (int n = 0; n < 4; ++n) c[n] = e[n];
+                } else if (!filtered8(mip, u, v, lane, c)) {
+                    return false;
+                }
             }
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         }

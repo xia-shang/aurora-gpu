@@ -1717,18 +1717,24 @@ class _Sim:
         integer = bc.is_integer(fmt)
         compressed = bc.is_compressed(fmt)
         block_bytes = bc.block_bytes(fmt) if compressed else 0
+        depth_fmt = 12 <= fmt <= 15
+        bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
+        compare = bool(flags & (1 << 6)) and depth_fmt
+        cmp_op = (flags >> 16) & 7
+        aniso_code = (flags >> 4) & 3
+        aniso = (1, 2, 4)[aniso_code] if aniso_code < 3 else 1
         if (width == 0 or height == 0 or width > 4096 or height > 4096 or
                 filt > 1 or wrap_u > 3 or wrap_v > 3):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 11:
+        if fmt > 15:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
                          "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
-                         "BC1..BC5=4..11)")
+                         "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15)")
         row_bytes = (((width + 3) // 4) * block_bytes
-                     if compressed else width * 4)
+                     if compressed else width * bpp)
         if pitch < row_bytes:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX row pitch {pitch} is below the {row_bytes}-byte "
@@ -1744,6 +1750,24 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX integer formats need nearest filtering and no "
                          "sRGB decode")
+        if depth_fmt and not (flags & (1 << 6)):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX depth formats need compareEnable")
+        if (flags & (1 << 6)) and not depth_fmt:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX compareEnable needs an R8/R16/D16/D32 format")
+        if aniso_code == 3:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX anisotropy code 3 is reserved (use 1/2/4)")
+        if aniso_code != 0 and (compare or integer or compressed or depth_fmt):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX anisotropy needs a colour format and no "
+                         "compare/integer/BC sampling")
+        if compare and (tld or txl):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX depth compare supports TEX only (no TLD/TXL)")
+        if compare and filt == 1:
+            pass  # 2x2 PCF is the documented linear-compare contract
         mips = 1 if mip_count <= 1 else mip_count
         if mips > 13:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -1753,11 +1777,12 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        if flags & ~0xFF0F:
+        if flags & ~0x0007FF7F:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
-                         "bits2..3 border colour, 8..15 bias)")
+                         "bits2..3 border colour, 4..5 anisotropy, bit6 "
+                         "compare, 8..15 bias, 16..18 compare op)")
         if ((flags >> 2) & 0x3) > 2:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX border colour {((flags >> 2) & 0x3)} is not "
@@ -1811,7 +1836,7 @@ class _Sim:
             if i == 0:
                 return pitch
             w = level_dims(i)[0]
-            return (((w + 3) // 4) * block_bytes) if compressed else w * 4
+            return (((w + 3) // 4) * block_bytes) if compressed else w * bpp
 
         def level_rows(i: int) -> int:
             h = level_dims(i)[1]
@@ -1827,12 +1852,26 @@ class _Sim:
                 return base + i * mip_stride
             return base + level_off[i]
 
+        def texel_addr(i: int, x: int, y: int) -> int:
+            if compressed:
+                return (level_base(i) + (y >> 2) * level_pitch(i) +
+                        (x >> 2) * block_bytes)
+            return level_base(i) + y * level_pitch(i) + bpp * x
+
+        def texel_raw(i: int, x: int, y: int, lane: int) -> int:
+            """Single-channel raw value of R8/R16/D16/D32."""
+            addr = texel_addr(i, x, y)
+            if addr < 0 or addr + bpp > len(self.memory):
+                raise _Fault(FaultCode.PAGE_FAULT,
+                             f"TEX mip {i} texel ({x},{y}) is outside memory",
+                             lane)
+            return int.from_bytes(self.memory[addr:addr + bpp], "little")
+
         def texel(i: int, x: int, y: int,
                   lane: int) -> tuple[int, int, int, int]:
             if compressed:
                 bs = block_bytes
-                addr = (level_base(i) + (y >> 2) * level_pitch(i) +
-                        (x >> 2) * bs)
+                addr = texel_addr(i, x, y)
                 if addr < 0 or addr + bs > len(self.memory):
                     raise _Fault(
                         FaultCode.PAGE_FAULT,
@@ -1840,14 +1879,77 @@ class _Sim:
                         "memory", lane)
                 return bc.decode(fmt, bytes(self.memory[addr:addr + bs]),
                                  (y & 3) * 4 + (x & 3))
-            addr = level_base(i) + y * level_pitch(i) + 4 * x
+            addr = texel_addr(i, x, y)
             if addr < 0 or addr + 4 > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,
                              f"TEX mip {i} texel ({x},{y}) is outside memory",
                              lane)
             return tuple(self.memory[addr:addr + 4])  # type: ignore[return-value]
 
+        cmp_max = 255 if fmt == 12 else 65535
+
+        def _nan_bits(x: int) -> bool:
+            return (x & 0x7F800000) == 0x7F800000 and (x & 0x007FFFFF) != 0
+
+        def _fcmp(op: int, a: int, b: int) -> bool:
+            """Ordered IEEE-754 comparison of two F32 bit patterns."""
+            an, bn = _nan_bits(a), _nan_bits(b)
+            az = (a & 0x7FFFFFFF) == 0
+            bz = (b & 0x7FFFFFFF) == 0
+            eq = a == b or (az and bz)
+            sa, sb = bool(a >> 31), bool(b >> 31)
+            if sa != sb:
+                lt = sa and not (az and bz)
+            elif sa:
+                lt = (a & 0x7FFFFFFF) > (b & 0x7FFFFFFF)
+            else:
+                lt = (a & 0x7FFFFFFF) < (b & 0x7FFFFFFF)
+            ordered = not an and not bn
+            if op == 1:
+                return ordered and lt
+            if op == 2:
+                return ordered and eq
+            if op == 3:
+                return ordered and (lt or eq)
+            if op == 4:
+                return ordered and not lt and not eq
+            if op == 5:
+                return not ordered or not eq
+            if op == 6:
+                return ordered and not lt
+            if op == 7:
+                return True
+            return False
+
+        def _icmp(op: int, a: int, b: int) -> bool:
+            if op == 1:
+                return a < b
+            if op == 2:
+                return a == b
+            if op == 3:
+                return a <= b
+            if op == 4:
+                return a > b
+            if op == 5:
+                return a != b
+            if op == 6:
+                return a >= b
+            if op == 7:
+                return True
+            return False
+
+        def cmp_bit(raw: int, ref_bits: int, ref_float: float) -> int:
+            if fmt == 15:
+                ok = _fcmp(cmp_op, ref_bits, raw)
+            else:
+                q = q16(ref_float, False)
+                refi = (q * cmp_max + 32768) >> 16
+                ok = _icmp(cmp_op, refi, raw)
+            return 255 if ok else 0
+
         def encode(c: int) -> int:
+            if compare:
+                return _f32_bits(float(c) / 255.0)
             if integer:
                 if fmt == 3 and c >= 128:
                     return (c - 256) & MASK32
@@ -1856,14 +1958,21 @@ class _Sim:
                 return srgb.decode_u8(c)
             return _f32_bits(float(c) / 255.0)
 
-        def sample_level(i: int, qu: int, qv: int,
-                         lane: int) -> tuple[int, int, int, int]:
+        ref_bits = 0
+        ref_float = 0.0
+
+        def sample_level(i: int, qu: int, qv: int, lane: int,
+                         off: int = 0) -> tuple[int, int, int, int]:
             w, h = level_dims(i)
-            sx = qu * w
+            sx = qu * w + off
             sy = qv * h
             if filt == 0:
-                return texel(i, clamp_index(sx >> 16, w),
-                             clamp_index(sy >> 16, h), lane)
+                x = clamp_index(sx >> 16, w)
+                y = clamp_index(sy >> 16, h)
+                if compare:
+                    b = cmp_bit(texel_raw(i, x, y, lane), ref_bits, ref_float)
+                    return (b, b, b, b)
+                return texel(i, x, y, lane)
             fxs = sx - 32768
             fys = sy - 32768
             x0 = fxs >> 16
@@ -1874,10 +1983,19 @@ class _Sim:
             ix1 = clamp_index(x0 + 1, w)
             iy0 = clamp_index(y0, h)
             iy1 = clamp_index(y0 + 1, h)
-            c00 = texel(i, ix0, iy0, lane)
-            c10 = texel(i, ix1, iy0, lane)
-            c01 = texel(i, ix0, iy1, lane)
-            c11 = texel(i, ix1, iy1, lane)
+            if compare:
+                def bit(x: int, y: int) -> tuple[int, int, int, int]:
+                    b = cmp_bit(texel_raw(i, x, y, lane), ref_bits, ref_float)
+                    return (b, b, b, b)
+                c00 = bit(ix0, iy0)
+                c10 = bit(ix1, iy0)
+                c01 = bit(ix0, iy1)
+                c11 = bit(ix1, iy1)
+            else:
+                c00 = texel(i, ix0, iy0, lane)
+                c10 = texel(i, ix1, iy0, lane)
+                c01 = texel(i, ix0, iy1, lane)
+                c11 = texel(i, ix1, iy1, lane)
             out = []
             for ch in range(4):
                 h0 = c00[ch] * (65536 - tx) + c10[ch] * tx
@@ -1886,10 +2004,30 @@ class _Sim:
                 out.append((val + (1 << 31)) >> 32)
             return tuple(out)  # type: ignore[return-value]
 
+        aniso_offsets = ([0] if aniso == 1 else
+                         [-16384, 16384] if aniso == 2 else
+                         [-24576, -8192, 8192, 24576])
+
+        def aniso_level(i: int, qu: int, qv: int,
+                        lane: int) -> tuple[int, int, int, int]:
+            samples = [sample_level(i, qu, qv, lane, o)
+                       for o in aniso_offsets]
+            return tuple(
+                (sum(v[ch] for v in samples) + aniso // 2) // aniso
+                for ch in range(4))  # type: ignore[return-value]
+
         def outside01(x: float) -> bool:
             return not math.isfinite(x) or x < 0.0 or x > 1.0
 
         def border_rgba() -> tuple[int, int, int, int]:
+            if compare:
+                white = border_mode == 2
+                if fmt == 15:
+                    raw = _f32_bits(1.0) if white else 0
+                else:
+                    raw = cmp_max if white else 0
+                b = cmp_bit(raw, ref_bits, ref_float)
+                return (b, b, b, b)
             if integer:
                 one = 1
                 return (one, one, one, one) if border_mode == 2 else \
@@ -1915,9 +2053,14 @@ class _Sim:
             else:
                 u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
                 v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
+                if compare:
+                    ref_reg = inst.ra + (3 if txl else 2)
+                    ref_bits = (self._read_reg(warp, lane, ref_reg,
+                                               inst.ra_uni) & MASK32)
+                    ref_float = _f32(ref_bits)
                 if ((wrap_u == 3 and outside01(u)) or
                         (wrap_v == 3 and outside01(v))):
-                    out = list(border_rgba())
+                    out = [encode(v) for v in border_rgba()]
                 else:
                     qu = coord_q16(u, wrap_u)
                     qv = coord_q16(v, wrap_v)
@@ -1939,14 +2082,14 @@ class _Sim:
                         b = min(a + 1, mips - 1)
                         if a == b:
                             wgt = 0
-                        ca = sample_level(a, qu, qv, lane)
-                        cb = sample_level(b, qu, qv, lane)
+                        ca = aniso_level(a, qu, qv, lane)
+                        cb = aniso_level(b, qu, qv, lane)
                         c = tuple(
                             (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
                             >> 16 for ch in range(4))  # type: ignore[assignment]
                     else:
                         mip = min((lq + 0x8000) >> 16, mips - 1)
-                        c = sample_level(mip, qu, qv, lane)
+                        c = aniso_level(mip, qu, qv, lane)
                     out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])

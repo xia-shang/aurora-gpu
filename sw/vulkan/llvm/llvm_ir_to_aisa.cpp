@@ -1761,6 +1761,45 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.texture_sample_dref") {
+        // Compare sampling: ra/ra+1 = (u,v), ra+2 = reference, rd..rd+3 =
+        // result (the RTL/emulator compare contract).
+        int64_t desc = 0;
+        if (!int_arg(0, &desc))
+            return fail("LLVM backend: Dref descriptor argument");
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: Dref descriptor offset out of range");
+        int a = -1, b = -1, r = -1;
+        if (!reg_arg(1, kScratchA, &a) || !reg_arg(2, kScratchB, &b) ||
+            !reg_arg(3, kScratchC, &r))
+            return false;
+        // alloc_regs only supports 1/2/4-register blocks; the fourth slot is
+        // unused (the TEX operand reads ra..ra+2).
+        const int uv = alloc_regs(4);
+        if (uv < 0) return false;
+        b_.emit(aisa::make_mov(uv, a));
+        b_.emit(aisa::make_mov(uv + 1, b));
+        b_.emit(aisa::make_mov(uv + 2, r));
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) {
+            free_regs(uv, 4);
+            return false;
+        }
+        materialize_int(desc_reg, desc);
+        const int rd = alloc_regs(4);
+        if (rd < 0) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, 4);
+            return false;
+        }
+        b_.emit(aisa::make_tex(aisa::tex::TEX, rd, uv, desc_reg, aisa::TYP_F32));
+        // The scalar result is rd; only rd is live afterwards.
+        free_regs(rd + 1, 3);
+        free_regs(desc_reg, 1);
+        free_regs(uv, 4);
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.discard") {
         b_.kill();
         return true;

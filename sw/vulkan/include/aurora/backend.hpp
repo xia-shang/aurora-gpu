@@ -159,7 +159,13 @@ constexpr uint32_t TEXTURE_FORMAT_BC3_UNORM = 8;
 constexpr uint32_t TEXTURE_FORMAT_BC3_SRGB = 9;
 constexpr uint32_t TEXTURE_FORMAT_BC4_UNORM = 10;
 constexpr uint32_t TEXTURE_FORMAT_BC5_UNORM = 11;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 11;
+// G6.6e depth/shadow formats.  Sampling them requires compareEnable; the
+// RTL/emulator compare one channel (bytes per texel: 1, 2, 2, 4).
+constexpr uint32_t TEXTURE_FORMAT_R8_UNORM = 12;
+constexpr uint32_t TEXTURE_FORMAT_R16_UNORM = 13;
+constexpr uint32_t TEXTURE_FORMAT_D16_UNORM = 14;
+constexpr uint32_t TEXTURE_FORMAT_D32_SFLOAT = 15;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 15;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
@@ -167,9 +173,20 @@ constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
 // 2 opaque white).
 constexpr uint32_t TEXTURE_BORDER_SHIFT = 2;
 constexpr uint32_t TEXTURE_BORDER_MASK = 0x3u;
+// Bits 4..5: anisotropy exponent (0 = 1x, 1 = 2x, 2 = 4x; 3 reserved).
+// Anisotropy is the bounded fixed-LOD U-axis filter: 1/2/4 filtered taps
+// inside one texel.  It is not derivative-based elliptical filtering.
+constexpr uint32_t TEXTURE_ANISO_SHIFT = 4;
+constexpr uint32_t TEXTURE_ANISO_MASK = 0x3u;
+constexpr uint32_t TEXTURE_ANISO_MAX = 4;
+// Bit 6: depth compare enable (needs format 12..15, TEX only, 1x anisotropy).
+constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
+// Bits 16..18: VkCompareOp (0 NEVER .. 7 ALWAYS); the reference is the left
+// operand, matching GLSL texture(sampler2DShadow, vec3).
+constexpr uint32_t TEXTURE_COMPARE_OP_SHIFT = 16;
 // Bits 8..15: signed Q4.4 LOD bias, added to the implicit/explicit LOD.
 constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x0000ff0fu;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x0007ff7fu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 
