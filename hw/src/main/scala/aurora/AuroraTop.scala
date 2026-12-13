@@ -369,6 +369,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpClearFault = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxReset = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxSel = RegInit(0.U(cpCtxBits.W))
+  // G7.2: per-context GPU page-table state, selected by CP_CTX_SEL and
+  // programmed by the host or MCU. The CP muxes the active context's state
+  // onto the CU MMUs when a ring is enabled and a context requests it.
+  val cpPtEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpPtSatp = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
+  val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
   for (i <- 0 until nCpCtx) {
     cpIrqClear(i) := false.B
     cpClearFault(i) := false.B
@@ -395,6 +401,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     cp.io.rings(i).clearFault :=
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).clearFault, cpClearFault(i))
     cp.io.rings(i).reset := Mux(mcuOwnsCp, mcu.io.cp.rings(i).reset, cpCtxReset(i))
+    cp.io.rings(i).ptEnable :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptEnable, cpPtEnable(i))
+    cp.io.rings(i).ptSatp := Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptSatp, cpPtSatp(i))
+    cp.io.rings(i).ptVmid := Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptVmid, cpPtVmid(i))
   }
   // The ring path owns launch/raster/ROP when any hardware context is
   // enabled; with all contexts disabled the legacy host path is selected,
@@ -459,17 +469,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   }
   when(mmuFlush) { mmuFaultValid := false.B }
 
+  // G7.2: when a hardware ring is enabled *and* at least one context has
+  // translation enabled, the CP owns the MMU address space and drives the
+  // active context's satp/enable plus switch shootdowns. Otherwise the legacy
+  // global MMU_* window stays in effect, so a single-ring driver that used
+  // MMU_ENABLE with the CP keeps its old behaviour and context 0's default
+  // `ptEnable=0` preserves the legacy physical-address CP ABI.
+  val cpPtAnyEnable = cp.io.rings.map(_.ptEnable).reduce(_ || _)
+  val cpOwnsMmu = cpEnableSrc && cpPtAnyEnable
   for (i <- 0 until c.numCU) {
     if (c.useMmu) {
       val cfg = cus(i).io.mmuCfg.get
-      cfg.enable := mmuEnable
-      cfg.satp := mmuSatp
-      cfg.flush := mmuFlush
+      cfg.enable := Mux(cpOwnsMmu, cp.io.mmuEnable, mmuEnable)
+      cfg.satp := Mux(cpOwnsMmu, cp.io.mmuSatp, mmuSatp)
+      cfg.flush := Mux(cpOwnsMmu, false.B, mmuFlush)
       cfg.user := mmuPriv(0)
       cfg.sum := mmuPriv(1)
       cfg.mxr := mmuPriv(2)
-      cfg.flushAsid := mmuFlushAsid
-      cfg.flushAsidVal := mmuFlushAsidVal
+      cfg.flushAsid := Mux(cpOwnsMmu, cp.io.mmuFlushAsid, mmuFlushAsid)
+      cfg.flushAsidVal :=
+        Mux(cpOwnsMmu, cp.io.mmuFlushAsidVal, mmuFlushAsidVal)
     }
   }
 
@@ -659,6 +678,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_ACTIVE.U(16.W) -> Cat(0.U((32 - cpCtxBits).W), cp.io.activeCtx),
       HostRegs.CP_CTX_COUNT.U(16.W) -> nCpCtx.U(32.W),
       HostRegs.CP_CTX_PUBLISHED.U(16.W) -> cpPublished(cpCtxSel),
+      // G7.2 per-context page-table state (selected bank).
+      HostRegs.CP_CTX_PT_ENABLE.U(16.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
+      HostRegs.CP_CTX_PT_SATP_LO.U(16.W) -> cpPtSatp(cpCtxSel)(31, 0),
+      HostRegs.CP_CTX_PT_SATP_HI.U(16.W) -> cpPtSatp(cpCtxSel)(63, 32),
+      HostRegs.CP_CTX_PT_VMID.U(16.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
       HostRegs.CP_CTX_WATCHDOG.U(16.W) -> cpWatchdog(cpCtxSel),
       HostRegs.CP_CTX_HANG_HEAD.U(16.W) -> cpSelStatus.hangHead,
       HostRegs.CP_CTX_HANG_OPCODE.U(16.W) -> cpSelStatus.hangOpcode,
@@ -930,6 +954,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_PREEMPT.U(16.W)) {
         cpPreempt(cpCtxSel) := io.host.wdata(0)
+      }
+      // G7.2 per-context page-table state. Programming these while the
+      // context is idle takes effect on its next schedule; the CP pulses
+      // flush-by-ASID if the same ASID is repointed at a different root.
+      is(HostRegs.CP_CTX_PT_ENABLE.U(16.W)) {
+        cpPtEnable(cpCtxSel) := io.host.wdata(0)
+      }
+      is(HostRegs.CP_CTX_PT_SATP_LO.U(16.W)) {
+        cpPtSatp(cpCtxSel) :=
+          Cat(cpPtSatp(cpCtxSel)(63, 32), io.host.wdata)
+      }
+      is(HostRegs.CP_CTX_PT_SATP_HI.U(16.W)) {
+        cpPtSatp(cpCtxSel) :=
+          Cat(io.host.wdata, cpPtSatp(cpCtxSel)(31, 0))
+      }
+      is(HostRegs.CP_CTX_PT_VMID.U(16.W)) {
+        cpPtVmid(cpCtxSel) := io.host.wdata(7, 0)
       }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }

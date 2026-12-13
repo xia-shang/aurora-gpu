@@ -421,6 +421,14 @@ object HostRegs {
   val CP_CTX_ACTIVE = 0x13a4     // RO: context executing a command (or 0 idle)
   val CP_CTX_COUNT = 0x13a8      // RO: number of hardware contexts
   val CP_CTX_PUBLISHED = 0x13ac  // RO: doorbells rung for the selected context
+  // G7.2 per-context GPU page-table state (0x13b0..0x13bc). The selected
+  // context's satp/enable is muxed onto the CU MMUs by the CP before that
+  // context's first command executes; see docs/cp-abi.md §9.4 and
+  // docs/mmu-integration.md §3.6.
+  val CP_CTX_PT_ENABLE = 0x13b0   // RW: bit0 translation enable for the selection
+  val CP_CTX_PT_SATP_LO = 0x13b4  // RW: satp[31:0] (root PPN)
+  val CP_CTX_PT_SATP_HI = 0x13b8  // RW: satp[63:32] (MODE[31:28], ASID[27:12])
+  val CP_CTX_PT_VMID = 0x13bc     // RW: software VMID tag (not consumed by the MMU)
   // G7.6 per-context hang watchdog (0x13ec..0x13f4), in the free slots above
   // the G4.3 coherence counters. `CP_CTX_WATCHDOG` is the threshold in CP
   // clock cycles (0 disables); the counter arms only while the selected

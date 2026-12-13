@@ -77,6 +77,14 @@ object McuMmio {
   val IOMMU_FAULT_ADDR_HI = 0xcc  // RO faulting IOVA [39:32]
   val IOMMU_FAULT_CLEAR = 0xd0    // W1P: clear the sticky fault valid bit
   val IOMMU_TEST_RESULT = 0xd4    // RW firmware self-test bitmap (G4.5 test)
+
+  // G7.2 per-context GPU page-table state, selected by CP_CTX_SEL. The MCU
+  // programs the same state the host bank exposes; AuroraTop muxes the CP
+  // owner's value onto the CU MMUs.
+  val CP_CTX_PT_ENABLE = 0xd8     // RW bit0: translation enable for the selection
+  val CP_CTX_PT_SATP_LO = 0xdc    // RW satp[31:0] (root PPN)
+  val CP_CTX_PT_SATP_HI = 0xe0    // RW satp[63:32] (MODE[31:28], ASID[27:12])
+  val CP_CTX_PT_VMID = 0xe4       // RW software VMID tag (MMU does not consume)
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -163,6 +171,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
   val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
   val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpPtEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpPtSatp = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
+  val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
   val cpIrqClearPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpClearFaultPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpResetPulse = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
@@ -390,6 +401,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       Cat(0.U(31.W), cpPreempt(cpCtxSel)),
     McuMmio.CP_CTX_RESET.U(8.W) -> 0.U(32.W),
     McuMmio.CP_CTX_COUNT.U(8.W) -> nCpCtx.U(32.W),
+    McuMmio.CP_CTX_PT_ENABLE.U(8.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
+    McuMmio.CP_CTX_PT_SATP_LO.U(8.W) -> cpPtSatp(cpCtxSel)(31, 0),
+    McuMmio.CP_CTX_PT_SATP_HI.U(8.W) -> cpPtSatp(cpCtxSel)(63, 32),
+    McuMmio.CP_CTX_PT_VMID.U(8.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
     McuMmio.IOMMU_CTL.U(8.W) -> Cat(0.U(31.W), iommuEnable),
     McuMmio.IOMMU_PASID.U(8.W) -> Cat(0.U(29.W), iommuPasid),
     McuMmio.IOMMU_TABLE_BASE_LO.U(8.W) -> iommuTableBase(31, 0),
@@ -488,6 +503,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       }
       is(McuMmio.CP_CTX_RESET.U(8.W)) {
         when(core.io.mem_wdata(0)) { cpResetPulse(cpCtxSel) := true.B }
+      }
+      is(McuMmio.CP_CTX_PT_ENABLE.U(8.W)) {
+        cpPtEnable(cpCtxSel) := core.io.mem_wdata(0)
+      }
+      is(McuMmio.CP_CTX_PT_SATP_LO.U(8.W)) {
+        cpPtSatp(cpCtxSel) := Cat(cpPtSatp(cpCtxSel)(63, 32), core.io.mem_wdata)
+      }
+      is(McuMmio.CP_CTX_PT_SATP_HI.U(8.W)) {
+        cpPtSatp(cpCtxSel) := Cat(core.io.mem_wdata, cpPtSatp(cpCtxSel)(31, 0))
+      }
+      is(McuMmio.CP_CTX_PT_VMID.U(8.W)) {
+        cpPtVmid(cpCtxSel) := core.io.mem_wdata(7, 0)
       }
       is(McuMmio.IOMMU_CTL.U(8.W)) { iommuEnable := core.io.mem_wdata(0) }
       is(McuMmio.IOMMU_PASID.U(8.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
@@ -645,6 +672,9 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.cp.rings(i).reset := cpResetPulse(i)
     io.cp.rings(i).clearFault := cpClearFaultPulse(i)
     io.cp.rings(i).irqClear := cpIrqClearPulse(i)
+    io.cp.rings(i).ptEnable := cpPtEnable(i)
+    io.cp.rings(i).ptSatp := cpPtSatp(i)
+    io.cp.rings(i).ptVmid := cpPtVmid(i)
     // G7.6: the MCU-owned CP does not program a hang threshold yet, so the
     // watchdog is disabled while the firmware owns the scheduler. The host
     // bank configures it whenever the host owns the CP.
