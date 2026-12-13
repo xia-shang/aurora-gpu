@@ -1,8 +1,10 @@
 # Aurora dEQP-VK candidate subset (pinned dEQP build required).
 #
-# Status: CANDIDATE ONLY. No run exists. Patterns are resolved against the
-# pinned dEQP build's case list before a run; a pattern does not assert that
-# every matching case exists in every dEQP revision.
+# Status: CANDIDATE FAMILIES, not a claim that every matching case exists in a
+# dEQP revision and not a "full CTS" list.  The runnable, bounded, checked-in
+# selection is tests/cts/cases.txt (exact leaf case names, [host] and [sim]
+# sections); this file documents the candidate families those cases are drawn
+# from.  A family here is not evidence; only a real deqp-vk result is.
 #
 # Tier A: host/API.  Backend: RefBackend (AURORA_VK_BACKEND unset/default).
 dEQP-VK.api.info.*

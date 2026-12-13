@@ -142,7 +142,7 @@ This table is the verification gate around it.
 | Pass criteria | Every advertised capability has at least one passing CTS test (or a documented exception with an upstream bug id). |
 | Can validate | API conformance for the subset, end-to-end software/hardware behaviour, user-visible correctness of the graphics and compute paths. |
 | Cannot validate | Full Vulkan CTS conformance, robustness/stress conformance, all vendor extensions, large-workload performance, display/swapchain behaviour. |
-| Current status | No CTS. 31 CTest entries (8 skip without `aurora_sim`); the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); no performance claim. |
+| Current status | Harness and tracked selection exist, but no CTS run: `tests/cts/run_cts.py` runs 43 tracked exact dEQP-VK cases (22 host, 21 sim) against a user-supplied `DEQP_VK_BIN` and SKIPs without it; the self-test uses a fake dEQP stub. 40 CTest entries (14 skip without `aurora_sim` or `DEQP_VK_BIN`), including `cts_deqp_api`; the graphics path runs on the host reference rasterizer by default and on the RTL `SimBackend` for the G6 triangle/cube subset (`demo_triangle_rtl`/`demo_cube_rtl`, 64×64); no performance claim. |
 
 ## 3. Cross-cutting methods
 
@@ -312,7 +312,7 @@ exists.
 | GPU MCU | `--mcu-test` 26 stages, 4,189 cycles; 12 Python tests | V1/V2 (partial) | Command-boundary preemption only; no IOMMU, multi-ring, power gating, IRQ handler |
 | gem5 architecture gate | 32 vectors + smoke, `docs/10` §10 | V3 **L0** | Functional default, atomic DMA; unchanged by the timing increment |
 | gem5 calibrated timing | v2 fit kernels worst 7.7% (`docs/10` §5.4); v3 queued hierarchy fit worst 7.9% and 5 held-out kernels 4 PASS/1 WARN/0 FAIL, MAPE 7.6%, worst −13.2% (`docs/10` §5.5); v1/v2/v3 tables retained | V3 **L1 (v2/v3)** | v3 adds configurable L1/L2 latency, MSHRs, queue depth and DRAM latency/bandwidth/concurrency; ±15% met on five kernels; no full gem5 cache event hierarchy, no bank-aware shared timing, no divergent-branch coverage |
-| Vulkan CTest | 31 entries, 8 skip without `aurora_sim` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; not CTS |
+| Vulkan CTest | 40 entries, 13 skip without `aurora_sim`; `cts_deqp_api` skips without `DEQP_VK_BIN` | V5 (partial) | API subset, host graphics/RefBackend + RTL triangle/cube; CTS harness exists, no CTS result |
 | SoC | CPU+GPU vecadd, 32×32 triangle, CP ring, Sv39 MMU | V2 (partial) | 4 MiB on-chip SRAM, not general-purpose UMA/DRAM |
 
 ### 5.2 Not verified today
@@ -328,8 +328,9 @@ exists.
 - **Memory-model litmus on RTL**: absent; `MEMBAR` is a no-op.
 - **Formal and coverage**: no formal properties checked in, coverage disabled.
 - **Fault injection**: AXI/ECC/IOMMU/hang paths not exercised.
-- **Vulkan CTS**: no CTS run; graphics runs on the host rasterizer plus the RTL
-  triangle/cube subset.
+- **Vulkan CTS**: no CTS result; the tracked harness and expected-failure
+  policy are checked in, but the host rasterizer and RTL triangle/cube subset
+  are CTest evidence, not CTS.
 - **FPGA/emulation**: not started.
 - **Preemption latency, multi-process isolation, contexts**: not implemented.
 - **Graphics v2**: no top-left rule, quads, perspective-correct interpolation,

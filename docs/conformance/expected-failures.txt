@@ -4,13 +4,20 @@
 # the subset passes, and it must not be filled by guessing.
 #
 # Format (one entry per line):
-#   <case pattern> | <reason> | <upstream issue / decision id> | <expiry: commit or release tag>
+#   <case pattern> | <reason> | <owner> | <upstream issue / decision id> | <expiry: commit or release tag>
 #
 # Rules:
-#   - every entry needs a reproducible failure, a filed issue and an expiry;
+#   - every entry needs a reproducible failure, an explicit reason, an owner,
+#     a filed issue/decision id and an expiry;
 #   - an unlisted failure is a gate failure;
-#   - an expected failure that passes must be removed in the same change;
-#   - wildcards may not hide an unbounded set of tests;
-#   - a non-advertised feature is removed from the subset, not listed here.
+#   - an expected failure that passes is reported, and --strict makes it a
+#     gate failure so the stale entry is removed in the same change;
+#   - wildcards may not hide an unbounded set of tests or span more than one
+#     dEQP family;
+#   - a non-advertised feature is removed from the subset, not listed here;
+#   - an expired entry is a harness error until re-justified or removed.
 #
-# See docs/17-conformance.md section 3.
+# The harness validates this file before running any case:
+#   python3 tests/cts/run_cts.py --backend host --out build/cts/manual
+#
+# See docs/17-conformance.md section 3 and tests/cts/run_cts.py.

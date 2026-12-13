@@ -2,9 +2,12 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (457 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 39 CTest entries (13 skip
-without `aurora_sim`), including `vecadd`/`saxpy` compute dispatches on the
-Verilator RTL model (`AURORA_VK_BACKEND=sim`); `libaurora` passes 415 mock checks
+the Vulkan suite has 40 CTest entries (14 skip without
+`aurora_sim` or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
+the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
+(`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
+pinned `DEQP_VK_BIN` and otherwise records a SKIP; `libaurora` passes 415 mock
+checks
 plus a simulator vecadd integration. RTL module-level testbenches cover
 `SharedMem` atomics, MMU, ROP, the CP, the standalone `MMAUnit`, and the G3
 Chisel benches for the warp scheduler, per-warp scoreboard and shared-memory
@@ -33,7 +36,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 39 CTest entries (13 skip without `aurora_sim`) | CTS subset |
+| Vulkan tests | 40 CTest entries (14 skip without `aurora_sim`/`DEQP_VK_BIN`); tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid

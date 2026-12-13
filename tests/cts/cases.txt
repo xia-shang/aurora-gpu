@@ -1,8 +1,8 @@
 # Aurora tracked dEQP-VK case selection (V5, Vulkan 1.3 graphics + general
 # compute).  This is a *subset*, not the full Vulkan CTS.  Every name below is
-# an exact leaf case from the Khronos VK-GL-CTS mustpass case lists; the
-# parameterized leaves are chosen explicitly so the tracked set is bounded and
-# reviewable.  dEQP is external and is never vendored by Aurora.
+# an exact leaf case from the Khronos VK-GL-CTS case lists; the parameterized
+# leaves are chosen explicitly so the tracked set is bounded and reviewable.
+# dEQP is external and is never vendored by Aurora.
 #
 # The [host] section runs on the host RefBackend (AURORA_VK_BACKEND unset).
 # The [sim] section runs on the RTL SimBackend (AURORA_VK_BACKEND=sim) and
