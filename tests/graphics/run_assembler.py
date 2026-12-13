@@ -32,6 +32,7 @@ from test_primitive_assembler_model import (  # noqa: E402
     ScreenVertex,
     Viewport,
     assemble,
+    primitive_count,
 )
 from test_rasterizer_model import (  # noqa: E402
     Vertex,
@@ -48,6 +49,8 @@ VERTEX_IN = 0x1000
 VERTEX_CASE_STRIDE = 0x300  # 19 cases must clear PRIM_COUNT at 0x3000
 PRIM_COUNT = 0x3000
 FRAG_COUNT = 0x3004
+INDEX_BASE = 0x2c000
+INDEX_CASE_STRIDE = 0x100
 TRI_BASE = 0x8000
 TV_BASE = 0x20000
 FRAG_BASE = 0x40000
@@ -282,6 +285,52 @@ def main() -> int:
              attrs2=[(0.1, 0.2, 0.3, 0.4), (0.5, 0.6, 0.7, 0.8),
                      (0.9, 0.8, 0.7, 0.6)],
              attr2_offset=48, mode=3),
+        # G6.1b input assembly: strips and fans share vertices. The strip
+        # cases exercise the odd-triangle winding swap and both provoking
+        # vertices; the fan cases exercise the fixed vertex 0.
+        dict(name="strip_quad", topology="strip",
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="strip_quad_cull", topology="strip", cull_back=True,
+             front_ccw=False,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)]),
+        dict(name="strip_prov_first", topology="strip", provoking_last=False,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="fan_quad", topology="fan",
+             verts=[(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                    (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                    (0.0, 0.7, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55]),
+        # Indexed lists: a shared-vertex quad with a leading dummy index so
+        # firstIndex is non-zero; the same mesh is drawn through UINT16 and
+        # UINT32 index buffers.
+        dict(name="indexed_list_u16", topology="list", index_format=0,
+             first_index=1,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             indices=[0xFFFF, 0, 1, 2, 2, 1, 3],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="indexed_list_u32", topology="list", index_format=1,
+             first_index=1,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             indices=[0xFFFFFFFF, 0, 1, 2, 2, 1, 3]),
+        dict(name="indexed_strip_u16", topology="strip", index_format=0,
+             verts=[(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)],
+             indices=[0, 1, 2, 3]),
+        # vertexOffset shifts the effective index; the host stages the
+        # referenced range [1,5] as records 0..4.
+        dict(name="indexed_fan_voffset", topology="fan", index_format=1,
+             vertex_offset=1, vertex_base_index=1,
+             verts=[(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                    (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                    (0.0, 0.7, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 4]),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -309,6 +358,26 @@ def main() -> int:
                 None if attrs is None else attrs[i], attr_offset,
                 None if attrs2 is None else attrs2[i], attr2_offset
             )
+        topology = case.get("topology", "list")
+        indices = case.get("indices")
+        indexed = indices is not None
+        index_format = case.get("index_format", 0)
+        first_index = case.get("first_index", 0)
+        vertex_offset = case.get("vertex_offset", 0)
+        vertex_base_index = case.get("vertex_base_index", 0)
+        prim_count = case.get(
+            "prim_count",
+            primitive_count(topology,
+                            len(indices) - first_index if indexed else n))
+        index_base = INDEX_BASE + ci * INDEX_CASE_STRIDE
+        if indexed:
+            fmt = "<H" if index_format == 0 else "<I"
+            size = 2 if index_format == 0 else 4
+            mask = 0xFFFF if index_format == 0 else M32
+            for i, value in enumerate(indices):
+                struct.pack_into(fmt, image, index_base + i * size,
+                                 value & mask)
+        new_input = "topology" in case or indexed
         model = assemble(
             verts,
             payloads=payloads,
@@ -320,12 +389,18 @@ def main() -> int:
             cull_back=case.get("cull_back", False),
             front_ccw=case.get("front_ccw", False),
             provoking_last=case.get("provoking_last", True),
+            topology=topology,
+            prim_count=prim_count,
+            indices=indices,
+            first_index=first_index,
+            vertex_offset=vertex_offset,
+            vertex_base_index=vertex_base_index,
         )
         scissor = case.get("scissor")
         frags, frag_records = model_fragments(
             model, scissor, interp=attrs is not None,
             interp2=attrs2 is not None, modes=modes)
-        expected[case["name"]] = (model, frags, n, frag_records)
+        expected[case["name"]] = (model, frags, n, frag_records, prim_count)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
         )
@@ -345,17 +420,34 @@ def main() -> int:
             f"{1 if case.get('provoking_last', True) else 0} 2 {PAYLOAD_OFFSET} "
             f"0x{frag_base:x} 0x{FRAG_COUNT:x} {WIDTH} {HEIGHT}"
         )
-        if scissor is not None:
-            script[-1] += " " + " ".join(str(v) for v in scissor)
-        elif attrs is not None:
-            # The A grammar takes the attribute offset after the optional
-            # scissor words; emit the full-viewport rectangle explicitly.
-            script[-1] += f" 0 0 {WIDTH} {HEIGHT}"
-        if attrs is not None:
-            script[-1] += f" {attr_offset} {attr2_offset} {mode_bits}"
+        tail: list[object] = []
+        if new_input:
+            # Fill every optional group so the parser reaches the P block.
+            tail += list(scissor) if scissor is not None else [0, 0, WIDTH,
+                                                              HEIGHT]
+            if attrs is not None:
+                tail += [attr_offset, attr2_offset, mode_bits, 1]
+            else:
+                tail += [0, 0, 0, 1]
+            tail += ["P", {"list": 0, "strip": 1, "fan": 2}[topology],
+                     prim_count, 1 if indexed else 0,
+                     f"0x{index_base:x}" if indexed else 0,
+                     1 if index_format else 0, first_index, vertex_offset,
+                     vertex_base_index]
+        else:
+            if scissor is not None:
+                tail += list(scissor)
+            elif attrs is not None:
+                # The A grammar takes the attribute offset after the optional
+                # scissor words; emit the full-viewport rectangle explicitly.
+                tail += [0, 0, WIDTH, HEIGHT]
+            if attrs is not None:
+                tail += [attr_offset, attr2_offset, mode_bits]
+        if tail:
+            script[-1] += " " + " ".join(str(v) for v in tail)
         script.append(f"D 0x{PRIM_COUNT:x} 4 {args.out}/{cname}_tris.bin")
         tri_stride = 192 if attrs2 is not None else 128
-        script.append(f"D 0x{tri_base:x} {max(1, (n // 3) * 8) * tri_stride} "
+        script.append(f"D 0x{tri_base:x} {max(1, prim_count * 8) * tri_stride} "
                       f"{args.out}/{cname}_records.bin")
         script.append(f"D 0x{TV_BASE:x} {n * 32} {args.out}/{cname}_tv.bin")
         script.append(f"D 0x{FRAG_COUNT:x} 4 {args.out}/{cname}_count.bin")
@@ -377,7 +469,7 @@ def main() -> int:
 
     for case in cases:
         name = case["name"]
-        model, frags, n, frag_records = expected[name]
+        model, frags, n, frag_records, prim_count = expected[name]
         interp = case.get("attrs") is not None
         interp2 = case.get("attrs2") is not None
         count = read_u32(f"{args.out}/{name}_tris.bin")
@@ -429,6 +521,16 @@ def main() -> int:
           "flat payload comes from the last vertex")
     check("provoking vertex first", struct.unpack_from("<I", first, 16)[0] == 0x11,
           "flat payload comes from the first vertex")
+    strip_last = open(f"{args.out}/strip_quad_records.bin", "rb").read()
+    strip_first = open(f"{args.out}/strip_prov_first_records.bin", "rb").read()
+    check("strip provoking vertex last",
+          struct.unpack_from("<I", strip_last, 16)[0] == 0x33
+          and struct.unpack_from("<I", strip_last, 128 + 16)[0] == 0x44,
+          "each strip triangle takes its newly added vertex")
+    check("strip provoking vertex first (odd triangle swaps)",
+          struct.unpack_from("<I", strip_first, 16)[0] == 0x11
+          and struct.unpack_from("<I", strip_first, 128 + 16)[0] == 0x33,
+          "the odd strip triangle starts at the shared previous vertex")
     lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
     upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
     diagonal = {(i, i) for i in range(8, 24)}

@@ -204,6 +204,27 @@ class Assembled:
     provoking_payload: list[int]
 
 
+def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
+    """Topology position of each component of primitive ``prim``.
+
+    Strips swap the first two vertices of every odd triangle (Vulkan winding
+    correction) and fans always start at vertex 0. Mirrors the RTL and ICD.
+    """
+    if topology == "list":
+        return (3 * prim, 3 * prim + 1, 3 * prim + 2)
+    if topology == "strip":
+        return (prim + (prim & 1), prim + ((prim & 1) ^ 1), prim + 2)
+    if topology == "fan":
+        return (0, prim + 1, prim + 2)
+    raise ValueError(f"unknown topology {topology!r}")
+
+
+def primitive_count(topology: str, count: int) -> int:
+    if topology == "list":
+        return count // 3
+    return max(0, count - 2)
+
+
 def assemble(
     vertices: list[tuple[float, float, float, float]],
     *,
@@ -216,6 +237,12 @@ def assemble(
     cull_back: bool = False,
     front_ccw: bool = False,
     provoking_last: bool = True,
+    topology: str = "list",
+    prim_count: int | None = None,
+    indices: list[int] | None = None,
+    first_index: int = 0,
+    vertex_offset: int = 0,
+    vertex_base_index: int = 0,
 ) -> Assembled:
     raw = [
         clip_vertex(
@@ -235,11 +262,23 @@ def assemble(
         else:
             transformed.append(to_screen(v, vp))
 
+    indexed = indices is not None
+    if prim_count is None:
+        prim_count = primitive_count(
+            topology, (len(indices) - first_index) if indexed
+            else len(vertices))
+
+    def slot(prim: int, k: int) -> int:
+        pos = topology_positions(topology, prim)[k]
+        if not indexed:
+            return pos
+        return vertex_offset + indices[first_index + pos] - vertex_base_index
+
     triangles: list[tuple[ScreenVertex, ScreenVertex, ScreenVertex]] = []
     prim_ids: list[int] = []
     provoking: list[int] = []
-    for t in range(len(vertices) // 3):
-        tri = raw[3 * t : 3 * t + 3]
+    for t in range(prim_count):
+        tri = [raw[slot(t, k)] for k in range(3)]
         if any(v is None for v in tri):
             continue
         prov = tri[2].payload if provoking_last else tri[0].payload
@@ -384,6 +423,51 @@ class TestClip(unittest.TestCase):
                 for v in tri_out:
                     self.assertGreaterEqual(v.attrs2[k], lo - 1)
                     self.assertLessEqual(v.attrs2[k], hi + 1)
+
+
+class TestTopology(unittest.TestCase):
+    def test_positions(self) -> None:
+        self.assertEqual(topology_positions("list", 2), (6, 7, 8))
+        self.assertEqual(topology_positions("strip", 0), (0, 1, 2))
+        self.assertEqual(topology_positions("strip", 1), (2, 1, 3))
+        self.assertEqual(topology_positions("strip", 2), (2, 3, 4))
+        self.assertEqual(topology_positions("fan", 3), (0, 4, 5))
+        self.assertEqual(primitive_count("list", 8), 2)
+        self.assertEqual(primitive_count("strip", 5), 3)
+        self.assertEqual(primitive_count("fan", 2), 0)
+
+    def test_strip_winding_and_provoking(self) -> None:
+        verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                 (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)]
+        last = assemble(verts, topology="strip",
+                        payloads=[0x11, 0x22, 0x33, 0x44])
+        self.assertEqual(len(last.triangles), 2)
+        self.assertEqual(last.triangles[0][0].payload, 0x33)
+        self.assertEqual(last.triangles[1][0].payload, 0x44)
+        first = assemble(verts, topology="strip", provoking_last=False,
+                         payloads=[0x11, 0x22, 0x33, 0x44])
+        self.assertEqual(first.triangles[0][0].payload, 0x11)
+        # The odd strip triangle is (v2, v1, v3): its first vertex is v2.
+        self.assertEqual(first.triangles[1][0].payload, 0x33)
+
+    def test_indexed_list(self) -> None:
+        verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
+                 (-0.7, 0.6, 0.5, 1.0), (0.0, 0.6, 0.5, 1.0)]
+        indices = [0xFFFF, 0, 1, 2, 2, 1, 3]
+        model = assemble(verts, topology="list", indices=indices,
+                         first_index=1, payloads=[1, 2, 3, 4])
+        self.assertEqual(len(model.triangles), 2)
+        self.assertEqual(model.primitive_ids, [0, 1])
+        self.assertEqual(model.triangles[0][0].payload, 3)
+        self.assertEqual(model.triangles[1][0].payload, 4)
+
+    def test_indexed_vertex_offset(self) -> None:
+        verts = [(-0.7, 0.0, 0.5, 1.0), (-0.7, -0.7, 0.5, 1.0),
+                 (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0),
+                 (0.0, 0.7, 0.5, 1.0)]
+        model = assemble(verts, topology="fan", indices=[0, 1, 2, 3, 4],
+                         vertex_offset=1, vertex_base_index=1)
+        self.assertEqual(len(model.triangles), 3)
 
 
 if __name__ == "__main__":

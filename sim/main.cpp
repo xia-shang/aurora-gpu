@@ -53,6 +53,14 @@ static constexpr uint16_t REG_ASM_STATUS = 0x2048;
 static constexpr uint16_t REG_ASM_TRI_COUNT = 0x204c;
 static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
 static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
+static constexpr uint16_t REG_ASM_TOPOLOGY = 0x205c;
+static constexpr uint16_t REG_ASM_PRIM_TOTAL = 0x2060;
+static constexpr uint16_t REG_ASM_INDEXED = 0x2064;
+static constexpr uint16_t REG_ASM_INDEX_BASE = 0x2068;
+static constexpr uint16_t REG_ASM_INDEX_FORMAT = 0x206c;
+static constexpr uint16_t REG_ASM_INDEX_FIRST = 0x2070;
+static constexpr uint16_t REG_ASM_VERTEX_OFFSET = 0x2074;
+static constexpr uint16_t REG_ASM_VERTEX_BASE_INDEX = 0x2078;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
 static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
@@ -1165,6 +1173,42 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
       }
+      // Optional G6.1b input-assembly block:
+      //   P <topology> <prim count> <indexed> <index base> <index format>
+      //     <first index> <vertex offset> <vertex base index>
+      // Without it the legacy triangle-list, non-indexed behaviour is used.
+      const uint32_t vcount =
+          (uint32_t)std::strtoul(vc.c_str(), nullptr, 0);
+      uint32_t asm_topology = 0;
+      uint32_t asm_prim_total = vcount / 3u;
+      uint32_t asm_indexed = 0;
+      uint32_t asm_index_base = 0;
+      uint32_t asm_index_format = 0;
+      uint32_t asm_index_first = 0;
+      int32_t asm_vertex_offset = 0;
+      uint32_t asm_vertex_base = 0;
+      std::string ptag;
+      if (ss >> ptag) {
+        if (ptag != "P") {
+          fprintf(stderr, "script %d: bad A tail '%s'\n", lineno,
+                  ptag.c_str());
+          return false;
+        }
+        std::string topo, pc, ind, idxb, idxf, idxfirst, voff, vbase;
+        if (!(ss >> topo >> pc >> ind >> idxb >> idxf >> idxfirst >> voff >>
+              vbase)) {
+          fprintf(stderr, "script %d: bad A P\n", lineno);
+          return false;
+        }
+        asm_topology = (uint32_t)std::strtoul(topo.c_str(), nullptr, 0) & 3u;
+        asm_prim_total = (uint32_t)std::strtoul(pc.c_str(), nullptr, 0);
+        asm_indexed = (uint32_t)std::strtoul(ind.c_str(), nullptr, 0) & 1u;
+        asm_index_base = (uint32_t)std::strtoul(idxb.c_str(), nullptr, 0);
+        asm_index_format = (uint32_t)std::strtoul(idxf.c_str(), nullptr, 0) & 1u;
+        asm_index_first = (uint32_t)std::strtoul(idxfirst.c_str(), nullptr, 0);
+        asm_vertex_offset = (int32_t)std::strtol(voff.c_str(), nullptr, 0);
+        asm_vertex_base = (uint32_t)std::strtoul(vbase.c_str(), nullptr, 0);
+      }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
       host_write(REG_ASM_IN_STRIDE, (uint32_t)std::strtoul(is.c_str(), nullptr, 0));
@@ -1182,6 +1226,14 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ASM_PROVOKING, (uint32_t)std::strtoul(prov.c_str(), nullptr, 0) & 1u);
       host_write(REG_ASM_GUARD, (uint32_t)std::strtoul(guard.c_str(), nullptr, 0) & 0xFu);
       host_write(REG_ASM_PAYLOAD_OFF, (uint32_t)std::strtoul(poff.c_str(), nullptr, 0) & 0xFFFFu);
+      host_write(REG_ASM_TOPOLOGY, asm_topology);
+      host_write(REG_ASM_PRIM_TOTAL, asm_prim_total);
+      host_write(REG_ASM_INDEXED, asm_indexed);
+      host_write(REG_ASM_INDEX_BASE, asm_index_base);
+      host_write(REG_ASM_INDEX_FORMAT, asm_index_format);
+      host_write(REG_ASM_INDEX_FIRST, asm_index_first);
+      host_write(REG_ASM_VERTEX_OFFSET, (uint32_t)asm_vertex_offset);
+      host_write(REG_ASM_VERTEX_BASE_INDEX, asm_vertex_base);
       host_write(REG_ASM_START, 1);
       uint64_t ta = cycle_count;
       if (!wait_status(REG_ASM_STATUS, 0x2, 0x4, ta, max_cycles, "assemble"))

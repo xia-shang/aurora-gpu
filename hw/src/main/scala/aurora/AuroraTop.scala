@@ -300,6 +300,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmPayloadOff = RegInit(0.U(16.W))
   val asmAttrOff = RegInit(0.U(16.W))
   val asmAttr2Off = RegInit(0.U(16.W))
+  val asmTopology = RegInit(0.U(2.W))
+  val asmPrimCount = RegInit(0.U(32.W))
+  val asmIndexed = RegInit(false.B)
+  val asmIndexBase = RegInit(0.U(32.W))
+  val asmIndexFormat = RegInit(false.B)
+  val asmIndexFirst = RegInit(0.U(32.W))
+  val asmVertexOffset = RegInit(0.S(32.W))
+  val asmVertexBaseIndex = RegInit(0.U(32.W))
   val asmStart = RegInit(false.B)
   asmStart := false.B
   val asmDone = RegInit(false.B)
@@ -596,7 +604,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(29.W), rSamples),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
-      HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(27.W), asm.io.dbgState),
+      HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(26.W), asm.io.dbgState),
       HostRegs.ARB_DBG.U(16.W) ->
         Cat(0.U(8.W), arb.io.dbgRespValid, arb.io.dbgOwner, arb.io.dbgBusy).pad(32),
       HostRegs.ROP_STATUS.U(16.W) -> Cat(0.U(29.W), ropFault =/= 0.U, ropDone, rop.io.busy),
@@ -808,6 +816,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_PAYLOAD_OFF.U(16.W)) { asmPayloadOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR_OFF.U(16.W)) { asmAttrOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR2_OFF.U(16.W)) { asmAttr2Off := io.host.wdata(15, 0) }
+      is(HostRegs.ASM_TOPOLOGY.U(16.W)) { asmTopology := io.host.wdata(1, 0) }
+      is(HostRegs.ASM_PRIM_COUNT.U(16.W)) { asmPrimCount := io.host.wdata }
+      is(HostRegs.ASM_INDEXED.U(16.W)) { asmIndexed := io.host.wdata(0) }
+      is(HostRegs.ASM_INDEX_BASE.U(16.W)) { asmIndexBase := io.host.wdata }
+      is(HostRegs.ASM_INDEX_FORMAT.U(16.W)) { asmIndexFormat := io.host.wdata(0) }
+      is(HostRegs.ASM_INDEX_FIRST.U(16.W)) { asmIndexFirst := io.host.wdata }
+      is(HostRegs.ASM_VERTEX_OFFSET.U(16.W)) { asmVertexOffset := io.host.wdata.asSInt }
+      is(HostRegs.ASM_VERTEX_BASE_INDEX.U(16.W)) { asmVertexBaseIndex := io.host.wdata }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -1177,6 +1193,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.start := asmStart && !asm.io.busy
   asm.io.inBase := Cat(0.U((c.addrBits - 32).W), asmInBase)
   asm.io.vertexCount := asmVCount
+  asm.io.primCount := asmPrimCount
+  asm.io.topology := asmTopology
+  asm.io.indexed := asmIndexed
+  asm.io.indexBase := Cat(0.U((c.addrBits - 32).W), asmIndexBase)
+  asm.io.indexFormat := asmIndexFormat
+  asm.io.indexFirst := asmIndexFirst
+  asm.io.vertexOffset := asmVertexOffset
+  asm.io.vertexBaseIndex := asmVertexBaseIndex
   asm.io.inStride := asmInStride(15, 0)
   asm.io.triBase := Cat(0.U((c.addrBits - 32).W), asmTriBase)
   asm.io.primCountAddr := Cat(0.U((c.addrBits - 32).W), asmPrimCountAddr)
