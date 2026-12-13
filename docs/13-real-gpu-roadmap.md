@@ -820,11 +820,18 @@ overlap G2.
   the slots overlap the decode/lane-walk/queue gap between two warps rather
   than adding cache MSHRs. Evidence: `tests/run_g3_sim.py` adds
   `g3_dual_mem.s` (block 64, two warps x two global loads) and requires
-  `max_pending >= 2`; A/B against an `AURORA_LSU_SLOTS=1` build gives 311
-  kernel grid cycles / `max_pending` 2 / 360 pending warp-cycles / 154
-  long-scoreboard stall cycles for two slots versus 457 grid cycles /
-  `max_pending` 1 / 350 pending warp-cycles / 272 long-scoreboard cycles for
-  one slot (same image, same block 64, byte-identical results). **Still open:**
+  `max_pending >= 2`; A/B against an `AURORA_LSU_SLOTS=1` build gives 305
+  kernel grid cycles / `max_pending` 2 / 348 pending warp-cycles / 148
+  long-scoreboard stall cycles for two slots versus 445 grid cycles /
+  `max_pending` 1 / 338 pending warp-cycles / 261 long-scoreboard cycles for
+  one slot (same image, same block 64, byte-identical results). **Flow-through
+  fix:** the first queue registered every request, adding one cycle per shared
+  lane request; `shared_reduce` regressed 3,066 → 5,114 total cycles (PMU grid
+  3,041 → 4,098, long-scoreboard 2,186 → 3,243 for 1,056 shared lane
+  requests). The queues are now `flow=true`, so an empty queue forwards the
+  slot request to the port in the same cycle while a non-empty queue still
+  buffers the other slot; `shared_reduce` is back to 3,066 cycles on both
+  builds without losing `max_pending=2`. **Still open:**
   sector masks, same-word store merge,
   1/2/8/16-byte lane accesses, per-sector MSHRs, true multiple outstanding
   requests through the L1D/L2, and per-warp multiple requests (the scoreboard

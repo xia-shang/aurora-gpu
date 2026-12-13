@@ -758,10 +758,13 @@ class SIMTCore(c: AuroraConfig) extends Module {
     slotSreqBits(s) := 0.U.asTypeOf(new SmemReq(c))
   }
 
-  val gReqQ = Module(new Queue(new L1Req(c), reqQDepth, hasFlush = true))
-  val gMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, hasFlush = true))
-  val sReqQ = Module(new Queue(new SmemReq(c), reqQDepth, hasFlush = true))
-  val sMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, hasFlush = true))
+  // Flow-through queues: when empty, a slot request reaches the port in the
+  // same cycle (no added per-lane latency); when a request is already queued or
+  // in flight the queue buffers the next one, preserving multi-outstanding.
+  val gReqQ = Module(new Queue(new L1Req(c), reqQDepth, flow = true, hasFlush = true))
+  val gMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, flow = true, hasFlush = true))
+  val sReqQ = Module(new Queue(new SmemReq(c), reqQDepth, flow = true, hasFlush = true))
+  val sMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, flow = true, hasFlush = true))
   val reqId = RegInit(0.U(16.W))
   val lsuQueueFlush = WireDefault(false.B)
   lsuQueueFlush := io.launch.fire || faultReg
