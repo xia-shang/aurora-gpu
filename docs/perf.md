@@ -711,7 +711,7 @@ correspondingly slower than the pre-G4.2 one, which is why the full triangle
 ROP pass is not re-run in this revision (the bounded run reached the hardware
 rasterizer: 5832 fragments in 48,115 cycles).
 
-### 6.3 G3.4 LSU slot A/B (measured)
+### 6.4 G3.4 LSU slot A/B (measured)
 
 `g3_dual_mem.s` runs block 64 (two warps), each thread issuing two global loads
 and one store. The checked-in model is `AURORA_LSU_SLOTS=2`; the A/B binary is
@@ -719,21 +719,34 @@ built from the same source with `AURORA_LSU_SLOTS=1`:
 
 | Counter / result | 2 slots | 1 slot |
 |---|---:|---:|
-| kernel grid cycles (`sm__cycles_grid`) | **311** | 457 |
-| long-scoreboard stall cycles | **154** | 272 |
+| kernel grid cycles (`sm__cycles_grid`) | **305** | 445 |
+| long-scoreboard stall cycles | **148** | 261 |
 | scoreboard `max_pending` (warps) | **2** | 1 |
-| scoreboard pending warp-cycles | 360 | 350 |
+| scoreboard pending warp-cycles | 348 | 338 |
 | dispatches / completes | 6 / 6 | 6 / 6 |
 | output words | byte-identical | byte-identical |
 
-The total simulator cycle line includes about 705 cycles of harness/setup in
-both builds, so it stays at 1016; the PMU grid window is the meaningful
-kernel comparison. `tests/run_g3_sim.py --baseline-sim <single-slot binary>`
-enforces the grid-cycle, stall and `max_pending` differences. The higher
-pending-warp-cycle sum is expected: two warps are now genuinely outstanding,
-while the single-slot build serialises them. The L1D/shared ports and the L2
-are still single-outstanding, so this is instruction/queue overlap, not
-cache-level MSHR concurrency.
+The total simulator cycle line includes harness/setup in both builds, so it
+stays at 1016; the PMU grid window is the meaningful kernel comparison.
+`tests/run_g3_sim.py --baseline-sim <single-slot binary>` enforces the
+grid-cycle, stall and `max_pending` differences. The higher pending-warp-cycle
+sum is expected: two warps are now genuinely outstanding, while the
+single-slot build serialises them. The L1D/shared ports and the L2 are still
+single-outstanding, so this is instruction/queue overlap, not cache-level MSHR
+concurrency.
+
+**Flow-through queue correction (G3.4c).** The first queue implementation
+registered every request, adding one cycle per shared lane request. The
+`shared_reduce` smoke kernel (block 32: one 32-lane `STS`, then 32 `LDS`
+iterations), regressed from **3,066 to 5,114** total cycles; the PMU grid window
+moved 3,041 → 4,098 and `smsp__warp_issue_stalled_long_scoreboard` 2,186 →
+3,243, i.e. 1,056 extra cycles for 1,056 shared lane requests plus one. The
+queues are now `flow=true`: an empty queue forwards a slot request to the port
+in the same cycle, while a non-empty queue still buffers the other slot's
+request. `shared_reduce` returns to **3,066** cycles on both the 2-slot and
+1-slot builds, with long-scoreboard 2,186, and the dual-slot A/B above still
+reaches `max_pending=2`. Global requests get the same one-cycle saving
+(`g43_fence_mp` also drops from 4,088 to 3,064 cycles).
 
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
