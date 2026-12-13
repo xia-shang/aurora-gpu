@@ -3245,8 +3245,15 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (frag_cap == 0) frag_cap = 1;
 
     // 4x MSAA uses a 128-byte record: the A20 record plus coverage and four
-    // per-sample depths in the side line.
-    const uint32_t frag_stride = samples == 4 ? 128u : 64u;
+    // per-sample depths in the side line. G6.2d derivatives also use the
+    // 128-byte record: line 1 carries ddx/ddy for the two interpolated
+    // blocks. The two features share line 1, so the ICD rejects their
+    // combination before the job (see the derivative validation below).
+    const uint32_t frag_stride =
+        (samples == 4 || fi.has_derivatives) ? 128u : 64u;
+    // The derivative line is consumed by the host glue below; the RTL ROP
+    // keeps its existing record stride (64 bytes, or 128 at 4x MSAA).
+    const uint32_t rop_stride = samples == 4 ? 128u : 64u;
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
@@ -3366,6 +3373,41 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
                    | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1);
     rj.samples = samples;
+    // G6.2d: derivatives are available for exactly the locations the
+    // rasterizer interpolates (the first two non-flat inputs). Everything
+    // else -- a flat input, or a third smooth input that stays on the host --
+    // fails loudly instead of returning a fabricated gradient.
+    const uint32_t max_loc = frag_locs.empty() ? 0 : frag_locs.back();
+    const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
+    rj.derivatives = fi.has_derivatives;
+    if (fi.has_derivatives) {
+        if (samples == 4) {
+            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x MSAA is not "
+                     "supported in this increment (derivatives share the "
+                     "rasterizer's second record line with MSAA coverage)";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        for (uint32_t loc : fi.derivative_input_locations) {
+            const bool supported =
+                !is_flat(loc) &&
+                std::find(rtl_locs.begin(), rtl_locs.end(), loc) !=
+                    rtl_locs.end();
+            if (!supported) {
+                *error = "vkCmdDraw: dFdx/dFdy/fwidth of fragment input "
+                         "location " +
+                         std::to_string(loc) +
+                         " is not supported: the RTL interpolates only the "
+                         "first two smooth/noperspective inputs";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (fs_stride <
+            deriv_base + 32u * (frag_locs.empty() ? 0 : max_loc + 1)) {
+            *error = "vkCmdDraw: derivative staging does not fit the "
+                     "fragment input record";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+    }
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
     if (!raster_result.ok) {
@@ -3404,7 +3446,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
 
     // ---- host glue: interpolated depth and varyings, compaction -----------
-    std::vector<uint8_t> kept(static_cast<size_t>(produced) * frag_stride);
+    std::vector<uint8_t> kept(static_cast<size_t>(produced) * rop_stride);
     std::vector<uint8_t> fin_data(static_cast<size_t>(fs_slots) * fs_stride, 0);
     uint32_t kept_count = 0;
     for (uint32_t i = 0; i < produced; ++i) {
@@ -3470,8 +3512,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(&rtl_depth, rec + 8, 4);
         const uint32_t d24 = rtl_depth & 0xFFFFFFu;
 
-        uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * frag_stride;
-        std::memcpy(out, rec, frag_stride);
+        uint8_t* out = kept.data() + static_cast<size_t>(kept_count) * rop_stride;
+        std::memcpy(out, rec, rop_stride);
         std::memset(out + 24, 0, 16);  // fragment shader writes the colour
 
         uint8_t* fin_rec = fin_data.data() + static_cast<size_t>(kept_count) * fs_stride;
@@ -3540,13 +3582,32 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             }
             std::memcpy(fin_rec + 32 + 16 * loc, value, 16);
         }
+        if (fi.has_derivatives) {
+            // G6.2d: line 1 words 16..31 carry ddx0/ddy0/ddx1/ddy1 in the
+            // same Q8.24 units as the interpolated slots. Convert to float
+            // the same way as fragment words 8..15.
+            for (size_t bi = 0; bi < rtl_locs.size(); ++bi) {
+                for (int dir = 0; dir < 2; ++dir) {
+                    for (int c = 0; c < 4; ++c) {
+                        uint32_t q = 0;
+                        std::memcpy(
+                            &q, rec + 64 + 32 * bi + 16 * dir + 4 * c, 4);
+                        const float value = static_cast<float>(
+                            static_cast<int32_t>(q) / 16777216.0);
+                        std::memcpy(fin_rec + deriv_base +
+                                        32 * rtl_locs[bi] + 16 * dir + 4 * c,
+                                    &value, 4);
+                    }
+                }
+            }
+        }
         ++kept_count;
     }
 
     if (kept_count == 0) return VK_SUCCESS;
     // Compact the surviving fragment records so the ROP sees exactly them.
     if (!device->memory.write(frag_buf.base, kept.data(),
-                              static_cast<size_t>(kept_count) * frag_stride,
+                              static_cast<size_t>(kept_count) * rop_stride,
                               &err) ||
         !device->memory.write(count_buf.base, &kept_count, 4, &err) ||
         !device->memory.write(fin.base, fin_data.data(), fin_data.size(),
@@ -3659,7 +3720,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // fragments before the ROP sees them, exactly like the host reference
     // ROP does.
     std::vector<uint8_t> visible;
-    visible.reserve(static_cast<size_t>(kept_count) * frag_stride);
+    visible.reserve(static_cast<size_t>(kept_count) * rop_stride);
     uint32_t visible_count = 0;
     for (uint32_t i = 0; i < kept_count; ++i) {
         const uint8_t* crec = colors.data() + static_cast<size_t>(i) * fout_stride;
@@ -3669,11 +3730,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             if (discarded != 0) continue;
         }
         const uint8_t* rec =
-            kept.data() + static_cast<size_t>(i) * frag_stride;
-        visible.resize(static_cast<size_t>(visible_count + 1) * frag_stride);
+            kept.data() + static_cast<size_t>(i) * rop_stride;
+        visible.resize(static_cast<size_t>(visible_count + 1) * rop_stride);
         uint8_t* dst_rec = visible.data() +
-                           static_cast<size_t>(visible_count) * frag_stride;
-        std::memcpy(dst_rec, rec, frag_stride);
+                           static_cast<size_t>(visible_count) * rop_stride;
+        std::memcpy(dst_rec, rec, rop_stride);
         float color[4];
         std::memcpy(color, crec, 16);
         uint32_t word0 = 0, word1 = 0;
@@ -4060,6 +4121,51 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             cfg.varying_mode.push_back(0);
     }
     const uint32_t frag_stride = fi.input_stride;
+    // G6.2d: the host rasterizer consumes the same derivative offsets the RTL
+    // rasterizer emits. The supported set is the first two non-flat inputs,
+    // matching the RTL staging ABI; anything else fails loudly.
+    const uint32_t max_loc = frag_locs.empty() ? 0 : frag_locs.back();
+    const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
+    cfg.varying_deriv_offsets.assign(frag_locs.size(), 0u);
+    if (fi.has_derivatives) {
+        if (cfg.samples == 4) {
+            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x MSAA is not "
+                     "supported in this increment";
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        std::vector<uint32_t> deriv_locs;
+        for (uint32_t loc : frag_locs) {
+            if (std::find(fi.flat_input_locations.begin(),
+                          fi.flat_input_locations.end(),
+                          loc) == fi.flat_input_locations.end() &&
+                deriv_locs.size() < 2)
+                deriv_locs.push_back(loc);
+        }
+        for (uint32_t loc : fi.derivative_input_locations) {
+            if (std::find(deriv_locs.begin(), deriv_locs.end(), loc) ==
+                deriv_locs.end()) {
+                *error = "vkCmdDraw: dFdx/dFdy/fwidth of fragment input "
+                         "location " +
+                         std::to_string(loc) +
+                         " is not supported: only the first two "
+                         "smooth/noperspective inputs carry derivatives";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+        }
+        if (frag_stride <
+            deriv_base + 32u * (frag_locs.empty() ? 0 : max_loc + 1)) {
+            *error = "vkCmdDraw: derivative staging does not fit the "
+                     "fragment input record";
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        for (size_t li = 0; li < frag_locs.size(); ++li) {
+            if (std::find(fi.derivative_input_locations.begin(),
+                          fi.derivative_input_locations.end(),
+                          frag_locs[li]) !=
+                fi.derivative_input_locations.end())
+                cfg.varying_deriv_offsets[li] = deriv_base + 32 * frag_locs[li];
+        }
+    }
     std::vector<uint8_t> fragments;
     std::vector<aurora::RasterSampleInfo> sample_info;
     sample_info.reserve(cfg.samples == 4 ? 4096u : 0u);

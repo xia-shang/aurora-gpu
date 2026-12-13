@@ -471,7 +471,7 @@ C++17 compiler, no external runtime dependency; the AISA encoder is a port of
 | Float | 32-bit add/sub/mul/div/negate, F2I/I2F, ordered `< <= > >= ==`, unordered `!=`; **FP16** add/sub/mul/div (widened to FP32, rounded back), F16↔F32 `OpFConvert`, FP16 compares | remainder, unordered `< > <= >=`, `OpFOrdNotEqual`, numerics beyond GLSL.std.450 list |
 | GLSL.std.450 | `FAbs`, `Sqrt`, `FMax`, `FMin`, `FClamp`, `Floor`, `Ceil`, `Trunc`, `Fract`, `SAbs`, signed/unsigned `Min`/`Max`/`Clamp` | `Fma`, transcendentals, rounding modes, mix/step, pack/unpack |
 | Control flow | structured branches/loops/`OpPhi`, uniform `OpSwitch`, constant folding of branch conditions | lane-varying `OpSwitch`, helper functions, multiple entry functions |
-| Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing` | helper-invocation derivatives, early-Z discard interaction |
+| Fragment control | `OpKill`/`discard`, `OpDemoteToHelperInvocation` (approximated as kill); `FragCoord`, `FrontFacing`; `dFdx`/`dFdy`/`fwidth` on the two interpolated inputs | derivatives of computed expressions or flat/third inputs, 4× MSAA derivatives, early-Z discard interaction |
 | Builtins | `GlobalInvocationId`, `LocalInvocationId`, `WorkgroupId`, `NumWorkGroups`, `SubgroupSize` (32) | `LocalInvocationIndex`, subgroup ops, all graphics builtins |
 | Composite | construct/extract/shuffle/copy-object (32-bit lanes) | insert, dynamic vector indexing, matrices |
 | Barriers | `OpControlBarrier` / `OpMemoryBarrier` → `MEMBAR.GPU` + `BAR.SYNC` | atomics (not emitted) |
@@ -608,8 +608,8 @@ destination and `VK_IMAGE_USAGE_TRANSFER_DST_BIT`;
 `vkCmdCopyImageToBuffer` requires a `TRANSFER_SRC_OPTIMAL`/`GENERAL` source and
 `VK_IMAGE_USAGE_TRANSFER_SRC_BIT`.
 
-**Limits.** No derivative-based LOD (the shader path has no derivative source;
-implicit LOD is the descriptor/sampler bias), no integer formats, no
+**Limits.** No derivative-based LOD (the shader can compute `dFdx`/`dFdy`, but
+the TMU still uses the descriptor/sampler bias), no integer formats, no
 cube/3D/array/multisample images, no separate samplers, no depth compare, no
 anisotropy.  sRGB is sampled/transfer only (no ROP encode) and is decoded
 after 8-bit filtering, so bilinear sRGB edges are a documented approximation.

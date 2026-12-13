@@ -1271,6 +1271,29 @@ void test_graphics() {
         CHECK(flat.result.graphics.input_stride == 48,
               "flat integer input record stride");
     }
+    aurora::LlvmCompileResult deriv =
+        llvm_compile(shader("deriv.frag.spv"));
+    CHECK(deriv.result.ok, ("deriv.frag: " + deriv.result.error).c_str());
+    if (deriv.result.ok) {
+        CHECK(deriv.result.graphics.has_derivatives,
+              "dFdx/dFdy/fwidth set the derivative metadata");
+        CHECK(deriv.result.graphics.derivative_input_locations.size() == 2 &&
+                  deriv.result.graphics.derivative_input_locations[0] == 0 &&
+                  deriv.result.graphics.derivative_input_locations[1] == 1,
+              "derivative locations are the two interpolated inputs");
+        // 32-byte header + 2 vec4 inputs + a 32-byte ddx/ddy area per input.
+        CHECK(deriv.result.graphics.input_stride == 128,
+              "derivative staging extends the fragment input record");
+        CHECK(deriv.spirv_ir.find("@aurora.stage_in") != std::string::npos,
+              "derivative loads read the staging record");
+    }
+    aurora::LlvmCompileResult badderiv =
+        llvm_compile(shader("deriv_bad.frag.spv"));
+    CHECK(!badderiv.result.ok,
+          "a derivative of a non-input expression is rejected");
+    CHECK(badderiv.result.error.find("not a direct fragment input") !=
+              std::string::npos,
+          "the derivative rejection names the unsupported expression");
     std::printf("  graphics/LLVM: 6 vertex/fragment stages, staging ABI\n");
 }
 

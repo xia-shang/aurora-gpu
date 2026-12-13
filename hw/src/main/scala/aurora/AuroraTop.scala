@@ -278,6 +278,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rNoPersp0 = RegInit(false.B)
   val rNoPersp1 = RegInit(false.B)
   val rSamples = RegInit(1.U(3.W))
+  val rDeriv = RegInit(false.B)
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -624,6 +625,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(29.W), rSamples),
+      HostRegs.RASTER_DERIV.U(16.W) -> Cat(0.U(31.W), rDeriv),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
       HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(26.W), asm.io.dbgState),
@@ -817,6 +819,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rNoPersp1 := io.host.wdata(3)
       }
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(2, 0) }
+      is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -1223,6 +1226,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.noPersp1 := rNoPersp1
   // The CP DRAW descriptor is still the 1x layout; host MMIO selects MSAA.
   raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
+  // The CP DRAW descriptor has no derivative bit either; host MMIO owns it.
+  raster.io.derivatives := Mux(cpEnableSrc, false.B, rDeriv)
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount

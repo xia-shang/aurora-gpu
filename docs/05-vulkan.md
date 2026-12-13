@@ -215,10 +215,11 @@ Level 0 uses `width/height/row pitch`; level *i* has `max(1, width>>i)` ×
 layout. The ICD writes exactly this ladder; bytes `0x24..0x2f` were reserved in
 G6.6b, so zero there is the unchanged one-mip, UNORM, LOD-0 descriptor.
 
-Limits are deliberate and documented rather than silent: the shader path has
-no derivatives, so `OpImageSampleExplicitLod`, gradient and offset sampling are
-still rejected at pipeline creation; implicit LOD is the descriptor/sampler
-bias (a bounded stand-in until a derivative source exists). There are no
+Limits are deliberate and documented rather than silent: the shader can now
+compute `dFdx`/`dFdy`, but the TMU does not consume them, so
+`OpImageSampleExplicitLod`, gradient and offset sampling are still rejected at
+pipeline creation; implicit LOD is the descriptor/sampler bias (a bounded
+stand-in until derivative LOD is wired to the TMU). There are no
 cube/3D/array/multisample images, no integer formats, no separate samplers, no
 depth compare and no anisotropy. sRGB decode is applied to the filtered 8-bit
 result (filtering happens in encoded space), so bilinear sRGB edges are a

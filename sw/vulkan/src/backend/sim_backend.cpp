@@ -901,6 +901,12 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "only (got " +
                            std::to_string(job.samples) + ")");
     }
+    if (job.derivatives && job.samples == 4) {
+        return failure(FaultCode::IllegalInstruction,
+                       "fragment derivatives use the rasterizer's second "
+                       "record line, which 4x MSAA owns; derivatives with "
+                       "4x MSAA are not supported in this increment");
+    }
     if (job.topology > 2) {
         return failure(FaultCode::IllegalInstruction,
                        "primitive assembly supports triangle lists, strips "
@@ -1014,7 +1020,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.attr_offset) + " " +
                   std::to_string(job.attr2_offset) + " " +
                   std::to_string(job.interp_mode) + " " +
-                  std::to_string(job.samples) + " P " +
+                  std::to_string(job.samples) + " " +
+                  std::to_string(job.derivatives ? 1 : 0) + " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +
                   std::to_string(job.indexed ? 1 : 0) + " " + hex64(ib) + " " +
@@ -1034,7 +1041,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.attr_offset) + " " +
                   std::to_string(job.attr2_offset) + " " +
                   std::to_string(job.interp_mode) + " " +
-                  std::to_string(job.samples) + "\n";
+                  std::to_string(job.samples) + " " +
+                  std::to_string(job.derivatives ? 1 : 0) + "\n";
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;

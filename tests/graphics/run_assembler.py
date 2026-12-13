@@ -10,7 +10,9 @@ payloads.
 The packed triangle records, transformed vertices and fragment stream are
 compared word-for-word / pixel-for-pixel against the integer reference model
 in ``tests/test_primitive_assembler_model.py`` and the independent rasterizer
-model in ``tests/test_rasterizer_model.py``.
+model in ``tests/test_rasterizer_model.py``.  G6.2d adds derivative cases: the
+model checks the second 64-byte line (ddx/ddy) including a one-pixel quad whose
+neighbours are helper invocations.
 
 Usage: PYTHONPATH=sw:tests python3 tests/graphics/run_assembler.py [--sim PATH]
 """
@@ -36,6 +38,7 @@ from test_primitive_assembler_model import (  # noqa: E402
 )
 from test_rasterizer_model import (  # noqa: E402
     Vertex,
+    fragment_derivative_words,
     fragment_words,
     rasterize,
 )
@@ -133,6 +136,7 @@ def model_fragments(model: Assembled,
                     interp: bool = False,
                     interp2: bool = False,
                     modes: tuple[int, int] = (0, 0),
+                    derivatives: bool = False,
                     ) -> tuple[list[tuple[int, int, int]], list[list[int]]]:
     verts = [
         (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
@@ -145,11 +149,13 @@ def model_fragments(model: Assembled,
     ]
     result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor,
                        interpolate=interp, interpolate2=interp2,
-                       varying_modes=modes)
+                       varying_modes=modes, derivatives=derivatives)
     frags = [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
     records = []
     for f in result.fragments:
         words = fragment_words(f)
+        if derivatives:
+            words += fragment_derivative_words(f)
         words[7] = model.primitive_ids[f.tri]
         records.append(words)
     return frags, records
@@ -285,6 +291,31 @@ def main() -> int:
              attrs2=[(0.1, 0.2, 0.3, 0.4), (0.5, 0.6, 0.7, 0.8),
                      (0.9, 0.8, 0.7, 0.6)],
              attr2_offset=48, mode=3),
+        # G6.2d derivatives: the rasterizer appends line 1 with ddx/ddy for
+        # both blocks. The model uses the same forward difference to the
+        # helper-extrapolated (x+1, y) and (x, y+1) pixel centres.
+        dict(name="deriv_persp",
+             verts=[(-0.8, -0.8, 0.2, 1.0), (0.8, -0.8, 0.5, 2.0),
+                    (0.0, 0.8, 0.8, 4.0)],
+             attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0),
+                    (0.5, 0.0, 0.25, 1.0)],
+             attrs2=[(0.1, 0.2, 0.3, 0.4), (0.5, 0.6, 0.7, 0.8),
+                     (0.9, 0.8, 0.7, 0.6)],
+             attr2_offset=48, deriv=True),
+        dict(name="deriv_nopersp",
+             verts=[(-0.8, -0.8, 0.2, 1.0), (0.8, -0.8, 0.5, 2.0),
+                    (0.0, 0.8, 0.8, 4.0)],
+             attrs=[(0.0, 0.3, 0.6, 1.0), (1.0, 0.6, 0.2, 0.0),
+                    (0.4, 0.0, 0.8, 1.0)],
+             mode=1, deriv=True, topology="list"),
+        # One-pixel bounding box: the quad has a single covered pixel, so the
+        # derivative's right/below neighbours are helper invocations.
+        dict(name="deriv_partial",
+             verts=[(0.0, 0.0, 0.5, 1.0), (0.055, 0.01, 0.5, 1.0),
+                    (0.01, 0.055, 0.5, 1.0)],
+             attrs=[(0.0, 0.0, 0.0, 1.0), (0.5, 0.25, 0.0, 0.0),
+                    (0.0, 0.5, 0.25, 1.0)],
+             deriv=True, topology="list"),
         # G6.1b input assembly: strips and fans share vertices. The strip
         # cases exercise the odd-triangle winding swap and both provoking
         # vertices; the fan cases exercise the fixed vertex 0.
@@ -349,6 +380,7 @@ def main() -> int:
         attr_offset = case.get("attr_offset", ATTR_OFFSET if attrs else 0)
         attr2_offset = case.get("attr2_offset", 0)
         mode_bits = case.get("mode", 0)
+        deriv = bool(case.get("deriv", False))
         modes = (2 if mode_bits & 1 else 0, 2 if mode_bits & 2 else 0)
         vert_base = VERTEX_IN + ci * VERTEX_CASE_STRIDE
         for i, v in enumerate(verts):
@@ -377,7 +409,7 @@ def main() -> int:
             for i, value in enumerate(indices):
                 struct.pack_into(fmt, image, index_base + i * size,
                                  value & mask)
-        new_input = "topology" in case or indexed
+        new_input = "topology" in case or indexed or deriv
         model = assemble(
             verts,
             payloads=payloads,
@@ -399,7 +431,7 @@ def main() -> int:
         scissor = case.get("scissor")
         frags, frag_records = model_fragments(
             model, scissor, interp=attrs is not None,
-            interp2=attrs2 is not None, modes=modes)
+            interp2=attrs2 is not None, modes=modes, derivatives=deriv)
         expected[case["name"]] = (model, frags, n, frag_records, prim_count)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
@@ -427,6 +459,8 @@ def main() -> int:
                                                               HEIGHT]
             if attrs is not None:
                 tail += [attr_offset, attr2_offset, mode_bits, 1]
+                if deriv:
+                    tail += [1]
             else:
                 tail += [0, 0, 0, 1]
             tail += ["P", {"list": 0, "strip": 1, "fan": 2}[topology],
@@ -452,7 +486,8 @@ def main() -> int:
         script.append(f"D 0x{TV_BASE:x} {n * 32} {args.out}/{cname}_tv.bin")
         script.append(f"D 0x{FRAG_COUNT:x} 4 {args.out}/{cname}_count.bin")
         if frags:
-            script.append(f"D 0x{frag_base:x} {len(frags) * 64} "
+            script.append(f"D 0x{frag_base:x} "
+                          f"{len(frags) * (128 if deriv else 64)} "
                           f"{args.out}/{cname}_frags.bin")
     script_path = os.path.join(args.out, "assembler.sim")
     open(script_path, "w").write("\n".join(script) + "\n")
@@ -472,6 +507,7 @@ def main() -> int:
         model, frags, n, frag_records, prim_count = expected[name]
         interp = case.get("attrs") is not None
         interp2 = case.get("attrs2") is not None
+        derivc = bool(case.get("deriv", False))
         count = read_u32(f"{args.out}/{name}_tris.bin")
         check(f"{name} triangle count", count == len(model.triangles),
               f"rtl {count} == model {len(model.triangles)}")
@@ -489,18 +525,21 @@ def main() -> int:
               f"rtl {fcount} == model {len(frags)}")
         if frags:
             data = open(f"{args.out}/{name}_frags.bin", "rb").read()
+            stride = 128 if derivc else 64
+            words_per = stride // 4
             got_frags = []
             got_records = []
             for i in range(fcount):
-                rec = data[i * 64 : i * 64 + 64]
-                words = list(struct.unpack_from("<16I", rec))
+                rec = data[i * stride : (i + 1) * stride]
+                words = list(struct.unpack_from(f"<{words_per}I", rec))
                 got_records.append(words)
                 got_frags.append((words[0], words[1], words[7]))
             if interp:
                 check(f"{name} interpolated fragments word-exact",
                       got_records == frag_records,
                       f"{len(frags)} fragment(s) x/y/depth/flat/1/w/"
-                      f"primitive/attributes exact")
+                      f"primitive/attributes"
+                      f"{'/ddx/ddy' if derivc else ''} exact")
             else:
                 check(f"{name} fragments pixel-exact", got_frags == frags,
                       f"{len(frags)} fragment(s) (x,y,primitive) exact")

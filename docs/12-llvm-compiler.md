@@ -22,7 +22,7 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | LLVM IR → AISA | **Working for every shipped shader category** | `sw/vulkan/llvm/llvm_ir_to_aisa.cpp` |
 | Compute | **Working** | vecadd, SAXPY (loops/phis), shared_rotate (LDS/STS + BAR.SYNC) |
 | Divergence / reconvergence | **Working (G2.4b)** | control-sensitive uniformity analysis on the optimized LLVM IR (a phi after a divergent merge is lane-varying even when every operand is uniform); structured non-uniform branches lower to AISA v2 `BSSY`/`BSYNC`, per-lane loop exits to `PBREAK`; nested-if/else, per-lane break and uniform-constant-phi differential vectors run on RefBackend and the RTL sim |
-| Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings |
+| Graphics | **Working** | triangle, depth-tested cube, `graphics_pipeline` test, vertex/fragment staging ABI; `discard`/`OpKill`, `FragCoord`, `FrontFacing`, flat/integer varyings, bounded `OpDPdx`/`OpDPdy`/`OpFwidth` |
 | Sampled images | **Working (G6 host increment)** | `sampler2D` `texture()`/`texelFetch()` lowered to class-5 `TEX`/`TLD`; nearest/linear, clamp/repeat, LOD 0; `texture_sampling` + textured cube |
 | Storage images | **Working (G5 compute increment, RGBA8)** | `layout(rgba8) uniform image2D` `imageLoad`/`imageStore`/`imageSize` lowered to guarded `LDG`/`STG`/`LDC` plus `@aurora.storage_image_{load,store,dim}`; RefBackend + RTL `storage_image` tests, exact byte comparison and robust OOB read/write |
 | GLSL.std.450 | **Working (common subset)** | `FClamp/FMin/FMax/Sqrt/FAbs/Floor/Ceil/Trunc/Fract/SAbs` and signed/unsigned min/max/clamp; `glsl_math`, `glsl_int` differentials |
@@ -201,6 +201,17 @@ A parser consumes the optimized IR and emits AISA v1 through
 - flat and noperspective fragment inputs: the staging ABI carries a 16-byte
   lane per location, and interpolation is selected per varying on the fixed
   function side; integer varyings must be flat (provoking first vertex).
+- `OpDPdx`/`OpDPdy`/`OpFwidth` (and the Fine/Coarse forms) lower to loads from
+  the fragment staging derivative area. The operand must be a direct fragment
+  input value (a load or a component of one, possibly through
+  `OpCopyObject`/`OpCompositeExtract`/`OpVectorShuffle`); the front-end
+  records the source location/component and emits `@aurora.stage_in(base + 32
+  * location + 4 * component)` for `ddx` and `+16` for `ddy`. `fwidth` is
+  lowered to `FAbs(ddx) + FAbs(ddy)`. The record stride grows by 32 bytes per
+  input location when any derivative is present. A derivative of a flat input,
+  of a third location the rasterizer does not interpolate, or of any computed
+  expression fails loudly at pipeline creation instead of fabricating a
+  gradient.
 - `GLSL.std.450` unary/binary/ternary ops listed in the status table lower to
   `FMIN/FMAX/FSQRT/FABS`, `MIN/MAX/IABS`, and `F2I/I2F`+`FADD/FSUB`/`FSEL`
   sequences for floor/ceil/trunc/fract.
@@ -363,6 +374,9 @@ Explicitly rejected with a diagnostic (no partial lowering):
   lane-varying `OpSwitch`, and 64-bit integer arithmetic (see above);
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
   rounding modes, mix/step, pack/unpack, frexp/ldexp);
+- a fragment derivative whose operand is not a direct fragment input (for
+  example `dFdx(v + 1.0)`), a derivative of a flat/integer input, or a
+  derivative of a location beyond the two the rasterizer interpolates;
 - non-uniform branches whose CFG has no structured reconvergence block
   (irreducible or multi-entry loops, or divergent arms with no common merge).
   `CompileOptions::reject_non_uniform_branches` is a deprecated compatibility

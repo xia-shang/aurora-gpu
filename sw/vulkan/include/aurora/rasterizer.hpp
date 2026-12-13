@@ -64,6 +64,13 @@ struct RasterConfig {
     // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
     // 2 = noperspective (linear in screen space).  Empty means all smooth.
     std::vector<uint8_t> varying_mode;
+    // G6.2d: optional per-varying staging byte offset for ddx/ddy.  A zero
+    // entry means no derivative is produced for that varying; non-zero writes
+    // ddx at the offset and ddy 16 bytes later.  The derivative is the forward
+    // difference to (x+1, y) / (x, y+1), using the interpolated value at the
+    // neighbour even when that pixel is not covered (helper invocation).
+    // Empty means no derivatives (the four MSAA path is unaffected).
+    std::vector<uint32_t> varying_deriv_offsets;
 };
 
 struct RasterVertex {

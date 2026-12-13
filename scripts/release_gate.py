@@ -322,7 +322,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("errors", r"errors=(\d+)", int),
             ("skipped", r"skipped=(\d+)", int),
         ),
-        expect={"tests": 428},
+        expect={"tests": 436},
         expect_text=("OK",),
         allow_skips=0,
         sub_skips_note="the legacy MMA model suite (tests/test_mma_model.py) "
@@ -380,12 +380,12 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
     ))
     specs.append(Spec(
         "vulkan-ctest-rtl",
-        "Vulkan CTest: required RTL SimBackend compute/graphics/TMU entries (8)",
+        "Vulkan CTest: required RTL SimBackend compute/graphics/TMU entries (9)",
         ("V5",),
         cmd='ctest --test-dir "$BUILD/vulkan" --output-on-failure -R '
             '"^(demo_vecadd_sim|demo_saxpy_sim|demo_matmul_sim|'
             'sim_backend_unit|demo_triangle_rtl|demo_cube_rtl|'
-            'demo_textured_cube_rtl|texture_sampling_sim)$"',
+            'derivatives_rtl|demo_textured_cube_rtl|texture_sampling_sim)$"',
         requires=("vulkan", "sim"),
         tools=("ctest",),
         timeout=3600,
@@ -393,7 +393,7 @@ def build_specs(args: argparse.Namespace) -> tuple[list[Spec], dict]:
             ("total", r"out of (\d+)\n", int),
             ("percent_passed", r"(\d+)% tests passed", int),
         ),
-        expect={"total": 8, "percent_passed": 100},
+        expect={"total": 9, "percent_passed": 100},
         expect_text=("100% tests passed",),
     ))
     specs.append(Spec(

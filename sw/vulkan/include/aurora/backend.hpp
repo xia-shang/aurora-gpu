@@ -317,6 +317,10 @@ struct RasterJob {
     // (noperspective) interpolation for block 0/1.
     uint32_t attr2_offset = 0;
     uint32_t interp_mode = 0;
+    // G6.2d: request ddx/ddy for both interpolated blocks. The rasterizer
+    // appends line 1 (words 16..31) with ddx0/ddy0/ddx1/ddy1. 4x MSAA uses
+    // line 1 for coverage, so `derivatives` with samples==4 is rejected.
+    bool derivatives = false;
 
     // G6.5: fixed-pattern sample count (1 or 4). At 4x the rasterizer writes
     // a 128-byte fragment record: line 0 is the A20 record above and line 1

@@ -30,7 +30,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 461, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 465, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`) | ALU/FPU/LSU/other cache benches |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
@@ -197,10 +197,17 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
   4×→1× resolve. `msaa_rtl` checks edge/interior coverage, the per-sample
   depth split and the resolve average against the host reference model;
   `msaa_pipeline_rtl` runs the ICD suite on `AURORA_VK_BACKEND=sim`.
-- Still deferred: 8×, per-sample shading, derivatives (ddx/ddy), and more
-  than two RTL-interpolated non-flat varying locations. RTL depth and 2×2
-  quads are implemented; the 2×2 scan is the emission order and the quad mask
-  is explicit at box/viewport edges.
+- G6.2d adds bounded fragment derivatives (`OpDPdx`/`OpDPdy`/`OpFwidth`) for
+  the two RTL-interpolated varyings. The rasterizer appends a second 64-byte
+  line with forward differences to the helper-extrapolated `(x+1, y)` and
+  `(x, y+1)` pixel centres, so partial-edge quads extrapolate the plane rather
+  than returning zero; `derivatives_rtl` compares the derivative bands
+  RefBackend vs RTL byte-exactly. Flat, third-location and 4× MSAA derivative
+  requests fail loudly.
+- Still deferred: 8×, per-sample shading, implicit texture LOD from those
+  derivatives, and more than two RTL-interpolated non-flat varying locations.
+  RTL depth and 2×2 quads are implemented; the 2×2 scan is the emission order
+  and the quad mask is explicit at box/viewport edges.
 
 ## 6. FP corner cases
 Vectors for every FP op: `+0`, `-0`, `1.0`, `-1.0`, smallest/largest normal,

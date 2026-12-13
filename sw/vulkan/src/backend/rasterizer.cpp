@@ -118,6 +118,19 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
     auto varying_mode = [&](uint32_t v) -> uint8_t {
         return config.varying_mode.empty() ? 0 : config.varying_mode[v];
     };
+    if (!config.varying_deriv_offsets.empty() &&
+        config.varying_deriv_offsets.size() != varying_offsets.size()) {
+        *error = "varying derivative offsets must match the varying count";
+        return false;
+    }
+    for (uint32_t off : config.varying_deriv_offsets) {
+        if (off != 0 && (off < 32 || (off % 16) != 0 ||
+                         off + 32u > fragment_stride)) {
+            *error = "varying derivative offset " + std::to_string(off) +
+                     " is outside the fragment record";
+            return false;
+        }
+    }
     if (vertex_count > vertices.size()) {
         *error = "vertex_count exceeds the supplied vertex array";
         return false;
@@ -249,6 +262,38 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                         static_cast<double>(config.viewport.min_depth)) *
                            ndc_z;
             };
+            // Interpolated varying value at an arbitrary pixel centre.  The
+            // same expression evaluates covered pixels and helper neighbours
+            // for derivatives (a neighbour outside the triangle simply
+            // extrapolates the interpolation plane).
+            auto varying_value = [&](uint32_t v, uint32_t c, double qx,
+                                     double qy) -> float {
+                const uint8_t mode = varying_mode(v);
+                if (mode == 1) return sv[0].vary[4 * v + c];
+                const double qe0 = edge(sv[1].x, sv[1].y, sv[2].x, sv[2].y,
+                                        qx, qy);
+                const double qe1 = edge(sv[2].x, sv[2].y, sv[0].x, sv[0].y,
+                                        qx, qy);
+                const double qe2 = edge(sv[0].x, sv[0].y, sv[1].x, sv[1].y,
+                                        qx, qy);
+                const double ql0 = qe0 / area2;
+                const double ql1 = qe1 / area2;
+                const double ql2 = qe2 / area2;
+                if (mode == 2) {
+                    return static_cast<float>(
+                        ql0 * sv[0].vary[4 * v + c] +
+                        ql1 * sv[1].vary[4 * v + c] +
+                        ql2 * sv[2].vary[4 * v + c]);
+                }
+                const double qden =
+                    ql0 * invw0 + ql1 * invw1 + ql2 * invw2;
+                if (std::fabs(qden) < 1e-12) return 0.0f;
+                return static_cast<float>(
+                    (ql0 * invw0 * sv[0].vary[4 * v + c] +
+                     ql1 * invw1 * sv[1].vary[4 * v + c] +
+                     ql2 * invw2 * sv[2].vary[4 * v + c]) /
+                    qden);
+            };
             for (int64_t py = by0; py <= by1; ++py) {
                 const double dy = static_cast<double>(py) + 0.5;
                 for (int64_t px = bx0; px <= bx1; ++px) {
@@ -322,28 +367,30 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     std::memcpy(rec + 16, &facing, 4);
                     for (uint32_t v = 0; v < varying_count; ++v) {
                         const uint8_t mode = varying_mode(v);
+                        const uint32_t deriv_off =
+                            config.varying_deriv_offsets.empty()
+                                ? 0
+                                : config.varying_deriv_offsets[v];
                         for (uint32_t c = 0; c < 4; ++c) {
-                            float value = 0.0f;
-                            if (mode == 1) {
-                                // Flat: provoking (first) vertex, raw bits.
-                                value = sv[0].vary[4 * v + c];
-                            } else if (mode == 2) {
-                                value = static_cast<float>(
-                                    l0 * sv[0].vary[4 * v + c] +
-                                    l1 * sv[1].vary[4 * v + c] +
-                                    l2 * sv[2].vary[4 * v + c]);
-                            } else {
-                                const double a =
-                                    l0 * invw0 * sv[0].vary[4 * v + c];
-                                const double b =
-                                    l1 * invw1 * sv[1].vary[4 * v + c];
-                                const double d =
-                                    l2 * invw2 * sv[2].vary[4 * v + c];
-                                value = static_cast<float>((a + b + d) /
-                                                           denom);
-                            }
+                            const float value =
+                                varying_value(v, c, dx, dy);
                             std::memcpy(rec + varying_offsets[v] + 4 * c,
                                         &value, 4);
+                            if (deriv_off != 0) {
+                                // G6.2d forward difference; a flat input has
+                                // no gradient and stores zero.
+                                float ddx = 0.0f;
+                                float ddy = 0.0f;
+                                if (mode != 1) {
+                                    ddx = varying_value(v, c, dx + 1.0, dy) -
+                                          value;
+                                    ddy = varying_value(v, c, dx, dy + 1.0) -
+                                          value;
+                                }
+                                std::memcpy(rec + deriv_off + 4 * c, &ddx, 4);
+                                std::memcpy(rec + deriv_off + 16 + 4 * c,
+                                            &ddy, 4);
+                            }
                         }
                     }
                     if (sample_info) {

@@ -377,6 +377,33 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/persp2.${ext}.spv")
 endforeach()
 
+# G6.2d dFdx/dFdy/fwidth derivative pixel test shaders.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/deriv.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/deriv.${ext}"
+            -o "${DEMO_SPV_DIR}/deriv.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/deriv.${ext}"
+    COMMENT "glslangValidator deriv.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_deriv_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/deriv.${ext}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/deriv_bad.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/deriv_bad.frag"
+          -o "${DEMO_SPV_DIR}/deriv_bad.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/deriv_bad.frag"
+  COMMENT "glslangValidator deriv_bad.frag (fragment)"
+  VERBATIM)
+add_custom_target(shader_deriv_bad_frag ALL
+  DEPENDS "${DEMO_SPV_DIR}/deriv_bad.frag.spv")
+
 # ----- sampled-image shaders (texture_sampling test) ------------------------
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/texture.vert.spv"
@@ -593,7 +620,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
   shader_storage_image shader_storage_image_bad_format
-  shader_storage_image_robust)
+  shader_storage_image_robust shader_deriv_frag shader_deriv_bad_frag)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -630,7 +657,7 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
   shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
-  shader_rop_style_frag)
+  shader_deriv_vert shader_deriv_frag shader_rop_style_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 # G6.8: ROP v2 formats, blend, stencil, fast clear and write masks through
@@ -904,6 +931,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.2d: dFdx/dFdy/fwidth bands, host vs RTL byte-exact (including the
+  # framebuffer-edge helper quads).
+  add_test(NAME derivatives_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_derivatives_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.1b: indexed list/strip/fan draws with shared vertices, firstIndex and
   # vertexOffset, plus the negative index/type/range matrix.  Byte-exact
   # RefBackend vs RTL.
@@ -932,8 +967,9 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
-                       perspective_rtl perspective2_rtl indexed_rtl
-                       msaa_rtl msaa_pipeline_rtl rop_v2_rtl PROPERTIES
+                       perspective_rtl perspective2_rtl derivatives_rtl
+                       indexed_rtl msaa_rtl msaa_pipeline_rtl rop_v2_rtl
+                       PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

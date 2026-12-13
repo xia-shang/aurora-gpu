@@ -56,7 +56,12 @@ struct CompileOptions {
 //   vertex input record:   vec4 attribute at 16 * location
 //   vertex output record:  gl_Position at 0, vec4 at 16 + 16 * location
 //   fragment input record: frag coord x/y/depth/1/w at 0/4/8/12,
-//                          gl_FrontFacing at 16, vec4 at 32 + 16 * location
+//                          gl_FrontFacing at 16, vec4 at 32 + 16 * location,
+//                          derivative area at 32 + 16 * (maxloc + 1):
+//                            ddx vec4 at derivative area + 32 * location,
+//                            ddy vec4 at derivative area + 32 * location + 16
+//                          (present only when has_derivatives; locations not
+//                           used by a derivative are zero-filled)
 //   fragment output record: vec4 colour at 0, discard status at 16 (if used)
 struct GraphicsInfo {
     enum Stage { None = 0, Vertex = 1, Fragment = 2 };
@@ -70,6 +75,12 @@ struct GraphicsInfo {
     // correction.  Integer varyings are always flat.
     std::vector<uint32_t> flat_input_locations;
     std::vector<uint32_t> noperspective_input_locations;
+    // G6.2d: the fragment shader evaluates OpDPdx/OpDPdy/OpFwidth and the
+    // record carries the derivative area. `derivative_input_locations` lists
+    // the varying locations whose derivatives are read; the ICD rejects any
+    // location it does not interpolate in the RTL (or host) path.
+    bool has_derivatives = false;
+    std::vector<uint32_t> derivative_input_locations;
     bool has_position = false;
     // Fragment shader executes OpKill/OpDemoteToHelperInvocation.  The
     // fragment output record then carries a 32-bit discard status word at
