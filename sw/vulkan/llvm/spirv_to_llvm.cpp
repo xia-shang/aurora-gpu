@@ -157,6 +157,16 @@ enum SpvOp : uint16_t {
     OpBitwiseXor = 198,
     OpBitwiseAnd = 199,
     OpNot = 200,
+    // G6.2d fragment derivative group (core SPIR-V, not GLSL.std.450).
+    OpDPdx = 207,
+    OpDPdy = 208,
+    OpFwidth = 209,
+    OpDPdxFine = 210,
+    OpDPdyFine = 211,
+    OpFwidthFine = 212,
+    OpDPdxCoarse = 213,
+    OpDPdyCoarse = 214,
+    OpFwidthCoarse = 215,
     OpVectorTimesScalar = 142,
     OpMatrixTimesScalar = 143,
     OpVectorTimesMatrix = 144,
@@ -411,6 +421,13 @@ struct Emitted {
     // AISA data path is scalar either way, but matrix operations need shape.
     bool matrix = false;
     uint32_t rows = 0;
+    // G6.2d provenance: a float loaded directly from fragment input
+    // location `deriv_loc`, component `deriv_comp`.  Propagated through
+    // OpCopyObject/OpCompositeExtract/OpVectorShuffle so dFdx(v.xy) works;
+    // expressions that combine inputs lose it and derivative lowering fails
+    // loudly instead of inventing a gradient.
+    int deriv_loc = -1;
+    uint32_t deriv_comp = 0;
 
     bool is_vector() const { return !comps.empty() && !matrix; }
     bool is_matrix() const { return matrix; }
@@ -447,6 +464,9 @@ struct Ptr {
     std::string dyn;
     int64_t const_offset = 0;
     uint32_t builtin = 0;
+    // G6.2d: fragment input location when this pointer addresses a varying
+    // (not a builtin). -1 for everything else.
+    int32_t location = -1;
     uint32_t component = 0;
     uint32_t coop_tile = 0;
     uint32_t tex_desc = 0;
@@ -517,6 +537,9 @@ public:
             r.graphics.noperspective_input_locations.assign(
                 noperspective_input_locations_.begin(),
                 noperspective_input_locations_.end());
+            r.graphics.has_derivatives = has_derivatives_;
+            r.graphics.derivative_input_locations.assign(
+                derivative_locations_.begin(), derivative_locations_.end());
             r.graphics.has_position = has_position_;
             r.graphics.push_constant_bytes = push_bytes_;
             r.graphics.has_discard = has_discard_;
@@ -544,6 +567,11 @@ private:
             if (wc == 0 || i + wc > nwords_)
                 return fail(error, "malformed SPIR-V instruction stream");
             std::vector<uint32_t> args(words_ + i + 1, words_ + i + wc);
+            if (op == OpDPdx || op == OpDPdy || op == OpFwidth ||
+                op == OpDPdxFine || op == OpDPdyFine || op == OpFwidthFine ||
+                op == OpDPdxCoarse || op == OpDPdyCoarse ||
+                op == OpFwidthCoarse)
+                has_derivatives_ = true;
             if (!handle_instruction(op, args, error)) return false;
             i += wc;
         }
@@ -1597,10 +1625,11 @@ private:
                 16 + 16 * (output_locations_.empty() ? 0
                                                     : max_out_location_ + 1);
         } else {
+            const uint32_t locs =
+                input_locations_.empty() ? 0 : max_in_location_ + 1;
+            deriv_base_ = 32 + 16 * locs;
             graphics_in_stride_ =
-                32 + 16 * (input_locations_.empty()
-                               ? 0
-                               : max_in_location_ + 1);
+                deriv_base_ + (has_derivatives_ ? 32 * locs : 0);
             graphics_out_stride_ = has_discard_ ? 32 : 16;
         }
         local_size_[0] = opts_.graphics_block;
@@ -1991,6 +2020,7 @@ private:
                             exec_model_ == ExecutionModelVertex
                                 ? 16 * d.location
                                 : 32 + 16 * d.location;
+                        p.location = static_cast<int32_t>(d.location);
                         p.llvm = tmp_expr("call ptr @aurora.stage_in(i32 " +
                                           std::to_string(base) + ")");
                     }
@@ -2080,6 +2110,9 @@ private:
             case OpFOrdGreaterThan: case OpFOrdLessThanEqual:
             case OpFOrdGreaterThanEqual:
             case OpNot: case OpSNegate: case OpFNegate:
+            case OpDPdx: case OpDPdy: case OpFwidth:
+            case OpDPdxFine: case OpDPdyFine: case OpFwidthFine:
+            case OpDPdxCoarse: case OpDPdyCoarse: case OpFwidthCoarse:
             case OpConvertFToU: case OpConvertFToS:
             case OpConvertSToF: case OpConvertUToF:
             case OpBitcast: case OpFConvert: case OpSConvert: case OpUConvert:
@@ -2801,6 +2834,17 @@ private:
         e.ty = irty;
         e.uniform = p.space == Ptr::Space::Push;
         e.text = name;
+        // G6.2d: remember the fragment input location/component of a direct
+        // float load.  Vector loads arrive here per component with
+        // const_offset = 4*component; scalar component access chains do too.
+        const Type* dt = type_of(type_id);
+        if (q.space == Ptr::Space::StageIn && p.location >= 0 &&
+            dt && dt->kind == Type::Float && dt->width == 32 &&
+            p.const_offset >= 0 && p.const_offset < 16 &&
+            (p.const_offset % 4) == 0) {
+            e.deriv_loc = p.location;
+            e.deriv_comp = static_cast<uint32_t>(p.const_offset / 4);
+        }
         *out = e;
         return true;
     }
@@ -4698,10 +4742,115 @@ private:
         return true;
     }
 
+    // ----- G6.2d fragment derivatives --------------------------------------
+    // OpDPdx/OpDPdy/OpFwidth (and the Fine/Coarse forms) read the ddx/ddy
+    // staging words the rasterizer writes for each interpolated varying. The
+    // operand must be a direct fragment-input value (a load, possibly of a
+    // vector component); anything else fails loudly instead of silently
+    // producing a fabricated gradient. Flat inputs are rejected because this
+    // increment has no interpolated gradient for them.
+    bool derivative_load(uint32_t loc, uint32_t comp, bool ddy, Emitted* out,
+                         std::string* error) {
+        if (!graphics_ || exec_model_ != ExecutionModelFragment)
+            return fail(error,
+                        "dFdx/dFdy/fwidth are only valid in a fragment "
+                        "shader");
+        if (flat_input_locations_.count(loc))
+            return fail(error,
+                        "dFdx/dFdy/fwidth of flat-qualified fragment input "
+                        "location " +
+                            std::to_string(loc) +
+                            " is not supported (flat inputs have no "
+                            "interpolated gradient)");
+        if (comp > 3)
+            return fail(error, "derivative component is outside the vec4");
+        const uint32_t off =
+            deriv_base_ + 32u * loc + (ddy ? 16u : 0u) + 4u * comp;
+        const std::string sp = tmp_expr(
+            "call ptr @aurora.stage_in(i32 " + std::to_string(off) + ")");
+        Emitted e;
+        e.ty = "float";
+        e.uniform = false;
+        e.text = tmp_expr("load float, ptr " + sp + ", align 4");
+        *out = e;
+        return true;
+    }
+
+    bool derivative_insn(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3) return fail(error, "malformed derivative");
+        if (!graphics_ || exec_model_ != ExecutionModelFragment)
+            return fail(error,
+                        "dFdx/dFdy/fwidth are only valid in a fragment "
+                        "shader");
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt) return fail(error, "derivative has an unknown result type");
+        Emitted a;
+        if (!operand(ins.args[2], &a, error)) return false;
+        const bool fwidth = ins.op == OpFwidth || ins.op == OpFwidthFine ||
+                            ins.op == OpFwidthCoarse;
+        const bool ddy = ins.op == OpDPdy || ins.op == OpDPdyFine ||
+                         ins.op == OpDPdyCoarse;
+        auto scalar = [&](const Emitted& c, Emitted* out) -> bool {
+            if (c.ty != "float")
+                return fail(error,
+                            "dFdx/dFdy/fwidth operands must be 32-bit floats");
+            if (c.deriv_loc < 0)
+                return fail(error,
+                            "dFdx/dFdy/fwidth of an expression that is not a "
+                            "direct fragment input is not supported by the "
+                            "Aurora front-end (differentiate the input "
+                            "varying itself)");
+            const uint32_t loc = static_cast<uint32_t>(c.deriv_loc);
+            derivative_locations_.insert(loc);
+            if (!fwidth) return derivative_load(loc, c.deriv_comp, ddy, out,
+                                                error);
+            Emitted ax;
+            Emitted ay;
+            if (!derivative_load(loc, c.deriv_comp, false, &ax, error) ||
+                !derivative_load(loc, c.deriv_comp, true, &ay, error))
+                return false;
+            out->ty = "float";
+            out->uniform = false;
+            const std::string absx =
+                tmp_expr("call float @aurora.fabs(float " + ax.text + ")");
+            const std::string absy =
+                tmp_expr("call float @aurora.fabs(float " + ay.text + ")");
+            out->text = tmp_expr("fadd float " + absx + ", " + absy);
+            return true;
+        };
+        if (rt->kind == Type::Vector) {
+            if (!a.is_vector() || a.count() != rt->count)
+                return fail(error, "derivative vector width mismatch");
+            Emitted out;
+            out.ty = llvm_scalar(*type_of(rt->elem));
+            for (uint32_t c = 0; c < rt->count; ++c) {
+                Emitted ce;
+                if (!scalar(a.comp(c), &ce)) return false;
+                out.comps.push_back(ce);
+            }
+            values_[ins.args[1]] = out;
+            return true;
+        }
+        Emitted out;
+        if (!scalar(a, &out)) return false;
+        values_[ins.args[1]] = out;
+        return true;
+    }
+
     // ----- instruction dispatch -------------------------------------------
     bool lower_insn(const Insn& ins, std::string* error) {
         current_op_ = ins.op;
         switch (ins.op) {
+            case OpDPdx:
+            case OpDPdy:
+            case OpFwidth:
+            case OpDPdxFine:
+            case OpDPdyFine:
+            case OpFwidthFine:
+            case OpDPdxCoarse:
+            case OpDPdyCoarse:
+            case OpFwidthCoarse:
+                return derivative_insn(ins, error);
             case OpVariable:
                 return true;  // prologue
             case OpLoad: return load(ins, error);
@@ -5037,6 +5186,8 @@ private:
     bool has_coop_ = false;
     bool has_position_ = false;
     bool has_discard_ = false;
+    bool has_derivatives_ = false;
+    uint32_t deriv_base_ = 0;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;
     uint32_t max_in_location_ = 0;
@@ -5045,6 +5196,7 @@ private:
     std::set<uint32_t> output_locations_;
     std::set<uint32_t> flat_input_locations_;
     std::set<uint32_t> noperspective_input_locations_;
+    std::set<uint32_t> derivative_locations_;
 
     uint32_t smem_bytes_ = 0;
     uint32_t next_coop_tile_ = 0;
