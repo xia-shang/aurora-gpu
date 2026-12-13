@@ -32,19 +32,20 @@ import chisel3.util.log2Ceil
   * `docs/20-block-elaboration.md` §4.3.
   */
 class L2StateArray(sets: Int, ways: Int, sectors: Int, tagBits: Int,
-                   ageBits: Int)
+                   ageBits: Int, compBits: Int = 2)
     extends BlackBox(Map(
       "SETS" -> IntParam(sets),
       "WAYS" -> IntParam(ways),
       "SECTORS" -> IntParam(sectors),
       "TAGW" -> IntParam(tagBits),
       "AGEW" -> IntParam(ageBits),
-      "SETW" -> IntParam(ways * (tagBits + ageBits + 2 * sectors)),
+      "COMPW" -> IntParam(compBits),
+      "SETW" -> IntParam(ways * (tagBits + ageBits + sectors * (2 + compBits))),
       "SETB" -> IntParam(log2Ceil(sets)))) {
   override def desiredName = "L2StateArray"
 
   private val setBits = log2Ceil(sets)
-  private val setWordBits = ways * (tagBits + ageBits + 2 * sectors)
+  private val setWordBits = ways * (tagBits + ageBits + sectors * (2 + compBits))
 
   val io = IO(new Bundle {
     val clock = Input(Clock())
