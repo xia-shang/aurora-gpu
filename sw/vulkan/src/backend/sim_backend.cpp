@@ -895,6 +895,12 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "the RTL rasterizer accepts 1..4096 pixel targets");
     }
+    if (job.samples != 1 && job.samples != 4) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL rasterizer supports 1x or fixed-pattern 4x "
+                       "only (got " +
+                           std::to_string(job.samples) + ")");
+    }
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
@@ -981,7 +987,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_h) + " " +
                   std::to_string(job.attr_offset) + " " +
                   std::to_string(job.attr2_offset) + " " +
-                  std::to_string(job.interp_mode) + "\n";
+                  std::to_string(job.interp_mode) + " " +
+                  std::to_string(job.samples) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +
@@ -993,7 +1000,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.scissor_h) + " " +
                   std::to_string(job.attr_offset) + " " +
                   std::to_string(job.attr2_offset) + " " +
-                  std::to_string(job.interp_mode) + "\n";
+                  std::to_string(job.interp_mode) + " " +
+                  std::to_string(job.samples) + "\n";
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;
@@ -1122,6 +1130,12 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "the RTL ROP accepts 1..4096 pixel targets");
     }
+    if (job.samples != 1 && job.samples != 4) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL ROP supports 1x or fixed-pattern 4x only "
+                       "(got " +
+                           std::to_string(job.samples) + ")");
+    }
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
@@ -1129,15 +1143,23 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
 
     const uint64_t pixels = static_cast<uint64_t>(job.width) * job.height;
     uint64_t frag_img = 0, count_img = 0, color_img = 0, depth_img = 0;
-    if (!map_address(rel, job.fragment_base, 64, &frag_img, &err))
+    uint64_t resolve_img = 0;
+    const uint64_t record_bytes = job.samples == 4 ? 128u : 64u;
+    if (!map_address(rel, job.fragment_base, record_bytes, &frag_img, &err))
         return failure(FaultCode::PageFault, "fragment records: " + err);
     if (!map_address(rel, job.count_addr, 4, &count_img, &err))
         return failure(FaultCode::PageFault, "fragment count word: " + err);
-    if (!map_address(rel, job.color_base, pixels * 4, &color_img, &err))
+    const uint64_t sample_count = job.samples == 4 ? 4u : 1u;
+    if (!map_address(rel, job.color_base, pixels * 4 * sample_count,
+                     &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
-    if (job.depth_enable && !map_address(rel, job.depth_base, pixels * 4,
-                                         &depth_img, &err))
+    if (job.depth_enable &&
+        !map_address(rel, job.depth_base, pixels * 4 * sample_count,
+                     &depth_img, &err))
         return failure(FaultCode::PageFault, "depth attachment: " + err);
+    if (job.resolve_enable &&
+        !map_address(rel, job.resolve_base, pixels * 4, &resolve_img, &err))
+        return failure(FaultCode::PageFault, "resolve attachment: " + err);
 
     // The ROP has no completion status of its own and the harness exits with
     // the kernel STATUS; prime it with a one-word EXIT kernel.
@@ -1168,7 +1190,11 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.clear_color0) + " " +
         std::to_string(job.clear_color1) + " " +
         std::to_string(job.clear_depth) + " " +
-        std::to_string(job.clear_stencil & 0xFFu) + "\n";
+        std::to_string(job.clear_stencil & 0xFFu) + " " +
+        std::to_string(job.samples) + " " +
+        std::to_string(job.sample_mask & 0xFu) + " " +
+        hex64(job.resolve_enable ? resolve_img : 0) + " " +
+        (job.resolve_enable ? "1" : "0") + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
