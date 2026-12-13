@@ -363,14 +363,15 @@ struct RasterJob {
     uint32_t attr2_offset = 0;
     uint32_t interp_mode = 0;
     // G6.2d: request ddx/ddy for both interpolated blocks. The rasterizer
-    // appends line 1 (words 16..31) with ddx0/ddy0/ddx1/ddy1. 4x MSAA uses
-    // line 1 for coverage, so `derivatives` with samples==4 is rejected.
+    // appends line 1 (words 16..31) with ddx0/ddy0/ddx1/ddy1. Fixed-pattern
+    // MSAA uses line 1 for coverage, so `derivatives` with MSAA is rejected.
     bool derivatives = false;
 
-    // G6.5: fixed-pattern sample count (1 or 4). At 4x the rasterizer writes
-    // a 128-byte fragment record: line 0 is the A20 record above and line 1
-    // carries the 4-bit coverage mask (word 16) plus four 24-bit sample
-    // depths (words 17..20). Unsupported counts are rejected by the backend.
+    // G6.5: fixed-pattern sample count (1, 4 or 8). At 4x/8x the rasterizer
+    // writes a 128-byte fragment record: line 0 is the A20 record above and
+    // line 1 carries the coverage mask (word 16, 4 or 8 bits) plus the N
+    // 24-bit sample depths (words 17..20 at 4x, words 17..24 at 8x).
+    // Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
 
     // G6.1b input assembly. `topology` is 0 triangle list, 1 triangle strip,
@@ -439,9 +440,9 @@ struct RopJob {
     uint32_t clear_color1 = 0;
     uint32_t clear_depth = 0;
     uint32_t clear_stencil = 0;
-    // G6.5 fixed-pattern 4x. `samples` is 1 or 4; at 4x colour and depth are
-    // four interleaved u32 samples per pixel and the ROP writes the exact
-    // average into `resolve_base` when `resolve_enable` is set.
+    // G6.5 fixed-pattern MSAA. `samples` is 1, 4 or 8; at 4x/8x colour and
+    // depth are N interleaved u32 samples per pixel and the ROP writes the
+    // exact average into `resolve_base` when `resolve_enable` is set.
     uint32_t samples = 1;
     uint32_t sample_mask = 0xF;
     uint64_t resolve_base = 0;

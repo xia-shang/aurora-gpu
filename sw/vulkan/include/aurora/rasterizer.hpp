@@ -16,11 +16,11 @@
 // shared edges are owned exactly once).  No blending: triangles are filled
 // with replace semantics, so overlapping pixels simply take the last write.
 //
-// MSAA (G6.5): `RasterConfig::samples` selects 1x or 4x.  At 4x the
-// rasterizer uses four fixed sub-pixel sample positions (the standard Vulkan
-// 4x pattern, `kRasterSamplePositions4`), emits one fragment per *pixel* that
-// has at least one covered sample, and reports the covered-sample mask plus
-// the per-sample depth through `RasterSampleInfo`.  Shading stays at one
+// MSAA (G6.5): `RasterConfig::samples` selects 1x, 4x or 8x.  At 4x/8x the
+// rasterizer uses fixed sub-pixel sample positions (the standard Vulkan
+// patterns, `kRasterSamplePositions4`/`8`), emits one fragment per *pixel*
+// that has at least one covered sample, and reports the covered-sample mask
+// plus the per-sample depth through `RasterSampleInfo`.  Shading stays at one
 // invocation per pixel (no sample shading): the fragment record's varyings
 // and its center depth are evaluated at the pixel centre, while the ROP
 // performs the depth test and colour write for every covered sample.
@@ -95,13 +95,19 @@ struct RasterSampleInfo {
     uint32_t coverage_mask = 0;
     // Viewport-transformed depth (Vulkan [0,1]) at each fixed sample.  Only
     // entries whose bit is set in `coverage_mask` are meaningful.
-    float depth[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float depth[8] = {0.0f, 0.0f, 0.0f, 0.0f,
+                      0.0f, 0.0f, 0.0f, 0.0f};
 };
 
 // The fixed 4x sample positions in pixel space (x, y), with (0,0) at the
 // top-left corner of the pixel.  This is the standard 4x pattern used by the
 // Vulkan reference render passes: (3/8,1/8), (7/8,3/8), (1/8,5/8), (5/8,7/8).
 extern const float kRasterSamplePositions4[4][2];
+
+// The standard Vulkan/D3D 8x positions:
+// (9/16,5/16), (7/16,11/16), (13/16,9/16), (5/16,3/16),
+// (3/16,13/16), (1/16,7/16), (11/16,15/16), (15/16,1/16).
+extern const float kRasterSamplePositions8[8][2];
 
 // Rasterizes `vertex_count` vertices as a triangle list.  `vertex_count` need
 // not be a multiple of 3; incomplete trailing vertices are ignored (matching
@@ -121,8 +127,8 @@ extern const float kRasterSamplePositions4[4][2];
 //
 // When `sample_info` is non-null it receives one entry per emitted fragment
 // (same order as the fragment records).  With `samples == 1` the coverage
-// mask is 1 and depth[0] is the centre depth; with `samples == 4` it carries
-// the fixed-pattern coverage and per-sample depths.
+// mask is 1 and depth[0] is the centre depth; with `samples == 4` or `8` it
+// carries the fixed-pattern coverage and per-sample depths.
 //
 // Returns false and sets *error on misconfiguration or fragment-budget
 // overflow.

@@ -904,17 +904,17 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "the RTL rasterizer accepts 1..4096 pixel targets");
     }
-    if (job.samples != 1 && job.samples != 4) {
+    if (job.samples != 1 && job.samples != 4 && job.samples != 8) {
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL rasterizer supports 1x or fixed-pattern 4x "
-                       "only (got " +
+                       "the RTL rasterizer supports 1x, 4x or fixed-pattern "
+                       "8x only (got " +
                            std::to_string(job.samples) + ")");
     }
-    if (job.derivatives && job.samples == 4) {
+    if (job.derivatives && job.samples != 1) {
         return failure(FaultCode::IllegalInstruction,
                        "fragment derivatives use the rasterizer's second "
-                       "record line, which 4x MSAA owns; derivatives with "
-                       "4x MSAA are not supported in this increment");
+                       "record line, which 4x/8x MSAA owns; derivatives with "
+                       "MSAA are not supported in this increment");
     }
     if (job.topology > 2) {
         return failure(FaultCode::IllegalInstruction,
@@ -991,7 +991,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "raster vertex buffer: " + err);
         }
     }
-    if (!map_address(rel, job.fragment_base, 64, &frag, &err))
+    const uint64_t raster_record_bytes =
+        (job.samples == 4 || job.samples == 8) ? 128u : 64u;
+    if (!map_address(rel, job.fragment_base, raster_record_bytes, &frag, &err))
         return failure(FaultCode::PageFault, "raster fragment buffer: " + err);
     if (!map_address(rel, job.count_addr, 4, &count, &err))
         return failure(FaultCode::PageFault, "raster count word: " + err);
@@ -1180,9 +1182,9 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         return failure(FaultCode::IllegalInstruction,
                        "the RTL ROP accepts 1..4096 pixel targets");
     }
-    if (job.samples != 1 && job.samples != 4) {
+    if (job.samples != 1 && job.samples != 4 && job.samples != 8) {
         return failure(FaultCode::IllegalInstruction,
-                       "the RTL ROP supports 1x or fixed-pattern 4x only "
+                       "the RTL ROP supports 1x, 4x or fixed-pattern 8x only "
                        "(got " +
                            std::to_string(job.samples) + ")");
     }
@@ -1200,7 +1202,8 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     uint64_t frag_img = 0, count_img = 0, color_img = 0, depth_img = 0;
     uint64_t stencil_img = 0, resolve_img = 0;
     const bool clear = (job.clear_mask & 7u) != 0;
-    const uint64_t record_bytes = job.samples == 4 ? 128u : 64u;
+    const bool job_msaa = job.samples == 4 || job.samples == 8;
+    const uint64_t record_bytes = job_msaa ? 128u : 64u;
     if (!clear) {
         if (!map_address(rel, job.fragment_base, record_bytes, &frag_img,
                          &err))
@@ -1208,11 +1211,11 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         if (!map_address(rel, job.count_addr, 4, &count_img, &err))
             return failure(FaultCode::PageFault, "fragment count word: " + err);
     }
-    const uint64_t sample_count = job.samples == 4 ? 4u : 1u;
+    const uint64_t sample_count = job_msaa ? static_cast<uint64_t>(job.samples) : 1u;
     // G6.8: colour formats other than RGBA8 are 1x render targets. RGBA16
     // stores two u32 words per pixel.
     const uint64_t color_bpp =
-        job.samples == 4 ? 4u : (job.color_format == 3u ? 8u : 4u);
+        job_msaa ? 4u : (job.color_format == 3u ? 8u : 4u);
     if ((!clear || (job.clear_mask & 1u)) &&
         !map_address(rel, job.color_base, pixels * color_bpp,
                      &color_img, &err))
@@ -1269,7 +1272,7 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.clear_depth) + " " +
         std::to_string(job.clear_stencil & 0xFFu) + " " +
         std::to_string(job.samples) + " " +
-        std::to_string(job.sample_mask & 0xFu) + " " +
+        std::to_string(job.sample_mask & 0xFFu) + " " +
         hex64(job.resolve_enable ? resolve_img : 0) + " " +
         (job.resolve_enable ? "1" : "0") + " " +
         (job.early_z ? "1" : "0") + " " +
