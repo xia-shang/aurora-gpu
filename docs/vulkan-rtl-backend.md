@@ -602,9 +602,9 @@ have a 3600 s timeout.
 - `vkCmdDrawIndexed`, strips/fans, multiple colour attachments and dynamic
   state remain unsupported by the graphics subset itself.
 
-### 5.8 RTL texture unit (G6.6b/c/d increments 1–3)
+### 5.8 RTL texture unit (G6.6b/c/d/e increments 1–4)
 
-Status: **implemented and verified for the frozen increment-3 subset.**  A
+Status: **implemented and verified for the frozen increment-4 subset.**  A
 class-5 `TEX`/`TXL`/`TLD` no longer faults on the RTL path.  Each CU owns one
 `TextureUnit` (`hw/src/main/scala/aurora/TextureUnit.scala`) and its memory
 port is the third input of the CU's `CuMemArbiter`; no top-level memory port
@@ -613,7 +613,8 @@ the LSU (`texActive`, per-warp `texBlocked`, scoreboard dispatch/complete, and
 a done latch that waits for it).
 
 **Supported.**  One sampled 2D image (RGBA8 UNORM/sRGB, BC1/BC2/BC3
-UNORM/sRGB, BC4/BC5 UNORM), up to 13 packed or strided mip levels, a 48-byte
+UNORM/sRGB, BC4/BC5 UNORM, and R8/R16/D16/D32 shadow formats), up to 13
+packed or strided mip levels, a 48-byte
 descriptor at constant-bank offset `rb` (`0x900 + slot*48` from the ICD),
 warp-uniform `rb`, `TEX` filtered sample with implicit LOD = descriptor/sampler
 bias, `TXL` with an explicit per-lane F32 LOD in `ra+2`, `TLD` integer mip-0
@@ -621,12 +622,18 @@ fetch, nearest/bilinear, nearest-mip or trilinear mip selection,
 CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (transparent black,
 opaque black or opaque white), and per-lane RGBA F32 in `rd..rd+3`.  The
 AISA-only RGBA8 UINT/SINT formats return raw integer channel words from
-`TEX`/`TLD` with nearest filtering.  The descriptor is validated
-(width/height 1..4096, the format-dependent row size, filter 0/1, wrap 0..3,
-format 0..11, BC base/pitch/stride block alignment, integer formats without
-linear filtering or sRGB, mip count <= 13, mip stride 0 or a multiple of 4,
-reserved flag bits zero, border colour 0..2); a bad descriptor faults with
-code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
+`TEX`/`TLD` with nearest filtering.  Increment 4 adds depth compare
+(`ra+2` reference, all eight `VkCompareOp`s, R8/R16/D16/D32, 1/2/4-byte
+texels, nearest or 2×2 weighted-linear PCF, border-depth interaction) and a
+bounded fixed-LOD anisotropy filter (1/2/4 filtered taps along U within one
+texel).  The descriptor is validated (width/height 1..4096, the
+format-dependent row size, filter 0/1, wrap 0..3, format 0..15, BC
+base/pitch/stride block alignment, integer formats without linear filtering
+or sRGB, depth formats only with compare, compare only on depth formats and
+only for TEX, compare+anisotropy rejected, anisotropy only on colour formats
+and not TLD, mip count <= 13, mip stride 0 or a multiple of 4, reserved flag
+bits zero, border colour 0..2); a bad descriptor faults with code 1, TLD
+outside the image with code 3, non-uniform `rb` with code 1.
 `useMmu=true` faults loudly because the TMU samples physical image addresses.
 
 **Fixed-point contract (normative).**  UV is converted to Q16.16 with exact
@@ -667,10 +674,30 @@ descriptor bias, clamped to `[0, (mipCount-1)<<16]`.  Nearest mip is
 (table bit 0 or a format-1/5/7/9 encoding) is applied to all four filtered
 8-bit channels including alpha; filtering in linear space is deferred.
 
+**Depth compare (increment 4).**  UNORM depth quantises the reference as
+`round(clamp01(ref)*maxv)` and compares integers; D32 compares IEEE-754 bit
+patterns with ordered predicates (NaN makes every ordered compare false and
+NOTEQUAL true).  The reference is the left operand.  A nearest compare
+returns 0/255 in the 8-bit lane domain; linear averages a 2×2 set of compare
+bits with the same Q16.16 blend as colour filtering, then encodes through the
+exact `c/255` ROM.  CLAMP_TO_BORDER compares against border depth 0
+(transparent/opaque black) or 1 (opaque white).  This is documented 2×2 PCF,
+not an implementation-defined multi-tap hardware PCF.
+
+**Bounded anisotropy (increment 4).**  The RTL has no derivative source, so
+true elliptical anisotropic filtering is not implemented.  `maxAnisotropy`
+1/2/4 selects 1, 2 or 4 filtered sub-samples at Q16 offsets
+`0`, `{-0.25,+0.25}` or `{-0.375,-0.125,+0.125,+0.375}` texels along U (the
+documented major axis), each nearest or bilinear at the existing LOD/bias;
+the 8-bit results are averaged with round-to-nearest.  Tap offsets are
+applied in texel space before the index clamp, so at REPEAT/MIRROR boundaries
+they clamp rather than wrap.  The host RefBackend/ICD and the Python
+emulator execute the same integer contract.
+
 **Deferred in the TMU.**  Derivative-based implicit LOD (the shader can
-compute `dFdx`/`dFdy`, but the TMU does not consume them), anisotropy,
-cube/array/3D and shadow-compare sampling, ASTC, four TMUs/SM, a shared L1T,
-MMU-translated texture addresses, and sRGB render-target encode.  Vulkan
+compute `dFdx`/`dFdy`, but the TMU does not consume them), derivative-based
+elliptical anisotropy, cube/array/3D sampling, ASTC, four TMUs/SM, a shared
+L1T, MMU-translated texture addresses, and sRGB render-target encode.  Vulkan
 integer sampled formats are not exposed (the AISA/RTL integer paths are
 implemented and tested by raw kernels); BC1..BC5 are implemented.
 
@@ -745,6 +772,20 @@ MIRRORED_REPEAT nearest/linear, transparent and opaque-black border, BC1
 nearest/bilinear and BC3 nearest; BC1/BC3 uploads use full-mip compressed
 copies and the negative matrix rejects BC attachments and integer sampled
 formats loudly.
+
+**Increment 4 (G6.6e) evidence.**  `tests/tmu/run.sh` reports the sampling
+bench at 6,695 cycles / 361 line reads / 1,918 texel fetches / 36 bilinear +
+24 trilinear lanes / 1,807 cache hits / 361 misses / 17 expected faults; the
+cache bench is unchanged (91 cycles, 12 checks).  The directed checks cover
+all eight compares on R8/R16/D16/D32 (nearest), D16/D32 2x2 weighted-linear
+PCF, compare with transparent/white border depth, NaN references, 2x/4x
+nearest/linear and trilinear anisotropy, and the loud-fault matrix.
+`tests/run_tex_sim.py` via CTest `texture_tmu_diff_sim` passes in 425.67 s:
+63 positive cases and 17 fault cases, 122,400 counted cycles, zero mismatched
+words.  `tex_dref.s` supplies the compare reference in `ra+2`; the anisotropy
+cases use the mip kernel.  The host `texture_sampling` row passes in 0.38 s
+with 18 new pixel-exact rows and the existing rows unchanged; the RTL ICD
+nearest row (`AURORA_VK_TEXTURE_ONLY=nearest`) passes 4096/4096 pixels.
 
 ### 5.9 ROP v2 through the host window (G6.4)
 

@@ -54,7 +54,7 @@ a display/DDX driver remains out of scope.
 - ROP: 32-bit depth + 8-bit stencil, 64-bit color targets, sRGB, blend modes,
   write masks, fast clear, 4×/8× MSAA and resolve.
 - Texture: mipmaps/LOD/trilinear, clamp/repeat/mirror/border, sRGB, integer and
-  depth formats, shadow compare, anisotropy, BC/ASTC decompression, texture
+  depth formats, shadow compare, bounded anisotropy, BC/ASTC decompression, texture
   cache.
 - Vulkan 1.3 core subset: dynamic rendering/render passes, synchronization2,
   timeline semaphores, descriptor indexing, buffer device address,
