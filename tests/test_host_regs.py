@@ -1,0 +1,110 @@
+"""Host MMIO window layout checks.
+
+These guard a class of bug we hit during the G6.3/G7.4 integration: a new
+multi-register block silently overlapped an existing counter block, so the
+driver read one block's counters as another's. The simulator constants in
+``sim/main.cpp`` must also match ``HostRegs`` exactly.
+"""
+
+import pathlib
+import re
+import unittest
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+HOST_SCALA = ROOT / "hw/src/main/scala/aurora/Host.scala"
+SIM_MAIN = ROOT / "sim/main.cpp"
+
+
+def read(path):
+    return path.read_text()
+
+
+def host_regs():
+    text = read(HOST_SCALA)
+    # Keep only the HostRegs object: it ends at the next top-level object.
+    start = text.index("object HostRegs")
+    end = text.find("\nobject ", start + 1)
+    body = text[start:end if end != -1 else len(text)]
+    return {
+        name: int(value, 16)
+        for name, value in re.findall(r"val (\w+) = (0x[0-9a-fA-F]+)", body)
+    }
+
+
+class TestHostMmioWindows(unittest.TestCase):
+    def setUp(self):
+        self.regs = host_regs()
+
+    def window(self, lo, hi):
+        return range(self.regs[lo], self.regs[hi])
+
+    def test_registers_present(self):
+        for name in (
+            "L2_SLICE_BASE", "L2_SLICE_STRIDE", "L2_SLICE_END",
+            "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
+            "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
+            "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
+            "MCU_EXT_END",
+        ):
+            self.assertIn(name, self.regs, name)
+
+    def test_recent_windows_are_disjoint(self):
+        # Four hashed L2 slices, the G6.3 early-Z block and the G7.4 MCU
+        # evidence block must not share a single word.
+        slices = set(
+            range(self.regs["L2_SLICE_BASE"],
+                  self.regs["L2_SLICE_BASE"] + 4 * self.regs["L2_SLICE_STRIDE"])
+        )
+        earlyz = set(range(self.regs["ROP_EARLY_Z"],
+                           self.regs["ROP_EZ_CYCLES"] + 4))
+        mcu = set(self.window("MCU_EXT_BASE", "MCU_EXT_END"))
+        self.assertFalse(slices & earlyz, "early-Z overlaps the L2 slices")
+        self.assertFalse(slices & mcu, "the MCU window overlaps the L2 slices")
+        self.assertFalse(earlyz & mcu, "the MCU window overlaps early-Z")
+        # The blocks sit inside the documented tail of the aperture.
+        self.assertTrue(all(0x1400 <= a < 0x1600 for a in slices | earlyz | mcu))
+
+    def test_every_window_word_is_4_byte_aligned(self):
+        for name, value in self.regs.items():
+            if name.endswith("_VALUE"):
+                continue  # data constants such as MAGIC_VALUE are not addresses
+            self.assertEqual(value % 4, 0, f"{name} is not word aligned")
+
+    def test_sim_constants_match_host_regs(self):
+        sim = read(SIM_MAIN)
+        mapping = {
+            "REG_ROP_EARLY_Z": "ROP_EARLY_Z",
+            "REG_ROP_EZ_COUNT_OUT": "ROP_EZ_COUNT_OUT",
+            "REG_ROP_EZ_TESTED": "ROP_EZ_TESTED",
+            "REG_ROP_EZ_REJECTED": "ROP_EZ_REJECTED",
+            "REG_ROP_EZ_SHADED": "ROP_EZ_SHADED",
+            "REG_ROP_EZ_CYCLES": "ROP_EZ_CYCLES",
+            "REG_MCU_EXT_IDLE_CTL": "MCU_EXT_IDLE_CTL",
+            "REG_MCU_EXT_IDLE_STATUS": "MCU_EXT_IDLE_STATUS",
+            "REG_MCU_EXT_IDLE_COUNT": "MCU_EXT_IDLE_COUNT",
+            "REG_MCU_EXT_WAKE_COUNT": "MCU_EXT_WAKE_COUNT",
+            "REG_MCU_EXT_IDLE_CYCLES": "MCU_EXT_IDLE_CYCLES",
+            "REG_MCU_EXT_WAKE_LAT_LAST": "MCU_EXT_WAKE_LAT_LAST",
+            "REG_MCU_EXT_WAKE_LAT_MAX": "MCU_EXT_WAKE_LAT_MAX",
+            "REG_MCU_EXT_IRQ_NEST_MAX": "MCU_EXT_IRQ_NEST_MAX",
+            "REG_MCU_EXT_IRQ_COUNT": "MCU_EXT_IRQ_COUNT",
+            "REG_MCU_EXT_IRQ_PENDING_NEST": "MCU_EXT_IRQ_PENDING_NEST",
+            "REG_MCU_EXT_IRQ_LOST": "MCU_EXT_IRQ_LOST",
+            "REG_MCU_EXT_IRQ_ORDER": "MCU_EXT_IRQ_ORDER",
+            "REG_MCU_EXT_CP_BUSY_MASK": "MCU_EXT_CP_BUSY_MASK",
+            "REG_MCU_EXT_IRQ_NESTED_TOTAL": "MCU_EXT_IRQ_NESTED_TOTAL",
+            "REG_MCU_EXT_BOOT_INFO": "MCU_EXT_BOOT_INFO",
+        }
+        for sim_name, host_name in mapping.items():
+            match = re.search(
+                rf"static constexpr uint16_t {sim_name} = (0x[0-9a-fA-F]+);", sim
+            )
+            self.assertIsNotNone(match, sim_name)
+            self.assertEqual(
+                int(match.group(1), 16), self.regs[host_name],
+                f"{sim_name} does not match HostRegs.{host_name}",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
