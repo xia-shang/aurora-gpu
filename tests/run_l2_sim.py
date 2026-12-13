@@ -11,12 +11,20 @@ runner is the integration gate:
 2. with the L2 disabled every counter in the ``0x1300`` window must read zero;
 3. the atomic kernel must forward every L1 atomic through the L2;
 4. ``l2_bench.s`` must show a cold pass of L2 misses followed by a warm pass
-   of L2 hits, with external memory reads close to one line per cold miss.
+   of L2 hits, with external memory reads close to one line per cold miss;
+5. G4.2c: the same 9-kernel differential runs against a hashed-sliced build
+   (``--slices 2``): dumps stay byte-identical, per-slice counters sum to the
+   cache-wide counters, ``l2_bench`` reaches every slice, and ``l2_assoc``
+   keeps its associativity result.
 
 Usage (after ``scripts/build_sim.sh``)::
 
     python3 tests/run_l2_sim.py
     python3 tests/run_l2_sim.py --sim build/obj_dir/aurora_sim
+    AURORA_L2_SLICES=2 AURORA_OBJ_DIR=build/obj_dir_s2 \
+      AURORA_RTL_DIR=build/rtl-s2 AURORA_BLOCK_RTL_DIR=build/rtl-blocks-s2 \
+      AURORA_SIM_NAME=aurora_sim_s2 scripts/build_sim.sh
+    python3 tests/run_l2_sim.py --sim build/obj_dir_s2/aurora_sim_s2 --slices 2
 """
 
 from __future__ import annotations
@@ -75,16 +83,32 @@ L2_RE = re.compile(
     r"sector_wb=(\d+) sector_partial=(\d+) sector_bytes=(\d+) "
     r"ecc_corr=(\d+) ecc_unc=(\d+) ecc_fault=(\d+) "
     r"comp_sect=(\d+) comp_line=(\d+) decomp=(\d+) "
-    r"comp_avoid_w=(\d+) comp_avoid_r=(\d+)")
+    r"comp_avoid_w=(\d+) comp_avoid_r=(\d+) slices=(\d+) "
+    r"slice_req=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_hit=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_miss=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_fill=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_evict=(\d+)/(\d+)/(\d+)/(\d+)")
 
-L2_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
-           "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
-           "bytes_read", "bytes_write", "flush_cycles", "sets", "ways",
-           "mshr", "mshr_alloc", "mshr_merge", "mshr_full",
-           "hit_under_miss", "evict", "sector_wb", "sector_partial",
-           "sector_bytes", "ecc_corr", "ecc_unc", "ecc_fault",
-           "comp_sect", "comp_line", "comp_decomp", "comp_avoid_w",
-           "comp_avoid_r")
+SCALAR_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
+               "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
+               "bytes_read", "bytes_write", "flush_cycles", "sets", "ways",
+               "mshr", "mshr_alloc", "mshr_merge", "mshr_full",
+               "hit_under_miss", "evict", "sector_wb", "sector_partial",
+               "sector_bytes", "ecc_corr", "ecc_unc", "ecc_fault",
+               "comp_sect", "comp_line", "comp_decomp", "comp_avoid_w",
+               "comp_avoid_r", "slices")
+SLICE_KEYS = ("slice_req", "slice_hit", "slice_miss", "slice_fill",
+              "slice_evict")
+
+
+def parse_l2(match: re.Match) -> dict:
+    groups = match.groups()
+    stats = {k: int(v) for k, v in zip(SCALAR_KEYS, groups[:len(SCALAR_KEYS)])}
+    rest = [int(v) for v in groups[len(SCALAR_KEYS):]]
+    for i, key in enumerate(SLICE_KEYS):
+        stats[key] = rest[4 * i:4 * i + 4]
+    return stats
 
 
 def assemble(src: str, out_hex: str, out_image: str) -> None:
@@ -117,7 +141,7 @@ def run_sim(sim: str, image: str, block: int, l2: bool, dump: str,
     if not c:
         sys.stderr.write(out)
         raise SystemExit("FAIL could not parse the l2 summary line")
-    stats = {k: int(v) for k, v in zip(L2_KEYS, c.groups())}
+    stats = parse_l2(c)
     if not os.path.exists(dump):
         raise SystemExit(f"FAIL simulator did not write dump {dump}")
     with open(dump, "rb") as fh:
@@ -141,7 +165,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--max-cycles", default="400000")
+    ap.add_argument("--slices", default="1", choices=("1", "2", "4"),
+                    help="expected AuroraConfig.l2Slices of this simulator")
     args = ap.parse_args()
+    expected_slices = int(args.slices)
 
     if not os.path.exists(args.sim):
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
@@ -210,6 +237,31 @@ def main() -> int:
         check(f"{case.name} geometry", s["ways"] == 4 and s["sets"] == 1024
               and s["mshr"] == 4,
               f"{s['ways']}-way, {s['sets']} sets, {s['mshr']} MSHRs")
+        # G4.2c: the per-slice counters must add up to the cache-wide counters,
+        # and an unused slot must stay zero.
+        check(f"{case.name} slice count", s["slices"] == expected_slices,
+              f"{s['slices']} hashed slice(s), expected {expected_slices}")
+        used = s["slices"]
+        slice_totals = {
+            "slice_req": s["req"],
+            "slice_hit": s["rhit"] + s["whit"],
+            "slice_miss": s["rmiss"] + s["wmiss"],
+            "slice_fill": s["mshr_alloc"],
+            "slice_evict": s["evict"],
+        }
+        for key, total in slice_totals.items():
+            got = sum(s[key][:used])
+            unused = sum(s[key][used:])
+            check(f"{case.name} {key} sum", got == total and unused == 0,
+                  f"{key}={s[key]} sums to {got} (global {total}), "
+                  f"unused={unused}")
+        if expected_slices > 1:
+            # Lines are sliced on the low line-index bits, so a sequential
+            # stream such as l2_bench must reach every slice. This is the
+            # hash-distribution check (l2_assoc exercises same-slice aliasing).
+            check(f"{case.name} slice distribution",
+                  all(s["slice_req"][i] > 0 for i in range(expected_slices)),
+                  f"slice requests {s['slice_req'][:expected_slices]}")
         check(f"{case.name} 32-byte sectors", s["sector_bytes"] == 32,
               f"{s['sector_bytes']} B sectors, "
               f"{s['sector_wb']} sector writebacks")
@@ -251,6 +303,13 @@ def main() -> int:
                   f"{s['bytes_read']} bytes read from external memory")
             check("l2_bench L2 capacity", L2_BYTES // LINE_BYTES == 4096,
                   f"{L2_BYTES // LINE_BYTES} lines x {LINE_BYTES} B")
+            if expected_slices > 1:
+                share = [s["slice_req"][i] for i in range(expected_slices)]
+                total = sum(share)
+                check("l2_bench hash balance",
+                      total > 0 and all(4 * v >= total for v in share),
+                      f"per-slice requests {share} (no slice below 25% of "
+                      f"{total})")
         if case.name == "l2_assoc":
             # Four aliasing lines x 32 passes = 128 data reads. The cold pass
             # misses; every later pass must hit because all four lines fit
@@ -283,9 +342,10 @@ def main() -> int:
                   f"{s['mem_read']} fills, {s['bytes_read']} bytes read from "
                   f"the uncompressed backing store")
 
-    print(f"PASS L2 integration: {len(CASES)} kernels, on/off data "
-          f"byte-identical, counters, 4-way associativity, the hit/miss "
-          f"benchmark and zero/constant sector compression as expected")
+    print(f"PASS L2 integration ({expected_slices} slice(s)): {len(CASES)} "
+          f"kernels, on/off data byte-identical, counters, 4-way "
+          f"associativity, the hit/miss benchmark, per-slice counters and "
+          f"zero/constant sector compression as expected")
     return 0
 
 

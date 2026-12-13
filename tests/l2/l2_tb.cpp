@@ -162,6 +162,9 @@ static void onMemRequest() {
       w = (w & ~(0xffu << sh)) | (((src >> sh) & 0xffu) << sh);
     }
   } else {
+    if (std::getenv("L2_TB_DEBUG")) {
+      std::printf("[mem-read] addr=0x%llx\n", (unsigned long long)addr);
+    }
     memRespWords = lineOf(addr);
   }
   memOutstanding = true;
@@ -353,6 +356,13 @@ int main(int argc, char **argv) {
   check(dut->io_stats_eccCorrected == 0 && dut->io_stats_eccUncorrected == 0 &&
         dut->io_stats_eccFault == 0 && dut->io_stats_banks == 0,
         "ECC/sector fault counters start clear; banks stays a zero stub");
+  const uint32_t nSlices = dut->io_stats_slices;
+  check(nSlices == 1 || nSlices == 2 || nSlices == 4,
+        "slices: configured slice count is 1, 2 or 4");
+  const uint32_t sliceReqStart =
+      dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
+      dut->io_stats_sliceRequests_2 + dut->io_stats_sliceRequests_3;
+  check(sliceReqStart == 0, "slices: per-slice counters start clear");
 
   // ---- associativity: four lines, all in set 0 ---------------------------
   newPhase();
@@ -416,14 +426,22 @@ int main(int argc, char **argv) {
   initLine(E, 0x6000);
   const uint32_t eid = sendRead(E);
   check(waitFor({eid}), "ecc: line cached");
+  const uint32_t ewarm = sendRead(E);
+  check(waitFor({ewarm}), "ecc: warm read before injection completes");
   const uint32_t corr0 = dut->io_stats_eccCorrected;
   const uint32_t unc0 = dut->io_stats_eccUncorrected;
+  const uint32_t mre0 = dut->io_stats_memReads;
+  const uint32_t rd0 = dut->io_stats_reads;
   eccInjectValid = true;
   eccInjectDouble = false;
   eccInjectAddr = E;
   eccInjectBit = 5;  // data bit 5 of word 0
   const uint32_t cid = sendRead(E);
   check(waitFor({cid}), "ecc: injected single-bit read completes");
+  if (std::getenv("L2_TB_DEBUG"))
+    std::printf("[ecc] corr0=%u now=%u memreads=%u->%u reads=%u->%u\n",
+                corr0, dut->io_stats_eccCorrected, mre0,
+                dut->io_stats_memReads, rd0, dut->io_stats_reads);
   check(dut->io_stats_eccCorrected == corr0 + 1,
         "ecc: single-bit error logged as corrected");
   check(dut->io_stats_eccUncorrected == unc0,
@@ -638,14 +656,21 @@ int main(int argc, char **argv) {
         "merged misses return the same line");
 
   // ---- hit under miss ----------------------------------------------------
+  // Y and Z have the same slice bits (same low line-index bits above the
+  // offset), so they live in the same slice for 1, 2 and 4 slices. Y is
+  // pre-cached; the long-latency fill of Z is then outstanding when Y hits.
   newPhase();
+  const uint64_t Y = 0x340;  // same slice as Z when slices = 2 or 4
   const uint64_t Z = 0x240;  // set 9
+  initLine(Y, 0x3800);
   initLine(Z, 0x3000);
+  const uint32_t ypre = sendRead(Y);
+  check(waitFor({ypre}), "hit-under-miss: warm line cached");
   const uint32_t hum0 = dut->io_stats_hitUnderMiss;
   memLatency = 40;
   const uint32_t z = sendRead(Z);
   idle(4);
-  const uint32_t h = sendRead(0x1000);  // already cached
+  const uint32_t h = sendRead(Y);
   check(waitFor({z, h}, 40000), "hit-under-miss requests complete");
   check(dut->io_stats_hitUnderMiss > hum0,
         "a hit was serviced while a fill was outstanding");
@@ -766,12 +791,76 @@ int main(int argc, char **argv) {
         "atomic returns the old word");
   check(wordOf(A) == oldv + 7, "atomic updates the backing store");
 
+  // ---- G4.2c hashed slices: same local set, one line per slice ----------
+  // With 2 slices these two addresses are line numbers 0x4000/0x4001, the
+  // same per-slice set but different slice ids. Each slice owns an independent
+  // 4-way set, and a device write plus flush on one must not disturb the
+  // other (the alias/coherence case).
+  if (nSlices > 1) {
+    newPhase();
+    const uint64_t SL0 = 0x100000ull;  // line 0x4000, slice 0
+    const uint64_t SL1 = 0x100040ull;  // line 0x4001, slice 1
+    initLine(SL0, 0xa000);
+    initLine(SL1, 0xb000);
+    const uint32_t r0before = dut->io_stats_sliceRequests_0;
+    const uint32_t r1before = dut->io_stats_sliceRequests_1;
+    const uint32_t sl0id = sendRead(SL0 + 4);
+    const uint32_t sl1id = sendRead(SL1 + 4);
+    check(waitFor({sl0id, sl1id}), "slices: both-slice reads complete");
+    check(resp[sl0id].data[1] == 0xa001u && resp[sl1id].data[1] == 0xb001u,
+          "slices: each slice returns its own line");
+    check(dut->io_stats_sliceRequests_0 > r0before &&
+          dut->io_stats_sliceRequests_1 > r1before,
+          "slices: requests were dispatched to both slices");
+    std::array<uint32_t, 16> sl1data{};
+    for (int i = 0; i < 16; i++) sl1data[i] = 0x5eed0000u + (uint32_t)i;
+    const uint32_t sl1w = sendWrite(SL1, sl1data, ~0ull);
+    check(waitFor({sl1w}), "slices: slice-1 write completes");
+    doFlush();
+    check(lineOf(SL1) == sl1data, "slices: slice-1 writeback lands");
+    check(lineOf(SL0)[1] == 0xa001u,
+          "slices: slice-0 alias survives the slice-1 writeback");
+    newPhase();
+    const uint32_t sl0rd = sendRead(SL0 + 4);
+    check(waitFor({sl0rd}), "slices: slice-0 reread completes");
+    check(resp[sl0rd].data[1] == 0xa001u,
+          "slices: slice-0 alias is still coherent");
+  }
+
+  // Per-slice counters must add up to the cache-wide counters.
+  const uint32_t sliceReq =
+      dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
+      dut->io_stats_sliceRequests_2 + dut->io_stats_sliceRequests_3;
+  const uint32_t sliceHit =
+      dut->io_stats_sliceHits_0 + dut->io_stats_sliceHits_1 +
+      dut->io_stats_sliceHits_2 + dut->io_stats_sliceHits_3;
+  const uint32_t sliceMiss =
+      dut->io_stats_sliceMisses_0 + dut->io_stats_sliceMisses_1 +
+      dut->io_stats_sliceMisses_2 + dut->io_stats_sliceMisses_3;
+  const uint32_t sliceFill =
+      dut->io_stats_sliceFills_0 + dut->io_stats_sliceFills_1 +
+      dut->io_stats_sliceFills_2 + dut->io_stats_sliceFills_3;
+  const uint32_t sliceEvict =
+      dut->io_stats_sliceEvictions_0 + dut->io_stats_sliceEvictions_1 +
+      dut->io_stats_sliceEvictions_2 + dut->io_stats_sliceEvictions_3;
+  check(sliceReq == dut->io_stats_requests,
+        "slices: request counters sum to the global count");
+  check(sliceHit == dut->io_stats_readHits + dut->io_stats_writeHits,
+        "slices: hit counters sum to read+write hits");
+  check(sliceMiss == dut->io_stats_readMisses + dut->io_stats_writeMisses,
+        "slices: miss counters sum to read+write misses");
+  check(sliceFill == dut->io_stats_mshrAllocs,
+        "slices: fill counters sum to MSHR allocations");
+  check(sliceEvict == dut->io_stats_evictions,
+        "slices: eviction counters sum to the global count");
+
   std::printf(
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
       "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u "
       "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u "
       "sector_wb=%u sector_partial=%u ecc_corr=%u ecc_unc=%u ecc_fault=%u "
-      "comp_sect=%u comp_line=%u decomp=%u comp_avoid_w=%u comp_avoid_r=%u\n",
+      "comp_sect=%u comp_line=%u decomp=%u comp_avoid_w=%u comp_avoid_r=%u "
+      "slices=%u slice_req=%u/%u/%u/%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
@@ -784,7 +873,9 @@ int main(int argc, char **argv) {
       dut->io_stats_eccUncorrected, dut->io_stats_eccFault,
       dut->io_stats_compSectors, dut->io_stats_compLines,
       dut->io_stats_compDecompressions, dut->io_stats_compAvoidedWrites,
-      dut->io_stats_compAvoidedReads);
+      dut->io_stats_compAvoidedReads, dut->io_stats_slices,
+      dut->io_stats_sliceRequests_0, dut->io_stats_sliceRequests_1,
+      dut->io_stats_sliceRequests_2, dut->io_stats_sliceRequests_3);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);
@@ -793,7 +884,8 @@ int main(int argc, char **argv) {
   }
   std::printf("PASS l2 unit testbench: associativity, MSHR merge/full, "
               "hit-under-miss, writeback/flush/invalidate, coherent host "
-              "writes, atomics and zero/constant compression\n");
+              "writes, atomics, zero/constant compression and per-slice "
+              "counters\n");
   delete dut;
   return 0;
 }
