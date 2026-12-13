@@ -942,8 +942,8 @@ int main(int argc, char **argv) {
     }
   }
   check(head(0) == 0x20, "ctx0 drained under its page table");
-  check(flushAsidPulses == flushBefore0,
-        "entering a fresh translated context needs no flush");
+  check(flushAsidPulses == flushBefore0 + 1 && lastFlushAsid == 3u,
+        "first use of a translated ASID is shot down safely");
 
   // Context 1 reuses ASID 3 with a different root: the CP must shoot that
   // ASID down before ctx1 executes, or a cached ctx0 translation would alias.

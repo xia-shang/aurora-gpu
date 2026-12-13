@@ -347,9 +347,6 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val asidShadowValid = RegInit(VecInit(Seq.fill(AsidShadowEntries)(false.B)))
   val asidShadowKey = Reg(Vec(AsidShadowEntries, UInt(MMU.ASID_BITS.W)))
   val asidShadowSatp = Reg(Vec(AsidShadowEntries, UInt(64.W)))
-  // Set once any translated context has been scheduled: the first schedule
-  // after reset needs no flush, because the MMUs reset with empty caches.
-  val mmuEverValid = RegInit(false.B)
   val ptFlushAsidPulse = RegInit(false.B)
   val ptFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
 
@@ -487,14 +484,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             (asidShadowKey(slot) === newAsid) &&
             (asidShadowSatp(slot) === newSatp)
           when(r.ptEnable) {
-            when(mmuEverValid && !shadowHit) {
+            // A miss includes the first use after reset, so an ASID the host
+            // may have used through the legacy global MMU is shot down before
+            // the CP-owned record takes over.
+            when(!shadowHit) {
               ptFlushAsidPulse := true.B
               ptFlushAsidVal := newAsid
             }
             asidShadowValid(slot) := true.B
             asidShadowKey(slot) := newAsid
             asidShadowSatp(slot) := newSatp
-            mmuEverValid := true.B
           }
         }
         curCtx := schedSel
