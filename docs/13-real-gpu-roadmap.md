@@ -828,7 +828,10 @@ overlap G2.
   sector masks, same-word store merge,
   1/2/8/16-byte lane accesses, per-sector MSHRs, true multiple outstanding
   requests through the L1D/L2, and per-warp multiple requests (the scoreboard
-  still blocks a warp on its first access).
+  still blocks a warp on its first access). **Known interaction:** with two
+  slots the G4.3 `g43_fence_mp` gate reports 2 GPU fence handshakes versus 3
+  in the single-slot A/B even though all three `MEMBAR` PCs execute and the
+  data/MP outcomes pass; see `docs/06-verification.md`.
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
