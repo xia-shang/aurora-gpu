@@ -25,10 +25,10 @@ landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
 and the SoC UMA DRAM aperture. RTL 4× MSAA coverage/per-sample ROP/resolve,
 SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
 RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
-`vkCmdDraw`, and strips/fans + indexed primitive assembly are merged; a
-tracked dEQP-VK CTS harness exists but has no real run yet. The two-slot LSU
-now has flow-through queues (shared_reduce back to 3,066 cycles) and
-strips/fans/indexed draw are merged. Next: derivatives/early-Z/Hi-Z,
+`vkCmdDraw`, strips/fans + indexed primitive assembly, and bounded fragment
+derivatives (G6.2d) are merged; a tracked dEQP-VK CTS harness exists but has no
+real run yet. The two-slot LSU now has flow-through queues (shared_reduce back
+to 3,066 cycles) and strips/fans/indexed draw are merged. Next: early-Z/Hi-Z,
 per-context page tables, Vulkan 1.3 feature breadth, context save/restore,
 primitive restart/adjacency, and P1 SM/memory scale-out. The checked-in
 default remains 1 CU × 2 warps.

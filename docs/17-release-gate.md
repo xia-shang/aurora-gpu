@@ -39,7 +39,7 @@ command-level form of the G8.1 row. On every run it:
    G3 and L2 RTL differentials, the gem5 L0 architecture gate, the tracked
    dEQP-VK subset rows (`tests/cts/run_cts.py`; SKIP without `DEQP_VK_BIN`) and
    the V3/V4/V5 level meta rows;
-5. checks a fixed **count contract** per row (for example Python `428` tests
+5. checks a fixed **count contract** per row (for example Python `436` tests
    with no skip allowance for the legacy MMA suite, CTest `12` host
    API/compute + `7` host graphics + `8` RTL, `4` compiler tests, gem5 `32`
    vectors, `48` MCU stages), so a silently shrunken suite is a failure, not a
@@ -156,13 +156,13 @@ same change.
 
 | Row | Expected |
 |---|---|
-| `python-suite` | 428 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
+| `python-suite` | 436 tests, `OK`, 0 skips; the legacy `test_mma_model.py` suite is excluded from this denominator |
 | `libaurora-unit` | 415 checks |
 | `libaurora-integration` | 109 checks |
 | `litmus-emulator` | 54 variants, only permitted outcomes |
 | `vulkan-ctest-host` | 12/12 host API + general-compute entries, 100% |
 | `vulkan-ctest-graphics` | 7/7 host graphics/texture/MSAA entries, 100% |
-| `vulkan-ctest-rtl` | 8/8 RTL SimBackend compute/graphics/TMU entries, 100% |
+| `vulkan-ctest-rtl` | 9/9 RTL SimBackend compute/graphics/TMU entries, 100% |
 | `llvm-compiler` | 4/4 compiler entries, 100%, `llvm_compiler` not skipped |
 | `rtl-vecadd` | 32/32 words |
 | `rtl-atomics` | 1,344/1,344 words |
@@ -223,12 +223,12 @@ any status as evidence. A previous no-build run on in-tree artifacts had no
 
 | ID | Levels | Kind | Last status / evidence |
 |---|---|---|---|
-| `python-suite` | V0 | core | PASS on the 428-test non-legacy denominator; the legacy MMA model suite is excluded |
+| `python-suite` | V0 | core | PASS on the 436-test non-legacy denominator; the legacy MMA model suite is excluded |
 | `libaurora-unit` | V0 | core | 415 mock checks |
 | `litmus-emulator` | V1 | core | 54 variants, permitted outcomes only; emulator model, **not** RTL memory-model evidence |
 | `vulkan-ctest-host` | V5 | core | 12 host API + general-compute entries |
 | `vulkan-ctest-graphics` | V5 | core | 7 host graphics/texture/MSAA entries |
-| `vulkan-ctest-rtl` | V5 | core | 8 RTL compute/graphics/TMU entries; needs `build/obj_dir/aurora_sim` |
+| `vulkan-ctest-rtl` | V5 | core | 9 RTL compute/graphics/TMU entries; needs `build/obj_dir/aurora_sim` |
 | `llvm-compiler` | V5 | core | 4 compiler entries, `llvm_compiler` must pass (LLVM 18 `opt`) |
 | `libaurora-integration` | V2 | core | 109-check expectation |
 | `rtl-vecadd` | V2 | core | 32/32-word expectation |
