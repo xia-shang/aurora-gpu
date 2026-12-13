@@ -30,7 +30,7 @@ derivatives (G6.2d) are merged; a tracked dEQP-VK CTS harness exists but has no
 real run yet. The two-slot LSU now has flow-through queues (shared_reduce back
 to 3,066 cycles) and strips/fans/indexed draw are merged. Next: early-Z/Hi-Z,
 per-context page tables, Vulkan 1.3 feature breadth, context save/restore,
-primitive restart/adjacency, and P1 SM/memory scale-out. The checked-in
+adjacency topologies, and P1 SM/memory scale-out. The checked-in
 default remains 1 CU × 2 warps.
 
 ## 1. Product scope
@@ -217,7 +217,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`; primitive restart/adjacency still open | `assembler_rtl` list/strip/fan/indexed differential + `indexed_rtl` byte-exact pixel test + negative index/type/range matrix |
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan primitive restart; adjacency still open | `assembler_rtl` list/strip/fan/indexed/restart differential + `indexed_rtl` byte-exact pixel test + negative index/type/range/restart-state matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |

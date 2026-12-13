@@ -173,7 +173,7 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 |---|---|---|
 | Input attribute fetch | host | attributes → canonical 16-byte-per-location record (no primitive work) |
 | Vertex shader | **RTL** | AISA kernel via `L`; `GRAPHICS_IN/OUT_BASE` + `STRIDE` |
-| Primitive assembly (lists/strips/fans), optional UINT16/UINT32 index fetch, near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b); indexed draws fetch indices in the assembler |
+| Primitive assembly (lists/strips/fans), optional UINT16/UINT32 index fetch, primitive restart for indexed strips/fans, near/far + guard-band clip, culling, perspective divide, viewport transform, provoking vertex | **RTL** | `PrimitiveAssembler`, driven by the `A` script command (G6.1/G6.1b/G6.1c); indexed draws fetch indices in the assembler |
 | Rasterization (coverage) | **RTL** | `A`/`R`; 128-byte triangle records → 64-byte fragment records (128 bytes at 4×), scanned as 2×2 pixel quads with a partial-quad mask at box/viewport edges |
 | MSAA (G6.5) | **RTL** | fixed-pattern 4× sample coverage in the 2×2 scan; one fragment per covered pixel with a 4-bit coverage mask and four per-sample depths in the second 64-byte line |
 | Derivatives (G6.2d) | **RTL** | `ddx`/`ddy` for both interpolated varying blocks in a second 64-byte line (words 16..31), as forward differences to the helper-extrapolated `(x+1, y)`/`(x, y+1)` pixel centres; the fragment shader reads them through the staging derivative area |
@@ -242,7 +242,7 @@ pass 2  L <EXIT> 1 1 <const> 0
            [<attribute byte offset> [<second attribute offset>
             <interp mode> [<samples> [<derivative flag>]]]]]
           [P <topology> <prim count> <indexed> <index base> <index format>
-             <first index> <vertex offset> <vertex base index>]
+             <first index> <vertex offset> <vertex base index> [<restart>]]
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
 pass 4  L <EXIT> 1 1 <const> 0
         O <frag base> <color base> <depth base> <count addr> <w> <h>
@@ -302,11 +302,16 @@ signed `<vertex offset>` implement `vkCmdDrawIndexed`, and `<vertex base
 index>` is the effective index of staged record 0 (the assembler subtracts it
 after adding the vertex offset). The host stages one contiguous record range
 covering every referenced index; a draw whose range exceeds 65,536 vertices is
-rejected before any RTL work. Without `P`, the legacy list/non-indexed
-behaviour is unchanged. The assembly records still identify the primitive by
-its 0-based index within the draw, so the host glue expands a strip's odd
-triangles as `(v[i+1], v[i], v[i+2])` and a fan's as `(v[0], v[i+1],
-v[i+2])` when it forwards flat values and any host-side varyings.
+rejected before any RTL work. The optional `<restart>` bit (G6.1c) enables
+primitive restart for indexed strips/fans: the format's reset value (0xFFFF
+for UINT16, 0xFFFFFFFF for UINT32) ends the current segment, is never fetched
+as a vertex, and resets the strip winding parity/fan origin; `<prim count>` is
+the host's post-restart primitive count. Without `P`, the legacy
+list/non-indexed behaviour is unchanged. The assembly records identify the
+primitive by its 0-based index within the draw; the host glue uses the same
+host-computed post-restart `(index slot, slot, slot)` mapping to expand a
+strip's odd triangles as `(v[i+1], v[i], v[i+2])` and a fan's as `(v[0],
+v[i+1], v[i+2])` when it forwards flat values and any host-side varyings.
 
 The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
 rasterizer and ROP have no completion status of their own; the harness exits
@@ -324,8 +329,11 @@ RGBA8 source word for pass 4.
 - topology `TRIANGLE_LIST`, `TRIANGLE_STRIP` and `TRIANGLE_FAN`, with or
   without a UINT16/UINT32 index buffer (`vkCmdDraw`/`vkCmdDrawIndexed`,
   `firstIndex`, signed `vertexOffset`), one static viewport and scissor,
-  `FILL`, `lineWidth = 1`, no depth bias/clamp/discard; primitive restart and
-  adjacency topologies are rejected;
+  `FILL`, `lineWidth = 1`, no depth bias/clamp/discard; primitive restart
+  (G6.1c) for indexed strips/fans with the index type's reset value
+  (0xFFFF/0xFFFFFFFF), segment-local winding parity and fan origin, and
+  reset-aware provoking vertices; adjacency topologies and UINT8 indices are
+  rejected;
 - cull `NONE`/`FRONT`/`BACK` and both front-face windings (RTL, G6.1, exact);
 - 2×2 quad rasterization with a partial-quad mask, top-left ownership and
   scissor exact (RTL, G6.2); perspective-correct 1/w, RTL-interpolated 24-bit
@@ -367,7 +375,7 @@ RGBA8 source word for pass 4.
 | Rejected | Reported as |
 |---|---|
 | framebuffer larger than 128×128 | `VK_ERROR_FEATURE_NOT_PRESENT`, message names the limit |
-| adjacency topology or `primitiveRestartEnable != VK_FALSE` | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
+| adjacency topology or `primitiveRestartEnable` on a list topology | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
 | `vkCmdDrawIndexed` with a non-UINT16/UINT32 index type | logged at bind/record time; the draw is dropped |
 | index buffer missing, too small or with an out-of-range vertex | `VK_ERROR_INITIALIZATION_FAILED`/`VK_ERROR_DEVICE_LOST` from `vkQueueSubmit`, message names the range; a referenced spread above 65,536 vertices is rejected as `VK_ERROR_FEATURE_NOT_PRESENT` |
 | `depthCompareOp` `EQUAL`/`NOT_EQUAL`/`GREATER`/`GREATER_OR_EQUAL` | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
@@ -475,13 +483,14 @@ word-for-word.
 `indexed_rtl` (`sw/vulkan/tests/run_indexed_rtl.py`) runs `test_graphics` in
 indexed mode on both backends: four shared-vertex quads through UINT16 and
 UINT32 triangle lists (with a leading dummy index and non-zero `firstIndex`),
-a triangle strip and a triangle fan with `vertexOffset`. The executable
-checks coverage and concatenates the colour images; the driver requires the
-RefBackend and RTL images to be byte-identical and the RTL assembler and
-rasterizer to have run. The same executable runs a negative process per
-backend that rejects adjacency/primitive-restart pipelines, drops draws with a
-missing or invalid index buffer, and requires an out-of-range index to fail
-the submit.
+a triangle strip and a triangle fan with `vertexOffset`, plus UINT16 strip and
+UINT32 fan draws split by primitive restart. The executable checks coverage
+and concatenates the colour images; the driver requires the RefBackend and RTL
+images to be byte-identical and the RTL assembler and rasterizer to have run.
+The same executable runs a negative process per backend that rejects
+adjacency and list-topology restart pipelines, accepts strip restart, drops
+draws with a missing or invalid index buffer, and requires an out-of-range
+index to fail the submit.
 
 `perspective_rtl` (`sw/vulkan/tests/run_perspective_rtl.py`) runs
 `test_graphics` in perspective mode on both backends: a triangle with
@@ -529,9 +538,11 @@ have a 3600 s timeout.
   image/render-pass/pipeline creation; there is no host fallback.
 - G6.1 primitive assembly covers triangle lists, strips and fans, indexed
   draws through `vkCmdDrawIndexed`/`vkCmdBindIndexBuffer` (UINT16/UINT32) and
-  `firstIndex`/`vertexOffset`. Dynamic primitive-restart state, adjacency
-  topologies and `VK_EXT_provoking_vertex` remain unsupported; indexed draws
-  stage one contiguous vertex range (at most 65,536 entries). The Q32.32
+  `firstIndex`/`vertexOffset`, and primitive restart for indexed strips/fans
+  (format reset value, segment-local topology/provoking rules). Dynamic
+  primitive-restart *state* outside pipeline creation, UINT8 indices,
+  adjacency topologies and `VK_EXT_provoking_vertex` remain unsupported;
+  indexed draws stage one contiguous vertex range (at most 65,536 entries). The Q32.32
   clip/perspective divides are combinational in this increment. Clipping is
   exact against the Vulkan depth range and a fixed `2w` guard band; provoking
   vertex uses the ordered triangle (odd strip triangles swap the first two
@@ -823,7 +834,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight depth compares; the nine encodable ROP blend modes and per-channel write masks; single front=back stencil state with all eight compares and ops; static viewport/scissor, RTL 2×2 top-left coverage and scissor, RTL culling, near/far + 2w guard-band clipping, RTL 1/w/depth/smooth/noperspective interpolation, fixed-pattern 4× MSAA with per-sample depth/colour and exact resolve, and triangle lists/strips/fans including UINT16/UINT32 indexed draws. Framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. Render-pass clears and `vkCmdClear*Image` use the ROP fast-clear. No 8×, per-sample shading, MSAA+stencil, MSAA with a non-RGBA8 format, blend with 4×, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry, early-Z or primitive restart/adjacency; at most two non-flat varying locations interpolate in RTL. Unsupported combinations fail loudly (no host fallback). |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight depth compares; the nine encodable ROP blend modes and per-channel write masks; single front=back stencil state with all eight compares and ops; static viewport/scissor, RTL 2×2 top-left coverage and scissor, RTL culling, near/far + 2w guard-band clipping, RTL 1/w/depth/smooth/noperspective interpolation, fixed-pattern 4× MSAA with per-sample depth/colour and exact resolve, and triangle lists/strips/fans including UINT16/UINT32 indexed draws and strip/fan primitive restart. Framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. Render-pass clears and `vkCmdClear*Image` use the ROP fast-clear. No 8×, per-sample shading, MSAA+stencil, MSAA with a non-RGBA8 format, blend with 4×, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, UINT8 indices, geometry, early-Z or adjacency; at most two non-flat varying locations interpolate in RTL. Unsupported combinations fail loudly (no host fallback). |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

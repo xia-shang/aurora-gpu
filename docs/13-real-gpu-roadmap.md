@@ -1411,9 +1411,10 @@ runs VS→primitive-assembly→rasterizer→FS→ROP for a single triangle at
 depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
 `PrimitiveAssembler.scala`: triangle-list/strip/fan near/far + 2w guard-band
 clipping, optional UINT16/UINT32 index fetch (`firstIndex`/`vertexOffset`),
-Vulkan front/back culling, Q32.32 perspective divide, fixed-point viewport and
-last/first provoking vertex; the ICD no longer performs clip/cull/divide/pack
-on the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
+primitive restart for indexed strips/fans (G6.1c: format reset value,
+segment-local winding/origin/provoking rules), Vulkan front/back culling,
+Q32.32 perspective divide, fixed-point viewport and last/first provoking
+vertex; the ICD no longer performs clip/cull/divide/pack on the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
 the RTL rasterizer (sample-at-pixel-centre, both windings canonicalised to the
 same positive-area traversal, so a shared edge is owned exactly once) and a
 signed-offset/non-negative-extent scissor rectangle applied in the RTL raster
@@ -1465,7 +1466,7 @@ and a depth-resolve attachment remain out of scope.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
-| G6.1 | Primitive assembly: lists/strips/fans, index fetch, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (lists/strips/fans + indexed):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, last/first provoking-vertex selection, triangle-list/strip/fan topology (odd strip triangles swap the first two vertices) and optional UINT16/UINT32 index fetch with `firstIndex`/`vertexOffset`; the ICD's RTL path no longer performs any of them on the host. `vkCmdBindIndexBuffer`/`vkCmdDrawIndexed` and strips/fans are supported with loud rejection of adjacency/primitive restart/invalid index types/out-of-range indices. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model for lists, strips, fans and indexed draws; `indexed_rtl` compares indexed list/strip/fan images RefBackend vs RTL byte-exactly; `cull_rtl` runs Vulkan cull/winding cases through the loader. `VK_EXT_provoking_vertex` and primitive restart remain. |
+| G6.1 | Primitive assembly: lists/strips/fans, index fetch, primitive restart, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (lists/strips/fans + indexed + indexed restart):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, last/first provoking-vertex selection, triangle-list/strip/fan topology (odd strip triangles swap the first two vertices), optional UINT16/UINT32 index fetch with `firstIndex`/`vertexOffset`, and G6.1c primitive restart for indexed strips/fans (format reset value, segment-local winding parity/fan origin/provoking vertex, reset values never fetched as vertices); the ICD's RTL path no longer performs any of them on the host. `vkCmdBindIndexBuffer`/`vkCmdDrawIndexed` and strips/fans are supported with loud rejection of adjacency/list-topology restart/UINT8/invalid index types/out-of-range indices. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model for lists, strips, fans, indexed draws and restart segments; `indexed_rtl` compares indexed list/strip/fan/restart images RefBackend vs RTL byte-exactly; `cull_rtl` runs Vulkan cull/winding cases through the loader. `VK_EXT_provoking_vertex` remains. |
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | **Partial (four bounded increments):** (1) Vulkan top-left fill rule at pixel centres (both windings canonicalised, shared edges owned exactly once) plus signed-offset/non-negative-extent scissor, with the ICD host scissor filter removed; `raster_rules_rtl` covers shared edges and scissor on both backends. (2) 2×2 pixel-quad scanning with an explicit partial-quad mask (box/viewport edges masked, coverage and top-left ownership unchanged) and perspective-correct RTL interpolation of 1/w plus one four-component Q8.24 varying carried through the assembler ABI; the ICD stops interpolating that first perspective location. (3) RTL-interpolated 24-bit viewport depth and up to two smooth/noperspective varying blocks (the second in a 192-byte triangle-record extension); the ICD stops mapping NDC z and stops interpolating the carried locations. (4) Bounded fragment derivatives: when the fragment shader executes `OpDPdx`/`OpDPdy`/`OpFwidth`, the rasterizer appends a second 64-byte line with `ddx`/`ddy` for both blocks, computed as forward differences to the helper-extrapolated `(x+1, y)`/`(x, y+1)` pixel centres; the SPIR-V front-end lowers the derivative ops to staging loads, the ICD rejects flat/third-location derivatives and 4× MSAA derivatives loudly, and implicit texture LOD remains next. `derivatives_rtl` compares the quantised derivative image RefBackend vs RTL byte-exactly. Still next: texture-LOD integration, per-sample shading, flat component forwarding beyond the 32-bit payload, and a third RTL-interpolated location. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. G6.8 now reaches the same surface from `vkCmdDraw` (formats/blend/stencil/write masks/fast clear, ref-vs-RTL exact). Still deferred: 4–8 pixels/cycle throughput, MSAA+stencil, resolve of depth/stencil, compression, Hi-Z/early-Z. |
@@ -1551,6 +1552,25 @@ restart at pipeline creation, drops a draw with a missing/invalid index
 buffer, and fails the submit for an out-of-range index. In the same run
 `raster_rules_rtl` (1,204.5 s), `demo_triangle_rtl` (244.0 s) and
 `demo_cube_rtl` (579.5 s) all PASS with unchanged list-path pixels.
+
+**G6.1c indexed primitive restart (evidence).** The directed
+`assembler_rtl` row adds UINT16/UINT32 restart strips (two shared-vertex
+segments), degenerate/empty segments with a reset at the end, a segment-local
+provoking-vertex case, and UINT16/UINT32 restart fans (including a trailing
+reset). The row is now 40 cases, 38,081 assemble + 85,456 raster cycles and
+6,989 fragments; packed records, transformed vertices and fragments remain
+word-exact against `tests/test_primitive_assembler_model.py`; the test
+asserts that the second strip segment restarts its winding parity and that
+each fan segment uses its own first index as origin. `indexed_rtl` adds a
+UINT16 restart strip and a UINT32 restart fan to the four existing draws and
+requires byte-identical RefBackend-vs-RTL images (6 draws,
+912/912/912/1364/912/1364 pixels, 0 differences); the restart strip takes
+raster 16,299 / FS 64,489 / ROP 49,101 cycles and the restart fan raster
+23,467 / FS 96,233 / ROP 73,677. Its negative matrix now rejects restart on a
+triangle list and adjacency while accepting strip restart. UINT8 indices stay
+loudly rejected (no `VK_EXT_index_type_uint8`), as do adjacency topologies;
+the reset value is never fetched as a vertex. The list/strip/fan and
+UINT16/UINT32 non-restart paths are unchanged.
 
 **RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
 standalone ROP and runs 34 directed jobs plus a seeded randomised

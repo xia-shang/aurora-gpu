@@ -364,10 +364,13 @@ the G6.4 driver work.
 
 The CP DRAW path also remains a pre-transformed triangle-list rasterizer: it
 consumes the packed triangle records produced by the earlier VS/raster
-sequence and does not program `PrimitiveAssembler`. Triangle strips/fans and
-indexed input assembly (G6.1b) are reachable through the host assembler window
+sequence and does not program `PrimitiveAssembler`. Triangle strips/fans,
+indexed input assembly (G6.1b) and indexed strip/fan primitive restart
+(G6.1c) are reachable through the host assembler window
 (`docs/vulkan-rtl-backend.md` §5.2) and the Vulkan ICD; no CP descriptor field
-changed.
+changed. The G6.1c MMIO bit is `ASM_RESTART` (`0x207c`): bit 0 enables the
+format's reset value (0xFFFF/0xFFFFFFFF) as a strip/fan segment boundary, and
+the `P` script block gains an optional trailing restart word.
 
 ## 6. Execution sequences
 
