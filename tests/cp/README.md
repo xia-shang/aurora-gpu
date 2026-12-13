@@ -46,6 +46,12 @@ contexts and checks:
   explicit `WgDone` fault records (PC/lane/warp/address/access). Each context's
   `CP_CTX_FAULT_PC/ADDR/OPCODE/INFO` record is exact and independent of the
   other context; `clearFault`/`reset` of one context does not clear the other.
+- per-context GPU page-table state (G7.2): the CP presents the active
+  context's satp/enable/VMID before its first command, resets to the legacy
+  bypass ABI, and pulses flush-by-ASID exactly once when a context reuses an
+  ASID with a different root. A direct-mapped ASID→satp shadow means an ASID
+  that is still bound to the same root (and was seen before) switches without
+  a shootdown; a first use or collision flushes safely.
 
 ## Run
 

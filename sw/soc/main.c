@@ -27,6 +27,7 @@ typedef volatile u32 vu32;
 
 #ifdef SOC_CP_RING_MULTI
 #include "cp_fault_kernel.h"
+#include "vecadd_mmu_kernel.h"
 #endif
 
 #ifdef SOC_TRIANGLE
@@ -148,6 +149,11 @@ typedef volatile u32 vu32;
 #define R_CP_CTX_WATCHDOG 0x13ecu
 #define R_CP_CTX_HANG_HEAD 0x13f0u
 #define R_CP_CTX_HANG_OPCODE 0x13f4u
+/* G7.2 per-context GPU page-table state (selected by R_CP_CTX_SEL). */
+#define R_CP_CTX_PT_ENABLE 0x13b0u
+#define R_CP_CTX_PT_SATP_LO 0x13b4u
+#define R_CP_CTX_PT_SATP_HI 0x13b8u
+#define R_CP_CTX_PT_VMID 0x13bcu
 /* G7.6b precise fault evidence (docs/cp-abi.md 7.2). */
 #define R_CP_CTX_FAULT_PC 0x1410u
 #define R_CP_CTX_FAULT_ADDR_LO 0x1414u
@@ -396,6 +402,117 @@ static void cp_ctx_dispatch_desc(u32 addr, u32 code, u32 cst, u32 grid,
  * test, long enough that ordinary NOP/FENCE/WAIT-retire commands do not trip
  * it. */
 #define CP_HANG_CYCLES 2000u
+
+/* ---------------- G7.2 per-context page tables (same VA, different PA) ------
+ * Gas in both hardware contexts: DISPATCH vecadd_mmu through a private Sv39
+ * tree. VA 0x4000_0000 / 0x4000_1000 map to different physical A/C pages per
+ * context, while the identity 1 GiB leaf keeps the kernel code and B input
+ * reachable. The two contexts deliberately reuse ASID 3: the CP must pulse
+ * flush-by-ASID when the root changes or the second context would hit the
+ * first context's cached translation. */
+#define CP_PT_PTE_V 0x001u
+#define CP_PT_PTE_R 0x002u
+#define CP_PT_PTE_W 0x004u
+#define CP_PT_PTE_X 0x008u
+#define CP_PT_PTE_A 0x040u
+#define CP_PT_PTE_D 0x080u
+
+#define CP_PT_B 0x00010080u
+#define CP_PT_A0 0x00010000u
+#define CP_PT_C0 0x00011000u
+#define CP_PT_A1 0x00017000u
+#define CP_PT_C1 0x00018000u
+#define CP_PT_ROOT0 0x00060000u
+#define CP_PT_L10 0x00061000u
+#define CP_PT_L00 0x00062000u
+#define CP_PT_ROOT1 0x00063000u
+#define CP_PT_L11 0x00064000u
+#define CP_PT_L01 0x00065000u
+#define CP_PT_RING0 0x00034000u
+#define CP_PT_RING1 0x00034400u
+#define CP_PT_DESC0 0x00034800u
+#define CP_PT_DESC1 0x00034c00u
+
+#define CP_PT_ASID 3u
+#define CP_PT_FAULT_ASID 6u
+#define CP_PT_VMID0 0x10u
+#define CP_PT_VMID1 0x20u
+
+static void cp_pt_zero(vu32 *p) {
+    u32 i;
+    for (i = 0; i < 1024u; ++i) {
+        p[i] = 0u;
+    }
+}
+
+static void cp_pt_set(vu32 *table, u32 index, u32 pte) {
+    table[index * 2u] = pte;
+    table[index * 2u + 1u] = 0u;
+}
+
+/* Build root -> L1 -> L0 with the identity 1 GiB leaf for [0, 1 GiB). The two
+ * remapped 4 KiB leaves are the same VA in every tree and differ only in PA,
+ * which is exactly the isolation property under test. `a_valid` clears the A
+ * leaf for the fault-isolation stage. */
+static void cp_pt_build(u32 root, u32 l1, u32 l0, u32 pa_a, u32 pa_c,
+                        u32 a_valid) {
+    vu32 *rt = (vu32 *)root;
+    vu32 *lv1 = (vu32 *)l1;
+    vu32 *lv0 = (vu32 *)l0;
+    u32 rw = CP_PT_PTE_V | CP_PT_PTE_R | CP_PT_PTE_W | CP_PT_PTE_A |
+             CP_PT_PTE_D;
+
+    cp_pt_zero(rt);
+    cp_pt_zero(lv1);
+    cp_pt_zero(lv0);
+
+    cp_pt_set(rt, 0u, (0u << 10) | (rw | CP_PT_PTE_X));
+    cp_pt_set(rt, 1u, ((l1 >> 12) << 10) | CP_PT_PTE_V);
+    cp_pt_set(lv1, 0u, ((l0 >> 12) << 10) | CP_PT_PTE_V);
+    cp_pt_set(lv0, 0u, a_valid ? (((pa_a >> 12) << 10) | rw) : 0u);
+    cp_pt_set(lv0, 1u, ((pa_c >> 12) << 10) | rw);
+}
+
+/* Program one hardware context's satp/ASID/VMID and translation enable. The
+ * context must be disabled; the CP applies it on the next schedule. */
+static void cp_pt_program(u32 id, u32 root, u32 asid, u32 vmid, u32 enable) {
+    cp_ctx_select(id);
+    GPU_REG(R_CP_CTX_PT_SATP_LO) = root >> 12;
+    GPU_REG(R_CP_CTX_PT_SATP_HI) = (8u << 28) | ((asid & 0x1ffu) << 12);
+    GPU_REG(R_CP_CTX_PT_VMID) = vmid;
+    GPU_REG(R_CP_CTX_PT_ENABLE) = enable;
+}
+
+/* One DISPATCH + FENCE pair on a fresh ring. */
+static void cp_pt_queue(u32 ring, u32 desc, u32 fence) {
+    cp_cmd(ring, 0x00u, 1u, 0u, 64u, desc, 0u);
+    cp_cmd(ring, 0x10u, 5u, 0u, 0u, fence, 0u);
+}
+
+static u32 cp_pt_verify(vu32 *c, vu32 *a, vu32 *b) {
+    u32 i;
+    u32 errors = 0;
+    for (i = 0; i < 32u; ++i) {
+        if (c[i] != (a[i] + b[i])) {
+            ++errors;
+        }
+    }
+    return errors;
+}
+
+static void cp_pt_fill(vu32 *a, u32 base) {
+    u32 i;
+    for (i = 0; i < 32u; ++i) {
+        a[i] = base + i;
+    }
+}
+
+static void cp_pt_sentinel(vu32 *c, u32 value) {
+    u32 i;
+    for (i = 0; i < 32u; ++i) {
+        c[i] = value;
+    }
+}
 
 /* L2 control/status (docs/03-memory-model.md, docs/perf.md 3.3). */
 #define R_L2_CTL 0x1300u
@@ -989,6 +1106,198 @@ static void run_ring_multi(void) {
         ev[52] = GPU_REG(R_CP_CTX_HEAD);
         ev[53] = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
         uart_puts("ring-multi: fault evidence cleared, ctx1 untouched\n");
+    }
+
+    /* ---------------- G7.2 per-context page tables ----------------------- */
+    /* Two hardware contexts run the same vecadd_mmu kernel over the SAME
+     * virtual addresses (A=0x4000_0000, C=0x4000_1000) but private Sv39
+     * trees. Context 0 maps A/C to (A0,C0), context 1 to (A1,C1). The second
+     * context deliberately reuses ASID 3 with a different root: the CP must
+     * shoot that ASID down before ctx1 executes. A final stage leaves ctx1's
+     * A leaf invalid so the same kernel page-faults only in ctx1 while ctx0
+     * completes. */
+    {
+        vu32 *ev = (vu32 *)RING_EVIDENCE_ADDR;
+        vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+        vu32 *a0 = (vu32 *)CP_PT_A0;
+        vu32 *c0 = (vu32 *)CP_PT_C0;
+        vu32 *a1 = (vu32 *)CP_PT_A1;
+        vu32 *c1 = (vu32 *)CP_PT_C1;
+        vu32 *bb = (vu32 *)CP_PT_B;
+        u32 err0, err1, f0, f1, h0, h1, fa0, fa1;
+
+        cp_ctx_enable(0u, 0u);
+        cp_ctx_enable(1u, 0u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+
+        for (i = 0; i < VECADD_MMU_KERNEL_WORDS; ++i) {
+            code[i] = vecadd_mmu_kernel[i];
+        }
+        cp_pt_fill(a0, 0x100u);
+        cp_pt_fill(a1, 0x200u);
+        cp_pt_fill(bb, 0x1000u);
+        cp_pt_sentinel(c0, 0xdeadbeefu);
+        cp_pt_sentinel(c1, 0xdeadbeefu);
+        cp_pt_build(CP_PT_ROOT0, CP_PT_L10, CP_PT_L00, CP_PT_A0, CP_PT_C0,
+                    1u);
+        cp_pt_build(CP_PT_ROOT1, CP_PT_L11, CP_PT_L01, CP_PT_A1, CP_PT_C1,
+                    1u);
+
+        /* Context 0 alone: same VA -> PA A0/C0. */
+        cp_ctx_config(0u, CP_PT_RING0, 0x120u);
+        cp_ctx_dispatch_desc(CP_PT_DESC0, GPU_KERNEL_CODE, 0u, 1u, 32u);
+        cp_pt_queue(CP_PT_RING0, CP_PT_DESC0, 0x120u);
+        cp_pt_program(0u, CP_PT_ROOT0, CP_PT_ASID, CP_PT_VMID0, 1u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+        cp_ctx_doorbell(0u, 0x20u);
+        cp_ctx_enable(0u, 1u);
+        cp_ctx_wait_fence(0u, 0x120u, 0x20u, 8000000u);
+
+        err0 = cp_pt_verify(c0, a0, bb);
+        if (err0 != 0u) {
+            fail(0x80u, err0);
+        }
+        /* ctx1 never ran: its private output page is still the sentinel. */
+        if (c1[0] != 0xdeadbeefu || c1[31] != 0xdeadbeefu) {
+            fail(0x81u, c1[0]);
+        }
+        cp_ctx_select(0u);
+        f0 = GPU_REG(R_CP_CTX_FAULT);
+        h0 = GPU_REG(R_CP_CTX_HEAD);
+        fa0 = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        uart_puts("ring-multi: ctx0 VA 0x40000000 -> PA A0, C0 written\n");
+
+        /* Context 1: same ASID, different root, same VA -> PA A1/C1. */
+        cp_ctx_enable(0u, 0u);
+        cp_ctx_config(1u, CP_PT_RING1, 0x130u);
+        cp_ctx_dispatch_desc(CP_PT_DESC1, GPU_KERNEL_CODE, 0u, 1u, 32u);
+        cp_pt_queue(CP_PT_RING1, CP_PT_DESC1, 0x130u);
+        cp_pt_program(1u, CP_PT_ROOT1, CP_PT_ASID, CP_PT_VMID1, 1u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+        cp_ctx_doorbell(1u, 0x20u);
+        cp_ctx_enable(1u, 1u);
+        cp_ctx_wait_fence(1u, 0x130u, 0x20u, 8000000u);
+
+        err1 = cp_pt_verify(c1, a1, bb);
+        if (err1 != 0u) {
+            fail(0x82u, err1);
+        }
+        if (cp_pt_verify(c0, a0, bb) != 0u) {
+            fail(0x83u, 0x0u);
+        }
+        cp_ctx_select(1u);
+        f1 = GPU_REG(R_CP_CTX_FAULT);
+        h1 = GPU_REG(R_CP_CTX_HEAD);
+        fa1 = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        uart_puts("ring-multi: ctx1 same ASID/VA -> PA A1, C1 written\n");
+
+        ev[54] = 0x47320001u;
+        ev[55] = f0;
+        ev[56] = h0;
+        ev[57] = fa0;
+        ev[58] = f1;
+        ev[59] = h1;
+        ev[60] = fa1;
+        ev[61] = err0;
+        ev[62] = err1;
+        ev[63] = c0[0];
+        ev[64] = c1[0];
+
+        /* Fault isolation: ctx1's A leaf is invalid, ctx0's tree still valid.
+         * ctx1 uses a fresh ASID so no stale ctx1 TLB entry can satisfy the
+         * access; the walk must fault with ISA code 3. ctx0 then completes. */
+        cp_ctx_enable(0u, 0u);
+        cp_ctx_enable(1u, 0u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+
+        cp_pt_sentinel(c0, 0xcafef00du);
+        cp_pt_sentinel(c1, 0xcafef00du);
+        cp_pt_build(CP_PT_ROOT1, CP_PT_L11, CP_PT_L01, CP_PT_A1, CP_PT_C1,
+                    0u);
+
+        cp_ctx_config(0u, CP_PT_RING0, 0x140u);
+        cp_ctx_dispatch_desc(CP_PT_DESC0, GPU_KERNEL_CODE, 0u, 1u, 32u);
+        cp_pt_queue(CP_PT_RING0, CP_PT_DESC0, 0x140u);
+        cp_pt_program(0u, CP_PT_ROOT0, CP_PT_ASID, CP_PT_VMID0, 1u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 0u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+
+        cp_ctx_config(1u, CP_PT_RING1, 0x150u);
+        cp_ctx_dispatch_desc(CP_PT_DESC1, GPU_KERNEL_CODE, 0u, 1u, 32u);
+        cp_pt_queue(CP_PT_RING1, CP_PT_DESC1, 0x150u);
+        cp_pt_program(1u, CP_PT_ROOT1, CP_PT_FAULT_ASID, CP_PT_VMID1, 1u);
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_PRIORITY) = 3u;
+        GPU_REG(R_CP_CTX_WATCHDOG) = 0u;
+
+        cp_ctx_doorbell(0u, 0x20u);
+        cp_ctx_doorbell(1u, 0x20u);
+        cp_ctx_enable(0u, 1u);
+        cp_ctx_enable(1u, 1u);
+
+        for (i = 0; i < 8000000u; ++i) {
+            cp_ctx_select(1u);
+            if (GPU_REG(R_CP_CTX_FAULT) != 0u) {
+                break;
+            }
+        }
+        if (i >= 8000000u) {
+            fail(0x84u, GPU_REG(R_CP_CTX_STATUS));
+        }
+        cp_ctx_select(1u);
+        f1 = GPU_REG(R_CP_CTX_FAULT);
+        h1 = GPU_REG(R_CP_CTX_HEAD);
+        if (f1 != 3u || h1 != 0u) {
+            fail(0x85u, f1);
+        }
+        cp_ctx_wait_fence(0u, 0x140u, 0x20u, 8000000u);
+        cp_ctx_select(0u);
+        f0 = GPU_REG(R_CP_CTX_FAULT);
+        h0 = GPU_REG(R_CP_CTX_HEAD);
+        fa0 = GPU_REG(R_CP_CTX_FENCE_ACK_LO);
+        if (f0 != 0u || h0 != 0x20u || fa0 != 0x140u) {
+            fail(0x86u, f0);
+        }
+        err0 = cp_pt_verify(c0, a0, bb);
+        if (err0 != 0u) {
+            fail(0x87u, err0);
+        }
+        if (c1[0] != 0xcafef00du || c1[31] != 0xcafef00du) {
+            fail(0x88u, c1[0]);
+        }
+        uart_puts("ring-multi: ctx1 page fault isolated, ctx0 completed\n");
+
+        ev[65] = f1;
+        ev[66] = h1;
+        ev[67] = f0;
+        ev[68] = h0;
+        ev[69] = fa0;
+        ev[70] = err0;
+        ev[71] = c1[0];
+
+        cp_ctx_enable(0u, 0u);
+        cp_ctx_enable(1u, 0u);
+        cp_ctx_select(0u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
+        cp_ctx_select(1u);
+        GPU_REG(R_CP_CTX_TAIL) = 0u;
+        GPU_REG(R_CP_CTX_RESET) = 1u;
     }
     uart_puts("CP RING MULTI OK\n");
 }

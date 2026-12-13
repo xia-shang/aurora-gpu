@@ -40,6 +40,12 @@ static constexpr uint32_t UMA_A = 0x40000100u;
 static constexpr uint32_t UMA_C = 0x40000400u;
 static constexpr uint32_t UMA_EVIDENCE = 0x00003400u;
 static constexpr uint32_t UMA_ELEMS = 32u;
+// G7.2 per-context page-table stage: same VAs, private physical pages.
+static constexpr uint32_t CP_PT_A0 = 0x00010000u;
+static constexpr uint32_t CP_PT_B = 0x00010080u;
+static constexpr uint32_t CP_PT_C0 = 0x00011000u;
+static constexpr uint32_t CP_PT_A1 = 0x00017000u;
+static constexpr uint32_t CP_PT_C1 = 0x00018000u;
 static uint32_t tri_w = 128u;
 static uint32_t tri_h = 128u;
 
@@ -323,11 +329,22 @@ int main(int argc, char **argv) {
     // per-context heads/fences/faults it observed there. The testbench
     // re-checks them instead of assuming the vecadd output buffers, and
     // requires the firmware's own success marker.
-    uint32_t ev[54] = {0};
-    for (uint32_t i = 0; i < 54; i += 2) {
+    uint32_t ev[72] = {0};
+    for (uint32_t i = 0; i < 72; i += 2) {
       uint64_t pair = dbg_read_value(RING_EVIDENCE + i * 4);
       ev[i] = uint32_t(pair & 0xffffffffu);
       ev[i + 1] = uint32_t(pair >> 32);
+    }
+    // Independently read the per-context physical outputs back through the
+    // debug port: C0 must be A0+B and C1 must still be the fault-stage
+    // sentinel. This does not trust the firmware's own error counters.
+    bool pt_phys_ok = true;
+    for (uint32_t i = 0; i < 32; ++i) {
+      uint32_t a0 = dbg_read_u32(CP_PT_A0 + 4 * i);
+      uint32_t b = dbg_read_u32(CP_PT_B + 4 * i);
+      uint32_t c0 = dbg_read_u32(CP_PT_C0 + 4 * i);
+      uint32_t c1 = dbg_read_u32(CP_PT_C1 + 4 * i);
+      if (c0 != a0 + b || c1 != 0xcafef00du) pt_phys_ok = false;
     }
     bool ok = got_exit && exit_code == 0x600D0000u &&
               ((status >> 16) == 0x600Du) &&
@@ -368,7 +385,19 @@ int main(int argc, char **argv) {
               ev[48] == 0x20u && ev[49] == 0xaau && ev[50] == 0u &&
               ev[51] == 0u &&
               // clearFault(ctx0) cleared its evidence; context 1 untouched.
-              ev[52] == 0x20u && ev[53] == 0xaau;
+              ev[52] == 0x20u && ev[53] == 0xaau &&
+              // G7.2 per-context page tables: ctx0/ctx1 ran the same VA
+              // through private roots and both completed with their own PA.
+              ev[54] == 0x47320001u &&
+              ev[55] == 0u && ev[56] == 0x20u && ev[57] == 0x120u &&
+              ev[58] == 0u && ev[59] == 0x20u && ev[60] == 0x130u &&
+              ev[61] == 0u && ev[62] == 0u &&
+              ev[63] == 0x1100u && ev[64] == 0x1200u &&
+              // Fault isolation: ctx1's invalid A leaf faults with ISA code 3
+              // at head 0 while ctx0 drains to fence 0x140 with correct C0.
+              ev[65] == 3u && ev[66] == 0u && ev[67] == 0u &&
+              ev[68] == 0x20u && ev[69] == 0x140u && ev[70] == 0u &&
+              ev[71] == 0xcafef00du && pt_phys_ok;
     std::printf("soc_tb: %s (mode=ring-multi exit=0x%08x status=0x%08x "
                 "iso ctx0 h=0x%x f=0x%x fault=0x%x ctx1 h=0x%x f=0x%x "
                 "fault=0x%x | final ctx0 h=0x%x f=0x%x fault=0x%x "

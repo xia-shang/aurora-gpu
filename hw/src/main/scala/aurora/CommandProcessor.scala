@@ -67,6 +67,20 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
     * The counter is armed only while this context owns an in-flight command.
     */
   val watchdog = UInt(32.W)
+  /** Per-context GPU page-table state (G7.2 first increment).
+    *
+    * `ptSatp` is the Sv39 `satp` value (MODE/ASID/root PPN) the CU MMUs must
+    * use while this context executes; `ptEnable` selects translation
+    * (`false` = the legacy physical-address bypass) and `ptVmid` is a
+    * software-visible VMID tag that the current per-CU MMU does not consume.
+    * The CP programs the muxed values into the CU MMU before the context's
+    * first command reaches the CUs. Context 0 resets to the legacy ABI:
+    * `ptEnable=0`, `ptSatp=0`, so a single-ring driver that never touches the
+    * bank keeps the pre-G7 physical path.
+    */
+  val ptEnable = Bool()
+  val ptSatp = UInt(64.W)
+  val ptVmid = UInt(8.W)
 }
 
 /** Per-context status observed by the host, MCU and the scheduler. */
@@ -139,6 +153,21 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val busy = Output(Bool())
   /** Context that owns the in-flight command (diagnostics). */
   val activeCtx = Output(UInt(log2Ceil(c.cpContexts).W))
+
+  /** Page-table state of the context that owns the CU MMUs (G7.2).
+    *
+    * The top-level muxes these onto the CU `mmuCfg` ports while a hardware
+    * ring is enabled and at least one context requests translation; the
+    * legacy `MMU_*` CSR window remains in effect otherwise. `mmuFlushAsid`
+    * is a one-cycle pulse the CP raises when the ASID→satp shadow cannot
+    * prove that cached entries for the incoming ASID still match;
+    * `mmuFlushAsidVal` carries the incoming ASID.
+    */
+  val mmuSatp = Output(UInt(64.W))
+  val mmuEnable = Output(Bool())
+  val mmuVmid = Output(UInt(8.W))
+  val mmuFlushAsid = Output(Bool())
+  val mmuFlushAsidVal = Output(UInt(MMU.ASID_BITS.W))
 
   // Timestamp source (device cycle counter or nanoseconds).
   val clockCount = Input(UInt(64.W))
@@ -306,6 +335,21 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val evAccessReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
   val evOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
 
+  // Recent ASID -> satp shadow. The CU TLB/PWC tag entries by ASID only, so a
+  // cached translation is reusable only while the ASID is still bound to the
+  // satp that filled it. A small direct-mapped shadow remembers the last satp
+  // programmed for recent ASIDs. A miss (including a collision) forces a
+  // flush-by-ASID before the incoming context's first command can launch; a
+  // hit means the cached entries for that ASID are known to belong to the same
+  // satp, so the switch needs no shootdown. Collisions only add a safe extra
+  // flush, never alias.
+  val AsidShadowEntries = 16
+  val asidShadowValid = RegInit(VecInit(Seq.fill(AsidShadowEntries)(false.B)))
+  val asidShadowKey = Reg(Vec(AsidShadowEntries, UInt(MMU.ASID_BITS.W)))
+  val asidShadowSatp = Reg(Vec(AsidShadowEntries, UInt(64.W)))
+  val ptFlushAsidPulse = RegInit(false.B)
+  val ptFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
+
   val curOpcode = RegInit(0.U(32.W))
   val curFlags = RegInit(0.U(16.W))
   val curSize = RegInit(0.U(16.W))
@@ -406,6 +450,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val orderPick = PriorityEncoder(servedOrder)
   val schedSel = ((lastServed +& 1.U +& orderPick) & (nCtx - 1).U)(ctxBits - 1, 0)
 
+  // Initial pulse value; the sIdle scheduler below raises it for one cycle
+  // when the incoming context needs an address-space shootdown.
+  ptFlushAsidPulse := false.B
+
   // ------------------------------------------------------------------- FSM
   switch(state) {
     is(sIdle) {
@@ -425,6 +473,28 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           stateNextRaw := sFetchHdr
           // Evidence for a hang before the header arrives: opcode unknown.
           curOpcode := 0.U
+          // Program the incoming context's page table for the next cycle,
+          // before the first command of that context can reach a CU. A cached
+          // translation for this ASID is reusable only if the shadow still
+          // binds that ASID to the same satp; otherwise shoot the ASID down.
+          val newSatp = r.ptSatp
+          val newAsid = newSatp(52, 44)
+          val slot = newAsid(3, 0)
+          val shadowHit = asidShadowValid(slot) &&
+            (asidShadowKey(slot) === newAsid) &&
+            (asidShadowSatp(slot) === newSatp)
+          when(r.ptEnable) {
+            // A miss includes the first use after reset, so an ASID the host
+            // may have used through the legacy global MMU is shot down before
+            // the CP-owned record takes over.
+            when(!shadowHit) {
+              ptFlushAsidPulse := true.B
+              ptFlushAsidVal := newAsid
+            }
+            asidShadowValid(slot) := true.B
+            asidShadowKey(slot) := newAsid
+            asidShadowSatp(slot) := newSatp
+          }
         }
         curCtx := schedSel
         lastServed := schedSel
@@ -816,6 +886,15 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // ------------------------------------------------------------------ outputs
   io.busy := state =/= sIdle
   io.activeCtx := curCtx
+  // The CU MMU follows the context that owns the in-flight command (or the
+  // last context served while the CP is idle). This is stable before the
+  // first launch of the incoming context and remains stable for its whole
+  // command stream.
+  io.mmuSatp := io.rings(curCtx).ptSatp
+  io.mmuEnable := io.rings(curCtx).ptEnable
+  io.mmuVmid := io.rings(curCtx).ptVmid
+  io.mmuFlushAsid := ptFlushAsidPulse
+  io.mmuFlushAsidVal := ptFlushAsidVal
   for (i <- 0 until nCtx) {
     io.ringStatus(i).head := heads(i)
     io.ringStatus(i).fenceAck := fenceAckReg(i)
