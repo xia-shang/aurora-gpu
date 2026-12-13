@@ -273,8 +273,9 @@ Executed and tested (all through the LLVM path):
 - uniform `OpSwitch` (the selector chain is emitted as `SETP.EQ` + `BRA.P`);
   lane-varying switch selectors are rejected;
 - matrices (`OpTypeMatrix`, `mat2/mat3/mat4`): `OpLoad`/`OpStore` from storage
-  buffers, push constants and Function variables, constant/dynamic column
-  access chains, and `OpMatrixTimesVector`, `OpVectorTimesMatrix`,
+  buffers, push constants and Function variables, constant column access
+  chains (dynamic columns for storage-buffer matrices), and
+  `OpMatrixTimesVector`, `OpVectorTimesMatrix`,
   `OpMatrixTimesMatrix`, `OpMatrixTimesScalar`, `OpTranspose`, componentwise
   matrix arithmetic plus `OpDot`/`OpVectorShuffle`.  SPIR-V's column-major
   layout is preserved; std430 `MatrixStride` (16 for `mat3`/`mat4`, 8 for
