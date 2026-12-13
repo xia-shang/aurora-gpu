@@ -66,7 +66,7 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 | Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | Direct-mapped 16 KiB, 64 B lines, 512-bit port, write-through, no write-allocate | Same, plus MMU/coalescer |
-| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and lossy compression, memory controller with FR-FCFS/QoS |
+| L2 | `L2` in `L2.scala`, **instantiated in `AuroraTop`** between the merged CU/MMU/CP/MCU/rasterizer/ROP master stream and the external memory port. G4.2: shared 256 KiB, 64 B lines, **4-way set-associative** (`AuroraConfig.l2Ways`, 1/2/4; 1024 sets at 4-way), exact age-LRU, **4 MSHR fill entries** with merging and hit-under-miss, write-back, allocate-on-read, write-through on a store miss, flush/invalidate, and cycle/MSHR/eviction counters. G4.2b adds two 32-byte sectors per line with per-sector valid/dirty and **SECDED ECC per 32-bit word** (39,32) with corrected/uncorrected counters and host fault injection, plus **zero/constant sector compression** (a 2-bit tag per sector and one 32-bit value; a compressed sector has no data codewords). G4.2c adds opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1; `AURORA_L2_SLICES=2|4`) with independent per-slice tag/data/MSHR/compression/ECC state and per-slice counters, behind the same single external ABI. `AuroraConfig.useL2=false` builds the pre-G4 bypass; `L2_CTL` toggles it at run time (`--l2 0/1`); `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. The per-set `{tag,sector-valid,sector-dirty,sector-comp-tag,age}` replacement state is the external `L2StateArray` macro (`L2Array.scala`; simulation model `hw/rtl/l2_state_array.sv`, docs/20 §4.3) | G4.2 remainder: 16+ hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and lossy compression, memory controller with FR-FCFS/QoS |
 | Coalescing | Conservative 32-lane coalescer in the SIMT global LSU: 4-byte-aligned lanes grouped by 64-byte line, line-mode L1D reads/stores, per-lane fallback (`AuroraConfig.coalesce`, `COALESCE_CTL`) | Full coalescer with same-word store ordering and >4-byte widths |
 | Atomics / fences | 32-bit `ATOM`/`RED` (global) and `ATOMS` (shared) implemented in the standalone Verilator system; SoC/AXI is best-effort RMW; 8/16/64-bit widths fault; `MEMBAR`/`FENCE` is a bounded CTA/GPU/SYS ordering operation (G4.3, §3.4): CTA drains the per-CU LSU/TEX + scoreboard, GPU/SYS additionally drain/write back the L2 to the GPU point of coherence and invalidate every L1D; SYS == GPU in this single-device domain; scope 3 and reserved fields fault | Device-scope SC atomics for all widths; cache operators; weak/TSO visibility and per-line coherence protocol |
 | Host coherence | G4.3 coherent host-write aperture: an out-of-band host store to device memory writes back a dirty L2 copy, invalidates the matching line, and holds off device requests until the store commits; the explicit `L2_CTL` flush/invalidate path remains as a fallback | I/O-coherent L2 over a coherent SoC fabric (ACE-Lite/CHI-class or native); CPU-cache coherence |
@@ -142,16 +142,22 @@ port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
 rasterizer and ROP) are merged into one round-robin arbiter and then the
 shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
 The L2 is one shared **256 KiB, 4-way set-associative** array of 64-byte lines
-(1024 sets; `l2Ways=1/2/4` is a build-time choice). Replacement is exact
-age-based LRU; invalid ways are preferred, and a way reserved by an in-flight
-fill is never chosen as a second victim. A read miss chooses a victim (writing
-back a dirty one first), allocates an MSHR entry and issues one line fill; a
-write hit merges the request's byte strobes and leaves the line dirty; a store
-miss is write-through without allocation. An atomic is an uncached RMW: a
-matching dirty line is written back and invalidated before the RMW reaches the
-backing store. The host-visible boundaries (grid completion, rasterizer done,
-ROP done, CP fence) release only after the L2 has flushed its dirty lines, so
-a host read of the backing store observes the architectural result.
+(1024 sets; `l2Ways=1/2/4` is a build-time choice). `AuroraConfig.l2Slices`
+(default 1) optionally splits it into **1, 2 or 4 hashed slices**: slice `s`
+owns the lines whose low line-index bits equal `s`, the per-slice set index uses
+the next bits, and the tag keeps all higher bits. Capacity, line count and
+4-way associativity are unchanged; each slice owns its tag/data/MSHR/
+compression/ECC state and reconstructs full addresses from its own tag and
+slice id. Replacement is exact age-based LRU; invalid ways are preferred, and a
+way reserved by an in-flight fill is never chosen as a second victim. A read
+miss chooses a victim (writing back a dirty one first), allocates an MSHR entry
+and issues one line fill; a write hit merges the request's byte strobes and
+leaves the line dirty; a store miss is write-through without allocation. An
+atomic is an uncached RMW: a matching dirty line is written back and
+invalidated before the RMW reaches the backing store. The host-visible
+boundaries (grid completion, rasterizer done, ROP done, CP fence) release only
+after the L2 has flushed its dirty lines, so a host read of the backing store
+observes the architectural result.
 
 Host *stores* into device memory are coherent as of G4.3 (§3.3): an
 out-of-band host writer (the RV32I SoC CPU or the Verilator backing-store
@@ -190,9 +196,19 @@ request closed with zero data. A later access refills the line. Host registers
 `L2_ECC_CTL` (`0x13f8`, bit0 arm / bit1 double / bit2 clear fault / [11:3]
 line bit index) and `L2_ECC_ADDR` (`0x13fc`) inject a bit flip into the next
 read of a chosen line, which is how the unit bench exercises both paths.
-Sliced/hashed banks, ECC scrubbing on read, sector-fill MSHRs, MESI and a
-compressed backing store are **not** built; `L2_BANKS` remains the documented
-zero stub.
+
+**Hashed slices (G4.2c).** `AURORA_L2_SLICES=2|4` (or
+`AuroraConfig.l2Slices`) elaborates the `L2Sliced` wrapper around independent
+`L2Slice` cores. A request is dispatched by the low line-index bits, the slices
+reconstruct full addresses from their fixed slice id, and the wrapper
+arbitrates their memory transactions onto the same single external port. The
+integrator still sees one `L2IO`: responses are muxed back, flush/invalidate
+are broadcast (the flush acknowledges after all slices drain), and host-write
+coherence plus ECC injection go only to the owning slice. `L2_BANKS` remains 0
+(no banked SRAM ports); per-slice counters are exposed separately
+(`L2_SLICES`/`L2_SLICE_*` in §3.3 of docs/perf.md). Not built yet: 16+ slices,
+sector-fill MSHRs, ECC scrub-on-read, a memory controller with FR-FCFS/QoS, a
+compressed backing store and MESI.
 
 **Zero/constant sector compression (G4.2b).** Each 32-byte sector carries a
 2-bit compression tag inside the set-state macro: `0` raw (the data array
@@ -448,8 +464,9 @@ out-of-band host stores in the standalone GPU/MCU tests.
 
 **Remaining coherence gaps (not claimed by this increment).** Device-to-device
 traffic behind the L2 is coherent only because one L2 is the single GPU point
-of coherence and every GPU master is single-outstanding; there is no protocol
-for multiple L2 slices or peer devices. The CPU has no data cache in this SoC,
+of coherence and every GPU master is single-outstanding; hashed slices own
+disjoint lines and share that one point of coherence, so there is no
+fabric-level protocol for peer devices or an I/O-coherent CPU. The CPU has no data cache in this SoC,
 so "host coherent" means "host store invalidates the GPU L2", not a CPU/GPU
 coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
 is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;

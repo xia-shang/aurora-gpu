@@ -134,7 +134,8 @@ Block IO widths depend on `AuroraConfig` (40-bit address, 512-bit data, four CP
 contexts, L2 geometry, CU warp count, MMA/MMU presence, ...). `Generator` and
 `GenBlocks` therefore share `aurora.SimConfig`, the single environment parser
 for the system model (`AURORA_WARPS`, `AURORA_L2`, `AURORA_L2_WAYS`,
-`AURORA_MMA_SIM`, ...). A block `.sv` and the top `.sv` must be produced with
+`AURORA_L2_SLICES`, `AURORA_MMA_SIM`, ...). A block `.sv` and the top `.sv`
+must be produced with
 the same environment; changing `AuroraConfig` or an `AURORA_*` switch
 invalidates both. `build_blocks.sh` lists `Config.scala` as a dependency of
 every block and `build_sim.sh` re-runs the top on every build.
@@ -413,7 +414,10 @@ covers the single-write-port arbitration.
 The behavioural model is `hw/rtl/l2_state_array.sv`; firtool treats it as an
 opaque `external module`, so the L2 block's firtool run is **459.3 s → 0.80 s
 (~575×; the branch's earlier run measured 414.2 s → 0.80 s, 518×)** and its
-output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines.
+output is 25.9 MB / 326 037 lines → 419 KB / 5 497 lines. With
+`AURORA_L2_SLICES=2|4` the wrapper instantiates one `L2Slice` (an `L2` with a
+fixed slice id) and therefore one `L2StateArray` macro per slice; the per-slice
+set count is `SETS / slices` and the port contract above is unchanged.
 
 #### Why it was briefly reverted, and why it is kept
 

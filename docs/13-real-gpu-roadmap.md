@@ -89,7 +89,7 @@ names the shortcut, the production technique, and the tradeoff.
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | 16 KiB direct-mapped, 64 B lines, write-through, no write-allocate, no MSHR, 512-bit transfer | 32–64 KiB per SM, 128 B lines with 32 B sectors, set-associative, MSHRs, write-through or write-back per policy, tag/data banking, hit-under-miss | Direct-mapped, one-outstanding, 64 B-line L1 turns strided/atomics traffic into a serial queue. Sectors reduce over-fetch; MSHRs add replay/merge complexity |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
-| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface |
+| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters; `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface; the current slices share one single-outstanding external stream and are not banked SRAM ports |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
 ### 2.3 Memory, UMA and IOMMU
@@ -525,7 +525,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
-| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/framebuffer-DCC-lossy compression/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
+| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression + opt-in 1/2/4 hashed slices with per-slice counters, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; 16+ slices/framebuffer-DCC-lossy compression/controller/ECC-scrub/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, RTL 4× MSAA; rasterizer/ROP v2, 8×/per-sample shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
@@ -891,10 +891,11 @@ dirty-writeback flush at host-visible boundaries, atomics forwarding, explicit
 flush/invalidate for the out-of-band Verilator host, and cycle / MSHR /
 eviction counters in the `0x1300` and `0x13b0` MMIO windows.
 `AuroraConfig.useL2=false` builds the old bypass, `--l2 0`/`L2_CTL` toggles it
-at run time, and `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. Still
-missing from G4: hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and
-lossy compression, a real memory controller with FR-FCFS/QoS, an I/O-coherent
-fabric, I-fetch
+at run time, and `AURORA_L2_WAYS=1` builds the direct-mapped A/B model.
+`AURORA_L2_SLICES=2|4` elaborates the hashed sliced wrapper; 1 stays the
+monolithic cache. Still missing from G4: 16+ slices, sector-fill MSHRs,
+framebuffer/DCC and lossy compression, a real memory controller with
+FR-FCFS/QoS, ECC scrub-on-read, an I/O-coherent fabric, I-fetch
 translation, ASID/shootdown, IOMMU and UMA boot; `MEMBAR` remains a no-op.
 The **first G4.3 increment** is now in place: a coherent host-write aperture
 removes the "fresh 64-byte line + explicit L2 flush/invalidate" workaround for
@@ -996,6 +997,41 @@ sector tags were used.
 Still open: hashed slices/banks, sector-fill MSHRs, ECC scrub on read, the
 FR-FCFS controller with QoS, and any framebuffer/DCC or lossy compression.
 `L2_BANKS` remains 0.
+
+**G4.2c status (first hashed-slice increment).** `AuroraConfig.l2Slices`
+(default 1) now selects **1, 2 or 4 independent hashed slices**. Slice `s` owns
+the lines whose low line-index bits (just above the 64-byte offset) equal `s`;
+the per-slice set index uses the next bits and the tag carries every remaining
+high bit. The total line count and `l2Bytes` capacity are unchanged
+(1024 global sets at 4-way = 512 per slice with 2 slices), each slice owns its
+own tag array, data SRAM, MSHR table, compression values and SECDED state, and
+a slice reconstructs the full external address from its tag, set and fixed
+slice id. The new `L2Sliced` wrapper (`hw/src/main/scala/aurora/L2Sliced.scala`)
+keeps the external `L2IO` ABI: it dispatches requests by the slice bits,
+arbitrates the slices' fills/writebacks/stores/atomics onto the one
+single-outstanding external port, routes responses back, broadcasts
+flush/invalidate and acknowledges only after every slice has drained, and
+delivers a host-coherent write or ECC injection only to the owning slice.
+Lines are disjoint, so per-line coherence in one slice is sufficient. Scalar
+`L2_*` counters remain cache-wide sums; `L2_SLICES` (`0x1458`) reports the
+configured count and `L2_SLICE_BASE` (`0x1460`, stride `0x20`) exposes
+requests/hits/misses/fills/evictions per slice. The `l2:` summary prints the
+same vectors.
+`tests/l2/` runs unchanged against both geometries (1 slice: 114 checks,
+1064 cycles; 2 slices: 122 checks, 854 cycles with concurrent per-slice flush
+scans; the opt-in 4-slice build passes the same 122 checks in 728 cycles) and
+adds
+same-local-set/different-slice alias, per-slice counter-sum and dispatch
+checks. `tests/run_l2_sim.py --slices 1|2` passes the 9-kernel on/off
+differential with byte-identical dumps for both builds; `l2_bench` splits
+1029 requests 515/514 across the two slices and `l2_assoc` still holds all four
+aliasing lines with no evictions. The external-memory request counts are
+identical, and the measured kernel `cycles=` field is identical except when
+the host's 1024-cycle STATUS poll boundary moves (`l2_zero`, `saxpy`); the RTL
+`flush_cycles` counter is 781 vs 784, so the slices do not change external
+work. Still deferred: 16+ slices, per-slice memory ports/banking, a controller
+with FR-FCFS/QoS, ECC scrub-on-read, and any fabric-level coherence.
+`L2_BANKS` still reports 0.
 
 **G4.3 status (first increment: coherent host-write aperture).** The GPU now
 has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,

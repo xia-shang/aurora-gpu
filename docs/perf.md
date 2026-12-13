@@ -50,13 +50,15 @@ AuroraTop
 * **Not measured.** There is no PMU, no clock-domain sampling and no
   per-instruction traced timestamp. The L2 is 4-way set-associative with four
   MSHRs (G4.2), 32-byte sectors, SECDED ECC per 32-bit word and zero/constant
-  sector compression (G4.2b), but has
-  no banking/slicing, so there are no per-slice/bank queue counters; the ECC,
-  sector and compression counters are real (no longer stubs). `lts__*` are
-  the L2 boundary; `dram__*` are the external harness memory port.
+  sector compression (G4.2b); G4.2c optionally elaborates 1, 2 or 4 hashed
+  slices with per-slice request/hit/miss/fill/eviction counters, but all slices
+  still share one single-outstanding external stream and there are no banked
+  SRAM/queue counters (`L2_BANKS` stays 0). The ECC,
+  sector, compression and per-slice counters are real (no longer stubs).
+  `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
-`0x13f8..0x140c` and `0x1440..0x1450` MMIO windows,
+`0x13f8..0x140c`, `0x1440..0x1450` and `0x1458..0x14df` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -321,7 +323,7 @@ free-run, like the rest of the perf window.
 | `0x1340` | `L2_FLUSH_CYCLES` | RO | cycles spent flushing dirty lines |
 | `0x1344` | `L2_LINES` | RO | line count (4096 for 256 KiB / 64 B) |
 | `0x1348` | `L2_LINE_BYTES` | RO | line size (64) |
-| `0x134c` | `L2_SETS` | RO | set count (1024 at 4-way) |
+| `0x134c` | `L2_SETS` | RO | global set count (1024 at 4-way; per-slice sets = this / `L2_SLICES`) |
 
 G4.2 associativity/MSHR counters live in a second window (`L2_EXT_BASE =
 0x13b0`, after the G7 CP-context block); the base window above is unchanged.
@@ -338,7 +340,7 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x13c8` | `L2_EVICTIONS` | RO | valid lines evicted by a new fill |
 | `0x13cc` | `L2_ECC_CORRECTED` | RO | SECDED single-bit corrections logged |
 | `0x13d0` | `L2_ECC_UNCORRECTED` | RO | SECDED uncorrectable (double-bit) errors |
-| `0x13d4` | `L2_BANKS` | RO | slices/banks: 0 (no banking in this slice) |
+| `0x13d4` | `L2_BANKS` | RO | banked SRAM ports: 0 (slices are not banked ports) |
 | `0x13d8` | `L2_COH_WRITES` | RO | coherent host writes accepted (G4.3) |
 | `0x13dc` | `L2_COH_HITS` | RO | host writes that hit a cached line |
 | `0x13e0` | `L2_COH_WRITEBACKS` | RO | dirty lines cleaned before the host store |
@@ -355,6 +357,20 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x1448` | `L2_COMP_DECOMPRESSIONS` | RO | compressed sectors expanded by a store hit |
 | `0x144c` | `L2_COMP_AVOIDED_WRITES` | RO | sector data-array writes elided (metadata instead) |
 | `0x1450` | `L2_COMP_AVOIDED_READS` | RO | line data-array reads elided (all sectors metadata) |
+| `0x1458` | `L2_SLICES` | RO | configured hashed slices (1/2/4; `AURORA_L2_SLICES`) |
+| `0x1460+i*0x20` | `L2_SLICE*_REQUESTS` | RO | per-slice accepted requests |
+| `0x1464+i*0x20` | `L2_SLICE*_HITS` | RO | per-slice read+write hits |
+| `0x1468+i*0x20` | `L2_SLICE*_MISSES` | RO | per-slice read+write misses |
+| `0x146c+i*0x20` | `L2_SLICE*_FILLS` | RO | per-slice line-fill MSHR allocations |
+| `0x1470+i*0x20` | `L2_SLICE*_EVICTIONS` | RO | per-slice valid-line evictions |
+
+`i` is the slice index (0..3; slots above `L2_SLICES` read zero). The scalar
+`L2_*` counters above are cache-wide sums, so the per-slice counters sum to
+them. A sliced build sets `L2_SETS` to the global set count; each slice holds
+`L2_SETS / L2_SLICES` sets. Two slices do not change external work: the
+wrapper still presents one request at a time to memory, and the measured
+`cycles=` field in `tests/run_l2_sim.py` only moves when the host's 1024-cycle
+STATUS poll boundary shifts (the RTL `L2_FLUSH_CYCLES` is unchanged).
 
 With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
 `L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a
@@ -646,17 +662,29 @@ the warm accesses into misses; `run_l2_sim.py` asserts the 124-hit / 9-miss /
 The integrated stream is single outstanding, so MSHR merges and
 hit-under-miss cannot occur at the top level (the runner pins those counters at
 zero). `tests/l2/` elaborates the same L2 standalone (16 KiB, 4-way, 4 MSHRs)
-and drives a pipelined stream: 105/105 checks pass in 1047 cycles, including a
+and drives a pipelined stream: 114/114 checks pass in 1064 cycles (1 slice;
+`AURORA_L2_SLICES=2` runs 122/122 in 854 cycles with concurrent per-slice
+flush scans and the same behavioural checks; the opt-in 4-slice build passes
+122/122 in 728 cycles), including a
 four-tag set, two misses merging into one fill, a fifth miss waiting for a free
 MSHR, a hit response overtaking a pending fill, sector-granular writeback,
-SECDED injection, and the zero/constant compression cases. Measured summary:
-`reads=38 hits=12 misses=26 wb=7 mshr_alloc=25 merge=1 full=7 hum=1 evict=1
+SECDED injection, the zero/constant compression cases and per-slice counter
+sums. Measured 1-slice summary:
+`reads=40 hits=13 misses=27 wb=7 mshr_alloc=26 merge=1 full=7 hum=1 evict=1
 atom=2 sector_wb=10 sector_partial=4 ecc_corr=2 ecc_unc=1 comp_sect=10
-comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13`.
+comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13 slices=1
+slice_req=49/0/0/0`.
 
 `AURORA_L2_WAYS=1 scripts/build_sim.sh` elaborates the direct-mapped A/B model
 from the same source; the default build is 4-way, which is what
-`tests/run_l2_sim.py` asserts.
+`tests/run_l2_sim.py` asserts. `AURORA_L2_SLICES=2` (or `4`) elaborates the
+hashed sliced wrapper; 1 (the default) is the monolithic cache. On the
+9-kernel integration the 2-slice build keeps every dump byte-identical and the
+external request counts identical; `l2_bench` spreads 1029 requests 515/514
+across the two slices and `l2_assoc` still reports 124 hits / 9 misses / 0
+evictions. The measured `cycles=` field is unchanged except when the host's
+1024-cycle STATUS poll boundary shifts (`l2_zero`, `saxpy`); `L2_FLUSH_CYCLES`
+is 781 vs 784, so the external stream remains the throughput limit.
 
 ### 6.3 G4.2b zero/constant sector compression (measured)
 
@@ -679,9 +707,10 @@ comp_avoid_r=13`):
 | Sector data-array writes elided | 16 |
 | Line data-array reads elided (all sectors metadata) | 13 |
 
-The 66 pre-existing checks are unchanged in behaviour and run the same phases;
-the full 105-check run takes 1047 cycles because of the six added compression
-phases (the pre-compression suite measured 504). Compression
+The pre-compression checks are unchanged in behaviour and run the same
+phases; the full 114-check 1-slice run takes 1064 cycles (the 2-slice build
+runs 122 checks in 854 cycles because each slice scans its own half of the
+flush range; the 4-slice build passes 122 checks in 728 cycles). Compression
 therefore adds no per-access latency: the classification is combinational on
 fill/write and the tag rides in the set word that the hit path already reads.
 
