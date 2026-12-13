@@ -18,7 +18,14 @@ case class AuroraConfig(
       * G3 target; the value must be a power of two that divides
       * `smemBytes / 4`. */
     smemBanks: Int = 32,
-    l1Bytes: Int = 16 * 1024,
+    /** G3.5 v2: per-CU L1D capacity and geometry. The first increment is a
+      * 32 KiB, 2-way set-associative cache with 64-byte lines (kept at 64 B
+      * because the L1/L2 transfer ABI is one 512-bit line read/write) and
+      * 32-byte sectors. */
+    l1Bytes: Int = 32 * 1024,
+    l1Ways: Int = 2,
+    /** G3.5 v2: MSHR fill entries (merge + hit-under-miss). */
+    l1MshrEntries: Int = 4,
     l2Bytes: Int = 256 * 1024,
     addrBits: Int = 40,
     dataBits: Int = 512,
@@ -93,6 +100,10 @@ case class AuroraConfig(
     "cpContexts must be a power of two")
   require(lsuSlots >= 1 && lsuSlots <= 4 && (lsuSlots & (lsuSlots - 1)) == 0,
     "lsuSlots must be 1, 2 or 4")
+  require(l1Ways == 1 || l1Ways == 2 || l1Ways == 4, "l1Ways must be 1, 2 or 4")
+  require(l1MshrEntries >= 2 && l1MshrEntries <= 8,
+    "l1MshrEntries must be between 2 and 8")
+  require(l1Bytes % (64 * l1Ways) == 0, "l1Bytes must divide into 64 B x l1Ways")
   require(l2Ways == 1 || l2Ways == 2 || l2Ways == 4, "l2Ways must be 1, 2 or 4")
   require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,

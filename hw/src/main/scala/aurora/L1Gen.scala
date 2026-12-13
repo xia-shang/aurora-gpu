@@ -1,0 +1,24 @@
+package aurora
+
+import circt.stage.ChiselStage
+
+/** Elaborate the L1D v2 on its own for the G3.5 unit testbench.
+  *
+  * The integrated CU keeps the 32 KiB / 2-way / 4-MSHR default; this bench
+  * uses the same geometry so the per-sector/MSHR paths and counters are the
+  * ones the system sees. Run from `tests/l1/run.sh`.
+  */
+object L1Gen extends App {
+  val out = args.headOption.getOrElse("build/rtl-l1")
+  val c = AuroraConfig.default.copy(
+    numCU = 1,
+    warpsPerCU = 2,
+    l1Bytes = 32 * 1024,
+    l1Ways = 2,
+    l1MshrEntries = 4)
+  println(s"[aurora] elaborating L1D -> $out (${c.l1Bytes} B, " +
+    s"${c.l1Ways}-way, ${c.l1MshrEntries} MSHRs)")
+  ChiselStage.emitSystemVerilogFile(
+    new L1D(c),
+    Array("--target-dir", out))
+}

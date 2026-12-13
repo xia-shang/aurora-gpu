@@ -73,14 +73,48 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   io.dbgRespValid := Cat(respValid, 0.U((n - 1).W))
 }
 
-/** Per-CU L1 data cache: direct-mapped, 64-byte lines, write-through. */
+/** Per-CU L1 data cache, G3.5 v2: 32 KiB, 2-way set-associative, 64-byte
+  * lines with two 32-byte sectors, write-through / no-write-allocate.
+  *
+  * The line stays 64 B because the existing L1/L2 transfer ABI is one 512-bit
+  * line read/write (`AuroraMemPort.data` plus `L1Req.lineData`); a 128 B L1
+  * line would need two external line transactions per fill and a new L2-side
+  * ABI. The bounded v2 increment therefore keeps the 64 B line and implements
+  * the rest of the L1 target: 2 ways, per-sector valid bits, exact LRU, four
+  * MSHR fill entries (merge and hit-under-miss), write-through stores and a
+  * request queue so a hit can be accepted while a fill is outstanding.
+  *
+  * Policy and structure:
+  *
+  *  - 32 KiB / (64 B x 2) = 256 sets. `l1Ways` is fixed at 2 in the current
+  *    increment.
+  *  - Each way has two 32-byte sector-valid bits. A full-line fill installs
+  *    both sectors (the external line ABI returns 64 B). A read requires the
+  *    sector(s) it touches to be valid. Sector hit/miss counters show the
+  *    granularity even though fills are full-line.
+  *  - Write-through, no write allocate: a write hit invalidates the line and
+  *    forwards the store; a write miss forwards it without allocating. There
+  *    is no dirty data, so evictions are clean and need no writeback.
+  *  - `l1MshrEntries` (default 4) track full-line fills. A second miss to a
+  *    line already covered by an MSHR merges into it; a request that hits
+  *    while any fill is outstanding is served as hit-under-miss. A miss that
+  *    cannot allocate an MSHR (or has no unreserved way in its set) waits and
+  *    counts `mshrFull` cycles.
+  *  - An in-order reply queue preserves the `L1Resp` contract (which has no
+  *    request id): hits behind an older miss are serviced and buffered, then
+  *    returned in request order. The external memory stream stays
+  *    single-outstanding with one in-order fill/store/atomic operation at a
+  *    time. A fill whose line was invalidated by a later write/atomic/flush is
+  *    marked poisoned and is delivered to its original waiters but not
+  *    installed, so stale data cannot survive a write.
+  */
 class L1D(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
     val req = Flipped(Decoupled(new L1Req(c)))
     val resp = Decoupled(new L1Resp(c))
     val mem = new AuroraMemPort(c)
     val perfClear = Input(Bool())
-    /** Drop every clean line and block an in-flight pre-flush fill from
+    /** Drop every line and block an in-flight pre-flush fill from
       * re-validating. The L1D is write-through, so a flush never loses data;
       * G4.3 uses it as the L1 half of a GPU-scope fence (non-coherent L1Ds are
       * invalidated at the GPU point of coherence). */
@@ -91,175 +125,540 @@ class L1D(c: AuroraConfig) extends Module {
     val stats = Output(new Bundle {
       val readReqs = UInt(32.W)
       val readHits = UInt(32.W)
+      val readMisses = UInt(32.W)
       val writeReqs = UInt(32.W)
+      val writeHits = UInt(32.W)
       val atomicReqs = UInt(32.W)
       val memReqs = UInt(32.W)
       val memBytes = UInt(32.W)
+      // G3.5 v2 sector and MSHR counters.
+      val sectorReads = UInt(32.W)
+      val sectorHits = UInt(32.W)
+      val sectorMisses = UInt(32.W)
+      val evictions = UInt(32.W)
+      val mshrAllocs = UInt(32.W)
+      val mshrMerges = UInt(32.W)
+      val mshrFull = UInt(32.W)
+      val hitUnderMiss = UInt(32.W)
+      val sets = UInt(32.W)
+      val ways = UInt(32.W)
+      val mshrEntries = UInt(32.W)
+      val sectorBytes = UInt(32.W)
+      val lineBytes = UInt(32.W)
     })
   })
 
+  // ------------------------------------------------------------- geometry
   val lineBytes = c.dataBits / 8
   val words = lineBytes / 4
-  val lines = c.l1Bytes / lineBytes
-  val idxBits = log2Ceil(lines)
+  val sectorBytes = 32
+  val sectors = lineBytes / sectorBytes
+  require(sectors >= 1 && lineBytes % sectorBytes == 0,
+    "L1D line must be a multiple of the 32-byte sector")
+  val ways = c.l1Ways
+  require(ways == 2, "the first L1D v2 increment implements 2-way assoc")
+  require(c.l1Bytes % (lineBytes * ways) == 0,
+    "l1Bytes must divide into lineBytes x l1Ways")
+  val sets = c.l1Bytes / (lineBytes * ways)
+  require(sets >= 2 && (sets & (sets - 1)) == 0,
+    "l1Bytes / (lineBytes x l1Ways) must be a power of two >= 2")
+  val idxBits = log2Ceil(sets)
   val offBits = log2Ceil(lineBytes)
+  val sectorOffBits = log2Ceil(sectorBytes)
   val tagBits = c.addrBits - offBits - idxBits
+  val wayBits = math.max(log2Ceil(ways), 1)
+  val wordBits = log2Ceil(words)
 
-  val data = SyncReadMem(lines, Vec(words, UInt(32.W)))
-  val tags = RegInit(VecInit(Seq.fill(lines)(0.U(tagBits.W))))
-  val valid = RegInit(VecInit(Seq.fill(lines)(false.B)))
-  val sIdle :: sHitRead :: sMissFill :: sWriteMem :: sWriteHit :: sAtomic :: sResp :: Nil = Enum(7)
-  val state = RegInit(sIdle)
-  val reqReg = Reg(new L1Req(c))
-  // Fill epoch: a request accepted before a flush is not allowed to validate
-  // its line when the fill returns (the fill may carry pre-fence data).
-  val flushEpoch = RegInit(0.U(8.W))
-  val reqEpoch = RegInit(0.U(8.W))
-  val readIdx = Mux(state === sIdle,
-    io.req.bits.addr(offBits + idxBits - 1, offBits),
-    reqReg.addr(offBits + idxBits - 1, offBits))
-  val rdata = data.read(readIdx)
-  val respData = Reg(UInt(32.W))
-  // Full line returned by a coalescer line read (fill or hit).
-  val lineRespData = Reg(UInt(c.dataBits.W))
+  val mshrEntries = c.l1MshrEntries
+  require(mshrEntries >= 2 && mshrEntries <= 8,
+    "l1MshrEntries must be between 2 and 8")
+  val mshrBits = math.max(log2Ceil(mshrEntries), 1)
 
-  val wordIdx = reqReg.addr(offBits - 1, 2)
-  val lineIdx = reqReg.addr(offBits + idxBits - 1, offBits)
-  val tag = reqReg.addr(c.addrBits - 1, offBits + idxBits)
+  // Queue depths are deliberately small and bounded: the request queue holds
+  // a burst while the reply head waits for an older fill, and the reply queue
+  // buffers hit-under-miss completions until their turn.
+  val reqDepth = 4
+  val replyDepth = 8
+  val opDepth = 4
+  val replyBits = log2Ceil(replyDepth)
+  val opTagBits = 8
 
-  io.req.ready := state === sIdle
-  io.resp.valid := state === sResp
-  io.resp.bits.data := respData
-  io.resp.bits.line := reqReg.line
-  io.resp.bits.lineData := lineRespData
+  // -------------------------------------------------------------- entries
+  class MshrEntry extends Bundle {
+    val valid = Bool()
+    val lineAddr = UInt(c.addrBits.W)
+    val set = UInt(idxBits.W)
+    val way = UInt(wayBits.W)
+    val tag = UInt(tagBits.W)
+    val poisoned = Bool()
+  }
+  class MemOp extends Bundle {
+    val kind = UInt(2.W)             // 0 fill, 1 write-through, 2 atomic
+    val addr = UInt(c.addrBits.W)
+    val data = UInt(c.dataBits.W)
+    val strb = UInt((c.dataBits / 8).W)
+    val mshrIdx = UInt(mshrBits.W)
+    val tag = UInt(opTagBits.W)
+    val atomicOp = UInt(3.W)
+    val atomicData = UInt(32.W)
+    val atomicCmp = UInt(32.W)
+    val atomicSigned = Bool()
+  }
+  class ReplyEntry extends Bundle {
+    val valid = Bool()
+    val ready = Bool()
+    val line = Bool()
+    val wordIdx = UInt(wordBits.W)
+    val lineData = UInt(c.dataBits.W)
+    val wordData = UInt(32.W)
+    val useWordData = Bool()
+    val waitMshr = Bool()
+    val mshrIdx = UInt(mshrBits.W)
+    val waitOp = Bool()
+    val opTag = UInt(opTagBits.W)
+  }
 
-  io.mem.req.valid := state === sMissFill || state === sWriteMem || state === sAtomic
-  io.mem.req.bits.write := state === sWriteMem
-  io.mem.req.bits.addr := Mux(state === sMissFill, Cat(reqReg.addr(c.addrBits - 1, offBits), 0.U(offBits.W)), reqReg.addr)
-  // A coalescer line write forwards the full 512-bit data/strb word; the
-  // original per-lane path keeps the 32-bit data / 4-bit strobe contract.
-  io.mem.req.bits.data := Mux(reqReg.line, reqReg.lineData, reqReg.data.pad(c.dataBits))
-  io.mem.req.bits.strb := Mux(reqReg.line, reqReg.lineStrb, reqReg.strb.pad(c.dataBits / 8))
+  // -------------------------------------------------------------- arrays
+  val data = SyncReadMem(sets * ways, Vec(words, UInt(32.W)))
+  val tags = RegInit(VecInit(Seq.fill(sets)(VecInit(
+    Seq.fill(ways)(0.U(tagBits.W))))))
+  // Per-sector valid bits: bit s is the 32-byte sector at line offset 32*s.
+  val validMask = RegInit(VecInit(Seq.fill(sets)(VecInit(
+    Seq.fill(ways)(0.U(sectors.W))))))
+  // One LRU bit per set: the way to evict on the next allocation. A hit/refresh
+  // points it at the other way.
+  val lru = RegInit(VecInit(Seq.fill(sets)(0.U(wayBits.W))))
+  val mshrs = RegInit(VecInit(Seq.fill(mshrEntries)(
+    0.U.asTypeOf(new MshrEntry))))
+
+  // Request queue. Flow-through so an empty queue adds no accept latency.
+  val reqQ = Module(new Queue(new L1Req(c), reqDepth, flow = true,
+    hasFlush = false))
+  reqQ.io.enq.valid := io.req.valid
+  reqQ.io.enq.bits := io.req.bits
+  io.req.ready := reqQ.io.enq.ready
+
+  // Reply queue: in-order return, out-of-order completion.
+  val replyValid = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyReady = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyLine = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyWordIdx = RegInit(VecInit(Seq.fill(replyDepth)(0.U(wordBits.W))))
+  val replyLineData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(c.dataBits.W))))
+  val replyWordData = RegInit(VecInit(Seq.fill(replyDepth)(0.U(32.W))))
+  val replyUseWordData = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyWaitMshr = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyMshrIdx = RegInit(VecInit(Seq.fill(replyDepth)(0.U(mshrBits.W))))
+  val replyWaitOp = RegInit(VecInit(Seq.fill(replyDepth)(false.B)))
+  val replyOpTag = RegInit(VecInit(Seq.fill(replyDepth)(0.U(opTagBits.W))))
+  val replyHead = RegInit(0.U(replyBits.W))
+  val replyCount = RegInit(0.U((replyBits + 1).W))
+  val replySpace = replyCount < replyDepth.U
+  val replyHeadValid = replyValid(replyHead)
+  val replyHeadReady = replyReady(replyHead)
+  val replyPop = WireDefault(false.B)
+
+  io.resp.valid := replyHeadValid && replyHeadReady
+  io.resp.bits.line := replyLine(replyHead)
+  io.resp.bits.lineData := replyLineData(replyHead)
+  io.resp.bits.data := Mux(replyUseWordData(replyHead),
+    replyWordData(replyHead),
+    VecInit(Seq.tabulate(words)(i => replyLineData(replyHead)(32 * i + 31,
+      32 * i)))(replyWordIdx(replyHead)))
+
+  // Operation queue: fills, write-through stores and atomics are issued in
+  // request-processing order onto the single external stream.
+  val opQ = Module(new Queue(new MemOp, opDepth, flow = true, hasFlush = false))
+  opQ.io.enq.valid := false.B
+  opQ.io.enq.bits := 0.U.asTypeOf(new MemOp)
+
+  // ------------------------------------------------------------ request view
+  val req = reqQ.io.deq.bits
+  // Line address for tag/MSHR/fill use is always 64-byte aligned, including a
+  // word-mode lane address (the fill ABI and L2 line read are line-aligned).
+  val reqLineAddr = Cat(req.addr(c.addrBits - 1, offBits), 0.U(offBits.W))
+  val reqIdx = reqLineAddr(offBits + idxBits - 1, offBits)
+  val reqTag = reqLineAddr(c.addrBits - 1, offBits + idxBits)
+  val reqWordIdx = Mux(req.line, 0.U, req.addr(offBits - 1, 2))
+  val reqSector = req.addr(offBits - 1, sectorOffBits)
+  val fullSectorMask = ((1 << sectors) - 1).U(sectors.W)
+  val reqSectorMask = Mux(req.line, fullSectorMask,
+    (1.U(sectors.W) << reqSector))
+
+  // A read hits when every touched sector is valid and the tag matches.
+  val readHitWayVec = VecInit((0 until ways).map { w =>
+    ((validMask(reqIdx)(w) & reqSectorMask) === reqSectorMask) &&
+      (tags(reqIdx)(w) === reqTag)
+  })
+  val readHit = readHitWayVec.asUInt.orR
+  val readHitWay = PriorityEncoder(readHitWayVec)
+  // Writes/atomics only need an existing line to invalidate.
+  val anyHitWayVec = VecInit((0 until ways).map { w =>
+    validMask(reqIdx)(w).orR && (tags(reqIdx)(w) === reqTag)
+  })
+  val anyHit = anyHitWayVec.asUInt.orR
+  val anyHitWay = PriorityEncoder(anyHitWayVec)
+
+  // ------------------------------------------------------------- MSHR view
+  val mshrAnyValid = VecInit(mshrs.map(_.valid)).asUInt.orR
+  val mshrFreeVec = VecInit(mshrs.map(m => !m.valid))
+  val mshrFree = mshrFreeVec.asUInt.orR
+  val mshrFreeIdx = PriorityEncoder(mshrFreeVec)
+  val mshrMergeVec = VecInit(mshrs.map(m =>
+    m.valid && !m.poisoned && (m.lineAddr === reqLineAddr)))
+  val mshrMerge = mshrMergeVec.asUInt.orR
+  val mshrMergeIdx = PriorityEncoder(mshrMergeVec)
+
+  // Ways reserved by an in-flight fill cannot be victims for another miss.
+  // Express the reserved bit as an OR over the MSHR entries to avoid a dynamic
+  // write (and any combinational self-reference) into a wire vector.
+  def wayReserved(w: Int): Bool =
+    VecInit((0 until mshrEntries).map { m =>
+      mshrs(m).valid && (mshrs(m).set === reqIdx) && (mshrs(m).way === w.U)
+    }).asUInt.orR
+  val victimInvalid = VecInit((0 until ways).map { w =>
+    !wayReserved(w) && (validMask(reqIdx)(w) === 0.U)
+  })
+  val victimFree = VecInit((0 until ways).map { w => !wayReserved(w) })
+  val anyVictim = victimFree.asUInt.orR
+  val victimWay = Wire(UInt(wayBits.W))
+  victimWay := lru(reqIdx)
+  for (w <- 0 until ways) {
+    when(victimInvalid(w)) { victimWay := w.U }
+  }
+  when(!victimFree(lru(reqIdx))) {
+    for (w <- 0 until ways) {
+      when(victimFree(w)) { victimWay := w.U }
+    }
+  }
+  val victimWasValid = validMask(reqIdx)(victimWay).orR
+
+  // ------------------------------------------------------------- hit path
+  // A response from the external port completes an operation on this edge;
+  // stall the request worker for that cycle so it cannot merge into an MSHR
+  // that is being retired, or observe a line before its fill installs.
+  val memRespBusy = io.mem.resp.valid
+  val hitPending = RegInit(false.B)
+  val hitReply = RegInit(0.U.asTypeOf(new ReplyEntry))
+  val reqPresent = reqQ.io.deq.valid && !hitPending && !memRespBusy
+  val reqIsRead = !req.write && !req.atomic
+  val isReadHit = reqIsRead && readHit
+  val needMshr = reqIsRead && !readHit && !mshrMerge
+  // Avoid a same-cycle push and pop: the simple single-pointer reply queue
+  // would otherwise have to reconcile two `replyCount` writers.
+  val canProcess = reqPresent && replySpace && !replyPop
+  val canEnqOp = opQ.io.enq.ready
+  val canAlloc = needMshr && mshrFree && anyVictim && canEnqOp
+
+  // Single synchronous data-array read port. Only a hit uses it; the result is
+  // consumed in the following cycle when the hit reply is pushed.
+  val readAddr = WireDefault(0.U(log2Ceil(sets * ways).W))
+  when(canProcess && isReadHit) {
+    readAddr := reqIdx * ways.U + readHitWay
+  }
+  val rdata = data.read(readAddr)
+
+  // Combinational template for the reply produced by this cycle's worker.
+  val curReply = WireDefault(0.U.asTypeOf(new ReplyEntry))
+  val nextOpTag = RegInit(0.U(opTagBits.W))
+  val reqPop = WireDefault(false.B)
+  reqQ.io.deq.ready := reqPop
+  when(canProcess) {
+    when(isReadHit) {
+      // Start the data-array read; the reply is pushed next cycle.
+      curReply.valid := true.B
+      curReply.ready := true.B
+      curReply.line := req.line
+      curReply.wordIdx := reqWordIdx
+      hitReply := curReply
+      lru(reqIdx) := Mux(readHitWay === 0.U, 1.U, 0.U)
+      hitPending := true.B
+      reqPop := true.B
+    }.elsewhen(reqIsRead) {
+      // Read miss: merge into an existing fill or allocate a new MSHR. The
+      // reply is pushed below and marked ready when the fill returns.
+      when(mshrMerge || canAlloc) {
+        val target = Mux(mshrMerge, mshrMergeIdx, mshrFreeIdx)
+        when(!mshrMerge) {
+          // Reserve the victim way immediately so a second miss in the set
+          // cannot pick the same way before the fill returns.
+          mshrs(target).valid := true.B
+          mshrs(target).lineAddr := reqLineAddr
+          mshrs(target).set := reqIdx
+          mshrs(target).way := victimWay
+          mshrs(target).tag := reqTag
+          mshrs(target).poisoned := false.B
+          validMask(reqIdx)(victimWay) := 0.U
+          lru(reqIdx) := Mux(victimWay === 0.U, 1.U, 0.U)
+          opQ.io.enq.valid := true.B
+          opQ.io.enq.bits.kind := 0.U
+          opQ.io.enq.bits.addr := reqLineAddr
+          opQ.io.enq.bits.data := 0.U
+          opQ.io.enq.bits.strb := 0.U
+          opQ.io.enq.bits.mshrIdx := target
+          opQ.io.enq.bits.tag := 0.U
+          opQ.io.enq.bits.atomicOp := 0.U
+          opQ.io.enq.bits.atomicData := 0.U
+          opQ.io.enq.bits.atomicCmp := 0.U
+          opQ.io.enq.bits.atomicSigned := false.B
+        }
+        curReply.valid := true.B
+        curReply.line := req.line
+        curReply.wordIdx := reqWordIdx
+        curReply.waitMshr := true.B
+        curReply.mshrIdx := target
+        reqPop := true.B
+      }
+    }.otherwise {
+      // Write-through store or uncached atomic: invalidate the line and any
+      // in-flight fill for it, then enqueue the external operation.
+      when(canEnqOp) {
+        when(anyHit) { validMask(reqIdx)(anyHitWay) := 0.U }
+        for (m <- 0 until mshrEntries) {
+          when(mshrs(m).valid && (mshrs(m).lineAddr === reqLineAddr)) {
+            mshrs(m).poisoned := true.B
+          }
+        }
+        opQ.io.enq.valid := true.B
+        opQ.io.enq.bits.kind := Mux(req.atomic, 2.U, 1.U)
+        opQ.io.enq.bits.addr := req.addr
+        opQ.io.enq.bits.data := Mux(req.line, req.lineData,
+          req.data.pad(c.dataBits))
+        opQ.io.enq.bits.strb := Mux(req.line, req.lineStrb,
+          req.strb.pad(c.dataBits / 8))
+        opQ.io.enq.bits.mshrIdx := 0.U
+        opQ.io.enq.bits.tag := nextOpTag
+        opQ.io.enq.bits.atomicOp := req.atomicOp
+        opQ.io.enq.bits.atomicData := req.atomicData
+        opQ.io.enq.bits.atomicCmp := req.atomicCmp
+        opQ.io.enq.bits.atomicSigned := req.atomicSigned
+        curReply.valid := true.B
+        curReply.line := req.line
+        curReply.wordIdx := reqWordIdx
+        curReply.useWordData := req.atomic
+        curReply.waitOp := true.B
+        curReply.opTag := nextOpTag
+        nextOpTag := nextOpTag + 1.U
+        reqPop := true.B
+      }
+    }
+  }
+
+  // Push a hit reply the cycle after its data-array read.
+  val pushHit = hitPending && replySpace && !replyPop
+  when(pushHit) { hitPending := false.B }
+
+  // One enqueue site for the reply array: a miss/store/atomic reply from the
+  // worker, or a completed hit reply. They are mutually exclusive because the
+  // worker is stalled while a hit is pending.
+  val replyPush = WireDefault(false.B)
+  val replyPushBits = WireDefault(0.U.asTypeOf(new ReplyEntry))
+  when(canProcess && !isReadHit &&
+       ((reqIsRead && (mshrMerge || canAlloc)) || (!reqIsRead && canEnqOp))) {
+    replyPush := true.B
+    replyPushBits := curReply
+  }
+  when(pushHit) {
+    replyPush := true.B
+    replyPushBits := hitReply
+    replyPushBits.lineData := rdata.asUInt
+  }
+
+  // --------------------------------------------------------- memory engine
+  val memBusy = RegInit(false.B)
+  val memOp = RegInit(0.U.asTypeOf(new MemOp))
+  val opDeq = opQ.io.deq
+  val memFire = WireDefault(false.B)
+
+  io.mem.req.valid := !memBusy && opDeq.valid
+  io.mem.req.bits.write := opDeq.bits.kind === 1.U
+  io.mem.req.bits.addr := opDeq.bits.addr
+  io.mem.req.bits.data := opDeq.bits.data
+  io.mem.req.bits.strb := opDeq.bits.strb
   io.mem.req.bits.id := 0.U
-  // Atomic requests are uncached read-modify-writes: forward them to the next
-  // level and invalidate the line on a hit so no stale copy survives.
-  io.mem.req.bits.atomic := state === sAtomic
-  io.mem.req.bits.atomicOp := reqReg.atomicOp
+  io.mem.req.bits.atomic := opDeq.bits.kind === 2.U
+  io.mem.req.bits.atomicOp := opDeq.bits.atomicOp
   io.mem.req.bits.atomicSize := 2.U
-  io.mem.req.bits.atomicData := reqReg.atomicData
-  io.mem.req.bits.atomicCmp := reqReg.atomicCmp
-  io.mem.req.bits.atomicSigned := reqReg.atomicSigned
-  io.mem.resp.ready := state === sMissFill || state === sWriteMem || state === sAtomic
+  io.mem.req.bits.atomicData := opDeq.bits.atomicData
+  io.mem.req.bits.atomicCmp := opDeq.bits.atomicCmp
+  io.mem.req.bits.atomicSigned := opDeq.bits.atomicSigned
+  io.mem.resp.ready := memBusy
+  opQ.io.deq.ready := false.B
 
-  val fillWords = VecInit(Seq.tabulate(words)(i => io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+  when(io.mem.req.fire) {
+    memFire := true.B
+    memBusy := true.B
+    memOp := opDeq.bits
+    opQ.io.deq.ready := true.B
+  }
 
-  val idx = io.req.bits.addr(offBits + idxBits - 1, offBits)
-  val tg = io.req.bits.addr(c.addrBits - 1, offBits + idxBits)
-  val isHit = valid(idx) && tags(idx) === tg
-
-  switch(state) {
-    is(sIdle) {
-      when(io.req.valid) {
-        reqReg := io.req.bits
-        reqEpoch := flushEpoch
-        when(io.req.bits.atomic) {
-          when(isHit) { valid(idx) := false.B }
-          state := sAtomic
-        }.elsewhen(io.req.bits.write) {
-          when(isHit) {
-            when(valid(idx)) { valid(idx) := false.B }
-            state := sWriteHit
-          }.otherwise {
-            state := sWriteMem
-          }
-        }.otherwise {
-          when(isHit) {
-            state := sHitRead
-          }.otherwise {
-            state := sMissFill
+  val fillWords = VecInit(Seq.tabulate(words)(i =>
+    io.mem.resp.bits.data(32 * i + 31, 32 * i)))
+  when(memBusy && io.mem.resp.valid) {
+    memBusy := false.B
+    when(memOp.kind === 0.U) {
+      // Fill: install both sectors unless a later invalidate poisoned it.
+      val idx = memOp.mshrIdx
+      val set = mshrs(idx).set
+      val way = mshrs(idx).way
+      when(!mshrs(idx).poisoned) {
+        data.write(set * ways.U + way, fillWords)
+        tags(set)(way) := mshrs(idx).tag
+        validMask(set)(way) := fullSectorMask
+        lru(set) := Mux(way === 0.U, 1.U, 0.U)
+      }
+      for (i <- 0 until replyDepth) {
+        when(replyValid(i) && !replyReady(i) && replyWaitMshr(i) &&
+             (replyMshrIdx(i) === idx)) {
+          replyLineData(i) := io.mem.resp.bits.data
+          replyReady(i) := true.B
+        }
+      }
+      mshrs(idx).valid := false.B
+    }.otherwise {
+      for (i <- 0 until replyDepth) {
+        when(replyValid(i) && !replyReady(i) && replyWaitOp(i) &&
+             (replyOpTag(i) === memOp.tag)) {
+          replyReady(i) := true.B
+          when(memOp.kind === 2.U) {
+            replyWordData(i) := io.mem.resp.bits.data(31, 0)
           }
         }
       }
-    }
-    is(sHitRead) {
-      respData := rdata(wordIdx)
-      lineRespData := rdata.asUInt
-      state := sResp
-    }
-    is(sMissFill) {
-      when(io.mem.resp.valid) {
-        when(!io.flush && reqEpoch === flushEpoch) {
-          data.write(lineIdx, fillWords)
-          tags(lineIdx) := tag
-          valid(lineIdx) := true.B
-        }
-        respData := fillWords(wordIdx)
-        lineRespData := io.mem.resp.bits.data
-        state := sResp
-      }
-    }
-    is(sWriteHit) {
-      // Invalidate rather than patch: write-through keeps memory authoritative.
-      state := sWriteMem
-    }
-    is(sWriteMem) {
-      when(io.mem.resp.valid) { state := sResp }
-    }
-    is(sAtomic) {
-      when(io.mem.resp.valid) {
-        // The backing store returns the old word in the low lane.
-        respData := io.mem.resp.bits.data(31, 0)
-        state := sResp
-      }
-    }
-    is(sResp) {
-      when(io.resp.ready) { state := sIdle }
     }
   }
 
-  // Flush: drop every line and bump the epoch. This is the last connect, so it
-  // also wins over a fill in the same cycle (the fill is epoch-gated above).
+  // ------------------------------------------------------------- flush
   when(io.flush) {
-    for (i <- 0 until lines) { valid(i) := false.B }
-    flushEpoch := flushEpoch + 1.U
+    for (s <- 0 until sets) {
+      for (w <- 0 until ways) { validMask(s)(w) := 0.U }
+    }
+    for (m <- 0 until mshrEntries) {
+      when(mshrs(m).valid) { mshrs(m).poisoned := true.B }
+    }
   }
 
-  // Performance counters (docs/perf.md).
+  // ---------------------------------------------------------- reply array
+  when(io.resp.fire) {
+    replyPop := true.B
+    replyValid(replyHead) := false.B
+    replyReady(replyHead) := false.B
+    replyHead := replyHead + 1.U
+    replyCount := replyCount - 1.U
+  }
+  when(replyPush) {
+    val tail = (replyHead +& replyCount)(replyBits - 1, 0)
+    replyValid(tail) := true.B
+    replyReady(tail) := replyPushBits.ready
+    replyLine(tail) := replyPushBits.line
+    replyWordIdx(tail) := replyPushBits.wordIdx
+    replyLineData(tail) := replyPushBits.lineData
+    replyWordData(tail) := replyPushBits.wordData
+    replyUseWordData(tail) := replyPushBits.useWordData
+    replyWaitMshr(tail) := replyPushBits.waitMshr
+    replyMshrIdx(tail) := replyPushBits.mshrIdx
+    replyWaitOp(tail) := replyPushBits.waitOp
+    replyOpTag(tail) := replyPushBits.opTag
+    replyCount := replyCount + 1.U
+  }
+
+  // ------------------------------------------------------------ counters
   val stReadReqs = RegInit(0.U(32.W))
   val stReadHits = RegInit(0.U(32.W))
+  val stReadMisses = RegInit(0.U(32.W))
   val stWriteReqs = RegInit(0.U(32.W))
+  val stWriteHits = RegInit(0.U(32.W))
   val stAtomicReqs = RegInit(0.U(32.W))
   val stMemReqs = RegInit(0.U(32.W))
   val stMemBytes = RegInit(0.U(32.W))
+  val stSectorReads = RegInit(0.U(32.W))
+  val stSectorHits = RegInit(0.U(32.W))
+  val stSectorMisses = RegInit(0.U(32.W))
+  val stEvictions = RegInit(0.U(32.W))
+  val stMshrAllocs = RegInit(0.U(32.W))
+  val stMshrMerges = RegInit(0.U(32.W))
+  val stMshrFull = RegInit(0.U(32.W))
+  val stHitUnderMiss = RegInit(0.U(32.W))
   when(io.perfClear) {
     stReadReqs := 0.U
     stReadHits := 0.U
+    stReadMisses := 0.U
     stWriteReqs := 0.U
+    stWriteHits := 0.U
     stAtomicReqs := 0.U
     stMemReqs := 0.U
     stMemBytes := 0.U
+    stSectorReads := 0.U
+    stSectorHits := 0.U
+    stSectorMisses := 0.U
+    stEvictions := 0.U
+    stMshrAllocs := 0.U
+    stMshrMerges := 0.U
+    stMshrFull := 0.U
+    stHitUnderMiss := 0.U
   }.otherwise {
     when(io.req.fire) {
       when(io.req.bits.atomic) { stAtomicReqs := stAtomicReqs + 1.U }
         .elsewhen(io.req.bits.write) { stWriteReqs := stWriteReqs + 1.U }
-        .otherwise {
-          stReadReqs := stReadReqs + 1.U
-          when(isHit) { stReadHits := stReadHits + 1.U }
-        }
+        .otherwise { stReadReqs := stReadReqs + 1.U }
     }
-    when(io.mem.req.fire) {
+    // Hit/miss/sector/MSHR events are counted when the request is processed.
+    when(canProcess) {
+      when(reqIsRead) {
+        stSectorReads := stSectorReads + PopCount(reqSectorMask).pad(32)
+        when(readHit) {
+          stReadHits := stReadHits + 1.U
+          stSectorHits := stSectorHits + PopCount(reqSectorMask).pad(32)
+          when(mshrAnyValid) { stHitUnderMiss := stHitUnderMiss + 1.U }
+        }.otherwise {
+          stReadMisses := stReadMisses + 1.U
+          stSectorMisses := stSectorMisses + PopCount(reqSectorMask).pad(32)
+          when(mshrMerge) {
+            stMshrMerges := stMshrMerges + 1.U
+          }.elsewhen(mshrFree && anyVictim) {
+            stMshrAllocs := stMshrAllocs + 1.U
+            when(victimWasValid) { stEvictions := stEvictions + 1.U }
+          }
+        }
+      }.otherwise {
+        when(req.write || req.atomic) {
+          when(anyHit) { stWriteHits := stWriteHits + 1.U }
+        }
+      }
+    }
+    // A queued miss that cannot allocate an MSHR (table full or both ways of
+    // its set reserved) counts every waited cycle.
+    when(canProcess && reqIsRead && !readHit && !mshrMerge &&
+         !(mshrFree && anyVictim)) {
+      stMshrFull := stMshrFull + 1.U
+    }
+    when(memFire) {
       stMemReqs := stMemReqs + 1.U
-      stMemBytes := stMemBytes + Mux(io.mem.req.bits.write,
-        PopCount(io.mem.req.bits.strb).pad(32),
-        Mux(io.mem.req.bits.atomic, 4.U(32.W), (lineBytes).U(32.W)))
+      stMemBytes := stMemBytes + Mux(opDeq.bits.kind === 1.U,
+        PopCount(opDeq.bits.strb).pad(32),
+        Mux(opDeq.bits.kind === 2.U, 4.U(32.W), lineBytes.U(32.W)))
     }
   }
   io.stats.readReqs := stReadReqs
   io.stats.readHits := stReadHits
+  io.stats.readMisses := stReadMisses
   io.stats.writeReqs := stWriteReqs
+  io.stats.writeHits := stWriteHits
   io.stats.atomicReqs := stAtomicReqs
   io.stats.memReqs := stMemReqs
   io.stats.memBytes := stMemBytes
+  io.stats.sectorReads := stSectorReads
+  io.stats.sectorHits := stSectorHits
+  io.stats.sectorMisses := stSectorMisses
+  io.stats.evictions := stEvictions
+  io.stats.mshrAllocs := stMshrAllocs
+  io.stats.mshrMerges := stMshrMerges
+  io.stats.mshrFull := stMshrFull
+  io.stats.hitUnderMiss := stHitUnderMiss
+  io.stats.sets := sets.U
+  io.stats.ways := ways.U
+  io.stats.mshrEntries := mshrEntries.U
+  io.stats.sectorBytes := sectorBytes.U
+  io.stats.lineBytes := lineBytes.U
 
 }
 
