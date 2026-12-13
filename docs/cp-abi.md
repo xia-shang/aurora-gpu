@@ -342,6 +342,13 @@ fast clear) is programmed through the host MMIO window `0x0400..0x0434`
 registers at their legacy defaults. Extending the descriptor is deferred with
 the G6.4 driver work.
 
+The CP DRAW path also remains a pre-transformed triangle-list rasterizer: it
+consumes the packed triangle records produced by the earlier VS/raster
+sequence and does not program `PrimitiveAssembler`. Triangle strips/fans and
+indexed input assembly (G6.1b) are reachable through the host assembler window
+(`docs/vulkan-rtl-backend.md` §5.2) and the Vulkan ICD; no CP descriptor field
+changed.
+
 ## 6. Execution sequences
 
 ### 6.1 DISPATCH

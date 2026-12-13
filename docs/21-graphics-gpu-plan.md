@@ -23,8 +23,8 @@ two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
 (G4.3b) are merged; general-compute atomics and RGBA8 storage images (G5)
 landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
 and the SoC UMA DRAM aperture. Next: derivatives/early-Z/Hi-Z, ROP v2 format
-selection in the ICD, strips/fans/index, and P1 SM/memory scale-out. The
-checked-in default remains 1 CU × 2 warps.
+selection in the ICD, primitive restart/adjacency, and P1 SM/memory scale-out.
+The checked-in default remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
@@ -210,7 +210,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | Host-only; RTL triangle list, no cull/clip/index | PA TB + Vulkan clip/cull/provoking-vertex pixel tests; `vkCmdDrawIndexed` |
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`; primitive restart/adjacency still open | `assembler_rtl` list/strip/fan/indexed differential + `indexed_rtl` byte-exact pixel test + negative index/type/range matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | Late-Z only | Early-Z rejects without changing results; Hi-Z conservative differential |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
