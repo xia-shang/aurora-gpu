@@ -497,6 +497,18 @@ object HostRegs {
   val CP_CTX_HANG_HEAD = 0x13f0   // RO: head of the hung command
   val CP_CTX_HANG_OPCODE = 0x13f4 // RO: opcode at the hung head (0 = no header)
 
+  // G7.7 mid-grid preemption/context-restore evidence (0x14f8..0x1508), in the
+  // free slots after the early-Z window. Context selection uses CP_CTX_SEL.
+  // `CP_CTX_PREEMPT` remains the request: for a DISPATCH it stops after the
+  // current workgroup drains (never inside a workgroup); clearing it (or a
+  // write to `CP_CTX_RESUME`) resumes the saved next-WG cursor. See
+  // docs/cp-abi.md §9.5.
+  val CP_CTX_WG_PROGRESS = 0x14f8    // RO next WG: live while running, saved while paused
+  val CP_CTX_SAVED_WG = 0x14fc       // RO saved next-WG cursor (when status bit0)
+  val CP_CTX_PREEMPT_STATUS = 0x1500 // RO bit0 paused, bit1 resumed, bit2 deferred, bit3 unsupported
+  val CP_CTX_PREEMPT_CYCLES = 0x1504 // RO request-to-pause drain cycles (or command boundary)
+  val CP_CTX_RESUME = 0x1508         // W1P: release the selected context's preempt request
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

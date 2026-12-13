@@ -50,6 +50,28 @@ class DrawRequest(c: AuroraConfig) extends Bundle {
   val ropDepthFunc = UInt(2.W)
   val ropBlendMode = UInt(2.W)
   val ropWriteMask = UInt(4.W)
+
+  /** G7.7 mid-grid resume (internal to the CP/DrawEngine pair).
+    *
+    * A preempted `Dispatch` is resumed from an already-decoded descriptor, so
+    * the command processor re-issues this request with `resume` set and the
+    * engine's saved workgroup cursor. A normal request leaves these zero.
+    * The saved cursor is the index of the *next* workgroup to launch, which is
+    * also the value exposed in `CP_CTX_SAVED_WG`.
+    */
+  val resume = Bool()
+  val startIdx = UInt(32.W)
+  val startPhase = UInt(2.W)
+  val startLaunchCount = UInt(32.W)
+  val startFragCount = UInt(32.W)
+}
+
+/** Engine cursor saved at a workgroup boundary (G7.7). */
+class DrawEngineCursor extends Bundle {
+  val idx = UInt(32.W)
+  val phase = UInt(2.W)
+  val launchCount = UInt(32.W)
+  val fragCount = UInt(32.W)
 }
 
 /** Rasterizer control port from the controller's point of view.
@@ -136,6 +158,15 @@ class DrawEngine(c: AuroraConfig) extends Module {
     val faultAccess = Output(UInt(2.W))
     val fragCount = Output(UInt(32.W))
 
+    /** G7.7: a workgroup completed and at least one more is pending. The CP
+      * may stop the grid at this boundary; `cursor` is the next WG index plus
+      * the engine phase needed to resume the command without re-decoding it.
+      * Nothing is saved inside a workgroup: `boundary` is only asserted after
+      * the completion of one WG and before the next launch.
+      */
+    val boundary = Output(Bool())
+    val cursor = Output(new DrawEngineCursor)
+
     val launch = Decoupled(new KernelLaunch(c))
     val wgDone = Flipped(Decoupled(new WgDone))
     val raster = new RasterCtl(c)
@@ -172,6 +203,19 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.faultAddr := faultAddrReg
   io.faultAccess := faultAccessReg
   io.fragCount := fragCountReg
+
+  // G7.7 boundary/cursor: visible every cycle, but `boundary` only pulses on
+  // the completion of a non-final WG. The CP samples it in its launch-wait
+  // state and aborts the engine only after latching the cursor.
+  val wgMatch = io.wgDone.valid &&
+    io.wgDone.bits.wgId === (launchIdx - 1.U)
+  val boundaryNow = state === sWait && wgMatch && !io.wgDone.bits.fault &&
+    launchIdx =/= launchCount
+  io.boundary := boundaryNow
+  io.cursor.idx := launchIdx
+  io.cursor.phase := phase
+  io.cursor.launchCount := launchCount
+  io.cursor.fragCount := fragCountReg
 
   io.req.ready := state === sIdle && !io.abort
 
@@ -230,9 +274,13 @@ class DrawEngine(c: AuroraConfig) extends Module {
   switch(state) {
     is(sIdle) {
       when(io.req.fire) {
+        val resuming = io.req.bits.resume
         reqReg := io.req.bits
-        launchIdx := 0.U
-        fragCountReg := 0.U
+        // A resumed Dispatch starts at the saved next-WG cursor; a fresh
+        // command always starts at zero. Only the opaque descriptor state is
+        // restored, never a partially executed workgroup.
+        launchIdx := Mux(resuming, io.req.bits.startIdx, 0.U)
+        fragCountReg := Mux(resuming, io.req.bits.startFragCount, 0.U)
         faultReg := false.B
         faultCodeReg := 0.U
         faultPcReg := 0.U
@@ -240,9 +288,14 @@ class DrawEngine(c: AuroraConfig) extends Module {
         faultWarpReg := 0.U
         faultAddrReg := 0.U
         faultAccessReg := 0.U
-        phase := Mux(io.req.bits.kind === DrawKind.Draw, pVs, pDispatch)
-        launchCount := io.req.bits.wgCount
-        when(io.req.bits.wgCount === 0.U) {
+        phase := Mux(resuming, io.req.bits.startPhase,
+          Mux(io.req.bits.kind === DrawKind.Draw, pVs, pDispatch))
+        launchCount := Mux(resuming, io.req.bits.startLaunchCount,
+          io.req.bits.wgCount)
+        when(Mux(resuming,
+                 io.req.bits.startIdx >= io.req.bits.startLaunchCount,
+                 io.req.bits.wgCount === 0.U)) {
+          // Degenerate request: nothing left to launch.
           doneReg := true.B
         }.otherwise {
           state := sLaunch
