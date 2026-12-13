@@ -143,6 +143,15 @@ python3 tests/graphics/run_triangle.py --perf-trace build/perf/triangle_perf.jso
 python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
     --html build/perf/triangle.html --chrome-trace build/perf/triangle.chrome.json
 
+# G7.7 compute mid-grid preemption/context restore. The CP bench preempts a
+# fake-CU grid A after N workgroups, runs B, resumes A and compares every
+# output word; it also checks a held-WG negative (watchdog 0x48) and a DRAW
+# deferred/unsupported negative. The system test runs two real compute grids
+# through the Verilator top and compares the 448-word output region with the
+# uninterrupted run and the AISA emulator.
+JOBS=2 tests/cp/run_preempt.sh
+python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
+
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
 # save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
@@ -170,6 +179,20 @@ G7.4 evidence markers in the same 65,376-cycle run: nested IRQs
 `mcu-update-good` accepted, `mcu-update-status`). The RTL evidence registers
 live in the second MCU window `0x1520..0x1558`; the old host window is
 unchanged.
+
+G7.7 evidence markers: `tests/cp/run_preempt.sh` prints
+`CP preempt test: 0 failure(s), ... launches` and `PASS` after checking the
+saved cursor, the request-to-pause drain (`CP_CTX_PREEMPT_CYCLES`), the
+pre-pause/post-pause output words, the two negative paths and the exact
+match of every fake-CU output word after resume. In this tree the directed
+run preempts after three workgroups, saves cursor 3, observes a 31-cycle
+drain in the CP bench (one 32-cycle workgroup, as configured) and resumes to
+completion in 396 cycles. The full RTL run reports `savedWg=3,
+drain=92 cycles, status=0x2, 448 output words identical`. The host-visible
+evidence window is `0x14f8..0x1508`; `tests/test_host_regs.py` checks it does
+not overlap early-Z, L1D v2 or the MCU extension. This is workgroup-boundary
+DISPATCH preemption only: no RF/shared-memory, mid-instruction, mid-warp or
+mid-DRAW state is saved.
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values

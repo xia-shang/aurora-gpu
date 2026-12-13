@@ -154,6 +154,19 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   /** Context that owns the in-flight command (diagnostics). */
   val activeCtx = Output(UInt(log2Ceil(c.cpContexts).W))
 
+  // G7.7 mid-grid preemption evidence.
+  /** Next workgroup index: live while a Dispatch is running, the saved cursor
+    * while that context is paused, 0 when idle. */
+  val preemptProgress = Output(Vec(c.cpContexts, UInt(32.W)))
+  /** Saved next-WG cursor; meaningful only when `preemptStatus` bit0 is set. */
+  val preemptSavedWg = Output(Vec(c.cpContexts, UInt(32.W)))
+  /** bit0 paused at a WG boundary, bit1 resumed since the request, bit2
+    * deferred to a command boundary, bit3 unsupported mid-command (DRAW). */
+  val preemptStatus = Output(Vec(c.cpContexts, UInt(8.W)))
+  /** Cycles from observing the request on an in-flight command to the pause
+    * (or to the command boundary when a pause is impossible). */
+  val preemptCycles = Output(Vec(c.cpContexts, UInt(32.W)))
+
   /** Page-table state of the context that owns the CU MMUs (G7.2).
     *
     * The top-level muxes these onto the CU `mmuCfg` ports while a hardware
@@ -337,6 +350,28 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val evAccessReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
   val evOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
 
+  // G7.7 per-context mid-grid save area. Only a Dispatch is paused between
+  // workgroups; the saved record is the already-validated descriptor plus the
+  // engine cursor (next WG index, phase, launch count, fragment count) and the
+  // command opcode/head. Ring head, fence ack, fault evidence, page table and
+  // scratch were already per context and are not duplicated here.
+  val svValid = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val svReq = RegInit(VecInit(Seq.fill(nCtx)(0.U.asTypeOf(new DrawRequest(c)))))
+  val svIdx = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val svPhase = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
+  val svLaunchCount = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val svFrag = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val svOpcode = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // Status / latency evidence (sticky except where noted).
+  val prePaused = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preResumed = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preDeferred = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preUnsupported = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preCycles = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val preSeen = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val preSeenCycle = RegInit(VecInit(Seq.fill(nCtx)(0.U(64.W))))
+  val preReqPrev = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+
   // Recent ASID -> satp shadow. The CU TLB/PWC tag entries by ASID only, so a
   // cached translation is reusable only while the ASID is still bound to the
   // satp that filled it. A small direct-mapped shadow remembers the last satp
@@ -370,6 +405,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // True when the current fault is a CU launch completion, so the CU's precise
   // PC/lane/address/access evidence is latched with the CP fault.
   val faultFromEngine = WireDefault(false.B)
+  // G7.7: abort the engine after the CP has latched a mid-grid save record.
+  val preemptAbort = WireDefault(false.B)
   // The context a fault belongs to. It is the executing context except in the
   // idle ring-configuration check, where it is the newly selected context.
   val faultCtx = WireDefault(curCtx)
@@ -431,7 +468,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // faults below so the reason is visible.
   val runnable = VecInit((0 until nCtx).map { i =>
     io.rings(i).enable && !faultReg(i) && !io.rings(i).preempt &&
-      !io.rings(i).reset && (heads(i) =/= io.rings(i).tail)
+      !io.rings(i).reset &&
+      (heads(i) =/= io.rings(i).tail || svValid(i))
   })
   val anyRunnable = runnable.asUInt.orR
 
@@ -462,41 +500,58 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       when(anyRunnable) {
         val r = io.rings(schedSel)
         val h = heads(schedSel)
-        when(!isPow2(r.size) || r.size < 64.U ||
-             r.base(5, 0) =/= 0.U ||
-             h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U ||
-             (r.tail - h) > r.size) {
-          // A malformed ring faults only its own context; the scheduler can
-          // keep serving the other rings.
-          faultCtx := schedSel
-          curOpcode := 0.U
-          fail(CpFault.BadConfig)
-        }.otherwise {
-          stateNextRaw := sFetchHdr
-          // Evidence for a hang before the header arrives: opcode unknown.
-          curOpcode := 0.U
-          // Program the incoming context's page table for the next cycle,
-          // before the first command of that context can reach a CU. A cached
-          // translation for this ASID is reusable only if the shadow still
-          // binds that ASID to the same satp; otherwise shoot the ASID down.
-          val newSatp = r.ptSatp
-          val newAsid = newSatp(52, 44)
-          val slot = newAsid(3, 0)
-          val shadowHit = asidShadowValid(slot) &&
-            (asidShadowKey(slot) === newAsid) &&
-            (asidShadowSatp(slot) === newSatp)
-          when(r.ptEnable) {
-            // A miss includes the first use after reset, so an ASID the host
-            // may have used through the legacy global MMU is shot down before
-            // the CP-owned record takes over.
-            when(!shadowHit) {
-              ptFlushAsidPulse := true.B
-              ptFlushAsidVal := newAsid
-            }
-            asidShadowValid(slot) := true.B
-            asidShadowKey(slot) := newAsid
-            asidShadowSatp(slot) := newSatp
+        val resuming = svValid(schedSel)
+        when(!resuming) {
+          when(!isPow2(r.size) || r.size < 64.U ||
+               r.base(5, 0) =/= 0.U ||
+               h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U ||
+               (r.tail - h) > r.size) {
+            // A malformed ring faults only its own context; the scheduler can
+            // keep serving the other rings.
+            faultCtx := schedSel
+            curOpcode := 0.U
+            fail(CpFault.BadConfig)
+          }.otherwise {
+            stateNextRaw := sFetchHdr
+            // Evidence for a hang before the header arrives: opcode unknown.
+            curOpcode := 0.U
           }
+        }.otherwise {
+          // G7.7 resume: re-issue the saved descriptor and engine cursor
+          // without re-reading the command header or descriptor. The ring head
+          // stays at the DISPATCH command until it actually retires, so a
+          // second preemption sees the same command boundary/state.
+          reqReg := svReq(schedSel)
+          reqReg.resume := true.B
+          reqReg.startIdx := svIdx(schedSel)
+          reqReg.startPhase := svPhase(schedSel)
+          reqReg.startLaunchCount := svLaunchCount(schedSel)
+          reqReg.startFragCount := svFrag(schedSel)
+          curOpcode := svOpcode(schedSel)
+          stateNextRaw := sExecReq
+        }
+        // Program the incoming context's page table for the next cycle,
+        // before the first command of that context can reach a CU. A cached
+        // translation for this ASID is reusable only if the shadow still
+        // binds that ASID to the same satp; otherwise shoot the ASID down.
+        // This applies equally to a fresh command and a resumed one.
+        val newSatp = r.ptSatp
+        val newAsid = newSatp(52, 44)
+        val slot = newAsid(3, 0)
+        val shadowHit = asidShadowValid(slot) &&
+          (asidShadowKey(slot) === newAsid) &&
+          (asidShadowSatp(slot) === newSatp)
+        when(r.ptEnable) {
+          // A miss includes the first use after reset, so an ASID the host
+          // may have used through the legacy global MMU is shot down before
+          // the CP-owned record takes over.
+          when(!shadowHit) {
+            ptFlushAsidPulse := true.B
+            ptFlushAsidVal := newAsid
+          }
+          asidShadowValid(slot) := true.B
+          asidShadowKey(slot) := newAsid
+          asidShadowSatp(slot) := newSatp
         }
         curCtx := schedSel
         lastServed := schedSel
@@ -606,6 +661,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           fail(CpFault.BadDescriptor)
         }.otherwise {
           reqReg.kind := DrawKind.Dispatch
+          reqReg.resume := false.B
+          reqReg.startIdx := 0.U
+          reqReg.startPhase := 0.U
+          reqReg.startLaunchCount := 0.U
+          reqReg.startFragCount := 0.U
           reqReg.codeAddr := code64(31, 0)
           reqReg.constAddr := const64(c.addrBits - 1, 0)
           reqReg.entryPc := word(3)
@@ -669,6 +729,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           fail(CpFault.BadDescriptor)
         }.otherwise {
           reqReg.kind := DrawKind.Draw
+          reqReg.resume := false.B
+          reqReg.startIdx := 0.U
+          reqReg.startPhase := 0.U
+          reqReg.startLaunchCount := 0.U
+          reqReg.startFragCount := 0.U
           reqReg.codeAddr := vsCode64(31, 0)
           reqReg.constAddr := vsConst64(c.addrBits - 1, 0)
           reqReg.entryPc := 0.U // the DRAW ABI fixes the VS entry PC at zero
@@ -700,7 +765,16 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sExecReq) {
-      when(engine.io.req.ready) { stateNextRaw := sExecWait }
+      when(engine.io.req.ready) {
+        // A resumed command leaves the saved cursor behind only once the
+        // engine has accepted it. The head still names the DISPATCH command.
+        when(engine.io.req.bits.resume) {
+          svValid(curCtx) := false.B
+          prePaused(curCtx) := false.B
+          preResumed(curCtx) := true.B
+        }
+        stateNextRaw := sExecWait
+      }
     }
 
     is(sExecWait) {
@@ -713,6 +787,46 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         }.otherwise {
           stateNextRaw := sRetire
         }
+        // A request that could not stop the grid mid-command is reported and
+        // takes effect at the command boundary (the existing `runnable`
+        // behavior of a preempted context). This is the loud "deferred" path.
+        when(io.rings(curCtx).preempt) {
+          when(curOpcode === CpOpcode.DISPATCH.U) {
+            preDeferred(curCtx) := true.B
+          }.otherwise {
+            preDeferred(curCtx) := true.B
+            when(curOpcode === CpOpcode.DRAW.U) {
+              preUnsupported(curCtx) := true.B
+            }
+          }
+          when(preSeen(curCtx)) {
+            preCycles(curCtx) :=
+              (io.clockCount - preSeenCycle(curCtx))(31, 0)
+          }
+        }
+      }.elsewhen(engine.io.boundary && io.rings(curCtx).preempt &&
+                 curOpcode === CpOpcode.DISPATCH.U) {
+        // G7.7: the current workgroup has retired and at least one more is
+        // pending. Save the decoded descriptor and the next-WG cursor, then
+        // abort only the engine state (nothing in the CU is partial: WgDone
+        // already drained the workgroup). The ring head stays at the DISPATCH
+        // command and the context leaves the runnable set while `preempt` is
+        // held; clearing it resumes from `svIdx`.
+        svValid(curCtx) := true.B
+        svReq(curCtx) := reqReg
+        svIdx(curCtx) := engine.io.cursor.idx
+        svPhase(curCtx) := engine.io.cursor.phase
+        svLaunchCount(curCtx) := engine.io.cursor.launchCount
+        svFrag(curCtx) := engine.io.cursor.fragCount
+        svOpcode(curCtx) := curOpcode
+        prePaused(curCtx) := true.B
+        preDeferred(curCtx) := false.B
+        preUnsupported(curCtx) := false.B
+        when(preSeen(curCtx)) {
+          preCycles(curCtx) := (io.clockCount - preSeenCycle(curCtx))(31, 0)
+        }
+        preemptAbort := true.B
+        stateNextRaw := sIdle
       }
     }
 
@@ -750,6 +864,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
     is(sRetire) {
       heads(curCtx) := heads(curCtx) + 16.U
+      // The command has fully retired (including any resumed workgroups), so
+      // its mid-grid save record is no longer resumable.
+      svValid(curCtx) := false.B
+      prePaused(curCtx) := false.B
       when(curFlags(0)) {
         fenceAckNext := Mux(io.rings(curCtx).fenceSeq > fenceAckReg(curCtx),
                             io.rings(curCtx).fenceSeq, fenceAckReg(curCtx))
@@ -787,6 +905,27 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // A per-context hang takes priority over the global per-state timeout: the
   // fault code and evidence are specifically about the wedged command.
   when(hangNow) { fail(CpFault.Hang.U(8.W)) }
+
+  // --------------------------------------------- G7.7 preempt latency/status
+  // Observe the request only while a command is live. The drain window starts
+  // at the first cycle the request is seen and ends at the workgroup-boundary
+  // pause (or the command boundary when a mid-command pause is impossible).
+  for (i <- 0 until nCtx) {
+    val req = io.rings(i).preempt
+    when(req && !preReqPrev(i)) {
+      // A fresh request clears the previous result evidence.
+      preResumed(i) := false.B
+      preDeferred(i) := false.B
+      preUnsupported(i) := false.B
+      preCycles(i) := 0.U
+    }
+    when(cmdActive && curCtx === i.U && req && !preSeen(i)) {
+      preSeen(i) := true.B
+      preSeenCycle(i) := io.clockCount
+    }
+    when(!req && !prePaused(i)) { preSeen(i) := false.B }
+    preReqPrev(i) := req
+  }
 
   val stateNext = WireDefault(stateNextRaw)
   // A fault is contained to its context: the CP returns to idle so the other
@@ -832,6 +971,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   when(faultNow) {
     faultReg(faultCtx) := true.B
     faultCodeReg(faultCtx) := faultCodeReq
+    // A faulted command cannot be resumed; drop any mid-grid save record.
+    svValid(faultCtx) := false.B
+    prePaused(faultCtx) := false.B
     evValidReg(faultCtx) := true.B
     evCtxIdReg(faultCtx) := faultCtx
     evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
@@ -874,6 +1016,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       hangOpcodeReg(i) := 0.U
       hangCycleReg(i) := 0.U
       scratchReg(i) := VecInit(Seq.fill(8)(0.U(32.W)))
+      // G7.7: a reset abandons any paused grid and its saved record.
+      svValid(i) := false.B
+      prePaused(i) := false.B
+      preResumed(i) := false.B
+      preDeferred(i) := false.B
+      preUnsupported(i) := false.B
+      preCycles(i) := 0.U
+      preSeen(i) := false.B
       evValidReg(i) := false.B
       evCtxIdReg(i) := 0.U
       evPcReg(i) := 0.U
@@ -920,6 +1070,19 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.faultEvidence(i).addr := evAddrReg(i)
     io.faultEvidence(i).access := evAccessReg(i)
     io.faultEvidence(i).opcode := evOpcodeReg(i)
+    // G7.7: live cursor while this context owns the engine, the saved cursor
+    // while it is paused, zero otherwise. `preemptStatus` bit0 distinguishes a
+    // saved cursor from an idle zero.
+    // Only sExecWait has a valid engine cursor for this command. In the
+    // request/decode states the engine may still hold the previous command's
+    // cursor (including across contexts), so do not expose it as progress.
+    val live = state === sExecWait && curCtx === i.U
+    io.preemptProgress(i) := Mux(live, engine.io.cursor.idx,
+      Mux(svValid(i), svIdx(i), 0.U))
+    io.preemptSavedWg(i) := svIdx(i)
+    io.preemptStatus(i) := Cat(0.U(4.W), preUnsupported(i), preDeferred(i),
+      preResumed(i), prePaused(i))
+    io.preemptCycles(i) := preCycles(i)
   }
 
   // ------------------------------------------------------------------ engine
@@ -927,7 +1090,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   engine.io.req.bits := reqReg
   // Abort only the context that faulted (or was reset), never a healthy
   // context that happens to share the device. Registered state avoids the
-  // combinational loop through the engine's ready/done handshake.
+  // combinational loop through the engine's ready/done handshake. A G7.7
+  // mid-grid pause uses the same one-cycle abort after latching the cursor.
   engine.io.abort := faultReg(curCtx) ||
-    (state =/= sIdle && io.rings(curCtx).reset)
+    (state =/= sIdle && io.rings(curCtx).reset) || preemptAbort
 }

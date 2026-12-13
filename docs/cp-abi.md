@@ -26,10 +26,17 @@ virtual address to different physical pages; context 0 resets to the legacy
 `--ring-multi` SoC stage that runs the same vecadd kernel over the same VAs in
 two contexts with private page tables.
 
+G7.7 adds **mid-grid (workgroup-boundary) preemption for compute DISPATCH**
+with a per-context save/restore record (§9.6). A DISPATCH may stop after its
+current workgroup retires; the next workgroup index and the validated
+descriptor are saved, another context runs, and the grid resumes with the same
+workgroup sequence. It is deliberately not register-file- or
+mid-instruction preemption, and graphics DRAW remains command-boundary.
+
 Still G7 target, not in this slice: a shared GPU MMU/PASID beyond the per-CU
 MMU, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, mid-command (instruction/warp/triangle) preemption and full context
-save/restore of RF/shared/scores. CP ring/descriptor reads and the CP memory
+shootdown, instruction/warp/triangle preemption and full context save/restore
+of RF/shared/scores. CP ring/descriptor reads and the CP memory
 master remain physical; the per-context page tables translate CU kernel
 accesses only. The policy and remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
@@ -75,7 +82,7 @@ instantiated once per context and has no cross-context side effect.
 | `rings[i].fenceSeq` | in | 64 | Host fence sequence for context `i`; sampled on DRAW and `flags.fence-after` |
 | `rings[i].irqMask` | in | 4 | Per-bit IRQ mask for context `i` |
 | `rings[i].priority` | in | 2 | Strict scheduler priority, 3 highest; ties are round-robin |
-| `rings[i].preempt` | in | 1 | Boundary-first preempt: finish the current command, then do not schedule until cleared |
+| `rings[i].preempt` | in | 1 | Preempt request: for a DISPATCH stop after the current workgroup drains (G7.7); other commands finish at their command boundary. The context is skipped until cleared |
 | `rings[i].reset` | in | 1 | Clear context `i`'s head/fence/IRQ/fault/scratch (and abort its in-flight command) |
 | `rings[i].clearFault` | in | 1 | Clear context `i`'s fault and resume it at the saved head |
 | `rings[i].irqClear` | in | 1 | Clear context `i`'s sticky `irqStatus` (one-cycle pulse or level) |
@@ -757,9 +764,16 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x1418` | `CP_CTX_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
 | `0x141c` | `CP_CTX_FAULT_OPCODE` | RO | opcode at the faulting command head |
 | `0x1420` | `CP_CTX_FAULT_INFO` | RO | valid/context/lane/warp/access (§7.2) |
+| `0x14f8` | `CP_CTX_WG_PROGRESS` | RO | next workgroup index while a DISPATCH runs, saved cursor while paused (G7.7) |
+| `0x14fc` | `CP_CTX_SAVED_WG` | RO | saved next-workgroup cursor; valid when `CP_CTX_PREEMPT_STATUS.bit0` |
+| `0x1500` | `CP_CTX_PREEMPT_STATUS` | RO | bit0 paused at a WG boundary, bit1 resumed, bit2 deferred, bit3 unsupported mid-command (G7.7) |
+| `0x1504` | `CP_CTX_PREEMPT_CYCLES` | RO | last request-to-pause drain in CP cycles (or to the command boundary) |
+| `0x1508` | `CP_CTX_RESUME` | W1P | write bit0=1 to clear the selected context's preempt request and resume its saved cursor |
 
 The evidence rows sit after the L2 sector/ECC window but are still addressed by
-`CP_CTX_SEL`; `CU_FAULT*` (`0x1424..0x1430`) is a separate CU0 window.
+`CP_CTX_SEL`; `CU_FAULT*` (`0x1424..0x1430`) is a separate CU0 window. The G7.7
+rows live in the free slots after the G6.3 early-Z block (`0x14e0..0x14f4`)
+and before the G7.4 MCU extension (`0x1520`).
 
 ### 9.5 Context scheduler, isolation and preemption
 
@@ -798,9 +812,13 @@ The evidence rows sit after the L2 sector/ECC window but are still addressed by
   Already-launched CU/rasterizer/ROP work is
   **not** cancelled; drain it separately. The host should disable the context
   or set `tail = 0` first if the reset ring should not replay.
-- `preempt(i)` is boundary-first: the current command finishes, the context is
-  skipped while `preempt` is set, and clearing it resumes at the saved head.
-  This is a software-scheduling tool; it cannot abort a long DISPATCH/DRAW.
+- `preempt(i)` is a preemption request. For a **DISPATCH** it now stops at the
+  next workgroup boundary (§9.6) and saves the cursor; for `DRAW` and every
+  other command it remains command-boundary: the current command finishes, the
+  context is skipped while `preempt` is set, and clearing it resumes at the
+  saved head. `CP_CTX_RESUME` is an explicit equivalent of clearing the bit.
+  This is a software-scheduling tool; it cannot abort a long DRAW or an
+  individual workgroup that does not drain (the watchdog reports that case).
 - Hang detection is per context: `CP_CTX_WATCHDOG` is a cycle threshold that
   arms only while that context owns an in-flight command and clears at
   completion. On expiry it latches `0x48` for that context, records
@@ -811,6 +829,48 @@ The evidence rows sit after the L2 sector/ECC window but are still addressed by
   full recovery path. The counter is not armed for an idle/enabled ring, and
   a non-zero threshold is ignored while the command is not in flight.
 
+### 9.6 Mid-grid preemption and context restore (G7.7)
+
+A compute grid is a sequence of workgroups launched one at a time by the shared
+`DrawEngine`. G7.7 adds a **workgroup-boundary** stop for a `DISPATCH`; no
+workgroup is ever split and no instruction, warp, register file or shared
+memory is saved.
+
+Request and resume:
+
+- Set `CP_CTX_PREEMPT.bit0` (or drive `rings[i].preempt`). The CP samples it
+  only after the in-flight workgroup returns `WgDone` and before the next WG
+  launches. The paused command records the validated descriptor, the next-WG
+  cursor, its engine phase/counts and the opcode; the ring head stays at the
+  DISPATCH command, so the context is not retired and its fence sequence/ack,
+  fault evidence, page table and scratch remain untouched.
+- `CP_CTX_WG_PROGRESS` reports the live next-WG index while the grid runs and
+  the saved index after the pause. `CP_CTX_SAVED_WG` is that saved cursor;
+  `CP_CTX_PREEMPT_STATUS.bit0` says it is valid.
+- The context is skipped while the request is held, so another context's ring
+  can run. Clear the request (or write `CP_CTX_RESUME`) to make it runnable
+  again; the CP re-issues the saved descriptor with `startIdx=savedWg` and the
+  grid continues at exactly that workgroup. Head advances only when the
+  DISPATCH finally retires.
+- `CP_CTX_PREEMPT_CYCLES` records the request-to-pause drain (one workgroup's
+  completion). The drain is bounded by the normal `WgDone` latency; a
+  workgroup that never drains is not silently paused — the per-context hang
+  watchdog (`0x48`) reports it, as in §9.5.
+- Rejection/reporting: a request during `DRAW` or another multi-phase command
+  sets `PREEMPT_STATUS.bit2` (deferred) and `.bit3` (unsupported mid-command)
+  and takes effect only at the command boundary. A `DISPATCH` that reaches its
+  final workgroup before pausing sets only `.bit2`. `reset(i)` drops any saved
+  record. Attempts inside a workgroup, with barriers outstanding, or with any
+  other unsupported state therefore report and drain/abort; they never corrupt
+  a partial workgroup.
+
+The state saved per context is exactly what can change between workgroups:
+the CP ring head (implicitly, by not advancing it), fence sequence/ack, IRQ and
+fault records, the selected page-table record, the dispatch descriptor
+(`codeAddr`, `constAddr`, `entryPc`, `GRID`/`BLOCK` dimensions) and the
+next-workgroup index. CU state is not saved because the CP waits for `WgDone`,
+which is emitted only after the workgroup's CU state has drained.
+
 ## 10. Build and verification
 
 ```sh
@@ -819,6 +879,8 @@ scripts/sbt.sh hw compile
 scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
 JOBS=2 tests/cp/run.sh          # legacy single-ring (context 0) bench
 JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
+JOBS=2 tests/cp/run_preempt.sh  # G7.7 mid-grid preempt/restore bench
+python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh
@@ -861,6 +923,27 @@ the watchdog must latch `0x48` at the configured threshold with
 `_HANG_HEAD`/`_HANG_OPCODE` evidence, leave context 0 running, resume
 context 1 after `clearFault`, prove an idle armed ring does not fire, and
 finally recover a second hang with `CP_CTX_RESET`.
+
+`tests/cp/run_preempt.sh` is the focused G7.7 bench. A fake one-workgroup CU
+backend writes a deterministic output word per lane. The bench runs grid A
+alone (golden), grid B alone (golden), then preempts A after three launched
+workgroups, runs B to completion, resumes A, and compares every output word to
+the uninterrupted runs. It checks the saved cursor, the measured drain
+(`CP_CTX_PREEMPT_CYCLES`, bounded by one workgroup), that A's head does not
+advance while paused, and that B cannot disturb the saved cursor. It also
+checks two negative paths: a held workgroup (barrier-outstanding analogue)
+is never paused mid-workgroup and instead reports watchdog `0x48`, and a DRAW
+request is reported deferred/unsupported and stops only at its command
+boundary. A passing run prints `CP preempt test: 0 failure(s)` and `PASS`.
+
+`tests/run_preempt_sim.py` is the full RTL version: it assembles two real
+compute grids (`tests/programs/preempt_grid.s`), runs the Verilator top with
+A preempted after three workgroups and B interleaved, and requires the complete
+448-word output region (A `0x2000`, B `0x2400`) to be word-identical to the
+uninterrupted run and to the AISA reference emulator. It reads the saved
+cursor, drain and resume evidence through the host window. It is registered as
+the `preempt_rtl` CTest when the Vulkan build is configured with
+`AURORA_SIM`, and as `preempt-rtl` in `tests/run_all_sim.sh`.
 
 The bench covers NOP, DISPATCH (3 workgroups), FENCE (twice, including the
 DRAW fence with the host sequence), DRAW (2 VS workgroups, raster with

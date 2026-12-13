@@ -381,6 +381,11 @@ struct Options {
 };
 
 static Options opt;
+// A script that drives the CP directly has its own completion conditions and
+// does not use the legacy host CONTROL/STATUS grid. `E` marks that mode so the
+// final legacy-status check (which would report "kernel did not complete")
+// does not fail it.
+static bool scriptCpOnly = false;
 static std::vector<uint8_t> mem(MEM_BYTES, 0);
 static VAuroraTop *dut;
 static uint64_t cycle_count = 0;
@@ -1688,6 +1693,49 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       std::string n; if (!(ss >> n)) { fprintf(stderr, "script %d: bad C\n", lineno); return false; }
       uint64_t ncyc = std::strtoull(n.c_str(), nullptr, 0);
       for (uint64_t i = 0; i < ncyc; i++) step();
+    } else if (cmd == "X" || cmd == "Y") {
+      // Wait for a host-visible register condition:
+      //   X <addr> <mask> <value> [maxCycles]   (read & mask) == value
+      //   Y <addr> <mask> <value> [maxCycles]   (read & mask) >= value
+      // This is how a script waits for a CP context boundary without a
+      // hard-coded sleep. `maxCycles` defaults to the simulator limit.
+      std::string as, ms, vs;
+      if (!(ss >> as >> ms >> vs)) {
+        fprintf(stderr, "script %d: bad %s\n", lineno, cmd.c_str());
+        return false;
+      }
+      const uint16_t addr = (uint16_t)std::strtoull(as.c_str(), nullptr, 0);
+      const uint32_t mask = (uint32_t)std::strtoull(ms.c_str(), nullptr, 0);
+      const uint32_t want = (uint32_t)std::strtoull(vs.c_str(), nullptr, 0);
+      std::string cs;
+      uint64_t limit = max_cycles;
+      if (ss >> cs) limit = std::strtoull(cs.c_str(), nullptr, 0);
+      uint64_t t0 = cycle_count;
+      bool ok = false;
+      while (cycle_count - t0 < limit) {
+        const uint32_t got = host_read(addr) & mask;
+        if (cmd == "X" ? (got == want) : (got >= want)) { ok = true; break; }
+        step();
+      }
+      if (!ok) {
+        fprintf(stderr, "script: %s TIMEOUT addr=0x%x mask=0x%x want=0x%x got=0x%x\n",
+                cmd.c_str(), addr, mask, want, host_read(addr) & mask);
+        return false;
+      }
+      fprintf(stderr, "script: %s addr=0x%x -> 0x%x after %llu cycles\n",
+              cmd.c_str(), addr, host_read(addr) & mask,
+              (unsigned long long)(cycle_count - t0));
+    } else if (cmd == "RG") {
+      // Print one host register (evidence for a directed script).
+      std::string as;
+      if (!(ss >> as)) { fprintf(stderr, "script %d: bad RG\n", lineno); return false; }
+      const uint16_t addr = (uint16_t)std::strtoull(as.c_str(), nullptr, 0);
+      fprintf(stderr, "reg[0x%04x]=0x%x (%u)\n", addr, host_read(addr),
+              host_read(addr));
+    } else if (cmd == "E") {
+      // The script drives the CP directly; do not require the legacy host
+      // grid STATUS bit at exit.
+      scriptCpOnly = true;
     } else if (cmd == "FW") {
       std::string p;
       if (!(ss >> p)) { fprintf(stderr, "script %d: bad FW\n", lineno); return false; }
@@ -2436,7 +2484,9 @@ int main(int argc, char **argv) {
   // record is folded into MMU_FAULT[31:24] (host reg 0x01f0) when the CU
   // reports done.  Print it for both the faulted and the non-completed case
   // so a failing differential names the ISA fault code, not just "status=6".
-  if (status & 0x4) {
+  if (scriptCpOnly) {
+    // The directed script already waited on the CP context/fence conditions.
+  } else if (status & 0x4) {
     const uint32_t f = host_read(0x01f0);
     std::cerr << "*** kernel faulted (status=0x" << std::hex << status << ")\n";
     std::cerr << "fault: code=" << ((f >> 24) & 0xffu)
@@ -2448,7 +2498,7 @@ int main(int argc, char **argv) {
   } else if (!(status & 0x2)) {
     std::cerr << "*** kernel did not complete (status=0x" << std::hex << status << ")\n";
   }
-  if (!(status & 0x2) || (status & 0x4)) {
+  if (!scriptCpOnly && (!(status & 0x2) || (status & 0x4))) {
     std::cerr << "    dbg: pc=0x" << host_read(0x60) << " state=0x" << host_read(0x64)
               << " inst=0x" << host_read(0x6c) << host_read(0x68)
               << " active=0x" << host_read(0x70) << " flags=0x" << host_read(0x74)
@@ -2472,5 +2522,5 @@ int main(int argc, char **argv) {
 
   dut->final();
   delete dut;
-  return (status & 0x2) ? 0 : 2;
+  return scriptCpOnly ? 0 : ((status & 0x2) ? 0 : 2);
 }

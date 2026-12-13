@@ -716,6 +716,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_WATCHDOG.U(16.W) -> cpWatchdog(cpCtxSel),
       HostRegs.CP_CTX_HANG_HEAD.U(16.W) -> cpSelStatus.hangHead,
       HostRegs.CP_CTX_HANG_OPCODE.U(16.W) -> cpSelStatus.hangOpcode,
+      // G7.7 mid-grid preemption evidence (selected context).
+      HostRegs.CP_CTX_WG_PROGRESS.U(16.W) -> cp.io.preemptProgress(cpCtxSel),
+      HostRegs.CP_CTX_SAVED_WG.U(16.W) -> cp.io.preemptSavedWg(cpCtxSel),
+      HostRegs.CP_CTX_PREEMPT_STATUS.U(16.W) ->
+        Cat(0.U(24.W), cp.io.preemptStatus(cpCtxSel)),
+      HostRegs.CP_CTX_PREEMPT_CYCLES.U(16.W) -> cp.io.preemptCycles(cpCtxSel),
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
@@ -996,6 +1002,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_PREEMPT.U(16.W)) {
         cpPreempt(cpCtxSel) := io.host.wdata(0)
+      }
+      is(HostRegs.CP_CTX_RESUME.U(16.W)) {
+        // Explicit resume: release the request. The CP resumes a saved
+        // mid-grid cursor on its next scheduling pass.
+        when(io.host.wdata(0)) { cpPreempt(cpCtxSel) := false.B }
       }
       // G7.2 per-context page-table state. Programming these while the
       // context is idle takes effect on its next schedule; the CP pulses

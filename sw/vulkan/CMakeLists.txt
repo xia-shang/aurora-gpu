@@ -832,6 +832,17 @@ set_tests_properties(storage_images_rtl PROPERTIES
 # the Chrome Trace JSON plus the perf summariser (tools/perf/aurora_api_trace.py).
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  # G7.7 mid-grid preemption/context-restore system test. It uses the same
+  # Verilator top as the RTL backend and is skipped when no simulator exists.
+  if(AURORA_SIM)
+    add_test(NAME preempt_rtl
+      COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_preempt_sim.py"
+              --sim "${AURORA_SIM}")
+    set_tests_properties(preempt_rtl PROPERTIES
+      SKIP_RETURN_CODE 77
+      TIMEOUT 3600
+      ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  endif()
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.
