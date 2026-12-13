@@ -86,7 +86,7 @@
 /* G7.4 power/idle policy and interrupt diagnostics (docs/11-gpu-mcu.md §3.5). */
 #define MCU_REG_PWR_CTL              0xe8u  /* RW bit0 enable, [15:8] threshold */
 #define MCU_REG_PWR_STATE            0xecu  /* W: bit0 1=idle, 0=active */
-#define MCU_REG_IRQ_STATS0           0xf0u  /* RW depth/pending/lost/trap stats */
+#define MCU_REG_IRQ_STATS0           0xf0u  /* RW depth/pending/lost/fence stats */
 #define MCU_REG_IRQ_STATS1           0xf4u  /* RW handler/nested totals */
 #define MCU_REG_IRQ_ORDER            0xf8u  /* RW last four IRQ sources */
 #define MCU_REG_BOOT_INFO            0xfcu  /* RW version/update status/len */

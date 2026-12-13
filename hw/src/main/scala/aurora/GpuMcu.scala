@@ -93,7 +93,7 @@ object McuMmio {
   val PWR_CTL = 0xe8              // RW bit0 enable, [15:8] quiet threshold
   val PWR_STATE = 0xec            // W: bit0 1 = enter idle, 0 = leave idle
   val IRQ_STATS0 = 0xf0           // RW [7:0] max depth, [15:8] pending nested,
-                                  //    [23:16] lost, [31:24] trap events
+                                  //    [23:16] lost, [31:24] fence events
   val IRQ_STATS1 = 0xf4           // RW [15:0] handler entries, [31:16] nested
   val IRQ_ORDER = 0xf8            // RW last four IRQ sources (2 bits each)
   val BOOT_INFO = 0xfc            // RW [7:0] version, [15:8] update status,
