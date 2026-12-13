@@ -70,6 +70,43 @@ object FloatToQ16 {
     Mux(nan, 0.U, Mux(inf, 0.U, low16))
   }
 
+  /** Parity (0 even, 1 odd) of `floor(x)` for the MIRRORED_REPEAT address
+    * mode.  Only the integer part's least-significant bit is needed: for
+    * normal values the bit at weight 2^0 of the significand is selected; for
+    * magnitudes below one `floor` is 0 (positive) or -1 (negative, handled by
+    * the caller); for magnitudes of at least 2^24 every representable value is
+    * an even integer, so the bit is 0 (the dynamic shift wraps and yields 0).
+    */
+  private def intParity(bits: UInt): UInt = {
+    val exp = bits(30, 23)
+    val frac = bits(22, 0)
+    val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
+    val sh = exp.pad(32) - 127.U(32.W)  // wraps huge for exp < 127
+    val idx = 23.U(32.W) - sh
+    val bit = (mant.pad(64) >> idx)(0)
+    Mux(exp === 0.U, 0.U, bit)
+  }
+
+  /** MIRRORED_REPEAT coordinate as Q16.16 in 0..65536 (17 bits).
+    *
+    * `mirror(x) = frac(x)` when `floor(x)` is even, `1 - frac(x)` when odd.
+    * The parity is taken from the F32 bits, never from floating-point
+    * arithmetic, so the RTL and emulator agree exactly.  Exactly integral
+    * odd coordinates map to 1.0 (0x10000), which the tap index clamp handles
+    * like the edge of a REPEAT period.  NaN/infinity map to 0.
+    */
+  def mirrored(bits: UInt): UInt = {
+    val sign = bits(31)
+    val frac = fractional(bits)
+    val hasFrac = frac =/= 0.U
+    val truncParity = intParity(bits)
+    val parity = Mux(sign,
+      truncParity ^ Mux(hasFrac, 1.U(1.W), 0.U(1.W)), truncParity)
+    val fp = frac.pad(17)
+    val m = Mux(parity === 1.U, 65536.U(17.W) - fp, fp)
+    Mux(isNaN(bits) || isInf(bits), 0.U(17.W), m)
+  }
+
   def apply(bits: UInt, repeat: Bool): UInt =
     Mux(repeat, fractional(bits), clamped(bits))
 
@@ -451,9 +488,14 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texHeight = Reg(UInt(32.W))
   val texRowPitch = Reg(UInt(32.W))
   val texFilter = Reg(Bool())
-  val texWrapU = Reg(Bool())
-  val texWrapV = Reg(Bool())
-  val texFormat = Reg(UInt(2.W))
+  val texWrapU = Reg(UInt(2.W))
+  val texWrapV = Reg(UInt(2.W))
+  val texFormat = Reg(UInt(4.W))
+  val texCompressed = RegInit(false.B)
+  val texBlockBytes = RegInit(8.U(8.W))
+  val texIsInt = RegInit(false.B)
+  val texSignedInt = RegInit(false.B)
+  val texBorderMode = RegInit(0.U(2.W))
   val texMips = Reg(UInt(4.W))
   val texMipStride = Reg(UInt(32.W))
   val texSrgb = Reg(Bool())
@@ -580,7 +622,147 @@ class TextureUnit(c: AuroraConfig) extends Module {
   ).map(_.U(32.W)))
 
   // ---------------------------------------------------------------------
-  // Counters
+  // Block-compressed decode (BC1..BC5, RTL/emulator normative contract).
+  //
+  // The exact integer contract is shared with sw/aurora_asm/emu.py and
+  // sw/vulkan/src/backend/bc_decode.h:
+  //   * RGB565 expands by bit replication (5->8, 6->8);
+  //   * BC1/BC2/BC3 colour endpoints are interpolated on the expanded 8-bit
+  //     values with truncating integer division: c2=(2*c0+c1)/3,
+  //     c3=(c0+2*c1)/3; BC2/BC3 always use four colours, BC1 uses three plus
+  //     transparent black when color0 <= color1, with c2=(c0+c1)/2;
+  //   * BC3/BC4 alpha endpoints use (a0>a1) ? 8-value : 6-value+0/255 mode
+  //     with truncating /7 and /5 interpolation;
+  //   * BC2 alpha is four nibbles per texel expanded as a*17;
+  //   * BC4 is one alpha block (R, A=255); BC5 is two alpha blocks (R,G).
+  // The reciprocal multiplies below are exact for the bounded operand range
+  // (x < 32768): floor(x/3)=(x*21846)>>16, /5=(x*13108)>>16, /7=(x*9363)>>16.
+  // ---------------------------------------------------------------------
+  def div3(x: UInt): UInt =
+    ((x.pad(32) * 21846.U(32.W)) >> 16)(7, 0)
+  def div5(x: UInt): UInt =
+    ((x.pad(32) * 13108.U(32.W)) >> 16)(7, 0)
+  def div7(x: UInt): UInt =
+    ((x.pad(32) * 9363.U(32.W)) >> 16)(7, 0)
+
+  def exp565(v: UInt): (UInt, UInt, UInt) = {
+    val r = v(15, 11)
+    val g = v(10, 5)
+    val b = v(4, 0)
+    (Cat(r, r(4, 2)), Cat(g, g(5, 4)), Cat(b, b(4, 2)))
+  }
+
+  /** BC1/BC2/BC3 colour block -> RGBA8.  `force4` selects the always-four
+    * colour mode used by BC2/BC3 (BC1 compares the two endpoints). */
+  def bcColor(block: UInt, texel: UInt,
+              force4: Bool): (UInt, UInt, UInt, UInt) = {
+    val c0 = block(15, 0)
+    val c1 = block(31, 16)
+    val (r0, g0, b0) = exp565(c0)
+    val (r1, g1, b1) = exp565(c1)
+    val four = force4 || c0 > c1
+    val r2 = Mux(four, div3(2.U * r0 +& r1), (r0 +& r1) >> 1)
+    val g2 = Mux(four, div3(2.U * g0 +& g1), (g0 +& g1) >> 1)
+    val b2 = Mux(four, div3(2.U * b0 +& b1), (b0 +& b1) >> 1)
+    val r3 = div3(r0 +& 2.U * r1)
+    val g3 = div3(g0 +& 2.U * g1)
+    val b3 = div3(b0 +& 2.U * b1)
+    val idx = (block(63, 32) >> (texel << 1))(1, 0)
+    val transparent = idx === 3.U && !four
+    val r = Mux(transparent, 0.U, MuxLookup(idx, r0)(Seq(
+      1.U -> r1, 2.U -> r2, 3.U -> r3)))
+    val g = Mux(transparent, 0.U, MuxLookup(idx, g0)(Seq(
+      1.U -> g1, 2.U -> g2, 3.U -> g3)))
+    val b = Mux(transparent, 0.U, MuxLookup(idx, b0)(Seq(
+      1.U -> b1, 2.U -> b2, 3.U -> b3)))
+    val a = Mux(transparent, 0.U, 255.U)
+    (r, g, b, a)
+  }
+
+  /** BC3/BC4 alpha block -> 8-bit alpha for one texel. */
+  def bcAlpha(block: UInt, texel: UInt): UInt = {
+    val a0 = block(7, 0)
+    val a1 = block(15, 8)
+    val eight = a0 > a1
+    val t2 = Mux(eight, div7(6.U * a0 +& a1), div5(4.U * a0 +& a1))
+    val t3 = Mux(eight, div7(5.U * a0 +& 2.U * a1),
+      div5(3.U * a0 +& 2.U * a1))
+    val t4 = Mux(eight, div7(4.U * a0 +& 3.U * a1),
+      div5(2.U * a0 +& 3.U * a1))
+    val t5 = Mux(eight, div7(3.U * a0 +& 4.U * a1), div5(a0 +& 4.U * a1))
+    val t6 = Mux(eight, div7(2.U * a0 +& 5.U * a1), 0.U)
+    val t7 = Mux(eight, div7(a0 +& 6.U * a1), 255.U)
+    val idx = (block(63, 16) >> (texel * 3.U))(2, 0)
+    MuxLookup(idx, a0)(Seq(
+      1.U -> a1, 2.U -> t2, 3.U -> t3, 4.U -> t4, 5.U -> t5,
+      6.U -> t6, 7.U -> t7))
+  }
+
+  /** BC2 explicit four-bit alpha block -> 8-bit alpha. */
+  def bc2Alpha(block: UInt, texel: UInt): UInt = {
+    val nib = (block(63, 0) >> (texel << 2))(3, 0)
+    (nib * 17.U)(7, 0)
+  }
+
+  /** Extract the 8- or 16-byte compressed block containing `addr` from a cache
+    * line.  The descriptors enforce block-size alignment, so a block never
+    * straddles the 64-byte line. */
+  def block8(line: UInt, addr: UInt): UInt =
+    (line >> (addr(5, 3) * 64.U))(63, 0)
+  def block16(line: UInt, addr: UInt): UInt =
+    (line >> (addr(5, 4) * 128.U))(127, 0)
+
+  /** Decode one texel of a compressed format from the two candidate block
+    * extractions.  Format 4/5 BC1, 6/7 BC2, 8/9 BC3, 10 BC4, 11 BC5. */
+  def decodeTap(b16: UInt, b8: UInt, texel: UInt,
+                fmt: UInt): (UInt, UInt, UInt, UInt) = {
+    val c1 = bcColor(b8, texel, false.B)
+    val c2b = bcColor(b16(127, 64), texel, true.B)
+    val c2a = bc2Alpha(b16(63, 0), texel)
+    val c3b = bcColor(b16(127, 64), texel, true.B)
+    val c3a = bcAlpha(b16(63, 0), texel)
+    val c4a = bcAlpha(b8, texel)
+    val c5r = bcAlpha(b16(63, 0), texel)
+    val c5g = bcAlpha(b16(127, 64), texel)
+    val r = MuxLookup(fmt, c1._1)(Seq(
+      4.U -> c1._1, 5.U -> c1._1, 6.U -> c2b._1, 7.U -> c2b._1,
+      8.U -> c3b._1, 9.U -> c3b._1, 10.U -> c4a, 11.U -> c5r))
+    val g = MuxLookup(fmt, c1._2)(Seq(
+      4.U -> c1._2, 5.U -> c1._2, 6.U -> c2b._2, 7.U -> c2b._2,
+      8.U -> c3b._2, 9.U -> c3b._2, 10.U -> 0.U, 11.U -> c5g))
+    val b = MuxLookup(fmt, c1._3)(Seq(
+      4.U -> c1._3, 5.U -> c1._3, 6.U -> c2b._3, 7.U -> c2b._3,
+      8.U -> c3b._3, 9.U -> c3b._3, 10.U -> 0.U, 11.U -> 0.U))
+    val a = MuxLookup(fmt, c1._4)(Seq(
+      4.U -> c1._4, 5.U -> c1._4, 6.U -> c2a, 7.U -> c2a,
+      8.U -> c3a, 9.U -> c3a, 10.U -> 255.U, 11.U -> 255.U))
+    (r, g, b, a)
+  }
+
+  // ---------------------------------------------------------------------
+  // Address-mode helpers.
+  // ---------------------------------------------------------------------
+
+  /** True when an F32 coordinate lies strictly outside [0,1] (the
+    * CLAMP_TO_BORDER test).  NaN and infinities are outside. */
+  def outside01(bits: UInt): Bool = {
+    val mag = Cat(0.U(1.W), bits(30, 0))
+    val one = "h3f800000".U(32.W)
+    val negNonZero = bits(31) === 1.U && mag =/= 0.U
+    negNonZero || mag > one
+  }
+
+  /** Q16 coordinate transform for wrap mode 0 clamp, 1 repeat, 2 mirrored
+    * repeat, 3 clamp-to-border (the border test happens before sampling, so
+    * the coordinate itself is clamped here). */
+  def coordQ16(bits: UInt, mode: UInt): UInt = {
+    val frac = FloatToQ16.fractional(bits).pad(17)
+    MuxLookup(mode, FloatToQ16.clamped(bits))(Seq(
+      1.U -> frac,
+      2.U -> FloatToQ16.mirrored(bits),
+      3.U -> FloatToQ16.clamped(bits)))
+  }
+
   // ---------------------------------------------------------------------
   val stInsts = RegInit(0.U(32.W))
   val stTlds = RegInit(0.U(32.W))
@@ -671,12 +853,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
     val h = if (i == 0) texHeight else texHeight >> i
     Mux(h === 0.U, 1.U, h)
   })
+  val mipRowsV = VecInit((0 until 13).map { i =>
+    Mux(texCompressed, (mipH(i) + 3.U) >> 2, mipH(i))
+  })
   val mipPitchV = VecInit((0 until 13).map { i =>
-    if (i == 0) texRowPitch else mipW(i) << 2
+    if (i == 0) texRowPitch
+    else Mux(texCompressed,
+      (((mipW(i) + 3.U) >> 2) * texBlockBytes), mipW(i) << 2)
   })
   val mipOffAcc = scala.collection.mutable.ArrayBuffer[UInt](0.U(64.W))
   for (i <- 0 until 12) {
-    mipOffAcc += mipOffAcc(i) + (mipPitchV(i).pad(64) * mipH(i).pad(64))
+    mipOffAcc += mipOffAcc(i) + (mipPitchV(i).pad(64) * mipRowsV(i).pad(64))
   }
   val mipOffV = VecInit(mipOffAcc.toSeq)
   val mipBaseV = VecInit((0 until 13).map { i =>
@@ -688,8 +875,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
   def setupTaps(level: UInt, lane: UInt): Unit = {
     val w = mipW(level)
     val h = mipH(level)
-    val qu = FloatToQ16(reqReg.u(lane(4, 0)), texWrapU)
-    val qv = FloatToQ16(reqReg.v(lane(4, 0)), texWrapV)
+    val qu = coordQ16(reqReg.u(lane(4, 0)), texWrapU)
+    val qv = coordQ16(reqReg.v(lane(4, 0)), texWrapV)
     val sx = qu * w
     val sy = qv * h
     val fxs = sx.asSInt.pad(51) - 32768.S(51.W)
@@ -752,12 +939,17 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val tapCountNext = Mux(reqReg.tld || nearest, 1.U(3.W), 4.U(3.W))
 
   def texelAddress(x: UInt, y: UInt): UInt = {
-    val wide = curBase.pad(64) + y.pad(64) * curPitch.pad(64) +
-      (x << 2).pad(64)
+    val row = Mux(texCompressed, y >> 2, y)
+    val col = Mux(texCompressed, (x >> 2) * texBlockBytes, x << 2)
+    val wide = curBase.pad(64) + row.pad(64) * curPitch.pad(64) +
+      col.pad(64)
     wide(addrBits - 1, 0)
   }
 
-  val curTapAddr = texelAddress(tapX(tapIdx(1, 0)), tapY(tapIdx(1, 0)))
+  val curTapX = tapX(tapIdx(1, 0))
+  val curTapY = tapY(tapIdx(1, 0))
+  val curTapAddr = texelAddress(curTapX, curTapY)
+  val curTexel = Cat(curTapY(1, 0), curTapX(1, 0))
 
   val cacheWord = (cache.io.resp.bits.line >>
     (curTapAddr(5, 2) * 32.U))(31, 0)
@@ -817,25 +1009,45 @@ class TextureUnit(c: AuroraConfig) extends Module {
       val mipStride = desc(351, 320)
       val flags = desc(383, 352)
       val mips = Mux(mipCountRaw <= 1.U, 1.U(4.W), mipCountRaw(3, 0))
+      val integer = format === 2.U || format === 3.U
+      val compressed = format >= 4.U && format <= 11.U
+      // BC1/BC4 carry one 8-byte block; BC2/BC3/BC5 two 8-byte halves.
+      val blockBytes = Mux(
+        format === 6.U || format === 7.U || format === 8.U ||
+          format === 9.U || format === 11.U, 16.U(8.W), 8.U(8.W))
+      val rowBytes = Mux(compressed,
+        (((width + 3.U) >> 2) * blockBytes), width << 2)
+      val blockAlign = (rowPitch(7, 0) & (blockBytes - 1.U)) =/= 0.U ||
+        (base & (blockBytes - 1.U).pad(64)) =/= 0.U ||
+        (mipStride =/= 0.U && (mipStride(7, 0) & (blockBytes - 1.U)) =/= 0.U)
       val bad = width === 0.U || height === 0.U || width > 4096.U ||
-        height > 4096.U || rowPitch < (width << 2) || filter > 1.U ||
-        wrapU > 1.U || wrapV > 1.U ||
-        // RGBA8_UNORM (0) and RGBA8_SRGB (1) only; 2/3 (integer) and
-        // everything else fault loudly.
-        format > 1.U ||
+        height > 4096.U || rowPitch < rowBytes || filter > 1.U ||
+        wrapU > 3.U || wrapV > 3.U ||
+        // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5.
+        format > 11.U || (compressed && blockAlign) ||
+        // Integer formats have no filtering and no sRGB decode.
+        (integer && (filter === 1.U || flags(0))) ||
         mipCountRaw > 13.U || (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
-        (flags & "hffff00fc".U(32.W)) =/= 0.U
+        // Reserved flags: bits 4..7 and 16..31; bits 2..3 select the border
+        // colour (0 transparent black, 1 opaque black, 2 opaque white).
+        (flags & "hffff00f0".U(32.W)) =/= 0.U || flags(3, 2) > 2.U
       texBase := base
       texWidth := width
       texHeight := height
       texRowPitch := rowPitch
       texFilter := filter(0)
-      texWrapU := wrapU(0)
-      texWrapV := wrapV(0)
-      texFormat := format(1, 0)
+      texWrapU := wrapU(1, 0)
+      texWrapV := wrapV(1, 0)
+      texFormat := format(3, 0)
+      texCompressed := compressed
+      texBlockBytes := blockBytes
+      texIsInt := integer
+      texSignedInt := format === 3.U
+      texBorderMode := flags(3, 2)
       texMips := mips
       texMipStride := mipStride
-      texSrgb := (format === 1.U) || flags(0)
+      texSrgb := format === 1.U || format === 5.U || format === 7.U ||
+        format === 9.U || flags(0)
       texTrilinear := flags(1) && filter(0) && mips > 1.U
       texLodBias := flags(15, 8).asSInt
       descBad := bad
@@ -857,6 +1069,20 @@ class TextureUnit(c: AuroraConfig) extends Module {
         respFaultCode := 3.U
         respFaultLane := nextLane
         state := sResp
+      }.elsewhen(!reqReg.tld &&
+          ((texWrapU === 3.U && outside01(uBits)) ||
+           (texWrapV === 3.U && outside01(vBits)))) {
+        // CLAMP_TO_BORDER: any coordinate strictly outside [0,1] returns the
+        // border colour without filtering.  Modes 0/1/2 from descriptor flags
+        // bits 2..3: transparent black, opaque black, opaque white.
+        val one = Mux(texIsInt, 1.U(32.W), "h3f800000".U(32.W))
+        val zero = 0.U(32.W)
+        val white = texBorderMode === 2.U
+        outR(laneCur(4, 0)) := Mux(white, one, zero)
+        outG(laneCur(4, 0)) := Mux(white, one, zero)
+        outB(laneCur(4, 0)) := Mux(white, one, zero)
+        outA(laneCur(4, 0)) := Mux(texBorderMode === 0.U, zero, one)
+        laneCur := nextLane + 1.U
       }.otherwise {
         laneCur := nextLane
         tapCount := tapCountNext
@@ -890,13 +1116,16 @@ class TextureUnit(c: AuroraConfig) extends Module {
       cacheReqValid := true.B
       cacheReqAddr := curTapAddr
       val hitWord = (cache.io.hitLine >> (curTapAddr(5, 2) * 32.U))(31, 0)
+      val (hr, hg, hb, ha) =
+        decodeTap(block16(cache.io.hitLine, curTapAddr),
+          block8(cache.io.hitLine, curTapAddr), curTexel, texFormat)
       when(cache.io.hitValid) {
         // The common case: a hit is returned combinationally, so a tap costs
         // one cycle instead of a request/response round trip.
-        cR(tapIdx(1, 0)) := hitWord(7, 0)
-        cG(tapIdx(1, 0)) := hitWord(15, 8)
-        cB(tapIdx(1, 0)) := hitWord(23, 16)
-        cA(tapIdx(1, 0)) := hitWord(31, 24)
+        cR(tapIdx(1, 0)) := Mux(texCompressed, hr, hitWord(7, 0))
+        cG(tapIdx(1, 0)) := Mux(texCompressed, hg, hitWord(15, 8))
+        cB(tapIdx(1, 0)) := Mux(texCompressed, hb, hitWord(23, 16))
+        cA(tapIdx(1, 0)) := Mux(texCompressed, ha, hitWord(31, 24))
         when(tapIdx + 1.U === tapCount) {
           state := sBlend
         }.otherwise {
@@ -908,11 +1137,15 @@ class TextureUnit(c: AuroraConfig) extends Module {
     }
     is(sTapWait) {
       cacheRespReady := true.B
+      val rline = cache.io.resp.bits.line
+      val (rr, rg, rb, ra) =
+        decodeTap(block16(rline, curTapAddr), block8(rline, curTapAddr),
+          curTexel, texFormat)
       when(cache.io.resp.valid) {
-        cR(tapIdx(1, 0)) := cacheWord(7, 0)
-        cG(tapIdx(1, 0)) := cacheWord(15, 8)
-        cB(tapIdx(1, 0)) := cacheWord(23, 16)
-        cA(tapIdx(1, 0)) := cacheWord(31, 24)
+        cR(tapIdx(1, 0)) := Mux(texCompressed, rr, cacheWord(7, 0))
+        cG(tapIdx(1, 0)) := Mux(texCompressed, rg, cacheWord(15, 8))
+        cB(tapIdx(1, 0)) := Mux(texCompressed, rb, cacheWord(23, 16))
+        cA(tapIdx(1, 0)) := Mux(texCompressed, ra, cacheWord(31, 24))
         when(tapIdx + 1.U === tapCount) {
           state := sBlend
         }.otherwise {
@@ -961,8 +1194,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         val fg = Mux(passIdx === 1.U, mipBlend(firstG, g), g)
         val fb = Mux(passIdx === 1.U, mipBlend(firstB, b), b)
         val fa = Mux(passIdx === 1.U, mipBlend(firstA, a), a)
+        def intEnc(c: UInt): UInt =
+          Mux(texSignedInt, Cat(Fill(24, c(7)), c), Cat(0.U(24.W), c))
         def encode(c: UInt): UInt =
-          Mux(texSrgb, srgbToF32(c), u8ToF32(c))
+          Mux(texIsInt, intEnc(c),
+            Mux(texSrgb, srgbToF32(c), u8ToF32(c)))
         outR(laneCur(4, 0)) := encode(fr)
         outG(laneCur(4, 0)) := encode(fg)
         outB(laneCur(4, 0)) := encode(fb)

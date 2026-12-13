@@ -34,7 +34,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import isa, mma, srgb
+from . import bc, isa, mma, srgb
 
 __all__ = [
     "Fault", "FaultCode", "Result", "run", "load_program_words", "main",
@@ -1668,13 +1668,16 @@ class _Sim:
     # -- texture ----------------------------------------------------------
     def _exec_tex(self, warp: _Warp, inst: isa.Instruction,
                   mask: int) -> None:
-        """G6.6c: RGBA8 2D TEX/TXL/TLD with mips, trilinear and sRGB.
+        """G6.6d: 2D TEX/TXL/TLD with mips, trilinear, address modes and BC.
 
         This is the normative model the RTL TB and the raw-kernel differential
         compare against.  The descriptor lives in the constant bank; texels
         live in flat device memory.  TLD always fetches mip 0 with integer
         coordinates; TEX uses the descriptor LOD bias; TXL takes an explicit
-        LOD from ra+2.  Anisotropy, cube/array images and integer formats are
+        LOD from ra+2.  RGBA8 UNORM/sRGB, RGBA8 UINT/SINT (nearest only) and
+        BC1..BC5 block-compressed formats are supported; CLAMP_TO_EDGE,
+        REPEAT, MIRRORED_REPEAT and CLAMP_TO_BORDER (three border colours) are
+        the address modes.  Anisotropy, cube/array images and depth compare are
         rejected loudly.
         """
         op = inst.op_base
@@ -1711,15 +1714,36 @@ class _Sim:
         mip_count = int.from_bytes(bank[desc_off + 36:desc_off + 40], "little")
         mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
         flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
+        integer = bc.is_integer(fmt)
+        compressed = bc.is_compressed(fmt)
+        block_bytes = bc.block_bytes(fmt) if compressed else 0
         if (width == 0 or height == 0 or width > 4096 or height > 4096 or
-                pitch < width * 4 or filt > 1 or wrap_u > 1 or wrap_v > 1):
+                filt > 1 or wrap_u > 3 or wrap_v > 3):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
-                         "wrap 0/1, pitch >= width*4)")
-        if fmt not in (0, 1):
+                         "wrap 0..3)")
+        if fmt > 11:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
-                         "RGBA8_SRGB=1; integer formats are deferred)")
+                         "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
+                         "BC1..BC5=4..11)")
+        row_bytes = (((width + 3) // 4) * block_bytes
+                     if compressed else width * 4)
+        if pitch < row_bytes:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX row pitch {pitch} is below the {row_bytes}-byte "
+                         "row")
+        if compressed and (pitch % block_bytes != 0 or
+                           base % block_bytes != 0 or
+                           (mip_stride != 0 and
+                            mip_stride % block_bytes != 0)):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX BC base/pitch/mip stride must be aligned to "
+                         f"{block_bytes} bytes")
+        if integer and (filt != 0 or (flags & 0x1)):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "TEX integer formats need nearest filtering and no "
+                         "sRGB decode")
         mips = 1 if mip_count <= 1 else mip_count
         if mips > 13:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -1729,13 +1753,20 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        if flags & ~0xFF03:
+        if flags & ~0xFF0F:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
-                         "bits (valid: bit0 sRGB, bit1 trilinear, 8..15 bias)")
-        srgb_decode = fmt == 1 or bool(flags & 0x1)
+                         "bits (valid: bit0 sRGB, bit1 trilinear, "
+                         "bits2..3 border colour, 8..15 bias)")
+        if ((flags >> 2) & 0x3) > 2:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX border colour {((flags >> 2) & 0x3)} is not "
+                         "supported (0 transparent black, 1 opaque black, "
+                         "2 opaque white)")
+        srgb_decode = fmt in (1, 5, 7, 9) or bool(flags & 0x1)
         trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
+        border_mode = (flags >> 2) & 0x3
 
         def q16(x: float, repeat: bool) -> int:
             if math.isnan(x) or math.isinf(x):
@@ -1749,6 +1780,19 @@ class _Sim:
                 return 1 << 16
             return int(math.floor(float(x) * 65536.0))
 
+        def q16_mirror(x: float) -> int:
+            if math.isnan(x) or math.isinf(x):
+                return 0
+            frac = q16(x, True)
+            return frac if (math.floor(x) & 1) == 0 else 65536 - frac
+
+        def coord_q16(x: float, mode: int) -> int:
+            if mode == 1:
+                return q16(x, True)
+            if mode == 2:
+                return q16_mirror(x)
+            return q16(x, False)
+
         def clamp_index(i: int, n: int) -> int:
             if i < 0:
                 return 0
@@ -1758,18 +1802,25 @@ class _Sim:
 
         # Mip geometry.  Level 0 keeps the descriptor width/height/pitch; a
         # zero stride means the levels are tightly packed after level 0 (the
-        # ICD layout), otherwise level i starts at base + i*mip_stride with a
-        # tightly packed row pitch of max(1, width>>i)*4.
+        # ICD layout), otherwise level i starts at base + i*mip_stride.  For
+        # block-compressed formats the pitch is bytes per 4-row block line.
         def level_dims(i: int) -> tuple[int, int]:
             return (max(1, width >> i), max(1, height >> i))
 
         def level_pitch(i: int) -> int:
-            return pitch if i == 0 else level_dims(i)[0] * 4
+            if i == 0:
+                return pitch
+            w = level_dims(i)[0]
+            return (((w + 3) // 4) * block_bytes) if compressed else w * 4
+
+        def level_rows(i: int) -> int:
+            h = level_dims(i)[1]
+            return ((h + 3) // 4) if compressed else h
 
         level_off = [0] * mips
         for i in range(1, mips):
             level_off[i] = level_off[i - 1] + level_pitch(i - 1) * \
-                level_dims(i - 1)[1]
+                level_rows(i - 1)
 
         def level_base(i: int) -> int:
             if mip_stride:
@@ -1778,6 +1829,17 @@ class _Sim:
 
         def texel(i: int, x: int, y: int,
                   lane: int) -> tuple[int, int, int, int]:
+            if compressed:
+                bs = block_bytes
+                addr = (level_base(i) + (y >> 2) * level_pitch(i) +
+                        (x >> 2) * bs)
+                if addr < 0 or addr + bs > len(self.memory):
+                    raise _Fault(
+                        FaultCode.PAGE_FAULT,
+                        f"TEX mip {i} block ({x >> 2},{y >> 2}) is outside "
+                        "memory", lane)
+                return bc.decode(fmt, bytes(self.memory[addr:addr + bs]),
+                                 (y & 3) * 4 + (x & 3))
             addr = level_base(i) + y * level_pitch(i) + 4 * x
             if addr < 0 or addr + 4 > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,
@@ -1785,7 +1847,11 @@ class _Sim:
                              lane)
             return tuple(self.memory[addr:addr + 4])  # type: ignore[return-value]
 
-        def to_f32(c: int) -> int:
+        def encode(c: int) -> int:
+            if integer:
+                if fmt == 3 and c >= 128:
+                    return (c - 256) & MASK32
+                return c & 0xFF
             if srgb_decode:
                 return srgb.decode_u8(c)
             return _f32_bits(float(c) / 255.0)
@@ -1820,6 +1886,20 @@ class _Sim:
                 out.append((val + (1 << 31)) >> 32)
             return tuple(out)  # type: ignore[return-value]
 
+        def outside01(x: float) -> bool:
+            return not math.isfinite(x) or x < 0.0 or x > 1.0
+
+        def border_rgba() -> tuple[int, int, int, int]:
+            if integer:
+                one = 1
+                return (one, one, one, one) if border_mode == 2 else \
+                    (0, 0, 0, (0 if border_mode == 0 else 1))
+            one = _f32_bits(1.0)
+            zero = _f32_bits(0.0)
+            if border_mode == 2:
+                return one, one, one, one
+            return zero, zero, zero, (zero if border_mode == 0 else one)
+
         for lane in _lanes(mask):
             if tld:
                 x = isa.sign_extend(
@@ -1831,39 +1911,43 @@ class _Sim:
                                  f"TLD texel ({x},{y}) outside "
                                  f"{width}x{height}", lane)
                 c = texel(0, x, y, lane)
-                out = [to_f32(v) for v in c]
+                out = [encode(v) for v in c]
             else:
                 u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
                 v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
-                qu = q16(u, wrap_u == 1)
-                qv = q16(v, wrap_v == 1)
-                lodf = 0.0
-                if txl:
-                    lodf = _f32(self._read_reg(warp, lane, inst.ra + 2,
-                                               inst.ra_uni))
-                    if not math.isfinite(lodf):
-                        lodf = 0.0
-                lodf = min(max(lodf, 0.0), 32.0)
-                lq = int(math.floor(lodf * 65536.0))
-                # The descriptor bias is Q4.4: value/16 in real units, so
-                # convert to Q16.16 by multiplying by 65536 (not 4096).
-                lq += int(round(lod_bias * 65536.0))
-                lq = min(max(lq, 0), (mips - 1) << 16)
-                if trilinear:
-                    a = lq >> 16
-                    wgt = lq & 0xFFFF
-                    b = min(a + 1, mips - 1)
-                    if a == b:
-                        wgt = 0
-                    ca = sample_level(a, qu, qv, lane)
-                    cb = sample_level(b, qu, qv, lane)
-                    c = tuple(
-                        (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768) >> 16
-                        for ch in range(4))  # type: ignore[assignment]
+                if ((wrap_u == 3 and outside01(u)) or
+                        (wrap_v == 3 and outside01(v))):
+                    out = list(border_rgba())
                 else:
-                    mip = min((lq + 0x8000) >> 16, mips - 1)
-                    c = sample_level(mip, qu, qv, lane)
-                out = [to_f32(v) for v in c]
+                    qu = coord_q16(u, wrap_u)
+                    qv = coord_q16(v, wrap_v)
+                    lodf = 0.0
+                    if txl:
+                        lodf = _f32(self._read_reg(warp, lane, inst.ra + 2,
+                                                   inst.ra_uni))
+                        if not math.isfinite(lodf):
+                            lodf = 0.0
+                    lodf = min(max(lodf, 0.0), 32.0)
+                    lq = int(math.floor(lodf * 65536.0))
+                    # The descriptor bias is Q4.4: value/16 in real units, so
+                    # convert to Q16.16 by multiplying by 65536 (not 4096).
+                    lq += int(round(lod_bias * 65536.0))
+                    lq = min(max(lq, 0), (mips - 1) << 16)
+                    if trilinear:
+                        a = lq >> 16
+                        wgt = lq & 0xFFFF
+                        b = min(a + 1, mips - 1)
+                        if a == b:
+                            wgt = 0
+                        ca = sample_level(a, qu, qv, lane)
+                        cb = sample_level(b, qu, qv, lane)
+                        c = tuple(
+                            (ca[ch] * (65536 - wgt) + cb[ch] * wgt + 32768)
+                            >> 16 for ch in range(4))  # type: ignore[assignment]
+                    else:
+                        mip = min((lq + 0x8000) >> 16, mips - 1)
+                        c = sample_level(mip, qu, qv, lane)
+                    out = [encode(v) for v in c]
             for n in range(4):
                 self._write_reg(warp, lane, inst.rd + n, out[n])
 

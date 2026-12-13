@@ -271,6 +271,7 @@ struct VkSampler_T {
     VkSamplerAddressMode address_u = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VkSamplerAddressMode address_v = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
     VkSamplerMipmapMode mipmap_mode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    VkBorderColor border_color = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
     float min_lod = 0.0f;
     float max_lod = 0.0f;
     float mip_lod_bias = 0.0f;
@@ -763,10 +764,59 @@ bool is_numeric_color_format(VkFormat format) {
            format == VK_FORMAT_R16G16B16A16_UNORM;
 }
 
+// G6.6d: block-compressed sampled formats. BC1/BC4 are 8-byte blocks; BC2,
+// BC3 and BC5 are 16-byte blocks (two 8-byte halves).
+uint32_t format_bytes_per_pixel(VkFormat format);  // defined below
+
+bool is_bc_image_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+        case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC4_UNORM_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+uint32_t bc_block_bytes(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_BC2_UNORM_BLOCK:
+        case VK_FORMAT_BC2_SRGB_BLOCK:
+        case VK_FORMAT_BC3_UNORM_BLOCK:
+        case VK_FORMAT_BC3_SRGB_BLOCK:
+        case VK_FORMAT_BC5_UNORM_BLOCK:
+            return 16;
+        default:
+            return 8;
+    }
+}
+
+// Bytes on one storage row: pixels are packed 4-byte RGBA8, compressed rows
+// hold ceil(width/4) blocks.
+uint64_t format_row_bytes(VkFormat format, uint32_t width) {
+    if (is_bc_image_format(format))
+        return static_cast<uint64_t>((width + 3) / 4) * bc_block_bytes(format);
+    return static_cast<uint64_t>(width) * format_bytes_per_pixel(format);
+}
+
+uint32_t format_row_count(VkFormat format, uint32_t height) {
+    return is_bc_image_format(format) ? (height + 3) / 4 : height;
+}
+
 // Formats the sampled-image path (TEX/TLD) accepts: UNORM and sRGB share the
-// same 4-byte layout, only the decode differs.
+// same 4-byte layout, only the decode differs; BC1..BC5 blocks decode to
+// RGBA8 before filtering.  Integer RGBA8 formats are intentionally absent:
+// the SPIR-V path has no integer sampler type, so they fail loudly instead of
+// returning silently wrong floats.
 bool is_sampled_color_format(VkFormat format) {
-    return is_color_image_format(format) || is_srgb_image_format(format);
+    return is_color_image_format(format) || is_srgb_image_format(format) ||
+           is_bc_image_format(format);
 }
 
 bool is_depth_image_format(VkFormat format) {
@@ -876,6 +926,14 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         return (usage & ~allowed) == 0;
     }
+    if (is_bc_image_format(format)) {
+        // Compressed images are sample/transfer sources: the decoder is in
+        // the TEX unit, and there is no attachment or storage path.
+        const VkImageUsageFlags bc_allowed =
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+        return usage != 0 && (usage & ~bc_allowed) == 0;
+    }
     if (is_srgb_image_format(format)) {
         // G6.8: the ROP encodes sRGB writes, so an sRGB attachment is now a
         // legal render target in addition to sampled/transfer usage.
@@ -931,12 +989,14 @@ uint32_t image_mip_height(const VkImage_T* image, uint32_t mip) {
 }
 uint64_t image_mip_pitch(const VkImage_T* image, uint32_t mip) {
     if (mip == 0) return image->row_pitch;
-    return static_cast<uint64_t>(image_mip_width(image, mip)) * 4ull;
+    return format_row_bytes(image->info.format, image_mip_width(image, mip));
 }
 uint64_t image_mip_offset(const VkImage_T* image, uint32_t mip) {
     uint64_t off = 0;
     for (uint32_t i = 0; i < mip; ++i)
-        off += image_mip_pitch(image, i) * image_mip_height(image, i);
+        off += image_mip_pitch(image, i) *
+               format_row_count(image->info.format,
+                                image_mip_height(image, i));
     return off;
 }
 uint64_t image_mip_size(const VkImage_T* image) {
@@ -1914,8 +1974,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             if (!is_sampled_color_format(image->info.format)) {
-                *error = "sampled image must be VK_FORMAT_R8G8B8A8_UNORM or "
-                         "VK_FORMAT_R8G8B8A8_SRGB";
+                *error = "sampled image must be RGBA8 UNORM/SRGB or a "
+                         "BC1/BC2/BC3/BC4/BC5 block format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             const uint32_t tex = aurora::abi::texture_descriptor_offset(
@@ -1935,16 +1995,24 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                                                 VK_FILTER_LINEAR
                                         ? 1u
                                         : 0u;
+            auto wrap_mode = [](VkSamplerAddressMode m) -> uint32_t {
+                switch (m) {
+                    case VK_SAMPLER_ADDRESS_MODE_REPEAT:
+                        return aurora::abi::TEXTURE_ADDRESS_REPEAT;
+                    case VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT:
+                        return aurora::abi::TEXTURE_ADDRESS_MIRROR;
+                    case VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER:
+                        return aurora::abi::TEXTURE_ADDRESS_BORDER;
+                    default:
+                        return aurora::abi::TEXTURE_ADDRESS_CLAMP;
+                }
+            };
             const uint32_t wrap_u =
-                img.sampler &&
-                        img.sampler->address_u == VK_SAMPLER_ADDRESS_MODE_REPEAT
-                    ? 1u
-                    : 0u;
+                img.sampler ? wrap_mode(img.sampler->address_u)
+                            : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             const uint32_t wrap_v =
-                img.sampler &&
-                        img.sampler->address_v == VK_SAMPLER_ADDRESS_MODE_REPEAT
-                    ? 1u
-                    : 0u;
+                img.sampler ? wrap_mode(img.sampler->address_v)
+                            : aurora::abi::TEXTURE_ADDRESS_CLAMP;
             uint8_t* d = constants->data() + tex;
             std::memcpy(d + aurora::abi::TEXTURE_TEXEL_BASE, &base, 8);
             std::memcpy(d + aurora::abi::TEXTURE_WIDTH, &width, 4);
@@ -1953,11 +2021,48 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(d + aurora::abi::TEXTURE_FILTER, &filter, 4);
             std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_U, &wrap_u, 4);
             std::memcpy(d + aurora::abi::TEXTURE_ADDRESS_V, &wrap_v, 4);
-            const bool srgb =
-                image->info.format == VK_FORMAT_R8G8B8A8_SRGB;
-            const uint32_t format = srgb
-                ? aurora::abi::TEXTURE_FORMAT_RGBA8_SRGB
-                : aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
+            uint32_t format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
+            bool srgb = false;
+            switch (image->info.format) {
+                case VK_FORMAT_R8G8B8A8_UNORM:
+                    format = aurora::abi::TEXTURE_FORMAT_RGBA8_UNORM;
+                    break;
+                case VK_FORMAT_R8G8B8A8_SRGB:
+                    format = aurora::abi::TEXTURE_FORMAT_RGBA8_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC1_UNORM;
+                    break;
+                case VK_FORMAT_BC1_RGBA_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC1_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_BC2_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC2_UNORM;
+                    break;
+                case VK_FORMAT_BC2_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC2_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_BC3_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC3_UNORM;
+                    break;
+                case VK_FORMAT_BC3_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC3_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_BC4_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC4_UNORM;
+                    break;
+                case VK_FORMAT_BC5_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_BC5_UNORM;
+                    break;
+                default:
+                    *error =
+                        "sampled image format has no TEX descriptor encoding";
+                    return VK_ERROR_FORMAT_NOT_SUPPORTED;
+            }
             std::memcpy(d + aurora::abi::TEXTURE_FORMAT, &format, 4);
             // The view's level range bounds sampling; the descriptor layout is
             // the image's packed ladder starting at mip 0.
@@ -1972,6 +2077,26 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (img.sampler &&
                 img.sampler->mipmap_mode == VK_SAMPLER_MIPMAP_MODE_LINEAR)
                 flags |= aurora::abi::TEXTURE_FLAG_TRILINEAR;
+            if (wrap_u == aurora::abi::TEXTURE_ADDRESS_BORDER ||
+                wrap_v == aurora::abi::TEXTURE_ADDRESS_BORDER) {
+                uint32_t border = 0;
+                if (img.sampler) {
+                    switch (img.sampler->border_color) {
+                        case VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK:
+                        case VK_BORDER_COLOR_INT_OPAQUE_BLACK:
+                            border = 1;
+                            break;
+                        case VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE:
+                        case VK_BORDER_COLOR_INT_OPAQUE_WHITE:
+                            border = 2;
+                            break;
+                        default:
+                            border = 0;
+                            break;
+                    }
+                }
+                flags |= border << aurora::abi::TEXTURE_BORDER_SHIFT;
+            }
             // The shader path has no derivative source, so the implicit LOD
             // is 0 + mipLodBias clamped by the sampler's [minLod, maxLod].
             float bias = img.sampler ? img.sampler->mip_lod_bias : 0.0f;
@@ -4038,25 +4163,36 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t mip = r.imageSubresource.mipLevel;
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
     const uint64_t mip_base = image_mip_offset(image, mip);
+    const bool compressed = is_bc_image_format(image->info.format);
     const uint64_t row_bytes =
-        (r.bufferRowLength ? r.bufferRowLength : width) * 4ull;
-    const uint64_t image_row_bytes = static_cast<uint64_t>(width) * 4ull;
-    for (uint32_t y = 0; y < height; ++y) {
-        const uint64_t img_off = mip_base +
-                                 static_cast<uint64_t>(r.imageOffset.y + y) *
-                                     mip_pitch +
-                                 static_cast<uint64_t>(r.imageOffset.x) * 4ull;
+        compressed ? format_row_bytes(image->info.format, width)
+                   : static_cast<uint64_t>(width) * 4ull;
+    const uint64_t rows =
+        compressed ? format_row_count(image->info.format, height) : height;
+    const uint64_t buffer_row_bytes =
+        compressed
+            ? row_bytes
+            : (r.bufferRowLength ? r.bufferRowLength : width) * 4ull;
+    for (uint64_t y = 0; y < rows; ++y) {
+        const uint64_t img_off =
+            mip_base +
+            (compressed
+                 ? y * mip_pitch +
+                       static_cast<uint64_t>(r.imageOffset.x / 4) *
+                           bc_block_bytes(image->info.format)
+                 : static_cast<uint64_t>(r.imageOffset.y + y) * mip_pitch +
+                       static_cast<uint64_t>(r.imageOffset.x) * 4ull);
         const uint64_t buf_off =
-            r.bufferOffset + static_cast<uint64_t>(y) * row_bytes;
+            r.bufferOffset + y * buffer_row_bytes;
         if (image_to_buffer) {
             if (!device->memory.write(buffer->device_address + buf_off,
-                                      pixels + img_off, image_row_bytes, &err)) {
+                                      pixels + img_off, row_bytes, &err)) {
                 *error = "image copy: " + err;
                 return VK_ERROR_DEVICE_LOST;
             }
         } else {
             if (!device->memory.read(buffer->device_address + buf_off,
-                                     pixels + img_off, image_row_bytes, &err)) {
+                                     pixels + img_off, row_bytes, &err)) {
                 *error = "image copy: " + err;
                 return VK_ERROR_DEVICE_LOST;
             }
@@ -5117,6 +5253,12 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+    } else if (is_bc_image_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
     } else if (is_numeric_color_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
@@ -6486,8 +6628,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
-                  "R16G16B16A16_UNORM, D32_SFLOAT, D24_UNORM_S8_UINT or "
-                  "D32_SFLOAT_S8_UINT)",
+                  "R16G16B16A16_UNORM, BC1/BC2/BC3 RGBA and BC4/BC5, "
+                  "D32_SFLOAT, D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); "
+                  "integer sampled formats are not exposed by the Vulkan path",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -6611,8 +6754,12 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->info.pNext = nullptr;  // do not retain caller-owned chain storage
     img->info.pQueueFamilyIndices = nullptr;
     const uint32_t samples = multisampled ? 4u : 1u;
-    img->row_pitch = static_cast<VkDeviceSize>(pCreateInfo->extent.width) *
-                     format_bytes_per_pixel(pCreateInfo->format) * samples;
+    const bool compressed_format = is_bc_image_format(pCreateInfo->format);
+    img->row_pitch = compressed_format
+        ? static_cast<VkDeviceSize>(format_row_bytes(
+              pCreateInfo->format, pCreateInfo->extent.width))
+        : static_cast<VkDeviceSize>(pCreateInfo->extent.width) *
+              format_bytes_per_pixel(pCreateInfo->format) * samples;
     img->size = image_mip_size(img);
     img->layout = pCreateInfo->initialLayout;
     *pImage = reinterpret_cast<VkImage>(img);
@@ -7241,16 +7388,37 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     }
     auto address_ok = [](VkSamplerAddressMode m) {
         return m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE ||
-               m == VK_SAMPLER_ADDRESS_MODE_REPEAT;
+               m == VK_SAMPLER_ADDRESS_MODE_REPEAT ||
+               m == VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT ||
+               m == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     };
     if (!address_ok(pCreateInfo->addressModeU) ||
         !address_ok(pCreateInfo->addressModeV) ||
         !address_ok(pCreateInfo->addressModeW)) {
-        ICD_ERROR("vkCreateSampler: only CLAMP_TO_EDGE and REPEAT address "
-                  "modes are supported (got U=%d V=%d W=%d)",
+        ICD_ERROR("vkCreateSampler: only CLAMP_TO_EDGE, REPEAT, "
+                  "MIRRORED_REPEAT and CLAMP_TO_BORDER address modes are "
+                  "supported (got U=%d V=%d W=%d)",
                   static_cast<int>(pCreateInfo->addressModeU),
                   static_cast<int>(pCreateInfo->addressModeV),
                   static_cast<int>(pCreateInfo->addressModeW));
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    auto border_ok = [](VkBorderColor c) {
+        return c == VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK ||
+               c == VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK ||
+               c == VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE ||
+               c == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK ||
+               c == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
+               c == VK_BORDER_COLOR_INT_OPAQUE_WHITE;
+    };
+    if ((pCreateInfo->addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+         pCreateInfo->addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+         pCreateInfo->addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER) &&
+        !border_ok(pCreateInfo->borderColor)) {
+        ICD_ERROR("vkCreateSampler: CLAMP_TO_BORDER supports transparent "
+                  "black, opaque black and opaque white border colours only "
+                  "(got %d)",
+                  static_cast<int>(pCreateInfo->borderColor));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->mipmapMode != VK_SAMPLER_MIPMAP_MODE_NEAREST &&
@@ -7284,6 +7452,7 @@ vkCreateSampler(VkDevice device, const VkSamplerCreateInfo* pCreateInfo,
     s->address_u = pCreateInfo->addressModeU;
     s->address_v = pCreateInfo->addressModeV;
     s->mipmap_mode = pCreateInfo->mipmapMode;
+    s->border_color = pCreateInfo->borderColor;
     s->min_lod = pCreateInfo->minLod;
     s->max_lod = pCreateInfo->maxLod;
     s->mip_lod_bias = pCreateInfo->mipLodBias;
@@ -9677,8 +9846,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
             return;
         }
         const uint64_t row_bytes =
-            (r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width) * 4ull;
-        const uint64_t rows = r.imageExtent.height;
+            is_bc_image_format(img->info.format)
+                ? format_row_bytes(img->info.format, r.imageExtent.width)
+                : (r.bufferRowLength ? r.bufferRowLength
+                                     : r.imageExtent.width) * 4ull;
+        const uint64_t rows =
+            is_bc_image_format(img->info.format)
+                ? format_row_count(img->info.format, r.imageExtent.height)
+                : r.imageExtent.height;
+        if (is_bc_image_format(img->info.format) &&
+            (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
+             r.imageExtent.width != image_mip_width(img, mip) ||
+             r.imageExtent.height != image_mip_height(img, mip) ||
+             r.bufferRowLength != 0)) {
+            ICD_ERROR("vkCmdCopyImageToBuffer: compressed copies must cover "
+                      "the full mip level with bufferRowLength=0");
+            return;
+        }
         if (r.bufferOffset + row_bytes * rows > buf->size) {
             ICD_ERROR("vkCmdCopyImageToBuffer: region %u overruns the buffer",
                       i);
@@ -9754,8 +9938,23 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
             return;
         }
         const uint64_t row_bytes =
-            (r.bufferRowLength ? r.bufferRowLength : r.imageExtent.width) * 4ull;
-        const uint64_t rows = r.imageExtent.height;
+            is_bc_image_format(img->info.format)
+                ? format_row_bytes(img->info.format, r.imageExtent.width)
+                : (r.bufferRowLength ? r.bufferRowLength
+                                     : r.imageExtent.width) * 4ull;
+        const uint64_t rows =
+            is_bc_image_format(img->info.format)
+                ? format_row_count(img->info.format, r.imageExtent.height)
+                : r.imageExtent.height;
+        if (is_bc_image_format(img->info.format) &&
+            (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
+             r.imageExtent.width != image_mip_width(img, mip) ||
+             r.imageExtent.height != image_mip_height(img, mip) ||
+             r.bufferRowLength != 0)) {
+            ICD_ERROR("vkCmdCopyBufferToImage: compressed copies must cover "
+                      "the full mip level with bufferRowLength=0");
+            return;
+        }
         if (r.bufferOffset + row_bytes * rows > buf->size) {
             ICD_ERROR("vkCmdCopyBufferToImage: region %u overruns the buffer",
                       i);

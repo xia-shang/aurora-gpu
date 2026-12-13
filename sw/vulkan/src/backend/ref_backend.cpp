@@ -19,6 +19,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "bc_decode.h"
 #include "srgb_lut.h"
 
 namespace aurora {
@@ -1328,18 +1329,38 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t mip_count_raw = bank_u32(desc_off + abi::TEXTURE_MIP_COUNT);
     const uint32_t mip_stride = bank_u32(desc_off + abi::TEXTURE_MIP_STRIDE);
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
+    const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
+                             format == abi::TEXTURE_FORMAT_RGBA8_SINT;
+    const bool compressed = tex::is_bc_format(format);
+    const uint32_t block_bytes =
+        compressed ? tex::bc_block_bytes(format) : 0;
+    const uint32_t row_bytes =
+        compressed
+            ? ((width + 3) / 4) * block_bytes
+            : width * 4;
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
-        row_pitch < width * 4 || filter > 1 || wrap_u > 1 || wrap_v > 1) {
+        row_pitch < row_bytes || filter > 1 || wrap_u > 3 || wrap_v > 3) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX descriptor is invalid (1..4096, filter 0/1, "
-                     "wrap 0/1, rowPitch >= width*4)");
+                     "wrap 0..3, rowPitch >= the row size)");
     }
-    if (format != abi::TEXTURE_FORMAT_RGBA8_UNORM &&
-        format != abi::TEXTURE_FORMAT_RGBA8_SRGB) {
+    if (format > abi::TEXTURE_FORMAT_MAX) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX format " + std::to_string(format) +
-                         " is not supported (RGBA8_UNORM=0, RGBA8_SRGB=1; "
-                         "integer formats are deferred)");
+                         " is not supported (RGBA8_UNORM/SRGB, RGBA8 "
+                         "UINT/SINT, BC1..BC5)");
+    }
+    if (compressed &&
+        ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
+         (mip_stride != 0 && (mip_stride % block_bytes) != 0))) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX BC base/rowPitch/mipStride must be aligned to " +
+                         std::to_string(block_bytes) + " bytes");
+    }
+    if (integer_fmt && (filter != 0 || (flags & abi::TEXTURE_FLAG_SRGB))) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX integer formats need nearest filtering and no sRGB "
+                     "decode");
     }
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
     if (mips > abi::TEXTURE_MAX_MIPS) {
@@ -1356,7 +1377,17 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX descriptor flags use reserved bits");
     }
+    const uint32_t border_mode =
+        (flags >> abi::TEXTURE_BORDER_SHIFT) & abi::TEXTURE_BORDER_MASK;
+    if (border_mode > 2) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX border colour " + std::to_string(border_mode) +
+                         " is not supported (0/1/2)");
+    }
     const bool srgb = format == abi::TEXTURE_FORMAT_RGBA8_SRGB ||
+                      format == abi::TEXTURE_FORMAT_BC1_SRGB ||
+                      format == abi::TEXTURE_FORMAT_BC2_SRGB ||
+                      format == abi::TEXTURE_FORMAT_BC3_SRGB ||
                       (flags & abi::TEXTURE_FLAG_SRGB) != 0;
     const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
                            filter == 1 && mips > 1;
@@ -1371,29 +1402,62 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return std::max(1u, height >> l);
     };
     auto level_pitch = [&](uint32_t l) {
-        return l == 0 ? row_pitch : level_width(l) * 4;
+        if (l == 0) return row_pitch;
+        const uint32_t lw = level_width(l);
+        return compressed ? ((lw + 3) / 4) * block_bytes : lw * 4;
     };
     auto level_base = [&](uint32_t l) -> uint64_t {
         if (mip_stride != 0)
             return base + static_cast<uint64_t>(l) * mip_stride;
+        if (compressed)
+            return base + abi::texture_mip_offset_bc(width, height, row_pitch,
+                                                     block_bytes, l);
         return base + abi::texture_mip_offset(width, height, row_pitch, l);
     };
 
-    // Wrap one normalized coordinate: repeat uses the fractional part, clamp
-    // pins to [0,1] (edge texels are then selected by the index clamp).
+    // Wrap one normalized coordinate: repeat uses the fractional part, mirror
+    // flips odd periods, clamp pins to [0,1] (edge texels are then selected by
+    // the index clamp) and border is clamped here after the border test.
     auto wrap_coord = [](float x, uint32_t mode) -> float {
         if (!(x == x)) return 0.0f;  // NaN -> 0
-        if (mode == 1) return x - std::floor(x);
+        if (mode == abi::TEXTURE_ADDRESS_REPEAT) return x - std::floor(x);
+        if (mode == abi::TEXTURE_ADDRESS_MIRROR) {
+            const float f = x - std::floor(x);
+            const int64_t period = static_cast<int64_t>(std::floor(x));
+            return (period & 1) ? 1.0f - f : f;
+        }
         if (x < 0.0f) return 0.0f;
         if (x > 1.0f) return 1.0f;
         return x;
     };
+    auto outside01 = [](float x) {
+        return std::isnan(x) || std::isinf(x) || x < 0.0f || x > 1.0f;
+    };
     auto load_texel = [&](uint32_t level, uint32_t x, uint32_t y,
                           uint32_t lane, uint8_t* out) {
-        const uint64_t addr = level_base(level) +
-                              static_cast<uint64_t>(y) * level_pitch(level) +
-                              static_cast<uint64_t>(x) * 4ull;
+        const uint64_t addr =
+            level_base(level) +
+            (compressed
+                 ? static_cast<uint64_t>(y >> 2) * level_pitch(level) +
+                       static_cast<uint64_t>(x >> 2) * block_bytes
+                 : static_cast<uint64_t>(y) * level_pitch(level) +
+                       static_cast<uint64_t>(x) * 4ull);
         std::string err;
+        if (compressed) {
+            uint8_t block[16] = {0};
+            if (!ctx.memory->read(addr, block, block_bytes, &err)) {
+                fault(ctx, w, pc, FaultCode::PageFault, lane,
+                      "TEX block read: " + err);
+                return false;
+            }
+            const tex::Rgba8 c =
+                tex::decode_bc(format, block, (y & 3) * 4 + (x & 3));
+            out[0] = c.r;
+            out[1] = c.g;
+            out[2] = c.b;
+            out[3] = c.a;
+            return true;
+        }
         if (!ctx.memory->read(addr, out, 4, &err)) {
             fault(ctx, w, pc, FaultCode::PageFault, lane,
                   "TEX texel read: " + err);
@@ -1449,9 +1513,25 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         }
         return true;
     };
-    auto encode = [&](uint8_t c) {
+    auto encode = [&](uint8_t c) -> uint32_t {
+        if (integer_fmt) {
+            if (format == abi::TEXTURE_FORMAT_RGBA8_SINT)
+                return static_cast<uint32_t>(static_cast<int32_t>(
+                    static_cast<int8_t>(c)));
+            return c;
+        }
         return srgb ? as_bits(tex::srgb8_to_linear(c))
                     : as_bits(static_cast<float>(c) / 255.0f);
+    };
+    auto border_word = [&](int channel) -> uint32_t {
+        if (integer_fmt) {
+            if (border_mode == 2) return 1;
+            return channel == 3 && border_mode == 1 ? 1u : 0u;
+        }
+        if (border_mode == 2) return as_bits(1.0f);
+        if (channel == 3) return border_mode == 0 ? as_bits(0.0f)
+                                                  : as_bits(1.0f);
+        return as_bits(0.0f);
     };
 
     for (uint32_t lane = 0; lane < 32; ++lane) {
@@ -1474,9 +1554,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                 return false;
             for (int n = 0; n < 4; ++n) r[n] = encode(c[n]);
         } else {
-            const float u = wrap_coord(as_float(w.r[i.ra][lane]), wrap_u);
-            const float v = wrap_coord(as_float(w.r[(i.ra + 1) & 31][lane]),
-                                        wrap_v);
+            const float raw_u = as_float(w.r[i.ra][lane]);
+            const float raw_v = as_float(w.r[(i.ra + 1) & 31][lane]);
+            if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
+                (wrap_v == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_v))) {
+                for (int n = 0; n < 4; ++n) r[n] = border_word(n);
+                for (int n = 0; n < 4; ++n) w.r[(i.rd + n) & 31][lane] = r[n];
+                continue;
+            }
+            const float u = wrap_coord(raw_u, wrap_u);
+            const float v = wrap_coord(raw_v, wrap_v);
             float lodf = 0.0f;
             if (op == aisa::tex::TXL)
                 lodf = as_float(w.r[(i.ra + 2) & 31][lane]);

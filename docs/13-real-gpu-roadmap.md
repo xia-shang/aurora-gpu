@@ -1449,12 +1449,17 @@ path: a per-CU texture unit with a 4 KiB 2-way
 read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
 UNORM/sRGB sampling with the exact Q16.16 contract, CLAMP_TO_EDGE and REPEAT,
 integer texel fetch, packed mip levels with nearest-mip or trilinear
-selection, and a fixed LOD/bias.  The host still performs only
+selection, and a fixed LOD/bias.  The **G6.6d increment** adds BC1..BC5
+decompression with an exact shared integer decode and compressed-line fetches,
+MIRRORED_REPEAT and CLAMP_TO_BORDER (transparent/opaque black/opaque white),
+and AISA-level RGBA8 UINT/SINT fetch/sample paths; the Vulkan ICD accepts BC
+sampled/transfer images and the new address modes and rejects integer sampled
+formats loudly.  The host still performs only
 fixed-function clip/viewport/culling/interpolation and image upload; it does
 not sample or pre-filter.  The host RefBackend/ICD texture increment remains
 the reference for the Vulkan surface (combined image sampler, RGBA8
-UNORM/sRGB with packed mips, `OpImageSampleImplicitLod`/`OpImageFetch`,
-textured-cube demo).  The G6.5 MSAA
+UNORM/sRGB and BC1..BC5 with packed mips, `OpImageSampleImplicitLod`/
+`OpImageFetch`, textured-cube demo).  The G6.5 MSAA
 increment now runs on both paths: the 2×2 rasterizer evaluates the four fixed
 sample positions over 4× colour/depth attachments, the ROP does per-sample
 depth test/write and colour writes, and the ROP resolves to 1× with the exact
@@ -1470,25 +1475,31 @@ and a depth-resolve attachment remain out of scope.
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | Early-Z rejects without changing results; Hi-Z is conservative on the differential corpus. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear of colour/depth/stencil; every advertised case matches the Python reference in the standalone ROP bench (34 directed jobs + 500 randomised jobs) and the system-level host-register differential. G6.8 now reaches the same surface from `vkCmdDraw` (formats/blend/stencil/write masks/fast clear, ref-vs-RTL exact). Still deferred: 4–8 pixels/cycle throughput, MSAA+stencil, resolve of depth/stencil, compression, Hi-Z/early-Z. |
 | G6.5 | MSAA: 4×/8× sample positions, coverage masks, per-sample shading, resolve. | RTL + tests. | **Partial (RTL + host RefBackend/ICD):** fixed-pattern 4× sample positions, per-sample coverage from the 2×2 quad rasterizer, one fragment per covered pixel shaded at the pixel centre, ROP per-sample depth test/write and per-sample RGBA8 colour storage over 4× colour/depth attachments, and exact-average 4×→1× ROP resolve via a resolve attachment; `vkCmdResolveImage` uses the same average. `msaa_rtl` covers edge/interior/per-sample depth/resolve against the host reference model, `msaa_pipeline_rtl` runs the full ICD suite on `AURORA_VK_BACKEND=sim`, and `msaa_pipeline`/`demo_msaa` cover the host path. 8×, per-sample shading, 2×/8×, MSAA+stencil/clear and depth-resolve attachments remain explicitly unsupported. |
-| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increments 1+2 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 UNORM/sRGB TEX/TXL/TLD, nearest/bilinear/trilinear, packed mips with nearest-mip selection and a fixed LOD/bias, clamp/repeat, exact Q16.16 weights, warp-uniform 48-byte descriptor (mip count/stride/sRGB/format extension), host-visible counters and `TMU_CTL` invalidate. `tests/tmu` covers sampling/mips/trilinear/sRGB/cache/MSHR/invalidate; raw `tex_sample.s`/`tex_mip.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: derivative LOD, anisotropy, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, shared L1T, MMU-translated texture addresses and sRGB render targets. |
+| G6.6 | Texture: 4 TMUs/SM, texture cache, bilinear/trilinear/anisotropy, LOD/clamp/wrap, sRGB, shadow compare, integer formats, BC/ASTC decompression. | RTL + TMU TB + format matrix. | **Partial (RTL TMU increments 1–3 + host RefBackend):** one TMU/CU with a 4 KiB 2-way texture cache and 2 MSHRs; RGBA8 UNORM/sRGB and BC1/BC2/BC3/BC4/BC5 TEX/TXL/TLD, nearest/bilinear/trilinear, packed/strided mips with nearest-mip selection and a fixed LOD/bias, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (transparent/opaque black/opaque white), exact Q16.16 weights, exact integer BC decode, AISA-only RGBA8 UINT/SINT fetches (nearest), warp-uniform 48-byte descriptor (format/address extension, border colour), host-visible counters and `TMU_CTL` invalidate. The Vulkan surface accepts RGBA8 and BC1..BC5 sampled/transfer images and mirrored/border samplers, rejecting integer sampled formats loudly. `tests/tmu` covers sampling/mips/trilinear/sRGB/BC/address modes/cache/MSHR/invalidate; raw `tex_sample.s`/`tex_mip.s` and `texture_sampling_sim` compare against the fixed-point model. Still open: derivative LOD, anisotropy, depth compare, ASTC, 4 TMUs/SM, shared L1T, MMU-translated texture addresses and sRGB render targets. |
 | G6.7 | Geometry/tessellation: a documented compute-based staging step first; a hardware tessellator only if measured necessary. | Staging pipeline + tests. | Geometry workloads run through the documented path; the Vulkan feature is advertised only if the stage exists. |
 | G6.8 | Graphics on the RTL path from the ICD/`SimBackend`; remove host-reference graphics from the supported claim. | ICD/backend changes. | **Partial:** triangle/cube/textured-cube at 64×64 run on RTL through the loader (`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`), `texture_sampling_sim` executes TEX/TLD on the RTL TMU, and `msaa_pipeline_rtl` runs 4× MSAA through the RTL rasterizer/ROP. This increment exposes ROP v2 from `vkCmdDraw`: RGBA8/RGB10A2/sRGB/RGBA16 colour, D24S8/D32S8 depth+stencil, all eight depth compares, nine blend modes, per-channel masks and ROP fast clear for render-pass/explicit clears (`rop_v2_host`, `rop_v2_rtl`). Geometry and removing the host-reference claim remain. |
 | G6.9 | Vulkan 1.3 dynamic rendering and timestamp queries through the same ICD/backend path. | ICD + RTL CP `TIMESTAMP`; host and RTL tests. | **Partial:** `vkCmdBeginRendering`/`vkCmdEndRendering` map `VkRenderingInfo` (one colour + optional D32 depth, clear/load/store, full-extent render area) onto the existing render-pass attachment path; `VkPipelineRenderingCreateInfo` pipelines are checked for colour/depth format and sample-count compatibility at draw time, with secondary-command-buffer/suspend-resume/MRT/stencil/dynamic-resolve paths rejected loudly. Timestamp query pools create/reset/read 64-bit results; on `AURORA_VK_BACKEND=sim` each timestamp is a real CP `TIMESTAMP` command writing the model clock, on RefBackend it is the host steady clock. `dynamic_rendering_host`, `queries_host`, `dynamic_rendering_rtl` and `queries_rtl` cover the triangle/clear differential, timestamp monotonicity/reset and the negative mismatches. Occlusion and pipeline-statistics queries remain rejected (no bounded counter), as do `vkCmdWriteTimestamp2` and `vkCmdWaitEvents2`. |
 
 **Host texture increment (G6.6 partial).** `VK_IMAGE_USAGE_SAMPLED_BIT`,
-`VkImageView`, `VkSampler` (nearest/linear, clamp/repeat), combined image
-samplers, `vkCmdCopyBufferToImage` and validated layout transitions are
-implemented in `sw/vulkan`. `OpImageSampleImplicitLod`/`OpImageFetch` lower to
-class-5 `TEX`/`TLD`; the RefBackend executes them as the texture unit with
-perspective-correct UV supplied by the software rasterizer. The G6.6c
-increment adds `R8G8B8A8_SRGB` sampled/transfer images and a packed mip ladder
-(1..13 levels, per-level copies, view ranges and barriers), with nearest-mip
-or trilinear sampling selected by `mipmapMode` and a fixed `mipLodBias`.
+`VkImageView`, `VkSampler` (nearest/linear, clamp/repeat/mirror/border),
+combined image samplers, `vkCmdCopyBufferToImage` and validated layout
+transitions are implemented in `sw/vulkan`. `OpImageSampleImplicitLod`/
+`OpImageFetch` lower to class-5 `TEX`/`TLD`; the RefBackend executes them as
+the texture unit with perspective-correct UV supplied by the software
+rasterizer. The G6.6c increment adds `R8G8B8A8_SRGB` sampled/transfer images
+and a packed mip ladder (1..13 levels, per-level copies, view ranges and
+barriers), with nearest-mip or trilinear sampling selected by `mipmapMode` and
+a fixed `mipLodBias`. The G6.6d increment adds BC1/BC2/BC3 UNORM/SRGB and
+BC4/BC5 UNORM sampled/transfer images (full-mip compressed copies, exact
+RGBA8 decode before filtering), MIRRORED_REPEAT, CLAMP_TO_BORDER
+(transparent/opaque black/opaque white) and integer-format/flag validation.
 Limits: no derivative-based implicit LOD (the shader can compute `dFdx`/`dFdy`,
-but the TMU still uses the fixed LOD/bias), sRGB is decoded after 8-bit
-filtering and is not a render-target
+but the TMU uses the fixed LOD/bias), sRGB is decoded after 8-bit filtering and
+is not a render-target
 format, no cube/array/3D/multisample images, no separate samplers, no
-comparison/anisotropy/integer formats. On `AURORA_VK_BACKEND=sim` the same
+comparison/anisotropy/ASTC, and Vulkan integer sampled formats are rejected
+(the RTL/emulator AISA path does implement RGBA8 UINT/SINT nearest
+fetch/sample). On `AURORA_VK_BACKEND=sim` the same
 Vulkan surface now reaches the RTL TMU; unsupported class-5 ops and sampler
 features still fail loudly. Evidence: `texture_sampling` (host) and
 `demo_textured_cube` (512×512, 106414/106414 covered pixels matching the CPU

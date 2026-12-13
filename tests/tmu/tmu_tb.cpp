@@ -9,6 +9,7 @@
 #include "verilated.h"
 
 #include "../../sw/vulkan/src/backend/srgb_lut.h"
+#include "../../sw/vulkan/src/backend/bc_decode.h"
 
 #include <algorithm>
 #include <array>
@@ -57,6 +58,22 @@ static uint32_t clampIndex(int64_t i, uint32_t n) {
   if (static_cast<uint64_t>(i) >= n) i = static_cast<int64_t>(n) - 1;
   return static_cast<uint32_t>(i);
 }
+// Q16 MIRRORED_REPEAT: the fractional part, flipped for odd floor(x).
+static uint32_t q16_mirror(float x) {
+  if (std::isnan(x) || std::isinf(x)) return 0;
+  const uint32_t frac = q16_frac(x);
+  return (static_cast<int64_t>(std::floor(static_cast<double>(x))) & 1)
+             ? 65536u - frac
+             : frac;
+}
+static uint32_t coord_q16(float x, uint32_t mode) {
+  if (mode == 1) return q16_frac(x);
+  if (mode == 2) return q16_mirror(x);
+  return q16_clamped(x);
+}
+static bool outside01(float x) {
+  return std::isnan(x) || std::isinf(x) || x < 0.0f || x > 1.0f;
+}
 
 static uint8_t mem[1 << 20];
 
@@ -98,13 +115,23 @@ static void writeDesc(uint64_t addr, const Desc &d) {
 // tightly packed.  A non-zero mipStride places level i at base + i*stride.
 struct Level {
   uint64_t base = 0;
-  uint32_t w = 1, h = 1, pitch = 4;
+  uint32_t w = 1, h = 1, pitch = 4, rows = 1;
 };
+static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
+static uint32_t block_bytes(uint32_t fmt) {
+  return (fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 || fmt == 11) ? 16 : 8;
+}
 static Level levelOf(const Desc &d, uint32_t i) {
   Level l;
   l.w = std::max(1u, d.width >> i);
   l.h = std::max(1u, d.height >> i);
-  l.pitch = i == 0 ? d.pitch : l.w * 4;
+  const bool bc = is_bc(d.format);
+  if (i == 0) {
+    l.pitch = d.pitch;
+  } else {
+    l.pitch = bc ? ((l.w + 3) / 4) * block_bytes(d.format) : l.w * 4;
+  }
+  l.rows = bc ? (l.h + 3) / 4 : l.h;
   if (d.mipStride) {
     l.base = d.base + static_cast<uint64_t>(i) * d.mipStride;
   } else {
@@ -112,8 +139,11 @@ static Level levelOf(const Desc &d, uint32_t i) {
     for (uint32_t j = 0; j < i; j++) {
       const uint32_t w = std::max(1u, d.width >> j);
       const uint32_t h = std::max(1u, d.height >> j);
-      const uint32_t p = j == 0 ? d.pitch : w * 4;
-      off += static_cast<uint64_t>(p) * h;
+      const uint32_t p = j == 0 ? d.pitch
+                                : (bc ? ((w + 3) / 4) * block_bytes(d.format)
+                                      : w * 4);
+      const uint32_t rows = bc ? (h + 3) / 4 : h;
+      off += static_cast<uint64_t>(p) * rows;
     }
     l.base = d.base + off;
   }
@@ -124,6 +154,18 @@ static void putTexel(uint64_t base, uint32_t pitch, uint32_t x, uint32_t y,
   uint64_t p = base + static_cast<uint64_t>(y) * pitch + 4ull * x;
   mem[p] = r; mem[p + 1] = g; mem[p + 2] = b; mem[p + 3] = a;
 }
+static void putBlock(uint64_t base, uint32_t pitch, uint32_t bx, uint32_t by,
+                     uint32_t blockBytes, const uint8_t *data) {
+  uint64_t p = base + static_cast<uint64_t>(by) * pitch + bx * blockBytes;
+  for (uint32_t i = 0; i < blockBytes; i++) mem[p + i] = data[i];
+}
+// One 8-byte BC1 colour block: two RGB565 endpoints + 32 two-bit indices.
+static void makeBc1Block(uint16_t c0, uint16_t c1, uint32_t indices,
+                         uint8_t out[8]) {
+  out[0] = c0 & 0xff; out[1] = c0 >> 8;
+  out[2] = c1 & 0xff; out[3] = c1 >> 8;
+  for (int i = 0; i < 4; i++) out[4 + i] = (indices >> (8 * i)) & 0xff;
+}
 static std::array<uint8_t, 4> getTexel(uint64_t base, uint32_t pitch,
                                        uint32_t x, uint32_t y) {
   uint64_t p = base + static_cast<uint64_t>(y) * pitch + 4ull * x;
@@ -131,18 +173,38 @@ static std::array<uint8_t, 4> getTexel(uint64_t base, uint32_t pitch,
 }
 
 // Exact fixed-point sample for one lane.  op: 0 TEX, 1 TXL, 3 TLD.
-// Returns RGBA F32 bits (sRGB images decode the filtered 8-bit result).
+// Returns RGBA bits: F32 for colour/sRGB formats, raw integer for RGBA8
+// UINT/SINT.  BC formats decode to RGBA8 before filtering.
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
                                            uint32_t lodBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
-  const bool srgb = d.format == 1 || (d.flags & 1u) != 0;
+  const bool bc = is_bc(d.format);
+  const bool integer_fmt = d.format == 2 || d.format == 3;
+  const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
+                    d.format == 9 || (d.flags & 1u) != 0;
+  const uint32_t bb = bc ? block_bytes(d.format) : 0;
   auto encode = [&](uint8_t c) -> uint32_t {
+    if (integer_fmt) {
+      if (d.format == 3)
+        return static_cast<uint32_t>(static_cast<int32_t>(
+            static_cast<int8_t>(c)));
+      return c;
+    }
     if (srgb) return aurora::tex::kSrgb8ToLinearBits[c];
     return f2b(c / 255.0f);
   };
   auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y) {
     Level l = levelOf(d, mip);
+    if (bc) {
+      uint64_t p = l.base + static_cast<uint64_t>(y >> 2) * l.pitch +
+                   static_cast<uint64_t>(x >> 2) * bb;
+      uint8_t block[16] = {0};
+      for (uint32_t i = 0; i < bb; i++) block[i] = mem[p + i];
+      aurora::tex::Rgba8 c =
+          aurora::tex::decode_bc(d.format, block, (y & 3) * 4 + (x & 3));
+      return std::array<uint8_t, 4>{c.r, c.g, c.b, c.a};
+    }
     uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + 4ull * x;
     return std::array<uint8_t, 4>{mem[p], mem[p + 1], mem[p + 2], mem[p + 3]};
   };
@@ -154,8 +216,14 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   float u, v;
   std::memcpy(&u, &uBits, 4);
   std::memcpy(&v, &vBits, 4);
-  const uint32_t qu = d.wrapU ? q16_frac(u) : q16_clamped(u);
-  const uint32_t qv = d.wrapV ? q16_frac(v) : q16_clamped(v);
+  if ((d.wrapU == 3 && outside01(u)) || (d.wrapV == 3 && outside01(v))) {
+    const uint32_t one = f2b(1.0f), zero = f2b(0.0f);
+    const uint32_t border = (d.flags >> 2) & 0x3;
+    if (border == 2) return {one, one, one, one};
+    return {zero, zero, zero, border == 0 ? zero : one};
+  }
+  const uint32_t qu = coord_q16(u, d.wrapU);
+  const uint32_t qv = coord_q16(v, d.wrapV);
 
   auto sampleMip = [&](uint32_t mip) {
     Level l = levelOf(d, mip);
@@ -624,16 +692,227 @@ int main(int argc, char **argv) {
   pulseInvalidate();
   runModelCase("sRGB TLD decode", ds, true, false, 0xf, u, v);
 
+  // ------------------------------------------------------------------
+  // G6.6d: MIRRORED_REPEAT, CLAMP_TO_BORDER, integer formats, BC1..BC5.
+  // ------------------------------------------------------------------
+  // MIRRORED_REPEAT: negative, fractional and periodic coordinates.
+  float miu[8] = {-0.25f, 1.25f, -1.0f, 2.75f, -2.25f, 0.5f, 1.5f, -0.5f};
+  for (int l = 0; l < 8; l++) {
+    std::memcpy(&u[l], &miu[l], 4);
+    float z = 0.25f * l;
+    std::memcpy(&v[l], &z, 4);
+  }
+  Desc dmir = d;
+  dmir.wrapU = 2;
+  dmir.wrapV = 2;
+  writeDesc(0x900, dmir);
+  pulseInvalidate();
+  runModelCase("mirrored repeat nearest", dmir, false, false, 0xff, u, v);
+  Desc dmirb = dmir;
+  dmirb.filter = 1;
+  writeDesc(0x900, dmirb);
+  pulseInvalidate();
+  runModelCase("mirrored repeat bilinear", dmirb, false, true, 0xff, u, v);
+
+  // CLAMP_TO_BORDER: outside [0,1] returns the descriptor border colour.
+  float bou[6] = {-0.1f, 1.1f, 0.5f, 2.0f, -2.0f, 0.999f};
+  float bov[6] = {0.5f, 0.5f, -0.2f, 0.5f, 1.5f, 1.001f};
+  for (int l = 0; l < 6; l++) {
+    std::memcpy(&u[l], &bou[l], 4);
+    std::memcpy(&v[l], &bov[l], 4);
+  }
+  for (uint32_t border = 0; border < 3; border++) {
+    Desc dbo = d;
+    dbo.wrapU = 3;
+    dbo.wrapV = 3;
+    dbo.flags = border << 2;
+    writeDesc(0x900, dbo);
+    pulseInvalidate();
+    const char *names[3] = {"clamp to transparent border",
+                            "clamp to opaque black border",
+                            "clamp to opaque white border"};
+    runModelCase(names[border], dbo, false, false, 0x3f, u, v);
+  }
+
+  // Integer formats: TLD/TEX return zero- or sign-extended channel words.
+  for (uint32_t ifmt = 2; ifmt <= 3; ifmt++) {
+    Desc di = d;
+    di.format = ifmt;
+    writeDesc(0x900, di);
+    pulseInvalidate();
+    for (int l = 0; l < 4; l++) {
+      int x = l, y = 3 - l;
+      std::memcpy(&u[l], &x, 4);
+      std::memcpy(&v[l], &y, 4);
+    }
+    runModelCase(ifmt == 2 ? "RGBA8_UINT TLD fetch"
+                           : "RGBA8_SINT TLD fetch", di, true, false, 0xf,
+                 u, v);
+    float ix = 0.3f, iy = 0.7f;
+    std::memcpy(&u[0], &ix, 4);
+    std::memcpy(&v[0], &iy, 4);
+    runModelCase(ifmt == 2 ? "RGBA8_UINT nearest sample"
+                           : "RGBA8_SINT nearest sample", di, false, false,
+                 0x1, u, v);
+  }
+
+  // BC1: an 8x8 image with four distinct blocks (four-colour, three-colour
+  // and transparent-index cases).  pitch = 2 blocks * 8 bytes = 16.
+  {
+    Desc dbc;
+    dbc.base = 0xA000;
+    dbc.width = 8;
+    dbc.height = 8;
+    dbc.pitch = 16;
+    dbc.format = 4;
+    uint8_t blk[8];
+    makeBc1Block(0xF800, 0x001F, 0xE4E4E4E4u, blk);  // red/blue, 4-colour
+    putBlock(dbc.base, dbc.pitch, 0, 0, 8, blk);
+    makeBc1Block(0x07E0, 0xFFFF, 0xFFFFFFFFu, blk);  // green/white, 3-colour
+    putBlock(dbc.base, dbc.pitch, 1, 0, 8, blk);
+    makeBc1Block(0x8410, 0x8410, 0x39393939u, blk);  // equal endpoints
+    putBlock(dbc.base, dbc.pitch, 0, 1, 8, blk);
+    makeBc1Block(0x0000, 0xFFFF, 0x1B1B1B1Bu, blk);
+    putBlock(dbc.base, dbc.pitch, 1, 1, 8, blk);
+    writeDesc(0x900, dbc);
+    pulseInvalidate();
+    float cu[8] = {0.0f, 0.125f, 0.25f, 0.4f, 0.6f, 0.875f, 0.999f, 0.5f};
+    float cv[8] = {0.0f, 0.125f, 0.5f, 0.4f, 0.6f, 0.875f, 0.999f, 0.75f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &cu[l], 4);
+      std::memcpy(&v[l], &cv[l], 4);
+    }
+    runModelCase("BC1 nearest decode", dbc, false, false, 0xff, u, v);
+    Desc dbcb = dbc;
+    dbcb.filter = 1;
+    writeDesc(0x900, dbcb);
+    pulseInvalidate();
+    runModelCase("BC1 bilinear decode", dbcb, false, true, 0xff, u, v);
+    for (int l = 0; l < 6; l++) {
+      int x = (l == 4) ? 1 : (l == 5 ? 2 : l * 2);
+      int y = (l == 4 || l == 5) ? 4 : ((l * 3) & 7);
+      std::memcpy(&u[l], &x, 4);
+      std::memcpy(&v[l], &y, 4);
+    }
+    writeDesc(0x900, dbc);
+    pulseInvalidate();
+    runModelCase("BC1 TLD fetch", dbc, true, false, 0x3f, u, v);
+
+    // Mip 1 of the BC1 ladder is one 4x4 block at base + 32 bytes.
+    Desc dbcm = dbc;
+    dbcm.mipCount = 2;
+    makeBc1Block(0x07FF, 0xF800, 0xE4E4E4E4u, blk);
+    putBlock(dbc.base + 32, 8, 0, 0, 8, blk);
+    writeDesc(0x900, dbcm);
+    pulseInvalidate();
+    uint32_t lod1[32]{};
+    float one = 1.0f;
+    std::memcpy(&lod1[0], &one, 4);
+    runModelCase("BC1 mip 1 selection", dbcm, false, false, 0x1, u, v, true,
+                 lod1);
+  }
+
+  // BC3 / BC2 / BC4 / BC5: 8x8 images of 16- or 8-byte blocks.
+  {
+    uint8_t blk[16];
+    // BC3: alpha endpoints 200/50 (8-value mode), colour red/blue 4-colour.
+    for (int i = 0; i < 8; i++) blk[i] = 0;
+    blk[0] = 200; blk[1] = 50;
+    uint64_t aidx = 0;
+    for (int t = 0; t < 16; t++) aidx |= static_cast<uint64_t>(t & 7) << (3 * t);
+    for (int i = 0; i < 6; i++) blk[2 + i] = (aidx >> (8 * i)) & 0xff;
+    makeBc1Block(0xF800, 0x001F, 0xE4E4E4E4u, blk + 8);  // 4-colour forced
+    Desc dbc3;
+    dbc3.base = 0xB000; dbc3.width = 8; dbc3.height = 8; dbc3.pitch = 32;
+    dbc3.format = 8;
+    putBlock(dbc3.base, dbc3.pitch, 0, 0, 16, blk);
+    makeBc1Block(0x07E0, 0x001F, 0x1B1B1B1Bu, blk + 8);
+    putBlock(dbc3.base, dbc3.pitch, 1, 0, 16, blk);
+    makeBc1Block(0x001F, 0x07E0, 0x39393939u, blk + 8);
+    putBlock(dbc3.base, dbc3.pitch, 0, 1, 16, blk);
+    makeBc1Block(0xFFFF, 0x0000, 0xE4E4E4E4u, blk + 8);
+    putBlock(dbc3.base, dbc3.pitch, 1, 1, 16, blk);
+    writeDesc(0x900, dbc3);
+    pulseInvalidate();
+    float c3u[8] = {0.0f, 0.3f, 0.5f, 0.7f, 0.9f, 0.999f, 0.2f, 0.8f};
+    float c3v[8] = {0.0f, 0.4f, 0.6f, 0.9f, 0.1f, 0.3f, 0.7f, 0.5f};
+    for (int l = 0; l < 8; l++) {
+      std::memcpy(&u[l], &c3u[l], 4);
+      std::memcpy(&v[l], &c3v[l], 4);
+    }
+    runModelCase("BC3 nearest decode", dbc3, false, false, 0xff, u, v);
+    Desc dbc3b = dbc3;
+    dbc3b.filter = 1;
+    writeDesc(0x900, dbc3b);
+    pulseInvalidate();
+    runModelCase("BC3 bilinear decode", dbc3b, false, true, 0xff, u, v);
+
+    // BC2: explicit 4-bit alpha + four 565 colours.
+    for (int i = 0; i < 8; i++) blk[i] = static_cast<uint8_t>(0x10 * i);
+    blk[0] = 0x21; blk[1] = 0x43; blk[2] = 0x65; blk[3] = 0x87;
+    blk[4] = 0xA9; blk[5] = 0xCB; blk[6] = 0xED; blk[7] = 0x0F;
+    blk[8] = 0xFF; blk[9] = 0x07; blk[10] = 0x1F; blk[11] = 0x00;
+    blk[12] = 0xE0; blk[13] = 0xF8; blk[14] = 0x1B; blk[15] = 0x1B;
+    Desc dbc2;
+    dbc2.base = 0xC000; dbc2.width = 8; dbc2.height = 8; dbc2.pitch = 32;
+    dbc2.format = 6;
+    for (uint32_t by = 0; by < 2; by++)
+      for (uint32_t bx = 0; bx < 2; bx++) {
+        blk[0] = static_cast<uint8_t>(0x11 * (bx + 2 * by + 1));
+        putBlock(dbc2.base, dbc2.pitch, bx, by, 16, blk);
+      }
+    writeDesc(0x900, dbc2);
+    pulseInvalidate();
+    runModelCase("BC2 nearest decode", dbc2, false, false, 0xff, u, v);
+
+    // BC4: one alpha block per texel block (R only).
+    uint8_t ab[8];
+    ab[0] = 240; ab[1] = 10;
+    uint64_t bidx = 0;
+    for (int t = 0; t < 16; t++) bidx |= static_cast<uint64_t>(t & 7) << (3 * t);
+    for (int i = 0; i < 6; i++) ab[2 + i] = (bidx >> (8 * i)) & 0xff;
+    Desc dbc4;
+    dbc4.base = 0xD000; dbc4.width = 8; dbc4.height = 8; dbc4.pitch = 16;
+    dbc4.format = 10;
+    for (uint32_t by = 0; by < 2; by++)
+      for (uint32_t bx = 0; bx < 2; bx++)
+        putBlock(dbc4.base, dbc4.pitch, bx, by, 8, ab);
+    writeDesc(0x900, dbc4);
+    pulseInvalidate();
+    runModelCase("BC4 nearest decode", dbc4, false, false, 0xff, u, v);
+
+    // BC5: two alpha blocks (R and G).
+    uint8_t rg[16];
+    for (int i = 0; i < 8; i++) rg[i] = ab[i];
+    ab[0] = 30; ab[1] = 220;
+    for (int i = 0; i < 8; i++) rg[8 + i] = ab[i];
+    Desc dbc5;
+    dbc5.base = 0xE000; dbc5.width = 8; dbc5.height = 8; dbc5.pitch = 32;
+    dbc5.format = 11;
+    for (uint32_t by = 0; by < 2; by++)
+      for (uint32_t bx = 0; bx < 2; bx++)
+        putBlock(dbc5.base, dbc5.pitch, bx, by, 16, rg);
+    writeDesc(0x900, dbc5);
+    pulseInvalidate();
+    runModelCase("BC5 nearest decode", dbc5, false, false, 0xff, u, v);
+  }
+  writeDesc(0x900, d);
+  pulseInvalidate();
+
   // Loud rejection of unsupported formats, mip counts, strides and flags.
   struct Bad { Desc d; const char *what; };
-  Desc df = d; df.format = 2;  // RGBA8_UINT is recognised but unsupported.
+  Desc df = d; df.format = 12;  // beyond the BC1..BC5 range
   Desc dmi = d; dmi.mipCount = 14;
   Desc dst = d; dst.mipStride = 2;
-  Desc dfl = d; dfl.flags = 4;
-  Bad bads[] = {{df, "unsupported integer format faults"},
+  Desc dfl = d; dfl.flags = 16;  // reserved bit 4
+  Desc dfl2 = d; dfl2.flags = 3u << 2;  // border colour 3 is unsupported
+  Desc dil = d; dil.format = 2; dil.filter = 1;  // integer + linear
+  Bad bads[] = {{df, "unsupported format faults"},
                 {dmi, "mip count above 13 faults"},
                 {dst, "unaligned mip stride faults"},
-                {dfl, "reserved descriptor flag faults"}};
+                {dfl, "reserved descriptor flag faults"},
+                {dfl2, "unsupported border colour faults"},
+                {dil, "integer format with linear filtering faults"}};
   for (const Bad &b : bads) {
     writeDesc(0x900, b.d);
     pulseInvalidate();

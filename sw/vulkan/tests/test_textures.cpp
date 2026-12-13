@@ -13,6 +13,7 @@
 //     that was never transitioned to SHADER_READ_ONLY_OPTIMAL.
 #include <vulkan/vulkan.h>
 
+#include "../src/backend/bc_decode.h"
 #include "../src/backend/srgb_lut.h"
 
 #include <algorithm>
@@ -477,7 +478,9 @@ void destroy_pipeline(Ctx& ctx, Pipeline* p) {
 }
 
 bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
-                    VkSampler* out) {
+                    VkSampler* out,
+                    VkBorderColor border =
+                        VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK) {
     VkSamplerCreateInfo si{};
     si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
     si.magFilter = filter;
@@ -486,6 +489,7 @@ bool create_sampler(Ctx& ctx, VkFilter filter, VkSamplerAddressMode wrap,
     si.addressModeU = wrap;
     si.addressModeV = wrap;
     si.addressModeW = wrap;
+    si.borderColor = border;
     si.maxLod = 0.0f;
     VK_CHECK(vkCreateSampler(ctx.device, &si, nullptr, out));
     return true;
@@ -680,9 +684,13 @@ UV interp_uv(uint32_t px, uint32_t py) {
     return uv;
 }
 
-float wrap_coord(float x, bool repeat) {
+float wrap_coord_mode(float x, int mode) {
     if (!(x == x)) return 0.0f;
-    if (repeat) return x - std::floor(x);
+    if (mode == 1) return x - std::floor(x);
+    if (mode == 2) {
+        const float f = x - std::floor(x);
+        return (static_cast<int64_t>(std::floor(x)) & 1) ? 1.0f - f : f;
+    }
     if (x < 0.0f) return 0.0f;
     if (x > 1.0f) return 1.0f;
     return x;
@@ -701,11 +709,21 @@ void cpu_texel(uint32_t x, uint32_t y, uint8_t out[4]) {
 
 float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
-// Nearest/linear TEX sampling; `wrap_scale` reproduces the wrap.frag shader's
-// vUV*3-1 remap when it is 3 with offset -1.
-void cpu_sample(float u, float v, bool linear, bool repeat, uint8_t out[4]) {
-    u = wrap_coord(u, repeat);
-    v = wrap_coord(v, repeat);
+// Nearest/linear TEX sampling; `wrap_mode` is 0 clamp, 1 repeat, 2 mirrored
+// repeat, 3 clamp-to-border (with `border_mode` 0/1/2 matching the descriptor
+// flags).  `cpu_sample` reproduces the wrap.frag shader's vUV*3-1 remap when
+// the caller passes that coordinate.
+void cpu_sample(float u, float v, bool linear, int wrap_mode, uint8_t out[4],
+                int border_mode = 0) {
+    if (wrap_mode == 3 && (!(u == u) || !(v == v) || u < 0.0f ||
+                           u > 1.0f || v < 0.0f || v > 1.0f)) {
+        out[0] = out[1] = out[2] = 0;
+        out[3] = border_mode == 0 ? 0 : 255;
+        if (border_mode == 2) out[0] = out[1] = out[2] = 255;
+        return;
+    }
+    u = wrap_coord_mode(u, wrap_mode);
+    v = wrap_coord_mode(v, wrap_mode);
     if (!linear) {
         const uint32_t x = clamp_index(u * static_cast<float>(kTex), kTex);
         const uint32_t y = clamp_index(v * static_cast<float>(kTex), kTex);
@@ -748,17 +766,17 @@ void cpu_fetch(float u, float v, uint8_t out[4]) {
 }
 
 std::vector<uint8_t> cpu_reference(uint32_t frag_kind, bool linear,
-                                   bool repeat) {
+                                   int wrap_mode, int border_mode = 0) {
     std::vector<uint8_t> out(kW * kH * 4, 0);
     for (uint32_t y = 0; y < kH; ++y) {
         for (uint32_t x = 0; x < kW; ++x) {
             const UV uv = interp_uv(x, y);
             uint8_t rgba[4] = {0, 0, 0, 0};
             if (frag_kind == 0) {
-                cpu_sample(uv.u, uv.v, linear, repeat, rgba);
+                cpu_sample(uv.u, uv.v, linear, wrap_mode, rgba, border_mode);
             } else if (frag_kind == 1) {
                 cpu_sample(uv.u * 3.0f - 1.0f, uv.v * 3.0f - 1.0f, linear,
-                           repeat, rgba);
+                           wrap_mode, rgba, border_mode);
             } else {
                 cpu_fetch(uv.u, uv.v, rgba);
             }
@@ -817,6 +835,137 @@ bool case_on(const char* name) {
     return std::strstr(only, name) != nullptr;
 }
 
+// Upload the full mip 0 of a block-compressed image (the ICD requires the
+// whole level with bufferRowLength=0).
+bool upload_compressed(Ctx& ctx, const Image& tex,
+                       const std::vector<uint8_t>& blocks, uint32_t w,
+                       uint32_t h) {
+    VkDeviceMemory staging_mem = VK_NULL_HANDLE;
+    VkBuffer staging = make_buffer(ctx, blocks.size(),
+                                   VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                                   &staging_mem);
+    if (!staging) return false;
+    void* mapped = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, staging_mem, 0, VK_WHOLE_SIZE, 0,
+                         &mapped));
+    std::memcpy(mapped, blocks.data(), blocks.size());
+    vkUnmapMemory(ctx.device, staging_mem);
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    VK_CHECK(vkBeginCommandBuffer(ctx.cb, &bi));
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {w, h, 1};
+    vkCmdCopyBufferToImage(ctx.cb, staging, tex.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+    VkImageMemoryBarrier barrier{};
+    barrier.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    barrier.image = tex.image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCmdPipelineBarrier(ctx.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0, 0, nullptr,
+                         0, nullptr, 1, &barrier);
+    VK_CHECK(vkEndCommandBuffer(ctx.cb));
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    VK_CHECK(vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE));
+    VK_CHECK(vkQueueWaitIdle(ctx.queue));
+    destroy_buffer(ctx, staging, staging_mem);
+    return true;
+}
+
+// Decode an 8x8 BC image into an RGBA8 texel array with the shared exact
+// decoder, for the CPU reference.
+std::vector<uint8_t> decode_bc_image(const std::vector<uint8_t>& blocks,
+                                     uint32_t fmt, uint32_t w, uint32_t h) {
+    const uint32_t bb = aurora::tex::bc_block_bytes(fmt);
+    const uint32_t blocks_x = (w + 3) / 4;
+    std::vector<uint8_t> out(static_cast<size_t>(w) * h * 4);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            const size_t off =
+                (static_cast<size_t>(y / 4) * blocks_x + x / 4) * bb;
+            const aurora::tex::Rgba8 c = aurora::tex::decode_bc(
+                fmt, blocks.data() + off, (y & 3) * 4 + (x & 3));
+            const size_t p = (static_cast<size_t>(y) * w + x) * 4;
+            out[p] = c.r;
+            out[p + 1] = c.g;
+            out[p + 2] = c.b;
+            out[p + 3] = c.a;
+        }
+    }
+    return out;
+}
+
+void cpu_bc_sample(const std::vector<uint8_t>& t, float u, float v,
+                   bool linear, int wrap_mode, uint8_t out[4],
+                   int border_mode = 0) {
+    auto texel = [&](uint32_t x, uint32_t y, uint8_t* dst) {
+        const size_t p = (static_cast<size_t>(y) * kTex + x) * 4;
+        for (int c = 0; c < 4; ++c) dst[c] = t[p + c];
+    };
+    if (wrap_mode == 3 && (!(u == u) || !(v == v) || u < 0.0f ||
+                           u > 1.0f || v < 0.0f || v > 1.0f)) {
+        out[0] = out[1] = out[2] = 0;
+        out[3] = border_mode == 0 ? 0 : 255;
+        if (border_mode == 2) out[0] = out[1] = out[2] = 255;
+        return;
+    }
+    u = wrap_coord_mode(u, wrap_mode);
+    v = wrap_coord_mode(v, wrap_mode);
+    if (!linear) {
+        const uint32_t x = clamp_index(u * static_cast<float>(kTex), kTex);
+        const uint32_t y = clamp_index(v * static_cast<float>(kTex), kTex);
+        texel(x, y, out);
+        return;
+    }
+    const float fx = u * static_cast<float>(kTex) - 0.5f;
+    const float fy = v * static_cast<float>(kTex) - 0.5f;
+    const float x0f = std::floor(fx);
+    const float y0f = std::floor(fy);
+    const float tx = fx - x0f;
+    const float ty = fy - y0f;
+    uint8_t c00[4], c10[4], c01[4], c11[4];
+    texel(clamp_index(x0f, kTex), clamp_index(y0f, kTex), c00);
+    texel(clamp_index(x0f + 1.0f, kTex), clamp_index(y0f, kTex), c10);
+    texel(clamp_index(x0f, kTex), clamp_index(y0f + 1.0f, kTex), c01);
+    texel(clamp_index(x0f + 1.0f, kTex), clamp_index(y0f + 1.0f, kTex), c11);
+    for (int c = 0; c < 4; ++c) {
+        const float top = lerp(c00[c] / 255.0f, c10[c] / 255.0f, tx);
+        const float bot = lerp(c01[c] / 255.0f, c11[c] / 255.0f, tx);
+        const float value = lerp(top, bot, ty);
+        float scaled = value * 255.0f;
+        if (!(scaled > 0.0f)) scaled = 0.0f;
+        if (scaled > 255.0f) scaled = 255.0f;
+        out[c] = static_cast<uint8_t>(std::lround(scaled));
+    }
+}
+
+std::vector<uint8_t> cpu_bc_reference(const std::vector<uint8_t>& texels,
+                                      bool linear, int wrap_mode,
+                                      int border_mode = 0) {
+    std::vector<uint8_t> out(kW * kH * 4, 0);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const UV uv = interp_uv(x, y);
+            uint8_t rgba[4] = {0, 0, 0, 0};
+            cpu_bc_sample(texels, uv.u, uv.v, linear, wrap_mode, rgba,
+                          border_mode);
+            std::memcpy(out.data() + (static_cast<size_t>(y) * kW + x) * 4,
+                        rgba, 4);
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 int main() {
@@ -852,6 +1001,56 @@ int main() {
     VkFramebuffer fb = VK_NULL_HANDLE;
     ok = ok && create_framebuffer(ctx, rp, target, &fb);
     ok = ok && upload_texture(ctx, tex);
+
+    // G6.6d: BC1 and BC3 sampled images (8x8 = 2x2 blocks).
+    Image bc1_tex{}, bc3_tex{};
+    ok = ok && create_image_format(ctx, &bc1_tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                   VK_FORMAT_BC1_RGBA_UNORM_BLOCK);
+    ok = ok && create_image_format(ctx, &bc3_tex, kTex, kTex,
+                                   VK_IMAGE_USAGE_SAMPLED_BIT |
+                                       VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                                   VK_FORMAT_BC3_UNORM_BLOCK);
+    std::vector<uint8_t> bc1_blocks, bc3_blocks;
+    auto bc1_block = [](uint16_t c0, uint16_t c1, uint32_t indices) {
+        std::vector<uint8_t> b(8);
+        b[0] = c0 & 0xff; b[1] = c0 >> 8;
+        b[2] = c1 & 0xff; b[3] = c1 >> 8;
+        for (int i = 0; i < 4; ++i) b[4 + i] = (indices >> (8 * i)) & 0xff;
+        return b;
+    };
+    if (ok) {
+        bc1_blocks = bc1_block(0xF800, 0x001F, 0xE4E4E4E4u);
+        auto add = [&](uint16_t c0, uint16_t c1, uint32_t idx) {
+            auto b = bc1_block(c0, c1, idx);
+            bc1_blocks.insert(bc1_blocks.end(), b.begin(), b.end());
+        };
+        add(0x07E0, 0xFFFF, 0xFFFFFFFFu);
+        add(0x8410, 0x8410, 0x39393939u);
+        add(0x0000, 0xFFFF, 0x1B1B1B1Bu);
+        // BC3: alpha endpoints 200/50 in 8-value mode + a four-colour block.
+        std::vector<uint8_t> a(8, 0);
+        a[0] = 200;
+        a[1] = 50;
+        uint64_t aidx = 0;
+        for (int t = 0; t < 16; ++t)
+            aidx |= static_cast<uint64_t>(t & 7) << (3 * t);
+        for (int i = 0; i < 6; ++i) a[2 + i] = (aidx >> (8 * i)) & 0xff;
+        for (int blk = 0; blk < 4; ++blk) {
+            bc3_blocks.insert(bc3_blocks.end(), a.begin(), a.end());
+            auto c = bc1_block(blk & 1 ? 0x07E0 : 0xF800,
+                               blk & 2 ? 0xFFFF : 0x001F,
+                               0xE4E4E4E4u);
+            bc3_blocks.insert(bc3_blocks.end(), c.begin(), c.end());
+        }
+        ok = ok && upload_compressed(ctx, bc1_tex, bc1_blocks, kTex, kTex);
+        ok = ok && upload_compressed(ctx, bc3_tex, bc3_blocks, kTex, kTex);
+    }
+    std::vector<uint8_t> bc1_texels = decode_bc_image(
+        bc1_blocks, 4, kTex, kTex);
+    std::vector<uint8_t> bc3_texels = decode_bc_image(
+        bc3_blocks, 8, kTex, kTex);
     if (!ok) {
         ctx.destroy();
         return 1;
@@ -884,6 +1083,10 @@ int main() {
     VkSampler nearest_repeat = VK_NULL_HANDLE;
     VkSampler linear_clamp = VK_NULL_HANDLE;
     VkSampler linear_repeat = VK_NULL_HANDLE;
+    VkSampler nearest_mirror = VK_NULL_HANDLE;
+    VkSampler linear_mirror = VK_NULL_HANDLE;
+    VkSampler nearest_border = VK_NULL_HANDLE;
+    VkSampler linear_border = VK_NULL_HANDLE;
     ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
                               VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
                               &nearest_clamp);
@@ -896,6 +1099,19 @@ int main() {
     ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
                               VK_SAMPLER_ADDRESS_MODE_REPEAT,
                               &linear_repeat);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+                              &nearest_mirror);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT,
+                              &linear_mirror);
+    ok = ok && create_sampler(ctx, VK_FILTER_NEAREST,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                              &nearest_border,
+                              VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+    ok = ok && create_sampler(ctx, VK_FILTER_LINEAR,
+                              VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+                              &linear_border, VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK);
     if (ok) {
         std::vector<uint8_t> got, want;
         uint32_t mismatches = 0;
@@ -987,6 +1203,93 @@ int main() {
             if (mismatches == 0)
                 std::printf("ok   texelFetch (OpImageFetch -> TLD): %u/%u "
                             "pixels match\n", kW * kH, kW * kH);
+        }
+
+        // 6c. G6.6d address modes: MIRRORED_REPEAT and CLAMP_TO_BORDER on the
+        // wrap shader (uv*3-1), so out-of-range coordinates exercise both.
+        if (case_on("mirror")) {
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               nearest_mirror, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, false, 2);
+            ok = compare_images(got, want, 0, "nearest/mirror", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0,
+                   "MIRRORED_REPEAT nearest matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   MIRRORED_REPEAT nearest: %u/%u pixels match\n",
+                            kW * kH, kW * kH);
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               linear_mirror, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, true, 2);
+            ok = compare_images(got, want, 1, "linear/mirror", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0,
+                   "MIRRORED_REPEAT linear matches the CPU reference");
+            if (mismatches == 0)
+                std::printf("ok   MIRRORED_REPEAT linear: %u/%u pixels match\n",
+                            kW * kH, kW * kH);
+        }
+
+        if (case_on("border")) {
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               nearest_border, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, false, 3, 0);
+            ok = compare_images(got, want, 0, "nearest/border", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0,
+                   "CLAMP_TO_BORDER (transparent) matches the reference");
+            if (mismatches == 0)
+                std::printf("ok   CLAMP_TO_BORDER transparent: %u/%u pixels "
+                            "match\n", kW * kH, kW * kH);
+            ok = draw_textured(ctx, &wrap_pipe, rp, fb, target, tex,
+                               linear_border, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_reference(1, true, 3, 1);
+            ok = compare_images(got, want, 0, "linear/border", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0,
+                   "CLAMP_TO_BORDER (opaque black) matches the reference");
+            if (mismatches == 0)
+                std::printf("ok   CLAMP_TO_BORDER opaque black: %u/%u pixels "
+                            "match\n", kW * kH, kW * kH);
+        }
+
+        // 6d. G6.6d block-compressed sampling: BC1 and BC3 decode to RGBA8
+        // before the same nearest/bilinear filter path.
+        if (case_on("bc")) {
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, bc1_tex,
+                               nearest_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_bc_reference(bc1_texels, false, 0);
+            ok = compare_images(got, want, 0, "bc1/nearest", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0, "BC1 nearest matches the CPU decode");
+            if (mismatches == 0)
+                std::printf("ok   BC1 nearest decode: %u/%u pixels match\n",
+                            kW * kH, kW * kH);
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, bc1_tex,
+                               linear_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_bc_reference(bc1_texels, true, 0);
+            ok = compare_images(got, want, 1, "bc1/linear", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0, "BC1 bilinear matches the CPU decode");
+            if (mismatches == 0)
+                std::printf("ok   BC1 bilinear decode: %u/%u pixels match\n",
+                            kW * kH, kW * kH);
+            ok = draw_textured(ctx, &sample_pipe, rp, fb, target, bc3_tex,
+                               nearest_clamp, vb, rb, rb_mem, &got) &&
+                 ok;
+            want = cpu_bc_reference(bc3_texels, false, 0);
+            ok = compare_images(got, want, 0, "bc3/nearest", &mismatches) &&
+                 ok;
+            EXPECT(mismatches == 0, "BC3 nearest matches the CPU decode");
+            if (mismatches == 0)
+                std::printf("ok   BC3 nearest decode: %u/%u pixels match\n",
+                            kW * kH, kW * kH);
         }
 
         // 6b. Mip selection, LOD bias and sRGB decode (G6.6c).  Every mip
@@ -1105,15 +1408,64 @@ int main() {
                    "anisotropic sampling rejected");
             si.anisotropyEnable = VK_FALSE;
             si.addressModeU = VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) == VK_SUCCESS,
+                   "MIRRORED_REPEAT address mode accepted");
+            if (s) vkDestroySampler(ctx.device, s, nullptr);
+            s = VK_NULL_HANDLE;
+            si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+            si.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+            EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) == VK_SUCCESS,
+                   "CLAMP_TO_BORDER opaque white accepted");
+            if (s) vkDestroySampler(ctx.device, s, nullptr);
+            s = VK_NULL_HANDLE;
+            si.borderColor = static_cast<VkBorderColor>(99);
             EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
                        VK_ERROR_FEATURE_NOT_PRESENT,
-                   "MIRRORED_REPEAT address mode rejected");
+                   "unsupported CLAMP_TO_BORDER colour rejected");
+            si.borderColor = VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
             si.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
             si.magFilter = VK_FILTER_NEAREST;
             si.minFilter = VK_FILTER_LINEAR;
             EXPECT(vkCreateSampler(ctx.device, &si, nullptr, &s) ==
                        VK_ERROR_FEATURE_NOT_PRESENT,
                    "mismatched mag/min filters rejected");
+        }
+
+        // 7b. G6.6d format validation: BC1 advertises sampled + linear
+        // filtering, but reject the attachment/storage and integer sampled
+        // paths loudly.
+        {
+            VkFormatProperties fp{};
+            vkGetPhysicalDeviceFormatProperties(
+                ctx.phys, VK_FORMAT_BC1_RGBA_UNORM_BLOCK, &fp);
+            EXPECT((fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
+                       (fp.linearTilingFeatures &
+                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) !=
+                           0,
+                   "BC1 advertises sampled + linear filtering");
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.extent = {kTex, kTex, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = VK_SAMPLE_COUNT_1_BIT;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ii.format = VK_FORMAT_BC1_RGBA_UNORM_BLOCK;
+            ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+            VkImage img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_ERROR_FEATURE_NOT_PRESENT,
+                   "BC1 as a colour attachment rejected");
+            ii.format = VK_FORMAT_R8G8B8A8_UINT;
+            ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
+                       VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_ERROR_FORMAT_NOT_SUPPORTED,
+                   "integer sampled format rejected loudly");
         }
 
         // 8. An image that was never transitioned to SHADER_READ_ONLY must
@@ -1151,6 +1503,10 @@ int main() {
     if (nearest_repeat) vkDestroySampler(ctx.device, nearest_repeat, nullptr);
     if (linear_clamp) vkDestroySampler(ctx.device, linear_clamp, nullptr);
     if (linear_repeat) vkDestroySampler(ctx.device, linear_repeat, nullptr);
+    if (nearest_mirror) vkDestroySampler(ctx.device, nearest_mirror, nullptr);
+    if (linear_mirror) vkDestroySampler(ctx.device, linear_mirror, nullptr);
+    if (nearest_border) vkDestroySampler(ctx.device, nearest_border, nullptr);
+    if (linear_border) vkDestroySampler(ctx.device, linear_border, nullptr);
     destroy_pipeline(ctx, &sample_pipe);
     destroy_pipeline(ctx, &wrap_pipe);
     destroy_pipeline(ctx, &fetch_pipe);
@@ -1158,6 +1514,8 @@ int main() {
     destroy_buffer(ctx, rb, rb_mem);
     if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
     destroy_image(ctx, &uninit_tex);
+    destroy_image(ctx, &bc1_tex);
+    destroy_image(ctx, &bc3_tex);
     destroy_image(ctx, &tex);
     destroy_image(ctx, &target);
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);

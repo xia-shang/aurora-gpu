@@ -28,7 +28,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "sw"))
 
-from aurora_asm import assembler, emu, srgb  # noqa: E402
+from aurora_asm import assembler, bc, emu, srgb  # noqa: E402
 
 SRC = os.path.join(ROOT, "tests/programs/tex_sample.s")
 MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
@@ -141,6 +141,58 @@ def fill_mips(image: bytearray) -> None:
                          80 + level * 30, 128 + level)
 
 
+def bc1_block(c0: int, c1: int, indices: int) -> bytes:
+    return struct.pack("<HHI", c0, c1, indices)
+
+
+def fill_bc_texture(image: bytearray, fmt: int) -> None:
+    """Fill an 8x8 BC image at TEX_ADDR (2x2 blocks)."""
+    bb = 16 if fmt in (6, 7, 8, 9, 11) else 8
+    pitch = 2 * bb
+    blocks = {}
+    if fmt in (4, 5):
+        blocks[(0, 0)] = bc1_block(0xF800, 0x001F, 0xE4E4E4E4)
+        blocks[(1, 0)] = bc1_block(0x07E0, 0xFFFF, 0xFFFFFFFF)
+        blocks[(0, 1)] = bc1_block(0x8410, 0x8410, 0x39393939)
+        blocks[(1, 1)] = bc1_block(0x0000, 0xFFFF, 0x1B1B1B1B)
+    else:
+        alpha = bytearray(8)
+        alpha[0], alpha[1] = 200, 50
+        aidx = 0
+        for t in range(16):
+            aidx |= (t & 7) << (3 * t)
+        alpha[2:8] = aidx.to_bytes(6, "little")
+        color = bc1_block(0xF800, 0x001F, 0xE4E4E4E4)
+        if fmt in (6, 7):
+            nib = bytearray(8)
+            for i in range(8):
+                nib[i] = (0x21 + i * 0x11) & 0xFF
+            blocks[(0, 0)] = bytes(nib) + bc1_block(
+                0x07E0, 0xFFFF, 0xE4E4E4E4)
+        elif fmt in (8, 9):
+            blocks[(0, 0)] = bytes(alpha) + color
+        elif fmt == 10:
+            blocks[(0, 0)] = bytes(alpha)
+        elif fmt == 11:
+            alpha2 = bytearray(alpha)
+            alpha2[0], alpha2[1] = 30, 220
+            blocks[(0, 0)] = bytes(alpha) + bytes(alpha2)
+        blocks[(1, 0)] = blocks[(0, 0)]
+        blocks[(0, 1)] = blocks[(0, 0)]
+        blocks[(1, 1)] = blocks[(0, 0)]
+    for by in range(2):
+        for bx in range(2):
+            off = TEX_ADDR + by * pitch + bx * bb
+            image[off:off + bb] = blocks[(bx, by)]
+
+
+def fill_bc1_mips(image: bytearray) -> None:
+    """BC1 ladder: 8x8 (32 bytes) then a packed 4x4 block at TEX_ADDR+32."""
+    fill_bc_texture(image, 4)
+    image[TEX_ADDR + 32:TEX_ADDR + 40] = bc1_block(
+        0x07FF, 0xF800, 0xE4E4E4E4)
+
+
 def build_mip_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
     prog = assembler.assemble_file(MIP_SRC)
     image = bytearray(prog.image())
@@ -225,6 +277,45 @@ def check_srgb_tables() -> None:
           "Python/C++/RTL 256-entry decode tables are identical")
 
 
+def check_bc_decode() -> None:
+    """Directed checks pin the exact BC1..BC5 integer decode contract."""
+    four = bc1_block(0xF800, 0x001F, 0xE4E4E4E4)
+    want = [(255, 0, 0, 255), (0, 0, 255, 255), (170, 0, 85, 255),
+            (85, 0, 170, 255)]
+    got = [bc.decode(4, four, t) for t in range(4)]
+    check("BC1 four-colour decode", got == want,
+          "endpoints 0xF800/0x001F expand and interpolate as (2*c0+c1)/3")
+
+    three = bc1_block(0x8410, 0x8410, 0x39393939)
+    got = [bc.decode(4, three, t) for t in range(4)]
+    check("BC1 three-colour transparency",
+          got[2] == (0, 0, 0, 0) and got[3] == (132, 130, 132, 255),
+          "index 3 in three-colour mode is transparent black; index 0 keeps "
+          "the endpoint")
+
+    alpha = bytearray(8)
+    alpha[0], alpha[1] = 200, 50
+    aidx = 0
+    for t in range(16):
+        aidx |= (t & 7) << (3 * t)
+    alpha[2:8] = aidx.to_bytes(6, "little")
+    color = bc1_block(0xF800, 0x001F, 0xE4E4E4E4)
+    got = [bc.decode(8, bytes(alpha) + color, t)[3] for t in range(3)]
+    check("BC3 alpha table", got == [200, 50, (6 * 200 + 50) // 7],
+          "8-value alpha endpoints use truncating /7 interpolation")
+
+    nib = bytes([0x21, 0x43, 0x65, 0x87, 0xA9, 0xCB, 0xED, 0x0F])
+    bc2 = nib + bc1_block(0xF800, 0x001F, 0)
+    check("BC2 nibble alpha", bc.decode(6, bc2, 0)[3] == 17,
+          "four-bit alpha expands as a*17")
+
+    bc4 = bc.decode(10, bytes(alpha), 0)
+    bc5 = bc.decode(11, bytes(alpha) + bytes(alpha), 2)
+    check("BC4/BC5 channel mapping",
+          bc4 == (200, 0, 0, 255) and bc5 == (178, 178, 0, 255),
+          "BC4 writes R, BC5 writes R/G from two alpha blocks")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
@@ -242,9 +333,23 @@ def main() -> int:
         ("bilinear clamp", dict(filt=1, wu=0, wv=0), False, 0),
         ("bilinear repeat", dict(filt=1, wu=1, wv=1), False, 0),
         ("TLD integer fetch", dict(filt=0, wu=0, wv=0), False, 0),
+        # G6.6d: address modes and integer formats on the RGBA8 image.
+        ("mirrored repeat nearest", dict(filt=0, wu=2, wv=2), False, 0),
+        ("mirrored repeat bilinear", dict(filt=1, wu=2, wv=2), False, 0),
+        ("clamp to transparent border", dict(filt=0, wu=3, wv=3), False, 0),
+        ("clamp to opaque black border",
+         dict(filt=0, wu=3, wv=3, flags=1 << 2), False, 0),
+        ("clamp to opaque white border",
+         dict(filt=0, wu=3, wv=3, flags=2 << 2), False, 0),
+        ("RGBA8_UINT nearest sample", dict(filt=0, wu=0, wv=0, fmt=2),
+         False, 0),
+        ("RGBA8_SINT nearest sample", dict(filt=0, wu=0, wv=0, fmt=3),
+         False, 0),
     ]
 
     total_cycles = 0
+    positive = 0
+    faults = 0
     for name, desc, tld_oob, _ in cases:
         image = bytearray(base_image)
         bank = bytearray(base_bank)
@@ -268,9 +373,53 @@ def main() -> int:
                         f"FAIL {name}: RTL/emulator mismatch at "
                         f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
         check(name + " exact", True, f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
+
+    # G6.6d: BC1..BC5 compressed-image differential (TEX + TLD per lane).
+    bc_cases = [
+        ("BC1 nearest", 4, dict(filt=0)),
+        ("BC1 bilinear", 4, dict(filt=1)),
+        ("BC1 sRGB nearest", 5, dict(filt=0)),
+        ("BC2 nearest", 6, dict(filt=0)),
+        ("BC2 bilinear", 6, dict(filt=1)),
+        ("BC3 nearest", 8, dict(filt=0)),
+        ("BC3 bilinear", 8, dict(filt=1)),
+        ("BC3 sRGB nearest", 9, dict(filt=0)),
+        ("BC4 nearest", 10, dict(filt=0)),
+        ("BC5 nearest", 11, dict(filt=0)),
+    ]
+    for name, fmt, desc in bc_cases:
+        image = bytearray(base_image)
+        bank = bytearray(base_bank)
+        fill_bc_texture(image, fmt)
+        bb = 16 if fmt in (6, 7, 8, 9, 11) else 8
+        put_desc(image, bank, wu=0, wv=0, fmt=fmt, pitch=2 * bb, **desc)
+        ref = run_emulator(prog, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, "tex_bc.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+        total_cycles += cycles
+        check(name + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {name}: RTL/emulator mismatch at "
+                        f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+        check(name + " exact", True,
+              f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
 
     # G6.6c: mip/LOD/trilinear/sRGB differential on the raw TXL/TEX kernel.
     check_srgb_tables()
+    check_bc_decode()
     mprog, mbase_image, mbase_bank = build_mip_data()
     mip_cases = [
         ("mip nearest selection", dict(filt=0, mip_count=4)),
@@ -307,12 +456,43 @@ def main() -> int:
                         f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
         check(name + " exact", True,
               f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
+
+    # G6.6d: BC1 packed mip ladder (8x8 level then a 4x4 block at +32).
+    image = bytearray(mbase_image)
+    bank = bytearray(mbase_bank)
+    fill_bc1_mips(image)
+    put_desc(image, bank, wu=0, wv=0, filt=0, fmt=4, pitch=16, mip_count=2)
+    ref = run_emulator(mprog, bytes(image), bank, expect_fault=False,
+                       tld_oob=False)
+    dump = os.path.join(build, "tex_bc_mip.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("BC1 mip ladder RTL completes",
+          status & 0x2 != 0 and status & 0x4 == 0,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    with open(dump, "rb") as fh:
+        got = fh.read()
+    want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+    if got != want:
+        for off in range(0, DUMP_SIZE, 4):
+            g = int.from_bytes(got[off:off + 4], "little")
+            w = int.from_bytes(want[off:off + 4], "little")
+            if g != w:
+                raise SystemExit(
+                    f"FAIL BC1 mip ladder: RTL/emulator mismatch at "
+                    f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+    check("BC1 mip ladder exact", True,
+          f"0x{len(got):x} bytes match the fixed model")
+    positive += 1
 
     # Negative mip/format descriptors must fault loudly (code 1).
     bad_mip = [
-        ("unsupported integer format", dict(filt=0, fmt=2)),
+        ("unsupported format", dict(filt=0, fmt=12)),
+        ("integer format with linear filtering", dict(filt=1, fmt=2)),
+        ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
-        ("reserved descriptor flags", dict(filt=0, flags=4)),
+        ("reserved descriptor flags", dict(filt=0, flags=16)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
     ]
     for name, desc in bad_mip:
@@ -326,6 +506,7 @@ def main() -> int:
         total_cycles += cycles
         check(name + " faults", status & 0x4 != 0 and code == 1,
               f"cycles={cycles} status=0x{status:x} fault={code}")
+        faults += 1
 
     # Negative cases: TLD (8,0) is out of range; filter=2 is invalid.
     image = bytearray(base_image)
@@ -369,8 +550,9 @@ def main() -> int:
     check("non-uniform descriptor faults", status & 0x4 != 0 and code == 1,
           f"cycles={cycles} status=0x{status:x} fault={code}")
 
-    print(f"tex-sim summary: 11 positive cases exact, 7 fault cases, "
-          f"cycles={total_cycles}")
+    faults += 3  # TLD out-of-range, invalid descriptor, non-uniform rb
+    print(f"tex-sim summary: {positive} positive cases exact, {faults} "
+          f"fault cases, cycles={total_cycles}")
     return 0
 
 
