@@ -3,6 +3,19 @@ package aurora
 import chisel3._
 import chisel3.util._
 
+/** Routing tag for one outstanding LSU request (G3.4).
+  *
+  * The request queues keep this tag beside the port payload so a response can
+  * be returned to the owning slot/lane in issue order. `id` is a free-running
+  * per-CU request sequence number used by assertions and debug only.
+  */
+class LsuReqMeta(val slots: Int, val warps: Int, val lanes: Int) extends Bundle {
+  val slot = UInt(math.max(1, log2Ceil(slots)).W)
+  val warp = UInt(math.max(1, log2Ceil(warps)).W)
+  val lane = UInt(math.max(1, log2Ceil(lanes)).W)
+  val id = UInt(16.W)
+}
+
 /** A 32-lane SIMT core: round-robin warp scheduling, in-order per-warp execution. */
 class SIMTCore(c: AuroraConfig) extends Module {
   val io = IO(new Bundle {
@@ -189,17 +202,57 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // shared-memory instruction on the captured lane addresses.
   val bankProbe = Module(new SmemBankProbe(L, c.smemBanks, log2Ceil(c.smemBytes)))
 
-  // G3.1 memory pipeline state. `memActive` is the single-outstanding LSU
-  // owner; `memWarp` is the warp whose access is in flight. Instruction issue
-  // proceeds independently unless `backgroundMemory` is disabled.
-  val memActive = RegInit(false.B)
-  val memIsFence = RegInit(false.B)
-  val memWarp = Reg(UInt(log2Ceil(W).W))
-  val memPhase = RegInit(0.U(1.W)) // 0 = access, 1 = MMU translate
-  val memInst = Reg(UInt(64.W))
-  val memBankCounted = RegInit(false.B)
-  // Warps parked because they decoded a memory instruction while the LSU was
-  // busy. Cleared when the in-flight access retires.
+  // G3.4: independent LSU memory-instruction slots. Each slot owns one warp
+  // memory instruction from decode to retire: owner warp, opcode/width, the
+  // captured per-lane addresses/data and the lane/word walk. A small in-order
+  // request queue per port (below) decouples the slots from the single
+  // L1D/shared-memory ports, so up to `NS` warps can have an access outstanding.
+  // MMU translation and atomics keep the original single-outstanding contract,
+  // so `useMmu` folds the LSU back to one slot.
+  val NS = if (c.useMmu) 1 else c.lsuSlots
+  val SlotIdxW = math.max(1, log2Ceil(NS))
+  val reqQDepth = math.max(2, NS)
+
+  val mValid = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mWarp = RegInit(VecInit(Seq.fill(NS)(0.U(log2Ceil(W).W))))
+  val mOp = RegInit(VecInit(Seq.fill(NS)(ISA.Mem.LDG.U(5.W))))
+  val mRd = RegInit(VecInit(Seq.fill(NS)(0.U(5.W))))
+  val mRdUni = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mTyp = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
+  val mAddr = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(0.U(c.addrBits.W))))))
+  val mStore = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(0.U(32.W))))))
+  val mCmp = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(0.U(32.W))))))
+  val mLd = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(0.U(32.W))))))
+  val mExec = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(false.B)))))
+  val mServed = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(false.B)))))
+  val mLane = RegInit(VecInit(Seq.fill(NS)(0.U(6.W))))
+  val mBusy = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mIsShared = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mIsConst = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mAtomic = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mAtomicOp = RegInit(VecInit(Seq.fill(NS)(0.U(3.W))))
+  val mAtomicSigned = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mWord = RegInit(VecInit(Seq.fill(NS)(0.U(2.W))))
+  val mStoreW = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(VecInit(Seq.fill(4)(0.U(32.W))))))))
+  val mLdW = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(VecInit(Seq.fill(4)(0.U(32.W))))))))
+  val mInst = RegInit(VecInit(Seq.fill(NS)(0.U(64.W))))
+  val mVaddr = RegInit(VecInit(Seq.fill(NS)(
+    VecInit(Seq.fill(L)(0.U(64.W))))))
+  val mPhase = RegInit(VecInit(Seq.fill(NS)(0.U(1.W))))
+  val mXlValid = RegInit(VecInit(Seq.fill(NS)(false.B)))
+  val mXlPaddr = RegInit(VecInit(Seq.fill(NS)(0.U(c.addrBits.W))))
+  val mBankCounted = RegInit(VecInit(Seq.fill(NS)(false.B)))
+
+  // Warps parked because they decoded a memory instruction while no slot could
+  // accept it. Cleared when any slot retires.
   val memBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
   // G6.6b: the texture unit is a second single-outstanding unit. A warp that
   // decodes TEX/TLD while it is busy is parked and re-fetched on completion.
@@ -208,13 +261,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val texIssued = RegInit(false.B)
   val texBlocked = RegInit(VecInit(Seq.fill(W)(false.B)))
 
-  // G4.3 in-flight fence state. A MEMBAR/FENCE takes ownership of the
-  // single-outstanding memory FSM (`memIsFence`) and holds the generating warp
-  // live until the top-level L2 flush + L1D invalidate handshake completes.
-  // The request is a short pulse; the top's `gpuFenceAck` normally ends the
-  // wait, and a 16-bit timeout is the bounded fail-safe.
-  // The PC is advanced when the fence starts, so the memory FSM retire releases
-  // the following instruction at the correct address without a re-fetch race.
+  // G4.3 in-flight fence state. A MEMBAR/FENCE has the whole LSU to itself
+  // (all slots drained) and holds the generating warp live until the top-level
+  // L2 flush + L1D invalidate handshake completes. The request is a short
+  // pulse; the top's `gpuFenceAck` normally ends the wait, and a 16-bit timeout
+  // is the bounded fail-safe. The PC is advanced when the fence starts, so the
+  // retire releases the following instruction at the correct address without a
+  // re-fetch race.
+  val fenceActive = RegInit(false.B)
+  val fenceWarp = Reg(UInt(log2Ceil(W).W))
   val fenceReq = RegInit(VecInit(Seq.fill(W)(false.B)))
   val fenceHold = RegInit(VecInit(Seq.fill(W)(0.U(16.W))))
   // G4.3 post-mortem evidence, visible in `DBG_FLAGS[7:5]`: bit5 = a GPU/SYS
@@ -236,10 +291,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val instHist = RegInit(VecInit(Seq.fill(8)(0.U(64.W))))
 
   // MMU state (only elaborated with translation enabled): one translation is in
-  // flight at a time, matching the per-lane serialised LSU.
-  val xlValid = RegInit(false.B)
-  val xlPaddr = RegInit(0.U(c.addrBits.W))
-  val memVaddr = if (c.useMmu) Some(RegInit(VecInit(Seq.fill(L)(0.U(64.W))))) else None
+  // flight at a time, matching the per-lane serialised LSU. The per-slot
+  // translation completion is held in `mXlValid`/`mXlPaddr` above.
   val mmuFaultValid = RegInit(false.B)
   val mmuFaultCode = RegInit(0.U(8.W))
   val mmuFaultAddr = RegInit(0.U(64.W))
@@ -251,6 +304,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val ifVpc = if (c.useMmu) Some(RegInit(0.U(32.W))) else None
   val ifPaddr = if (c.useMmu) Some(RegInit(0.U(c.addrBits.W))) else None
   val ifPaddrValid = if (c.useMmu) Some(RegInit(false.B)) else None
+
+  // Current LSU occupancy. `anySlotValid` is any live memory instruction;
+  // `lsuBusy` also covers a live fence, which owns the whole LSU.
+  val anySlotValid = mValid.asUInt.orR
+  val lsuBusy = anySlotValid || fenceActive
+  // Response owner state (a request leaves its queue when the port accepts it).
+  // Declared here because the launch-done latch also waits for them to drain.
+  val gInflight = RegInit(false.B)
+  val sInflight = RegInit(false.B)
 
   // Launch -------------------------------------------------------------------
   io.launch.ready := !started || (state === sIdle && doneReg)
@@ -265,14 +327,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
     faultWarpReg := 0.U
     faultAddrReg := 0.U
     faultAccessReg := 0.U
-    xlValid := false.B
     mmuFaultValid := false.B
     mmuFaultExec := false.B
     if (c.useMmu) { ifPaddrValid.get := false.B }
-    memActive := false.B
-    memIsFence := false.B
-    memPhase := 0.U
-    memBankCounted := false.B
+    fenceActive := false.B
+    for (s <- 0 until NS) {
+      mValid(s) := false.B
+      mBusy(s) := false.B
+      mPhase(s) := 0.U
+      mXlValid(s) := false.B
+      mBankCounted(s) := false.B
+    }
     texActive := false.B
     texIssued := false.B
     for (w <- 0 until W) {
@@ -314,7 +379,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
   // reconvergence region / in-flight path walk. `sPath` can show active=0 for a
   // cycle while it unwinds a region, so it must not trip the launch-done latch.
   val noOpenRegions = VecInit((0 until W).map(w => maskDepth(w) === 0.U)).asUInt.andR
-  when(started && !doneReg && !io.launch.fire && !memActive && !texActive &&
+  when(started && !doneReg && !io.launch.fire && !lsuBusy && !texActive &&
+    !gInflight && !sInflight &&
     (faultReg || (allZero && noOpenRegions && state =/= sPath))) {
     doneReg := true.B
   }
@@ -336,7 +402,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
       sb.io.ready(w) && !memBlocked(w) && !texBlocked(w)
   })
   sched.io.enable :=
-    (if (c.backgroundMemory) state === sIdle else state === sIdle && !memActive)
+    (if (c.backgroundMemory) state === sIdle else state === sIdle && !lsuBusy)
   sched.io.ready := warpEligible.asUInt
   val chosen = sched.io.chosen
   val anyReady = sched.io.valid
@@ -405,9 +471,8 @@ class SIMTCore(c: AuroraConfig) extends Module {
         // Abort the background LSU too: no further lane translation or memory
         // request may issue after the kernel fault, or a store could commit
         // after STATUS.FAULT (G4.4 audit).
-        memActive := false.B
-        memPhase := 0.U
-        xlValid := false.B
+        for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+        fenceActive := false.B
         ifPaddrValid.get := false.B
         state := sIdle
       }.otherwise {
@@ -460,10 +525,20 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val execMask = Mux(d.predEn, predVal, allOnes) & activeMask
   val imm32 = d.imm.pad(32).asUInt
 
-  // A memory instruction decoded while the single-outstanding LSU is busy is
-  // parked (the warp is re-fetched when the LSU frees). It does not retire and
-  // is not counted as an executed instruction.
-  val memBusyReject = memActive && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
+  // A memory instruction decoded while no LSU slot can accept it is parked
+  // (the warp is re-fetched when a slot frees). It does not retire and is not
+  // counted as an executed instruction. Admission is also blocked while a
+  // fence owns the LSU, while an atomic is live, and for a new atomic unless
+  // every slot has drained (atomics keep single-outstanding semantics).
+  val memAtomicDecode = d.cls === ISA.CLS_MEM.U &&
+    (d.opBase === ISA.Mem.ATOM.U || d.opBase === ISA.Mem.RED.U ||
+      d.opBase === ISA.Mem.ATOMS.U)
+  val memAtomicActive = (0 until NS).map(s => mValid(s) && mAtomic(s))
+    .reduce(_ || _)
+  val memSlotFull = mValid.asUInt.andR
+  val memAdmitBlocked = fenceActive || memSlotFull || memAtomicActive ||
+    (memAtomicDecode && anySlotValid)
+  val memBusyReject = memAdmitBlocked && d.cls === ISA.CLS_MEM.U && isMemOp(d.opBase)
   val texBusyReject = texActive && d.cls === ISA.CLS_TEX.U
   val execValid = state === sExec && !memBusyReject && !texBusyReject
   when(execValid) {
@@ -668,60 +743,93 @@ class SIMTCore(c: AuroraConfig) extends Module {
     e.U < maskDepth(w) && (msPendCount(w)(e) =/= 0.U || msWait(w)(e) =/= 0.U)
   }.reduce(_ || _)
 
-  // Memory operation registers.
-  val memExec = RegInit(VecInit(Seq.fill(L)(false.B)))
-  val memOp = RegInit(ISA.Mem.LDG.U(5.W))
-  val memRd = RegInit(0.U(5.W))
-  val memRdUni = RegInit(false.B)
-  val memTyp = RegInit(0.U(3.W))
-  val memAddr = RegInit(VecInit(Seq.fill(L)(0.U(c.addrBits.W))))
-  val memStore = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
-  val memCmp = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
-  val memLd = RegInit(VecInit(Seq.fill(L)(0.U(32.W))))
-  val memLane = RegInit(0.U(6.W))
-  val memBusy = RegInit(false.B)
-  val memIsShared = RegInit(false.B)
-  val memIsConst = RegInit(false.B)
-  val memAtomic = RegInit(false.B)
-  val memAtomicOp = RegInit(0.U(3.W))
-  val memAtomicSigned = RegInit(false.B)
-  // Lanes already covered by a line request of the current memory
-  // instruction. Cleared when the instruction enters `sMem`.
-  val memServed = RegInit(VecInit(Seq.fill(L)(false.B)))
-  // Multiword accesses (64/128-bit LDS/STS/LDG/STG/LDC, docs/01-isa.md §6):
-  // the LSU moves one 32-bit word per cycle, walking memWord 0..words-1 per
-  // lane.  memStoreW holds the store source words, memLdW the loaded words.
-  val memWord = RegInit(0.U(2.W))
-  val memStoreW = RegInit(VecInit(Seq.fill(L)(
-    VecInit(Seq.fill(4)(0.U(32.W))))))
-  val memLdW = RegInit(VecInit(Seq.fill(L)(
-    VecInit(Seq.fill(4)(0.U(32.W))))))
+  // G3.4 request queues. Each slot can have at most one request outstanding
+  // per port (it waits for the response before walking to its next lane), and
+  // the L1D/shared ports retire requests in order. The queue tag carries the
+  // owner slot/warp/lane/id; the response is routed to that slot and only that
+  // slot's scoreboard entry is released. Global and shared requests use
+  // independent queues, so a shared access and a global access can overlap.
+  val slotDreqValid = WireInit(VecInit(Seq.fill(NS)(false.B)))
+  val slotDreqBits = Wire(Vec(NS, new L1Req(c)))
+  val slotSreqValid = WireInit(VecInit(Seq.fill(NS)(false.B)))
+  val slotSreqBits = Wire(Vec(NS, new SmemReq(c)))
+  for (s <- 0 until NS) {
+    slotDreqBits(s) := 0.U.asTypeOf(new L1Req(c))
+    slotSreqBits(s) := 0.U.asTypeOf(new SmemReq(c))
+  }
 
-  io.dreq.valid := false.B
-  io.dreq.bits.write := false.B
-  io.dreq.bits.addr := 0.U
-  io.dreq.bits.data := 0.U
-  io.dreq.bits.strb := 0.U
-  io.dreq.bits.line := false.B
-  io.dreq.bits.lineData := 0.U
-  io.dreq.bits.lineStrb := 0.U
-  io.dreq.bits.atomic := false.B
-  io.dreq.bits.atomicOp := 0.U
-  io.dreq.bits.atomicData := 0.U
-  io.dreq.bits.atomicCmp := 0.U
-  io.dreq.bits.atomicSigned := false.B
-  io.dresp.ready := false.B
-  io.sreq.valid := false.B
-  io.sreq.bits.write := false.B
-  io.sreq.bits.addr := 0.U
-  io.sreq.bits.data := 0.U
-  io.sreq.bits.strb := 0.U
-  io.sreq.bits.atomic := false.B
-  io.sreq.bits.atomicOp := 0.U
-  io.sreq.bits.atomicData := 0.U
-  io.sreq.bits.atomicCmp := 0.U
-  io.sreq.bits.atomicSigned := false.B
-  io.sresp.ready := false.B
+  val gReqQ = Module(new Queue(new L1Req(c), reqQDepth, hasFlush = true))
+  val gMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, hasFlush = true))
+  val sReqQ = Module(new Queue(new SmemReq(c), reqQDepth, hasFlush = true))
+  val sMetaQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth, hasFlush = true))
+  val reqId = RegInit(0.U(16.W))
+  val lsuQueueFlush = WireDefault(false.B)
+  lsuQueueFlush := io.launch.fire || faultReg
+  gReqQ.io.flush.foreach(_ := lsuQueueFlush)
+  gMetaQ.io.flush.foreach(_ := lsuQueueFlush)
+  sReqQ.io.flush.foreach(_ := lsuQueueFlush)
+  sMetaQ.io.flush.foreach(_ := lsuQueueFlush)
+
+  val gSel = PriorityEncoder(slotDreqValid).pad(SlotIdxW)
+  val sSel = PriorityEncoder(slotSreqValid).pad(SlotIdxW)
+  val gWant = slotDreqValid.asUInt.orR
+  val sWant = slotSreqValid.asUInt.orR
+  val gMeta = WireDefault(0.U.asTypeOf(new LsuReqMeta(NS, W, L)))
+  val sMeta = WireDefault(0.U.asTypeOf(new LsuReqMeta(NS, W, L)))
+  gMeta.slot := gSel
+  gMeta.warp := mWarp(gSel)
+  gMeta.lane := mLane(gSel)(log2Ceil(L) - 1, 0)
+  gMeta.id := reqId
+  sMeta.slot := sSel
+  sMeta.warp := mWarp(sSel)
+  sMeta.lane := mLane(sSel)(log2Ceil(L) - 1, 0)
+
+  gReqQ.io.enq.valid := gWant && gMetaQ.io.enq.ready && !faultReg && !lsuQueueFlush
+  gReqQ.io.enq.bits := slotDreqBits(gSel)
+  gMetaQ.io.enq.valid := gReqQ.io.enq.valid
+  gMetaQ.io.enq.bits := gMeta
+  sMeta.id := reqId
+  sReqQ.io.enq.valid := sWant && sMetaQ.io.enq.ready && !faultReg && !lsuQueueFlush
+  sReqQ.io.enq.bits := slotSreqBits(sSel)
+  sMetaQ.io.enq.valid := sReqQ.io.enq.valid
+  sMetaQ.io.enq.bits := sMeta
+  val gEnq = gReqQ.io.enq.fire
+  val sEnq = sReqQ.io.enq.fire
+
+  val gInflightOwner = Reg(new LsuReqMeta(NS, W, L))
+  val sOwner = Reg(new LsuReqMeta(NS, W, L))
+  val dRespSlot = WireInit(VecInit(Seq.fill(NS)(false.B)))
+  val sRespSlot = WireInit(VecInit(Seq.fill(NS)(false.B)))
+
+  io.dreq.valid := gReqQ.io.deq.valid && !gInflight && !faultReg
+  io.dreq.bits := gReqQ.io.deq.bits
+  gReqQ.io.deq.ready := !gInflight && !faultReg && io.dreq.ready
+  gMetaQ.io.deq.ready := gReqQ.io.deq.ready
+  io.dresp.ready := gInflight
+  when(io.dreq.fire) {
+    gInflight := true.B
+    gInflightOwner := gMetaQ.io.deq.bits
+  }
+  when(gInflight && io.dresp.valid) {
+    dRespSlot(gInflightOwner.slot) := true.B
+    gInflight := false.B
+  }
+
+  io.sreq.valid := sReqQ.io.deq.valid && !sInflight && !faultReg
+  io.sreq.bits := sReqQ.io.deq.bits
+  sReqQ.io.deq.ready := !sInflight && !faultReg && io.sreq.ready
+  sMetaQ.io.deq.ready := sReqQ.io.deq.ready
+  io.sresp.ready := sInflight
+  when(io.sreq.fire) {
+    sInflight := true.B
+    sOwner := sMetaQ.io.deq.bits
+  }
+  when(sInflight && io.sresp.valid) {
+    sRespSlot(sOwner.slot) := true.B
+    sInflight := false.B
+  }
+
+  when(gEnq || sEnq) { reqId := reqId + 1.U }
 
   // GPU-scope fence request defaults; asserted from `sFence` only.
   io.gpuFenceReq := false.B
@@ -883,19 +991,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
               faultThis := true.B
               faultCodeThis := 1.U // ILLEGAL_INSTRUCTION (docs/16 §9.6)
             }.otherwise {
-              // A fence owns the single-outstanding LSU like a memory
-              // instruction. If another access is in flight, park this warp and
-              // retry; otherwise start the bounded GPU flush wait in the memory
-              // FSM, which provides the proven PC/scoreboard retire path.
-              when(memActive) {
+              // A fence owns the whole LSU: it waits until every wiring slot
+              // has drained. If another access is in flight, park this warp and
+              // retry; otherwise start the bounded GPU flush wait, which
+              // provides the proven PC/scoreboard retire path.
+              when(lsuBusy) {
                 memBlocked(w) := true.B
                 state := sIdle
               }.otherwise {
-                memActive := true.B
-                memWarp := w
-                memLane := 0.U
-                memBusy := false.B
-                memIsFence := true.B
+                fenceActive := true.B
+                fenceWarp := w
                 fenceReq(w) := true.B
                 fenceHold(w) := 32767.U
                 fenceDbgSeen := fenceDbgSeen | 1.U
@@ -1091,12 +1196,14 @@ class SIMTCore(c: AuroraConfig) extends Module {
             faultThis := true.B
             faultCodeThis := 1.U
           }.otherwise {
-            when(memActive) {
-              // The single-outstanding LSU is busy: park this warp and retry
-              // the instruction once the access in flight retires.
+            when(memAdmitBlocked) {
+              // No slot can take this access (or atomics/fences need the whole
+              // LSU): park this warp and retry once a slot retires.
               memBlocked(w) := true.B
               state := sIdle
             }.otherwise {
+            val allocSlot = PriorityEncoder(
+              VecInit((0 until NS).map(s => !mValid(s)))).pad(SlotIdxW)
             val isStore = d.opBase === ISA.Mem.STG.U || d.opBase === ISA.Mem.ST.U ||
               d.opBase === ISA.Mem.STS.U || d.opBase === ISA.Mem.STS64.U
             val isShared = d.opBase === ISA.Mem.LDS.U || d.opBase === ISA.Mem.LDS64.U ||
@@ -1106,6 +1213,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
             val off32 = Mux(isAtomic, 0.U(32.W), imm32)
             val off64 = Mux(isAtomic, 0.U(64.W), d.imm.pad(64).asUInt)
             val badAlign = Wire(Vec(L, Bool()))
+            val addrNow = Wire(Vec(L, UInt(c.addrBits.W)))
             for (l <- 0 until L) { badAlign(l) := false.B }
             for (l <- 0 until L) {
               val lo = srcVal(d.ra, d.raUni, l)
@@ -1113,13 +1221,12 @@ class SIMTCore(c: AuroraConfig) extends Module {
               val addr64 = Cat(hi, lo) + off64
               val addr = Mux(isConst, launchReg.constAddr + imm32,
                 Mux(isShared, lo + off32, addr64(c.addrBits - 1, 0)))
-              memAddr(l) := addr
-              if (c.useMmu) {
-                // Keep the full 64-bit virtual address for translation. Shared
-                // and constant accesses never reach the MMU, so their value
-                // here is irrelevant (but defined to avoid a latch).
-                memVaddr.get(l) := addr64
-              }
+              addrNow(l) := addr
+              mAddr(allocSlot)(l) := addr
+              // Keep the full 64-bit virtual address for translation. Shared
+              // and constant accesses never reach the MMU, so their value
+              // here is irrelevant (but defined to avoid a latch).
+              mVaddr(allocSlot)(l) := addr64
               // Source words for a 64/128-bit store.  A 128-bit store reads
               // all four registers per lane; a 64-bit store honours rbUni.
               for (k <- 0 until 4) {
@@ -1128,50 +1235,53 @@ class SIMTCore(c: AuroraConfig) extends Module {
                 // The index is truncated to five bits for narrow accesses,
                 // where words 1..3 are don't-care; wide accesses are window
                 // checked so the truncation never loses a real register.
-                memStoreW(l)(k) := srcVal((d.rb +& k.U)(4, 0), uni, l)
+                mStoreW(allocSlot)(l)(k) := srcVal((d.rb +& k.U)(4, 0), uni, l)
               }
               // Narrow stores read their data combinationally from the
-              // register file: `memStoreW` is a register, so reading it back
+              // register file: `mStoreW` is a register, so reading it back
               // in the same decode would latch the previous instruction's
               // word.  Wide stores use the captured quad/pair above.
-              memStore(l) := srcVal(d.rb, d.rbUni, l)
-              memCmp(l) := srcVal(d.rc, false.B, l)
+              mStore(allocSlot)(l) := srcVal(d.rb, d.rbUni, l)
+              mCmp(allocSlot)(l) := srcVal(d.rc, false.B, l)
+              mExec(allocSlot)(l) := execMask(l)
+              mServed(allocSlot)(l) := false.B
+              mLd(allocSlot)(l) := 0.U
+              for (k <- 0 until 4) { mLdW(allocSlot)(l)(k) := 0.U }
               badAlign(l) := execMask(l) && (
                 (d.typ === ISA.TYP_U64.U && addr(2, 0) =/= 0.U) ||
                   (d.typ === ISA.TYP_128.U && addr(3, 0) =/= 0.U))
             }
-            for (l <- 0 until L) { memExec(l) := execMask(l) }
-            for (l <- 0 until L) { memServed(l) := false.B }
+            mOp(allocSlot) := d.opBase
+            mRd(allocSlot) := d.rd
+            mRdUni(allocSlot) := d.rdUni
+            mTyp(allocSlot) := d.typ
+            mIsShared(allocSlot) := isShared
+            mIsConst(allocSlot) := isConst
+            mAtomic(allocSlot) := isAtomic
+            mAtomicOp(allocSlot) := d.imm.asUInt(2, 0)
+            mAtomicSigned(allocSlot) := d.typ(0)
+            mLane(allocSlot) := 0.U
+            mWord(allocSlot) := 0.U
             when(badAlign.reduce(_ || _)) {
               val firstBad = PriorityEncoder(badAlign.asUInt)
               faultThis := true.B
               faultCodeThis := 2.U
               faultLaneThis := firstBad.pad(6)
-              faultAddrThis := memAddr(firstBad).pad(64)
+              faultAddrThis := addrNow(firstBad).pad(64)
               faultAccessThis := Mux(isStore, 2.U, 1.U)
             }.otherwise {
-              // Start the background access. The scoreboard marks this warp
-              // (only this warp) not-ready until the response retires.
-              memActive := true.B
-              memWarp := w
-              memPhase := 0.U
-              memInst := instReg
-              memBankCounted := false.B
+              // Allocate the slot. Only this warp's scoreboard entry becomes
+              // pending; other warps stay eligible.
+              mValid(allocSlot) := true.B
+              mWarp(allocSlot) := w
+              mBusy(allocSlot) := false.B
+              mInst(allocSlot) := instReg
+              mPhase(allocSlot) := 0.U
+              mXlValid(allocSlot) := false.B
+              mXlPaddr(allocSlot) := 0.U
+              mBankCounted(allocSlot) := false.B
               sbDispatch(w) := true.B
             }
-            memOp := d.opBase
-            memRd := d.rd
-            memRdUni := d.rdUni
-            memTyp := d.typ
-            memIsShared := isShared
-            memIsConst := isConst
-            memAtomic := isAtomic
-            memAtomicOp := d.imm.asUInt(2, 0)
-            memAtomicSigned := d.typ(0)
-            memLane := 0.U
-            memWord := 0.U
-            memBusy := false.B
-            xlValid := false.B
             state := sIdle
             }
           }
@@ -1276,7 +1386,11 @@ class SIMTCore(c: AuroraConfig) extends Module {
         fenceReq(wb) := false.B
         fenceHold(wb) := 0.U
       }
-      memIsFence := false.B
+      // Abort every live slot and the fence hold. No further lane request may
+      // issue after STATUS.FAULT; in-flight responses are drained and dropped
+      // because their slots are no longer valid.
+      for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+      fenceActive := false.B
       state := sIdle
     }
 
@@ -1469,13 +1583,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val dbgStoreAddr = RegInit(0.U(c.addrBits.W))
   val dbgStoreData = RegInit(0.U(32.W))
   val dbgStoreInst = RegInit(0.U(64.W))
-  when(io.dreq.valid && io.dreq.ready && io.dreq.bits.write) {
+  when(gEnq && gReqQ.io.enq.bits.write) {
     // A coalesced line store reports the group leader's lane address/data so
     // the debug window keeps showing a lane-level store.
-    val dbgLane = memLane(log2Ceil(L) - 1, 0)
-    dbgStoreAddr := Mux(io.dreq.bits.line, memAddr(dbgLane), io.dreq.bits.addr)
-    dbgStoreData := Mux(io.dreq.bits.line, memStore(dbgLane), io.dreq.bits.data)
-    dbgStoreInst := memInst
+    val dbgLane = mLane(gSel)(log2Ceil(L) - 1, 0)
+    dbgStoreAddr := Mux(gReqQ.io.enq.bits.line, mAddr(gSel)(dbgLane),
+      gReqQ.io.enq.bits.addr)
+    dbgStoreData := Mux(gReqQ.io.enq.bits.line, mStore(gSel)(dbgLane),
+      gReqQ.io.enq.bits.data)
+    dbgStoreInst := mInst(gSel)
   }
   io.dbg.storeAddr := dbgStoreAddr
   io.dbg.storeData := dbgStoreData
@@ -1483,19 +1599,16 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.dbg.pcHist := pcHist
   io.dbg.instHist := instHist
 
-  // Memory state machine -----------------------------------------------------
-  //
-  // A kernel fault (including a translated-fetch fault) freezes this FSM: no
-  // new lane translation or memory request may issue after STATUS.FAULT.
-  // The conservative coalescer (docs/03-memory-model.md §3.2) walks the active
-  // lanes in order and, for each not-yet-served lane, forms the group of
-  // remaining active lanes that share its 64-byte line. A group of two or more
-  // 4-byte, 4-byte-aligned accesses is issued as one full-line L1D request;
-  // every other case falls back to the original one-lane-per-request path,
-  // which keeps the pre-coalescer RTL behaviour bit-identical.
-  val memDone = WireDefault(false.B)
-  when(memActive && !faultReg && memIsFence) {
-    val mw = memWarp
+  // Fence wait state ---------------------------------------------------------
+  // A MEMBAR/FENCE owns the whole LSU (no slot may start while it is live) and
+  // waits for its top-level L2 flush + L1D invalidate handshake. CTA scope also
+  // waits for every slot and the generating warp's scoreboard entry to drain;
+  // the shared-memory port is part of the same slot path, so prior shared
+  // operations are ordered too. The wait is bounded by the 16-bit timeout and
+  // by the L2 geometry (docs/13 G4.3).
+  val fenceDone = WireDefault(false.B)
+  when(fenceActive && !faultReg) {
+    val mw = fenceWarp
     io.gpuFenceReq := fenceReq(mw)
     fenceReq(mw) := fenceHold(mw) > 32764.U
     fenceDbgSeen := fenceDbgSeen | 2.U
@@ -1503,289 +1616,371 @@ class SIMTCore(c: AuroraConfig) extends Module {
     when(io.gpuFenceAck || fenceHold(mw) === 0.U) {
       fenceReq(mw) := false.B
       fenceHold(mw) := 0.U
-      memIsFence := false.B
-      memDone := true.B
+      fenceActive := false.B
+      fenceDone := true.B
     }.otherwise {
       fenceHold(mw) := fenceHold(mw) - 1.U
     }
   }
-  when(memActive && !faultReg && !memIsFence) {
-    val mw = memWarp
-    val lane = memLane
-    val laneIdx = lane(log2Ceil(L) - 1, 0)
-    val validLane = lane < L.U
-    val addr = memAddr(laneIdx)
-    val byteOff = addr(1, 0)
-    val size = MuxLookup(memTyp, 4.U)(
-      Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U,
-        5.U -> 4.U, 6.U -> 8.U, 7.U -> 16.U)
-    )
-    val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
-      memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U
-    val isAtomic = memAtomic
-    val noReturn = memOp === ISA.Mem.RED.U
-    val byteShift = byteOff * 8.U
-    val maskBits = Mux(size === 1.U, "h1".U(4.W),
-      Mux(size === 2.U, "h3".U(4.W), "hf".U(4.W)))
-    val strb = (maskBits << byteOff)(3, 0)
-    val storeData = (memStore(laneIdx) << byteShift)(31, 0)
-    // 64/128-bit accesses are split into aligned 32-bit word transactions:
-    // the lane is served once per word, `memWord` walking 0..words-1.
-    val multiWord = size > 4.U
-    val words = size >> 2
-    val lastWord = memWord === (words - 1.U)
-    val wordAddr = (addr + (memWord << 2.U))(c.addrBits - 1, 0)
-    val wordStoreData = Mux(multiWord, memStoreW(laneIdx)(memWord), storeData)
-    val wordStrb = Mux(multiWord, "hf".U(4.W), strb)
 
-    def completeWord(idx: UInt, data: UInt): Unit = {
-      when(multiWord) {
-        memLdW(idx)(memWord) := data
-        when(lastWord) {
-          memServed(idx) := true.B
-          memLane := Mux(memIsConst, L.U, lane + 1.U)
-          memWord := 0.U
+  // Memory state machines ----------------------------------------------------
+  //
+  // One independent copy per LSU slot. A kernel fault (including a
+  // translated-fetch fault) freezes every slot: no new lane translation or
+  // memory request may issue after STATUS.FAULT. The conservative coalescer
+  // (docs/03-memory-model.md §3.2) walks each slot's active lanes in order and,
+  // for each not-yet-served lane, forms the group of remaining active lanes
+  // that share its 64-byte line. A group of two or more 4-byte,
+  // 4-byte-aligned accesses is issued as one full-line L1D request; every other
+  // case falls back to the original one-lane-per-request path, which keeps the
+  // pre-coalescer RTL behaviour bit-identical.
+  val slotRetire = Wire(Vec(NS, Bool()))
+  for (s <- 0 until NS) { slotRetire(s) := false.B }
+  val slotFinishWanted = VecInit((0 until NS).map(s =>
+    mValid(s) && !mBusy(s) && mLane(s) >= L.U))
+  val finishGrant = Wire(Vec(NS, Bool()))
+  for (s <- 0 until NS) { finishGrant(s) := false.B }
+  {
+    var found: Bool = false.B
+    for (s <- 0 until NS) {
+      finishGrant(s) := slotFinishWanted(s) && !found
+      found = found || slotFinishWanted(s)
+    }
+  }
+
+  // A single register-file write port: at most one slot retires per cycle, so
+  // the selected slot captures its destination words here and the writes are
+  // emitted once outside the per-slot block. Keeping one write site is also
+  // what keeps the elaborated RTL bounded (two independent dynamic writes into
+  // the 32x32 register file expand the write muxes super-linearly).
+  val wbValid = WireDefault(false.B)
+  val wbWarp = WireDefault(0.U(log2Ceil(W).W))
+  val wbTyp = WireDefault(0.U(3.W))
+  val wbRd = WireDefault(0.U(5.W))
+  val wbRdUni = WireDefault(false.B)
+  val wbLaneMask = WireDefault(0.U(L.W))
+  val wbWords = WireInit(VecInit(Seq.fill(L)(
+    VecInit(Seq.fill(4)(0.U(32.W))))))
+
+  val probeWanted = VecInit((0 until NS).map(s =>
+    mValid(s) && mIsShared(s) && !mBankCounted(s)))
+  val probeValid = probeWanted.asUInt.orR
+  val probeSel = PriorityEncoder(probeWanted).pad(SlotIdxW)
+
+  for (s <- 0 until NS) {
+    when(mValid(s) && !faultReg) {
+      val mw = mWarp(s)
+      val lane = mLane(s)
+      val laneIdx = lane(log2Ceil(L) - 1, 0)
+      val validLane = lane < L.U
+      val addr = mAddr(s)(laneIdx)
+      val byteOff = addr(1, 0)
+      val size = MuxLookup(mTyp(s), 4.U)(
+        Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U,
+          5.U -> 4.U, 6.U -> 8.U, 7.U -> 16.U)
+      )
+      val isStore = mOp(s) === ISA.Mem.STG.U || mOp(s) === ISA.Mem.ST.U ||
+        mOp(s) === ISA.Mem.STS.U || mOp(s) === ISA.Mem.STS64.U
+      val isAtomic = mAtomic(s)
+      val noReturn = mOp(s) === ISA.Mem.RED.U
+      val byteShift = byteOff * 8.U
+      val maskBits = Mux(size === 1.U, "h1".U(4.W),
+        Mux(size === 2.U, "h3".U(4.W), "hf".U(4.W)))
+      val strb = (maskBits << byteOff)(3, 0)
+      val storeData = (mStore(s)(laneIdx) << byteShift)(31, 0)
+      // 64/128-bit accesses are split into aligned 32-bit word transactions:
+      // the lane is served once per word, `mWord` walking 0..words-1.
+      val multiWord = size > 4.U
+      val words = size >> 2
+      val lastWord = mWord(s) === (words - 1.U)
+      val wordAddr = (addr + (mWord(s) << 2.U))(c.addrBits - 1, 0)
+      val wordStoreData = Mux(multiWord, mStoreW(s)(laneIdx)(mWord(s)), storeData)
+      val wordStrb = Mux(multiWord, "hf".U(4.W), strb)
+
+      def completeWord(idx: UInt, data: UInt): Unit = {
+        when(multiWord) {
+          mLdW(s)(idx)(mWord(s)) := data
+          when(lastWord) {
+            mServed(s)(idx) := true.B
+            mLane(s) := Mux(mIsConst(s), L.U, lane + 1.U)
+            mWord(s) := 0.U
+          }.otherwise {
+            mWord(s) := mWord(s) + 1.U
+          }
         }.otherwise {
-          memWord := memWord + 1.U
+          mLd(s)(idx) := data
+          if (c.coalesce) { mServed(s)(idx) := true.B }
+          mLane(s) := Mux(mIsConst(s), L.U, lane + 1.U)
         }
-      }.otherwise {
-        memLd(idx) := data
-        if (c.coalesce) { memServed(idx) := true.B }
-        memLane := Mux(memIsConst, L.U, lane + 1.U)
+        mXlValid(s) := false.B
+        mBusy(s) := false.B
       }
-      xlValid := false.B
-    }
 
-    // Active lanes of this instruction that no line request has covered yet and
-    // that share the current lane's 64-byte line.
-    val member = Wire(Vec(L, Bool()))
-    if (c.coalesce) {
-      for (l <- 0 until L) {
-        member(l) := memExec(l) && !memServed(l) &&
-          (memAddr(l)(c.addrBits - 1, 6) === addr(c.addrBits - 1, 6))
-      }
-    } else {
-      for (l <- 0 until L) { member(l) := false.B }
-    }
-
-    // Group coalescing eligibility. Size is uniform for the instruction, but
-    // alignment is per lane, so one unaligned member forces the group back to
-    // the serialised path (the RTL has no byte-masked word loads).
-    val lineGroup = if (c.coalesce) {
-      val opOk = io.coalesceEn && !memIsShared && !memIsConst && !memAtomic &&
-        (memTyp === ISA.TYP_U32.U || memTyp === ISA.TYP_S32.U)
-      val aligned4 = (0 until L).map { l =>
-        !member(l) || (memAddr(l)(1, 0) === 0.U)
-      }.reduce(_ && _)
-      // A masked line write cannot express "later lane wins" for two lanes
-      // writing the same word, so v1 serialises such groups lane by lane.
-      // Loads may share a word freely (every member reads the same data).
-      val dupWord = (0 until L).map { l =>
-        member(l) && (0 until l).map { m =>
-          member(m) && (memAddr(m)(5, 2) === memAddr(l)(5, 2))
-        }.reduceOption(_ || _).getOrElse(false.B)
-      }.reduce(_ || _)
-      val uniqueWords = !isStore || !dupWord
-      opOk && (PopCount(member) > 1.U) && aligned4 && uniqueWords
-    } else {
-      false.B
-    }
-
-    // Full 512-bit data and 64-bit byte strobes of a coalesced line write.
-    val (lineData, lineStrb) = if (c.coalesce) {
-      val lineWords = Wire(Vec(c.dataBits / 32, UInt(32.W)))
-      val lineStrbs = Wire(Vec(c.dataBits / 32, UInt(4.W)))
-      for (w <- 0 until c.dataBits / 32) {
-        lineWords(w) := 0.U
-        lineStrbs(w) := 0.U
-      }
-      for (w <- 0 until c.dataBits / 32) {
+      // Active lanes of this instruction that no line request has covered yet
+      // and that share the current lane's 64-byte line.
+      val member = Wire(Vec(L, Bool()))
+      if (c.coalesce) {
         for (l <- 0 until L) {
-          when(member(l) && (memAddr(l)(5, 2) === w.U)) {
-            lineWords(w) := memStore(l)
-            lineStrbs(w) := "hf".U(4.W)
+          member(l) := mExec(s)(l) && !mServed(s)(l) &&
+            (mAddr(s)(l)(c.addrBits - 1, 6) === addr(c.addrBits - 1, 6))
+        }
+      } else {
+        for (l <- 0 until L) { member(l) := false.B }
+      }
+
+      // Group coalescing eligibility. Size is uniform for the instruction, but
+      // alignment is per lane, so one unaligned member forces the group back to
+      // the serialised path (the RTL has no byte-masked word loads).
+      val lineGroup = if (c.coalesce) {
+        val opOk = io.coalesceEn && !mIsShared(s) && !mIsConst(s) && !mAtomic(s) &&
+          (mTyp(s) === ISA.TYP_U32.U || mTyp(s) === ISA.TYP_S32.U)
+        val aligned4 = (0 until L).map { l =>
+          !member(l) || (mAddr(s)(l)(1, 0) === 0.U)
+        }.reduce(_ && _)
+        // A masked line write cannot express "later lane wins" for two lanes
+        // writing the same word, so v1 serialises such groups lane by lane.
+        // Loads may share a word freely (every member reads the same data).
+        val dupWord = (0 until L).map { l =>
+          member(l) && (0 until l).map { m =>
+            member(m) && (mAddr(s)(m)(5, 2) === mAddr(s)(l)(5, 2))
+          }.reduceOption(_ || _).getOrElse(false.B)
+        }.reduce(_ || _)
+        val uniqueWords = !isStore || !dupWord
+        opOk && (PopCount(member) > 1.U) && aligned4 && uniqueWords
+      } else {
+        false.B
+      }
+
+      // Full 512-bit data and 64-bit byte strobes of a coalesced line write.
+      val (lineData, lineStrb) = if (c.coalesce) {
+        val lineWords = Wire(Vec(c.dataBits / 32, UInt(32.W)))
+        val lineStrbs = Wire(Vec(c.dataBits / 32, UInt(4.W)))
+        for (w <- 0 until c.dataBits / 32) {
+          lineWords(w) := 0.U
+          lineStrbs(w) := 0.U
+        }
+        for (w <- 0 until c.dataBits / 32) {
+          for (l <- 0 until L) {
+            when(member(l) && (mAddr(s)(l)(5, 2) === w.U)) {
+              lineWords(w) := mStore(s)(l)
+              lineStrbs(w) := "hf".U(4.W)
+            }
           }
         }
+        (lineWords.asUInt, lineStrbs.asUInt)
+      } else {
+        (0.U(c.dataBits.W), 0.U((c.dataBits / 8).W))
       }
-      (lineWords.asUInt, lineStrbs.asUInt)
-    } else {
-      (0.U(c.dataBits.W), 0.U((c.dataBits / 8).W))
-    }
 
-    io.dresp.ready := memBusy
-    io.sresp.ready := memBusy
-
-    when(memBusy) {
-      when(memIsShared) {
-        when(io.sresp.valid) {
-          memBusy := false.B
-          completeWord(laneIdx, io.sresp.bits.data)
-        }
-      }.otherwise {
-        when(io.dresp.valid) {
-          memBusy := false.B
-          if (c.coalesce) {
-            when(io.dresp.bits.line) {
-              // One line covers every member lane: retire the whole group and
-              // hand each lane the word at its own address offset.
-              val fill = VecInit(Seq.tabulate(c.dataBits / 32) { i =>
-                io.dresp.bits.lineData(32 * i + 31, 32 * i)
-              })
-              for (l <- 0 until L) {
-                when(member(l)) {
-                  memServed(l) := true.B
-                  when(!isStore) { memLd(l) := fill(memAddr(l)(5, 2)) }
+      when(mBusy(s)) {
+        when(mIsShared(s)) {
+          when(sRespSlot(s)) {
+            completeWord(laneIdx, io.sresp.bits.data)
+          }
+        }.otherwise {
+          when(dRespSlot(s)) {
+            if (c.coalesce) {
+              when(io.dresp.bits.line) {
+                // One line covers every member lane: retire the whole group and
+                // hand each lane the word at its own address offset.
+                val fill = VecInit(Seq.tabulate(c.dataBits / 32) { i =>
+                  io.dresp.bits.lineData(32 * i + 31, 32 * i)
+                })
+                for (l <- 0 until L) {
+                  when(member(l)) {
+                    mServed(s)(l) := true.B
+                    when(!isStore) { mLd(s)(l) := fill(mAddr(s)(l)(5, 2)) }
+                  }
                 }
+                mXlValid(s) := false.B
+                mBusy(s) := false.B
+              }.otherwise {
+                completeWord(laneIdx, io.dresp.bits.data)
               }
-            }.otherwise {
+            } else {
               completeWord(laneIdx, io.dresp.bits.data)
             }
-          } else {
-            completeWord(laneIdx, io.dresp.bits.data)
           }
-          xlValid := false.B
         }
-      }
-    }.elsewhen(!validLane) {
-      // RED has no destination; ATOM/ATOMS return the old word in memLd.
-      when(!isStore && !noReturn) {
-        when(memTyp === ISA.TYP_128.U) {
-          // Four destination registers per lane; writes to R0 are discarded.
-          for (l <- 0 until L) {
-            when(memExec(l)) {
-              for (k <- 0 until 4) {
-                val idx = (memRd +& k.U)(4, 0)
-                val src = Mux(memIsConst, memLdW(0)(k), memLdW(l)(k))
-                when(idx =/= 0.U) { regs(mw)(l.U)(idx) := src }
-              }
-            }
-          }
-        }.elsewhen(memTyp === ISA.TYP_U64.U) {
-          // Even register pair per lane (window checked at decode).
-          for (l <- 0 until L) {
-            when(memExec(l)) {
-              val lo = Mux(memIsConst, memLdW(0)(0), memLdW(l)(0))
-              val hiSrc = Mux(memIsConst, memLdW(0)(1), memLdW(l)(1))
-              when(memRd =/= 0.U) { regs(mw)(l.U)(memRd) := lo }
-              val hi = (memRd +& 1.U)(4, 0)
-              when(hi =/= 0.U) { regs(mw)(l.U)(hi) := hiSrc }
-            }
-          }
-        }.otherwise {
-          for (l <- 0 until L) {
-            when(memExec(l) && memRd =/= 0.U) {
-              val laddr = memAddr(l)
+      }.elsewhen(!validLane) {
+        // Retire one slot per cycle so a single register-file write port is
+        // never driven by two instructions at once.
+        when(finishGrant(s)) {
+          // RED has no destination; ATOM/ATOMS return the old word in mLd.
+          wbValid := !isStore && !noReturn
+          when(!isStore && !noReturn) {
+            wbWarp := mw
+            wbTyp := mTyp(s)
+            wbRd := mRd(s)
+            wbRdUni := mRdUni(s)
+            wbLaneMask := mExec(s).asUInt
+            for (l <- 0 until L) {
+              for (k <- 0 until 4) { wbWords(l)(k) := 0.U }
+              val laddr = mAddr(s)(l)
               val off = laddr(1, 0)
               val sh = off * 8.U
-              val lsize = MuxLookup(memTyp, 4.U)(
-                Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U, 4.U -> 4.U, 5.U -> 4.U)
-              )
-              val raw = Mux(memIsConst, memLd(0), memLd(l)) >> sh
+              val lsize = MuxLookup(mTyp(s), 4.U)(
+                Seq(0.U -> 1.U, 1.U -> 1.U, 2.U -> 2.U, 3.U -> 2.U,
+                  4.U -> 4.U, 5.U -> 4.U))
+              val raw = Mux(mIsConst(s), mLd(s)(0), mLd(s)(l)) >> sh
               val ext = Mux(lsize === 1.U,
-                Mux(memTyp === ISA.TYP_S8.U, raw(7, 0).asSInt.pad(32).asUInt, raw(7, 0).pad(32)),
+                Mux(mTyp(s) === ISA.TYP_S8.U, raw(7, 0).asSInt.pad(32).asUInt,
+                  raw(7, 0).pad(32)),
                 Mux(lsize === 2.U,
-                  Mux(memTyp === ISA.TYP_S16.U, raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
+                  Mux(mTyp(s) === ISA.TYP_S16.U,
+                    raw(15, 0).asSInt.pad(32).asUInt, raw(15, 0).pad(32)),
                   raw))
-              when(memRdUni) { uregs(mw)(memRd(3, 0)) := ext }
-                .otherwise { regs(mw)(l.U)(memRd) := ext }
-            }
-          }
-        }
-      }
-      pc(mw) := pc(mw) + 8.U
-      memDone := true.B
-    }.elsewhen(memIsConst) {
-      io.dreq.valid := true.B
-      io.dreq.bits.write := false.B
-      io.dreq.bits.addr := wordAddr
-      memBusy := true.B
-    }.elsewhen(memExec(laneIdx) && !memServed(laneIdx)) {
-      when(memIsShared) {
-        io.sreq.valid := true.B
-        io.sreq.bits.write := isStore
-        io.sreq.bits.addr := wordAddr(14, 0)
-        io.sreq.bits.data := wordStoreData
-        io.sreq.bits.strb := wordStrb
-        io.sreq.bits.atomic := isAtomic
-        io.sreq.bits.atomicOp := memAtomicOp
-        io.sreq.bits.atomicData := memStore(laneIdx)
-        io.sreq.bits.atomicCmp := memCmp(laneIdx)
-        io.sreq.bits.atomicSigned := memAtomicSigned
-        when(io.sreq.ready) { memBusy := true.B; xlValid := false.B }
-      }.otherwise {
-        def issueGlobal(paddr: UInt): Unit = {
-          io.dreq.valid := true.B
-          io.dreq.bits.write := isStore
-          io.dreq.bits.addr := (paddr + (memWord << 2.U))(c.addrBits - 1, 0)
-          io.dreq.bits.data := wordStoreData
-          io.dreq.bits.strb := wordStrb
-          io.dreq.bits.atomic := isAtomic
-          io.dreq.bits.atomicOp := memAtomicOp
-          io.dreq.bits.atomicData := memStore(laneIdx)
-          io.dreq.bits.atomicCmp := memCmp(laneIdx)
-          io.dreq.bits.atomicSigned := memAtomicSigned
-          when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
-        }
-        def issueGlobalLine(paddr: UInt): Unit = {
-          io.dreq.valid := true.B
-          io.dreq.bits.write := isStore
-          io.dreq.bits.addr := Cat(paddr(c.addrBits - 1, 6), 0.U(6.W))
-          io.dreq.bits.line := true.B
-          io.dreq.bits.lineData := lineData
-          io.dreq.bits.lineStrb := lineStrb
-          io.dreq.bits.atomic := false.B
-          when(io.dreq.ready) { memBusy := true.B; xlValid := false.B }
-        }
-        if (c.useMmu) {
-          // The memory FSM stays live during translation, so issue/retry only
-          // in the access phase. Re-asserting a translation request while the
-          // MMU is busy would violate its single-outstanding contract.
-          when(memPhase === 0.U) {
-            when(!xlValid) {
-              // Global lane access: translate the virtual address first. The
-              // MMU accepts exactly one request; `memPhase` waits for the
-              // response. A whole 64-byte line lies inside one 4 KiB page, so
-              // translating the group leader covers every member.
-              val req = io.mmuReq.get
-              req.valid := true.B
-              req.bits.vaddr := memVaddr.get(laneIdx)
-              // Atomic RMW accesses need write permission even for a failed CAS.
-              req.bits.write := isStore || isAtomic
-              req.bits.exec := false.B
-              req.bits.user := io.mmuUser.get
-              when(req.ready) { memPhase := 1.U }
-            }.otherwise {
-              if (c.coalesce) {
-                when(lineGroup) { issueGlobalLine(xlPaddr) }.otherwise { issueGlobal(xlPaddr) }
-              } else {
-                issueGlobal(xlPaddr)
+              when(mTyp(s) === ISA.TYP_128.U) {
+                for (k <- 0 until 4) {
+                  wbWords(l)(k) := Mux(mIsConst(s), mLdW(s)(0)(k), mLdW(s)(l)(k))
+                }
+              }.elsewhen(mTyp(s) === ISA.TYP_U64.U) {
+                wbWords(l)(0) := Mux(mIsConst(s), mLdW(s)(0)(0), mLdW(s)(l)(0))
+                wbWords(l)(1) := Mux(mIsConst(s), mLdW(s)(0)(1), mLdW(s)(l)(1))
+              }.otherwise {
+                wbWords(l)(0) := ext
               }
             }
           }
-        } else {
-          if (c.coalesce) {
-            when(lineGroup) { issueGlobalLine(addr) }.otherwise { issueGlobal(addr) }
+          pc(mw) := pc(mw) + 8.U
+          mValid(s) := false.B
+          mBusy(s) := false.B
+          mPhase(s) := 0.U
+          mXlValid(s) := false.B
+          mBankCounted(s) := false.B
+          slotRetire(s) := true.B
+        }
+      }.elsewhen(mIsConst(s)) {
+        slotDreqValid(s) := true.B
+        slotDreqBits(s).write := false.B
+        slotDreqBits(s).addr := wordAddr
+        when(gEnq && gSel === s.U) {
+          mBusy(s) := true.B
+          mXlValid(s) := false.B
+        }
+      }.elsewhen(mExec(s)(laneIdx) && !mServed(s)(laneIdx)) {
+        when(mIsShared(s)) {
+          slotSreqValid(s) := true.B
+          slotSreqBits(s).write := isStore
+          slotSreqBits(s).addr := wordAddr(14, 0)
+          slotSreqBits(s).data := wordStoreData
+          slotSreqBits(s).strb := wordStrb
+          slotSreqBits(s).atomic := isAtomic
+          slotSreqBits(s).atomicOp := mAtomicOp(s)
+          slotSreqBits(s).atomicData := mStore(s)(laneIdx)
+          slotSreqBits(s).atomicCmp := mCmp(s)(laneIdx)
+          slotSreqBits(s).atomicSigned := mAtomicSigned(s)
+          when(sEnq && sSel === s.U) {
+            mBusy(s) := true.B
+            mXlValid(s) := false.B
+          }
+        }.otherwise {
+          def issueGlobal(paddr: UInt): Unit = {
+            slotDreqValid(s) := true.B
+            slotDreqBits(s).write := isStore
+            slotDreqBits(s).addr := (paddr + (mWord(s) << 2.U))(c.addrBits - 1, 0)
+            slotDreqBits(s).data := wordStoreData
+            slotDreqBits(s).strb := wordStrb
+            slotDreqBits(s).atomic := isAtomic
+            slotDreqBits(s).atomicOp := mAtomicOp(s)
+            slotDreqBits(s).atomicData := mStore(s)(laneIdx)
+            slotDreqBits(s).atomicCmp := mCmp(s)(laneIdx)
+            slotDreqBits(s).atomicSigned := mAtomicSigned(s)
+            when(gEnq && gSel === s.U) {
+              mBusy(s) := true.B
+              mXlValid(s) := false.B
+            }
+          }
+          def issueGlobalLine(paddr: UInt): Unit = {
+            slotDreqValid(s) := true.B
+            slotDreqBits(s).write := isStore
+            slotDreqBits(s).addr := Cat(paddr(c.addrBits - 1, 6), 0.U(6.W))
+            slotDreqBits(s).line := true.B
+            slotDreqBits(s).lineData := lineData
+            slotDreqBits(s).lineStrb := lineStrb
+            slotDreqBits(s).atomic := false.B
+            when(gEnq && gSel === s.U) {
+              mBusy(s) := true.B
+              mXlValid(s) := false.B
+            }
+          }
+          if (c.useMmu) {
+            // The slot stays live during translation, so issue/retry only in
+            // the access phase. Re-asserting a translation request while the
+            // MMU is busy would violate its single-outstanding contract.
+            when(mPhase(s) === 0.U) {
+              when(!mXlValid(s)) {
+                // Global lane access: translate the virtual address first. A
+                // whole 64-byte line lies inside one 4 KiB page, so translating
+                // the group leader covers every member.
+                val req = io.mmuReq.get
+                req.valid := true.B
+                req.bits.vaddr := mVaddr(s)(laneIdx)
+                // Atomic RMW accesses need write permission even for a failed CAS.
+                req.bits.write := isStore || isAtomic
+                req.bits.exec := false.B
+                req.bits.user := io.mmuUser.get
+                when(req.ready) { mPhase(s) := 1.U }
+              }.otherwise {
+                if (c.coalesce) {
+                  when(lineGroup) { issueGlobalLine(mXlPaddr(s)) }
+                    .otherwise { issueGlobal(mXlPaddr(s)) }
+                } else {
+                  issueGlobal(mXlPaddr(s))
+                }
+              }
+            }
           } else {
-            issueGlobal(addr)
+            if (c.coalesce) {
+              when(lineGroup) { issueGlobalLine(addr) }.otherwise { issueGlobal(addr) }
+            } else {
+              issueGlobal(addr)
+            }
+          }
+        }
+      }.otherwise {
+        mLane(s) := lane + 1.U
+      }
+    }
+  }
+
+  // Single register-file writeback for the slot granted above.
+  when(wbValid) {
+    for (l <- 0 until L) {
+      when(wbLaneMask(l)) {
+        when(wbTyp === ISA.TYP_128.U) {
+          // Four destination registers per lane; writes to R0 are discarded.
+          for (k <- 0 until 4) {
+            val idx = (wbRd +& k.U)(4, 0)
+            when(idx =/= 0.U) { regs(wbWarp)(l.U)(idx) := wbWords(l)(k) }
+          }
+        }.elsewhen(wbTyp === ISA.TYP_U64.U) {
+          // Even register pair per lane (window checked at decode).
+          when(wbRd =/= 0.U) { regs(wbWarp)(l.U)(wbRd) := wbWords(l)(0) }
+          val hi = (wbRd +& 1.U)(4, 0)
+          when(hi =/= 0.U) { regs(wbWarp)(l.U)(hi) := wbWords(l)(1) }
+        }.otherwise {
+          when(wbRd =/= 0.U) {
+            when(wbRdUni) { uregs(wbWarp)(wbRd(3, 0)) := wbWords(l)(0) }
+              .otherwise { regs(wbWarp)(l.U)(wbRd) := wbWords(l)(0) }
           }
         }
       }
-    }.otherwise {
-      memLane := lane + 1.U
     }
   }
 
   // Translation state --------------------------------------------------------
-  // One MMU response per global lane access. A fault maps to the ISA page fault
+  // One MMU response per global lane access (translation is single-outstanding,
+  // so `useMmu` folds the LSU to one slot). A fault maps to the ISA page fault
   // (code 3), retires every lane of the issuing warp and records the address and
   // access type for the per-CU `MMU_FAULT*` window.
   if (c.useMmu) {
-    when(memActive && memPhase === 1.U && !faultReg) {
-      val laneIdx = memLane(log2Ceil(L) - 1, 0)
-      val isStore = memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
-        memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
-        memOp === ISA.Mem.ATOM.U ||
-        memOp === ISA.Mem.RED.U
+    when(mValid(0) && mPhase(0) === 1.U && !faultReg) {
+      val laneIdx = mLane(0)(log2Ceil(L) - 1, 0)
+      val isStore = mOp(0) === ISA.Mem.STG.U || mOp(0) === ISA.Mem.ST.U ||
+        mOp(0) === ISA.Mem.STS.U || mOp(0) === ISA.Mem.STS64.U ||
+        mOp(0) === ISA.Mem.ATOM.U ||
+        mOp(0) === ISA.Mem.RED.U
       val resp = io.mmuResp.get
       resp.ready := true.B
       when(resp.valid) {
@@ -1795,15 +1990,15 @@ class SIMTCore(c: AuroraConfig) extends Module {
           when(!mmuFaultValid) {
             mmuFaultValid := true.B
             mmuFaultCode := resp.bits.faultCode
-            mmuFaultAddr := memVaddr.get(laneIdx)
+            mmuFaultAddr := mVaddr(0)(laneIdx)
             mmuFaultWrite := isStore
             mmuFaultExec := false.B
           }
           when(!faultReg) {
-            faultPcReg := pc(memWarp)
-            faultLaneReg := memLane
-            faultWarpReg := memWarp.pad(4)
-            faultAddrReg := memVaddr.get(laneIdx)
+            faultPcReg := pc(mWarp(0))
+            faultLaneReg := mLane(0)
+            faultWarpReg := mWarp(0).pad(4)
+            faultAddrReg := mVaddr(0)(laneIdx)
             faultAccessReg := Mux(isStore, 2.U, 1.U)
           }
           for (wb <- 0 until W) {
@@ -1812,17 +2007,17 @@ class SIMTCore(c: AuroraConfig) extends Module {
             maskDepth(wb) := 0.U
             memBlocked(wb) := false.B
           }
-          xlValid := false.B
-          for (l <- 0 until L) { memExec(l) := false.B }
+          for (s <- 0 until NS) { mValid(s) := false.B; mBusy(s) := false.B }
+          sbComplete(mWarp(0)) := true.B
+          fenceActive := false.B
           // A data fault also tears down a fetch that is in flight so a
           // fetched instruction cannot execute after STATUS.FAULT.
           ifPaddrValid.get := false.B
-          memDone := true.B
           state := sIdle
         }.otherwise {
-          xlPaddr := resp.bits.paddr
-          xlValid := true.B
-          memPhase := 0.U
+          mXlPaddr(0) := resp.bits.paddr
+          mXlValid(0) := true.B
+          mPhase(0) := 0.U
         }
       }
     }
@@ -1833,31 +2028,33 @@ class SIMTCore(c: AuroraConfig) extends Module {
     }
   }
 
-  // Retire the in-flight access: clear the owner bit, release parked warps and
-  // mark the scoreboard entry complete.
-  when(memDone) {
-    memActive := false.B
-    memIsFence := false.B
-    memPhase := 0.U
-    memBankCounted := false.B
-    sbComplete(memWarp) := true.B
+  // Retire: mark the owning warp's scoreboard entry complete and release any
+  // warp parked because no slot could accept it. In-flight responses for an
+  // aborted slot are drained by the queue path and dropped (the slot is no
+  // longer valid), so no stale store or register write can commit.
+  for (s <- 0 until NS) {
+    when(slotRetire(s)) { sbComplete(mWarp(s)) := true.B }
+  }
+  when(slotRetire.asUInt.orR || fenceDone) {
     for (w <- 0 until W) { memBlocked(w) := false.B }
   }
+  when(fenceDone) { sbComplete(fenceWarp) := true.B }
 
   // Shared-memory bank probe: observe the warp address pattern once per
-  // shared-memory instruction. The counters are updated in the perf block.
-  bankProbe.io.valid := memActive && memIsShared && !memBankCounted
-  bankProbe.io.write := memOp === ISA.Mem.STG.U || memOp === ISA.Mem.ST.U ||
-    memOp === ISA.Mem.STS.U || memOp === ISA.Mem.STS64.U ||
-    memOp === ISA.Mem.ATOMS.U
-  bankProbe.io.sizeBytes := MuxLookup(memTyp, 4.U(5.W))(
+  // shared-memory instruction. At most one slot is probed per cycle; the
+  // counters are updated in the perf block.
+  bankProbe.io.valid := probeValid
+  bankProbe.io.write := mOp(probeSel) === ISA.Mem.STG.U ||
+    mOp(probeSel) === ISA.Mem.ST.U || mOp(probeSel) === ISA.Mem.STS.U ||
+    mOp(probeSel) === ISA.Mem.STS64.U || mOp(probeSel) === ISA.Mem.ATOMS.U
+  bankProbe.io.sizeBytes := MuxLookup(mTyp(probeSel), 4.U(5.W))(
     Seq(0.U -> 1.U(5.W), 1.U -> 1.U(5.W), 2.U -> 2.U(5.W), 3.U -> 2.U(5.W),
       4.U -> 4.U(5.W), 5.U -> 4.U(5.W), 6.U -> 8.U(5.W), 7.U -> 16.U(5.W)))
-  bankProbe.io.laneMask := memExec.asUInt
+  bankProbe.io.laneMask := mExec(probeSel).asUInt
   bankProbe.io.laneAddr := VecInit((0 until L).map { l =>
-    memAddr(l)(log2Ceil(c.smemBytes) - 1, 0)
+    mAddr(probeSel)(l)(log2Ceil(c.smemBytes) - 1, 0)
   })
-  when(bankProbe.io.valid) { memBankCounted := true.B }
+  when(probeValid) { mBankCounted(probeSel) := true.B }
 
   io.dbg.pc := pc(0)
   io.dbg.state := state

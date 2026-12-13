@@ -35,10 +35,13 @@ object SimConfig {
     // G4.2 associativity A/B: `AURORA_L2_WAYS=1` elaborates the direct-mapped
     // geometry, 2/4 select the set-associative build (default 4).
     val simL2Ways = sys.env.get("AURORA_L2_WAYS").map(_.toInt).getOrElse(4)
+    // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
+    // direct cycle/stall comparison; the checked-in default is two slots.
+    val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt).getOrElse(2)
     // The synthesis default is 2 CUs x 4 warps; the simulation model is
     // pinned to one CU so the Verilator C++ stays inside the host budget.
     AuroraConfig.default.copy(
       numCU = 1, warpsPerCU = simWarps, useMMA = simMma, gto = simGto,
-      useL2 = simL2, l2Ways = simL2Ways)
+      useL2 = simL2, l2Ways = simL2Ways, lsuSlots = simLsuSlots)
   }
 }

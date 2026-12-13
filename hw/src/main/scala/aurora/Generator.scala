@@ -28,6 +28,7 @@ object Generator extends App {
   val simConfig = SimConfig()
   println(s"[aurora] config: numCU=${simConfig.numCU} warpsPerCU=${simConfig.warpsPerCU} " +
     s"gto=${simConfig.gto} backgroundMemory=${simConfig.backgroundMemory} " +
+    s"lsuSlots=${simConfig.lsuSlots} " +
     s"smemBanks=${simConfig.smemBanks} useL2=${simConfig.useL2} " +
     s"l2Ways=${simConfig.l2Ways} l2Mshr=${simConfig.l2MshrEntries} " +
     s"useMMA=${simConfig.useMMA}")
