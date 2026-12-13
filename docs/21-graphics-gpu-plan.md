@@ -18,9 +18,13 @@ lowering (G2.4/G2.4b), graphics shader breadth (discard/FragCoord/
 FrontFacing/flat varyings/GLSL.std.450), precise per-context fault records
 (G7.6b), user-space context/VM/queue/fence ABI (G7.5), queued gem5
 L1/L2/MSHR/DRAM timing v3 (G8.4b), and seeded int/FP/memory random
-differentials. In progress: raster top-left rule + scissor (G6.2), RTL
-fences/litmus (G4.3b), Vulkan compute atomics, and MSAA/early-Z/geometry next.
-The checked-in default remains 1 CU × 2 warps; P1 scale-out is still ahead.
+differentials. RTL top-left/scissor, 2×2 quads, perspective-correct depth +
+two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
+(G4.3b) are merged; general-compute atomics and RGBA8 storage images (G5)
+landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
+and the SoC UMA DRAM aperture. Next: derivatives/early-Z/Hi-Z, ROP v2 format
+selection in the ICD, strips/fans/index, and P1 SM/memory scale-out. The
+checked-in default remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
