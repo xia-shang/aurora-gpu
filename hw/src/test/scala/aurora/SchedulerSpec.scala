@@ -93,6 +93,26 @@ class SchedulerSpec extends FunSuite {
     }
   }
 
+  test("scoreboard maxPending counts distinct outstanding warps") {
+    simulate(new WarpScoreboard(4)) { dut =>
+      dut.io.flush.poke(false.B)
+      dut.io.perfClear.poke(false.B)
+      dut.io.dispatch.foreach(_.poke(false.B))
+      dut.io.complete.foreach(_.poke(false.B))
+      dut.clock.step()
+      // G3.4: two LSU slots allow two warps to be pending in the same cycle.
+      dut.io.dispatch(0).poke(true.B)
+      dut.io.dispatch(2).poke(true.B)
+      dut.clock.step()
+      dut.io.dispatch.foreach(_.poke(false.B))
+      dut.io.pending(0).expect(1.U)
+      dut.io.pending(2).expect(1.U)
+      // The max counter observes the post-edge pending mask on the next cycle.
+      dut.clock.step()
+      dut.io.stats.maxPending.expect(2.U)
+    }
+  }
+
   test("scoreboard flush clears every pending warp at launch") {
     simulate(new WarpScoreboard(4)) { dut =>
       dut.io.flush.poke(false.B)

@@ -358,9 +358,11 @@ byte-identical data.
 **Limitations (v1).** Same-word store groups are serialised; only 4-byte
 aligned accesses coalesce, while 8/16-byte accesses are word-split on the
 serialised lane path (`LDG.64`/`LDG.128` are implemented, but not
-line-coalesced); the LSU is still single-outstanding, so a group costs a full
-L1 round trip; group masks are evaluated combinationally per lane; and
-requests are never merged across instructions or warps.
+line-coalesced); the LSU has two independent memory-instruction slots (G3.4),
+but each L1D/shared request port is still single-outstanding, so a group costs
+a full L1 round trip and the second slot overlaps the queue/lane-walk gap
+rather than the cache access; group masks are evaluated combinationally per
+lane; and requests are never merged across instructions or warps.
 
 ### 3.3 Coherent host-write aperture (G4.3, first increment)
 
@@ -472,11 +474,11 @@ is always a permitted implementation.
 The issuing warp enters `sFence` and holds the instruction live until its
 scope's ordering point is reached:
 
-1. **CTA.** Wait until the single-outstanding LSU and texture unit are idle
-   and the issuing warp's scoreboard entry is clear. Every global and shared
-   access retires through that path, so a prior `STS`/`LDS` is ordered at the
+1. **CTA.** Wait until every LSU slot and the texture unit are idle and the
+   issuing warp's scoreboard entry is clear. Every global and shared access
+   retires through that path, so a prior `STS`/`LDS` is ordered at the
    shared-memory port and a prior `STG`/`ATOM` has reached the write-through
-   L1D and the L2. The wait is bounded by one in-flight access plus the
+   L1D and the L2. The wait is bounded by two in-flight slots plus the
    single-outstanding arbiter.
 2. **GPU and SYS.** After the CTA drain, assert `gpuFenceReq` to the top. The
    top joins the existing single-outstanding L2 flush sequencer: the L2 stops
@@ -505,18 +507,23 @@ is in flight stays pending and is covered by a second flush.
 bug was the PC handoff happening at the *end* of the wait: the fetch pipeline
 saw the old PC, re-fetched the MEMBAR, and skipped or mis-executed the first
 post-fence instructions (SB observed `(256,256)`). The fix routes the fence
-through the existing single-outstanding memory FSM (`memIsFence`) and advances
-the PC when the fence starts, so the memory retire path releases the next
-instruction at the correct address with no re-fetch race. `MEMBAR` now owns
-`memActive` exactly like a memory op, so a concurrent warp access parks the
-warp until the LSU is free. MP/SB both observe permitted outcomes; the fence
+through the existing memory FSM (`fenceActive`, which owns every LSU slot) and
+advances the PC when the fence starts, so the memory retire path releases the
+next instruction at the correct address with no re-fetch race. `MEMBAR` now
+waits for every slot (and the queue/in-flight request) to drain, so a
+concurrent warp access parks the warp until the LSU is free. A second bug
+surfaced with the two-slot LSU: the park path fell through to the generic
+control PC advance, silently skipping the fence. `MEMBAR` is now excluded from
+that epilogue, so a parked fence keeps its PC and retries until every slot has
+drained. MP/SB both observe permitted outcomes; the fence
 request, L2 flush and counters are visible. The 16-bit timeout remains as a
 bounded fail-safe.
 
 **What this is not.** The L2 is still a single write-back cache, not a MESI
 protocol; L1Ds are invalidated on a GPU fence rather than kept coherent, and
-there is no per-line sharing state. The CU still issues one global/shared
-access at a time and the top-level arbiter presents one request at a time.
+there is no per-line sharing state. The CU can have two warp memory
+instructions live (G3.4) but each global/shared request port and the top-level
+arbiter still presents one request at a time.
 The weak model proper (store buffers, scope-aware visibility windows,
 release/acquire without a strong single-writer-at-a-time cache) remains G4.3
 work; this increment makes the fence real and litmus-checkable on the bring-up

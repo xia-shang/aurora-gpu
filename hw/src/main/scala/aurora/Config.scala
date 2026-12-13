@@ -54,7 +54,14 @@ case class AuroraConfig(
       * pre-G3 issue order exactly. GTO keeps a per-warp age counter and grants
       * the ready warp with the oldest last-issue stamp (ties: lowest index). */
     gto: Boolean = false,
-    /** G3.1: decouple the single-outstanding LSU from instruction issue. While
+    /** G3.4: independent memory-instruction slots in the LSU. Each slot owns
+      * one warp memory instruction (owner warp, lane walk and captured
+      * operands) and the LSU keeps a small in-order request queue per port, so
+      * up to `lsuSlots` warps can have a memory instruction outstanding at
+      * once. 1 reproduces the pre-G3.4 single-outstanding behaviour. Atomics
+      * and MMU translation stay single-outstanding (see docs/13 G3.4). */
+    lsuSlots: Int = 2,
+    /** G3.1: decouple the (now multi-slot) LSU from instruction issue. While
       * one warp's memory instruction is in flight, other ready warps may still
       * issue ALU/FP/control instructions; the per-warp scoreboard marks only
       * the owning warp not-ready. `false` restores the original blocking
@@ -74,6 +81,8 @@ case class AuroraConfig(
   require((smemBytes / 4) % smemBanks == 0, "smemBanks must divide smemBytes/4")
   require(cpContexts > 0 && (cpContexts & (cpContexts - 1)) == 0,
     "cpContexts must be a power of two")
+  require(lsuSlots >= 1 && lsuSlots <= 4 && (lsuSlots & (lsuSlots - 1)) == 0,
+    "lsuSlots must be 1, 2 or 4")
   require(l2Ways == 1 || l2Ways == 2 || l2Ways == 4, "l2Ways must be 1, 2 or 4")
   require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,

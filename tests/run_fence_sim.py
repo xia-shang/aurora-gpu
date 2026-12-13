@@ -188,7 +188,7 @@ def main() -> int:
         cases[style] = result
 
     gpu, cta = cases["GPU"], cases["CTA"]
-    check("GPU fence handshake observed", gpu_fence_ops(gpu) >= 3,
+    check("GPU fence handshake observed", gpu_fence_ops(gpu) == 3,
           f"GPU fence ops={gpu_fence_ops(gpu)}, wait="
           f"{gpu_fence_wait(gpu)} cycles")
     check("GPU fence waited for L2", gpu_fence_wait(gpu) > 0,
@@ -198,7 +198,7 @@ def main() -> int:
     # L2. Keep the observation explicit rather than asserting the eventual
     # CTA-only fast path.
     check("CTA fence used the conservative handshake",
-          gpu_fence_ops(cta) >= 3,
+          gpu_fence_ops(cta) == 3,
           f"CTA fence ops={gpu_fence_ops(cta)}, wait={gpu_fence_wait(cta)}")
     l2_on = bool(gpu["perf"].get("l2", {}).get("enabled", False))
     if l2_on:

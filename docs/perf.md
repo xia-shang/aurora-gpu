@@ -131,7 +131,7 @@ but are counted as executed.
 | `l1tex__t_sectors_pipe_lsu` | `bytes / 32` (Nsight sector). |
 | `smsp__inst_fetch_requests` / `_hits` / `_hit_rate` | L1I fetch requests, hits and hit rate. |
 | `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
-| `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy). |
+| `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy; G3.4 allows up to two warps concurrently). |
 | `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
 | `smsp__membar_gpu_ops` | Completed GPU/SYS-scope `MEMBAR`/`FENCE` handshakes (each one drained and wrote back the L2 and invalidated the L1Ds). CTA-only fences do not increment it. |
 | `smsp__membar_gpu_wait_cycles` | Cycles a GPU/SYS fence request was pending for the L2 flush + L1D invalidate. |
@@ -711,6 +711,30 @@ correspondingly slower than the pre-G4.2 one, which is why the full triangle
 ROP pass is not re-run in this revision (the bounded run reached the hardware
 rasterizer: 5832 fragments in 48,115 cycles).
 
+### 6.3 G3.4 LSU slot A/B (measured)
+
+`g3_dual_mem.s` runs block 64 (two warps), each thread issuing two global loads
+and one store. The checked-in model is `AURORA_LSU_SLOTS=2`; the A/B binary is
+built from the same source with `AURORA_LSU_SLOTS=1`:
+
+| Counter / result | 2 slots | 1 slot |
+|---|---:|---:|
+| kernel grid cycles (`sm__cycles_grid`) | **311** | 457 |
+| long-scoreboard stall cycles | **154** | 272 |
+| scoreboard `max_pending` (warps) | **2** | 1 |
+| scoreboard pending warp-cycles | 360 | 350 |
+| dispatches / completes | 6 / 6 | 6 / 6 |
+| output words | byte-identical | byte-identical |
+
+The total simulator cycle line includes about 705 cycles of harness/setup in
+both builds, so it stays at 1016; the PMU grid window is the meaningful
+kernel comparison. `tests/run_g3_sim.py --baseline-sim <single-slot binary>`
+enforces the grid-cycle, stall and `max_pending` differences. The higher
+pending-warp-cycle sum is expected: two warps are now genuinely outstanding,
+while the single-slot build serialises them. The L1D/shared ports and the L2
+are still single-outstanding, so this is instruction/queue overlap, not
+cache-level MSHR concurrency.
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory
@@ -850,10 +874,15 @@ stall categories partition the 1,255 active cycles exactly.
 
 **Hard limits of the current RTL**
 
-* The core has one in-order issue port and one in-flight memory instruction
-  (single-outstanding LSU). Since G3.1 only the *owning* warp is
-  scoreboard-blocked; other ready warps can issue ALU/FP/control work while the
-  access is in flight. `long_scoreboard` therefore remains large when a
+* The core has one in-order issue port and two memory-instruction slots
+  (`AuroraConfig.lsuSlots=2`). Since G3.4 two warps can have a memory
+  instruction outstanding at once, and `smsp__scoreboard_pending_cycles`
+  counts each pending warp while `max_pending` records the peak number of
+  pending warps. The L1D/shared ports and the top arbiter remain
+  single-outstanding, so the slots overlap the decode/lane-walk/queue gap
+  rather than cache-level MLP (the queued lane requests retire in order).
+  Only the owning warps are scoreboard-blocked; other ready warps can issue
+  ALU/FP/control work. `long_scoreboard` therefore remains large when a
   workgroup has only one resident warp (e.g. vecadd block 32: 135 of 205
   active cycles, 65.9%) and shrinks as more warps are ready; `no_ready_warp`
   stays near zero. This is the real behaviour of this RTL, not a counter
