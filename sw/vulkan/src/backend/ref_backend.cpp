@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <chrono>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -1826,6 +1827,15 @@ DispatchResult RefBackendImpl::dispatch(const Kernel& kernel, Memory& memory) {
     if (!ctx.fault.ok()) return DispatchResult::failure(ctx.fault);
     return DispatchResult::success(ctx.instructions,
                                    static_cast<uint32_t>(workgroups));
+}
+
+bool AuroraBackend::write_timestamp(Memory& memory, uint64_t dest,
+                                    std::string* error) {
+    const auto now = std::chrono::steady_clock::now().time_since_epoch();
+    const uint64_t ticks =
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(now).count());
+    if (!memory.write(dest, &ticks, sizeof ticks, error)) return false;
+    return true;
 }
 
 std::unique_ptr<AuroraBackend> make_ref_backend() {

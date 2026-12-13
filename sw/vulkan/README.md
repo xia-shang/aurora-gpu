@@ -839,8 +839,17 @@ attachment (1× or fixed-pattern 4× samples), graphics pipelines (vertex + frag
 viewport/scissor, triangle list), combined image samplers and a sampled RGBA8
 texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdBindVertexBuffers`, `vkCmdDraw`, `vkCmdCopyImageToBuffer`,
-`vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour) and validated
-no-op image layout transitions.
+`vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), validated
+no-op image layout transitions, Vulkan 1.3 dynamic rendering
+(`vkCmdBeginRendering`/`vkCmdEndRendering` with a full-extent render area,
+one colour + optional D32 depth attachment, no dynamic resolve/stencil) and
+timestamp query pools (`vkCreateQueryPool`/`vkDestroyQueryPool`,
+`vkResetQueryPool`/`vkCmdResetQueryPool`, `vkCmdWriteTimestamp`,
+`vkGetQueryPoolResults` with 32/64-bit values and availability). On the
+simulator a timestamp is a CP `TIMESTAMP` write; on RefBackend it is the host
+steady clock. Queue family 0 reports `timestampValidBits=64` and
+`timestampComputeAndGraphics=TRUE`; `timestampPeriod` is 1.0 (one
+nanosecond per tick, the nominal 1 GHz model clock).
 
 Deliberately unsupported (returns an error + log): derivative/explicit-LOD
 shader sampling (raw `TXL` exists but the compiler does not emit it),
@@ -853,9 +862,11 @@ bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
 geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, `vkCmdDispatchIndirect`, sparse binding, specialization
 constants, descriptor
-arrays, dynamic descriptor offsets, uniform/storage texel buffers, query
-pools/timestamps, dynamic rendering, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`,
-and queue-family ownership transfers.  The two optional extensions that are
+arrays, dynamic descriptor offsets, uniform/storage texel buffers,
+occlusion/pipeline-statistics query pools (creation is rejected loudly because
+no bounded counter exists), `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
+rendering with secondary command buffers/suspend-resume/MRT/stencil or a
+non-full render area, and queue-family ownership transfers.  The two optional extensions that are
 *not* advertised (`VK_EXT_descriptor_indexing`, `VK_KHR_buffer_device_address`)
 fail extension enablement with `VK_ERROR_EXTENSION_NOT_PRESENT`; their feature
 queries report false.

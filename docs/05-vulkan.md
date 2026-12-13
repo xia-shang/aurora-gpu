@@ -3,17 +3,24 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (37 CTest entries with 13 RTL tests skipped when `aurora_sim` is
-absent; vecadd + saxpy + triangle + depth-tested cube + textured cube demos,
-plus compute **and a 64×64 triangle/cube graphics slice** on the Verilator RTL
-model when `aurora_sim` is available).
+Vulkan loader (49 CTest entries, of which the RTL rows and the tracked CTS row
+skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
+depth-tested cube + textured cube demos, plus compute **and a 64×64
+triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
+available).
 The graphics subset is
 one linear RGBA8 colour attachment plus an optional linear D32_SFLOAT depth
 attachment, triangle list, replace blend, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
 nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
 4× MSAA colour/depth attachments with a resolve attachment or
-`vkCmdResolveImage`.  General-compute **storage images** (G5 increment) are
+`vkCmdResolveImage`.  Vulkan 1.3 **dynamic rendering**
+(`vkCmdBeginRendering`/`vkCmdEndRendering` with
+`VkPipelineRenderingCreateInfo`) feeds the same attachment path and is
+validated against the same RTL/RefBackend subset; timestamp **query pools**
+(`vkCreateQueryPool`/`vkCmdWriteTimestamp`/reset/results) write 64-bit ticks
+from the host steady clock on RefBackend and from the RTL CP `TIMESTAMP`
+command on the simulator. General-compute **storage images** (G5 increment) are
 implemented for a single-layer RGBA8 2D image via `OpImageRead`/`OpImageWrite`/
 `OpImageQuerySize` lowered to the ordinary AISA memory path, on both the host
 RefBackend and the RTL SimBackend. Blending beyond replace, 8× MSAA, mipmapped
@@ -58,9 +65,10 @@ graphics subset and measured cycle counts are in
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map, 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
-| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | blending, MSAA, quads/lines, early-Z |
+| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT/subpasses, dynamic resolve, blending, MSAA, quads/lines, early-Z |
 | Textures / samplers | **G6 software + RTL TMU increments 1/2:** sampled RGBA8 2D images (UNORM or sRGB) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT, packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV from the rasterizer; the RTL sampler uses the exact Q16.16 contract. | Derivative LOD, anisotropy, cube/array/3D, integer/deep formats, compare, BC/ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
+| Query pools | Timestamp pools only: create/destroy, host and command-buffer reset, 32/64-bit results with availability; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion and pipeline-statistics pools are rejected loudly because no bounded counter exists | Occlusion/pipeline statistics with hardware counters |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`); vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
@@ -369,7 +377,7 @@ rasterizer/ROP models and exercise the RTL ABI directly.
 | `VkSemaphore` (binary) | ordered `FENCE`/`WAIT` pair; one queue |
 | Timeline semaphore | 64-bit fence sequence |
 | `vkCmdPipelineBarrier` | `MEMBAR.GPU` (+ `CCTL` for aliasing) |
-| `VkQueryPool` timestamp | CP `TIMESTAMP` writes 64-bit ns |
+| `VkQueryPool` timestamp | CP `TIMESTAMP` writes the 64-bit model clock; RefBackend uses host steady-clock nanoseconds. Queue family reports `timestampValidBits=64`, `timestampComputeAndGraphics=TRUE` |
 | `vkDeviceWaitIdle` | wait for all outstanding sequences |
 
 ## 8. Code sketches
@@ -406,7 +414,9 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 ## 9. Conformance roadmap
 0. ICD enumerates; `vkCreateDevice` succeeds; validation layers clean.
 1. Compute without descriptors; `vkCmdDispatch`; readback matches the emulator.
-2. Descriptors, storage/uniform buffers, push constants, timestamps.
+2. Descriptors, storage/uniform buffers, push constants, timestamps
+   (`vkCmdWriteTimestamp` + timestamp query pools mapped to CP `TIMESTAMP` on
+   the RTL path; **done**, host and RTL).
 3. Headless triangle: VS + raster + FS + ROP — **done** for the reference
    backend (`demo_triangle`, vertex-colour corners, PNG output); depth-tested
    3D cube — **done** (`demo_cube`: D32 depth attachment, `LESS` depth test,
@@ -420,7 +430,11 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
    (`tests/graphics/run_triangle.py`, `run_cube.py`). Host fixed-pattern 4×
    MSAA with resolve is implemented (`msaa_pipeline`, `demo_msaa`); RTL
    texturing and RTL MSAA are still open.
-4. Synchronization, timeline semaphores, queries, negative paths.
+4. Synchronization, timeline semaphores, queries, negative paths. Timeline
+   semaphores and synchronization2 are implemented; timestamp query pools and
+   dynamic rendering are implemented on host and RTL. Occlusion/
+   pipeline-statistics queries, `vkCmdWriteTimestamp2` and `vkCmdWaitEvents2`
+   remain open.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
    deliverable**; results will be published per subset.

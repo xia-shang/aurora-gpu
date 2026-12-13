@@ -425,6 +425,12 @@ struct AuroraBackend {
     virtual DispatchResult rasterize(const RasterJob& job, Memory& memory);
     virtual DispatchResult shade(const ShadeJob& job, Memory& memory);
     virtual DispatchResult rop(const RopJob& job, Memory& memory);
+    // Writes a 64-bit timestamp tick to `dest`.  RefBackend uses a host
+    // monotonic clock; SimBackend drives the RTL CP TIMESTAMP command so the
+    // value comes from the simulated device clock.  Returns false (with
+    // *error set) instead of falling back to a different clock.
+    virtual bool write_timestamp(Memory& memory, uint64_t dest,
+                                 std::string* error);
 };
 
 std::unique_ptr<AuroraBackend> make_ref_backend();

@@ -660,6 +660,17 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_deriv_vert shader_deriv_frag shader_rop_style_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
+# Dynamic rendering: a triangle and a clear through VkRenderingInfo must match
+# the render-pass path, and the format/state mismatches must be rejected.
+add_test(NAME dynamic_rendering_host COMMAND test_graphics)
+set_tests_properties(dynamic_rendering_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_DYNAMIC_RENDERING=1")
+
+# Timestamp query pools: create/reset/results, monotonicity and availability.
+add_test(NAME queries_host COMMAND test_graphics)
+set_tests_properties(queries_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_QUERIES=1")
+
 # G6.8: ROP v2 formats, blend, stencil, fast clear and write masks through
 # vkCmdDraw on the host reference backend.
 add_test(NAME rop_v2_host COMMAND test_graphics)
@@ -966,6 +977,27 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # Vulkan 1.3 increment: dynamic rendering and timestamp query pools on the
+  # RTL path.  The executable performs the host-vs-RTL-relevant comparison
+  # internally (dynamic output vs the render-pass output on the same backend).
+  add_test(NAME dynamic_rendering_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_graphics>")
+  set_tests_properties(dynamic_rendering_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "AURORA_VK_DYNAMIC_RENDERING=1")
+  add_test(NAME queries_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_graphics>")
+  set_tests_properties(queries_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl msaa_rtl msaa_pipeline_rtl rop_v2_rtl

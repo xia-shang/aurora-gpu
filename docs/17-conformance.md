@@ -97,7 +97,12 @@ work as the advertised path. Candidate families:
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
 - `dEQP-VK.synchronization.*` — timeline-semaphore/synchronization2 cases on
-  the same queue submit path.
+  the same queue submit path;
+- `dEQP-VK.query_pool.*` — timestamp create/reset/results and availability
+  cases (timestamp pools only; occlusion/pipeline-statistics creation is
+  rejected loudly and those cases stay out of the subset);
+- the dynamic-rendering cases that exercise `vkCmdBeginRendering`/
+  `vkCmdEndRendering` with one colour + optional D32 depth attachment.
 
 Graphics cases are dispatched through the RTL path and compared with the host
 reference where the feature is labelled reference-only. Tensor/cooperative-
@@ -260,7 +265,7 @@ matches, unexpected passes and validation errors.
 | CTS result | **none**; no pass/fail is claimed |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 12/12 host API/compute + 7/7 host graphics + 8/8 RTL compute/graphics/TMU entries; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` (release gate; RTL rows are stale in a no-rebuild run) |
+| CTest | 49 entries: 28 host/API/compute/graphics rows pass (including `dynamic_rendering_host` and `queries_host`); the new `dynamic_rendering_rtl` and `queries_rtl` rows pass on the simulator; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
