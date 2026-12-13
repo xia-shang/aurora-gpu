@@ -102,6 +102,15 @@ class L2Stats extends Bundle {
   val cohWritebacks = UInt(32.W)
   val cohInvalidations = UInt(32.W)
   val cohWaitCycles = UInt(32.W)
+  // G4.2c hashed slices. `slices` is the configured slice count; the four
+  // per-slice counter vectors expose requests/hits/misses/fills/evictions
+  // (unused slots read zero). The wrapper sums the scalar counters above.
+  val slices = UInt(32.W)
+  val sliceRequests = Vec(4, UInt(32.W))
+  val sliceHits = Vec(4, UInt(32.W))
+  val sliceMisses = Vec(4, UInt(32.W))
+  val sliceFills = Vec(4, UInt(32.W))
+  val sliceEvictions = Vec(4, UInt(32.W))
 }
 
 /** Named IO of the [[GpuMcu]] firmware/front-end processor. */

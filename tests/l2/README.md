@@ -28,23 +28,32 @@ The bench checks:
   write, flush/atomic writeback expands a dirty compressed sector, and an
   injected fault aimed at a compressed sector is not decoded (no phantom
   correction or fault) while the decompressed sector still corrects.
+* G4.2c hashed slices: with `AURORA_L2_SLICES=2`, two lines in the same local
+  set but different slices are independent, a writeback/flush in one slice
+  leaves the other intact, requests reach both slices, and the per-slice
+  request/hit/miss/fill/eviction counters sum to the cache-wide counters.
 
 ```sh
-tests/l2/run.sh              # elaborate, build and run
-SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
+tests/l2/run.sh                          # elaborate (1 slice), build and run
+AURORA_L2_SLICES=2 tests/l2/run.sh       # 2-slice wrapper, separate RTL/obj dirs
+AURORA_L2_SLICES=4 tests/l2/run.sh       # opt-in 4-slice wrapper
+SKIP_RTL=1 tests/l2/run.sh               # reuse the elaborated L2.sv
 ```
 
 `run.sh` also compiles the L2 set-state macro model
 `hw/rtl/l2_state_array.sv` (see `docs/20-block-elaboration.md` §4.3). The
 G4.2b data array stores a 39-bit SECDED codeword per 32-bit word; the set-state
-macro carries the per-sector compression tag.
+macro carries the per-sector compression tag. A sliced build instantiates one
+macro per slice.
 
-Last run: all 105 checks pass, 1047 cycles (the added compression phases),
-summary:
+Last run: 114/114 checks pass in 1064 cycles for 1 slice; 122/122 checks pass
+in 854 cycles for 2 slices and 728 cycles for 4 slices (extra per-slice checks
+plus concurrent per-slice flush scans). 1-slice summary:
 
 ```text
-l2-tb summary: cycles=1047 reads=38 hits=12 misses=26 wb=7 mshr_alloc=25
+l2-tb summary: cycles=1064 reads=40 hits=13 misses=27 wb=7 mshr_alloc=26
 merge=1 full=7 hum=1 evict=1 atom=2 coh_w=2 coh_hit=2 coh_wb=1 coh_inv=2
 sector_wb=10 sector_partial=4 ecc_corr=2 ecc_unc=1 ecc_fault=0
 comp_sect=10 comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13
+slices=1 slice_req=49/0/0/0
 ```

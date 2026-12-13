@@ -403,6 +403,15 @@ object HostRegs {
   val L2_COMP_AVOIDED_READS = 0x1450  // RO line array reads elided (all metadata)
   val L2_COMP_END = 0x1454
 
+  // G4.2c hashed-slice window (0x1458..0x14df). `L2_SLICES` reports the
+  // configured slice count; per-slice request/hit/miss/fill/eviction counters
+  // live at `L2_SLICE_BASE + slice * L2_SLICE_STRIDE` (five words, the rest of
+  // the 32-byte slot reads zero). Scalar `L2_*` counters remain cache-wide sums.
+  val L2_SLICES = 0x1458             // RO configured hashed slices (1/2/4)
+  val L2_SLICE_BASE = 0x1460         // RO per-slice counter block, stride 0x20
+  val L2_SLICE_STRIDE = 0x20
+  val L2_SLICE_END = 0x14e0
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,

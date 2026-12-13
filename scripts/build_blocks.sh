@@ -120,6 +120,7 @@ L2_SOURCES=(
   "${COMMON_SOURCES[@]}"
   "$SCALA/L2.scala"
   "$SCALA/L2Array.scala"
+  "$SCALA/L2Sliced.scala"
 )
 # GpuMcu instantiates PicoRV32Core (BlackBox -> thirdparty/picorv32/picorv32.v),
 # the CP bundles (McuCpCtrl/McuCpStatus live in CommandProcessor.scala) and

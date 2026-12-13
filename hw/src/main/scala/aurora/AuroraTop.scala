@@ -138,7 +138,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // the real cache in the default flow.
   val l2: Option[L2Ports] =
     if (!c.useL2) None
-    else if (monolithic) Some(Module(new L2(c)))
+    else if (monolithic) {
+      Some(if (c.l2Slices > 1) Module(new L2Sliced(c))
+        else Module(new L2(c)))
+    }
     else Some {
       val l2Stub = Module(new L2BlackBox(c))
       l2Stub.clock := clock
@@ -1559,6 +1562,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2CompInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_COMP_BASE.U &&
     io.host.addr < HostRegs.L2_COMP_END.U
+  // G4.2c hashed-slice geometry and per-slice counters (`0x1458..0x14df`).
+  val l2SlicesInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_SLICES.U &&
+    io.host.addr < HostRegs.L2_SLICE_END.U
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
@@ -1644,12 +1651,28 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         is(0x50.U) { l2Rdata := s.compAvoidedReads }
       }
     }
+    when(l2SlicesInGlobal) {
+      when(io.host.addr === HostRegs.L2_SLICES.U) {
+        l2Rdata := s.slices
+      }.elsewhen(io.host.addr >= HostRegs.L2_SLICE_BASE.U) {
+        // 0x1460 + slice * 0x20, five counters per slot.
+        val sliceIdx = (io.host.addr - HostRegs.L2_SLICE_BASE.U) >>
+          log2Ceil(HostRegs.L2_SLICE_STRIDE)
+        val field = (io.host.addr >> 2)(2, 0)
+        val perSlice = VecInit(Seq.tabulate(4) { i =>
+          VecInit(Seq(s.sliceRequests(i), s.sliceHits(i),
+            s.sliceMisses(i), s.sliceFills(i), s.sliceEvictions(i),
+            0.U(32.W), 0.U(32.W), 0.U(32.W)))
+        })
+        when(sliceIdx < 4.U) { l2Rdata := perSlice(sliceIdx(1, 0))(field) }
+      }
+    }
   }
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
         Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-          l2CompInGlobal, l2Rdata, hostRdata))))
+          l2CompInGlobal || l2SlicesInGlobal, l2Rdata, hostRdata))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

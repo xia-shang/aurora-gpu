@@ -39,6 +39,16 @@ case class AuroraConfig(
       * requests to a line already being filled merge into the existing entry;
       * requests that hit while a fill is outstanding are hit-under-miss. */
     l2MshrEntries: Int = 4,
+    /** G4.2c: independent, hashed L2 slices. 1 (the default) is the monolithic
+      * cache and preserves the pre-slice behaviour exactly. 2 or 4 elaborate
+      * one tag/data/MSHR/compression/ECC core per slice; a line address selects
+      * its slice with the low line-index bits above the byte offset, and the
+      * per-slice set index uses the next bits, so `l2Bytes` is split evenly and
+      * the total line count is unchanged. The integrated device stream and the
+      * external memory port stay single-outstanding: slicing adds hardware
+      * parallelism for the standalone bench and a foundation for a future
+      * pipelined arbiter, but does not by itself reduce top-level latency. */
+    l2Slices: Int = 1,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -87,6 +97,11 @@ case class AuroraConfig(
   require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,
     "l2MshrEntries must be between 1 and 8")
+  require(l2Slices == 1 || l2Slices == 2 || l2Slices == 4,
+    "l2Slices must be 1, 2 or 4")
+  require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")
+  require((l2Bytes / l2Slices) % (64 * l2Ways) == 0,
+    "l2Bytes / l2Slices must divide into 64 B x l2Ways sets")
   def lanesPerCycle: Int = sublanes
 }
 

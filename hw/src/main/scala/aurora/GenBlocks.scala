@@ -46,6 +46,7 @@ object GenBlocks extends App {
   println(s"[aurora] block config: numCU=${config.numCU} " +
     s"warpsPerCU=${config.warpsPerCU} useL2=${config.useL2} " +
     s"l2Ways=${config.l2Ways} l2Mshr=${config.l2MshrEntries} " +
+    s"l2Slices=${config.l2Slices} " +
     s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +
     s"addrBits=${config.addrBits} dataBits=${config.dataBits} " +
     s"cpContexts=${config.cpContexts}")
@@ -64,7 +65,9 @@ object GenBlocks extends App {
   }
 
   for (name <- requested) name match {
-    case "l2"  => emit("L2")(new L2(config))
+    case "l2"  =>
+      if (config.l2Slices > 1) emit("L2")(new L2Sliced(config))
+      else emit("L2")(new L2(config))
     case "mcu" => emit("GpuMcu")(new GpuMcu(config))
     case "cp"  => emit("CP")(new CPBlock(config))
     case "rop" => emit("ROP")(new ROP(config))

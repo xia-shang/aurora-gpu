@@ -44,8 +44,17 @@ import chisel3.util._
   *    queue. In-order issue keeps same-address writeback/fill and store/fill
   *    pairs correct.
   *
-  * Slices/banking are deliberately **not** implemented here; `banks` is a
-  * documented zero stub. G4.2b adds two orthogonal features:
+  * Slicing (G4.2c): this class is one slice. `AuroraConfig.l2Slices` sets how
+  * many slices the top-level module owns; a slice's `sliceIdx` selects the
+  * address bits used as its slice id. Slice `s` owns the line addresses whose
+  * low line-index bits equal `s`, so the global line count and capacity are
+  * unchanged and each slice has `l2Bytes / l2Slices` of storage with its own
+  * tags, data array, MSHRs, compression values and ECC state. `l2Slices = 1`
+  * (the default) reproduces the monolithic cache exactly. The wrapper
+  * [[L2Sliced]] dispatches requests by the same hash, arbitrates the slices'
+  * memory traffic onto the single external port, and combines their counters.
+  *
+  * G4.2b adds two orthogonal features:
   *
   *  - **32-byte sectors.** Every 64-byte line carries two sector-valid and
   *    two sector-dirty bits. A fill installs both sectors (the backing store
@@ -73,7 +82,7 @@ import chisel3.util._
   *    The counters are `compSectors`, `compLines`, `compDecompressions`,
   *    `compAvoidedWrites` and `compAvoidedReads` (`0x1440..0x1450`).
   */
-class L2(c: AuroraConfig) extends Module with L2Ports {
+class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   // The named IO is shared with the block-elaboration blackbox (BlockIO.scala);
   // see docs/20-block-elaboration.md for the port ABI.
   val io = IO(new L2IO(c))
@@ -86,13 +95,28 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
     "l2Ways must be 1, 2 or 4 in this slice")
   require(c.l2Bytes >= lineBytes * ways && c.l2Bytes % (lineBytes * ways) == 0,
     "l2Bytes must be a positive multiple of lineBytes * l2Ways")
-  val sets = c.l2Bytes / (lineBytes * ways)
-  require(sets >= 2 && (sets & (sets - 1)) == 0,
+  val slices = c.l2Slices
+  require(slices == 1 || slices == 2 || slices == 4,
+    "l2Slices must be 1, 2 or 4")
+  require(sliceIdx >= 0 && sliceIdx < slices,
+    "L2 slice index must be in [0, l2Slices)")
+  require(c.l2Bytes % slices == 0, "l2Bytes must divide evenly across slices")
+  val totalSets = c.l2Bytes / (lineBytes * ways)
+  require(totalSets >= 2 && (totalSets & (totalSets - 1)) == 0,
     "l2Bytes / (lineBytes * l2Ways) must be a power of two >= 2")
+  require(totalSets % slices == 0, "the set count must divide across slices")
+  val sets = totalSets / slices
+  require(sets >= 2 && (sets & (sets - 1)) == 0,
+    "sets per slice must be a power of two >= 2")
+  val logSlices = log2Ceil(slices)
   val offBits = log2Ceil(lineBytes)
   val setBits = log2Ceil(sets)
   val idxBits = log2Ceil(sets * ways)
-  val tagBits = c.addrBits - offBits - setBits
+  // The slice id sits between the byte offset and the per-slice set index, so
+  // a line address selects (slice, set) with no overlap and the tag carries
+  // every remaining high bit. Slices therefore reconstruct the full external
+  // address without a separate sideband.
+  val tagBits = c.addrBits - offBits - logSlices - setBits
   require(tagBits > 0, "address is too small for the L2 tag")
   val wayBits = math.max(log2Ceil(ways), 1)
   val logWays = log2Ceil(ways)
@@ -342,11 +366,26 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   }
 
   // ------------------------------------------------------- address helpers
-  def setOf(a: UInt): UInt = a(offBits + setBits - 1, offBits)
-  def tagOf(a: UInt): UInt = a(c.addrBits - 1, offBits + setBits)
+  // `sliceOf` returns the slice id bits (between the byte offset and the
+  // per-slice set index); `setOf` is the set index inside this slice.
+  def sliceOf(a: UInt): UInt =
+    if (logSlices == 0) 0.U else a(offBits + logSlices - 1, offBits)
+  def setOf(a: UInt): UInt =
+    a(offBits + logSlices + setBits - 1, offBits + logSlices)
+  def tagOf(a: UInt): UInt = a(c.addrBits - 1, offBits + logSlices + setBits)
   def lineBase(a: UInt): UInt = Cat(a(c.addrBits - 1, offBits), 0.U(offBits.W))
   def lineIndex(set: UInt, way: UInt): UInt =
     (set * ways.U + way)(idxBits - 1, 0)
+  /** Reconstruct the full external line address from this slice's tag, set
+    * and its fixed slice id (used for eviction, flush and atomic writebacks).
+    */
+  def lineOfTagSet(tag: UInt, set: UInt): UInt = {
+    val sliceBits =
+      if (logSlices == 0) Seq.empty[Bits] else Seq(sliceIdx.U(logSlices.W))
+    // Address order is [tag][set][slice][byte offset]: the slice id is the low
+    // line-index bit, the per-slice set index sits above it.
+    Cat(Seq(tag, set) ++ sliceBits ++ Seq(0.U(offBits.W)))
+  }
 
   // --------------------------------------------------------- request slots
   /** One in-flight device request. `state` drives the slot engine. */
@@ -772,8 +811,8 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
           when(memQ.io.enq.ready) {
             enqValid := true.B
             enqBits.kind := kWriteback
-            enqBits.addr := Cat(wayTag(wayAt(setWordR1, sl(sel).way)), set,
-              0.U(offBits.W))
+            enqBits.addr := lineOfTagSet(
+              wayTag(wayAt(setWordR1, sl(sel).way)), set)
             enqBits.data := sl(sel).rdata
             enqBits.strb := dirtyStrobe(sl(sel).victimDirtyVec)
             enqBits.mshr := sl(sel).mshr
@@ -819,7 +858,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
           when(hitDirty && memQ.io.enq.ready) {
             enqValid := true.B
             enqBits.kind := kWriteback
-            enqBits.addr := Cat(hitTag, set, 0.U(offBits.W))
+            enqBits.addr := lineOfTagSet(hitTag, set)
             enqBits.data := sl(sel).rdata
             enqBits.strb := dirtyStrobe(wayDirtyVec(hitWord))
             sectorWbInc := PopCount(wayDirtyVec(hitWord))
@@ -1045,7 +1084,7 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
         val fw = wayAt(setWordR1, w)
         enqValid := true.B
         enqBits.kind := kWriteback
-        enqBits.addr := Cat(wayTag(fw), s, 0.U(offBits.W))
+        enqBits.addr := lineOfTagSet(wayTag(fw), s)
         enqBits.data := flushRdata
         enqBits.strb := dirtyStrobe(wayDirtyVec(fw))
         sectorWbInc := PopCount(wayDirtyVec(fw))
@@ -1342,4 +1381,17 @@ class L2(c: AuroraConfig) extends Module with L2Ports {
   io.stats.cohWritebacks := stCohWritebacks
   io.stats.cohInvalidations := stCohInvalidations
   io.stats.cohWaitCycles := stCohWaitCycles
+  // G4.2c: a single core reports itself as slice 0 (or its fixed slice index);
+  // [[L2Sliced]] replaces these vectors with the per-core view.
+  io.stats.slices := slices.U(32.W)
+  for (i <- 0 until 4) {
+    val mine = i == sliceIdx
+    io.stats.sliceRequests(i) := Mux(mine.B, stRequests, 0.U(32.W))
+    io.stats.sliceHits(i) := Mux(mine.B,
+      (stReadHits +& stWriteHits)(31, 0), 0.U(32.W))
+    io.stats.sliceMisses(i) := Mux(mine.B,
+      (stReadMisses +& stWriteMisses)(31, 0), 0.U(32.W))
+    io.stats.sliceFills(i) := Mux(mine.B, stMshrAllocs, 0.U(32.W))
+    io.stats.sliceEvictions(i) := Mux(mine.B, stEvictions, 0.U(32.W))
+  }
 }
