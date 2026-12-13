@@ -145,6 +145,27 @@ object HostRegs {
   // These registers live at 0x14e0.., after the L2 slice window: the
   // 0x0300..0x1300 per-CU perf aperture (and therefore 0x4xx) shadows reads,
   // so a read-back counter must sit outside it.
+  // G3.5 v2 aggregate L1D geometry/counter window (0x1500..0x153c). The
+  // per-CU perf aperture (0x0300..0x1300) is full, so the sector/MSHR
+  // counters are summed across CUs here. See docs/perf.md.
+  val L1_V2_BASE = 0x1500
+  val L1_READ_MISSES = 0x1500
+  val L1_WRITE_HITS = 0x1504
+  val L1_SECTOR_READS = 0x1508
+  val L1_SECTOR_HITS = 0x150c
+  val L1_SECTOR_MISSES = 0x1510
+  val L1_EVICTIONS = 0x1514
+  val L1_MSHR_ALLOCS = 0x1518
+  val L1_MSHR_MERGES = 0x151c
+  val L1_MSHR_FULL = 0x1520
+  val L1_HIT_UNDER_MISS = 0x1524
+  val L1_SETS = 0x1528
+  val L1_WAYS = 0x152c
+  val L1_MSHR_ENTRIES = 0x1530
+  val L1_SECTOR_BYTES = 0x1534
+  val L1_LINE_BYTES = 0x1538
+  val L1_V2_END = 0x1540
+
   val ROP_EARLY_Z = 0x14e0        // RW bit0: run a depth-test-only pass
   val ROP_EZ_COUNT_OUT = 0x14e4   // RW u32 address for the survivor count
   val ROP_EZ_TESTED = 0x14e8      // RO fragments depth-tested by early-Z

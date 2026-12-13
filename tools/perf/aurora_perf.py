@@ -60,6 +60,21 @@ METRIC_DEFS: dict[str, str] = {
     "l1tex__t_hit_rate_pipe_lsu": "L1D read hit rate (read hits / read requests).",
     "l1tex__t_mem_requests_pipe_lsu": "L1D -> memory requests (fills, write-through, atomics).",
     "l1tex__t_bytes_pipe_lsu": "Bytes moved between L1D and memory.",
+    "l1tex__t_miss_count_pipe_lsu": "L1D read misses.",
+    "l1tex__t_write_hit_count_pipe_lsu": "L1D write requests that hit a cached line.",
+    "l1tex__t_sector_reads_pipe_lsu": "32-byte sectors touched by L1D reads.",
+    "l1tex__t_sector_hits_pipe_lsu": "L1D read sectors that hit.",
+    "l1tex__t_sector_misses_pipe_lsu": "L1D read sectors that missed.",
+    "l1tex__t_evictions_pipe_lsu": "Valid L1D lines evicted by a fill.",
+    "l1tex__t_mshr_allocs_pipe_lsu": "L1D MSHR fill allocations.",
+    "l1tex__t_mshr_merges_pipe_lsu": "L1D misses merged into an in-flight fill.",
+    "l1tex__t_mshr_full_cycles_pipe_lsu": "Cycles a L1D miss waited for an MSHR entry.",
+    "l1tex__t_hit_under_miss_pipe_lsu": "L1D hits serviced while a fill was outstanding.",
+    "l1tex__data_sets_pipe_lsu": "L1D set count.",
+    "l1tex__data_ways_pipe_lsu": "L1D ways per set.",
+    "l1tex__data_mshr_entries_pipe_lsu": "L1D MSHR fill entries.",
+    "l1tex__data_sector_bytes_pipe_lsu": "L1D sector size in bytes.",
+    "l1tex__data_line_bytes_pipe_lsu": "L1D line size in bytes.",
     "smsp__scoreboard_pending_cycles": "Sum of outstanding memory instructions per warp-cycle (per-warp scoreboard occupancy).",
     "smsp__scheduler_eligible_warp_cycles": "Sum of ready warps per scheduler cycle (eligible warp-cycles).",
     "l1tex__data_bank_conflicts_pipe_lsu": "Extra shared-memory bank cycles caused by warp-level bank conflicts.",
@@ -441,6 +456,18 @@ def derive(data: dict[str, Any]) -> dict[str, Any]:
             "l1_mem_reqs": l1_mem_reqs,
             "l1_bytes": l1_bytes,
             "l1_sectors": l1_bytes / 32.0,
+            "l1_read_misses": m("l1tex__t_miss_count_pipe_lsu"),
+            "l1_sector_reads": m("l1tex__t_sector_reads_pipe_lsu"),
+            "l1_sector_hits": m("l1tex__t_sector_hits_pipe_lsu"),
+            "l1_sector_misses": m("l1tex__t_sector_misses_pipe_lsu"),
+            "l1_evictions": m("l1tex__t_evictions_pipe_lsu"),
+            "l1_mshr_allocs": m("l1tex__t_mshr_allocs_pipe_lsu"),
+            "l1_mshr_merges": m("l1tex__t_mshr_merges_pipe_lsu"),
+            "l1_mshr_full": m("l1tex__t_mshr_full_cycles_pipe_lsu"),
+            "l1_hit_under_miss": m("l1tex__t_hit_under_miss_pipe_lsu"),
+            "l1_sets": m("l1tex__data_sets_pipe_lsu"),
+            "l1_ways": m("l1tex__data_ways_pipe_lsu"),
+            "l1_mshr_entries": m("l1tex__data_mshr_entries_pipe_lsu"),
             "l2_requests": l2_requests,
             "l2_sectors": m("lts__t_sectors"),
             "l2_enabled": l2_enabled,
@@ -553,6 +580,13 @@ def text_summary(d: dict[str, Any]) -> str:
     lines.append(f"  L1D write requests   {_fmt(d['memory']['l1_write_reqs'], 0):>10}")
     lines.append(f"  L1D -> memory        {_fmt(d['memory']['l1_mem_reqs'], 0):>10} requests, "
                  f"{_fmt(d['memory']['l1_bytes'], 0)} bytes")
+    lines.append(f"  L1D sectors          {_fmt(d['memory']['l1_sector_reads'], 0):>10} reads, "
+                 f"{_fmt(d['memory']['l1_sector_hits'], 0)} hits, "
+                 f"{_fmt(d['memory']['l1_sector_misses'], 0)} misses")
+    lines.append(f"  L1D MSHR             {_fmt(d['memory']['l1_mshr_allocs'], 0):>10} allocs, "
+                 f"{_fmt(d['memory']['l1_mshr_merges'], 0)} merges, "
+                 f"{_fmt(d['memory']['l1_mshr_full'], 0)} full-stall cycles, "
+                 f"{_fmt(d['memory']['l1_hit_under_miss'], 0)} hit-under-miss")
     if d["memory"]["l2_enabled"]:
         lines.append(f"  L2                   {_fmt(d['memory']['l2_requests'], 0):>10} requests, "
                      f"hit rate {d['memory']['l2_hit_rate_pct']:.1f}%, "
