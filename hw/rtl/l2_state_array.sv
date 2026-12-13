@@ -32,7 +32,8 @@
 //   [TAGW-1:0]                          tag
 //   [TAGW+SECTORS-1:TAGW]               sector valid (bit 0 = low sector)
 //   [TAGW+2*SECTORS-1:TAGW+SECTORS]     sector dirty
-//   [TAGW+2*SECTORS+AGEW-1:...]         age
+//   [...+SECTORS*COMPW-1:...]           sector compression tag (0 = raw)
+//   [TAGW+AGEW+SECTORS*(2+COMPW)-1:...] age
 `timescale 1ns/1ps
 module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
                      we, waddr, wdata, clear);
@@ -41,10 +42,11 @@ module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
   parameter SECTORS = 2;            // 32 B sectors per 64 B line
   parameter TAGW = 24;              // tag width
   parameter AGEW = 2;               // age width
-  parameter SETW = WAYS * (TAGW + AGEW + 2 * SECTORS);
+  parameter COMPW = 2;              // compression tag width per sector
+  parameter SETW = WAYS * (TAGW + AGEW + SECTORS * (2 + COMPW));
   parameter SETB = 10;              // set index width
 
-  localparam WAYW = TAGW + AGEW + 2 * SECTORS;
+  localparam WAYW = TAGW + AGEW + SECTORS * (2 + COMPW);
 
   input clock;
   input reset;
@@ -61,6 +63,7 @@ module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
   integer i;
   integer w;
   integer s;
+  integer c;
 
   assign r0_data = mem[r0_addr];
   assign r1_data = mem[r1_addr];
@@ -75,6 +78,8 @@ module L2StateArray (clock, reset, r0_addr, r0_data, r1_addr, r1_data,
           for (s = 0; s < SECTORS; s = s + 1) begin
             mem[i][w*WAYW+TAGW+s]             <= 1'b0;  // sector valid
             mem[i][w*WAYW+TAGW+SECTORS+s]     <= 1'b0;  // sector dirty
+            for (c = 0; c < COMPW; c = c + 1)
+              mem[i][w*WAYW+TAGW+2*SECTORS+s*COMPW+c] <= 1'b0;  // comp tag
           end
     end else if (we) begin
       mem[waddr] <= wdata;

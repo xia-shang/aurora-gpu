@@ -396,8 +396,12 @@ state is no longer 16 569 individual Chisel registers. Each set is one
 | `we`/`waddr`/`wdata` | in | one whole set word per cycle |
 | `clear` | in | drop valid+dirty of every line in one cycle (`L2.invalidate`) |
 
-The word layout (way `w` at `[w*WAYW +: WAYW]`) is `{age, dirty, valid, tag}`,
-matching `L2.scala`'s `packWay`/`setWay` helpers. Behaviour is the former
+The word layout (way `w` at `[w*WAYW +: WAYW]`) is
+`{age, comp-tag, dirty, valid, tag}`, matching `L2.scala`'s
+`packWay`/`setWay` helpers. The G4.2b compression tag is two bits per sector
+(way width `TAGW + AGEW + SECTORS*(2 + COMPW)`); it is part of the same single
+wide set word, so the hit path knows a line is fully compressed without an
+extra lookup and the data array can be skipped. Behaviour is the former
 register array's exactly: a read in the cycle of a write returns the *old*
 word, `we` updates at the clock edge, `clear` has priority over `we` (the L2
 only asserts it in `idleNoWork`), and reset clears every set to zero. The L2
@@ -535,7 +539,7 @@ bench below. Evidence on the block-flow build:
 | Chisel compile | `scripts/sbt.sh hw compile` | pass |
 | Module partition / port ABI | `python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv --block …/L2.sv --block …/GpuMcu.sv --block …/CP.sv --block …/ROP.sv --block …/CU.sv --monolithic hw/build/rtl-monolithic/AuroraTop.sv` | pass: 76/147/179/35/121 ports, every instance fully name-connected, no duplicate modules, all five monolithic tables match |
 | Verilator build | `JOBS=2 scripts/build_sim.sh` (clean) | pass, `build/obj_dir/aurora_sim` (186.8 s, 44 modules) |
-| L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 8 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark as expected |
+| L2 integration differential | `python3 tests/run_l2_sim.py` | **PASS**: 9 kernels (vecadd, saxpy_f32, shared_reduce, atomic_sum, l2_wbstore, coalesce_contig, l2_bench, l2_assoc, l2_zero), L2 on/off data byte-identical, counters/geometry/hit-miss benchmark/compression as expected |
 | L2 unit bench (MSHRs, hit-under-miss, flush/invalidate, coherence, atomics) | `tests/l2/run.sh` | **PASS**: 44 checks, cycle-identical 349 cycles |
 | Atomics | `python3 tests/run_atomics_sim.py` | **PASS**: 1 344 words match the emulator (RTL 3 066 cycles) |
 | Coalescer | `python3 tests/run_coalesce_sim.py` | **PASS**: 7 kernels, coalesced vs serialised byte-identical |

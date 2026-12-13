@@ -58,6 +58,10 @@ CASES = [
     # G4.2: four lines that alias in the old direct-mapped geometry and in
     # L1D, but fit a 4-way L2 set.
     Case("l2_assoc", 16, emulator_size=0x2C8000),
+    # G4.2b: all-zero and all-same-word lines exercise the sector
+    # tag/value representation end to end (fill compression, a same-value
+    # store that stays compressed, metadata reads, writeback expansion).
+    Case("l2_zero", 16),
 ]
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
@@ -69,14 +73,18 @@ L2_RE = re.compile(
     r"sets=(\d+) ways=(\d+) mshr=(\d+) mshr_alloc=(\d+) "
     r"mshr_merge=(\d+) mshr_full=(\d+) hit_under_miss=(\d+) evict=(\d+) "
     r"sector_wb=(\d+) sector_partial=(\d+) sector_bytes=(\d+) "
-    r"ecc_corr=(\d+) ecc_unc=(\d+) ecc_fault=(\d+)")
+    r"ecc_corr=(\d+) ecc_unc=(\d+) ecc_fault=(\d+) "
+    r"comp_sect=(\d+) comp_line=(\d+) decomp=(\d+) "
+    r"comp_avoid_w=(\d+) comp_avoid_r=(\d+)")
 
 L2_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
            "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
            "bytes_read", "bytes_write", "flush_cycles", "sets", "ways",
            "mshr", "mshr_alloc", "mshr_merge", "mshr_full",
            "hit_under_miss", "evict", "sector_wb", "sector_partial",
-           "sector_bytes", "ecc_corr", "ecc_unc", "ecc_fault")
+           "sector_bytes", "ecc_corr", "ecc_unc", "ecc_fault",
+           "comp_sect", "comp_line", "comp_decomp", "comp_avoid_w",
+           "comp_avoid_r")
 
 
 def assemble(src: str, out_hex: str, out_image: str) -> None:
@@ -143,9 +151,10 @@ def main() -> int:
 
     print(f"{'kernel':20s} {'blk':>3s} {'L2 req':>7s} {'read':>6s} "
           f"{'hits':>6s} {'miss':>6s} {'wb':>5s} {'mem':>6s} "
-          f"{'bytes':>8s} {'mrg':>4s} {'hum':>4s} {'cycles on/off':>15s}",
+          f"{'bytes':>8s} {'mrg':>4s} {'hum':>4s} {'sect/Aw/Ar':>12s} "
+          f"{'cycles on/off':>15s}",
           flush=True)
-    print("-" * 104, flush=True)
+    print("-" * 118, flush=True)
 
     for case in CASES:
         src = os.path.join(ROOT, "tests/programs", case.name + ".s")
@@ -194,6 +203,7 @@ def main() -> int:
               f"{s['rhit']:6d} {s['rmiss']:6d} {s['wb']:5d} {s['mem_req']:6d} "
               f"{s['bytes_read'] + s['bytes_write']:8d} "
               f"{s['mshr_merge']:4d} {s['hit_under_miss']:4d} "
+              f"{str(s['comp_sect']) + '/' + str(s['comp_avoid_w']) + '/' + str(s['comp_avoid_r']):>12s} "
               f"{on['cycles']:7d}/{off['cycles']:<7d}", flush=True)
 
         # G4.2 geometry: the default build is 4-way, 1024 sets, 4 MSHRs.
@@ -253,10 +263,29 @@ def main() -> int:
                   f"{s['evict']} valid lines evicted; four ways held the set")
             check("l2_assoc external fills", s["mem_read"] <= 32,
                   f"{s['mem_read']} external line reads (no conflict thrash)")
+        if case.name == "l2_zero":
+            # Two all-zero/all-constant lines: both sectors of each fill are
+            # represented by metadata instead of data-array codewords.
+            check("l2_zero compressed sectors", s["comp_sect"] >= 4,
+                  f"{s['comp_sect']} sectors compressed by the two fills")
+            check("l2_zero fully compressed lines", s["comp_line"] >= 2,
+                  f"{s['comp_line']} fully compressed line fills")
+            check("l2_zero avoided array traffic",
+                  s["comp_avoid_w"] >= 2 and s["comp_avoid_r"] >= 2,
+                  f"{s['comp_avoid_w']} sector writes and "
+                  f"{s['comp_avoid_r']} line reads avoided")
+            check("l2_zero same-value stores stay compressed",
+                  s["comp_decomp"] == 0,
+                  f"{s['comp_decomp']} decompressions (stores wrote the same "
+                  f"zero/constant value)")
+            check("l2_zero external traffic unchanged",
+                  s["mem_read"] >= 2 and s["bytes_read"] >= 2 * LINE_BYTES,
+                  f"{s['mem_read']} fills, {s['bytes_read']} bytes read from "
+                  f"the uncompressed backing store")
 
     print(f"PASS L2 integration: {len(CASES)} kernels, on/off data "
-          f"byte-identical, counters, 4-way associativity and the hit/miss "
-          f"benchmark as expected")
+          f"byte-identical, counters, 4-way associativity, the hit/miss "
+          f"benchmark and zero/constant sector compression as expected")
     return 0
 
 

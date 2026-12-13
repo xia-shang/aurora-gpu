@@ -20,7 +20,14 @@ The bench checks:
   writes 32 bytes with the clean sector untouched in memory;
 * G4.2b: injected SECDED single-bit errors are corrected and logged, and a
   double-bit error is contained (zero-data response, dropped line, sticky
-  fault, clean refill after the host clears the fault).
+  fault, clean refill after the host clears the fault);
+* G4.2b compression: an all-zero and an all-same-word line are represented by
+  a per-sector tag/value, reconstruct correctly on read (the fully compressed
+  hit also skips the data-array read), a partial write decompresses only the
+  touched sector, a same-value store stays compressed and elides the array
+  write, flush/atomic writeback expands a dirty compressed sector, and an
+  injected fault aimed at a compressed sector is not decoded (no phantom
+  correction or fault) while the decompressed sector still corrects.
 
 ```sh
 tests/l2/run.sh              # elaborate, build and run
@@ -29,12 +36,15 @@ SKIP_RTL=1 tests/l2/run.sh   # reuse hw/build/rtl-l2/L2.sv
 
 `run.sh` also compiles the L2 set-state macro model
 `hw/rtl/l2_state_array.sv` (see `docs/20-block-elaboration.md` §4.3). The
-G4.2b data array stores a 39-bit SECDED codeword per 32-bit word.
+G4.2b data array stores a 39-bit SECDED codeword per 32-bit word; the set-state
+macro carries the per-sector compression tag.
 
-Last run: all 66 checks pass, 504 cycles (the added sector/ECC phases), summary:
+Last run: all 105 checks pass, 1047 cycles (the added compression phases),
+summary:
 
 ```text
-l2-tb summary: cycles=504 reads=29 hits=8 misses=21 wb=3 mshr_alloc=20
-merge=1 full=7 hum=1 evict=1 atom=1 coh_w=2 coh_hit=2 coh_wb=1 coh_inv=2
-sector_wb=5 sector_partial=1 ecc_corr=1 ecc_unc=1 ecc_fault=0
+l2-tb summary: cycles=1047 reads=38 hits=12 misses=26 wb=7 mshr_alloc=25
+merge=1 full=7 hum=1 evict=1 atom=2 coh_w=2 coh_hit=2 coh_wb=1 coh_inv=2
+sector_wb=10 sector_partial=4 ecc_corr=2 ecc_unc=1 ecc_fault=0
+comp_sect=10 comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13
 ```

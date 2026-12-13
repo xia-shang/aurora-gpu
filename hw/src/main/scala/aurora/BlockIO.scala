@@ -90,6 +90,12 @@ class L2Stats extends Bundle {
   val sectorWritebacks = UInt(32.W)
   val sectorPartialWrites = UInt(32.W)
   val eccFault = UInt(32.W)
+  // G4.2b zero/constant sector compression.
+  val compSectors = UInt(32.W)
+  val compLines = UInt(32.W)
+  val compDecompressions = UInt(32.W)
+  val compAvoidedWrites = UInt(32.W)
+  val compAvoidedReads = UInt(32.W)
   // G4.3 host-coherence counters.
   val cohWrites = UInt(32.W)
   val cohHits = UInt(32.W)

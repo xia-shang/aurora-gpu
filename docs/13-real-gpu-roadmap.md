@@ -525,7 +525,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G1 AISA v2, memory model, reference semantics | in progress (spec + 64-bit, numeric, divergence, subgroup, scoped-memory and v2-L reference slices; some v2-L classes/ELF/weak memory open) | G0 | G0 | V0 + gem5 L0 |
 | G2 LLVM shader compiler | partial (LLVM-only pipeline + control-sensitive structured divergence lowering; subgroup lowering/scheduling/spill/object emission open) | G1 ABI freeze (v1 start allowed) | G1 | V0 differential + V5 CTest |
 | G3 Microarchitecture v2 | partial (G3.1/G3.3/G3.3b/G3.6/G3.7: scoreboard, ready-mask scheduler, background LSU, mask-stack divergence, RTL subgroup ops/exit codes, 32-bank smem + PMU; RF/LSU/L1 v2 open) | G1 | G1 (may overlap G2) | V0/V1/V2 + V3 L1 |
-| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/compression/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
+| G4 Memory/UMA, MMU/IOMMU and coherence | partial (4-way write-back L2/MSHR + 32 B sectors + SECDED/ECC injection + zero/constant sector compression, host-write aperture, MMU v2 ASID/priv/A-D, device IOMMU on the MCU aperture, translated I-fetch, two-warp contention; slices/framebuffer-DCC-lossy compression/controller/coherence/UMA open) | G1, G3 | G1, G3 | V1/V2 + formal + V3 L1 |
 | G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube + RTL TMU/texture cache increment 1; host MSAA; rasterizer/ROP v2, RTL MSAA, geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
@@ -850,8 +850,9 @@ flush/invalidate for the out-of-band Verilator host, and cycle / MSHR /
 eviction counters in the `0x1300` and `0x13b0` MMIO windows.
 `AuroraConfig.useL2=false` builds the old bypass, `--l2 0`/`L2_CTL` toggles it
 at run time, and `AURORA_L2_WAYS=1` builds the direct-mapped A/B model. Still
-missing from G4: hashed slices/banks, ECC, sectors, zero/constant compression,
-a real memory controller with FR-FCFS/QoS, an I/O-coherent fabric, I-fetch
+missing from G4: hashed slices/banks, sector-fill MSHRs, framebuffer/DCC and
+lossy compression, a real memory controller with FR-FCFS/QoS, an I/O-coherent
+fabric, I-fetch
 translation, ASID/shootdown, IOMMU and UMA boot; `MEMBAR` remains a no-op.
 The **first G4.3 increment** is now in place: a coherent host-write aperture
 removes the "fresh 64-byte line + explicit L2 flush/invalidate" workaround for
@@ -885,10 +886,10 @@ Atomics are forwarded as uncached RMWs and a matching dirty line is cleaned
 first; MMU page-walk reads allocate in the same L2.
 
 Evidence: the extended `tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/
-atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`, 8 kernels,
-L2 on/off byte-identical plus emulator golden, geometry, sector and
-ECC-clean checks; `l2_bench` 512 warm hits / 516 fills, `l2_assoc` 124 hits /
-9 misses / 0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2:
+atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`/`l2_zero`, 9
+kernels, L2 on/off byte-identical plus emulator golden, geometry, sector,
+compression and ECC-clean checks; `l2_bench` 512 warm hits / 516 fills,
+`l2_assoc` 124 hits / 9 misses / 0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2:
 sector-granular dirty writeback, SECDED correct/uncorrectable injection, plus
 the G4.2 associativity/MSHR/hit-under-miss/writeback/invalidate/coherence/
 atomic checks); the atomics test (1344 words, 72 forwarded RMWs), the
@@ -917,9 +918,42 @@ at `0x13f8`/`0x13fc` inject a bit flip into the next read of a chosen line
 `tests/l2/` covers sector partial writes (32-byte, not 64-byte, external
 write), corrected injection, uncorrectable containment/refill, and the sticky
 fault clear; `tests/run_l2_sim.py` adds a sector-geometry and ECC-clean check
-to every existing kernel. Still open: sector-fill/merge MSHRs, ECC scrub on
-read, zero/constant compression, hashed slices/banks, and the FR-FCFS memory
-controller. The ECC counters are no longer stubs; `L2_BANKS` remains 0.
+to every existing kernel. Still open after this increment: sector-fill/merge MSHRs, ECC scrub on read,
+hashed slices/banks, and the FR-FCFS memory controller (zero/constant
+compression landed in the next increment). The ECC counters are no longer
+stubs; `L2_BANKS` remains 0.
+
+**G4.2b status (second increment: zero/constant compression).** Every 32-byte
+sector now carries a 2-bit compression tag in the `L2StateArray` macro (raw,
+all-zero, or all-one-repeated-word) and a constant sector keeps one 32-bit
+value in a small `compVal` memory read in parallel with the line. A compressed
+sector stores no SECDED codewords: a fill elides its eight data-array words, a
+read reconstructs it from the tag/value and skips ECC decode (so stale words
+cannot raise phantom errors), and a store to it decompresses first and then
+re-classifies the merged bytes. A store that writes the same zero/constant
+back keeps the sector compressed and elides the array write. When every sector
+of a line is compressed the hit path suppresses the data-array read entirely.
+Flush, dirty eviction, the pre-atomic clean writeback and the host-coherence
+writeback all use the reconstructed line, so dirty compressed sectors expand
+to their full 32 bytes; atomics keep the uncached RMW fallback and a clean
+compressed line needs no clean (its backing-store copy already matches).
+Because the backing store is uncompressed this saves **data-array** reads and
+writes (SRAM traffic/energy), not external bytes; a compressed backing store,
+framebuffer/DCC metadata and lossy formats are **deferred**.
+Counters `L2_COMP_SECTORS`/`_LINES`/`_DECOMPRESSIONS`/`_AVOIDED_WRITES`/
+`_AVOIDED_READS` sit at `0x1440..0x1450` after the GPU-fence window and are
+printed in the `l2:` summary.
+`tests/l2/` adds zero/constant reconstruction, partial-write decompression,
+same-value store elision, writeback expansion, ECC-on-compressed-line and
+compressed-dirty-atomic cases (105 checks, 1047 cycles, `comp_sect=10
+comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13`).
+`tests/run_l2_sim.py` adds `tests/programs/l2_zero.s` (an all-zero and an
+all-constant line read, re-stored and re-read) to the on/off differential, so
+the L2-on and L2-off dumps stay byte-identical while the counters prove the
+sector tags were used.
+Still open: hashed slices/banks, sector-fill MSHRs, ECC scrub on read, the
+FR-FCFS controller with QoS, and any framebuffer/DCC or lossy compression.
+`L2_BANKS` remains 0.
 
 **G4.3 status (first increment: coherent host-write aperture).** The GPU now
 has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,

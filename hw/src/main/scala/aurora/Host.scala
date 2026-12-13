@@ -370,6 +370,19 @@ object HostRegs {
   val GPU_FENCE_OPS = 0x1434         // RO completed GPU/SYS-scope fences
   val GPU_FENCE_WAIT_CYCLES = 0x1438 // RO cycles GPU/SYS fences waited for the L2
 
+  // G4.2b zero/constant sector compression counters (0x1440..0x1450). This
+  // window follows the GPU-fence counters. A sector is compressed when its
+  // 32 bytes are all zero or all one repeated word; the tag/value then lives
+  // in the metadata instead of the data array. See docs/03-memory-model.md §3
+  // and docs/perf.md §3.3.
+  val L2_COMP_BASE = 0x1440
+  val L2_COMP_SECTORS = 0x1440      // RO sectors that became compressed
+  val L2_COMP_LINES = 0x1444        // RO fills whose line was fully compressed
+  val L2_COMP_DECOMPRESSIONS = 0x1448 // RO compressed sectors expanded by a store
+  val L2_COMP_AVOIDED_WRITES = 0x144c // RO sector array writes elided (metadata)
+  val L2_COMP_AVOIDED_READS = 0x1450  // RO line array reads elided (all metadata)
+  val L2_COMP_END = 0x1454
+
   // G7 per-context command-processor window (0x1350..0x13ac). The legacy CP
   // window at 0x0180 always addresses context 0; this bank selects any
   // hardware context with CP_CTX_SEL. The context index is a small bit field,

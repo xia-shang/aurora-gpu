@@ -56,7 +56,10 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
    shared-memory bank probe (`scripts/sbt.sh hw test`). Chisel `assert`s plus
    benches for `ALU`, `FPU`, `L1D` and `MemArbiter` remain target (the shared
    `L2` gained a standalone bench in G4.2: `tests/l2/`; G4.2b adds 32-byte
-   sector writeback and SECDED correct/uncorrectable injection; the G6.6b/c
+   sector writeback, SECDED correct/uncorrectable injection and zero/constant
+   sector compression (tag/value reconstruction, decompress-on-write,
+   same-value store elision, writeback expansion, ECC-on-compressed lines and
+   the compressed-dirty atomic fallback); the G6.6b/c
    TMU and texture cache have directed benches in `tests/tmu/`).
 5. **System tests:** `sim/main.cpp` loads a flat 256 MiB image, drives
    `HostBus`, services the 512-bit ports with 4-cycle latency, runs scripted

@@ -226,6 +226,12 @@ static constexpr uint16_t REG_L2_SECTOR_WRITEBACKS = 0x1400;
 static constexpr uint16_t REG_L2_SECTOR_PARTIAL_WRITES = 0x1404;
 static constexpr uint16_t REG_L2_SECTOR_BYTES = 0x1408;
 static constexpr uint16_t REG_L2_ECC_FAULT = 0x140c;
+// G4.2b zero/constant sector compression counters.
+static constexpr uint16_t REG_L2_COMP_SECTORS = 0x1440;
+static constexpr uint16_t REG_L2_COMP_LINES = 0x1444;
+static constexpr uint16_t REG_L2_COMP_DECOMPRESSIONS = 0x1448;
+static constexpr uint16_t REG_L2_COMP_AVOIDED_WRITES = 0x144c;
+static constexpr uint16_t REG_L2_COMP_AVOIDED_READS = 0x1450;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -1975,6 +1981,11 @@ int main(int argc, char **argv) {
     const uint32_t secpw = host_read(REG_L2_SECTOR_PARTIAL_WRITES);
     const uint32_t secb = host_read(REG_L2_SECTOR_BYTES);
     const uint32_t eccf = host_read(REG_L2_ECC_FAULT);
+    const uint32_t csect = host_read(REG_L2_COMP_SECTORS);
+    const uint32_t cline = host_read(REG_L2_COMP_LINES);
+    const uint32_t cdec = host_read(REG_L2_COMP_DECOMPRESSIONS);
+    const uint32_t caw = host_read(REG_L2_COMP_AVOIDED_WRITES);
+    const uint32_t car = host_read(REG_L2_COMP_AVOIDED_READS);
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
@@ -1982,11 +1993,14 @@ int main(int argc, char **argv) {
                     "sets=%u ways=%u mshr=%u mshr_alloc=%u mshr_merge=%u "
                     "mshr_full=%u hit_under_miss=%u evict=%u "
                     "sector_wb=%u sector_partial=%u sector_bytes=%u "
-                    "ecc_corr=%u ecc_unc=%u ecc_fault=%u\n",
+                    "ecc_corr=%u ecc_unc=%u ecc_fault=%u "
+                    "comp_sect=%u comp_line=%u decomp=%u "
+                    "comp_avoid_w=%u comp_avoid_r=%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
             mreq, mread, mwrite, br, bw, fcy,
             setc, wayc, mshr, mall, mmer, mful, hum, evic,
-            secwb, secpw, secb, eccc, eccu, eccf);
+            secwb, secpw, secb, eccc, eccu, eccf,
+            csect, cline, cdec, caw, car);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;

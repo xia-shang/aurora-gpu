@@ -49,13 +49,14 @@ AuroraTop
   for resident PCs and the reporter says so. See §8.
 * **Not measured.** There is no PMU, no clock-domain sampling and no
   per-instruction traced timestamp. The L2 is 4-way set-associative with four
-  MSHRs (G4.2), 32-byte sectors and SECDED ECC per 32-bit word (G4.2b), but has
-  no banking/slicing, so there are no per-slice/bank queue counters; the ECC
-  and sector counters are real (no longer stubs). `lts__*` are the L2
-  boundary; `dram__*` are the external harness memory port.
+  MSHRs (G4.2), 32-byte sectors, SECDED ECC per 32-bit word and zero/constant
+  sector compression (G4.2b), but has
+  no banking/slicing, so there are no per-slice/bank queue counters; the ECC,
+  sector and compression counters are real (no longer stubs). `lts__*` are
+  the L2 boundary; `dram__*` are the external harness memory port.
 
-All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`
-and `0x13f8..0x140c` MMIO windows,
+All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
+`0x13f8..0x140c` and `0x1440..0x1450` MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -349,6 +350,11 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x1404` | `L2_SECTOR_PARTIAL_WRITES` | RO | write hits that dirtied only some sectors |
 | `0x1408` | `L2_SECTOR_BYTES` | RO | bytes per sector (32) |
 | `0x140c` | `L2_ECC_FAULT` | RO | bit0 sticky uncorrectable ECC fault |
+| `0x1440` | `L2_COMP_SECTORS` | RO | 32-byte sectors that became zero/constant compressed |
+| `0x1444` | `L2_COMP_LINES` | RO | line fills where every sector was compressed |
+| `0x1448` | `L2_COMP_DECOMPRESSIONS` | RO | compressed sectors expanded by a store hit |
+| `0x144c` | `L2_COMP_AVOIDED_WRITES` | RO | sector data-array writes elided (metadata instead) |
+| `0x1450` | `L2_COMP_AVOIDED_READS` | RO | line data-array reads elided (all sectors metadata) |
 
 With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
 `L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a
@@ -623,14 +629,63 @@ the warm accesses into misses; `run_l2_sim.py` asserts the 124-hit / 9-miss /
 The integrated stream is single outstanding, so MSHR merges and
 hit-under-miss cannot occur at the top level (the runner pins those counters at
 zero). `tests/l2/` elaborates the same L2 standalone (16 KiB, 4-way, 4 MSHRs)
-and drives a pipelined stream: 29/29 checks pass in 275 cycles, including a
+and drives a pipelined stream: 105/105 checks pass in 1047 cycles, including a
 four-tag set, two misses merging into one fill, a fifth miss waiting for a free
-MSHR, and a hit response overtaking a pending fill. Measured summary:
-`reads=19 hits=6 misses=13 wb=1 mshr_alloc=12 merge=1 mshr_full=7 hum=1 evict=1 atom=1`.
+MSHR, a hit response overtaking a pending fill, sector-granular writeback,
+SECDED injection, and the zero/constant compression cases. Measured summary:
+`reads=38 hits=12 misses=26 wb=7 mshr_alloc=25 merge=1 full=7 hum=1 evict=1
+atom=2 sector_wb=10 sector_partial=4 ecc_corr=2 ecc_unc=1 comp_sect=10
+comp_line=5 decomp=2 comp_avoid_w=16 comp_avoid_r=13`.
 
 `AURORA_L2_WAYS=1 scripts/build_sim.sh` elaborates the direct-mapped A/B model
 from the same source; the default build is 4-way, which is what
 `tests/run_l2_sim.py` asserts.
+
+### 6.3 G4.2b zero/constant sector compression (measured)
+
+Each 32-byte sector carries a 2-bit tag (raw / all-zero / all-one-word) in the
+`L2StateArray` set word; a constant sector keeps one 32-bit value in the
+parallel `compVal` memory. A compressed sector has no data-array codewords, so
+the counters below measure **internal data-array traffic elided**, not external
+bytes: the backing store stays uncompressed and the L2 still fills/writes full
+sectors for it.
+
+Directed bench (`tests/l2/`, same L2: 16 KiB, 4-way, 4 MSHRs), deltas from the
+compression phases (`comp_sect=10 comp_line=5 decomp=2 comp_avoid_w=16
+comp_avoid_r=13`):
+
+| Event | Count |
+|---|---|
+| Sectors compressed (raw -> zero/constant) | 10 |
+| Fully compressed line fills | 5 |
+| Sectors expanded by a store (decompress-on-write) | 2 |
+| Sector data-array writes elided | 16 |
+| Line data-array reads elided (all sectors metadata) | 13 |
+
+The 66 pre-existing checks are unchanged in behaviour and run the same phases;
+the full 105-check run takes 1047 cycles because of the six added compression
+phases (the pre-compression suite measured 504). Compression
+therefore adds no per-access latency: the classification is combinational on
+fill/write and the tag rides in the set word that the hit path already reads.
+
+Integration (`tests/programs/l2_zero.s`, 16 lanes, an all-zero and an
+all-constant line read, re-stored with the same value, re-read):
+
+| Counter | Value |
+|---|---|
+| Sectors compressed | 5 |
+| Fully compressed line fills | 2 |
+| Decompressions | 0 (the stores wrote the same value) |
+| Sector array writes elided | 9 |
+| Line array reads elided | 6 |
+| External reads / bytes | 5 / 320 (unchanged: uncompressed backing store) |
+| Cycles, L2 on / bypassed | 2,042 / 1,018 |
+
+The on/off dumps and the emulator reference are byte-identical. The +1,024
+cycles are the same single-outstanding L2 pipeline cost seen by every kernel
+(§6.1/§6.2), not a compression cost. A compressed backing store,
+framebuffer/DCC metadata and lossy formats are deferred; those are where
+external-bandwidth savings would come from.
 
 Build-cost note: the G4.2 top elaborates to ~80 MB of SystemVerilog (67 MB of
 Verilator sources); the serial `scripts/build_sim.sh` took ~38 min for the
@@ -791,11 +846,11 @@ stall categories partition the 1,255 active cycles exactly.
   counter does not measure a saved stall. A multi-lane banked port is G3.6
   follow-up work.
 * Branch resolution is single-cycle; `branch_resolving` is structurally zero.
-* The L2 has set/way/MSHR/eviction counters (G4.2) but no banking/slicing, so
-  there are no per-slice or queue-depth counters; the ECC counters are
-  documented zero stubs. The flush is a linear scan (up to `sets * ways`
-  cycles plus one writeback per dirty line). `lts__*` are the L2 boundary and
-  `dram__*` the external memory boundary.
+* The L2 has set/way/MSHR/eviction, ECC, sector and compression counters
+  (G4.2/G4.2b) but no banking/slicing, so there are no per-slice or queue-depth
+  counters. The flush is a linear scan (up to `sets * ways` cycles plus one
+  writeback per dirty line). `lts__*` are the L2 boundary and `dram__*` the
+  external memory boundary.
 * Memory latency is the Verilator harness's fixed 4-cycle model. Absolute
   cycles are simulation numbers, not silicon projections.
 * Trace ring: 512 workgroups per CU, saturating with a sticky overflow flag.
