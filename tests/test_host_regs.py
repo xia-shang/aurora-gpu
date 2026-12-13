@@ -44,7 +44,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_EARLY_Z", "ROP_EZ_COUNT_OUT", "ROP_EZ_TESTED",
             "ROP_EZ_REJECTED", "ROP_EZ_SHADED", "ROP_EZ_CYCLES",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
-            "MCU_EXT_END",
+            "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
+            "L1_V2_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -61,8 +62,12 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(slices & earlyz, "early-Z overlaps the L2 slices")
         self.assertFalse(slices & mcu, "the MCU window overlaps the L2 slices")
         self.assertFalse(earlyz & mcu, "the MCU window overlaps early-Z")
+        l1 = set(self.window("L1_V2_BASE", "L1_V2_END"))
+        self.assertFalse(l1 & mcu, "the L1D counter window overlaps the MCU window")
+        self.assertFalse(l1 & earlyz, "the L1D counter window overlaps early-Z")
         # The blocks sit inside the documented tail of the aperture.
-        self.assertTrue(all(0x1400 <= a < 0x1600 for a in slices | earlyz | mcu))
+        self.assertTrue(all(0x1400 <= a < 0x1600
+                            for a in slices | earlyz | mcu | l1))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -94,6 +99,21 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MCU_EXT_CP_BUSY_MASK": "MCU_EXT_CP_BUSY_MASK",
             "REG_MCU_EXT_IRQ_NESTED_TOTAL": "MCU_EXT_IRQ_NESTED_TOTAL",
             "REG_MCU_EXT_BOOT_INFO": "MCU_EXT_BOOT_INFO",
+            "REG_L1_READ_MISSES": "L1_READ_MISSES",
+            "REG_L1_WRITE_HITS": "L1_WRITE_HITS",
+            "REG_L1_SECTOR_READS": "L1_SECTOR_READS",
+            "REG_L1_SECTOR_HITS": "L1_SECTOR_HITS",
+            "REG_L1_SECTOR_MISSES": "L1_SECTOR_MISSES",
+            "REG_L1_EVICTIONS": "L1_EVICTIONS",
+            "REG_L1_MSHR_ALLOCS": "L1_MSHR_ALLOCS",
+            "REG_L1_MSHR_MERGES": "L1_MSHR_MERGES",
+            "REG_L1_MSHR_FULL": "L1_MSHR_FULL",
+            "REG_L1_HIT_UNDER_MISS": "L1_HIT_UNDER_MISS",
+            "REG_L1_SETS": "L1_SETS",
+            "REG_L1_WAYS": "L1_WAYS",
+            "REG_L1_MSHR_ENTRIES": "L1_MSHR_ENTRIES",
+            "REG_L1_SECTOR_BYTES": "L1_SECTOR_BYTES",
+            "REG_L1_LINE_BYTES": "L1_LINE_BYTES",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

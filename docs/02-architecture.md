@@ -140,7 +140,7 @@ A CU is an independent SIMT processor with:
   bank mapping and the warp-level conflict probe (G3.6) are observable but not
   yet exploited by a multi-lane port. Workgroup barriers and atomics are
   supported.
-- 16 KiB L1 data cache, 8 KiB L1 instruction cache, both 64-byte lines.
+- 32 KiB 2-way L1 data cache (64-byte lines, two 32-byte sectors, four MSHRs), 8 KiB L1 instruction cache; both use 64-byte lines.
 - TLB (32 entries) and a page-table walker request port to the MMU.
 
 ### 2.1 Scheduling
@@ -341,7 +341,7 @@ gating) are G7 work.
 | `backgroundMemory` | true | decouple the single-outstanding LSU from issue |
 | `lanes` | 32 | fixed for AISA v1 |
 | `smemBytes` | 32 KiB | per CU |
-| `l1Bytes` | 16 KiB | per CU |
+| `l1Bytes` | 32 KiB | per CU (2-way, 64 B lines, 32 B sectors, 4 MSHRs) |
 | `l2Bytes` | 256 KiB | shared |
 | `addrBits` | 40 | physical address |
 | `fbWidth × fbHeight` | 256 × 256 | not wired into `AuroraTop`; raster MMIO sets the demo size |

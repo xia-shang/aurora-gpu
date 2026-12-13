@@ -286,20 +286,21 @@ def main() -> int:
                   f"{s['atom']} atomic RMWs forwarded (one per global "
                   f"ATOM/RED lane)")
         if case.name == "l2_bench":
-            # 512 cold lines in pass 1 and 512 warm reads in pass 2; the L2
-            # holds 4096 lines so the warm pass must hit.
-            check("l2_bench cold misses", s["rmiss"] >= 480,
+            # 768 cold lines in pass 1 and 768 warm reads in pass 2. The
+            # 48 KiB working set exceeds the 32 KiB 2-way L1D, so the warm
+            # pass still reaches the 256 KiB L2 and must hit there.
+            check("l2_bench cold misses", s["rmiss"] >= 700,
                   f"{s['rmiss']} L2 read misses in the cold pass")
-            check("l2_bench warm hits", s["rhit"] >= 480,
+            check("l2_bench warm hits", s["rhit"] >= 700,
                   f"{s['rhit']} L2 read hits in the warm pass")
             # The cold pass also misses on the handful of code lines, so the
-            # miss count is slightly above the 512 data lines.
-            check("l2_bench two passes", s["rhit"] + s["rmiss"] >= 1000,
+            # miss count is slightly above the 768 data lines.
+            check("l2_bench two passes", s["rhit"] + s["rmiss"] >= 1500,
                   f"{s['rhit'] + s['rmiss']} read requests over two passes")
             # One external line fill per cold miss; allow the code fills.
-            check("l2_bench external fills", 480 <= s["mem_read"] <= s["rmiss"] + 32,
+            check("l2_bench external fills", 700 <= s["mem_read"] <= s["rmiss"] + 32,
                   f"{s['mem_read']} external line reads for {s['rmiss']} misses")
-            check("l2_bench line bytes", s["bytes_read"] >= 480 * 64,
+            check("l2_bench line bytes", s["bytes_read"] >= 700 * 64,
                   f"{s['bytes_read']} bytes read from external memory")
             check("l2_bench L2 capacity", L2_BYTES // LINE_BYTES == 4096,
                   f"{L2_BYTES // LINE_BYTES} lines x {LINE_BYTES} B")

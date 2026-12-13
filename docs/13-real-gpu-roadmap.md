@@ -87,7 +87,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Register file | 32 GPRs/lane, one read/write port per operand in the core; no banking analysis | 64–128+ regs/thread, 256 KiB/SM class RF, multiple banks, wide operand reads, broadcast of uniform values, collector queues | A small unbanked RF serialises operands and caps occupancy. Banking is an area/timing/compiler-allocation co-design problem |
 | Branch/reconvergence | Warp-uniform only; divergence faults; `BSSY`/`BSYNC` reserved | SIMT reconvergence stack with explicit tokens, or Volta-style independent thread scheduling with per-thread PCs; at minimum a correct mask stack and forward-progress rule | The stack is cheap but needs structured CFG and can deadlock on divergent spin-wait; per-thread PCs cost area but solve unstructured progress. Start with the stack, test the pathological cases |
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
-| L1 | 16 KiB direct-mapped, 64 B lines, write-through, no write-allocate, no MSHR, 512-bit transfer | 32–64 KiB per SM, 128 B lines with 32 B sectors, set-associative, MSHRs, write-through or write-back per policy, tag/data banking, hit-under-miss | Direct-mapped, one-outstanding, 64 B-line L1 turns strided/atomics traffic into a serial queue. Sectors reduce over-fetch; MSHRs add replay/merge complexity |
+| L1 | **G3.5 v2 first increment:** 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
 | L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters; `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface; the current slices share one single-outstanding external stream and are not banked SRAM ports |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
@@ -840,6 +840,29 @@ overlap G2.
   busy LSU, silently skipping the fence. `MEMBAR` is now excluded from that
   epilogue; a parked fence keeps its PC and retries, and the G4.3 gate reports
   the same 3 handshakes / 532 wait cycles in the 1-slot and 2-slot builds.
+* **G3.5 partial (L1D v2, first increment).** The per-CU `L1D` is now **32
+  KiB, 2-way set-associative** (256 sets), with exact LRU, **two 32-byte
+  sectors** per line and per-sector valid bits, **four MSHR fill entries**
+  (same-line merge and hit-under-miss), and a request queue that accepts a new
+  request while a fill is outstanding. The line stays **64 B** because the
+  L1/L2 transfer ABI is one 512-bit line per fill/write; the task's 128 B option
+  would require two external transactions per fill and a new L2-side contract,
+  so it is deferred. Stores remain write-through/no-write-allocate; a
+  write/atomic/flush poisons a matching in-flight fill so pre-write data is
+  delivered to its original waiters but never installed. The external stream
+  is still single-outstanding; `L1Resp` has no id, so a small reply queue
+  returns out-of-order completions in request order. Counters (read misses,
+  write hits, sector reads/hits/misses, evictions, MSHR alloc/merge/full,
+  hit-under-miss) are in the aggregate `0x1560` window and `aurora-prof`.
+  Evidence: `tests/l1/run.sh` (directed 2-way/sector/LRU/merge/MSHR-full/
+  hit-under-miss/write-through/line-ABI/atomic/flush bench, 410 cycles);
+  `tests/random_isa/run_random_isa.py --kind mem`; smoke/coalescer/L2
+  integration pass with unchanged data and the same vecadd/SAXPY/reduce cycle
+  counts. **Still open:** sector-fill MSHRs, a 128 B line, write-back,
+  L1I MSHRs/changes, true LSU-side multiple outstanding requests through the
+  L1D (the LSU still holds one request until its response), tag/data banking
+  and formal/coverage. The G3 gate therefore remains partial.
+
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each
@@ -860,10 +883,10 @@ overlap G2.
   RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
   requests across warps is done; sector masks, same-word store merge,
   1/2/8/16-byte lanes, per-sector MSHRs and true L1D/L2 request concurrency
-  remain), G3.5 (L1 v2
-  set-associative/sectored/MSHR), G3.8 (calibrated gem5 model, area/timing
-  trial), the four-scheduler SM shell and the unit benches for RF/L1/L2. The
-  G3 claim remains **partial**.
+  remain), G3.5 remainder (sector fills, 128 B line/write-back, L1I MSHRs,
+  LSU-side multiple outstanding requests), G3.8 (calibrated gem5 model,
+  area/timing trial), the four-scheduler SM shell and the unit benches for
+  RF/L1I/L2. The G3 claim remains **partial**.
 
 **Deliverables:** SM v2 RTL; block/subsystem TBs; PMU; calibration report;
 area/timing trial. **Exit criteria:** (a) unit benches for scheduler/RF/
@@ -926,12 +949,15 @@ requests internally, which the unit testbench drives with a pipelined stream.
 Grid, rasterizer, ROP and CP-fence boundaries hold the visible completion until
 the flush drains, so the host observes the result through the backing store.
 Atomics are forwarded as uncached RMWs and a matching dirty line is cleaned
-first; MMU page-walk reads allocate in the same L2.
+first; MMU page-walk reads allocate in the same L2. The G3.5 v2 32 KiB 2-way
+L1D now sits in front of this L2; because it holds a full 32 KiB working set,
+the `l2_bench` integration microbenchmark was widened to 768 lines (48 KiB) so
+the warm pass still exercises the L2 hit path through a 2-way L1.
 
 Evidence: the extended `tests/run_l2_sim.py` (vecadd/SAXPY/shared_reduce/
 atomic_sum/word-store merge/coalescer/`l2_bench`/`l2_assoc`/`l2_zero`, 9
 kernels, L2 on/off byte-identical plus emulator golden, geometry, sector,
-compression and ECC-clean checks; `l2_bench` 512 warm hits / 516 fills,
+compression and ECC-clean checks; `l2_bench` 768 warm hits / 772 fills (48 KiB working set),
 `l2_assoc` 124 hits / 9 misses / 0 evictions at set 500); `tests/l2/` (standalone 16 KiB 4-way L2:
 sector-granular dirty writeback, SECDED correct/uncorrectable injection, plus
 the G4.2 associativity/MSHR/hit-under-miss/writeback/invalidate/coherence/
@@ -1023,8 +1049,8 @@ scans; the opt-in 4-slice build passes the same 122 checks in 728 cycles) and
 adds
 same-local-set/different-slice alias, per-slice counter-sum and dispatch
 checks. `tests/run_l2_sim.py --slices 1|2` passes the 9-kernel on/off
-differential with byte-identical dumps for both builds; `l2_bench` splits
-1029 requests 515/514 across the two slices and `l2_assoc` still holds all four
+differential with byte-identical dumps for both builds; `l2_bench` spreads
+its sequential requests near-evenly across the two slices and `l2_assoc` still holds all four
 aliasing lines with no evictions. The external-memory request counts are
 identical, and the measured kernel `cycles=` field is identical except when
 the host's 1024-cycle STATUS poll boundary moves (`l2_zero`, `saxpy`); the RTL

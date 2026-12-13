@@ -1611,6 +1611,30 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(0x38.U) { gpuFenceRdata := perfGpuFenceWaitCycles }
     }
   }
+  // G3.5 v2 aggregate L1D geometry/counters (0x1560..0x1598). The per-CU
+  // perf block is full, so these are cache-wide sums.
+  val l1InGlobal = io.host.addr >= HostRegs.L1_V2_BASE.U &&
+    io.host.addr < HostRegs.L1_V2_END.U
+  val l1Rdata = WireDefault(0.U(32.W))
+  when(l1InGlobal) {
+    switch(io.host.addr(7, 0)) {
+      is(0x00.U) { l1Rdata := perfSum(_.io.perf.l1ReadMisses) }
+      is(0x04.U) { l1Rdata := perfSum(_.io.perf.l1WriteHits) }
+      is(0x08.U) { l1Rdata := perfSum(_.io.perf.l1SectorReads) }
+      is(0x0c.U) { l1Rdata := perfSum(_.io.perf.l1SectorHits) }
+      is(0x10.U) { l1Rdata := perfSum(_.io.perf.l1SectorMisses) }
+      is(0x14.U) { l1Rdata := perfSum(_.io.perf.l1Evictions) }
+      is(0x18.U) { l1Rdata := perfSum(_.io.perf.l1MshrAllocs) }
+      is(0x1c.U) { l1Rdata := perfSum(_.io.perf.l1MshrMerges) }
+      is(0x20.U) { l1Rdata := perfSum(_.io.perf.l1MshrFull) }
+      is(0x24.U) { l1Rdata := perfSum(_.io.perf.l1HitUnderMiss) }
+      is(0x28.U) { l1Rdata := cus(0).io.perf.l1Sets.pad(32) }
+      is(0x2c.U) { l1Rdata := cus(0).io.perf.l1Ways.pad(32) }
+      is(0x30.U) { l1Rdata := cus(0).io.perf.l1MshrEntries.pad(32) }
+      is(0x34.U) { l1Rdata := cus(0).io.perf.l1SectorBytes.pad(32) }
+      is(0x38.U) { l1Rdata := cus(0).io.perf.l1LineBytes.pad(32) }
+    }
+  }
   val l2Rdata = WireDefault(0.U(32.W))
   l2.foreach { m =>
     val s = m.io.stats
@@ -1705,8 +1729,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   io.host.rdata := Mux(mcuSel, mcu.io.host.rdata,
     Mux(perfInGlobal || perfInCu, perfRdata,
       Mux(gpuFenceInGlobal, gpuFenceRdata,
-        Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-          l2CompInGlobal || l2SlicesInGlobal, l2Rdata, hostRdata))))
+        Mux(l1InGlobal, l1Rdata,
+          Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
+            l2CompInGlobal || l2SlicesInGlobal, l2Rdata, hostRdata)))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for
