@@ -265,6 +265,8 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.4 ROP v2 unit TB | `python3 tests/rop/run_rop.py` | PASS: 34/34 directed + 500/500 seeded random jobs; 6,423 ROP cycles; RGBA8/RGB10A2/sRGB8A8/RGBA16, 9 blends, write masks, D24/D24S8/D32, stencil, fast clear |
 | G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7 through the host window; colour/depth/stencil byte-identical; 40×30 clear = 1,200 pixels/169 line writes |
 | G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline|msaa_pipeline|demo_triangle_rtl|demo_cube_rtl'` | 4/4 pass in 596 s; triangle/cube pixel-exact with ROP v2 |
+| G6.8 ICD ROP v2 host | `ctest --test-dir build/vulkan -R '^rop_v2_host$'` | PASS: RGBA8/RGB10A2/sRGB8A8/RGBA16 fast clear with D24S8/D32S8, styled blend+stencil+write-mask triangle, loud rejection matrix |
+| G6.8 ICD ROP v2 RTL | `ctest --test-dir build/vulkan -R '^rop_v2_rtl$'` | PASS: ref and RTL attachments byte-identical; each 32×32 fast clear 973 ROP cycles, styled draw 338 fragments with ROP 14,285 (blend+stencil) and 12,237 (R-only mask) cycles |
 | G6.5 RTL 4× MSAA | `PYTHONPATH=sw:tests python3 tests/graphics/run_msaa.py`; `ctest -R '^(msaa_rtl\|msaa_pipeline_rtl)$'` | PASS `msaa_rtl`: 6,328 fragments (far 4,160 + near 2,168 triangle-record emissions), raster 89,052 / FS 187,379 / ROP 379,853 cycles; the full 4× colour (65,536 B), 4× D24 depth (65,536 B) and 1× resolve (16,384 B) match the fixed-pattern model byte-for-byte. Column 32 keeps samples 0/2 at depth `0x400000` and 1/3 at `0xc00000` and resolves to (128,128,0,255); columns 31/33 resolve to pure green/red. 8× raster and 2× ROP jobs fault loudly. `msaa_pipeline_rtl` PASS (`test_msaa: PASS`): the 4× edge draw ran raster 31,679 / FS 75,753 / ROP 137,165 cycles (2,168 fragments, interior 2,048, exterior 1,984, edge column 64, resolve 0,128,0,255), the 1× regression raster 18,367 / FS 71,657 / ROP 57,293 cycles with 0 intermediate pixels, and the complete rejection matrix (2×/8×, sampled/transfer 4× usage, sample-count mismatch, sample shading, framebuffer mismatch) fired. `AURORA_VK_MSAA_ONLY=edge` keeps the `-O0` row bounded; the raw `msaa_rtl` row owns the per-sample-depth proof. Both rows skip (77) without `aurora_sim`. |
 | G6.1 graphics CTest rows | `demo_triangle_rtl`/`demo_cube_rtl`/`demo_textured_cube_rtl`/`cull_rtl` | PASS; triangle 1,352/1,352, cube 1,663/1,663, textured cube 0 CPU mismatches, cull/winding cases pass |
 | G6.2 graphics CTest rows | `ctest --test-dir build/vulkan -R '^(demo_triangle_rtl|demo_cube_rtl|assembler_rtl|raster_rules_rtl|perspective_rtl|perspective2_rtl)$'` | PASS 6/6 in 1,155.5 s (parallel -j3): demo_triangle_rtl 213.03 s, demo_cube_rtl 516.80 s, assembler_rtl 194.81 s, raster_rules_rtl 1,155.47 s, perspective_rtl 285.82 s, perspective2_rtl 281.14 s |
@@ -329,13 +331,28 @@ path a driver would use; seven cases pass with colour/depth/stencil dumps
 byte-identical to the model. The ROP's existing graphics rows also stay
 green: `demo_triangle_rtl` (169 s, 1,352 fragments, ROP 37,845 cycles) and
 `demo_cube_rtl` (427 s, 1,663 fragments, ROP 69,589 cycles, 0 colour/depth
-mismatches). The ICD `vkCmdDraw` path still programs the legacy
-RGBA8/D24/replace subset (see `docs/vulkan-rtl-backend.md` §5).
+mismatches).
+
+**G6.8 ICD exposure.** `rop_v2_host` runs the focused `test_graphics` mode on
+RefBackend: it fast-clears RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16 colour
+attachments with D24S8/D32S8 depth+stencil, then draws a styled triangle
+through src-alpha blending, a stencil `INCR_SAT` pass and an R-only write
+mask. `rop_v2_rtl` runs the same executable on the SimBackend and compares
+every dumped colour/depth/stencil attachment byte for byte. The host
+RefBackend ROP uses the same integer blend/stencil formulas as `ROP.scala`,
+so the comparison is exact. The mode also asserts loud rejection of stencil
+without a stencil format, unsupported blend factors, different front/back
+stencil state, and sampled usage on the numeric colour formats. On the
+reference host each 32x32 fast clear is 973 ROP cycles; the styled draw
+rasterizes 338 fragments (vs 3,049 / raster 4,031 / fs 7,145) with ROP 14,285
+cycles for the blend+stencil pass and 12,237 for the R-only write-mask pass.
+All ten attachment dumps compare byte-for-byte between RefBackend and RTL.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
-outstanding memory request), 8×/per-sample-shading MSAA and depth-resolve
-attachments (G6.5), early-Z/Hi-Z (G6.3), compression, and an ICD lowering
-that selects the v2 formats/blends/stencil.
+outstanding memory request), 8×/per-sample-shading MSAA and depth/stencil
+resolve attachments (G6.5), early-Z/Hi-Z (G6.3), compression, 4× MSAA combined
+with stencil or a non-RGBA8 colour format, and Vulkan blend factor/op pairs
+outside the nine ROP modes.
 
 
 

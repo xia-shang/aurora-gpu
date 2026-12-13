@@ -407,6 +407,15 @@ is 128 bytes (the 64-byte A20 record plus a coverage/sample-depth side line),
 and `ROP_RESOLVE_*` appends one exact-average read/write pass over the
 `width × height` resolve target.
 
+G6.8 drives these registers from the Vulkan ICD: `vkCmdDraw` copies the
+render-pass colour/depth formats and the pipeline blend/stencil/write-mask
+state into the `SimBackend` ROP job (the register values above are the same
+words), and render-pass `CLEAR` / `vkCmdClear*Image` issue a `clear_mask` job
+instead of a host memset. A pipeline that asks for a format, blend factor/op
+or stencil combination outside this table fails at creation; the host
+reference ROP applies the identical integer rules so ref-vs-RTL output is
+byte-exact.
+
 ---
 
 ## 4. Commands

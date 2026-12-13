@@ -180,7 +180,7 @@ fails loudly (see §5.4) and nothing is silently re-rendered on the host.
 | Scissor | **RTL** | `RASTER_SCISSOR_*` (`0x0500..0x050c`); signed offset + non-negative extent (G6.2) |
 | Fragment shader | **RTL** | AISA kernel via `L`; canonical fragment input staging |
 | float → RGBA8 conversion | host | the AISA fragment ABI writes float; the ROP consumes packed RGBA8 |
-| Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD currently programs RGBA8/D24/replace, the full G6.4 set is host-configurable (§5.9) |
+| Depth test/write, stencil, colour mask/blend/format | **RTL** | `O` + the ROP v2 window (`0x0400`); the ICD selects the G6.8 formats/blend/stencil/fast-clear from the Vulkan pipeline and render pass (§5.9) |
 | D32 float ↔ 24-bit depth | host | the ICD path quantises the RTL-interpolated 24-bit depth to/from D32 at the attachment boundary |
 
 The A20 rasterizer (`hw/src/main/scala/aurora/Rasterizer.scala`) samples pixel
@@ -457,10 +457,14 @@ have a 3600 s timeout.
   G6.6c subset (RGBA8 UNORM/sRGB `TEX`/`TXL`/`TLD`, packed mips with a fixed
   LOD/bias, nearest/bilinear/trilinear, clamp/repeat); a class-5 op outside it
   and a sampler feature the ICD cannot represent fail loudly.
-- The ICD graphics lowering still programs only RGBA8 colour, D24 depth and
-  replace blending. The ROP v2 formats (RGB10A2, sRGB8_ALPHA8, RGBA16), nine
-  blend modes, stencil and fast clear are implemented in the RTL and reachable
-  through the host window (§5.9), but `vkCmdDraw` does not yet select them.
+- G6.8 exposes the ROP v2 surface through `vkCmdDraw`: RGBA8/RGB10A2/sRGB/
+  RGBA16 colour, D24S8/D32S8 depth+stencil, the nine encodable blend modes,
+  per-channel write masks and ROP fast clear. Remaining gaps: 4–8 px/cycle
+  throughput, MSAA with stencil or a non-RGBA8 colour format, depth/stencil
+  resolve, compression, arbitrary Vulkan blend factor/op pairs, different
+  front/back stencil state, logic ops, and `vkCmdClearDepthStencilImage` with
+  a stencil aspect. Unsupported format/blend/stencil combinations fail at
+  image/render-pass/pipeline creation; there is no host fallback.
 - G6.1 primitive assembly covers triangle lists only: strips/fans,
   `vkCmdDrawIndexed` and dynamic primitive-restart state remain unsupported.
   The Q32.32 clip/perspective divides are combinational in this increment.
@@ -612,6 +616,21 @@ the host register wiring (0x0400 window), the host/ROP configuration split and
 the fast-clear path in the full `AuroraTop` model; the standalone
 `tests/rop/run_rop.py` remains the exhaustive directed/randomised reference.
 
+**G6.8 ICD exposure.** `vkCmdDraw` now carries the same surface from the
+Vulkan pipeline and render pass into the ROP job: RGBA8_UNORM,
+A2B10G10R10_UNORM_PACK32 (the ROP's RGB10A2), R8G8B8A8_SRGB and
+R16G16B16A16_UNORM colour attachments; D24_UNORM_S8_UINT,
+D32_SFLOAT_S8_UINT and the existing D32_SFLOAT depth (the last is staged
+through the 24-bit ROP depth as before); the nine ROP blend modes (the Vulkan
+factor/op pairs that map one-to-one onto them), per-channel colour write
+masks, and single front=back stencil state with all eight compares and ops.
+Render-pass `loadOp=CLEAR` and `vkCmdClear*Image` use the ROP fast-clear on
+the RTL path instead of a host memset, including packed D24S8 and staged
+D32S8. `AURORA_VK_ROP_V2=1` selects the focused `test_graphics` mode;
+`tests/run_rop_v2_rtl.py` runs it on `ref` and `sim` and compares every
+colour/depth/stencil attachment byte for byte. The `RefBackend` host ROP
+mirrors the same integer blend/stencil rules so the differential is exact.
+
 ## 6. Build and simulator discovery
 
 The backend is built by default:
@@ -738,7 +757,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: one linear RGBA8 colour attachment, `D32_SFLOAT` depth with `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER`, replace blend, static viewport/scissor, RTL 2×2 top-left coverage and scissor (G6.2), RTL culling, near/far + 2w guard-band clipping (G6.1), RTL 1/w/depth/smooth/noperspective interpolation, fixed-pattern 4× MSAA with per-sample depth/colour and exact 4×→1× ROP resolve (G6.5), framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. The ROP v2 formats/blends/stencil/fast-clear are reachable only through the host window (§5.9), not the ICD draw yet. No 8×, per-sample shading, MSAA+stencil, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry or early-Z; triangle lists only, and at most two non-flat varying locations interpolate in RTL. Larger framebuffers and other depth comparisons fail loudly (no host fallback). |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2 (`A2B10G10R10_UNORM_PACK32`), sRGB8_ALPHA8 and RGBA16 (`R16G16B16A16_UNORM`); `D32_SFLOAT`, `D24_UNORM_S8_UINT` and `D32_SFLOAT_S8_UINT` depth with all eight depth compares; the nine encodable ROP blend modes and per-channel write masks; single front=back stencil state with all eight compares and ops; static viewport/scissor, RTL 2×2 top-left coverage and scissor (G6.2), RTL culling, near/far + 2w guard-band clipping (G6.1), RTL 1/w/depth/smooth/noperspective interpolation, fixed-pattern 4× MSAA with per-sample depth/colour and exact 4×→1× ROP resolve (G6.5), framebuffers up to 128×128. The fragment shader's `TEX`/`TXL`/`TLD` executes in the per-CU RTL TMU: RGBA8 UNORM/sRGB, packed mips with fixed LOD/bias, nearest/bilinear/trilinear. Render-pass clears and `vkCmdClear*Image` use the ROP fast-clear for these formats (G6.8). No 8×, per-sample shading, MSAA+stencil, MSAA with a non-RGBA8 format, blend with 4×, depth/stencil resolve, derivative LOD, anisotropy, cube/array/3D, integer/compare textures, geometry or early-Z; triangle lists only, and at most two non-flat varying locations interpolate in RTL. Larger framebuffers and unsupported format/blend/stencil combinations fail loudly (no host fallback). |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |

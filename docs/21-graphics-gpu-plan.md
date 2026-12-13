@@ -22,9 +22,10 @@ differentials. RTL top-left/scissor, 2×2 quads, perspective-correct depth +
 two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
 (G4.3b) are merged; general-compute atomics and RGBA8 storage images (G5)
 landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
-and the SoC UMA DRAM aperture. Next: derivatives/early-Z/Hi-Z, ROP v2 format
-selection in the ICD, strips/fans/index, and P1 SM/memory scale-out. The
-checked-in default remains 1 CU × 2 warps.
+and the SoC UMA DRAM aperture. G6.8 now selects the ROP v2 formats/blends/
+stencil/fast clear from `vkCmdDraw`. Next: derivatives/early-Z/Hi-Z,
+geometry/strips-fans/index, and P1 SM/memory scale-out. The checked-in default
+remains 1 CU × 2 warps.
 
 ## 1. Product scope
 
