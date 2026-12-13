@@ -47,7 +47,7 @@ Verification status (this branch):
 | Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
-| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 57 stages, 55,977 cycles; boot self-test bitmap `0xff` |
+| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 84 stages, 65,376 cycles; boot self-test bitmap `0xff` |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
