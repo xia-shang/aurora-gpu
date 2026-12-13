@@ -51,6 +51,7 @@ static constexpr uint16_t REG_ASM_START = 0x2044;
 static constexpr uint16_t REG_ASM_STATUS = 0x2048;
 static constexpr uint16_t REG_ASM_TRI_COUNT = 0x204c;
 static constexpr uint16_t REG_ASM_ATTR_OFF = 0x2054;
+static constexpr uint16_t REG_ASM_ATTR2_OFF = 0x2058;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
 static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
@@ -1122,9 +1123,25 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         const uint32_t attr_off =
             (uint32_t)std::strtoul(attr.c_str(), nullptr, 0) & 0xFFFFu;
         host_write(REG_ASM_ATTR_OFF, attr_off);
-        host_write(REG_RASTER_INTERP, attr_off != 0 ? 1u : 0u);
+        // Optional G6.2 second block and interpolation-mode bits.
+        std::string attr2, mode;
+        uint32_t attr2_off = 0, interp_mode = 0;
+        if (ss >> attr2) {
+          attr2_off =
+              (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
+          if (ss >> mode)
+            interp_mode =
+                (uint32_t)std::strtoul(mode.c_str(), nullptr, 0) & 0xFu;
+        }
+        host_write(REG_ASM_ATTR2_OFF, attr2_off);
+        host_write(REG_RASTER_INTERP,
+                   (attr_off != 0 ? 1u : 0u) |
+                       (attr2_off != 0 ? 2u : 0u) |
+                       ((interp_mode & 1u) ? 4u : 0u) |
+                       ((interp_mode & 2u) ? 8u : 0u));
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
+        host_write(REG_ASM_ATTR2_OFF, 0);
         host_write(REG_RASTER_INTERP, 0);
       }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
@@ -1189,8 +1206,18 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       std::string attr;
       if (ss >> attr) {
-        host_write(REG_RASTER_INTERP,
-                   (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u);
+        uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
+        std::string interp2, mode;
+        if (ss >> interp2) {
+          if (std::strtoul(interp2.c_str(), nullptr, 0) != 0) bits |= 2u;
+          if (ss >> mode) {
+            const uint32_t m =
+                (uint32_t)std::strtoul(mode.c_str(), nullptr, 0);
+            if (m & 1u) bits |= 4u;
+            if (m & 2u) bits |= 8u;
+          }
+        }
+        host_write(REG_RASTER_INTERP, bits);
       } else {
         host_write(REG_RASTER_INTERP, 0);
       }

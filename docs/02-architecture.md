@@ -208,10 +208,11 @@ actually implements.
 3. **Rasterization.** Edge-function rasterizer walks 2×2 pixel quads inside the
    triangle bounding box, applies the top-left fill rule, interpolates
    varyings perspective-correctly, and performs early depth test. *Current RTL:*
-   edge functions at pixel centers and a clamped bounding box; no top-left fill
-   rule, no 2×2 quad requirement, no perspective-correct interpolation, no
-   early-Z. Depth and `invw` come from vertex 0 and are forwarded to the ROP;
-   the fragment shader re-derives interpolants when it needs them.
+   2×2 quads with an explicit partial-quad mask, the top-left fill rule and
+   scissor; RTL-interpolated 24-bit depth, 1/w and up to two
+   smooth/noperspective varying blocks; no MSAA or early-Z. Fragment records
+   carry the interpolated values; the fragment shader no longer re-derives
+   them for the supported locations.
 4. **Fragment shading.** For every covered pixel the rasterizer writes a
    64-byte fragment payload to the fragment buffer. A fragment-shader kernel is
    then dispatched over all pixels; threads with an empty coverage bit exit
