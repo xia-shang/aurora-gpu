@@ -581,12 +581,130 @@ void test_llm_features() {
 }
 }  // namespace
 
+// VK_KHR_buffer_device_address: OpConvertUToPtr / PhysicalStorageBuffer
+// lowered to a 64-bit AISA global address pair, exercised through both a read
+// and a write of shader-visible device memory on the RefBackend.
+void test_buffer_device_address() {
+    const std::string spv = std::string(AURORA_SPV_DIR) + "/bda.spv";
+    aurora::CompileResult cr = compile_file(spv);
+    CHECK(cr.ok, error_text(cr).c_str());
+    if (!cr.ok) return;
+    CHECK(cr.bindings.size() == 2, "bda binding count");
+    CHECK(cr.bindings[0].const_bank_offset == 0x100, "bda root slot");
+    CHECK(cr.bindings[1].const_bank_offset == 0x110, "bda out slot");
+
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t root = mem.allocate(4096, 16, &err);
+    const uint64_t node = mem.allocate(4096, 16, &err);
+    const uint64_t out = mem.allocate(4096, 16, &err);
+    CHECK(root && node && out, "bda device memory");
+    std::vector<uint8_t> hroot(16);
+    put_u64(hroot, 0, node);
+    std::vector<uint8_t> hnode(16);
+    const float value = 3.5f;
+    std::memcpy(hnode.data(), &value, 4);
+    put_u32(hnode, 4, 7);
+    CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
+    CHECK(mem.write(node, hnode.data(), hnode.size(), &err), err.c_str());
+
+    aurora::Kernel k = make_kernel(cr, 1, addrs({{0, root}, {1, out}}), {});
+    auto backend = aurora::make_ref_backend();
+    aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (r.ok) {
+        std::vector<uint8_t> hout(4), hnode2(16);
+        CHECK(mem.read(out, hout.data(), hout.size(), &err), err.c_str());
+        CHECK(get_f32(hout, 0) == 10.5f, "bda read result");
+        CHECK(mem.read(node, hnode2.data(), hnode2.size(), &err), err.c_str());
+        CHECK(get_f32(hnode2, 0) == 10.5f, "bda pointer write");
+        CHECK(get_u32(hnode2, 4) == 8, "bda pointer index write");
+    }
+
+    // A device address that is not a live allocation must fault, not read
+    // unrelated host memory.
+    put_u64(hroot, 0, 0x10);
+    CHECK(mem.write(root, hroot.data(), hroot.size(), &err), err.c_str());
+    aurora::DispatchResult bad = backend->dispatch(k, mem);
+    CHECK(!bad.ok, "bda invalid address must fault");
+
+    // The RTL SimBackend/narrow-address mode cannot express 64-bit pointers;
+    // the compiler must reject the shader loudly instead of miscompiling it.
+    aurora::CompileOptions narrow;
+    narrow.narrow_addresses = true;
+    aurora::CompileResult rtl = compile_file(spv, narrow);
+    CHECK(!rtl.ok, "bda must be rejected in narrow-address/RTL mode");
+    CHECK(rtl.error.find("PhysicalStorageBuffer") != std::string::npos,
+          "bda RTL rejection names PhysicalStorageBuffer");
+}
+
+// Descriptor arrays: four storage-buffer descriptors occupy consecutive
+// constant-bank slots; a dynamic shader index selects one at run time.
+void test_descriptor_indexing() {
+    const std::string spv =
+        std::string(AURORA_SPV_DIR) + "/descriptor_indexing.spv";
+    aurora::CompileResult cr = compile_file(spv);
+    CHECK(cr.ok, error_text(cr).c_str());
+    if (!cr.ok) return;
+    CHECK(cr.bindings.size() == 2, "descriptor-array binding count");
+    CHECK(cr.bindings[0].count == 4, "descriptor array count");
+    CHECK(cr.bindings[0].const_bank_offset == 0x100,
+          "descriptor array first slot");
+    CHECK(cr.bindings[1].const_bank_offset == 0x140,
+          "binding after a four-element array");
+    CHECK(cr.bindings[1].count == 1, "scalar binding count");
+
+    aurora::Memory mem;
+    std::string err;
+    uint64_t bufs[4] = {};
+    for (uint32_t i = 0; i < 4; ++i) {
+        bufs[i] = mem.allocate(256, 16, &err);
+        CHECK(bufs[i] != 0, "descriptor-array buffer allocation");
+        std::vector<uint8_t> data(16);
+        const float x = 10.0f * static_cast<float>(i + 1);
+        std::memcpy(data.data(), &x, 4);
+        CHECK(mem.write(bufs[i], data.data(), data.size(), &err),
+              err.c_str());
+    }
+    const uint64_t out = mem.allocate(256, 16, &err);
+    CHECK(out != 0, "descriptor-array output allocation");
+
+    aurora::Kernel k = make_kernel(cr, 1, addrs({{0, bufs[0]}, {1, out}}), {});
+    for (uint32_t i = 1; i < 4; ++i) {
+        put_u64(k.constants, 0x100 + 16 * i, bufs[i]);
+        put_u64(k.constants, 0x100 + 16 * i + 8, 256);
+    }
+    auto backend = aurora::make_ref_backend();
+    auto run_index = [&](uint32_t idx, float* result) {
+        std::vector<uint8_t> push(4);
+        put_u32(push, 0, idx);
+        std::memcpy(k.constants.data() + aurora::abi::PUSH_CONSTANT,
+                    push.data(), push.size());
+        aurora::DispatchResult r = backend->dispatch(k, mem);
+        if (!r.ok) return false;
+        std::vector<uint8_t> hout(4);
+        if (!mem.read(out, hout.data(), hout.size(), &err)) return false;
+        *result = get_f32(hout, 0);
+        return true;
+    };
+    float result = 0;
+    CHECK(run_index(2, &result), "descriptor array index 2 dispatch");
+    CHECK(result == 32.0f, "descriptor array index 2 value");
+    CHECK(run_index(0, &result), "descriptor array index 0 dispatch");
+    CHECK(result == 10.0f, "descriptor array index 0 value");
+    // An out-of-range dynamic index selects no slot (zero address) and the
+    // backend faults instead of reading an unrelated allocation.
+    CHECK(!run_index(7, &result), "descriptor array out-of-range index faults");
+}
+
 int main() {
     std::printf("test_compiler: demo shaders from %s\n", AURORA_SPV_DIR);
     test_vecadd();
     test_saxpy_loop();
     test_shared_memory();
     test_llm_features();
+    test_buffer_device_address();
+    test_descriptor_indexing();
     test_diagnostics();
     if (g_failures) {
         std::fprintf(stderr, "test_compiler: %d failure(s)\n", g_failures);

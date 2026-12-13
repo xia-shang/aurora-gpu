@@ -505,6 +505,28 @@ foreach(shader storage_image storage_image_bad_format storage_image_robust
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- buffer device address + descriptor indexing test shaders ------------
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/bda.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda.comp"
+          -o "${DEMO_SPV_DIR}/bda.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/bda.comp"
+  COMMENT "glslangValidator bda.comp (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_bda ALL DEPENDS "${DEMO_SPV_DIR}/bda.spv")
+
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/descriptor_indexing.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.2
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/descriptor_indexing.comp"
+          -o "${DEMO_SPV_DIR}/descriptor_indexing.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/descriptor_indexing.comp"
+  COMMENT "glslangValidator descriptor_indexing.comp (vulkan1.2)"
+  VERBATIM)
+add_custom_target(shader_descriptor_indexing ALL
+  DEPENDS "${DEMO_SPV_DIR}/descriptor_indexing.spv")
+
 # ----- demo host program ----------------------------------------------------
 add_executable(aurora_vk_demo demos/host.c)
 target_include_directories(aurora_vk_demo PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -589,7 +611,7 @@ if(SPIRV_OPT)
     AURORA_SPIRV_OPT="${SPIRV_OPT}")
 endif()
 add_dependencies(test_compiler shader_vecadd shader_saxpy shader_shared_rotate
-  shader_llm_features)
+  shader_llm_features shader_bda shader_descriptor_indexing)
 add_test(NAME spirv_compiler COMMAND test_compiler)
 add_test(NAME spirv2aisa_cli
   COMMAND spirv2aisa "${DEMO_SPV_DIR}/vecadd.spv" -o "${CMAKE_CURRENT_BINARY_DIR}/cli_vecadd.bin"
@@ -620,7 +642,8 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
   shader_storage_image shader_storage_image_bad_format
-  shader_storage_image_robust shader_deriv_frag shader_deriv_bad_frag)
+  shader_storage_image_robust shader_deriv_frag shader_deriv_bad_frag
+  shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
 if(AURORA_LLVM_OPT)
@@ -788,7 +811,7 @@ target_compile_definitions(test_sim_backend PRIVATE
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
   shader_glsl_math_rtl shader_switch shader_atomic shader_storage_image
-  shader_storage_image_rtl)
+  shader_storage_image_rtl shader_descriptor_indexing shader_bda)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77

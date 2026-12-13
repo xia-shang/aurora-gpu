@@ -28,6 +28,11 @@ struct BindingSlot {
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
+    // Descriptor array length (>1).  The array occupies `count` consecutive
+    // 16-byte descriptor slots starting at const_bank_offset.  The ICD fills
+    // every slot; the compiler lowers a dynamic array index by selecting
+    // among the slots (AISA LDC has an immediate offset only).
+    uint32_t count = 1;
     Kind kind = Kind::Buffer;
 };
 
