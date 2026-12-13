@@ -304,7 +304,12 @@ VkShaderModule make_module(GfxContext& ctx, const std::string& path) {
 }
 
 bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
-                              VkPipeline* out) {
+                              VkPipeline* out,
+                              VkPrimitiveTopology topology =
+                                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                              bool primitive_restart = false,
+                              bool expect_reject = false) {
+    *out = VK_NULL_HANDLE;
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
     VkShaderModule fs =
@@ -342,7 +347,9 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
 
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
-    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    ias.topology = topology;
+    ias.primitiveRestartEnable =
+        primitive_restart ? VK_TRUE : VK_FALSE;
 
     VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
                   static_cast<float>(kH), 0.0f, 1.0f};
@@ -396,7 +403,7 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     if (r != VK_SUCCESS) {
         std::fprintf(stderr, "vkCreateGraphicsPipelines -> %d\n",
                      static_cast<int>(r));
-        ++g_failures;
+        if (!expect_reject) ++g_failures;
         return false;
     }
     return true;
@@ -1987,6 +1994,275 @@ bool test_raster_rules(GfxContext& ctx, VkRenderPass rp) {
     return ok;
 }
 
+// G6.1b Vulkan pixel test: indexed triangle lists/strips/fans with shared
+// vertices, UINT16/UINT32 indices, firstIndex and vertexOffset. The executable
+// writes the concatenated colour images so the RTL driver can require
+// byte-identical output from RefBackend and SimBackend.
+bool test_indexed(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
+    VkPipeline pipes[3] = {VK_NULL_HANDLE, VK_NULL_HANDLE, VK_NULL_HANDLE};
+    const VkPrimitiveTopology topos[3] = {
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN,
+    };
+    for (int i = 0; i < 3; ++i)
+        if (!create_graphics_pipeline(ctx, rp, &pipes[i], topos[i]))
+            return false;
+
+    const Vertex quad[4] = {
+        {{-0.75f, -0.6f}, {1.0f, 0.0f, 0.0f}},
+        {{0.0f, -0.6f}, {0.0f, 1.0f, 0.0f}},
+        {{-0.75f, 0.6f}, {0.0f, 0.0f, 1.0f}},
+        {{0.0f, 0.6f}, {1.0f, 1.0f, 0.0f}},
+    };
+    const Vertex fan[5] = {
+        {{0.0f, 0.0f}, {1.0f, 1.0f, 1.0f}},
+        {{-0.75f, -0.6f}, {1.0f, 0.0f, 0.0f}},
+        {{0.75f, -0.6f}, {0.0f, 1.0f, 0.0f}},
+        {{0.75f, 0.6f}, {0.0f, 0.0f, 1.0f}},
+        {{-0.75f, 0.6f}, {1.0f, 1.0f, 0.0f}},
+    };
+    const Vertex fan_shifted[6] = {
+        {{0.9f, 0.9f}, {0.0f, 0.0f, 0.0f}},  // unused by vertexOffset=1
+        fan[0], fan[1], fan[2], fan[3], fan[4],
+    };
+
+    struct Case {
+        VkPrimitiveTopology topology;
+        VkIndexType type;
+        const Vertex* verts;
+        uint32_t vertex_count;
+        std::vector<uint32_t> indices;  // full index buffer contents
+        uint32_t first_index;
+        uint32_t index_count;
+        int32_t vertex_offset;
+    };
+    const Case cases[] = {
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_INDEX_TYPE_UINT16, quad, 4,
+         {0, 1, 2, 2, 1, 3}, 0, 6, 0},
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_INDEX_TYPE_UINT32, quad, 4,
+         {0xFFFFFFFFu, 0, 1, 2, 2, 1, 3}, 1, 6, 0},
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, VK_INDEX_TYPE_UINT16, quad, 4,
+         {0, 1, 2, 3}, 0, 4, 0},
+        {VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, VK_INDEX_TYPE_UINT32,
+         fan_shifted, 6, {0, 1, 2, 3, 4}, 0, 5, 1},
+    };
+
+    Image color;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, color, &fb)) return false;
+
+    std::vector<uint8_t> all;
+    all.reserve(sizeof(cases) / sizeof(cases[0]) * kW * kH * 4);
+    bool ok = true;
+    for (const Case& c : cases) {
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof(Vertex) * c.vertex_count,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+        void* vmap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vmap));
+        std::memcpy(vmap, c.verts, sizeof(Vertex) * c.vertex_count);
+        vkUnmapMemory(ctx.device, vb_mem);
+        const uint32_t element =
+            c.type == VK_INDEX_TYPE_UINT32 ? 4u : 2u;
+        VkDeviceMemory ib_mem = VK_NULL_HANDLE;
+        VkBuffer ib = make_buffer(ctx, element * c.indices.size(),
+                                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &ib_mem);
+        void* imap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, ib_mem, 0, VK_WHOLE_SIZE, 0, &imap));
+        if (element == 2) {
+            uint16_t* p = static_cast<uint16_t*>(imap);
+            for (size_t i = 0; i < c.indices.size(); ++i)
+                p[i] = static_cast<uint16_t>(c.indices[i]);
+        } else {
+            std::memcpy(imap, c.indices.data(),
+                        element * c.indices.size());
+        }
+        vkUnmapMemory(ctx.device, ib_mem);
+
+        if (!run_commands(ctx)) { ok = false; break; }
+        VkClearValue clear{};
+        clear.color.float32[0] = 0.0f;
+        clear.color.float32[1] = 0.0f;
+        clear.color.float32[2] = 0.0f;
+        clear.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        const int topo_idx =
+            c.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP
+                ? 1
+                : (c.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ? 2 : 0);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          pipes[topo_idx]);
+        VkDeviceSize offset = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+        vkCmdBindIndexBuffer(ctx.cb, ib, 0, c.type);
+        vkCmdDrawIndexed(ctx.cb, c.index_count, 1, c.first_index,
+                         c.vertex_offset, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit(ctx)) { ok = false; break; }
+
+        void* cmap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                             &cmap));
+        const uint8_t* px = static_cast<const uint8_t*>(cmap);
+        const size_t before = all.size();
+        all.insert(all.end(), px, px + kW * kH * 4);
+        vkUnmapMemory(ctx.device, color.memory);
+        uint32_t nonblack = 0;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const size_t p = before + static_cast<size_t>(i) * 4;
+            if (all[p] || all[p + 1] || all[p + 2]) ++nonblack;
+        }
+        EXPECT(nonblack > 100, "indexed draw covers the shared-vertex quad");
+        std::printf("graphics_pipeline: indexed topology=%d type=%d "
+                    "first=%u voff=%d pixels=%u\n",
+                    topo_idx, static_cast<int>(c.type), c.first_index,
+                    c.vertex_offset, nonblack);
+        vkDestroyBuffer(ctx.device, vb, nullptr);
+        vkFreeMemory(ctx.device, vb_mem, nullptr);
+        vkDestroyBuffer(ctx.device, ib, nullptr);
+        vkFreeMemory(ctx.device, ib_mem, nullptr);
+    }
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    for (VkPipeline p : pipes) vkDestroyPipeline(ctx.device, p, nullptr);
+    if (!ok) return false;
+
+    std::ofstream out(out_path, std::ios::binary);
+    if (!out) {
+        std::fprintf(stderr, "cannot open %s\n", out_path);
+        ++g_failures;
+        return false;
+    }
+    out.write(reinterpret_cast<const char*>(all.data()),
+              static_cast<std::streamsize>(all.size()));
+    return true;
+}
+
+// G6.1b negative matrix: adjacency topologies and primitive restart are
+// rejected at pipeline creation; a draw without a valid index buffer is
+// dropped at record time; an out-of-range index fails the submit. The last
+// case loses the device, so it runs at the very end.
+bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
+    bool ok = true;
+    {
+        VkPipeline p = VK_NULL_HANDLE;
+        ok = ok && !create_graphics_pipeline(
+                        ctx, rp, &p,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+                        false, true);
+        EXPECT(p == VK_NULL_HANDLE, "triangle strip adjacency rejected");
+        p = VK_NULL_HANDLE;
+        ok = ok && !create_graphics_pipeline(
+                        ctx, rp, &p,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN, true, true);
+        EXPECT(p == VK_NULL_HANDLE, "primitive restart rejected");
+    }
+    Image color;
+    if (!create_image(ctx, &color, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, color, &fb)) return false;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    if (!create_graphics_pipeline(ctx, rp, &pipe)) return false;
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(Vertex) * 4,
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    const Vertex neg_quad[4] = {
+        {{-0.8f, -0.8f}, {1.0f, 0.0f, 0.0f}},
+        {{0.8f, -0.8f}, {0.0f, 1.0f, 0.0f}},
+        {{0.0f, 0.8f}, {0.0f, 0.0f, 1.0f}},
+        {{0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}},
+    };
+    void* vmap = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vmap));
+    std::memcpy(vmap, neg_quad, sizeof neg_quad);
+    vkUnmapMemory(ctx.device, vb_mem);
+    VkDeviceMemory ib_mem = VK_NULL_HANDLE;
+    VkBuffer ib = make_buffer(ctx, 6, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                              &ib_mem);
+    void* imap = nullptr;
+    VK_CHECK(vkMapMemory(ctx.device, ib_mem, 0, VK_WHOLE_SIZE, 0, &imap));
+    const uint16_t idx[3] = {0, 1, 0xFFFF};
+    std::memcpy(imap, idx, sizeof idx);
+    vkUnmapMemory(ctx.device, ib_mem);
+
+    auto clear_and_submit = [&](bool bind_index, bool use_bad_type,
+                                bool submit_expected_ok,
+                                const char* label) -> bool {
+        if (!run_commands(ctx)) return false;
+        VkClearValue clear{};
+        clear.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+        if (bind_index) {
+            vkCmdBindIndexBuffer(ctx.cb, ib, 0,
+                                 use_bad_type
+                                     ? static_cast<VkIndexType>(99)
+                                     : VK_INDEX_TYPE_UINT16);
+        }
+        vkCmdDrawIndexed(ctx.cb, 3, 1, 0, 0, 0);
+        vkCmdEndRenderPass(ctx.cb);
+        if (!submit_expected_ok) {
+            VK_CHECK(vkEndCommandBuffer(ctx.cb));
+            VkSubmitInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+            si.commandBufferCount = 1;
+            si.pCommandBuffers = &ctx.cb;
+            VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+            EXPECT(r != VK_SUCCESS, label);
+            return true;
+        }
+        if (!submit(ctx)) return false;
+        void* cmap = nullptr;
+        VK_CHECK(vkMapMemory(ctx.device, color.memory, 0, VK_WHOLE_SIZE, 0,
+                             &cmap));
+        const uint8_t* px = static_cast<const uint8_t*>(cmap);
+        bool black = true;
+        for (uint32_t i = 0; i < kW * kH; ++i) {
+            const size_t p = static_cast<size_t>(i) * 4;
+            if (px[p] || px[p + 1] || px[p + 2]) { black = false; break; }
+        }
+        vkUnmapMemory(ctx.device, color.memory);
+        EXPECT(black, label);
+        return true;
+    };
+    ok = ok && clear_and_submit(false, false, true,
+                                "draw without an index buffer is dropped");
+    ok = ok && clear_and_submit(true, true, true,
+                                "invalid index type is dropped");
+    ok = ok && clear_and_submit(true, false, false,
+                                "out-of-range index fails the submit");
+    vkDestroyBuffer(ctx.device, vb, nullptr);
+    vkFreeMemory(ctx.device, vb_mem, nullptr);
+    vkDestroyBuffer(ctx.device, ib, nullptr);
+    vkFreeMemory(ctx.device, ib_mem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, color.view, nullptr);
+    vkDestroyImage(ctx.device, color.image, nullptr);
+    vkFreeMemory(ctx.device, color.memory, nullptr);
+    vkDestroyPipeline(ctx.device, pipe, nullptr);
+    return ok;
+}
+
 bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
     // Optimal tiling.
     {
@@ -2269,6 +2545,38 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics perspective: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_INDEXED_NEGATIVE")) {
+        // G6.1b negative matrix; the last case loses the device, so it is a
+        // separate process from the positive indexed draws.
+        ok = ok && test_indexed_negative(ctx, rp);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics indexed_negative: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_INDEXED")) {
+        // G6.1b indexed list/strip/fan pixel test; the RTL driver runs this on
+        // both backends and compares the concatenated images byte for byte.
+        const char* out = std::getenv("AURORA_VK_INDEXED_OUT");
+        if (!out) out = "indexed.bin";
+        ok = ok && test_indexed(ctx, rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics indexed: PASS\n");
         return 0;
     }
     if (breadth_only && breadth_only[0] && breadth_only[0] != '0') {
