@@ -30,7 +30,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | Python unit/ISA tests | 457, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`) | ALU/FPU/LSU/other cache benches |
-| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
+| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
 | Vulkan tests | 39 CTest entries (13 skip without `aurora_sim`) | CTS subset |
@@ -351,19 +351,23 @@ scripts/build_soc.sh
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring-multi
 tests/soc/run_soc.sh --ring --triangle32
+
+# G4.6 UMA/DRAM shared buffer (CPU init, GPU compute, CPU readback, no copy)
+tests/soc/run_soc.sh --uma
 ```
 
-Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM):
+Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM + 16 MiB UMA/DRAM model):
 
 | Test | Result |
 |---|---|
 | CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
 | CP multi-context bench (G7) | `CP context test: 0 failure(s), 1344 cycles, 2 mem writes, 83 ctx0 active, 609 ctx1 active — PASS` (G7.6b adds directed CU-fault evidence phases 10/11) |
 | SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
-| SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 210,942 cycles |
-| SoC vecadd, MMIO path (regression) | PASS, `errors=0`, ~11.5k cycles |
-| SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, ~12.7k cycles, `CP_IRQ_STATUS=0x5`, head==tail |
-| SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, ~146k cycles |
+| SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 211,097 cycles |
+| SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 10,697 cycles |
+| SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, 12,004 cycles, `CP_IRQ_STATUS=0x5`, head==tail |
+| SoC UMA/DRAM shared vecadd (`--uma`, G4.6) | PASS, `UMA OK`; CPU initialises A/B/C at `0x4000_0100/0200/0400`, GPU writes C in place, CPU reads `4*i+7`; second in-place launch reads new A and yields `4*i+107`; SRAM/DRAM alias probe distinct (`5a5a5a5a`/`a5a5a5a5`); 18,795 cycles; DRAM acc=440/wr=193 |
+| SoC 32×32 triangle, MMIO path (regression) | PASS, 392 fragments / 392 pixels, 109,529 cycles |
 | SoC 32×32 triangle, one ring DRAW (VS→raster→FS→ROP) | PASS, 392 fragments, 392 ROP-passed, pixel-identical, ~141k–146k cycles |
 
 Cycle counts move with the firmware and RTL revision; the earlier 76,691 figure

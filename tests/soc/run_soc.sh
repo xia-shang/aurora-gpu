@@ -8,6 +8,7 @@
 #   tests/soc/run_soc.sh --ring-multi  # two hardware CP contexts, fault isolation
 #   tests/soc/run_soc.sh --ring --triangle32  # DRAW through the command ring
 #   tests/soc/run_soc.sh --mmu       # vecadd through Sv39 page tables + fault test
+#   tests/soc/run_soc.sh --uma       # CPU+GPU vecadd in the DRAM/UMA aperture (G4.6)
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 

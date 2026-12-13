@@ -17,6 +17,9 @@ PYTHON ?= python3
 KERNEL_SRC := kernels/vecadd.s
 KERNEL_BIN := $(BUILD)/vecadd.bin
 KERNEL_HDR := $(BUILD)/vecadd_kernel.h
+UMA_KERNEL_SRC := kernels/vecadd_uma.s
+UMA_KERNEL_BIN := $(BUILD)/vecadd_uma.bin
+UMA_KERNEL_HDR := $(BUILD)/vecadd_uma_kernel.h
 MMU_KERNEL_SRC := kernels/vecadd_mmu.s
 MMU_KERNEL_BIN := $(BUILD)/vecadd_mmu.bin
 MMU_KERNEL_HDR := $(BUILD)/vecadd_mmu_kernel.h
@@ -52,6 +55,8 @@ RING_TRI32_ELF := $(BUILD)/soc_ring_triangle32.elf
 RING_TRI32_BIN := $(BUILD)/soc_ring_triangle32.bin
 MMU_ELF := $(BUILD)/soc_mmu.elf
 MMU_BIN := $(BUILD)/soc_mmu.bin
+UMA_ELF := $(BUILD)/soc_uma.elf
+UMA_BIN := $(BUILD)/soc_uma.bin
 
 ARCH := -march=rv32i -mabi=ilp32 -mno-relax
 CFLAGS := $(ARCH) -O2 -g -ffreestanding -fno-builtin -nostdlib -nostartfiles \
@@ -61,7 +66,7 @@ LDFLAGS := $(ARCH) -T link.ld -nostdlib -nostartfiles -Wl,--no-relax
 .PHONY: all clean check-toolchain
 
 all: $(BIN) $(TRI_BIN) $(TRI32_BIN) $(RING_BIN) $(RING_MULTI_BIN) \
-     $(RING_TRI32_BIN) $(MMU_BIN)
+     $(RING_TRI32_BIN) $(MMU_BIN) $(UMA_BIN)
 
 check-toolchain:
 	@if [ ! -x "$(CC)" ]; then \
@@ -79,6 +84,12 @@ $(KERNEL_BIN): $(KERNEL_SRC) | $(BUILD)
 
 $(KERNEL_HDR): $(KERNEL_BIN) gen_kernel_blob.py
 	$(PYTHON) gen_kernel_blob.py $< vecadd_kernel > $@
+
+$(UMA_KERNEL_BIN): $(UMA_KERNEL_SRC) | $(BUILD)
+	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
+
+$(UMA_KERNEL_HDR): $(UMA_KERNEL_BIN) gen_kernel_blob.py
+	$(PYTHON) gen_kernel_blob.py $< vecadd_uma_kernel > $@
 
 $(MMU_KERNEL_BIN): $(MMU_KERNEL_SRC) | $(BUILD)
 	PYTHONPATH=$(ROOT)/sw $(PYTHON) -m aurora_asm.assembler $< --bin $@ --quiet
@@ -144,6 +155,9 @@ $(RING_TRI32_ELF): start.S main.c link.ld $(VS_HDR) $(FS32_HDR) check-toolchain 
 $(MMU_ELF): start.S main.c link.ld $(MMU_KERNEL_HDR) $(MMU64_KERNEL_HDR) $(FAULT_KERNEL_HDR) check-toolchain | $(BUILD)
 	$(CC) $(CFLAGS) -DSOC_MMU -T link.ld -o $@ start.S main.c
 
+$(UMA_ELF): start.S main.c link.ld $(UMA_KERNEL_HDR) check-toolchain | $(BUILD)
+	$(CC) $(CFLAGS) -DSOC_UMA -T link.ld -o $@ start.S main.c
+
 $(BIN): $(ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_firmware.lst
@@ -177,6 +191,11 @@ $(RING_TRI32_BIN): $(RING_TRI32_ELF)
 $(MMU_BIN): $(MMU_ELF)
 	$(OBJCOPY) -O binary $< $@
 	$(OBJDUMP) -d $< > $(BUILD)/soc_mmu.lst
+	@ls -l $@
+
+$(UMA_BIN): $(UMA_ELF)
+	$(OBJCOPY) -O binary $< $@
+	$(OBJDUMP) -d $< > $(BUILD)/soc_uma.lst
 	@ls -l $@
 
 clean:

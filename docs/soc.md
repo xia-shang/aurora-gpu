@@ -1,18 +1,23 @@
 # Aurora GPU — RV32I SoC
 
-Status: **implemented; vecadd and the 32×32 triangle pass in Verilator**.
-`AuroraSoC` integrates the Aurora GPU with a compact RV32I host CPU, 4 MiB of
-shared on-chip SRAM, an AXI4-Lite MMIO path into the GPU BAR0 CSR file, and
+Status: **implemented; vecadd and the 32×32 triangle pass in Verilator, and a
+CPU+GPU vecadd shares buffers in the new UMA/DRAM aperture (G4.6 first
+increment)**. `AuroraSoC` integrates the Aurora GPU with a compact RV32I host
+CPU, 4 MiB of shared on-chip SRAM, a 16 MiB general-purpose system-memory
+(DRAM/UMA) model, an AXI4-Lite MMIO path into the GPU BAR0 CSR file, and
 AXI4 memory bridges for the GPU's two memory masters. The bare-metal firmware
 boots, copies AISA kernels, fills buffers, launches the GPU and polls
-completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd, and
-`tests/soc/run_soc.sh --triangle32` passes the full VS → rasterizer → FS → ROP
-→ framebuffer path. The fragment shader writes its shaded color to fragment
-record word 6 and the ROP copies/blends it into the framebuffer.
+completion. `tests/soc/run_soc.sh` prints `soc_tb: PASS` for vecadd,
+`tests/soc/run_soc.sh --uma` passes a CPU-initialised, GPU-computed buffer in
+the DRAM aperture with no copy, and `tests/soc/run_soc.sh --triangle32` passes
+the full VS → rasterizer → FS → ROP → framebuffer path.
 
-**Scope.** This is the **bring-up SoC** (fixed workloads, on-chip SRAM), not
-the target UMA/DRAM platform. General-purpose system memory, an IOMMU,
-hardware contexts and multi-process isolation are G4/G7 work in
+**Scope.** This is the **bring-up SoC**. The UMA/DRAM aperture is a bounded
+flat-array model with fixed latency, not a DDR controller: it has no banks,
+refresh, ECC or QoS, and CPU↔GPU coherence is maintenance-based at submission
+boundaries (no cache-coherent fabric, no CPU data cache). An IOMMU (only the
+G4.5 MCU aperture), hardware contexts and multi-process isolation remain
+G4/G7 work in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#4-phased-roadmap-g0g8--execution-plan);
 the full-system (V2) evidence required for them is in
 [`14-verification-plan.md`](14-verification-plan.md).
@@ -51,10 +56,14 @@ plan.
 |  |             |<------------->| SramArbiter    | 4 MiB SRAM         |
 |  +-------------+   64-bit      | round-robin    | (64-bit words)     |
 |                               +----^----^------+                    |
+|  |             |   direct      +----------------+                    |
+|  |             |<------------->| DramArbiter    | 16 MiB DRAM/UMA    |
+|  +-------------+   64-bit      | round-robin    | (fixed latency)    |
+|                               +----^----^------+                    |
 |  +----------------+  AXI4     +----+    |                            |
 |  | Axi4Master x2  |<--------->| Axi4Ram x2  (GPU mem / raster mem)   |
-|  | (AuroraMemPort)|           +-------------+                         |
-|  +----------------+                                                     |
+|  | (AuroraMemPort)|           | routes each 64 B line to SRAM/DRAM   |
+|  +----------------+           +-------------+                         |
 |  UART / EXIT / cycle counter at 0xF000_0000                            |
 +----------------------------------------------------------------------+
 ```
@@ -64,11 +73,25 @@ plan.
 | Address | Size | Device |
 |---|---|---|
 | `0x0000_0000`–`0x003f_ffff` | 4 MiB | Shared 64-bit-word SRAM (CPU, GPU, debug) |
+| `0x4000_0000`–`0x40ff_ffff` | 16 MiB | General-purpose system memory / DRAM/UMA model (CPU, GPU, debug) |
 | `0x8000_0000`–`0x8000_ffff` | 64 KiB | Aurora BAR0 CSR window (via AXI4-Lite) |
 | `0xf000_0000` + `0x0` | 4 B | UART transmit (write byte 0..255) |
 | `0xf000_0000` + `0x4` | 4 B | Simulation exit status (write; TB stops) |
 | `0xf000_0000` + `0x8` | 4 B | Cycle counter low 32 bits (read) |
 | `0xf000_0000` + `0xc` | 4 B | Cycle counter high 32 bits (read) |
+| anything else | — | Unmapped: CPU reads return 0 (no bus-error channel) |
+
+The two memory apertures are **separate storage arrays**, so the same low
+offset in SRAM and DRAM is not an alias. The GPU sees the same physical
+addresses through its 40-bit AXI masters; the CPU sees them through its 32-bit
+RV32I load/store port. Both apertures are 64-byte aligned and larger than an
+AXI line, so a GPU line burst never straddles the SRAM/DRAM boundary.
+
+The DRAM model is a 16 MiB flat array of 64-bit words with byte strobes and a
+fixed timing stand-in: a read returns after 8 cycles and an acknowledged write
+after 4 cycles, with one transaction outstanding per arbiter. It deliberately
+models **no** banks/rows, refresh, ECC, compression or QoS; those are G4.2/G4.7
+gaps, not hidden behaviour.
 
 BAR0 offsets are the existing Aurora register file (`docs/04-driver-api.md`):
 `MAGIC=0x00`, `VERSION=0x04`, `STATUS=0x08`, `CONTROL=0x0c`, `CODE_ADDR=0x10`,
@@ -106,37 +129,50 @@ Not implemented in the RV32I CPU core (deliberate, documented gaps):
 
 ## 4. Interconnect and memory
 
-- `SramArbiter` owns the only SRAM port. Four requesters (CPU, GPU mem, GPU
-  raster mem, debug) are served round-robin. A transaction takes three cycles
-  end to end: request, SRAM read/write, response. This is enough for the
-  bring-up SoC and keeps the arbitration deterministic.
-- The SRAM is 64-bit wide with 8-bit write strobes. The CPU's 32-bit word is
-  placed in the low/high half according to address bit 2; the debug port and
-  AXI beats use full 64-bit words.
+- `SramArbiter` owns the SRAM port and `DramArbiter` the UMA/DRAM port. Each
+  has four requesters (CPU, GPU mem, GPU raster mem, debug) served
+  round-robin. An SRAM transaction takes three cycles end to end; a DRAM read
+  takes 8 and a write 4. This is enough for the bring-up SoC and keeps
+  arbitration deterministic.
+- Both apertures are 64-bit wide with 8-bit write strobes. The CPU's 32-bit
+  word is placed in the low/high half according to address bit 2; the debug
+  port and AXI beats use full 64-bit words.
 - `Axi4Master` converts each `AuroraMemPort` 512-bit line request into eight
   8-byte INCR beats and reassembles read responses. Non-line-aligned writes
   (the L1D write-through store path) are rotated into up to two line-aligned
   strobed bursts. Reads are assumed line-aligned, which holds for all current
   producers (L1I/L1D fills, rasterizer).
 - `Axi4Ram` is the matching AXI4 slave: one 8-byte word per beat, byte
-  strobes, INCR bursts, B/R responses, and backpressure from the shared SRAM.
-- The GPU is unchanged: `AuroraTop` exposes `HostBus` and two
-  `AuroraMemPort`s exactly as before. The SoC wraps them; no RTL edits to the
-  GPU were needed.
+  strobes, INCR bursts, B/R responses, and backpressure. At AW/AR it selects
+  the SRAM or DRAM backing port from the line base address; the whole burst
+  stays in that aperture.
+- The GPU is unchanged apart from the launch-boundary L1D invalidate (§4.1):
+  `AuroraTop` exposes `HostBus` and two `AuroraMemPort`s exactly as before.
 
-### 4.1 Host coherence (G4.3)
+### 4.1 Host coherence (G4.3/G4.6)
 
-The CPU writes the shared SRAM through the `SramArbiter` while every GPU
-master reads it through the L2, so a plain CPU store to a cached line would be
-invisible to the GPU. Since G4.3 every CPU store into SRAM is announced on
-`AuroraTop.coh` (`HostCohPort`) before it commits:
+The CPU writes shared memory (SRAM and, since G4.6, the DRAM/UMA aperture)
+through its load/store port while every GPU master reads it through the L2, so
+a plain CPU store to a cached line would be invisible to the GPU. Every CPU
+store into either aperture is announced on `AuroraTop.coh` (`HostCohPort`)
+before it commits:
 
 - the SoC raises `coh.valid` with the store address and holds the RV32I core
   in `sMemReq` (the store is not issued to the arbiter yet);
 - `L2` stops accepting device requests, drains to idle, writes back a dirty
   copy of the matching line, invalidates it, and asserts `coh.done`;
-- the SoC issues the SRAM store and only then drops `coh.valid`, so the next
-  GPU line fetch misses and reads the host data from SRAM.
+- the SoC issues the store to the SRAM or DRAM backing port and only then
+  drops `coh.valid`, so the next GPU line fetch misses and reads the host
+  data from that aperture.
+
+The non-coherent GPU L1D is the second stale-copy window. Since G4.6,
+`AuroraTop` pulses the selected CU's L1D invalidate at each kernel launch
+(before its first fetch), and releases kernel completion only after the L2
+flush. The CPU has no data cache, so the explicit policy at a submission
+boundary is: **CPU stores are write-through to the point of coherence via the
+host-write aperture; the GPU L2 is cleaned/invalidated per host-written line;
+the non-coherent L1D is invalidated at launch; GPU writes are visible after
+the completion L2 flush.** No hardware-coherent L1 or fabric is claimed.
 
 MMIO stores (including `CP_CTX_TAIL`) bypass the aperture; because the RV32I
 core is in-order and single-outstanding, a doorbell is issued after all
@@ -149,7 +185,7 @@ evidence counters. The explicit `L2_CTL` flush/invalidate path stays as a
 diagnostic fallback. See
 [`03-memory-model.md` §3.3](03-memory-model.md#33-coherent-host-write-aperture-g43-first-increment)
 for the protocol and the remaining gaps (no CPU cache, no coherent fabric,
-no IOMMU, no UMA).
+no IOMMU, no real DRAM controller).
 
 For testbench diagnosis `AuroraSoC` also exposes the aperture internals as
 top-level debug outputs: `dbgCohPend`, `dbgCohDoneSeen`,
@@ -165,6 +201,7 @@ and timeout lines; they are not part of the architectural ABI.
 | `main.c` | GPU probe, kernel copy, buffer fill, launch, poll, result check, UART/EXIT |
 | `link.ld` | Firmware at 0, stack top at `0xF000`, GPU buffers at fixed addresses |
 | `kernels/vecadd.s` | AISA vecadd kernel for the SoC address map |
+| `kernels/vecadd_uma.s` | vecadd with A/B/C in the 0x4000_0000 UMA aperture (G4.6) |
 | `kernels/triangle_vs.s` | AISA vertex shader for the SoC address map |
 | `kernels/triangle_fs.s` | AISA fragment shader; writes shaded RGBA8 to fragment word 6 |
 | `kernels/triangle_fs32.s` | 32×32 variant (now identical apart from the count/buffer addresses) |
@@ -189,6 +226,11 @@ Layout used by the test:
 | `0x0001_2000` | rasterizer fragment count |
 | `0x0002_0000` | triangle fragment buffer (64 B/fragment) |
 | `0x0020_0000` | triangle 128×128 BGRA framebuffer |
+| `0x0000_3400` | G4.6 UMA evidence block (10 words) |
+| `0x4000_0100` | UMA A[0..31] (SOC_UMA) |
+| `0x4000_0200` | UMA B[0..31] (SOC_UMA) |
+| `0x4000_0400` | UMA C[0..31] (SOC_UMA) |
+| `0x0007_0000` / `0x4007_0000` | alias probe: same low offset in SRAM / DRAM |
 
 Firmware sequence:
 1. Read `MAGIC`/`VERSION`, fail on `MAGIC != 0x4155524F`.
@@ -200,6 +242,25 @@ Firmware sequence:
 6. Check `C[i] == 4*i+7`; on failure write `0xBAD0_XXXX`; on success write
    `0x600D_0000` to the status word and the exit register, and print
    `VECADD OK` on the UART.
+
+The `SOC_UMA` flavour (`soc_uma.bin`, `--uma`) keeps the kernel code in SRAM
+but moves A/B/C to `0x4000_0100/0200/0400` and runs `vecadd_uma.s`. The CPU:
+
+1. copies the kernel to `0x40000` and writes a distinct word to SRAM
+   `0x70000` and DRAM `0x4007_0000` to prove the apertures do not alias;
+2. initialises A/B and poisons C through its own stores, then reads them back;
+3. launches the GPU, waits for `STATUS.done` (released after the L2 flush) and
+   checks C **in place** at the same DRAM addresses (`4*i+7`);
+4. rewrites A in place (`3*i+100`) and C, relaunches with a new fence sequence,
+   and checks `4*i+107`. This second submission exercises the host-write
+   aperture plus launch-boundary L1D invalidate on lines the first launch
+   cached;
+5. publishes the observed C values, alias probe and second-launch results at
+   `0x3400`, prints `UMA OK` and exits with `0x554D_0000`.
+
+The testbench also reads A/C directly out of the DRAM model through the debug
+port and checks the DRAM transaction/write counters, so the pass does not rely
+only on the firmware's own observations.
 
 ## 6. Toolchain
 
@@ -268,6 +329,13 @@ The Sv39 MMU variant is built as `soc_mmu.bin` (`-DSOC_MMU`) from
 tests/soc/run_soc.sh --mmu
 ```
 
+The G4.6 UMA variant is built as `soc_uma.bin` (`-DSOC_UMA`) from
+`sw/soc/kernels/vecadd_uma.s`:
+
+```sh
+tests/soc/run_soc.sh --uma
+```
+
 The firmware builds a 1 GiB identity leaf plus two remapped 4 KiB vecadd pages
 at PA `0x50000`/`0x51000`/`0x52000`, programs `SATP` (`MODE=8`, root PPN
 `0x50`), sets `MMU_ENABLE`, pulses `MMU_FLUSH`, and launches `vecadd_mmu.s`
@@ -305,6 +373,18 @@ address space.
   VECADD OK
   soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=10697)
   ```
+- The G4.6 UMA mode passes a CPU-initialised / GPU-computed / CPU-read-back
+  vecadd in the DRAM aperture, including the in-place second submission and
+  the SRAM-vs-DRAM alias probe:
+  ```
+  uma: buffers initialised in DRAM
+  uma: GPU done, fence_ack=0x00000001
+  UMA OK
+  soc_tb: PASS (mode=uma exit=0x554d0000 status=0x554d0000 C_errors=0
+                A_errors=0 ev=554d4101/32/7/131 alias=5a5a5a5a/a5a5a5a5
+                ev2=554d4102/100/107/231 dram_acc=440 dram_wr=193
+                cycles=18795)
+  ```
 - The triangle firmware reaches `VS done`; the rasterizer/FS stages are
   implemented, and the 32×32 variant passes end-to-end:
   ```
@@ -312,7 +392,7 @@ address space.
   FS done
   TRIANGLE OK
   soc_tb: PASS (triangle32x32 exit=0x7a110000 status=0x7a110000
-                fragments=392 pixels=392 center=0xffff2020 cycles=145732)
+                fragments=392 pixels=392 center=0xffff2020 cycles=109529)
   ```
 
 - Command-ring integration (`CP_ENABLE=1`): the DISPATCH ring retires through
@@ -323,7 +403,7 @@ address space.
   ring: doorbell rung
   CP ring drained, irq_status=0x00000005
   VECADD OK (ring)
-  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=11999)
+  soc_tb: PASS (exit=0x600d0000 status=0x600d0000 errors=0 ab_errors=0 cycles=12004)
   ```
 - Two hardware contexts (`--ring-multi`): contexts 0 and 1 drain independent
   NOP/TIMESTAMP/FENCE rings, context 1 faults on an unknown opcode while
@@ -360,7 +440,7 @@ address space.
   MMU FAULT OK
   MMU CTX OK
   soc_tb: PASS (mode=mmu exit=0x600d0000 status=0x600d0000 errors=0
-                ab_errors=0 ptes_ok=1 cycles=185871)
+                ab_errors=0 ptes_ok=1 cycles=211097)
   ```
 - One ring DRAW command runs the whole 32×32 pipeline. The CP reports 392
   rasterized fragments and 392 ROP-passed fragments, and the framebuffer is
@@ -389,8 +469,18 @@ address space.
 
 ## 9. Real-hardware gaps
 
-- No DDR controller, external memory or cache-coherent interconnect; everything
-  is on-chip SRAM.
+- No DDR controller or external memory: the UMA aperture is a 16 MiB flat
+  array with fixed latency. Banks/rows, refresh, ECC, zero/constant
+  compression, FR-FCFS scheduling and QoS are **not** modelled; the memory map
+  and bus contract are the parts that are real.
+- No cache-coherent fabric and no CPU data cache. Shared-buffer correctness
+  relies on the documented maintenance policy: the CPU is uncached, host
+  stores go through the L2 host-write aperture, and the GPU L1D is invalidated
+  at each kernel launch. Full CPU/GPU MESI, acquire/release at arbitrary
+  points, and a hardware-coherent interconnect remain G4 work.
+- No IOMMU protection for general CPU/GPU shared buffers. The G4.5 device
+  IOMMU covers only the MCU aperture; CP, raster/ROP and CU access still use
+  physical addresses (with the per-CU Sv39 MMU where enabled).
 - No interrupt controller: the CPU polls GPU `STATUS`, and `IRQ` is only an
   output for test/debug.
 - No UART receiver, timer or boot ROM; the firmware image is loaded by the
@@ -407,7 +497,7 @@ address space.
 - No PCIe (not planned), discrete BAR/VRAM, MSI/MSI-X, DMA descriptor ring or
   Linux driver. The IOMMU is a production-roadmap item (G4 in
   [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)), not part of this SoC
-  bring-up. General-purpose system memory behind the interconnect is the
-  target replacement for the 4 MiB on-chip SRAM.
-  Those remain future work; see `docs/09-host-integration.md` for the earlier
-  target description.
+  bring-up. The 16 MiB UMA/DRAM aperture is the first step towards the target
+  general-purpose system memory; replacing the flat model with a real DDR
+  controller, coherent fabric and IOMMU remains future work. See
+  `docs/09-host-integration.md` for the target description.

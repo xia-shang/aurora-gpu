@@ -54,6 +54,10 @@ typedef volatile u32 vu32;
 #include "mmu_fault_kernel.h"
 #endif
 
+#ifdef SOC_UMA
+#include "vecadd_uma_kernel.h"
+#endif
+
 #define GPU_BASE 0x80000000u
 #define GPU_REG(off) (*(vu32 *)(GPU_BASE + (off)))
 
@@ -1026,6 +1030,21 @@ static u32 wait_gpu_done(u32 limit) {
 #define GPU_C 0x00011000u
 #define GPU_ELEMS 32u
 
+#ifdef SOC_UMA
+/* G4.6: general-purpose system-memory (UMA/DRAM) aperture. The CPU and GPU
+ * use the same physical addresses; only the kernel code stays in SRAM. */
+#define UMA_BASE 0x40000000u
+#define UMA_A (UMA_BASE + 0x00000100u)
+#define UMA_B (UMA_BASE + 0x00000200u)
+#define UMA_C (UMA_BASE + 0x00000400u)
+/* One SRAM word and one DRAM word with the same low offset: if the apertures
+ * aliased, writing one would change the other. 0x70000 is free SRAM. */
+#define UMA_ALIAS_OFF 0x00070000u
+/* Firmware-published evidence block read by the testbench through the debug
+ * port (SRAM, next to the status/ring evidence words). */
+#define UMA_EVIDENCE_ADDR 0x00003400u
+#endif
+
 #ifdef SOC_MMU
 /* ------------------------------------------------------- Sv39 page tables */
 /* Three 4 KiB tables live above the firmware image and GPU buffers. The 1 GiB
@@ -1772,8 +1791,141 @@ static void run_vecadd_ring(void) {
 #endif /* SOC_CP_RING_MULTI */
 #endif /* SOC_CP_RING */
 
+#ifdef SOC_UMA
+/* Program and start one legacy-path vecadd launch. */
+static void uma_launch(u32 fence_seq) {
+    GPU_REG(R_CODE_ADDR) = GPU_KERNEL_CODE;
+    GPU_REG(R_CONST_ADDR) = 0u;
+    GPU_REG(R_GRID) = 1u;
+    GPU_REG(R_BLOCK) = 32u;
+    GPU_REG(R_ENTRY) = 0u;
+    GPU_REG(R_FENCE_SEQ) = fence_seq;
+    /* bit0 start, bit1 IRQ enable; bit2 clears the previous done/fault so the
+     * second launch is distinguishable from the first. */
+    GPU_REG(R_CONTROL) = 0x7u;
+}
+
+static void uma_wait_done(u32 limit) {
+    u32 status;
+    u32 polls = 0u;
+    for (;;) {
+        status = GPU_REG(R_STATUS);
+        if (status & STATUS_DONE) {
+            return;
+        }
+        if (status & STATUS_FAULT) {
+            fail(0x63u, GPU_REG(R_IRQ_STATUS));
+        }
+        if (++polls > limit) {
+            fail(0x64u, status);
+        }
+    }
+}
+
+/* G4.6 UMA increment: a vecadd whose A/B/C buffers live in the DRAM aperture
+ * at 0x4000_0000. The CPU initialises them in place, the GPU reads/writes the
+ * same physical addresses and the CPU reads the result in place (no copy).
+ *
+ * Coherence policy at the submission boundary: every CPU store into shared
+ * memory is announced on the G4.3 host-write aperture, so the L2 cleans and
+ * invalidates the matching line before the store commits to the DRAM model.
+ * The CPU has no data cache. GPU completion is released only after the L2
+ * flush, so the later CPU reads see the GPU's writes. */
+static void run_vecadd_uma(void) {
+    vu32 *A = (vu32 *)UMA_A;
+    vu32 *B = (vu32 *)UMA_B;
+    vu32 *C = (vu32 *)UMA_C;
+    vu32 *code = (vu32 *)GPU_KERNEL_CODE;
+    vu32 *ev = (vu32 *)UMA_EVIDENCE_ADDR;
+    vu32 *sram_alias = (vu32 *)(UMA_ALIAS_OFF);
+    vu32 *dram_alias = (vu32 *)(UMA_BASE + UMA_ALIAS_OFF);
+    u32 i;
+    u32 errors = 0u;
+
+    for (i = 0u; i < VECADD_UMA_KERNEL_WORDS; ++i) {
+        code[i] = vecadd_uma_kernel[i];
+    }
+
+    /* Negative/aliasing probe: the two apertures are separate arrays. */
+    *sram_alias = 0x5a5a5a5au;
+    *dram_alias = 0xa5a5a5a5u;
+    if (*sram_alias != 0x5a5a5a5au) {
+        fail(0x60u, *sram_alias);
+    }
+    if (*dram_alias != 0xa5a5a5a5u) {
+        fail(0x61u, *dram_alias);
+    }
+
+    /* The CPU initialises the shared UMA buffers through its own stores. */
+    for (i = 0u; i < GPU_ELEMS; ++i) {
+        A[i] = (i << 1) + i; /* 3*i */
+        B[i] = i + 7u;
+        C[i] = 0xdeadbeefu;
+    }
+    for (i = 0u; i < GPU_ELEMS; ++i) {
+        if (A[i] != (i << 1) + i || B[i] != i + 7u) {
+            fail(0x62u, i);
+        }
+    }
+    uart_puts("uma: buffers initialised in DRAM\n");
+
+    uma_launch(1u);
+    uma_wait_done(200000u);
+    uart_puts("uma: GPU done, fence_ack=");
+    uart_hex(GPU_REG(R_FENCE_ACK));
+    uart_puts("\n");
+
+    /* CPU observes the GPU's writes at the same DRAM addresses, no copy. */
+    for (i = 0u; i < GPU_ELEMS; ++i) {
+        u32 expected = (i << 2) + 7u;
+        if (C[i] != expected) {
+            ++errors;
+        }
+    }
+    if (errors != 0u) {
+        fail(0x65u, errors);
+    }
+
+    ev[0] = 0x554d4101u;
+    ev[1] = GPU_ELEMS;
+    ev[2] = C[0];
+    ev[3] = C[GPU_ELEMS - 1u];
+    ev[4] = *sram_alias;
+    ev[5] = *dram_alias;
+
+    /* Second submission: the CPU rewrites A in place (the aperture must
+     * invalidate the L2 line that the first launch cached), then relaunches
+     * and checks that the GPU observed the new data in place. */
+    for (i = 0u; i < GPU_ELEMS; ++i) {
+        A[i] = ((i << 1) + i) + 100u;
+        C[i] = 0xdeadbeefu;
+    }
+    uma_launch(2u);
+    uma_wait_done(200000u);
+
+    errors = 0u;
+    for (i = 0u; i < GPU_ELEMS; ++i) {
+        u32 expected = (i << 2) + 107u; /* (3*i + 100) + (i + 7) */
+        if (C[i] != expected) {
+            ++errors;
+        }
+    }
+    if (errors != 0u) {
+        fail(0x66u, errors);
+    }
+
+    ev[6] = 0x554d4102u;
+    ev[7] = A[0];
+    ev[8] = C[0];
+    ev[9] = C[GPU_ELEMS - 1u];
+    uart_puts("UMA OK\n");
+}
+#endif /* SOC_UMA */
+
 static void run_workload(void) {
-#ifdef SOC_MMU
+#ifdef SOC_UMA
+    run_vecadd_uma();
+#elif defined(SOC_MMU)
     run_vecadd_mmu();
 #elif defined(SOC_CP_RING_MULTI)
     run_ring_multi();
@@ -2149,6 +2301,9 @@ int main(void) {
 #ifdef SOC_TRIANGLE
     *(vu32 *)STATUS_WORD_ADDR = 0x7A110000u;
     sim_exit(0x7A110000u);
+#elif defined(SOC_UMA)
+    *(vu32 *)STATUS_WORD_ADDR = 0x554D0000u;
+    sim_exit(0x554D0000u);
 #else
     *(vu32 *)STATUS_WORD_ADDR = 0x600D0000u;
     sim_exit(0x600D0000u);
