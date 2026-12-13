@@ -468,6 +468,159 @@ int main(int argc, char **argv) {
   check((dut->io_stats_eccFault & 1u) == 0,
         "ecc: host clear drops the sticky fault");
 
+  // ---- G4.2b compression: an all-zero line is metadata, not data ---------
+  newPhase();
+  const uint64_t ZL = 0x800;  // set 32, untouched by the phases above
+  mem[ZL & ~63ull] = std::array<uint32_t, 16>{};
+  const uint32_t cs0 = dut->io_stats_compSectors;
+  const uint32_t cl0 = dut->io_stats_compLines;
+  const uint32_t caw0 = dut->io_stats_compAvoidedWrites;
+  const uint32_t car0 = dut->io_stats_compAvoidedReads;
+  const uint32_t zid1 = sendRead(ZL);
+  check(waitFor({zid1}), "compress: all-zero line read completes");
+  bool zeroOk = resp[zid1].got;
+  for (int i = 0; i < 16; i++) if (resp[zid1].data[i] != 0) zeroOk = false;
+  check(zeroOk, "compress: all-zero line reconstructs as zero");
+  check(dut->io_stats_compSectors >= cs0 + 2,
+        "compress: both zero sectors carry a tag");
+  check(dut->io_stats_compLines == cl0 + 1,
+        "compress: a fully compressed line is counted once");
+  check(dut->io_stats_compAvoidedWrites >= caw0 + 2,
+        "compress: the fill elides the zero sectors' array writes");
+  const uint32_t zid2 = sendRead(ZL);
+  check(waitFor({zid2}), "compress: all-zero line hit completes");
+  check(dut->io_stats_compAvoidedReads >= car0 + 1,
+        "compress: a fully compressed hit skips the array read");
+  check(resp[zid2].data[9] == 0, "compress: metadata read is zero");
+
+  // ---- G4.2b compression: an all-same-word line keeps one value ----------
+  newPhase();
+  const uint64_t CL = 0x840;  // set 33
+  std::array<uint32_t, 16> cval{};
+  for (int i = 0; i < 16; i++) cval[i] = 0x5a5a5a5au;
+  mem[CL & ~63ull] = cval;
+  const uint32_t cs1 = dut->io_stats_compSectors;
+  const uint32_t ccid = sendRead(CL);
+  check(waitFor({ccid}), "compress: constant line read completes");
+  check(resp[ccid].data == cval,
+        "compress: constant sectors reconstruct the repeated word");
+  check(dut->io_stats_compSectors >= cs1 + 2,
+        "compress: both constant sectors carry a tag");
+
+  // ---- G4.2b compression: partial write decompresses one sector ----------
+  newPhase();
+  const uint32_t dc0 = dut->io_stats_compDecompressions;
+  const uint32_t aw0 = dut->io_stats_compAvoidedWrites;
+  const uint32_t wbBytes0 = dut->io_stats_memWriteBytes;
+  std::array<uint32_t, 16> pword{};
+  pword[0] = 0xcafef00du;
+  const uint32_t pwid = sendWrite(ZL, pword, 0xfull);  // low word only
+  check(waitFor({pwid}), "compress: partial write to a zero line completes");
+  check(dut->io_stats_compDecompressions == dc0 + 1,
+        "compress: the touched sector decompressed (one)");
+  check(dut->io_stats_compAvoidedWrites >= aw0 + 1,
+        "compress: the untouched compressed sector is not rewritten");
+  check(resp[pwid].data[0] == 0xcafef00du && resp[pwid].data[1] == 0 &&
+        resp[pwid].data[8] == 0,
+        "compress: the merged response expands the compressed sector");
+  doFlush();
+  check(dut->io_stats_memWriteBytes == wbBytes0 + 32,
+        "compress: the dirty expanded sector writes back 32 bytes");
+  check(lineOf(ZL)[0] == 0xcafef00du && lineOf(ZL)[7] == 0 &&
+        lineOf(ZL)[15] == 0,
+        "compress: decompress-on-write writes the expanded sector");
+
+  // ---- G4.2b compression: a same-value store stays compressed ------------
+  newPhase();
+  const uint64_t CW = 0x880;  // set 34
+  std::array<uint32_t, 16> cw{};
+  for (int i = 0; i < 16; i++) cw[i] = 0x11111111u;
+  mem[CW & ~63ull] = cw;
+  const uint32_t cwid = sendRead(CW);
+  check(waitFor({cwid}), "compress: constant test line cached");
+  const uint32_t aw1 = dut->io_stats_compAvoidedWrites;
+  const uint32_t dc1 = dut->io_stats_compDecompressions;
+  const uint32_t wbBytes1 = dut->io_stats_memWriteBytes;
+  const uint32_t cwsid = sendWrite(CW, cw, ~0ull);
+  check(waitFor({cwsid}), "compress: same-value full-line store completes");
+  check(dut->io_stats_compDecompressions == dc1,
+        "compress: a same-value store needs no decompression");
+  check(dut->io_stats_compAvoidedWrites >= aw1 + 2,
+        "compress: both sectors stay metadata, no array write");
+  doFlush();
+  check(dut->io_stats_memWriteBytes == wbBytes1 + 64,
+        "compress: writeback expands the compressed dirty line");
+  check(lineOf(CW) == cw, "compress: writeback restores the constant line");
+
+  // ---- G4.2b compression and ECC: metadata has no codewords to corrupt ---
+  newPhase();
+  const uint64_t EL = 0x8c0;  // set 35
+  mem[EL & ~63ull] = std::array<uint32_t, 16>{};
+  const uint32_t eid0 = sendRead(EL);
+  check(waitFor({eid0}), "compress/ecc: zero line cached");
+  const uint32_t ce0 = dut->io_stats_eccCorrected;
+  const uint32_t cu0 = dut->io_stats_eccUncorrected;
+  const uint32_t cf0 = dut->io_stats_eccFault;
+  eccInjectValid = true;
+  eccInjectDouble = false;
+  eccInjectAddr = EL;
+  eccInjectBit = 5;
+  const uint32_t eid1 = sendRead(EL);
+  check(waitFor({eid1}), "compress/ecc: injected read of a zero line completes");
+  check(dut->io_stats_eccCorrected == ce0,
+        "compress/ecc: a compressed sector is not ECC-decoded");
+  check(resp[eid1].data[0] == 0, "compress/ecc: metadata data survives");
+  eccInjectValid = false;
+  eccInjectDouble = true;
+  eccInjectValid = true;
+  eccInjectAddr = CL;
+  eccInjectBit = 13;
+  const uint32_t cid3 = sendRead(CL);
+  check(waitFor({cid3}), "compress/ecc: injected read of a constant line completes");
+  check(dut->io_stats_eccUncorrected == cu0 &&
+        (dut->io_stats_eccFault & 1u) == cf0,
+        "compress/ecc: no phantom double-bit fault from stale words");
+  check(resp[cid3].data == cval, "compress/ecc: constant line stays correct");
+  eccInjectValid = false;
+  // Decompress one sector, then the same injection is a real correction.
+  std::array<uint32_t, 16> nzw{};
+  nzw[0] = 0x0badf00du;
+  const uint32_t ewid = sendWrite(EL, nzw, 0xfull);
+  check(waitFor({ewid}), "compress/ecc: word write decompresses the sector");
+  const uint32_t ce1 = dut->io_stats_eccCorrected;
+  eccInjectValid = true;
+  eccInjectDouble = false;
+  eccInjectAddr = EL;
+  eccInjectBit = 5;
+  const uint32_t eid2 = sendRead(EL);
+  check(waitFor({eid2}), "compress/ecc: injected raw-sector read completes");
+  check(dut->io_stats_eccCorrected == ce1 + 1,
+        "compress/ecc: the raw sector still corrects single-bit errors");
+  check(resp[eid2].data[0] == 0x0badf00du,
+        "compress/ecc: corrected raw data is returned");
+  eccInjectValid = false;
+
+  // ---- G4.2b compression and atomics: expand before the RMW --------------
+  newPhase();
+  const uint64_t AL = 0x900;  // set 36
+  std::array<uint32_t, 16> av{};
+  for (int i = 0; i < 16; i++) av[i] = 0x22222222u;
+  mem[AL & ~63ull] = av;
+  const uint32_t acid = sendRead(AL);
+  check(waitFor({acid}), "compress/atomic: constant line cached");
+  std::array<uint32_t, 16> sw{};
+  sw[0] = 0x22222222u;
+  const uint32_t asw = sendWrite(AL + 12, sw, 0xfull);  // word 3, same value
+  check(waitFor({asw}), "compress/atomic: same-value word store completes");
+  const uint32_t aold = wordOf(AL + 12);
+  const uint32_t aaid = sendAtomic(AL + 12, 0 /*ADD*/, 5);
+  check(waitFor({aaid}), "compress/atomic: RMW on a compressed dirty line completes");
+  check(resp[aaid].data[0] == aold, "compress/atomic: RMW returns the old word");
+  check(wordOf(AL + 12) == aold + 5 &&
+        wordOf(AL) == 0x22222222u && wordOf(AL + 4) == 0x22222222u &&
+        wordOf(AL + 32) == 0x22222222u,
+        "compress/atomic: dirty writeback expands every compressed word");
+
   // ---- MSHR merge: two misses to one line --------------------------------
   newPhase();
   const uint64_t X = 0x140;  // set 5
@@ -617,7 +770,8 @@ int main(int argc, char **argv) {
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
       "mshr_alloc=%u merge=%u full=%u hum=%u evict=%u atom=%u "
       "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u "
-      "sector_wb=%u sector_partial=%u ecc_corr=%u ecc_unc=%u ecc_fault=%u\n",
+      "sector_wb=%u sector_partial=%u ecc_corr=%u ecc_unc=%u ecc_fault=%u "
+      "comp_sect=%u comp_line=%u decomp=%u comp_avoid_w=%u comp_avoid_r=%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
@@ -627,7 +781,10 @@ int main(int argc, char **argv) {
       dut->io_stats_cohHits, dut->io_stats_cohWritebacks,
       dut->io_stats_cohInvalidations, dut->io_stats_sectorWritebacks,
       dut->io_stats_sectorPartialWrites, dut->io_stats_eccCorrected,
-      dut->io_stats_eccUncorrected, dut->io_stats_eccFault);
+      dut->io_stats_eccUncorrected, dut->io_stats_eccFault,
+      dut->io_stats_compSectors, dut->io_stats_compLines,
+      dut->io_stats_compDecompressions, dut->io_stats_compAvoidedWrites,
+      dut->io_stats_compAvoidedReads);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);
@@ -636,7 +793,7 @@ int main(int argc, char **argv) {
   }
   std::printf("PASS l2 unit testbench: associativity, MSHR merge/full, "
               "hit-under-miss, writeback/flush/invalidate, coherent host "
-              "writes and atomics\n");
+              "writes, atomics and zero/constant compression\n");
   delete dut;
   return 0;
 }
