@@ -95,6 +95,12 @@ static constexpr uint16_t REG_ROP_SAMPLES = 0x0438;
 static constexpr uint16_t REG_ROP_SAMPLE_MASK = 0x043c;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE = 0x0440;
 static constexpr uint16_t REG_ROP_RESOLVE_ENABLE = 0x0444;
+static constexpr uint16_t REG_ROP_EARLY_Z = 0x1460;
+static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x1464;
+static constexpr uint16_t REG_ROP_EZ_TESTED = 0x1468;
+static constexpr uint16_t REG_ROP_EZ_REJECTED = 0x146c;
+static constexpr uint16_t REG_ROP_EZ_SHADED = 0x1470;
+static constexpr uint16_t REG_ROP_EZ_CYCLES = 0x1474;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -1362,6 +1368,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_SAMPLE_MASK, (uint32_t)num(28, 0xF) & 0xFu);
       host_write(REG_ROP_RESOLVE_BASE, (uint32_t)num(29, 0));
       host_write(REG_ROP_RESOLVE_ENABLE, (uint32_t)num(30, 0) & 1u);
+      host_write(REG_ROP_EZ_COUNT_OUT, (uint32_t)num(32, 0));
+      host_write(REG_ROP_EARLY_Z, (uint32_t)num(31, 0) & 1u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -1370,9 +1378,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         return false;
       }
       fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
-              "cleared=%u lines=%u\n",
+              "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
-              host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES));
+              host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES),
+              host_read(REG_ROP_EZ_TESTED), host_read(REG_ROP_EZ_REJECTED),
+              host_read(REG_ROP_EZ_SHADED), host_read(REG_ROP_EZ_CYCLES));
     } else if (cmd == "D") {
       std::string a, n, p;
       if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }

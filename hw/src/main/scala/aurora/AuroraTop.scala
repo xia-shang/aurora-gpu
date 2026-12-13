@@ -346,6 +346,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropSampleMask = RegInit(0xF.U(4.W))
   val ropResolveBase = RegInit(0.U(32.W))
   val ropResolveEnable = RegInit(false.B)
+  // G6.3 early-Z pass control (host MMIO path).
+  val ropEarlyZ = RegInit(false.B)
+  val ropCountOut = RegInit(0.U(32.W))
+  val ropEzTested = RegInit(0.U(32.W))
+  val ropEzRejected = RegInit(0.U(32.W))
+  val ropEzShaded = RegInit(0.U(32.W))
+  val ropEzCycles = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -627,6 +634,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_CLEARED.U(16.W) -> rop.io.cleared,
       HostRegs.ROP_CLEAR_LINES.U(16.W) -> rop.io.clearLines,
       HostRegs.ROP_CYCLES.U(16.W) -> rop.io.cycles,
+      HostRegs.ROP_EARLY_Z.U(16.W) -> Cat(0.U(31.W), ropEarlyZ),
+      HostRegs.ROP_EZ_COUNT_OUT.U(16.W) -> ropCountOut,
+      HostRegs.ROP_EZ_TESTED.U(16.W) -> ropEzTested,
+      HostRegs.ROP_EZ_REJECTED.U(16.W) -> ropEzRejected,
+      HostRegs.ROP_EZ_SHADED.U(16.W) -> ropEzShaded,
+      HostRegs.ROP_EZ_CYCLES.U(16.W) -> ropEzCycles,
       HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(29.W), ropSamples),
       HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(28.W), ropSampleMask),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
@@ -866,6 +879,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(3, 0) }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_ENABLE.U(16.W)) { ropResolveEnable := io.host.wdata(0) }
+      is(HostRegs.ROP_EARLY_Z.U(16.W)) { ropEarlyZ := io.host.wdata(0) }
+      is(HostRegs.ROP_EZ_COUNT_OUT.U(16.W)) { ropCountOut := io.host.wdata }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1263,6 +1278,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
   rop.io.cfg.resolveEnable := Mux(cpEnableSrc, false.B, ropResolveEnable)
+  rop.io.cfg.earlyZ := Mux(cpEnableSrc, cp.io.rop.earlyZ, ropEarlyZ)
+  rop.io.cfg.countOut :=
+    Mux(cpEnableSrc, cp.io.rop.countOut,
+        Cat(0.U((c.addrBits - 32).W), ropCountOut))
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault
@@ -1270,6 +1289,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   when(rop.io.done) {
     ropFault := rop.io.fault
     ropPassed := rop.io.passed
+    ropEzTested := rop.io.zTested
+    ropEzRejected := rop.io.zRejected
+    ropEzShaded := rop.io.zShaded
+    ropEzCycles := rop.io.zCycles
     when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
   }
 

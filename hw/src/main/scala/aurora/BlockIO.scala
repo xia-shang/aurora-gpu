@@ -199,6 +199,12 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val clearLines = Output(UInt(32.W))
   /** Clock cycles from `start` to `done` for the last job. */
   val cycles = Output(UInt(32.W))
+  /** G6.3 early-Z: fragments tested / rejected / shaded by the last pass. */
+  val zTested = Output(UInt(32.W))
+  val zRejected = Output(UInt(32.W))
+  val zShaded = Output(UInt(32.W))
+  /** G6.3 early-Z: clock cycles of the last early-Z pass (0 for other jobs). */
+  val zCycles = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 

@@ -119,6 +119,8 @@ class Job:
     clear_color1: int = 0
     clear_depth: int = 0
     clear_stencil: int = 0
+    early_z: bool = False
+    count_out: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -150,6 +152,8 @@ class Job:
             clear_color1=self.clear_color1,
             clear_depth=self.clear_depth,
             clear_stencil=self.clear_stencil,
+            early_z=self.early_z,
+            count_out=self.count_out,
         )
 
 
@@ -630,6 +634,43 @@ def build_jobs(mem: bytearray) -> list[Job]:
         blend_mode=BLEND_MIN,
         write_mask=0x6,
     ))
+    base += 0x100
+
+    # 33..35: G6.3 early-Z. A normal ALWAYS job seeds depth=100 on row 1,
+    # then a depth-test-only pass (LESS) rejects two of four fragments and
+    # compacts the survivors into the same stream. The final normal ROP job
+    # consumes the compacted stream, so the colour/depth dump must match the
+    # direct pass byte for byte.
+    jobs.append(Job(
+        label="early-Z seed depth",
+        frag_base=base,
+        fragments=[Fragment(x, 1, depth=100, color=rgba(x, 0, 0, 0xFF))
+                   for x in range(4)],
+        depth_enable=True, depth_write=True, depth_func=DEPTH_ALWAYS,
+        write_mask=0,
+    ))
+    base += 0x100
+    ez_frags = [
+        Fragment(0, 1, depth=10, color=rgba(0x11, 0, 0, 0xFF)),
+        Fragment(1, 1, depth=200, color=rgba(0x22, 0, 0, 0x80)),
+        Fragment(2, 1, depth=40, color=rgba(0x33, 0, 0, 0xFF)),
+        Fragment(3, 1, depth=101, color=rgba(0x44, 0, 0, 0x80)),
+    ]
+    jobs.append(Job(
+        label="early-Z rejects + compacts",
+        frag_base=base,
+        fragments=ez_frags,
+        depth_enable=True, depth_write=False, depth_func=DEPTH_LESS,
+        early_z=True, count_out=base + 0x800,
+    ))
+    jobs.append(Job(
+        label="late-Z over early-Z survivors",
+        frag_base=base,
+        fragments=[],
+        frag_count=2,
+        depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
+        blend_mode=BLEND_SRC_ALPHA, write_mask=0xF,
+    ))
 
     return jobs
 
@@ -666,6 +707,10 @@ def scenario_line(cfg: RopConfig) -> str:
         cfg.stencil_zpass, cfg.stencil_base, cfg.clear_mask,
         cfg.clear_color0, cfg.clear_color1, cfg.clear_depth,
         cfg.clear_stencil,
+        # Early-Z jobs are 1x with no resolve; keep the token positions in
+        # sync with tb_rop.cpp and sim/main.cpp.
+        1, 0xF, 0, 0,
+        int(cfg.early_z), cfg.count_out,
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 
@@ -701,9 +746,9 @@ def run() -> int:
     for line in proc.stdout.splitlines():
         m = re.match(
             r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
-            r"cycles=(\d+)", line)
+            r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+)", line)
         if m:
-            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 7))
+            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 11))
 
     expected = bytearray(mem)
     failures = 0
@@ -715,9 +760,17 @@ def run() -> int:
             print(f"[rop] job {i} ({job.label}): no result from simulator")
             failures += 1
             continue
-        passed, fault, cleared, lines_out, cycles = reported[i]
+        passed, fault, cleared, lines_out, cycles = reported[i][:5]
+        z_tested, z_rejected, z_shaded = reported[i][5:8]
         want = (result.passed, result.fault, result.cleared, result.clear_lines)
         ok = (passed, fault, cleared, lines_out) == want
+        if cfg.early_z:
+            ok = ok and (z_tested, z_rejected, z_shaded) == (
+                result.z_tested, result.z_rejected, result.z_shaded)
+            if not ok:
+                print(f"[rop] job {i} ({job.label}): early-Z counters "
+                      f"{z_tested}/{z_rejected}/{z_shaded} want "
+                      f"{result.z_tested}/{result.z_rejected}/{result.z_shaded}")
         actual_mem = open(DUMP.format(i), "rb").read() if os.path.exists(DUMP.format(i)) else b""
         mem_ok = actual_mem == bytes(expected)
         detail = ""

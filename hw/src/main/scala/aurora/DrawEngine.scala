@@ -91,6 +91,9 @@ class RopCtl(c: AuroraConfig) extends Bundle {
   val depthFunc = Output(UInt(2.W))
   val blendMode = Output(UInt(2.W))
   val writeMask = Output(UInt(4.W))
+  // G6.3 early-Z pass control (depth-test only, compact survivors in place).
+  val earlyZ = Output(Bool())
+  val countOut = Output(UInt(c.addrBits.W))
 
   val busy = Input(Bool())
   val done = Input(Bool())
@@ -139,8 +142,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
     val rop = new RopCtl(c)
   })
 
-  val sIdle :: sLaunch :: sWait :: sRasterStart :: sRasterWait :: sRopStart :: sRopWait :: Nil =
-    Enum(7)
+  val sIdle :: sLaunch :: sWait :: sRasterStart :: sRasterWait :: sEarlyZStart :: sEarlyZWait :: sRopStart :: sRopWait :: Nil =
+    Enum(9)
   val pDispatch :: pVs :: pFs :: Nil = Enum(3)
 
   val state = RegInit(sIdle)
@@ -193,7 +196,8 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.raster.heightIn := reqReg.heightIn
 
   // ---------------------------------------------------------------- ROP port
-  io.rop.start := (state === sRopStart) && !io.rop.busy
+  io.rop.start := ((state === sEarlyZStart) || (state === sRopStart)) &&
+    !io.rop.busy
   io.rop.fragBase := reqReg.fragBase
   io.rop.colorBase := reqReg.colorBase
   io.rop.depthBase := reqReg.depthBase
@@ -205,6 +209,16 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.rop.depthFunc := reqReg.ropDepthFunc
   io.rop.blendMode := reqReg.ropBlendMode
   io.rop.writeMask := reqReg.ropWriteMask
+  io.rop.earlyZ := state === sEarlyZStart
+  io.rop.countOut := Mux(state === sEarlyZStart, reqReg.countAddr, 0.U)
+
+  // The bounded early-Z pass is the depth-test-only 1x path. The DRAW
+  // descriptor carries a 2-bit compare (0 LESS, 1 LEQUAL, 2 ALWAYS,
+  // 3 NEVER); every encode is monotone-safe for a test-only pass, but NEVER
+  // would shade nothing, so only the three useful compares enable it. The CP
+  // DRAW path is always 1x with stencil disabled, so those bounds hold here.
+  val earlyZEligible: Bool = reqReg.ropDepthEnable &&
+    (reqReg.ropDepthFunc =/= 3.U)
 
   // ------------------------------------------------------------------- FSM
   doneReg := false.B
@@ -291,6 +305,39 @@ class DrawEngine(c: AuroraConfig) extends Module {
             state := sIdle
           }.elsewhen(n === 0.U) {
             // Nothing to shade; the ROP completes immediately on fragCount 0.
+            state := sRopStart
+          }.elsewhen(earlyZEligible) {
+            // Depth-test-only pass first; occluded fragments never reach FS.
+            state := sEarlyZStart
+          }.otherwise {
+            fsCount := n
+            launchCount := n
+            launchIdx := 0.U
+            phase := pFs
+            state := sLaunch
+          }
+        }
+      }
+    }
+
+    is(sEarlyZStart) {
+      when(!io.rop.busy) { state := sEarlyZWait }
+    }
+
+    is(sEarlyZWait) {
+      when(io.rop.done) {
+        when(io.rop.fault =/= 0.U) {
+          faultReg := true.B
+          faultCodeReg := CpFault.Rop.U(8.W)
+          doneReg := true.B
+          state := sIdle
+        }.otherwise {
+          // The early-Z pass compacted the surviving records in place and
+          // reports the shaded count. FS now launches only for those.
+          val shaded = io.rop.passed
+          val n = (shaded + 31.U) >> 5
+          fragCountReg := shaded
+          when(n === 0.U) {
             state := sRopStart
           }.otherwise {
             fsCount := n

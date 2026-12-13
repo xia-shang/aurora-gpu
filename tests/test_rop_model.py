@@ -93,8 +93,16 @@ use ``MAX=3``; the factor ``a`` is the source 2-bit alpha expanded to 8 bits
 (``a2*85``). For ``RGBA16`` ``MAX=65535``, ``a``/``da`` are 16-bit alpha
 values and the division is ``//65535``.
 
-Fast clear: on a clear job (``clear_mask`` bit0 colour, bit1 depth, bit2
-stencil) the ROP ignores the fragment stream and fills the ``width*height``
+Early-Z (G6.3): ``early_z`` selects a depth-test-only pass.  Every fragment
+record is depth-tested against the current depth attachment (the stencil test
+is not applied; stencil/clear configurations are unsupported), survivors are
+compacted in stream order in place at ``frag_base``, and no colour, depth or
+stencil write occurs.  ``passed`` is the survivor count; ``z_tested``,
+``z_rejected`` and ``z_shaded`` mirror the RTL counters and ``count_out``
+(non-zero) receives the survivor count as a u32.  The caller's normal ROP job
+still owns every write, so the final image is unchanged.
+
+Fast clear: on a clear job (``clear_mask`` bit0 colour, bit1 depth, bit2stencil) the ROP ignores the fragment stream and fills the ``width*height``
 target rectangle with the raw clear values. The fill is byte-strobed per
 64-byte line: one write per line, no read-modify-write. ``cleared`` reports
 ``width*height``, ``clear_lines`` the number of line writes.
@@ -326,6 +334,10 @@ class RopConfig:
     clear_color1: int = 0
     clear_depth: int = 0
     clear_stencil: int = 0
+    # G6.3 early-Z: depth-test-only compaction pass. `count_out` receives the
+    # survivor count when non-zero.
+    early_z: bool = False
+    count_out: int = 0
 
 
 @dataclass
@@ -334,6 +346,9 @@ class RopResult:
     fault: int
     cleared: int = 0
     clear_lines: int = 0
+    z_tested: int = 0
+    z_rejected: int = 0
+    z_shaded: int = 0
 
 
 def valid_config(cfg: RopConfig) -> bool:
@@ -357,6 +372,8 @@ def valid_config(cfg: RopConfig) -> bool:
 
 def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
+    if cfg.early_z and (cfg.stencil_enable or cfg.clear_mask):
+        return True
     return ((cfg.stencil_enable or (cfg.clear_mask & 0x4)) and
             cfg.depth_format == DEPTH_D24)
 
@@ -635,6 +652,38 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
 
     depth_max = _depth_max(cfg)
     passed = 0
+
+    if cfg.early_z:
+        # Depth-test only: compact the surviving records in stream order. No
+        # colour/depth/stencil write; the caller's normal ROP pass still owns
+        # every write, so the image is unchanged.
+        for i in range(cfg.frag_count):
+            record = mem[cfg.frag_base + i * FRAG_STRIDE:
+                         cfg.frag_base + (i + 1) * FRAG_STRIDE]
+            if len(record) < FRAG_STRIDE:
+                raise ValueError("fragment buffer truncated")
+            frag = fragment_from_record(record)
+            if frag.x >= cfg.width or frag.y >= cfg.height:
+                return RopResult(passed, FAULT_OUT_OF_RANGE,
+                                 z_tested=cfg.frag_count,
+                                 z_rejected=cfg.frag_count - passed,
+                                 z_shaded=passed)
+            pixel = frag.y * cfg.width + frag.x
+            depth_ok = True
+            if cfg.depth_enable:
+                dst_depth = _read_depth(mem, cfg, pixel)
+                depth_ok = depth_passes(cfg.depth_func, frag.depth, dst_depth,
+                                        depth_max)
+            if not depth_ok:
+                continue
+            dst = cfg.frag_base + passed * FRAG_STRIDE
+            mem[dst:dst + FRAG_STRIDE] = record
+            passed += 1
+        if cfg.count_out:
+            _put_u32(mem, cfg.count_out, passed)
+        return RopResult(passed, FAULT_NONE, z_tested=cfg.frag_count,
+                         z_rejected=cfg.frag_count - passed, z_shaded=passed)
+
     for i in range(cfg.frag_count):
         record = mem[cfg.frag_base + i * FRAG_STRIDE:
                      cfg.frag_base + (i + 1) * FRAG_STRIDE]
@@ -905,6 +954,79 @@ class TestDepthState(unittest.TestCase):
         put_pixel_depth(mem, cfg, 0, 0, 0xABFFFFFF)
         run_rop(mem, cfg)
         self.assertEqual(get_pixel_depth(mem, cfg, 0, 0), 0xAB123456)
+
+
+class TestEarlyZ(unittest.TestCase):
+    def test_rejects_and_compacts_without_writing(self) -> None:
+        mem = _mem()
+        depth_cfg = _cfg(width=8, height=4)
+        for x in range(8):
+            put_pixel_depth(mem, depth_cfg, x, 0, 50)
+        frags = [
+            Fragment(0, 0, depth=10, color=rgba(1, 2, 3, 4)),
+            Fragment(1, 0, depth=60, color=rgba(5, 6, 7, 8)),
+            Fragment(2, 0, depth=40, color=rgba(9, 10, 11, 12)),
+            Fragment(3, 0, depth=50, color=rgba(13, 14, 15, 16)),
+        ]
+        mem = bytearray(mem)
+        write_fragments(mem, 0, frags)
+        before_depth = bytes(mem[0x2000:0x4000])
+        cfg = _cfg(frag_count=4, width=8, height=4, depth_enable=True,
+                   depth_write=True, depth_func=DEPTH_LESS, early_z=True,
+                   count_out=0x100)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.fault, FAULT_NONE)
+        self.assertEqual(res.passed, 2)
+        self.assertEqual(res.z_tested, 4)
+        self.assertEqual(res.z_rejected, 2)
+        self.assertEqual(res.z_shaded, 2)
+        # Survivors compacted in stream order; the tail keeps stale bytes.
+        self.assertEqual(fragment_from_record(bytes(mem[0:64])), frags[0])
+        self.assertEqual(fragment_from_record(bytes(mem[64:128])), frags[2])
+        self.assertEqual(_get_u32(mem, 0x100), 2)
+        # No colour or depth write happened.
+        self.assertEqual(bytes(mem[0x2000:0x4000]), before_depth)
+        self.assertEqual(bytes(mem[cfg.color_base:cfg.color_base + 32]),
+                         bytes(32))
+
+    def test_compaction_then_normal_pass_matches_direct(self) -> None:
+        def setup():
+            mem = _mem()
+            for x in range(8):
+                put_pixel_depth(mem, RopConfig(width=8, height=4), x, 0, 50)
+            frags = [
+                Fragment(0, 0, depth=10, color=rgba(1, 2, 3, 0xFF)),
+                Fragment(0, 0, depth=70, color=rgba(4, 5, 6, 0x80)),
+                Fragment(1, 0, depth=40, color=rgba(7, 8, 9, 0xFF)),
+            ]
+            write_fragments(mem, 0, frags)
+            return mem
+        direct = setup()
+        direct_cfg = _cfg(frag_count=3, width=8, height=4, depth_enable=True,
+                          depth_write=True, depth_func=DEPTH_LESS,
+                          blend_mode=BLEND_SRC_ALPHA)
+        run_rop(direct, direct_cfg)
+
+        staged = setup()
+        ez_cfg = _cfg(frag_count=3, width=8, height=4, depth_enable=True,
+                      depth_write=True, depth_func=DEPTH_LESS, early_z=True,
+                      count_out=0x100)
+        ez = run_rop(staged, ez_cfg)
+        self.assertEqual(ez.z_rejected, 1)
+        late_cfg = _cfg(frag_count=ez.passed, width=8, height=4,
+                        depth_enable=True, depth_write=True,
+                        depth_func=DEPTH_LESS, blend_mode=BLEND_SRC_ALPHA)
+        run_rop(staged, late_cfg)
+        # The colour/depth result is byte-identical to the direct pass.
+        start, end = 0x1000, 0x3000  # colour + depth attachments
+        self.assertEqual(bytes(staged[start:end]), bytes(direct[start:end]))
+
+    def test_stencil_and_clear_are_unsupported(self) -> None:
+        mem = _mem()
+        cfg = _cfg(frag_count=1, early_z=True, stencil_enable=True)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
+        cfg = _cfg(frag_count=0, early_z=True, clear_mask=0x1)
+        self.assertEqual(run_rop(mem, cfg).fault, FAULT_UNSUPPORTED)
 
 
 class TestBlending(unittest.TestCase):
