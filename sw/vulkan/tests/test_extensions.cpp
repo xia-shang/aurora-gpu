@@ -53,6 +53,8 @@ const char* kEnabledExtensions[] = {
     "VK_KHR_shader_integer_dot_product",
     "VK_KHR_timeline_semaphore",
     "VK_KHR_synchronization2",
+    "VK_EXT_descriptor_indexing",
+    "VK_KHR_buffer_device_address",
     "VK_KHR_cooperative_matrix",
 };
 
@@ -89,10 +91,10 @@ int main() {
             EXPECT(has_extension(exts, name), name);
         EXPECT(has_extension(exts, "VK_KHR_cooperative_matrix"),
                "cooperative matrix is advertised");
-        EXPECT(!has_extension(exts, "VK_EXT_descriptor_indexing"),
-               "descriptor indexing is not advertised");
-        EXPECT(!has_extension(exts, "VK_KHR_buffer_device_address"),
-               "buffer device address is not advertised");
+        EXPECT(has_extension(exts, "VK_EXT_descriptor_indexing"),
+               "descriptor indexing is advertised");
+        EXPECT(has_extension(exts, "VK_KHR_buffer_device_address"),
+               "buffer device address is advertised");
         std::printf("  device extensions: %u advertised\n", n);
     }
 
@@ -120,6 +122,9 @@ int main() {
         VkPhysicalDeviceDescriptorIndexingFeatures di{};
         di.sType =
             VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+        VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+        bda.sType =
+            VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
         f16i8.pNext = &s16;
         s16.pNext = &s8;
         s8.pNext = &dot;
@@ -127,6 +132,7 @@ int main() {
         timeline.pNext = &sync2;
         sync2.pNext = &coop;
         coop.pNext = &di;
+        di.pNext = &bda;
         VkPhysicalDeviceFeatures2 f2{};
         f2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
         f2.pNext = &f16i8;
@@ -152,9 +158,20 @@ int main() {
                "cooperativeMatrix advertised");
         EXPECT(coop.cooperativeMatrixRobustBufferAccess == VK_TRUE,
                "cooperativeMatrixRobustBufferAccess advertised");
+        EXPECT(f2.features.shaderStorageBufferArrayDynamicIndexing == VK_TRUE,
+               "storage-buffer descriptor array dynamic indexing advertised");
+        EXPECT(di.shaderStorageBufferArrayNonUniformIndexing == VK_TRUE &&
+                   di.descriptorBindingPartiallyBound == VK_TRUE &&
+                   di.descriptorBindingVariableDescriptorCount == VK_TRUE &&
+                   di.descriptorBindingStorageBufferUpdateAfterBind == VK_TRUE,
+               "implemented descriptor-indexing flags advertised");
         EXPECT(di.runtimeDescriptorArray == VK_FALSE &&
-                   di.descriptorBindingPartiallyBound == VK_FALSE,
-               "descriptor indexing reported false (not implemented)");
+                   di.shaderSampledImageArrayNonUniformIndexing == VK_FALSE,
+               "runtime/image descriptor arrays not claimed");
+        EXPECT(bda.bufferDeviceAddress == VK_TRUE,
+               "bufferDeviceAddress advertised");
+        EXPECT(bda.bufferDeviceAddressCaptureReplay == VK_FALSE,
+               "bufferDeviceAddress capture replay not claimed");
     }
 
     // ---- cooperative matrix properties -----------------------------------
@@ -298,6 +315,18 @@ int main() {
         VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR;
     coop.cooperativeMatrix = VK_TRUE;
     coop.cooperativeMatrixRobustBufferAccess = VK_TRUE;
+    VkPhysicalDeviceDescriptorIndexingFeatures di{};
+    di.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+    di.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+    di.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+    di.descriptorBindingPartiallyBound = VK_TRUE;
+    di.descriptorBindingVariableDescriptorCount = VK_TRUE;
+    VkPhysicalDeviceBufferDeviceAddressFeatures bda{};
+    bda.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+    bda.bufferDeviceAddress = VK_TRUE;
+    base.features.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
     base.pNext = &f16i8;
     f16i8.pNext = &s16;
     s16.pNext = &s8;
@@ -305,6 +334,8 @@ int main() {
     dot.pNext = &tl;
     tl.pNext = &sync2;
     sync2.pNext = &coop;
+    coop.pNext = &di;
+    di.pNext = &bda;
     VkDeviceCreateInfo dci{};
     dci.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
     dci.queueCreateInfoCount = 1;
@@ -322,14 +353,14 @@ int main() {
 
     // Unsupported extension is refused loudly.
     {
-        const char* bad[] = {"VK_EXT_descriptor_indexing"};
+        const char* bad[] = {"VK_EXT_mesh_shader"};
         VkDeviceCreateInfo d2 = dci;
         d2.enabledExtensionCount = 1;
         d2.ppEnabledExtensionNames = bad;
         VkDevice dev2 = VK_NULL_HANDLE;
         EXPECT(vkCreateDevice(phys, &d2, nullptr, &dev2) ==
                    VK_ERROR_EXTENSION_NOT_PRESENT,
-               "descriptor indexing extension is refused");
+               "an unimplemented device extension is refused");
     }
 
     // cooperativeMatrix requires the extension to be enabled.
@@ -357,6 +388,11 @@ int main() {
         a12.shaderInt8 = VK_TRUE;
         a12.storageBuffer8BitAccess = VK_TRUE;
         a12.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+        a12.bufferDeviceAddress = VK_TRUE;
+        a12.descriptorIndexing = VK_TRUE;
+        a12.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+        a12.descriptorBindingPartiallyBound = VK_TRUE;
+        a12.descriptorBindingVariableDescriptorCount = VK_TRUE;
         VkPhysicalDeviceVulkan13Features a13{};
         a13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
         a13.synchronization2 = VK_TRUE;
@@ -370,6 +406,167 @@ int main() {
         EXPECT(dev3 != VK_NULL_HANDLE,
                "aggregate 1.1/1.2/1.3 feature chain enables the device");
         if (dev3) vkDestroyDevice(dev3, nullptr);
+    }
+
+    // ---- buffer device address -------------------------------------------
+    {
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 256;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                   VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkBuffer buf = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateBuffer(dev, &bi, nullptr, &buf));
+        VkMemoryRequirements req{};
+        vkGetBufferMemoryRequirements(dev, buf, &req);
+        EXPECT(req.alignment >= 16, "BDA buffer alignment is at least 16");
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.allocationSize = req.size;
+        mai.memoryTypeIndex = 0;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mem));
+
+        VkBufferDeviceAddressInfo info{};
+        info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO;
+        info.buffer = buf;
+        // Not bound yet: the query reports zero, not a stale address.
+        EXPECT(vkGetBufferDeviceAddress(dev, &info) == 0,
+               "unbound BDA buffer has no address");
+        VK_CHECK(vkBindBufferMemory(dev, buf, mem, 0));
+        const VkDeviceAddress addr = vkGetBufferDeviceAddress(dev, &info);
+        EXPECT(addr != 0 && (addr % 16) == 0,
+               "BDA query returns a 16-byte-aligned device address");
+
+        VkBuffer plain = VK_NULL_HANDLE;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        VK_CHECK(vkCreateBuffer(dev, &bi, nullptr, &plain));
+        VkDeviceMemory plain_mem = VK_NULL_HANDLE;
+        mai.allocationSize = 256;
+        VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &plain_mem));
+        VK_CHECK(vkBindBufferMemory(dev, plain, plain_mem, 0));
+        info.buffer = plain;
+        EXPECT(vkGetBufferDeviceAddress(dev, &info) == 0,
+               "buffer without SHADER_DEVICE_ADDRESS has no BDA address");
+        vkDestroyBuffer(dev, plain, nullptr);
+        vkFreeMemory(dev, plain_mem, nullptr);
+        vkDestroyBuffer(dev, buf, nullptr);
+        vkFreeMemory(dev, mem, nullptr);
+    }
+
+    // ---- descriptor arrays / variable count -------------------------------
+    {
+        VkDescriptorSetLayoutBinding b[2] = {};
+        b[0].binding = 0;
+        b[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[0].descriptorCount = 4;
+        b[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        b[1].binding = 1;
+        b[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[1].descriptorCount = 4;  // maximum; allocation may use fewer
+        b[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+        VkDescriptorBindingFlags flags[2] = {
+            VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT,
+            VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT};
+        VkDescriptorSetLayoutBindingFlagsCreateInfo fi{};
+        fi.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO;
+        fi.bindingCount = 2;
+        fi.pBindingFlags = flags;
+        VkDescriptorSetLayoutCreateInfo li{};
+        li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        li.bindingCount = 2;
+        li.pBindings = b;
+        li.pNext = &fi;
+        VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorSetLayout(dev, &li, nullptr, &layout));
+
+        // Image arrays are rejected loudly.
+        VkDescriptorSetLayoutBinding bad = {};
+        bad.binding = 0;
+        bad.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        bad.descriptorCount = 2;
+        bad.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+        VkDescriptorSetLayoutCreateInfo bad_li{};
+        bad_li.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+        bad_li.bindingCount = 1;
+        bad_li.pBindings = &bad;
+        VkDescriptorSetLayout bad_layout = VK_NULL_HANDLE;
+        EXPECT(vkCreateDescriptorSetLayout(dev, &bad_li, nullptr, &bad_layout) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "image descriptor arrays are rejected");
+
+        VkDescriptorPoolSize ps{};
+        ps.type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        ps.descriptorCount = 16;
+        VkDescriptorPoolCreateInfo pi{};
+        pi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+        pi.flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+        pi.maxSets = 1;
+        pi.poolSizeCount = 1;
+        pi.pPoolSizes = &ps;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        VK_CHECK(vkCreateDescriptorPool(dev, &pi, nullptr, &pool));
+
+        uint32_t variable = 2;  // only two of the four binding-1 elements
+        VkDescriptorSetVariableDescriptorCountAllocateInfo vi{};
+        vi.sType =
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO;
+        vi.descriptorSetCount = 1;
+        vi.pDescriptorCounts = &variable;
+        VkDescriptorSetAllocateInfo ai{};
+        ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+        ai.descriptorPool = pool;
+        ai.descriptorSetCount = 1;
+        ai.pSetLayouts = &layout;
+        ai.pNext = &vi;
+        VkDescriptorSet set = VK_NULL_HANDLE;
+        VK_CHECK(vkAllocateDescriptorSets(dev, &ai, &set));
+
+        // Build 6 buffers: four for the array, two for the variable binding.
+        VkBuffer bufs[6] = {};
+        VkDeviceMemory mems[6] = {};
+        VkDescriptorBufferInfo infos[6] = {};
+        VkBufferCreateInfo bi{};
+        bi.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
+        bi.size = 64;
+        bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        VkMemoryAllocateInfo mai{};
+        mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+        mai.memoryTypeIndex = 0;
+        mai.allocationSize = 64;
+        for (uint32_t i = 0; i < 6; ++i) {
+            VK_CHECK(vkCreateBuffer(dev, &bi, nullptr, &bufs[i]));
+            VK_CHECK(vkAllocateMemory(dev, &mai, nullptr, &mems[i]));
+            VK_CHECK(vkBindBufferMemory(dev, bufs[i], mems[i], 0));
+            infos[i] = {bufs[i], 0, VK_WHOLE_SIZE};
+        }
+        VkWriteDescriptorSet writes[2] = {};
+        writes[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[0].dstSet = set;
+        writes[0].dstBinding = 0;
+        writes[0].descriptorCount = 2;  // remaining elements partially bound
+        writes[0].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[0].pBufferInfo = infos;
+        writes[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        writes[1].dstSet = set;
+        writes[1].dstBinding = 1;
+        writes[1].descriptorCount = 2;
+        writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        writes[1].pBufferInfo = infos + 4;
+        vkUpdateDescriptorSets(dev, 2, writes, 0, nullptr);
+        std::printf("  descriptor arrays: fixed count 4 + variable count 2 "
+                    "accepted\n");
+
+        vkDestroyDescriptorPool(dev, pool, nullptr);
+        for (uint32_t i = 0; i < 6; ++i) {
+            vkDestroyBuffer(dev, bufs[i], nullptr);
+            vkFreeMemory(dev, mems[i], nullptr);
+        }
+        vkDestroyDescriptorSetLayout(dev, layout, nullptr);
     }
 
     // ---- timeline semaphores ---------------------------------------------
