@@ -457,10 +457,67 @@ rasterizer/ROP models and exercise the RTL ABI directly.
 |---|---|
 | `VkFence` | CP `FENCE` + `FENCE_ACK` / IRQ |
 | `VkSemaphore` (binary) | ordered `FENCE`/`WAIT` pair; one queue |
-| Timeline semaphore | 64-bit fence sequence |
+| Timeline semaphore | 64-bit CP fence sequence; RefBackend publishes on submission completion, SimBackend runs a real CP `FENCE` and requires `FENCE_ACK >= value` |
+| `vkWaitSemaphores` | host wait on the 64-bit value, ALL/ANY, nanosecond timeout; a queue-side wait blocks the submitting thread with a 10 s device-lost cap |
 | `vkCmdPipelineBarrier` | `MEMBAR.GPU` (+ `CCTL` for aliasing) |
 | `VkQueryPool` timestamp | CP `TIMESTAMP` writes the 64-bit model clock; RefBackend uses host steady-clock nanoseconds. Queue family reports `timestampValidBits=64`, `timestampComputeAndGraphics=TRUE` |
 | `vkDeviceWaitIdle` | wait for all outstanding sequences |
+
+### 7.1 Timeline semaphores
+
+`VK_KHR_timeline_semaphore` (Vulkan 1.2 core) is implemented on the single
+compute/transfer queue. A `VkSemaphore` created with
+`VkSemaphoreTypeCreateInfo.semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE` starts
+at `initialValue`; binary semaphores still require `initialValue = 0` and keep
+their existing ordered `FENCE`/`WAIT` model. The timeline feature must be
+enabled at `vkCreateDevice` (through `VkPhysicalDeviceTimelineSemaphoreFeatures`
+or the Vulkan 1.2 aggregate); creating a timeline semaphore without it fails
+with `VK_ERROR_FEATURE_NOT_PRESENT`. `vkGetPhysicalDeviceFeatures2` reports
+`timelineSemaphore = VK_TRUE` and
+`maxTimelineSemaphoreValueDifference = UINT64_MAX`; the device reports Vulkan
+1.3, so the 1.2-core timeline semantics and version advertising agree.
+
+Counter rules:
+
+- `vkGetSemaphoreCounterValue` returns the current 64-bit value; it rejects a
+  binary semaphore and a semaphore owned by another device.
+- `vkSignalSemaphore` is a host signal and must advance the value; an equal or
+  smaller value fails loudly and leaves the counter unchanged.
+- `vkWaitSemaphores` supports ALL and `VK_SEMAPHORE_WAIT_ANY_BIT`, a nanosecond
+  timeout (`0`, finite, or `UINT64_MAX`), and is woken by a host signal from
+  another thread. An empty wait set, a binary semaphore and unknown flags are
+  rejected.
+- `vkQueueSubmit` accepts timeline waits/signals only through
+  `VkTimelineSemaphoreSubmitInfo`; its wait/signal value counts must match the
+  `VkSubmitInfo` counts and a timeline semaphore without the structure is
+  rejected. `vkQueueSubmit2` carries values in `VkSemaphoreSubmitInfo`,
+  rejects a non-zero value on a binary semaphore, and rejects
+  `VK_PIPELINE_STAGE_2_HOST_BIT` on a timeline wait/signal.
+- Every signal must be strictly greater than the current value and, within one
+  `vkQueueSubmit`/`vkQueueSubmit2` call, greater than any value already
+  queued for the same semaphore. Duplicate signal entries in one submission
+  are rejected. Validation happens before any command buffer executes, so a
+  rejected submission runs nothing and signals nothing; a command buffer that
+  fails during execution also skips that submission's signals.
+- A single wait or signal set may mix binary and timeline semaphores (legal in
+  Vulkan); the binary entries carry no value. The timeline-only entry points
+  (`vkSignalSemaphore`, `vkGetSemaphoreCounterValue`, `vkWaitSemaphores`)
+  reject a binary semaphore loudly.
+
+Queue submission is synchronous. The ICD executes the command buffers of each
+`VkSubmitInfo` in order, then applies that submission's signals, so a later
+submit in the same call can wait on a value produced by an earlier one. A
+timeline wait for a value that no submission can reach blocks the submitting
+thread for at most 10 s and then fails with `VK_ERROR_DEVICE_LOST` instead of
+hanging. On `AURORA_VK_BACKEND=sim` each timeline signal is committed by a CP
+`FENCE` command whose 64-bit sequence is the Vulkan value; the host counter is
+published only after `CP_FENCE_ACK` reaches that value. The RefBackend has no
+device-side fence engine and publishes at submission completion; the host
+counter is still monotonic and shared by both paths.
+
+Not implemented: sparse/external semaphores, device-group/swapchain semaphore
+import, and a queue-side wait that remains pending asynchronously (the queue is
+synchronous, so waits naturally complete before `vkQueueSubmit` returns).
 
 ## 8. Code sketches
 Headless triangle:
@@ -513,10 +570,11 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
    MSAA with resolve is implemented (`msaa_pipeline`, `demo_msaa`); RTL
    texturing and RTL MSAA are still open.
 4. Synchronization, timeline semaphores, queries, negative paths. Timeline
-   semaphores and synchronization2 are implemented; timestamp query pools and
-   dynamic rendering are implemented on host and RTL. Occlusion/
-   pipeline-statistics queries, `vkCmdWriteTimestamp2` and `vkCmdWaitEvents2`
-   remain open.
+   semaphores (host signal/wait, submit wait/signal values, monotonicity,
+   timeout, CP-fence mapping on RTL) and synchronization2 are implemented;
+   timestamp query pools and dynamic rendering are implemented on host and
+   RTL. Occlusion/pipeline-statistics queries, `vkCmdWriteTimestamp2` and
+   `vkCmdWaitEvents2` remain open.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
    deliverable**; results will be published per subset.
