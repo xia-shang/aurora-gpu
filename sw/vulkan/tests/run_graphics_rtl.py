@@ -160,9 +160,14 @@ def main() -> int:
                    if "aurora-rtl: rop " in line
                    and "rop 0 fragment" not in line)
     print(f"info: {draws} RTL draw(s), raster={rasters} shade={shades} "
+    print(f"info: {draws} RTL draw(s), raster={rasters} shade={shades} "
           f"rop={rops} (fragment rops={rop_frag})")
-    if (draws == 0 or rasters != draws or shades != draws or
-            rop_frag != draws):
+    # G6.3 early-Z inserts a depth-test-only ROP job before the normal one,
+    # and a draw whose fragments are all rejected by that pass launches no FS
+    # and skips the normal ROP (it still logs one draw line).  So the stable
+    # invariants are: one raster per draw, at least one ROP per draw, and no
+    # more FS launches than draws.
+    if draws == 0 or rasters != draws or rops < draws or shades > draws:
         failures.append("the RTL graphics stages did not all run once per draw")
 
     # ---- the feature gate fails loudly (no host fallback) ------------------

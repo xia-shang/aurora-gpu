@@ -282,7 +282,10 @@ model is limited to a few hundred cycles/s) and requires a byte-identical
 image plus `rejected > 0` and `fs_invocations < tested`; the measured pair is
 450 tested → 128 rejected → 322 shaded with 352 FS invocations instead of
 480.  `tests/graphics/run_triangle.py --only earlyz` exercises the same
-direct-ROP compaction at 32×32 without the ICD.
+direct-ROP compaction at 32×32 without the ICD.  A draw whose fragments are
+all rejected by early-Z still logs one draw line (with `shaded=0` and
+`fs_invocations=0`) and returns without launching the FS or the normal ROP,
+because no colour/depth write can result.
 
 The bracketed `O` fields are the G6.4 ROP v2 configuration; omitted fields
 keep the legacy RGBA8/D24/no-stencil/no-clear defaults. The ICD emits only

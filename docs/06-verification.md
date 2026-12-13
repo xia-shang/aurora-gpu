@@ -387,9 +387,12 @@ keeps this directed stage to a few minutes on the ~400–800 cycles/s -O0
 Verilator model; the 128x128 base demos are unchanged. `earlyz_rtl` drives a
 32x32 Vulkan near/far pair through the ICD on both backends: 450 fragments
 tested, 128 rejected, 322 shaded, 352 FS invocations instead of 480, 0 byte
-differences (RTL run 205 s). 4× MSAA skips the pass with a loud one-line
-fallback. Hi-Z, depth bounds/bias/clamp and stencil are not part of this
-increment.
+differences (RTL run 205 s). A draw whose fragments are all rejected still
+emits one `aurora-gfx-rtl: draw` line with the early-Z counters (no FS, no
+normal ROP), so the graphics CTest stage accounting sees one raster per draw,
+at least one ROP and at most one FS launch. 4× MSAA skips the pass with a
+loud one-line fallback. Hi-Z, depth bounds/bias/clamp and stencil are not
+part of this increment.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
 outstanding memory request), 8×/per-sample-shading MSAA and depth/stencil

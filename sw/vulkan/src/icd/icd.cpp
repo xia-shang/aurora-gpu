@@ -3822,7 +3822,27 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      depth_func);
     }
 
-    if (produced == 0) return VK_SUCCESS;
+    if (produced == 0) {
+        // A fully occluded draw (or one the rasterizer produced no fragments
+        // for) launches no FS and runs no normal ROP.  It still happened, so
+        // keep one draw line per raster: the stage accounting in
+        // run_graphics_rtl.py and the early-Z counters depend on it.
+        std::fprintf(stderr,
+                     "aurora-gfx-rtl: draw %u vertices, %u/%u triangles, "
+                     "0 fragments (0 passed), vs=%llu raster=%llu "
+                     "fs=0 fs_invocations=0 rop=0 cycles, "
+                     "early_z=%s tested=%llu rejected=%llu shaded=%llu "
+                     "ez_cycles=%llu\n",
+                     vcount, assembled_tris, input_tris,
+                     static_cast<unsigned long long>(vs_result.cycles),
+                     static_cast<unsigned long long>(raster_result.cycles),
+                     early_z_used ? "on" : "off",
+                     static_cast<unsigned long long>(ez_tested),
+                     static_cast<unsigned long long>(ez_rejected),
+                     static_cast<unsigned long long>(ez_shaded),
+                     static_cast<unsigned long long>(ez_cycles));
+        return VK_SUCCESS;
+    }
     std::vector<uint8_t> frags(static_cast<size_t>(produced) * frag_stride);
     if (!device->memory.read(frag_buf.base, frags.data(), frags.size(), &err)) {
         *error = "RTL fragment readback: " + err;

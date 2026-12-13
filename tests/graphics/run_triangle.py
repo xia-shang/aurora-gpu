@@ -273,11 +273,11 @@ def main():
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--out", default=os.path.join(ROOT, "build/triangle.ppm"))
     ap.add_argument("--out-depth", default=os.path.join(ROOT, "build/triangle_depth.ppm"))
-    ap.add_argument("--max-cycles", default="1500000",
+    ap.add_argument("--max-cycles", default="500000",
                     help="cycle cap per script wait (a stuck job fails with a "
-                         "TIMEOUT instead of running for hours); the modelled "
-                         "128x128 pair needs ~0.3M and the 32x32 early-Z stage "
-                         "~0.1M")
+                         "TIMEOUT instead of running for hours); the slowest "
+                         "128x128 wait is ~0.31M and the 32x32 early-Z stage "
+                         "~0.06M total")
     ap.add_argument("--only", choices=("all", "triangle", "depth", "earlyz"),
                     default="all",
                     help="run one demo stage: the 32x32 early-Z pair alone "
