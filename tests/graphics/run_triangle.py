@@ -199,6 +199,19 @@ def run_sim(sim, image, script, max_cycles, perf_trace=None):
         stats["rop_cycles"] = int(m.group(1))
         stats["passed"] = int(m.group(2))
         stats["total"] = int(m.group(3))
+    rops = []
+    for m in re.finditer(
+            r"script: rop done in (\d+) cycles, passed=(\d+)/(\d+), "
+            r"cleared=(\d+) lines=(\d+), ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+)",
+            proc.stderr):
+        rops.append({
+            "cycles": int(m.group(1)), "passed": int(m.group(2)),
+            "total": int(m.group(3)), "cleared": int(m.group(4)),
+            "lines": int(m.group(5)), "tested": int(m.group(6)),
+            "rejected": int(m.group(7)), "shaded": int(m.group(8)),
+            "ez_cycles": int(m.group(9)),
+        })
+    stats["rops"] = rops
     for key, pattern in (("vs_cycles", r"script: kernel done in (\d+) cycles"),
                          ("fs_cycles", r"script: fragment kernel done in (\d+) cycles")):
         m = re.search(pattern, proc.stderr)
@@ -425,6 +438,88 @@ P {COLOR_BASE} {WIDTH} {HEIGHT} {args.out_depth}
           f"{stats.get('frags')} fragments, {stats.get('passed')} passed")
     ppm_to_png(args.out_depth, os.path.splitext(args.out_depth)[0] + ".png")
     print(f"png: {os.path.splitext(args.out_depth)[0] + '.png'}")
+
+    # ---------------------------------------------------------------- demo 3
+    # G6.3 early-Z: draw the near triangle first (writes depth), then run the
+    # far triangle as a second draw. A depth-test-only ROP pass compacts the
+    # far fragment stream before the FS, so occluded fragments never launch FS
+    # work. The final colour/depth buffers must be identical to demo 2.
+    ez_out = os.path.join(build, "triangle_earlyz.ppm")
+    ez_script = f"""# Aurora early-Z demo: near draw, then far draw with an early-Z pass
+L 0x0 0x1 0x3 {CONST_BASE} 0x0
+R {VERTEX_OUT} 0x1 {FRAG_BASE} {COUNT_ADDR} {WIDTH} {HEIGHT}
+LF 0x800 0x20 {FS_CONST_BASE} 0x0 0xa8
+O {FRAG_BASE} {COLOR_BASE} {DEPTH_BASE} {COUNT_ADDR} {WIDTH} {HEIGHT} 1 1 0 1 0xf
+L 0x0 0x1 0x3 {CONST_BASE + 0x40} 0x0
+R {VERTEX_OUT + 0x80} 0x1 {FRAG_BASE} {COUNT_ADDR} {WIDTH} {HEIGHT}
+O {FRAG_BASE} {COLOR_BASE} {DEPTH_BASE} {COUNT_ADDR} {WIDTH} {HEIGHT} 1 0 0 1 0xf \
+0 0 0 7 0 255 255 0 0 0 0 0 0 0 0 0 1 15 0 0 1 {COUNT_ADDR}
+LF 0x800 0x20 {FS_CONST_BASE} 0x0 0x174
+O {FRAG_BASE} {COLOR_BASE} {DEPTH_BASE} {COUNT_ADDR} {WIDTH} {HEIGHT} 1 1 0 1 0xf
+D {COUNT_ADDR} 4 {os.path.join(build, 'triangle_earlyz_count.bin')}
+D {DEPTH_BASE} {WIDTH * HEIGHT * 4} {os.path.join(build, 'triangle_earlyz_depth.bin')}
+P {COLOR_BASE} {WIDTH} {HEIGHT} {ez_out}
+"""
+    ez_script_path = os.path.join(build, "triangle_earlyz.sim")
+    open(ez_script_path, "w").write(ez_script)
+
+    # Independent early-Z model: seed the depth buffer with the near draw,
+    # then reject far fragments that fail LESS before shading.
+    near_by_pixel = {}
+    far_frags = []
+    for frag in depth_frags:
+        if frag.tri == 0:
+            near_by_pixel[frag.y * WIDTH + frag.x] = frag.depth & 0xFFFFFF
+        else:
+            far_frags.append(frag)
+    rejected = sum(
+        1 for frag in far_frags
+        if frag.y * WIDTH + frag.x in near_by_pixel and
+        not ((frag.depth & 0xFFFFFF) < near_by_pixel[frag.y * WIDTH + frag.x]))
+    ez_shaded = len(far_frags) - rejected
+    ez_perf = None
+    if args.perf_trace:
+        stem, ext = os.path.splitext(args.perf_trace)
+        ez_perf = stem + "_earlyz" + (ext or ".json")
+    stats = run_sim(args.sim, depth_img_path, ez_script_path, args.max_cycles, ez_perf)
+    find_ez = [r for r in stats.get("rops", []) if r["rejected"] > 0]
+    check("early-Z pass ran", len(find_ez) >= 1,
+          f"{len(find_ez)} early-Z ROP job(s) rejected fragments")
+    ez = find_ez[-1] if find_ez else {"tested": 0, "rejected": 0, "shaded": 0,
+                                      "ez_cycles": 0}
+    check("early-Z tested count", ez["tested"] == len(far_frags),
+          f"tested {ez['tested']} == far fragments {len(far_frags)}")
+    check("early-Z rejects occluded far fragments",
+          ez["rejected"] == rejected and rejected > 0,
+          f"rejected {ez['rejected']} == model {rejected}")
+    check("early-Z survivors", ez["shaded"] == ez_shaded,
+          f"shaded {ez['shaded']} == model {ez_shaded}")
+    grid_early = (ez_shaded + 31) // 32
+    grid_none = (len(far_frags) + 31) // 32
+    check("early-Z drops FS workgroups", grid_early < grid_none,
+          f"FS grid {grid_early} < {grid_none} without early-Z "
+          f"({ez_shaded}/{len(far_frags)} fragments shaded)")
+    covered = compare_image("early-z", ez_out, depth_mem)
+    check("early-Z coverage matches the late-Z demo", covered > 1000,
+          f"{covered} covered pixels")
+    ez_depth = struct.unpack_from(
+        f"<{WIDTH * HEIGHT}I",
+        open(os.path.join(build, "triangle_earlyz_depth.bin"), "rb").read())
+    bad_ez_depth = sum(1 for got, exp in zip(ez_depth, expected_depth)
+                       if got != exp)
+    check("early-Z depth buffer identical",
+          bad_ez_depth == 0,
+          f"all {WIDTH * HEIGHT} depth words match demo 2"
+          if bad_ez_depth == 0 else f"{bad_ez_depth} depth mismatches")
+    ez_count = struct.unpack(
+        "<I", open(os.path.join(build, "triangle_earlyz_count.bin"), "rb").read())[0]
+    check("early-Z count word", ez_count == ez_shaded,
+          f"count {ez_count} == shaded {ez_shaded}")
+    print(f"info early-z: tested {ez['tested']}, rejected {ez['rejected']}, "
+          f"shaded {ez['shaded']}, {ez['ez_cycles']} early-Z cycles, "
+          f"FS grid {grid_early} vs {grid_none}")
+    ppm_to_png(ez_out, os.path.splitext(ez_out)[0] + ".png")
+    print(f"png: {os.path.splitext(ez_out)[0] + '.png'}")
     return 0
 
 
