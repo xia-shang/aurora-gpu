@@ -29,12 +29,15 @@ RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
 (G6.1c), and bounded fragment derivatives (G6.2d), bounded 1× early-Z (G6.3), BC1–BC5/integer/mirror/border
 textures (G6.6d), dynamic rendering + timestamp query pools (G6.9), host-side
 buffer device address with bounded storage-buffer descriptor indexing (G6.8d),
-per-context page tables (G7.2b), and the G7.4 MCU nested-IRQ/idle/safe-boot
-firmware increment are merged; a tracked dEQP-VK CTS harness exists but has no
-real run yet. The two-slot LSU has flow-through queues (shared_reduce back to
-3,066 cycles). Next: Hi-Z, texture-LOD integration, 8× MSAA, geometry, context
-save/restore/preemption, adjacency topologies, and P1 SM/memory
-scale-out. The checked-in default remains 1 CU × 2 warps.
+per-context page tables (G7.2b), the G7.4 MCU nested-IRQ/idle/safe-boot
+firmware increment, and G7.7 compute workgroup-boundary preemption/restore
+(saved next-WG cursor + descriptor, bounded drain, two-context interleaving)
+are merged; a tracked dEQP-VK CTS harness exists but has no real run yet. The
+two-slot LSU has flow-through queues (shared_reduce back to 3,066 cycles).
+Next: Hi-Z, texture-LOD integration, 8× MSAA, geometry, instruction/warp-level
+and mid-DRAW preemption plus full RF/shared-memory save/restore, adjacency
+topologies, and P1 SM/memory scale-out. The checked-in default remains 1 CU ×
+2 warps.
 
 ## 1. Product scope
 
@@ -238,7 +241,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | No instancing; float only; static | Instanced draw + dynamic-state tests |
 | M17 | Indirect draw/dispatch, multi-draw indirect | Unsupported | Indirect draw/dispatch tests |
 | M18 | Correct format/limit feature queries | Partial; core features false | Format-property matrix test |
-| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Partial CP contexts/watchdog; no full save/restore | Isolation, bounded preemption, reset recovery |
+| M19 | Multi-process contexts/ASID/VMID, preemption, reset | Partial CP contexts/watchdog + compute workgroup-boundary preempt/restore (G7.7); no RF/mid-DRAW save/restore | Isolation, bounded preemption, reset recovery |
 | M20 | Graphics/ROP/TMU calibrated timing and counters | Functional counters only | V3 report per RTL revision |
 
 ## 10. Parallel conflict rules

@@ -151,6 +151,11 @@ scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 # or: python3 tests/run_gpu_mcu_sim.py
 
+# G7.7 compute workgroup-boundary preemption/context restore: CP bench plus a
+# two-grid RTL test (A preempted after N WGs, B runs, A resumes word-exactly)
+tests/cp/run_preempt.sh
+python3 tests/run_preempt_sim.py
+
 # Same SoC, but the CPU submits DISPATCH/DRAW through the command ring
 tests/soc/run_soc.sh --ring
 tests/soc/run_soc.sh --ring --triangle32

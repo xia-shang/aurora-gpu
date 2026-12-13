@@ -1761,7 +1761,8 @@ compression.
 ### G7 — Front-end, contexts, preemption and firmware
 
 **Status:** partial (multi-ring + per-context hang watchdog + G7.5 user-space
-ABI slice + G7.4a nested-IRQ/idle firmware). The `CommandProcessor` now
+ABI slice + G7.4a nested-IRQ/idle firmware + G7.7 compute workgroup-boundary
+preemption/restore). The `CommandProcessor` now
 has four hardware ring contexts: per-context base/size/head/tail, doorbell,
 fence sequence/ack, IRQ status/mask, fault latch, debug scratch, reset and
 priority/preempt controls. A command-boundary scheduler applies strict 2-bit
@@ -1802,6 +1803,27 @@ evidence, two-context isolation, clear-vs-reset scoping), the
 `--ring-multi` CU-fault stage (a `TRAP` kernel at `0x40008` while the other
 ring drains) and the `--mmu` instruction-fetch fault case (access=fetch, PC =
 faulting VA). Existing fault codes are unchanged.
+G7.7 adds **mid-grid preemption and context restore for compute DISPATCH**.
+A running grid can now stop after its current workgroup retires (never inside
+a workgroup), with the next-workgroup index, the validated dispatch descriptor
+(`codeAddr`/`constAddr`/`entryPc`/`GRID`/`BLOCK`) and the engine cursor saved
+per context. The ring head stays at the DISPATCH, so the existing per-context
+fence sequence/ack, fault evidence, page-table record and scratch are
+untouched. Another context runs, and clearing `CP_CTX_PREEMPT` (or writing
+`CP_CTX_RESUME`) resumes at exactly the saved workgroup with an identical
+workgroup sequence and final memory. Evidence is host-visible through
+`CP_CTX_WG_PROGRESS`/`SAVED_WG`/`PREEMPT_STATUS`/`PREEMPT_CYCLES`
+(BAR0 `0x14f8..0x1508`). The RTL is verified by
+`tests/cp/cp_preempt_tb.cpp` (`tests/cp/run_preempt.sh`: A preempted after N
+workgroups, B to completion, A resumed, every fake-CU output word identical;
+drain bounded by one workgroup; a held-workgroup negative reports watchdog
+`0x48`; a DRAW request reports deferred/unsupported and remains
+command-boundary) and `tests/run_preempt_sim.py` (two real compute grids on the
+Verilator top, 448 output words word-identical to the uninterrupted run and to
+the reference emulator; `savedWg=3`, measured drain 92 cycles). The granularity
+is explicitly workgroup-boundary: there is no register-file, shared-memory,
+mid-instruction, mid-warp or mid-DRAW save/restore, and an individual
+workgroup that cannot drain is reported by the watchdog, not silently paused.
 G7.5's first increment (G7.5a) lands the **user-space half of the
 driver/kernel ABI**: opaque contexts with an allocated ASID/VMID, per-context
 GPU virtual-address maps over UMA BOs, context-private BOs, hardware queues
@@ -1816,9 +1838,10 @@ program-doorbell-poll/readback command for it and MMIO is not persisted across
 runs, so there is no honest simulator path yet. **No kernel module, DRM or
 ioctl layer is included.**
 Missing: per-process page tables/IOMMU on the aperture (G4.4/G4.5), hardware
-ASID/VMID tagging, a kernel shim, the simulator `CP_CTX` script hook,
-mid-command or instruction/warp-level preemption, full CU state save/restore,
-a measured preemption latency budget, nested IRQ handling,
+ASID/VMID tagging, a kernel shim, the simulator driver `CP_CTX` submit hook,
+instruction/warp-level or mid-DRAW preemption, full CU/RF/shared-memory state
+save/restore, a general measured preemption latency budget beyond the
+workgroup-boundary drain, nested IRQ handling,
 CU/rasterizer/ROP drain on per-context reset, first-fault replay (the G7.6b
 record is diagnostic, not an architectural snapshot), MCU I-cache/MPU/ECC and
 power/clock gating. The RV32I SoC ring publication path is now coherent
@@ -1836,6 +1859,7 @@ coherence); see cp-abi §9.2.
 | G7.4 | Firmware: GSP scheduler, power/clock gating, error handling, firmware update, interrupt handler; MCU I-cache/MPU/ECC. | Firmware + RTL + boot tests. | Firmware boots, handles IRQs, updates safely and gates clocks. **G7.4a done: nested IRQ + functional idle/wake + safe-boot handshake; real clock/power gating, live update and I-cache/MPU/ECC open.** |
 | G7.5 | Driver/kernel ABI for contexts, VM, queues and fences; document it and drive it from gem5 full-system. | ABI doc + driver + gem5 test. | A multi-process submission sequence runs in gem5 and RTL. **G7.5a done in user space/mock; kernel + gem5/RTL sequence still open.** |
 | G7.6 | Reset and fault containment: per-context reset, hang detection, precise fault reporting (PC/lane/address/context). | RTL + fault-injection tests. | A wedged context is reset without resetting the device. |
+| G7.7 | Compute mid-grid preemption/context restore: workgroup-boundary pause, saved next-WG cursor + descriptor, another context runs, bounded drain, loud rejection of unsupported mid-command state. | RTL + CP bench + two-context RTL system test + docs. | A preempted grid resumes at the saved workgroup with word-identical output; drain is measured; unsupported states report instead of corrupting. |
 
 **Slice status (verified).** G7.1 is **partial**: four independent hardware
 rings retire at command boundaries, each with its own doorbell, head, fence,
@@ -1844,9 +1868,11 @@ than four queues, per-queue type tags (graphics/compute/copy) and ring-wrap
 stress beyond the directed tests. G7.3 is **partial**: boundary-first
 preemption is implemented and tested in RTL; `reset(i)` also aborts an
 in-flight CP command without disturbing other contexts (cp_ctx_tb phase 7).
-Mid-command preemption and measured preemption latency are still missing; a
-hung command can be detected by the per-context watchdog and then aborted by
-`clearFault`/`reset`. G7.6 is **partial**: per-context reset, fault
+G7.7 adds workgroup-boundary preemption and bounded drain for compute
+DISPATCH (save/restore of the next-WG cursor and descriptor; see below), but
+instruction/warp-level and mid-DRAW preemption and full RF/shared-memory
+save/restore are still missing; a hung command or workgroup can be detected by
+the per-context watchdog and then aborted by `clearFault`/`reset`. G7.6 is **partial**: per-context reset, fault
 containment, per-context hang detection (threshold, head/opcode evidence,
 fault IRQ, no idle false trigger) and precise first-fault records
 (CU PC/lane/address/access passed on `WgDone` and latched per context in the CP,
