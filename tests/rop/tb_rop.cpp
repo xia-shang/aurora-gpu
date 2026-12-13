@@ -12,7 +12,8 @@
 //       <depthEnable> <depthWrite> <depthFunc> <blendMode> <writeMask>
 //       [colorFormat depthFormat stencilEnable stencilFunc stencilRef
 //        stencilReadMask stencilWriteMask sfail zfail zpass stencilBase
-//        clearMask clearColor0 clearColor1 clearDepth clearStencil]
+//        clearMask clearColor0 clearColor1 clearDepth clearStencil
+//        samples sampleMask resolveBase resolveEnable]
 //   dump <path>             write the current 128 KiB memory image
 //
 // The optional job fields implement the G6.4 additions; missing fields keep
@@ -148,6 +149,10 @@ static void clear_cfg() {
   dut->io_cfg_clearColor1 = 0;
   dut->io_cfg_clearDepth = 0;
   dut->io_cfg_clearStencil = 0;
+  dut->io_cfg_samples = 1;
+  dut->io_cfg_sampleMask = 0xF;
+  dut->io_cfg_resolveBase = 0;
+  dut->io_cfg_resolveEnable = 0;
 }
 
 static void reset_dut() {
@@ -191,6 +196,10 @@ struct Job {
   uint32_t clear_color1 = 0;
   uint32_t clear_depth = 0;
   uint32_t clear_stencil = 0;
+  uint32_t samples = 1;
+  uint32_t sample_mask = 0xF;
+  uint64_t resolve_base = 0;
+  uint32_t resolve_enable = 0;
 };
 
 static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
@@ -222,6 +231,10 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_clearColor1 = job.clear_color1;
   dut->io_cfg_clearDepth = job.clear_depth;
   dut->io_cfg_clearStencil = job.clear_stencil;
+  dut->io_cfg_samples = job.samples;
+  dut->io_cfg_sampleMask = job.sample_mask;
+  dut->io_cfg_resolveBase = job.resolve_base;
+  dut->io_cfg_resolveEnable = job.resolve_enable;
   dut->io_start = 1;
   step();
   dut->io_start = 0;
@@ -296,6 +309,10 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   v = job.clear_color1; opt_u64(ss, v); job.clear_color1 = (uint32_t)v;
   v = job.clear_depth; opt_u64(ss, v); job.clear_depth = (uint32_t)v;
   v = job.clear_stencil; opt_u64(ss, v); job.clear_stencil = (uint32_t)v;
+  v = job.samples; opt_u64(ss, v); job.samples = (uint32_t)v;
+  v = job.sample_mask; opt_u64(ss, v); job.sample_mask = (uint32_t)v;
+  opt_u64(ss, job.resolve_base);
+  v = job.resolve_enable; opt_u64(ss, v); job.resolve_enable = (uint32_t)v;
   return true;
 }
 

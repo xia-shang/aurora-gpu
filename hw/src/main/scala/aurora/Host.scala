@@ -132,6 +132,12 @@ object HostRegs {
   val ROP_CLEARED = 0x042c        // RO pixels filled by the last clear job
   val ROP_CLEAR_LINES = 0x0430    // RO 64-byte lines written by the last clear
   val ROP_CYCLES = 0x0434         // RO cycles of the last ROP job
+  // G6.5 MSAA: 1 or 4 samples per pixel, a fixed sample mask and the exact
+  // 4x->1x colour resolve target. Non-4x jobs keep the legacy layout.
+  val ROP_SAMPLES = 0x0438        // RW 1 (legacy) or 4 (fixed-pattern MSAA)
+  val ROP_SAMPLE_MASK = 0x043c    // RW bits 3:0
+  val ROP_RESOLVE_BASE = 0x0440   // RW 1x RGBA8 resolve attachment
+  val ROP_RESOLVE_ENABLE = 0x0444 // RW bit0
 
   // G6.2 rasterizer scissor window (0x0500..0x050c). The rectangle is a
   // signed framebuffer offset plus a non-negative extent, like VkRect2D; the
@@ -146,6 +152,9 @@ object HostRegs {
   // bit1: extended 192-byte record with a second Q8.24 block (words 12..15).
   // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
   val RASTER_INTERP = 0x0510
+  // G6.5: 1 (legacy) or 4 (fixed-pattern MSAA). Other values fault the
+  // rasterizer (fault 2) instead of silently falling back to 1x.
+  val RASTER_SAMPLES = 0x0514
 
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the

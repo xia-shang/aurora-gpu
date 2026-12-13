@@ -274,6 +274,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rInterp2 = RegInit(false.B)
   val rNoPersp0 = RegInit(false.B)
   val rNoPersp1 = RegInit(false.B)
+  val rSamples = RegInit(1.U(3.W))
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -333,6 +334,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropClearColor1 = RegInit(0.U(32.W))
   val ropClearDepth = RegInit(0.U(32.W))
   val ropClearStencil = RegInit(0.U(8.W))
+  val ropSamples = RegInit(1.U(3.W))
+  val ropSampleMask = RegInit(0xF.U(4.W))
+  val ropResolveBase = RegInit(0.U(32.W))
+  val ropResolveEnable = RegInit(false.B)
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -568,6 +573,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_DBG1.U(16.W) -> Cat(raster.io.dbgCurY, raster.io.dbgCurX),
       HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
+      HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(29.W), rSamples),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
       HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(27.W), asm.io.dbgState),
@@ -593,6 +599,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_CLEARED.U(16.W) -> rop.io.cleared,
       HostRegs.ROP_CLEAR_LINES.U(16.W) -> rop.io.clearLines,
       HostRegs.ROP_CYCLES.U(16.W) -> rop.io.cycles,
+      HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(29.W), ropSamples),
+      HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(28.W), ropSampleMask),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -753,6 +761,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rNoPersp0 := io.host.wdata(2)
         rNoPersp1 := io.host.wdata(3)
       }
+      is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(2, 0) }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -817,6 +826,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_COLOR1.U(16.W)) { ropClearColor1 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_DEPTH.U(16.W)) { ropClearDepth := io.host.wdata }
       is(HostRegs.ROP_CLEAR_STENCIL.U(16.W)) { ropClearStencil := io.host.wdata(7, 0) }
+      is(HostRegs.ROP_SAMPLES.U(16.W)) { ropSamples := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
+      is(HostRegs.ROP_RESOLVE_ENABLE.U(16.W)) { ropResolveEnable := io.host.wdata(0) }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1123,6 +1136,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.interp2 := rInterp2
   raster.io.noPersp0 := rNoPersp0
   raster.io.noPersp1 := rNoPersp1
+  // The CP DRAW descriptor is still the 1x layout; host MMIO selects MSAA.
+  raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount
@@ -1194,6 +1209,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.clearColor1 := Mux(cpEnableSrc, 0.U, ropClearColor1)
   rop.io.cfg.clearDepth := Mux(cpEnableSrc, 0.U, ropClearDepth)
   rop.io.cfg.clearStencil := Mux(cpEnableSrc, 0.U, ropClearStencil)
+  rop.io.cfg.samples := Mux(cpEnableSrc, 1.U, ropSamples)
+  rop.io.cfg.sampleMask := Mux(cpEnableSrc, 0xF.U, ropSampleMask)
+  rop.io.cfg.resolveBase :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
+  rop.io.cfg.resolveEnable := Mux(cpEnableSrc, false.B, ropResolveEnable)
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault
