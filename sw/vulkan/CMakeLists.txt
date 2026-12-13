@@ -945,6 +945,9 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.3 is a directed 32x32 pair with a 600k-cycle per-simulator bound, so a
+  # stuck script fails in minutes rather than consuming the generic 2 h row.
+  set_tests_properties(earlyz_rtl PROPERTIES TIMEOUT 1800)
   # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth
   # proof, so the ICD row runs one 4x draw plus the rejection matrix.
   set_tests_properties(msaa_pipeline_rtl PROPERTIES

@@ -54,8 +54,12 @@ std::vector<uint8_t> read_file(const std::string& path) {
                                 std::istreambuf_iterator<char>());
 }
 
-constexpr uint32_t kW = 64;
-constexpr uint32_t kH = 64;
+// Default 64x64 target.  AURORA_VK_GRAPHICS_SIZE selects a smaller square
+// target for the early-Z test: the full-GPU RTL model runs at a few hundred
+// cycles/s, so the directed near/far pair uses 32x32 instead of paying for a
+// 64x64 raster + FS + early-Z + ROP sequence.  Other modes keep 64x64.
+uint32_t kW = 64;
+uint32_t kH = 64;
 
 struct Vertex {
     float pos[2];
@@ -3092,6 +3096,20 @@ bool test_rop_v2(GfxContext& ctx, const char* outdir) {
     return ok;
 }
 int main() {
+    // Optional square target size for the directed early-Z mode.  The RTL
+    // full-GPU model is slow (~400-800 cycles/s on the -O0 build), so the
+    // earlyz_rtl CTest runs 32x32; every other mode keeps the 64x64 default.
+    if (const char* size = std::getenv("AURORA_VK_GRAPHICS_SIZE")) {
+        char* end = nullptr;
+        const unsigned long v = std::strtoul(size, &end, 10);
+        if (end != size && *end == '\0' && v >= 8 && v <= 4096)
+            kW = kH = static_cast<uint32_t>(v);
+        else
+            std::fprintf(stderr,
+                         "test_graphics: ignoring bad "
+                         "AURORA_VK_GRAPHICS_SIZE='%s'\n",
+                         size);
+    }
     GfxContext ctx;
     if (!ctx.init()) {
         std::fprintf(stderr, "test_graphics: setup failed\n");

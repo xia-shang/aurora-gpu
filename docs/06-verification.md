@@ -359,14 +359,18 @@ and reports tested/rejected/shaded/cycle counters (`0x1460..0x1474`); it never
 writes colour or depth, so the normal late-Z job still owns every write. The
 standalone bench runs an early-Z pass followed by a normal pass and requires a
 byte-identical image plus exact counters (37 directed + 60 randomised jobs).
-`tests/graphics/run_triangle.py` adds a near then far draw: the far draw's
-early-Z pass rejects 550 occluded far fragments, the FS grid drops from 183 to 166, and the
-colour and depth buffers match the late-Z reference exactly.
-`earlyz_rtl` drives a 64x64 Vulkan near/far pair through the ICD on both
-backends: 1800 fragments tested, 512 rejected, 1288 shaded, 1312 FS
-invocations instead of 1824, 0 byte differences. 4× MSAA skips the pass with
-a loud one-line fallback. Hi-Z, depth bounds/bias/clamp and stencil are not
-part of this increment.
+`tests/graphics/run_triangle.py` adds a 32x32 near then far draw (also
+reachable alone with `--only earlyz`): the far draw's early-Z pass tests 450
+fragments, rejects 128 occluded ones and shades 322, so the FS grid drops
+from 15 to 11 workgroups and the colour/depth buffers still match the
+independent late-Z ROP model exactly (59,393 total cycles). The 32x32 size
+keeps this directed stage to a few minutes on the ~400–800 cycles/s -O0
+Verilator model; the 128x128 base demos are unchanged. `earlyz_rtl` drives a
+32x32 Vulkan near/far pair through the ICD on both backends: 450 fragments
+tested, 128 rejected, 322 shaded, 352 FS invocations instead of 480, 0 byte
+differences (RTL run 205 s). 4× MSAA skips the pass with a loud one-line
+fallback. Hi-Z, depth bounds/bias/clamp and stencil are not part of this
+increment.
 
 **Deferred:** 4–8 pixels/cycle throughput (one fragment per iteration, one
 outstanding memory request), 8×/per-sample-shading MSAA and depth/stencil

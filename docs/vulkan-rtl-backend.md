@@ -266,12 +266,17 @@ are not monotone within a draw.  It is skipped for stencil and 4× MSAA (a
 one-line loud fallback names the deferred MSAA case).  Counters
 (`ROP_EZ_TESTED`/`REJECTED`/`SHADED`/`CYCLES`, `0x1460..0x1474`, see
 [perf](perf.md) §3.5) appear in the `aurora-gfx-rtl: draw` line.
-`earlyz_rtl` runs a near then far draw on both backends and requires a
-byte-identical image plus `rejected > 0` and `fs_invocations < tested`.
+`earlyz_rtl` runs a 32×32 near then far draw on both backends (the full-GPU
+model is limited to a few hundred cycles/s) and requires a byte-identical
+image plus `rejected > 0` and `fs_invocations < tested`; the measured pair is
+450 tested → 128 rejected → 322 shaded with 352 FS invocations instead of
+480.  `tests/graphics/run_triangle.py --only earlyz` exercises the same
+direct-ROP compaction at 32×32 without the ICD.
 
 The bracketed `O` fields are the G6.4 ROP v2 configuration; omitted fields
 keep the legacy RGBA8/D24/no-stencil/no-clear defaults. The ICD emits only
-the first eleven fields (replace blend), so its draws are unchanged. §5.9 isthe host/no-ICD path that exercises the full set.
+the first eleven fields (replace blend), so its draws are unchanged. §5.9 is
+the host/no-ICD path that exercises the full set.
 
 `A` runs the primitive assembler and then the rasterizer in the same
 simulator pass; `R` and `O` are the existing `aurora_sim` script commands used

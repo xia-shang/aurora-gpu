@@ -2,11 +2,12 @@
 """Vulkan/ICD early-Z test (G6.3): image identical, FS work drops.
 
 Runs ``test_graphics`` in earlyz mode once on the host RefBackend and once on
-the RTL SimBackend. The mode draws a small near triangle and then a large far
-triangle into the same colour+depth attachment with depth test LESS. On the
-RTL the second draw's occluded fragments are rejected by a depth-test-only ROP
-pass before the fragment shader, so the far fragment stream is compacted and
-fewer FS invocations are launched.
+the RTL SimBackend at 32x32 (AURORA_VK_GRAPHICS_SIZE), then draws a small near
+triangle followed by a large far triangle into the same colour+depth
+attachment with depth test LESS. On the RTL the second draw's occluded
+fragments are rejected by a depth-test-only ROP pass before the fragment
+shader, so the far fragment stream is compacted and fewer FS invocations are
+launched.
 
 Requirements checked here:
   * the RTL colour image is byte-identical to the host reference;
@@ -23,9 +24,16 @@ import os
 import re
 import subprocess
 import sys
+import time
 
-SIZE = 64
-TIMEOUT = 1800
+# A 32x32 directed near/far pair proves partial occlusion (far survives
+# outside the near triangle) without paying for a 64x64 full-GPU simulation
+# on the ~400-800 cycles/s -O0 model.  Per-simulator cycle bound: the measured
+# 32x32 sequence is well under 200k cycles, so 600k fails a stuck script fast
+# instead of waiting for the 20M-cycle default.
+SIZE = 32
+MAX_CYCLES = 600000
+TIMEOUT = 900
 
 DRAW_RE = re.compile(
     r"aurora-gfx-rtl: draw .*?fs_invocations=(\d+) .*?"
@@ -37,7 +45,8 @@ def skip(message: str) -> "None":
     sys.exit(77)
 
 
-def run(test: str, icd: str, backend: str, outdir: str) -> tuple[int, str, str]:
+def run(test: str, icd: str, backend: str,
+        outdir: str) -> tuple[int, str, str, float]:
     image = os.path.join(outdir, f"earlyz_{backend}.bin")
     log_path = os.path.join(outdir, f"earlyz_{backend}.log")
     env = dict(os.environ)
@@ -45,14 +54,19 @@ def run(test: str, icd: str, backend: str, outdir: str) -> tuple[int, str, str]:
         "AURORA_VK_BACKEND": backend,
         "AURORA_VK_EARLYZ": "1",
         "AURORA_VK_EARLYZ_OUT": image,
+        "AURORA_VK_GRAPHICS_SIZE": str(SIZE),
         "VK_ICD_FILENAMES": icd,
     })
     if backend == "sim":
-        env.setdefault("AURORA_SIM_TIMEOUT_MS", "900000")
+        # Force the bound: an inherited multi-million-cycle value is exactly
+        # the failure mode this directed row must not reproduce.
+        env["AURORA_SIM_MAX_CYCLES"] = str(MAX_CYCLES)
+        env["AURORA_SIM_TIMEOUT_MS"] = "600000"
+    start = time.time()
     with open(log_path, "w") as log:
         proc = subprocess.run([test], env=env, stdout=log,
                               stderr=subprocess.STDOUT, timeout=TIMEOUT)
-    return proc.returncode, open(log_path).read(), image
+    return proc.returncode, open(log_path).read(), image, time.time() - start
 
 
 def main() -> int:
@@ -65,9 +79,10 @@ def main() -> int:
     os.makedirs(outdir, exist_ok=True)
 
     failures = []
-    ref_rc, ref_log, ref_img = run(test, icd, "ref", outdir)
-    rtl_rc, rtl_log, rtl_img = run(test, icd, "sim", outdir)
-    print(f"info: ref exit {ref_rc}, rtl exit {rtl_rc}")
+    ref_rc, ref_log, ref_img, ref_s = run(test, icd, "ref", outdir)
+    rtl_rc, rtl_log, rtl_img, rtl_s = run(test, icd, "sim", outdir)
+    print(f"info: {SIZE}x{SIZE} ref exit {ref_rc} ({ref_s:.1f}s), "
+          f"rtl exit {rtl_rc} ({rtl_s:.1f}s)")
     if ref_rc != 0 or rtl_rc != 0:
         failures.append("a backend failed the early-Z pixel test")
     if "test_graphics earlyz: PASS" not in rtl_log:
