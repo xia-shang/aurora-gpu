@@ -728,6 +728,39 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
     const std::string from_ty = fw[fi];
     Val v;
     if (!resolve(fw[fi + 1], from_ty, &v)) return false;
+    // PhysicalStorageBuffer pointers are carried as 64-bit addresses.  The
+    // front-end inserts inttoptr/ptrtoint at the Vulkan BDA boundary; AISA
+    // already represents a global address as an (lo,hi) GPR pair.
+    if (op == "inttoptr") {
+        if (from_ty != "i64" || to_ty != "ptr")
+            return fail("LLVM backend: inttoptr requires i64 -> ptr");
+        if (opts_.narrow_addresses)
+            return fail("LLVM backend: PhysicalStorageBuffer (buffer device "
+                        "address) needs 64-bit address arithmetic, which the "
+                        "RTL SimBackend/narrow-address mode does not implement; "
+                        "the RefBackend supports this shader");
+        int ra = -1;
+        if (!reg_of(v, kScratchA, &ra)) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov(rd, ra));
+        b_.emit(aisa::make_mov(rd + 1, ra + 1));
+        vals_[lhs] = Val{Val::Ptr, "ptr", rd, 2, 0, 0, 0,
+                         Val::Space::Global};
+        return true;
+    }
+    if (op == "ptrtoint") {
+        if (from_ty != "ptr" || to_ty != "i64")
+            return fail("LLVM backend: ptrtoint requires ptr -> i64");
+        int ra = -1;
+        if (!reg_of(v, kScratchA, &ra)) return false;
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov(rd, ra));
+        b_.emit(aisa::make_mov(rd + 1, ra + 1));
+        vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
+        return true;
+    }
     if (op == "bitcast") {
         if (type_size(from_ty) != type_size(to_ty))
             return fail("LLVM backend: bitcast between different sizes");
@@ -1353,6 +1386,56 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         b_.emit(aisa::make_ldc(rd, static_cast<int32_t>(slot), aisa::TYP_U32));
         b_.emit(aisa::make_ldc(rd + 1, static_cast<int32_t>(slot + 4),
                                aisa::TYP_U32));
+        Val v;
+        v.kind = Val::Ptr;
+        v.ty = "ptr";
+        v.reg = rd;
+        v.nregs = 2;
+        v.space = Val::Space::Global;
+        vals_[lhs] = v;
+        return true;
+    }
+    if (name == "@aurora.buffer_array") {
+        // Dynamic descriptor-array selection.  AISA LDC has an immediate
+        // offset, so the compiler selects the pair for `index` from the
+        // compile-time-known descriptorCount slots.  This works on both the
+        // RefBackend and the RTL (SETP + predicated MOV are in the RTL
+        // subset).  Unwritten slots stay zero and fault on first use.
+        int64_t slot = 0, count = 0;
+        if (!int_arg(0, &slot) || !int_arg(2, &count)) return false;
+        if (count < 1 || count > 32)
+            return fail("LLVM backend: descriptor array count " +
+                        std::to_string(count) + " is outside 1..32");
+        if (slot < 0 || slot + 16 * count > 0x800)
+            return fail("LLVM backend: descriptor array slot out of range");
+        int idx = -1;
+        if (!reg_arg(1, kScratchA, &idx)) return false;
+        const int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_mov_imm(rd, 0));
+        b_.emit(aisa::make_mov_imm(rd + 1, 0));
+        const int pred = alloc_pred();
+        if (pred < 0) return false;
+        for (int64_t i = 0; i < count; ++i) {
+            const int64_t off = slot + 16 * i;
+            b_.emit(aisa::make_ldc(kScratchB,
+                                   static_cast<int32_t>(off), aisa::TYP_U32));
+            b_.emit(aisa::make_ldc(kScratchC,
+                                   static_cast<int32_t>(off + 4),
+                                   aisa::TYP_U32));
+            materialize_int(kScratchD, i);
+            b_.emit(aisa::make_alu(aisa::alu::SETP_EQ, pred, idx, kScratchD,
+                                   aisa::TYP_U32));
+            aisa::Instr lo = aisa::make_mov(rd, kScratchB);
+            lo.pe = true;
+            lo.pred = static_cast<uint8_t>(pred);
+            b_.emit(lo);
+            aisa::Instr hi = aisa::make_mov(rd + 1, kScratchC);
+            hi.pe = true;
+            hi.pred = static_cast<uint8_t>(pred);
+            b_.emit(hi);
+        }
+        free_pred(pred);
         Val v;
         v.kind = Val::Ptr;
         v.ty = "ptr";
@@ -3092,10 +3175,9 @@ bool Backend::lower_instr(const std::string& lhs, const std::string& text) {
         return fail("LLVM backend: alloca survived opt (mem2reg did not "
                     "eliminate it); this is outside the supported subset");
     if (op == "zext" || op == "sext" || op == "trunc" || op == "bitcast" ||
-        op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui")
+        op == "sitofp" || op == "uitofp" || op == "fptosi" || op == "fptoui" ||
+        op == "inttoptr" || op == "ptrtoint")
         return lower_convert(lhs, op, rest.substr(op.size()));
-    if (op == "inttoptr" || op == "ptrtoint")
-        return fail("LLVM backend: pointer/integer casts are not supported");
     return fail("LLVM backend: unsupported LLVM instruction '" + op + "'");
 }
 

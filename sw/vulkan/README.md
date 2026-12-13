@@ -56,12 +56,12 @@ accelerator path is legacy and out of product scope (see
 |---|---|
 | Loader/ICD interface | ICD interface version 5 (`vk_icdGetInstanceProcAddr`, `vk_icdGetPhysicalDeviceProcAddr`, `vk_icdNegotiateLoaderICDInterfaceVersion`); instance/device enumeration through `libvulkan.so.1` |
 | Device | 1 physical device ("Aurora GPU (AISA RefBackend)"), Vulkan 1.3, one compute+transfer queue, one 256 MiB host-visible/coherent memory type |
-| Buffers/memory | create/bind/destroy, `vkAllocateMemory`/map/unmap/flush/invalidate, device addresses are the backend's host addresses |
-| Descriptors | storage/uniform buffer, combined/sampled image, **storage image** and sampler bindings (one descriptor each), pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
+| Buffers/memory | create/bind/destroy, `vkAllocateMemory`/map/unmap/flush/invalidate, buffer device addresses (RefBackend; 16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT` |
+| Descriptors | storage/uniform buffer, combined/sampled image, **storage image** and sampler bindings; **storage-buffer descriptor arrays** (1..32, fixed or variable count, partially bound/update-after-bind); pipeline layouts, pools/sets, `vkUpdateDescriptorSets`, `vkCmdBindDescriptorSets` |
 | Pipelines | `vkCreateComputePipelines` compiles SPIR-V at pipeline creation; push constants (≤256 B); one entry point per module |
 | Commands | `vkCmdDispatch`, `vkCmdCopyBuffer`, `vkCmdFillBuffer`, `vkCmdUpdateBuffer`, `vkCmdPipelineBarrier`, `vkCmdPushConstants` |
 | Synchronisation | fences signal synchronously on submit; timeline semaphores with value waits/signals and `vkWaitSemaphores` timeouts; `vkQueueSubmit2` + `vkCmdPipelineBarrier2`; binary semaphores and events |
-| Device extensions | 8 product extensions (see the [extension matrix](#extension-and-feature-matrix)); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope). `VK_EXT_descriptor_indexing` and `VK_KHR_buffer_device_address` are deliberately not advertised |
+| Device extensions | 11 product extensions on the host RefBackend (10 on the RTL SimBackend; BDA is hidden there), see the [extension matrix](#extension-and-feature-matrix); the legacy matrix extension is quarantined in [Legacy](#legacy-out-of-product-scope) |
 | Compute shader features | FP16 arithmetic + conversions, 16/8-bit storage-buffer access, INT8 arithmetic, `OpSDot`/`OpUDot`/`OpSUDot`/`Op*AccSat` (packed 4x8 and i8-vector); **RGBA8 storage images** (`imageLoad`/`imageStore`/`imageSize`); 10-binding mix tested on RefBackend |
 | API tracing | `AURORA_VK_TRACE=<path.json>` Chrome Trace of host API calls + GPU-timeline spans; `tools/perf/aurora_api_trace.py` summary and self-contained HTML report |
 | Backend | AISA ALU/FP/MEM/CTRL/MISC interpreter plus the class-5 `TEX`/`TLD` texture unit, warp-synchronous scheduling, shared memory, workgroup barriers, bounds-checked device memory; the legacy matrix units are documented in [Legacy](#legacy-out-of-product-scope) |
@@ -513,14 +513,14 @@ claim.
 | `VK_KHR_shader_integer_dot_product` | yes (`shaderIntegerDotProduct`) | `OpSDot`/`OpUDot`/`OpSUDot` and the AccSat variants for packed `PackedVectorFormat4x8Bit` operands and 2–4-component i8 vectors, with saturating accumulator clamping | all `*_accelerated` property flags are false; dot is emulated with shifts and `IMAD`, not a matrix unit |
 | `VK_KHR_timeline_semaphore` | yes (`timelineSemaphore`) | timeline semaphore type, host signal, queue wait/signal values from `VkTimelineSemaphoreSubmitInfo`/`VkSemaphoreSubmitInfo`, `vkWaitSemaphores` with timeout and ANY/ALL | queue-side waits block the submitting thread (10 s cap, then `VK_ERROR_DEVICE_LOST`); binary semaphore waits are treated as already satisfied because submission is synchronous |
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
+| `VK_EXT_descriptor_indexing` | yes, storage-buffer slice (`descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`) | fixed 1..32 storage/uniform-buffer descriptor arrays in consecutive constant-bank slots; dynamic index lowered to bounded `LDC` + `SETP` + predicated `MOV`; variable count is allocated 1..layoutCount and unwritten slots stay zero | runtime descriptor arrays, image/texel-buffer arrays, non-buffer partial binding, update-unused-while-pending; all rejected at layout creation. Executes on RefBackend and RTL |
+| `VK_KHR_buffer_device_address` | yes on the host RefBackend (`bufferDeviceAddress`) | `vkGetBufferDeviceAddress` (16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer` pointers via `OpConvertUToPtr`/`OpConvertPtrToU` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`IMAD.WIDE` address arithmetic | capture replay and multi-device false. The RTL SimBackend has no 64-bit ALU: the extension is hidden and device/pipeline creation plus the compiler reject BDA loudly |
 
 Deliberately **not advertised**, with feature queries reporting false and
 extension enablement failing:
 
 | Feature | Why not | Status / next |
 |---|---|---|
-| `VK_EXT_descriptor_indexing` | descriptor sets hold one descriptor per binding; runtime arrays, partially bound and update-after-bind descriptors are not implemented | not started |
-| `VK_KHR_buffer_device_address` | no `PhysicalStorageBuffer` pointers / `OpConvertUToPtr` in the compiler, so advertising the address space would be dishonest | not started (the flat host-address memory model would make the address query itself easy) |
 | `VK_KHR_shader_float_controls` execution modes, `VK_EXT_shader_atomic_float`, subgroup ops | not implemented | not claimed |
 
 ### Graphics stages (vertex / fragment)
@@ -865,15 +865,18 @@ one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing, indexed draws,
 geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, `vkCmdDispatchIndirect`, sparse binding, specialization
-constants, descriptor
-arrays, dynamic descriptor offsets, uniform/storage texel buffers,
+constants, runtime/image descriptor arrays, dynamic descriptor offsets,
+uniform/storage texel buffers,
 occlusion/pipeline-statistics query pools (creation is rejected loudly because
 no bounded counter exists), `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
 rendering with secondary command buffers/suspend-resume/MRT/stencil or a
-non-full render area, and queue-family ownership transfers.  The two optional extensions that are
-*not* advertised (`VK_EXT_descriptor_indexing`, `VK_KHR_buffer_device_address`)
-fail extension enablement with `VK_ERROR_EXTENSION_NOT_PRESENT`; their feature
-queries report false.
+non-full render area, and queue-family ownership transfers.  Descriptor arrays
+are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or
+image arrays).  Buffer device address is a host-RefBackend feature: on the RTL
+SimBackend the extension is not enumerated, the feature query is false, and a
+BDA device/pipeline is rejected with `VK_ERROR_EXTENSION_NOT_PRESENT` /
+`VK_ERROR_FEATURE_NOT_PRESENT` or a `PhysicalStorageBuffer` compiler
+diagnostic.
 
 Other gaps:
 

@@ -208,6 +208,7 @@ int main(int argc, char** argv) {
             if (i) js << ", ";
             js << "{\"set\": " << b.set << ", \"binding\": " << b.binding
                << ", \"kind\": " << static_cast<uint32_t>(b.kind)
+               << ", \"count\": " << b.count
                << ", \"const_bank_offset\": " << b.const_bank_offset << "}";
         }
         js << "],\n";

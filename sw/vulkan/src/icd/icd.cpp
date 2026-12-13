@@ -305,6 +305,8 @@ struct LayoutBinding {
     VkDescriptorType type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     uint32_t count = 1;
     VkShaderStageFlags stages = 0;
+    VkDescriptorBindingFlags flags = 0;
+    bool variable_count = false;
 };
 
 struct VkDescriptorSetLayout_T {
@@ -326,6 +328,7 @@ struct VkDescriptorPool_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
     uint32_t max_sets = 0;
+    VkDescriptorPoolCreateFlags flags = 0;
     std::vector<VkDescriptorSet_T*> sets;
 };
 
@@ -334,8 +337,13 @@ struct VkDescriptorSet_T {
     VkDevice_T* device = nullptr;
     VkDescriptorPool_T* pool = nullptr;
     VkDescriptorSetLayout_T* layout = nullptr;
-    std::map<uint32_t, AuroraBufferDesc> buffers;
+    // Buffer descriptor arrays: key = (binding << 32) | element.  A missing
+    // entry is either unwritten or, when the layout declares
+    // VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, deliberately unbound.
+    std::map<uint64_t, AuroraBufferDesc> buffers;
     std::map<uint32_t, AuroraImageDesc> images;
+    // Effective element count for a variable-count binding (last binding).
+    std::map<uint32_t, uint32_t> variable_counts;
 };
 
 enum class PipelineKind : uint32_t { Compute = 1, Graphics = 2 };
@@ -695,6 +703,10 @@ VkPhysicalDevice_T* physical_device() {
 
         VkPhysicalDeviceFeatures& f = g_physical.features;
         std::memset(&f, 0, sizeof f);
+        // Descriptor arrays are indexed dynamically in the shader; the
+        // descriptor-indexing extension adds the non-uniform/partial/variable
+        // binding flags below.
+        f.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -1159,6 +1171,8 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
+    {"VK_EXT_descriptor_indexing", 2},
+    {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
 };
 const ExtEntry* find_device_extension(const char* name) {
@@ -1580,6 +1594,8 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkGetDeviceMemoryCommitment),
     AURORA_FN(vkGetBufferMemoryRequirements),
     AURORA_FN(vkBindBufferMemory),
+    AURORA_FN(vkGetBufferDeviceAddress),
+    AURORA_FN(vkGetBufferDeviceAddressKHR),
     AURORA_FN(vkGetImageMemoryRequirements),
     AURORA_FN(vkBindImageMemory),
     AURORA_FN(vkCreateBuffer),
@@ -1737,6 +1753,9 @@ PFN_vkVoidFunction lookup_device(const char* name) {
 // Pipeline layout slot assignment and dispatch constant-bank construction
 // ---------------------------------------------------------------------------
 
+const LayoutBinding* find_layout_binding(const VkPipelineLayout_T* layout,
+                                         uint32_t set, uint32_t binding);
+
 VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
     struct B {
         uint32_t set;
@@ -1764,15 +1783,28 @@ VkResult assign_pipeline_layout_slots(VkPipelineLayout_T* layout) {
                   if (x.set != y.set) return x.set < y.set;
                   return x.binding < y.binding;
               });
-    if (bindings.size() > aurora::abi::DESCRIPTOR_MAX_SLOTS) {
-        ICD_ERROR("pipeline layout uses %zu bindings, max is %u",
-                  bindings.size(), aurora::abi::DESCRIPTOR_MAX_SLOTS);
+    uint32_t slots = 0;
+    for (const B& b : bindings) {
+        const LayoutBinding* lb = find_layout_binding(layout, b.set, b.binding);
+        if (!lb) {
+            ICD_ERROR("internal error: missing layout binding");
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        slots += lb->count ? lb->count : 1;
+    }
+    if (slots > aurora::abi::DESCRIPTOR_MAX_SLOTS) {
+        ICD_ERROR("pipeline layout uses %u descriptor slots, max is %u", slots,
+                  aurora::abi::DESCRIPTOR_MAX_SLOTS);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    for (size_t i = 0; i < bindings.size(); ++i)
-        layout->slot_offsets[{bindings[i].set, bindings[i].binding}] =
+    uint32_t cursor = 0;
+    for (const B& b : bindings) {
+        const LayoutBinding* lb = find_layout_binding(layout, b.set, b.binding);
+        layout->slot_offsets[{b.set, b.binding}] =
             aurora::abi::DESCRIPTOR_TABLE +
-            static_cast<uint32_t>(i) * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+            cursor * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+        cursor += lb->count ? lb->count : 1;
+    }
     return VK_SUCCESS;
 }
 
@@ -1828,6 +1860,18 @@ bool validate_used_binding_kinds(const VkPipelineLayout_T* layout,
                      " but the shader uses it as a " + want;
             return false;
         }
+        // The constant-bank slot layout must agree exactly: the compiler
+        // reserves one slot per shader-visible array element, the pipeline
+        // layout reserves descriptorCount, and the next binding's offset is
+        // derived from that count.
+        if (b.count != lb->count) {
+            *error = "descriptor set " + std::to_string(b.set) + " binding " +
+                     std::to_string(b.binding) + " has descriptorCount " +
+                     std::to_string(lb->count) +
+                     " but the shader declares a " + std::to_string(b.count) +
+                     "-element array";
+            return false;
+        }
     }
     return true;
 }
@@ -1839,12 +1883,13 @@ struct ResolvedDescriptor {
 };
 
 bool resolve_descriptor(const Cmd& cmd, uint32_t set, uint32_t binding,
-                        ResolvedDescriptor* out) {
+                        uint32_t element, ResolvedDescriptor* out) {
     for (const auto& kv : cmd.sets) {
         if (kv.first != set) continue;
         VkDescriptorSet_T* ds = kv.second;
         if (!ds || ds->h.magic != kMagic) return false;
-        auto it = ds->buffers.find(binding);
+        const uint64_t key = (static_cast<uint64_t>(binding) << 32) | element;
+        auto it = ds->buffers.find(key);
         if (it == ds->buffers.end()) return false;
         out->address = it->second.address;
         out->range = it->second.range;
@@ -2126,15 +2171,63 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                         &image->size, 8);
             continue;
         }
-        ResolvedDescriptor d;
-        if (!resolve_descriptor(cmd, b.set, b.binding, &d) || !d.valid) {
-            *error = "descriptor set " + std::to_string(b.set) + " binding " +
-                     std::to_string(b.binding) +
-                     " is not bound/written before the command";
-            return VK_ERROR_INITIALIZATION_FAILED;
+        // Storage/uniform buffers (possibly a descriptor array).  The
+        // compiler reserves one 16-byte slot per element; the last binding
+        // may allocate fewer elements than the layout maximum (variable
+        // descriptor count), in which case the remaining slots stay zero.
+        const uint32_t bc = b.count ? b.count : 1;
+        uint32_t effective = bc;
+        for (const auto& kv : cmd.sets) {
+            if (kv.first != b.set) continue;
+            VkDescriptorSet_T* ds = kv.second;
+            if (!ds || ds->h.magic != kMagic) continue;
+            auto vit = ds->variable_counts.find(b.binding);
+            if (vit != ds->variable_counts.end()) effective = vit->second;
         }
-        std::memcpy(constants->data() + b.const_bank_offset, &d.address, 8);
-        std::memcpy(constants->data() + b.const_bank_offset + 8, &d.range, 8);
+        bool partially_bound = false;
+        for (const auto& kv : cmd.sets) {
+            if (kv.first != b.set) continue;
+            VkDescriptorSet_T* ds = kv.second;
+            if (!ds || ds->h.magic != kMagic || !ds->layout) continue;
+            for (const LayoutBinding& lb : ds->layout->bindings)
+                if (lb.binding == b.binding &&
+                    (lb.flags & VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT))
+                    partially_bound = true;
+        }
+        for (uint32_t e = 0; e < bc; ++e) {
+            const uint32_t slot_off =
+                b.const_bank_offset + e * aurora::abi::DESCRIPTOR_SLOT_BYTES;
+            if (slot_off + aurora::abi::DESCRIPTOR_SLOT_BYTES >
+                constants->size()) {
+                *error = "descriptor array slot is outside the constant bank";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            ResolvedDescriptor d;
+            const bool present =
+                e < effective &&
+                resolve_descriptor(cmd, b.set, b.binding, e, &d) && d.valid;
+            if (!present) {
+                if (partially_bound ||
+                    (e >= effective &&
+                     b.const_bank_offset + bc *
+                             aurora::abi::DESCRIPTOR_SLOT_BYTES <=
+                         constants->size())) {
+                    // Unwritten/partially bound element: zero is a faulting
+                    // address, so an unguarded shader access fails loudly.
+                    const uint64_t zero = 0;
+                    std::memcpy(constants->data() + slot_off, &zero, 8);
+                    std::memcpy(constants->data() + slot_off + 8, &zero, 8);
+                    continue;
+                }
+                *error = "descriptor set " + std::to_string(b.set) +
+                         " binding " + std::to_string(b.binding) +
+                         " element " + std::to_string(e) +
+                         " is not bound/written before the command";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            std::memcpy(constants->data() + slot_off, &d.address, 8);
+            std::memcpy(constants->data() + slot_off + 8, &d.range, 8);
+        }
     }
     return VK_SUCCESS;
 }
@@ -5439,6 +5532,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->storageBuffer8BitAccess = VK_TRUE;
                 f->uniformAndStorageBuffer8BitAccess = VK_TRUE;
                 f->storagePushConstant8 = VK_FALSE;
+                // Descriptor arrays are implemented for storage buffers;
+                // sampled/storage image arrays and runtime arrays are not.
+                f->descriptorIndexing = VK_TRUE;
+                f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingPartiallyBound = VK_TRUE;
+                f->descriptorBindingVariableDescriptorCount = VK_TRUE;
+                // BDA needs 64-bit address arithmetic, which only the host
+                // RefBackend implements; do not advertise it on the RTL path.
+                f->bufferDeviceAddress =
+                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES: {
@@ -5529,13 +5633,18 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
-                // Descriptor arrays and partially bound descriptors are not
-                // implemented, so every flag stays false.
+                // The implemented slice is storage-buffer descriptor arrays
+                // (fixed or variable count) with update-after-bind and
+                // partial binding.  Image arrays and runtime arrays stay off.
                 auto* f = reinterpret_cast<
                     VkPhysicalDeviceDescriptorIndexingFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType =
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES;
+                f->shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                f->descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                f->descriptorBindingPartiallyBound = VK_TRUE;
+                f->descriptorBindingVariableDescriptorCount = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
@@ -5543,6 +5652,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                     VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
                 std::memset(f, 0, sizeof *f);
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+                f->bufferDeviceAddress =
+                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
                 break;
             }
             default:
@@ -5612,6 +5723,22 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
                 p->subgroupSize = 32;
                 p->supportedStages = VK_SHADER_STAGE_COMPUTE_BIT;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceDescriptorIndexingProperties*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
+                p->maxUpdateAfterBindDescriptorsInAllPools = 4096;
+                p->maxPerStageDescriptorUpdateAfterBindStorageBuffers =
+                    g_physical.props.limits.maxPerStageDescriptorStorageBuffers;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffers =
+                    g_physical.props.limits.maxDescriptorSetStorageBuffers;
+                p->maxPerStageUpdateAfterBindResources =
+                    g_physical.props.limits.maxPerStageResources;
+                p->maxDescriptorSetUpdateAfterBindStorageBuffersDynamic = 0;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ID_PROPERTIES: {
@@ -5844,8 +5971,15 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
     (void)physicalDevice;
     if (pLayerName) return VK_ERROR_LAYER_NOT_PRESENT;
     if (!pPropertyCount) return VK_ERROR_INITIALIZATION_FAILED;
-    const uint32_t count =
+    const uint32_t total =
         sizeof(kDeviceExtensions) / sizeof(kDeviceExtensions[0]);
+    const bool hide_bda = sim_backend_requested();
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < total; ++i)
+        if (!(hide_bda &&
+              std::strcmp(kDeviceExtensions[i].name,
+                          "VK_KHR_buffer_device_address") == 0))
+            ++count;
     if (!pProperties) {
         *pPropertyCount = count;
         return VK_SUCCESS;
@@ -5854,12 +5988,18 @@ vkEnumerateDeviceExtensionProperties(VkPhysicalDevice physicalDevice,
         *pPropertyCount = count;
         return VK_INCOMPLETE;
     }
-    for (uint32_t i = 0; i < count; ++i) {
-        std::memset(&pProperties[i], 0, sizeof pProperties[i]);
-        std::snprintf(pProperties[i].extensionName,
-                      sizeof pProperties[i].extensionName, "%s",
+    uint32_t out = 0;
+    for (uint32_t i = 0; i < total; ++i) {
+        if (hide_bda &&
+            std::strcmp(kDeviceExtensions[i].name,
+                        "VK_KHR_buffer_device_address") == 0)
+            continue;
+        std::memset(&pProperties[out], 0, sizeof pProperties[out]);
+        std::snprintf(pProperties[out].extensionName,
+                      sizeof pProperties[out].extensionName, "%s",
                       kDeviceExtensions[i].name);
-        pProperties[i].specVersion = kDeviceExtensions[i].spec_version;
+        pProperties[out].specVersion = kDeviceExtensions[i].spec_version;
+        ++out;
     }
     *pPropertyCount = count;
     return VK_SUCCESS;
@@ -5903,6 +6043,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                       name);
             return VK_ERROR_EXTENSION_NOT_PRESENT;
         }
+        if (sim_backend_requested() &&
+            std::strcmp(name, "VK_KHR_buffer_device_address") == 0) {
+            ICD_ERROR("vkCreateDevice: VK_KHR_buffer_device_address needs "
+                      "64-bit address arithmetic, which the RTL SimBackend "
+                      "does not implement");
+            return VK_ERROR_EXTENSION_NOT_PRESENT;
+        }
     }
     if (pCreateInfo->enabledLayerCount > 0) {
         ICD_ERROR("vkCreateDevice: device layers are not supported");
@@ -5930,12 +6077,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         }
     }
     if (pCreateInfo->pEnabledFeatures) {
-        const VkPhysicalDeviceFeatures& f = *pCreateInfo->pEnabledFeatures;
+        VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
+        // The one optional core feature that is executed: dynamic indexing of
+        // storage-buffer descriptor arrays.
+        f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
-                ICD_ERROR("vkCreateDevice: no optional VkPhysicalDeviceFeatures "
-                          "are supported by the Aurora Vulkan ICD");
+                ICD_ERROR("vkCreateDevice: an optional VkPhysicalDeviceFeature "
+                          "outside shaderStorageBufferArrayDynamicIndexing is "
+                          "not supported by the Aurora Vulkan ICD");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -5953,7 +6104,11 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2: {
                 const VkPhysicalDeviceFeatures2* f2 =
                     reinterpret_cast<const VkPhysicalDeviceFeatures2*>(s);
-                if (nonzero(&f2->features, sizeof f2->features)) {
+                VkPhysicalDeviceFeatures allowed_features = f2->features;
+                allowed_features.shaderStorageBufferArrayDynamicIndexing =
+                    VK_FALSE;
+                if (nonzero(&allowed_features,
+                            sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
                               "features are not supported");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -5990,6 +6145,13 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed.shaderInt8 = VK_TRUE;
                 allowed.storageBuffer8BitAccess = VK_TRUE;
                 allowed.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+                allowed.descriptorIndexing = VK_TRUE;
+                allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                allowed.descriptorBindingPartiallyBound = VK_TRUE;
+                allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
+                allowed.bufferDeviceAddress =
+                    sim_backend_requested() ? VK_FALSE : VK_TRUE;
                 const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->samplerMirrorClampToEdge);  // first feature field
                 const auto* ok = reinterpret_cast<const VkBool32*>(
@@ -6094,16 +6256,25 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceDescriptorIndexingFeatures*>(s);
-                const auto* p = reinterpret_cast<const VkBool32*>(
+                VkPhysicalDeviceDescriptorIndexingFeatures allowed{};
+                allowed.shaderStorageBufferArrayNonUniformIndexing = VK_TRUE;
+                allowed.descriptorBindingStorageBufferUpdateAfterBind = VK_TRUE;
+                allowed.descriptorBindingPartiallyBound = VK_TRUE;
+                allowed.descriptorBindingVariableDescriptorCount = VK_TRUE;
+                const auto* want = reinterpret_cast<const VkBool32*>(
                     &f->shaderInputAttachmentArrayDynamicIndexing);
+                const auto* ok = reinterpret_cast<const VkBool32*>(
+                    &allowed.shaderInputAttachmentArrayDynamicIndexing);
                 const size_t n = sizeof(*f) -
                                  offsetof(VkPhysicalDeviceDescriptorIndexingFeatures,
                                           shaderInputAttachmentArrayDynamicIndexing);
                 for (size_t i = 0; i < n / 4; ++i)
-                    if (p[i]) {
-                        ICD_ERROR("vkCreateDevice: VK_EXT_descriptor_indexing is "
-                                  "not implemented (runtime descriptor arrays "
-                                  "are unsupported)");
+                    if (want[i] && !ok[i]) {
+                        ICD_ERROR("vkCreateDevice: a descriptor-indexing "
+                                  "feature in the chain is not supported "
+                                  "(only storage-buffer arrays, partial "
+                                  "binding, update-after-bind and variable "
+                                  "descriptor count)");
                         return VK_ERROR_FEATURE_NOT_PRESENT;
                     }
                 break;
@@ -6111,11 +6282,16 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES: {
                 const auto* f = reinterpret_cast<
                     const VkPhysicalDeviceBufferDeviceAddressFeatures*>(s);
-                if (f->bufferDeviceAddress ||
-                    f->bufferDeviceAddressCaptureReplay) {
-                    ICD_ERROR("vkCreateDevice: VK_KHR_buffer_device_address is "
-                              "not advertised (no PhysicalStorageBuffer shader "
-                              "support)");
+                if (f->bufferDeviceAddressCaptureReplay ||
+                    f->bufferDeviceAddressMultiDevice) {
+                    ICD_ERROR("vkCreateDevice: bufferDeviceAddress capture "
+                              "replay and multi-device are not implemented");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->bufferDeviceAddress && sim_backend_requested()) {
+                    ICD_ERROR("vkCreateDevice: bufferDeviceAddress requires "
+                              "64-bit address arithmetic, which the RTL "
+                              "SimBackend does not implement");
                     return VK_ERROR_FEATURE_NOT_PRESENT;
                 }
                 break;
@@ -6693,6 +6869,47 @@ vkBindBufferMemory(VkDevice device, VkBuffer buffer, VkDeviceMemory memory,
     b->memory_offset = memoryOffset;
     b->device_address = m->base + memoryOffset;
     return VK_SUCCESS;
+}
+
+// VK_KHR_buffer_device_address / Vulkan 1.2 core.  Device memory is host
+// memory whose address is the device virtual address, so the query is direct.
+// Buffers must have been created with
+// VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT; the returned address is 16-byte
+// aligned (the device-address alignment advertised by the implementation).
+extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+vkGetBufferDeviceAddress(VkDevice device,
+                         const VkBufferDeviceAddressInfo* pInfo) {
+    if (!valid_device(device) || !pInfo || !pInfo->buffer) {
+        ICD_ERROR("vkGetBufferDeviceAddress: invalid buffer info");
+        return 0;
+    }
+    VkDevice_T* dev = reinterpret_cast<VkDevice_T*>(device);
+    if (dev->backend && dev->backend->requires_narrow_addresses()) {
+        ICD_ERROR("vkGetBufferDeviceAddress: the RTL SimBackend cannot express "
+                  "PhysicalStorageBuffer addresses");
+        return 0;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(pInfo->buffer);
+    if (!is_obj(&b->h, ObjType::Buffer)) {
+        ICD_ERROR("vkGetBufferDeviceAddress: invalid buffer handle");
+        return 0;
+    }
+    if (!(b->usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) {
+        ICD_ERROR("vkGetBufferDeviceAddress: buffer was not created with "
+                  "VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT");
+        return 0;
+    }
+    if (!b->bound) {
+        ICD_ERROR("vkGetBufferDeviceAddress: buffer is not bound to memory");
+        return 0;
+    }
+    return static_cast<VkDeviceAddress>(b->device_address);
+}
+
+extern "C" VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+vkGetBufferDeviceAddressKHR(VkDevice device,
+                            const VkBufferDeviceAddressInfo* pInfo) {
+    return vkGetBufferDeviceAddress(device, pInfo);
 }
 
 extern "C" VKAPI_ATTR VkResult VKAPI_CALL
@@ -7626,12 +7843,35 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
     (void)pAllocator;
     if (!valid_device(device) || !pCreateInfo || !pSetLayout)
         return VK_ERROR_INITIALIZATION_FAILED;
+    const VkDescriptorSetLayoutBindingFlagsCreateInfo* flags_info = nullptr;
+    for (const VkBaseInStructure* s = reinterpret_cast<const VkBaseInStructure*>(
+             pCreateInfo->pNext);
+         s; s = s->pNext) {
+        if (s->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO) {
+            flags_info = reinterpret_cast<
+                const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(s);
+        }
+    }
+    if (flags_info && flags_info->bindingCount != 0 &&
+        flags_info->bindingCount != pCreateInfo->bindingCount) {
+        ICD_ERROR("vkCreateDescriptorSetLayout: bindingFlags count %u does "
+                  "not match bindingCount %u", flags_info->bindingCount,
+                  pCreateInfo->bindingCount);
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkDescriptorSetLayout_T* l = new_obj<VkDescriptorSetLayout_T>();
     l->h.type = ObjType::DescriptorSetLayout;
     l->device = reinterpret_cast<VkDevice_T*>(device);
+    uint32_t highest_binding = 0;
+    for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i)
+        highest_binding = std::max(highest_binding, pCreateInfo->pBindings[i].binding);
     for (uint32_t i = 0; i < pCreateInfo->bindingCount; ++i) {
         const VkDescriptorSetLayoutBinding& b =
             pCreateInfo->pBindings[i];
+        const bool buffer_type =
+            b.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+            b.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
         if (b.descriptorType != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
             b.descriptorType != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER &&
@@ -7645,9 +7885,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
-        if (b.descriptorCount != 1) {
-            ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount %u is not "
-                      "supported (only 1)",
+        if (b.descriptorCount == 0) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount must be "
+                      "at least 1");
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (b.descriptorCount > 1 && !buffer_type) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount %u for "
+                      "descriptor type %d is not supported (arrays are "
+                      "implemented for storage/uniform buffers only)",
+                      b.descriptorCount, static_cast<int>(b.descriptorType));
+            free_obj(l);
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (b.descriptorCount > 32) {
+            ICD_ERROR("vkCreateDescriptorSetLayout: descriptorCount %u "
+                      "exceeds the 32-element descriptor-array limit",
                       b.descriptorCount);
             free_obj(l);
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -7657,6 +7911,44 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorSetLayout(
         lb.type = b.descriptorType;
         lb.count = b.descriptorCount;
         lb.stages = b.stageFlags;
+        if (flags_info) {
+            lb.flags = flags_info->pBindingFlags[i];
+            if (lb.flags & ~(VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                             VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT |
+                             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: unsupported descriptor "
+                          "binding flags 0x%x", lb.flags);
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if ((lb.flags & (VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+                             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT)) &&
+                !buffer_type) {
+                ICD_ERROR("vkCreateDescriptorSetLayout: partially-bound and "
+                          "update-after-bind descriptors are implemented for "
+                          "buffers only");
+                free_obj(l);
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            lb.variable_count =
+                (lb.flags &
+                 VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0;
+            if (lb.variable_count) {
+                if (b.binding != highest_binding) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: a variable-count "
+                              "binding must be the highest binding");
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (!buffer_type) {
+                    ICD_ERROR("vkCreateDescriptorSetLayout: variable "
+                              "descriptor count is implemented for buffers "
+                              "only");
+                    free_obj(l);
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+            }
+        }
         l->bindings.push_back(lb);
     }
     *pSetLayout = reinterpret_cast<VkDescriptorSetLayout>(l);
@@ -7683,6 +7975,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(
     p->h.type = ObjType::DescriptorPool;
     p->device = reinterpret_cast<VkDevice_T*>(device);
     p->max_sets = pCreateInfo->maxSets;
+    p->flags = pCreateInfo->flags;
     *pDescriptorPool = reinterpret_cast<VkDescriptorPool>(p);
     return VK_SUCCESS;
 }
@@ -7727,6 +8020,22 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
         ICD_ERROR("vkAllocateDescriptorSets: descriptor pool exhausted");
         return VK_ERROR_OUT_OF_POOL_MEMORY;
     }
+    const VkDescriptorSetVariableDescriptorCountAllocateInfo* var_info =
+        nullptr;
+    for (const VkBaseInStructure* b = reinterpret_cast<const VkBaseInStructure*>(
+             pAllocateInfo->pNext);
+         b; b = b->pNext) {
+        if (b->sType ==
+            VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO)
+            var_info = reinterpret_cast<
+                const VkDescriptorSetVariableDescriptorCountAllocateInfo*>(b);
+    }
+    if (var_info && var_info->descriptorSetCount != 0 &&
+        var_info->descriptorSetCount != pAllocateInfo->descriptorSetCount) {
+        ICD_ERROR("vkAllocateDescriptorSets: variable descriptor count arrays "
+                  "do not match descriptorSetCount");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; ++i) {
         VkDescriptorSetLayout_T* layout =
             reinterpret_cast<VkDescriptorSetLayout_T*>(
@@ -7738,6 +8047,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkAllocateDescriptorSets(
         s->device = reinterpret_cast<VkDevice_T*>(device);
         s->pool = pool;
         s->layout = layout;
+        // Record the effective count for every variable-count binding.
+        for (const LayoutBinding& lb : layout->bindings) {
+            if (!lb.variable_count) continue;
+            uint32_t n = lb.count;
+            if (var_info && var_info->pDescriptorCounts) {
+                const uint32_t requested = var_info->pDescriptorCounts[i];
+                if (requested == 0 || requested > lb.count) {
+                    ICD_ERROR("vkAllocateDescriptorSets: variable descriptor "
+                              "count %u is outside 1..%u", requested,
+                              lb.count);
+                    free_obj(s);
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                n = requested;
+            }
+            s->variable_counts[lb.binding] = n;
+        }
         pool->sets.push_back(s);
         pDescriptorSets[i] = reinterpret_cast<VkDescriptorSet>(s);
     }
@@ -7890,33 +8216,77 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkUpdateDescriptorSets(
             set->images[w.dstBinding] = d;
             continue;
         }
-        if (w.descriptorCount != 1 || !w.pBufferInfo) {
-            ICD_ERROR("vkUpdateDescriptorSets: descriptorCount must be 1 and "
-                      "pBufferInfo must be set");
+        if (w.descriptorCount == 0 || !w.pBufferInfo) {
+            ICD_ERROR("vkUpdateDescriptorSets: buffer descriptorCount must be "
+                      "nonzero and pBufferInfo must be set");
             continue;
         }
-        const VkDescriptorBufferInfo& bi = w.pBufferInfo[0];
-        VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
-        if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
-            ICD_ERROR("vkUpdateDescriptorSets: buffer is not bound to memory");
-            set->buffers.erase(w.dstBinding);
+        const LayoutBinding* lb = nullptr;
+        if (set->layout) {
+            for (const LayoutBinding& candidate : set->layout->bindings)
+                if (candidate.binding == w.dstBinding) lb = &candidate;
+        }
+        if (!lb) {
+            ICD_ERROR("vkUpdateDescriptorSets: binding %u is not declared by "
+                      "the descriptor set layout", w.dstBinding);
             continue;
         }
-        if (bi.offset > b->size) {
-            ICD_ERROR("vkUpdateDescriptorSets: descriptor offset out of range");
+        if (lb->type != w.descriptorType) {
+            ICD_ERROR("vkUpdateDescriptorSets: binding %u has layout type %d "
+                      "but is updated as type %d", w.dstBinding,
+                      static_cast<int>(lb->type),
+                      static_cast<int>(w.descriptorType));
             continue;
         }
-        uint64_t range = bi.range;
-        if (range == VK_WHOLE_SIZE) range = b->size - bi.offset;
-        if (range > b->size - bi.offset) {
-            ICD_ERROR("vkUpdateDescriptorSets: descriptor range out of bounds");
+        uint32_t max_count = lb->count;
+        auto vit = set->variable_counts.find(w.dstBinding);
+        if (vit != set->variable_counts.end()) max_count = vit->second;
+        if (w.descriptorCount > max_count) {
+            ICD_ERROR("vkUpdateDescriptorSets: binding %u update has %u "
+                      "descriptors but the set has %u", w.dstBinding,
+                      w.descriptorCount, max_count);
             continue;
         }
-        AuroraBufferDesc d;
-        d.address = b->device_address + bi.offset;
-        d.range = range;
-        d.valid = true;
-        set->buffers[w.dstBinding] = d;
+        for (uint32_t e = 0; e < w.descriptorCount; ++e) {
+            const uint64_t key =
+                (static_cast<uint64_t>(w.dstBinding) << 32) | e;
+            const VkDescriptorBufferInfo& bi = w.pBufferInfo[e];
+            if (bi.buffer == VK_NULL_HANDLE) {
+                if (lb->flags &
+                    VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT) {
+                    set->buffers.erase(key);
+                    continue;
+                }
+                ICD_ERROR("vkUpdateDescriptorSets: binding %u element %u has "
+                          "a null buffer but is not partially bound",
+                          w.dstBinding, e);
+                continue;
+            }
+            VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(bi.buffer);
+            if (!is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+                ICD_ERROR("vkUpdateDescriptorSets: buffer is not bound to "
+                          "memory");
+                set->buffers.erase(key);
+                continue;
+            }
+            if (bi.offset > b->size) {
+                ICD_ERROR("vkUpdateDescriptorSets: descriptor offset out of "
+                          "range");
+                continue;
+            }
+            uint64_t range = bi.range;
+            if (range == VK_WHOLE_SIZE) range = b->size - bi.offset;
+            if (range > b->size - bi.offset) {
+                ICD_ERROR("vkUpdateDescriptorSets: descriptor range out of "
+                          "bounds");
+                continue;
+            }
+            AuroraBufferDesc d;
+            d.address = b->device_address + bi.offset;
+            d.range = range;
+            d.valid = true;
+            set->buffers[key] = d;
+        }
     }
 }
 

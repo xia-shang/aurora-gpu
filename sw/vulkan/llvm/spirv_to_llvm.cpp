@@ -112,6 +112,8 @@ enum SpvOp : uint16_t {
     OpUConvert = 113,
     OpSConvert = 114,
     OpFConvert = 115,
+    OpConvertPtrToU = 117,
+    OpConvertUToPtr = 120,
     OpBitcast = 124,
     OpSNegate = 126,
     OpFNegate = 127,
@@ -283,6 +285,7 @@ enum SpvStorage : uint32_t {
     StorageFunction = 7,
     StoragePushConstant = 9,
     StorageStorageBuffer = 12,
+    StoragePhysicalStorageBuffer = 5349,
 };
 
 // SPIR-V scope and memory-semantics values (SPIR-V 1.6 §3.27).  The AISA v1
@@ -456,6 +459,7 @@ struct Ptr {
         Coop,
         SampledImage,
         StorageImage,
+        Physical,
     } space = Space::Function;
     uint32_t cur_type = 0;
     uint32_t storage = 0;
@@ -481,6 +485,12 @@ struct Ptr {
     // This pointer came from a vector/matrix helper parameter.  Reads are
     // fine; writes would only update the caller's copy, so they are rejected.
     bool helper_aggregate = false;
+    // A descriptor-array storage-buffer variable: the first OpAccessChain
+    // index selects one of `descriptor_count` adjacent 16-byte descriptor
+    // slots instead of indexing buffer memory.  PhysicalStorageBuffer
+    // pointers are carried as inttoptr/ptrtoint around a 64-bit address.
+    bool descriptor_array = false;
+    uint32_t descriptor_count = 1;
 };
 
 std::string decode_string(const std::vector<uint32_t>& ops, size_t* index) {
@@ -1074,6 +1084,9 @@ private:
         if (t.kind == Type::Bool) return "i1";
         if (t.kind == Type::Int && t.width < 32) return "i32";
         if (t.kind == Type::Float && t.width == 16) return "i16";
+        // Function/private pointer variables hold the 64-bit address; the
+        // inttoptr materialisation happens on load (see load()).
+        if (t.kind == Type::Pointer) return "i64";
         return llvm_scalar(t);
     }
 
@@ -1372,6 +1385,7 @@ private:
         struct D {
             uint32_t set, binding, id;
             aurora::BindingSlot::Kind kind;
+            uint32_t count;
         };
         std::vector<D> descs;
         for (const auto& kv : variables_) {
@@ -1431,13 +1445,54 @@ private:
                        v.storage != StorageUniform) {
                 continue;
             }
+            // Descriptor arrays: only the StorageBuffer storage class has an
+            // implemented array path (the constant-bank slot table).  A
+            // sampler/image array would need a per-element TEX/storage-image
+            // descriptor and is rejected loudly.
+            uint32_t count = 1;
+            if (v.storage == StorageStorageBuffer) {
+                const Type* vt = type_of(v.type);
+                const Type* pt =
+                    vt && vt->kind == Type::Pointer ? type_of(vt->elem)
+                                                    : nullptr;
+                if (!pt) return fail(error, "descriptor variable has a bad "
+                                           "type");
+                if (pt->kind == Type::Array || pt->kind == Type::RuntimeArray) {
+                    if (pt->kind == Type::RuntimeArray)
+                        return fail(error,
+                                    "runtime descriptor arrays are not "
+                                    "supported; declare a fixed array size "
+                                    "(bounded descriptor arrays only)");
+                    auto lit = array_lengths_.find(vt->elem);
+                    if (lit == array_lengths_.end() || lit->second == 0)
+                        return fail(error,
+                                    "descriptor array '" + v.name +
+                                        "' has an unknown length");
+                    count = lit->second;
+                    if (count > 32)
+                        return fail(error,
+                                    "descriptor array '" + v.name +
+                                        "' has " + std::to_string(count) +
+                                        " elements; the maximum is 32");
+                }
+            } else if (v.storage == StorageUniformConstant) {
+                const Type* vt = type_of(v.type);
+                const Type* pt =
+                    vt && vt->kind == Type::Pointer ? type_of(vt->elem)
+                                                    : nullptr;
+                if (pt && (pt->kind == Type::Array ||
+                           pt->kind == Type::RuntimeArray))
+                    return fail(error,
+                                "descriptor arrays of sampled/storage images "
+                                "are not supported (use storage buffers)");
+            }
             auto dit = decorations_.find(kv.first);
             if (dit == decorations_.end() || !dit->second.has_binding ||
                 !dit->second.has_set)
                 return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
-                             kind});
+                             kind, count});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1448,6 +1503,7 @@ private:
             slot.set = descs[i].set;
             slot.binding = descs[i].binding;
             slot.kind = descs[i].kind;
+            slot.count = descs[i].count;
             if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
                 if (it == opts_.binding_offsets.end())
@@ -1458,11 +1514,16 @@ private:
                                            std::to_string(slot.binding));
                 slot.const_bank_offset = it->second;
             } else {
-                slot.const_bank_offset =
-                    0x100 + static_cast<uint32_t>(i) * 16;
+                // Auto-assignment packs descriptor arrays into consecutive
+                // 16-byte slots.
+                static constexpr uint32_t kFirst = 0x100;
+                uint32_t cursor = kFirst;
+                for (size_t k = 0; k < i; ++k)
+                    cursor += 16 * descs[k].count;
+                slot.const_bank_offset = cursor;
             }
             if (slot.const_bank_offset < 0x100 ||
-                slot.const_bank_offset + 16 > 0x800)
+                slot.const_bank_offset + 16 * slot.count > 0x800)
                 return fail(error, "descriptor slot offset out of range");
             bindings_.push_back(slot);
             if (descs[i].kind == aurora::BindingSlot::Kind::SampledImage)
@@ -1473,8 +1534,10 @@ private:
                 storage_slots_[descs[i].id] =
                     abi::storage_image_descriptor_offset(
                         slot.const_bank_offset);
-            else
+            else {
                 buffer_slots_[descs[i].id] = slot.const_bank_offset;
+                descriptor_counts_[descs[i].id] = descs[i].count;
+            }
         }
         return true;
     }
@@ -1823,6 +1886,7 @@ private:
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
                  "declare ptr @aurora.buffer(i32)",
+                 "declare ptr @aurora.buffer_array(i32, i32, i32)",
                  "declare ptr @aurora.shared(i32)",
                  "declare ptr @aurora.stage_in(i32)",
                  "declare ptr @aurora.stage_out(i32)",
@@ -1952,12 +2016,26 @@ private:
             p.cur_type = vt->elem;
             p.storage = v.storage;
             switch (v.storage) {
-                case StorageStorageBuffer:
+                case StorageStorageBuffer: {
                     // The descriptor base is materialised lazily at first use
                     // so long straight-line shaders with many buffers do not
                     // keep every 64-bit descriptor pair live at once.
                     p.space = Ptr::Space::Storage;
+                    auto cit = descriptor_counts_.find(kv.first);
+                    const uint32_t count =
+                        cit == descriptor_counts_.end() ? 1 : cit->second;
+                    if (count > 1) {
+                        const Type* at = type_of(p.cur_type);
+                        if (!at || (at->kind != Type::Array &&
+                                    at->kind != Type::RuntimeArray))
+                            return fail(error,
+                                        "descriptor array metadata does not "
+                                        "match the variable type");
+                        p.descriptor_array = true;
+                        p.descriptor_count = count;
+                    }
                     break;
+                }
                 case StorageUniformConstant: {
                     // The sampler/image handle is not a memory pointer: it is
                     // the constant-bank offset resolved at OpLoad.  Storage
@@ -2116,6 +2194,7 @@ private:
             case OpConvertFToU: case OpConvertFToS:
             case OpConvertSToF: case OpConvertUToF:
             case OpBitcast: case OpFConvert: case OpSConvert: case OpUConvert:
+            case OpConvertUToPtr: case OpConvertPtrToU:
             case OpPhi:
             case OpSDot: case OpUDot: case OpSUDot:
             case OpSDotAccSat: case OpUDotAccSat: case OpSUDotAccSat:
@@ -2363,6 +2442,33 @@ private:
             const uint32_t idx_id = ins.args[k];
             const Type* cur = type_of(p.cur_type);
             if (!cur) return fail(error, "access chain has unknown type");
+            if (p.descriptor_array &&
+                (cur->kind == Type::Array ||
+                 cur->kind == Type::RuntimeArray)) {
+                // The first index into a descriptor array selects a
+                // constant-bank slot, not buffer memory.  AISA LDC has an
+                // immediate offset, so lower the selection to the
+                // @aurora.buffer_array intrinsic (LDC + SETP + predicated
+                // MOV over the bounded array).
+                auto sit = buffer_slots_.find(p.var_id);
+                if (sit == buffer_slots_.end())
+                    return fail(error,
+                                "descriptor array has no constant-bank slot");
+                Emitted idx;
+                if (!operand(idx_id, &idx, error)) return false;
+                if (idx.is_vector() || (idx.ty != "i32" && idx.ty != "i64"))
+                    return fail(error,
+                                "descriptor array index must be a 32/64-bit "
+                                "integer");
+                p.llvm = tmp_expr(
+                    "call ptr @aurora.buffer_array(i32 " +
+                    std::to_string(sit->second) + ", " + idx.ty + " " +
+                    idx.text + ", i32 " +
+                    std::to_string(p.descriptor_count) + ")");
+                p.descriptor_array = false;
+                p.cur_type = cur->elem;
+                continue;
+            }
             if (cur->kind == Type::Struct) {
                 uint32_t member = 0;
                 if (!constant_u32(idx_id, &member))
@@ -2583,6 +2689,67 @@ private:
         return true;
     }
 
+    // ----- PhysicalStorageBuffer (VK_KHR_buffer_device_address) ----------
+    // OpConvertUToPtr turns a 64-bit device address into a shader pointer.
+    // The LLVM IR carries that as inttoptr -> opaque ptr; the AISA backend
+    // represents a global pointer as the (lo,hi) address pair, so the full
+    // 64-bit address survives into LDG/STG and IMAD.WIDE address arithmetic.
+    bool convert_u_to_ptr(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpConvertUToPtr");
+        const uint32_t result_type = ins.args[0];
+        const Type* rt = type_of(result_type);
+        if (!rt || rt->kind != Type::Pointer)
+            return fail(error,
+                        "OpConvertUToPtr result must be a pointer type");
+        if (rt->width != StoragePhysicalStorageBuffer)
+            return fail(error,
+                        "OpConvertUToPtr requires the "
+                        "PhysicalStorageBuffer storage class");
+        Emitted a;
+        if (!operand(ins.args[2], &a, error)) return false;
+        if (a.ty != "i64")
+            return fail(error,
+                        "OpConvertUToPtr address must be a 64-bit integer");
+        Ptr p;
+        p.space = Ptr::Space::Physical;
+        p.cur_type = rt->elem;
+        p.llvm = tmp_expr("inttoptr i64 " + a.text + " to ptr");
+        ptrs_[ins.args[1]] = p;
+        // Also expose the integer form so a Function-storage pointer variable
+        // can be written without a second conversion.
+        Emitted e;
+        e.ty = "i64";
+        e.uniform = a.uniform;
+        e.text = a.text;
+        values_[ins.args[1]] = e;
+        return true;
+    }
+
+    bool convert_ptr_to_u(const Insn& ins, std::string* error) {
+        if (ins.args.size() < 3)
+            return fail(error, "malformed OpConvertPtrToU");
+        const Type* rt = type_of(ins.args[0]);
+        if (!rt || rt->kind != Type::Int || rt->width != 64)
+            return fail(error,
+                        "OpConvertPtrToU result must be a 64-bit integer");
+        auto pit = ptrs_.find(ins.args[2]);
+        if (pit == ptrs_.end())
+            return fail(error,
+                        "OpConvertPtrToU operand is not a pointer");
+        Ptr p = pit->second;
+        ensure_base(&p);
+        flush_ptr(&p);
+        if (p.llvm.empty())
+            return fail(error, "OpConvertPtrToU pointer has no address");
+        Emitted e;
+        e.ty = "i64";
+        e.uniform = false;
+        e.text = tmp_expr("ptrtoint ptr " + p.llvm + " to i64");
+        values_[ins.args[1]] = e;
+        return true;
+    }
+
     bool load(const Insn& ins, std::string* error) {
         if (ins.args.size() < 3) return fail(error, "malformed OpLoad");
         const uint32_t result_type = ins.args[0];
@@ -2593,6 +2760,31 @@ private:
         Ptr p = pit->second;
         const Type* rt = type_of(result_type);
         if (!rt) return fail(error, "OpLoad has an unknown type");
+        if (rt->kind == Type::Pointer) {
+            // Load a PhysicalStorageBuffer pointer value (for example the
+            // next-node address in a linked list).  The address is a 64-bit
+            // integer in memory; the shader pointer is the same pair.
+            if (!p.scalars.empty())
+                return fail(error,
+                            "pointer loads from aggregate slots are not "
+                            "supported");
+            Ptr q = p;
+            ensure_base(&q);
+            flush_ptr(&q);
+            if (q.llvm.empty())
+                return fail(error, "pointer load from a pointer with no base");
+            Emitted e;
+            e.ty = "i64";
+            e.uniform = false;
+            e.text = tmp_expr("load i64, ptr " + q.llvm + ", align 8");
+            Ptr np;
+            np.space = Ptr::Space::Physical;
+            np.cur_type = rt->elem;
+            np.llvm = tmp_expr("inttoptr i64 " + e.text + " to ptr");
+            ptrs_[result_id] = np;
+            values_[result_id] = e;
+            return true;
+        }
         if (p.space == Ptr::Space::Coop) {
             Emitted e;
             e.coop = true;
@@ -2860,6 +3052,24 @@ private:
         if (!operand(value_id, &v, error)) return false;
         if (p.space == Ptr::Space::Push || p.space == Ptr::Space::InputBuiltin)
             return fail(error, "store to a read-only storage class");
+        const Type* st = type_of(p.cur_type);
+        if (st && st->kind == Type::Pointer) {
+            // Store a PhysicalStorageBuffer pointer value.  Both the
+            // inttoptr result and a pointer loaded from memory carry the raw
+            // 64-bit address in `values_`.
+            if (v.ty != "i64")
+                return fail(error,
+                            "pointer store requires a 64-bit address value");
+            Ptr q = p;
+            ensure_base(&q);
+            flush_ptr(&q);
+            if (q.llvm.empty())
+                return fail(error,
+                            "pointer store to a pointer with no base");
+            emit_line("store i64 " + v.text + ", ptr " + q.llvm +
+                      ", align 8");
+            return true;
+        }
         if (p.helper_aggregate)
             return fail(error,
                         "writes to vector/matrix helper parameters are not "
@@ -4853,6 +5063,20 @@ private:
                 return derivative_insn(ins, error);
             case OpVariable:
                 return true;  // prologue
+            case OpConvertUToPtr:
+                return convert_u_to_ptr(ins, error);
+            case OpConvertPtrToU:
+                return convert_ptr_to_u(ins, error);
+            case OpBitcast: {
+                if (ins.args.size() < 3)
+                    return fail(error, "malformed OpBitcast");
+                const Type* rt = type_of(ins.args[0]);
+                if (rt && rt->kind == Type::Pointer)
+                    return convert_u_to_ptr(ins, error);
+                if (ptrs_.count(ins.args[2]))
+                    return convert_ptr_to_u(ins, error);
+                return convert(ins, error);
+            }
             case OpLoad: return load(ins, error);
             case OpStore: return store(ins, error);
             case OpAccessChain:
@@ -4929,7 +5153,6 @@ private:
             case OpConvertFToS:
             case OpConvertSToF:
             case OpConvertUToF:
-            case OpBitcast:
             case OpSNegate:
             case OpFNegate:
             case OpFConvert:
@@ -5163,6 +5386,7 @@ private:
     std::map<uint32_t, uint32_t> input_builtins_;
     std::map<uint32_t, std::string> ext_imports_;
     std::map<uint32_t, uint32_t> buffer_slots_;
+    std::map<uint32_t, uint32_t> descriptor_counts_;
     std::map<uint32_t, uint32_t> storage_slots_;
     std::map<uint32_t, uint32_t> texture_slots_;
     std::map<uint32_t, uint32_t> workgroup_offsets_;
