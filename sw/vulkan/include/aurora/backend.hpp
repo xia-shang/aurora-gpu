@@ -345,6 +345,10 @@ struct RasterJob {
     uint32_t index_count = 0;
     int32_t vertex_offset = 0;
     uint32_t vertex_base_index = 0;
+    // G6.1c: primitive restart for indexed strips/fans. The assembler treats
+    // the format's reset value as a segment boundary and emits only primitives
+    // fully inside one segment; `prim_count` is already the post-restart count.
+    bool primitive_restart = false;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid

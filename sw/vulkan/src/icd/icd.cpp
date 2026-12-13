@@ -342,6 +342,7 @@ struct GraphicsPipelineState {
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    bool primitive_restart = false;
     VkViewport viewport{};
     VkRect2D scissor{};
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
@@ -2997,6 +2998,20 @@ bool index_element_bytes(VkIndexType type, uint32_t* out) {
     }
 }
 
+// Primitive-restart reset value for the supported index types.
+bool index_restart_value(VkIndexType type, uint32_t* out) {
+    switch (type) {
+        case VK_INDEX_TYPE_UINT16:
+            *out = 0xFFFFu;
+            return true;
+        case VK_INDEX_TYPE_UINT32:
+            *out = 0xFFFFFFFFu;
+            return true;
+        default:
+            return false;
+    }
+}
+
 // Reads the draw's index values and validates the bound index buffer range.
 VkResult read_draw_indices(VkDevice_T* device, const Cmd& cmd,
                            std::vector<uint32_t>* indices,
@@ -3054,8 +3069,44 @@ struct DrawInputs {
     uint32_t staged_count = 0;  // vertex records the host stages
     uint32_t base_vertex = 0;   // RTL vertexBaseIndex (indexed draws)
     uint32_t prim_count = 0;
+    // Three topology positions per output primitive. A position indexes the
+    // draw's index list (0 = firstIndex) for indexed draws, or the vertex
+    // stream for non-indexed draws. Primitive restart makes this mapping
+    // non-arithmetic, so both the RTL host glue and RefBackend consume it.
+    std::vector<uint32_t> prim_slots;
     std::vector<uint32_t> indices;
 };
+
+// Expands the draw's index list into post-restart primitive topology
+// positions. A reset value ends the current strip/fan; only windows fully
+// inside one segment generate a primitive. The strip winding parity and the
+// fan origin are segment-local.
+void restart_primitive_slots(VkPrimitiveTopology topology,
+                             const std::vector<uint32_t>& indices,
+                             uint32_t reset, std::vector<uint32_t>* slots) {
+    slots->clear();
+    size_t begin = 0;
+    for (size_t i = 0; i <= indices.size(); ++i) {
+        if (i != indices.size() && indices[i] != reset) continue;
+        const size_t len = i - begin;
+        if (len >= 3) {
+            for (uint32_t j = 0; j + 2 < len; ++j) {
+                if (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
+                    slots->push_back(static_cast<uint32_t>(begin) +
+                                     j + (j & 1u));
+                    slots->push_back(static_cast<uint32_t>(begin) +
+                                     j + ((j & 1u) ^ 1u));
+                    slots->push_back(static_cast<uint32_t>(begin) + j + 2u);
+                } else {
+                    slots->push_back(static_cast<uint32_t>(begin));
+                    slots->push_back(static_cast<uint32_t>(begin) + j + 1u);
+                    slots->push_back(static_cast<uint32_t>(begin) + j + 2u);
+                }
+            }
+        }
+        begin = i + 1;
+    }
+}
 
 // Bring-up bound on the vertex range an indexed draw may touch. Sparse index
 // buffers are staged as one contiguous range, so a huge spread is rejected
@@ -3067,21 +3118,49 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
                              std::string* error) {
     *out = DrawInputs{};
     const VkPrimitiveTopology topology = p->graphics.topology;
+    const bool restart =
+        p->graphics.primitive_restart &&
+        topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     if (!cmd.indexed) {
         out->fetch_first = cmd.first_vertex;
         out->staged_count = cmd.vertex_count;
         out->base_vertex = 0;
         out->prim_count = topology_primitive_count(topology,
                                                    cmd.vertex_count);
+        out->prim_slots.reserve(3ull * out->prim_count);
+        for (uint32_t t = 0; t < out->prim_count; ++t) {
+            uint32_t pos[3];
+            topology_positions(topology, t, pos);
+            out->prim_slots.insert(out->prim_slots.end(), pos, pos + 3);
+        }
         return VK_SUCCESS;
     }
     VkResult vr = read_draw_indices(device, cmd, &out->indices, error);
     if (vr != VK_SUCCESS) return vr;
-    out->prim_count = topology_primitive_count(topology, cmd.index_count);
+    uint32_t reset = 0;
+    if (restart && !index_restart_value(cmd.index_type, &reset)) {
+        *error = "vkCmdDrawIndexed: primitive restart needs a UINT16 or "
+                 "UINT32 index buffer";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    if (restart) {
+        restart_primitive_slots(topology, out->indices, reset,
+                                &out->prim_slots);
+        out->prim_count = static_cast<uint32_t>(out->prim_slots.size() / 3);
+    } else {
+        out->prim_count = topology_primitive_count(topology, cmd.index_count);
+        out->prim_slots.reserve(3ull * out->prim_count);
+        for (uint32_t t = 0; t < out->prim_count; ++t) {
+            uint32_t pos[3];
+            topology_positions(topology, t, pos);
+            out->prim_slots.insert(out->prim_slots.end(), pos, pos + 3);
+        }
+    }
     if (out->prim_count == 0) return VK_SUCCESS;
     int64_t min_eff = std::numeric_limits<int64_t>::max();
     int64_t max_eff = std::numeric_limits<int64_t>::min();
-    for (uint32_t raw : out->indices) {
+    for (uint32_t pos : out->prim_slots) {
+        const uint32_t raw = out->indices[pos];
         const int64_t eff =
             static_cast<int64_t>(cmd.vertex_offset) + raw;
         if (eff < 0 || eff > static_cast<int64_t>(0xFFFFFFFFu)) {
@@ -3094,6 +3173,8 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
         min_eff = std::min(min_eff, eff);
         max_eff = std::max(max_eff, eff);
     }
+    // A draw with primitives always references at least three index slots. A
+    // draw made entirely of reset values has prim_count 0 (handled above).
     const uint64_t staged =
         static_cast<uint64_t>(max_eff) - static_cast<uint64_t>(min_eff) + 1u;
     if (staged == 0 || staged > kMaxIndexedStagedVertices) {
@@ -3459,6 +3540,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.index_first = cmd.first_index;
     rj.index_count = cmd.index_count;
     rj.index_format = cmd.index_type == VK_INDEX_TYPE_UINT32 ? 1u : 0u;
+    rj.primitive_restart = p->graphics.primitive_restart;
     if (cmd.indexed) {
         rj.index_base = cmd.index_buffer->device_address + cmd.index_offset;
     }
@@ -3608,8 +3690,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
-        uint32_t prim_pos[3];
-        topology_positions(p->graphics.topology, prim_index, prim_pos);
+        const uint32_t* prim_pos = din.prim_slots.data() + 3ull * prim_index;
         auto prim_slot = [&](int k) -> uint32_t {
             if (!cmd.indexed) return prim_pos[k];
             const int64_t eff =
@@ -4175,11 +4256,10 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     // gather the interpolated inputs per fragment ----
     const std::vector<uint32_t>& frag_locs = fi.input_locations;
     auto prim_slot = [&](uint32_t prim, uint32_t k) -> uint32_t {
-        uint32_t pos[3];
-        topology_positions(p->graphics.topology, prim, pos);
-        if (!cmd.indexed) return pos[k];
+        const uint32_t pos = din.prim_slots[3ull * prim + k];
+        if (!cmd.indexed) return pos;
         const int64_t eff =
-            static_cast<int64_t>(cmd.vertex_offset) + din.indices[pos[k]];
+            static_cast<int64_t>(cmd.vertex_offset) + din.indices[pos];
         return static_cast<uint32_t>(eff - din.base_vertex);
     };
     std::vector<aurora::RasterVertex> rverts(3ull * din.prim_count);
@@ -8095,15 +8175,23 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineInputAssemblyStateCreateInfo& ias =
             *ci.pInputAssemblyState;
-        if ((ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
-             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
-             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) ||
-            ias.primitiveRestartEnable != VK_FALSE) {
+        if (ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP &&
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN) {
             ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST, "
-                      "TRIANGLE_STRIP and TRIANGLE_FAN without primitive "
-                      "restart are supported (topology %d, restart %d)",
-                      static_cast<int>(ias.topology),
-                      static_cast<int>(ias.primitiveRestartEnable));
+                      "TRIANGLE_STRIP and TRIANGLE_FAN are supported "
+                      "(topology %d)",
+                      static_cast<int>(ias.topology));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        // Primitive restart is bounded to strips/fans, matching Vulkan's
+        // requirement that list topologies leave it disabled.
+        if (ias.primitiveRestartEnable != VK_FALSE &&
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST) {
+            ICD_ERROR("vkCreateGraphicsPipelines: primitive restart requires "
+                      "a strip or fan topology (topology %d)",
+                      static_cast<int>(ias.topology));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -8395,6 +8483,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                                       vis.pVertexAttributeDescriptions +
                                           vis.vertexAttributeDescriptionCount);
         p->graphics.topology = ias.topology;
+        p->graphics.primitive_restart =
+            ias.primitiveRestartEnable != VK_FALSE;
         p->graphics.viewport = vp;
         p->graphics.scissor = sc;
         p->graphics.cull_mode = cull;
