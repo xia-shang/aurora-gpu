@@ -1705,6 +1705,68 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       fprintf(stderr, "script: timestamp done in %llu cycles (head=0x%x ack=%u)\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_CP_RING_HEAD),
               host_read(REG_CP_FENCE_ACK_LO));
+    } else if (cmd == "F") {
+      // Commit a CP FENCE sequence into the device timeline fence ack:
+      //   F <ringImageAddr> <sequence>
+      // The ring holds one FENCE command.  This is the device-fence side of a
+      // Vulkan timeline semaphore signal on the RTL path; the script only
+      // succeeds when the CP retires the command and FENCE_ACK reaches the
+      // requested sequence.
+      std::string rs, sq;
+      if (!(ss >> rs >> sq)) { fprintf(stderr, "script %d: bad F\n", lineno); return false; }
+      const uint64_t ring = std::strtoull(rs.c_str(), nullptr, 0);
+      const uint64_t seq = std::strtoull(sq.c_str(), nullptr, 0);
+      if (seq == 0) { fprintf(stderr, "script %d: F sequence must be non-zero\n", lineno); return false; }
+      constexpr uint16_t REG_CP_ENABLE = 0x0180;
+      constexpr uint16_t REG_CP_RING_BASE = 0x0184;
+      constexpr uint16_t REG_CP_RING_SIZE = 0x0188;
+      constexpr uint16_t REG_CP_RING_TAIL = 0x018c;
+      constexpr uint16_t REG_CP_RING_HEAD = 0x0190;
+      constexpr uint16_t REG_CP_FENCE_SEQ_LO = 0x0194;
+      constexpr uint16_t REG_CP_FENCE_SEQ_HI = 0x0198;
+      constexpr uint16_t REG_CP_FENCE_ACK_LO = 0x019c;
+      constexpr uint16_t REG_CP_FENCE_ACK_HI = 0x01a0;
+      constexpr uint16_t REG_CP_IRQ_CLEAR = 0x01ac;
+      constexpr uint16_t REG_CP_CLEAR_FAULT = 0x01b8;
+      host_write(REG_CP_ENABLE, 0);
+      host_write(REG_CP_CLEAR_FAULT, 1);
+      host_write(REG_CP_IRQ_CLEAR, 0x7);
+      put_word(ring + 0, 5);                 // FENCE
+      put_word(ring + 4, 0);
+      put_word64(ring + 8, seq);
+      host_write(REG_CP_RING_BASE, (uint32_t)ring);
+      host_write(REG_CP_RING_SIZE, 64);
+      host_write(REG_CP_FENCE_SEQ_LO, (uint32_t)seq);
+      host_write(REG_CP_FENCE_SEQ_HI, (uint32_t)(seq >> 32));
+      host_write(REG_CP_ENABLE, 1);
+      host_write(REG_CP_RING_TAIL, 16);
+      const uint64_t t0 = cycle_count;
+      bool done = false;
+      while (cycle_count - t0 < max_cycles) {
+        step();
+        if ((cycle_count & 0x3f) == 0 && host_read(REG_CP_RING_HEAD) >= 16u) {
+          const uint64_t ack =
+              (uint64_t)host_read(REG_CP_FENCE_ACK_LO) |
+              ((uint64_t)host_read(REG_CP_FENCE_ACK_HI) << 32);
+          if (ack >= seq) { done = true; break; }
+        }
+      }
+      if (!done) {
+        fprintf(stderr, "script: fence TIMEOUT after %llu cycles (head=0x%x status=0x%x)\n",
+                (unsigned long long)(cycle_count - t0),
+                host_read(REG_CP_RING_HEAD), host_read(0x01b0));
+        return false;
+      }
+      host_write(REG_CP_ENABLE, 0);
+      l2_sync();
+      const uint64_t ack =
+          (uint64_t)host_read(REG_CP_FENCE_ACK_LO) |
+          ((uint64_t)host_read(REG_CP_FENCE_ACK_HI) << 32);
+      fprintf(stderr,
+              "script: fence done in %llu cycles (head=0x%x cp_ack=%llu)\n",
+              (unsigned long long)(cycle_count - t0), host_read(REG_CP_RING_HEAD),
+              (unsigned long long)ack);
+      if (ack < seq) return false;
     } else if (cmd == "D") {
       std::string a, n, p;
       if (!(ss >> a >> n >> p)) { fprintf(stderr, "script %d: bad D\n", lineno); return false; }

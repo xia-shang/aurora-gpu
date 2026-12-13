@@ -423,6 +423,7 @@ public:
     DispatchResult rop(const RopJob& job, Memory& memory) override;
     bool write_timestamp(Memory& memory, uint64_t dest,
                          std::string* error) override;
+    bool signal_timeline(uint64_t value, std::string* error) override;
 
 private:
     DispatchResult failure(FaultCode code, const std::string& msg) const;
@@ -1404,6 +1405,53 @@ bool SimBackendImpl::write_timestamp(Memory& memory, uint64_t dest,
                  static_cast<unsigned long long>(dest_img),
                  static_cast<unsigned long long>(raw),
                  static_cast<unsigned long long>(value),
+                 static_cast<unsigned long long>(cycles));
+    return true;
+}
+
+bool SimBackendImpl::signal_timeline(uint64_t value, std::string* error) {
+    if (value == 0) {
+        if (error)
+            *error = "a timeline semaphore signal value must be non-zero on "
+                     "the CP fence path";
+        return false;
+    }
+    // No device allocations are touched by a pure FENCE command; a zeroed
+    // image is enough for the simulator harness and keeps the signal cheap
+    // compared with relocating every live allocation.
+    Relocated rel;
+    rel.image.assign(static_cast<size_t>(kImageBytes), 0);
+    Memory empty;
+    // The script harness reports the legacy host-grid STATUS word at exit.
+    // Prime it with a one-instruction EXIT kernel (AISA CTRL.EXIT) exactly like
+    // the CP TIMESTAMP path; the FENCE command that follows is the actual
+    // device-side timeline signal.
+    const uint64_t exit_word = 0x30c0000000000000ull;  // aisa::make_exit()
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script = "L " + hex64(kCodeBase) + " 1 1 " +
+                               hex64(kConstBase) + " 0\n" + "F " +
+                               hex64(kTimestampRing) + " " +
+                               std::to_string(value) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log, err;
+    if (!run_script(empty, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP FENCE: " + err;
+        return false;
+    }
+    uint64_t cycles = 0, ack = 0;
+    if (!find_u64_after(log, "script: fence done in ", &cycles) ||
+        !find_u64_after(log, "cp_ack=", &ack) || ack < value) {
+        if (error)
+            *error = "the RTL CP FENCE command did not acknowledge timeline "
+                     "value " + std::to_string(value) +
+                     " (log: " + one_line_tail(log, 400) + ")";
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: timeline signal %llu via CP FENCE, ack=%llu, "
+                 "%llu cycles\n",
+                 static_cast<unsigned long long>(value),
+                 static_cast<unsigned long long>(ack),
                  static_cast<unsigned long long>(cycles));
     return true;
 }
