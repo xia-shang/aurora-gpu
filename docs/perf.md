@@ -459,7 +459,7 @@ or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
 
-### 3.5 Early-Z pass (`0x14e0..0x14f4`, G6.3)
+### 3.5 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, G6.3)
 
 The ROP's depth-test-only early-Z pass has its own control/counter window.
 It sits at `0x14e0` because the earlier windows are occupied
@@ -473,6 +473,15 @@ reads in the `0x4xx` range; the G6.4 ROP v2 registers there stay write-only.
 | `0x14ec` | `ROP_EZ_REJECTED` | RO | fragments rejected before fragment shading |
 | `0x14f0` | `ROP_EZ_SHADED` | RO | fragments surviving to the fragment shader |
 | `0x14f4` | `ROP_EZ_CYCLES` | RO | cycles of the last early-Z pass |
+| `0x150c` | `ROP_DEPTH_BOUNDS` | RW | bit0: enable Vulkan inclusive depth bounds |
+| `0x1510` | `ROP_DEPTH_BOUNDS_MIN` | RW | inclusive lower bound in raw attachment units |
+| `0x1514` | `ROP_DEPTH_BOUNDS_MAX` | RW | inclusive upper bound in raw attachment units |
+| `0x1518` | `ROP_DEPTH_BIAS` | RW | signed constant depth bias in storage units |
+| `0x151c` | `ROP_HIZ` | RW | bit0: build/use the conservative 8×8 Hi-Z table |
+| `0x15a0` | `ROP_HIZ_TILES` | RO | 8×8 tiles built by the last early-Z job |
+| `0x15a4` | `ROP_HIZ_TILES_REJECTED` | RO | distinct tiles rejected by Hi-Z |
+| `0x15a8` | `ROP_HIZ_FRAGS_SKIPPED` | RO | fragments skipped by a tile rejection |
+| `0x15ac` | `ROP_HIZ_CYCLES` | RO | early-Z cycles with Hi-Z enabled |
 
 The pass reads each 64-byte fragment record, depth-tests it against the
 current depth attachment, compacts survivors in place, and writes the
@@ -482,6 +491,23 @@ image is unchanged. It is restricted to 1×, no stencil, no fast clear/resolve
 (fault 3 otherwise). The counters persist across a following normal ROP job
 so the host can read them after the draw completes; they are replaced by the
 next early-Z job.
+
+With `ROP_HIZ` set, the same job first rebuilds a one-level 8×8 tile min/max
+table from the current depth attachment. The table is job-local: it is never
+reused across draws, so an attachment change or a prior depth write cannot
+leave a stale bound. Only monotone LESS/LEQUAL/GREATER/GEQUAL compares are
+eligible; tile rejection is conservative (LESS/LEQUAL against the tile
+maximum, GREATER/GEQUAL against the minimum). EQUAL/NOTEQUAL/NEVER, stencil,
+clear/resolve, MSAA, a depth-writing job, or a tile grid larger than 256
+entries (128×128) fault loudly (`ROP_FAULT=3`). `ROP_EZ_TESTED`,
+`ROP_EZ_REJECTED` and `ROP_EZ_SHADED` stay exact; the Hi-Z counters are
+additional evidence. Rebuild/rejection costs are included in
+`ROP_EZ_CYCLES`/`ROP_HIZ_CYCLES`.
+
+`ROP_DEPTH_BOUNDS_MIN`/`MAX` are compared inclusively against the final
+(format-masked, biased, saturated) depth in both early-Z and the late ROP. The
+constant bias is added exactly once; the ICD maps one Vulkan `r` unit to one
+stored-depth unit and rejects a non-zero slope factor loudly.
 
 ---
 

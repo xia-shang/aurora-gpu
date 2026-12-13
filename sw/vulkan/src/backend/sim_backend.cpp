@@ -1045,7 +1045,8 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.index_first) + " " +
                   std::to_string(job.vertex_offset) + " " +
                   std::to_string(job.vertex_base_index) + " " +
-                  std::to_string(job.primitive_restart ? 1 : 0) + "\n";
+                  std::to_string(job.primitive_restart ? 1 : 0) + " " +
+                  std::to_string(job.depth_clamp ? 1 : 0) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +
@@ -1282,7 +1283,12 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         hex64(job.resolve_enable ? resolve_img : 0) + " " +
         (job.resolve_enable ? "1" : "0") + " " +
         (job.early_z ? "1" : "0") + " " +
-        (job.early_z ? hex64(count_img) : "0x0") + "\n";
+        (job.early_z ? hex64(count_img) : "0x0") + " " +
+        (job.depth_bounds_enable ? "1" : "0") + " " +
+        std::to_string(job.depth_bounds_min) + " " +
+        std::to_string(job.depth_bounds_max) + " " +
+        std::to_string(job.depth_bias) + " " +
+        (job.hiz_enable ? "1" : "0") + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -1318,6 +1324,17 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
                 result.ez_rejected = zr;
                 result.ez_shaded = zs;
                 result.ez_cycles = zc;
+            }
+        }
+        const size_t hz = log.rfind("hz=");
+        if (hz != std::string::npos) {
+            unsigned long long ht = 0, hr = 0, hs = 0, hc = 0;
+            if (std::sscanf(log.c_str() + hz, "hz=%llu/%llu/%llu/%llu",
+                            &ht, &hr, &hs, &hc) == 4) {
+                result.ez_hz_tiles = ht;
+                result.ez_hz_tiles_rejected = hr;
+                result.ez_hz_frags_skipped = hs;
+                result.ez_hz_cycles = hc;
             }
         }
     }

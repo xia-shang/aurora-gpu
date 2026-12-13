@@ -63,6 +63,7 @@ static constexpr uint16_t REG_ASM_INDEX_FORMAT = 0x206c;
 static constexpr uint16_t REG_ASM_INDEX_FIRST = 0x2070;
 static constexpr uint16_t REG_ASM_VERTEX_OFFSET = 0x2074;
 static constexpr uint16_t REG_ASM_VERTEX_BASE_INDEX = 0x2078;
+static constexpr uint16_t REG_ASM_DEPTH_CLAMP = 0x2080;
 static constexpr uint16_t REG_ASM_RESTART = 0x207c;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
@@ -104,6 +105,15 @@ static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
 static constexpr uint16_t REG_ROP_EZ_REJECTED = 0x14ec;
 static constexpr uint16_t REG_ROP_EZ_SHADED = 0x14f0;
 static constexpr uint16_t REG_ROP_EZ_CYCLES = 0x14f4;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS = 0x150c;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS_MIN = 0x1510;
+static constexpr uint16_t REG_ROP_DEPTH_BOUNDS_MAX = 0x1514;
+static constexpr uint16_t REG_ROP_DEPTH_BIAS = 0x1518;
+static constexpr uint16_t REG_ROP_HIZ = 0x151c;
+static constexpr uint16_t REG_ROP_HIZ_TILES = 0x15a0;
+static constexpr uint16_t REG_ROP_HIZ_TILES_REJECTED = 0x15a4;
+static constexpr uint16_t REG_ROP_HIZ_FRAGS_SKIPPED = 0x15a8;
+static constexpr uint16_t REG_ROP_HIZ_CYCLES = 0x15ac;
 
 // GPU firmware / front-end processor window (keep in sync with Host.scala and
 // sw/gpu-fw/gpu_mcu.h). The MCU boots from its private 16 KiB SRAM; the host
@@ -1417,6 +1427,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       int32_t asm_vertex_offset = 0;
       uint32_t asm_vertex_base = 0;
       uint32_t asm_restart = 0;
+      uint32_t asm_depth_clamp = 0;
       std::string ptag;
       if (ss >> ptag) {
         if (ptag != "P") {
@@ -1443,6 +1454,9 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         std::string restart;
         if (ss >> restart)
           asm_restart = (uint32_t)std::strtoul(restart.c_str(), nullptr, 0) & 1u;
+        std::string dclamp;
+        if (ss >> dclamp)
+          asm_depth_clamp = (uint32_t)std::strtoul(dclamp.c_str(), nullptr, 0) & 1u;
       }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
@@ -1470,6 +1484,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ASM_VERTEX_OFFSET, (uint32_t)asm_vertex_offset);
       host_write(REG_ASM_VERTEX_BASE_INDEX, asm_vertex_base);
       host_write(REG_ASM_RESTART, asm_restart);
+      host_write(REG_ASM_DEPTH_CLAMP, asm_depth_clamp);
       host_write(REG_ASM_START, 1);
       uint64_t ta = cycle_count;
       if (!wait_status(REG_ASM_STATUS, 0x2, 0x4, ta, max_cycles, "assemble"))
@@ -1608,6 +1623,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_RESOLVE_ENABLE, (uint32_t)num(30, 0) & 1u);
       host_write(REG_ROP_EZ_COUNT_OUT, (uint32_t)num(32, 0));
       host_write(REG_ROP_EARLY_Z, (uint32_t)num(31, 0) & 1u);
+      host_write(REG_ROP_DEPTH_BOUNDS, (uint32_t)num(33, 0) & 1u);
+      host_write(REG_ROP_DEPTH_BOUNDS_MIN, (uint32_t)num(34, 0));
+      host_write(REG_ROP_DEPTH_BOUNDS_MAX, (uint32_t)num(35, 0xFFFFFFFFu));
+      host_write(REG_ROP_DEPTH_BIAS, (uint32_t)num(36, 0));
+      host_write(REG_ROP_HIZ, (uint32_t)num(37, 0) & 1u);
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -1616,11 +1636,16 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         return false;
       }
       fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
-              "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u\n",
+              "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u "
+              "hz=%u/%u/%u/%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
               host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES),
               host_read(REG_ROP_EZ_TESTED), host_read(REG_ROP_EZ_REJECTED),
-              host_read(REG_ROP_EZ_SHADED), host_read(REG_ROP_EZ_CYCLES));
+              host_read(REG_ROP_EZ_SHADED), host_read(REG_ROP_EZ_CYCLES),
+              host_read(REG_ROP_HIZ_TILES),
+              host_read(REG_ROP_HIZ_TILES_REJECTED),
+              host_read(REG_ROP_HIZ_FRAGS_SKIPPED),
+              host_read(REG_ROP_HIZ_CYCLES));
     } else if (cmd == "T") {
       // Commit a CP TIMESTAMP into device memory:
       //   T <destImageAddr> <ringImageAddr>

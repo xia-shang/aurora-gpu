@@ -313,6 +313,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmVertexOffset = RegInit(0.S(32.W))
   val asmVertexBaseIndex = RegInit(0.U(32.W))
   val asmRestart = RegInit(false.B)
+  val asmDepthClamp = RegInit(false.B)
   val asmStart = RegInit(false.B)
   asmStart := false.B
   val asmDone = RegInit(false.B)
@@ -358,6 +359,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropEzRejected = RegInit(0.U(32.W))
   val ropEzShaded = RegInit(0.U(32.W))
   val ropEzCycles = RegInit(0.U(32.W))
+  // G6.3b depth state and Hi-Z counters.
+  val ropDepthBoundsEnable = RegInit(false.B)
+  val ropDepthBoundsMin = RegInit(0.U(32.W))
+  val ropDepthBoundsMax = RegInit("hFFFFFFFF".U(32.W))
+  val ropDepthBias = RegInit(0.S(32.W))
+  val ropHizEnable = RegInit(false.B)
+  val ropHizTiles = RegInit(0.U(32.W))
+  val ropHizTilesRejected = RegInit(0.U(32.W))
+  val ropHizFragsSkipped = RegInit(0.U(32.W))
+  val ropHizCycles = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -668,6 +679,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_EZ_REJECTED.U(16.W) -> ropEzRejected,
       HostRegs.ROP_EZ_SHADED.U(16.W) -> ropEzShaded,
       HostRegs.ROP_EZ_CYCLES.U(16.W) -> ropEzCycles,
+      HostRegs.ROP_DEPTH_BOUNDS.U(16.W) -> Cat(0.U(31.W), ropDepthBoundsEnable),
+      HostRegs.ROP_DEPTH_BOUNDS_MIN.U(16.W) -> ropDepthBoundsMin,
+      HostRegs.ROP_DEPTH_BOUNDS_MAX.U(16.W) -> ropDepthBoundsMax,
+      HostRegs.ROP_DEPTH_BIAS.U(16.W) -> ropDepthBias.asUInt,
+      HostRegs.ROP_HIZ.U(16.W) -> Cat(0.U(31.W), ropHizEnable),
+      HostRegs.ROP_HIZ_TILES.U(16.W) -> ropHizTiles,
+      HostRegs.ROP_HIZ_TILES_REJECTED.U(16.W) -> ropHizTilesRejected,
+      HostRegs.ROP_HIZ_FRAGS_SKIPPED.U(16.W) -> ropHizFragsSkipped,
+      HostRegs.ROP_HIZ_CYCLES.U(16.W) -> ropHizCycles,
       HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(28.W), ropSamples),
       HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(24.W), ropSampleMask),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
@@ -878,6 +898,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_VERTEX_OFFSET.U(16.W)) { asmVertexOffset := io.host.wdata.asSInt }
       is(HostRegs.ASM_VERTEX_BASE_INDEX.U(16.W)) { asmVertexBaseIndex := io.host.wdata }
       is(HostRegs.ASM_RESTART.U(16.W)) { asmRestart := io.host.wdata(0) }
+      is(HostRegs.ASM_DEPTH_CLAMP.U(16.W)) { asmDepthClamp := io.host.wdata(0) }
       is(HostRegs.ASM_START.U(16.W)) {
         when(io.host.wdata(0)) {
           asmStart := true.B
@@ -922,6 +943,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_RESOLVE_ENABLE.U(16.W)) { ropResolveEnable := io.host.wdata(0) }
       is(HostRegs.ROP_EARLY_Z.U(16.W)) { ropEarlyZ := io.host.wdata(0) }
       is(HostRegs.ROP_EZ_COUNT_OUT.U(16.W)) { ropCountOut := io.host.wdata }
+      is(HostRegs.ROP_DEPTH_BOUNDS.U(16.W)) { ropDepthBoundsEnable := io.host.wdata(0) }
+      is(HostRegs.ROP_DEPTH_BOUNDS_MIN.U(16.W)) { ropDepthBoundsMin := io.host.wdata }
+      is(HostRegs.ROP_DEPTH_BOUNDS_MAX.U(16.W)) { ropDepthBoundsMax := io.host.wdata }
+      is(HostRegs.ROP_DEPTH_BIAS.U(16.W)) { ropDepthBias := io.host.wdata.asSInt }
+      is(HostRegs.ROP_HIZ.U(16.W)) { ropHizEnable := io.host.wdata(0) }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1292,6 +1318,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   asm.io.vpH := asmVpH
   asm.io.depthMin := asmDepthMin
   asm.io.depthMax := asmDepthMax
+  asm.io.depthClamp := asmDepthClamp
   asm.io.cullFront := asmCull(0)
   asm.io.cullBack := asmCull(1)
   asm.io.frontCcw := asmFrontCcw
@@ -1348,6 +1375,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.countOut :=
     Mux(cpEnableSrc, cp.io.rop.countOut,
         Cat(0.U((c.addrBits - 32).W), ropCountOut))
+  // Depth bounds/bias and Hi-Z are host/ICD-path features; the CP DRAW
+  // descriptor still carries only the legacy 2-bit depth subset.
+  rop.io.cfg.depthBoundsEnable := Mux(cpEnableSrc, false.B, ropDepthBoundsEnable)
+  rop.io.cfg.depthBoundsMin := Mux(cpEnableSrc, 0.U, ropDepthBoundsMin)
+  rop.io.cfg.depthBoundsMax := Mux(cpEnableSrc, "hFFFFFFFF".U(32.W), ropDepthBoundsMax)
+  rop.io.cfg.depthBias := Mux(cpEnableSrc, 0.S, ropDepthBias)
+  rop.io.cfg.hizEnable := Mux(cpEnableSrc, false.B, ropHizEnable)
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault
@@ -1359,6 +1393,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     ropEzRejected := rop.io.zRejected
     ropEzShaded := rop.io.zShaded
     ropEzCycles := rop.io.zCycles
+    ropHizTiles := rop.io.zHzTiles
+    ropHizTilesRejected := rop.io.zHzTilesRejected
+    ropHizFragsSkipped := rop.io.zHzFragsSkipped
+    ropHizCycles := rop.io.zHzCycles
     when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
   }
 

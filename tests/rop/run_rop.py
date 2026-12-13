@@ -7,9 +7,9 @@ The script:
   2. compiles ``tests/rop/tb_rop.cpp`` against it with Verilator,
   3. generates a 128 KiB (2048-line) memory image plus the job list, drives
      the ROP, and
-  4. compares every per-job memory dump, ``passed``, ``fault``, ``cleared``
-     and ``clear_lines`` against the independent model in
-     ``tests/test_rop_model.py``.
+  4. compares every per-job memory dump, ``passed``, ``fault``, ``cleared``,
+     ``clear_lines`` and the early-Z/Hi-Z counters against the independent
+     model in ``tests/test_rop_model.py``.
 
 Run from the repository root::
 
@@ -121,6 +121,11 @@ class Job:
     clear_stencil: int = 0
     early_z: bool = False
     count_out: int = 0
+    depth_bounds_enable: bool = False
+    depth_bounds_min: int = 0
+    depth_bounds_max: int = 0xFFFFFFFF
+    depth_bias: int = 0
+    hiz_enable: bool = False
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -154,6 +159,11 @@ class Job:
             clear_stencil=self.clear_stencil,
             early_z=self.early_z,
             count_out=self.count_out,
+            depth_bounds_enable=self.depth_bounds_enable,
+            depth_bounds_min=self.depth_bounds_min,
+            depth_bounds_max=self.depth_bounds_max,
+            depth_bias=self.depth_bias,
+            hiz_enable=self.hiz_enable,
         )
 
 
@@ -671,6 +681,89 @@ def build_jobs(mem: bytearray) -> list[Job]:
         depth_enable=True, depth_write=True, depth_func=DEPTH_LESS,
         blend_mode=BLEND_SRC_ALPHA, write_mask=0xF,
     ))
+    base += 0x100
+
+    # 37..41: G6.3b Hi-Z, depth bounds and constant bias. Each job clears a
+    # small 8x8 depth tile so its bounds are deterministic, then exercises one
+    # feature. The four fragments share the single 8x8 tile.
+    hiz_depth = 50
+    jobs.append(Job(
+        label="Hi-Z seed fully-occluded tile",
+        frag_base=base, fragments=[], frag_count=0, width=8, height=8,
+        clear_mask=2, clear_depth=hiz_depth,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z rejects a fully occluded tile",
+        frag_base=base,
+        fragments=[Fragment(x, 0, depth=80, color=rgba(x, 0, 0, 0xFF))
+                   for x in range(4)],
+        width=8, height=8, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=base + 0x800,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z seed partially-visible tile",
+        frag_base=base, fragments=[], frag_count=0, width=8, height=8,
+        clear_mask=2, clear_depth=100,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="Hi-Z keeps visible fragments in an uncertain tile",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=50, color=rgba(1, 0, 0, 0xFF)),
+                   Fragment(1, 0, depth=50, color=rgba(2, 0, 0, 0xFF)),
+                   Fragment(2, 0, depth=150, color=rgba(3, 0, 0, 0xFF)),
+                   Fragment(3, 0, depth=150, color=rgba(4, 0, 0, 0xFF))],
+        width=8, height=8, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True, hiz_enable=True,
+        count_out=base + 0x800,
+    ))
+    base += 0x100
+
+    # Depth bounds are inclusive and apply in the late ROP and early-Z. ALWAYS
+    # isolates the bounds test: only the endpoint value survives.
+    jobs.append(Job(
+        label="depth bounds inclusive late-Z",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=100, color=rgba(1, 1, 1, 0xFF)),
+                   Fragment(1, 0, depth=101, color=rgba(2, 2, 2, 0xFF))],
+        width=8, height=8, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_ALWAYS, depth_bounds_enable=True,
+        depth_bounds_min=100, depth_bounds_max=100,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="depth bounds early-Z two-sided",
+        frag_base=base,
+        fragments=[Fragment(x, 1, depth=d, color=rgba(x, 0, 0, 0xFF))
+                   for x, d in enumerate((50, 100, 150, 151))],
+        width=8, height=8, depth_enable=True, depth_write=False,
+        depth_func=DEPTH_LESS, early_z=True,
+        depth_bounds_enable=True, depth_bounds_min=100,
+        depth_bounds_max=150, count_out=base + 0x800,
+    ))
+    base += 0x100
+
+    # Constant bias is an integer depth offset applied once before the test and
+    # the late write: 105 - 5 = 100 must be stored (and pass LESS vs 100? no,
+    # ALWAYS is used so the stored value is the evidence).
+    jobs.append(Job(
+        label="constant bias applied once before depth write",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=105, color=rgba(9, 9, 9, 0xFF))],
+        width=8, height=8, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_ALWAYS, depth_bias=-5,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="negative bias saturates at zero",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=0, color=rgba(7, 7, 7, 0xFF))],
+        width=8, height=8, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_ALWAYS, depth_bias=-10,
+    ))
 
     return jobs
 
@@ -711,6 +804,8 @@ def scenario_line(cfg: RopConfig) -> str:
         # sync with tb_rop.cpp and sim/main.cpp.
         1, 0xF, 0, 0,
         int(cfg.early_z), cfg.count_out,
+        int(cfg.depth_bounds_enable), cfg.depth_bounds_min,
+        cfg.depth_bounds_max, cfg.depth_bias, int(cfg.hiz_enable),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 
@@ -746,9 +841,10 @@ def run() -> int:
     for line in proc.stdout.splitlines():
         m = re.match(
             r"job (\d+) passed=(\d+) fault=(\d+) cleared=(\d+) lines=(\d+) "
-            r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+)", line)
+            r"cycles=(\d+) ez=(\d+)/(\d+)/(\d+) ezcycles=(\d+) "
+            r"hz=(\d+)/(\d+)/(\d+)/(\d+)", line)
         if m:
-            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 11))
+            reported[int(m.group(1))] = tuple(int(m.group(k)) for k in range(2, 15))
 
     expected = bytearray(mem)
     failures = 0
@@ -762,6 +858,7 @@ def run() -> int:
             continue
         passed, fault, cleared, lines_out, cycles = reported[i][:5]
         z_tested, z_rejected, z_shaded = reported[i][5:8]
+        hz_tiles, hz_rej, hz_skip, hz_cycles = reported[i][9:13]
         want = (result.passed, result.fault, result.cleared, result.clear_lines)
         ok = (passed, fault, cleared, lines_out) == want
         if cfg.early_z:
@@ -771,6 +868,15 @@ def run() -> int:
                 print(f"[rop] job {i} ({job.label}): early-Z counters "
                       f"{z_tested}/{z_rejected}/{z_shaded} want "
                       f"{result.z_tested}/{result.z_rejected}/{result.z_shaded}")
+        if cfg.hiz_enable:
+            ok = ok and (hz_tiles, hz_rej, hz_skip) == (
+                result.hz_tiles, result.hz_tiles_rejected,
+                result.hz_frags_skipped)
+            if not ok:
+                print(f"[rop] job {i} ({job.label}): Hi-Z counters "
+                      f"{hz_tiles}/{hz_rej}/{hz_skip} want "
+                      f"{result.hz_tiles}/{result.hz_tiles_rejected}/"
+                      f"{result.hz_frags_skipped}")
         actual_mem = open(DUMP.format(i), "rb").read() if os.path.exists(DUMP.format(i)) else b""
         mem_ok = actual_mem == bytes(expected)
         detail = ""

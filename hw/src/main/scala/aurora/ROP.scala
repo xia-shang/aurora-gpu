@@ -69,6 +69,23 @@ class RopConfig(c: AuroraConfig) extends Record {
   // unwritten (the engine reads the `passed` port instead).
   val countOut = UInt(c.addrBits.W)
 
+  // G6.3b depth bounds / constant bias. The bounds are raw attachment
+  // comparison values (24-bit for D24/D24S8, 32-bit for D32) and are inclusive:
+  // a fragment passes when min <= depth <= max. `depthBias` is an integer
+  // offset in storage units, applied once before the bounds/depth test (and
+  // before the late depth write). Depth clamp itself is a primitive-assembler
+  // policy (skip the near/far clip planes); the biased value always saturates
+  // to the attachment's representable [0, max] domain here.
+  val depthBoundsEnable = Bool()
+  val depthBoundsMin = UInt(32.W)
+  val depthBoundsMax = UInt(32.W)
+  val depthBias = SInt(32.W)
+  // Conservative one-level Hi-Z for the 1x, no-stencil, no-clear early-Z path.
+  // When set, the early-Z job first builds an 8x8 tile min/max table from the
+  // current depth attachment and rejects whole tiles whose bound proves every
+  // fragment fails the monotone compare. Unsupported configurations fault (3).
+  val hizEnable = Bool()
+
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
     "colorBase"        -> colorBase,
@@ -102,7 +119,12 @@ class RopConfig(c: AuroraConfig) extends Record {
     "resolveBase"      -> resolveBase,
     "resolveEnable"    -> resolveEnable,
     "earlyZ"           -> earlyZ,
-    "countOut"         -> countOut
+    "countOut"         -> countOut,
+    "depthBoundsEnable" -> depthBoundsEnable,
+    "depthBoundsMin"   -> depthBoundsMin,
+    "depthBoundsMax"   -> depthBoundsMax,
+    "depthBias"        -> depthBias,
+    "hizEnable"        -> hizEnable
   )
 }
 
@@ -199,6 +221,36 @@ class RopConfig(c: AuroraConfig) extends Record {
   * fast clear; those combinations fault with code 3. `zTested`, `zRejected`,
   * `zShaded` and `zCycles` report the pass. The later normal ROP job remains
   * the write-back owner, so results are unchanged.
+   *
+   * ## Conservative Hi-Z (G6.3b)
+   *
+   * `hizEnable` extends the same early-Z job with a one-level 8x8 tile
+   * min/max table built from the current depth attachment before the first
+   * fragment is examined. The table lives only for the job, so it is rebuilt
+   * at every early-Z boundary and a depth-attachment change or an earlier
+   * draw's depth write can never leave a stale bound. A whole tile is skipped
+   * only when the fragment's final (biased) depth proves that every depth in
+   * the tile fails the configured monotone compare:
+   *
+   *  - LESS: `src >= tileMax`; LEQUAL: `src > tileMax`;
+   *  - GREATER: `src <= tileMin`; GEQUAL: `src < tileMin`.
+   *
+   * Any other compare, stencil, clear/resolve, MSAA, a depth-writing job, or
+   * a tile grid larger than the 256-entry (128x128) table faults with code 3
+   * rather than silently disabling Hi-Z. Uncertain tiles fall back to the
+   * exact per-fragment test. `zHzTiles`, `zHzTilesRejected`, `zHzFragsSkipped`
+   * and `zHzCycles` report the build/rejection evidence; tested/rejected/
+   * shaded stay exact.
+   *
+   * ## Depth bounds and bias (G6.3b)
+   *
+   * `depthBoundsEnable` applies Vulkan's inclusive `min <= depth <= max`
+   * bounds test (raw attachment units) in early-Z and the late ROP.
+   * `depthBias` is a signed constant offset in storage units, added once to
+   * the fragment depth and saturated to `[0, max]` before the bounds/depth
+   * test and the late write. Depth clamp is a primitive-assembler policy that
+   * skips the near/far depth clip planes; the viewport transform then
+   * saturates z into `[0, 1]`.
   *
   * ## Fast clear
   *
@@ -235,10 +287,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val io = IO(new ROPIO(c))
 
   val MaxDim = 4096
+  // One-level 8x8 Hi-Z table capacity. 256 entries covers up to a 128x128
+  // attachment (16x16 tiles), the RTL bring-up rasterizer limit. A larger
+  // eligible job faults 3 loudly rather than silently disabling Hi-Z.
+  val HzTileCapacity = 256
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(31)
+  private val stEnc = Enum(40)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -270,6 +326,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sEzWrWait = stEnc(28)
   val sEzCountWr = stEnc(29)
   val sEzCountWrWait = stEnc(30)
+  val sHzBuildStart = stEnc(31)
+  val sHzBuildPix = stEnc(32)
+  val sHzBuildWait = stEnc(33)
+  val sHzLookup = stEnc(34)
+  val sHzCheck = stEnc(35)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -319,6 +380,38 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val zRejected = RegInit(0.U(32.W))
   val zShaded = RegInit(0.U(32.W))
   val zCycles = RegInit(0.U(32.W))
+  // G6.3b depth bounds / clamp / constant bias.
+  val depthBoundsEnable = RegInit(false.B)
+  val depthBoundsMin = RegInit(0.U(32.W))
+  val depthBoundsMax = RegInit(0.U(32.W))
+  val depthBias = RegInit(0.S(32.W))
+  // G6.3b Hi-Z: one 8x8 tile-min/max level in on-chip memory. The table is
+  // rebuilt from the current depth attachment at the start of every eligible
+  // early-Z job and never reused across jobs, so a depth-attachment change or
+  // a previous draw's depth write cannot leave a stale bound behind.
+  val hizEnable = RegInit(false.B)
+  val zHzTiles = RegInit(0.U(32.W))
+  val zHzTilesRejected = RegInit(0.U(32.W))
+  val zHzFragsSkipped = RegInit(0.U(32.W))
+  val zHzCycles = RegInit(0.U(32.W))
+  val hzActive = RegInit(false.B)
+  val hzTilesX = RegInit(0.U(16.W))
+  val hzTilesY = RegInit(0.U(16.W))
+  val hzTileCount = RegInit(0.U(32.W))
+  val hzTile = RegInit(0.U(32.W))
+  val hzPix = RegInit(0.U(7.W))
+  val hzMin = RegInit(0.U(32.W))
+  val hzMax = RegInit(0.U(32.W))
+  val hzLineAddr = RegInit(0.U(c.addrBits.W))
+  val hzLine = RegInit(0.U(c.dataBits.W))
+  val hzHaveLine = RegInit(false.B)
+  // 64 bits: {tile max, tile min}. A one-read/one-write synchronous RAM keeps
+  // the bounded 128x128 (256-tile) table out of the flip-flop/mux budget.
+  // `hzReadAddr` is presented one cycle before `hzReadData` is consumed.
+  val hizMem = SyncReadMem(HzTileCapacity, UInt(64.W))
+  val hzReadAddr = RegInit(0.U(8.W))
+  val hzReadData = hizMem.read(hzReadAddr)
+  val hzRejectedMask = RegInit(0.U(HzTileCapacity.W))
 
   val idx = RegInit(0.U(32.W))
   val resolvePix = RegInit(0.U(32.W))
@@ -372,6 +465,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.zRejected := zRejected
   io.zShaded := zShaded
   io.zCycles := zCycles
+  io.zHzTiles := zHzTiles
+  io.zHzTilesRejected := zHzTilesRejected
+  io.zHzFragsSkipped := zHzFragsSkipped
+  io.zHzCycles := zHzCycles
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -619,6 +716,28 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       7.U -> (src =/= dst)
     ))
 
+  /** Largest representable attachment depth for the active format. */
+  def depthMaxValue: UInt =
+    Mux(depthFormat === 2.U, "hFFFFFFFF".U(32.W), "h00FFFFFF".U(32.W))
+
+  /** Depth as it is tested and written: format-masked, constant-biased and
+    * saturated to the attachment's [0, max] domain. Bias is applied exactly
+    * once in the ROP; early-Z only observes this value, while the late ROP
+    * uses it for the actual write.
+    */
+  def finalDepth(v: UInt): UInt = {
+    val masked = Mux(depthFormat === 2.U, v, v(23, 0).pad(32))
+    val biased = masked.pad(64).asSInt + depthBias.pad(64)
+    val low = Mux(biased < 0.S(64.W), 0.S(64.W), biased)
+    val high = Mux(low > depthMaxValue.pad(64).asSInt,
+                   depthMaxValue.pad(64).asSInt, low)
+    high(31, 0).asUInt
+  }
+
+  /** Vulkan depth-bounds test: inclusive [min, max] on the final depth. */
+  def depthBoundsPass(src: UInt): Bool =
+    !depthBoundsEnable || ((src >= depthBoundsMin) && (src <= depthBoundsMax))
+
   // ---------------------------------------------------------- configuration
   val isClear = io.cfg.clearMask.orR
   val colorAlignBad = Mux(io.cfg.colorFormat === 3.U,
@@ -645,6 +764,18 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (depthUsed && (io.cfg.depthBase(1, 0) =/= 0.U)) ||
     (!isClear && io.cfg.fragBase(5, 0) =/= 0.U)
   val cfgMsaa = io.cfg.samples === 4.U || io.cfg.samples === 8.U
+  // One-level 8x8 Hi-Z table capacity. 256 entries covers up to a 128x128
+  // attachment (16x16 tiles); a larger eligible early-Z job faults 3 rather
+  // than silently falling back, matching the "loud disable" policy.
+  val cfgHzTilesX = (io.cfg.widthIn + 7.U) >> 3
+  val cfgHzTilesY = (io.cfg.heightIn + 7.U) >> 3
+  val cfgHzTileCount = cfgHzTilesX.pad(32) * cfgHzTilesY.pad(32)
+  val hzCfgOk = io.cfg.earlyZ && io.cfg.depthEnable &&
+    !io.cfg.depthWrite && io.cfg.samples === 1.U &&
+    !io.cfg.stencilEnable && !io.cfg.clearMask.orR &&
+    !io.cfg.resolveEnable &&
+    io.cfg.depthFunc =/= 3.U && io.cfg.depthFunc =/= 6.U &&
+    io.cfg.depthFunc =/= 7.U && cfgHzTileCount <= HzTileCapacity.U
   // This increment owns RGBA8 colour and D24/D32 depth at 4x and 8x. Stencil,
   // fast-clear, RGBA16 and a resolve that is not an MSAA colour pass are
   // rejected instead of silently using the 1x layout.
@@ -658,7 +789,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // G6.3 early-Z is the bounded 1x, no-stencil, no-clear/no-resolve pass.
     (io.cfg.earlyZ &&
       (io.cfg.samples =/= 1.U || io.cfg.stencilEnable ||
-       io.cfg.clearMask.orR || io.cfg.resolveEnable))
+       io.cfg.clearMask.orR || io.cfg.resolveEnable)) ||
+    // G6.3b Hi-Z is only defined for the depth-test-only monotone path; every
+    // other combination is a loud fault, never a silent fallback.
+    (io.cfg.hizEnable && !hzCfgOk)
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.fill(16)(clrColor0)).asUInt
@@ -742,6 +876,17 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         resolveEnable := io.cfg.resolveEnable
         earlyZ := io.cfg.earlyZ
         countOut := io.cfg.countOut
+        depthBoundsEnable := io.cfg.depthBoundsEnable
+        depthBoundsMin := io.cfg.depthBoundsMin
+        depthBoundsMax := io.cfg.depthBoundsMax
+        depthBias := io.cfg.depthBias
+        hizEnable := io.cfg.hizEnable
+        zHzTiles := 0.U
+        zHzTilesRejected := 0.U
+        zHzFragsSkipped := 0.U
+        zHzCycles := 0.U
+        hzRejectedMask := 0.U
+        hzActive := false.B
         when(io.cfg.earlyZ) {
           zTested := io.cfg.fragCount
           zRejected := 0.U
@@ -792,6 +937,16 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         }.elsewhen(io.cfg.fragCount === 0.U) {
           // An empty MSAA draw still resolves the (cleared) 4x colour target.
           state := Mux(cfgMsaa && io.cfg.resolveEnable, sResolveReq, sFinish)
+        }.elsewhen(io.cfg.hizEnable) {
+          // Build the 8x8 tile min/max table from the current depth
+          // attachment before the first fragment is examined.
+          hzActive := true.B
+          hzTilesX := cfgHzTilesX.pad(16)
+          hzTilesY := cfgHzTilesY.pad(16)
+          hzTileCount := cfgHzTileCount
+          hzTile := 0.U
+          hzPix := 0.U
+          state := sHzBuildStart
         }.otherwise {
           state := sFragReq
         }
@@ -815,7 +970,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         fragDepth := wordOf(line, 2)
         fragColor := wordOf(line, 6)
         fragColor64 := Cat(wordOf(line, 8), wordOf(line, 7))
-        state := Mux(msaa, sSampleReq, sFragCheck)
+        val fx = wordOf(line, 0)
+        val fy = wordOf(line, 1)
+        hzReadAddr := Mux(hzActive &&
+          (fx < io.cfg.widthIn.pad(32)) && (fy < io.cfg.heightIn.pad(32)),
+          ((fy >> 3) * hzTilesX.pad(32) + (fx >> 3))(7, 0), 0.U)
+        state := Mux(msaa, sSampleReq,
+          Mux(hzActive, sHzLookup, sFragCheck))
       }
     }
 
@@ -882,24 +1043,26 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sTest) {
       val depthWord = readWord(depthLine, depthWordIdx)
       val dstDepth = Mux(depthFormat === 2.U, depthWord, depthWord(23, 0).pad(32))
-      val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
+      val srcDepth = finalDepth(fragDepth)
       val stencilVal = Mux(depthFormat === 2.U,
                            readByte(stencilLine, stencilByteIdx), depthWord(31, 24))
       val stencilOk = Mux(stencilEnable, stencilPass(stencilVal), true.B)
-      val depthOk = Mux(depthEnable, depthPass(srcDepth, dstDepth), true.B)
+      val depthOk = Mux(depthEnable,
+        depthPass(srcDepth, dstDepth) && depthBoundsPass(srcDepth), true.B)
       val pass = stencilOk && depthOk
 
       // ---- 4x/8x: per-sample depth test -------------------------------
       val maskCov = fragCoverage & sampleMask
-      def sampleSrc(s: Int): UInt = Mux(depthFormat === 2.U,
-        fragSampleDepth(s), fragSampleDepth(s)(23, 0).pad(32))
+      def sampleSrc(s: Int): UInt = finalDepth(fragSampleDepth(s))
       def sampleDst(s: Int): UInt = {
         val w = readWord(depthLine, depthWordIdx + s.U)
         Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
       }
       val sampleOk = VecInit((0 until 8).map { s =>
         val inRange = s.U < sampleCount
-        val ok = Mux(depthEnable, depthPass(sampleSrc(s), sampleDst(s)), true.B)
+        val sd = sampleSrc(s)
+        val ok = Mux(depthEnable,
+          depthPass(sd, sampleDst(s)) && depthBoundsPass(sd), true.B)
         ok && maskCov(s) && inRange
       })
       val samplePassBits = sampleOk.asUInt
@@ -1004,6 +1167,136 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       when(io.mem.resp.valid) { state := sFinish }
     }
 
+    // ---------------------------------------------------- Hi-Z tile build
+    // Walk the depth attachment in 8x8 tiles, one pixel per step with a
+    // one-line cache, and store {rejected=0, max, min} per tile. A fresh build
+    // per early-Z job is the invalidation policy: the table never outlives the
+    // job, so attachment changes and prior depth writes cannot make it stale.
+    is(sHzBuildStart) {
+      when(hzTile >= hzTileCount) {
+        zHzTiles := hzTileCount
+        state := sFragReq
+      }.otherwise {
+        hzPix := 0.U
+        hzMin := 0.U
+        hzMax := 0.U
+        hzHaveLine := false.B
+        state := sHzBuildPix
+      }
+    }
+
+    is(sHzBuildPix) {
+      val tileX = hzTile % hzTilesX.pad(32)
+      val tileY = hzTile / hzTilesX.pad(32)
+      val px = ((tileX << 3) + hzPix(2, 0))(15, 0)
+      val py = ((tileY << 3) + hzPix(6, 3))(15, 0)
+      val valid = (px < width) && (py < height)
+      val addr = depthBase + ((py * width.pad(32) + px.pad(32)) << 2)
+      val lineAddr = alignDown64(addr)
+      val lastPix = hzPix === 63.U
+      when(!valid) {
+        when(lastPix) {
+          hizMem.write(hzTile(7, 0), Cat(hzMax, hzMin))
+          hzTile := hzTile + 1.U
+          hzPix := 0.U
+          hzHaveLine := false.B
+          state := sHzBuildStart
+        }.otherwise {
+          hzPix := hzPix + 1.U
+          state := sHzBuildPix
+        }
+      }.elsewhen(hzHaveLine && (lineAddr === hzLineAddr)) {
+        val w = readWord(hzLine, addr(5, 2))
+        val d = Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
+        val lo = Mux(hzPix === 0.U, d, Mux(d < hzMin, d, hzMin))
+        val hi = Mux(hzPix === 0.U, d, Mux(d > hzMax, d, hzMax))
+        hzMin := lo
+        hzMax := hi
+        when(lastPix) {
+          hizMem.write(hzTile(7, 0), Cat(hi, lo))
+          hzTile := hzTile + 1.U
+          hzPix := 0.U
+          hzHaveLine := false.B
+          state := sHzBuildStart
+        }.otherwise {
+          hzPix := hzPix + 1.U
+          state := sHzBuildPix
+        }
+      }.otherwise {
+        io.mem.req.valid := true.B
+        io.mem.req.bits.addr := lineAddr
+        hzLineAddr := lineAddr
+        when(io.mem.req.ready) { state := sHzBuildWait }
+      }
+    }
+
+    is(sHzBuildWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        val line = io.mem.resp.bits.data
+        hzLine := line
+        hzHaveLine := true.B
+        val tileX = hzTile % hzTilesX.pad(32)
+        val tileY = hzTile / hzTilesX.pad(32)
+        val px = ((tileX << 3) + hzPix(2, 0))(15, 0)
+        val py = ((tileY << 3) + hzPix(6, 3))(15, 0)
+        val addr = depthBase + ((py * width.pad(32) + px.pad(32)) << 2)
+        val w = readWord(line, addr(5, 2))
+        val d = Mux(depthFormat === 2.U, w, w(23, 0).pad(32))
+        val lo = Mux(hzPix === 0.U, d, Mux(d < hzMin, d, hzMin))
+        val hi = Mux(hzPix === 0.U, d, Mux(d > hzMax, d, hzMax))
+        hzMin := lo
+        hzMax := hi
+        when(hzPix === 63.U) {
+          hizMem.write(hzTile(7, 0), Cat(hi, lo))
+          hzTile := hzTile + 1.U
+          hzPix := 0.U
+          hzHaveLine := false.B
+          state := sHzBuildStart
+        }.otherwise {
+          hzPix := hzPix + 1.U
+          state := sHzBuildPix
+        }
+      }
+    }
+
+    // -------------------------------------------------- Hi-Z tile rejection
+    is(sHzLookup) {
+      state := sHzCheck
+    }
+
+    is(sHzCheck) {
+      val entry = hzReadData
+      val tileMax = entry(63, 32)
+      val tileMin = entry(31, 0)
+      val already = hzRejectedMask(hzReadAddr)
+      val src = finalDepth(fragDepth)
+      // Monotone compares only (EQUAL/NOTEQUAL/NEVER are rejected up front).
+      // LESS/LEQUAL reject when the source is at/above the tile maximum;
+      // GREATER/GEQUAL reject when it is at/below the tile minimum.
+      val reject = MuxLookup(depthFunc, false.B)(Seq(
+        0.U -> (src >= tileMax),
+        1.U -> (src > tileMax),
+        4.U -> (src <= tileMin),
+        5.U -> (src < tileMin)
+      ))
+      when(fragX >= width.pad(32) || fragY >= height.pad(32)) {
+        state := sFragCheck
+      }.elsewhen(hzActive && reject) {
+        zHzFragsSkipped := zHzFragsSkipped + 1.U
+        when(!already) {
+          zHzTilesRejected := zHzTilesRejected + 1.U
+          hzRejectedMask := hzRejectedMask | (1.U(HzTileCapacity.W) << hzReadAddr)
+        }
+        // No depth read and no compaction: the tile bound proves every
+        // fragment in it fails, so the record is simply skipped.
+        state := sNext
+      }.otherwise {
+        // Uncertain tile: fall back to the exact per-fragment test.
+        state := sFragCheck
+      }
+    }
+
     // ---------------------------------------------------------- depth write
     is(sDepthWr) {
       when(msaa) {
@@ -1016,8 +1309,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           when(samplePass(s)) {
             val widx = depthWordIdx + s.U
             val old = readWord(depthLine, widx)
-            val nd = Mux(depthFormat === 2.U, fragSampleDepth(s),
-                         Cat(old(31, 24), fragSampleDepth(s)(23, 0)))
+            val sd = finalDepth(fragSampleDepth(s))
+            val nd = Mux(depthFormat === 2.U, sd,
+                         Cat(old(31, 24), sd(23, 0)))
             words(widx) := nd
           }
         }
@@ -1033,7 +1327,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         io.mem.req.bits.strb := strbs.reduce(_ | _)
       }.otherwise {
         val depthWord = readWord(depthLine, depthWordIdx)
-        val srcDepth = Mux(depthFormat === 2.U, fragDepth, fragDepth(23, 0).pad(32))
+        val srcDepth = finalDepth(fragDepth)
         val srcDepthLow = srcDepth(23, 0)
         val newDepth = Mux(depthDirty, srcDepthLow, depthWord(23, 0))
         val newStencil = Mux(stencilDirty, stencilNew, stencilOld)
@@ -1255,6 +1549,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         zShaded := passed
         zRejected := fragCount - passed
         zCycles := cycles
+        when(hizEnable) {
+          zHzCycles := cycles
+        }
       }
       state := sIdle
     }
