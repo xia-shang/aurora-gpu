@@ -156,9 +156,13 @@ def main() -> int:
     rasters = rtl_log.count("aurora-rtl: raster")
     shades = rtl_log.count("aurora-rtl: shade")
     rops = rtl_log.count("aurora-rtl: rop")
+    rop_frag = sum(1 for line in rtl_log.splitlines()
+                   if "aurora-rtl: rop " in line
+                   and "rop 0 fragment" not in line)
     print(f"info: {draws} RTL draw(s), raster={rasters} shade={shades} "
-          f"rop={rops}")
-    if draws == 0 or rasters != draws or shades != draws or rops != draws:
+          f"rop={rops} (fragment rops={rop_frag})")
+    if (draws == 0 or rasters != draws or shades != draws or
+            rop_frag != draws):
         failures.append("the RTL graphics stages did not all run once per draw")
 
     # ---- the feature gate fails loudly (no host fallback) ------------------
