@@ -157,17 +157,17 @@ The four remaining legacy entries are listed under
   binding / view, `vkCmdClearColorImage`, render-pass clear, a full graphics
   pipeline + rasterizer + `vkCmdDraw` + `vkCmdCopyImageToBuffer` readback with
   per-vertex color checks, validated no-op image barriers, loud rejection of
-  unsupported graphics features (optimal tiling, 2x/8x samples, extra
+  unsupported graphics features (optimal tiling, 2x/16x samples, extra
   attachments, geometry stage), and no leaked ICD objects.
-- `msaa_pipeline` — links the ICD directly and exercises fixed-pattern 4×:
-  capability advertisement; a vertical edge at screen x=32.5 that covers
-  exactly samples 0 and 2 of the edge pixel (fixed sample positions); interior
-  (all four samples) and exterior (none) coverage; the depth-tested 4× depth
-  attachment holding near depth in samples 0/2 and far depth in 1/3; every
-  resolved texel equal to `round((s0+s1+s2+s3)/4)`; byte-identical output from
-  a render-pass resolve attachment and `vkCmdResolveImage`; an unchanged 1×
-  hard-edge path; and loud rejection of 2×/8×, 4× sampled/transfer usage,
-  sample-count mismatches and sample shading.
+- `msaa_pipeline` — links the ICD directly and exercises fixed-pattern 4×/8×:
+  capability advertisement; a vertical edge at screen x=32.5 that splits the
+  edge pixel deterministically at each count (4× samples 0/2, 8× samples
+  1/3/4/5 are near); interior (all samples) and exterior (none) coverage; the
+  depth-tested 4×/8× depth attachment holding near/far depth per sample; every
+  resolved texel equal to `round((sum of N samples)/N)`; byte-identical output
+  from a render-pass resolve attachment and `vkCmdResolveImage`; an unchanged
+  1× hard-edge path; and loud rejection of 2×/16×, 4×/8× sampled/transfer
+  usage, sample-count mismatches and sample shading.
 - `texture_sampling` — links the ICD directly: creates an 8×8 sampled RGBA8
   image, uploads it with `vkCmdCopyBufferToImage`, transitions it to
   `SHADER_READ_ONLY_OPTIMAL`, binds a combined image sampler and draws a
@@ -667,11 +667,11 @@ images.
 
 ### Multisample anti-aliasing (G6.5)
 
-The host `RefBackend`/ICD implements fixed-pattern **4× MSAA** for render-pass
-colour and depth attachments.  `VkImageCreateInfo.samples` /
-`VkAttachmentDescription.samples` accept 1× or 4×; `samples=2`/`8×` and any
-other count are rejected with `VK_ERROR_FEATURE_NOT_PRESENT`.  A 4× image is
-attachment-only (no sampled/transfer usage).  The pipeline's
+The host `RefBackend`/ICD implements fixed-pattern **4×/8× MSAA** for
+render-pass colour and depth attachments.  `VkImageCreateInfo.samples` /
+`VkAttachmentDescription.samples` accept 1×, 4× or 8×; `samples=2`/16× and
+any other count are rejected with `VK_ERROR_FEATURE_NOT_PRESENT`.  A 4×/8×
+image is attachment-only (no sampled/transfer usage).  The pipeline's
 `rasterizationSamples` must match the render pass; `sampleShadingEnable`,
 `alphaToCoverageEnable` and `alphaToOneEnable` must be `VK_FALSE`
 (`sampleRateShading` stays false).  `pSampleMask`, when supplied, masks the
@@ -679,17 +679,17 @@ fixed coverage bits.
 
 | Piece | Implemented subset |
 |---|---|
-| Sample positions | Four fixed positions per pixel, top-left origin: `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)` (`aurora::kRasterSamplePositions4`) |
-| Image layout | Linear, sample-contiguous: sample `s` of pixel `(x,y)` at `y*rowPitch + (x*4+s)*4`; `rowPitch = width*4*4`.  The 4× colour image is 4 bytes × 4 samples per pixel and the 4× depth image 4 float bytes × 4 samples |
+| Sample positions | Four or eight fixed positions per pixel, top-left origin: 4× `(3/8,1/8)`, `(7/8,3/8)`, `(1/8,5/8)`, `(5/8,7/8)` (`aurora::kRasterSamplePositions4`); 8× the standard `(9/16,5/16)`, `(7/16,11/16)`, `(13/16,9/16)`, `(5/16,3/16)`, `(3/16,13/16)`, `(1/16,7/16)`, `(11/16,15/16)`, `(15/16,1/16)` (`kRasterSamplePositions8`) |
+| Image layout | Linear, sample-contiguous: sample `s` of pixel `(x,y)` at `y*rowPitch + (x*N+s)*4`; `rowPitch = width*N*4` (N = 4 or 8).  The N× colour image is 4 bytes × N samples per pixel and the N× depth image 4 float bytes × N samples |
 | Raster/FS | One edge test per sample, one fragment per pixel with ≥1 covered sample, shaded once at the pixel centre (no sample shading); per-sample perspective-correct depth, per-sample ROP depth test/write and colour writes |
-| Resolve | `VkSubpassDescription::pResolveAttachments` (1×, same RGBA8 format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve.  Every 1× texel is `round((s0+s1+s2+s3)/4)`; uncovered samples keep the clear/load value, so edges blend with the background |
-| Validation | Colour/depth sample counts must match, a resolve attachment requires a 4× colour attachment, framebuffer views must match the render-pass samples, and 4× pipelines are rejected on the RTL backend |
+| Resolve | `VkSubpassDescription::pResolveAttachments` (1×, same RGBA8 format, after the colour/depth attachments) resolves at `vkCmdEndRenderPass`; `vkCmdResolveImage` performs the same full-image colour resolve.  Every 1× texel is `round((s0+...+sN-1)/N)`; uncovered samples keep the clear/load value, so edges blend with the background |
+| Validation | Colour/depth sample counts must match, a resolve attachment requires a 4×/8× colour attachment, framebuffer views must match the render-pass samples, and MSAA with stencil/clear, non-RGBA8 colour or derivatives is rejected loudly |
 
 The 1× path is unchanged (one fragment per covered pixel centre, no resolve).
-Limits: no 8×/2×, no sample shading/centroid interpolation, no
+Limits: no 2×, no sample shading/centroid interpolation, no
 alpha-to-coverage, no multisampled sampling or copies, no depth resolve (core
-Vulkan has no depth resolve command; the test reads the 4× depth attachment
-directly), no RTL MSAA.  The top-left rule applies to each fixed sample
+Vulkan has no depth resolve command; the test reads the 4×/8× depth attachment
+directly).  The top-left rule applies to each fixed sample
 position.  See
 [`docs/05-vulkan.md` §5.2](../../docs/05-vulkan.md#52-4-msaa-g65) and
 [`docs/13-real-gpu-roadmap.md` G6](../../docs/13-real-gpu-roadmap.md#g6--graphics-v2-on-the-rtl-path).
@@ -703,12 +703,13 @@ VK_ICD_FILENAMES=$PWD/build/vulkan/aurora_icd.x86_64.json \
 ```
 
 ```
-msaa: caps: colour/depth 4x advertised, sampleRateShading false
+msaa: caps: colour/depth 4x+8x advertised, sampleRateShading false
 msaa: edge: interior=2048 exterior=1984 partial=64, pixel(32,32) samples=G,0,G,0 resolve=(0,128,0,255)
-msaa: 1x comparison: green=2112 intermediate=0
+msaa: 1x comparison: green=2048 intermediate=0
+msaa: 8x edge: resolved=(128,128,0,255), near samples 1,3,4,5; interior 31 green, 33 red
 msaa: depth-resolve: edge depth samples = 0.250,0.750,0.250,0.750; resolved = 128,128,0; interior near=0.25 far=0.75
 msaa: explicit vkCmdResolveImage matches the resolve attachment (16384 bytes)
-msaa: validation: 2x/8x, 4x sampled/transfer, sample mismatch and sample shading rejected loudly
+msaa: validation: 2x/16x, 4x/8x sampled/transfer, sample mismatch and sample shading rejected loudly
 test_msaa: PASS
 
 msaa_triangle: 256x256 flat triangle, 1x vs 4x resolve attachment
@@ -857,7 +858,7 @@ nanosecond per tick, the nominal 1 GHz model clock).
 
 Deliberately unsupported (returns an error + log): derivative/explicit-LOD
 shader sampling (raw `TXL` exists but the compiler does not emit it),
-cube/array/3D images, 2×/8× MSAA, multisampled sampling/copies, separate
+cube/array/3D images, 2×/16× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
 R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than one colour attachment or more than
@@ -893,8 +894,8 @@ Other gaps:
   it) with a 10 s safety cap.
 - No performance work: every dispatch is interpreted workgroup by workgroup.
   The API/GPU trace measures this honestly; nothing is cached or reordered.
-- Graphics has one depth attachment (`D32_SFLOAT`), fixed-pattern 4× MSAA on
-  the host backend and one sampled texture but no 8× MSAA, blending, top-left
+- Graphics has one depth attachment (`D32_SFLOAT`), fixed-pattern 4×/8× MSAA
+  on the host backend and one sampled texture, but no blending, top-left
   fill rule, instancing or indexed draws; every draw synchronously
   runs vertex fetch, a RefBackend vertex stage, the host rasterizer, a
   RefBackend fragment stage (with `TEX` lookups) and a host depth+colour ROP.

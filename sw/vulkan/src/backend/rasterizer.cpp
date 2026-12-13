@@ -19,6 +19,18 @@ constexpr float kSamplePositions4[4][2] = {
     {0.625f, 0.875f},
 };
 
+// Standard Vulkan/D3D 8x sample positions.
+constexpr float kSamplePositions8[8][2] = {
+    {0.5625f, 0.3125f},
+    {0.4375f, 0.6875f},
+    {0.8125f, 0.5625f},
+    {0.3125f, 0.1875f},
+    {0.1875f, 0.8125f},
+    {0.0625f, 0.4375f},
+    {0.6875f, 0.9375f},
+    {0.9375f, 0.0625f},
+};
+
 struct ClipVertex {
     double clip[4] = {0.0, 0.0, 0.0, 1.0};
     std::vector<double> vary;
@@ -69,6 +81,17 @@ const float kRasterSamplePositions4[4][2] = {
     {kSamplePositions4[3][0], kSamplePositions4[3][1]},
 };
 
+const float kRasterSamplePositions8[8][2] = {
+    {kSamplePositions8[0][0], kSamplePositions8[0][1]},
+    {kSamplePositions8[1][0], kSamplePositions8[1][1]},
+    {kSamplePositions8[2][0], kSamplePositions8[2][1]},
+    {kSamplePositions8[3][0], kSamplePositions8[3][1]},
+    {kSamplePositions8[4][0], kSamplePositions8[4][1]},
+    {kSamplePositions8[5][0], kSamplePositions8[5][1]},
+    {kSamplePositions8[6][0], kSamplePositions8[6][1]},
+    {kSamplePositions8[7][0], kSamplePositions8[7][1]},
+};
+
 bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                              uint32_t vertex_count,
                              const std::vector<uint32_t>& varying_offsets,
@@ -92,8 +115,8 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
     if (config.scissor_width == 0 || config.scissor_height == 0) {
         return true;  // empty scissor: nothing to draw
     }
-    if (config.samples != 1 && config.samples != 4) {
-        *error = "rasterizer supports sample counts 1 and 4 only (got " +
+    if (config.samples != 1 && config.samples != 4 && config.samples != 8) {
+        *error = "rasterizer supports sample counts 1, 4 and 8 only (got " +
                  std::to_string(config.samples) + ")";
         return false;
     }
@@ -307,16 +330,19 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     const bool center_inside = inside_test(e0, e1, e2);
 
                     uint32_t coverage = 0;
-                    double sample_depth[4] = {0.0, 0.0, 0.0, 0.0};
+                    double sample_depth[8] = {0.0, 0.0, 0.0, 0.0,
+                                              0.0, 0.0, 0.0, 0.0};
                     if (config.samples == 1) {
                         if (!center_inside) continue;
                         coverage = 1;
                     } else {
-                        for (uint32_t s = 0; s < 4; ++s) {
-                            const double sx = static_cast<double>(px) +
-                                              kSamplePositions4[s][0];
-                            const double sy = static_cast<double>(py) +
-                                              kSamplePositions4[s][1];
+                        const uint32_t nsamples = config.samples;
+                        for (uint32_t s = 0; s < nsamples; ++s) {
+                            const float* pos = config.samples == 8
+                                ? kSamplePositions8[s]
+                                : kSamplePositions4[s];
+                            const double sx = static_cast<double>(px) + pos[0];
+                            const double sy = static_cast<double>(py) + pos[1];
                             const double se0 = edge(sv[1].x, sv[1].y, sv[2].x,
                                                     sv[2].y, sx, sy);
                             const double se1 = edge(sv[2].x, sv[2].y, sv[0].x,
@@ -396,7 +422,7 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                     if (sample_info) {
                         RasterSampleInfo info;
                         info.coverage_mask = coverage;
-                        for (int s = 0; s < 4; ++s)
+                        for (int s = 0; s < 8; ++s)
                             info.depth[s] =
                                 static_cast<float>(sample_depth[s]);
                         sample_info->push_back(info);

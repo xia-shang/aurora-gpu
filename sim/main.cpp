@@ -1353,7 +1353,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             std::string samples;
             if (ss >> samples) {
               sample_count =
-                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
+                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               // G6.2d optional derivative flag follows the sample count.
               // Only consume a numeric token: cases without the flag go
               // straight to the optional `P` topology block.
@@ -1508,7 +1508,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             std::string samples;
             if (ss >> samples) {
               sample_count =
-                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 7u;
+                  (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               std::string deriv_tok;
               if (ss >> deriv_tok)
                 deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
@@ -1581,8 +1581,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_CLEAR_COLOR1, (uint32_t)num(24, 0));
       host_write(REG_ROP_CLEAR_DEPTH, (uint32_t)num(25, 0));
       host_write(REG_ROP_CLEAR_STENCIL, (uint32_t)num(26, 0) & 0xFFu);
-      host_write(REG_ROP_SAMPLES, (uint32_t)num(27, 1) & 7u);
-      host_write(REG_ROP_SAMPLE_MASK, (uint32_t)num(28, 0xF) & 0xFu);
+      host_write(REG_ROP_SAMPLES, (uint32_t)num(27, 1) & 0xFu);
+      host_write(REG_ROP_SAMPLE_MASK, (uint32_t)num(28, 0xF) & 0xFFu);
       host_write(REG_ROP_RESOLVE_BASE, (uint32_t)num(29, 0));
       host_write(REG_ROP_RESOLVE_ENABLE, (uint32_t)num(30, 0) & 1u);
       host_write(REG_ROP_EZ_COUNT_OUT, (uint32_t)num(32, 0));

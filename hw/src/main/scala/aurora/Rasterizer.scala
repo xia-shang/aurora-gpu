@@ -38,12 +38,14 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   val interp2    = Input(Bool())
   val noPersp0   = Input(Bool())
   val noPersp1   = Input(Bool())
-  // G6.5: fixed-pattern sample count. Only 1x and 4x are implemented; any
+  // G6.5: fixed-pattern sample count. 1x, 4x and 8x are implemented; any
   // other value faults with code 2 rather than silently rasterizing 1x.
-  val samples    = Input(UInt(3.W))
+  // Four bits: 8 does not fit in the legacy three-bit field.
+  val samples    = Input(UInt(4.W))
   // G6.2d: emit a second 64-byte line with ddx/ddy for the two interpolated
-  // varying blocks. 4x MSAA already owns the second line, so the combination
-  // is rejected (fault 2) rather than silently dropping derivatives.
+  // varying blocks. Fixed-pattern MSAA (4x/8x) already owns the second line,
+  // so the combination is rejected (fault 2) rather than silently dropping
+  // derivatives.
   val derivatives = Input(Bool())
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
@@ -132,11 +134,12 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * space. Vulkan viewport depth is affine in screen coordinates, so the ICD no
   * longer maps NDC z on the host for the supported RTL path.
   *
-  * G6.5 MSAA: when `samples` is 4 the quad scan evaluates the four fixed
+  * G6.5 MSAA: when `samples` is 4 or 8 the quad scan evaluates the fixed
   * D3D/Vulkan sample positions, emits one fragment for a pixel with any
   * covered sample, and writes a second 64-byte record line containing the
-  * 4-bit coverage mask plus four per-sample 24-bit depths. Shading stays at
-  * the pixel centre; per-sample shading is deliberately deferred.
+  * coverage mask plus the per-sample 24-bit depths. The mask is 4 bits at 4x
+  * and 8 bits at 8x; 4x keeps four depth words, 8x keeps eight. Shading stays
+  * at the pixel centre; per-sample shading is deliberately deferred.
   *
   * G6.2d derivatives: when `derivatives` is set (and MSAA is off) the
   * rasterizer appends a second 64-byte line with ddx/ddy for both Q8.24
@@ -156,7 +159,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * extrapolated to that pixel centre, which is the documented conservative
   * value for partial/edge quads (there is no neighbour-value feedback in this
   * fixed-function block).  The derivative line and the MSAA line share the
-  * same address, so requesting derivatives with `samples == 4` faults (2).
+  * same address, so requesting derivatives with fixed-pattern MSAA faults (2).
   *
   * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
@@ -201,7 +204,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val countAddr = RegInit(0.U(c.addrBits.W))
   val width = RegInit(0.U(16.W))
   val height = RegInit(0.U(16.W))
-  val samples = RegInit(1.U(3.W))
+  val samples = RegInit(1.U(4.W))
   val derivEn = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
@@ -265,10 +268,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val vtxLine1 = alignDown64(triBase + 64.U)
   val vtxLine2 = alignDown64(triBase + 128.U)
 
-  // 4x MSAA doubles the fragment record to 128 bytes: line 0 keeps the A20
-  // fragment fields unchanged, line 1 carries the coverage mask (word 16)
-  // and the four per-sample 24-bit depths (words 17..20).
-  val msaa = samples === 4.U
+  // Fixed-pattern MSAA doubles the fragment record to 128 bytes: line 0 keeps
+  // the A20 fragment fields unchanged, line 1 carries the coverage mask
+  // (word 16) and the per-sample 24-bit depths (words 17..20 at 4x, or
+  // words 17..24 at 8x).
+  val msaa4 = samples === 4.U
+  val msaa8 = samples === 8.U
+  val msaa = msaa4 || msaa8
   // G6.2d derivatives use the same second 64-byte line (line 1) as MSAA, so a
   // job is either MSAA or derivative-producing. The host rejects the
   // combination; badConfig below also faults it defensively.
@@ -373,16 +379,26 @@ class Rasterizer(c: AuroraConfig) extends Module {
     posCovered(e0, e1, e2) || negCovered(e0, e1, e2)
   }
 
-  // ---- fixed-pattern 4x sample positions ---------------------------------
-  // The D3D/Vulkan reference pattern; each entry is a 16.16 sub-pixel offset
-  // from the pixel origin, matching the host rasterizer's kSamplePositions4.
-  val SampleOffX = Seq(0x6000, 0xE000, 0x2000, 0xA000)
-  val SampleOffY = Seq(0x2000, 0x6000, 0xA000, 0xE000)
+  // ---- fixed-pattern sample positions -----------------------------------
+  // 4x is the D3D/Vulkan reference pattern. 8x is the standard Vulkan/D3D
+  // 8-sample pattern. Each entry is a 16.16 sub-pixel offset from the pixel
+  // origin and matches the host rasterizer's kSamplePositions4/8.
+  val SampleOffX4 = Seq(0x6000, 0xE000, 0x2000, 0xA000)
+  val SampleOffY4 = Seq(0x2000, 0x6000, 0xA000, 0xE000)
+  val SampleOffX8 = Seq(0x9000, 0x7000, 0xD000, 0x5000,
+                        0x3000, 0x1000, 0xB000, 0xF000)
+  val SampleOffY8 = Seq(0x5000, 0xB000, 0x9000, 0x3000,
+                        0xD000, 0x7000, 0xF000, 0x1000)
+
+  def sampleOffX(s: Int): UInt =
+    Mux(msaa8, SampleOffX8(s).U, (if (s < 4) SampleOffX4(s) else 0).U)
+  def sampleOffY(s: Int): UInt =
+    Mux(msaa8, SampleOffY8(s).U, (if (s < 4) SampleOffY4(s) else 0).U)
 
   def sampleX(x: UInt, s: Int): SInt =
-    ((x << 16) + SampleOffX(s).U).asSInt.pad(64)
+    ((x << 16) + sampleOffX(s)).asSInt.pad(64)
   def sampleY(y: UInt, s: Int): SInt =
-    ((y << 16) + SampleOffY(s).U).asSInt.pad(64)
+    ((y << 16) + sampleOffY(s)).asSInt.pad(64)
 
   def sampleEdgeValues(x: UInt, y: UInt, s: Int): (SInt, SInt, SInt) = {
     val px = sampleX(x, s)
@@ -397,9 +413,11 @@ class Rasterizer(c: AuroraConfig) extends Module {
     posCovered(e0, e1, e2) || negCovered(e0, e1, e2)
   }
 
-  /** Coverage mask of a pixel under the fixed 4x pattern. */
-  def sampleMaskAt(x: UInt, y: UInt): UInt =
-    VecInit((0 until 4).map(s => sampleCovered(x, y, s))).asUInt
+  /** Coverage mask of a pixel: 4 bits at 4x, 8 bits at 8x. */
+  def sampleMaskAt(x: UInt, y: UInt): UInt = {
+    val full = VecInit((0 until 8).map(s => sampleCovered(x, y, s))).asUInt
+    Mux(msaa8, full, full & 0xF.U(8.W))
+  }
 
   def pixelCovered(x: UInt, y: UInt): Bool =
     Mux(msaa, sampleMaskAt(x, y).orR, coveredAt(x, y))
@@ -590,7 +608,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   }
 
   val fragCoverage = sampleMaskAt(fragX, fragY)
-  val fragSampleDepths = VecInit((0 until 4).map(s => sampleDepthAt(fragX, fragY, s)))
+  val fragSampleDepths = VecInit((0 until 8).map(s => sampleDepthAt(fragX, fragY, s)))
 
   // ------------------------------------------------------- fragment record
   // Little-endian 512-bit write payload; word 0 is in bits 31:0.
@@ -619,21 +637,23 @@ class Rasterizer(c: AuroraConfig) extends Module {
   ))
   val fragData = fragWords.asUInt
 
-  // MSAA side record (second 64-byte line): coverage in word 0, the four
-  // sample depths in words 1..4, zeros elsewhere.
+  // MSAA side record (second 64-byte line): coverage in word 0, the
+  // per-sample depths in words 1..4 (4x) or 1..8 (8x), zeros elsewhere. For
+  // 4x the upper four depth words stay zero so the record is unchanged.
   val fragWords2 = VecInit(Seq(
-    fragCoverage.pad(32),
-    fragSampleDepths(0).pad(32),
-    fragSampleDepths(1).pad(32),
-    fragSampleDepths(2).pad(32),
-    fragSampleDepths(3).pad(32)
-  ) ++ Seq.fill(11)(0.U(32.W)))
+    fragCoverage.pad(32)
+  ) ++ (0 until 8).map { s =>
+    if (s < 4) fragSampleDepths(s).pad(32)
+    else Mux(msaa8, fragSampleDepths(s), 0.U(32.W)).pad(32)
+  } ++ Seq.fill(7)(0.U(32.W)))
   val fragData2 = fragWords2.asUInt
 
   val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
                   (io.heightIn === 0.U) || (io.heightIn > MaxDim.U) ||
-                  (io.samples =/= 1.U && io.samples =/= 4.U) ||
-                  (io.derivatives && io.samples === 4.U)
+                  (io.samples =/= 1.U && io.samples =/= 4.U &&
+                   io.samples =/= 8.U) ||
+                  (io.derivatives && (io.samples === 4.U ||
+                                      io.samples === 8.U))
 
   def nextTriangle(): Unit = {
     tri := tri + 1.U

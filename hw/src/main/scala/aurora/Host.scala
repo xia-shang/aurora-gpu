@@ -132,10 +132,10 @@ object HostRegs {
   val ROP_CLEARED = 0x042c        // RO pixels filled by the last clear job
   val ROP_CLEAR_LINES = 0x0430    // RO 64-byte lines written by the last clear
   val ROP_CYCLES = 0x0434         // RO cycles of the last ROP job
-  // G6.5 MSAA: 1 or 4 samples per pixel, a fixed sample mask and the exact
-  // 4x->1x colour resolve target. Non-4x jobs keep the legacy layout.
-  val ROP_SAMPLES = 0x0438        // RW 1 (legacy) or 4 (fixed-pattern MSAA)
-  val ROP_SAMPLE_MASK = 0x043c    // RW bits 3:0
+  // G6.5 MSAA: 1, 4 or 8 samples per pixel, a fixed sample mask and the exact
+  // Nx->1x colour resolve target. Non-4x/8x jobs keep the legacy layout.
+  val ROP_SAMPLES = 0x0438        // RW 1 (legacy), 4 or 8 (fixed-pattern MSAA)
+  val ROP_SAMPLE_MASK = 0x043c    // RW bits 7:0 (low N bits at 4x/8x)
   val ROP_RESOLVE_BASE = 0x0440   // RW 1x RGBA8 resolve attachment
   val ROP_RESOLVE_ENABLE = 0x0444 // RW bit0
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
@@ -165,12 +165,12 @@ object HostRegs {
   // bit1: extended 192-byte record with a second Q8.24 block (words 12..15).
   // bit2/bit3: screen-linear (noperspective) interpolation for block 0/1.
   val RASTER_INTERP = 0x0510
-  // G6.5: 1 (legacy) or 4 (fixed-pattern MSAA). Other values fault the
+  // G6.5: 1 (legacy), 4 or 8 (fixed-pattern MSAA). Other values fault the
   // rasterizer (fault 2) instead of silently falling back to 1x.
   val RASTER_SAMPLES = 0x0514
   // G6.2d: bit0 requests ddx/ddy for both interpolated varying blocks in the
-  // fragment record's second 64-byte line. 4x MSAA also owns that line, so
-  // the combination faults (2); the ICD rejects it before the job.
+  // fragment record's second 64-byte line. Fixed-pattern MSAA also owns that
+  // line, so the combination faults (2); the ICD rejects it before the job.
   val RASTER_DERIV = 0x0518
 
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the

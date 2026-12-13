@@ -277,7 +277,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rInterp2 = RegInit(false.B)
   val rNoPersp0 = RegInit(false.B)
   val rNoPersp1 = RegInit(false.B)
-  val rSamples = RegInit(1.U(3.W))
+  val rSamples = RegInit(1.U(4.W))
   val rDeriv = RegInit(false.B)
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
@@ -347,8 +347,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropClearColor1 = RegInit(0.U(32.W))
   val ropClearDepth = RegInit(0.U(32.W))
   val ropClearStencil = RegInit(0.U(8.W))
-  val ropSamples = RegInit(1.U(3.W))
-  val ropSampleMask = RegInit(0xF.U(4.W))
+  val ropSamples = RegInit(1.U(4.W))
+  val ropSampleMask = RegInit(0xFF.U(8.W))
   val ropResolveBase = RegInit(0.U(32.W))
   val ropResolveEnable = RegInit(false.B)
   // G6.3 early-Z pass control (host MMIO path).
@@ -635,7 +635,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_DBG1.U(16.W) -> Cat(raster.io.dbgCurY, raster.io.dbgCurX),
       HostRegs.RASTER_DBG2.U(16.W) -> Cat(raster.io.dbgMaxY, raster.io.dbgMaxX),
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
-      HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(29.W), rSamples),
+      HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(28.W), rSamples),
       HostRegs.RASTER_DERIV.U(16.W) -> Cat(0.U(31.W), rDeriv),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
@@ -668,8 +668,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_EZ_REJECTED.U(16.W) -> ropEzRejected,
       HostRegs.ROP_EZ_SHADED.U(16.W) -> ropEzShaded,
       HostRegs.ROP_EZ_CYCLES.U(16.W) -> ropEzCycles,
-      HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(29.W), ropSamples),
-      HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(28.W), ropSampleMask),
+      HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(28.W), ropSamples),
+      HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(24.W), ropSampleMask),
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -835,7 +835,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         rNoPersp0 := io.host.wdata(2)
         rNoPersp1 := io.host.wdata(3)
       }
-      is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(2, 0) }
+      is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
@@ -910,8 +910,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_COLOR1.U(16.W)) { ropClearColor1 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_DEPTH.U(16.W)) { ropClearDepth := io.host.wdata }
       is(HostRegs.ROP_CLEAR_STENCIL.U(16.W)) { ropClearStencil := io.host.wdata(7, 0) }
-      is(HostRegs.ROP_SAMPLES.U(16.W)) { ropSamples := io.host.wdata(2, 0) }
-      is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_SAMPLES.U(16.W)) { ropSamples := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(7, 0) }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_ENABLE.U(16.W)) { ropResolveEnable := io.host.wdata(0) }
       is(HostRegs.ROP_EARLY_Z.U(16.W)) { ropEarlyZ := io.host.wdata(0) }

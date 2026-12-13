@@ -195,11 +195,13 @@ the status outputs, excluding the ROP's memory port:
 | `rop.passed` | in | 32 | Fragments that passed the depth test |
 
 The CP DRAW descriptor drives the legacy 1x path (`samples = 1`, full sample
-mask, no resolve). G6.5 4x MSAA is selected through the host MMIO window
-(`RASTER_SAMPLES 0x0514`, `ROP_SAMPLES 0x0438`, `ROP_SAMPLE_MASK 0x043c`,
-`ROP_RESOLVE_BASE 0x0440`, `ROP_RESOLVE_ENABLE 0x0444`), as used by the ICD
-SimBackend; the CP path still programs `samples = 1` when ring control is
-enabled.
+mask, no resolve). G6.5 fixed-pattern 4x/8x MSAA is selected through the host
+MMIO window (`RASTER_SAMPLES 0x0514`, `ROP_SAMPLES 0x0438`,
+`ROP_SAMPLE_MASK 0x043c` bits 7:0, `ROP_RESOLVE_BASE 0x0440`,
+`ROP_RESOLVE_ENABLE 0x0444`), as used by the ICD SimBackend; the CP path still
+programs `samples = 1` when ring control is enabled. The two samples fields
+are four bits wide, so 8 is representable; 2x and every count other than
+1/4/8 fault instead of silently rendering 1x.
 
 ## 2. Ring format
 

@@ -1,18 +1,20 @@
 #!/usr/bin/env python3
-"""Directed RTL G6.5 4x MSAA test (edge/interior/depth/resolve).
+"""Directed RTL G6.5 4x/8x MSAA test (edge/interior/depth/resolve).
 
-Runs one ``aurora_sim`` script that drives the raw ``R`` (raster) and ``O``
-(ROP) commands.  Two rectangles overlap at a vertical edge at screen
-``x = 32.5``: a far full-screen red rectangle followed by a near left green
-rectangle.  The fixed 4x sample pattern is the same one the host reference
-rasterizer uses, so column 32 owns samples 0 and 2 of the near rectangle and
-samples 1 and 3 of the far one.  The ROP performs the per-sample depth test /
-depth write / colour write and then resolves 4x to 1x with the exact average.
+Runs one ``aurora_sim`` script per sample count that drives the raw ``R``
+(raster) and ``O`` (ROP) commands.  Two rectangles overlap at a vertical edge
+at screen ``x = 32.5``: a far full-screen red rectangle followed by a near left
+green rectangle.  The fixed 4x/8x sample patterns are the same ones the host
+reference rasterizer uses, so column 32 owns a deterministic split of near
+and far samples at each count.  The ROP performs the per-sample depth test /
+depth write / colour write and then resolves Nx to 1x with the exact average.
 
-The test compares every byte of the 4x colour attachment, the 4x depth
+The test compares every byte of the Nx colour attachment, the Nx depth
 attachment (the depth-resolve evidence) and the 1x resolve against an
 independent model of the fixed pattern and the per-sample ROP.  It also checks
-that the rasterizer and ROP reject unsupported 2x/8x sample counts loudly.
+that the rasterizer and ROP reject unsupported sample counts, derivatives with
+MSAA, MSAA+stencil, MSAA+early-Z and non-RGBA8 MSAA loudly, and it re-runs the
+whole 4x case as a regression while 8x is added alongside it.
 
 Usage: PYTHONPATH=sw:tests python3 tests/graphics/run_msaa.py [--sim PATH]
 Exit codes: 0 pass, 1 failure, 77 skip (no simulator).
@@ -44,8 +46,13 @@ DEPTH_BASE = 0x220000
 RESOLVE_BASE = 0x240000
 
 # Fixed D3D/Vulkan 4x positions, identical to the host rasterizer.
-SAMPLES = ((0.375, 0.125), (0.875, 0.375),
-           (0.125, 0.625), (0.625, 0.875))
+SAMPLES4 = ((0.375, 0.125), (0.875, 0.375),
+            (0.125, 0.625), (0.625, 0.875))
+# Standard Vulkan/D3D 8x positions, identical to the host rasterizer.
+SAMPLES8 = ((0.5625, 0.3125), (0.4375, 0.6875),
+            (0.8125, 0.5625), (0.3125, 0.1875),
+            (0.1875, 0.8125), (0.0625, 0.4375),
+            (0.6875, 0.9375), (0.9375, 0.0625))
 
 DEPTH_FAR = 0xC00000
 DEPTH_NEAR = 0x400000
@@ -114,51 +121,53 @@ def triangles():
     return far, near
 
 
-def expected_fragments():
-    """Fragment sequence and per-sample coverage/depth in raster order."""
+def sample_mask(tri, x: int, y: int, positions) -> int:
+    mask = 0
+    for s, (ox, oy) in enumerate(positions):
+        if shaped_triangle(tri[0], tri[1], tri[2], x + ox, y + oy):
+            mask |= 1 << s
+    return mask
+
+
+def expected_fragments(positions):
+    """Fragment sequence and per-sample coverage in raster order."""
     far, near = triangles()
-    frags = []  # (coverage, depth[4], color)
+    frags = []  # (coverage, depth, color)
     for tri in far + near:
         depth = tri[0][2]
         color = tri[0][3]
         for y in range(HEIGHT):
             for x in range(WIDTH):
-                mask = 0
-                for s, (ox, oy) in enumerate(SAMPLES):
-                    if shaped_triangle(tri[0], tri[1], tri[2],
-                                       x + ox, y + oy):
-                        mask |= 1 << s
+                mask = sample_mask(tri, x, y, positions)
                 if mask:
                     frags.append((mask, depth, color))
     return frags
 
 
-def expected_memory():
-    frags = expected_fragments()
-    color = bytearray(WIDTH * HEIGHT * 16)
-    depth = bytearray(WIDTH * HEIGHT * 16)
+def expected_memory(positions):
+    samples = len(positions)
+    frags = expected_fragments(positions)
+    color = bytearray(WIDTH * HEIGHT * 4 * samples)
+    depth = bytearray(WIDTH * HEIGHT * 4 * samples)
     for i in range(WIDTH * HEIGHT):
-        for s in range(4):
-            struct.pack_into("<I", color, i * 16 + 4 * s, BLACK_OPAQUE)
-            struct.pack_into("<I", depth, i * 16 + 4 * s, 0xFFFFFF)
+        for s in range(samples):
+            struct.pack_into("<I", color, i * 4 * samples + 4 * s,
+                             BLACK_OPAQUE)
+            struct.pack_into("<I", depth, i * 4 * samples + 4 * s, 0xFFFFFF)
     # Replay the fragment sequence in the same (triangle, row, column) order
     # used to build frags; a fragment index alone does not carry x/y.
     for tri in sum(triangles(), []):
         src_color = tri[0][3]
         for y in range(HEIGHT):
             for x in range(WIDTH):
-                mask = 0
-                for s, (ox, oy) in enumerate(SAMPLES):
-                    if shaped_triangle(tri[0], tri[1], tri[2],
-                                       x + ox, y + oy):
-                        mask |= 1 << s
+                mask = sample_mask(tri, x, y, positions)
                 if not mask:
                     continue
                 pixel = y * WIDTH + x
-                for s in range(4):
+                for s in range(samples):
                     if not (mask >> s) & 1:
                         continue
-                    off = pixel * 16 + 4 * s
+                    off = pixel * 4 * samples + 4 * s
                     dst_depth = struct.unpack_from("<I", depth, off)[0] & 0xFFFFFF
                     if tri[0][2] < dst_depth:
                         struct.pack_into("<I", depth, off, tri[0][2])
@@ -167,9 +176,9 @@ def expected_memory():
     for p in range(WIDTH * HEIGHT):
         for c in range(4):
             total = 0
-            for s in range(4):
-                total += color[p * 16 + 4 * s + c]
-            resolve[p * 4 + c] = (total + 2) // 4
+            for s in range(samples):
+                total += color[p * 4 * samples + 4 * s + c]
+            resolve[p * 4 + c] = (total + samples // 2) // samples
     return frags, color, depth, resolve
 
 
@@ -180,7 +189,7 @@ def assemble(src: str, out_hex: str, out_img: str) -> None:
         cwd=ROOT, env=dict(os.environ, PYTHONPATH=os.path.join(ROOT, "sw")))
 
 
-def build_image(fs_code: bytes) -> tuple[bytearray, int]:
+def build_image(fs_code: bytes, samples: int) -> tuple[bytearray, int]:
     far, near = triangles()
     image = bytearray(RESOLVE_BASE + WIDTH * HEIGHT * 4)
     image[CODE_BASE:CODE_BASE + len(fs_code)] = fs_code
@@ -189,10 +198,10 @@ def build_image(fs_code: bytes) -> tuple[bytearray, int]:
         image[off:off + 128] = triangle_record(tri)
         off += 128
     for p in range(WIDTH * HEIGHT):
-        for s in range(4):
-            struct.pack_into("<I", image, COLOR_BASE + p * 16 + 4 * s,
+        for s in range(samples):
+            struct.pack_into("<I", image, COLOR_BASE + p * 4 * samples + 4 * s,
                              BLACK_OPAQUE)
-            struct.pack_into("<I", image, DEPTH_BASE + p * 16 + 4 * s,
+            struct.pack_into("<I", image, DEPTH_BASE + p * 4 * samples + 4 * s,
                              0xFFFFFF)
     return image, off - VBASE
 
@@ -225,112 +234,171 @@ def skip(message: str) -> None:
     sys.exit(77)
 
 
+def rop_script(fields: list[int]) -> str:
+    return "O " + " ".join(
+        f"0x{v:x}" if i in (0, 1, 2, 3, 29) else str(v)
+        for i, v in enumerate(fields))
+
+
+def rop_fields(samples: int) -> list[int]:
+    # O fields: 11 legacy fields + colorFormat depthFormat stencilEnable
+    # stencilFunc ref readMask writeMask sfail zfail zpass stencilBase
+    # clearMask color0 color1 depth stencil + samples sampleMask resolveBase
+    # resolveEnable.
+    mask = 0xFF if samples == 8 else 0xF
+    return [FRAG_BASE, COLOR_BASE, DEPTH_BASE, COUNT, WIDTH, HEIGHT,
+            1, 1, 0, 0, 0xF,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            samples, mask, RESOLVE_BASE, 1]
+
+
+def run_case(sim: str, args: argparse.Namespace, fs_code: bytes,
+             samples: int, positions) -> tuple[int, int, int, int]:
+    """Run one Nx draw and check every attachment byte against the model."""
+    frags, want_color, want_depth, want_resolve = expected_memory(positions)
+    image, _vb_bytes = build_image(fs_code, samples)
+    fs_grid = (len(frags) + 31) // 32
+    tag = f"msaa{samples}x"
+    raster = (f"R 0x{VBASE:x} 4 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
+              f"0 0 {WIDTH} {HEIGHT} 0 0 0 {samples}\n")
+    script = f"""# G6.5 {samples}x MSAA: far full rect, then near left rect (edge x=32.5)
+{raster}L 0x{CODE_BASE:x} {fs_grid} 32 0x{CONST_BASE:x} 0x0
+{rop_script(rop_fields(samples))}
+D 0x{COUNT:x} 4 {args.out}/{tag}_count.bin
+D 0x{COLOR_BASE:x} {len(want_color)} {args.out}/{tag}_color.bin
+D 0x{DEPTH_BASE:x} {len(want_depth)} {args.out}/{tag}_depth.bin
+D 0x{RESOLVE_BASE:x} {len(want_resolve)} {args.out}/{tag}_resolve.bin
+"""
+    proc = run_sim(args.sim, image, script, args.out, tag, args.max_cycles)
+    sys.stdout.write(proc.stderr)
+    if proc.returncode != 0:
+        raise SystemExit(f"simulator exited {proc.returncode}")
+
+    count = read_u32(os.path.join(args.out, f"{tag}_count.bin"))
+    check(f"{samples}x fragment count", count == len(frags),
+          f"rtl {count} == model {len(frags)}")
+    got_color = open(os.path.join(args.out, f"{tag}_color.bin"), "rb").read()
+    got_depth = open(os.path.join(args.out, f"{tag}_depth.bin"), "rb").read()
+    got_resolve = open(os.path.join(args.out, f"{tag}_resolve.bin"), "rb").read()
+    check(f"{samples}x colour attachment", got_color == bytes(want_color),
+          f"every per-sample RGBA8 byte matches the model "
+          f"({len(want_color)} B)")
+    check(f"{samples}x depth attachment", got_depth == bytes(want_depth),
+          f"every per-sample D24 word matches the model "
+          f"({len(want_depth)} B)")
+    check(f"{samples}x 1x resolve", got_resolve == bytes(want_resolve),
+          f"resolve is round((s0+...+s{samples - 1})/{samples}) for every "
+          f"channel ({len(want_resolve)} B)")
+
+    # Directed evidence: the edge column, an interior column and an exterior
+    # column of the resolved image, plus the per-sample split at x=32.
+    def res(x: int, y: int) -> tuple[int, ...]:
+        off = (y * WIDTH + x) * 4
+        return tuple(got_resolve[off:off + 4])
+
+    def sample(x: int, y: int, s: int) -> tuple[int, ...]:
+        off = (y * WIDTH + x) * 4 * samples + s * 4
+        return tuple(got_color[off:off + 4])
+
+    near_mask = [1 if (32 + ox) < 32.5 else 0 for ox, oy in positions]
+    check(f"{samples}x edge split", 0 < sum(near_mask) < samples,
+          f"near samples {[s for s, v in enumerate(near_mask) if v]} of "
+          f"0..{samples - 1}")
+    green = (0, 255, 0, 255)
+    red = (255, 0, 0, 255)
+    for y in (0, 31, 63):
+        check(f"{samples}x interior column x=31 y={y}", res(31, y) == green,
+              f"{res(31, y)}")
+        check(f"{samples}x edge column x=32 y={y}",
+              res(32, y) == (128, 128, 0, 255), f"{res(32, y)}")
+        check(f"{samples}x exterior column x=33 y={y}", res(33, y) == red,
+              f"{res(33, y)}")
+        for s in range(samples):
+            want = green if near_mask[s] else red
+            check(f"{samples}x edge colour sample {s} y={y}",
+                  sample(32, y, s) == want, f"{sample(32, y, s)}")
+            dw = struct.unpack_from(
+                "<I", got_depth,
+                ((y * WIDTH + 32) * 4 * samples) + 4 * s)[0] & 0xFFFFFF
+            want_d = DEPTH_NEAR if near_mask[s] else DEPTH_FAR
+            check(f"{samples}x edge depth sample {s} y={y}", dw == want_d,
+                  f"0x{dw:06x}")
+
+    print(f"info {samples}x: {count} fragments, {len(want_color)} colour "
+          f"bytes, {len(want_depth)} depth bytes, "
+          f"{len(want_resolve)} resolve bytes")
+    return count, len(want_color), len(want_depth), len(want_resolve)
+
+
+def expect_fault(sim: str, image: bytes, script: str, args: argparse.Namespace,
+                 name: str, block: str) -> None:
+    proc = run_sim(args.sim, image, script, args.out, name, args.max_cycles)
+    check(block, proc.returncode != 0 and f"{block} FAULT" in proc.stderr,
+          "fault reported, no silent fallback")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.environ.get("AURORA_SIM", ""))
     ap.add_argument("--out", default=os.path.join(ROOT, "build", "msaa"))
-    ap.add_argument("--max-cycles", default="30000000")
+    ap.add_argument("--max-cycles", default="40000000")
     args = ap.parse_args()
     if not args.sim:
         args.sim = os.path.join(ROOT, "build", "obj_dir", "aurora_sim")
     if not os.access(args.sim, os.X_OK):
         skip(f"simulator '{args.sim}' is not executable")
 
-    frags, want_color, want_depth, want_resolve = expected_memory()
     os.makedirs(args.out, exist_ok=True)
     fs_src = os.path.join(ROOT, "tests/programs/gfx_msaa_fs.s")
     fs_img = os.path.join(args.out, "msaa_fs.img")
     assemble(fs_src, os.path.join(args.out, "msaa_fs.hex"), fs_img)
     fs_code = open(fs_img, "rb").read()
-    image, _vb_bytes = build_image(fs_code)
-    fs_grid = (len(frags) + 31) // 32
 
-    # O fields: 11 legacy fields + colorFormat depthFormat stencilEnable
-    # stencilFunc ref readMask writeMask sfail zfail zpass stencilBase
-    # clearMask color0 color1 depth stencil + samples sampleMask resolveBase
-    # resolveEnable.
-    rop_fields = [FRAG_BASE, COLOR_BASE, DEPTH_BASE, COUNT, WIDTH, HEIGHT,
-                  1, 1, 0, 0, 0xF,
-                  0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-                  4, 0xF, RESOLVE_BASE, 1]
-    rop = " ".join(f"0x{v:x}" if i in (0, 1, 2, 3, 29) else str(v)
-                   for i, v in enumerate(rop_fields))
-    script = f"""# G6.5 4x MSAA: far full rect, then near left rect (edge x=32.5)
-R 0x{VBASE:x} 4 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} \
-0 0 {WIDTH} {HEIGHT} 0 0 0 4
-L 0x{CODE_BASE:x} {fs_grid} 32 0x{CONST_BASE:x} 0x0
-O {rop}
-D 0x{COUNT:x} 4 {args.out}/msaa_count.bin
-D 0x{COLOR_BASE:x} {len(want_color)} {args.out}/msaa_color.bin
-D 0x{DEPTH_BASE:x} {len(want_depth)} {args.out}/msaa_depth.bin
-D 0x{RESOLVE_BASE:x} {len(want_resolve)} {args.out}/msaa_resolve.bin
-"""
-    proc = run_sim(args.sim, image, script, args.out, "msaa", args.max_cycles)
-    sys.stdout.write(proc.stderr)
-    if proc.returncode != 0:
-        raise SystemExit(f"simulator exited {proc.returncode}")
+    # 4x regression first, then the new 8x case, both byte-exact.
+    run_case(args.sim, args, fs_code, 4, SAMPLES4)
+    run_case(args.sim, args, fs_code, 8, SAMPLES8)
 
-    count = read_u32(os.path.join(args.out, "msaa_count.bin"))
-    check("fragment count", count == len(frags),
-          f"rtl {count} == model {len(frags)}")
-    got_color = open(os.path.join(args.out, "msaa_color.bin"), "rb").read()
-    got_depth = open(os.path.join(args.out, "msaa_depth.bin"), "rb").read()
-    got_resolve = open(os.path.join(args.out, "msaa_resolve.bin"), "rb").read()
-    check("4x colour attachment", got_color == bytes(want_color),
-          "every per-sample RGBA8 byte matches the model")
-    check("4x depth attachment", got_depth == bytes(want_depth),
-          "every per-sample D24 word matches the model")
-    check("1x resolve", got_resolve == bytes(want_resolve),
-          "resolve is round((s0+s1+s2+s3)/4) for every channel")
+    image4, _ = build_image(fs_code, 4)
+    image8, _ = build_image(fs_code, 8)
 
-    # Directed evidence: the edge column, an interior column and an exterior
-    # column of the resolved image, and the per-sample depth split at x=32.
-    def res(x: int, y: int) -> tuple[int, int, int, int]:
-        off = (y * WIDTH + x) * 4
-        return tuple(got_resolve[off:off + 4])
+    # Negative cases: unsupported sample counts and combinations must fault,
+    # never fall back to 1x.
+    bad_r = (f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
+             f"0 0 {WIDTH} {HEIGHT} 0 0 0 2\n")
+    expect_fault(args.sim, image4, bad_r, args, "msaa_bad_raster", "raster")
+    bad_r8 = (f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} "
+              f"0 0 {WIDTH} {HEIGHT} 0 0 0 8 1\n")
+    expect_fault(args.sim, image8, bad_r8, args, "msaa_bad_raster_deriv",
+                 "raster")
 
-    def sample(x: int, y: int, s: int) -> tuple[int, int, int, int]:
-        off = (y * WIDTH + x) * 16 + s * 4
-        return tuple(got_color[off:off + 4])
+    fields2 = rop_fields(4)
+    fields2[27] = 2
+    expect_fault(args.sim, image4, rop_script(fields2) + "\n", args,
+                 "msaa_bad_rop2x", "rop")
+    fields16 = rop_fields(8)
+    fields16[27] = 3  # 2x is rejected; 3/5/6/7/16 are also invalid counts.
+    expect_fault(args.sim, image8, rop_script(fields16) + "\n", args,
+                 "msaa_bad_rop3x", "rop")
 
-    green = (0, 255, 0, 255)
-    red = (255, 0, 0, 255)
-    for y in (0, 31, 63):
-        check(f"interior column x=31 y={y}", res(31, y) == green,
-              f"{res(31, y)}")
-        check(f"edge column x=32 y={y}", res(32, y) == (128, 128, 0, 255),
-              f"{res(32, y)}")
-        check(f"exterior column x=33 y={y}", res(33, y) == red,
-              f"{res(33, y)}")
-        for s in range(4):
-            want = green if s in (0, 2) else red
-            check(f"edge colour sample {s} y={y}", sample(32, y, s) == want,
-                  f"{sample(32, y, s)}")
-            dw = struct.unpack_from(
-                "<I", got_depth, ((y * WIDTH + 32) * 16) + 4 * s)[0] & 0xFFFFFF
-            want_d = DEPTH_NEAR if s in (0, 2) else DEPTH_FAR
-            check(f"edge depth sample {s} y={y}", dw == want_d,
-                  f"0x{dw:06x}")
+    # 8x + stencil, 8x + fast clear, 8x + non-RGBA8, 8x + early-Z: all are
+    # outside this increment and must report the unsupported-config fault.
+    stencil8 = rop_fields(8)
+    stencil8[13] = 1
+    expect_fault(args.sim, image8, rop_script(stencil8) + "\n", args,
+                 "msaa8_stencil", "rop")
+    clear8 = rop_fields(8)
+    clear8[22] = 1
+    expect_fault(args.sim, image8, rop_script(clear8) + "\n", args,
+                 "msaa8_clear", "rop")
+    fmt8 = rop_fields(8)
+    fmt8[11] = 1
+    expect_fault(args.sim, image8, rop_script(fmt8) + "\n", args,
+                 "msaa8_rgb10a2", "rop")
+    ez8 = rop_fields(8)
+    ez8 += [1, 0]  # field 31 = earlyZ, field 32 = countOut
+    expect_fault(args.sim, image8, rop_script(ez8) + "\n", args,
+                 "msaa8_earlyz", "rop")
 
-    # Negative cases: unsupported sample counts must fault, never fall back.
-    bad_r = f"R 0x{VBASE:x} 1 0x{FRAG_BASE:x} 0x{COUNT:x} {WIDTH} {HEIGHT} " \
-            f"0 0 {WIDTH} {HEIGHT} 0 0 0 8\n"
-    proc = run_sim(args.sim, image, bad_r, args.out, "msaa_bad_raster",
-                   args.max_cycles)
-    check("rasterizer rejects 8x", proc.returncode != 0 and
-          "raster FAULT" in proc.stderr, "fault reported, no silent 1x")
-    bad_fields = list(rop_fields)
-    bad_fields[27] = 2
-    bad_o = "O " + " ".join(
-        f"0x{v:x}" if i in (0, 1, 2, 3, 29) else str(v)
-        for i, v in enumerate(bad_fields)) + "\n"
-    proc = run_sim(args.sim, image, bad_o, args.out, "msaa_bad_rop",
-                   args.max_cycles)
-    check("ROP rejects 2x", proc.returncode != 0 and
-          "rop FAULT" in proc.stderr, "fault reported, no silent 1x")
-
-    print(f"info msaa: {count} fragments, {len(want_color)} colour bytes, "
-          f"{len(want_depth)} depth bytes, {len(want_resolve)} resolve bytes")
     return 0
 
 

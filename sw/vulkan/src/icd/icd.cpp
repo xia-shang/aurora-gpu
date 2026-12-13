@@ -667,10 +667,12 @@ VkPhysicalDevice_T* physical_device() {
         l.maxFramebufferHeight = 4096;
         l.maxFramebufferLayers = 1;
         l.framebufferColorSampleCounts =
-            VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
-        // 1x and fixed-pattern 4x D32 depth attachments are supported.
+            VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+            VK_SAMPLE_COUNT_8_BIT;
+        // 1x, fixed-pattern 4x and 8x D32 depth attachments are supported.
         l.framebufferDepthSampleCounts =
-            VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT;
+            VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+            VK_SAMPLE_COUNT_8_BIT;
         l.framebufferStencilSampleCounts = 0;
         l.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
         l.maxColorAttachments = 1;
@@ -2309,7 +2311,11 @@ uint8_t* image_pixels(VkDevice_T* device, VkImage_T* image,
 }
 
 uint32_t image_sample_count(const VkImage_T* image) {
-    return image->info.samples == VK_SAMPLE_COUNT_4_BIT ? 4u : 1u;
+    switch (image->info.samples) {
+        case VK_SAMPLE_COUNT_8_BIT: return 8u;
+        case VK_SAMPLE_COUNT_4_BIT: return 4u;
+        default: return 1u;
+    }
 }
 
 VkResult execute_clear_color(VkDevice_T* device, VkImage_T* image,
@@ -2394,11 +2400,11 @@ VkResult execute_clear_depth(VkDevice_T* device, VkImage_T* image,
     return VK_SUCCESS;
 }
 
-// Resolves a 4x RGBA8 colour attachment into a 1x RGBA8 image.  Vulkan's
-// resolve averages the four sample colours; uncovered samples keep whatever
-// the clear/load wrote, so edges blend with the background ("no bleeding"
-// means samples are averaged, not point-sampled).  With UNORM8 storage the
-// exact result is round((s0+s1+s2+s3)/4), matching the ICD's lroundf UNORM
+// Resolves an Nx RGBA8 colour attachment into a 1x RGBA8 image.  Vulkan's
+// resolve averages the N sample colours; uncovered samples keep whatever the
+// clear/load wrote, so edges blend with the background ("no bleeding" means
+// samples are averaged, not point-sampled).  With UNORM8 storage the exact
+// result is round((s0+...+sN-1)/N), matching the ICD's lroundf UNORM
 // conversion.
 VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
                                VkImage_T* dst, std::string* error) {
@@ -2411,8 +2417,10 @@ VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
         *error = "resolve: source/destination image is not bound";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (image_sample_count(src) != 4 || image_sample_count(dst) != 1) {
-        *error = "resolve: source must be 4x and destination 1x";
+    const uint32_t src_samples = image_sample_count(src);
+    if ((src_samples != 4 && src_samples != 8) ||
+        image_sample_count(dst) != 1) {
+        *error = "resolve: source must be 4x or 8x and destination 1x";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (!is_color_image_format(src->info.format) ||
@@ -2444,12 +2452,14 @@ VkResult execute_resolve_color(VkDevice_T* device, VkImage_T* src,
         uint8_t* drow = dp + static_cast<uint64_t>(y) * dst->row_pitch;
         for (uint32_t x = 0; x < width; ++x) {
             for (int c = 0; c < 4; ++c) {
-                const uint32_t sum =
-                    static_cast<uint32_t>(srow[16ull * x + c]) +
-                    static_cast<uint32_t>(srow[16ull * x + 4 + c]) +
-                    static_cast<uint32_t>(srow[16ull * x + 8 + c]) +
-                    static_cast<uint32_t>(srow[16ull * x + 12 + c]);
-                drow[4ull * x + c] = static_cast<uint8_t>((sum + 2) / 4);
+                uint32_t sum = 0;
+                for (uint32_t s = 0; s < src_samples; ++s)
+                    sum += static_cast<uint32_t>(
+                        srow[static_cast<uint64_t>(src_samples * x + s) * 4 +
+                             c]);
+                drow[4ull * x + c] =
+                    static_cast<uint8_t>((sum + src_samples / 2) /
+                                         src_samples);
             }
         }
     }
@@ -3547,31 +3557,31 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const uint32_t samples = image_sample_count(image);
-    if (samples != 1 && samples != 4) {
-        *error = "vkCmdDraw: the RTL graphics backend supports 1x and "
-                 "fixed-pattern 4x only";
+    if (samples != 1 && samples != 4 && samples != 8) {
+        *error = "vkCmdDraw: the RTL graphics backend supports 1x, 4x and "
+                 "fixed-pattern 8x MSAA only";
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
-    if (samples == 4) {
+    if (samples >= 4) {
         if (image->info.format != VK_FORMAT_R8G8B8A8_UNORM) {
-            *error = "vkCmdDraw: RTL 4x MSAA supports only "
+            *error = "vkCmdDraw: RTL MSAA supports only "
                      "VK_FORMAT_R8G8B8A8_UNORM colour attachments";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (depth_image &&
             (depth_image->info.format != VK_FORMAT_D32_SFLOAT ||
-             image_sample_count(depth_image) != 4)) {
-            *error = "vkCmdDraw: RTL 4x MSAA requires a matching 4x "
-                     "VK_FORMAT_D32_SFLOAT depth attachment";
+             image_sample_count(depth_image) != samples)) {
+            *error = "vkCmdDraw: RTL MSAA requires a matching D32_SFLOAT "
+                     "depth attachment";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (stencil_used) {
             *error = "vkCmdDraw: the RTL ROP does not support stencil with "
-                     "4x MSAA";
+                     "MSAA";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (p->graphics.sample_mask == 0) {
-            *error = "vkCmdDraw: a 4x pipeline with an empty sample mask is "
+            *error = "vkCmdDraw: an MSAA pipeline with an empty sample mask is "
                      "not supported";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -3697,16 +3707,17 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                       pixels);
     if (frag_cap == 0) frag_cap = 1;
 
-    // 4x MSAA uses a 128-byte record: the A20 record plus coverage and four
+    // 4x/8x MSAA uses a 128-byte record: the A20 record plus coverage and the
     // per-sample depths in the side line. G6.2d derivatives also use the
     // 128-byte record: line 1 carries ddx/ddy for the two interpolated
     // blocks. The two features share line 1, so the ICD rejects their
     // combination before the job (see the derivative validation below).
+    const bool msaa = samples >= 4;
     const uint32_t frag_stride =
-        (samples == 4 || fi.has_derivatives) ? 128u : 64u;
+        (msaa || fi.has_derivatives) ? 128u : 64u;
     // The derivative line is consumed by the host glue below; the RTL ROP
-    // keeps its existing record stride (64 bytes, or 128 at 4x MSAA).
-    const uint32_t rop_stride = samples == 4 ? 128u : 64u;
+    // keeps its existing record stride (64 bytes, or 128 at 4x/8x MSAA).
+    const uint32_t rop_stride = msaa ? 128u : 64u;
     const uint64_t fs_slots = ((frag_cap + kRtlRasterBlock - 1) /
                                kRtlRasterBlock) * kRtlRasterBlock;
     const uint64_t fs_stride = fi.input_stride;
@@ -3835,8 +3846,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
     rj.derivatives = fi.has_derivatives;
     if (fi.has_derivatives) {
-        if (samples == 4) {
-            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x MSAA is not "
+        if (msaa) {
+            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x/8x MSAA is not "
                      "supported in this increment (derivatives share the "
                      "rasterizer's second record line with MSAA coverage)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -3990,11 +4001,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(frag_cap);
             return VK_ERROR_DEVICE_LOST;
         }
-    } else if (produced != 0 && samples == 4 && depth_test_used) {
+    } else if (produced != 0 && msaa && depth_test_used) {
         std::fprintf(stderr,
-                     "aurora-gfx-rtl: early-Z deferred for 4x MSAA depth "
+                     "aurora-gfx-rtl: early-Z deferred for %ux MSAA depth "
                      "(depth compare %u); shading every covered pixel\n",
-                     depth_func);
+                     samples, depth_func);
     }
 
     if (produced == 0) {
@@ -4305,7 +4316,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.color_format = color_format;
     rj2.depth_format = depth_format;
     rj2.samples = samples;
-    rj2.sample_mask = p->graphics.sample_mask & (samples == 4 ? 0xFu : 0x1u);
+    rj2.sample_mask = p->graphics.sample_mask &
+                      (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 0x1u));
     if (depth_image != nullptr) {
         if (depth_format == 1) {
             // Packed D24S8 is the ROP's native layout: operate in place.
@@ -4331,7 +4343,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // The render-pass resolve attachment is produced by the RTL ROP from the
     // per-sample colour storage (the host duplicates the same exact average
     // for vkCmdResolveImage only).
-    if (samples == 4 && !cmd.dynamic_rendering && cmd.framebuffer &&
+    if (msaa && !cmd.dynamic_rendering && cmd.framebuffer &&
         cmd.framebuffer->render_pass &&
         cmd.framebuffer->render_pass->has_resolve &&
         cmd.framebuffer->resolve_view && cmd.framebuffer->resolve_view->image) {
@@ -4662,8 +4674,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     const uint32_t deriv_base = 32u + 16u * (frag_locs.empty() ? 0 : max_loc + 1);
     cfg.varying_deriv_offsets.assign(frag_locs.size(), 0u);
     if (fi.has_derivatives) {
-        if (cfg.samples == 4) {
-            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x MSAA is not "
+        if (cfg.samples >= 4) {
+            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x/8x MSAA is not "
                      "supported in this increment";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -4702,13 +4714,13 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     }
     std::vector<uint8_t> fragments;
     std::vector<aurora::RasterSampleInfo> sample_info;
-    sample_info.reserve(cfg.samples == 4 ? 4096u : 0u);
+    sample_info.reserve(cfg.samples >= 4 ? 4096u : 0u);
     aurora::RasterStats stats;
     if (!aurora::rasterize_triangle_list(rverts, static_cast<uint32_t>(
                                                      rverts.size()),
                                          varying_offsets, cfg,
                                          frag_stride, &fragments,
-                                         cfg.samples == 4 ? &sample_info
+                                         cfg.samples >= 4 ? &sample_info
                                                           : nullptr,
                                          &stats, &err)) {
         *error = "rasterizer: " + err;
@@ -4828,7 +4840,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                 const aurora::RasterSampleInfo& info = sample_info[i];
                 const uint32_t coverage =
                     info.coverage_mask & p->graphics.sample_mask;
-                for (uint32_t s = 0; s < 4; ++s) {
+                for (uint32_t s = 0; s < samples; ++s) {
                     if ((coverage & (1u << s)) == 0) continue;
                     const float depth = info.depth[s];
                     if (depth_pixels) {
@@ -4837,7 +4849,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                         const size_t depth_index =
                             static_cast<size_t>(y) *
                                 (depth_image->row_pitch / 4) +
-                            static_cast<size_t>(x) * 4 + s;
+                            static_cast<size_t>(x) * samples + s;
                         if (p->graphics.depth_test_enable &&
                             !depth_compare(p->graphics.depth_compare_op, depth,
                                            depth_pixels[depth_index]))
@@ -5569,15 +5581,16 @@ vkGetPhysicalDeviceImageFormatProperties(
         (usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1u
                                              : max_mip_levels_for(4096, 4096);
     pImageFormatProperties->maxArrayLayers = 1;
-    // 4x images exist only as render-pass attachments: transfer/copy and
+    // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
     const bool attachment_only =
         usage == VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT ||
         usage == VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     pImageFormatProperties->sampleCounts =
-        attachment_only ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT)
+        attachment_only ? (VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_4_BIT |
+                           VK_SAMPLE_COUNT_8_BIT)
                         : VK_SAMPLE_COUNT_1_BIT;
-    pImageFormatProperties->maxResourceSize = image_byte_size(4096, 4096) * 4;
+    pImageFormatProperties->maxResourceSize = image_byte_size(4096, 4096) * 8;
     return VK_SUCCESS;
 }
 
@@ -7058,14 +7071,15 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     const bool multisampled =
-        pCreateInfo->samples == VK_SAMPLE_COUNT_4_BIT;
+        pCreateInfo->samples == VK_SAMPLE_COUNT_4_BIT ||
+        pCreateInfo->samples == VK_SAMPLE_COUNT_8_BIT;
     if (multisampled && pCreateInfo->mipLevels != 1) {
         ICD_ERROR("vkCreateImage: multisampled images cannot have mip levels");
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (pCreateInfo->samples != VK_SAMPLE_COUNT_1_BIT && !multisampled) {
-        ICD_ERROR("vkCreateImage: sample count %d is not supported (only 1x "
-                  "and fixed-pattern 4x attachments)",
+        ICD_ERROR("vkCreateImage: sample count %d is not supported (only 1x, "
+                  "fixed-pattern 4x and 8x attachments)",
                   static_cast<int>(pCreateInfo->samples));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -7101,8 +7115,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         const bool msaa_color = pCreateInfo->format == VK_FORMAT_R8G8B8A8_UNORM;
         const bool msaa_depth = pCreateInfo->format == VK_FORMAT_D32_SFLOAT;
         if (!msaa_color && !msaa_depth) {
-            ICD_ERROR("vkCreateImage: 4x MSAA is implemented only for "
-                      "VK_FORMAT_R8G8B8A8_UNORM colour and "
+            ICD_ERROR("vkCreateImage: multisample MSAA is implemented only "
+                      "for VK_FORMAT_R8G8B8A8_UNORM colour and "
                       "VK_FORMAT_D32_SFLOAT depth (format %d)",
                       static_cast<int>(pCreateInfo->format));
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -7112,8 +7126,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
                 ? VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT
                 : VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         if (pCreateInfo->usage != attachment_usage) {
-            ICD_ERROR("vkCreateImage: 4x images are render-pass attachments "
-                      "only (usage 0x%x; no transfer or sampled usage)",
+            ICD_ERROR("vkCreateImage: 4x/8x images are render-pass "
+                      "attachments only (usage 0x%x; no transfer or sampled "
+                      "usage)",
                       static_cast<unsigned>(pCreateInfo->usage));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
@@ -7141,7 +7156,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     img->info = *pCreateInfo;
     img->info.pNext = nullptr;  // do not retain caller-owned chain storage
     img->info.pQueueFamilyIndices = nullptr;
-    const uint32_t samples = multisampled ? 4u : 1u;
+    const uint32_t samples = multisampled
+        ? static_cast<uint32_t>(pCreateInfo->samples)
+        : 1u;
     const bool compressed_format = is_bc_image_format(pCreateInfo->format);
     img->row_pitch = compressed_format
         ? static_cast<VkDeviceSize>(format_row_bytes(
@@ -7358,10 +7375,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     if ((a.samples != VK_SAMPLE_COUNT_1_BIT &&
-         a.samples != VK_SAMPLE_COUNT_4_BIT) ||
+         a.samples != VK_SAMPLE_COUNT_4_BIT &&
+         a.samples != VK_SAMPLE_COUNT_8_BIT) ||
         a.flags != 0) {
         ICD_ERROR("vkCreateRenderPass: colour sample count %d is not "
-                  "supported (1x or fixed-pattern 4x) or attachment flags are "
+                  "supported (1x, fixed-pattern 4x/8x) or attachment flags are "
                   "non-zero",
                   static_cast<int>(a.samples));
         return VK_ERROR_FEATURE_NOT_PRESENT;
@@ -7481,9 +7499,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     if (has_resolve) {
-        if (a.samples != VK_SAMPLE_COUNT_4_BIT) {
+        if (a.samples != VK_SAMPLE_COUNT_4_BIT &&
+            a.samples != VK_SAMPLE_COUNT_8_BIT) {
             ICD_ERROR("vkCreateRenderPass: a resolve attachment requires a 4x "
-                      "colour attachment (colour is 1x)");
+                      "or 8x colour attachment (colour is 1x)");
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (!sp.pResolveAttachments ||
@@ -7634,8 +7653,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
     if (view->image->info.samples != rp->samples) {
         ICD_ERROR("vkCreateFramebuffer: colour attachment is %dx but the "
                   "render pass expects %dx",
-                  view->image->info.samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
-                  rp->samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
+                  static_cast<int>(view->image->info.samples),
+                  static_cast<int>(rp->samples));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
     VkImageView_T* depth_view = nullptr;
@@ -7664,10 +7683,8 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateFramebuffer(
         if (depth_view->image->info.samples != rp->samples) {
             ICD_ERROR("vkCreateFramebuffer: depth attachment is %dx but the "
                       "render pass expects %dx",
-                      depth_view->image->info.samples == VK_SAMPLE_COUNT_4_BIT
-                          ? 4
-                          : 1,
-                      rp->samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
+                      static_cast<int>(depth_view->image->info.samples),
+                      static_cast<int>(rp->samples));
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
         if (depth_view->image->info.extent.width !=
@@ -8869,25 +8886,26 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const VkPipelineMultisampleStateCreateInfo& ms = *ci.pMultisampleState;
         const VkSampleCountFlagBits pipeline_samples = ms.rasterizationSamples;
         if (pipeline_samples != VK_SAMPLE_COUNT_1_BIT &&
-            pipeline_samples != VK_SAMPLE_COUNT_4_BIT) {
+            pipeline_samples != VK_SAMPLE_COUNT_4_BIT &&
+            pipeline_samples != VK_SAMPLE_COUNT_8_BIT) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d is "
-                      "outside the 1x/4x subset",
-                      pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
+                      "outside the 1x/4x/8x subset",
+                      static_cast<int>(pipeline_samples));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
         if (!dynamic_pipeline && pipeline_samples != rp->samples) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterizationSamples %d "
                       "does not match the render pass sample count %d",
-                      pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
-                      rp->samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1);
+                      static_cast<int>(pipeline_samples),
+                      static_cast<int>(rp->samples));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        // G6.5: the RTL path implements fixed-pattern 4x for the same RGBA8
-        // colour / D32 depth attachments as the host reference. The format
-        // combination is checked when the draw runs (the pipeline object does
-        // not retain the render-pass attachment formats).
+        // G6.5: the RTL path implements fixed-pattern 4x/8x for the same
+        // RGBA8 colour / D32 depth attachments as the host reference. The
+        // format combination is checked when the draw runs (the pipeline
+        // object does not retain the render-pass attachment formats).
 
         if (ms.sampleShadingEnable != VK_FALSE ||
             ms.alphaToCoverageEnable != VK_FALSE ||
@@ -8915,9 +8933,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
                     continue;
                 }
-                if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT) {
+                if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ||
+                    pipeline_samples == VK_SAMPLE_COUNT_8_BIT) {
                     ICD_ERROR("vkCreateGraphicsPipelines: stencil testing is "
-                              "not supported with 4x MSAA in this increment");
+                              "not supported with MSAA in this increment");
                     overall = VK_ERROR_FEATURE_NOT_PRESENT;
                     continue;
                 }
@@ -8982,10 +9001,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT &&
+        if ((pipeline_samples == VK_SAMPLE_COUNT_4_BIT ||
+             pipeline_samples == VK_SAMPLE_COUNT_8_BIT) &&
             cba.blendEnable != VK_FALSE) {
             ICD_ERROR("vkCreateGraphicsPipelines: colour blending is not "
-                      "supported with 4x MSAA in this increment");
+                      "supported with MSAA in this increment");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
@@ -9124,14 +9144,18 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
         if (ms.pSampleMask) {
             p->graphics.sample_mask = ms.pSampleMask[0];
-            if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT)
+            if (pipeline_samples == VK_SAMPLE_COUNT_8_BIT)
+                p->graphics.sample_mask &= 0xFFu;
+            else if (pipeline_samples == VK_SAMPLE_COUNT_4_BIT)
                 p->graphics.sample_mask &= 0xFu;
             else
                 p->graphics.sample_mask =
                     (p->graphics.sample_mask & 1u) ? 1u : 0u;
         } else {
             p->graphics.sample_mask =
-                pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u;
+                pipeline_samples == VK_SAMPLE_COUNT_8_BIT
+                    ? 0xFFu
+                    : (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u);
         }
         if (ci.pDepthStencilState) {
             p->graphics.depth_test_enable =
@@ -9456,12 +9480,9 @@ bool check_pipeline_matches_target(VkCommandBuffer_T* cb, VkPipeline_T* p,
             cb->active_color_view->image->info.samples != p->dynamic_samples) {
             ICD_ERROR("%s: pipeline sample count %d does not match the dynamic "
                       "colour attachment sample count %d",
-                      what,
-                      p->dynamic_samples == VK_SAMPLE_COUNT_4_BIT ? 4 : 1,
-                      cb->active_color_view->image->info.samples ==
-                              VK_SAMPLE_COUNT_4_BIT
-                          ? 4
-                          : 1);
+                      what, static_cast<int>(p->dynamic_samples),
+                      static_cast<int>(
+                          cb->active_color_view->image->info.samples));
             return false;
         }
         return true;
@@ -9922,9 +9943,10 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         return;
     }
     if (color_image->info.samples != VK_SAMPLE_COUNT_1_BIT &&
-        color_image->info.samples != VK_SAMPLE_COUNT_4_BIT) {
+        color_image->info.samples != VK_SAMPLE_COUNT_4_BIT &&
+        color_image->info.samples != VK_SAMPLE_COUNT_8_BIT) {
         ICD_ERROR("vkCmdBeginRendering: colour sample count %d is outside the "
-                  "1x/4x subset",
+                  "1x/4x/8x subset",
                   static_cast<int>(color_image->info.samples));
         return;
     }
@@ -10531,8 +10553,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResolveImage(
                   "image");
         return;
     }
-    if (image_sample_count(src) != 4 || image_sample_count(dst) != 1) {
-        ICD_ERROR("vkCmdResolveImage: source must be 4x and destination 1x");
+    const uint32_t resolve_samples = image_sample_count(src);
+    if ((resolve_samples != 4 && resolve_samples != 8) ||
+        image_sample_count(dst) != 1) {
+        ICD_ERROR("vkCmdResolveImage: source must be 4x or 8x and "
+                  "destination 1x");
         return;
     }
     if (!is_color_image_format(src->info.format) ||
