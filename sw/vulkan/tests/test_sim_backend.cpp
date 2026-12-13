@@ -405,6 +405,394 @@ int main() {
         }
     }
 
+    // Matrix breadth: std430 mat4/mat3 storage buffers, matrix*vector,
+    // vector*matrix, mat3*mat3, transpose and matrix*scalar on the RTL model.
+    {
+        std::vector<uint8_t> mspv;
+        const std::string mpath =
+            std::string(AURORA_SPV_DIR) + "/matrix_ops.spv";
+        CHECK(read_file(mpath.c_str(), &mspv));
+        if (!mspv.empty()) {
+            aurora::CompileResult mcr =
+                aurora::compile_spirv(mspv.data(), mspv.size(), opts);
+            CHECK(mcr.ok);
+            if (!mcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: matrix_ops: %s\n",
+                             mcr.error.c_str());
+            } else {
+                CHECK(mcr.bindings.size() == 3);
+                if (mcr.bindings.size() == 3) {
+                    aurora::Memory mmem;
+                    const uint64_t m0 = mmem.allocate(4096, 16, &err);
+                    const uint64_t m1 = mmem.allocate(4096, 16, &err);
+                    const uint64_t mo = mmem.allocate(4096, 16, &err);
+                    CHECK(m0 && m1 && mo);
+                    std::vector<uint8_t> in0(4096, 0), in1(4096, 0),
+                        out(4096, 0);
+                    auto fput = [](std::vector<uint8_t>& v, size_t off,
+                                   float f) {
+                        std::memcpy(v.data() + off, &f, 4);
+                    };
+                    auto A = [](int c, int r) {
+                        return static_cast<float>(0.5 + c * 1.0 + r * 0.25);
+                    };
+                    auto B = [](int c, int r) {
+                        return static_cast<float>(-0.25 + c * 0.5 - r * 0.75);
+                    };
+                    auto N = [](int c, int r) {
+                        return static_cast<float>(0.1 + c * 0.3 + r * 0.2);
+                    };
+                    auto Mm = [](int c, int r) {
+                        return static_cast<float>(0.7 - c * 0.15 + r * 0.05);
+                    };
+                    auto put_mat = [&](std::vector<uint8_t>& buf, size_t base,
+                                       int cols, int rows, auto fn) {
+                        for (int c = 0; c < cols; ++c)
+                            for (int r = 0; r < rows; ++r)
+                                fput(buf, base + c * 16u + r * 4u,
+                                     fn(c, r));
+                    };
+                    put_mat(in0, 0, 4, 4, A);
+                    put_mat(in0, 64, 4, 4, B);
+                    const float vv[4] = {0.25f, -1.5f, 2.0f, 0.75f};
+                    for (int c = 0; c < 4; ++c)
+                        fput(in0, 128 + 4u * c, vv[c]);
+                    put_mat(in1, 0, 3, 3, N);
+                    put_mat(in1, 48, 3, 3, Mm);
+                    const float ww[3] = {1.5f, -0.5f, 2.5f};
+                    for (int c = 0; c < 3; ++c)
+                        fput(in1, 96 + 4u * c, ww[c]);
+                    CHECK(mmem.write(m0, in0.data(), in0.size(), &err));
+                    CHECK(mmem.write(m1, in1.data(), in1.size(), &err));
+                    CHECK(mmem.write(mo, out.data(), out.size(), &err));
+
+                    aurora::Kernel mk;
+                    mk.name = "matrix_ops";
+                    mk.code = mcr.code;
+                    mk.entry_pc = mcr.entry_pc[0];
+                    mk.smem_bytes = mcr.smem_bytes;
+                    mk.num_gprs = mcr.num_gprs;
+                    mk.launch.grid[0] = 1;
+                    mk.launch.grid[1] = 1;
+                    mk.launch.grid[2] = 1;
+                    mk.launch.block[0] = mcr.local_size[0];
+                    mk.launch.block[1] = 1;
+                    mk.launch.block[2] = 1;
+                    mk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                    put(&mk.constants, aurora::abi::HEADER_GRID, 1u);
+                    put(&mk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                    put(&mk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                    put(&mk.constants, aurora::abi::HEADER_BLOCK,
+                        mk.launch.block[0]);
+                    put(&mk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                    put(&mk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                    put(&mk.constants, aurora::abi::HEADER_SMEM, 0u);
+                    const uint64_t maddrs[3] = {m0, m1, mo};
+                    for (size_t i = 0; i < 3; ++i) {
+                        put(&mk.constants,
+                            mcr.bindings[i].const_bank_offset, maddrs[i]);
+                        const uint64_t range = 4096;
+                        put(&mk.constants,
+                            mcr.bindings[i].const_bank_offset + 8, range);
+                    }
+                    aurora::DispatchResult mr =
+                        backend->dispatch(mk, mmem);
+                    CHECK(mr.ok);
+                    if (mr.ok) {
+                        CHECK(mmem.read(mo, out.data(), out.size(), &err));
+                        auto fget = [&](size_t word) {
+                            float f = 0.0f;
+                            std::memcpy(&f, out.data() + word * 4, 4);
+                            return f;
+                        };
+                        uint32_t bad = 0;
+                        // transpose(A)
+                        for (int r = 0; r < 4; ++r)
+                            for (int c = 0; c < 4; ++c)
+                                if (fget(r * 4u + c) != A(c, r)) ++bad;
+                        // N*M
+                        for (int c = 0; c < 3; ++c)
+                            for (int r = 0; r < 3; ++r) {
+                                float want = 0.0f;
+                                for (int k = 0; k < 3; ++k)
+                                    want = k == 0
+                                               ? N(k, r) * Mm(c, k)
+                                               : want + N(k, r) * Mm(c, k);
+                                if (fget(16 + c * 4u + r) != want) ++bad;
+                            }
+                        // A*v
+                        for (int r = 0; r < 4; ++r) {
+                            float want = 0.0f;
+                            for (int c = 0; c < 4; ++c) {
+                                const float term = A(c, r) * vv[c];
+                                want = c == 0 ? term : want + term;
+                            }
+                            if (fget(28 + r) != want) ++bad;
+                        }
+                        // v*A
+                        for (int c = 0; c < 4; ++c) {
+                            float want = 0.0f;
+                            for (int r = 0; r < 4; ++r) {
+                                const float term = vv[r] * A(c, r);
+                                want = r == 0 ? term : want + term;
+                            }
+                            if (fget(32 + c) != want) ++bad;
+                        }
+                        // N*w and transpose(N)*w
+                        for (int r = 0; r < 3; ++r) {
+                            float want = 0.0f;
+                            for (int c = 0; c < 3; ++c) {
+                                const float term = N(c, r) * ww[c];
+                                want = c == 0 ? term : want + term;
+                            }
+                            if (fget(36 + r) != want) ++bad;
+                            want = 0.0f;
+                            for (int c = 0; c < 3; ++c) {
+                                const float term = N(r, c) * ww[c];
+                                want = c == 0 ? term : want + term;
+                            }
+                            if (fget(40 + r) != want) ++bad;
+                        }
+                        // (A*2)*v
+                        for (int r = 0; r < 4; ++r) {
+                            float want = 0.0f;
+                            for (int c = 0; c < 4; ++c) {
+                                const float term = (A(c, r) * 2.0f) * vv[c];
+                                want = c == 0 ? term : want + term;
+                            }
+                            if (fget(44 + r) != want) ++bad;
+                        }
+                        if (fget(48) != N(0, 0) + N(1, 1) + N(2, 2))
+                            ++bad;
+                        CHECK(bad == 0);
+                        if (bad)
+                            std::fprintf(stderr,
+                                         "test_sim_backend: matrix_ops: %u "
+                                         "mismatches\n",
+                                         bad);
+                        std::printf("matrix RTL: mat4/mat3 breadth, %llu "
+                                    "cycles\n",
+                                    static_cast<unsigned long long>(
+                                        mr.cycles));
+                    }
+                }
+            }
+        }
+    }
+
+    // Vertex-stage matrix lowering on the RTL: push-constant mat3 * vec3
+    // through the graphics staging ABI (no rasterizer involved).
+    {
+        std::vector<uint8_t> vspv;
+        const std::string vpath =
+            std::string(AURORA_SPV_DIR) + "/mat_transform.vert.spv";
+        CHECK(read_file(vpath.c_str(), &vspv));
+        if (!vspv.empty()) {
+            aurora::CompileResult vcr =
+                aurora::compile_spirv(vspv.data(), vspv.size(), opts);
+            CHECK(vcr.ok);
+            if (!vcr.ok) {
+                std::fprintf(stderr, "test_sim_backend: mat_transform: %s\n",
+                             vcr.error.c_str());
+            } else {
+                constexpr uint32_t kThreads = 64;
+                constexpr uint32_t kRecord = 32;
+                aurora::Memory vmem;
+                const uint64_t vin = vmem.allocate(kThreads * kRecord, 16, &err);
+                const uint64_t vout = vmem.allocate(kThreads * kRecord, 16, &err);
+                CHECK(vin && vout);
+                std::vector<uint8_t> staged(kThreads * kRecord, 0);
+                for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                    const float pos[3] = {
+                        static_cast<float>(tid % 5) - 2.0f,
+                        static_cast<float>(tid % 7) - 3.0f, 0.5f};
+                    const float col[3] = {0.25f * static_cast<float>(tid % 3),
+                                          0.5f * static_cast<float>(tid % 4),
+                                          1.0f -
+                                              0.125f *
+                                                  static_cast<float>(tid % 5)};
+                    for (int i = 0; i < 3; ++i) {
+                        std::memcpy(staged.data() + tid * kRecord + 4 * i,
+                                    &pos[i], 4);
+                        std::memcpy(staged.data() + tid * kRecord + 16 + 4 * i,
+                                    &col[i], 4);
+                    }
+                }
+                CHECK(vmem.write(vin, staged.data(), staged.size(), &err));
+                std::fill(staged.begin(), staged.end(), 0);
+                CHECK(vmem.write(vout, staged.data(), staged.size(), &err));
+
+                aurora::Kernel vk;
+                vk.name = "mat_transform.vert";
+                vk.code = vcr.code;
+                vk.entry_pc = vcr.entry_pc[0];
+                vk.smem_bytes = vcr.smem_bytes;
+                vk.num_gprs = vcr.num_gprs;
+                vk.launch.grid[0] = 1;
+                vk.launch.grid[1] = 1;
+                vk.launch.grid[2] = 1;
+                vk.launch.block[0] = kThreads;
+                vk.launch.block[1] = 1;
+                vk.launch.block[2] = 1;
+                vk.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&vk.constants, aurora::abi::GRAPHICS_IN_BASE, vin);
+                put(&vk.constants, aurora::abi::GRAPHICS_IN_STRIDE, kRecord);
+                put(&vk.constants, aurora::abi::GRAPHICS_OUT_BASE, vout);
+                put(&vk.constants, aurora::abi::GRAPHICS_OUT_STRIDE, kRecord);
+                put(&vk.constants, aurora::abi::HEADER_GRID, 1u);
+                put(&vk.constants, aurora::abi::HEADER_GRID + 4, 1u);
+                put(&vk.constants, aurora::abi::HEADER_GRID + 8, 1u);
+                put(&vk.constants, aurora::abi::HEADER_BLOCK, kThreads);
+                put(&vk.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+                put(&vk.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+                put(&vk.constants, aurora::abi::HEADER_SMEM, 0u);
+                for (int c = 0; c < 3; ++c)
+                    for (int r = 0; r < 3; ++r) {
+                        const float m =
+                            static_cast<float>(0.5 + c * 0.1 + r * 0.25);
+                        const uint32_t off = aurora::abi::PUSH_CONSTANT +
+                                             c * 16u + r * 4u;
+                        std::memcpy(vk.constants.data() + off, &m, 4);
+                    }
+                aurora::DispatchResult vr = backend->dispatch(vk, vmem);
+                CHECK(vr.ok);
+                if (vr.ok) {
+                    std::vector<uint8_t> out(kThreads * kRecord, 0);
+                    CHECK(vmem.read(vout, out.data(), out.size(), &err));
+                    uint32_t bad = 0;
+                    for (uint32_t tid = 0; tid < kThreads; ++tid) {
+                        const float pos[3] = {
+                            static_cast<float>(tid % 5) - 2.0f,
+                            static_cast<float>(tid % 7) - 3.0f, 0.5f};
+                        for (int r = 0; r < 3; ++r) {
+                            float want = 0.0f;
+                            for (int c = 0; c < 3; ++c) {
+                                const float m = static_cast<float>(
+                                    0.5 + c * 0.1 + r * 0.25);
+                                const float term = m * pos[c];
+                                want = c == 0 ? term : want + term;
+                            }
+                            float got = 0.0f;
+                            std::memcpy(&got,
+                                        out.data() + tid * kRecord + 4 * r,
+                                        4);
+                            if (got != want) ++bad;
+                        }
+                        const float col[3] = {
+                            0.25f * static_cast<float>(tid % 3),
+                            0.5f * static_cast<float>(tid % 4),
+                            1.0f - 0.125f * static_cast<float>(tid % 5)};
+                        for (int i = 0; i < 3; ++i) {
+                            float got = 0.0f;
+                            std::memcpy(
+                                &got,
+                                out.data() + tid * kRecord + 16 + 4 * i, 4);
+                            if (got != col[i]) ++bad;
+                        }
+                    }
+                    CHECK(bad == 0);
+                    if (bad)
+                        std::fprintf(stderr,
+                                     "test_sim_backend: mat_transform: %u "
+                                     "mismatches\n",
+                                     bad);
+                    std::printf("mat_transform RTL: 64 vertex records, %llu "
+                                "cycles\n",
+                                static_cast<unsigned long long>(vr.cycles));
+                }
+            }
+        }
+    }
+
+    // Helper-function and specialization-constant breadth on the RTL model.
+    {
+        struct Case {
+            const char* name;
+        } cases[] = {{"helper_functions.spv"}, {"spec_const.spv"}};
+        const float values[8] = {-2.0f, -1.5f, -0.75f, 0.0f,
+                                 0.25f, 0.5f,  1.0f,  2.0f};
+        for (const Case& c : cases) {
+            std::vector<uint8_t> spv;
+            const std::string path =
+                std::string(AURORA_SPV_DIR) + "/" + c.name;
+            CHECK(read_file(path.c_str(), &spv));
+            if (spv.empty()) continue;
+            aurora::CompileResult cr =
+                aurora::compile_spirv(spv.data(), spv.size(), opts);
+            CHECK(cr.ok);
+            if (!cr.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s: %s\n", c.name,
+                             cr.error.c_str());
+                continue;
+            }
+            CHECK(cr.bindings.size() == 1);
+            if (cr.bindings.size() != 1) continue;
+            std::vector<uint8_t> input(128, 0);
+            for (uint32_t i = 0; i < 32; ++i)
+                std::memcpy(input.data() + 4 * i, &values[i % 8], 4);
+            aurora::Memory mem;
+            const uint64_t buf = mem.allocate(128, 16, &err);
+            CHECK(buf != 0);
+            CHECK(mem.write(buf, input.data(), input.size(), &err));
+            aurora::Kernel k;
+            k.name = c.name;
+            k.code = cr.code;
+            k.entry_pc = cr.entry_pc[0];
+            k.smem_bytes = cr.smem_bytes;
+            k.num_gprs = cr.num_gprs;
+            k.launch.grid[0] = 1;
+            k.launch.grid[1] = 1;
+            k.launch.grid[2] = 1;
+            k.launch.block[0] = cr.local_size[0];
+            k.launch.block[1] = 1;
+            k.launch.block[2] = 1;
+            k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+            put(&k.constants, aurora::abi::HEADER_GRID, 1u);
+            put(&k.constants, aurora::abi::HEADER_GRID + 4, 1u);
+            put(&k.constants, aurora::abi::HEADER_GRID + 8, 1u);
+            put(&k.constants, aurora::abi::HEADER_BLOCK, k.launch.block[0]);
+            put(&k.constants, aurora::abi::HEADER_BLOCK + 4, 1u);
+            put(&k.constants, aurora::abi::HEADER_BLOCK + 8, 1u);
+            put(&k.constants, aurora::abi::HEADER_SMEM, k.smem_bytes);
+            put(&k.constants, cr.bindings[0].const_bank_offset, buf);
+            const uint64_t range = 128;
+            put(&k.constants, cr.bindings[0].const_bank_offset + 8, range);
+            aurora::DispatchResult r = backend->dispatch(k, mem);
+            CHECK(r.ok);
+            if (!r.ok) {
+                std::fprintf(stderr, "test_sim_backend: %s dispatch: %s\n",
+                             c.name, r.fault.message.c_str());
+                continue;
+            }
+            std::vector<uint8_t> out(128, 0);
+            CHECK(mem.read(buf, out.data(), out.size(), &err));
+            uint32_t bad = 0;
+            for (uint32_t i = 0; i < 32; ++i) {
+                const float x = values[i % 8];
+                float got = 0.0f;
+                std::memcpy(&got, out.data() + 4 * i, 4);
+                float want = 0.0f;
+                if (std::strcmp(c.name, "spec_const.spv") == 0) {
+                    want = x * 3.0f + 1.25f;
+                } else {
+                    const float s = std::fmin(1.0f, std::fmax(0.0f, x));
+                    const float c0 = x * s + s;
+                    const float c1 = 1.0f * s + s;
+                    const float c2 = -3.0f * s + s;
+                    const float sat0 = std::fmin(1.0f, std::fmax(0.0f, c0));
+                    want = sat0 + c1 * 0.5f + c2 * 0.25f;
+                }
+                if (got != want) ++bad;
+            }
+            CHECK(bad == 0);
+            if (bad)
+                std::fprintf(stderr, "test_sim_backend: %s: %u mismatches\n",
+                             c.name, bad);
+            std::printf("%s RTL: %llu cycles\n", c.name,
+                        static_cast<unsigned long long>(r.cycles));
+        }
+    }
+
     // Atomics: the same 128-invocation atomic kernel on the RTL model.  The
     // RTL implements 32-bit ATOM (global) with all eight selectors, returns the
     // pre-update word and serialises each lane's RMW through the LSU.
