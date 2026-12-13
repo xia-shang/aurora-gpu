@@ -388,7 +388,8 @@ add_custom_command(
   VERBATIM)
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
-foreach(shader texture_sample texture_wrap texture_fetch discard frontfacing)
+foreach(shader texture_sample texture_wrap texture_fetch discard frontfacing
+               rop_style)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -628,8 +629,15 @@ target_compile_definitions(test_graphics PRIVATE
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
-  shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag)
+  shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
+  shader_rop_style_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
+
+# G6.8: ROP v2 formats, blend, stencil, fast clear and write masks through
+# vkCmdDraw on the host reference backend.
+add_test(NAME rop_v2_host COMMAND test_graphics)
+set_tests_properties(rop_v2_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ROP_V2=1")
 
 add_executable(test_msaa tests/test_msaa.cpp)
 target_include_directories(test_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -894,9 +902,16 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
             "${AURORA_SIM_BIN}"
             "$<TARGET_FILE:test_msaa>")
+  # G6.8: ROP v2 formats/blend/stencil/fast-clear/write-mask differential.
+  add_test(NAME rop_v2_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_rop_v2_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl
-                       msaa_rtl msaa_pipeline_rtl PROPERTIES
+                       msaa_rtl msaa_pipeline_rtl rop_v2_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
