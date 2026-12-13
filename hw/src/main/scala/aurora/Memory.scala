@@ -620,9 +620,7 @@ class L1D(c: AuroraConfig) extends Module {
           }
         }
       }.otherwise {
-        when(req.write || req.atomic) {
-          when(anyHit) { stWriteHits := stWriteHits + 1.U }
-        }
+        when(req.write && anyHit) { stWriteHits := stWriteHits + 1.U }
       }
     }
     // A queued miss that cannot allocate an MSHR (table full or both ways of
