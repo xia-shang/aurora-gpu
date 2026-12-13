@@ -1300,6 +1300,11 @@ byte-exact (1,663 fragments, 0 reference and 0 depth mismatches) and the
 triangle is byte-exact at 1,352 fragments. The six requested graphics CTest
 rows (`assembler_rtl`, `perspective_rtl`, `perspective2_rtl`,
 `demo_triangle_rtl`, `demo_cube_rtl`, `raster_rules_rtl`) pass 6/6.
+`run_triangle.py` (raw `R` path) remains pixel-exact at 128×128: the single
+triangle emits 5,832 fragments with raster 48,105 / FS 220,146 / ROP 154,581
+cycles, and the depth/blend demo emits 6,382 fragments with 5,832 depth-passed
+and raster 52,201 / FS 240,626 / ROP 239,573 cycles; every colour pixel and
+all 16,384 depth words match the models.
 
 **RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
 standalone ROP and runs 34 directed jobs plus a seeded randomised
