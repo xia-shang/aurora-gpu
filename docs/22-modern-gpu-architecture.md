@@ -180,9 +180,16 @@ ISA differential for the implemented subset, a real CTS/dEQP subset run,
 performance counters grouped by the blocks/queues above, and formal checks
 for scheduler/VM paths.
 
-## 4. Immediate next slice
+## 4. Implementation status
 
-A1a (command-processor/unified virtual-memory translation) is first because
-every later A1/A2 feature (queue descriptors, packet streams, firmware
-scheduler) depends on rings and descriptors being translatable per context
-with precise fault isolation.
+* **A1a — landed (`f7b5a3d`).** The command processor now translates ring,
+  descriptor and TIMESTAMP traffic through per-context Sv39 page tables when
+  `ptEnable=1`, with a 32-entry ASID/global TLB, 8-entry PWC, flush-by-ASID
+  and explicit flush controls, precise faults `0x49/0x4a/0x4b`, and counters
+  at `0x1600..0x1630`. Physical contexts keep zero added latency. Evidence:
+  `tests/cp/run_vm.sh`, `cp_vm_rtl`, legacy CP/preempt/MCU/smoke/L1/L2/random
+  memory regressions. Remaining: packet stream (A1b), dedicated queue engines
+  (A1c), shared TLB hierarchy/cross-engine shootdown, ATS/two-stage, DMA and
+  raster/ROP translation.
+* **Next:** A1b (packet stream) and A2 (firmware scheduler with queue
+  descriptors).
