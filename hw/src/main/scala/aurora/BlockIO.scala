@@ -310,6 +310,18 @@ class CuPerfCounters(c: AuroraConfig) extends Bundle {
   val iHits = UInt(32.W)
   val iMemReqs = UInt(32.W)
   val iMemBytes = UInt(32.W)
+  // G3.5 v2 L1I counters/geometry (aggregate 0x15b0 window).
+  val iMisses = UInt(32.W)
+  val iLineFills = UInt(32.W)
+  val iEvictions = UInt(32.W)
+  val iMshrAllocs = UInt(32.W)
+  val iMshrMerges = UInt(32.W)
+  val iMshrFull = UInt(32.W)
+  val iHitUnderMiss = UInt(32.W)
+  val iSets = UInt(32.W)
+  val iWays = UInt(32.W)
+  val iMshrEntries = UInt(32.W)
+  val iLineBytes = UInt(32.W)
   // G6.6b texture-unit counters (per-CU window 0x00f0..0x00fc).
   val tmuReqs = UInt(32.W)
   val tmuHits = UInt(32.W)

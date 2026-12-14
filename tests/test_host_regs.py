@@ -49,7 +49,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_HIZ_FRAGS_SKIPPED", "ROP_HIZ_CYCLES",
             "MCU_EXT_BASE", "MCU_EXT_IDLE_CTL", "MCU_EXT_BOOT_INFO",
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
-            "L1_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_RESUME",
+            "L1_V2_END", "L1I_V2_BASE", "L1I_REQS", "L1I_LINE_BYTES",
+            "L1I_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_RESUME",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MAX", "ROP_HIZ",
             "ROP_HIZ_TILES", "ROP_HIZ_CYCLES", "ASM_DEPTH_CLAMP",
             "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
@@ -78,9 +79,14 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(depth_state & earlyz, "depth state overlaps early-Z")
         self.assertFalse(depth_state & mcu, "depth state overlaps MCU_EXT")
         l1 = set(self.window("L1_V2_BASE", "L1_V2_END"))
+        l1i = set(self.window("L1I_V2_BASE", "L1I_V2_END"))
         self.assertFalse(hiz & l1, "Hi-Z counters overlap L1D v2")
         self.assertFalse(l1 & mcu, "the L1D counter window overlaps the MCU window")
         self.assertFalse(l1 & earlyz, "the L1D counter window overlaps early-Z")
+        self.assertFalse(l1i & l1, "the L1I window overlaps L1D v2")
+        self.assertFalse(l1i & hiz, "the L1I window overlaps Hi-Z")
+        self.assertFalse(l1i & mcu, "the L1I window overlaps the MCU window")
+        self.assertFalse(l1i & earlyz, "the L1I window overlaps early-Z")
         pre = set(range(self.regs["CP_CTX_WG_PROGRESS"],
                         self.regs["CP_CTX_RESUME"] + 4))
         self.assertFalse(pre & earlyz, "the preemption window overlaps early-Z")
@@ -93,7 +99,7 @@ class TestHostMmioWindows(unittest.TestCase):
         mrt = set(range(self.regs["ROP_COLOR_COUNT"],
                         self.regs["ROP_CLEAR_COLOR0_3"] + 4))
         for name, block in (("depth bounds", bounds), ("Hi-Z", hiz),
-                            ("MRT", mrt)):
+                            ("MRT", mrt), ("L1I", l1i)):
             self.assertFalse(block & pre, f"{name} overlaps preemption")
             self.assertFalse(block & mcu, f"{name} overlaps the MCU")
             self.assertFalse(block & l1, f"{name} overlaps L1D")
@@ -106,9 +112,10 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(g77 & earlyz, "the G7.7 preempt window overlaps early-Z")
         self.assertFalse(g77 & mcu, "the G7.7 preempt window overlaps MCU_EXT")
         self.assertFalse(g77 & l1, "the G7.7 preempt window overlaps L1D v2")
+        self.assertFalse(g77 & l1i, "the G7.7 preempt window overlaps L1I v2")
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1600
-                            for a in slices | earlyz | mcu | l1 | g77))
+                            for a in slices | earlyz | mcu | l1 | l1i | g77))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -164,6 +171,21 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_L1_MSHR_ENTRIES": "L1_MSHR_ENTRIES",
             "REG_L1_SECTOR_BYTES": "L1_SECTOR_BYTES",
             "REG_L1_LINE_BYTES": "L1_LINE_BYTES",
+            "REG_L1I_REQS": "L1I_REQS",
+            "REG_L1I_HITS": "L1I_HITS",
+            "REG_L1I_MISSES": "L1I_MISSES",
+            "REG_L1I_MEM_REQS": "L1I_MEM_REQS",
+            "REG_L1I_MEM_BYTES": "L1I_MEM_BYTES",
+            "REG_L1I_MSHR_ALLOCS": "L1I_MSHR_ALLOCS",
+            "REG_L1I_MSHR_MERGES": "L1I_MSHR_MERGES",
+            "REG_L1I_MSHR_FULL": "L1I_MSHR_FULL",
+            "REG_L1I_HIT_UNDER_MISS": "L1I_HIT_UNDER_MISS",
+            "REG_L1I_LINE_FILLS": "L1I_LINE_FILLS",
+            "REG_L1I_EVICTIONS": "L1I_EVICTIONS",
+            "REG_L1I_SETS": "L1I_SETS",
+            "REG_L1I_WAYS": "L1I_WAYS",
+            "REG_L1I_MSHR_ENTRIES": "L1I_MSHR_ENTRIES",
+            "REG_L1I_LINE_BYTES": "L1I_LINE_BYTES",
             "REG_ROP_DEPTH_BOUNDS": "ROP_DEPTH_BOUNDS",
             "REG_ROP_DEPTH_BOUNDS_MIN": "ROP_DEPTH_BOUNDS_MIN",
             "REG_ROP_DEPTH_BOUNDS_MAX": "ROP_DEPTH_BOUNDS_MAX",
