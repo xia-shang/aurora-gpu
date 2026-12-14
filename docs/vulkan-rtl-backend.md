@@ -454,6 +454,17 @@ RGBA8 source word for pass 4.
   atomics, MMA or 64/128-bit memory operations;
 - push constants: the 256-byte block, as on the host path.
 
+G6.11 limits: only width-1 lines (no stipple, no `VK_KHR_line_rasterization`),
+point lists/lines at 1×, cull `NONE` only, and no adjacency topologies. The
+ICD cannot yet forward a shader `PointSize` (the AISA compiler subset has no
+`gl_PointSize` output), so Vulkan point draws use 1.0 while the raw RTL and
+reference model support the full 1.0..64.0/1-16 granularity; a >1 point size
+therefore needs a direct `A`/`R` job. The RefBackend rasterizes
+points/lines in double precision while the RTL uses 16.16 screen coordinates
+and Q16.16 line weights; the directed `assembler_rtl`/`primitives_rtl`
+corpus is byte-exact, but arbitrary sub-16.16 tie geometry is guaranteed
+against the integer model, not against the host double path.
+
 ### 5.4 Loud failures (no host fallback)
 
 | Rejected | Reported as |
