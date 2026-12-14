@@ -294,13 +294,14 @@ int Backend::alloc_regs(int n) {
                 return r;
             }
         }
-    } else if (n == 4) {
-        // Four consecutive GPRs for the TEX/TLD RGBA destination tuple.
-        for (int r = 1; r + 3 < value_limit_; ++r) {
-            if (!used_regs_[r] && !used_regs_[r + 1] && !used_regs_[r + 2] &&
-                !used_regs_[r + 3]) {
-                used_regs_[r] = used_regs_[r + 1] = used_regs_[r + 2] =
-                    used_regs_[r + 3] = true;
+    } else {
+        // TEX destination tuples (4) and TEX.GRAD source blocks (6/7) need a
+        // contiguous GPR run.
+        for (int r = 1; r + n - 1 < value_limit_; ++r) {
+            bool free = true;
+            for (int i = 0; i < n && free; ++i) free = !used_regs_[r + i];
+            if (free) {
+                for (int i = 0; i < n; ++i) used_regs_[r + i] = true;
                 return r;
             }
         }
@@ -1772,6 +1773,64 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         free_regs(desc_reg, 1);
         free_regs(uv, 2);
         vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        return true;
+    }
+    if (name == "@aurora.texture_sample_grad" ||
+        name == "@aurora.texture_sample_dref_grad") {
+        // G6.6f implicit LOD: ra..ra+5 = u, v, ddx_u, ddx_v, ddy_u, ddy_v
+        // (F32 bits); a Dref form carries the reference at ra+6.  The RTL TMU
+        // computes rho/LOD from the gradients.
+        const bool dref = name == "@aurora.texture_sample_dref_grad";
+        int64_t desc = 0, comp = 0;
+        if (!int_arg(0, &desc)) return false;
+        if (!dref && !int_arg(7, &comp)) return false;
+        if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
+            return fail("LLVM backend: TEX.GRAD descriptor offset out of range");
+        if (!dref && (comp < 0 || comp > 3))
+            return fail("LLVM backend: TEX.GRAD component out of range");
+        const int nreg = dref ? 7 : 6;
+        const int uv = alloc_regs(nreg);
+        if (uv < 0) return false;
+        for (int i = 0; i < nreg; ++i) {
+            int r = -1;
+            if (!reg_arg(i + 1, kScratchA, &r)) {
+                free_regs(uv, nreg);
+                return false;
+            }
+            b_.emit(aisa::make_mov(uv + i, r));
+        }
+        const int desc_reg = alloc_regs(1);
+        if (desc_reg < 0) {
+            free_regs(uv, nreg);
+            return false;
+        }
+        materialize_int(desc_reg, desc);
+        const int rd = alloc_regs(4);
+        if (rd < 0) {
+            free_regs(desc_reg, 1);
+            free_regs(uv, nreg);
+            return false;
+        }
+        b_.emit(aisa::make_tex(aisa::tex::TEX_GRAD, rd, uv, desc_reg,
+                               aisa::TYP_F32));
+        if (dref) {
+            // The scalar compare result is rd; rd+1..rd+3 are dead.
+            free_regs(rd + 1, 3);
+            vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        } else {
+            const int out = alloc_regs(1);
+            if (out < 0) {
+                free_regs(rd, 4);
+                free_regs(desc_reg, 1);
+                free_regs(uv, nreg);
+                return false;
+            }
+            b_.emit(aisa::make_mov(out, rd + static_cast<int>(comp)));
+            free_regs(rd, 4);
+            vals_[lhs] = Val{Val::Reg, ret_ty, out, 1, 0, 0, 0};
+        }
+        free_regs(desc_reg, 1);
+        free_regs(uv, nreg);
         return true;
     }
     if (name == "@aurora.texture_sample_dref") {

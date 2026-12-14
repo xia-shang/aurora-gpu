@@ -434,6 +434,13 @@ struct Emitted {
     // loudly instead of inventing a gradient.
     int deriv_loc = -1;
     uint32_t deriv_comp = 0;
+    // G6.6f: screen-space derivative (d/dx, d/dy) of this scalar as LLVM
+    // expression text.  Empty means "unknown" and implicit texture sampling
+    // fails loudly.  A direct fragment-input load is resolved lazily from
+    // deriv_loc/deriv_comp; constants carry the literal zero.
+    std::string gx;
+    std::string gy;
+    static constexpr const char* kZeroGrad = "0.000000e+00";
 
     bool is_vector() const { return !comps.empty() && !matrix; }
     bool is_matrix() const { return matrix; }
@@ -584,7 +591,12 @@ private:
             if (op == OpDPdx || op == OpDPdy || op == OpFwidth ||
                 op == OpDPdxFine || op == OpDPdyFine || op == OpFwidthFine ||
                 op == OpDPdxCoarse || op == OpDPdyCoarse ||
-                op == OpFwidthCoarse)
+                op == OpFwidthCoarse ||
+                // G6.6f: implicit texture LOD consumes the fragment
+                // derivative area even when the shader never spells out
+                // dFdx/dFdy, so reserve it for these ops too.
+                op == OpImageSampleImplicitLod ||
+                op == OpImageSampleDrefImplicitLod)
                 has_derivatives_ = true;
             if (!handle_instruction(op, args, error)) return false;
             i += wc;
@@ -1928,8 +1940,12 @@ private:
                  "declare void @aurora.coop_store(i32, i32, i32, i32, i32, i32, i32)",
                  "declare void @aurora.coop_muladd(i32, i32, i32, i32, i32)",
                  "declare float @aurora.texture_sample(i32, float, float, i32)",
+                 "declare float @aurora.texture_sample_grad"
+                 "(i32, float, float, float, float, float, float, i32)",
                  "declare float @aurora.texture_sample_dref"
                  "(i32, float, float, float)",
+                 "declare float @aurora.texture_sample_dref_grad"
+                 "(i32, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
@@ -2374,6 +2390,10 @@ private:
                 Emitted ce;
                 ce.ty = e.ty;
                 ce.text = zero_literal(e.ty);
+                if (e.ty == "float") {
+                    ce.gx = Emitted::kZeroGrad;
+                    ce.gy = Emitted::kZeroGrad;
+                }
                 e.comps.push_back(ce);
             }
             *out = e;
@@ -2388,6 +2408,8 @@ private:
             } else {
                 e.ty = llvm_scalar(*t);
                 e.text = float_literal_bits(c.words[0]);
+                e.gx = Emitted::kZeroGrad;
+                e.gy = Emitted::kZeroGrad;
             }
             *out = e;
             return true;
@@ -3405,6 +3427,27 @@ private:
         return true;
     }
 
+    // Resolve the d/dx or d/dy gradient text of a scalar value.  A direct
+    // fragment-input load is turned into a derivative-area load (and marks the
+    // location for the pipeline metadata); propagated expressions are used
+    // as-is.  False means the value has no known gradient.
+    bool value_derivative(const Emitted& e, bool ddy, std::string* out,
+                          std::string* error) {
+        if (!e.gx.empty()) {
+            *out = ddy ? e.gy : e.gx;
+            return true;
+        }
+        if (e.deriv_loc >= 0) {
+            Emitted d;
+            if (!derivative_load(static_cast<uint32_t>(e.deriv_loc),
+                                 e.deriv_comp, ddy, &d, error))
+                return false;
+            *out = d.text;
+            return true;
+        }
+        return false;
+    }
+
     bool binary_scalar(uint16_t op, uint32_t type_id, const Emitted& a,
                        const Emitted& b, Emitted* out, std::string* error) {
         const Type* t = type_of(type_id);
@@ -3476,6 +3519,36 @@ private:
         e.ty = ty;
         e.text = text;
         e.uniform = a.uniform && b.uniform;
+        if (is_float && (op == OpFAdd || op == OpFSub || op == OpFMul)) {
+            std::string ax, ay, bx, by;
+            if (value_derivative(a, false, &ax, error) &&
+                value_derivative(a, true, &ay, error) &&
+                value_derivative(b, false, &bx, error) &&
+                value_derivative(b, true, &by, error)) {
+                if (op == OpFMul) {
+                    // Product rule: d(a*b) = da*b + a*db.  `opt` folds the
+                    // constant half of the usual coordinate scaling.
+                    const std::string gx0 =
+                        tmp_expr("fmul float " + ax + ", " + b.text);
+                    const std::string gx1 =
+                        tmp_expr("fmul float " + a.text + ", " + bx);
+                    const std::string gy0 =
+                        tmp_expr("fmul float " + ay + ", " + b.text);
+                    const std::string gy1 =
+                        tmp_expr("fmul float " + a.text + ", " + by);
+                    e.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
+                    e.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+                } else {
+                    const char* gop = op == OpFAdd ? "fadd" : "fsub";
+                    e.gx = tmp_expr(std::string(gop) + " float " + ax + ", " +
+                                    bx);
+                    e.gy = tmp_expr(std::string(gop) + " float " + ay + ", " +
+                                    by);
+                }
+            }
+            // Otherwise the gradient stays unknown; an implicit texture
+            // sample that depends on this value fails loudly.
+        }
         if (!is_float && t->kind == Type::Int && t->width < 32) {
             const uint32_t width = t->width;
             const std::string shift = std::to_string(32 - width);
@@ -3663,6 +3736,12 @@ private:
                 } else {
                     out->ty = "float";
                     out->text = tmp_expr("fneg float " + a.text);
+                    std::string ax, ay;
+                    if (value_derivative(a, false, &ax, error) &&
+                        value_derivative(a, true, &ay, error)) {
+                        out->gx = tmp_expr("fneg float " + ax);
+                        out->gy = tmp_expr("fneg float " + ay);
+                    }
                 }
                 return true;
             case OpFConvert:
@@ -4132,6 +4211,26 @@ private:
         if (!coord.is_vector() || coord.count() < 2)
             return fail(error,
                         "OpImageSampleImplicitLod coordinate must be a vec2");
+        // G6.6f: implicit LOD is computed on the TMU from the UV gradients.
+        // They come from the fragment derivative staging area, so the sampled
+        // coordinate must trace back to a smooth/noperspective fragment input
+        // (directly or through add/sub/mul/negate and vector composition).
+        std::string gxu, gxv, gyu, gyv;
+        if (!explicit_lod) {
+            const bool ok_grad =
+                value_derivative(coord.comp(0), false, &gxu, error) &&
+                value_derivative(coord.comp(1), false, &gxv, error) &&
+                value_derivative(coord.comp(0), true, &gyu, error) &&
+                value_derivative(coord.comp(1), true, &gyv, error);
+            if (!ok_grad)
+                return fail(error,
+                            "OpImageSampleImplicitLod needs the fragment UV "
+                            "derivatives, but the sampled coordinate is not a "
+                            "direct smooth/noperspective fragment input (or a "
+                            "linear expression of one); rewrite it as "
+                            "textureGrad/textureLod or sample the varying "
+                            "itself");
+        }
         Emitted out;
         out.ty = "float";
         out.uniform = false;
@@ -4140,10 +4239,18 @@ private:
             ce.ty = "float";
             ce.uniform = false;
             ce.text = tmp_expr(
-                "call float @aurora.texture_sample(i32 " +
-                std::to_string(image.tex_desc) + ", float " +
-                coord.comp(0).text + ", float " + coord.comp(1).text +
-                ", i32 " + std::to_string(c) + ")");
+                explicit_lod
+                    ? "call float @aurora.texture_sample(i32 " +
+                          std::to_string(image.tex_desc) + ", float " +
+                          coord.comp(0).text + ", float " +
+                          coord.comp(1).text + ", i32 " + std::to_string(c) +
+                          ")"
+                    : "call float @aurora.texture_sample_grad(i32 " +
+                          std::to_string(image.tex_desc) + ", float " +
+                          coord.comp(0).text + ", float " +
+                          coord.comp(1).text + ", float " + gxu +
+                          ", float " + gxv + ", float " + gyu + ", float " +
+                          gyv + ", i32 " + std::to_string(c) + ")");
             out.comps.push_back(ce);
         }
         values_[result_id] = out;
@@ -4196,11 +4303,33 @@ private:
         Emitted out;
         out.ty = "float";
         out.uniform = false;
-        out.text = tmp_expr(
-            "call float @aurora.texture_sample_dref(i32 " +
-            std::to_string(image.tex_desc) + ", float " +
-            coord.comp(0).text + ", float " + coord.comp(1).text +
-            ", float " + dref.text + ")");
+        if (explicit_lod) {
+            out.text = tmp_expr(
+                "call float @aurora.texture_sample_dref(i32 " +
+                std::to_string(image.tex_desc) + ", float " +
+                coord.comp(0).text + ", float " + coord.comp(1).text +
+                ", float " + dref.text + ")");
+        } else {
+            std::string gxu, gxv, gyu, gyv;
+            const bool ok_grad =
+                value_derivative(coord.comp(0), false, &gxu, error) &&
+                value_derivative(coord.comp(1), false, &gxv, error) &&
+                value_derivative(coord.comp(0), true, &gyu, error) &&
+                value_derivative(coord.comp(1), true, &gyv, error);
+            if (!ok_grad)
+                return fail(error,
+                            std::string(what) +
+                                " needs the fragment UV derivatives, but the "
+                                "sampled coordinate is not a direct "
+                                "smooth/noperspective fragment input (or a "
+                                "linear expression of one)");
+            out.text = tmp_expr(
+                "call float @aurora.texture_sample_dref_grad(i32 " +
+                std::to_string(image.tex_desc) + ", float " +
+                coord.comp(0).text + ", float " + coord.comp(1).text +
+                ", float " + gxu + ", float " + gxv + ", float " + gyu +
+                ", float " + gyv + ", float " + dref.text + ")");
+        }
         values_[result_id] = out;
         return true;
     }
@@ -4468,6 +4597,22 @@ private:
             ce.ty = "float";
             ce.uniform = out.uniform;
             ce.text = tmp_expr("fmul float " + v.comp(c).text + ", " + s.text);
+            std::string vx, vy, sx, sy;
+            if (value_derivative(v.comp(c), false, &vx, error) &&
+                value_derivative(v.comp(c), true, &vy, error) &&
+                value_derivative(s, false, &sx, error) &&
+                value_derivative(s, true, &sy, error)) {
+                const std::string gx0 =
+                    tmp_expr("fmul float " + vx + ", " + s.text);
+                const std::string gx1 =
+                    tmp_expr("fmul float " + v.comp(c).text + ", " + sx);
+                const std::string gy0 =
+                    tmp_expr("fmul float " + vy + ", " + s.text);
+                const std::string gy1 =
+                    tmp_expr("fmul float " + v.comp(c).text + ", " + sy);
+                ce.gx = tmp_expr("fadd float " + gx0 + ", " + gx1);
+                ce.gy = tmp_expr("fadd float " + gy0 + ", " + gy1);
+            }
             out.comps.push_back(ce);
         }
         values_[result_id] = out;
@@ -5058,6 +5203,7 @@ private:
                             std::to_string(loc) +
                             " is not supported (flat inputs have no "
                             "interpolated gradient)");
+        derivative_locations_.insert(loc);
         if (comp > 3)
             return fail(error, "derivative component is outside the vec4");
         const uint32_t off =
@@ -5090,27 +5236,32 @@ private:
             if (c.ty != "float")
                 return fail(error,
                             "dFdx/dFdy/fwidth operands must be 32-bit floats");
-            if (c.deriv_loc < 0)
+            std::string gx, gy;
+            if (!fwidth) {
+                const bool ok = value_derivative(c, ddy, &gx, error);
+                if (!ok)
+                    return fail(error,
+                                "dFdx/dFdy/fwidth of an expression that is not "
+                                "a direct fragment input (or a linear "
+                                "expression of one) is not supported by the "
+                                "Aurora front-end");
+                out->ty = "float";
+                out->uniform = false;
+                out->text = gx;
+                return true;
+            }
+            if (!value_derivative(c, false, &gx, error) ||
+                !value_derivative(c, true, &gy, error))
                 return fail(error,
-                            "dFdx/dFdy/fwidth of an expression that is not a "
-                            "direct fragment input is not supported by the "
-                            "Aurora front-end (differentiate the input "
-                            "varying itself)");
-            const uint32_t loc = static_cast<uint32_t>(c.deriv_loc);
-            derivative_locations_.insert(loc);
-            if (!fwidth) return derivative_load(loc, c.deriv_comp, ddy, out,
-                                                error);
-            Emitted ax;
-            Emitted ay;
-            if (!derivative_load(loc, c.deriv_comp, false, &ax, error) ||
-                !derivative_load(loc, c.deriv_comp, true, &ay, error))
-                return false;
+                            "fwidth of an expression with no known "
+                            "fragment-input gradient is not supported by the "
+                            "Aurora front-end");
             out->ty = "float";
             out->uniform = false;
             const std::string absx =
-                tmp_expr("call float @aurora.fabs(float " + ax.text + ")");
+                tmp_expr("call float @aurora.fabs(float " + gx + ")");
             const std::string absy =
-                tmp_expr("call float @aurora.fabs(float " + ay.text + ")");
+                tmp_expr("call float @aurora.fabs(float " + gy + ")");
             out->text = tmp_expr("fadd float " + absx + ", " + absy);
             return true;
         };

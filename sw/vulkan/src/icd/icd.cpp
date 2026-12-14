@@ -2315,18 +2315,30 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 }
                 flags |= border << aurora::abi::TEXTURE_BORDER_SHIFT;
             }
-            // The shader path has no derivative source, so the implicit LOD
-            // is 0 + mipLodBias clamped by the sampler's [minLod, maxLod].
+            // G6.6f: the implicit LOD is computed by TEX.GRAD on the RTL from
+            // the fragment UV derivatives.  The descriptor carries the Q4.4
+            // mipLodBias plus the sampler [minLod, maxLod] clamp, quantized
+            // to integer mip levels (15 saturates to mipCount-1, i.e.
+            // VK_LOD_CLAMP_NONE).  Neither value is folded into the bias.
             float bias = img.sampler ? img.sampler->mip_lod_bias : 0.0f;
-            if (img.sampler) {
-                if (bias < img.sampler->min_lod) bias = img.sampler->min_lod;
-                if (bias > img.sampler->max_lod) bias = img.sampler->max_lod;
-            }
             if (!(bias >= -8.0f)) bias = -8.0f;  // also maps NaN to -8
             if (bias > 7.9375f) bias = 7.9375f;
             const int32_t bias_q44 = static_cast<int32_t>(std::lround(bias * 16.0f));
             flags |= static_cast<uint32_t>(bias_q44 & 0xff)
                      << aurora::abi::TEXTURE_LOD_BIAS_SHIFT;
+            auto clamp_lod = [](float x, float fallback) -> uint32_t {
+                if (!(x == x)) x = fallback;  // NaN
+                if (x < 0.0f) x = 0.0f;
+                if (x > 15.0f) x = 15.0f;
+                return static_cast<uint32_t>(std::lround(x));
+            };
+            uint32_t min_lod = clamp_lod(
+                img.sampler ? img.sampler->min_lod : 0.0f, 0.0f);
+            uint32_t max_lod = clamp_lod(
+                img.sampler ? img.sampler->max_lod : 15.0f, 15.0f);
+            if (min_lod > max_lod) min_lod = max_lod;
+            flags |= min_lod << aurora::abi::TEXTURE_MIN_LOD_SHIFT;
+            flags |= max_lod << aurora::abi::TEXTURE_MAX_LOD_SHIFT;
             std::memcpy(d + aurora::abi::TEXTURE_FLAGS, &flags, 4);
             // Keep the descriptor-table slot populated with the image range
             // too, so a shader that loads the slot as a buffer address sees a
@@ -4312,7 +4324,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.derivatives = fi.has_derivatives;
     if (fi.has_derivatives) {
         if (msaa) {
-            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x/8x MSAA is not "
+            *error = "vkCmdDraw: fragment derivatives (dFdx/dFdy/fwidth or "
+                     "implicit texture LOD) with 4x/8x MSAA are not "
                      "supported in this increment (derivatives share the "
                      "rasterizer's second record line with MSAA coverage)";
             return VK_ERROR_FEATURE_NOT_PRESENT;
