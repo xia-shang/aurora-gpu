@@ -379,41 +379,42 @@ static float wrap_coord(float x, int repeat) {
     if (x > 1.0f) return 1.0f;
     return x;
 }
-static uint32_t clamp_index(float f, uint32_t n) {
-    int64_t i = (int64_t)floorf(f);
+static uint32_t clamp_index(int64_t i, uint32_t n) {
     if (i < 0) i = 0;
     if ((uint64_t)i >= n) i = n - 1;
     return (uint32_t)i;
 }
-static float lerpf(float a, float b, float t) { return a + (b - a) * t; }
 
-// Bilinear sample, exactly mirroring the RefBackend TEX unit's float math.
+// Exact Q16.16 bilinear sample, mirroring the RTL TMU / RefBackend contract
+// (the fragment shader now samples with implicit LOD, so the GPU uses the
+// integer path rather than the old float bilinear reference).
 static void cpu_sample(float u, float v, uint8_t out[4]) {
     u = wrap_coord(u, 0);
     v = wrap_coord(v, 0);
-    const float fx = u * (float)TEX_W - 0.5f;
-    const float fy = v * (float)TEX_H - 0.5f;
-    const float x0f = floorf(fx);
-    const float y0f = floorf(fy);
-    const float tx = fx - x0f;
-    const float ty = fy - y0f;
-    const uint32_t x0 = clamp_index(x0f, TEX_W);
-    const uint32_t x1 = clamp_index(x0f + 1.0f, TEX_W);
-    const uint32_t y0 = clamp_index(y0f, TEX_H);
-    const uint32_t y1 = clamp_index(y0f + 1.0f, TEX_H);
+    const uint32_t qu =
+        (uint32_t)floor((double)u * 65536.0);
+    const uint32_t qv =
+        (uint32_t)floor((double)v * 65536.0);
+    const int64_t fxs = (int64_t)qu * TEX_W - 32768;
+    const int64_t fys = (int64_t)qv * TEX_H - 32768;
+    const int64_t x0i = fxs >= 0 ? (fxs >> 16) : -(((-fxs) + 65535) >> 16);
+    const int64_t y0i = fys >= 0 ? (fys >> 16) : -(((-fys) + 65535) >> 16);
+    const uint32_t tx = (uint32_t)(fxs - (x0i << 16));
+    const uint32_t ty = (uint32_t)(fys - (y0i << 16));
+    const uint32_t x0 = clamp_index(x0i, TEX_W);
+    const uint32_t x1 = clamp_index(x0i + 1, TEX_W);
+    const uint32_t y0 = clamp_index(y0i, TEX_H);
+    const uint32_t y1 = clamp_index(y0i + 1, TEX_H);
     const uint8_t* c00 = g_tex + (y0 * TEX_W + x0) * 4;
     const uint8_t* c10 = g_tex + (y0 * TEX_W + x1) * 4;
     const uint8_t* c01 = g_tex + (y1 * TEX_W + x0) * 4;
     const uint8_t* c11 = g_tex + (y1 * TEX_W + x1) * 4;
     for (int c = 0; c < 4; ++c) {
-        const float top =
-            lerpf((float)c00[c] / 255.0f, (float)c10[c] / 255.0f, tx);
-        const float bot =
-            lerpf((float)c01[c] / 255.0f, (float)c11[c] / 255.0f, tx);
-        float value = lerpf(top, bot, ty) * 255.0f;
-        if (!(value > 0.0f)) value = 0.0f;
-        if (value > 255.0f) value = 255.0f;
-        out[c] = (uint8_t)lroundf(value);
+        const int64_t h0 = (int64_t)c00[c] * (65536 - tx) + (int64_t)c10[c] * tx;
+        const int64_t h1 = (int64_t)c01[c] * (65536 - tx) + (int64_t)c11[c] * tx;
+        const uint64_t value = (uint64_t)h0 * (65536 - ty) +
+                               (uint64_t)h1 * ty;
+        out[c] = (uint8_t)((value + (1ull << 31)) >> 32);
     }
 }
 

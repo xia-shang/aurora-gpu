@@ -240,7 +240,11 @@ static uint32_t cmp_bit(const Desc &d, uint32_t raw, uint32_t refBits) {
 static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t uBits, uint32_t vBits,
                                            uint32_t lodBits = 0,
-                                           uint32_t refBits = 0) {
+                                           uint32_t refBits = 0,
+                                           uint32_t dxuBits = 0,
+                                           uint32_t dxvBits = 0,
+                                           uint32_t dyuBits = 0,
+                                           uint32_t dyvBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
   const bool integer_fmt = d.format == 2 || d.format == 3;
@@ -382,10 +386,46 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   if (!std::isfinite(lodf)) lodf = 0.0f;
   lodf = std::min(std::max(lodf, 0.0f), 32.0f);
   const int32_t biasQ = static_cast<int8_t>((d.flags >> 8) & 0xff) * 4096;
-  int64_t lq = static_cast<int64_t>(std::floor(static_cast<double>(lodf) *
-                                              65536.0)) + biasQ;
-  lq = std::min<int64_t>(std::max<int64_t>(lq, 0),
-                         static_cast<int64_t>(mips - 1) << 16);
+  int64_t lq;
+  if (op == 6) {
+    // G6.6f: rho = max(|ddx_u|*w, |ddx_v|*h, |ddy_u|*w, |ddy_v|*h) in Q16.16,
+    // then piecewise-linear log2 with eight fractional bits.
+    auto deriv_mag = [](uint32_t bits) -> uint32_t {
+      const uint32_t exp = (bits >> 23) & 0xffu;
+      const uint32_t frac = bits & 0x007fffffu;
+      if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+      uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+      const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+      uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+      return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+    };
+    auto scaled = [&](uint32_t bits, uint32_t dim) -> uint64_t {
+      return std::min<uint64_t>(
+          static_cast<uint64_t>(deriv_mag(bits)) * dim, 0xffffffffull);
+    };
+    const uint64_t rho = std::max(
+        std::max(scaled(dxuBits, d.width), scaled(dxvBits, d.height)),
+        std::max(scaled(dyuBits, d.width), scaled(dyvBits, d.height)));
+    if (rho < (1ull << 16)) {
+      lq = 0;
+    } else {
+      int msb = 0;
+      for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
+      lq = (static_cast<int64_t>(msb - 16) << 16) |
+           static_cast<int64_t>(((rho >> (msb - 8)) & 0xffu) << 8);
+    }
+    lq += biasQ;
+    const uint32_t minLod = (d.flags >> 19) & 0xfu;
+    const uint32_t maxLod = (d.flags >> 23) & 0xfu;
+    const int64_t lo = static_cast<int64_t>(std::min(minLod, mips - 1)) << 16;
+    const int64_t hi = static_cast<int64_t>(std::min(maxLod, mips - 1)) << 16;
+    lq = std::min(std::max(lq, std::min(lo, hi)), hi);
+  } else {
+    lq = static_cast<int64_t>(std::floor(static_cast<double>(lodf) *
+                                         65536.0)) + biasQ;
+    lq = std::min<int64_t>(std::max<int64_t>(lq, 0),
+                           static_cast<int64_t>(mips - 1) << 16);
+  }
   const bool tri = (d.flags & 2u) && bilinear && mips > 1;
   std::array<uint8_t, 4> c{};
   if (tri) {
@@ -450,6 +490,10 @@ static uint32_t *uregs[32];
 static uint32_t *vregs[32];
 static uint32_t *lregs[32];
 static uint32_t *dregs[32];
+static uint32_t *gxuregs[32];
+static uint32_t *gxvregs[32];
+static uint32_t *gyuregs[32];
+static uint32_t *gyvregs[32];
 static uint32_t *rregs[32];
 static uint32_t *gregs[32];
 static uint32_t *bregs[32];
@@ -480,6 +524,10 @@ static void initPointers() {
   PTRS(vregs, req_bits_v);
   PTRS(lregs, req_bits_lod);
   PTRS(dregs, req_bits_dref);
+  PTRS(gxuregs, req_bits_dxu);
+  PTRS(gxvregs, req_bits_dxv);
+  PTRS(gyuregs, req_bits_dyu);
+  PTRS(gyvregs, req_bits_dyv);
   PTRS(rregs, resp_bits_r);
   PTRS(gregs, resp_bits_g);
   PTRS(bregs, resp_bits_b);
@@ -497,10 +545,16 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
                      const uint32_t u[32], const uint32_t v[32],
                      uint64_t maxCycles = 200000, bool txl = false,
                      const uint32_t *lod = nullptr,
-                     const uint32_t *dref = nullptr) {
+                     const uint32_t *dref = nullptr,
+                     bool grad = false,
+                     const uint32_t *dxu = nullptr,
+                     const uint32_t *dxv = nullptr,
+                     const uint32_t *dyu = nullptr,
+                     const uint32_t *dyv = nullptr) {
   dut->io_req_valid = 1;
   dut->io_req_bits_tld = tld;
   dut->io_req_bits_txl = txl;
+  dut->io_req_bits_grad = grad;
   dut->io_req_bits_descAddr = descAddr;
   dut->io_req_bits_laneMask = mask;
   for (int l = 0; l < 32; l++) {
@@ -508,6 +562,10 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
     *vregs[l] = v[l];
     *lregs[l] = lod ? lod[l] : 0;
     *dregs[l] = dref ? dref[l] : 0;
+    *gxuregs[l] = dxu ? dxu[l] : 0;
+    *gxvregs[l] = dxv ? dxv[l] : 0;
+    *gyuregs[l] = dyu ? dyu[l] : 0;
+    *gyvregs[l] = dyv ? dyv[l] : 0;
   }
   dut->io_resp_ready = 1;
   bool fired = false;
@@ -519,12 +577,17 @@ static Sample runTmu(bool tld, uint64_t descAddr, uint32_t mask,
       dut->io_req_valid = 1;
       dut->io_req_bits_tld = tld;
       dut->io_req_bits_txl = txl;
+      dut->io_req_bits_grad = grad;
       dut->io_req_bits_descAddr = descAddr;
       dut->io_req_bits_laneMask = mask;
       for (int l = 0; l < 32; l++) {
         *uregs[l] = u[l]; *vregs[l] = v[l];
         *lregs[l] = lod ? lod[l] : 0;
         *dregs[l] = dref ? dref[l] : 0;
+        *gxuregs[l] = dxu ? dxu[l] : 0;
+        *gxvregs[l] = dxv ? dxv[l] : 0;
+        *gyuregs[l] = dyu ? dyu[l] : 0;
+        *gyvregs[l] = dyv ? dyv[l] : 0;
       }
     } else {
       dut->io_req_valid = 0;
@@ -575,15 +638,23 @@ static void runModelCase(const char *name, const Desc &d, bool tld,
                          bool bilinear, uint32_t mask, const uint32_t u[32],
                          const uint32_t v[32], bool txl = false,
                          const uint32_t *lod = nullptr,
-                         const uint32_t *dref = nullptr) {
-  Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref);
+                         const uint32_t *dref = nullptr,
+                         bool grad = false,
+                         const uint32_t *dxu = nullptr,
+                         const uint32_t *dxv = nullptr,
+                         const uint32_t *dyu = nullptr,
+                         const uint32_t *dyv = nullptr) {
+  Sample got = runTmu(tld, 0x900, mask, u, v, 200000, txl, lod, dref,
+                      grad, dxu, dxv, dyu, dyv);
   check(!got.fault, name);
-  const int op = tld ? 3 : (txl ? 1 : 0);
+  const int op = tld ? 3 : (txl ? 1 : (grad ? 6 : 0));
   bool all = true;
   for (int l = 0; l < 32; l++) {
     if (!(mask & (1u << l))) continue;
     auto want = modelSample(d, op, bilinear, u[l], v[l], lod ? lod[l] : 0,
-                            dref ? dref[l] : 0);
+                            dref ? dref[l] : 0,
+                            dxu ? dxu[l] : 0, dxv ? dxv[l] : 0,
+                            dyu ? dyu[l] : 0, dyv ? dyv[l] : 0);
     if (got.r[l] != want[0] || got.g[l] != want[1] ||
         got.b[l] != want[2] || got.a[l] != want[3]) {
       std::printf("FAIL %s lane %d: got (%08x %08x %08x %08x) want "
@@ -767,6 +838,61 @@ int main(int argc, char **argv) {
   pulseInvalidate();
   runModelCase("TXL trilinear mip blend", dmt, false, true, 0x3ff, u, v, true,
                lodBits);
+
+  // G6.6f: implicit LOD from derivatives over the same four-level ladder.
+  // rho = |d|*8, so these magnitudes select LOD 0,0,0.5,1,1.5,2,2.5,3.
+  {
+    const float mags[8] = {0.0625f, 0.125f, 0.1875f, 0.25f,
+                           0.375f, 0.5f, 0.75f, 1.0f};
+    uint32_t dxu[32]{}, dxv[32]{}, dyu[32]{}, dyv[32]{};
+    for (int l = 0; l < 8; l++) std::memcpy(&dxu[l], &mags[l], 4);
+    for (int l = 5; l < 10; l++) {
+      // The same magnitudes on ddy_v, negative: |d| is what matters.
+      const float neg = -mags[l - 5];
+      std::memcpy(&dyv[l], &neg, 4);
+    }
+    float gu = 0.3f, gv = 0.7f;
+    for (int l = 0; l < 10; l++) {
+      std::memcpy(&u[l], &gu, 4);
+      std::memcpy(&v[l], &gv, 4);
+    }
+    Desc dmn = dm;
+    dmn.filter = 0;
+    dmn.flags = 15u << 23;  // no maxLod clamp
+    writeDesc(0x900, dmn);
+    pulseInvalidate();
+    runModelCase("TEX.GRAD nearest implicit mip", dmn, false, false, 0x3ff,
+                 u, v, false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+
+    Desc dmg = dm;
+    dmg.filter = 1;
+    dmg.flags = 2u | (15u << 23);
+    writeDesc(0x900, dmg);
+    pulseInvalidate();
+    runModelCase("TEX.GRAD trilinear implicit mip", dmg, false, true, 0x3ff,
+                 u, v, false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+    // Mix ddx_u and the negative ddy_v magnitudes across lanes.
+    for (int l = 5; l < 10; l++) dxu[l] = 0;
+    runModelCase("TEX.GRAD negative derivative magnitude", dmg, false, true,
+                 0x3ff, u, v, false, nullptr, nullptr, true, dxu, dxv, dyu,
+                 dyv);
+
+    Desc dmbias = dmg;
+    dmbias.flags = 2u | (8u << 8) | (15u << 23);  // +0.5
+    writeDesc(0x900, dmbias);
+    pulseInvalidate();
+    runModelCase("TEX.GRAD positive bias", dmbias, false, true, 0xff, u, v,
+                 false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+
+    Desc dmclamp = dmg;
+    dmclamp.flags = 2u | (1u << 19) | (2u << 23);
+    writeDesc(0x900, dmclamp);
+    pulseInvalidate();
+    runModelCase("TEX.GRAD min/max LOD clamp", dmclamp, false, true, 0xff, u,
+                 v, false, nullptr, nullptr, true, dxu, dxv, dyu, dyv);
+    writeDesc(0x900, dm);
+    pulseInvalidate();
+  }
 
   // Same ladder with a non-zero level stride (0x400 bytes apart).
   Desc dms = dm;

@@ -446,7 +446,7 @@ add_custom_command(
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
 foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfacing
-               rop_style)
+               rop_style texture_lod_bad)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -673,6 +673,7 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
   shader_storage_image shader_storage_image_bad_format
   shader_storage_image_robust shader_deriv_frag shader_deriv_bad_frag
+  shader_texture_lod_bad_frag
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
 set_tests_properties(llvm_compiler PROPERTIES SKIP_RETURN_CODE 77)
@@ -773,6 +774,9 @@ target_compile_definitions(test_textures PRIVATE
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
   shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag)
 add_test(NAME texture_sampling COMMAND test_textures)
+add_test(NAME texture_lod COMMAND test_textures)
+set_tests_properties(texture_lod PROPERTIES
+  ENVIRONMENT "AURORA_VK_LOD_OUT=${CMAKE_CURRENT_BINARY_DIR}/texture_lod.bin")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1190,6 +1194,20 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(texture_tmu_diff_sim PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600)
+
+  # G6.6f: implicit texture LOD pixel test.  The direct RefBackend and RTL
+  # images must be byte-identical across nearest/trilinear, both bias signs and
+  # the minLod/maxLod clamp.
+  add_test(NAME texture_lod_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_lod_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/lod_rtl")
+  set_tests_properties(texture_lod_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
 
   # G2 breadth: discard/FragCoord, FrontFacing and flat integer varyings on
   # the RTL fragment stage.  The same pixel checks run on RefBackend in
