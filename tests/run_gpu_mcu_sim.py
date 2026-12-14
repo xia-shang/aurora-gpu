@@ -6,8 +6,10 @@ inside `aurora_sim`.  The test covers firmware boot from local SRAM, heartbeat
 and mailbox, the GPU-memory aperture, MCU-driven CP ring configuration,
 doorbell, TIMESTAMP+FENCE completion, head writeback, CP status, mailbox and
 hardware preemption, context save/restore, a second ring submission, nested
-IRQ delivery/tail-chaining, idle→wake counters/latency and the safe-boot
-update handshake.
+IRQ delivery/tail-chaining, idle→wake counters/latency, the safe-boot update
+handshake, and the A2 firmware queue scheduler (priority, packet mode, queue
+doorbell/completion, workgroup-boundary preemption/resume, queue fault
+isolation/reset, legacy coexistence and the service opcode split).
 
 The runner checks every named stage, not just the final banner, so a stage that
 silently regresses (or is removed) fails the test.
@@ -15,7 +17,7 @@ silently regresses (or is removed) fails the test.
 Usage:
     python3 tests/run_gpu_mcu_sim.py [--sim PATH] [--skip-build]
 
-Skips with exit code 0 when the simulator has not been built yet.
+Exits with code 77 (CTest SKIP) when the simulator has not been built yet.
 """
 import argparse
 import os
@@ -113,6 +115,43 @@ REQUIRED_STAGES = [
     "mcu-update-bad",
     "mcu-update-good",
     "mcu-update-status",
+    # A2 firmware queue scheduler + service split
+    "mcu-sched-init",
+    "mcu-sched-bad-desc",
+    "mcu-sched-q0-config",
+    "mcu-sched-q0-doorbell",
+    "mcu-sched-q1-config",
+    "mcu-sched-q1-doorbell",
+    "mcu-sched-ready",
+    "mcu-sched-priority-enable",
+    "mcu-sched-priority-done",
+    "mcu-sched-priority-order",
+    "mcu-sched-fence-irq",
+    "mcu-sched-priority-output",
+    "mcu-sched-pkt-disable",
+    "mcu-sched-packet-mode",
+    "mcu-sched-packet-done",
+    "mcu-sched-preempt-disable",
+    "mcu-sched-preempt-running",
+    "mcu-sched-preempt-launched",
+    "mcu-sched-preempt-request",
+    "mcu-sched-preempt-paused",
+    "mcu-sched-preempt-paused-output",
+    "mcu-sched-preempt-b-output",
+    "mcu-sched-resume",
+    "mcu-sched-preempt-resumed",
+    "mcu-sched-fault-disable",
+    "mcu-sched-fault-isolated",
+    "mcu-sched-fault-reset",
+    "mcu-sched-disable",
+    "mcu-sched-legacy-doorbell",
+    "mcu-sched-legacy-direct",
+    "mcu-sched-legacy-regression",
+    "mcu-svc-pwr-ctl",
+    "mcu-svc-pwr-status",
+    "mcu-svc-pwr-restore",
+    "mcu-svc-boot-info",
+    "mcu-svc-update-check",
 ]
 
 
@@ -150,7 +189,7 @@ def main():
     if not os.path.exists(args.sim):
         print(f"SKIP: simulator not built at {args.sim}")
         print("      run scripts/build_sim.sh first")
-        return 0
+        return 77
 
     if not args.skip_build:
         build_firmware()
@@ -161,7 +200,7 @@ def main():
         build_firmware()
     if not os.path.exists(FW_BIN):
         print(f"SKIP: firmware image missing at {FW_BIN}")
-        return 0
+        return 77
     print(f"== firmware image: {os.path.getsize(FW_BIN)} bytes",
           flush=True)
 

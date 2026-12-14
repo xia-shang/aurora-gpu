@@ -109,4 +109,9 @@ class McuCpStatus(c: AuroraConfig) extends Bundle {
   val ropPassed = UInt(32.W)
   /** Context currently executing a command (diagnostics). */
   val activeCtx = UInt(log2Ceil(c.cpContexts).W)
+  /** Per-context workgroup-boundary preemption evidence (G7.7). */
+  val preemptProgress = Vec(c.cpContexts, UInt(32.W))
+  val preemptSavedWg = Vec(c.cpContexts, UInt(32.W))
+  val preemptStatus = Vec(c.cpContexts, UInt(8.W))
+  val preemptCycles = Vec(c.cpContexts, UInt(32.W))
 }

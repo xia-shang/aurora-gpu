@@ -57,6 +57,22 @@ header/payload lines when `ptEnable=1`, a capability/version window
 buffers inside packets, dedicated queue engines and an MCU firmware packet
 producer are not implemented yet.
 
+**A2 firmware queue scheduler (first increment).** Scheduling policy moved
+additively into the GPU MCU firmware: eight hardware queue descriptors live in
+MCU SRAM (ring base/size, legacy or packet framing, priority, VMID/page-table
+root, fence sequence, owner, state) and are submitted through the scheduler
+service mailbox (`0x40..0x47`). The firmware validates each descriptor,
+programs the selected CP hardware context (`CP_CTX_*`, including the new
+firmware-side `CP_CTX_RING_MODE` at MCU offset `0x100` and the existing
+per-context page-table record), and dispatches the highest-priority ready
+queue. Completion/fence and fault isolation are observed per queue; preemption
+uses the existing G7.7 workgroup-boundary `CP_CTX_PREEMPT`/`CP_CTX_RESUME`
+mechanism and resumes the saved cursor. The CP command datapath, ring formats
+and legacy direct-ring ABI are unchanged. Evidence lives in the host
+`MCU_SCHED_*` window `0x1680..0x16af` (see `docs/11-gpu-mcu.md` and
+`docs/perf.md`). Time-slicing, dedicated queue engines (A1c) and an
+MCU firmware packet builder remain future work.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
 shootdown, an ATS/PRI path, DMA/copy engines, packet indirect buffers and
@@ -1135,10 +1151,11 @@ context's VM runtime state and evidence. CU MMU faults still use the separate
 overwrite them.
 
 Firmware/MCU: the default context 0 remains physical so existing firmware ring
-code is unchanged. The MCU aperture already exposes the per-context
-`CP_CTX_PT_*` registers (`0xd8..0xe4`) and `CP_CTX_SEL`, so firmware can
-program a translated context when it owns the CP; no new mailbox opcode is
-required for that path.
+code is unchanged. The MCU aperture exposes the per-context
+`CP_CTX_PT_*` registers (`0xd8..0xe4`) and `CP_CTX_SEL`; the A2 queue
+descriptor (`SCHED_CONFIG` words 10..12) carries the same `satp`, translation
+enable and VMID fields, and the firmware scheduler programs them into the
+selected CP context before enabling a queue.
 
 ### 9.8 Packet-stream capability, mode, counters and fault evidence (A1b)
 
@@ -1169,11 +1186,13 @@ the offsets.
 **Packet producers and firmware scope.** `tests/packet_builder.py` is the
 reference host-side helper (`header()`, `nop()`, `dispatch()`, `draw()`,
 `fence()`, `wait()`, `timestamp()`, `write_reg()`), and the C++ benches carry
-their own equivalent builders. The MCU firmware/mailbox path is **not**
-implemented for packet mode in this slice: when the MCU owns the CP
-configuration its ring mode is the legacy framing, and firmware can configure
-a packet context only after the host takes CP ownership and writes
-`CP_CTX_RING_MODE` (no new mailbox opcode or firmware builder is claimed).
+their own equivalent builders. A2 adds firmware-side packet framing control:
+the MCU `CP_CTX_RING_MODE` register (`0x100`, selected by `CP_CTX_SEL`) is
+programmed from a queue descriptor's framing flag, so a scheduler-owned queue
+can run a host/GPU-memory-built packet stream (covered by `--mcu-test`). There
+is still no firmware packet builder or packet-mailbox producer, and the
+`MCU_CMD_LAUNCH` shortcut remains legacy-framed; host-side packet production
+and indirect buffers in packets are unchanged future work.
 
 ## 10. Build and verification
 

@@ -616,6 +616,27 @@ object HostRegs {
   val CP_CTX_FAULT_PKT_OFF = 0x165c   // RO: selected ctx faulting ring offset
   val CP_PKT_END = 0x1660
 
+  // A2 firmware queue scheduler evidence window (0x1680..0x16af), in the
+  // free tail after the packet-stream block. Firmware-owned counters/mirrors
+  // written by the MCU scheduler and read by the host.
+  val MCU_SCHED_BASE = 0x1680
+  val MCU_SCHED_STATE = 0x1680        // RO [0] enabled, [7:4] active q,
+                                      //    [11:8] last done, [15:12] last dispatch,
+                                      //    [19:16] CP context owner mask
+  val MCU_SCHED_SUBMITS = 0x1684      // RO queue doorbells accepted
+  val MCU_SCHED_DISPATCHES = 0x1688   // RO queue dispatches to the CP
+  val MCU_SCHED_COMPLETIONS = 0x168c  // RO completed queues
+  val MCU_SCHED_PREEMPTIONS = 0x1690  // RO honored workgroup-boundary preemptions
+  val MCU_SCHED_FAULTS = 0x1694       // RO faulted queues
+  val MCU_SCHED_QSTATE = 0x1698       // RO 4-bit state per queue, 8 queues
+  val MCU_SCHED_ORDER = 0x169c        // RO last 8 dispatch queue ids, 4 bits each
+  val MCU_SCHED_CP_IRQS = 0x16a0      // RO CP IRQ events observed by scheduler
+  val MCU_SCHED_LAST_FAULT = 0x16a4   // RO [7:0] queue, [15:8] CP fault code
+  val MCU_SCHED_PREEMPT_INFO = 0x16a8 // RO [7:0] queue, [15:8] saved WG,
+                                      //    [23:16] CP preempt status
+  val MCU_SCHED_PREEMPT_CYCLES = 0x16ac // RO last CP preempt drain cycles
+  val MCU_SCHED_END = 0x16b0
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

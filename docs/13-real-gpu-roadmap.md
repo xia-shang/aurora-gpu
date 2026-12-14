@@ -2117,9 +2117,12 @@ and per-wake latency in the `0x1520` MCU evidence window. `UPDATE_CHECK`
 validates a staged image header (magic/length/checksum) as a safe-boot
 handshake; live/A/B/signed update, real clock or power-domain gating,
 per-context power states, MCU I-cache/MPU/ECC and a reset sequencer remain
-missing. Evidence: `--mcu-test` 84 stages, **65,376 cycles**, including
-nested hold/tail-chain, depth-2 fence dispatch, idle→wake latency/counters and
-update accept/reject; `tests/run_gpu_mcu_sim.py` asserts every stage.
+missing. Evidence: the G7.4 test was 84 stages / 65,376 cycles; A2 extends the same
+`--mcu-test` to **120 stages / 165,556 cycles** including nested
+hold/tail-chain, depth-2 fence dispatch, idle→wake latency/counters, update
+accept/reject and the firmware queue scheduler (priority, packet-mode queue,
+workgroup-boundary preempt/resume, fault isolation/reset, legacy regression,
+service split); `tests/run_gpu_mcu_sim.py` asserts every stage.
 The remaining named work for this phase is: a shared GPU
 MMU/PASID and two-stage translation, a kernel shim and a simulator/gem5
 `CP_CTX` submission path, per-context reset/drain of in-flight CU/raster/ROP

@@ -169,7 +169,7 @@ python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
 # save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
 # interrupt-driven mailbox handler + G7.4 nested-IRQ/idle/update stages. The
-# runner asserts every stage (84 stages, 65,376 cycles).
+# runner asserts every stage (120 stages; includes the A2 queue scheduler).
 scripts/build_gpu_fw.sh
 ./build/obj_dir/aurora_sim --gpu-fw build/gpu-fw/gpu_fw.bin --mcu-test
 python3 tests/run_gpu_mcu_sim.py
@@ -183,7 +183,7 @@ backing-store timestamp words. The gem5 overlay models the MCU window
 functionally but does not execute RV32I or the aperture DMA path; it is not a
 cycle-accurate substitute for this test.
 
-G7.4 evidence markers in the same 65,376-cycle run: nested IRQs
+G7.4 evidence markers in the same MCU run: nested IRQs
 (`PASS mcu-irq-nested-hold`, `mcu-irq-nested-ping`, `mcu-irq-nest-max` >= 2,
 `mcu-irq-nested-launch`/`-output`, `mcu-irq-lost` = 0,
 `mcu-irq-no-trap`), idle/wake (`mcu-idle-enter`, `mcu-idle-cycles`,
@@ -244,6 +244,32 @@ recovers through in-place repair + `CP_CTX_CLEAR_FAULT`. It exits 77 without
 directed cp_tb cycle/request counts are unchanged. Remaining: indirect
 command buffers inside packets, MCU firmware packet producer/mailbox path,
 descriptor-format extensions and dedicated queue engines (A1c).
+
+A2 firmware queue-scheduler evidence markers (concept in
+`docs/22-modern-gpu-architecture.md` A2, ABI in `docs/11-gpu-mcu.md` §4.8/4.9
+and `docs/cp-abi.md` §9.8, MMIO in `docs/perf.md` §3.9): `tests/run_gpu_mcu_sim.py`
+runs the extended `--mcu-test` (120 named stages, 165,556 cycles) on the real
+PicoRV32 firmware and Verilator RTL. The A2 group covers an 8-slot firmware queue
+descriptor table in MCU SRAM, descriptor validation rejection, two vecadd
+queues with priorities 1 and 3 submitted low-then-high and dispatched
+high-first (`SCHED_ORDER`, dispatch sequence), real DISPATCH output 32/32,
+fence ack + fence-IRQ observation and doorbell-to-completion counters; a
+packet-stream queue descriptor (firmware programs `CP_CTX_RING_MODE`, packet
+NOP/FENCE/TIMESTAMP executes and packet counters advance); mid-grid
+preemption of a 64-workgroup real compute grid (`tests/programs/sched_grid.s`)
+through the firmware request (workgroup-boundary pause, saved cursor, bounded
+CP drain cycles), a waiting 16-workgroup grid completing while the first is
+paused, then explicit resume and byte-exact outputs for both grids (2,560
+words); a bad-ring queue fault (`0x40`)
+isolated from a queued good ring and cleared by `SCHED_RESET`; legacy direct
+`CTX_CONFIG`/`DOORBELL`/`FENCE_WAIT` still functioning after the scheduler is
+disabled; and isolated power/idle + boot/update service opcodes. The host
+evidence window `0x1680..0x16ac` is disjoint (`tests/test_host_regs.py`), and
+the `mcu_fw_rtl` CTest row exits 77 when no simulator/firmware is built.
+Remaining A2/A1c gaps: time-slicing/quantum, dedicated graphics/compute queue
+engines and kernel command interface ring, firmware packet builder/encoder,
+queue-state persistence across MCU reset, authenticated boot/update
+verification/rollback, and real clock/power-domain gating.
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values
@@ -598,6 +624,7 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM + 16 MiB UMA/D
 | A1a regression reruns | `cp` benches (unit/context/preempt/VM), `preempt_rtl` (`savedWg=3, drain=92`), `run_gpu_mcu_sim` (84 stages, 65,298 cycles), smoke (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066), G3 slice, l1/l1i/l2 unit benches, L2 integration, fence slice and 32-seed random memory differential all PASS |
 | A1b packet-stream directed bench | `tests/cp/run_pkt.sh`: `CP packet test: 0 failure(s), 959 cycles, legacy=127 cycles, 76 packets, 110 payload dwords, 8 faults — PASS`; legacy cp_tb ring 131 cycles / 19 mem reqs (109-cycle ring alone); 7-command packet ring is 104 B / 119 cycles vs legacy 112 B / 109 cycles for identical launch/raster/ROP/fence/scratch outputs; covers multi-packet, 64-byte line crossing, ring wrap, translated VA packet ring with second-line payload fetch, mixed legacy+packet contexts, and fault codes `0x4c`/`0x4d`/`0x4e`/`0x4f`/`0x50`/`0x51`/`0x42` with header/offset/opcode evidence and clearFault/reset recovery |
 | A1b packet-stream full RTL | `python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim` / CTest `packet_ring_rtl`: `PASS packet: vecadd 32/32 (physical+translated), cap=0x10301 opcodes=0x1e7, c0 packets=5 payloads=11, c1 vm req=7 walks=3, fault=0x4c recovered head=0x8`; 1,224 simulator cycles total including script staging; `ctest --test-dir build/vulkan -R '^(packet_ring_rtl|cp_vm_rtl|preempt_rtl)$'` 3/3 pass; Python suite 499 tests, 5 skipped, OK; MCU 84 stages / 65,298 cycles, smoke (1,018 / 6,138 / 3,066), G3 slice (`g3_dual_mem` 297 grid cycles, max_pending=2) and Chisel 13/13 benches pass |
+| A2 firmware queue scheduler + service split (full RTL) | `python3 tests/run_gpu_mcu_sim.py --sim build/obj_dir/aurora_sim` / CTest `mcu_fw_rtl`: **PASS**, 120 stages, 165,556 cycles (`gpu_fw.bin` 11,080 B). Evidence: two real vecadd queues priority-ordered 3/1 and output 32/32; packet-mode queue executes NOP/FENCE/TIMESTAMP and advances packet counters; 64-WG compute grid preempted at a workgroup boundary, drained (CP preempt cycles >0 bounded), 16-WG second grid completes while paused, explicit resume completes first, both outputs byte-exact (2,560 words); bad-ring queue faults `0x40` while good queue completes, reset clears fault queue only; legacy direct ring still works with scheduler disabled; service opcode spaces return correct boot/update and power/idle status; host scheduler window `0x1680..0x16ac` disjoint. `preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl` 3/3 pass; smoke (1,018 / 6,138 / 3,066), G3 slice (`g3_dual_mem` 297 grid cycles, max_pending=2) and Python suite 500 tests / 5 skipped pass. |
 | SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles (historical pre-A1a measurement; the SoC firmware identity maps its ring/descriptor pages, so A1a CP translation keeps the same VA path); isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
 | SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 211,097 cycles |
 | SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 10,697 cycles |

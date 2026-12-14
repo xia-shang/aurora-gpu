@@ -59,7 +59,7 @@ Verification status (this branch):
 | Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
-| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 84 stages, 65,298 cycles on the A1a tree; boot self-test bitmap `0xff` |
+| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 120 stages, 165,556 cycles on the A2 tree; boot self-test bitmap `0xff` |
 | A1a CP-VM directed bench | `tests/cp/run_vm.sh` | PASS, 0 failures, 926 cycles, 10 mem writes, 49 walk lines, 5 flush-asid pulses: legacy physical, VA!=PA ring/descriptor/TIMESTAMP, same-VA isolation, TLB/ASID shootdown, precise faults and recovery |
 | A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` | PASS, vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2, ctx2 fault `0x49`/MMU code 2 + clearFault recovery; `CP_VM_*` window `0x1600..0x1630` |
 | Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK (host-register layout test updated for the `CP_VM_*` window) |
