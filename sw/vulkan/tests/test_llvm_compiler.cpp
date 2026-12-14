@@ -1361,6 +1361,147 @@ void test_textures() {
     std::printf("  textures/LLVM: sampler2D sample + texelFetch -> TEX/TLD\n");
 }
 
+void test_integer_textures() {
+    constexpr uint32_t kW = 8, kH = 8;
+    constexpr size_t kImgBytes = kW * kH * 4;
+    constexpr size_t kOutBytes = kW * kH * 16;
+    std::vector<uint8_t> texels(kImgBytes);
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            const size_t off = (y * kW + x) * 4;
+            for (uint32_t c = 0; c < 4; ++c)
+                texels[off + c] = static_cast<uint8_t>(
+                    (x * 37u + y * 53u + c * 97u + 11u) & 0xFFu);
+        }
+    }
+    // Directed edge values: 0, 255, +127 and negative -128/-2/-1.
+    const uint8_t edge[4][4] = {
+        {0, 255, 127, 128},
+        {255, 128, 127, 254},
+        {1, 2, 253, 254},
+        {0, 128, 129, 255},
+    };
+    for (uint32_t t = 0; t < 4; ++t)
+        for (uint32_t c = 0; c < 4; ++c)
+            texels[t * 4 + c] = edge[t][c];
+
+    struct Case {
+        const char* spv;
+        bool use_fetch;
+        bool is_signed;
+    } cases[] = {
+        {"integer_fetch_u.spv", true, false},
+        {"integer_fetch_i.spv", true, true},
+        {"integer_sample_u.spv", false, false},
+        {"integer_sample_i.spv", false, true},
+    };
+    auto backend = aurora::make_ref_backend();
+    for (const Case& c : cases) {
+        aurora::LlvmCompileResult lr = llvm_compile(shader(c.spv));
+        CHECK(lr.result.ok, (std::string(c.spv) + ": " +
+                             lr.result.error).c_str());
+        if (!lr.result.ok) continue;
+        CHECK(lr.result.bindings.size() == 2, "integer texture has 2 bindings");
+        if (lr.result.bindings.size() != 2) continue;
+        const char* want_intr = c.use_fetch ? "@aurora.texture_fetch_i32"
+                                            : "@aurora.texture_sample_i32";
+        CHECK(lr.spirv_ir.find(want_intr) != std::string::npos,
+              "integer texture intrinsic is i32 (no float conversion)");
+        CHECK(lr.spirv_ir.find("uvec4") != std::string::npos ||
+                  lr.spirv_ir.find("i32") != std::string::npos,
+              "integer texture IR carries 32-bit lanes");
+        CHECK(lr.result.listing.find(c.use_fetch ? "TLD" : "TEX") !=
+                  std::string::npos,
+              "integer texture lowers to TEX/TLD");
+        CHECK(lr.result.bindings[0].kind ==
+                  aurora::BindingSlot::Kind::SampledImage,
+              "integer texture binding 0 is sampled image");
+        CHECK(lr.result.bindings[0].sampled ==
+                  (c.is_signed
+                       ? aurora::BindingSlot::SampledType::Sint
+                       : aurora::BindingSlot::SampledType::Uint),
+              "compiler records the integer sampled type");
+
+        aurora::Memory mem;
+        std::string err;
+        const uint64_t img = mem.allocate(kImgBytes, 16, &err);
+        const uint64_t out = mem.allocate(kOutBytes, 16, &err);
+        CHECK(img && out, "integer texture allocations");
+        if (!img || !out) continue;
+        CHECK(mem.write(img, texels.data(), kImgBytes, &err),
+              "integer texture upload");
+        std::vector<uint8_t> zero(kOutBytes, 0);
+        CHECK(mem.write(out, zero.data(), kOutBytes, &err), "out init");
+
+        aurora::Kernel k;
+        k.code = lr.result.code;
+        k.entry_pc = lr.result.entry_pc[0];
+        k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+        k.smem_bytes = lr.result.smem_bytes;
+        k.num_gprs = lr.result.num_gprs;
+        k.launch.grid[0] = 1;
+        k.launch.grid[1] = 1;
+        k.launch.grid[2] = 1;
+        k.launch.block[0] = lr.result.local_size[0];
+        k.launch.block[1] = 1;
+        k.launch.block[2] = 1;
+        const aurora::BindingSlot& ib = lr.result.bindings[0];
+        put_u64(k.constants, ib.const_bank_offset, img);
+        put_u64(k.constants, ib.const_bank_offset + 8, kImgBytes);
+        const uint32_t td =
+            aurora::abi::texture_descriptor_offset(ib.const_bank_offset);
+        put_u64(k.constants, td + aurora::abi::TEXTURE_TEXEL_BASE, img);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_WIDTH, kW);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_HEIGHT, kH);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ROW_PITCH, kW * 4);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FILTER, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_U, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_ADDRESS_V, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FORMAT,
+                c.is_signed ? aurora::abi::TEXTURE_FORMAT_RGBA8_SINT
+                            : aurora::abi::TEXTURE_FORMAT_RGBA8_UINT);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_COUNT, 1);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_MIP_STRIDE, 0);
+        put_u32(k.constants, td + aurora::abi::TEXTURE_FLAGS, 0);
+        const aurora::BindingSlot& ob = lr.result.bindings[1];
+        put_u64(k.constants, ob.const_bank_offset, out);
+        put_u64(k.constants, ob.const_bank_offset + 8, kOutBytes);
+
+        const aurora::DispatchResult r = backend->dispatch(k, mem);
+        CHECK(r.ok, (std::string(c.spv) + ": " +
+                     r.fault.message).c_str());
+        if (!r.ok) continue;
+        std::vector<uint8_t> got(kOutBytes);
+        CHECK(mem.read(out, got.data(), kOutBytes, &err), "out readback");
+        uint32_t mismatches = 0;
+        for (uint32_t lane = 0; lane < kW * kH; ++lane) {
+            for (uint32_t ch = 0; ch < 4; ++ch) {
+                const uint8_t b = texels[lane * 4 + ch];
+                const uint32_t want =
+                    c.is_signed
+                        ? static_cast<uint32_t>(static_cast<int32_t>(
+                              static_cast<int8_t>(b)))
+                        : static_cast<uint32_t>(b);
+                uint32_t gotw = 0;
+                std::memcpy(&gotw, got.data() + lane * 16 + ch * 4, 4);
+                if (gotw != want) ++mismatches;
+            }
+        }
+        CHECK(mismatches == 0,
+              (std::string(c.spv) + ": integer texel words exact (sign/zero "
+               "extension)").c_str());
+        std::printf("  %s: %zu words, %s, exact\n", c.spv,
+                    lr.result.code.size(),
+                    c.use_fetch ? "TLD" : "TEX");
+    }
+    aurora::LlvmCompileResult bad = llvm_compile(shader("integer_implicit.frag.spv"));
+    CHECK(!bad.result.ok, "integer implicit-LOD sampling rejected");
+    CHECK(bad.result.error.find("integer") != std::string::npos &&
+              bad.result.error.find("implicit-LOD") != std::string::npos,
+          "integer implicit-LOD diagnostic names integer sampling");
+    std::printf("  integer textures/LLVM: uvec4/ivec4 fetch + Lod-0 sample\n");
+}
+
 void test_coopmat() {
     for (const char* name : {"coopmat_gemm_int8.spv",
                              "coopmat_gemm_fp16.spv"}) {
@@ -2146,6 +2287,7 @@ int main() {
     test_llm();
     test_graphics();
     test_textures();
+    test_integer_textures();
     test_coopmat();
     test_diagnostics();
     test_atomics();

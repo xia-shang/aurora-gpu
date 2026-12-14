@@ -25,6 +25,14 @@ struct BindingSlot {
         SampledImage = 1,
         StorageImage = 2,
     };
+    // SPIR-V sampled-image component type for a SampledImage binding.  The
+    // ICD checks it against the bound VkImageView format so a usampler2D
+    // cannot sample a UNORM/SINT image (or vice versa).
+    enum class SampledType : uint32_t {
+        Float = 0,
+        Uint = 1,
+        Sint = 2,
+    };
     uint32_t set = 0;
     uint32_t binding = 0;
     uint32_t const_bank_offset = 0;
@@ -34,6 +42,7 @@ struct BindingSlot {
     // among the slots (AISA LDC has an immediate offset only).
     uint32_t count = 1;
     Kind kind = Kind::Buffer;
+    SampledType sampled = SampledType::Float;
 };
 
 struct CompileOptions {

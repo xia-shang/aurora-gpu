@@ -305,8 +305,12 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
       const uint32_t e = f2b(static_cast<float>(b) / 255.0f);
       return {e, e, e, e};
     }
-    const uint32_t one = f2b(1.0f), zero = f2b(0.0f);
     const uint32_t border = (d.flags >> 2) & 0x3;
+    if (integer_fmt) {
+      if (border == 2) return {1, 1, 1, 1};
+      return {0, 0, 0, border == 0 ? 0u : 1u};
+    }
+    const uint32_t one = f2b(1.0f), zero = f2b(0.0f);
     if (border == 2) return {one, one, one, one};
     return {zero, zero, zero, border == 0 ? zero : one};
   }
@@ -997,20 +1001,51 @@ int main(int argc, char **argv) {
     di.format = ifmt;
     writeDesc(0x900, di);
     pulseInvalidate();
-    for (int l = 0; l < 4; l++) {
-      int x = l, y = 3 - l;
+    for (int l = 0; l < 16; l++) {
+      int x = l & 3, y = l >> 2;
       std::memcpy(&u[l], &x, 4);
       std::memcpy(&v[l], &y, 4);
     }
-    runModelCase(ifmt == 2 ? "RGBA8_UINT TLD fetch"
-                           : "RGBA8_SINT TLD fetch", di, true, false, 0xf,
-                 u, v);
+    runModelCase(ifmt == 2 ? "RGBA8_UINT TLD fetch (16 texels)"
+                           : "RGBA8_SINT TLD fetch (16 texels)",
+                 di, true, false, 0xffff, u, v);
     float ix = 0.3f, iy = 0.7f;
     std::memcpy(&u[0], &ix, 4);
     std::memcpy(&v[0], &iy, 4);
     runModelCase(ifmt == 2 ? "RGBA8_UINT nearest sample"
                            : "RGBA8_SINT nearest sample", di, false, false,
                  0x1, u, v);
+    // Integer TLD out-of-range still faults with code 3.
+    {
+      int oobx = 4, ooby = 0;
+      std::memcpy(&u[0], &oobx, 4);
+      std::memcpy(&v[0], &ooby, 4);
+      Sample ob = runTmu(true, 0x900, 0x1, u, v);
+      check(ob.fault && ob.code == 3,
+            ifmt == 2 ? "RGBA8_UINT TLD out-of-range faults code 3"
+                      : "RGBA8_SINT TLD out-of-range faults code 3");
+    }
+    // Integer CLAMP_TO_BORDER returns integer 0/1 channels (never F32 bits).
+    for (uint32_t border = 0; border < 3; border++) {
+      Desc db = di;
+      db.wrapU = 3;
+      db.wrapV = 3;
+      db.flags = border << 2;
+      writeDesc(0x900, db);
+      pulseInvalidate();
+      char name[96];
+      std::snprintf(name, sizeof name,
+                    ifmt == 2 ? "RGBA8_UINT border %u"
+                              : "RGBA8_SINT border %u",
+                    border);
+      float bu[8] = {-0.25f, 1.25f, 0.5f, 0.5f, 2.0f, -2.0f, 0.5f, 0.5f};
+      float bv[8] = {0.5f, 0.5f, -0.25f, 1.25f, 0.5f, 0.5f, 2.0f, -2.0f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&u[l], &bu[l], 4);
+        std::memcpy(&v[l], &bv[l], 4);
+      }
+      runModelCase(name, db, false, false, 0xff, u, v);
+    }
   }
 
   // BC1: an 8x8 image with four distinct blocks (four-colour, three-colour
@@ -1341,6 +1376,8 @@ int main(int argc, char **argv) {
     Desc dint = d; dint.format = 2; dint.flags = 1u << 4;  // integer + aniso
     Desc daniso = d; daniso.flags = 1u << 4;               // aniso + TLD
     Desc dctld = dnc; dctld.flags = 1u << 6;  // compare + TLD/TXL
+    Desc dintm = d; dintm.format = 2; dintm.mipCount = 2;  // integer + mips
+    Desc dintx = d; dintx.format = 3;  // integer + TXL
     struct Bad2 { Desc d; bool tld; bool txl; const char *what; };
     Bad2 bads2[] = {{dcmp, false, false, "compare on RGBA8 faults"},
                     {dnc, false, false, "depth without compare faults"},
@@ -1350,7 +1387,11 @@ int main(int argc, char **argv) {
                     {dint, false, false, "anisotropy on integer format faults"},
                     {daniso, true, false, "anisotropy with TLD faults"},
                     {dctld, true, false, "compare with TLD faults"},
-                    {dctld, false, true, "compare with TXL faults"}};
+                    {dctld, false, true, "compare with TXL faults"},
+                    {dintm, false, false, "integer format with mips faults"},
+                    {dintm, true, false,
+                     "integer format with mips faults on TLD"},
+                    {dintx, false, true, "integer format with TXL faults"}};
     for (const Bad2 &b : bads2) {
       writeDesc(0x900, b.d);
       pulseInvalidate();
@@ -1358,6 +1399,13 @@ int main(int argc, char **argv) {
                         nullptr);
       check(r.fault && r.code == 1, b.what);
     }
+    Desc dintg = d; dintg.format = 2;  // integer + TEX.GRAD
+    writeDesc(0x900, dintg);
+    pulseInvalidate();
+    Sample rg = runTmu(false, 0x900, 0x1, u, v, 200000, false, nullptr,
+                       nullptr, true, u, v, u, v);
+    check(rg.fault && rg.code == 1,
+          "integer format with implicit LOD faults");
   }
 
   // Loud rejection of unsupported formats, mip counts, strides and flags.

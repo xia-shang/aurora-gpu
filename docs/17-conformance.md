@@ -106,7 +106,10 @@ work as the advertised path. Candidate families:
   blending;
 - `dEQP-VK.pipeline.*.graphics.*` — graphics pipeline creation/binding;
 - `dEQP-VK.texture.*` and `dEQP-VK.image.*` — sampled images, filtering,
-  wrap modes and TEX/TLD paths;
+  wrap modes and TEX/TLD paths, including the bounded RGBA8 UINT/SINT
+  `usampler2D`/`isampler2D` `texelFetch` and explicit Lod 0 nearest subset
+  (integer sampling is nearest-only, one mip, no implicit LOD; R8/RG8 integer
+  formats and integer attachments are not advertised);
 - `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers,
   including the bounded `vkCmdDispatchIndirect` path;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
@@ -310,9 +313,10 @@ matches, unexpected passes and validation errors.
 | CTS result | **none**; no pass/fail is claimed |
 | Expected-failure list | empty, because there is no run to derive one from |
 | Validation layer | `VK_LAYER_KHRONOS_validation` is not installed in this environment |
-| CTest | 49 entries: 28 host/API/compute/graphics rows pass (including `dynamic_rendering_host` and `queries_host`); the new `dynamic_rendering_rtl` and `queries_rtl` rows pass on the simulator; `cts_deqp_api` SKIPs without `DEQP_VK_BIN` |
+| CTest | 69 entries (34 skip without `aurora_sim`/`DEQP_VK_BIN`): host/API/compute/graphics/texture rows pass, the RTL rows pass on the simulator (including the G6.6g `texture_integer_rtl` integer-sampled-image row), and `cts_deqp_api` SKIPs without `DEQP_VK_BIN` |
 | LLVM compiler gate | 4/4 compiler entries pass with LLVM 18 `opt` |
 | Graphics | RTL triangle/cube and TEX/TLD paths via the ICD and `tests/graphics/`/`tests/run_tex_sim.py`; host graphics/texture/MSAA CTests; no CTS result |
+| Texture integer formats | RGBA8 UINT/SINT (`R8G8B8A8_UINT/SINT`) sampled through `usampler2D`/`isampler2D` with raw `uvec4`/`ivec4` results; `texture_integer_rtl` compares RefBackend vs RTL words exactly, and the ICD rejects linear/mipmap/implicit-LOD/mismatched-format/wrong-view cases loudly. R8/RG8 integer formats, integer render targets and integer storage images are out of scope |
 | Tensor/cooperative matrix | legacy, out of scope and not advertised; excluded from the tracked list, and the harness rejects such case names |
 
 V5 exit needs: a pinned dEQP build, a run of the tracked **Vulkan 1.3

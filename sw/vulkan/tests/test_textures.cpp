@@ -71,8 +71,8 @@ struct Ctx {
     VkCommandPool pool = VK_NULL_HANDLE;
     VkCommandBuffer cb = VK_NULL_HANDLE;
 
-    bool init() {
-        EXPECT(aurora_icd_live_objects() == 0,
+    bool init(bool expect_empty = true) {
+        EXPECT(!expect_empty || aurora_icd_live_objects() == 0,
                "ICD starts with live objects");
         VkApplicationInfo app{};
         app.sType = VK_STRUCTURE_TYPE_APPLICATION_INFO;
@@ -362,7 +362,8 @@ struct Pipeline {
 
 bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
                              const std::string& frag_name, Pipeline* out,
-                             uint32_t size = kW, uint32_t samples = 1) {
+                             uint32_t size = kW, uint32_t samples = 1,
+                             VkResult* create_result = nullptr) {
     out->vs = make_module(ctx,
                           std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
     out->fs = make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
@@ -471,8 +472,14 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
     ci.pColorBlendState = &cbs;
     ci.layout = out->layout;
     ci.renderPass = rp;
-    VK_CHECK(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
-                                       nullptr, &out->pipeline));
+    const VkResult pipe_result =
+        vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci, nullptr,
+                                  &out->pipeline);
+    if (create_result) {
+        *create_result = pipe_result;
+        return pipe_result == VK_SUCCESS;
+    }
+    VK_CHECK(pipe_result);
     return true;
 }
 
@@ -1244,6 +1251,480 @@ std::vector<uint8_t> cpu_bc_reference(const std::vector<uint8_t>& texels,
     return out;
 }
 
+
+// ---------------------------------------------------------------------------
+// G6.6g: integer sampled images (RGBA8_UINT/SINT) through the Vulkan compute
+// path.  The shaders write the raw uvec4/ivec4 result words to a storage
+// buffer, so every lane and the 8->32-bit zero/sign extension are checked
+// word-for-word against this CPU reference.  Runs on RefBackend and on the
+// RTL SimBackend (AURORA_VK_BACKEND=sim).
+// ---------------------------------------------------------------------------
+struct IntPipeline {
+    VkDescriptorSetLayout set_layout = VK_NULL_HANDLE;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    VkDescriptorSet set = VK_NULL_HANDLE;
+    VkPipeline pipeline = VK_NULL_HANDLE;
+};
+
+bool create_int_pipeline(Ctx& ctx, const std::string& spv, IntPipeline* p) {
+    VkDescriptorSetLayoutBinding binds[2]{};
+    binds[0].binding = 0;
+    binds[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binds[0].descriptorCount = 1;
+    binds[0].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    binds[1].binding = 1;
+    binds[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    binds[1].descriptorCount = 1;
+    binds[1].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
+    VkDescriptorSetLayoutCreateInfo sli{};
+    sli.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO;
+    sli.bindingCount = 2;
+    sli.pBindings = binds;
+    VK_CHECK(vkCreateDescriptorSetLayout(ctx.device, &sli, nullptr,
+                                         &p->set_layout));
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    pli.setLayoutCount = 1;
+    pli.pSetLayouts = &p->set_layout;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &p->layout));
+    VkDescriptorPoolSize sizes[2]{};
+    sizes[0].type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    sizes[0].descriptorCount = 2;
+    sizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    sizes[1].descriptorCount = 2;
+    VkDescriptorPoolCreateInfo dpi{};
+    dpi.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO;
+    dpi.maxSets = 2;
+    dpi.poolSizeCount = 2;
+    dpi.pPoolSizes = sizes;
+    VK_CHECK(vkCreateDescriptorPool(ctx.device, &dpi, nullptr, &p->pool));
+    VkDescriptorSetAllocateInfo ai{};
+    ai.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO;
+    ai.descriptorPool = p->pool;
+    ai.descriptorSetCount = 1;
+    ai.pSetLayouts = &p->set_layout;
+    VK_CHECK(vkAllocateDescriptorSets(ctx.device, &ai, &p->set));
+    const std::vector<uint8_t> blob =
+        read_file(std::string(AURORA_SPV_DIR) + "/" + spv);
+    if (blob.empty()) return false;
+    VkShaderModuleCreateInfo smi{};
+    smi.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+    smi.codeSize = blob.size();
+    smi.pCode = reinterpret_cast<const uint32_t*>(blob.data());
+    VkShaderModule module = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(ctx.device, &smi, nullptr, &module) !=
+        VK_SUCCESS)
+        return false;
+    VkComputePipelineCreateInfo cpi{};
+    cpi.sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO;
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    cpi.stage.module = module;
+    cpi.stage.pName = "main";
+    cpi.layout = p->layout;
+    const VkResult r = vkCreateComputePipelines(
+        ctx.device, VK_NULL_HANDLE, 1, &cpi, nullptr, &p->pipeline);
+    vkDestroyShaderModule(ctx.device, module, nullptr);
+    return r == VK_SUCCESS;
+}
+
+void destroy_int_pipeline(Ctx& ctx, IntPipeline* p) {
+    if (p->pipeline) vkDestroyPipeline(ctx.device, p->pipeline, nullptr);
+    if (p->pool) vkDestroyDescriptorPool(ctx.device, p->pool, nullptr);
+    if (p->layout) vkDestroyPipelineLayout(ctx.device, p->layout, nullptr);
+    if (p->set_layout)
+        vkDestroyDescriptorSetLayout(ctx.device, p->set_layout, nullptr);
+    *p = IntPipeline{};
+}
+
+void update_int_desc(Ctx& ctx, IntPipeline& p, VkImageView view,
+                     VkSampler sampler, VkBuffer out, VkDeviceSize range) {
+    VkDescriptorImageInfo ii{};
+    ii.imageView = view;
+    ii.sampler = sampler;
+    ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    VkDescriptorBufferInfo bi{};
+    bi.buffer = out;
+    bi.offset = 0;
+    bi.range = range;
+    VkWriteDescriptorSet w[2]{};
+    w[0].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[0].dstSet = p.set;
+    w[0].dstBinding = 0;
+    w[0].descriptorCount = 1;
+    w[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    w[0].pImageInfo = &ii;
+    w[1].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+    w[1].dstSet = p.set;
+    w[1].dstBinding = 1;
+    w[1].descriptorCount = 1;
+    w[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    w[1].pBufferInfo = &bi;
+    vkUpdateDescriptorSets(ctx.device, 2, w, 0, nullptr);
+}
+
+bool dispatch_int(Ctx& ctx, IntPipeline& p, VkResult* submit_result) {
+    if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
+    VkCommandBufferBeginInfo bi{};
+    bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+    if (vkBeginCommandBuffer(ctx.cb, &bi) != VK_SUCCESS) return false;
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.pipeline);
+    vkCmdBindDescriptorSets(ctx.cb, VK_PIPELINE_BIND_POINT_COMPUTE, p.layout,
+                            0, 1, &p.set, 0, nullptr);
+    vkCmdDispatch(ctx.cb, 1, 1, 1);
+    if (vkEndCommandBuffer(ctx.cb) != VK_SUCCESS) return false;
+    VkSubmitInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+    si.commandBufferCount = 1;
+    si.pCommandBuffers = &ctx.cb;
+    const VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+    if (submit_result) *submit_result = r;
+    if (r != VK_SUCCESS) return false;
+    return vkQueueWaitIdle(ctx.queue) == VK_SUCCESS;
+}
+
+bool create_int_sampler(Ctx& ctx, VkFilter filter,
+                        VkSamplerMipmapMode mipmode, VkBorderColor border,
+                        VkSampler* out) {
+    VkSamplerCreateInfo si{};
+    si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+    si.magFilter = filter;
+    si.minFilter = filter;
+    si.mipmapMode = mipmode;
+    si.addressModeU = si.addressModeV = si.addressModeW =
+        VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    si.borderColor = border;
+    si.minLod = 0.0f;
+    si.maxLod = 0.0f;
+    return vkCreateSampler(ctx.device, &si, nullptr, out) == VK_SUCCESS;
+}
+
+bool test_integer(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kIntTex = 8;
+    constexpr size_t kWords = kIntTex * kIntTex * 4;
+    constexpr size_t kOutBytes = kWords * 4;
+    std::vector<uint8_t> texels(kIntTex * kIntTex * 4);
+    for (uint32_t y = 0; y < kIntTex; ++y)
+        for (uint32_t x = 0; x < kIntTex; ++x)
+            for (uint32_t c = 0; c < 4; ++c)
+                texels[(y * kIntTex + x) * 4 + c] =
+                    static_cast<uint8_t>((x * 37u + y * 53u + c * 97u + 11u) &
+                                         0xFFu);
+    const uint8_t edge[8][4] = {
+        {0, 255, 127, 128},   {255, 128, 127, 254},
+        {1, 2, 253, 254},     {0, 128, 129, 255},
+        {129, 130, 131, 132}, {126, 125, 124, 123},
+        {250, 251, 5, 6},     {7, 249, 250, 1},
+    };
+    for (uint32_t t = 0; t < 8; ++t)
+        for (uint32_t c = 0; c < 4; ++c)
+            texels[t * 4 + c] = edge[t][c];
+
+    auto expected = [&](bool is_signed) {
+        std::vector<uint8_t> out(kOutBytes);
+        for (size_t i = 0; i < kWords; ++i) {
+            const uint8_t b = texels[i];
+            const uint32_t w =
+                is_signed
+                    ? static_cast<uint32_t>(static_cast<int32_t>(
+                          static_cast<int8_t>(b)))
+                    : static_cast<uint32_t>(b);
+            std::memcpy(out.data() + i * 4, &w, 4);
+        }
+        return out;
+    };
+    const std::vector<uint8_t> want_u = expected(false);
+    const std::vector<uint8_t> want_i = expected(true);
+
+    bool ok = true;
+    Image tex_u{}, tex_i{}, tex_unorm{};
+    const VkImageUsageFlags usage =
+        VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ok = ok && create_image_format(ctx, &tex_u, kIntTex, kIntTex, usage,
+                                   VK_FORMAT_R8G8B8A8_UINT);
+    ok = ok && create_image_format(ctx, &tex_i, kIntTex, kIntTex, usage,
+                                   VK_FORMAT_R8G8B8A8_SINT);
+    ok = ok && create_image_format(ctx, &tex_unorm, kIntTex, kIntTex, usage,
+                                   VK_FORMAT_R8G8B8A8_UNORM);
+    ok = ok && upload_scalar(ctx, tex_u, VK_FORMAT_R8G8B8A8_UINT, texels,
+                             kIntTex, kIntTex);
+    ok = ok && upload_scalar(ctx, tex_i, VK_FORMAT_R8G8B8A8_SINT, texels,
+                             kIntTex, kIntTex);
+    ok = ok && upload_scalar(ctx, tex_unorm, VK_FORMAT_R8G8B8A8_UNORM, texels,
+                             kIntTex, kIntTex);
+
+    VkSampler smp_nearest = VK_NULL_HANDLE, smp_linear = VK_NULL_HANDLE;
+    VkSampler smp_mip_linear = VK_NULL_HANDLE, smp_float_border = VK_NULL_HANDLE;
+    ok = ok && create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                  VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                  &smp_nearest);
+    ok = ok && create_int_sampler(ctx, VK_FILTER_LINEAR,
+                                  VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                  VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                  &smp_linear);
+    ok = ok && create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                                  VK_BORDER_COLOR_INT_TRANSPARENT_BLACK,
+                                  &smp_mip_linear);
+    ok = ok && create_int_sampler(ctx, VK_FILTER_NEAREST,
+                                  VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                                  VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK,
+                                  &smp_float_border);
+    VkDeviceMemory out_mem = VK_NULL_HANDLE;
+    VkBuffer out_buf =
+        make_buffer(ctx, kOutBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                    &out_mem);
+    EXPECT(out_buf != VK_NULL_HANDLE, "integer output buffer created");
+    ok = ok && out_buf != VK_NULL_HANDLE;
+    if (!ok) return false;
+
+    FILE* out_file = out_path && *out_path ? std::fopen(out_path, "wb") : nullptr;
+    struct Case {
+        const char* spv;
+        const Image* img;
+        const std::vector<uint8_t>* want;
+        bool is_signed;
+        const char* name;
+    } cases[] = {
+        {"integer_fetch_u.spv", &tex_u, &want_u, false,
+         "RGBA8_UINT texelFetch"},
+        {"integer_fetch_i.spv", &tex_i, &want_i, true,
+         "RGBA8_SINT texelFetch"},
+        {"integer_sample_u.spv", &tex_u, &want_u, false,
+         "RGBA8_UINT nearest Lod-0 sample"},
+        {"integer_sample_i.spv", &tex_i, &want_i, true,
+         "RGBA8_SINT nearest Lod-0 sample"},
+    };
+    for (const Case& c : cases) {
+        IntPipeline p{};
+        bool made = create_int_pipeline(ctx, c.spv, &p);
+        EXPECT(made, (std::string("integer pipeline created: ") + c.spv).c_str());
+        if (!made) {
+            destroy_int_pipeline(ctx, &p);
+            ok = false;
+            continue;
+        }
+        void* mapped = nullptr;
+        if (vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0, &mapped) ==
+            VK_SUCCESS) {
+            std::memset(mapped, 0, kOutBytes);
+            vkUnmapMemory(ctx.device, out_mem);
+        }
+        update_int_desc(ctx, p, c.img->view, smp_nearest, out_buf, kOutBytes);
+        VkResult submit = VK_SUCCESS;
+        bool good = dispatch_int(ctx, p, &submit) && submit == VK_SUCCESS;
+        uint32_t mismatches = 0;
+        if (good && vkMapMemory(ctx.device, out_mem, 0, VK_WHOLE_SIZE, 0,
+                                &mapped) == VK_SUCCESS) {
+            const uint8_t* got = static_cast<const uint8_t*>(mapped);
+            if (std::memcmp(got, c.want->data(), kOutBytes) != 0) {
+                for (size_t i = 0; i < kWords; ++i) {
+                    uint32_t g = 0, w = 0;
+                    std::memcpy(&g, got + i * 4, 4);
+                    std::memcpy(&w, c.want->data() + i * 4, 4);
+                    if (g != w) {
+                        if (mismatches < 4)
+                            std::fprintf(stderr,
+                                         "  %s mismatch lane %zu: got %08x "
+                                         "want %08x\n",
+                                         c.name, i, g, w);
+                        ++mismatches;
+                    }
+                }
+            }
+            if (out_file) {
+                std::fwrite(got, 1, kOutBytes, out_file);
+            }
+            vkUnmapMemory(ctx.device, out_mem);
+        } else {
+            good = false;
+        }
+        EXPECT(good && mismatches == 0, c.name);
+        if (good && mismatches == 0)
+            std::printf("ok   %s: %zu/%zu words exact (sign/zero extended)\n",
+                        c.name, kWords, kWords);
+        ok = ok && good && mismatches == 0;
+        destroy_int_pipeline(ctx, &p);
+    }
+
+    // ---- negative: linear filtering / mipmap linear / float border / ----
+    // ---- format mismatch.  A failed submit marks the synchronous ICD device
+    // ---- lost, so each rejection runs on its own fresh device context; the
+    // ---- validation failure happens before any simulator dispatch.
+    {
+        auto expect_fresh_reject = [&](const char* name, VkFormat fmt,
+                                       const char* spv, VkFilter filter,
+                                       VkSamplerMipmapMode mipmode,
+                                       VkBorderColor border) {
+            Ctx n;
+            if (!n.init(false)) {
+                EXPECT(false, name);
+                n.destroy();
+                return;
+            }
+            Image img{};
+            bool good = create_image_format(n, &img, kIntTex, kIntTex, usage,
+                                            fmt) &&
+                        upload_scalar(n, img, fmt, texels, kIntTex, kIntTex);
+            VkSampler smp = VK_NULL_HANDLE;
+            good = good && create_int_sampler(n, filter, mipmode, border,
+                                              &smp);
+            VkDeviceMemory om = VK_NULL_HANDLE;
+            VkBuffer ob = make_buffer(n, kOutBytes,
+                                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                                      &om);
+            IntPipeline p{};
+            good = good && ob != VK_NULL_HANDLE &&
+                   create_int_pipeline(n, spv, &p);
+            if (good) {
+                update_int_desc(n, p, img.view, smp, ob, kOutBytes);
+                VkResult sr = VK_SUCCESS;
+                dispatch_int(n, p, &sr);
+                EXPECT(sr != VK_SUCCESS, name);
+                if (sr != VK_SUCCESS)
+                    std::printf("ok   %s rejected loudly (VkResult %d)\n",
+                                name, static_cast<int>(sr));
+            } else {
+                EXPECT(false, name);
+            }
+            destroy_int_pipeline(n, &p);
+            destroy_buffer(n, ob, om);
+            if (smp) vkDestroySampler(n.device, smp, nullptr);
+            destroy_image(n, &img);
+            n.destroy();
+        };
+        expect_fresh_reject("RGBA8_UINT with linear sampler",
+                            VK_FORMAT_R8G8B8A8_UINT, "integer_fetch_u.spv",
+                            VK_FILTER_LINEAR,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+        expect_fresh_reject("RGBA8_SINT with linear sampler",
+                            VK_FORMAT_R8G8B8A8_SINT, "integer_fetch_i.spv",
+                            VK_FILTER_LINEAR,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+        expect_fresh_reject("integer image with linear mipmapMode",
+                            VK_FORMAT_R8G8B8A8_UINT, "integer_fetch_u.spv",
+                            VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_LINEAR,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+        expect_fresh_reject("integer image with FLOAT border colour",
+                            VK_FORMAT_R8G8B8A8_UINT, "integer_fetch_u.spv",
+                            VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK);
+        expect_fresh_reject("usampler2D bound to RGBA8_SINT image",
+                            VK_FORMAT_R8G8B8A8_SINT, "integer_fetch_u.spv",
+                            VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+        expect_fresh_reject("usampler2D bound to RGBA8_UNORM image",
+                            VK_FORMAT_R8G8B8A8_UNORM, "integer_fetch_u.spv",
+                            VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+        expect_fresh_reject("isampler2D bound to RGBA8_UINT image",
+                            VK_FORMAT_R8G8B8A8_UINT, "integer_fetch_i.spv",
+                            VK_FILTER_NEAREST,
+                            VK_SAMPLER_MIPMAP_MODE_NEAREST,
+                            VK_BORDER_COLOR_INT_TRANSPARENT_BLACK);
+    }
+
+    // ---- negative: implicit-LOD integer shader fails pipeline creation --
+    {
+        VkRenderPass imp_rp = VK_NULL_HANDLE;
+        bool rp_ok = create_render_pass(ctx, &imp_rp);
+        Pipeline imp{};
+        VkResult pipe_result = VK_SUCCESS;
+        const bool made =
+            rp_ok && create_texture_pipeline(ctx, imp_rp, "integer_implicit",
+                                             &imp, kW, 1, &pipe_result);
+        EXPECT(!made && pipe_result != VK_SUCCESS,
+               "integer implicit-LOD shader rejected at pipeline creation");
+        if (!made && pipe_result != VK_SUCCESS)
+            std::printf("ok   integer implicit-LOD shader rejected loudly\n");
+        destroy_pipeline(ctx, &imp);
+        if (imp_rp) vkDestroyRenderPass(ctx.device, imp_rp, nullptr);
+    }
+
+    // ---- negative: format / view / usage combinations --------------------
+    {
+        VkFormatProperties fp{};
+        vkGetPhysicalDeviceFormatProperties(ctx.phys,
+                                            VK_FORMAT_R8G8B8A8_UINT, &fp);
+        EXPECT((fp.linearTilingFeatures &
+                VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
+                   (fp.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) == 0,
+               "RGBA8_UINT advertises sampled without linear filtering");
+        VkImageViewCreateInfo vi{};
+        vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+        vi.image = tex_u.image;
+        vi.viewType = VK_IMAGE_VIEW_TYPE_3D;
+        vi.format = VK_FORMAT_R8G8B8A8_UINT;
+        vi.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        VkImageView bad_view = VK_NULL_HANDLE;
+        EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &bad_view) !=
+                   VK_SUCCESS,
+               "wrong image view type rejected loudly");
+        vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+        vi.format = VK_FORMAT_R8G8B8A8_UNORM;
+        EXPECT(vkCreateImageView(ctx.device, &vi, nullptr, &bad_view) !=
+                   VK_SUCCESS,
+               "integer image view with non-integer format rejected loudly");
+        VkImageCreateInfo ii{};
+        ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+        ii.imageType = VK_IMAGE_TYPE_2D;
+        ii.format = VK_FORMAT_R8G8B8A8_UINT;
+        ii.extent = {kIntTex, kIntTex, 1};
+        ii.mipLevels = 1;
+        ii.arrayLayers = 1;
+        ii.samples = VK_SAMPLE_COUNT_1_BIT;
+        ii.tiling = VK_IMAGE_TILING_LINEAR;
+        ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+        ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        VkImage bad_img = VK_NULL_HANDLE;
+        ii.mipLevels = 2;
+        ii.usage = usage;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
+                   VK_ERROR_FEATURE_NOT_PRESENT,
+               "integer image with mipLevels > 1 rejected loudly");
+        ii.mipLevels = 1;
+        ii.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) !=
+                   VK_SUCCESS,
+               "integer image colour-attachment usage rejected loudly");
+        ii.usage = VK_IMAGE_USAGE_STORAGE_BIT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) !=
+                   VK_SUCCESS,
+               "integer image storage usage rejected loudly");
+        ii.usage = usage;
+        ii.format = VK_FORMAT_R8_UINT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "R8_UINT rejected loudly (RGBA8 integer subset only)");
+        ii.format = VK_FORMAT_R8G8_UINT;
+        EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &bad_img) ==
+                   VK_ERROR_FORMAT_NOT_SUPPORTED,
+               "R8G8_UINT rejected loudly (RGBA8 integer subset only)");
+    }
+
+    if (out_file) std::fclose(out_file);
+    if (smp_nearest) vkDestroySampler(ctx.device, smp_nearest, nullptr);
+    if (smp_linear) vkDestroySampler(ctx.device, smp_linear, nullptr);
+    if (smp_mip_linear)
+        vkDestroySampler(ctx.device, smp_mip_linear, nullptr);
+    if (smp_float_border)
+        vkDestroySampler(ctx.device, smp_float_border, nullptr);
+    destroy_buffer(ctx, out_buf, out_mem);
+    destroy_image(ctx, &tex_unorm);
+    destroy_image(ctx, &tex_i);
+    destroy_image(ctx, &tex_u);
+    return ok;
+}
+
 }  // namespace
 
 // G6.6f: Vulkan pixel test for implicit texture LOD.  A full-screen quad
@@ -1523,6 +2004,23 @@ int main() {
             return 1;
         }
         std::printf("test_textures lod: PASS\n");
+        return 0;
+    }
+
+    // G6.6g targeted row: integer sampled images (RGBA8_UINT/SINT) on the
+    // compute path, without the 64x64 graphics draws.
+    if (std::getenv("AURORA_VK_INTEGER_ONLY")) {
+        const char* int_out = std::getenv("AURORA_VK_INTEGER_OUT");
+        const bool int_ok = test_integer(ctx, int_out);
+        ctx.destroy();
+        EXPECT(aurora_icd_live_objects() == 0,
+               "integer test leaves no live ICD objects");
+        if (!int_ok || g_failures) {
+            std::fprintf(stderr, "test_textures integer: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures integer: PASS\n");
         return 0;
     }
 
@@ -2096,12 +2594,37 @@ int main() {
             EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
                        VK_ERROR_FEATURE_NOT_PRESENT,
                    "BC1 as a colour attachment rejected");
+            // G6.6g: RGBA8 UINT/SINT are accepted as sampled/transfer
+            // formats (nearest-only, no linear filtering); R8/RG8 integer
+            // formats stay rejected loudly.
+            VkFormatProperties fpu{};
+            vkGetPhysicalDeviceFormatProperties(
+                ctx.phys, VK_FORMAT_R8G8B8A8_UINT, &fpu);
+            EXPECT((fpu.linearTilingFeatures &
+                    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT) != 0 &&
+                       (fpu.linearTilingFeatures &
+                        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT) ==
+                           0,
+                   "RGBA8_UINT advertises sampled without linear filtering");
             ii.format = VK_FORMAT_R8G8B8A8_UINT;
             ii.usage = VK_IMAGE_USAGE_SAMPLED_BIT |
                        VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+            img = VK_NULL_HANDLE;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_SUCCESS,
+                   "RGBA8_UINT sampled format accepted");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            img = VK_NULL_HANDLE;
+            ii.format = VK_FORMAT_R8G8B8A8_SINT;
+            EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
+                       VK_SUCCESS,
+                   "RGBA8_SINT sampled format accepted");
+            if (img) vkDestroyImage(ctx.device, img, nullptr);
+            img = VK_NULL_HANDLE;
+            ii.format = VK_FORMAT_R8_UINT;
             EXPECT(vkCreateImage(ctx.device, &ii, nullptr, &img) ==
                        VK_ERROR_FORMAT_NOT_SUPPORTED,
-                   "integer sampled format rejected loudly");
+                   "R8_UINT rejected loudly");
         }
 
         // 10. G6.6e depth compare and bounded anisotropy.  The RTL CTest
@@ -2207,6 +2730,19 @@ int main() {
                    "compare-only sampler accepted");
             if (ok_cmp) vkDestroySampler(ctx.device, ok_cmp, nullptr);
         }
+        // G6.6g: integer sampled-image compute cases on the host backend.
+        // Run before the negative submit cases below (a failed submit marks
+        // the synchronous device lost).  The RTL row is covered by the
+        // dedicated texture_integer_rtl CTest row so texture_sampling_sim
+        // keeps its bounded graphics matrix.
+        const char* int_backend = std::getenv("AURORA_VK_BACKEND");
+        const bool int_rtl_sim =
+            int_backend && std::string(int_backend) == "sim";
+        if (!int_rtl_sim) {
+            const bool int_ok = test_integer(ctx, nullptr);
+            ok = ok && int_ok;
+        }
+
         // 8. An image that was never transitioned to SHADER_READ_ONLY must
         // fail at draw time instead of sampling stale memory.
         {
@@ -2273,6 +2809,7 @@ int main() {
     destroy_image(ctx, &tex);
     destroy_image(ctx, &target);
     if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+
     ctx.destroy();
 
     EXPECT(aurora_icd_live_objects() == 0,

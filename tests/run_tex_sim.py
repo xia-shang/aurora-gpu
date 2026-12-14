@@ -496,6 +496,12 @@ def main() -> int:
          False, 0),
         ("RGBA8_SINT nearest sample", dict(filt=0, wu=0, wv=0, fmt=3),
          False, 0),
+        ("RGBA8_UINT transparent border",
+         dict(filt=0, wu=3, wv=3, fmt=2), False, 0),
+        ("RGBA8_SINT opaque black border",
+         dict(filt=0, wu=3, wv=3, fmt=3, flags=1 << 2), False, 0),
+        ("RGBA8_SINT opaque white border",
+         dict(filt=0, wu=3, wv=3, fmt=3, flags=2 << 2), False, 0),
     ]
 
     total_cycles = 0
@@ -687,6 +693,19 @@ def main() -> int:
           f"cycles={cycles} status=0x{status:x} fault={code}")
     faults += 1
 
+    # Integer formats reject implicit-LOD (TEX.GRAD) sampling loudly.
+    image = bytearray(gbase_image)
+    bank = bytearray(gbase_bank)
+    put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
+             mip_count=1, base=GRAD_TEX, filt=0, fmt=2)
+    run_emulator(gprog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(build, "tex_grad_int_bad.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("integer implicit LOD faults", status & 0x4 != 0 and code == 1,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    faults += 1
+
     image = bytearray(mbase_image)
     bank = bytearray(mbase_bank)
     fill_bc1_mips(image)
@@ -812,6 +831,8 @@ def main() -> int:
     bad_mip = [
         ("unsupported format", dict(filt=0, fmt=12)),
         ("integer format with linear filtering", dict(filt=1, fmt=2)),
+        ("integer format with mip levels", dict(filt=0, fmt=2, mip_count=2)),
+        ("integer format with trilinear flag", dict(filt=0, fmt=3, flags=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
         ("reserved descriptor flags", dict(filt=0, flags=0x80)),
