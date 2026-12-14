@@ -69,7 +69,7 @@ graphics subset and measured cycle counts are in
 | Loader / ICD | Implemented, ICD interface v5; loader-enumerated | keep |
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
-| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers) | Full subset below |
+| Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers); **indirect draw/indexed draw/dispatch and bounded indirect-count** | Full subset below |
 | Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT/subpasses, dynamic resolve, blending, MSAA, quads/lines, early-Z |
 | Textures / samplers | **G6 software + RTL TMU increments 1–4:** sampled 2D images (RGBA8 UNORM/sRGB, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, derivative-based (elliptical) anisotropy, cube/array/3D, Vulkan integer sampled formats, ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
@@ -92,6 +92,8 @@ display engine.
 | `maxComputeSharedMemorySize` | 32768 | `smemBytes` |
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
+| `maxDrawIndirectCount` | 64 | one bounded loop over the existing direct-draw path |
+| `maxDrawIndexedIndexValue` | `0xFFFFFFFF` | UINT16/UINT32 index buffers |
 | `maxMemoryAllocationCount` | 4096 | driver limit |
 | `maxStorageBufferRange` | 256 MiB | device window |
 
@@ -408,7 +410,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4× (4× attachment-only), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, 8× MSAA, multisampled sampling/copy |
 | Render pass | 1 colour attachment + optional D32 depth attachment (index 1) + optional 1× colour resolve attachment, `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, depth resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, indexed draws, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), mapped image memory | image↔image copies, blits, multisampled copies |
 
@@ -451,6 +453,35 @@ The raw A20 pipeline (no ICD) remains available for stage-level checks:
 `PYTHONPATH=sw python3 tests/graphics/run_triangle.py --sim build/obj_dir/aurora_sim`
 and `run_cube.py` emit their own scripts, compare every pixel against the
 rasterizer/ROP models and exercise the RTL ABI directly.
+
+### 6.1 Indirect commands
+
+`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect`,
+`vkCmdDrawIndirectCount`, `vkCmdDrawIndexedIndirectCount` and the
+`VK_KHR_draw_indirect_count` aliases are implemented on both backends.  The
+argument block is read from the device/UMA memory image at **submit** time
+(the emulator's device memory *is* host-visible memory, so the bytes the model
+sees and the bytes the ICD reads are the same allocation image), then the
+parsed counts are fed into the same `execute_draw`/`execute_dispatch` path as
+the direct command.  The indirect fetch itself is host glue because the RTL CP
+has no indirect-argument fetch command; the vertex/fragment stages, rasterizer,
+ROP and compute AISA code still execute in the selected backend.  Updating the
+argument block after recording and before submission is observed.
+
+| Piece | Implemented | Rejected loudly |
+|---|---|---|
+| Draw indirect | `VkDrawIndirectCommand` (`vertexCount`, `instanceCount`, `firstVertex`, `firstInstance`) and the indexed `VkDrawIndexedIndirectCommand` (`indexCount`, `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`); indexed draws reuse the same index fetch, primitive-restart and vertex-staging path | `instanceCount > 1` or `firstInstance != 0` at execution; instancing is not supported (maximum instanceCount is 1) |
+| Dispatch indirect | `VkDispatchIndirectCommand` (`x`, `y`, `z`) through the normal compute pipeline; zero dimensions are a legal no-op | a group count above the advertised `maxComputeWorkGroupCount` |
+| Indirect count | `vkCmdDraw*IndirectCount` reads a `uint32` count from the count buffer, clamps it to `maxDrawCount`, and executes at most `maxDrawIndirectCount` structures | count-buffer/usage/range errors and `maxDrawCount > maxDrawIndirectCount` |
+| Buffer rules | `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, 4-byte aligned offset, stride multiple of 4 and at least the argument-structure size when more than one structure is read, full range inside the bound buffer | missing usage, unbound buffer, misaligned offset, short stride, out-of-range block, `drawCount > 64` |
+| Counts | `drawCount = 0`, `vertexCount/indexCount = 0`, `instanceCount = 0` and a zero dispatch dimension draw/dispatch nothing | — |
+
+`VkPhysicalDeviceLimits::maxDrawIndirectCount` reports **64** (non-zero, so
+core indirect draw with `drawCount = 1` is valid and multi-draw is covered) and
+`maxDrawIndexedIndexValue` reports `0xFFFFFFFF`.  The indirect paths are
+exercised by `indirect_host`, `indirect_compute_host`, the negative rows and
+the RefBackend-vs-RTL `indirect_rtl` row; see
+[`06-verification.md`](06-verification.md).
 
 ## 7. Synchronization mapping
 | Vulkan | Aurora |

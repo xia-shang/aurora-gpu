@@ -64,6 +64,13 @@ constexpr uint32_t kMaxPushConstantBytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
 constexpr uint32_t kApiVersion = VK_API_VERSION_1_3;
 constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 
+// Core vkCmdDrawIndirect/vkCmdDrawIndexedIndirect and the bounded
+// VK_KHR_draw_indirect_count entry points execute one draw at a time through
+// the same path as vkCmdDraw.  The limit is reported as
+// VkPhysicalDeviceLimits::maxDrawIndirectCount; a command above it is
+// rejected at record time rather than looping for an unbounded time.
+constexpr uint32_t kMaxDrawIndirectCount = 64;
+
 // AURORA_VK_BACKEND selects how dispatches execute: unset or "ref" uses the
 // host AISA interpreter, "sim" uses the Verilator RTL model through
 // `aurora_sim`.  Any other value fails device creation loudly.
@@ -498,6 +505,18 @@ struct Cmd {
     uint32_t first_index = 0;
     int32_t vertex_offset = 0;
 
+    // Indirect draw/dispatch.  The argument block is read from the UMA memory
+    // image at submit time, matching Vulkan execution-time semantics, and the
+    // resulting counts feed the direct draw/dispatch path unchanged.
+    bool indirect = false;
+    bool indirect_count = false;  // draw count comes from a device buffer
+    VkBuffer_T* indirect_buffer = nullptr;
+    uint64_t indirect_offset = 0;
+    uint32_t indirect_stride = 0;
+    uint32_t indirect_draw_count = 0;  // drawCount, or maxDrawCount
+    VkBuffer_T* indirect_count_buffer = nullptr;
+    uint64_t indirect_count_offset = 0;
+
     // Query commands.  A pool result is a u64 at base + query * 8.
     VkQueryPool_T* query_pool = nullptr;
     uint32_t query_index = 0;
@@ -656,8 +675,11 @@ VkPhysicalDevice_T* physical_device() {
         l.subPixelPrecisionBits = 4;
         l.subTexelPrecisionBits = 0;
         l.mipmapPrecisionBits = 0;
-        l.maxDrawIndexedIndexValue = 0;
-        l.maxDrawIndirectCount = 0;
+        // UINT32 indices are supported; the backend stages a contiguous
+        // effective vertex range of at most 2^16 entries, which is a range
+        // bound, not an index-value bound.
+        l.maxDrawIndexedIndexValue = 0xFFFFFFFFu;
+        l.maxDrawIndirectCount = kMaxDrawIndirectCount;
         l.maxSamplerLodBias = 8.0f;
         l.maxSamplerAnisotropy = 4.0f;
         l.maxViewportDimensions[0] = 4096;
@@ -1217,6 +1239,9 @@ const ExtEntry kDeviceExtensions[] = {
     {"VK_KHR_shader_integer_dot_product", 1},
     {"VK_KHR_timeline_semaphore", 1},
     {"VK_KHR_synchronization2", 1},
+    // Bounded: the count is read from a device buffer at submit time and is
+    // clamped against maxDrawIndirectCount (reported as 64).
+    {"VK_KHR_draw_indirect_count", 1},
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
@@ -1569,6 +1594,25 @@ VKAPI_ATTR void VKAPI_CALL vkCmdDraw(VkCommandBuffer, uint32_t, uint32_t,
                                      uint32_t, uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(VkCommandBuffer, uint32_t, uint32_t,
                                             uint32_t, int32_t, uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(VkCommandBuffer, VkBuffer,
+                                             VkDeviceSize, uint32_t,
+                                             uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(VkCommandBuffer, VkBuffer,
+                                                    VkDeviceSize, uint32_t,
+                                                    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(VkCommandBuffer, VkBuffer,
+                                                  VkDeviceSize, VkBuffer,
+                                                  VkDeviceSize, uint32_t,
+                                                  uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t,
+    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountKHR(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t,
+    uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountKHR(
+    VkCommandBuffer, VkBuffer, VkDeviceSize, VkBuffer, VkDeviceSize, uint32_t,
+    uint32_t);
 VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(
     VkCommandBuffer, VkImage, VkImageLayout, const VkClearColorValue*,
     uint32_t, const VkImageSubresourceRange*);
@@ -1695,6 +1739,12 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdDispatchIndirect),
     AURORA_FN(vkCmdDraw),
     AURORA_FN(vkCmdDrawIndexed),
+    AURORA_FN(vkCmdDrawIndirect),
+    AURORA_FN(vkCmdDrawIndexedIndirect),
+    AURORA_FN(vkCmdDrawIndirectCount),
+    AURORA_FN(vkCmdDrawIndexedIndirectCount),
+    AURORA_FN(vkCmdDrawIndirectCountKHR),
+    AURORA_FN(vkCmdDrawIndexedIndirectCountKHR),
     AURORA_FN(vkCmdBeginRenderPass),
     AURORA_FN(vkCmdEndRenderPass),
     AURORA_FN(vkCmdBeginRendering),
@@ -2359,6 +2409,181 @@ VkResult execute_dispatch(VkDevice_T* device, const Cmd& cmd,
         *error = buf;
         return VK_ERROR_DEVICE_LOST;
     }
+    return VK_SUCCESS;
+}
+
+// ---------------------------------------------------------------------------
+// Indirect command arguments
+// ---------------------------------------------------------------------------
+//
+// The Aurora device heap is host-visible UMA: the bytes the CP/RTL model sees
+// and the bytes `Memory::read` returns are the same allocation image.  The ICD
+// reads the argument block from that image at submit time (not record time),
+// so the application may update it between recording and submission, and then
+// feeds the parsed counts into the same execute_draw()/execute_dispatch()
+// routine as the direct command.  On the RTL backend the actual raster/shade/
+// ROP and AISA execution therefore still happens in the model; only the
+// argument fetch is host glue, because the RTL CP has no indirect-argument
+// fetch command.
+VkResult read_indirect_block(VkDevice_T* device, VkBuffer_T* buffer,
+                             uint64_t offset, void* dst, size_t bytes,
+                             const char* what, std::string* error) {
+    if (!buffer || !is_obj(&buffer->h, ObjType::Buffer)) {
+        *error = std::string(what) + ": the indirect buffer is not a VkBuffer";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!buffer->bound) {
+        *error = std::string(what) +
+                 ": the indirect buffer is not bound to device memory";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (!(buffer->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) {
+        *error = std::string(what) +
+                 ": the buffer was not created with "
+                 "VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (offset % 4 != 0) {
+        *error = std::string(what) + ": offset " + std::to_string(offset) +
+                 " is not 4-byte aligned";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (offset > buffer->size || bytes > buffer->size - offset) {
+        *error = std::string(what) + ": argument range [" +
+                 std::to_string(offset) + ", +" + std::to_string(bytes) +
+                 ") is outside the " + std::to_string(buffer->size) +
+                 "-byte buffer";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    std::string err;
+    if (!device->memory.read(buffer->device_address + offset, dst, bytes,
+                             &err)) {
+        *error = std::string(what) + ": " + err;
+        return VK_ERROR_DEVICE_LOST;
+    }
+    return VK_SUCCESS;
+}
+
+// Expands one recorded indirect draw into the direct-draw commands the backend
+// already executes.  drawCount/maxDrawCount is bounded at record time; the
+// count buffer (VK_KHR_draw_indirect_count) is read here and clamped to that
+// bound.
+VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
+                               std::vector<Cmd>* draws, std::string* error) {
+    draws->clear();
+    uint32_t count = cmd.indirect_draw_count;
+    if (cmd.indirect_count) {
+        uint32_t device_count = 0;
+        VkResult r = read_indirect_block(device, cmd.indirect_count_buffer,
+                                         cmd.indirect_count_offset,
+                                         &device_count, sizeof device_count,
+                                         "vkCmdDraw*IndirectCount", error);
+        if (r != VK_SUCCESS) return r;
+        count = std::min(count, device_count);
+    }
+    const size_t struct_bytes =
+        cmd.indexed ? sizeof(VkDrawIndexedIndirectCommand)
+                    : sizeof(VkDrawIndirectCommand);
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint64_t offset =
+            cmd.indirect_offset + static_cast<uint64_t>(i) * cmd.indirect_stride;
+        Cmd d = cmd;
+        d.indirect = false;
+        d.indirect_count = false;
+        d.indirect_buffer = nullptr;
+        d.indirect_count_buffer = nullptr;
+        if (!cmd.indexed) {
+            VkDrawIndirectCommand a{};
+            VkResult r = read_indirect_block(
+                device, cmd.indirect_buffer, offset, &a, struct_bytes,
+                "vkCmdDrawIndirect", error);
+            if (r != VK_SUCCESS) return r;
+            if (a.instanceCount == 0) continue;
+            if (a.instanceCount != 1) {
+                *error = "vkCmdDrawIndirect: instanceCount=" +
+                         std::to_string(a.instanceCount) +
+                         " is not supported; the Aurora backend executes "
+                         "exactly one instance per draw (maximum instanceCount "
+                         "is 1)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (a.firstInstance != 0) {
+                *error = "vkCmdDrawIndirect: firstInstance=" +
+                         std::to_string(a.firstInstance) +
+                         " is not supported; the Aurora backend has no "
+                         "instancing, so firstInstance must be 0";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (a.vertexCount == 0) continue;
+            d.indexed = false;
+            d.vertex_count = a.vertexCount;
+            d.first_vertex = a.firstVertex;
+        } else {
+            VkDrawIndexedIndirectCommand a{};
+            VkResult r = read_indirect_block(
+                device, cmd.indirect_buffer, offset, &a, struct_bytes,
+                "vkCmdDrawIndexedIndirect", error);
+            if (r != VK_SUCCESS) return r;
+            if (a.instanceCount == 0) continue;
+            if (a.instanceCount != 1) {
+                *error = "vkCmdDrawIndexedIndirect: instanceCount=" +
+                         std::to_string(a.instanceCount) +
+                         " is not supported; the Aurora backend executes "
+                         "exactly one instance per draw (maximum instanceCount "
+                         "is 1)";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (a.firstInstance != 0) {
+                *error = "vkCmdDrawIndexedIndirect: firstInstance=" +
+                         std::to_string(a.firstInstance) +
+                         " is not supported; the Aurora backend has no "
+                         "instancing, so firstInstance must be 0";
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            if (a.indexCount == 0) continue;
+            d.indexed = true;
+            d.index_count = a.indexCount;
+            d.first_index = a.firstIndex;
+            d.vertex_offset = a.vertexOffset;
+        }
+        draws->push_back(std::move(d));
+    }
+    return VK_SUCCESS;
+}
+
+// Reads one VkDispatchIndirectCommand and applies the advertised workgroup
+// limits.  A zero dimension is legal and means no work, like a direct
+// dispatch with a zero count.
+VkResult resolve_indirect_dispatch(VkDevice_T* device, const Cmd& cmd,
+                                   Cmd* out, bool* has_work,
+                                   std::string* error) {
+    VkDispatchIndirectCommand a{};
+    VkResult r = read_indirect_block(device, cmd.indirect_buffer,
+                                     cmd.indirect_offset, &a, sizeof a,
+                                     "vkCmdDispatchIndirect", error);
+    if (r != VK_SUCCESS) return r;
+    *out = cmd;
+    out->indirect = false;
+    out->indirect_count = false;
+    out->indirect_buffer = nullptr;
+    out->indirect_count_buffer = nullptr;
+    *has_work = a.x != 0 && a.y != 0 && a.z != 0;
+    if (!*has_work) return VK_SUCCESS;
+    const VkPhysicalDeviceLimits& l = physical_device()->props.limits;
+    if (a.x > l.maxComputeWorkGroupCount[0] ||
+        a.y > l.maxComputeWorkGroupCount[1] ||
+        a.z > l.maxComputeWorkGroupCount[2]) {
+        *error = "vkCmdDispatchIndirect: groupCount (" + std::to_string(a.x) +
+                 ", " + std::to_string(a.y) + ", " + std::to_string(a.z) +
+                 ") exceeds maxComputeWorkGroupCount (" +
+                 std::to_string(l.maxComputeWorkGroupCount[0]) + ", " +
+                 std::to_string(l.maxComputeWorkGroupCount[1]) + ", " +
+                 std::to_string(l.maxComputeWorkGroupCount[2]) + ")";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
+    out->gx = a.x;
+    out->gy = a.y;
+    out->gz = a.z;
     return VK_SUCCESS;
 }
 
@@ -5068,22 +5293,38 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             case Cmd::Kind::Dispatch: {
                 const uint64_t start = gpu_start();
-                VkResult r = execute_dispatch(device, c, error);
+                Cmd effective;
+                const Cmd* run = &c;
+                if (c.indirect) {
+                    bool has_work = false;
+                    VkResult r = resolve_indirect_dispatch(device, c, &effective,
+                                                           &has_work, error);
+                    if (r != VK_SUCCESS) return r;
+                    if (!has_work) {
+                        gpu_event("DispatchIndirect", start,
+                                  aurora::trace::Args().num("workgroups", 0));
+                        break;
+                    }
+                    run = &effective;
+                }
+                VkResult r = execute_dispatch(device, *run, error);
                 aurora::trace::Args args;
-                args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
-                                       ? c.pipeline->kernel.name.c_str()
+                args.str("kernel", run->pipeline && !run->pipeline->kernel.name.empty()
+                                       ? run->pipeline->kernel.name.c_str()
                                        : "unknown");
-                args.num("gridX", c.gx).num("gridY", c.gy).num("gridZ", c.gz);
-                if (c.pipeline) {
-                    args.num("blockX", c.pipeline->local_size[0])
-                        .num("blockY", c.pipeline->local_size[1])
-                        .num("blockZ", c.pipeline->local_size[2])
+                args.num("gridX", run->gx).num("gridY", run->gy).num("gridZ", run->gz);
+                if (run->pipeline) {
+                    args.num("blockX", run->pipeline->local_size[0])
+                        .num("blockY", run->pipeline->local_size[1])
+                        .num("blockZ", run->pipeline->local_size[2])
                         .u64("pipeline",
-                             reinterpret_cast<uintptr_t>(c.pipeline));
+                             reinterpret_cast<uintptr_t>(run->pipeline));
                 }
                 args.num("workgroups",
-                         static_cast<int64_t>(c.gx) * c.gy * c.gz);
-                gpu_event("Dispatch", start, args);
+                         static_cast<int64_t>(run->gx) * run->gy * run->gz);
+                if (c.indirect) args.num("indirect", 1);
+                gpu_event(c.indirect ? "DispatchIndirect" : "Dispatch", start,
+                          args);
                 if (r != VK_SUCCESS) return r;
                 break;
             }
@@ -5467,6 +5708,30 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::Draw: {
+                if (c.indirect) {
+                    std::vector<Cmd> draws;
+                    VkResult r = expand_indirect_draws(device, c, &draws,
+                                                       error);
+                    if (r != VK_SUCCESS) return r;
+                    for (const Cmd& d : draws) {
+                        const uint64_t start = gpu_start();
+                        VkResult dr = execute_draw(device, d, error);
+                        aurora::trace::Args args;
+                        args.num("vertexCount",
+                                 d.indexed ? d.index_count : d.vertex_count);
+                        args.str("kernel",
+                                 d.pipeline && !d.pipeline->kernel.name.empty()
+                                     ? d.pipeline->kernel.name.c_str()
+                                     : "graphics");
+                        if (d.pipeline)
+                            args.u64("pipeline",
+                                     reinterpret_cast<uintptr_t>(d.pipeline));
+                        args.num("indirect", 1);
+                        gpu_event("DrawIndirect", start, args);
+                        if (dr != VK_SUCCESS) return dr;
+                    }
+                    break;
+                }
                 const uint64_t start = gpu_start();
                 VkResult r = execute_draw(device, c, error);                aurora::trace::Args args;
                 args.num("vertexCount", c.vertex_count);
@@ -9981,6 +10246,107 @@ void capture_draw_target(VkCommandBuffer_T* cb, Cmd* c) {
     c->color_format = cb->active_color_format;
     c->depth_format = cb->active_depth_format;
 }
+
+// Record-time checks shared by vkCmdDraw*Indirect.  The argument contents are
+// not readable yet (Vulkan requires execution-time reads); only the buffer,
+// offset, stride, range and count bound are checked here.
+bool validate_indirect_buffer(VkBuffer_T* b, const char* what) {
+    if (!b || !is_obj(&b->h, ObjType::Buffer)) {
+        ICD_ERROR("%s: invalid indirect buffer", what);
+        return false;
+    }
+    if (!b->bound) {
+        ICD_ERROR("%s: the indirect buffer is not bound to device memory", what);
+        return false;
+    }
+    if (!(b->usage & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)) {
+        ICD_ERROR("%s: the buffer was not created with "
+                  "VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT",
+                  what);
+        return false;
+    }
+    return true;
+}
+
+bool validate_indirect_struct_range(VkBuffer_T* b, uint64_t offset,
+                                    uint32_t count, uint32_t stride,
+                                    uint64_t struct_bytes, const char* what) {
+    if (!validate_indirect_buffer(b, what)) return false;
+    if (offset % 4 != 0) {
+        ICD_ERROR("%s: offset %llu is not 4-byte aligned", what,
+                  static_cast<unsigned long long>(offset));
+        return false;
+    }
+    // Vulkan constrains stride only when more than one structure is read.
+    if (count > 1) {
+        if (stride % 4 != 0) {
+            ICD_ERROR("%s: stride %u is not a multiple of 4", what, stride);
+            return false;
+        }
+        if (stride < struct_bytes) {
+            ICD_ERROR("%s: stride %u is smaller than the %llu-byte argument "
+                      "structure for drawCount=%u",
+                      what, stride,
+                      static_cast<unsigned long long>(struct_bytes), count);
+            return false;
+        }
+    }
+    if (count == 0) return true;
+    const uint64_t bytes =
+        static_cast<uint64_t>(count - 1) * stride + struct_bytes;
+    if (offset > b->size || bytes > b->size - offset) {
+        ICD_ERROR("%s: argument range [%llu, +%llu) is outside the %llu-byte "
+                  "buffer",
+                  what, static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(bytes),
+                  static_cast<unsigned long long>(b->size));
+        return false;
+    }
+    return true;
+}
+
+bool validate_indirect_count_buffer(VkBuffer_T* b, uint64_t offset,
+                                    uint32_t max_draw_count, const char* what) {
+    if (!validate_indirect_buffer(b, what)) return false;
+    if (offset % 4 != 0) {
+        ICD_ERROR("%s: count-buffer offset %llu is not 4-byte aligned", what,
+                  static_cast<unsigned long long>(offset));
+        return false;
+    }
+    if (max_draw_count > kMaxDrawIndirectCount) {
+        ICD_ERROR("%s: maxDrawCount %u exceeds maxDrawIndirectCount %u", what,
+                  max_draw_count, kMaxDrawIndirectCount);
+        return false;
+    }
+    if (offset > b->size || sizeof(uint32_t) > b->size - offset) {
+        ICD_ERROR("%s: count-buffer range [%llu, +4) is outside the %llu-byte "
+                  "buffer",
+                  what, static_cast<unsigned long long>(offset),
+                  static_cast<unsigned long long>(b->size));
+        return false;
+    }
+    return true;
+}
+
+// Captures the same pipeline/target/vertex state as vkCmdDraw.
+bool prepare_indirect_draw(VkCommandBuffer_T* cb, const char* what, Cmd* c) {
+    if (!cb->active_render_pass && !cb->active_dynamic_rendering) {
+        ICD_ERROR("%s: no render pass or dynamic rendering is active", what);
+        return false;
+    }
+    if (!cb->pipeline || cb->pipeline->kind != PipelineKind::Graphics) {
+        ICD_ERROR("%s: no graphics pipeline is bound", what);
+        return false;
+    }
+    if (!check_pipeline_matches_target(cb, cb->pipeline, what)) return false;
+    c->kind = Cmd::Kind::Draw;
+    c->pipeline = cb->pipeline;
+    capture_draw_target(cb, c);
+    c->sets = cb->bound_sets;
+    std::memcpy(c->push, cb->push, sizeof c->push);
+    c->vertex_buffers = cb->vertex_buffers;
+    return true;
+}
 }  // namespace
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBindPipeline(
@@ -10120,10 +10486,38 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatch(
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDispatchIndirect(
     VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset) {
-    (void)commandBuffer;
-    (void)buffer;
-    (void)offset;
-    unsupported("vkCmdDispatchIndirect");
+    aurora::trace::Span trace_span(
+        "vkCmdDispatchIndirect",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset)));
+    if (!check_recording(commandBuffer, "vkCmdDispatchIndirect")) return;
+    if (!commandBuffer->pipeline) {
+        ICD_ERROR("vkCmdDispatchIndirect: no compute pipeline is bound");
+        return;
+    }
+    if (commandBuffer->pipeline->kind != PipelineKind::Compute) {
+        ICD_ERROR("vkCmdDispatchIndirect: the bound pipeline is not a compute "
+                  "pipeline");
+        return;
+    }
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
+    if (!validate_indirect_struct_range(
+            b, offset, 1, 0, sizeof(VkDispatchIndirectCommand),
+            "vkCmdDispatchIndirect"))
+        return;
+    Cmd c;
+    c.kind = Cmd::Kind::Dispatch;
+    c.pipeline = commandBuffer->pipeline;
+    c.sets = commandBuffer->bound_sets;
+    std::memcpy(c.push, commandBuffer->push, sizeof c.push);
+    c.indirect = true;
+    c.indirect_buffer = b;
+    c.indirect_offset = offset;
+    trace_span.arg(aurora::trace::Args()
+                       .str("kernel", c.pipeline->kernel.name.c_str())
+                       .num("indirect", 1));
+    commandBuffer->cmds.push_back(std::move(c));
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBuffer(
@@ -10649,13 +11043,20 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     if (!check_pipeline_matches_target(commandBuffer,
                                        commandBuffer->pipeline, "vkCmdDraw"))
         return;
-    if (instanceCount != 1 || firstInstance != 0) {
-        ICD_ERROR("vkCmdDraw: instancing is not supported "
-                  "(instanceCount=%u, firstInstance=%u)",
-                  instanceCount, firstInstance);
+    if (instanceCount > 1) {
+        ICD_ERROR("vkCmdDraw: instancing is not supported (instanceCount=%u; "
+                  "the Aurora backend executes exactly one instance, "
+                  "maximum instanceCount is 1)",
+                  instanceCount);
         return;
     }
-    if (vertexCount == 0) return;
+    if (instanceCount != 0 && firstInstance != 0) {
+        ICD_ERROR("vkCmdDraw: firstInstance=%u is not supported; the Aurora "
+                  "backend has no instancing, so firstInstance must be 0",
+                  firstInstance);
+        return;
+    }
+    if (vertexCount == 0 || instanceCount == 0) return;
     Cmd c;
     c.kind = Cmd::Kind::Draw;
     c.pipeline = commandBuffer->pipeline;
@@ -10696,13 +11097,21 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     if (!check_pipeline_matches_target(
             commandBuffer, commandBuffer->pipeline, "vkCmdDrawIndexed"))
         return;
-    if (instanceCount != 1 || firstInstance != 0) {
+    if (instanceCount > 1) {
         ICD_ERROR("vkCmdDrawIndexed: instancing is not supported "
-                  "(instanceCount=%u, firstInstance=%u)",
-                  instanceCount, firstInstance);
+                  "(instanceCount=%u; the Aurora backend executes exactly one "
+                  "instance, maximum instanceCount is 1)",
+                  instanceCount);
         return;
     }
-    if (indexCount == 0) return;
+    if (instanceCount != 0 && firstInstance != 0) {
+        ICD_ERROR("vkCmdDrawIndexed: firstInstance=%u is not supported; the "
+                  "Aurora backend has no instancing, so firstInstance must be "
+                  "0",
+                  firstInstance);
+        return;
+    }
+    if (indexCount == 0 || instanceCount == 0) return;
     VkBuffer_T* ib = commandBuffer->index_buffer;
     uint32_t element = 0;
     if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
@@ -10737,6 +11146,150 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));
+}
+
+namespace {
+// Shared record path for vkCmdDrawIndirect/vkCmdDrawIndexedIndirect and their
+// bounded *Count forms.
+void record_indirect_draw(VkCommandBuffer_T* cb, VkBuffer buffer,
+                          VkDeviceSize offset, uint32_t draw_count,
+                          uint32_t stride, bool indexed,
+                          VkBuffer count_buffer, VkDeviceSize count_offset,
+                          bool count_from_buffer, const char* what) {
+    if (!check_recording(cb, what)) return;
+    VkBuffer_T* b = reinterpret_cast<VkBuffer_T*>(buffer);
+    if (!count_from_buffer && draw_count > kMaxDrawIndirectCount) {
+        ICD_ERROR("%s: drawCount %u exceeds maxDrawIndirectCount %u", what,
+                  draw_count, kMaxDrawIndirectCount);
+        return;
+    }
+    if (count_from_buffer) {
+        VkBuffer_T* count_buf = reinterpret_cast<VkBuffer_T*>(count_buffer);
+        if (!validate_indirect_count_buffer(count_buf, count_offset, draw_count,
+                                            what))
+            return;
+    }
+    const uint64_t struct_bytes = indexed
+                                      ? sizeof(VkDrawIndexedIndirectCommand)
+                                      : sizeof(VkDrawIndirectCommand);
+    if (!validate_indirect_struct_range(b, offset, draw_count, stride,
+                                        struct_bytes, what))
+        return;
+    Cmd c;
+    if (!prepare_indirect_draw(cb, what, &c)) return;
+    c.indirect = true;
+    c.indirect_count = count_from_buffer;
+    c.indirect_buffer = b;
+    c.indirect_offset = offset;
+    c.indirect_stride = stride;
+    c.indirect_draw_count = draw_count;
+    if (count_from_buffer) {
+        c.indirect_count_buffer = reinterpret_cast<VkBuffer_T*>(count_buffer);
+        c.indirect_count_offset = count_offset;
+    }
+    if (indexed) {
+        VkBuffer_T* ib = cb->index_buffer;
+        uint32_t element = 0;
+        if (!ib || !is_obj(&ib->h, ObjType::Buffer) || !ib->bound) {
+            ICD_ERROR("%s: no index buffer is bound with vkCmdBindIndexBuffer",
+                      what);
+            return;
+        }
+        if (!index_element_bytes(cb->index_type, &element)) {
+            ICD_ERROR("%s: index type %d is not supported (UINT16/UINT32 only)",
+                      what, static_cast<int>(cb->index_type));
+            return;
+        }
+        if ((cb->index_offset % element) != 0) {
+            ICD_ERROR("%s: index buffer offset is not aligned", what);
+            return;
+        }
+        c.indexed = true;
+        c.index_buffer = ib;
+        c.index_offset = cb->index_offset;
+        c.index_type = cb->index_type;
+    }
+    cb->cmds.push_back(std::move(c));
+}
+}  // namespace
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirect(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    uint32_t drawCount, uint32_t stride) {
+    aurora::trace::Span trace_span(
+        "vkCmdDrawIndirect",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("drawCount", drawCount)
+            .num("stride", stride));
+    record_indirect_draw(commandBuffer, buffer, offset, drawCount, stride,
+                         false, VK_NULL_HANDLE, 0, false, "vkCmdDrawIndirect");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirect(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    uint32_t drawCount, uint32_t stride) {
+    aurora::trace::Span trace_span(
+        "vkCmdDrawIndexedIndirect",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("drawCount", drawCount)
+            .num("stride", stride));
+    record_indirect_draw(commandBuffer, buffer, offset, drawCount, stride, true,
+                         VK_NULL_HANDLE, 0, false,
+                         "vkCmdDrawIndexedIndirect");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCount(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+    uint32_t stride) {
+    aurora::trace::Span trace_span(
+        "vkCmdDrawIndirectCount",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("countBufferOffset", static_cast<int64_t>(countBufferOffset))
+            .num("maxDrawCount", maxDrawCount)
+            .num("stride", stride));
+    record_indirect_draw(commandBuffer, buffer, offset, maxDrawCount, stride,
+                         false, countBuffer, countBufferOffset, true,
+                         "vkCmdDrawIndirectCount");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCount(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+    uint32_t stride) {
+    aurora::trace::Span trace_span(
+        "vkCmdDrawIndexedIndirectCount",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(buffer))
+            .num("offset", static_cast<int64_t>(offset))
+            .num("countBufferOffset", static_cast<int64_t>(countBufferOffset))
+            .num("maxDrawCount", maxDrawCount)
+            .num("stride", stride));
+    record_indirect_draw(commandBuffer, buffer, offset, maxDrawCount, stride,
+                         true, countBuffer, countBufferOffset, true,
+                         "vkCmdDrawIndexedIndirectCount");
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndirectCountKHR(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+    uint32_t stride) {
+    vkCmdDrawIndirectCount(commandBuffer, buffer, offset, countBuffer,
+                           countBufferOffset, maxDrawCount, stride);
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexedIndirectCountKHR(
+    VkCommandBuffer commandBuffer, VkBuffer buffer, VkDeviceSize offset,
+    VkBuffer countBuffer, VkDeviceSize countBufferOffset, uint32_t maxDrawCount,
+    uint32_t stride) {
+    vkCmdDrawIndexedIndirectCount(commandBuffer, buffer, offset, countBuffer,
+                                  countBufferOffset, maxDrawCount, stride);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(

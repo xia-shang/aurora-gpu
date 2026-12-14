@@ -71,7 +71,13 @@ semantics. Candidate families:
 - `dEQP-VK.api.object_management.*` — object create/destroy/lifetime;
 - `dEQP-VK.api.copy_and_blit.core.buffer_to_buffer` — the buffer path;
 - `dEQP-VK.api.smoke.*` — smoke initialization where the case exists;
-- `dEQP-VK.compute.basic.*` — simple compute dispatch with storage buffers;
+- `dEQP-VK.compute.basic.*` — simple compute dispatch with storage buffers,
+  including `vkCmdDispatchIndirect` with arguments below the advertised
+  `maxComputeWorkGroupCount`;
+- indirect draw cases in `dEQP-VK.draw.*` that use
+  `vkCmdDrawIndirect`/`vkCmdDrawIndexedIndirect` and stay at or below
+  `maxDrawIndirectCount = 64` with `instanceCount = 1` (instancing is not
+  advertised);
 - `dEQP-VK.ssbo.*` — storage-buffer read/write cases;
 - `dEQP-VK.descriptor_indexing.*` — the implemented fixed/variable-count
   storage-buffer descriptor-array, partial-binding and update-after-bind slice
@@ -92,7 +98,8 @@ Purpose: the RTL `SimBackend` executes the same graphics and general-compute
 work as the advertised path. Candidate families:
 
 - `dEQP-VK.draw.*` — primitive assembly, culling, viewport/scissor and
-  top-left raster coverage;
+  top-left raster coverage, plus the bounded indirect draw/indexed-draw path
+  (`maxDrawIndirectCount = 64`, `instanceCount = 1`);
 - `dEQP-VK.rasterization.*` — fill rules, interpolation, depth/stencil and
   multisample coverage;
 - `dEQP-VK.fragment_operations.*` — early-Z, depth bounds, stencil ops and
@@ -100,7 +107,8 @@ work as the advertised path. Candidate families:
 - `dEQP-VK.pipeline.*.graphics.*` — graphics pipeline creation/binding;
 - `dEQP-VK.texture.*` and `dEQP-VK.image.*` — sampled images, filtering,
   wrap modes and TEX/TLD paths;
-- `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers;
+- `dEQP-VK.compute.*` — general compute dispatch, shared memory and barriers,
+  including the bounded `vkCmdDispatchIndirect` path;
 - `dEQP-VK.ssbo.*` and `dEQP-VK.ubo.*` — storage/uniform buffer paths;
 - `dEQP-VK.descriptor_indexing.*` — the storage-buffer descriptor-array slice
   (the RTL descriptor-array test executes through the same LDC/SETP/MOV
