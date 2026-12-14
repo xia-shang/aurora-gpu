@@ -11,7 +11,7 @@ import circt.stage.ChiselStage
 object L1Gen extends App {
   val out = args.headOption.getOrElse("build/rtl-l1")
   val c = AuroraConfig.default.copy(
-    numCU = 1,
+    numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l1Bytes = 32 * 1024,
     l1Ways = 2,

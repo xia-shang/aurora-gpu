@@ -376,6 +376,8 @@ static constexpr uint16_t REG_PERF_SCHED_ELIGIBLE = 0x02b8;
 static constexpr uint16_t REG_PERF_SMEM_BANK_CONFLICTS = 0x02bc;
 static constexpr uint16_t REG_PERF_GPU_FENCE_OPS = 0x1434;
 static constexpr uint16_t REG_PERF_GPU_FENCE_WAIT_CYCLES = 0x1438;
+// A3 shader-cluster configuration readback (Host.scala 0x143c).
+static constexpr uint16_t REG_CLUSTER_INFO = 0x143c;
 // Shared-L2 control/status and counters (docs/perf.md §3.3). The window is
 // present only when the RTL build has AuroraConfig.useL2.
 static constexpr uint16_t REG_L2_CTL = 0x1300;
@@ -2578,6 +2580,9 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t num_cu = host_read(REG_PERF_NUM_CU);
   const uint32_t warps = host_read(REG_PERF_WARPS_PER_CU);
   const uint32_t lanes = host_read(REG_PERF_LANES);
+  const uint32_t cluster_info = host_read(REG_CLUSTER_INFO);
+  const uint32_t cluster_cus = cluster_info & 0xffu;
+  const uint32_t num_clusters = (cluster_info >> 8) & 0xffu;
   if (!num_cu || !warps || !lanes) {
     fprintf(stderr, "perf: performance window not present "
                     "(num_cu=%u warps=%u lanes=%u)\n", num_cu, warps, lanes);
@@ -2818,7 +2823,9 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"trace_capacity\": " << trace_cap << ",\n";
   o << "    \"trace_overflow\": " << (trace_overflow ? "true" : "false") << "\n";
   o << "  },\n";
-  o << "  \"config\": {\"num_cus\": " << num_cu << ", \"warps_per_cu\": " << warps
+  o << "  \"config\": {\"num_cus\": " << num_cu << ", \"cluster_cus\": "
+    << cluster_cus << ", \"num_clusters\": " << num_clusters
+    << ", \"warps_per_cu\": " << warps
     << ", \"lanes\": " << lanes << ", \"trace_capacity\": " << trace_cap << "},\n";
   o << "  \"metrics\": {\n";
   o << "    \"sm__cycles_active\": " << g_cycles << ",\n";

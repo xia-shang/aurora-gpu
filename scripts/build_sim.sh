@@ -13,9 +13,16 @@
 # AURORA_MONOLITHIC=1 restores the pre-pilot flow (all blocks elaborated inside
 # `AuroraTop`; one SV file), for A/B testing or as a fallback.
 #
+# AURORA_WIDE_SIM=1 builds the A3 wide shader-cluster model (2 CUs in one
+# cluster x 4 wave32 streams, 4 LSU slots) into its own directories:
+# build/rtl-wide, build/rtl-blocks-wide and build/obj_dir_wide/aurora_sim.
+# The default fast build stays 1 CU x 2 warps in build/rtl, build/rtl-blocks
+# and build/obj_dir/aurora_sim.
+#
 #   scripts/build_sim.sh                    # incremental block flow
 #   SKIP_RTL=1 scripts/build_sim.sh         # reuse existing SV
 #   AURORA_MONOLITHIC=1 scripts/build_sim.sh
+#   AURORA_WIDE_SIM=1 scripts/build_sim.sh  # wide shader-cluster model
 #   BLOCK_JOBS=5 scripts/build_sim.sh       # stale blocks in parallel JVMs
 #   scripts/build_sim.sh --parallel 5       # same thing
 #
@@ -69,20 +76,40 @@ done
 # the opt-in MMA-enabled model (1 CU x 2 warps; the G3 scheduler needs >= 2).
 # The MMA datapath
 # expands the flattened C++ a lot, so the opt-in path defaults to one compile
-# job, a much smaller Verilator output split and -O0. Keep the default build
-# byte-for-byte what every other test expects (build/obj_dir/aurora_sim).
+# job, a much smaller Verilator output split and -O0. `AURORA_WIDE_SIM=1`
+# selects the A3 wide shader-cluster model (2 CUs x 4 warps in one cluster,
+# SimConfig) with separate RTL/block/object directories. Keep the default
+# build byte-for-byte what every other test expects (build/obj_dir/aurora_sim).
+WIDE_SIM=0
+case "${AURORA_WIDE_SIM:-0}" in
+  1|true|TRUE|yes|YES) WIDE_SIM=1; export AURORA_WIDE_SIM=1 ;;
+  *) WIDE_SIM=0 ;;
+esac
 case "${AURORA_MMA_SIM:-0}" in
   1|true|TRUE|yes|YES) MMA_SIM=1 ;;
   *) MMA_SIM=0 ;;
 esac
+if [[ "$WIDE_SIM" == 1 && "$MMA_SIM" == 1 ]]; then
+  echo "build_sim.sh: AURORA_WIDE_SIM and AURORA_MMA_SIM are separate opt-in builds; set only one" >&2
+  exit 2
+fi
 
-if [[ "$MMA_SIM" == 1 ]]; then
+if [[ "$WIDE_SIM" == 1 ]]; then
+  RTL_DIR="${AURORA_RTL_DIR:-build/rtl-wide}"
+  OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_wide}"
+  SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
+  JOBS="${JOBS:-2}"
+  OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
+  CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-wide}"
+elif [[ "$MMA_SIM" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-mma}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_mma}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim_mma}"
   JOBS="${JOBS:-1}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-2000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
 else
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir}"
@@ -90,10 +117,10 @@ else
   JOBS="${JOBS:-2}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
+  BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
 fi
 
 # Block-elaboration pilot (docs/20-block-elaboration.md).
-BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks}"
 MONOLITHIC="${AURORA_MONOLITHIC:-0}"
 case "$MONOLITHIC" in
   1|true|TRUE|yes|YES) MONOLITHIC=1 ;;
@@ -150,7 +177,7 @@ fi
 
 mkdir -p "$OBJ_DIR"
 
-echo "[build_sim] mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
+echo "[build_sim] wide=$WIDE_SIM mma=$MMA_SIM monolithic=$MONOLITHIC rtl=$RTL_DIR" \
      "blocks=$BLOCK_RTL_DIR obj=$OBJ_DIR sim=$SIM_NAME" \
      "jobs=$JOBS split=$OUTPUT_SPLIT cflags=$CFLAGS_OPT" \
      "block_jobs=$([[ $PARALLEL == 1 ]] && echo "${BLOCK_JOB_LIMIT:-auto}" || echo 0)" >&2

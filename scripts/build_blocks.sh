@@ -111,6 +111,7 @@ COMMON_SOURCES=(
   "$SCALA/BlockIO.scala"
   "$SCALA/Bundles.scala"
   "$SCALA/Config.scala"
+  "$SCALA/SimConfig.scala"
   "$SCALA/Host.scala"
   "$ROOT/hw/build.sbt"
   "$ROOT/hw/project/build.properties"

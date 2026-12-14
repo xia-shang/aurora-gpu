@@ -44,7 +44,9 @@ object GenBlocks extends App {
   }
   println(s"[aurora] elaborating blocks (${requested.mkString(",")}) -> $out")
   println(s"[aurora] block config: numCU=${config.numCU} " +
-    s"warpsPerCU=${config.warpsPerCU} useL2=${config.useL2} " +
+    s"clusterCUs=${config.clusterCUs} clusters=${config.numClusters} " +
+    s"warpsPerCU=${config.warpsPerCU} lsuSlots=${config.lsuSlots} " +
+    s"useL2=${config.useL2} " +
     s"l2Ways=${config.l2Ways} l2Mshr=${config.l2MshrEntries} " +
     s"l2Slices=${config.l2Slices} " +
     s"useMMA=${config.useMMA} useMmu=${config.useMmu} " +

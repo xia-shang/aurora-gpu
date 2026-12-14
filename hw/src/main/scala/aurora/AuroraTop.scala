@@ -46,6 +46,18 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // back in — the top is generic over the port traits, so the wiring below is
   // identical in both flows. The stubs declare `clock`/`reset` explicitly (an
   // ExtModule has no implicit clock), hence the two connections.
+  // A3 shader-cluster grouping: contiguous groups of `c.clusterCUs` CUs form
+  // a shader cluster (`c.numCU` must be a multiple of `c.clusterCUs`; the
+  // fast simulation model uses 1 CU per cluster, the wide model 2 CUs per
+  // cluster). A cluster is an architectural grouping over complete CUs; each
+  // CU keeps its own shader core, wave32 streams, L1s, LDS and MMU. Workgroup
+  // dispatch below selects the lowest idle CU globally, so both CUs of a
+  // 2-CU cluster can execute different workgroups concurrently.
+  val numClusters = c.numClusters
+  require(c.numCU == numClusters * c.clusterCUs, "CU count must divide into shader clusters")
+  val cuClusterIds: Seq[Int] = Seq.tabulate(c.numCU)(c.clusterOf)
+  require(cuClusterIds.distinct.size == numClusters,
+    "every shader cluster must contain clusterCUs CUs")
   val cus: Seq[ComputeUnitPorts] = Seq.tabulate(c.numCU) { _ =>
     if (monolithic) {
       Module(new ComputeUnit(c))
@@ -1826,12 +1838,14 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
-    io.host.addr < (HostRegs.GPU_FENCE_WAIT_CYCLES + 4).U
+    io.host.addr < (HostRegs.CLUSTER_INFO + 4).U
   val gpuFenceRdata = WireDefault(0.U(32.W))
   when(gpuFenceInGlobal) {
     switch(io.host.addr(7, 0)) {
       is(0x34.U) { gpuFenceRdata := perfGpuFenceOps }
       is(0x38.U) { gpuFenceRdata := perfGpuFenceWaitCycles }
+      is(0x3c.U) { gpuFenceRdata := Cat(0.U(16.W), numClusters.U(8.W),
+        c.clusterCUs.U(8.W)) }
     }
   }
   // G3.5 v2 aggregate L1D geometry/counters (0x1560..0x1598). The per-CU

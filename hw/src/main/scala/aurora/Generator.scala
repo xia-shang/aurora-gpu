@@ -26,7 +26,9 @@ object Generator extends App {
   println(s"[aurora] elaborating AuroraTop -> $out" +
     (if (monolithic) " (monolithic)" else " (block blackboxes)"))
   val simConfig = SimConfig()
-  println(s"[aurora] config: numCU=${simConfig.numCU} warpsPerCU=${simConfig.warpsPerCU} " +
+  println(s"[aurora] config: numCU=${simConfig.numCU} " +
+    s"clusterCUs=${simConfig.clusterCUs} clusters=${simConfig.numClusters} " +
+    s"warpsPerCU=${simConfig.warpsPerCU} " +
     s"gto=${simConfig.gto} backgroundMemory=${simConfig.backgroundMemory} " +
     s"lsuSlots=${simConfig.lsuSlots} " +
     s"smemBanks=${simConfig.smemBanks} useL2=${simConfig.useL2} " +
