@@ -223,7 +223,14 @@ object HostRegs {
   // fragment record's second 64-byte line. Fixed-pattern MSAA also owns that
   // line, so the combination faults (2); the ICD rejects it before the job.
   val RASTER_DERIV = 0x0518
-
+  // G6.11 point/line rasterization. RASTER_PRIMKIND selects the record
+  // coverage/interpolation rule: 0 triangle (default), 1 point, 2 line.
+  // RASTER_POINTSIZE is 16.16 with a 1/16-pixel granularity (1.0..64.0) for
+  // point primitives. The ICD drives 1.0 because the AISA compiler subset has
+  // no gl_PointSize output; the raw assembler/rasterizer tests can program
+  // sizes up to 64.
+  val RASTER_PRIMKIND = 0x051c      // 0 triangle, 1 point, 2 line
+  val RASTER_POINTSIZE = 0x0520     // 16.16, 1.0..64.0, multiple of 1/16
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

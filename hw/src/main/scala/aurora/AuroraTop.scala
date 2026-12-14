@@ -279,6 +279,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rNoPersp1 = RegInit(false.B)
   val rSamples = RegInit(1.U(4.W))
   val rDeriv = RegInit(false.B)
+  val rPrimKind = RegInit(0.U(2.W))
+  val rPointSize = RegInit(65536.U(32.W))
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -304,7 +306,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val asmPayloadOff = RegInit(0.U(16.W))
   val asmAttrOff = RegInit(0.U(16.W))
   val asmAttr2Off = RegInit(0.U(16.W))
-  val asmTopology = RegInit(0.U(2.W))
+  val asmTopology = RegInit(0.U(3.W))
   val asmPrimCount = RegInit(0.U(32.W))
   val asmIndexed = RegInit(false.B)
   val asmIndexBase = RegInit(0.U(32.W))
@@ -667,6 +669,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_DBG3.U(16.W) -> raster.io.fragCount,
       HostRegs.RASTER_SAMPLES.U(16.W) -> Cat(0.U(28.W), rSamples),
       HostRegs.RASTER_DERIV.U(16.W) -> Cat(0.U(31.W), rDeriv),
+      HostRegs.RASTER_PRIMKIND.U(16.W) -> Cat(0.U(30.W), rPrimKind),
+      HostRegs.RASTER_POINTSIZE.U(16.W) -> rPointSize,
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
       HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(26.W), asm.io.dbgState),
@@ -898,6 +902,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.RASTER_SAMPLES.U(16.W)) { rSamples := io.host.wdata(3, 0) }
       is(HostRegs.RASTER_DERIV.U(16.W)) { rDeriv := io.host.wdata(0) }
+      is(HostRegs.RASTER_PRIMKIND.U(16.W)) { rPrimKind := io.host.wdata(1, 0) }
+      is(HostRegs.RASTER_POINTSIZE.U(16.W)) { rPointSize := io.host.wdata }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -924,7 +930,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ASM_PAYLOAD_OFF.U(16.W)) { asmPayloadOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR_OFF.U(16.W)) { asmAttrOff := io.host.wdata(15, 0) }
       is(HostRegs.ASM_ATTR2_OFF.U(16.W)) { asmAttr2Off := io.host.wdata(15, 0) }
-      is(HostRegs.ASM_TOPOLOGY.U(16.W)) { asmTopology := io.host.wdata(1, 0) }
+      is(HostRegs.ASM_TOPOLOGY.U(16.W)) { asmTopology := io.host.wdata(2, 0) }
       is(HostRegs.ASM_PRIM_COUNT.U(16.W)) { asmPrimCount := io.host.wdata }
       is(HostRegs.ASM_INDEXED.U(16.W)) { asmIndexed := io.host.wdata(0) }
       is(HostRegs.ASM_INDEX_BASE.U(16.W)) { asmIndexBase := io.host.wdata }
@@ -1338,6 +1344,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.samples := Mux(cpEnableSrc, 1.U, rSamples)
   // The CP DRAW descriptor has no derivative bit either; host MMIO owns it.
   raster.io.derivatives := Mux(cpEnableSrc, false.B, rDeriv)
+  // The ring path is still triangle-only; the host MMIO path selects points
+  // and lines, matching the assembler topology.
+  raster.io.primKind := Mux(cpEnableSrc, 0.U, rPrimKind)
+  raster.io.pointSize := Mux(cpEnableSrc, 65536.U, rPointSize)
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount

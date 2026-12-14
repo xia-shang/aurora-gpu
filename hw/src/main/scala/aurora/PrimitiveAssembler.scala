@@ -18,8 +18,11 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // Number of primitives to assemble. The host derives it from the vertex or
   // index count and the topology, so the block only has to iterate.
   val primCount = Input(UInt(32.W))
-  // Input-assembly topology: 0 triangle list, 1 triangle strip, 2 triangle fan.
-  val topology = Input(UInt(2.W))
+  // Input-assembly topology: 0 triangle list, 1 triangle strip, 2 triangle fan,
+  // 3 point list, 4 line list, 5 line strip. Point/line records carry one or
+  // two screen vertices in the same packed record ABI as a triangle; the
+  // rasterizer's primitive-kind input selects the coverage rule.
+  val topology = Input(UInt(3.W))
   // Optional index buffer (G6.1b). When `indexed` is set each input vertex
   // index is fetched from `indexBase + (indexFirst + position) * size`, the
   // vertex offset is added, and `vertexBaseIndex` is subtracted to address the
@@ -173,7 +176,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     val attr2_3 = SInt(32.W)
   }
 
-  private val stEnc = Enum(33)
+  private val stEnc = Enum(34)
   val sIdle = stEnc(0)
   val sPosReq = stEnc(1)
   val sPosWait = stEnc(2)
@@ -207,6 +210,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val sVertStart = stEnc(30)
   val sIdxReq = stEnc(31)
   val sIdxWait = stEnc(32)
+  val sClipLine = stEnc(33)
 
   val state = RegInit(sIdle)
   val busy = RegInit(false.B)
@@ -217,7 +221,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val inBase = RegInit(0.U(c.addrBits.W))
   val vertexCount = RegInit(0.U(32.W))
   val primCount = RegInit(0.U(32.W))
-  val topology = RegInit(0.U(2.W))
+  val topology = RegInit(0.U(3.W))
   val indexed = RegInit(false.B)
   val indexBase = RegInit(0.U(c.addrBits.W))
   val indexFormat = RegInit(false.B)
@@ -277,6 +281,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val outPoly = RegInit(0.U(5.W))
 
   val sVerts = Reg(Vec(MaxPoly, new ScreenVertex))
+  // Vertices of the primitive record currently being written. Triangles set
+  // these from the clipped fan (v0, vk, vk+1); points and lines use the first
+  // one/two and duplicate the last into the unused slots.
+  val recVerts = Reg(Vec(3, new ScreenVertex))
   val xfIdx = RegInit(0.U(5.W))
   val fanK = RegInit(1.U(5.W))
   val wTri = RegInit(0.U(32.W))  // output triangle counter for this input tri
@@ -311,13 +319,26 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def alignDown64(a: UInt): UInt = Cat(a(c.addrBits - 1, 6), 0.U(6.W))
   def wordOf(bits: UInt, i: Int): UInt = bits(32 * i + 31, 32 * i)
 
+  // Primitive kind derived from the topology register. Point/line primitive
+  // records reuse the triangle ABI: one (point) or two (line) 32-byte screen
+  // vertices followed by the same flat/attribute trailer. The rasterizer is
+  // told the kind separately, so the record itself needs no kind field.
+  val isPoint = topology === 3.U
+  val isLine = topology === 4.U || topology === 5.U
+  val isTri = !isPoint && !isLine
+  val nVerts: UInt = Mux(isPoint, 1.U, Mux(isLine, 2.U, 3.U))
+  // Primitive restart is defined for strip topologies: triangle strip/fan and
+  // line strip. Lists (triangle/point/line) must leave it disabled.
+  val restartable = topology === 1.U || topology === 2.U || topology === 5.U
+
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
     // More than one instance needs a non-zero per-instance record stride.
     (io.instanceCount > 1.U && io.instanceStride === 0.U) ||
-    (io.topology > 2.U) ||
-    // Vulkan forbids primitive restart for list topologies; strips and fans
-    // may enable it (a non-indexed draw simply ignores the setting).
-    (io.restartEnable && io.topology === 0.U) ||
+    (io.topology > 5.U) ||
+    // Primitive restart is defined only for strip topologies (triangle
+    // strip/fan, line strip).
+    (io.restartEnable && !(io.topology === 1.U || io.topology === 2.U ||
+      io.topology === 5.U)) ||
     (io.indexed && (io.indexBase(0) =/= 0.U ||
       (io.indexFormat && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
@@ -494,6 +515,13 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(2.U) {
       primPos := Mux(vfetch === 0.U, slotBase, slotBase + segPrim + vfetch)
     }
+    // Point list: one vertex per output primitive.
+    is(3.U) { primPos := tri }
+    // Line list: two vertices per primitive.
+    is(4.U) { primPos := (tri << 1) + vfetch }
+    // Line strip: the segment starts at the segment cursor and shares its
+    // second vertex with the next segment. Restart resets the cursor.
+    is(5.U) { primPos := slotBase + segPrim + vfetch }
   }
 
   val idxSlot = indexFirst + primPos
@@ -526,12 +554,18 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     (triBase + (outTris * triStrideBytes).pad(c.addrBits) +
       byte.U(c.addrBits.W))(c.addrBits - 1, 0)
 
-  /** Advance after the last record line of one generated triangle. */
-  def finishTriangle(): Unit = {
+  /** Advance after the last record line of one generated primitive. Triangles
+    * may fan out of a clipped polygon, so they either emit the next fan
+    * triangle or move to the next input primitive. Points and lines always
+    * produce exactly one record.
+    */
+  def finishPrimitive(): Unit = {
     outTris := outTris + 1.U
     when(outTris + 1.U > maxOutTris) {
       fault := MaxFaultOverflow.U
       state := sAbort
+    }.elsewhen(!isTri) {
+      state := sNextTri
     }.elsewhen(fanK + 1.U === nPoly - 1.U) {
       state := sNextTri
     }.otherwise {
@@ -630,7 +664,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         // it ends the current segment and the assembler retries the same
         // output primitive from the index after the reset.
         val resetValue = Mux(indexFormat, "hffffffff".U(32.W), "hffff".U(32.W))
-        val isRestart = restartEnable && topology =/= 0.U && raw === resetValue
+        val isRestart = restartEnable && restartable && raw === resetValue
         val effective = vertexOffset.pad(64) + raw.zext.asSInt.pad(64)
         val staged = effective - vertexBaseIndex.pad(64).asSInt
         when(isRestart) {
@@ -732,7 +766,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     }
 
     is(sNextVert) {
-      when(vfetch === 2.U) {
+      when(vfetch + 1.U === nVerts) {
         state := sClipStart
       }.otherwise {
         vfetch := vfetch + 1.U
@@ -743,19 +777,42 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // ---- Sutherland-Hodgman: one edge per cycle, six planes ---------------
     is(sClipStart) {
       for (k <- 0 until 3) {
-        poly(0)(k) := inV(k)
+        when(k.U < nVerts) { poly(0)(k) := inV(k) }
       }
-      provPayload := Mux(provokingLast, inV(2).payload, inV(0).payload)
+      // Vulkan's flat provoking vertex: the last vertex by default. Points
+      // have a single vertex; lines use the second vertex (LAST_VERTEX) or
+      // the first (FIRST_VERTEX); triangles keep the existing rule.
+      provPayload := Mux(isPoint, inV(0).payload,
+        Mux(isLine, Mux(provokingLast, inV(1).payload, inV(0).payload),
+          Mux(provokingLast, inV(2).payload, inV(0).payload)))
       srcSel := 0.U
-      nPoly := 3.U
+      nPoly := nVerts
       iEdge := 0.U
       // With depth clamp the two depth planes (near z>=0, far w-z>=0) are
       // replaced by clamping the transformed depth; x/y guard-band clipping
       // is unaffected.
       plane := Mux(depthClamp, 2.U, 0.U)
       outPoly := 0.U
-      when(!(inV(0).finite && inV(1).finite && inV(2).finite)) {
+      val vfin = inV(0).finite &&
+        Mux(isPoint, true.B, inV(1).finite) &&
+        Mux(isTri, inV(2).finite, true.B)
+      // Points are clipped only by the near/far depth range: a point has no
+      // area, so there is no guard-band or polygon intersection. A point
+      // exactly on a depth plane is kept. w must be positive for the divide.
+      val pointOk = (inV(0).w > 0.S) &&
+        Mux(depthClamp, true.B,
+          (inV(0).z >= 0.S) && ((inV(0).w - inV(0).z) >= 0.S))
+      when(!vfin) {
         state := sNextTri
+      }.elsewhen(isPoint) {
+        when(pointOk) {
+          state := sXform
+          xfIdx := 0.U
+        }.otherwise {
+          state := sNextTri
+        }
+      }.elsewhen(isLine) {
+        state := sClipLine
       }.otherwise {
         state := sClipEdge
       }
@@ -823,6 +880,72 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       }
     }
 
+    // ---- line clipping: one plane per cycle -------------------------------
+    // A line is a 2-vertex segment, so Sutherland-Hodgman on a closed polygon
+    // would duplicate vertices at the wrap edge. Instead each plane clips the
+    // single segment [a,b] into 0 or 2 points:
+    //   both inside       -> [a, b]
+    //   a inside, b out   -> [a, isect]
+    //   a out, b inside   -> [isect, b]
+    //   both outside      -> empty (the segment is dropped)
+    // A segment that collapses to a single point produces no fragments.
+    is(sClipLine) {
+      val src = Mux(srcSel === 0.U, poly(0), poly(1))
+      val a = src(0)
+      val b = src(1)
+      val dA = planeValue(plane, a)
+      val dB = planeValue(plane, b)
+      val inA = dA >= 0.S
+      val inB = dB >= 0.S
+      val crossing = inA =/= inB
+      val den = (dA - dB).pad(128)
+      val t = (((dA.pad(128) << 32) / den)(63, 0)).asSInt
+
+      val isect = Wire(new ClipVertex)
+      isect.x := interpCoord(a.x, b.x, t)
+      isect.y := interpCoord(a.y, b.y, t)
+      isect.z := interpCoord(a.z, b.z, t)
+      isect.w := interpCoord(a.w, b.w, t)
+      isect.payload := 0.U
+      isect.attr0 := interpAttr(a.attr0, b.attr0, t)
+      isect.attr1 := interpAttr(a.attr1, b.attr1, t)
+      isect.attr2 := interpAttr(a.attr2, b.attr2, t)
+      isect.attr3 := interpAttr(a.attr3, b.attr3, t)
+      isect.attr2_0 := interpAttr(a.attr2_0, b.attr2_0, t)
+      isect.attr2_1 := interpAttr(a.attr2_1, b.attr2_1, t)
+      isect.attr2_2 := interpAttr(a.attr2_2, b.attr2_2, t)
+      isect.attr2_3 := interpAttr(a.attr2_3, b.attr2_3, t)
+      isect.finite := true.B
+
+      def writeDst(idx: UInt, v: ClipVertex): Unit = {
+        when(srcSel === 0.U) { poly(1)(idx) := v }
+          .otherwise { poly(0)(idx) := v }
+      }
+
+      when(inA && inB) {
+        writeDst(0.U, a)
+        writeDst(1.U, b)
+      }.elsewhen(inA && crossing) {
+        writeDst(0.U, a)
+        writeDst(1.U, isect)
+      }.elsewhen(inB && crossing) {
+        writeDst(0.U, isect)
+        writeDst(1.U, b)
+      }
+
+      when(!inA && !inB) {
+        state := sNextTri
+      }.elsewhen(plane === 5.U) {
+        srcSel := ~srcSel
+        nPoly := 2.U
+        xfIdx := 0.U
+        state := sXform
+      }.otherwise {
+        srcSel := ~srcSel
+        plane := plane + 1.U
+      }
+    }
+
     // ---- perspective divide + viewport transform for the clipped polygon --
     is(sXform) {
       val src = Mux(srcSel === 0.U, poly(0), poly(1))
@@ -837,7 +960,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     }
 
     is(sTriStart) {
-      when(nPoly < 3.U) {
+      when(nPoly < nVerts) {
         state := sNextTri
       }.otherwise {
         state := sTriEmit
@@ -847,24 +970,41 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     }
 
     is(sTriEmit) {
-      val v0 = sVerts(0)
-      val v1 = sVerts(fanK(3, 0))
-      val v2 = sVerts((fanK + 1.U)(3, 0))
-      val area2 = ((v1.sx - v0.sx).pad(128) * (v2.sy - v0.sy).pad(128)) -
-        ((v1.sy - v0.sy).pad(128) * (v2.sx - v0.sx).pad(128))
-      val front = Mux(frontCcw, area2 < 0.S, area2 > 0.S)
-      val cull = (!front && cullBack) || (front && cullFront)
-      when(area2 === 0.S || cull) {
-        when(fanK + 1.U === nPoly - 1.U) {
-          state := sNextTri
-        }.otherwise {
-          fanK := fanK + 1.U
-        }
-      }.elsewhen(outTris >= maxOutTris) {
-        fault := MaxFaultOverflow.U
-        state := sAbort
-      }.otherwise {
+      when(isPoint) {
+        // A point record carries one screen vertex; the unused slots duplicate
+        // it so the rasterizer's legacy addressing cannot read stale data.
+        recVerts(0) := sVerts(0)
+        recVerts(1) := sVerts(0)
+        recVerts(2) := sVerts(0)
         state := sWr0
+      }.elsewhen(isLine) {
+        recVerts(0) := sVerts(0)
+        recVerts(1) := sVerts(1)
+        recVerts(2) := sVerts(1)
+        state := sWr0
+      }.otherwise {
+        val v0 = sVerts(0)
+        val v1 = sVerts(fanK(3, 0))
+        val v2 = sVerts((fanK + 1.U)(3, 0))
+        val area2 = ((v1.sx - v0.sx).pad(128) * (v2.sy - v0.sy).pad(128)) -
+          ((v1.sy - v0.sy).pad(128) * (v2.sx - v0.sx).pad(128))
+        val front = Mux(frontCcw, area2 < 0.S, area2 > 0.S)
+        val cull = (!front && cullBack) || (front && cullFront)
+        when(area2 === 0.S || cull) {
+          when(fanK + 1.U === nPoly - 1.U) {
+            state := sNextTri
+          }.otherwise {
+            fanK := fanK + 1.U
+          }
+        }.elsewhen(outTris >= maxOutTris) {
+          fault := MaxFaultOverflow.U
+          state := sAbort
+        }.otherwise {
+          recVerts(0) := v0
+          recVerts(1) := v1
+          recVerts(2) := v2
+          state := sWr0
+        }
       }
     }
 
@@ -873,8 +1013,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := triRecAddr(0)
       io.mem.req.bits.data := Cat(
-        vertRecord(sVerts(fanK(3, 0)), primId),
-        vertRecord(sVerts(0), primId)
+        vertRecord(recVerts(1), primId),
+        vertRecord(recVerts(0), primId)
       )
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr0Wait }
@@ -889,11 +1029,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := triRecAddr(64)
       io.mem.req.bits.data := Mux(interp2,
-        Cat(attrRecord(sVerts(fanK(3, 0))),
-            attrRecord(sVerts(0)),
-            vertRecord(sVerts((fanK + 1.U)(3, 0)), primId)),
+        Cat(attrRecord(recVerts(1)),
+            attrRecord(recVerts(0)),
+            vertRecord(recVerts(2), primId)),
         Cat(Mux(interp, triTrailer(provPayload, primId), 0.U(256.W)),
-            vertRecord(sVerts((fanK + 1.U)(3, 0)), primId)))
+            vertRecord(recVerts(2), primId)))
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr1Wait }
     }
@@ -901,7 +1041,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     is(sWr1Wait) {
       when(io.mem.resp.valid) {
         when(interp2) { state := sWr2 }
-          .otherwise { finishTriangle() }
+          .otherwise { finishPrimitive() }
       }
     }
 
@@ -912,14 +1052,14 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.data := Cat(
         0.U(128.W),
         triTrailer(provPayload, primId),
-        attrRecord(sVerts((fanK + 1.U)(3, 0)))
+        attrRecord(recVerts(2))
       )
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr2Wait }
     }
 
     is(sWr2Wait) {
-      when(io.mem.resp.valid) { finishTriangle() }
+      when(io.mem.resp.valid) { finishPrimitive() }
     }
 
     is(sNextTri) {
