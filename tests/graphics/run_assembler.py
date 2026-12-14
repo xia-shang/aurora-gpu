@@ -52,7 +52,10 @@ VERTEX_IN = 0x1000
 VERTEX_CASE_STRIDE = 0x300  # 19 cases must clear PRIM_COUNT at 0x3000
 PRIM_COUNT = 0x3000
 FRAG_COUNT = 0x3004
-INDEX_BASE = 0x2c000
+# Index records live between the vertex-input cases and TV_BASE so later jobs
+# writing triangle records at TRI_BASE cannot overwrite a pending case's
+# index buffer (the simulator memory persists across A jobs).
+INDEX_BASE = 0x18000
 INDEX_CASE_STRIDE = 0x100
 TRI_BASE = 0x30000
 TV_BASE = 0x20000
