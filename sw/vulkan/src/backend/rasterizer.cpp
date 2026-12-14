@@ -5,11 +5,47 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <limits>
 
 namespace aurora {
 namespace {
+
+// Exact wide-line coverage arithmetic needs the same signed 128-bit wrap as
+// the RTL; keep the compiler extension behind __extension__ for -pedantic.
+__extension__ typedef __int128 raster_i128;
+
+int64_t q16_16(double value) {
+    if (!std::isfinite(value)) return 0;
+    const double scaled = std::floor(value * 65536.0 + 0.5);
+    if (scaled >= 9223372036854775807.0) return INT64_MAX;
+    if (scaled <= -9223372036854775807.0) return INT64_MIN + 1;
+    return static_cast<int64_t>(scaled);
+}
+
+// Butt-capped rectangle test matching Rasterizer.scala wideLineCoveredAt:
+// L2 > 0, 0 <= U < L2 (half-open final cap), 4*V*V <= L2*width^2 (inclusive
+// lateral edges), with signed 128-bit truncating wrap.
+bool wide_line_covers(double ax, double ay, double bx, double by, double w,
+                      int64_t px, int64_t py) {
+    const int64_t axq = q16_16(ax);
+    const int64_t ayq = q16_16(ay);
+    const int64_t bxq = q16_16(bx);
+    const int64_t byq = q16_16(by);
+    const raster_i128 dx = static_cast<raster_i128>(bxq) - axq;
+    const raster_i128 dy = static_cast<raster_i128>(byq) - ayq;
+    const raster_i128 qx = static_cast<raster_i128>(px) - axq;
+    const raster_i128 qy = static_cast<raster_i128>(py) - ayq;
+    const raster_i128 l2 = dx * dx + dy * dy;
+    const raster_i128 u = qx * dx + qy * dy;
+    const raster_i128 v = dx * qy - dy * qx;
+    const int64_t wq = q16_16(w);
+    const raster_i128 w2 = static_cast<raster_i128>(wq) * wq;
+    const raster_i128 lhs = 4 * v * v;
+    const raster_i128 rhs = l2 * w2;
+    return l2 > 0 && u >= 0 && u < l2 && lhs <= rhs;
+}
 
 // Standard 4x sample positions (D3D/Vulkan reference pattern).
 constexpr float kSamplePositions4[4][2] = {
@@ -183,6 +219,20 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
          !std::isfinite(config.point_size))) {
         *error = "PointSize must be in 1.0..64.0";
         return false;
+    }
+    if (config.prim_kind == 2) {
+        if (!std::isfinite(config.line_width) || config.line_width < 1.0f ||
+            config.line_width > 8.0f) {
+            *error = "LineWidth must be in 1.0..8.0";
+            return false;
+        }
+        const long long lw_fixed = std::llround(
+            static_cast<double>(config.line_width) * 65536.0);
+        if (lw_fixed < 65536 || lw_fixed > (8ll << 16) ||
+            (lw_fixed & 0xFFF) != 0) {
+            *error = "LineWidth must be 1.0..8.0 in 1/16-pixel steps";
+            return false;
+        }
     }
     if (fragment_stride < 32 || (fragment_stride % 16) != 0) {
         *error = "fragment record stride must be a multiple of 16 (>= 32)";
@@ -384,22 +434,37 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
             const double invw0 = 1.0 / sv[0].w;
             const double invw1 = 1.0 / sv[1].w;
             const uint32_t prov = config.provoking_last ? 1u : 0u;
-            int64_t bx0 = std::min(static_cast<int64_t>(
-                                       std::floor(sv[0].x)),
-                                   static_cast<int64_t>(
-                                       std::floor(sv[1].x))) - 1;
-            int64_t bx1 = std::max(static_cast<int64_t>(
-                                       std::floor(sv[0].x)),
-                                   static_cast<int64_t>(
-                                       std::floor(sv[1].x))) + 1;
-            int64_t by0 = std::min(static_cast<int64_t>(
-                                       std::floor(sv[0].y)),
-                                   static_cast<int64_t>(
-                                       std::floor(sv[1].y))) - 1;
-            int64_t by1 = std::max(static_cast<int64_t>(
-                                       std::floor(sv[0].y)),
-                                   static_cast<int64_t>(
-                                       std::floor(sv[1].y))) + 1;
+            const bool wide = config.line_width > 1.0f;
+            int64_t bx0, bx1, by0, by1;
+            if (wide) {
+                const double half = static_cast<double>(config.line_width) *
+                                    0.5;
+                bx0 = static_cast<int64_t>(std::floor(std::min(
+                          sv[0].x, sv[1].x) - half)) - 1;
+                bx1 = static_cast<int64_t>(std::floor(std::max(
+                          sv[0].x, sv[1].x) + half)) + 1;
+                by0 = static_cast<int64_t>(std::floor(std::min(
+                          sv[0].y, sv[1].y) - half)) - 1;
+                by1 = static_cast<int64_t>(std::floor(std::max(
+                          sv[0].y, sv[1].y) + half)) + 1;
+            } else {
+                bx0 = std::min(static_cast<int64_t>(
+                                   std::floor(sv[0].x)),
+                               static_cast<int64_t>(
+                                   std::floor(sv[1].x))) - 1;
+                bx1 = std::max(static_cast<int64_t>(
+                                   std::floor(sv[0].x)),
+                               static_cast<int64_t>(
+                                   std::floor(sv[1].x))) + 1;
+                by0 = std::min(static_cast<int64_t>(
+                                   std::floor(sv[0].y)),
+                               static_cast<int64_t>(
+                                   std::floor(sv[1].y))) - 1;
+                by1 = std::max(static_cast<int64_t>(
+                                   std::floor(sv[0].y)),
+                               static_cast<int64_t>(
+                                   std::floor(sv[1].y))) + 1;
+            }
             bx0 = std::max(bx0, clip_x0);
             bx1 = std::min(bx1, clip_x1 - 1);
             by0 = std::max(by0, clip_y0);
@@ -409,26 +474,35 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
                 for (int64_t px = bx0; px <= bx1; ++px) {
                     const double qx = static_cast<double>(px) + 0.5;
                     const double qy = static_cast<double>(py) + 0.5;
-                    const double rx = sv[0].x - qx;
-                    const double ry = sv[0].y - qy;
-                    const double A[4] = {dx + dy, dx - dy,
-                                         -dx + dy, -dx - dy};
-                    const double B[4] = {0.5 - rx - ry, 0.5 - rx + ry,
-                                         0.5 + rx - ry, 0.5 + rx + ry};
-                    double t0 = 0.0, t1 = 1.0;
-                    bool bad = false;
-                    for (int k = 0; k < 4; ++k) {
-                        if (A[k] == 0.0) {
-                            if (B[k] < 0.0) bad = true;
-                        } else {
-                            const double q = B[k] / A[k];
-                            if (A[k] < 0.0) t0 = std::max(t0, q);
-                            else t1 = std::min(t1, q);
+                    if (wide) {
+                        const int64_t pxf = (px << 16) + 0x8000;
+                        const int64_t pyf = (py << 16) + 0x8000;
+                        if (!wide_line_covers(sv[0].x, sv[0].y, sv[1].x,
+                                              sv[1].y, config.line_width,
+                                              pxf, pyf))
+                            continue;
+                    } else {
+                        const double rx = sv[0].x - qx;
+                        const double ry = sv[0].y - qy;
+                        const double A[4] = {dx + dy, dx - dy,
+                                             -dx + dy, -dx - dy};
+                        const double B[4] = {0.5 - rx - ry, 0.5 - rx + ry,
+                                             0.5 + rx - ry, 0.5 + rx + ry};
+                        double t0 = 0.0, t1 = 1.0;
+                        bool bad = false;
+                        for (int k = 0; k < 4; ++k) {
+                            if (A[k] == 0.0) {
+                                if (B[k] < 0.0) bad = true;
+                            } else {
+                                const double q = B[k] / A[k];
+                                if (A[k] < 0.0) t0 = std::max(t0, q);
+                                else t1 = std::min(t1, q);
+                            }
                         }
+                        if (bad || !(t0 < t1) || !(t0 < 1.0) ||
+                            !(t1 >= 0.0) || !(t1 < 1.0))
+                            continue;
                     }
-                    if (bad || !(t0 < t1) || !(t0 < 1.0) || !(t1 >= 0.0) ||
-                        !(t1 < 1.0))
-                        continue;
                     const double t = ((qx - sv[0].x) * dx +
                                       (qy - sv[0].y) * dy) / len2;
                     const double denom = (1.0 - t) * invw0 + t * invw1;

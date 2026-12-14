@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <string>
 #include <thread>
@@ -62,6 +63,14 @@ std::vector<uint8_t> read_file(const std::string& path) {
 // 64x64 raster + FS + early-Z + ROP sequence.  Other modes keep 64x64.
 uint32_t kW = 64;
 uint32_t kH = 64;
+
+// Signed 128-bit helper for the wide-line rectangle coverage CPU model.
+__extension__ typedef __int128 wide_i128;
+
+int64_t wide_q16(double value) {
+    if (!std::isfinite(value)) return 0;
+    return static_cast<int64_t>(std::floor(value * 65536.0 + 0.5));
+}
 
 struct Vertex {
     float pos[2];
@@ -1273,9 +1282,28 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     EXPECT(!create_graphics_pipeline(
                ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
                false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
-               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 2.0f) &&
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 0.0f) &&
                bad == VK_NULL_HANDLE,
-           "lineWidth 2 fails loudly");
+           "lineWidth 0 fails loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, -1.0f) &&
+               bad == VK_NULL_HANDLE,
+           "negative lineWidth fails loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT,
+               std::numeric_limits<float>::quiet_NaN()) &&
+               bad == VK_NULL_HANDLE,
+           "NaN lineWidth fails loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 8.5f) &&
+               bad == VK_NULL_HANDLE,
+           "lineWidth over the advertised maximum fails loudly");
 
     if (!run_commands(ctx)) return false;
     VkClearValue clear{};
@@ -1338,6 +1366,380 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     vkDestroyImage(ctx.device, img.image, nullptr);
     vkFreeMemory(ctx.device, img.memory, nullptr);
     return true;
+}
+
+// G6.11 wide-line Vulkan test: limits, loud rejection matrix, and a directed
+// corpus of widths 1/2/3.5/8 across horizontal, vertical, diagonal, steep,
+// strip, strip-restart and gradient-interpolated lines. The CPU model below
+// mirrors the fixed-point butt-capped rectangle rule implemented by the RTL,
+// the RefBackend and tests/test_rasterizer_model.py, so the final image is
+// checked exactly against it; the RTL CTest driver additionally requires the
+// RefBackend and SimBackend dumps to be byte-identical.
+bool test_wide_lines(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
+    VkPhysicalDeviceProperties props{};
+    vkGetPhysicalDeviceProperties(ctx.phys, &props);
+    EXPECT(std::fabs(props.limits.lineWidthRange[0] - 1.0f) < 1e-6f &&
+               std::fabs(props.limits.lineWidthRange[1] - 8.0f) < 1e-6f,
+           "lineWidthRange advertises [1, 8]");
+    EXPECT(std::fabs(props.limits.lineWidthGranularity - 1.0f / 16.0f) <
+               1e-6f,
+           "lineWidthGranularity advertises 1/16");
+    EXPECT(props.limits.strictLines == VK_FALSE,
+           "strictLines stays false (width-1 diamond-exit path)");
+    EXPECT(props.limits.pointSizeRange[0] == 1.0f &&
+               props.limits.pointSizeRange[1] == 1.0f,
+           "pointSizeRange stays [1, 1] for the compiler subset");
+
+    // Loud negative matrix.
+    auto expect_reject = [&](const char* what, float width,
+                             VkPrimitiveTopology topo,
+                             VkSampleCountFlagBits samples) {
+        VkPipeline bad = VK_NULL_HANDLE;
+        const bool made = create_graphics_pipeline(
+            ctx, rp, &bad, topo, false, true, false,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+            VK_CULL_MODE_NONE, samples, width);
+        EXPECT(!made && bad == VK_NULL_HANDLE, what);
+        if (bad) vkDestroyPipeline(ctx.device, bad, nullptr);
+    };
+    expect_reject("lineWidth 0 is rejected",
+                 0.0f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                 VK_SAMPLE_COUNT_1_BIT);
+    expect_reject("negative lineWidth is rejected",
+                 -1.0f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                 VK_SAMPLE_COUNT_1_BIT);
+    expect_reject("NaN lineWidth is rejected",
+                 std::numeric_limits<float>::quiet_NaN(),
+                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                 VK_SAMPLE_COUNT_1_BIT);
+    expect_reject("lineWidth above 8 is rejected",
+                 8.5f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                 VK_SAMPLE_COUNT_1_BIT);
+    expect_reject("4x MSAA wide lines are rejected",
+                 2.0f, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+                 VK_SAMPLE_COUNT_4_BIT);
+    expect_reject("8x MSAA wide lines are rejected",
+                 3.5f, VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                 VK_SAMPLE_COUNT_8_BIT);
+    // Wide adjacency lines share the exact line path and stay accepted.
+    VkPipeline adj_probe = VK_NULL_HANDLE;
+    const bool adj_ok = create_graphics_pipeline(
+        ctx, rp, &adj_probe, VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+        false, false, false, VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 2.0f);
+    EXPECT(adj_ok && adj_probe != VK_NULL_HANDLE,
+           "wide line-list adjacency pipeline is accepted");
+    if (adj_probe) vkDestroyPipeline(ctx.device, adj_probe, nullptr);
+
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    create_framebuffer(ctx, rp, img, &fb);
+
+    auto ndc = [](float p, float extent) {
+        return (p - extent * 0.5f) / (extent * 0.5f);
+    };
+    struct Seg {
+        float ax, ay, bx, by;
+        uint8_t r, g, b;
+    };
+    auto add_seg = [&](std::vector<Vertex>& verts, const Seg& s,
+                       float r0, float g0, float b0, float r1, float g1,
+                       float b1) {
+        Vertex a{};
+        a.pos[0] = ndc(s.ax, static_cast<float>(kW));
+        a.pos[1] = ndc(s.ay, static_cast<float>(kH));
+        a.color[0] = r0; a.color[1] = g0; a.color[2] = b0;
+        Vertex b{};
+        b.pos[0] = ndc(s.bx, static_cast<float>(kW));
+        b.pos[1] = ndc(s.by, static_cast<float>(kH));
+        b.color[0] = r1; b.color[1] = g1; b.color[2] = b1;
+        verts.push_back(a);
+        verts.push_back(b);
+    };
+    // Gradient line is drawn first; solid-colour coverage draws follow.
+    std::vector<Vertex> grad;
+    add_seg(grad, {1.5f, 1.0f, 9.5f, 1.0f, 255, 0, 0},
+            1.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f);
+
+    std::vector<Seg> segs_a = {
+        {1.5f, 5.0f, 8.5f, 5.0f, 255, 0, 0},
+        {12.0f, 2.5f, 12.0f, 8.5f, 0, 255, 0},
+        {18.5f, 3.5f, 24.5f, 9.5f, 0, 0, 255},
+        {27.5f, 2.5f, 29.0f, 12.5f, 255, 255, 0},
+    };
+    std::vector<Seg> segs_b = {
+        {1.5f, 14.0f, 8.5f, 14.0f, 0, 255, 255},
+        {16.0f, 11.5f, 16.0f, 19.5f, 255, 0, 255},
+        {2.5f, 20.5f, 10.5f, 28.5f, 255, 255, 0},
+        {27.0f, 20.5f, 29.5f, 30.5f, 255, 255, 255},
+    };
+    std::vector<Seg> segs_c = {
+        {1.5f, 24.0f, 7.5f, 24.0f, 0, 255, 255},
+        {20.0f, 14.5f, 20.0f, 21.5f, 255, 0, 255},
+    };
+    std::vector<Seg> segs_e = {
+        {2.5f, 25.5f, 5.5f, 25.5f, 0, 0, 255},
+        {5.5f, 25.5f, 5.5f, 22.5f, 0, 0, 255},
+        {7.5f, 25.5f, 10.5f, 25.5f, 0, 0, 255},
+    };
+    std::vector<Seg> segs_d = {
+        {11.5f, 28.0f, 15.5f, 28.0f, 0, 255, 0},
+        {15.5f, 28.0f, 19.5f, 28.0f, 0, 255, 0},
+    };
+    auto build_verts = [&](const std::vector<Seg>& segs) {
+        std::vector<Vertex> v;
+        for (const Seg& s : segs) {
+            const float r = s.r / 255.0f;
+            const float g = s.g / 255.0f;
+            const float b = s.b / 255.0f;
+            add_seg(v, s, r, g, b, r, g, b);
+        }
+        return v;
+    };
+    std::vector<Vertex> va = build_verts(segs_a);
+    std::vector<Vertex> vb = build_verts(segs_b);
+    std::vector<Vertex> vc = build_verts(segs_c);
+    std::vector<Vertex> ve = {{}, {}, {}, {}, {}};
+    {
+        const float ex[5] = {2.5f, 5.5f, 5.5f, 7.5f, 10.5f};
+        const float ey[5] = {25.5f, 25.5f, 22.5f, 25.5f, 25.5f};
+        for (int i = 0; i < 5; ++i) {
+            ve[i].pos[0] = ndc(ex[i], static_cast<float>(kW));
+            ve[i].pos[1] = ndc(ey[i], static_cast<float>(kH));
+            ve[i].color[0] = 0.0f;
+            ve[i].color[1] = 0.0f;
+            ve[i].color[2] = 1.0f;
+        }
+    }
+    std::vector<Vertex> vd = {{}, {}, {}};
+    for (int i = 0; i < 3; ++i) {
+        vd[i].pos[0] = ndc(11.5f + 4.0f * i, static_cast<float>(kW));
+        vd[i].pos[1] = ndc(28.0f, static_cast<float>(kH));
+        vd[i].color[0] = 0.0f;
+        vd[i].color[1] = 1.0f;
+        vd[i].color[2] = 0.0f;
+    }
+    const uint16_t idx_e[6] = {0, 1, 2, 0xFFFF, 3, 4};
+
+    auto make_vbuf = [&](const std::vector<Vertex>& v,
+                         VkBuffer* buf, VkDeviceMemory* mem) {
+        *buf = make_buffer(ctx, v.size() * sizeof(Vertex),
+                           VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mem);
+        if (!*buf) return false;
+        void* map = nullptr;
+        if (vkMapMemory(ctx.device, *mem, 0, VK_WHOLE_SIZE, 0, &map) !=
+            VK_SUCCESS) {
+            ++g_failures;
+            return false;
+        }
+        std::memcpy(map, v.data(), v.size() * sizeof(Vertex));
+        vkUnmapMemory(ctx.device, *mem);
+        return true;
+    };
+    VkBuffer b_grad = VK_NULL_HANDLE, b_a = VK_NULL_HANDLE,
+             b_b = VK_NULL_HANDLE, b_c = VK_NULL_HANDLE,
+             b_d = VK_NULL_HANDLE, b_e = VK_NULL_HANDLE,
+             b_idx = VK_NULL_HANDLE;
+    VkDeviceMemory m_grad = VK_NULL_HANDLE, m_a = VK_NULL_HANDLE,
+                   m_b = VK_NULL_HANDLE, m_c = VK_NULL_HANDLE,
+                   m_d = VK_NULL_HANDLE, m_e = VK_NULL_HANDLE,
+                   m_idx = VK_NULL_HANDLE;
+    bool ok = make_vbuf(grad, &b_grad, &m_grad) &&
+              make_vbuf(va, &b_a, &m_a) &&
+              make_vbuf(vb, &b_b, &m_b) &&
+              make_vbuf(vc, &b_c, &m_c) &&
+              make_vbuf(vd, &b_d, &m_d) &&
+              make_vbuf(ve, &b_e, &m_e);
+    b_idx = make_buffer(ctx, sizeof idx_e, VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                        &m_idx);
+    if (b_idx) {
+        void* map = nullptr;
+        if (vkMapMemory(ctx.device, m_idx, 0, VK_WHOLE_SIZE, 0, &map) ==
+            VK_SUCCESS) {
+            std::memcpy(map, idx_e, sizeof idx_e);
+            vkUnmapMemory(ctx.device, m_idx);
+        }
+    }
+    VkPipeline p_w2 = VK_NULL_HANDLE, p_w2_strip = VK_NULL_HANDLE,
+               p_w35 = VK_NULL_HANDLE, p_w35_rst = VK_NULL_HANDLE,
+               p_w8 = VK_NULL_HANDLE;
+    bool pipes_ok =
+        create_graphics_pipeline(ctx, rp, &p_w2,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 2.0f) &&
+        create_graphics_pipeline(ctx, rp, &p_w2_strip,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, false,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 2.0f) &&
+        create_graphics_pipeline(ctx, rp, &p_w35,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 3.5f) &&
+        create_graphics_pipeline(ctx, rp, &p_w35_rst,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, true,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 3.5f) &&
+        create_graphics_pipeline(ctx, rp, &p_w8,
+                                 VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false,
+                                 false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                                 VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                                 VK_SAMPLE_COUNT_1_BIT, 8.0f);
+    ok = ok && pipes_ok && b_idx != VK_NULL_HANDLE;
+    if (!ok) return false;
+
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkDeviceSize offset = 0;
+    auto draw = [&](VkPipeline pipe, VkBuffer vb) {
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &offset);
+    };
+    draw(p_w2, b_grad);
+    vkCmdDraw(ctx.cb, 2, 1, 0, 0);
+    draw(p_w2, b_a);
+    vkCmdDraw(ctx.cb, static_cast<uint32_t>(va.size()), 1, 0, 0);
+    draw(p_w35, b_b);
+    vkCmdDraw(ctx.cb, static_cast<uint32_t>(vb.size()), 1, 0, 0);
+    draw(p_w8, b_c);
+    vkCmdDraw(ctx.cb, static_cast<uint32_t>(vc.size()), 1, 0, 0);
+    draw(p_w2_strip, b_d);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    draw(p_w35_rst, b_e);
+    vkCmdBindIndexBuffer(ctx.cb, b_idx, 0, VK_INDEX_TYPE_UINT16);
+    vkCmdDrawIndexed(ctx.cb, 6, 1, 0, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    void* map = nullptr;
+    if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &map) !=
+        VK_SUCCESS) {
+        ++g_failures;
+        return false;
+    }
+    const uint8_t* px = static_cast<const uint8_t*>(map);
+    auto at = [&](uint32_t x, uint32_t y, int c) {
+        return px[(static_cast<size_t>(y) * kW + x) * 4 + c];
+    };
+    // Gradient interpolation along the width-2 line: red at the first pixel,
+    // green near the half-open end, blended in the middle.
+    EXPECT(at(1, 0, 0) > 240 && at(1, 0, 1) < 16,
+           "wide line gradient starts at the provoking endpoint colour");
+    EXPECT(at(8, 0, 1) > 200 && at(8, 0, 0) < 64,
+           "wide line gradient reaches the second endpoint colour");
+    const uint8_t gc = at(4, 0, 1);
+    const uint8_t gr = at(4, 0, 0);
+    EXPECT(gc > 60 && gc < 200 && gr > 60 && gr < 200,
+           "wide line gradient interpolates between the endpoints");
+
+    // CPU fixed-point rectangle coverage model for the solid-colour draws.
+    std::vector<uint8_t> expect(static_cast<size_t>(kW) * kH * 4, 0);
+    for (uint32_t i = 0; i < kW * kH; ++i) expect[i * 4 + 3] = 255;
+    auto paint = [&](const Seg& s, float width) {
+        const int64_t axq = wide_q16(s.ax);
+        const int64_t ayq = wide_q16(s.ay);
+        const int64_t bxq = wide_q16(s.bx);
+        const int64_t byq = wide_q16(s.by);
+        const int64_t wq = wide_q16(width);
+        const wide_i128 dx = static_cast<wide_i128>(bxq) - axq;
+        const wide_i128 dy = static_cast<wide_i128>(byq) - ayq;
+        const wide_i128 l2 = dx * dx + dy * dy;
+        const wide_i128 w2 = static_cast<wide_i128>(wq) * wq;
+        for (uint32_t y = 0; y < kH; ++y) {
+            for (uint32_t x = 0; x < kW; ++x) {
+                const int64_t pxf = (static_cast<int64_t>(x) << 16) + 0x8000;
+                const int64_t pyf = (static_cast<int64_t>(y) << 16) + 0x8000;
+                const wide_i128 qx = static_cast<wide_i128>(pxf) - axq;
+                const wide_i128 qy = static_cast<wide_i128>(pyf) - ayq;
+                const wide_i128 u = qx * dx + qy * dy;
+                const wide_i128 v = dx * qy - dy * qx;
+                if (l2 > 0 && u >= 0 && u < l2 &&
+                    4 * v * v <= l2 * w2) {
+                    const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+                    expect[i] = s.r;
+                    expect[i + 1] = s.g;
+                    expect[i + 2] = s.b;
+                    expect[i + 3] = 255;
+                }
+            }
+        }
+    };
+    for (const Seg& s : segs_a) paint(s, 2.0f);
+    for (const Seg& s : segs_b) paint(s, 3.5f);
+    for (const Seg& s : segs_c) paint(s, 8.0f);
+    for (const Seg& s : segs_d) paint(s, 2.0f);
+    for (const Seg& s : segs_e) paint(s, 3.5f);
+    int mismatches = 0;
+    int first_bad = -1;
+    for (uint32_t y = 0; y < kH; ++y) {
+        for (uint32_t x = 0; x < kW; ++x) {
+            if (y < 2 && x >= 1 && x <= 8) continue;  // gradient line
+            const size_t i = (static_cast<size_t>(y) * kW + x) * 4;
+            for (int c = 0; c < 4; ++c) {
+                if (px[i + c] != expect[i + c]) {
+                    if (first_bad < 0) first_bad = static_cast<int>(i + c);
+                    ++mismatches;
+                }
+            }
+        }
+    }
+    EXPECT(mismatches == 0, "wide-line solid coverage matches the fixed-point "
+                            "rectangle model");
+    if (mismatches) {
+        std::fprintf(stderr, "wide_lines: %d mismatches, first at byte %d\n",
+                     mismatches, first_bad);
+    }
+    int drawn = 0;
+    for (uint32_t i = 0; i < kW * kH; ++i)
+        if (px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2]) ++drawn;
+    EXPECT(drawn > 100, "wide-line draws cover pixels");
+    FILE* f = std::fopen(out_path, "wb");
+    if (!f) {
+        ++g_failures;
+        return false;
+    }
+    std::fwrite(px, 1, static_cast<size_t>(kW) * kH * 4, f);
+    std::fclose(f);
+    vkUnmapMemory(ctx.device, img.memory);
+
+    vkDestroyPipeline(ctx.device, p_w2, nullptr);
+    vkDestroyPipeline(ctx.device, p_w2_strip, nullptr);
+    vkDestroyPipeline(ctx.device, p_w35, nullptr);
+    vkDestroyPipeline(ctx.device, p_w35_rst, nullptr);
+    vkDestroyPipeline(ctx.device, p_w8, nullptr);
+    vkDestroyBuffer(ctx.device, b_grad, nullptr);
+    vkDestroyBuffer(ctx.device, b_a, nullptr);
+    vkDestroyBuffer(ctx.device, b_b, nullptr);
+    vkDestroyBuffer(ctx.device, b_c, nullptr);
+    vkDestroyBuffer(ctx.device, b_d, nullptr);
+    vkDestroyBuffer(ctx.device, b_e, nullptr);
+    vkDestroyBuffer(ctx.device, b_idx, nullptr);
+    vkFreeMemory(ctx.device, m_grad, nullptr);
+    vkFreeMemory(ctx.device, m_a, nullptr);
+    vkFreeMemory(ctx.device, m_b, nullptr);
+    vkFreeMemory(ctx.device, m_c, nullptr);
+    vkFreeMemory(ctx.device, m_d, nullptr);
+    vkFreeMemory(ctx.device, m_e, nullptr);
+    vkFreeMemory(ctx.device, m_idx, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return mismatches == 0;
 }
 
 // G6.1 adjacency pixel test: each adjacency topology draws the same main
@@ -5476,6 +5878,21 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics rop_v2: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_WIDE_LINES")) {
+        const char* out = std::getenv("AURORA_VK_WIDE_LINES_OUT");
+        if (!out) out = "wide_lines.bin";
+        ok = ok && test_wide_lines(ctx, rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics wide_lines: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_PRIMITIVES")) {

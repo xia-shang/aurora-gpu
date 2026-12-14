@@ -295,11 +295,19 @@ def point_bbox(v0: Vertex, point_size: int, width: int, height: int,
 
 def line_bbox(v0: Vertex, v1: Vertex, width: int, height: int,
               scissor: tuple[int, int, int, int] | None = None,
+              line_width: int = 1 << 16,
               ) -> tuple[int, int, int, int] | None:
-    return _box((min(v0.sx, v1.sx) >> 16) - 1,
-                (max(v0.sx, v1.sx) >> 16) + 1,
-                (min(v0.sy, v1.sy) >> 16) - 1,
-                (max(v0.sy, v1.sy) >> 16) + 1,
+    if line_width == (1 << 16):
+        return _box((min(v0.sx, v1.sx) >> 16) - 1,
+                    (max(v0.sx, v1.sx) >> 16) + 1,
+                    (min(v0.sy, v1.sy) >> 16) - 1,
+                    (max(v0.sy, v1.sy) >> 16) + 1,
+                    width, height, scissor)
+    half = line_width >> 1
+    return _box((min(v0.sx, v1.sx) - half) >> 16,
+                (max(v0.sx, v1.sx) + half) >> 16,
+                (min(v0.sy, v1.sy) - half) >> 16,
+                (max(v0.sy, v1.sy) + half) >> 16,
                 width, height, scissor)
 
 
@@ -345,6 +353,43 @@ def line_diamond(v0: Vertex, v1: Vertex, x: int, y: int) -> tuple[bool, int]:
     ok = (v > 0 and not bad and t0 < t1 and t0 < (1 << 32)
           and t1 >= 0 and t1 < (1 << 32))
     return ok, tq
+
+
+def wide_line(v0: Vertex, v1: Vertex, x: int, y: int,
+              line_width: int) -> tuple[bool, int]:
+    """Fixed-point wide-line rectangle test and projection parameter.
+
+    Mirrors ``wideLineCoveredAt`` in ``Rasterizer.scala``: the segment is the
+    butt-capped rectangle of ``line_width`` (Q16.16) centred on A-B. With
+    ``d = B - A`` and ``q = P - A`` in signed 128-bit arithmetic:
+
+    * ``L2 = d.d`` > 0,
+    * ``0 <= U = q.d < L2`` (longitudinal interval, half-open final cap),
+    * ``4*V*V <= L2 * w*w`` where ``V = d x q`` (inclusive lateral edges).
+
+    ``tq`` is the same clamped Q32.32 projection of the pixel centre used by
+    the width-1 path (unclamped along the line for interpolation).
+    """
+    px, py = pixel_center(x, y)
+    dx = _s64(v1.sx - v0.sx)
+    dy = _s64(v1.sy - v0.sy)
+    qx = _s64(px - v0.sx)
+    qy = _s64(py - v0.sy)
+    l2 = _s128(_s128(dx * dx) + _s128(dy * dy))
+    u = _s128(_s128(qx * dx) + _s128(qy * dy))
+    v = _s128(_s128(dx * qy) - _s128(dy * qx))
+    w = line_width
+    w2 = _s128(w * w)
+    lhs = _s128(_s128(v * v) << 2)
+    rhs = _s128(l2 * w2)
+    covered = l2 > 0 and u >= 0 and u < l2 and lhs <= rhs
+    tq = 0
+    if l2:
+        tq = _clamp_t(_trunc_div(_s128(u << 32), l2))
+    elif True:
+        # Match the width-1 model's fallback when dx == dy == 0.
+        tq = 0
+    return covered, tq
 
 
 def _line_values(v0: Vertex, v1: Vertex, tq: int,
@@ -541,6 +586,7 @@ def rasterize(
     derivatives: bool = False,
     prim_kind: int = 0,
     point_size: int = 1 << 16,
+    line_width: int = 1 << 16,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
@@ -567,13 +613,18 @@ def rasterize(
                            point_size > (64 << 16) or
                            (point_size & 0xFFF) != 0):
         return RasterResult([], FAULT_BAD_CONFIG)
+    if prim_kind == 2 and (line_width < (1 << 16) or
+                           line_width > (8 << 16) or
+                           (line_width & 0xFFF) != 0):
+        return RasterResult([], FAULT_BAD_CONFIG)
 
     fragments: list[Fragment] = []
     for tri_index, (v0, v1, v2) in enumerate(triangles):
         if prim_kind == 1:
             box = point_bbox(v0, point_size, width, height, scissor)
         elif prim_kind == 2:
-            box = line_bbox(v0, v1, width, height, scissor)
+            box = line_bbox(v0, v1, width, height, scissor,
+                            line_width=line_width)
         else:
             box = triangle_bbox(v0, v1, v2, width, height, scissor)
         if box is None:
@@ -590,7 +641,10 @@ def rasterize(
                     attrs2 = v0.attrs2
                     interp_invw = v0.invw
                 elif prim_kind == 2:
-                    ok, tq = line_diamond(v0, v1, x, y)
+                    if line_width == (1 << 16):
+                        ok, tq = line_diamond(v0, v1, x, y)
+                    else:
+                        ok, tq = wide_line(v0, v1, x, y, line_width)
                     if not ok:
                         continue
                     depth, interp_invw, attrs, attrs2 = _line_values(
@@ -1296,6 +1350,86 @@ class TestPointsLines(unittest.TestCase):
             self.assertEqual(f.depth, want_depth)
             self.assertEqual(f.interp_invw, want_invw)
             self.assertEqual(f.attrs, want_attrs)
+
+    def test_wide_horizontal_width_2(self) -> None:
+        v0, v1 = _v(1.5, 5.0), _v(6.5, 5.0)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                           line_width=2 << 16)
+        want = {(x, y) for x in range(1, 6) for y in range(4, 6)}
+        self.assertEqual(set(_pixels(result)), want)
+        self.assertEqual(result.frag_count, 10)
+
+    def test_wide_vertical_width_3_5(self) -> None:
+        v0, v1 = _v(5.5, 2.5), _v(5.5, 7.5)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                           line_width=0x38000)
+        want = {(x, y) for x in range(4, 7) for y in range(2, 7)}
+        self.assertEqual(set(_pixels(result)), want)
+        self.assertEqual(result.frag_count, 15)
+
+    def test_wide_diagonal_and_steep_grow(self) -> None:
+        for a, b in (((2.5, 2.5), (7.5, 7.5)),
+                     ((5.5, 1.5), (6.5, 9.5))):
+            v0, v1 = _v(*a), _v(*b)
+            narrow = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2)
+            wide = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                             line_width=3 << 16)
+            self.assertEqual(narrow.fault, FAULT_NONE)
+            self.assertEqual(wide.fault, FAULT_NONE)
+            self.assertGreater(wide.frag_count, narrow.frag_count)
+            self.assertTrue(all(0 <= x < 16 and 0 <= y < 16
+                                for x, y in _pixels(wide)))
+
+    def test_wide_width_8_and_half_open_shared_endpoint(self) -> None:
+        a, b, c = _v(2.5, 3.0), _v(5.5, 3.0), _v(8.5, 3.0)
+        one = rasterize([(a, b, b)], 16, 16, prim_kind=2,
+                        line_width=8 << 16)
+        self.assertGreater(one.frag_count, 0)
+        both = rasterize([(a, b, b), (b, c, c)], 16, 16, prim_kind=2,
+                         line_width=2 << 16)
+        pixels = _pixels(both)
+        self.assertEqual(len(pixels), len(set(pixels)))
+        self.assertEqual(set(pixels),
+                         {(x, y) for x in range(2, 8) for y in range(2, 4)})
+
+    def test_wide_line_interpolation_matches_model(self) -> None:
+        v0 = _v(2.5, 2.5, depth=0x100000, invw=0x10000,
+                attrs=(0, 0x1000000, 0, 0),
+                attrs2=(0x1000, 0, 0x2000, 0), color=0x11)
+        v1 = _v(6.5, 2.5, depth=0x300000, invw=0x08000,
+                attrs=(0x1000000, 0, 0, 0),
+                attrs2=(0, 0x3000, 0, 0x4000), color=0x22)
+        for width in (1 << 16, 2 << 16, 0x38000, 8 << 16):
+            result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                               interpolate=True, interpolate2=True,
+                               varying_modes=(0, 2), line_width=width)
+            self.assertEqual(result.fault, FAULT_NONE)
+            self.assertGreater(result.frag_count, 0)
+            for f in result.fragments:
+                if width == (1 << 16):
+                    tq = line_diamond(v0, v1, f.x, f.y)[1]
+                else:
+                    tq = wide_line(v0, v1, f.x, f.y, width)[1]
+                want = _line_values(v0, v1, tq, (0, 2))
+                self.assertEqual(f.depth, want[0])
+                self.assertEqual(f.interp_invw, want[1])
+                self.assertEqual(f.attrs, want[2])
+                self.assertEqual(f.attrs2, want[3])
+                self.assertEqual(f.color, v0.color)
+
+    def test_line_width_validation(self) -> None:
+        v0, v1 = _v(2.5, 2.5), _v(6.5, 2.5)
+        for width in (0, -0x1000, (1 << 16) - 0x1000,
+                      (1 << 16) + 0x800, (8 << 16) + 0x1000,
+                      (9 << 16)):
+            with self.subTest(width=width):
+                result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                                   line_width=width)
+                self.assertEqual(result.fault, FAULT_BAD_CONFIG)
+                self.assertEqual(result.frag_count, 0)
+        for width in (1 << 16, 2 << 16, 0x38000, 8 << 16):
+            self.assertEqual(rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                                       line_width=width).fault, FAULT_NONE)
 
     def test_point_rejects_msaa_and_derivatives(self) -> None:
         p = _v(8.5, 8.5)

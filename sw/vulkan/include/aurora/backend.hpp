@@ -421,9 +421,11 @@ struct RasterJob {
     // effective index range [vertex_base_index, +vertex_count)).
     uint32_t topology = 0;
     // G6.11: primitive kind passed to the RTL rasterizer (0 triangle, 1 point,
-    // 2 line) and the point square side (16.16, 1.0..64.0, 1/16 granularity).
+    // 2 line), the point square side (16.16, 1.0..64.0, 1/16 granularity) and
+    // the line width (16.16, 1.0..8.0, 1/16 granularity).
     uint32_t prim_kind = 0;
     uint32_t point_size = 65536u;
+    uint32_t line_width = 65536u;
     uint32_t prim_count = 0;
     bool indexed = false;
     uint64_t index_base = 0;

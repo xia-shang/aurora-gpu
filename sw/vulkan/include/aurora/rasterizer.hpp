@@ -67,6 +67,10 @@ struct RasterConfig {
     uint32_t prim_kind = 0;
     // Point square side in pixels (1.0..64.0, quantised by the ICD to 1/16).
     float point_size = 1.0f;
+    // G6.11 wide line width in pixels (1.0..8.0, quantised to 1/16). Width
+    // 1.0 keeps the Vulkan diamond-exit rule; widths above 1 use the
+    // butt-capped fixed-point rectangle test (see rasterizer.cpp).
+    float line_width = 1.0f;
     // Vulkan provoking vertex: the second line vertex when true (LAST_VERTEX,
     // the default), the first when false. Unused by points.
     bool provoking_last = true;

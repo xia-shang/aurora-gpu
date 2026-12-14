@@ -46,9 +46,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // interpolation model for every record in the job: 0 triangle, 1 point,
   // 2 line. Point records carry one vertex, line records two, triangle
   // records three in the same packed layout. `pointSize` is 16.16 (1..64) for
-  // primKind 1 and ignored otherwise.
+  // primKind 1 and ignored otherwise. `lineWidth` is 16.16 (1.0..8.0 in
+  // 1/16-pixel steps) for primKind 2 and ignored otherwise; width 1.0 keeps
+  // the legacy diamond-exit path, wider lines use the fixed-point rectangle
+  // test documented below.
   val primKind   = Input(UInt(2.W))
   val pointSize  = Input(UInt(32.W))
+  val lineWidth  = Input(UInt(32.W))
   // G6.2d: emit a second 64-byte line with ddx/ddy for the two interpolated
   // varying blocks. Fixed-pattern MSAA (4x/8x) already owns the second line,
   // so the combination is rejected (fault 2) rather than silently dropping
@@ -86,6 +90,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "derivatives" -> derivatives,
     "primKind"   -> primKind,
     "pointSize"  -> pointSize,
+    "lineWidth"  -> lineWidth,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -216,6 +221,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val samples = RegInit(1.U(4.W))
   val primKind = RegInit(0.U(2.W))
   val pointSize = RegInit(65536.U(32.W))
+  val lineWidth = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
@@ -318,21 +324,38 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val hiY: SInt = height.pad(64).asSInt - 1.S(64.W)
 
   // Triangle record: three vertices. Point: one vertex rasterized as a
-  // pointSize square. Line: two vertices; the diamond extends at most half a
-  // pixel beyond each endpoint, so the bbox grows by one pixel on each side.
+  // pointSize square. Line: two vertices; the width-1 diamond extends at most
+  // half a pixel beyond each endpoint, so its bbox grows by one pixel on each
+  // side. A wide line is a butt-capped rectangle of width lineWidth centred
+  // on the segment, so its axis-aligned extent grows by lineWidth/2 around the
+  // endpoint bounds (lineWidth has 1/16 granularity, so the half is exact).
   val psHalf = (pointSize >> 1).asSInt.pad(64)
+  val lwHalf = (lineWidth >> 1).pad(64).asSInt
+  val lineWide = lineWidth =/= 65536.U
   val triMinX = minS(minS(v0x >> 16, v1x >> 16), v2x >> 16)
   val triMaxX = maxS(maxS(v0x >> 16, v1x >> 16), v2x >> 16)
   val triMinY = minS(minS(v0y >> 16, v1y >> 16), v2y >> 16)
   val triMaxY = maxS(maxS(v0y >> 16, v1y >> 16), v2y >> 16)
+  val lineMinX = Mux(lineWide,
+    (minS(v0x, v1x) - lwHalf) >> 16,
+    minS(v0x >> 16, v1x >> 16) - 1.S(64.W))
+  val lineMaxX = Mux(lineWide,
+    (maxS(v0x, v1x) + lwHalf) >> 16,
+    maxS(v0x >> 16, v1x >> 16) + 1.S(64.W))
+  val lineMinY = Mux(lineWide,
+    (minS(v0y, v1y) - lwHalf) >> 16,
+    minS(v0y >> 16, v1y >> 16) - 1.S(64.W))
+  val lineMaxY = Mux(lineWide,
+    (maxS(v0y, v1y) + lwHalf) >> 16,
+    maxS(v0y >> 16, v1y >> 16) + 1.S(64.W))
   val rawMinX = Mux(primKind === 1.U, (v0x - psHalf) >> 16,
-    Mux(primKind === 2.U, minS(v0x >> 16, v1x >> 16) - 1.S(64.W), triMinX))
+    Mux(primKind === 2.U, lineMinX, triMinX))
   val rawMaxX = Mux(primKind === 1.U, (v0x + psHalf) >> 16,
-    Mux(primKind === 2.U, maxS(v0x >> 16, v1x >> 16) + 1.S(64.W), triMaxX))
+    Mux(primKind === 2.U, lineMaxX, triMaxX))
   val rawMinY = Mux(primKind === 1.U, (v0y - psHalf) >> 16,
-    Mux(primKind === 2.U, minS(v0y >> 16, v1y >> 16) - 1.S(64.W), triMinY))
+    Mux(primKind === 2.U, lineMinY, triMinY))
   val rawMaxY = Mux(primKind === 1.U, (v0y + psHalf) >> 16,
-    Mux(primKind === 2.U, maxS(v0y >> 16, v1y >> 16) + 1.S(64.W), triMaxY))
+    Mux(primKind === 2.U, lineMaxY, triMaxY))
 
   val viewMinX = clampS(rawMinX, hiX)
   val viewMaxX = clampS(rawMaxX, hiX)
@@ -483,9 +506,44 @@ class Rasterizer(c: AuroraConfig) extends Module {
 
   def lineCoveredAt(x: UInt, y: UInt): Bool = lineDiamond(x, y)._1
 
+  // ---- wide line coverage: exact fixed-point rectangle, width > 1 -------
+  //
+  // The Vulkan rectangular line is the butt-capped rectangle centred on the
+  // segment: its long edges are parallel to the segment at perpendicular
+  // distance lineWidth/2, and its end caps are perpendicular through the two
+  // endpoints. With A/B in Q16.16 and P the pixel centre:
+  //   d = B - A, q = P - A
+  //   L2 = d.d                 (signed 128-bit wrap)
+  //   U  = q.d                 longitudinal projection, 0 <= U < L2
+  //   V  = d x q               perpendicular cross product
+  // Covered when L2 > 0, 0 <= U < L2 (the final cap is half-open so a shared
+  // strip vertex belongs only to the segment starting there, matching the
+  // width-1 rule), and 4*V^2 <= L2 * lineWidth^2 (lateral edges inclusive).
+  // All products are the same signed 128-bit truncating datapath as the rest
+  // of the rasterizer; the Python model mirrors the wrap bit for bit. The
+  // width-1 path above is untouched so its fragment stream stays identical.
+  def wideLineCoveredAt(x: UInt, y: UInt): Bool = {
+    val px = pixelCenterX(x)
+    val py = pixelCenterY(y)
+    val dx = (v1x - v0x)(63, 0).asSInt
+    val dy = (v1y - v0y)(63, 0).asSInt
+    val qx = (px - v0x)(63, 0).asSInt
+    val qy = (py - v0y)(63, 0).asSInt
+    val l2 = (mul128(dx, dx) + mul128(dy, dy))(127, 0).asSInt
+    val u = (mul128(qx, dx) + mul128(qy, dy))(127, 0).asSInt
+    val v = (mul128(dx, qy) - mul128(dy, qx))(127, 0).asSInt
+    val w = lineWidth.pad(128).asSInt
+    val w2 = mul128(w, w)
+    val lhs = (mul128(v, v) << 2)(127, 0).asSInt
+    val rhs = mul128(l2, w2)
+    (l2 > 0.S(128.W)) && (u >= 0.S(128.W)) && (u < l2) && (lhs <= rhs)
+  }
+
   def coveredAt(x: UInt, y: UInt): Bool =
     Mux(primKind === 1.U, pointCoveredAt(x, y),
-      Mux(primKind === 2.U, lineCoveredAt(x, y), triCoveredAt(x, y)))
+      Mux(primKind === 2.U,
+        Mux(lineWide, wideLineCoveredAt(x, y), lineCoveredAt(x, y)),
+        triCoveredAt(x, y)))
 
   // ---- fixed-pattern sample positions -----------------------------------
   // 4x is the D3D/Vulkan reference pattern. 8x is the standard Vulkan/D3D
@@ -832,7 +890,13 @@ class Rasterizer(c: AuroraConfig) extends Module {
                   (io.primKind === 1.U &&
                    ((io.pointSize < 65536.U) ||
                     (io.pointSize > (64.U << 16)) ||
-                    (io.pointSize(11, 0) =/= 0.U)))
+                    (io.pointSize(11, 0) =/= 0.U))) ||
+                  // LineWidth is 16.16: 1.0..8.0 in 1/16-pixel steps. Widths
+                  // outside the advertised range/granularity fault loudly.
+                  (io.primKind === 2.U &&
+                   ((io.lineWidth < 65536.U) ||
+                    (io.lineWidth > (8.U << 16)) ||
+                    (io.lineWidth(11, 0) =/= 0.U)))
 
   def nextTriangle(): Unit = {
     tri := tri + 1.U
@@ -878,6 +942,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
         samples := io.samples
         primKind := io.primKind
         pointSize := io.pointSize
+        lineWidth := io.lineWidth
         derivEn := io.derivatives
         scissorX := io.scissorX
         scissorY := io.scissorY

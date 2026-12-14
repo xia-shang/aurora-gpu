@@ -14,6 +14,6 @@ export XDG_RUNTIME_DIR="${AURORA_XDG_RUNTIME_DIR:-/tmp/aurora-run-$AURORA_RUNTIM
 export XDG_CACHE_HOME="$AURORA_ROOT/.tools/cache"
 export COURSIER_CACHE="$AURORA_ROOT/.tools/coursier"
 export JAVA_TOOL_OPTIONS="-Djavax.net.ssl.trustStore=$JAVA_HOME/lib/security/cacerts -Djavax.net.ssl.trustStorePassword=changeit"
-export SBT_OPTS="-Dsbt.global.base=$AURORA_ROOT/.tools/sbt-base -Dsbt.boot.directory=$AURORA_ROOT/.tools/sbt-boot -Dsbt.ivy.home=$HOME/.ivy2 -Xmx4G"
+export SBT_OPTS="-Dsbt.global.base=$AURORA_ROOT/.tools/sbt-base -Dsbt.boot.directory=$AURORA_ROOT/.tools/sbt-boot -Dsbt.ivy.home=$HOME/.ivy2 -Xmx4G -Xss32m"
 export PYTHONPATH="$AURORA_ROOT/sw:$AURORA_ROOT/tests"
 mkdir -p "$HOME" "$COURSIER_CACHE" "$XDG_RUNTIME_DIR"

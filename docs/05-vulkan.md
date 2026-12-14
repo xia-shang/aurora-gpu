@@ -12,7 +12,8 @@ The graphics subset is
 one to four linear colour attachments on the 1x path (RGBA8, RGB10A2 and
 sRGB8_ALPHA8 per target; RGBA16 stays single-target) plus an optional linear
 D32_SFLOAT depth attachment, triangle list/strip/fan and (G6.11) point list
-with width-1 line list/strip, per-target replace/blend and
+with line list/strip (width-1 diamond-exit and wide 1..8/1-16-step butt-capped
+rectangles), per-target replace/blend and
 channel masks, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
 nearest/linear filtering and clamp/repeat addressing, and (G6.5/G6.12)
@@ -116,6 +117,8 @@ ray tracing, video, or display engine.
 | `maxDrawIndexedIndexValue` | `0xFFFFFFFF` | UINT16/UINT32 index buffers |
 | `maxMemoryAllocationCount` | 4096 | driver limit |
 | `maxStorageBufferRange` | 256 MiB | device window |
+| `lineWidthRange`, `lineWidthGranularity` | `[1, 8]`, `1/16` | fixed-point wide-line path for line topologies at 1× |
+| `pointSizeRange`, `pointSizeGranularity` | `[1, 1]`, `0` | ICD cannot forward shader `gl_PointSize`; raw RTL/model support 1..64 at 1/16 |
 
 Core `VkPhysicalDeviceFeatures` are all false except
 `shaderStorageBufferArrayDynamicIndexing`, which is required for the
@@ -436,7 +439,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4×/8× (4×/8× attachment-only; MSAA colour is RGBA8, depth D32), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, multisampled sampling/copy |
 | Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted; 4×/8× MRT supports 1..4 RGBA8 targets + shared D32 depth, while MRT+MSAA with non-RGBA8/dynamic rendering stays rejected | >4 colour attachments, MRT with dynamic rendering, partial render-pass resolves, multiple subpasses, depth resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), cull none/front/back (triangles), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA) | wide lines (`lineWidth != 1`), stippling, MSAA points/lines/line adjacency or MSAA stencil, dynamic state, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` plus `LINE_LIST_WITH_ADJACENCY`/`LINE_STRIP_WITH_ADJACENCY`/`TRIANGLE_LIST_WITH_ADJACENCY`/`TRIANGLE_STRIP_WITH_ADJACENCY` (G6.11 + adjacency, 1×/no cull for points/lines/line adjacency; adjacency accepted without a geometry stage and only the main primitive rasterizes), wide lines `lineWidth` in `[1, 8]` in 1/16-pixel steps for line topologies including adjacency and indexed line-strip restart (width 1 keeps diamond-exit; wider lines are exact fixed-point butt-capped rectangles; limits report `lineWidthRange=[1,8]`, `lineWidthGranularity=1/16`), cull none/front/back (triangles), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA) | stippling, MSAA points/lines/line adjacency, wide lines with MSAA, line joins beyond butt caps, dynamic state, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md); adjacency with tessellation unsupported), stencil |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×/8×→1× colour, per attachment), mapped image memory | image↔image copies, blits, multisampled copies |
 
@@ -471,24 +474,33 @@ emits one/two-vertex records in the triangle ABI, clips points by depth only and
 lines against the six planes, and bakes the provoking-vertex payload (second
 line vertex under Vulkan's default LAST_VERTEX convention). The rasterizer
 covers a `PointSize` square (1.0..64.0 at 1/16 granularity in the RTL; the ICD
-programs 1.0 because the compiler subset has no `gl_PointSize`) and width-1
-lines with a documented half-open diamond-exit rule, interpolating 1/w and both
-Q8.24 varying blocks along the segment. **G6.1 adjacency** accepts
+programs 1.0 because the compiler subset has no `gl_PointSize`) and lines:
+width 1.0 uses the documented half-open diamond-exit rule, while widths
+1.0..8.0 in 1/16 steps use an exact fixed-point butt-capped rectangle
+(`0 <= U < L2`, `4*V^2 <= L2*w^2`; lateral edges inclusive, final cap
+half-open) on the 1x path for line lists/strips, indexed strip restart and
+line adjacency. 1/w, depth and both Q8.24 varying blocks interpolate along the
+segment with the same t-projection; flat uses the provoking vertex and wide
+lines keep `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`; invalid widths
+(`<=0`, NaN, `>8`), MSAA wide lines, culling/derivatives on lines and stipple
+remain loud rejections. **G6.1 adjacency** accepts
 `LINE_LIST_WITH_ADJACENCY`, `LINE_STRIP_WITH_ADJACENCY`,
 `TRIANGLE_LIST_WITH_ADJACENCY` and `TRIANGLE_STRIP_WITH_ADJACENCY` without a
 geometry shader stage: the assembler fetches/validates the full 4/6-vertex
 adjacency window (including out-of-range faults and host staging) but clips,
 culls and rasterizes only the Vulkan main line/triangle with segment-local
-restart and provoking rules. Culling, MSAA points/lines/line adjacency, wide
-lines, list-topology restart and geometry/tessellation stages are rejected
-loudly. The `demo_triangle_rtl` and `demo_cube_rtl`
+restart and provoking rules. Culling, MSAA points/lines/line adjacency,
+list-topology restart, stipple, wide lines with MSAA and geometry/tessellation
+stages are rejected loudly. The `demo_triangle_rtl` and `demo_cube_rtl`
 CTests run each demo through the loader at 64×64 with both backends and compare
-the images pixel for pixel; `primitives_rtl` does the same for points and lines.
+the images pixel for pixel; `primitives_rtl` does the same for points and lines,
+and `wide_lines_rtl` covers widths 1/2/3.5/8, strip/restart/adjacency and
+limits/negative matrix.
 The cube demo additionally checks its CPU reference coverage, face colours,
 hidden-face rejection and depth buffer.  The exact subset, the four simulator
 passes per draw, the loud-failure table, measured cycles and the limitations
-(no MSAA points/lines/line adjacency, wide lines, stippling, geometry or
-tessellation, so adjacency with tessellation is absent; adjacency lines
+(no MSAA points/lines/line adjacency, stippling, line joins beyond butt caps,
+geometry or tessellation, so adjacency with tessellation is absent; adjacency lines
 rasterize only the main line; 128×128 maximum framebuffer; 24-bit RTL depth)
 are in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
