@@ -32,6 +32,7 @@ from aurora_asm import assembler, bc, emu, srgb  # noqa: E402
 
 SRC = os.path.join(ROOT, "tests/programs/tex_sample.s")
 MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
+GRAD_SRC = os.path.join(ROOT, "tests/programs/tex_grad.s")
 DREF_SRC = os.path.join(ROOT, "tests/programs/tex_dref.s")
 NONUNIF_SRC = os.path.join(ROOT, "tests/programs/tex_nonuniform.s")
 DESC_IMAGE = 0x1000       # descriptor address in the flat image
@@ -47,7 +48,14 @@ STRIDED_BASE = 0x1600     # level 1 of the strided ladder (stride 0x200)
 MIP_STRIDE = 0x200
 OUT_TEX = 0x2000
 OUT_TLD = 0x2400          # also the TXL record for tex_mip.s
-DUMP_SIZE = 0x800
+GRAD_UV = 0x1100          # {u,v} F32 bits
+GRAD_DX = 0x1300          # {ddx_u, ddx_v} F32 bits
+GRAD_DY = 0x1400          # {ddy_u, ddy_v} F32 bits
+GRAD_TEX = 0x1800         # packed 8x8..1x1 solid-colour ladder
+GRAD_DESC = 0x1000        # first of five 48-byte descriptors in the image
+GRAD_BANK = 0x900         # matching constant-bank offsets
+GRAD_OUT = 0x2000         # five 16-byte records per lane (80 B/lane)
+DUMP_SIZE = 0xC00
 M32 = 0xFFFFFFFF
 
 CYCLES_RE = re.compile(r"cycles=(\d+) status=0x([0-9a-fA-F]+)")
@@ -103,12 +111,13 @@ def build_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
 def put_desc(image: bytearray, bank: bytearray, *, filt: int, wu: int, wv: int,
              width: int = 8, height: int = 8, pitch: int = 32,
              fmt: int = 0, mip_count: int = 0, mip_stride: int = 0,
-             flags: int = 0, base: int = TEX_ADDR) -> None:
+             flags: int = 0, base: int = TEX_ADDR,
+             desc_image: int = DESC_IMAGE, desc_bank: int = DESC_BANK) -> None:
     d = bytearray(48)
     struct.pack_into("<QIIIIIIIIII", d, 0, base, width, height, pitch, filt,
                      wu, wv, fmt, mip_count, mip_stride, flags)
-    image[DESC_IMAGE:DESC_IMAGE + 48] = d
-    bank[DESC_BANK:DESC_BANK + 48] = d
+    image[desc_image:desc_image + 48] = d
+    bank[desc_bank:desc_bank + 48] = d
 
 
 def put_rgba(image: bytearray, addr: int, pitch: int, x: int, y: int,
@@ -236,6 +245,103 @@ def fill_bc1_mips(image: bytearray) -> None:
     fill_bc_texture(image, 4)
     image[TEX_ADDR + 32:TEX_ADDR + 40] = bc1_block(
         0x07FF, 0xF800, 0xE4E4E4E4)
+
+
+GRAD_LEVELS = [
+    (200, 10, 10, 255), (100, 150, 200, 255),
+    (30, 60, 90, 255), (250, 240, 230, 255)]
+
+#: Derivative magnitudes (normalized UV per pixel) whose texel-space rho is
+#: 0.5, 1, 1.5, 2, 3, 4, 6 and 8: LOD -1(->0), 0, 0.5, 1, 1.5, 2, 2.5, 3.
+GRAD_MAGS = [0.0625, 0.125, 0.1875, 0.25, 0.375, 0.5, 0.75, 1.0]
+
+
+def build_grad_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
+    """G6.6f gradient kernel: five descriptors over one solid mip ladder."""
+    prog = assembler.assemble_file(GRAD_SRC)
+    image = bytearray(prog.image())
+    need = GRAD_OUT + 32 * 5 * 16 + 0x100
+    if len(image) < need:
+        image.extend(b"\0" * (need - len(image)))
+
+    # Solid-colour packed ladder: 8x8, 4x4, 2x2, 1x1.
+    off = 0
+    for level, (w, h, pitch) in enumerate(
+            [(8, 8, 32), (4, 4, 16), (2, 2, 8), (1, 1, 4)]):
+        base = GRAD_TEX + off
+        for y in range(h):
+            for x in range(w):
+                put_rgba(image, base, pitch, x, y, *GRAD_LEVELS[level])
+        off += pitch * h
+
+    uvs = [(0.05 + 0.03 * i, 0.9 - 0.025 * i) for i in range(32)]
+    for i, (u, v) in enumerate(uvs):
+        struct.pack_into("<II", image, GRAD_UV + i * 8, f32_bits(u),
+                         f32_bits(v))
+        mag = GRAD_MAGS[i % 8]
+        axis = (i // 8) % 4
+        dxu = mag if axis == 0 else 0.0
+        ddyv = -mag if axis == 1 else 0.0
+        dxv = mag if axis == 2 else 0.0
+        ddyu = -mag if axis == 3 else 0.0
+        struct.pack_into("<II", image, GRAD_DX + i * 8, f32_bits(dxu),
+                         f32_bits(dxv))
+        struct.pack_into("<II", image, GRAD_DY + i * 8, f32_bits(ddyu),
+                         f32_bits(ddyv))
+
+    bank = bytearray(0x10000)
+    struct.pack_into("<III", bank, 0x00, 1, 1, 1)
+    struct.pack_into("<III", bank, 0x0C, 32, 1, 1)
+    struct.pack_into("<I", bank, 0x20, 32 * 1024)
+
+    descs = [
+        dict(filt=0, flags=0 | (15 << 23)),
+        dict(filt=1, flags=2 | (15 << 23)),
+        dict(filt=1, flags=2 | (8 << 8) | (15 << 23)),
+        dict(filt=1, flags=2 | ((-8 & 0xFF) << 8) | (15 << 23)),
+        dict(filt=1, flags=2 | (1 << 19) | (2 << 23)),
+    ]
+    for k, desc in enumerate(descs):
+        put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
+                 mip_count=4, base=GRAD_TEX,
+                 desc_image=GRAD_DESC + 48 * k, desc_bank=GRAD_BANK + 48 * k,
+                 **desc)
+    return prog, bytes(image), bank
+
+
+def grad_sample_mip(desc: int, mag_index: int) -> tuple[float, float]:
+    """Expected (mip_a, weight) for the fixed-point G6.6f contract."""
+    lod = [0.0, 0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0][mag_index]
+    if desc == 0:              # nearest mip
+        return float(min(max(int(lod + 0.5), 0), 3)), 0.0
+    if desc == 1:              # trilinear
+        pass
+    elif desc == 2:            # +0.5 Q4.4 bias
+        lod += 0.5
+    elif desc == 3:            # -0.5 Q4.4 bias
+        lod -= 0.5
+    elif desc == 4:            # minLod=1, maxLod=2
+        lod = min(max(lod, 1.0), 2.0)
+    lod = min(max(lod, 0.0), 3.0)
+    a = int(lod)
+    frac = lod - a
+    if a >= 3:
+        return 3.0, 0.0
+    return float(a), frac
+
+
+def encode_grad(level: float, weight: float) -> tuple[int, int, int, int]:
+    a = int(level)
+    ca = GRAD_LEVELS[a]
+    if weight == 0.0 or a >= 3:
+        c = ca
+    else:
+        cb = GRAD_LEVELS[a + 1]
+        f = int(weight * 65536)
+        c = tuple((ca[k] * (65536 - f) + cb[k] * f + 32768) >> 16
+                  for k in range(4))
+    return tuple(struct.unpack("<I", struct.pack("<f", c[k] / 255.0))[0]
+                 for k in range(4))
 
 
 def build_mip_data() -> tuple[assembler.AssembledProgram, bytes, bytes]:
@@ -519,7 +625,68 @@ def main() -> int:
               f"0x{len(got):x} bytes match the fixed model")
         positive += 1
 
-    # G6.6d: BC1 packed mip ladder (8x8 level then a 4x4 block at +32).
+    # G6.6f: implicit LOD from the fragment UV gradients.  Five descriptors
+    # over one solid-colour 8x8..1x1 ladder: nearest, trilinear, +0.5 and
+    # -0.5 Q4.4 bias, and a minLod=1/maxLod=2 clamp.  The kernel stores five
+    # RGBA records per lane, so the whole mip selection is word-exact.
+    gprog, gbase_image, gbase_bank = build_grad_data()
+    image = bytearray(gbase_image)
+    bank = bytearray(gbase_bank)
+    ref = run_emulator(gprog, bytes(image), bank, expect_fault=False,
+                       tld_oob=False)
+    dump = os.path.join(build, "tex_grad.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("implicit LOD RTL completes",
+          status & 0x2 != 0 and status & 0x4 == 0,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    with open(dump, "rb") as fh:
+        got = fh.read()
+    want = bytes(ref.memory[GRAD_OUT:GRAD_OUT + DUMP_SIZE])
+    if got != want:
+        for off in range(0, DUMP_SIZE, 4):
+            g = int.from_bytes(got[off:off + 4], "little")
+            w = int.from_bytes(want[off:off + 4], "little")
+            if g != w:
+                raise SystemExit(
+                    f"FAIL implicit LOD: RTL/emulator mismatch at "
+                    f"0x{GRAD_OUT + off:04x}: {g:08x} != {w:08x}")
+    check("implicit LOD exact", True,
+          f"0x{len(got):x} bytes match the fixed model")
+
+    # Independent directed check of the documented LOD/mip contract: the
+    # expected record is derived from GRAD_MAGS and the descriptor bias/clamp,
+    # not from the emulator.
+    names = ["nearest", "trilinear", "+0.5 bias", "-0.5 bias", "min/max clamp"]
+    for desc in range(5):
+        for lane in range(32):
+            level, weight = grad_sample_mip(desc, lane % 8)
+            exp = encode_grad(level, weight)
+            off = lane * 80 + desc * 16
+            words = struct.unpack_from("<IIII", got, off)
+            if words != exp:
+                raise SystemExit(
+                    f"FAIL implicit LOD {names[desc]} lane {lane}: "
+                    f"{words} != {exp} (mip {level} weight {weight})")
+    check("implicit LOD directed mip levels", True,
+          "nearest 0/1/2/3, trilinear 0.5/1.5/2.5, +0.5 and -0.5 bias, "
+          "minLod=1/maxLod=2 clamp all match the fixed-point contract")
+    positive += 1
+
+    # A descriptor with minLod > maxLod must fault at decode.
+    image = bytearray(gbase_image)
+    bank = bytearray(gbase_bank)
+    put_desc(image, bank, wu=0, wv=0, width=8, height=8, pitch=32,
+             mip_count=4, base=GRAD_TEX, filt=1,
+             flags=2 | (2 << 19) | (1 << 23))
+    run_emulator(gprog, bytes(image), bank, expect_fault=True, tld_oob=False)
+    dump = os.path.join(build, "tex_grad_bad.dump")
+    cycles, status, code, out = run_rtl(args.sim, bytes(image), dump, build)
+    total_cycles += cycles
+    check("minLod above maxLod faults", status & 0x4 != 0 and code == 1,
+          f"cycles={cycles} status=0x{status:x} fault={code}")
+    faults += 1
+
     image = bytearray(mbase_image)
     bank = bytearray(mbase_bank)
     fill_bc1_mips(image)

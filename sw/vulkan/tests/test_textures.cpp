@@ -128,7 +128,7 @@ void destroy_buffer(Ctx& ctx, VkBuffer b, VkDeviceMemory m);
 bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
                          VkImageUsageFlags usage,
                          VkFormat format = VK_FORMAT_R8G8B8A8_UNORM,
-                         uint32_t mips = 1) {
+                         uint32_t mips = 1, uint32_t samples = 1) {
     VkImageCreateInfo ii{};
     ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
     ii.imageType = VK_IMAGE_TYPE_2D;
@@ -136,7 +136,9 @@ bool create_image_format(Ctx& ctx, Image* out, uint32_t w, uint32_t h,
     ii.extent = {w, h, 1};
     ii.mipLevels = mips;
     ii.arrayLayers = 1;
-    ii.samples = VK_SAMPLE_COUNT_1_BIT;
+    ii.samples = samples >= 8   ? VK_SAMPLE_COUNT_8_BIT
+                 : samples >= 4 ? VK_SAMPLE_COUNT_4_BIT
+                                : VK_SAMPLE_COUNT_1_BIT;
     ii.tiling = VK_IMAGE_TILING_LINEAR;
     ii.usage = usage;
     ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -287,10 +289,12 @@ VkShaderModule make_module(Ctx& ctx, const std::string& path) {
     return m;
 }
 
-bool create_render_pass(Ctx& ctx, VkRenderPass* out) {
+bool create_render_pass(Ctx& ctx, VkRenderPass* out, uint32_t samples = 1) {
     VkAttachmentDescription att{};
     att.format = VK_FORMAT_R8G8B8A8_UNORM;
-    att.samples = VK_SAMPLE_COUNT_1_BIT;
+    att.samples = samples >= 8   ? VK_SAMPLE_COUNT_8_BIT
+                  : samples >= 4 ? VK_SAMPLE_COUNT_4_BIT
+                                 : VK_SAMPLE_COUNT_1_BIT;
     att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
     att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
     att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
@@ -321,14 +325,14 @@ bool create_render_pass(Ctx& ctx, VkRenderPass* out) {
 }
 
 bool create_framebuffer(Ctx& ctx, VkRenderPass rp, const Image& img,
-                        VkFramebuffer* out) {
+                        VkFramebuffer* out, uint32_t size = kW) {
     VkFramebufferCreateInfo fbi{};
     fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
     fbi.renderPass = rp;
     fbi.attachmentCount = 1;
     fbi.pAttachments = &img.view;
-    fbi.width = kW;
-    fbi.height = kH;
+    fbi.width = size;
+    fbi.height = size;
     fbi.layers = 1;
     VK_CHECK(vkCreateFramebuffer(ctx.device, &fbi, nullptr, out));
     return true;
@@ -357,7 +361,8 @@ struct Pipeline {
 };
 
 bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
-                             const std::string& frag_name, Pipeline* out) {
+                             const std::string& frag_name, Pipeline* out,
+                             uint32_t size = kW, uint32_t samples = 1) {
     out->vs = make_module(ctx,
                           std::string(AURORA_SPV_DIR) + "/texture.vert.spv");
     out->fs = make_module(ctx, std::string(AURORA_SPV_DIR) + "/" +
@@ -424,9 +429,9 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
     VkPipelineInputAssemblyStateCreateInfo ias{};
     ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
     ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
-    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
-                  static_cast<float>(kH), 0.0f, 1.0f};
-    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(size),
+                  static_cast<float>(size), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {size, size}};
     VkPipelineViewportStateCreateInfo vps{};
     vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
     vps.viewportCount = 1;
@@ -441,7 +446,9 @@ bool create_texture_pipeline(Ctx& ctx, VkRenderPass rp,
     rs.lineWidth = 1.0f;
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = samples >= 8   ? VK_SAMPLE_COUNT_8_BIT
+                              : samples >= 4 ? VK_SAMPLE_COUNT_4_BIT
+                                             : VK_SAMPLE_COUNT_1_BIT;
     VkPipelineColorBlendAttachmentState cba{};
     cba.blendEnable = VK_FALSE;
     cba.colorWriteMask = VK_COLOR_COMPONENT_R_BIT |
@@ -572,7 +579,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
                    const Image& target, const Image& tex, VkSampler sampler,
                    VkBuffer vb, VkBuffer readback,
                    VkDeviceMemory readback_mem, std::vector<uint8_t>* out,
-                   VkResult* submit_result = nullptr) {
+                   VkResult* submit_result = nullptr, uint32_t size = kW) {
     VkDescriptorImageInfo ii{};
     ii.imageView = tex.view;
     ii.sampler = sampler;
@@ -595,7 +602,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
     rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
     rbi.renderPass = rp;
     rbi.framebuffer = fb;
-    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.renderArea = {{0, 0}, {size, size}};
     rbi.clearValueCount = 1;
     rbi.pClearValues = &clear;
     vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
@@ -608,7 +615,7 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
     vkCmdEndRenderPass(ctx.cb);
     VkBufferImageCopy region{};
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
-    region.imageExtent = {kW, kH, 1};
+    region.imageExtent = {size, size, 1};
     vkCmdCopyImageToBuffer(ctx.cb, target.image,
                            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, readback, 1,
                            &region);
@@ -625,7 +632,8 @@ bool draw_textured(Ctx& ctx, Pipeline* p, VkRenderPass rp, VkFramebuffer fb,
     VK_CHECK(vkMapMemory(ctx.device, readback_mem, 0, VK_WHOLE_SIZE, 0,
                          &mapped));
     out->assign(static_cast<const uint8_t*>(mapped),
-                static_cast<const uint8_t*>(mapped) + kW * kH * 4ull);
+                static_cast<const uint8_t*>(mapped) +
+                    static_cast<size_t>(size) * size * 4ull);
     vkUnmapMemory(ctx.device, readback_mem);
     return true;
 }
@@ -1238,11 +1246,284 @@ std::vector<uint8_t> cpu_bc_reference(const std::vector<uint8_t>& texels,
 
 }  // namespace
 
+// G6.6f: Vulkan pixel test for implicit texture LOD.  A full-screen quad
+// samples a 4-level solid-colour mip pyramid.  The UV span sets the derivative
+// (span/16 normalized UV per pixel, times the 8-texel width = rho = span/2),
+// so the expected level is an exact function of the documented fixed-point
+// contract; nearest, trilinear, both bias signs and the min/max LOD clamp are
+// covered.  The concatenated case images are written to AURORA_VK_LOD_OUT so a
+// driver can require byte-identical RefBackend and RTL results.  A 16x16
+// target keeps the fully simulative RTL row inside a few minutes.
+bool test_lod(Ctx& ctx, const char* out_path) {
+    constexpr uint32_t kLodSize = 16;
+    const std::array<std::array<uint8_t, 4>, 4> colors = {{
+        {200, 10, 10, 255}, {100, 150, 200, 255},
+        {30, 60, 90, 255}, {250, 240, 230, 255}}};
+    struct Case {
+        const char* name;
+        float span;
+        VkFilter filter;
+        VkSamplerMipmapMode mip;
+        float bias;
+        float min_lod;
+        float max_lod;
+        int level_a;
+        int level_b;
+        float weight;
+    };
+    const Case cases[] = {
+        // rho = span/2: span 2 -> LOD 0, 4 -> 1, 8 -> 2.
+        {"span2 nearest level0", 2.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, 0, 0, 0.0f},
+        {"span4 nearest level1", 4.0f, VK_FILTER_NEAREST,
+         VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.0f, 0.0f, 3.0f, 1, 1, 0.0f},
+        {"span4 trilinear level1", 4.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 3.0f, 1, 1, 0.0f},
+        {"bias -0.5 blends 0/1", 4.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, -0.5f, 0.0f, 3.0f, 0, 1, 0.5f},
+        {"bias +1.5 blends 1/2", 2.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 1.5f, 0.0f, 3.0f, 1, 2, 0.5f},
+        {"minLod 2 clamps LOD 1", 4.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 2.0f, 3.0f, 2, 2, 0.0f},
+        {"maxLod 1 clamps LOD 2", 8.0f, VK_FILTER_LINEAR,
+         VK_SAMPLER_MIPMAP_MODE_LINEAR, 0.0f, 0.0f, 1.0f, 1, 1, 0.0f},
+    };
+
+    VkRenderPass rp = VK_NULL_HANDLE;
+    if (!create_render_pass(ctx, &rp)) return false;
+    Image tex{}, target{};
+    if (!create_image_format(ctx, &tex, kTex, kTex,
+                             VK_IMAGE_USAGE_SAMPLED_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+                             VK_FORMAT_R8G8B8A8_UNORM, 4))
+        return false;
+    if (!create_image_format(ctx, &target, kLodSize, kLodSize,
+                             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
+                                 VK_IMAGE_USAGE_TRANSFER_SRC_BIT))
+        return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, target, &fb, kLodSize)) return false;
+    if (!upload_mip_colors(
+            ctx, tex,
+            std::vector<std::array<uint8_t, 4>>(colors.begin(),
+                                                colors.end())))
+        return false;
+    Pipeline pipe;
+    if (!create_texture_pipeline(ctx, rp, "texture_sample", &pipe, kLodSize))
+        return false;
+    VkDeviceMemory rb_mem = VK_NULL_HANDLE;
+    VkBuffer rb = make_buffer(ctx, kLodSize * kLodSize * 4ull,
+                              VK_BUFFER_USAGE_TRANSFER_DST_BIT, &rb_mem);
+    if (!rb) return false;
+
+    std::vector<uint8_t> all;
+    bool ok = true;
+    for (const Case& c : cases) {
+        Vertex verts[6];
+        for (int i = 0; i < 6; ++i) {
+            std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+            verts[i].uv[0] *= c.span;
+            verts[i].uv[1] *= c.span;
+        }
+        VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof verts,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+        if (!vb) {
+            ok = false;
+            break;
+        }
+        void* vb_map = nullptr;
+        vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0, &vb_map);
+        std::memcpy(vb_map, verts, sizeof verts);
+        vkUnmapMemory(ctx.device, vb_mem);
+
+        VkSampler sampler = VK_NULL_HANDLE;
+        VkSamplerCreateInfo si{};
+        si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+        si.magFilter = c.filter;
+        si.minFilter = c.filter;
+        si.mipmapMode = c.mip;
+        si.addressModeU = si.addressModeV = si.addressModeW =
+            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        si.mipLodBias = c.bias;
+        si.minLod = c.min_lod;
+        si.maxLod = c.max_lod;
+        if (vkCreateSampler(ctx.device, &si, nullptr, &sampler) !=
+            VK_SUCCESS) {
+            ok = false;
+            destroy_buffer(ctx, vb, vb_mem);
+            break;
+        }
+        std::vector<uint8_t> got;
+        if (!draw_textured(ctx, &pipe, rp, fb, target, tex, sampler, vb, rb,
+                           rb_mem, &got, nullptr, kLodSize)) {
+            ok = false;
+        }
+        std::array<uint8_t, 4> want{};
+        const auto& ca = colors[static_cast<size_t>(c.level_a)];
+        const auto& cb = colors[static_cast<size_t>(c.level_b)];
+        const uint32_t f = static_cast<uint32_t>(c.weight * 65536.0f + 0.5f);
+        for (int k = 0; k < 4; ++k)
+            want[static_cast<size_t>(k)] = static_cast<uint8_t>(
+                (ca[static_cast<size_t>(k)] * (65536 - f) +
+                 cb[static_cast<size_t>(k)] * f + 32768) >> 16);
+        uint32_t mismatches = 0;
+        for (size_t i = 0; ok && i + 3 < got.size(); i += 4) {
+            if (got[i] != want[0] || got[i + 1] != want[1] ||
+                got[i + 2] != want[2] || got[i + 3] != want[3])
+                ++mismatches;
+        }
+        EXPECT(ok && mismatches == 0, c.name);
+        if (ok && mismatches == 0)
+            std::printf("ok   implicit LOD %s: %u/%u pixels -> %u,%u,%u\n",
+                        c.name, kLodSize * kLodSize, kLodSize * kLodSize,
+                        want[0], want[1], want[2]);
+        else
+            ok = false;
+        all.insert(all.end(), got.begin(), got.end());
+        if (sampler) vkDestroySampler(ctx.device, sampler, nullptr);
+        destroy_buffer(ctx, vb, vb_mem);
+    }
+
+    if (ok && out_path && *out_path) {
+        std::ofstream out(out_path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(all.data()),
+                  static_cast<std::streamsize>(all.size()));
+        ok = static_cast<bool>(out);
+    }
+
+    // Negative: implicit texture LOD needs the derivative line, which 4x/8x
+    // MSAA owns; vkQueueSubmit must fail loudly instead of sampling mip 0.
+    {
+        VkRenderPass msaa_rp = VK_NULL_HANDLE;
+        Image msaa_target{};
+        VkFramebuffer msaa_fb = VK_NULL_HANDLE;
+        Pipeline msaa_pipe;
+        bool neg_ok = create_render_pass(ctx, &msaa_rp, 4) &&
+                      create_image_format(ctx, &msaa_target, kLodSize,
+                                          kLodSize,
+                                          VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                          VK_FORMAT_R8G8B8A8_UNORM, 1, 4) &&
+                      create_framebuffer(ctx, msaa_rp, msaa_target, &msaa_fb,
+                                         kLodSize) &&
+                      create_texture_pipeline(ctx, msaa_rp, "texture_sample",
+                                              &msaa_pipe, kLodSize, 4);
+        if (neg_ok) {
+            VkSampler neg_sampler = VK_NULL_HANDLE;
+            VkSamplerCreateInfo si{};
+            si.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO;
+            si.magFilter = si.minFilter = VK_FILTER_LINEAR;
+            si.mipmapMode = VK_SAMPLER_MIPMAP_MODE_LINEAR;
+            si.addressModeU = si.addressModeV = si.addressModeW =
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+            si.maxLod = 3.0f;
+            neg_ok = vkCreateSampler(ctx.device, &si, nullptr, &neg_sampler) ==
+                     VK_SUCCESS;
+            VkDeviceMemory neg_vb_mem = VK_NULL_HANDLE;
+            VkBuffer neg_vb =
+                make_buffer(ctx, sizeof(Vertex) * 6,
+                            VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &neg_vb_mem);
+            if (neg_ok && neg_vb) {
+                Vertex verts[6];
+                for (int i = 0; i < 6; ++i) {
+                    std::memcpy(&verts[i], &kQuad[i], sizeof(Vertex));
+                    verts[i].uv[0] *= 2.0f;
+                    verts[i].uv[1] *= 2.0f;
+                }
+                void* mapped = nullptr;
+                vkMapMemory(ctx.device, neg_vb_mem, 0, VK_WHOLE_SIZE, 0,
+                            &mapped);
+                std::memcpy(mapped, verts, sizeof verts);
+                vkUnmapMemory(ctx.device, neg_vb_mem);
+                VkResult r = VK_SUCCESS;
+                VkDescriptorImageInfo ii{};                ii.imageView = tex.view;
+                ii.sampler = neg_sampler;
+                ii.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+                VkWriteDescriptorSet w{};
+                w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+                w.dstSet = msaa_pipe.set;
+                w.dstBinding = 0;
+                w.descriptorCount = 1;
+                w.descriptorType =
+                    VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                w.pImageInfo = &ii;
+                vkUpdateDescriptorSets(ctx.device, 1, &w, 0, nullptr);
+                VkCommandBufferBeginInfo bi{};
+                bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
+                vkBeginCommandBuffer(ctx.cb, &bi);
+                VkClearValue clear{};
+                clear.color.float32[3] = 1.0f;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = msaa_rp;
+                rbi.framebuffer = msaa_fb;
+                rbi.renderArea = {{0, 0}, {kLodSize, kLodSize}};
+                rbi.clearValueCount = 1;
+                rbi.pClearValues = &clear;
+                vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  msaa_pipe.pipeline);
+                vkCmdBindDescriptorSets(ctx.cb,
+                                        VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                        msaa_pipe.layout, 0, 1,
+                                        &msaa_pipe.set, 0, nullptr);
+                VkDeviceSize offset = 0;
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &neg_vb, &offset);
+                vkCmdDraw(ctx.cb, 6, 1, 0, 0);
+                vkCmdEndRenderPass(ctx.cb);
+                vkEndCommandBuffer(ctx.cb);
+                VkSubmitInfo si2{};
+                si2.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si2.commandBufferCount = 1;
+                si2.pCommandBuffers = &ctx.cb;
+                r = vkQueueSubmit(ctx.queue, 1, &si2, VK_NULL_HANDLE);
+                EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
+                       "implicit LOD with 4x MSAA is rejected at submit");
+                if (r == VK_ERROR_FEATURE_NOT_PRESENT)
+                    std::printf("ok   implicit LOD + 4x MSAA rejected "
+                                "loudly\n");
+            } else {
+                neg_ok = false;
+            }
+            if (neg_vb) destroy_buffer(ctx, neg_vb, neg_vb_mem);
+            if (neg_sampler)
+                vkDestroySampler(ctx.device, neg_sampler, nullptr);
+        }
+        EXPECT(neg_ok, "implicit-LOD MSAA negative harness");
+        destroy_pipeline(ctx, &msaa_pipe);
+        if (msaa_fb) vkDestroyFramebuffer(ctx.device, msaa_fb, nullptr);
+        destroy_image(ctx, &msaa_target);
+        if (msaa_rp) vkDestroyRenderPass(ctx.device, msaa_rp, nullptr);
+    }
+
+    destroy_pipeline(ctx, &pipe);
+    destroy_buffer(ctx, rb, rb_mem);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    destroy_image(ctx, &tex);
+    destroy_image(ctx, &target);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    return ok;
+}
+
 int main() {
     Ctx ctx;
     if (!ctx.init()) {
         std::fprintf(stderr, "test_textures: setup failed\n");
         return 1;
+    }
+
+    // G6.6f targeted row: only the implicit-LOD pixel test, with the case
+    // images written for a RefBackend/RTL byte comparison.
+    if (const char* lod_out = std::getenv("AURORA_VK_LOD_OUT")) {
+        const bool lod_ok = test_lod(ctx, lod_out);
+        ctx.destroy();
+        if (!lod_ok || g_failures) {
+            std::fprintf(stderr, "test_textures lod: %d failure(s)\n",
+                         g_failures);
+            return 1;
+        }
+        std::printf("test_textures lod: PASS\n");
+        return 0;
     }
 
     // Format properties must advertise sampled + linear filtering.

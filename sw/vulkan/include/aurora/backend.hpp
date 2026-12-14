@@ -190,7 +190,14 @@ constexpr uint32_t TEXTURE_FLAG_COMPARE = 1u << 6;
 constexpr uint32_t TEXTURE_COMPARE_OP_SHIFT = 16;
 // Bits 8..15: signed Q4.4 LOD bias, added to the implicit/explicit LOD.
 constexpr uint32_t TEXTURE_LOD_BIAS_SHIFT = 8;
-constexpr uint32_t TEXTURE_FLAG_VALID = 0x0007ff7fu;
+// Bits 19..22 / 23..26: implicit-LOD [minLod, maxLod] clamp (TEX.GRAD only),
+// quantized to integer mip levels in 0..15; 15 saturates to mipCount-1 (that
+// is "VK_LOD_CLAMP_NONE").  Vulkan stores these as floats; this bounded
+// contract records round(clamp(x, 0, 15)).
+constexpr uint32_t TEXTURE_MIN_LOD_SHIFT = 19;
+constexpr uint32_t TEXTURE_MAX_LOD_SHIFT = 23;
+constexpr uint32_t TEXTURE_LOD_CLAMP_MASK = 0xfu;
+constexpr uint32_t TEXTURE_FLAG_VALID = 0x07ffff7fu;
 // Maximum mip count for a 4096-wide base level (log2(4096)+1).
 constexpr uint32_t TEXTURE_MAX_MIPS = 13;
 

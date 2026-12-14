@@ -1294,6 +1294,33 @@ void test_graphics() {
     CHECK(badderiv.result.error.find("not a direct fragment input") !=
               std::string::npos,
           "the derivative rejection names the unsupported expression");
+
+    // G6.6f: an implicit texture sample must reserve the derivative area and
+    // lower to TEX.GRAD; a coordinate with no gradient is rejected loudly.
+    aurora::LlvmCompileResult lod =
+        llvm_compile(shader("texture_sample.frag.spv"));
+    CHECK(lod.result.ok, ("texture_sample.frag: " + lod.result.error).c_str());
+    if (lod.result.ok) {
+        CHECK(lod.result.graphics.has_derivatives,
+              "implicit texture LOD sets the derivative metadata");
+        CHECK(lod.result.graphics.derivative_input_locations.size() == 1 &&
+                  lod.result.graphics.derivative_input_locations[0] == 0,
+              "implicit texture LOD reserves the sampled varying's location");
+        CHECK(lod.result.graphics.input_stride == 80,
+              "implicit texture LOD extends the fragment record by 32 bytes");
+        CHECK(lod.spirv_ir.find("@aurora.texture_sample_grad") !=
+                  std::string::npos,
+              "implicit texture LOD passes four UV gradients");
+        CHECK(lod.result.listing.find("TEX.GRAD") != std::string::npos,
+              "implicit texture LOD lowers to TEX.GRAD");
+    }
+    aurora::LlvmCompileResult badlod =
+        llvm_compile(shader("texture_lod_bad.frag.spv"));
+    CHECK(!badlod.result.ok,
+          "implicit texture LOD without a UV gradient is rejected");
+    CHECK(badlod.result.error.find("needs the fragment UV derivatives") !=
+              std::string::npos,
+          "the implicit-LOD rejection names the missing derivatives");
     std::printf("  graphics/LLVM: 6 vertex/fragment stages, staging ABI\n");
 }
 
