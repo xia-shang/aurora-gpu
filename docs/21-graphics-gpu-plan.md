@@ -8,36 +8,30 @@ The older G0–G8 text in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)
 remains the technique/verification reference; where it conflicts with this
 document on product scope, this document wins.
 
-**Snapshot (2026-12-13).** P0 (scope freeze, docs de-tensor, release-gate/CTS
-de-tensor) is complete. Merged and verified on master: RTL TMU (LOD 0 plus
-G6.6c mips/trilinear/sRGB), ROP v2 formats/stencil/blend/fast-clear (G6.4),
-RTL primitive assembly/clipping/culling/viewport (G6.1), L2 32 B sectors +
-SECDED ECC (G4.2b), translated I-fetch + two-warp MMU contention (G4.4b/c),
-RTL divergence/subgroup ops (G3.3/G3.3b), structured divergence compiler
-lowering (G2.4/G2.4b), graphics shader breadth (discard/FragCoord/
-FrontFacing/flat varyings/GLSL.std.450), precise per-context fault records
-(G7.6b), user-space context/VM/queue/fence ABI (G7.5), queued gem5
-L1/L2/MSHR/DRAM timing v3 (G8.4b), and seeded int/FP/memory random
-differentials. RTL top-left/scissor, 2×2 quads, perspective-correct depth +
-two varying blocks (G6.2 family), and RTL MEMBAR/FENCE with MP/SB litmus
-(G4.3b) are merged; general-compute atomics and RGBA8 storage images (G5)
-landed. In progress: RTL 4× MSAA, shader matrices/helper functions/64-bit ALU,
-and the SoC UMA DRAM aperture. RTL 4× MSAA coverage/per-sample ROP/resolve,
-SoC UMA shared buffers, L2 zero/constant compression, shader matrices/helpers,
-RTL MEMBAR/FENCE litmus, two-slot LSU, G6.8 ROP v2 selection through
-`vkCmdDraw`, strips/fans + indexed primitive assembly with strip/fan restart
-(G6.1c), bounded fragment derivatives (G6.2d), bounded 1× early-Z plus one-level 8×8 Hi-Z and depth bounds/constant bias/clamp (G6.3/G6.3b), BC1–BC5/integer/mirror/border
-textures (G6.6d), dynamic rendering + timestamp query pools (G6.9), host-side
-buffer device address with bounded storage-buffer descriptor indexing (G6.8d),
-per-context page tables (G7.2b), the G7.4 MCU nested-IRQ/idle/safe-boot
-firmware increment, and G7.7 compute workgroup-boundary preemption/restore
-(saved next-WG cursor + descriptor, bounded drain, two-context interleaving)
-are merged; a tracked dEQP-VK CTS harness exists but has no real run yet. The
-two-slot LSU has flow-through queues (shared_reduce back to 3,066 cycles).
-Next: multi-level/per-sample Hi-Z, texture-LOD integration, 8× MSAA, geometry, instruction/warp-level
-and mid-DRAW preemption plus full RF/shared-memory save/restore, adjacency
-topologies, and P1 SM/memory scale-out. The checked-in default remains 1 CU ×
-2 warps.
+**Snapshot (2026-12-14).** P0 (scope freeze, docs de-tensor, release-gate/CTS
+de-tensor) is complete. Merged and verified on master: RTL TMU (RGBA8/sRGB,
+BC1-BC5, AISA integer fetch, mips/trilinear, mirror/border, R8/R16/D16/D32
+shadow compare with 2x2 PCF, bounded fixed-LOD 1/2/4-tap anisotropy), ROP v2
+formats/stencil/blend/fast-clear, 1-4 colour attachments (MRT), RTL primitive
+assembly/clipping/culling/viewport with strip/fan primitive restart, 2x2 quads,
+perspective depth + two varying blocks, bounded fragment derivatives, 1x
+early-Z with conservative 8x8 Hi-Z and depth bounds/constant bias/clamp,
+fixed-pattern 4x/8x MSAA with exact resolve, dynamic rendering, timestamp
+query pools, host buffer device address + bounded storage-buffer descriptor
+indexing, indirect draw/indexed-draw/dispatch (bounded count), timeline
+semaphores with real CP FENCE acknowledgement, per-context page tables, the
+G7.4 MCU nested-IRQ/idle/safe-boot increment, G7.7 compute workgroup-boundary
+preemption/restore, L1D v2 (32 KiB, 2-way, sectors, MSHRs), queued gem5
+L1/L2/MSHR/DRAM timing v3, and seeded int/FP/memory random differentials.
+
+A tracked dEQP-VK CTS harness exists but has no real run. The two-slot LSU has
+flow-through queues (shared_reduce back to 3,066 cycles). In progress:
+instanced draws/per-instance vertex fetch and L1I v2. Next: line/point
+topologies, geometry staging or a hardware geometry stage, multi-level and
+per-sample Hi-Z, MRT with MSAA/dynamic rendering, derivative LOD and
+elliptical anisotropy, true multi-queue overlap, RF/shared-memory save and
+mid-DRAW preemption, adjacency topologies, a real CTS subset, and P1
+SM/memory scale-out. The checked-in default remains 1 CU x 2 warps.
 
 ## 1. Product scope
 
