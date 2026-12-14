@@ -27,7 +27,7 @@
 #include <string>
 #include <vector>
 
-static constexpr uint64_t MEM_BYTES = 64ull * 1024;
+static constexpr uint64_t MEM_BYTES = 512ull * 1024;
 static constexpr uint32_t CFG_COUNT = 4;
 static constexpr int MEM_LATENCY = 2;
 
@@ -56,12 +56,18 @@ static int failures = 0;
 static RingCfg cfg[CFG_COUNT];
 static std::vector<uint8_t> mem(MEM_BYTES, 0);
 
-// Memory model (one outstanding line request).
+// Memory model (one outstanding line request per CP master: the data master
+// and the CP-VM page-table walker master share the same backing store).
 static bool memBusy = false;
 static int memTimer = 0;
 static bool memRespValid = false;
 static uint32_t memRespWords[16] = {0};
+static bool mmuBusy = false;
+static int mmuTimer = 0;
+static bool mmuRespValid = false;
+static uint32_t mmuRespWords[16] = {0};
 static int memWrites = 0;
+static int mmuWalkLines = 0;
 
 // Per-context activity counters for scheduler checks.
 static uint64_t activeCycles[CFG_COUNT] = {0};
@@ -142,6 +148,15 @@ static void putCmd(uint32_t base, uint32_t off, uint32_t opcode, uint16_t flags,
   put64(a + 8, payload);
 }
 
+// Build a one-entry Sv39 root with a 1 GiB identity leaf for [0, 1 GiB):
+// V|R|W|X|A|D = 0xcf, PPN=0. It maps low ring/descriptor/timestamp addresses
+// one-to-one so the no-op legal commands in the CP-VM translation test do not
+// fault while the test checks satp mux/flush semantics.
+static void putIdentityRoot(uint64_t root) {
+  for (int i = 0; i < 1024; i++) put32(root + 4 * i, 0);
+  put64(root, 0xcfull);
+}
+
 static void driveInputs() {
   dut->io_rings_0_enable = cfg[0].enable;
   dut->io_rings_0_base = cfg[0].base;
@@ -213,6 +228,13 @@ static void driveInputs() {
   dut->io_mem_resp_valid = memRespValid ? 1 : 0;
   for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = memRespWords[i];
   dut->io_mem_resp_bits_id = 0;
+  dut->io_mmuMem_req_ready = mmuBusy ? 0 : 1;
+  dut->io_mmuMem_resp_valid = mmuRespValid ? 1 : 0;
+  for (int i = 0; i < 16; i++) dut->io_mmuMem_resp_bits_data[i] = mmuRespWords[i];
+  dut->io_mmuMem_resp_bits_id = 0;
+  dut->io_vmFlush = 0;
+  dut->io_vmFlushAsid = 0;
+  dut->io_vmFlushAsidVal = 0;
 
   dut->io_launch_ready = 1;
   dut->io_wgDone_valid = wgFaultDrive ? 1 : 0;
@@ -236,25 +258,45 @@ static void driveInputs() {
   dut->io_rop_passed = 0;
 }
 
+static void serveMemory(uint64_t addr, bool write, uint64_t strb,
+                        const uint32_t *wdata, uint32_t *rwords) {
+  if (write) {
+    for (int i = 0; i < 64; i++) {
+      if (strb & (uint64_t(1) << i)) {
+        const uint32_t w = wdata[i / 4];
+        mem[(addr + i) % MEM_BYTES] = uint8_t((w >> (8 * (i % 4))) & 0xff);
+      }
+    }
+    for (int i = 0; i < 16; i++) rwords[i] = 0;
+  } else {
+    for (int i = 0; i < 16; i++) rwords[i] = get32(addr + 4 * i);
+  }
+}
+
 static void onMemoryRequest() {
   const uint64_t addr = dut->io_mem_req_bits_addr;
   const bool write = dut->io_mem_req_bits_write;
   const uint64_t strb = dut->io_mem_req_bits_strb;
-  if (write) {
-    memWrites++;
-    for (int i = 0; i < 64; i++) {
-      if (strb & (uint64_t(1) << i)) {
-        const uint32_t w = dut->io_mem_req_bits_data[i / 4];
-        mem[(addr + i) % MEM_BYTES] = uint8_t((w >> (8 * (i % 4))) & 0xff);
-      }
-    }
-    for (int i = 0; i < 16; i++) memRespWords[i] = 0;
-  } else {
-    for (int i = 0; i < 16; i++) memRespWords[i] = get32(addr + 4 * i);
-  }
+  uint32_t wdata[16];
+  for (int i = 0; i < 16; i++) wdata[i] = dut->io_mem_req_bits_data[i];
+  if (write) memWrites++;
+  serveMemory(addr, write, strb, wdata, memRespWords);
   memBusy = true;
   memTimer = MEM_LATENCY;
   memRespValid = false;
+}
+
+static void onMmuMemoryRequest() {
+  mmuWalkLines++;
+  const uint64_t addr = dut->io_mmuMem_req_bits_addr;
+  const bool write = dut->io_mmuMem_req_bits_write;
+  const uint64_t strb = dut->io_mmuMem_req_bits_strb;
+  uint32_t wdata[16];
+  for (int i = 0; i < 16; i++) wdata[i] = dut->io_mmuMem_req_bits_data[i];
+  serveMemory(addr, write, strb, wdata, mmuRespWords);
+  mmuBusy = true;
+  mmuTimer = MEM_LATENCY;
+  mmuRespValid = false;
 }
 
 static void step() {
@@ -265,7 +307,10 @@ static void step() {
 
   const bool memFire = dut->io_mem_req_valid && dut->io_mem_req_ready;
   const bool memRespFire = dut->io_mem_resp_valid && dut->io_mem_resp_ready;
+  const bool mmuFire = dut->io_mmuMem_req_valid && dut->io_mmuMem_req_ready;
+  const bool mmuRespFire = dut->io_mmuMem_resp_valid && dut->io_mmuMem_resp_ready;
   if (memFire) onMemoryRequest();
+  if (mmuFire) onMmuMemoryRequest();
 
   const int active = dut->io_busy ? int(dut->io_activeCtx) : -1;
   if (active >= 0) activeCycles[active]++;
@@ -289,6 +334,14 @@ static void step() {
   } else if (memBusy && !memRespValid) {
     if (memTimer > 0) memTimer--;
     if (memTimer == 0) memRespValid = true;
+  }
+  if (mmuRespFire) {
+    mmuBusy = false;
+    mmuRespValid = false;
+    mmuTimer = 0;
+  } else if (mmuBusy && !mmuRespValid) {
+    if (mmuTimer > 0) mmuTimer--;
+    if (mmuTimer == 0) mmuRespValid = true;
   }
 }
 
@@ -911,6 +964,10 @@ int main(int argc, char **argv) {
 
   const uint64_t satpA = makeSatp(0x10000u, 3u);
   const uint64_t satpB = makeSatp(0x20000u, 3u);
+  // CP accesses are translated now too, so give both roots a valid 1 GiB
+  // identity leaf covering the low ring pages used by these no-op rings.
+  putIdentityRoot(0x10000u);
+  putIdentityRoot(0x20000u);
   cfg[0].ptEnable = 1;
   cfg[0].ptSatp = satpA;
   cfg[0].ptVmid = 0x11;
@@ -975,6 +1032,8 @@ int main(int argc, char **argv) {
   cfg[0].ptVmid = 0x33;
   cfg[1].ptSatp = makeSatp(0x40000u, 5u);
   cfg[1].ptVmid = 0x44;
+  putIdentityRoot(0x30000u);
+  putIdentityRoot(0x40000u);
   putCmd(B0, 0x00, 0, 0, 0, 0);
   putCmd(B0, 0x10, 0, 0, 0, 0);
   putCmd(B1, 0x00, 0, 0, 0, 0);
@@ -1012,11 +1071,12 @@ int main(int argc, char **argv) {
   check(flushAsidPulses == flushBefore3,
         "stable distinct ASIDs switch without a shootdown");
 
+  check(mmuWalkLines > 0, "translated CP contexts walked page tables through mmuMem");
   std::printf("CP context test: %d failure(s), %llu cycles, %d mem writes, "
-              "%llu ctx0 active, %llu ctx1 active\n",
+              "%llu ctx0 active, %llu ctx1 active, %d walk lines\n",
               failures, (unsigned long long)cycles, memWrites,
               (unsigned long long)activeCycles[0],
-              (unsigned long long)activeCycles[1]);
+              (unsigned long long)activeCycles[1], mmuWalkLines);
   if (failures == 0) std::printf("PASS\n");
 
   delete dut;

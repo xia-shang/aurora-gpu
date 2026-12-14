@@ -57,6 +57,12 @@ class TestHostMmioWindows(unittest.TestCase):
             "ROP_RESOLVE_BASE1", "ROP_RESOLVE_BASE3", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
             "CP_CTX_PREEMPT_STATUS", "CP_CTX_PREEMPT_CYCLES",
             "CP_CTX_RESUME",
+            "CP_VM_BASE", "CP_VM_REQUESTS", "CP_VM_TLB_HITS",
+            "CP_VM_TLB_MISSES", "CP_VM_WALKS", "CP_VM_WALK_LINES",
+            "CP_VM_FAULTS", "CP_VM_FLUSH_ASID_COUNT",
+            "CP_VM_FLUSH_ALL_COUNT", "CP_VM_LAST_FAULT_CODE",
+            "CP_VM_LAST_FAULT_ADDR_LO", "CP_VM_LAST_FAULT_ADDR_HI",
+            "CP_VM_FLUSH", "CP_VM_FLUSH_ASID", "CP_VM_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -114,9 +120,21 @@ class TestHostMmioWindows(unittest.TestCase):
         self.assertFalse(g77 & mcu, "the G7.7 preempt window overlaps MCU_EXT")
         self.assertFalse(g77 & l1, "the G7.7 preempt window overlaps L1D v2")
         self.assertFalse(g77 & l1i, "the G7.7 preempt window overlaps L1I v2")
+        # A1a CP-VM window follows L1I v2 and must not overlap any earlier
+        # block. It lives in the free tail after 0x15ec.
+        cp_vm = set(self.window("CP_VM_BASE", "CP_VM_END"))
+        self.assertEqual(len(cp_vm), 52)  # 13 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt)):
+            self.assertFalse(cp_vm & block,
+                             f"CP-VM window overlaps {name}")
+        self.assertFalse(cp_vm & depth_state,
+                         "CP-VM window overlaps depth state")
         # The blocks sit inside the documented tail of the aperture.
-        self.assertTrue(all(0x1400 <= a < 0x1600
-                            for a in slices | earlyz | mcu | l1 | l1i | g77))
+        self.assertTrue(all(0x1400 <= a < 0x1700
+                            for a in slices | earlyz | mcu | l1 | l1i | g77 | cp_vm))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -205,6 +223,19 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_COLOR_FORMAT3": "ROP_COLOR_FORMAT3",
             "REG_ROP_BLEND_MODE2": "ROP_BLEND_MODE2",
             "REG_ROP_WRITE_MASK3": "ROP_WRITE_MASK3",
+            "REG_CP_VM_REQUESTS": "CP_VM_REQUESTS",
+            "REG_CP_VM_TLB_HITS": "CP_VM_TLB_HITS",
+            "REG_CP_VM_TLB_MISSES": "CP_VM_TLB_MISSES",
+            "REG_CP_VM_WALKS": "CP_VM_WALKS",
+            "REG_CP_VM_WALK_LINES": "CP_VM_WALK_LINES",
+            "REG_CP_VM_FAULTS": "CP_VM_FAULTS",
+            "REG_CP_VM_FLUSH_ASID_COUNT": "CP_VM_FLUSH_ASID_COUNT",
+            "REG_CP_VM_FLUSH_ALL_COUNT": "CP_VM_FLUSH_ALL_COUNT",
+            "REG_CP_VM_LAST_FAULT_CODE": "CP_VM_LAST_FAULT_CODE",
+            "REG_CP_VM_LAST_FAULT_ADDR_LO": "CP_VM_LAST_FAULT_ADDR_LO",
+            "REG_CP_VM_LAST_FAULT_ADDR_HI": "CP_VM_LAST_FAULT_ADDR_HI",
+            "REG_CP_VM_FLUSH": "CP_VM_FLUSH",
+            "REG_CP_VM_FLUSH_ASID": "CP_VM_FLUSH_ASID",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

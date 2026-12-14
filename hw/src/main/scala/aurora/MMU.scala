@@ -145,6 +145,18 @@ class MMU(c: AuroraConfig) extends Module {
     val sum = Input(Bool())
     /** sstatus.MXR: a load may read an execute-only page. */
     val mxr = Input(Bool())
+    /** Free-running translation evidence (A1a CP-VM attachment).
+      *
+      * `statTlbHits`/`statTlbMisses` count translated requests that resolved
+      * from the TLB or started a page walk; `statWalks` counts walk starts
+      * (a TLB miss that enters the walker, even when a PWC entry satisfies
+      * a level); `statFaults` counts fault responses delivered on `resp`.
+      * Bypass requests (`enable=0` or bare MODE) are not counted.
+      */
+    val statTlbHits = Output(UInt(32.W))
+    val statTlbMisses = Output(UInt(32.W))
+    val statWalks = Output(UInt(32.W))
+    val statFaults = Output(UInt(32.W))
   })
 
   // ---------------------------------------------------------------- TLB state
@@ -192,6 +204,15 @@ class MMU(c: AuroraConfig) extends Module {
   // cannot resurrect a stale entry.
   val flushEpoch = RegInit(0.U(8.W))
   val reqEpoch = RegInit(0.U(8.W))
+  // Translation evidence counters (reset only by the block reset).
+  val tlbHitCnt = RegInit(0.U(32.W))
+  val tlbMissCnt = RegInit(0.U(32.W))
+  val walkCnt = RegInit(0.U(32.W))
+  val faultCnt = RegInit(0.U(32.W))
+  io.statTlbHits := tlbHitCnt
+  io.statTlbMisses := tlbMissCnt
+  io.statWalks := walkCnt
+  io.statFaults := faultCnt
 
   // ------------------------------------------------------------ TLB lookup
   val satpAsid = io.satp(59, 44)
@@ -307,6 +328,7 @@ class MMU(c: AuroraConfig) extends Module {
     }.elsewhen(!canonical) {
       respondFault(FAULT_NONCANONICAL)
     }.elsewhen(tlbHit) {
+      tlbHitCnt := tlbHitCnt + 1.U
       when(hitPrivFault) {
         respondFault(FAULT_PRIVILEGE)
       }.elsewhen(!hitPermOk) {
@@ -317,6 +339,8 @@ class MMU(c: AuroraConfig) extends Module {
         respondPaddr(hitPaddr)
       }
     }.otherwise {
+      tlbMissCnt := tlbMissCnt + 1.U
+      walkCnt := walkCnt + 1.U
       vpn := reqVpn
       level := 2.U
       tableBase := Cat(io.satp(27, 0), 0.U(12.W))
@@ -428,6 +452,7 @@ class MMU(c: AuroraConfig) extends Module {
   }
 
   when(state === sResp && io.resp.fire) {
+    when(respReg.fault) { faultCnt := faultCnt + 1.U }
     state := sIdle
   }
 

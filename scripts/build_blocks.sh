@@ -138,6 +138,7 @@ CP_SOURCES=(
   "${COMMON_SOURCES[@]}"
   "$SCALA/CommandProcessor.scala"
   "$SCALA/DrawEngine.scala"
+  "$SCALA/MMU.scala"
 )
 ROP_SOURCES=(
   "${COMMON_SOURCES[@]}"
