@@ -1835,8 +1835,10 @@ draws use 18,409 FS cycles; the two-mip trilinear draws 26,601).
 `demo_textured_cube_rtl` passes in 1,332 s with 0/1,663 CPU-reference
 mismatches; its textured pipeline now consumes derivatives, so early-Z is
 deferred to the late-Z path (raster 50,085 / FS 311,273 / ROP 102,317 cycles).
-`derivatives_rtl` stays green (192 s).  Remaining TMU gaps: elliptical
-anisotropy and MSAA derivatives.
+`derivatives_rtl` stays green (192 s).  The existing `texture_sampling_sim`
+row also stays green in 7,776 s after raising its per-dispatch simulator bound
+to 1 h (the -O0 TMU datapath now carries the implicit-LOD logic) and its CTest
+bound to 4 h.  Remaining TMU gaps: elliptical anisotropy and MSAA derivatives.
 
 **MSAA (G6.5 partial, RTL + host RefBackend/ICD).** `samples = 4` and
 `samples = 8` are accepted for linear RGBA8 colour and D32 depth render-pass

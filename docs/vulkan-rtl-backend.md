@@ -896,7 +896,10 @@ passes seven 16x16 cases (256/256 pixels) and the 4x MSAA negative.
 `texture_lod_rtl` passes in 1,016 s with zero RefBackend/RTL byte differences
 (integer-LOD draws FS 18,409 cycles; trilinear draws 26,601).  The textured
 cube now consumes derivatives: 0/1,663 CPU-reference mismatches in 1,332 s,
-with early-Z deferred to the 64-byte late-Z path.
+with early-Z deferred to the 64-byte late-Z path.  The existing
+`texture_sampling_sim` row passes in 7,776 s with its per-dispatch simulator
+bound raised to 1 h and row bound to 4 h (the -O0 TMU datapath now carries
+the LOD logic).
 
 ### 5.9 ROP v2 through the host window (G6.4)
 

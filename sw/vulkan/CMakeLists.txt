@@ -1181,9 +1181,12 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_textures>")
   set_tests_properties(texture_sampling_sim PROPERTIES
     SKIP_RETURN_CODE 77
-    # The five 64x64 draws need ~55-75 min on the -O0 model, so keep the
-    # 2 h bound (the other RTL graphics rows stay at 3600 s).
-    TIMEOUT 7200)
+    # G6.6f: the fragment shader now computes an implicit LOD per sample, so
+    # the -O0 TMU datapath is larger.  Keep the per-dispatch simulator bound
+    # at 1 h and the row at 4 h; the four 64x64 draws previously needed ~55-75
+    # min in total.
+    TIMEOUT 14400
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_SIM_TIMEOUT_MS=3600000")
 
   # G6.6e: the raw TEX/TXL/TLD differential also exercises depth compare and
   # bounded anisotropy word-for-word against the fixed-point emulator.
