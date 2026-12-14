@@ -297,6 +297,26 @@ class RopConfig(c: AuroraConfig) extends Record {
   * target bytes and, for packed D24S8, the depth/stencil bytes). `cleared`
   * reports the pixel count, `clearLines` the number of line writes.
   *
+  * ## Multiple render targets (G6.9)
+  *
+  * `colorCount = 1..4` batches that many 1x colour attachments into one job.
+  * Target 0 keeps `colorBase`/`colorFormat`/`blendMode`/`writeMask`; targets
+  * 1..3 use `colorBase1..3`, `colorFormat1..3`, `blendMode1..3` and
+  * `writeMask1..3`. Fragment source words are 6 (target 0), 9, 10 and 11
+  * (targets 1..3); each target has its own format, blend mode and channel
+  * mask. The fragment record is read once and the depth/stencil test runs
+  * once, then each target performs its own colour read/modify/write, so the
+  * result does not depend on replaying the stream and the cost is bounded by
+  * `targets * fragments` colour accesses.
+  *
+  * Only 32-bit colour formats are allowed in secondary targets (RGBA8,
+  * RGB10A2, sRGB8_ALPHA8). `RGBA16` remains a single-target format because it
+  * needs two source words per target. `samples > 1`, a resolve, and
+  * `colorCount > 4` fault with code 3. A multi-target fast clear fills every
+  * target sequentially with `clearColor0`, `clearColor0_1..3`; the ICD instead
+  * issues one clear job per attachment so its render-pass clear values stay
+  * independent.
+  *
   * ## Memory behaviour
   *
   * The ROP keeps at most one memory request outstanding. Reads and writes are
@@ -1538,7 +1558,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     // Advance the batched MRT cursor: every target reuses the same depth-test
     // decision and the same fragment record, never replaying the stream.
     is(sColorAdvance) {
-      when(colorIdx + 1.U < colorCount) {
+      // Compare before incrementing: Chisel's `+` truncates to the operand
+      // width, so `colorIdx + 1.U` wraps 3 -> 0 and would loop forever.
+      when(colorIdx < colorCount - 1.U) {
         colorIdx := colorIdx + 1.U
         state := sColorReq
       }.otherwise {

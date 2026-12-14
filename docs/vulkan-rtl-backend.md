@@ -630,8 +630,9 @@ have a 3600 s timeout.
   interpolation, depth test/write are RTL.
 - The fragment shader is launched as 32-thread blocks (one warp per block),
   because the ROP walks the same fragment stream; the host reference uses 64.
-- Instancing, multiple colour attachments and dynamic state remain
-  unsupported by the graphics subset itself.
+- Instancing and dynamic state remain unsupported. Multiple colour
+  attachments are supported on the 1x render-pass path (1..4 targets); MRT
+  with MSAA or dynamic rendering is rejected loudly.
 - Indirect draw/dispatch (`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`,
   `vkCmdDispatchIndirect` and the bounded `*IndirectCount` forms) is supported
   from the ICD.  The RTL CP has no indirect-argument fetch command, so the host
@@ -850,7 +851,9 @@ R16G16B16A16_UNORM colour attachments; D24_UNORM_S8_UINT,
 D32_SFLOAT_S8_UINT and the existing D32_SFLOAT depth (the last is staged
 through the 24-bit ROP depth as before); the nine ROP blend modes (the Vulkan
 factor/op pairs that map one-to-one onto them), per-channel colour write
-masks, and single front=back stencil state with all eight compares and ops.
+masks, single front=back stencil state with all eight compares and ops, and
+G6.9 MRT: up to four 1x colour attachments with per-target format/blend/mask
+read from fragment output locations 0..3 in one batched ROP pass.
 Render-pass `loadOp=CLEAR` and `vkCmdClear*Image` use the ROP fast-clear on
 the RTL path instead of a host memset, including packed D24S8 and staged
 D32S8. `AURORA_VK_ROP_V2=1` selects the focused `test_graphics` mode;
@@ -984,7 +987,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, 1× MRT with 1..4 colour attachments, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, the fourth colour output with MSAA, MRT+resolve, MRT+dynamic rendering, MRT with an RGBA16 secondary target, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; `instanceCount > 1`/`firstInstance != 0` fail loudly because instancing is absent. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
