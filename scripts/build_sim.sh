@@ -121,6 +121,9 @@ else
 fi
 
 # Block-elaboration pilot (docs/20-block-elaboration.md).
+# build_blocks.sh reads AURORA_BLOCK_RTL_DIR from the environment, so export
+# the selected (fast or wide) block directory before invoking it.
+export AURORA_BLOCK_RTL_DIR="$BLOCK_RTL_DIR"
 MONOLITHIC="${AURORA_MONOLITHIC:-0}"
 case "$MONOLITHIC" in
   1|true|TRUE|yes|YES) MONOLITHIC=1 ;;
