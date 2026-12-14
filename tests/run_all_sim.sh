@@ -265,6 +265,7 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "rop-unit" "fast" python3 tests/rop/run_rop.py
   run_step "iommu-unit" "fast" python3 tests/iommu/run_iommu.py
   run_step "l1-unit" "fast" tests/l1/run.sh
+  run_step "l1i-unit" "fast" tests/l1i/run.sh
   run_step "l2-unit" "fast" tests/l2/run.sh
   run_step "tmu-unit" "fast" tests/tmu/run.sh
   run_step "tex-kernel" "fast" python3 tests/run_tex_sim.py --sim "$SIM"
