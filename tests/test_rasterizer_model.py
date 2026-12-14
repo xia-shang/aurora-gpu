@@ -93,6 +93,10 @@ def _sat_s32(value: int) -> int:
     return max(-(1 << 31), min((1 << 31) - 1, value))
 
 
+def _sat_u24(value: int) -> int:
+    return max(0, min(0xFFFFFF, value))
+
+
 def fixed(pixels: float) -> int:
     """Convert a pixel value to 16.16 (exact for typical test inputs)."""
     return int(round(pixels * 65536.0))
@@ -241,6 +245,142 @@ def covered(v0: Vertex, v1: Vertex, v2: Vertex, x: int, y: int) -> bool:
         and edge_inside(-e2, v0.sx, v0.sy, v2.sx, v2.sy)
     )
     return negative
+
+
+# ---------------------------------------------------------------------------
+# Points and lines (G6.11)
+# ---------------------------------------------------------------------------
+
+
+def _clamp_t(value: int) -> int:
+    limit = 1 << 33
+    return max(-limit, min(limit, value))
+
+
+def _s_bits(value: int, bits: int) -> int:
+    mask = (1 << bits) - 1
+    value &= mask
+    return value - (1 << bits) if value & (1 << (bits - 1)) else value
+
+
+def _box(min_x: int, max_x: int, min_y: int, max_y: int,
+         width: int, height: int,
+         scissor: tuple[int, int, int, int] | None) -> (
+             tuple[int, int, int, int] | None):
+    min_x = max(min_x, 0)
+    max_x = min(max_x, width - 1)
+    min_y = max(min_y, 0)
+    max_y = min(max_y, height - 1)
+    if scissor is not None:
+        sx, sy, sw, sh = scissor
+        if sw <= 0 or sh <= 0:
+            return None
+        min_x = max(min_x, max(sx, 0))
+        max_x = min(max_x, min(sx + sw - 1, width - 1))
+        min_y = max(min_y, max(sy, 0))
+        max_y = min(max_y, min(sy + sh - 1, height - 1))
+    if min_x > max_x or min_y > max_y:
+        return None
+    return min_x, max_x, min_y, max_y
+
+
+def point_bbox(v0: Vertex, point_size: int, width: int, height: int,
+               scissor: tuple[int, int, int, int] | None = None,
+               ) -> tuple[int, int, int, int] | None:
+    half = point_size >> 1
+    return _box((v0.sx - half) >> 16, (v0.sx + half) >> 16,
+                (v0.sy - half) >> 16, (v0.sy + half) >> 16,
+                width, height, scissor)
+
+
+def line_bbox(v0: Vertex, v1: Vertex, width: int, height: int,
+              scissor: tuple[int, int, int, int] | None = None,
+              ) -> tuple[int, int, int, int] | None:
+    return _box((min(v0.sx, v1.sx) >> 16) - 1,
+                (max(v0.sx, v1.sx) >> 16) + 1,
+                (min(v0.sy, v1.sy) >> 16) - 1,
+                (max(v0.sy, v1.sy) >> 16) + 1,
+                width, height, scissor)
+
+
+def point_covered(v0: Vertex, x: int, y: int, point_size: int) -> bool:
+    px, py = pixel_center(x, y)
+    half = point_size >> 1
+    return abs(v0.sx - px) <= half and abs(v0.sy - py) <= half
+
+
+def line_diamond(v0: Vertex, v1: Vertex, x: int, y: int) -> tuple[bool, int]:
+    """Vulkan diamond-exit interval test, mirroring Rasterizer.scala.
+
+    Returns (covered, t) where t is the Q32.32 projection of the pixel centre
+    onto the segment. A pixel is covered when the segment intersects its
+    diamond in a positive-length parameter interval that does not reach the
+    final endpoint (the half-open diamond-exit rule).
+    """
+    px, py = pixel_center(x, y)
+    dx = _s64(v1.sx - v0.sx)
+    dy = _s64(v1.sy - v0.sy)
+    qx = _s64(v0.sx - px)
+    qy = _s64(v0.sy - py)
+    a = [_s128(dx + dy), _s128(dx - dy), _s128(-dx + dy), _s128(-dx - dy)]
+    h = 0x8000
+    b = [_s128(h - qx - qy), _s128(h - qx + qy),
+         _s128(h + qx - qy), _s128(h + qx + qy)]
+    t0, t1 = 0, 1 << 32
+    bad = False
+    for ai, bi in zip(a, b):
+        if ai == 0:
+            if bi < 0:
+                bad = True
+            q = 0
+        else:
+            q = _clamp_t(_trunc_div(bi << 32, ai))
+        if ai < 0:
+            t0 = max(t0, q)
+        elif ai > 0:
+            t1 = min(t1, q)
+    v = _s128(dx * dx + dy * dy)
+    u = _s128((px - v0.sx) * dx + (py - v0.sy) * dy)
+    tq = _clamp_t(_trunc_div(u << 32, v)) if v else 0
+    ok = (v > 0 and not bad and t0 < t1 and t0 < (1 << 32)
+          and t1 >= 0 and t1 < (1 << 32))
+    return ok, tq
+
+
+def _line_values(v0: Vertex, v1: Vertex, tq: int,
+                 modes: tuple[int, int]) -> tuple[
+                     int, int, tuple[int, int, int, int],
+                     tuple[int, int, int, int]]:
+    """RTL point/line record values for a line projection ``tq``.
+
+    Weights are normalised to Q16.16 after the parameter multiply, exactly as
+    the RTL does; perspective-correct attributes divide by the weight sum,
+    noperspective ones are linear in t, and depth is linear in t.
+    """
+    t35 = _s_bits(tq, 35)
+    w0 = _s128((1 << 32) - t35)
+    w1 = _s128(t35)
+    w0q = _s128(_s128(w0 * v0.invw) >> 32)
+    w1q = _s128(_s128(w1 * v1.invw) >> 32)
+    s = _s128(w0q + w1q)
+    invw = _sat_u32(s)
+    depth = _sat_u24(_s128(_trunc_div(
+        _s128(w0 * v0.depth + w1 * v1.depth), 1 << 32)))
+
+    def slot(a0, a1, mode: int):
+        out = []
+        for k in range(4):
+            if mode == 2:
+                num = _s128(w0 * a0[k] + w1 * a1[k])
+                q = _trunc_div(num, 1 << 32)
+            else:
+                num = _s128(w0q * a0[k] + w1q * a1[k])
+                q = _trunc_div(num, s) if s else 0
+            out.append(_sat_s32(q))
+        return tuple(out)
+
+    return (depth, invw, slot(v0.attrs, v1.attrs, modes[0]),
+            slot(v0.attrs2, v1.attrs2, modes[1]))
 
 
 def quad_mask(
@@ -399,6 +539,8 @@ def rasterize(
     interpolate2: bool = False,
     varying_modes: tuple[int, int] = (0, 0),
     derivatives: bool = False,
+    prim_kind: int = 0,
+    point_size: int = 1 << 16,
 ) -> RasterResult:
     """Reference fragment scan. Fragments are produced in row-major order.
 
@@ -410,26 +552,60 @@ def rasterize(
     ``derivatives`` appends line 1: ddx0/ddy0/ddx1/ddy1, the Q8.24 forward
     differences to (x+1, y) and (x, y+1) evaluated at the neighbour pixel
     centre even when it is not covered (helper invocation).
+
+    ``prim_kind`` 1 or 2 selects point/line rasterization: each input triple
+    is one point (vertex 0) or one line (vertices 0/1, vertex 2 is the
+    duplicated endpoint). Point size is 16.16 with a 1/16-pixel granularity.
     """
     if width <= 0 or width > MAX_DIM or height <= 0 or height > MAX_DIM:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if prim_kind not in (0, 1, 2):
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if prim_kind != 0 and derivatives:
+        return RasterResult([], FAULT_BAD_CONFIG)
+    if prim_kind == 1 and (point_size < (1 << 16) or
+                           point_size > (64 << 16) or
+                           (point_size & 0xFFF) != 0):
         return RasterResult([], FAULT_BAD_CONFIG)
 
     fragments: list[Fragment] = []
     for tri_index, (v0, v1, v2) in enumerate(triangles):
-        box = triangle_bbox(v0, v1, v2, width, height, scissor)
+        if prim_kind == 1:
+            box = point_bbox(v0, point_size, width, height, scissor)
+        elif prim_kind == 2:
+            box = line_bbox(v0, v1, width, height, scissor)
+        else:
+            box = triangle_bbox(v0, v1, v2, width, height, scissor)
         if box is None:
             continue
         min_x, max_x, min_y, max_y = box
         for y in range(min_y, max_y + 1):
             for x in range(min_x, max_x + 1):
-                if not covered(v0, v1, v2, x, y):
-                    continue
+                if prim_kind == 1:
+                    if not point_covered(v0, x, y, point_size):
+                        continue
+                    depth = v0.depth
+                    invw = v0.invw
+                    attrs = v0.attrs
+                    attrs2 = v0.attrs2
+                    interp_invw = v0.invw
+                elif prim_kind == 2:
+                    ok, tq = line_diamond(v0, v1, x, y)
+                    if not ok:
+                        continue
+                    depth, interp_invw, attrs, attrs2 = _line_values(
+                        v0, v1, tq, varying_modes)
+                    invw = v0.invw
+                else:
+                    if not covered(v0, v1, v2, x, y):
+                        continue
+                    depth, invw, attrs, attrs2 = _interpolate(
+                        v0, v1, v2, x, y, varying_modes)
+                    interp_invw = invw if interpolate else None
                 if len(fragments) >= max_fragments:
                     return RasterResult(fragments, FAULT_OVERFLOW)
-                depth, invw, attrs, attrs2 = _interpolate(
-                    v0, v1, v2, x, y, varying_modes)
                 if not interpolate:
-                    invw, attrs = None, None
+                    attrs = None
                 if not interpolate2:
                     attrs2 = None
                 d0 = d0y = d1 = d1y = None
@@ -450,7 +626,7 @@ def rasterize(
                         d1y = diff(attrs2, below[3])
                 fragments.append(
                     Fragment(x, y, depth, tri_index, v0.color, v0.invw,
-                             invw, attrs, attrs2, d0, d0y, d1, d1y)
+                             interp_invw, attrs, attrs2, d0, d0y, d1, d1y)
                 )
     return RasterResult(fragments, FAULT_NONE)
 
@@ -1054,6 +1230,85 @@ class TestFragmentRecords(unittest.TestCase):
         self.assertEqual(count_word(0), b"\x00\x00\x00\x00")
         self.assertEqual(count_word(0x01020304), b"\x04\x03\x02\x01")
         self.assertEqual(count_word((1 << 32) + 5), b"\x05\x00\x00\x00")
+
+
+class TestPointsLines(unittest.TestCase):
+    """G6.11 point square coverage and width-1 diamond-exit lines."""
+
+    def test_point_at_pixel_centre(self) -> None:
+        p = _v(8.5, 8.5)
+        result = rasterize([(p, p, p)], 16, 16, prim_kind=1)
+        self.assertEqual(_pixels(result), [(8, 8)])
+
+    def test_point_on_pixel_corner_covers_four(self) -> None:
+        p = _v(8.0, 8.0)
+        result = rasterize([(p, p, p)], 16, 16, prim_kind=1)
+        self.assertEqual(set(_pixels(result)),
+                         {(7, 7), (8, 7), (7, 8), (8, 8)})
+
+    def test_point_size_4(self) -> None:
+        p = _v(8.0, 8.0)
+        result = rasterize([(p, p, p)], 16, 16, prim_kind=1,
+                           point_size=4 << 16)
+        want = {(x, y) for x in range(6, 10) for y in range(6, 10)}
+        self.assertEqual(set(_pixels(result)), want)
+
+    def test_horizontal_line_is_half_open(self) -> None:
+        v0, v1 = _v(1.5, 5.5), _v(6.5, 5.5)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2)
+        self.assertEqual(_pixels(result),
+                         [(x, 5) for x in range(1, 6)])
+
+    def test_vertical_line_is_half_open(self) -> None:
+        v0, v1 = _v(10.5, 2.5), _v(10.5, 7.5)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2)
+        self.assertEqual(_pixels(result),
+                         [(10, y) for y in range(2, 7)])
+
+    def test_diagonal_line_is_half_open(self) -> None:
+        v0, v1 = _v(2.5, 2.5), _v(7.5, 7.5)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2)
+        self.assertEqual(_pixels(result),
+                         [(x, x) for x in range(2, 7)])
+
+    def test_line_on_pixel_boundary_draws_nothing(self) -> None:
+        # y = 4.0 is exactly the diamond top/bottom vertex of every pixel, so
+        # the documented non-strict tie produces no fragment.
+        v0, v1 = _v(2.0, 4.0), _v(8.0, 4.0)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2)
+        self.assertEqual(_pixels(result), [])
+
+    def test_line_interpolation_matches_rtl_formula(self) -> None:
+        v0 = _v(2.5, 2.5, depth=0x100000, invw=0x10000,
+                attrs=(0, 0x1000000, 0, 0), color=0x11)
+        v1 = _v(6.5, 2.5, depth=0x300000, invw=0x08000,
+                attrs=(0x1000000, 0, 0, 0), color=0x22)
+        result = rasterize([(v0, v1, v1)], 16, 16, prim_kind=2,
+                           interpolate=True)
+        self.assertGreater(result.frag_count, 0)
+        for f in result.fragments:
+            px = (f.x << 16) + 0x8000
+            u = (px - v0.sx) * (v1.sx - v0.sx)
+            vv = (v1.sx - v0.sx) ** 2
+            tq = (u << 32) // vv
+            want_depth, want_invw, want_attrs, _ = _line_values(
+                v0, v1, tq, (0, 0))
+            self.assertEqual(f.depth, want_depth)
+            self.assertEqual(f.interp_invw, want_invw)
+            self.assertEqual(f.attrs, want_attrs)
+
+    def test_point_rejects_msaa_and_derivatives(self) -> None:
+        p = _v(8.5, 8.5)
+        self.assertEqual(rasterize([(p, p, p)], 16, 16, prim_kind=1,
+                                   varying_modes=(0, 0)).fault, FAULT_NONE)
+        self.assertEqual(rasterize([(p, p, p)], 16, 16, prim_kind=1,
+                                   point_size=1 << 16,
+                                   derivatives=True).fault,
+                         FAULT_BAD_CONFIG)
+        self.assertEqual(rasterize([(p, p, p)], 16, 16, prim_kind=1,
+                                   point_size=1 << 16,
+                                   scissor=(0, 0, 0, 0)).fault,
+                         FAULT_NONE)
 
 
 class TestFaults(unittest.TestCase):

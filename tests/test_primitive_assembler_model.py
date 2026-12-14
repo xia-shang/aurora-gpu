@@ -169,6 +169,55 @@ def clip_polygon(poly: list[ClipVertex], guard: int) -> list[ClipVertex]:
     return poly
 
 
+def clip_point(v: ClipVertex, guard: int, depth_clamp: bool = False) -> bool:
+    """Vulkan point clipping: near/far depth only (guard band is line/triangle).
+
+    A point has no area, so it is dropped when its centre is outside
+    ``0 <= z <= w``; with depth clamp the depth planes are skipped but w must
+    still be positive for the perspective divide.
+    """
+    if v.w <= 0:
+        return False
+    if depth_clamp:
+        return True
+    return v.z >= 0 and v.w - v.z >= 0
+
+
+def clip_line(a: ClipVertex, b: ClipVertex, guard: int,
+              depth_clamp: bool = False) -> list[ClipVertex]:
+    """Clip a 2-vertex line segment against the six clip planes.
+
+    The polygon clipper would treat [a,b] as a closed two-edge polygon and
+    duplicate the wrap edge; this clips the segment once per plane and returns
+    0 or 2 vertices, exactly like ``PrimitiveAssembler.sClipLine``.
+    """
+    for plane in range(2 if depth_clamp else 0, 6):
+        da = _plane_value(plane, a, guard)
+        db = _plane_value(plane, b, guard)
+        ina = da >= 0
+        inb = db >= 0
+        if ina and inb:
+            continue
+        if not ina and not inb:
+            return []
+        t = s64(_trunc_div(da << 32, da - db))
+        isect = ClipVertex(
+            _interp(a.x, b.x, t),
+            _interp(a.y, b.y, t),
+            _interp(a.z, b.z, t),
+            _interp(a.w, b.w, t),
+            0,
+            tuple(_interp_attr(a.attrs[k], b.attrs[k], t) for k in range(4)),
+            tuple(_interp_attr(a.attrs2[k], b.attrs2[k], t)
+                  for k in range(4)),
+        )
+        if ina:
+            b = isect
+        else:
+            a = isect
+    return [a, b]
+
+
 def to_screen(v: ClipVertex, vp: Viewport) -> ScreenVertex:
     w = v.w if v.w > 0 else (1 << 32)
 
@@ -208,7 +257,9 @@ def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
     """Topology position of each component of primitive ``prim``.
 
     Strips swap the first two vertices of every odd triangle (Vulkan winding
-    correction) and fans always start at vertex 0. Mirrors the RTL and ICD.
+    correction) and fans always start at vertex 0. Points and lines duplicate
+    their final vertex into the unused third slot so the caller can keep the
+    three-slot primitive record ABI. Mirrors the RTL and ICD.
     """
     if topology == "list":
         return (3 * prim, 3 * prim + 1, 3 * prim + 2)
@@ -216,6 +267,12 @@ def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
         return (prim + (prim & 1), prim + ((prim & 1) ^ 1), prim + 2)
     if topology == "fan":
         return (0, prim + 1, prim + 2)
+    if topology == "point":
+        return (prim, prim, prim)
+    if topology == "line_list":
+        return (2 * prim, 2 * prim + 1, 2 * prim + 1)
+    if topology == "line_strip":
+        return (prim, prim + 1, prim + 1)
     raise ValueError(f"unknown topology {topology!r}")
 
 
@@ -261,13 +318,19 @@ def primitive_slots(
         if i != len(indices) and indices[i] != reset:
             continue
         length = i - begin
-        for j in range(max(0, length - 2)):
-            if topology == "strip":
-                slots.append((begin + j + (j & 1),
-                              begin + j + ((j & 1) ^ 1),
-                              begin + j + 2))
-            else:
-                slots.append((begin, begin + j + 1, begin + j + 2))
+        if topology == "line_strip":
+            # Each segment of N vertices produces N-1 lines; the second vertex
+            # is duplicated into the unused third slot.
+            for j in range(max(0, length - 1)):
+                slots.append((begin + j, begin + j + 1, begin + j + 1))
+        else:
+            for j in range(max(0, length - 2)):
+                if topology == "strip":
+                    slots.append((begin + j + (j & 1),
+                                  begin + j + ((j & 1) ^ 1),
+                                  begin + j + 2))
+                else:
+                    slots.append((begin, begin + j + 1, begin + j + 2))
         begin = i + 1
     return slots
 
@@ -281,6 +344,12 @@ def primitive_count(topology: str, count: int, *,
             restart=True, index_format=index_format))
     if topology == "list":
         return count // 3
+    if topology == "point":
+        return count
+    if topology == "line_list":
+        return count // 2
+    if topology == "line_strip":
+        return max(0, count - 1)
     return max(0, count - 2)
 
 
@@ -304,6 +373,7 @@ def assemble(
     vertex_base_index: int = 0,
     restart: bool = False,
     index_format: int = 0,
+    depth_clamp: bool = False,
 ) -> Assembled:
     raw = [
         clip_vertex(
@@ -347,11 +417,46 @@ def assemble(
     triangles: list[tuple[ScreenVertex, ScreenVertex, ScreenVertex]] = []
     prim_ids: list[int] = []
     provoking: list[int] = []
+    point = topology == "point"
+    line = topology in ("line_list", "line_strip")
     for t in range(prim_count):
-        tri = [raw[slot(t, k)] for k in range(3)]
-        if any(v is None for v in tri):
+        count = 1 if point else (2 if line else 3)
+        verts = [raw[slot(t, k)] for k in range(count)]
+        if any(v is None for v in verts):
             continue
+        if point:
+            prov = verts[0].payload
+            provoking.append(prov)
+            if not clip_point(verts[0], guard, depth_clamp):
+                continue
+            s = to_screen(verts[0], vp)
+            s = ScreenVertex(s.sx, s.sy, s.depth, s.invw, prov,
+                             s.attrs, s.attrs2)
+            # One screen vertex duplicated into the three-slot record ABI.
+            triangles.append((s, s, s))
+            prim_ids.append(t)
+            continue
+        if line:
+            # Vulkan LAST_VERTEX_CONVENTION (the default): a line's flat
+            # attributes come from the second vertex; FIRST_VERTEX uses the
+            # first.
+            prov = verts[1].payload if provoking_last else verts[0].payload
+            provoking.append(prov)
+            poly = clip_line(verts[0], verts[1], guard, depth_clamp)
+            if len(poly) < 2:
+                continue
+            s0, s1 = to_screen(poly[0], vp), to_screen(poly[1], vp)
+            s0 = ScreenVertex(s0.sx, s0.sy, s0.depth, s0.invw, prov,
+                              s0.attrs, s0.attrs2)
+            s1 = ScreenVertex(s1.sx, s1.sy, s1.depth, s1.invw, prov,
+                              s1.attrs, s1.attrs2)
+            triangles.append((s0, s1, s1))
+            prim_ids.append(t)
+            continue
+        tri = verts
         prov = tri[2].payload if provoking_last else tri[0].payload
+        # Triangle clipping is unchanged: the G6.1 path does not expose depth
+        # clamp in this Python model.
         poly = clip_polygon(
             [ClipVertex(v.x, v.y, v.z, v.w, 0, v.attrs, v.attrs2)
              for v in tri], guard)
@@ -502,9 +607,48 @@ class TestTopology(unittest.TestCase):
         self.assertEqual(topology_positions("strip", 1), (2, 1, 3))
         self.assertEqual(topology_positions("strip", 2), (2, 3, 4))
         self.assertEqual(topology_positions("fan", 3), (0, 4, 5))
+        self.assertEqual(topology_positions("point", 2), (2, 2, 2))
+        self.assertEqual(topology_positions("line_list", 2), (4, 5, 5))
+        self.assertEqual(topology_positions("line_strip", 2), (2, 3, 3))
         self.assertEqual(primitive_count("list", 8), 2)
         self.assertEqual(primitive_count("strip", 5), 3)
         self.assertEqual(primitive_count("fan", 2), 0)
+        self.assertEqual(primitive_count("point", 7), 7)
+        self.assertEqual(primitive_count("line_list", 7), 3)
+        self.assertEqual(primitive_count("line_strip", 7), 6)
+
+    def test_point_and_line_assembly(self) -> None:
+        pts = [(0.0, 0.0, 0.5, 1.0), (0.4, 0.0, 0.5, 1.0)]
+        p = assemble(pts, topology="point", payloads=[0x11, 0x22])
+        self.assertEqual(len(p.triangles), 2)
+        self.assertEqual([t[0].payload for t in p.triangles], [0x11, 0x22])
+        self.assertEqual(p.primitive_ids, [0, 1])
+        line = assemble(pts, topology="line_list", payloads=[0x11, 0x22])
+        self.assertEqual(len(line.triangles), 1)
+        self.assertEqual(line.triangles[0][0].payload, 0x22)
+        first = assemble(pts, topology="line_list", payloads=[0x11, 0x22],
+                         provoking_last=False)
+        self.assertEqual(first.triangles[0][0].payload, 0x11)
+
+    def test_line_strip_restart(self) -> None:
+        verts = [(-0.8, -0.5, 0.5, 1.0), (0.0, -0.5, 0.5, 1.0),
+                 (0.0, 0.5, 0.5, 1.0), (0.8, -0.5, 0.5, 1.0),
+                 (0.8, 0.5, 0.5, 1.0)]
+        model = assemble(verts, topology="line_strip",
+                         indices=[0, 1, 2, 0xFFFF, 3, 4],
+                         payloads=[0x11, 0x22, 0x33, 0x44, 0x55],
+                         restart=True)
+        self.assertEqual(model.primitive_ids, [0, 1, 2])
+        self.assertEqual([t[0].payload for t in model.triangles],
+                         [0x22, 0x33, 0x55])
+
+    def test_line_guard_band_clip(self) -> None:
+        # A segment with one endpoint behind the camera is clipped, not
+        # dropped; the surviving part starts at the near plane.
+        model = assemble([(-0.5, -0.5, -1.0, 1.0), (0.0, 0.0, 0.5, 1.0)],
+                         topology="line_list")
+        self.assertEqual(len(model.triangles), 1)
+        self.assertEqual(len(model.triangles[0]), 3)
 
     def test_strip_winding_and_provoking(self) -> None:
         verts = [(-0.7, -0.6, 0.5, 1.0), (0.0, -0.6, 0.5, 1.0),
