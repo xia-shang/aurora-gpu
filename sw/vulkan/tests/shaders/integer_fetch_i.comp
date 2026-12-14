@@ -1,0 +1,14 @@
+#version 450
+// Signed integer sampled image texelFetch (isampler2D -> ivec4, OpImageFetch
+// -> TLD).  Negative 8-bit texels must arrive sign-extended to 32 bits.
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform isampler2D iTex;
+layout(std430, set = 0, binding = 1) buffer Out { ivec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3);
+    data[i] = texelFetch(iTex, ivec2(x, y), 0);
+}

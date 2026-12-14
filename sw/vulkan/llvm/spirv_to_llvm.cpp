@@ -416,6 +416,11 @@ struct Emitted {
     // fills; it is emitted as an immediate into the texture intrinsics.
     bool sampled_image = false;
     bool image_only = false;  // OpTypeImage (texelFetch) instead of sampler2D
+    // Integer sampled-image element type: 32-bit uint (usampler2D) or int
+    // (isampler2D).  The result must be uvec4/ivec4, never silently converted
+    // to float.
+    bool sampled_int = false;
+    bool sampled_signed = false;
     uint32_t tex_desc = 0;
     // Opaque storage-image handle (`layout(rgba8) uniform image2D`): the
     // constant-bank byte offset of the storage-image descriptor.
@@ -985,6 +990,33 @@ private:
         *out = it->second.words[0];
         return true;
     }
+    // Sampled-image component type from an OpTypeImage.  Supported are
+    // 32-bit float (sampler2D/sampler2DShadow), 32-bit unsigned (usampler2D)
+    // and 32-bit signed (isampler2D).  The sampled type drives both result
+    // type validation and the integer TEX/TLD intrinsic selection.
+    bool sampled_type_info(const Type* image, bool* is_int, bool* is_signed,
+                           const std::string& label,
+                           std::string* error) const {
+        if (!image || image->kind != Type::Image)
+            return fail(error, label + " has no OpTypeImage");
+        const Type* st = type_of(image->elem);
+        if (!st)
+            return fail(error, label + " has an unknown sampled type");
+        if (st->kind == Type::Float && st->width == 32) {
+            *is_int = false;
+            *is_signed = false;
+            return true;
+        }
+        if (st->kind == Type::Int && st->width == 32) {
+            *is_int = true;
+            *is_signed = st->is_signed;
+            return true;
+        }
+        return fail(error, label +
+                               " has an unsupported sampled type (only "
+                               "32-bit float/uint/int sampled images are "
+                               "supported)");
+    }
     uint32_t array_stride(uint32_t type_id) const {
         auto dit = decorations_.find(type_id);
         if (dit != decorations_.end() && dit->second.has_stride &&
@@ -1230,28 +1262,37 @@ private:
                                             "' is missing a descriptor slot");
                         break;
                     }
+                    const Type* sample_img = nullptr;
                     if (pt->kind == Type::Image) {
+                        sample_img = pt;
                         if (pt->image_dim != 1 || pt->image_depth > 1 ||
                             pt->image_arrayed != 0 || pt->image_ms != 0 ||
                             pt->image_sampled != 1)
                             return fail(error,
                                         "image '" + label +
                                             "' is outside the sampled 2D "
-                                            "RGBA8 subset");
+                                            "subset");
                     } else {
                         const Type* it = type_of(pt->elem);
                         if (!it || it->kind != Type::Image)
                             return fail(error,
                                         "sampled image '" + label +
                                             "' has a bad image type");
+                        sample_img = it;
                         if (it->image_dim != 1 || it->image_depth > 1 ||
                             it->image_arrayed != 0 || it->image_ms != 0 ||
                             it->image_sampled != 1)
                             return fail(error,
                                         "sampled image '" + label +
                                             "' is outside the sampled 2D "
-                                            "RGBA8 subset");
+                                            "subset");
                     }
+                    bool sampled_int = false, sampled_signed = false;
+                    if (!sampled_type_info(sample_img, &sampled_int,
+                                           &sampled_signed,
+                                           "sampled image '" + label + "'",
+                                           error))
+                        return false;
                     if (texture_slots_.find(kv.first) ==
                         texture_slots_.end())
                         return fail(error, "sampled image '" + label +
@@ -1401,12 +1442,15 @@ private:
         struct D {
             uint32_t set, binding, id;
             aurora::BindingSlot::Kind kind;
+            aurora::BindingSlot::SampledType sampled;
             uint32_t count;
         };
         std::vector<D> descs;
         for (const auto& kv : variables_) {
             const Variable& v = kv.second;
             aurora::BindingSlot::Kind kind = aurora::BindingSlot::Kind::Buffer;
+            aurora::BindingSlot::SampledType sampled =
+                aurora::BindingSlot::SampledType::Float;
             if (v.storage == StorageUniformConstant) {
                 const Type* vt = type_of(v.type);
                 const Type* pt =
@@ -1421,6 +1465,17 @@ private:
                                 "declare a combined `sampler2D`");
                 if (pt->kind == Type::SampledImage) {
                     kind = aurora::BindingSlot::Kind::SampledImage;
+                    const Type* it = type_of(pt->elem);
+                    bool is_int = false, is_signed = false;
+                    if (!sampled_type_info(it, &is_int, &is_signed,
+                                           "sampled image '" + v.name + "'",
+                                           error))
+                        return false;
+                    sampled = !is_int
+                                  ? aurora::BindingSlot::SampledType::Float
+                                  : (is_signed
+                                         ? aurora::BindingSlot::SampledType::Sint
+                                         : aurora::BindingSlot::SampledType::Uint);
                 } else if (pt->kind == Type::Image) {
                     if (pt->image_sampled == 2) {
                         // G5 storage image: one 2D layer, no MS, no array.
@@ -1452,6 +1507,17 @@ private:
                         kind = aurora::BindingSlot::Kind::StorageImage;
                     } else {
                         kind = aurora::BindingSlot::Kind::SampledImage;
+                        bool is_int = false, is_signed = false;
+                        if (!sampled_type_info(
+                                pt, &is_int, &is_signed,
+                                "sampled image '" + v.name + "'", error))
+                            return false;
+                        sampled =
+                            !is_int
+                                ? aurora::BindingSlot::SampledType::Float
+                                : (is_signed
+                                       ? aurora::BindingSlot::SampledType::Sint
+                                       : aurora::BindingSlot::SampledType::Uint);
                     }
                 } else {
                     return fail(error,
@@ -1508,7 +1574,7 @@ private:
                 return fail(error, "descriptor variable '" + v.name +
                                        "' is missing DescriptorSet/Binding");
             descs.push_back({dit->second.set, dit->second.binding, kv.first,
-                             kind, count});
+                             kind, sampled, count});
         }
         std::sort(descs.begin(), descs.end(), [](const D& a, const D& b) {
             if (a.set != b.set) return a.set < b.set;
@@ -1519,6 +1585,7 @@ private:
             slot.set = descs[i].set;
             slot.binding = descs[i].binding;
             slot.kind = descs[i].kind;
+            slot.sampled = descs[i].sampled;
             slot.count = descs[i].count;
             if (!opts_.binding_offsets.empty()) {
                 auto it = opts_.binding_offsets.find({slot.set, slot.binding});
@@ -1947,6 +2014,9 @@ private:
                  "declare float @aurora.texture_sample_dref_grad"
                  "(i32, float, float, float, float, float, float, float)",
                  "declare float @aurora.texture_fetch(i32, i32, i32, i32)",
+                 "declare i32 @aurora.texture_sample_i32"
+                 "(i32, float, float, i32)",
+                 "declare i32 @aurora.texture_fetch_i32(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_load(i32, i32, i32)",
                  "declare void @aurora.storage_image_store(i32, i32, i32, i32)",
                  "declare i32 @aurora.storage_image_dim(i32, i32)",
@@ -2852,9 +2922,18 @@ private:
                 return fail(error,
                             "OpLoad of a sampled image must produce an image "
                             "type");
+            const Type* img = rt->kind == Type::Image
+                                  ? rt
+                                  : type_of(rt->elem);
+            bool sampled_int = false, sampled_signed = false;
+            if (!sampled_type_info(img, &sampled_int, &sampled_signed,
+                                   "OpLoad of a sampled image", error))
+                return false;
             Emitted e;
             e.sampled_image = true;
             e.image_only = rt->kind == Type::Image;
+            e.sampled_int = sampled_int;
+            e.sampled_signed = sampled_signed;
             e.tex_desc = p.tex_desc;
             e.uniform = true;
             values_[result_id] = e;
@@ -4168,6 +4247,31 @@ private:
                                    " result must have 32-bit float components");
         return true;
     }
+    // Sampled-image result type must match the OpTypeImage sampled type
+    // exactly: vec4 for sampler2D, uvec4 for usampler2D, ivec4 for
+    // isampler2D.  Integer texels are never converted to float.
+    bool sampled_result_type(uint32_t type_id, bool is_int, bool is_signed,
+                             const char* what, std::string* error) {
+        const Type* t = type_of(type_id);
+        if (!t || t->kind != Type::Vector || t->count != 4)
+            return fail(error, std::string(what) +
+                                   " result must be a 4-component vector");
+        const Type* e = type_of(t->elem);
+        if (!is_int) {
+            if (!e || e->kind != Type::Float || e->width != 32)
+                return fail(error, std::string(what) +
+                                       " result must be vec4 for a float "
+                                       "sampled image");
+            return true;
+        }
+        const char* want = is_signed ? "ivec4" : "uvec4";
+        if (!e || e->kind != Type::Int || e->width != 32 ||
+            e->is_signed != is_signed)
+            return fail(error, std::string(what) + " result must be " + want +
+                                   " for an integer sampled image (integer "
+                                   "texels are not converted to float)");
+        return true;
+    }
 
     bool image_sample(const Insn& ins, bool explicit_lod, std::string* error) {
         const char* what =
@@ -4175,8 +4279,6 @@ private:
                          : "OpImageSampleImplicitLod";
         if (ins.args.size() < 4)
             return fail(error, std::string("malformed ") + what);
-        if (!image_result_type(ins.args[0], what, error))
-            return false;
         const uint32_t result_id = ins.args[1];
         Emitted image, coord;
         if (!operand(ins.args[2], &image, error) ||
@@ -4184,8 +4286,11 @@ private:
             return false;
         if (!image.sampled_image || image.image_only)
             return fail(error,
-                        "OpImageSampleImplicitLod requires a loaded combined "
-                        "`sampler2D`");
+                        "OpImageSampleExplicitLod/ImplicitLod requires a "
+                        "loaded combined `sampler2D`/`usampler2D`/`isampler2D`");
+        if (!sampled_result_type(ins.args[0], image.sampled_int,
+                                 image.sampled_signed, what, error))
+            return false;
         if (explicit_lod) {
             // Compute shaders have no derivatives, so glslang emits
             // `texture()` as OpImageSampleExplicitLod with `Lod 0`.  Accept
@@ -4210,7 +4315,15 @@ private:
         }
         if (!coord.is_vector() || coord.count() < 2)
             return fail(error,
-                        "OpImageSampleImplicitLod coordinate must be a vec2");
+                        std::string(what) + " coordinate must be a vec2");
+        // Integer formats have no filtering or mip LODs: implicit-LOD
+        // sampling (TEX.GRAD) is rejected loudly instead of silently
+        // returning floats or picking a mip level.
+        if (image.sampled_int && !explicit_lod)
+            return fail(error,
+                        "implicit-LOD sampling of integer sampled images is "
+                        "not supported (use texelFetch or explicit Lod 0 with "
+                        "nearest filtering)");
         // G6.6f: implicit LOD is computed on the TMU from the UV gradients.
         // They come from the fragment derivative staging area, so the sampled
         // coordinate must trace back to a smooth/noperspective fragment input
@@ -4232,25 +4345,34 @@ private:
                             "itself");
         }
         Emitted out;
-        out.ty = "float";
+        const bool int_result = image.sampled_int;
+        out.ty = int_result ? "i32" : "float";
         out.uniform = false;
         for (uint32_t c = 0; c < 4; ++c) {
             Emitted ce;
-            ce.ty = "float";
+            ce.ty = out.ty;
             ce.uniform = false;
-            ce.text = tmp_expr(
-                explicit_lod
-                    ? "call float @aurora.texture_sample(i32 " +
-                          std::to_string(image.tex_desc) + ", float " +
-                          coord.comp(0).text + ", float " +
-                          coord.comp(1).text + ", i32 " + std::to_string(c) +
-                          ")"
-                    : "call float @aurora.texture_sample_grad(i32 " +
-                          std::to_string(image.tex_desc) + ", float " +
-                          coord.comp(0).text + ", float " +
-                          coord.comp(1).text + ", float " + gxu +
-                          ", float " + gxv + ", float " + gyu + ", float " +
-                          gyv + ", i32 " + std::to_string(c) + ")");
+            if (int_result) {
+                ce.text = tmp_expr(
+                    "call i32 @aurora.texture_sample_i32(i32 " +
+                    std::to_string(image.tex_desc) + ", float " +
+                    coord.comp(0).text + ", float " + coord.comp(1).text +
+                    ", i32 " + std::to_string(c) + ")");
+            } else {
+                ce.text = tmp_expr(
+                    explicit_lod
+                        ? "call float @aurora.texture_sample(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", i32 " + std::to_string(c) +
+                              ")"
+                        : "call float @aurora.texture_sample_grad(i32 " +
+                              std::to_string(image.tex_desc) + ", float " +
+                              coord.comp(0).text + ", float " +
+                              coord.comp(1).text + ", float " + gxu +
+                              ", float " + gxv + ", float " + gyu + ", float " +
+                              gyv + ", i32 " + std::to_string(c) + ")");
+            }
             out.comps.push_back(ce);
         }
         values_[result_id] = out;
@@ -4277,6 +4399,10 @@ private:
             return fail(error, std::string(what) +
                                    " requires a loaded combined "
                                    "`sampler2DShadow`");
+        if (image.sampled_int)
+            return fail(error, std::string(what) +
+                                   " requires a float sampled image "
+                                   "(sampler2DShadow)");
         if (!coord.is_vector() || coord.count() < 2)
             return fail(error, std::string(what) +
                                    " coordinate must be a vec2");
@@ -4336,7 +4462,6 @@ private:
 
     bool image_fetch(const Insn& ins, std::string* error) {
         if (ins.args.size() < 4) return fail(error, "malformed OpImageFetch");
-        if (!image_result_type(ins.args[0], "OpImageFetch", error)) return false;
         const uint32_t result_id = ins.args[1];
         Emitted image, coord;
         if (!operand(ins.args[2], &image, error) ||
@@ -4345,7 +4470,10 @@ private:
         if (!image.sampled_image || !image.image_only)
             return fail(error,
                         "OpImageFetch requires a loaded 2D image "
-                        "(`uniform texture2D`)");
+                        "(`uniform texture2D`/`utexture2D`/`itexture2D`)");
+        if (!sampled_result_type(ins.args[0], image.sampled_int,
+                                 image.sampled_signed, "OpImageFetch", error))
+            return false;
         // glslang emits `Lod 0` for texelFetch(..., 0) even though the fetch
         // is unfiltered; accept that exact form and reject anything that
         // would need mip levels, offsets or a sample index.
@@ -4369,17 +4497,26 @@ private:
                 return fail(error,
                             "OpImageFetch coordinate must be 32-bit integer");
         Emitted out;
-        out.ty = "float";
+        const bool int_result = image.sampled_int;
+        out.ty = int_result ? "i32" : "float";
         out.uniform = false;
         for (uint32_t c = 0; c < 4; ++c) {
             Emitted ce;
-            ce.ty = "float";
+            ce.ty = out.ty;
             ce.uniform = false;
-            ce.text = tmp_expr(
-                "call float @aurora.texture_fetch(i32 " +
-                std::to_string(image.tex_desc) + ", i32 " +
-                coord.comp(0).text + ", i32 " + coord.comp(1).text +
-                ", i32 " + std::to_string(c) + ")");
+            if (int_result) {
+                ce.text = tmp_expr(
+                    "call i32 @aurora.texture_fetch_i32(i32 " +
+                    std::to_string(image.tex_desc) + ", i32 " +
+                    coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                    ", i32 " + std::to_string(c) + ")");
+            } else {
+                ce.text = tmp_expr(
+                    "call float @aurora.texture_fetch(i32 " +
+                    std::to_string(image.tex_desc) + ", i32 " +
+                    coord.comp(0).text + ", i32 " + coord.comp(1).text +
+                    ", i32 " + std::to_string(c) + ")");
+            }
             out.comps.push_back(ce);
         }
         values_[result_id] = out;

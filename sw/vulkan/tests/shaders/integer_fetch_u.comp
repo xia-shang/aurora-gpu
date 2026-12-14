@@ -1,0 +1,13 @@
+#version 450
+// Integer sampled image texelFetch (usampler2D -> uvec4, OpImageFetch -> TLD).
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) uniform usampler2D uTex;
+layout(std430, set = 0, binding = 1) buffer Out { uvec4 data[]; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    int x = int(i & 7u);
+    int y = int(i >> 3);
+    data[i] = texelFetch(uTex, ivec2(x, y), 0);
+}

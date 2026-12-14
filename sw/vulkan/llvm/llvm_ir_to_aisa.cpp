@@ -1729,8 +1729,11 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         return true;
     }
     if (name == "@aurora.texture_sample" ||
-        name == "@aurora.texture_fetch") {
-        const bool sample = name == "@aurora.texture_sample";
+        name == "@aurora.texture_fetch" ||
+        name == "@aurora.texture_sample_i32" ||
+        name == "@aurora.texture_fetch_i32") {
+        const bool sample = name == "@aurora.texture_sample" ||
+                            name == "@aurora.texture_sample_i32";
         int64_t desc = 0, comp = 0;
         if (!int_arg(0, &desc) || !int_arg(3, &comp)) return false;
         if (desc < 0 || desc + abi::TEXTURE_DESCRIPTOR_BYTES > 0x10000)
