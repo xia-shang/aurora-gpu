@@ -89,9 +89,12 @@ struct GraphicsInfo {
     bool has_position = false;
     // Fragment shader executes OpKill/OpDemoteToHelperInvocation.  The
     // fragment output record then carries a 32-bit discard status word at
-    // byte 16 (the colour remains at 0); the ROP skips fragments whose status
-    // is non-zero.
+    // `discard_offset` (the colour outputs remain at 16*location); the ROP
+    // skips fragments whose status is non-zero.  `discard_offset` is 16 for a
+    // single colour output (the legacy layout) and 16*(N+1) when the shader
+    // writes N colour outputs, so it never overlaps a colour slot.
     bool has_discard = false;
+    uint32_t discard_offset = 16;
     // Highest byte offset used by OpLoad/OpStore on a PushConstant variable.
     // The ICD checks this against the VkPipelineLayout push-constant ranges.
     uint32_t push_constant_bytes = 0;

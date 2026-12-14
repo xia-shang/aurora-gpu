@@ -9,8 +9,10 @@ depth-tested cube + textured cube demos, plus compute **and a 64×64
 triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
 available).
 The graphics subset is
-one linear RGBA8 colour attachment plus an optional linear D32_SFLOAT depth
-attachment, triangle list, replace blend, depth test/write, (G6 software
+one to four linear colour attachments on the 1x path (RGBA8, RGB10A2 and
+sRGB8_ALPHA8 per target; RGBA16 stays single-target) plus an optional linear
+D32_SFLOAT depth attachment, triangle list, per-target replace/blend and
+channel masks, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
 nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
 4× MSAA colour/depth attachments with a resolve attachment or
@@ -70,7 +72,7 @@ graphics subset and measured cycle counts are in
 | Instance / device / queue | One device, one compute+transfer queue | Vulkan 1.3 device |
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers); **indirect draw/indexed draw/dispatch and bounded indirect-count** | Full subset below |
-| Render pass / graphics | Colour + optional D32 depth attachment, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT/subpasses, dynamic resolve, blending, MSAA, quads/lines, early-Z |
+| Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT with MSAA or dynamic rendering, subpasses, depth resolve, quads/lines |
 | Textures / samplers | **G6 software + RTL TMU increments 1–4:** sampled 2D images (RGBA8 UNORM/sRGB, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with fixed LOD/bias and trilinear blending; `OpImageSampleImplicitLod` and `OpImageFetch` lower to class-5 `TEX`/`TLD` (`TXL` for raw kernels). The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode. | Derivative LOD, derivative-based (elliptical) anisotropy, cube/array/3D, Vulkan integer sampled formats, ASTC, 4 TMUs/SM, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp pools only: create/destroy, host and command-buffer reset, 32/64-bit results with availability; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion and pipeline-statistics pools are rejected loudly because no bounded counter exists | Occlusion/pipeline statistics with hardware counters |
@@ -386,15 +388,15 @@ pending` and non-buffer partial binding are rejected at layout creation.
 | Descriptor arrays | fixed 1..32 storage/uniform buffers, dynamic uniform/non-uniform index, variable count, partially bound, update-after-bind storage buffers | runtime arrays, image arrays, variable count on a non-last binding, >32 elements |
 
 ## 6. Render-pass mapping
-Implemented by `sw/vulkan` for one colour attachment plus an optional
-`D32_SFLOAT` depth attachment and one subpass (the `Aurora` column names the
+Implemented by `sw/vulkan` for one to four colour attachments plus an
+optional shared `D32_SFLOAT` depth attachment and one subpass (the `Aurora` column names the
 equivalent hardware stage; the reference backend executes it in software).
 
 | Vulkan | Aurora |
 |---|---|
-| Colour attachment image | linear/2D RGBA8 image BO |
+| Colour attachment images | linear/2D image BOs; 1–4 attachments in order 0..N-1 |
 | Depth attachment image | linear/2D D32_SFLOAT image BO |
-| `loadOp = CLEAR` (colour) | CP `FILL` with `pClearValues[0]` before the draw |
+| `loadOp = CLEAR` (colour) | one fill per attachment with `pClearValues[i]` before the draw |
 | `loadOp = CLEAR` (depth) | CP `FILL` with `pClearValues[1].depthStencil.depth`, default 1.0 |
 | `loadOp = LOAD` | preserve image contents |
 | `storeOp = STORE` | ROP writes colour/depth |
@@ -409,7 +411,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 | Area | Supported | Gaps |
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4× (4× attachment-only), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, 8× MSAA, multisampled sampling/copy |
-| Render pass | 1 colour attachment + optional D32 depth attachment (index 1) + optional 1× colour resolve attachment, `CLEAR`/`LOAD`/`DONT_CARE`, `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted | >1 colour attachment, multiple subpasses, stencil, depth resolve, multiview |
+| Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32 depth at index N + optional 1× colour resolve (1 colour only), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted; MRT is 1x only and dynamic-rendering MRT is rejected | >4 colour attachments, MRT with MSAA/dynamic rendering, multiple subpasses, depth resolve, multiview |
 | Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), mapped image memory | image↔image copies, blits, multisampled copies |

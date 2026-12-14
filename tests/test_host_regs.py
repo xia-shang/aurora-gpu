@@ -51,7 +51,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "MCU_EXT_END", "L1_V2_BASE", "L1_READ_MISSES", "L1_LINE_BYTES",
             "L1_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_RESUME",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MAX", "ROP_HIZ",
-            "ROP_HIZ_TILES", "ROP_HIZ_CYCLES", "ASM_DEPTH_CLAMP", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
+            "ROP_HIZ_TILES", "ROP_HIZ_CYCLES", "ASM_DEPTH_CLAMP",
+            "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
             "CP_CTX_PREEMPT_STATUS", "CP_CTX_PREEMPT_CYCLES",
             "CP_CTX_RESUME",
         ):
@@ -89,7 +90,10 @@ class TestHostMmioWindows(unittest.TestCase):
                            self.regs["ROP_DEPTH_BOUNDS_MAX"] + 4))
         hiz = set(range(self.regs["ROP_HIZ_TILES"],
                         self.regs["ROP_HIZ_CYCLES"] + 4))
-        for name, block in (("depth bounds", bounds), ("Hi-Z", hiz)):
+        mrt = set(range(self.regs["ROP_COLOR_COUNT"],
+                        self.regs["ROP_CLEAR_COLOR0_3"] + 4))
+        for name, block in (("depth bounds", bounds), ("Hi-Z", hiz),
+                            ("MRT", mrt)):
             self.assertFalse(block & pre, f"{name} overlaps preemption")
             self.assertFalse(block & mcu, f"{name} overlaps the MCU")
             self.assertFalse(block & l1, f"{name} overlaps L1D")
@@ -170,6 +174,11 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_HIZ_FRAGS_SKIPPED": "ROP_HIZ_FRAGS_SKIPPED",
             "REG_ROP_HIZ_CYCLES": "ROP_HIZ_CYCLES",
             "REG_ASM_DEPTH_CLAMP": "ASM_DEPTH_CLAMP",
+            "REG_ROP_COLOR_COUNT": "ROP_COLOR_COUNT",
+            "REG_ROP_COLOR_BASE1": "ROP_COLOR_BASE1",
+            "REG_ROP_COLOR_FORMAT3": "ROP_COLOR_FORMAT3",
+            "REG_ROP_BLEND_MODE2": "ROP_BLEND_MODE2",
+            "REG_ROP_WRITE_MASK3": "ROP_WRITE_MASK3",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

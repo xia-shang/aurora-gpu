@@ -3396,7 +3396,8 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
                    VK_ERROR_FEATURE_NOT_PRESENT,
                "2x multisampled image rejected (only fixed-pattern 4x)");
     }
-    // Two colour attachments (no depth reference) are rejected.
+    // G6.9: two colour attachments (no depth reference) are now a valid
+    // render pass. Five are outside the bounded subset (covered by test_mrt).
     {
         VkAttachmentDescription att[2]{};
         for (auto& a : att) {
@@ -3423,8 +3424,9 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
         rpi.pSubpasses = &sub;
         VkRenderPass out = VK_NULL_HANDLE;
         EXPECT(vkCreateRenderPass(ctx.device, &rpi, nullptr, &out) ==
-                   VK_ERROR_FORMAT_NOT_SUPPORTED,
-               "two colour attachments rejected (second slot must be depth)");
+                   VK_SUCCESS,
+               "two colour attachments accepted (G6.9 MRT)");
+        if (out) vkDestroyRenderPass(ctx.device, out, nullptr);
     }
     // G6.8: D24_UNORM_S8_UINT and D32_SFLOAT_S8_UINT are ROP v2 depth/
     // stencil attachments; D16 is still rejected.
@@ -3582,6 +3584,531 @@ bool test_unsupported(GfxContext& ctx, VkRenderPass rp) {
 }
 
 }  // namespace
+
+
+// G6.9: up to four colour attachments on the 1x path. The RTL driver runs
+// this mode on RefBackend and SimBackend and requires every dumped attachment
+// to match byte for byte. `AURORA_VK_MRT_OUT` selects the dump directory.
+bool test_mrt(GfxContext& ctx, const char* outdir) {
+    const uint32_t W = 32, H = 32;
+    bool ok = true;
+    std::string out_prefix = outdir ? std::string(outdir) : std::string();
+    auto write_out = [&](const std::string& name, const void* data,
+                         size_t bytes) {
+        if (out_prefix.empty()) return;
+        std::ofstream f(out_prefix + "/" + name, std::ios::binary);
+        f.write(static_cast<const char*>(data),
+                static_cast<std::streamsize>(bytes));
+    };
+    auto u8 = [](float v) {
+        if (!(v > 0.0f)) return uint8_t(0);
+        if (v >= 1.0f) return uint8_t(255);
+        return static_cast<uint8_t>(std::lround(v * 255.0f));
+    };
+    auto map_img = [&](Image& img) -> uint8_t* {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return nullptr;
+        return static_cast<uint8_t*>(p);
+    };
+    auto unmap_img = [&](Image& img) {
+        vkUnmapMemory(ctx.device, img.memory);
+    };
+
+    const VkFormat formats[4] = {
+        VK_FORMAT_R8G8B8A8_UNORM,
+        VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+        VK_FORMAT_R8G8B8A8_SRGB,
+        VK_FORMAT_R8G8B8A8_UNORM,
+    };
+    const float clears[4][4] = {
+        {0.50f, 0.25f, 0.125f, 1.0f},
+        {0.10f, 0.20f, 0.30f, 0.80f},
+        {0.20f, 0.40f, 0.60f, 0.80f},  // LOAD: pre-filled before the pass
+        {0.0f, 0.0f, 0.0f, 0.0f},      // DONT_CARE: initialized to zero
+    };
+    const VkAttachmentLoadOp load_ops[4] = {
+        VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_LOAD_OP_CLEAR,
+        VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_LOAD_OP_DONT_CARE};
+
+    Image colors[4];
+    Image depth;
+    for (int i = 0; i < 4; ++i) {
+        ok = create_image_format(ctx, &colors[i], W, H, formats[i],
+                                 VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
+                                 VK_IMAGE_ASPECT_COLOR_BIT) && ok;
+    }
+    ok = create_image_format(ctx, &depth, W, H, VK_FORMAT_D32_SFLOAT,
+                             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+                             VK_IMAGE_ASPECT_DEPTH_BIT) && ok;
+    if (!ok) return false;
+    // Attachment 2 uses loadOp LOAD: seed its raw RGBA8 bytes directly so the
+    // preserved value is independent of the clear/format conversion path.
+    const uint8_t prefill[4] = {0x33, 0x66, 0x99, 0xCC};
+    {
+        uint8_t* p = map_img(colors[2]);
+        if (!p) return false;
+        for (uint32_t y = 0; y < H; ++y)
+            for (uint32_t x = 0; x < W; ++x)
+                std::memcpy(p + (static_cast<size_t>(y) * W + x) * 4,
+                            prefill, 4);
+        unmap_img(colors[2]);
+    }
+
+    VkAttachmentDescription att[5]{};
+    for (int i = 0; i < 4; ++i) {
+        att[i].format = formats[i];
+        att[i].samples = VK_SAMPLE_COUNT_1_BIT;
+        att[i].loadOp = load_ops[i];
+        att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+        att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+        att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        att[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+    }
+    att[4].format = VK_FORMAT_D32_SFLOAT;
+    att[4].samples = VK_SAMPLE_COUNT_1_BIT;
+    att[4].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+    att[4].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+    att[4].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+    att[4].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+    att[4].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    att[4].finalLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+
+    VkAttachmentReference cref[4]{};
+    for (int i = 0; i < 4; ++i)
+        cref[i] = {static_cast<uint32_t>(i),
+                   VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+    VkAttachmentReference dref{4,
+        VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+    VkSubpassDescription sub{};
+    sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+    sub.colorAttachmentCount = 4;
+    sub.pColorAttachments = cref;
+    sub.pDepthStencilAttachment = &dref;
+    VkRenderPassCreateInfo rpi{};
+    rpi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+    rpi.attachmentCount = 5;
+    rpi.pAttachments = att;
+    rpi.subpassCount = 1;
+    rpi.pSubpasses = &sub;
+    VkRenderPass rp = VK_NULL_HANDLE;
+    ok = vkCreateRenderPass(ctx.device, &rpi, nullptr, &rp) == VK_SUCCESS && ok;
+
+    VkImageView views[5] = {colors[0].view, colors[1].view, colors[2].view,
+                            colors[3].view, depth.view};
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    VkFramebufferCreateInfo fbi{};
+    fbi.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
+    fbi.renderPass = rp;
+    fbi.attachmentCount = 5;
+    fbi.pAttachments = views;
+    fbi.width = W;
+    fbi.height = H;
+    fbi.layers = 1;
+    ok = vkCreateFramebuffer(ctx.device, &fbi, nullptr, &fb) == VK_SUCCESS && ok;
+
+    VkShaderModule vs = make_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
+    VkShaderModule fs = make_module(
+        ctx, std::string(AURORA_SPV_DIR) + "/mrt.frag.spv");
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+    VkVertexInputBindingDescription bind{0, sizeof(Vertex),
+                                         VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription vattrs[2]{};
+    vattrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                 static_cast<uint32_t>(offsetof(Vertex, pos))};
+    vattrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                 static_cast<uint32_t>(offsetof(Vertex, color))};
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.vertexBindingDescriptionCount = 1;
+    vis.pVertexBindingDescriptions = &bind;
+    vis.vertexAttributeDescriptionCount = 2;
+    vis.pVertexAttributeDescriptions = vattrs;
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0, 0, static_cast<float>(W), static_cast<float>(H), 0, 1};
+    VkRect2D sc{{0, 0}, {W, H}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineDepthStencilStateCreateInfo ds{};
+    ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
+    ds.depthTestEnable = VK_TRUE;
+    ds.depthWriteEnable = VK_TRUE;
+    ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipelineColorBlendAttachmentState cba[4]{};
+    cba[0].blendEnable = VK_FALSE;
+    cba[0].colorWriteMask = 0xF;
+    cba[1].blendEnable = VK_TRUE;
+    cba[1].srcColorBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba[1].dstColorBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba[1].colorBlendOp = VK_BLEND_OP_ADD;
+    cba[1].srcAlphaBlendFactor = VK_BLEND_FACTOR_SRC_ALPHA;
+    cba[1].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA;
+    cba[1].alphaBlendOp = VK_BLEND_OP_ADD;
+    cba[1].colorWriteMask = 0x7;  // RGB only: alpha keeps the destination
+    cba[2].blendEnable = VK_TRUE;
+    cba[2].srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba[2].dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba[2].colorBlendOp = VK_BLEND_OP_ADD;
+    cba[2].srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba[2].dstAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    cba[2].alphaBlendOp = VK_BLEND_OP_ADD;
+    cba[2].colorWriteMask = 0xF;
+    cba[3].blendEnable = VK_FALSE;
+    cba[3].colorWriteMask = 0x5;  // R and B only
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 4;
+    cbs.pAttachments = cba;
+    VkGraphicsPipelineCreateInfo gp{};
+    gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    gp.stageCount = 2;
+    gp.pStages = stages;
+    gp.pVertexInputState = &vis;
+    gp.pInputAssemblyState = &ias;
+    gp.pViewportState = &vps;
+    gp.pRasterizationState = &rs;
+    gp.pMultisampleState = &ms;
+    gp.pDepthStencilState = &ds;
+    gp.pColorBlendState = &cbs;
+    gp.layout = layout;
+    gp.renderPass = rp;
+    gp.subpass = 0;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    VkResult pr = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1,
+                                            &gp, nullptr, &pipe);
+    EXPECT(pr == VK_SUCCESS, "MRT graphics pipeline created");
+    ok = pr == VK_SUCCESS && ok;
+
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    void* vb_map = nullptr;
+    if (vb) {
+        VK_CHECK(vkMapMemory(ctx.device, vb_mem, 0, VK_WHOLE_SIZE, 0,
+                             &vb_map));
+        std::memcpy(vb_map, kVertices, sizeof(kVertices));
+        vkUnmapMemory(ctx.device, vb_mem);
+    }
+
+    if (!run_commands(ctx)) return false;
+    VkClearValue cvals[5]{};
+    for (int i = 0; i < 4; ++i)
+        for (int c = 0; c < 4; ++c) cvals[i].color.float32[c] = clears[i][c];
+    cvals[4].depthStencil.depth = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {W, H}};
+    rbi.clearValueCount = 5;
+    rbi.pClearValues = cvals;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+    VkDeviceSize off = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+    vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    // ---- host self-checks on covered / uncovered pixels -------------------
+    const uint32_t cx = W / 2, cy = H / 2;   // inside the triangle
+    const uint32_t ox = 1, oy = 1;           // outside
+    uint8_t* c0 = map_img(colors[0]);
+    uint8_t* c1 = map_img(colors[1]);
+    uint8_t* c2 = map_img(colors[2]);
+    uint8_t* c3 = map_img(colors[3]);
+    if (!c0 || !c1 || !c2 || !c3) {
+        ok = false;
+    } else {
+        const size_t i = (static_cast<size_t>(cy) * W + cx) * 4;
+        const size_t o = (static_cast<size_t>(oy) * W + ox) * 4;
+        // Attachment 0: no blend, full mask -> the shader's constant colour.
+        EXPECT(c0[i + 0] == u8(0.25f) && c0[i + 1] == u8(0.50f) &&
+                   c0[i + 2] == u8(0.75f) && c0[i + 3] == 255,
+               "MRT attachment 0 centre equals the constant output");
+        // Uncovered pixels keep each attachment's load/clear behaviour.
+        EXPECT(c0[o + 0] == u8(clears[0][0]) &&
+                   c0[o + 1] == u8(clears[0][1]) &&
+                   c0[o + 2] == u8(clears[0][2]) &&
+                   c0[o + 3] == u8(clears[0][3]),
+               "MRT attachment 0 keeps its clear value outside the triangle");
+        EXPECT(c2[o + 0] == prefill[0] && c2[o + 1] == prefill[1] &&
+                   c2[o + 2] == prefill[2] && c2[o + 3] == prefill[3],
+               "MRT attachment 2 LOAD preserves the pre-fill outside the "
+               "triangle");
+        // Attachment 3: R|B write mask, no blend. G and A keep the zero
+        // destination; R/B come from the varying shader output.
+        EXPECT(c3[i + 1] == 0 && c3[i + 3] == 0 && c3[i + 0] != 0 &&
+                   c3[i + 2] != 0,
+               "MRT attachment 3 honours the per-target R|B write mask");
+        EXPECT(std::memcmp(c1 + i, c0 + i, 4) != 0,
+               "MRT attachment 1 differs from attachment 0");
+        EXPECT(std::memcmp(c2 + i, c0 + i, 4) != 0,
+               "MRT attachment 2 differs from attachment 0");
+        write_out("mrt_att0.bin", c0, static_cast<size_t>(W) * H * 4);
+        write_out("mrt_att1.bin", c1, static_cast<size_t>(W) * H * 4);
+        write_out("mrt_att2.bin", c2, static_cast<size_t>(W) * H * 4);
+        write_out("mrt_att3.bin", c3, static_cast<size_t>(W) * H * 4);
+        unmap_img(colors[0]);
+        unmap_img(colors[1]);
+        unmap_img(colors[2]);
+        unmap_img(colors[3]);
+    }
+
+    // ---- negative cases ---------------------------------------------------
+    {
+        // Five colour attachments are outside the bounded subset.
+        VkAttachmentDescription a5[5]{};
+        VkAttachmentReference r5[5]{};
+        for (int i = 0; i < 5; ++i) {
+            a5[i].format = VK_FORMAT_R8G8B8A8_UNORM;
+            a5[i].samples = VK_SAMPLE_COUNT_1_BIT;
+            a5[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            a5[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            a5[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            a5[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            a5[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            a5[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+            r5[i] = {static_cast<uint32_t>(i),
+                     VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
+        }
+        VkSubpassDescription s5{};
+        s5.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        s5.colorAttachmentCount = 5;
+        s5.pColorAttachments = r5;
+        VkRenderPassCreateInfo r5i{};
+        r5i.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        r5i.attachmentCount = 5;
+        r5i.pAttachments = a5;
+        r5i.subpassCount = 1;
+        r5i.pSubpasses = &s5;
+        VkRenderPass out = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &r5i, nullptr, &out) !=
+                   VK_SUCCESS,
+               "five colour attachments are rejected");
+        // A framebuffer whose view format differs from the render pass.
+        VkFramebuffer badfb = VK_NULL_HANDLE;
+        VkImageView badviews[5] = {colors[0].view, colors[0].view,
+                                   colors[2].view, colors[3].view,
+                                   depth.view};
+        VkFramebufferCreateInfo bfi = fbi;
+        bfi.pAttachments = badviews;
+        EXPECT(vkCreateFramebuffer(ctx.device, &bfi, nullptr, &badfb) !=
+                   VK_SUCCESS,
+               "MRT framebuffer rejects a mismatched colour view format");
+        // A framebuffer with one colour attachment missing.
+        VkFramebufferCreateInfo mfi = fbi;
+        mfi.attachmentCount = 4;
+        EXPECT(vkCreateFramebuffer(ctx.device, &mfi, nullptr, &badfb) !=
+                   VK_SUCCESS,
+               "MRT framebuffer rejects a missing colour attachment");
+    }
+    // MRT + 4x MSAA is outside the subset: the render pass is representable,
+    // but submitting the draw must fail loudly instead of writing only
+    // attachment 0.
+    {
+        auto make_msaa_image = [&](VkFormat fmt, VkSampleCountFlagBits samples,
+                                   VkImageUsageFlags usage,
+                                   VkImageAspectFlags aspect,
+                                   Image* out) -> bool {
+            VkImageCreateInfo ii{};
+            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
+            ii.imageType = VK_IMAGE_TYPE_2D;
+            ii.format = fmt;
+            ii.extent = {W, H, 1};
+            ii.mipLevels = 1;
+            ii.arrayLayers = 1;
+            ii.samples = samples;
+            ii.tiling = VK_IMAGE_TILING_LINEAR;
+            ii.usage = usage;
+            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
+                VK_SUCCESS)
+                return false;
+            VkMemoryRequirements req{};
+            vkGetImageMemoryRequirements(ctx.device, out->image, &req);
+            VkMemoryAllocateInfo mai{};
+            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+            mai.allocationSize = req.size;
+            mai.memoryTypeIndex = 0;
+            if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
+                    VK_SUCCESS ||
+                vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
+                    VK_SUCCESS)
+                return false;
+            VkImageViewCreateInfo vi{};
+            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+            vi.image = out->image;
+            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
+            vi.format = fmt;
+            vi.subresourceRange = {aspect, 0, 1, 0, 1};
+            return vkCreateImageView(ctx.device, &vi, nullptr, &out->view) ==
+                   VK_SUCCESS;
+        };
+        Image mc[2], md;
+        bool mok = make_msaa_image(
+            VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+            &mc[0]);
+        mok = mok && make_msaa_image(
+            VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
+            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
+            &mc[1]);
+        mok = mok && make_msaa_image(
+            VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
+            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
+            VK_IMAGE_ASPECT_DEPTH_BIT, &md);
+        EXPECT(mok, "4x MSAA MRT attachments created");
+        VkAttachmentDescription ma[3]{};
+        for (int i = 0; i < 3; ++i) {
+            ma[i].format = i < 2 ? VK_FORMAT_R8G8B8A8_UNORM
+                                 : VK_FORMAT_D32_SFLOAT;
+            ma[i].samples = VK_SAMPLE_COUNT_4_BIT;
+            ma[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            ma[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            ma[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            ma[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            ma[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            ma[i].finalLayout = i < 2
+                                    ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
+                                    : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        }
+        VkAttachmentReference mr[2] = {
+            {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+            {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+        VkAttachmentReference mdr{
+            2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
+        VkSubpassDescription msd{};
+        msd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
+        msd.colorAttachmentCount = 2;
+        msd.pColorAttachments = mr;
+        msd.pDepthStencilAttachment = &mdr;
+        VkRenderPassCreateInfo mri{};
+        mri.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
+        mri.attachmentCount = 3;
+        mri.pAttachments = ma;
+        mri.subpassCount = 1;
+        mri.pSubpasses = &msd;
+        VkRenderPass mrp = VK_NULL_HANDLE;
+        EXPECT(vkCreateRenderPass(ctx.device, &mri, nullptr, &mrp) ==
+                   VK_SUCCESS,
+               "4x MSAA MRT render pass created");
+        VkImageView mviews[3] = {mc[0].view, mc[1].view, md.view};
+        VkFramebuffer mfb = VK_NULL_HANDLE;
+        VkFramebufferCreateInfo mfbi = fbi;
+        mfbi.renderPass = mrp;
+        mfbi.attachmentCount = 3;
+        mfbi.pAttachments = mviews;
+        EXPECT(vkCreateFramebuffer(ctx.device, &mfbi, nullptr, &mfb) ==
+                   VK_SUCCESS,
+               "4x MSAA MRT framebuffer created");
+        VkPipelineColorBlendAttachmentState mba[2]{};
+        for (int i = 0; i < 2; ++i) mba[i].colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo mcbs = cbs;
+        mcbs.attachmentCount = 2;
+        mcbs.pAttachments = mba;
+        VkPipelineMultisampleStateCreateInfo mms = ms;
+        mms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
+        VkGraphicsPipelineCreateInfo mgp = gp;
+        mgp.pMultisampleState = &mms;
+        mgp.pColorBlendState = &mcbs;
+        mgp.renderPass = mrp;
+        VkPipeline mpipe = VK_NULL_HANDLE;
+        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &mgp,
+                                         nullptr, &mpipe) == VK_SUCCESS,
+               "4x MSAA MRT pipeline created");
+        if (mrp && mfb && mpipe && mok) {
+            if (run_commands(ctx)) {
+                VkClearValue mcvals[3]{};
+                mcvals[2].depthStencil.depth = 1.0f;
+                VkRenderPassBeginInfo mrbi = rbi;
+                mrbi.renderPass = mrp;
+                mrbi.framebuffer = mfb;
+                mrbi.clearValueCount = 3;
+                mrbi.pClearValues = mcvals;
+                vkCmdBeginRenderPass(ctx.cb, &mrbi,
+                                     VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                  mpipe);
+                VkDeviceSize moff = 0;
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &moff);
+                vkCmdDraw(ctx.cb, 3, 1, 0, 0);
+                vkCmdEndRenderPass(ctx.cb);
+                vkEndCommandBuffer(ctx.cb);
+                VkSubmitInfo msi{};
+                msi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                msi.commandBufferCount = 1;
+                msi.pCommandBuffers = &ctx.cb;
+                EXPECT(vkQueueSubmit(ctx.queue, 1, &msi, VK_NULL_HANDLE) !=
+                           VK_SUCCESS,
+                       "MRT with 4x MSAA is rejected at draw submit");
+                vkQueueWaitIdle(ctx.queue);
+            }
+        }
+        if (mpipe) vkDestroyPipeline(ctx.device, mpipe, nullptr);
+        if (mfb) vkDestroyFramebuffer(ctx.device, mfb, nullptr);
+        if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
+        for (int i = 0; i < 2; ++i) {
+            if (mc[i].view) vkDestroyImageView(ctx.device, mc[i].view, nullptr);
+            if (mc[i].image) vkDestroyImage(ctx.device, mc[i].image, nullptr);
+            if (mc[i].memory) vkFreeMemory(ctx.device, mc[i].memory, nullptr);
+        }
+        if (md.view) vkDestroyImageView(ctx.device, md.view, nullptr);
+        if (md.image) vkDestroyImage(ctx.device, md.image, nullptr);
+        if (md.memory) vkFreeMemory(ctx.device, md.memory, nullptr);
+    }
+
+    if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    if (vb) vkDestroyBuffer(ctx.device, vb, nullptr);
+    if (vb_mem) vkFreeMemory(ctx.device, vb_mem, nullptr);
+    for (int i = 0; i < 4; ++i) {
+        if (colors[i].view) vkDestroyImageView(ctx.device, colors[i].view, nullptr);
+        if (colors[i].image) vkDestroyImage(ctx.device, colors[i].image, nullptr);
+        if (colors[i].memory) vkFreeMemory(ctx.device, colors[i].memory, nullptr);
+    }
+    if (depth.view) vkDestroyImageView(ctx.device, depth.view, nullptr);
+    if (depth.image) vkDestroyImage(ctx.device, depth.image, nullptr);
+    if (depth.memory) vkFreeMemory(ctx.device, depth.memory, nullptr);
+    return ok;
+}
 
 bool test_rop_v2(GfxContext& ctx, const char* outdir) {
     const uint32_t W = 32, H = 32;
@@ -4098,6 +4625,20 @@ int main() {
     VkRenderPass depth_rp = VK_NULL_HANDLE;
     const char* breadth_only = std::getenv("AURORA_GRAPHICS_BREADTH_ONLY");
     ok = ok && create_depth_render_pass(ctx, &depth_rp);
+    if (std::getenv("AURORA_VK_MRT")) {
+        // G6.9: four colour attachments, per-target blend/mask and clear/load.
+        ok = ok && test_mrt(ctx, std::getenv("AURORA_VK_MRT_OUT"));
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics mrt: PASS\n");
+        return 0;
+    }
     if (std::getenv("AURORA_VK_ROP_V2")) {
         // G6.8: ROP v2 formats, blend, stencil, fast clear and write masks
         // through vkCmdDraw. The RTL driver runs this on ref and sim and

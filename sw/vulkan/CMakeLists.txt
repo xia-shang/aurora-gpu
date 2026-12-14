@@ -309,6 +309,18 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
 endforeach()
 
+# G6.9 multiple render targets: one fragment shader writing locations 0..3.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/mrt.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mrt.frag"
+          -o "${DEMO_SPV_DIR}/mrt.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mrt.frag"
+  COMMENT "glslangValidator mrt.frag (fragment)"
+  VERBATIM)
+add_custom_target(shader_mrt_frag ALL
+  DEPENDS "${DEMO_SPV_DIR}/mrt.frag.spv")
+
 # Flat/integer varying breadth shaders.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -685,7 +697,8 @@ add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
   shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
   shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
-  shader_deriv_vert shader_deriv_frag shader_rop_style_frag)
+  shader_deriv_vert shader_deriv_frag shader_rop_style_frag
+  shader_mrt_frag)
 add_test(NAME graphics_pipeline COMMAND test_graphics)
 
 # Dynamic rendering: a triangle and a clear through VkRenderingInfo must match
@@ -704,6 +717,12 @@ set_tests_properties(queries_host PROPERTIES
 add_test(NAME rop_v2_host COMMAND test_graphics)
 set_tests_properties(rop_v2_host PROPERTIES
   ENVIRONMENT "AURORA_VK_ROP_V2=1")
+
+# G6.9: four colour attachments, per-target blend/mask, per-attachment
+# clear/load and the bounded negative matrix on the host reference backend.
+add_test(NAME mrt_host COMMAND test_graphics)
+set_tests_properties(mrt_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_MRT=1")
 
 add_executable(test_indirect tests/test_indirect.cpp)
 target_include_directories(test_indirect PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1063,6 +1082,13 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.9: four colour attachments byte-exact RefBackend vs RTL.
+  add_test(NAME mrt_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mrt_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # Indirect draw/dispatch: direct-vs-indirect image/output differential on the
   # RefBackend and the RTL SimBackend, plus the validation matrix.  Skips
   # without AURORA_SIM.
@@ -1096,7 +1122,7 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl
-                       msaa_pipeline_rtl rop_v2_rtl indirect_rtl PROPERTIES
+                       msaa_pipeline_rtl rop_v2_rtl mrt_rtl indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

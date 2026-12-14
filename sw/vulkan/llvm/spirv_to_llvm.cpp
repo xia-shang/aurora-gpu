@@ -555,6 +555,7 @@ public:
             r.graphics.has_position = has_position_;
             r.graphics.push_constant_bytes = push_bytes_;
             r.graphics.has_discard = has_discard_;
+            r.graphics.discard_offset = discard_offset_;
         }
         return r;
     }
@@ -1668,9 +1669,9 @@ private:
         if (!check_stage_vector(pt, "graphics output", label, error))
             return false;
         if (exec_model_ == ExecutionModelFragment &&
-            (dec->location != 0 || pt->count != 4))
-            return fail(error, "fragment outputs support only location 0 as a "
-                               "vec4 colour");
+            (dec->location > 3 || pt->count != 4))
+            return fail(error, "fragment outputs support only locations 0..3 "
+                               "as vec4 colours");
         if (dec->location >= 16)
             return fail(error, "graphics output location " +
                                    std::to_string(dec->location) +
@@ -1695,7 +1696,17 @@ private:
             deriv_base_ = 32 + 16 * locs;
             graphics_in_stride_ =
                 deriv_base_ + (has_derivatives_ ? 32 * locs : 0);
-            graphics_out_stride_ = has_discard_ ? 32 : 16;
+            // Colour outputs occupy 16*location; a shader with outputs at
+            // locations 0..N-1 uses 16*N bytes.  The discard status word is
+            // placed after the last colour slot so it can never alias a
+            // secondary render target (legacy single-output shaders keep their
+            // byte-16 status word).
+            const uint32_t out_count = output_locations_.empty()
+                                           ? 1u
+                                           : max_out_location_ + 1u;
+            graphics_out_stride_ = 16u * out_count;
+            discard_offset_ = graphics_out_stride_;
+            if (has_discard_) graphics_out_stride_ += 16u;
         }
         local_size_[0] = opts_.graphics_block;
         local_size_[1] = 1;
@@ -2114,7 +2125,7 @@ private:
                         const Decoration& d = decorations_.at(kv.first);
                         base = exec_model_ == ExecutionModelVertex
                                    ? 16 + 16 * d.location
-                                   : 0;
+                                   : 16 * d.location;
                     }
                     p.llvm = tmp_expr("call ptr @aurora.stage_out(i32 " +
                                       std::to_string(base) + ")");
@@ -5409,7 +5420,8 @@ private:
                     return fail(error, "OpKill is only valid in a fragment "
                                        "shader");
                 const std::string ptr =
-                    tmp_expr("call ptr @aurora.stage_out(i32 16)");
+                    tmp_expr("call ptr @aurora.stage_out(i32 " +
+                             std::to_string(discard_offset_) + ")");
                 emit_line("store float 1.000000e+00, ptr " + ptr +
                           ", align 4");
                 emit_line("call void @aurora.discard()");
@@ -5421,7 +5433,8 @@ private:
                     return fail(error, "OpDemoteToHelperInvocation is only "
                                        "valid in a fragment shader");
                 const std::string ptr =
-                    tmp_expr("call ptr @aurora.stage_out(i32 16)");
+                    tmp_expr("call ptr @aurora.stage_out(i32 " +
+                             std::to_string(discard_offset_) + ")");
                 emit_line("store float 1.000000e+00, ptr " + ptr +
                           ", align 4");
                 emit_line("call void @aurora.discard()");
@@ -5479,6 +5492,7 @@ private:
     uint32_t deriv_base_ = 0;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;
+    uint32_t discard_offset_ = 16;
     uint32_t max_in_location_ = 0;
     uint32_t max_out_location_ = 0;
     std::set<uint32_t> input_locations_;

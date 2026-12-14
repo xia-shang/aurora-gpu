@@ -436,6 +436,12 @@ The ROP exposes the outcome and cost of its last job. The counters reset on
 | `0x043c` | `ROP_SAMPLE_MASK` | RW | enabled sample bits `[7:0]` (low N bits at 4x/8x) |
 | `0x0440` | `ROP_RESOLVE_BASE` | RW | 1× RGBA8 resolve attachment base |
 | `0x0444` | `ROP_RESOLVE_ENABLE` | RW | bit0: resolve N×→1× after the fragment stream |
+| `0x0448` | `ROP_COLOR_COUNT` | RW | 1..4 batched colour attachments |
+| `0x044c`/`0x0450`/`0x0454` | `ROP_COLOR_BASE1..3` | RW | bases of colour targets 1..3 |
+| `0x0458`/`0x045c`/`0x0460` | `ROP_COLOR_FORMAT1..3` | RW | target 1..3 format (RGBA16 only for target 0) |
+| `0x0464`/`0x0468`/`0x046c` | `ROP_BLEND_MODE1..3` | RW | per-target blend mode |
+| `0x0470`/`0x0474`/`0x0478` | `ROP_WRITE_MASK1..3` | RW | per-target channel mask |
+| `0x047c`/`0x0480`/`0x0484` | `ROP_CLEAR_COLOR0_1..3` | RW | per-target clear word used by a batched MRT clear |
 
 `ROP_CLEARED`/`ROP_CLEAR_LINES` measure the clear's batching: a `P`-pixel
 clear of `B` bytes/pixel issues `ceil((base mod 64 + P*B)/64)` line writes
@@ -449,6 +455,15 @@ and depth arrays are N × 4 bytes/pixel (N interleaved u32 samples), one
 fragment record is 128 bytes (the 64-byte A20 record plus a coverage/sample-
 depth side line), and `ROP_RESOLVE_*` appends one exact-average read/write pass
 over the `width × height` resolve target.
+
+G6.9 MRT reads each fragment record and runs the depth/stencil test once, then
+performs one colour read/modify/write per active target. For a `P`-pixel,
+`N`-target 1x draw the fragment path therefore costs one record read, one
+depth read (when enabled) and `N` colour line accesses instead of `N` full
+fragment-stream replays; the 4-target directed 32×32 draw stays within the
+same per-fragment base cost plus three extra colour accesses per surviving
+fragment. `ROP_COLOR_COUNT > 1` with `ROP_SAMPLES > 1`, a resolve, or an
+RGBA16 secondary target faults (3) rather than silently degrading.
 
 G6.8 drives these registers from the Vulkan ICD: `vkCmdDraw` copies the
 render-pass colour/depth formats and the pipeline blend/stencil/write-mask
