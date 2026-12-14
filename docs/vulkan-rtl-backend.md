@@ -431,6 +431,9 @@ RGBA8 source word for pass 4.
 | `vkCmdDrawIndexed` with a non-UINT16/UINT32 index type | logged at bind/record time; the draw is dropped |
 | index buffer missing, too small or with an out-of-range vertex | `VK_ERROR_INITIALIZATION_FAILED`/`VK_ERROR_DEVICE_LOST` from `vkQueueSubmit`, message names the range; a referenced spread above 65,536 vertices is rejected as `VK_ERROR_FEATURE_NOT_PRESENT` |
 | `depthCompareOp` `EQUAL`/`NOT_EQUAL`/`GREATER`/`GREATER_OR_EQUAL` | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
+| indirect argument buffer without `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, misaligned offset, short stride, out-of-range block, `drawCount > 64` | logged and dropped at record time |
+| indirect `instanceCount > 1` or `firstInstance != 0` | `VK_ERROR_FEATURE_NOT_PRESENT` from `vkQueueSubmit`, message states the maximum instanceCount is 1 |
+| indirect dispatch group count above `maxComputeWorkGroupCount` | `VK_ERROR_FEATURE_NOT_PRESENT` from `vkQueueSubmit`, message names the limit |
 | ISA the RTL cannot execute (texture, MMA, 64/128-bit) | `VK_ERROR_DEVICE_LOST` naming the code word |
 | device memory not fitting 256 MiB | `VK_ERROR_DEVICE_LOST` naming the allocation count |
 | more than 2^20 fragments | RTL rasterizer fault 1 → `VK_ERROR_DEVICE_LOST` |
@@ -627,8 +630,16 @@ have a 3600 s timeout.
   interpolation, depth test/write are RTL.
 - The fragment shader is launched as 32-thread blocks (one warp per block),
   because the ROP walks the same fragment stream; the host reference uses 64.
-- `vkCmdDrawIndexed`, strips/fans, multiple colour attachments and dynamic
-  state remain unsupported by the graphics subset itself.
+- Instancing, multiple colour attachments and dynamic state remain
+  unsupported by the graphics subset itself.
+- Indirect draw/dispatch (`vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`,
+  `vkCmdDispatchIndirect` and the bounded `*IndirectCount` forms) is supported
+  from the ICD.  The RTL CP has no indirect-argument fetch command, so the host
+  glue reads the argument block from the UMA memory image at submit time and
+  feeds the existing direct draw/dispatch path; the raster/ROP and AISA work
+  still runs in the model.  `drawCount`/`maxDrawCount` is bounded by
+  `maxDrawIndirectCount = 64`; `instanceCount > 1` and `firstInstance != 0`
+  fail at execution because instancing is not implemented.
 
 ### 5.8 RTL texture unit (G6.6b/c/d/e increments 1–4)
 
@@ -974,6 +985,7 @@ Useful environment knobs:
 | Area | Limit |
 |---|---|
 | Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; `instanceCount > 1`/`firstInstance != 0` fail loudly because instancing is absent. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
 | Grid | ≤65535 workgroups (16-bit `GRID` register). |
