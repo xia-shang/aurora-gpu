@@ -2,7 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (495 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 70 CTest entries (35 skip without
+the Vulkan suite has 72 CTest entries (36 skip without
 `aurora_sim` or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -36,7 +36,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 70 CTest entries (35 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 72 CTest entries (36 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -360,7 +360,9 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.4 ROP v2 system differential | `python3 tests/graphics/run_rop_v2.py` | PASS 7/7 through the host window; colour/depth/stencil byte-identical; 40×30 clear = 1,200 pixels/169 line writes |
 | G6.4 graphics CTest rows | `ctest --test-dir build/vulkan -R 'graphics_pipeline|msaa_pipeline|demo_triangle_rtl|demo_cube_rtl'` | 4/4 pass in 596 s; triangle/cube pixel-exact with ROP v2 |
 | G6.8 ICD ROP v2 host | `ctest --test-dir build/vulkan -R '^rop_v2_host$'` | PASS: RGBA8/RGB10A2/sRGB8A8/RGBA16 fast clear with D24S8/D32S8, styled blend+stencil+write-mask triangle, loud rejection matrix |
-| G6.9 MRT host | `ctest --test-dir build/vulkan -R '^mrt_host$'` | PASS: 4×32×32 colour targets (RGBA8/RGB10A2/sRGB/RGBA8) + shared D32, per-target clear/load/blend/mask, fragment locations 0..3; rejects 5 targets, format mismatch, missing attachment and 4× MSAA MRT |
+| G6.9 MRT host | `ctest --test-dir build/vulkan -R '^mrt_host$'` | PASS: 4×32×32 colour targets (RGBA8/RGB10A2/sRGB/RGBA8) + shared D32, per-target clear/load/blend/mask, fragment locations 0..3; rejects 5 targets, format mismatch, missing attachment and a 4× MSAA non-RGBA8 render pass |
+| G6.12 MRT+MSAA host | `ctest --test-dir build/vulkan -R '^mrt_msaa_host$'` | PASS 0.16 s: 2 and 4 RGBA8 targets at 4× and 8× with shared D32 depth, far/near edge split at x=4.5, per-target clear/blend/mask, exact-average per-attachment resolves, target-0 replace edge resolves (128,128,0,255), disabled-channel destination preservation, and loud rejection of a 4× non-RGBA8 MSAA image/render pass |
+| G6.12 MRT+MSAA RTL | `ctest --test-dir build/vulkan -R '^mrt_msaa_rtl$'` | PASS 429.29 s: 28 dumps (2/4 targets × 4×/8× colour, depth and per-attachment resolves) have 0 RefBackend-vs-RTL byte differences. RTL batched draws: 4×2-target/8×2-target raster 1,010 / FS 12,265 / ROP 6,049 cycles (64/65 fragments; vs 1,953/3,049 assembler+VS); 4×4-target/8×4-target ROP 9,121 cycles with the same single batched job per draw over 64/65 fragments (FS 12,265/18,409), early-Z/Hi-Z off for MSAA |
 | G6.3b Hi-Z + depth state RTL | `ctest --test-dir build/vulkan -R '^hiz_rtl$'` | PASS (~1000 s): fully occluded far draw keeps colour byte-identical and adds no depth change (<=1 24-bit ULP vs the host, the pre-existing fixed-point viewport difference), `hiz_rejected=4` tiles / `hiz_skipped=256` fragments of 512 tested; partial draw keeps 322/450 survivors with 0 colour differences; depth-bound, clamp and constant-bias colour/depth dumps match the RefBackend |
 | G6.8 ICD ROP v2 RTL | `ctest --test-dir build/vulkan -R '^rop_v2_rtl$'` | PASS 201.3 s: ref and RTL attachments byte-identical; each 32×32 fast clear 973 ROP cycles, styled draw 338 fragments with ROP 14,285 (blend+stencil) and 12,237 (R-only mask) cycles |
 | G6.9 MRT RTL | `ctest --test-dir build/vulkan -R '^mrt_rtl$'` | PASS 386.2 s: 4×32×32 colour attachments byte-identical (0 differences each); one batched MRT ROP job over 338 fragments takes 31,661 cycles, while early-Z/Hi-Z is on (tested 338, rejected 0, 16 tiles, 11,069 cycles) and the image still matches RefBackend |
@@ -500,9 +502,10 @@ must remain byte-identical.
 outstanding memory request), per-sample-shading MSAA and depth/stencil
 resolve attachments (G6.5), multi-level and per-sample Hi-Z, the
 EQUAL/NOTEQUAL/NEVER Hi-Z compares, stencil+early-Z, slope-scaled depth bias,
-compression, MSAA combined
-with stencil or a non-RGBA8 colour format, and Vulkan blend factor/op pairs
-outside the nine ROP modes.
+compression, MSAA combined with stencil or a non-RGBA8 colour format, partial
+render-pass resolves (all-or-none per attachment; use `vkCmdResolveImage` per
+attachment), ROP fast-clear with MSAA, MRT dynamic rendering, and Vulkan blend
+factor/op pairs outside the nine ROP modes.
 
 
 

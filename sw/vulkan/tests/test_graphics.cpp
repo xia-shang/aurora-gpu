@@ -4097,160 +4097,41 @@ bool test_mrt(GfxContext& ctx, const char* outdir) {
                    VK_SUCCESS,
                "MRT framebuffer rejects a missing colour attachment");
     }
-    // MRT + 4x MSAA is outside the subset: the render pass is representable,
-    // but submitting the draw must fail loudly instead of writing only
-    // attachment 0.
+    // G6.12: MRT + 4x MSAA is supported for RGBA8 targets with a D32 depth
+    // attachment, but a non-RGBA8 multisampled colour target stays rejected
+    // loudly at render-pass creation (and image creation rejects the image
+    // itself). The full 2/4-target 4x/8x differential is test_mrt_msaa.
     {
-        auto make_msaa_image = [&](VkFormat fmt, VkSampleCountFlagBits samples,
-                                   VkImageUsageFlags usage,
-                                   VkImageAspectFlags aspect,
-                                   Image* out) -> bool {
-            VkImageCreateInfo ii{};
-            ii.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
-            ii.imageType = VK_IMAGE_TYPE_2D;
-            ii.format = fmt;
-            ii.extent = {W, H, 1};
-            ii.mipLevels = 1;
-            ii.arrayLayers = 1;
-            ii.samples = samples;
-            ii.tiling = VK_IMAGE_TILING_LINEAR;
-            ii.usage = usage;
-            ii.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-            ii.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            if (vkCreateImage(ctx.device, &ii, nullptr, &out->image) !=
-                VK_SUCCESS)
-                return false;
-            VkMemoryRequirements req{};
-            vkGetImageMemoryRequirements(ctx.device, out->image, &req);
-            VkMemoryAllocateInfo mai{};
-            mai.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
-            mai.allocationSize = req.size;
-            mai.memoryTypeIndex = 0;
-            if (vkAllocateMemory(ctx.device, &mai, nullptr, &out->memory) !=
-                    VK_SUCCESS ||
-                vkBindImageMemory(ctx.device, out->image, out->memory, 0) !=
-                    VK_SUCCESS)
-                return false;
-            VkImageViewCreateInfo vi{};
-            vi.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
-            vi.image = out->image;
-            vi.viewType = VK_IMAGE_VIEW_TYPE_2D;
-            vi.format = fmt;
-            vi.subresourceRange = {aspect, 0, 1, 0, 1};
-            return vkCreateImageView(ctx.device, &vi, nullptr, &out->view) ==
-                   VK_SUCCESS;
-        };
-        Image mc[2], md;
-        bool mok = make_msaa_image(
-            VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-            &mc[0]);
-        mok = mok && make_msaa_image(
-            VK_FORMAT_R8G8B8A8_UNORM, VK_SAMPLE_COUNT_4_BIT,
-            VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, VK_IMAGE_ASPECT_COLOR_BIT,
-            &mc[1]);
-        mok = mok && make_msaa_image(
-            VK_FORMAT_D32_SFLOAT, VK_SAMPLE_COUNT_4_BIT,
-            VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-            VK_IMAGE_ASPECT_DEPTH_BIT, &md);
-        EXPECT(mok, "4x MSAA MRT attachments created");
-        VkAttachmentDescription ma[3]{};
-        for (int i = 0; i < 3; ++i) {
-            ma[i].format = i < 2 ? VK_FORMAT_R8G8B8A8_UNORM
-                                 : VK_FORMAT_D32_SFLOAT;
-            ma[i].samples = VK_SAMPLE_COUNT_4_BIT;
-            ma[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
-            ma[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
-            ma[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
-            ma[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
-            ma[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            ma[i].finalLayout = i < 2
-                                    ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-                                    : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+        VkAttachmentDescription att[2]{};
+        for (int i = 0; i < 2; ++i) {
+            att[i].format = i == 0 ? VK_FORMAT_R8G8B8A8_UNORM
+                                   : VK_FORMAT_A2B10G10R10_UNORM_PACK32;
+            att[i].samples = VK_SAMPLE_COUNT_4_BIT;
+            att[i].loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+            att[i].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+            att[i].stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+            att[i].stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+            att[i].initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            att[i].finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
         }
         VkAttachmentReference mr[2] = {
             {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
             {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
-        VkAttachmentReference mdr{
-            2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
         VkSubpassDescription msd{};
         msd.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
         msd.colorAttachmentCount = 2;
         msd.pColorAttachments = mr;
-        msd.pDepthStencilAttachment = &mdr;
         VkRenderPassCreateInfo mri{};
         mri.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO;
-        mri.attachmentCount = 3;
-        mri.pAttachments = ma;
+        mri.attachmentCount = 2;
+        mri.pAttachments = att;
         mri.subpassCount = 1;
         mri.pSubpasses = &msd;
         VkRenderPass mrp = VK_NULL_HANDLE;
-        EXPECT(vkCreateRenderPass(ctx.device, &mri, nullptr, &mrp) ==
+        EXPECT(vkCreateRenderPass(ctx.device, &mri, nullptr, &mrp) !=
                    VK_SUCCESS,
-               "4x MSAA MRT render pass created");
-        VkImageView mviews[3] = {mc[0].view, mc[1].view, md.view};
-        VkFramebuffer mfb = VK_NULL_HANDLE;
-        VkFramebufferCreateInfo mfbi = fbi;
-        mfbi.renderPass = mrp;
-        mfbi.attachmentCount = 3;
-        mfbi.pAttachments = mviews;
-        EXPECT(vkCreateFramebuffer(ctx.device, &mfbi, nullptr, &mfb) ==
-                   VK_SUCCESS,
-               "4x MSAA MRT framebuffer created");
-        VkPipelineColorBlendAttachmentState mba[2]{};
-        for (int i = 0; i < 2; ++i) mba[i].colorWriteMask = 0xF;
-        VkPipelineColorBlendStateCreateInfo mcbs = cbs;
-        mcbs.attachmentCount = 2;
-        mcbs.pAttachments = mba;
-        VkPipelineMultisampleStateCreateInfo mms = ms;
-        mms.rasterizationSamples = VK_SAMPLE_COUNT_4_BIT;
-        VkGraphicsPipelineCreateInfo mgp = gp;
-        mgp.pMultisampleState = &mms;
-        mgp.pColorBlendState = &mcbs;
-        mgp.renderPass = mrp;
-        VkPipeline mpipe = VK_NULL_HANDLE;
-        EXPECT(vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &mgp,
-                                         nullptr, &mpipe) == VK_SUCCESS,
-               "4x MSAA MRT pipeline created");
-        if (mrp && mfb && mpipe && mok) {
-            if (run_commands(ctx)) {
-                VkClearValue mcvals[3]{};
-                mcvals[2].depthStencil.depth = 1.0f;
-                VkRenderPassBeginInfo mrbi = rbi;
-                mrbi.renderPass = mrp;
-                mrbi.framebuffer = mfb;
-                mrbi.clearValueCount = 3;
-                mrbi.pClearValues = mcvals;
-                vkCmdBeginRenderPass(ctx.cb, &mrbi,
-                                     VK_SUBPASS_CONTENTS_INLINE);
-                vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                                  mpipe);
-                VkDeviceSize moff = 0;
-                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &moff);
-                vkCmdDraw(ctx.cb, 3, 1, 0, 0);
-                vkCmdEndRenderPass(ctx.cb);
-                vkEndCommandBuffer(ctx.cb);
-                VkSubmitInfo msi{};
-                msi.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
-                msi.commandBufferCount = 1;
-                msi.pCommandBuffers = &ctx.cb;
-                EXPECT(vkQueueSubmit(ctx.queue, 1, &msi, VK_NULL_HANDLE) !=
-                           VK_SUCCESS,
-                       "MRT with 4x MSAA is rejected at draw submit");
-                vkQueueWaitIdle(ctx.queue);
-            }
-        }
-        if (mpipe) vkDestroyPipeline(ctx.device, mpipe, nullptr);
-        if (mfb) vkDestroyFramebuffer(ctx.device, mfb, nullptr);
+               "MRT 4x MSAA with a non-RGBA8 target is rejected loudly");
         if (mrp) vkDestroyRenderPass(ctx.device, mrp, nullptr);
-        for (int i = 0; i < 2; ++i) {
-            if (mc[i].view) vkDestroyImageView(ctx.device, mc[i].view, nullptr);
-            if (mc[i].image) vkDestroyImage(ctx.device, mc[i].image, nullptr);
-            if (mc[i].memory) vkFreeMemory(ctx.device, mc[i].memory, nullptr);
-        }
-        if (md.view) vkDestroyImageView(ctx.device, md.view, nullptr);
-        if (md.image) vkDestroyImage(ctx.device, md.image, nullptr);
-        if (md.memory) vkFreeMemory(ctx.device, md.memory, nullptr);
     }
 
     if (pipe) vkDestroyPipeline(ctx.device, pipe, nullptr);
