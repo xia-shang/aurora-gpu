@@ -260,7 +260,9 @@ if [ "$FAST" -ne 0 ] && [ -x "$SIM" ]; then
   run_step "cp-unit" "fast" tests/cp/run.sh
   run_step "cp-context" "fast" tests/cp/run_ctx.sh
   run_step "cp-preempt" "fast" tests/cp/run_preempt.sh
+  run_step "cp-vm" "fast" tests/cp/run_vm.sh
   run_step "preempt-rtl" "fast" python3 tests/run_preempt_sim.py --sim "$SIM"
+  run_step "cpvm-rtl" "fast" python3 tests/run_cpvm_sim.py --sim "$SIM"
   run_step "mmu-unit" "fast" python3 tests/mmu/run_mmu.py
   run_step "rop-unit" "fast" python3 tests/rop/run_rop.py
   run_step "iommu-unit" "fast" python3 tests/iommu/run_iommu.py

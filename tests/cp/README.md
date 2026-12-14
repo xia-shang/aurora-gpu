@@ -53,6 +53,26 @@ contexts and checks:
   that is still bound to the same root (and was seen before) switches without
   a shootdown; a first use or collision flushes safely.
 
+`cp_vm_tb.cpp` is the A1a CP-side unified virtual-memory bench. It serves two
+CP memory masters (`io_mem` for translated/physical data and `io_mmuMem` for
+page-table line reads) from one backing store and checks:
+
+- legacy context 0 (`ptEnable=0`) stays physical with zero CP-VM requests;
+- a ring, DISPATCH descriptor and TIMESTAMP target mapped at VA != PA
+  (`ptEnable=1`) execute correctly, while the physical VA alias stays
+  untouched;
+- two contexts mapping the same VAs through private roots fetch disjoint
+  rings/descriptors and write private TIMESTAMP pages; same-ASID root changes
+  pulse flush-by-ASID, warm distinct ASIDs switch without a shootdown;
+- explicit `flushAsid`/`flush` after a PTE update makes the new mapping
+  visible;
+- unmapped, non-canonical and permission-denied ring/descriptor/TIMESTAMP
+  accesses latch distinct `0x49`/`0x4a`/`0x4b` faults with detailed walker
+  code, VA/access/opcode evidence and head preservation, and recover through
+  `clearFault`/`reset`;
+- the translation request/hit/miss/walk/walk-line/fault counters on
+  `io.vmStats`.
+
 ## Run
 
 From the repository root, with the toolchain and Chisel cache in place:
@@ -60,6 +80,8 @@ From the repository root, with the toolchain and Chisel cache in place:
 ```sh
 tests/cp/run.sh
 tests/cp/run_ctx.sh
+tests/cp/run_preempt.sh
+tests/cp/run_vm.sh
 ```
 
 The script elaborates `hw/build/rtl-cp/CommandProcessor.sv` through

@@ -581,6 +581,26 @@ object HostRegs {
   val CP_CTX_PREEMPT_CYCLES = 0x1504 // RO request-to-pause drain cycles (or command boundary)
   val CP_CTX_RESUME = 0x1508         // W1P: release the selected context's preempt request
 
+  // A1a CP unified virtual memory translation evidence and shootdown window (0x1600..0x1633),
+  // in the free tail after the L1I v2 counters. Counters are free-running
+  // since reset. `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` pulse the CP-side TLB/PWC;
+  // the automatic context-switch shootdown still uses the ASID->satp shadow.
+  val CP_VM_BASE = 0x1600
+  val CP_VM_REQUESTS = 0x1600           // RO CP accesses sent through the CP-VM unit
+  val CP_VM_TLB_HITS = 0x1604           // RO CP-VM TLB hits
+  val CP_VM_TLB_MISSES = 0x1608         // RO CP-VM TLB misses (walk starts)
+  val CP_VM_WALKS = 0x160c              // RO page walks started
+  val CP_VM_WALK_LINES = 0x1610         // RO page-table line reads (shared L2 path)
+  val CP_VM_FAULTS = 0x1614             // RO CP-VM translation faults
+  val CP_VM_FLUSH_ASID_COUNT = 0x1618   // RO flush-by-ASID pulses applied to CP-VM
+  val CP_VM_FLUSH_ALL_COUNT = 0x161c    // RO flush-all pulses applied to CP-VM
+  val CP_VM_LAST_FAULT_CODE = 0x1620    // RO bit8 valid, [7:0] detailed MMU code
+  val CP_VM_LAST_FAULT_ADDR_LO = 0x1624 // RO last CP-VM faulting virtual address [31:0]
+  val CP_VM_LAST_FAULT_ADDR_HI = 0x1628 // RO last CP-VM faulting virtual address [63:32]
+  val CP_VM_FLUSH = 0x162c              // W1P bit0: flush-all CP-VM TLB/PWC
+  val CP_VM_FLUSH_ASID = 0x1630         // W: flush CP-VM non-global entries of wdata[8:0]
+  val CP_VM_END = 0x1634
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

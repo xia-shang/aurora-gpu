@@ -106,7 +106,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
   // G4.5: the MCU aperture adds a device-IOMMU page walker and a PASID-table
   // loader master (the aperture data itself still leaves on `mcu.io.mem`).
-  val arb = Module(new MemArbiter(c, cuMasters + 7))
+  val arb = Module(new MemArbiter(c, cuMasters + 8))
   for (i <- 0 until c.numCU) {
     arb.io.in(i) <> cus(i).io.mem
     if (c.useMmu) { arb.io.in(c.numCU + i) <> cus(i).io.mmuMem.get }
@@ -118,6 +118,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   arb.io.in(cuMasters + 4) <> mcu.io.iommuMem
   arb.io.in(cuMasters + 5) <> mcu.io.iommuPtMem
   arb.io.in(cuMasters + 6) <> asm.io.mem
+  // A1a: the CP-VM page-table walker shares the same merged L2 path.
+  arb.io.in(cuMasters + 7) <> cp.io.mmuMem
 
   // The L2 sits between the arbiter and the external port. `AuroraConfig.useL2`
   // is the build switch; `l2En` is the runtime switch behind `L2_CTL.bit0` so
@@ -424,6 +426,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpClearFault = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxReset = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpCtxSel = RegInit(0.U(cpCtxBits.W))
+  // A1a CP-VM explicit shootdown pulses (host/MCU control; internal context
+  // switch shootdowns are generated inside the CP).
+  val cpVmFlushPulse = RegInit(false.B)
+  val cpVmFlushAsidPulse = RegInit(false.B)
+  val cpVmFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
+  cpVmFlushPulse := false.B
+  cpVmFlushAsidPulse := false.B
   // G7.2: per-context GPU page-table state, selected by CP_CTX_SEL and
   // programmed by the host or MCU. The CP muxes the active context's state
   // onto the CU MMUs when a ring is enabled and a context requests it.
@@ -496,6 +505,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   mmuFlushAsid := false.B
   val mmuFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
 
+  // A1a CP-VM unit shootdowns: host CP_VM_FLUSH/CP_VM_FLUSH_ASID, plus the
+  // legacy global MMU_FLUSH/MMU_FLUSH_ASID pulses so a driver that keeps
+  // using the old address-space shootdown window also invalidates CP TLB
+  // entries for that ASID.
+  cp.io.vmFlush := cpVmFlushPulse || mmuFlush
+  cp.io.vmFlushAsid := cpVmFlushAsidPulse || mmuFlushAsid
+  cp.io.vmFlushAsidVal :=
+    Mux(cpVmFlushAsidPulse, cpVmFlushAsidVal, mmuFlushAsidVal)
+
   // Sticky first page fault (cleared by MMU_FLUSH).
   val mmuFaultValid = RegInit(false.B)
   val mmuFaultCode = RegInit(0.U(8.W))
@@ -537,13 +555,15 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       val cfg = cus(i).io.mmuCfg.get
       cfg.enable := Mux(cpOwnsMmu, cp.io.mmuEnable, mmuEnable)
       cfg.satp := Mux(cpOwnsMmu, cp.io.mmuSatp, mmuSatp)
-      cfg.flush := Mux(cpOwnsMmu, false.B, mmuFlush)
+      cfg.flush := mmuFlush
       cfg.user := mmuPriv(0)
       cfg.sum := mmuPriv(1)
       cfg.mxr := mmuPriv(2)
-      cfg.flushAsid := Mux(cpOwnsMmu, cp.io.mmuFlushAsid, mmuFlushAsid)
+      cfg.flushAsid := Mux(cpOwnsMmu,
+        cp.io.mmuFlushAsid || mmuFlushAsid, mmuFlushAsid)
       cfg.flushAsidVal :=
-        Mux(cpOwnsMmu, cp.io.mmuFlushAsidVal, mmuFlushAsidVal)
+        Mux(cpOwnsMmu && cp.io.mmuFlushAsid,
+          cp.io.mmuFlushAsidVal, mmuFlushAsidVal)
     }
   }
 
@@ -787,14 +807,33 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_CTX_PREEMPT_STATUS.U(16.W) ->
         Cat(0.U(24.W), cp.io.preemptStatus(cpCtxSel)),
       HostRegs.CP_CTX_PREEMPT_CYCLES.U(16.W) -> cp.io.preemptCycles(cpCtxSel),
+      // A1a CP unified virtual memory translation evidence and shootdown window.
+      HostRegs.CP_VM_REQUESTS.U(16.W) -> cp.io.vmStats.requests,
+      HostRegs.CP_VM_TLB_HITS.U(16.W) -> cp.io.vmStats.tlbHits,
+      HostRegs.CP_VM_TLB_MISSES.U(16.W) -> cp.io.vmStats.tlbMisses,
+      HostRegs.CP_VM_WALKS.U(16.W) -> cp.io.vmStats.walks,
+      HostRegs.CP_VM_WALK_LINES.U(16.W) -> cp.io.vmStats.walkLines,
+      HostRegs.CP_VM_FAULTS.U(16.W) -> cp.io.vmStats.faults,
+      HostRegs.CP_VM_FLUSH_ASID_COUNT.U(16.W) -> cp.io.vmStats.flushAsid,
+      HostRegs.CP_VM_FLUSH_ALL_COUNT.U(16.W) -> cp.io.vmStats.flushAll,
+      HostRegs.CP_VM_LAST_FAULT_CODE.U(16.W) ->
+        Cat(0.U(23.W), cp.io.vmStats.lastFaultValid,
+            cp.io.vmStats.lastFaultCode),
+      HostRegs.CP_VM_LAST_FAULT_ADDR_LO.U(16.W) ->
+        cp.io.vmStats.lastFaultAddr(31, 0),
+      HostRegs.CP_VM_LAST_FAULT_ADDR_HI.U(16.W) ->
+        cp.io.vmStats.lastFaultAddr(63, 32),
+      HostRegs.CP_VM_FLUSH.U(16.W) -> 0.U(32.W),
+      HostRegs.CP_VM_FLUSH_ASID.U(16.W) -> 0.U(32.W),
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
       HostRegs.CP_CTX_FAULT_ADDR_HI.U(16.W) -> cpSelFaultEv.addr(63, 32),
       HostRegs.CP_CTX_FAULT_OPCODE.U(16.W) -> cpSelFaultEv.opcode,
       HostRegs.CP_CTX_FAULT_INFO.U(16.W) ->
-        Cat(0.U(15.W), cpSelFaultEv.access, cpSelFaultEv.warp,
-            cpSelFaultEv.lane, cpSelFaultEv.ctxId.pad(4), cpSelFaultEv.valid),
+        Cat(0.U(7.W), cpSelFaultEv.mmuCode, cpSelFaultEv.access,
+            cpSelFaultEv.warp, cpSelFaultEv.lane,
+            cpSelFaultEv.ctxId.pad(4), cpSelFaultEv.valid),
       HostRegs.CU_FAULT.U(16.W) ->
         Cat(0.U(8.W), cus(0).io.faultRecord.code, 0.U(3.W),
             cus(0).io.faultRecord.lane, cus(0).io.faultRecord.warp,
@@ -1118,6 +1157,13 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       }
       is(HostRegs.CP_CTX_PT_VMID.U(16.W)) {
         cpPtVmid(cpCtxSel) := io.host.wdata(7, 0)
+      }
+      is(HostRegs.CP_VM_FLUSH.U(16.W)) {
+        when(io.host.wdata(0)) { cpVmFlushPulse := true.B }
+      }
+      is(HostRegs.CP_VM_FLUSH_ASID.U(16.W)) {
+        cpVmFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
+        cpVmFlushAsidPulse := true.B
       }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }

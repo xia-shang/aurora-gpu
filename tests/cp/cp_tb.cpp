@@ -92,11 +92,17 @@ static bool ropDone = false;
 static int ropTimer = 0;
 static uint32_t ropPassed = 0;
 
-// Memory model.
+// Memory model. `mem` is the CP's translated/physical data master; `mmuMem`
+// is the CP-VM page-table walker master (legacy context 0 has ptEnable=0, so
+// it stays idle in this bench, but its channel is served for completeness).
 static bool memBusy = false;
 static int memTimer = 0;
 static bool memRespValid = false;
 static uint32_t memRespWords[16] = {0};
+static bool mmuBusy = false;
+static int mmuTimer = 0;
+static bool mmuRespValid = false;
+static uint32_t mmuRespWords[16] = {0};
 static int memRequests = 0;
 static int memWrites = 0;
 
@@ -256,6 +262,14 @@ static void driveInputs() {
   for (int i = 0; i < 16; i++)
     dut->io_mem_resp_bits_data[i] = memRespWords[i];
   dut->io_mem_resp_bits_id = 0;
+  dut->io_mmuMem_req_ready = mmuBusy ? 0 : 1;
+  dut->io_mmuMem_resp_valid = mmuRespValid ? 1 : 0;
+  for (int i = 0; i < 16; i++)
+    dut->io_mmuMem_resp_bits_data[i] = mmuRespWords[i];
+  dut->io_mmuMem_resp_bits_id = 0;
+  dut->io_vmFlush = 0;
+  dut->io_vmFlushAsid = 0;
+  dut->io_vmFlushAsidVal = 0;
 
   dut->io_launch_ready = launchBusy ? 0 : 1;
   dut->io_wgDone_valid = wgValid ? 1 : 0;
@@ -282,6 +296,21 @@ static void recordAck() {
   }
 }
 
+static void serveMemory(uint64_t addr, bool write, uint64_t strb,
+                        const uint32_t *wdata, uint32_t *rwords) {
+  if (write) {
+    for (int i = 0; i < 64; i++) {
+      if (strb & (uint64_t(1) << i)) {
+        const uint32_t w = wdata[i / 4];
+        mem[(addr + i) % MEM_BYTES] = uint8_t((w >> (8 * (i % 4))) & 0xff);
+      }
+    }
+    for (int i = 0; i < 16; i++) rwords[i] = 0;
+  } else {
+    for (int i = 0; i < 16; i++) rwords[i] = get32(addr + 4 * i);
+  }
+}
+
 static void onMemoryRequest() {
   memRequests++;
   if (memBusy) {
@@ -292,23 +321,30 @@ static void onMemoryRequest() {
   const uint64_t addr = dut->io_mem_req_bits_addr;
   const bool write = dut->io_mem_req_bits_write;
   uint64_t strb = dut->io_mem_req_bits_strb;
-
-  if (write) {
-    memWrites++;
-    for (int i = 0; i < 64; i++) {
-      if (strb & (uint64_t(1) << i)) {
-        const uint32_t w = dut->io_mem_req_bits_data[i / 4];
-        mem[(addr + i) % MEM_BYTES] = uint8_t((w >> (8 * (i % 4))) & 0xff);
-      }
-    }
-    for (int i = 0; i < 16; i++) memRespWords[i] = 0;
-  } else {
-    for (int i = 0; i < 16; i++) memRespWords[i] = get32(addr + 4 * i);
-  }
+  uint32_t wdata[16];
+  for (int i = 0; i < 16; i++) wdata[i] = dut->io_mem_req_bits_data[i];
+  if (write) memWrites++;
+  serveMemory(addr, write, strb, wdata, memRespWords);
 
   memBusy = true;
   memTimer = MEM_LATENCY;
   memRespValid = false;
+}
+
+static void onMmuMemoryRequest() {
+  if (mmuBusy) {
+    check(false, "CP-VM walker request while one is outstanding");
+    return;
+  }
+  const uint64_t addr = dut->io_mmuMem_req_bits_addr;
+  const bool write = dut->io_mmuMem_req_bits_write;
+  const uint64_t strb = dut->io_mmuMem_req_bits_strb;
+  uint32_t wdata[16];
+  for (int i = 0; i < 16; i++) wdata[i] = dut->io_mmuMem_req_bits_data[i];
+  serveMemory(addr, write, strb, wdata, mmuRespWords);
+  mmuBusy = true;
+  mmuTimer = MEM_LATENCY;
+  mmuRespValid = false;
 }
 
 static void onLaunch() {
@@ -336,12 +372,15 @@ static void step() {
 
   const bool memFire = dut->io_mem_req_valid && dut->io_mem_req_ready;
   const bool memRespFire = dut->io_mem_resp_valid && dut->io_mem_resp_ready;
+  const bool mmuFire = dut->io_mmuMem_req_valid && dut->io_mmuMem_req_ready;
+  const bool mmuRespFire = dut->io_mmuMem_resp_valid && dut->io_mmuMem_resp_ready;
   const bool launchFire = dut->io_launch_valid && dut->io_launch_ready;
   const bool wgFire = dut->io_wgDone_valid && dut->io_wgDone_ready;
   const bool rasterStart = dut->io_raster_start && !rasterBusy;
   const bool ropStart = dut->io_rop_start && !ropBusy;
 
   if (memFire) onMemoryRequest();
+  if (mmuFire) onMmuMemoryRequest();
   if (launchFire) onLaunch();
   if (wgFire) {
     launchBusy = false;
@@ -389,6 +428,14 @@ static void step() {
   } else if (memBusy && !memRespValid) {
     if (memTimer > 0) memTimer--;
     if (memTimer == 0) memRespValid = true;
+  }
+  if (mmuRespFire) {
+    mmuBusy = false;
+    mmuRespValid = false;
+    mmuTimer = 0;
+  } else if (mmuBusy && !mmuRespValid) {
+    if (mmuTimer > 0) mmuTimer--;
+    if (mmuTimer == 0) mmuRespValid = true;
   }
 
   // Complete each launched workgroup after LAUNCH_LATENCY idle cycles.

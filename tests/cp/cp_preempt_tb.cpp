@@ -238,6 +238,15 @@ static void driveInputs() {
   dut->io_mem_resp_valid = memRespValid ? 1 : 0;
   for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = memRespWords[i];
   dut->io_mem_resp_bits_id = 0;
+  // A1a CP-VM ports: this bench keeps every context physical (ptEnable=0), so
+  // the walker master and shootdown inputs stay quiescent.
+  dut->io_mmuMem_req_ready = 1;
+  dut->io_mmuMem_resp_valid = 0;
+  for (int i = 0; i < 16; i++) dut->io_mmuMem_resp_bits_data[i] = 0;
+  dut->io_mmuMem_resp_bits_id = 0;
+  dut->io_vmFlush = 0;
+  dut->io_vmFlushAsid = 0;
+  dut->io_vmFlushAsidVal = 0;
 
   dut->io_launch_ready = (launchActive || pendingDone) ? 0 : 1;
   dut->io_wgDone_valid = pendingDone ? 1 : 0;

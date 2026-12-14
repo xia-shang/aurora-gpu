@@ -33,6 +33,12 @@ object CpFault {
   val Rop = 0x47
   /** Per-context hang watchdog fired for an in-flight command (G7.6). */
   val Hang = 0x48
+  /** A1a CP unified virtual memory translation faults: ring header fetch, descriptor read,
+    * TIMESTAMP write. The detailed Sv39 walker code is latched separately in
+    * [[CpFaultEvidence.mmuCode]] (and `CP_CTX_FAULT_INFO` bits [24:17]). */
+  val VmRing = 0x49
+  val VmDesc = 0x4a
+  val VmTimestamp = 0x4b
 }
 
 /** IRQ_STATUS bits. */
@@ -83,6 +89,13 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
   val ptVmid = UInt(8.W)
 }
 
+/** CP-side translation unit: the shared [[MMU]] under a distinct block-flow
+  * module name so `CP.sv` and `GpuMcu.sv` (whose DeviceIommu also contains an
+  * MMU) do not both define `module MMU`. */
+class CpVMU(c: AuroraConfig) extends MMU(c) {
+  override def desiredName = "CpVMU"
+}
+
 /** Per-context status observed by the host, MCU and the scheduler. */
 class CpRingStatus extends Bundle {
   val head = UInt(32.W)
@@ -127,6 +140,33 @@ class CpFaultEvidence(c: AuroraConfig) extends Bundle {
   /** 0 none, 1 load, 2 store, 3 fetch. */
   val access = UInt(2.W)
   val opcode = UInt(32.W)
+  /** Detailed Sv39 walker fault code for an A1a CP-VM fault (0 otherwise). */
+  val mmuCode = UInt(8.W)
+}
+
+/** Free-running CP unified virtual memory translation evidence (A1a).
+  *
+  * `requests` counts logical CP memory operations accepted by the CP-side
+  * Sv39 unit (only while the owning context has `ptEnable=1`; legacy physical
+  * contexts bypass the unit and are not counted). `tlbHits`/`tlbMisses`/
+  * `walks`/`faults` come from the shared [[MMU]] instance; `walkLines` counts
+  * the page-table line reads issued on the CP walker master, `flushAsid`/
+  * `flushAll` count shootdowns applied to the CP TLB, and `lastFault*` keeps
+  * the most recent CP-VM fault for post-mortem inspection. Per-context fault
+  * evidence remains in [[CpFaultEvidence]] and is isolated by context.
+  */
+class CpVmStats extends Bundle {
+  val requests = UInt(32.W)
+  val tlbHits = UInt(32.W)
+  val tlbMisses = UInt(32.W)
+  val walks = UInt(32.W)
+  val walkLines = UInt(32.W)
+  val faults = UInt(32.W)
+  val flushAsid = UInt(32.W)
+  val flushAll = UInt(32.W)
+  val lastFaultValid = Bool()
+  val lastFaultCode = UInt(8.W)
+  val lastFaultAddr = UInt(64.W)
 }
 
 /** Host-visible configuration and data ports of the command processor.
@@ -182,14 +222,25 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
   val mmuFlushAsid = Output(Bool())
   val mmuFlushAsidVal = Output(UInt(MMU.ASID_BITS.W))
 
+  /** A1a CP unified virtual memory translation evidence (CP-side TLB/walker). */
+  val vmStats = Output(new CpVmStats)
+  /** Host/MCU shootdown requests for the CP-side translation unit. */
+  val vmFlush = Input(Bool())
+  val vmFlushAsid = Input(Bool())
+  val vmFlushAsidVal = Input(UInt(MMU.ASID_BITS.W))
+
   // Timestamp source (device cycle counter or nanoseconds).
   val clockCount = Input(UInt(64.W))
 
   // Debug registers writable by the WRITE_REG command, per context.
   val scratch = Output(Vec(c.cpContexts, Vec(8, UInt(32.W))))
 
-  // Memory master: command headers, descriptors, TIMESTAMP stores.
+  // Memory master: command headers, descriptors, TIMESTAMP stores (physical
+  // after CP-VM translation, or the legacy identity address when ptEnable=0).
   val mem = new AuroraMemPort(c)
+  // CP-VM page-table walker master. It joins the shared memory/L2 path in
+  // AuroraTop; the CP never reads page tables through a host shortcut.
+  val mmuMem = new AuroraMemPort(c)
 
   // Workgroup scheduler / CU launch master.
   val launch = Decoupled(new KernelLaunch(c))
@@ -301,7 +352,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(14)
+  val states = Enum(19)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -316,6 +367,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sTimestamp = states(11)
   val sTimestampWait = states(12)
   val sRetire = states(13)
+  // A1a: CP-side Sv39 translation request/response and the physical memory
+  // issue states that follow a successful translation.
+  val sXlateReq = states(14)
+  val sXlateWait = states(15)
+  val sFetchMem = states(16)
+  val sDescMem = states(17)
+  val sTimestampMem = states(18)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -349,6 +407,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val evAddrReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(64.W))))
   val evAccessReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
   val evOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val evMmuCodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(8.W))))
 
   // G7.7 per-context mid-grid save area. Only a Dispatch is paused between
   // workgroups; the saved record is the already-validated descriptor plus the
@@ -387,6 +446,62 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val ptFlushAsidPulse = RegInit(false.B)
   val ptFlushAsidVal = RegInit(0.U(MMU.ASID_BITS.W))
 
+  // A1a CP-side Sv39 translation unit. It reuses the shared MMU walker/TLB
+  // and follows the active context's page-table record just like the CU MMUs.
+  // Logical CP accesses are translated before the physical `mem` request;
+  // page-table line reads leave on the separate `mmuMem` master into the same
+  // shared L2 path as every other device master.
+  val vmMmu = Module(new CpVMU(c))
+  val xPurpose = RegInit(0.U(2.W)) // 0 ring header, 1 descriptor, 2 timestamp
+  val xVaddr = RegInit(0.U(c.addrBits.W))
+  val xPaddr = RegInit(0.U(c.addrBits.W))
+  val vmVaddr64 = Cat(0.U((64 - c.addrBits).W), xVaddr)
+  val vmRequestCnt = RegInit(0.U(32.W))
+  val vmWalkLineCnt = RegInit(0.U(32.W))
+  val vmFlushAsidCnt = RegInit(0.U(32.W))
+  val vmFlushAllCnt = RegInit(0.U(32.W))
+  val vmLastFaultValid = RegInit(false.B)
+  val vmLastFaultCode = RegInit(0.U(8.W))
+  val vmLastFaultAddr = RegInit(0.U(64.W))
+
+  vmMmu.io.req.valid := state === sXlateReq
+  vmMmu.io.req.bits.vaddr := vmVaddr64
+  vmMmu.io.req.bits.write := xPurpose === 2.U
+  vmMmu.io.req.bits.exec := false.B
+  vmMmu.io.req.bits.user := false.B
+  vmMmu.io.resp.ready := state === sXlateWait
+  vmMmu.io.satp := io.rings(curCtx).ptSatp
+  vmMmu.io.enable := io.rings(curCtx).ptEnable
+  vmMmu.io.flush := io.vmFlush
+  vmMmu.io.flushAsid := ptFlushAsidPulse || io.vmFlushAsid
+  vmMmu.io.flushAsidVal := Mux(ptFlushAsidPulse, ptFlushAsidVal, io.vmFlushAsidVal)
+  vmMmu.io.sum := true.B
+  vmMmu.io.mxr := false.B
+
+  io.mmuMem.req.valid := vmMmu.io.mem.req.valid
+  io.mmuMem.req.bits := vmMmu.io.mem.req.bits
+  vmMmu.io.mem.req.ready := io.mmuMem.req.ready
+  vmMmu.io.mem.resp.valid := io.mmuMem.resp.valid
+  vmMmu.io.mem.resp.bits := io.mmuMem.resp.bits
+  io.mmuMem.resp.ready := vmMmu.io.mem.resp.ready
+
+  when(vmMmu.io.req.fire) { vmRequestCnt := vmRequestCnt + 1.U }
+  when(io.mmuMem.req.fire) { vmWalkLineCnt := vmWalkLineCnt + 1.U }
+  when(ptFlushAsidPulse || io.vmFlushAsid) { vmFlushAsidCnt := vmFlushAsidCnt + 1.U }
+  when(io.vmFlush) { vmFlushAllCnt := vmFlushAllCnt + 1.U }
+
+  io.vmStats.requests := vmRequestCnt
+  io.vmStats.tlbHits := vmMmu.io.statTlbHits
+  io.vmStats.tlbMisses := vmMmu.io.statTlbMisses
+  io.vmStats.walks := vmMmu.io.statWalks
+  io.vmStats.walkLines := vmWalkLineCnt
+  io.vmStats.faults := vmMmu.io.statFaults
+  io.vmStats.flushAsid := vmFlushAsidCnt
+  io.vmStats.flushAll := vmFlushAllCnt
+  io.vmStats.lastFaultValid := vmLastFaultValid
+  io.vmStats.lastFaultCode := vmLastFaultCode
+  io.vmStats.lastFaultAddr := vmLastFaultAddr
+
   val curOpcode = RegInit(0.U(32.W))
   val curFlags = RegInit(0.U(16.W))
   val curSize = RegInit(0.U(16.W))
@@ -405,6 +520,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // True when the current fault is a CU launch completion, so the CU's precise
   // PC/lane/address/access evidence is latched with the CP fault.
   val faultFromEngine = WireDefault(false.B)
+  // A1a CP-VM translation fault evidence (separate from the CU MMU latch).
+  val faultFromVm = WireDefault(false.B)
+  val faultVmCode = WireDefault(0.U(8.W))
   // G7.7: abort the engine after the CP has latched a mid-grid save record.
   val preemptAbort = WireDefault(false.B)
   // The context a fault belongs to. It is the executing context except in the
@@ -455,7 +573,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val ringMask = io.rings(curCtx).size - 1.U
   val ringOff = heads(curCtx) & ringMask
   val ringLineOff = Cat(ringOff(31, 6), 0.U(6.W))
-  val headerAddr = (io.rings(curCtx).base + ringLineOff.pad(c.addrBits))(c.addrBits - 1, 0)
+  // Logical ring header address (virtual when the context has ptEnable=1,
+  // physical otherwise). The line fetch always uses the aligned base; CP-VM
+  // translation preserves the low 12 page-offset bits.
+  val headerVA = (io.rings(curCtx).base + ringOff.pad(c.addrBits))(c.addrBits - 1, 0)
+  val headerAddr = Cat(headerVA(c.addrBits - 1, 6), 0.U(6.W))
   val headerShift = Cat(ringOff(5, 0), 0.U(3.W))
 
   val descChunkAddr = (descAddr + (chunkIdx << 5).asUInt.pad(c.addrBits))(c.addrBits - 1, 0)
@@ -559,8 +681,45 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sFetchHdr) {
+      // Legacy physical context: issue the header line read directly (no
+      // added latency). Translated context: first translate the virtual
+      // header address through the CP-VM unit, then issue the physical read.
+      when(io.rings(curCtx).ptEnable) {
+        xPurpose := 0.U
+        xVaddr := headerVA
+        stateNextRaw := sXlateReq
+      }.otherwise {
+        memReqValid := true.B
+        memReqAddr := headerAddr
+        when(io.mem.req.ready) { stateNextRaw := sWaitHdr }
+      }
+    }
+
+    is(sXlateReq) {
+      // vmMmu.io.req.valid is asserted for this state; ready can be low during
+      // an automatic flush-by-ASID pulse, so wait for acceptance.
+      when(vmMmu.io.req.ready) { stateNextRaw := sXlateWait }
+    }
+
+    is(sXlateWait) {
+      when(vmMmu.io.resp.valid) {
+        when(vmMmu.io.resp.bits.fault) {
+          faultFromVm := true.B
+          faultVmCode := vmMmu.io.resp.bits.faultCode
+          fail(Mux(xPurpose === 0.U, CpFault.VmRing.U(8.W),
+            Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
+              CpFault.VmTimestamp.U(8.W))))
+        }.otherwise {
+          xPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
+          stateNextRaw := Mux(xPurpose === 0.U, sFetchMem,
+            Mux(xPurpose === 1.U, sDescMem, sTimestampMem))
+        }
+      }
+    }
+
+    is(sFetchMem) {
       memReqValid := true.B
-      memReqAddr := headerAddr
+      memReqAddr := Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
       when(io.mem.req.ready) { stateNextRaw := sWaitHdr }
     }
 
@@ -625,8 +784,20 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sDescRead) {
+      when(io.rings(curCtx).ptEnable) {
+        xPurpose := 1.U
+        xVaddr := descChunkAddr
+        stateNextRaw := sXlateReq
+      }.otherwise {
+        memReqValid := true.B
+        memReqAddr := descLineAddr
+        when(io.mem.req.ready) { stateNextRaw := sDescWait }
+      }
+    }
+
+    is(sDescMem) {
       memReqValid := true.B
-      memReqAddr := descLineAddr
+      memReqAddr := Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
       when(io.mem.req.ready) { stateNextRaw := sDescWait }
     }
 
@@ -843,11 +1014,32 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
     is(sTimestamp) {
       val addr = curPayload(c.addrBits - 1, 0)
-      // The memory port carries 64-byte lines: align the address down and use
-      // the in-line byte offset for the strobes/data lane.  Passing the
-      // unaligned address made a timestamp at +8 within a line land at +16 in
-      // the backing store.
-      val lineAddr = Cat(addr(c.addrBits - 1, 6), 0.U(6.W))
+      when(io.rings(curCtx).ptEnable) {
+        xPurpose := 2.U
+        xVaddr := addr
+        stateNextRaw := sXlateReq
+      }.otherwise {
+        // The memory port carries 64-byte lines: align the address down and
+        // use the in-line byte offset for the strobes/data lane. Passing the
+        // unaligned address made a timestamp at +8 within a line land at +16
+        // in the backing store.
+        val lineAddr = Cat(addr(c.addrBits - 1, 6), 0.U(6.W))
+        val byteOff = Cat(addr(5, 3), 0.U(3.W))
+        val dataShift = Cat(addr(5, 3), 0.U(6.W))
+        memReqValid := true.B
+        memReqWrite := true.B
+        memReqAddr := lineAddr
+        memReqData := (io.clockCount.pad(c.dataBits) << dataShift)(c.dataBits - 1, 0)
+        memReqStrb := (0xFF.U((c.dataBits / 8).W) << byteOff)((c.dataBits / 8) - 1, 0)
+        when(io.mem.req.ready) { stateNextRaw := sTimestampWait }
+      }
+    }
+
+    is(sTimestampMem) {
+      // The translated physical address keeps the page offset (and therefore
+      // the 64-byte-line byte lane) of the original virtual TIMESTAMP target.
+      val addr = curPayload(c.addrBits - 1, 0)
+      val lineAddr = Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
       val byteOff = Cat(addr(5, 3), 0.U(3.W))
       val dataShift = Cat(addr(5, 3), 0.U(6.W))
       memReqValid := true.B
@@ -966,6 +1158,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evAddrReg(i) := 0.U
       evAccessReg(i) := 0.U
       evOpcodeReg(i) := 0.U
+      evMmuCodeReg(i) := 0.U
     }
   }
   when(faultNow) {
@@ -979,9 +1172,17 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     evPcReg(faultCtx) := Mux(faultFromEngine, engine.io.faultPc, 0.U)
     evLaneReg(faultCtx) := Mux(faultFromEngine, engine.io.faultLane, 0.U)
     evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
-    evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr, 0.U)
-    evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess, 0.U)
+    evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr,
+      Mux(faultFromVm, vmVaddr64, 0.U))
+    evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess,
+      Mux(faultFromVm, Mux(xPurpose === 2.U, 2.U, 1.U), 0.U))
     evOpcodeReg(faultCtx) := curOpcode
+    evMmuCodeReg(faultCtx) := Mux(faultFromVm, faultVmCode, 0.U)
+    when(faultFromVm) {
+      vmLastFaultValid := true.B
+      vmLastFaultCode := faultVmCode
+      vmLastFaultAddr := vmVaddr64
+    }
   }
   // Latch the hang evidence at trip time. `heads` does not advance until
   // retirement, so it is the head of the hung command; `curOpcode` is the
@@ -1032,6 +1233,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evAddrReg(i) := 0.U
       evAccessReg(i) := 0.U
       evOpcodeReg(i) := 0.U
+      evMmuCodeReg(i) := 0.U
     }
   }
 
@@ -1070,6 +1272,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.faultEvidence(i).addr := evAddrReg(i)
     io.faultEvidence(i).access := evAccessReg(i)
     io.faultEvidence(i).opcode := evOpcodeReg(i)
+    io.faultEvidence(i).mmuCode := evMmuCodeReg(i)
     // G7.7: live cursor while this context owns the engine, the saved cursor
     // while it is paused, zero otherwise. `preemptStatus` bit0 distinguishes a
     // saved cursor from an idle zero.
