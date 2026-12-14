@@ -5,7 +5,7 @@ Status: **normative architecture reference for the AMD-aligned evolution**
 plan; this document maps Aurora to the publicly documented AMD GPU
 architecture and defines the phased alignment work.
 
-## 0. Ground rules and reference material
+## 0. Ground rules, licence and reference material
 
 * **Clean-room, public information only.** We adopt *concepts, block
   decomposition and ABI conventions* that AMD publishes or ships in open
@@ -13,6 +13,32 @@ architecture and defines the phased alignment work.
   register map is copied. Where public documentation is incomplete, the
   Aurora behaviour is defined by this repository and covered by its own
   differential tests.
+* **Licence and provenance rules (normative):**
+  * This repository is **Apache-2.0** (`LICENSE`). Every contribution must be
+    compatible with that licence. Do not paste code, tables, diagrams or
+    documentation text from AMD manuals, firmware, VBIOS, headers or
+    vendor-provided blobs into this tree.
+  * The AMD RDNA 4 / CDNA 4 ISA manuals and XML specifications are
+    **reference specifications**, not source material. We may read them to
+    understand semantics and independently write our own encoders, tables and
+    hardware; keep any required citation short and factual, and do not
+    reproduce large tables, figures or manual prose. Bitfield/encoding
+    conventions that are required for interoperability are treated as
+    interface facts and noted with a citation to the public document.
+  * Do **not** copy Linux kernel `amdgpu` code (GPL-2.0) into this Apache-2.0
+    repository. Mesa RADV/RadeonSI (MIT) and LLVM AMDGPU (Apache-2.0 with
+    LLVM exception) are open references; if any code is ever adapted from a
+    permissively licensed project, preserve its copyright/licence header, add
+    the project to `THIRD_PARTY_NOTICES`, and prefer an independent
+    reimplementation where practical.
+  * Do not import AMD firmware/microcode binaries, signed blobs or vendor
+    tools. Aurora firmware is built from this repository's own sources.
+  * Do not use AMD trademarks or model names to promote Aurora, and do not
+    claim AMD ISA/register/driver compatibility. "AMD-style" here means only
+    this document's public architectural decomposition; Aurora's ISA remains
+    AISA and its ABI remains the Aurora ABI.
+  * Every agent working on an A-phase increment must state the public source
+    it consulted and confirm that no restricted material was copied.
 * **Public references (latest openly documented generation, as of
   2026-12):**
   * *AMD RDNA 4 ISA Reference Guide* (`gfx1200`/`gfx1201`, wave32) and the AMD
