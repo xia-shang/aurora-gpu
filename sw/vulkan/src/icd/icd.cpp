@@ -10277,16 +10277,19 @@ bool validate_indirect_struct_range(VkBuffer_T* b, uint64_t offset,
                   static_cast<unsigned long long>(offset));
         return false;
     }
-    if (stride % 4 != 0) {
-        ICD_ERROR("%s: stride %u is not a multiple of 4", what, stride);
-        return false;
-    }
-    if (count > 1 && stride < struct_bytes) {
-        ICD_ERROR("%s: stride %u is smaller than the %llu-byte argument "
-                  "structure for drawCount=%u",
-                  what, stride, static_cast<unsigned long long>(struct_bytes),
-                  count);
-        return false;
+    // Vulkan constrains stride only when more than one structure is read.
+    if (count > 1) {
+        if (stride % 4 != 0) {
+            ICD_ERROR("%s: stride %u is not a multiple of 4", what, stride);
+            return false;
+        }
+        if (stride < struct_bytes) {
+            ICD_ERROR("%s: stride %u is smaller than the %llu-byte argument "
+                      "structure for drawCount=%u",
+                      what, stride,
+                      static_cast<unsigned long long>(struct_bytes), count);
+            return false;
+        }
     }
     if (count == 0) return true;
     const uint64_t bytes =
