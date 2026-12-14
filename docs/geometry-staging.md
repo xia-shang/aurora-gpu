@@ -8,8 +8,9 @@ normal indexed draw consumes that output.
 **There is no hardware geometry shader or tessellation unit in Aurora.**  The
 Vulkan core features `geometryShader` and `tessellationShader` remain `false`
 and are never advertised on either backend.  Creating a graphics pipeline with
-a geometry or tessellation stage, a `VkTessellationStateCreateInfo`, or an
-adjacency topology fails loudly with `VK_ERROR_FEATURE_NOT_PRESENT`; there is
+a geometry or tessellation stage, or a `VkTessellationStateCreateInfo`, fails
+loudly with `VK_ERROR_FEATURE_NOT_PRESENT` (plain adjacency topologies are
+valid without a geometry/tessellation stage and are supported since G6.1f); there is
 no host-side fallback that silently emulates those stages.  The G6.7 plan
 (`docs/13-real-gpu-roadmap.md`, G6.7) says "a documented compute-based staging
 step first; a hardware tessellator only if measured necessary", and "the
@@ -192,12 +193,13 @@ none are silently clamped:
   are `VK_FALSE` in `vkGetPhysicalDeviceFeatures`/`Features2`; a graphics
   pipeline with `VK_SHADER_STAGE_GEOMETRY_BIT`,
   `VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT`,
-  `VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT`, a non-null
-  `pipeline.pTessellationState`, or an adjacency topology
-  (`TRIANGLE_LIST_WITH_ADJACENCY`, etc.) returns
-  `VK_ERROR_FEATURE_NOT_PRESENT`.  No `VK_KHR_geometry_shader` /
-  tessellation extension or feature is exposed.  The test asserts all of these
-  rejections on both backends.
+  `VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT` or a non-null
+  `pipeline.pTessellationState` returns `VK_ERROR_FEATURE_NOT_PRESENT`.
+  Adjacency topologies (`TRIANGLE_LIST_WITH_ADJACENCY`, etc.) are valid
+  without a geometry stage since G6.1f: the main primitive rasterizes and the
+  adjacency window is fetched/validated.  No geometry/tessellation extension
+  or feature is exposed.  The test asserts these rejections on both backends
+  and that a plain adjacency VS/FS pipeline is accepted.
 
 ## 5. Evidence and measured cost
 
@@ -216,7 +218,7 @@ AURORA_SIM=$PWD/build/obj_dir/aurora_sim \
 
 The host row checks the 32x32 image (580 covered pixels, all 8 cell colours,
 staged == direct image 0 diffs), every staged vertex/index word against the CPU
-bilinear expansion, and the geometry/tessellation/adjacency rejection matrix.
+bilinear expansion, the geometry/tessellation rejection matrix, and that plain adjacency is accepted without a stage.
 The RTL row runs the same executable with `AURORA_VK_BACKEND=sim`, compares
 the 6,528-byte dump (4,096 image + 2,048 vertex + 384 index bytes) between
 RefBackend and RTL (**0 byte differences**), and asserts the RTL log contains
@@ -259,14 +261,15 @@ prerequisites: a geometry shader consumes `lines_adjacency` (4 vertices),
 `triangles_adjacency` (6 vertices) and per-instance invocations, with
 `gl_PrimitiveIDIn`/`gl_InvocationID` and stream output metadata; the current
 primitive assembler already owns indexed fetch, strips/fans, restart,
-instancing (divisor + `gl_InstanceIndex`) and point/line/triangle lists, and
-G6.1b rejects adjacency loudly.  Without adjacency assembly and per-instance
-primitive IDs, a GS would silently mis-handle neighbor primitives and
-instanced draws.  Tessellation also needs per-patch invocation IDs and
-indexed/instanced control-point fetch plus the existing per-vertex attribute
-staging.  Therefore: (1) complete adjacency topology assembly + tests in the
-RTL primitive assembler and ICD; (2) reuse the G6.10 instancing metadata and
-G6.1 provoking-vertex/primitive-ID path; (3) only then add GS/TS hardware.
+instancing (divisor + `gl_InstanceIndex`), point/line/triangle lists and
+G6.1f adjacency assembly (full 4/6-vertex window fetch/validation, segment
+restart, main-primitive rasterization).  The GS/TS consumer itself is still
+absent, so adjacency vertices are validated but not expanded.  Tessellation
+also needs per-patch invocation IDs and indexed/instanced control-point fetch
+plus the existing per-vertex attribute staging.  Therefore: (1) reuse G6.1f
+adjacency windows and G6.10 instancing metadata/primitive IDs; (2) add GS
+emit/endprimitive streams and TS patch/domain stages; (3) only then advertise
+the features.
 
 **Evidence that would justify hardware (gate).**
 

@@ -4,7 +4,7 @@
 // RefBackend and the RTL SimBackend (AURORA_VK_BACKEND=sim):
 //
 //   1. checks that geometryShader/tessellationShader are NOT advertised and
-//      that geometry/tessellation/adjacency pipelines fail loudly;
+//      that geometry/tessellation-stage/state pipelines fail loudly (plain adjacency is valid without a geometry stage);
 //   2. dispatches geometry_stage.comp on the GPU to bilinearly subdivide a
 //      4-point control quad into 16 cells (64 vertices, 96 UINT32 indices)
 //      written into device vertex/index buffers;
@@ -454,14 +454,14 @@ bool test_negative_features(Ctx& ctx, VkRenderPass rp) {
     EXPECT(p == VK_NULL_HANDLE, "tessellation-state pipeline must not be created");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
 
-    // Adjacency topologies are rejected as well (no GS/TS stage to consume
-    // the adjacency vertices).
+    // Adjacency topologies without a geometry/tessellation stage are valid
+    // Vulkan (the main primitive rasterizes and adjacency vertices are only
+    // validated/fetched); G6.1f covers them, so pipeline creation succeeds.
     p = VK_NULL_HANDLE;
     g.ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY;
     r = create_pipeline_raw(ctx, rp, layout, stages, 2, g, nullptr, &p);
-    EXPECT(r == VK_ERROR_FEATURE_NOT_PRESENT,
-           "adjacency topology pipeline must return FEATURE_NOT_PRESENT");
-    EXPECT(p == VK_NULL_HANDLE, "adjacency pipeline must not be created");
+    EXPECT(r == VK_SUCCESS,
+           "adjacency topology without GS/TS is valid and creates a pipeline");
     if (p) vkDestroyPipeline(ctx.device, p, nullptr);
     g.ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
 
