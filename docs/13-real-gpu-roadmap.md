@@ -87,7 +87,7 @@ names the shortcut, the production technique, and the tradeoff.
 | Register file | 32 GPRs/lane, one read/write port per operand in the core; no banking analysis | 64–128+ regs/thread, 256 KiB/SM class RF, multiple banks, wide operand reads, broadcast of uniform values, collector queues | A small unbanked RF serialises operands and caps occupancy. Banking is an area/timing/compiler-allocation co-design problem |
 | Branch/reconvergence | Warp-uniform only; divergence faults; `BSSY`/`BSYNC` reserved | SIMT reconvergence stack with explicit tokens, or Volta-style independent thread scheduling with per-thread PCs; at minimum a correct mask stack and forward-progress rule | The stack is cheap but needs structured CFG and can deadlock on divergent spin-wait; per-thread PCs cost area but solve unstructured progress. Start with the stack, test the pathological cases |
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
-| L1 | **G3.5 v2 first increment:** 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
+| L1 | **G3.5 v2 first increment:** L1D 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer; L1I 32 KiB 2-way (256 sets, 64 B lines) with exact LRU, four MSHRs, request queue and hit-under-miss, PA-tagged, single-outstanding fills. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, L1I prefetch/shared L1T, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
 | L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters; `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface; the current slices share one single-outstanding external stream and are not banked SRAM ports |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
@@ -143,7 +143,7 @@ names the shortcut, the production technique, and the tradeoff.
 | gem5 | Functional interpreter + analytical timing, atomic DMA, fixed adders | Functional → timing → cycle-level calibrated model; timing DMA, MSHRs/queues, cache models, DRAM model; stats and calibration against RTL | The current model can validate semantics, not performance. A calibrated model needs a microbenchmark suite, RTL traces and a maintained error budget |
 | RTL verification | Verilator system tests, a few module benches, Python models | UVM/constrained-random for blocks, formal for MMU/coherence/arbiters, random ISA differential RTL-vs-emulator, functional coverage, assertion-based verification | System tests alone cannot find corner-case bugs in caches/coherence/preemption. UVM/formal is a large but unavoidable investment |
 | Performance | Functional counters and an analyzer | PMU-style counters (issue, stalls, occupancy, sectors, DRAM bytes, queue depth), reproducible workloads, roofline-style analysis with stated assumptions | Counters without workloads are decoration. Never publish a FLOPS/bandwidth number without the workload, configuration and measurement method |
-| Vulkan | Compute + headless graphics subset; 65 CTest entries (32 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
+| Vulkan | Compute + headless graphics subset; 66 CTest entries (33 skip without `aurora_sim`/`DEQP_VK_BIN`); no CTS | Vulkan 1.3 core subset + standard KHR/EXT extensions; dEQP-VK CTS subset with a tracked expected-failure list; validation layers as failures; no vendor extensions | "Our subset works" is not conformance. A tracked CTS subset is the only honest measure; full CTS remains a non-goal for v2 |
 | Driver/OS | User-space `libaurora` with mock/simulator backend; no ioctl | User-space driver + kernel shim for contexts/VM/queues/fences; SoC/UMA memory management; no PCIe/DRM for the SoC target | Without a kernel interface there are no real contexts, no isolation, and no multi-process |
 
 ## 3. Technique selection
@@ -529,7 +529,7 @@ semaphores, descriptor indexing, buffer device address), the
 | G5 Compute/tensor and LLM | partial (INT8/FP16 RTL+gem5; RGBA8 general-compute storage images on RefBackend+RTL; storage-buffer descriptor arrays on RefBackend+RTL; BDA on RefBackend; BF16 integration in progress; async/other image formats/multi-warp open) | G1, G2, G3, G4 | G1–G4 | V0/V1/V2 + V5 |
 | G6 Graphics v2 | partial (RTL triangle/cube, RTL TMU/texture cache, rasterizer/ROP v2, RTL 4×/8× MSAA; per-sample shading and geometry open) | G2, G3, G4 | G2, G3, G4 | V1/V2 + V5 |
 | G7 Front-end, contexts, preemption, firmware | partial (four rings, per-context watchdog, MCU firmware; contexts/save-restore/preemption/driver ABI open) | G3, G4 | G3, G4 | V1/V2 + V3 L1 |
-| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 65 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
+| G8 Validation, performance, conformance, release | partial (release gate, gem5 L0 + L1 v2, seeded random int/FP/memory differentials, 66 registered CTest rows with every simulator row green; V1–V5/formal/FPGA/CTS open) | G0–G7 | G0–G7 | V0–V5 + release gate |
 
 `partial` always means "a bring-up foundation exists"; it never means the
 phase's scope is complete.
@@ -742,7 +742,7 @@ overlap G2.
 | G3.2 | Register file: 64+ registers/thread, banked 256 KiB/SM class RF, separate uniform file, wide operand reads (D3). | RF RTL + bank-conflict TB + synthesis/timing trial. | Directed bank patterns meet the read-port budget; the area/timing trial is recorded. |
 | G3.3 | Divergence in RTL: mask stack, `BSSY`/`BSYNC`/`PBREAK`, reconvergence tokens, subgroup ops. | Core changes + divergence TBs. | Divergent kernels execute and reconverge; the forward-progress rule is tested. |
 | G3.4 | LSU/coalescer v2: sector masks, same-word store merge, 1/2/4/8/16-byte lanes, multiple outstanding requests, per-sector MSHRs. | LSU RTL + random address-pattern differential. | Coalesced and serialised paths match the emulator; outstanding-request counters move as modelled. |
-| G3.5 | L1 v2: 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss, L1I MSHRs (D5). | Cache RTL + TB + formal/random checks. | Hit/miss/evict/replay behaviours pass; no starvation under a miss burst. |
+| G3.5 | L1 v2: 32–64 KiB, 128 B lines/32 B sectors, set-associative, MSHRs, hit-under-miss, L1I MSHRs (D5). **First increments:** 32 KiB 2-way L1D (four MSHRs, 64 B lines/two 32 B sectors) and 32 KiB 2-way L1I (four MSHRs, 64 B lines). | Cache RTL + TB + formal/random checks. | Hit/miss/evict/replay behaviours pass; no starvation under a miss burst. |
 | G3.6 | Shared memory v2: 32 banks (4 B), swizzle, 64/128-bit per lane, broadcast/multicast, named barriers, conflict counters. | Smem RTL + bank-conflict TB. | A conflict-free matrix access is conflict-free by counter; barrier edge cases pass. |
 | G3.7 | PMU/trace: issue, stall reason, occupancy, sectors, MSHR occupancy, bank conflicts. | Counter RTL + `aurora-prof` fields + docs. | Counters explain a measured cycle count on the microbenchmark suite. |
 | G3.8 | Calibrated model: gem5 L1/L2 model of the new SM, calibration report and area/timing trial. | Model config + report (V3 L1). | The model tracks RTL direction on the fixed suite within the stated budget. |
@@ -859,9 +859,39 @@ overlap G2.
   `tests/random_isa/run_random_isa.py --kind mem`; smoke/coalescer/L2
   integration pass with unchanged data and the same vecadd/SAXPY/reduce cycle
   counts. **Still open:** sector-fill MSHRs, a 128 B line, write-back,
-  L1I MSHRs/changes, true LSU-side multiple outstanding requests through the
-  L1D (the LSU still holds one request until its response), tag/data banking
-  and formal/coverage. The G3 gate therefore remains partial.
+  true LSU-side multiple outstanding requests through the L1D (the LSU still
+  holds one request until its response), tag/data banking and
+  formal/coverage. The G3 gate therefore remains partial.
+
+* **G3.5 partial (L1I v2, first increment).** The per-CU instruction cache is
+  now **32 KiB, 2-way set-associative** (256 sets, exact per-set LRU) with
+  **64-byte lines** and **four MSHR fill entries** (same-line merge and
+  hit-under-miss). The line stays 64 B because the L1/L2 fill ABI is one
+  512-bit transaction, exactly as for the L1D; a 128 B I-line would need two
+  external line reads per fill and a new L2-side contract, so it is deferred.
+  A small request queue accepts a new fetch while a fill is outstanding, and
+  the external fill stream remains **single-outstanding** so the L2 ABI is
+  unchanged. `ICacheResp` has no request id, so out-of-order completions are
+  buffered and returned strictly in request order; PA indexing/tagging is
+  preserved and the virtual PC is debug-only. A flush drops resident lines and
+  poisons in-flight fills: pre-flush fetches still complete (a runtime MMU
+  flush must not strand the core) but their lines are not installed, so the
+  next fetch refills. New counters (fetches, hits, misses, line fills,
+  evictions, MSHR alloc/merge/full, hit-under-miss, bytes and geometry) are in
+  the aggregate `0x15b0` window and the existing per-CU
+  `I_REQS/I_HITS/I_MEM_REQS/I_MEM_BYTES` words. Evidence: `tests/l1i/run.sh`
+  (directed cold/warm, 2-way/LRU, merge, hit-under-miss, MSHR-full, flush
+  poisoning and full 64 B line bench); `l1i_rtl` CTest; the fast
+  `run_all_sim.sh` tier. On the integrated model the smoke/L2/coalescer data
+  are byte-identical: vecadd 1,018, saxpy 6,138 and shared_reduce 3,066 cycles
+  are unchanged, the other G3 directed kernels stay at 1,016 cycles, and
+  `g3_dual_mem` improves 299 -> 297 grid cycles (the fill request issues in the
+  processing cycle). The 16x150 random int and mem differentials pass with
+  identical data and drop one cycle per cold line fill (int 10,641 -> 10,602;
+  every mem seed 40 cycles faster, max 30,021 -> 29,981); fp seeds 0-13 match
+  and the seed-14 `P3` mismatch is unchanged from master. **Still open:**
+  128 B lines, L1I prefetch, a shared L1T for instructions and textures, and
+  tag/data banking. The G3 gate therefore remains partial.
 
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
@@ -883,10 +913,10 @@ overlap G2.
   RTL; per-thread PCs are explicitly deferred), G3.4 (multiple outstanding
   requests across warps is done; sector masks, same-word store merge,
   1/2/8/16-byte lanes, per-sector MSHRs and true L1D/L2 request concurrency
-  remain), G3.5 remainder (sector fills, 128 B line/write-back, L1I MSHRs,
-  LSU-side multiple outstanding requests), G3.8 (calibrated gem5 model,
-  area/timing trial), the four-scheduler SM shell and the unit benches for
-  RF/L1I/L2. The G3 claim remains **partial**.
+  remain), G3.5 remainder (sector fills, 128 B line/write-back, L1I prefetch,
+  shared L1T, LSU-side multiple outstanding requests), G3.8 (calibrated gem5
+  model, area/timing trial), the four-scheduler SM shell and the unit benches
+  for RF/L2. The G3 claim remains **partial**.
 
 **Deliverables:** SM v2 RTL; block/subsystem TBs; PMU; calibration report;
 area/timing trial. **Exit criteria:** (a) unit benches for scheduler/RF/

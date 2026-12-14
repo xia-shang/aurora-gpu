@@ -184,6 +184,27 @@ object HostRegs {
   val L1_LINE_BYTES = 0x1598
   val L1_V2_END = 0x15a0
 
+  // G3.5 v2 aggregate L1I geometry/counter window (0x15b0..0x15e8). It follows
+  // the L1D v2 block and the Hi-Z counters at 0x15a0..0x15ac; the per-CU perf
+  // aperture (0x0300..0x1300) has no free words left. See docs/perf.md.
+  val L1I_V2_BASE = 0x15b0
+  val L1I_REQS = 0x15b0
+  val L1I_HITS = 0x15b4
+  val L1I_MISSES = 0x15b8
+  val L1I_MEM_REQS = 0x15bc
+  val L1I_MEM_BYTES = 0x15c0
+  val L1I_MSHR_ALLOCS = 0x15c4
+  val L1I_MSHR_MERGES = 0x15c8
+  val L1I_MSHR_FULL = 0x15cc
+  val L1I_HIT_UNDER_MISS = 0x15d0
+  val L1I_LINE_FILLS = 0x15d4
+  val L1I_EVICTIONS = 0x15d8
+  val L1I_SETS = 0x15dc
+  val L1I_WAYS = 0x15e0
+  val L1I_MSHR_ENTRIES = 0x15e4
+  val L1I_LINE_BYTES = 0x15e8
+  val L1I_V2_END = 0x15ec
+
   val ROP_EARLY_Z = 0x14e0        // RW bit0: run a depth-test-only pass
   val ROP_EZ_COUNT_OUT = 0x14e4   // RW u32 address for the survivor count
   val ROP_EZ_TESTED = 0x14e8      // RO fragments depth-tested by early-Z

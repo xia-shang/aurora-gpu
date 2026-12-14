@@ -2,7 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (483 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 65 CTest entries (32 skip without
+the Vulkan suite has 66 CTest entries (33 skip without
 `aurora_sim` or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -32,11 +32,11 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 |---|---|---|
 | Python unit/ISA tests | 483, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) | ALU/FPU/LSU benches; L1I bench |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 65 CTest entries (32 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 66 CTest entries (33 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid

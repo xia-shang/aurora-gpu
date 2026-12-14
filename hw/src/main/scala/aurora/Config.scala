@@ -26,6 +26,16 @@ case class AuroraConfig(
     l1Ways: Int = 2,
     /** G3.5 v2: MSHR fill entries (merge + hit-under-miss). */
     l1MshrEntries: Int = 4,
+    /** G3.5 v2: per-CU L1I capacity and geometry. The instruction line stays
+      * 64 B for the same reason as the L1D: the L1/L2 fill ABI is one 512-bit
+      * line, so a 128 B I-line would need two external transactions and a new
+      * L2 contract. The v2 cache is 32 KiB / 2-way (256 sets) with exact LRU
+      * and MSHRs. */
+    l1iBytes: Int = 32 * 1024,
+    l1iWays: Int = 2,
+    /** G3.5 v2: L1I MSHR fill entries (same-line merge + hit-under-miss).
+      * The external fill stream stays single-outstanding. */
+    l1iMshrEntries: Int = 4,
     l2Bytes: Int = 256 * 1024,
     addrBits: Int = 40,
     dataBits: Int = 512,
@@ -104,6 +114,12 @@ case class AuroraConfig(
   require(l1MshrEntries >= 2 && l1MshrEntries <= 8,
     "l1MshrEntries must be between 2 and 8")
   require(l1Bytes % (64 * l1Ways) == 0, "l1Bytes must divide into 64 B x l1Ways")
+  require(l1iWays == 1 || l1iWays == 2 || l1iWays == 4,
+    "l1iWays must be 1, 2 or 4")
+  require(l1iMshrEntries >= 2 && l1iMshrEntries <= 8,
+    "l1iMshrEntries must be between 2 and 8")
+  require(l1iBytes % (64 * l1iWays) == 0,
+    "l1iBytes must divide into 64 B x l1iWays")
   require(l2Ways == 1 || l2Ways == 2 || l2Ways == 4, "l2Ways must be 1, 2 or 4")
   require(l2Bytes % (64 * l2Ways) == 0, "l2Bytes must divide into 64 B x l2Ways")
   require(l2MshrEntries >= 1 && l2MshrEntries <= 8,

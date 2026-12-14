@@ -257,6 +257,22 @@ static constexpr uint16_t REG_L1_WAYS = 0x158c;
 static constexpr uint16_t REG_L1_MSHR_ENTRIES = 0x1590;
 static constexpr uint16_t REG_L1_SECTOR_BYTES = 0x1594;
 static constexpr uint16_t REG_L1_LINE_BYTES = 0x1598;
+// G3.5 v2 aggregate L1I window (0x15b0..0x15e8).
+static constexpr uint16_t REG_L1I_REQS = 0x15b0;
+static constexpr uint16_t REG_L1I_HITS = 0x15b4;
+static constexpr uint16_t REG_L1I_MISSES = 0x15b8;
+static constexpr uint16_t REG_L1I_MEM_REQS = 0x15bc;
+static constexpr uint16_t REG_L1I_MEM_BYTES = 0x15c0;
+static constexpr uint16_t REG_L1I_MSHR_ALLOCS = 0x15c4;
+static constexpr uint16_t REG_L1I_MSHR_MERGES = 0x15c8;
+static constexpr uint16_t REG_L1I_MSHR_FULL = 0x15cc;
+static constexpr uint16_t REG_L1I_HIT_UNDER_MISS = 0x15d0;
+static constexpr uint16_t REG_L1I_LINE_FILLS = 0x15d4;
+static constexpr uint16_t REG_L1I_EVICTIONS = 0x15d8;
+static constexpr uint16_t REG_L1I_SETS = 0x15dc;
+static constexpr uint16_t REG_L1I_WAYS = 0x15e0;
+static constexpr uint16_t REG_L1I_MSHR_ENTRIES = 0x15e4;
+static constexpr uint16_t REG_L1I_LINE_BYTES = 0x15e8;
 static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
 static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
 static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;
@@ -2021,6 +2037,18 @@ static bool capture_perf(const std::string &path, bool print) {
   const uint32_t g_i_hits = host_read(REG_PERF_I_HITS);
   const uint32_t g_i_mem_reqs = host_read(REG_PERF_I_MEM_REQS);
   const uint32_t g_i_mem_bytes = host_read(REG_PERF_I_MEM_BYTES);
+  // G3.5 v2 aggregate L1I counters/geometry.
+  const uint32_t g_i_misses = host_read(REG_L1I_MISSES);
+  const uint32_t g_i_mshr_allocs = host_read(REG_L1I_MSHR_ALLOCS);
+  const uint32_t g_i_mshr_merges = host_read(REG_L1I_MSHR_MERGES);
+  const uint32_t g_i_mshr_full = host_read(REG_L1I_MSHR_FULL);
+  const uint32_t g_i_hum = host_read(REG_L1I_HIT_UNDER_MISS);
+  const uint32_t g_i_line_fills = host_read(REG_L1I_LINE_FILLS);
+  const uint32_t g_i_evictions = host_read(REG_L1I_EVICTIONS);
+  const uint32_t g_i_sets = host_read(REG_L1I_SETS);
+  const uint32_t g_i_ways = host_read(REG_L1I_WAYS);
+  const uint32_t g_i_mshr = host_read(REG_L1I_MSHR_ENTRIES);
+  const uint32_t g_i_line_bytes = host_read(REG_L1I_LINE_BYTES);
   // Shared-L2 counters (all zero when the build has no L2 or it is disabled).
   const uint32_t g_l2_ctl = host_read(REG_L2_CTL);
   const uint32_t g_l2_status = host_read(REG_L2_STATUS);
@@ -2243,6 +2271,17 @@ static bool capture_perf(const std::string &path, bool print) {
   o << "    \"smsp__inst_fetch_hit_rate\": " << i_hit << ",\n";
   o << "    \"smsp__inst_fetch_mem_requests\": " << g_i_mem_reqs << ",\n";
   o << "    \"smsp__inst_fetch_bytes\": " << g_i_mem_bytes << ",\n";
+  o << "    \"smsp__inst_fetch_misses\": " << g_i_misses << ",\n";
+  o << "    \"smsp__inst_fetch_line_fills\": " << g_i_line_fills << ",\n";
+  o << "    \"smsp__inst_fetch_evictions\": " << g_i_evictions << ",\n";
+  o << "    \"smsp__inst_fetch_mshr_allocs\": " << g_i_mshr_allocs << ",\n";
+  o << "    \"smsp__inst_fetch_mshr_merges\": " << g_i_mshr_merges << ",\n";
+  o << "    \"smsp__inst_fetch_mshr_full_cycles\": " << g_i_mshr_full << ",\n";
+  o << "    \"smsp__inst_fetch_hit_under_miss\": " << g_i_hum << ",\n";
+  o << "    \"smsp__inst_fetch_sets\": " << g_i_sets << ",\n";
+  o << "    \"smsp__inst_fetch_ways\": " << g_i_ways << ",\n";
+  o << "    \"smsp__inst_fetch_mshr_entries\": " << g_i_mshr << ",\n";
+  o << "    \"smsp__inst_fetch_line_bytes\": " << g_i_line_bytes << ",\n";
   // `lts__*` are L2-level metrics; `dram__*` are the external memory port.
   // With the L2 disabled the two boundaries coincide (pre-G4 semantics).
   o << "    \"lts__t_requests\": "
