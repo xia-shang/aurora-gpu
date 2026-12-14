@@ -1293,9 +1293,9 @@ _MMA_INFOS: list[OpInfo] = [
               "ra=A base (4 regs), rb=B base (2), rc=C base (4), rd=D base (4)"),
 ]
 
-#: Class-5 texture ops implemented by the reference emulator and the RTL
-#: (G6.6b increment 1: TEX and TLD only).  ra/ra+1 hold (u,v) or (x,y) and
-#: rb holds the warp-uniform descriptor offset in the constant bank.
+#: Class-5 texture ops implemented by the reference emulator, the RTL TMU and
+#: RefBackend (G6.6b/c, G6.6f).  ra/ra+1 hold (u,v) or (x,y) and rb holds the
+#: warp-uniform descriptor offset in the constant bank.
 _TEX_INFOS: list[OpInfo] = [
     OpInfo(
         "TEX", CLS_TEX, 0, (RD, RA, RB), default_typ=TYP_F32,
@@ -1305,6 +1305,11 @@ _TEX_INFOS: list[OpInfo] = [
         "TXL", CLS_TEX, 1, (RD, RA, RB), default_typ=TYP_F32,
         notes="sample like TEX with explicit F32 LOD in ra+2; "
               "rd..rd+3 = RGBA F32"),
+    OpInfo(
+        "TEX.GRAD", CLS_TEX, 6, (RD, RA, RB), default_typ=TYP_F32,
+        notes="sample with implicit LOD from the UV gradients in "
+              "ra+2..ra+5 (ddx_u, ddx_v, ddy_u, ddy_v); TMU computes the "
+              "mip; compare adds the reference at ra+6; rd..rd+3 = RGBA F32"),
     OpInfo(
         "TLD", CLS_TEX, 3, (RD, RA, RB), default_typ=TYP_U32,
         notes="integer texel fetch (x,y in ra/ra+1, mip 0); "

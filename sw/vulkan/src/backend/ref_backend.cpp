@@ -1283,10 +1283,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                               uint32_t mask, uint32_t pc) {
     const uint8_t op = i.op_base();
     if (op != aisa::tex::TEX && op != aisa::tex::TXL &&
-        op != aisa::tex::TLD) {
+        op != aisa::tex::TLD && op != aisa::tex::TEX_GRAD) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "texture op " + i.disasm(pc) +
-                         " is not implemented (TEX/TXL/TLD only)");
+                         " is not implemented (TEX/TXL/TLD/TEX.GRAD only)");
     }
     const std::vector<uint8_t>& bank = ctx.kernel->constants;
     auto bank_u32 = [&](uint32_t off) -> uint32_t {
@@ -1389,9 +1389,10 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX anisotropy does not apply to TLD fetches");
     }
-    if (compare && op != aisa::tex::TEX) {
+    if (compare && op != aisa::tex::TEX && op != aisa::tex::TEX_GRAD) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX depth compare supports TEX only (no TLD/TXL)");
+                     "TEX depth compare supports TEX and TEX.GRAD only "
+                     "(no TLD/TXL)");
     }
     if (compressed &&
         ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
@@ -1427,6 +1428,15 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX border colour " + std::to_string(border_mode) +
                          " is not supported (0/1/2)");
     }
+    const uint32_t min_lod =
+        (flags >> abi::TEXTURE_MIN_LOD_SHIFT) & abi::TEXTURE_LOD_CLAMP_MASK;
+    const uint32_t max_lod =
+        (flags >> abi::TEXTURE_MAX_LOD_SHIFT) & abi::TEXTURE_LOD_CLAMP_MASK;
+    if (min_lod > max_lod) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX minLod " + std::to_string(min_lod) +
+                         " exceeds maxLod " + std::to_string(max_lod));
+    }
     const bool srgb = format == abi::TEXTURE_FORMAT_RGBA8_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC1_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC2_SRGB ||
@@ -1436,7 +1446,6 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                            filter == 1 && mips > 1;
     const int8_t bias_q44 =
         static_cast<int8_t>((flags >> abi::TEXTURE_LOD_BIAS_SHIFT) & 0xff);
-    const float lod_bias = static_cast<float>(bias_q44) / 16.0f;
 
     auto level_width = [&](uint32_t l) {
         return std::max(1u, width >> l);
@@ -1755,6 +1764,32 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         return as_bits(0.0f);
     };
 
+    // G6.6f implicit-LOD contract shared with the RTL TMU and the Python
+    // emulator: mag(x) = floor(min(|x|,64)*65536), rho is the largest
+    // axis-aligned derivative scaled to texels, and log2 is piecewise linear
+    // with eight fractional bits.
+    auto deriv_mag = [](uint32_t bits) -> uint32_t {
+        const uint32_t exp = (bits >> 23) & 0xffu;
+        const uint32_t frac = bits & 0x007fffffu;
+        if (exp == 0xffu) return frac == 0 ? 0x400000u : 0u;
+        uint64_t mant = exp == 0 ? frac : (frac | 0x00800000u);
+        const int shift = exp == 0 ? -133 : static_cast<int>(exp) - 134;
+        uint64_t val = shift >= 0 ? (mant << shift) : (mant >> -shift);
+        return static_cast<uint32_t>(std::min<uint64_t>(val, 0x400000u));
+    };
+    auto scaled_deriv = [&](uint32_t bits, uint32_t dim) -> uint64_t {
+        return std::min<uint64_t>(static_cast<uint64_t>(deriv_mag(bits)) * dim,
+                                  0xffffffffull);
+    };
+    auto lod_from_rho = [](uint64_t rho) -> int64_t {
+        if (rho < (1ull << 16)) return 0;
+        int msb = 0;
+        for (uint64_t t = rho; t > 1; t >>= 1) ++msb;
+        const uint64_t idx = (rho >> (msb - 8)) & 0xffu;
+        return (static_cast<int64_t>(msb - 16) << 16) |
+               static_cast<int64_t>(idx << 8);
+    };
+
     for (uint32_t lane = 0; lane < 32; ++lane) {
         if (!(mask & (1u << lane))) continue;
         uint32_t r[4] = {0, 0, 0, 0};
@@ -1777,8 +1812,11 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         } else {
             const float raw_u = as_float(w.r[i.ra][lane]);
             const float raw_v = as_float(w.r[(i.ra + 1) & 31][lane]);
-            const uint32_t ref_bits =
-                compare ? w.r[(i.ra + 2) & 31][lane] : 0u;
+            const uint32_t ref_reg =
+                op == aisa::tex::TEX_GRAD ? (i.ra + 6) & 31
+                : op == aisa::tex::TXL    ? (i.ra + 3) & 31
+                                          : (i.ra + 2) & 31;
+            const uint32_t ref_bits = compare ? w.r[ref_reg][lane] : 0u;
             if ((wrap_u == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_u)) ||
                 (wrap_v == abi::TEXTURE_ADDRESS_BORDER && outside01(raw_v))) {
                 if (compare) {
@@ -1799,18 +1837,35 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             }
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
-            const bool exact = compare || aniso > 1;
+            const bool exact = compare || aniso > 1 ||
+                               op == aisa::tex::TEX_GRAD;
             const uint32_t qu = q16_coord(raw_u, wrap_u);
             const uint32_t qv = q16_coord(raw_v, wrap_v);
-            float lodf = 0.0f;
-            if (op == aisa::tex::TXL)
-                lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
-            if (!std::isfinite(lodf)) lodf = 0.0f;
-            float lod = lodf + lod_bias;
-            if (lod < 0.0f) lod = 0.0f;
-            if (lod > static_cast<float>(mips - 1)) lod = mips - 1;
-            const int64_t lq =
-                static_cast<int64_t>(std::floor(lod * 65536.0f));
+            int64_t lq = 0;
+            if (op == aisa::tex::TEX_GRAD) {
+                const uint64_t rho = std::max(
+                    std::max(scaled_deriv(w.r[(i.ra + 2) & 31][lane], width),
+                             scaled_deriv(w.r[(i.ra + 3) & 31][lane], height)),
+                    std::max(scaled_deriv(w.r[(i.ra + 4) & 31][lane], width),
+                             scaled_deriv(w.r[(i.ra + 5) & 31][lane], height)));
+                lq = lod_from_rho(rho);
+            } else if (op == aisa::tex::TXL) {
+                float lodf = as_float(w.r[(i.ra + 2) & 31][lane]);
+                if (!std::isfinite(lodf)) lodf = 0.0f;
+                lodf = std::min(std::max(lodf, 0.0f), 32.0f);
+                lq = static_cast<int64_t>(std::floor(lodf * 65536.0f));
+            }
+            lq += static_cast<int64_t>(bias_q44) * 4096;
+            if (op == aisa::tex::TEX_GRAD) {
+                const int64_t lo =
+                    static_cast<int64_t>(std::min(min_lod, mips - 1)) << 16;
+                const int64_t hi =
+                    static_cast<int64_t>(std::min(max_lod, mips - 1)) << 16;
+                lq = std::min(std::max(lq, std::min(lo, hi)), hi);
+            } else {
+                lq = std::min<int64_t>(
+                    std::max<int64_t>(lq, 0), (mips - 1) << 16);
+            }
             uint8_t c[4] = {0, 0, 0, 0};
             if (trilinear) {
                 const uint32_t a = static_cast<uint32_t>(lq >> 16);

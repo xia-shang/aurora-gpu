@@ -1681,12 +1681,13 @@ class _Sim:
         rejected loudly.
         """
         op = inst.op_base
-        if op not in (0, 1, 3):
+        if op not in (0, 1, 3, 6):
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX opcode {op} is not implemented "
-                         "(TEX/TXL/TLD only)")
+                         "(TEX/TXL/TLD/TEX.GRAD only)")
         tld = op == 3
         txl = op == 1
+        grad = op == 6
         desc_off = None
         for lane in _lanes(mask):
             off = self._read_reg(warp, lane, inst.rb, inst.rb_uni)
@@ -1780,17 +1781,23 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX mip stride {mip_stride} must be 0 or a "
                          "multiple of 4")
-        if flags & ~0x0007FF7F:
+        if flags & ~0x07FFFF7F:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX descriptor flags 0x{flags:08x} use reserved "
                          "bits (valid: bit0 sRGB, bit1 trilinear, "
                          "bits2..3 border colour, 4..5 anisotropy, bit6 "
-                         "compare, 8..15 bias, 16..18 compare op)")
+                         "compare, 8..15 bias, 16..18 compare op, "
+                         "19..22 minLod, 23..26 maxLod)")
         if ((flags >> 2) & 0x3) > 2:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX border colour {((flags >> 2) & 0x3)} is not "
                          "supported (0 transparent black, 1 opaque black, "
                          "2 opaque white)")
+        min_lod = (flags >> 19) & 0xF
+        max_lod = (flags >> 23) & 0xF
+        if min_lod > max_lod:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"TEX minLod {min_lod} exceeds maxLod {max_lod}")
         srgb_decode = fmt in (1, 5, 7, 9) or bool(flags & 0x1)
         trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
@@ -2022,6 +2029,42 @@ class _Sim:
         def outside01(x: float) -> bool:
             return not math.isfinite(x) or x < 0.0 or x > 1.0
 
+        # G6.6f implicit-LOD contract, shared word-for-word with the RTL TMU
+        # and RefBackend:
+        #   mag(x) = floor(min(|x|, 64) * 65536)
+        #   rho    = max(mag(dx_u)*width, mag(dx_v)*height,
+        #                mag(dy_u)*width, mag(dy_v)*height)
+        #   lodQ   = (msb(rho)-16)<<16 + ((rho >> (msb(rho)-8)) & 0xff)<<8
+        # (axis-aligned major derivative, piecewise-linear log2).
+        def deriv_mag(bits: int) -> int:
+            exp = (bits >> 23) & 0xFF
+            frac = bits & 0x7FFFFF
+            if exp == 0xFF:
+                return 0 if frac else 0x400000
+            mant = frac if exp == 0 else frac | 0x800000
+            shift = -133 if exp == 0 else exp - 134
+            val = mant << shift if shift >= 0 else mant >> -shift
+            return min(val, 0x400000)
+
+        def scaled_deriv(bits: int, dim: int) -> int:
+            return min(deriv_mag(bits) * dim, 0xFFFFFFFF)
+
+        def lod_from_rho(rho: int) -> int:
+            if rho < (1 << 16):
+                return 0
+            msb = rho.bit_length() - 1
+            idx = (rho >> (msb - 8)) & 0xFF
+            return ((msb - 16) << 16) | (idx << 8)
+
+        def grad_rho(lane: int) -> int:
+            def reg(k: int) -> int:
+                return self._read_reg(warp, lane, inst.ra + k, inst.ra_uni)
+            return max(
+                scaled_deriv(reg(2), width),
+                scaled_deriv(reg(3), height),
+                scaled_deriv(reg(4), width),
+                scaled_deriv(reg(5), height))
+
         def border_rgba() -> tuple[int, int, int, int]:
             if compare:
                 white = border_mode == 2
@@ -2057,7 +2100,7 @@ class _Sim:
                 u = _f32(self._read_reg(warp, lane, inst.ra, inst.ra_uni))
                 v = _f32(self._read_reg(warp, lane, inst.ra + 1, inst.ra_uni))
                 if compare:
-                    ref_reg = inst.ra + (3 if txl else 2)
+                    ref_reg = inst.ra + (6 if grad else (3 if txl else 2))
                     ref_bits = (self._read_reg(warp, lane, ref_reg,
                                                inst.ra_uni) & MASK32)
                     ref_float = _f32(ref_bits)
@@ -2077,11 +2120,23 @@ class _Sim:
                         if not math.isfinite(lodf):
                             lodf = 0.0
                     lodf = min(max(lodf, 0.0), 32.0)
-                    lq = int(math.floor(lodf * 65536.0))
+                    if grad:
+                        lq = lod_from_rho(grad_rho(lane))
+                    else:
+                        lq = int(math.floor(lodf * 65536.0))
                     # The descriptor bias is Q4.4: value/16 in real units, so
                     # convert to Q16.16 by multiplying by 65536 (not 4096).
                     lq += int(round(lod_bias * 65536.0))
-                    lq = min(max(lq, 0), (mips - 1) << 16)
+                    max_lq = (mips - 1) << 16
+                    if grad:
+                        # Vulkan applies [minLod, maxLod] after mipLodBias for
+                        # implicit sampling only.  The descriptor stores the
+                        # clamp quantized to integer mip levels.
+                        lo = min(min_lod, mips - 1) << 16
+                        hi = min(max_lod, mips - 1) << 16
+                        lq = min(max(lq, min(lo, hi)), hi)
+                    else:
+                        lq = min(max(lq, 0), max_lq)
                     if trilinear:
                         a = lq >> 16
                         wgt = lq & 0xFFFF

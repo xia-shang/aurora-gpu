@@ -1297,6 +1297,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         val isTex = d.opBase === ISA.Tex.TEX.U
         val isTxl = d.opBase === ISA.Tex.TXL.U
         val isTld = d.opBase === ISA.Tex.TLD.U
+        val isGrad = d.opBase === ISA.Tex.TEX_GRAD.U
         val rdOk = d.rd <= 28.U && !d.rdUni
         // A TEX/TXL/TLD fault is an address-related load of the descriptor the
         // instruction names; record the descriptor address for the CU window.
@@ -1304,7 +1305,7 @@ class SIMTCore(c: AuroraConfig) extends Module {
         faultAddrThis := Cat(0.U((64 - c.addrBits).W),
           (launchReg.constAddr + bVal(d.rb).pad(c.addrBits)))
         faultAccessThis := 1.U
-        when(!isTex && !isTxl && !isTld) {
+        when(!isTex && !isTxl && !isTld && !isGrad) {
           faultThis := true.B
           faultCodeThis := 1.U
         }.elsewhen(!rdOk) {
@@ -1491,27 +1492,37 @@ class SIMTCore(c: AuroraConfig) extends Module {
   io.treq.valid := false.B
   io.treq.bits.tld := false.B
   io.treq.bits.txl := false.B
+  io.treq.bits.grad := false.B
   io.treq.bits.descAddr := 0.U
   io.treq.bits.laneMask := 0.U
   for (l <- 0 until L) {
     io.treq.bits.u(l) := 0.U; io.treq.bits.v(l) := 0.U
     io.treq.bits.lod(l) := 0.U; io.treq.bits.dref(l) := 0.U
+    io.treq.bits.dxu(l) := 0.U; io.treq.bits.dxv(l) := 0.U
+    io.treq.bits.dyu(l) := 0.U; io.treq.bits.dyv(l) := 0.U
   }
   io.tresp.ready := false.B
   when(state === sTex) {
     io.treq.valid := !texIssued
     io.treq.bits.tld := d.opBase === ISA.Tex.TLD.U
     io.treq.bits.txl := d.opBase === ISA.Tex.TXL.U
+    io.treq.bits.grad := d.opBase === ISA.Tex.TEX_GRAD.U
     io.treq.bits.descAddr := launchReg.constAddr + bVal(d.rb).pad(c.addrBits)
     io.treq.bits.laneMask := execMask
     for (l <- 0 until L) {
       io.treq.bits.u(l) := aVal(l)
       io.treq.bits.v(l) := srcVal((d.ra +& 1.U)(4, 0), d.raUni, l)
       io.treq.bits.lod(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
-      // Compare reference: ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
-      io.treq.bits.dref(l) := Mux(d.opBase === ISA.Tex.TXL.U,
-        srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
-        srcVal((d.ra +& 2.U)(4, 0), d.raUni, l))
+      io.treq.bits.dxu(l) := srcVal((d.ra +& 2.U)(4, 0), d.raUni, l)
+      io.treq.bits.dxv(l) := srcVal((d.ra +& 3.U)(4, 0), d.raUni, l)
+      io.treq.bits.dyu(l) := srcVal((d.ra +& 4.U)(4, 0), d.raUni, l)
+      io.treq.bits.dyv(l) := srcVal((d.ra +& 5.U)(4, 0), d.raUni, l)
+      // Compare reference: ra+6 for TEX.GRAD (ra+2..ra+5 are gradients),
+      // ra+3 for TXL (ra+2 is the LOD), ra+2 for TEX.
+      io.treq.bits.dref(l) := MuxLookup(d.opBase, srcVal((d.ra +& 2.U)(4, 0),
+        d.raUni, l))(Seq(
+          ISA.Tex.TXL.U -> srcVal((d.ra +& 3.U)(4, 0), d.raUni, l),
+          ISA.Tex.TEX_GRAD.U -> srcVal((d.ra +& 6.U)(4, 0), d.raUni, l)))
     }
     io.tresp.ready := true.B
     when(io.treq.fire) { texIssued := true.B }

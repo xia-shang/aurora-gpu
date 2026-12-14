@@ -913,9 +913,10 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
     }
     if (job.derivatives && job.samples != 1) {
         return failure(FaultCode::IllegalInstruction,
-                       "fragment derivatives use the rasterizer's second "
-                       "record line, which 4x/8x MSAA owns; derivatives with "
-                       "MSAA are not supported in this increment");
+                       "fragment derivatives (dFdx/dFdy/fwidth or implicit "
+                       "texture LOD) use the rasterizer's second record line, "
+                       "which 4x/8x MSAA owns; derivatives with MSAA are not "
+                       "supported in this increment");
     }
     if (job.topology > 2) {
         return failure(FaultCode::IllegalInstruction,

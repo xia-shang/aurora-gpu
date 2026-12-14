@@ -110,6 +110,29 @@ object FloatToQ16 {
   def apply(bits: UInt, repeat: Bool): UInt =
     Mux(repeat, fractional(bits), clamped(bits))
 
+  /** G6.6f: `floor(min(|x|, 64) * 65536)` for a texture-coordinate
+    * derivative.  NaN maps to 0 and infinities saturate at 64.0 (0x400000),
+    * which bounds the later derivative * dimension product to 2^34.  The
+    * conversion uses the same integer mantissa/shift contract as `clamped`,
+    * so the RTL, the emulator and the host backend agree exactly.
+    */
+  def magnitude(bits: UInt): UInt = {
+    val nan = isNaN(bits)
+    val inf = isInf(bits)
+    val maxMag = "h400000".U(32.W)  // 64.0 in Q16.16
+    val exp = bits(30, 23)
+    val frac = bits(22, 0)
+    val mant = Mux(exp === 0.U, frac, Cat(1.U(1.W), frac))
+    val shift = Mux(exp === 0.U, -133.S(9.W), exp.zext - 134.S)
+    val right = shift < 0.S
+    val shRaw = Mux(right, 0.S - shift, shift).asUInt
+    val sh = Mux(shRaw > 63.U, 63.U, shRaw)
+    val mantW = mant.pad(80)
+    val mag = Mux(right, mantW >> sh, mantW << sh)
+    val clamped = Mux(mag > maxMag.pad(80), maxMag, mag(31, 0))
+    Mux(nan, 0.U(32.W), Mux(inf, maxMag, clamped))
+  }
+
   /** floor(clamp(x, 0, 32) * 65536) for the explicit LOD operand.
     *
     * 32 is the largest base level a 4096-wide image can have; the value is
@@ -145,14 +168,23 @@ class TexReq(c: AuroraConfig) extends Bundle {
   val tld = Bool()
   /** TXL: explicit LOD is supplied per lane in `lod` (F32 bits). */
   val txl = Bool()
+  /** TEX.GRAD: implicit LOD from the four texture-coordinate derivatives
+    * (`dxu`, `dxv`, `dyu`, `dyv`, F32 bits).  ra+2..ra+5 carry them in the
+    * AISA operand block; a compare descriptor adds the reference at ra+6. */
+  val grad = Bool()
   /** Absolute byte address of the 48-byte descriptor in the constant bank. */
   val descAddr = UInt(c.addrBits.W)
   val laneMask = UInt(c.lanes.W)
   val u = Vec(c.lanes, UInt(32.W))
   val v = Vec(c.lanes, UInt(32.W))
   val lod = Vec(c.lanes, UInt(32.W))
+  val dxu = Vec(c.lanes, UInt(32.W))
+  val dxv = Vec(c.lanes, UInt(32.W))
+  val dyu = Vec(c.lanes, UInt(32.W))
+  val dyv = Vec(c.lanes, UInt(32.W))
   /** Depth-compare reference (F32 bits) for a compare-enabled descriptor:
-    * ra+2 for TEX, ra+3 for TXL (the explicit LOD occupies ra+2). */
+    * ra+2 for TEX, ra+3 for TXL (the explicit LOD occupies ra+2) and ra+6 for
+    * TEX.GRAD (ra+2..ra+5 are the gradients). */
   val dref = Vec(c.lanes, UInt(32.W))
 }
 
@@ -506,6 +538,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
   val texSrgb = Reg(Bool())
   val texTrilinear = Reg(Bool())
   val texLodBias = Reg(SInt(8.W))
+  /** G6.6f: Vulkan sampler [minLod, maxLod], quantized to integer mip
+    * levels.  `maxLod` saturates at 15, which is above the 12-level ladder
+    * ceiling and therefore means "no clamp". */
+  val texMinLod = RegInit(0.U(4.W))
+  val texMaxLod = RegInit(15.U(4.W))
   /** G6.6e: depth-compare sampling (formats 12..15) and bounded fixed-LOD
     * anisotropy (1/2/4 taps along U). */
   val texCompare = RegInit(false.B)
@@ -1013,24 +1050,66 @@ class TextureUnit(c: AuroraConfig) extends Module {
     when(nearest) { tx := 0.U }
   }
 
-  // Explicit/implicit LOD.  TXL supplies F32 bits in ra+2; TEX uses 0 plus the
-  // descriptor's Q4.4 bias (the shader path has no derivatives yet).
-  val lodBitsN = Mux(reqReg.txl, reqReg.lod(nextLane(4, 0)), 0.U(32.W))
-  val lodRaw = FloatToQ16.lod(lodBitsN)
-  val lodBiasQ16 = (texLodBias.pad(38).asSInt << 12).asSInt
-  val lodSum = lodRaw.pad(38).asSInt + lodBiasQ16
-  val maxLodU = (texMips - 1.U) << 16
-  val maxMipU = texMips - 1.U
-  val lodQ = Mux(lodSum < 0.S, 0.U,
-    Mux(lodSum.asUInt > maxLodU, maxLodU, lodSum.asUInt))
-  val mipA = lodQ(19, 16)
-  val mipB = Mux(mipA === maxMipU, maxMipU, mipA + 1.U)
-  val nearestMip = Mux(lodQ + 0x8000.U > maxLodU, maxMipU,
+  // Explicit/implicit LOD (G6.6f).  TXL supplies F32 bits in ra+2; TEX uses 0
+  // plus the descriptor's Q4.4 bias (explicit, no derivatives); TEX.GRAD
+  // derives the LOD from the four UV derivatives in ra+2..ra+5.
+  //
+  // Fixed-point contract (shared with emu.py / ref_backend.cpp):
+  //   mag(x) = floor(min(|x|, 64) * 65536)              (Q16.16)
+  //   rho    = max(mag(dx_u)*width, mag(dx_v)*height,
+  //                mag(dy_u)*width, mag(dy_v)*height)   (axis-aligned major
+  //                                                     derivative, not the
+  //                                                     Euclidean ellipse)
+  //   lodQ   = (msb(rho)-16)<<16 + ((rho >> (msb(rho)-8)) & 0xff)<<8
+  //          = piecewise-linear log2 with 8 fractional bits
+  // The Q4.4 bias is then added and the Vulkan [minLod, maxLod] clamp applied.
+  def scaledDeriv(bits: UInt, dim: UInt): UInt = {
+    val p: UInt = FloatToQ16.magnitude(bits).pad(40) * dim.pad(40)
+    val sat: UInt = Mux(p > "hffffffff".U(40.W), "hffffffff".U(40.W), p)
+    sat(31, 0)
+  }
+
+  /** Piecewise-linear log2 of a Q16.16 value, as Q16.16 (0 for rho < 1). */
+  def lodFromRho(rho: UInt): UInt = {
+    val msb: UInt = 31.U - PriorityEncoder(VecInit(rho.asBools.reverse))
+    val idx: UInt = (rho >> (msb - 8.U))(7, 0)
+    val frac: UInt = idx << 8
+    val intPart: UInt = Cat((msb - 16.U)(3, 0), 0.U(16.W))
+    Mux(rho === 0.U, 0.U(20.W),
+      Mux(msb >= 16.U, intPart | frac.pad(20), 0.U(20.W)))
+  }
+
+  val gradRho: UInt = Seq(
+    scaledDeriv(reqReg.dxu(nextLane(4, 0)), texWidth),
+    scaledDeriv(reqReg.dxv(nextLane(4, 0)), texHeight),
+    scaledDeriv(reqReg.dyu(nextLane(4, 0)), texWidth),
+    scaledDeriv(reqReg.dyv(nextLane(4, 0)), texHeight)
+  ).reduce((a: UInt, b: UInt) => Mux(a > b, a, b))
+
+  val lodBitsN: UInt = Mux(reqReg.txl, reqReg.lod(nextLane(4, 0)), 0.U(32.W))
+  val lodRaw: UInt = Mux(reqReg.grad, lodFromRho(gradRho).pad(32),
+    FloatToQ16.lod(lodBitsN))
+  val lodBiasQ16: SInt = (texLodBias.pad(38).asSInt << 12).asSInt
+  val lodSum: SInt = lodRaw.pad(38).asSInt + lodBiasQ16
+  val maxLodU: UInt = (texMips - 1.U) << 16
+  val maxMipU: UInt = texMips - 1.U
+  val minLodQU: UInt = Mux((texMinLod << 16) > maxLodU, maxLodU,
+    texMinLod << 16)
+  val maxLodQU: UInt = Mux((texMaxLod << 16) > maxLodU, maxLodU,
+    texMaxLod << 16)
+  val clampLo: UInt = Mux(reqReg.grad,
+    Mux(minLodQU > maxLodQU, maxLodQU, minLodQU), 0.U(20.W))
+  val clampHi: UInt = Mux(reqReg.grad, maxLodQU, maxLodU)
+  val lodQ: UInt = Mux(lodSum < clampLo.pad(38).asSInt, clampLo,
+    Mux(lodSum > clampHi.pad(38).asSInt, clampHi, lodSum.asUInt))
+  val mipA: UInt = lodQ(19, 16)
+  val mipB: UInt = Mux(mipA === maxMipU, maxMipU, mipA + 1.U)
+  val nearestMip: UInt = Mux(lodQ + 0x8000.U > maxLodU, maxMipU,
     ((lodQ + 0x8000.U) >> 16)(3, 0))
-  val isTri = texTrilinear && !reqReg.tld && texMips > 1.U
-  val selA = Mux(isTri, mipA, nearestMip)
-  val selB = Mux(isTri, mipB, nearestMip)
-  val mipFracUse = Mux(isTri && mipA =/= mipB, lodQ(15, 0), 0.U(16.W))
+  val isTri: Bool = texTrilinear && !reqReg.tld && texMips > 1.U
+  val selA: UInt = Mux(isTri, mipA, nearestMip)
+  val selB: UInt = Mux(isTri, mipB, nearestMip)
+  val mipFracUse: UInt = Mux(isTri && mipA =/= mipB, lodQ(15, 0), 0.U(16.W))
 
   // Q16 coordinates for the current lane.  The destination `rd..rd+3` is not
   // used here; TEX/TLD read (u,v) from ra/ra+1.
@@ -1187,9 +1266,11 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // Anisotropy is bounded to 1/2/4 taps (code 3 is reserved).
         anisoCode === 3.U ||
         mipCountRaw > 13.U || (mipStride =/= 0.U && mipStride(1, 0) =/= 0.U) ||
-        // Reserved flags: bit 7 and bits 19..31; bits 2..3 select the border
-        // colour (0 transparent black, 1 opaque black, 2 opaque white).
-        (flags & "hfff80080".U(32.W)) =/= 0.U || flags(3, 2) > 2.U
+        // Reserved flags: bit 7 and bits 27..31; bits 2..3 select the border
+        // colour (0 transparent black, 1 opaque black, 2 opaque white) and
+        // bits 19..26 carry the G6.6f integer [minLod, maxLod] clamp.
+        (flags & "hf8000080".U(32.W)) =/= 0.U || flags(3, 2) > 2.U ||
+        flags(22, 19) > flags(26, 23)
       texBase := base
       texWidth := width
       texHeight := height
@@ -1210,6 +1291,8 @@ class TextureUnit(c: AuroraConfig) extends Module {
         format === 9.U || flags(0)
       texTrilinear := flags(1) && filter(0) && mips > 1.U
       texLodBias := flags(15, 8).asSInt
+      texMinLod := flags(22, 19)
+      texMaxLod := flags(26, 23)
       texCompare := flags(6)
       texCmpOp := cmpOp
       texAniso := aniso
