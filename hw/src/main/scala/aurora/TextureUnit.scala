@@ -1252,8 +1252,12 @@ class TextureUnit(c: AuroraConfig) extends Module {
         // 0 RGBA8_UNORM, 1 RGBA8_SRGB, 2/3 RGBA8 integer, 4..11 BC1..BC5,
         // 12..15 depth/R formats.
         (compressed && blockAlign) ||
-        // Integer formats have no filtering and no sRGB decode.
-        (integer && (filter === 1.U || flags(0))) ||
+        // Integer formats support only unfiltered texel fetch (TLD) and
+        // nearest coordinate sampling (TEX) with a single mip level: no
+        // linear filtering, no sRGB decode, and no explicit/implicit LOD or
+        // mip sampling.
+        (integer && (filter === 1.U || flags(0) || flags(1) ||
+          mips > 1.U || reqReg.txl || reqReg.grad)) ||
         // G6.6e: depth formats are compare-only; compare needs a depth
         // format, no TLD/TXL, no BC/integer, and at most 1x anisotropy.
         (depth && !flags(6)) || (depth && filter === 1.U && !flags(6)) ||

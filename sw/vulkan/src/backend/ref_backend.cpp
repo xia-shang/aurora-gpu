@@ -1401,12 +1401,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                      "TEX BC base/rowPitch/mipStride must be aligned to " +
                          std::to_string(block_bytes) + " bytes");
     }
-    if (integer_fmt && (filter != 0 || (flags & abi::TEXTURE_FLAG_SRGB))) {
-        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX integer formats need nearest filtering and no sRGB "
-                     "decode");
-    }
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
+    if (integer_fmt &&
+        (filter != 0 ||
+         (flags & (abi::TEXTURE_FLAG_SRGB | abi::TEXTURE_FLAG_TRILINEAR)) !=
+             0 ||
+         mips > 1 || op == aisa::tex::TXL || op == aisa::tex::TEX_GRAD)) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
+                     "TEX integer formats need nearest filtering, one mip "
+                     "level and no sRGB/LOD sampling (TEX/TLD only)");
+    }
     if (mips > abi::TEXTURE_MAX_MIPS) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                      "TEX mip count " + std::to_string(mips) +
@@ -1838,7 +1842,7 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
             const float u = wrap_coord(raw_u, wrap_u);
             const float v = wrap_coord(raw_v, wrap_v);
             const bool exact = compare || aniso > 1 ||
-                               op == aisa::tex::TEX_GRAD;
+                               op == aisa::tex::TEX_GRAD || integer_fmt;
             const uint32_t qu = q16_coord(raw_u, wrap_u);
             const uint32_t qv = q16_coord(raw_v, wrap_v);
             int64_t lq = 0;
