@@ -1133,12 +1133,14 @@ if(Python3_Interpreter_FOUND)
   # hit-under-miss, write-through, 512-bit line ABI, atomics, flush).
   add_test(NAME l1_rtl
     COMMAND "${AURORA_ROOT}/tests/l1/run.sh")
-  set_tests_properties(l1_rtl PROPERTIES TIMEOUT 1800)
+  # Both L1 bench rows elaborate/build through sbt + Verilator in the
+  # shared hw tree; run them serially with respect to other tests.
+  set_tests_properties(l1_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
   # G3.5: 32 KiB 2-way L1I unit bench (LRU, MSHR merge/full, hit-under-miss,
   # flush poisoning, 512-bit line ABI).
   add_test(NAME l1i_rtl
     COMMAND "${AURORA_ROOT}/tests/l1i/run.sh")
-  set_tests_properties(l1i_rtl PROPERTIES TIMEOUT 1800)
+  set_tests_properties(l1i_rtl PROPERTIES TIMEOUT 1800 RUN_SERIAL TRUE)
   # G6.2: Vulkan/ICD top-left shared-edge and scissor pixel test, host vs RTL.
   add_test(NAME raster_rules_rtl
     COMMAND Python3::Interpreter
