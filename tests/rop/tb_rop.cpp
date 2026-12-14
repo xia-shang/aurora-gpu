@@ -162,6 +162,22 @@ static void clear_cfg() {
   dut->io_cfg_depthBoundsMax = 0xFFFFFFFFu;
   dut->io_cfg_depthBias = 0;
   dut->io_cfg_hizEnable = 0;
+  dut->io_cfg_colorCount = 1;
+  dut->io_cfg_colorBase1 = 0;
+  dut->io_cfg_colorBase2 = 0;
+  dut->io_cfg_colorBase3 = 0;
+  dut->io_cfg_colorFormat1 = 0;
+  dut->io_cfg_colorFormat2 = 0;
+  dut->io_cfg_colorFormat3 = 0;
+  dut->io_cfg_blendMode1 = 0;
+  dut->io_cfg_blendMode2 = 0;
+  dut->io_cfg_blendMode3 = 0;
+  dut->io_cfg_writeMask1 = 0xF;
+  dut->io_cfg_writeMask2 = 0xF;
+  dut->io_cfg_writeMask3 = 0xF;
+  dut->io_cfg_clearColor0_1 = 0;
+  dut->io_cfg_clearColor0_2 = 0;
+  dut->io_cfg_clearColor0_3 = 0;
 }
 
 static void reset_dut() {

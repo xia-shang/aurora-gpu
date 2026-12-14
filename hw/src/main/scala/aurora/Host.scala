@@ -138,6 +138,24 @@ object HostRegs {
   val ROP_SAMPLE_MASK = 0x043c    // RW bits 7:0 (low N bits at 4x/8x)
   val ROP_RESOLVE_BASE = 0x0440   // RW 1x RGBA8 resolve attachment
   val ROP_RESOLVE_ENABLE = 0x0444 // RW bit0
+  // G6.9 multiple render targets (1x, up to four colour attachments). Target 0
+  // keeps the legacy colour-base/format/blend/mask registers above.
+  val ROP_COLOR_COUNT = 0x0448     // RW 1..4
+  val ROP_COLOR_BASE1 = 0x044c     // RW target 1 base
+  val ROP_COLOR_BASE2 = 0x0450     // RW target 2 base
+  val ROP_COLOR_BASE3 = 0x0454     // RW target 3 base
+  val ROP_COLOR_FORMAT1 = 0x0458   // RW target 1 format (0..3, RGBA16 N=1 only)
+  val ROP_COLOR_FORMAT2 = 0x045c   // RW target 2 format
+  val ROP_COLOR_FORMAT3 = 0x0460   // RW target 3 format
+  val ROP_BLEND_MODE1 = 0x0464     // RW target 1 blend mode
+  val ROP_BLEND_MODE2 = 0x0468     // RW target 2 blend mode
+  val ROP_BLEND_MODE3 = 0x046c     // RW target 3 blend mode
+  val ROP_WRITE_MASK1 = 0x0470     // RW target 1 channel mask
+  val ROP_WRITE_MASK2 = 0x0474     // RW target 2 channel mask
+  val ROP_WRITE_MASK3 = 0x0478     // RW target 3 channel mask
+  val ROP_CLEAR_COLOR0_1 = 0x047c  // RW target 1 clear word
+  val ROP_CLEAR_COLOR0_2 = 0x0480  // RW target 2 clear word
+  val ROP_CLEAR_COLOR0_3 = 0x0484  // RW target 3 clear word
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

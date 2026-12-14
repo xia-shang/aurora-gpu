@@ -369,6 +369,23 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropHizTilesRejected = RegInit(0.U(32.W))
   val ropHizFragsSkipped = RegInit(0.U(32.W))
   val ropHizCycles = RegInit(0.U(32.W))
+  // G6.9 MRT state (target 0 uses the legacy registers above).
+  val ropColorCount = RegInit(1.U(3.W))
+  val ropColorBase1 = RegInit(0.U(32.W))
+  val ropColorBase2 = RegInit(0.U(32.W))
+  val ropColorBase3 = RegInit(0.U(32.W))
+  val ropColorFormat1 = RegInit(0.U(2.W))
+  val ropColorFormat2 = RegInit(0.U(2.W))
+  val ropColorFormat3 = RegInit(0.U(2.W))
+  val ropBlendMode1 = RegInit(0.U(4.W))
+  val ropBlendMode2 = RegInit(0.U(4.W))
+  val ropBlendMode3 = RegInit(0.U(4.W))
+  val ropWriteMask1 = RegInit(0xF.U(4.W))
+  val ropWriteMask2 = RegInit(0xF.U(4.W))
+  val ropWriteMask3 = RegInit(0xF.U(4.W))
+  val ropClearColor0_1 = RegInit(0.U(32.W))
+  val ropClearColor0_2 = RegInit(0.U(32.W))
+  val ropClearColor0_3 = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -690,6 +707,22 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_HIZ_CYCLES.U(16.W) -> ropHizCycles,
       HostRegs.ROP_SAMPLES.U(16.W) -> Cat(0.U(28.W), ropSamples),
       HostRegs.ROP_SAMPLE_MASK.U(16.W) -> Cat(0.U(24.W), ropSampleMask),
+      HostRegs.ROP_COLOR_COUNT.U(16.W) -> Cat(0.U(29.W), ropColorCount),
+      HostRegs.ROP_COLOR_BASE1.U(16.W) -> ropColorBase1,
+      HostRegs.ROP_COLOR_BASE2.U(16.W) -> ropColorBase2,
+      HostRegs.ROP_COLOR_BASE3.U(16.W) -> ropColorBase3,
+      HostRegs.ROP_COLOR_FORMAT1.U(16.W) -> Cat(0.U(30.W), ropColorFormat1),
+      HostRegs.ROP_COLOR_FORMAT2.U(16.W) -> Cat(0.U(30.W), ropColorFormat2),
+      HostRegs.ROP_COLOR_FORMAT3.U(16.W) -> Cat(0.U(30.W), ropColorFormat3),
+      HostRegs.ROP_BLEND_MODE1.U(16.W) -> Cat(0.U(28.W), ropBlendMode1),
+      HostRegs.ROP_BLEND_MODE2.U(16.W) -> Cat(0.U(28.W), ropBlendMode2),
+      HostRegs.ROP_BLEND_MODE3.U(16.W) -> Cat(0.U(28.W), ropBlendMode3),
+      HostRegs.ROP_WRITE_MASK1.U(16.W) -> Cat(0.U(28.W), ropWriteMask1),
+      HostRegs.ROP_WRITE_MASK2.U(16.W) -> Cat(0.U(28.W), ropWriteMask2),
+      HostRegs.ROP_WRITE_MASK3.U(16.W) -> Cat(0.U(28.W), ropWriteMask3),
+      HostRegs.ROP_CLEAR_COLOR0_1.U(16.W) -> ropClearColor0_1,
+      HostRegs.ROP_CLEAR_COLOR0_2.U(16.W) -> ropClearColor0_2,
+      HostRegs.ROP_CLEAR_COLOR0_3.U(16.W) -> ropClearColor0_3,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -948,6 +981,22 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_DEPTH_BOUNDS_MAX.U(16.W)) { ropDepthBoundsMax := io.host.wdata }
       is(HostRegs.ROP_DEPTH_BIAS.U(16.W)) { ropDepthBias := io.host.wdata.asSInt }
       is(HostRegs.ROP_HIZ.U(16.W)) { ropHizEnable := io.host.wdata(0) }
+      is(HostRegs.ROP_COLOR_COUNT.U(16.W)) { ropColorCount := io.host.wdata(2, 0) }
+      is(HostRegs.ROP_COLOR_BASE1.U(16.W)) { ropColorBase1 := io.host.wdata }
+      is(HostRegs.ROP_COLOR_BASE2.U(16.W)) { ropColorBase2 := io.host.wdata }
+      is(HostRegs.ROP_COLOR_BASE3.U(16.W)) { ropColorBase3 := io.host.wdata }
+      is(HostRegs.ROP_COLOR_FORMAT1.U(16.W)) { ropColorFormat1 := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT2.U(16.W)) { ropColorFormat2 := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_COLOR_FORMAT3.U(16.W)) { ropColorFormat3 := io.host.wdata(1, 0) }
+      is(HostRegs.ROP_BLEND_MODE1.U(16.W)) { ropBlendMode1 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_BLEND_MODE2.U(16.W)) { ropBlendMode2 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_BLEND_MODE3.U(16.W)) { ropBlendMode3 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_WRITE_MASK1.U(16.W)) { ropWriteMask1 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_WRITE_MASK2.U(16.W)) { ropWriteMask2 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_WRITE_MASK3.U(16.W)) { ropWriteMask3 := io.host.wdata(3, 0) }
+      is(HostRegs.ROP_CLEAR_COLOR0_1.U(16.W)) { ropClearColor0_1 := io.host.wdata }
+      is(HostRegs.ROP_CLEAR_COLOR0_2.U(16.W)) { ropClearColor0_2 := io.host.wdata }
+      is(HostRegs.ROP_CLEAR_COLOR0_3.U(16.W)) { ropClearColor0_3 := io.host.wdata }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1382,6 +1431,26 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.depthBoundsMax := Mux(cpEnableSrc, "hFFFFFFFF".U(32.W), ropDepthBoundsMax)
   rop.io.cfg.depthBias := Mux(cpEnableSrc, 0.S, ropDepthBias)
   rop.io.cfg.hizEnable := Mux(cpEnableSrc, false.B, ropHizEnable)
+  // G6.9 MRT is host-MMIO only (the CP DRAW descriptor is single-target).
+  rop.io.cfg.colorCount := Mux(cpEnableSrc, 1.U, ropColorCount)
+  rop.io.cfg.colorBase1 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropColorBase1))
+  rop.io.cfg.colorBase2 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropColorBase2))
+  rop.io.cfg.colorBase3 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropColorBase3))
+  rop.io.cfg.colorFormat1 := Mux(cpEnableSrc, 0.U, ropColorFormat1)
+  rop.io.cfg.colorFormat2 := Mux(cpEnableSrc, 0.U, ropColorFormat2)
+  rop.io.cfg.colorFormat3 := Mux(cpEnableSrc, 0.U, ropColorFormat3)
+  rop.io.cfg.blendMode1 := Mux(cpEnableSrc, 0.U, ropBlendMode1)
+  rop.io.cfg.blendMode2 := Mux(cpEnableSrc, 0.U, ropBlendMode2)
+  rop.io.cfg.blendMode3 := Mux(cpEnableSrc, 0.U, ropBlendMode3)
+  rop.io.cfg.writeMask1 := Mux(cpEnableSrc, 0xF.U, ropWriteMask1)
+  rop.io.cfg.writeMask2 := Mux(cpEnableSrc, 0xF.U, ropWriteMask2)
+  rop.io.cfg.writeMask3 := Mux(cpEnableSrc, 0xF.U, ropWriteMask3)
+  rop.io.cfg.clearColor0_1 := Mux(cpEnableSrc, 0.U, ropClearColor0_1)
+  rop.io.cfg.clearColor0_2 := Mux(cpEnableSrc, 0.U, ropClearColor0_2)
+  rop.io.cfg.clearColor0_3 := Mux(cpEnableSrc, 0.U, ropClearColor0_3)
   cp.io.rop.busy := rop.io.busy
   cp.io.rop.done := rop.io.done
   cp.io.rop.fault := rop.io.fault

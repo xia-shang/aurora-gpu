@@ -4622,9 +4622,9 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     uint32_t visible_count = 0;
     for (uint32_t i = 0; i < kept_count; ++i) {
         const uint8_t* crec = colors.data() + static_cast<size_t>(i) * fout_stride;
-        if (fout_stride >= 32) {
+        if (fi.has_discard) {
             uint32_t discarded = 0;
-            std::memcpy(&discarded, crec + 16, 4);
+            std::memcpy(&discarded, crec + fi.discard_offset, 4);
             if (discarded != 0) continue;
         }
         const uint8_t* rec =
@@ -5180,9 +5180,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             if (x >= width || y >= height) continue;
             const uint8_t* out_rec =
                 colors.data() + static_cast<size_t>(i) * frag_out_stride;
-            if (frag_out_stride >= 32) {
+            if (fi.has_discard) {
                 uint32_t discarded = 0;
-                std::memcpy(&discarded, out_rec + 16, 4);
+                std::memcpy(&discarded, out_rec + fi.discard_offset, 4);
                 if (discarded != 0) continue;
             }
             float color[4] = {0, 0, 0, 0};
