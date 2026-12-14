@@ -305,6 +305,13 @@ object HostRegs {
   val ASM_VERTEX_BASE_INDEX = 0x2078
   val ASM_RESTART = 0x207c       // bit0: primitive restart for strips/fans
   val ASM_DEPTH_CLAMP = 0x2080   // bit0: clamp depth instead of near/far clip
+  // G6.10 instancing. The assembler loops [0, ASM_INSTANCE_COUNT) itself and
+  // reads instance `i`'s vertex-shader records at IN_BASE + i * INSTANCE_STRIDE
+  // (bytes). The host runs the vertex stage once per instance and stages the
+  // results contiguously, so a single assemble job emits every instance's
+  // triangles in instance-major order.
+  val ASM_INSTANCE_COUNT = 0x2084 // number of instances (0 = no-op draw)
+  val ASM_INSTANCE_STRIDE = 0x2088 // bytes between per-instance vertex blocks
 
   // Performance-counter window (docs/perf.md). The block is deliberately
   // read-mostly: the simulator samples it after a kernel (or a whole script)

@@ -34,6 +34,12 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // from the index format (0xFFFF for UINT16, 0xFFFFFFFF for UINT32); a
   // reset index ends the current strip/fan segment and is not a vertex.
   val restartEnable = Input(Bool())
+  // G6.10 instancing: the assembler iterates [0, instanceCount) internally and
+  // fetches each instance's vertex-shader records at
+  // inBase + instance * instanceStride + index * inStride. The host runs the
+  // vertex stage once per instance; the triangle generation itself stays here.
+  val instanceCount = Input(UInt(32.W))
+  val instanceStride = Input(UInt(32.W))
   val inStride = Input(UInt(16.W))
   val triBase = Input(UInt(c.addrBits.W))
   val primCountAddr = Input(UInt(c.addrBits.W))
@@ -219,6 +225,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val vertexOffset = RegInit(0.S(32.W))
   val vertexBaseIndex = RegInit(0.U(32.W))
   val restartEnable = RegInit(false.B)
+  val instCount = RegInit(1.U(32.W))
+  val instStride = RegInit(0.U(32.W))
+  val instIdx = RegInit(0.U(32.W))
   val inStride = RegInit(0.U(16.W))
   val triBase = RegInit(0.U(c.addrBits.W))
   val primCountAddr = RegInit(0.U(c.addrBits.W))
@@ -303,6 +312,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   def wordOf(bits: UInt, i: Int): UInt = bits(32 * i + 31, 32 * i)
 
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
+    // More than one instance needs a non-zero per-instance record stride.
+    (io.instanceCount > 1.U && io.instanceStride === 0.U) ||
     (io.topology > 2.U) ||
     // Vulkan forbids primitive restart for list topologies; strips and fans
     // may enable it (a non-indexed draw simply ignores the setting).
@@ -452,8 +463,17 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   }
 
   // -------------------------------------------------------- vertex fetching
-  def inAddr(idx: UInt): UInt =
-    inBase + (idx * inStride(15, 0).pad(c.addrBits))(c.addrBits - 1, 0)
+  def inAddr(idx: UInt): UInt = {
+    val instBase = (instIdx.pad(c.addrBits) *
+      instStride.pad(c.addrBits))(c.addrBits - 1, 0)
+    inBase + instBase +
+      (idx * inStride(15, 0).pad(c.addrBits))(c.addrBits - 1, 0)
+  }
+
+  // Primitive id stamped into triangle records. It is global across the
+  // internal instance loop so the host can map a fragment back to both its
+  // instance and its topology position; instance 0 keeps the old value.
+  def primId: UInt = ((instIdx * inTris) + tri)(31, 0)
 
   // Topology position for the vertex currently being fetched. Triangle strips
   // swap the first two vertices of every odd triangle so the winding matches
@@ -535,6 +555,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         vertexOffset := io.vertexOffset
         vertexBaseIndex := io.vertexBaseIndex
         restartEnable := io.restartEnable
+        instCount := io.instanceCount
+        instStride := io.instanceStride
+        instIdx := 0.U
         inStride := io.inStride
         triBase := io.triBase
         primCountAddr := io.primCountAddr
@@ -555,7 +578,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         attrOffset := io.attrOffset
         attr2Offset := io.attr2Offset
         inTris := io.primCount
-        maxOutTris := io.primCount * TrisPerInput.U
+        maxOutTris := io.primCount * TrisPerInput.U *
+          Mux(io.instanceCount === 0.U, 1.U, io.instanceCount)
         outTris := 0.U
         tri := 0.U
         vfetch := 0.U
@@ -569,6 +593,10 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         when(badConfig) {
           fault := MaxFaultConfig.U
           state := sAbort
+        }.elsewhen(io.instanceCount === 0.U) {
+          // Zero instances is a no-op draw: emit no triangles, still report
+          // the zero count to the host staging word.
+          state := sCount
         }.elsewhen(io.primCount === 0.U) {
           state := sTvStart
         }.otherwise {
@@ -845,8 +873,8 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := triRecAddr(0)
       io.mem.req.bits.data := Cat(
-        vertRecord(sVerts(fanK(3, 0)), tri),
-        vertRecord(sVerts(0), tri)
+        vertRecord(sVerts(fanK(3, 0)), primId),
+        vertRecord(sVerts(0), primId)
       )
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr0Wait }
@@ -863,9 +891,9 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.data := Mux(interp2,
         Cat(attrRecord(sVerts(fanK(3, 0))),
             attrRecord(sVerts(0)),
-            vertRecord(sVerts((fanK + 1.U)(3, 0)), tri)),
-        Cat(Mux(interp, triTrailer(provPayload, tri), 0.U(256.W)),
-            vertRecord(sVerts((fanK + 1.U)(3, 0)), tri)))
+            vertRecord(sVerts((fanK + 1.U)(3, 0)), primId)),
+        Cat(Mux(interp, triTrailer(provPayload, primId), 0.U(256.W)),
+            vertRecord(sVerts((fanK + 1.U)(3, 0)), primId)))
       io.mem.req.bits.strb := Fill(64, 1.U)
       when(io.mem.req.ready) { state := sWr1Wait }
     }
@@ -883,7 +911,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       io.mem.req.bits.addr := triRecAddr(128)
       io.mem.req.bits.data := Cat(
         0.U(128.W),
-        triTrailer(provPayload, tri),
+        triTrailer(provPayload, primId),
         attrRecord(sVerts((fanK + 1.U)(3, 0)))
       )
       io.mem.req.bits.strb := Fill(64, 1.U)
@@ -896,8 +924,23 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
 
     is(sNextTri) {
       when(tri + 1.U === inTris) {
-        state := sTvStart
-        tvIdx := 0.U
+        // End of one instance's primitive stream. Start the next instance
+        // from fresh topology/restart state; the vertex records it consumes
+        // live at inBase + instIdx * instStride. The transformed-original
+        // pass below covers instance 0 only (the legacy single-instance
+        // behaviour) by rewinding instIdx first.
+        when(instIdx + 1.U < instCount) {
+          instIdx := instIdx + 1.U
+          tri := 0.U
+          vfetch := 0.U
+          slotBase := 0.U
+          segPrim := 0.U
+          state := sVertStart
+        }.otherwise {
+          instIdx := 0.U
+          state := sTvStart
+          tvIdx := 0.U
+        }
       }.otherwise {
         tri := tri + 1.U
         segPrim := segPrim + 1.U
