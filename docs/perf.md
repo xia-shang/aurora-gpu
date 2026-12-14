@@ -410,7 +410,24 @@ the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time
 with `scripts/build_sim.sh` elaborates the bypass with no L2 state at all.
 See §6.3 for a measured hit/miss report.
 
-### 3.4 ROP v2 window (`ROP_BASE = 0x0400`, G6.4)
+### 3.4 Primitive-assembler job window (`ASM_BASE = 0x2000`, G6.1/G6.10)
+
+These are job configuration/status registers, not free-running counters.  The
+simulator samples `ASM_STATUS`/`ASM_TRI_COUNT` after the `A` job and reports
+the assemble and raster cycle counts separately (the same fields the
+graphics tests print).  G6.10 adds the instance loop registers:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x2084` | `ASM_INSTANCE_COUNT` | RW | instances the assembler loops over (0 = no-op draw) |
+| `0x2088` | `ASM_INSTANCE_STRIDE` | RW | bytes between per-instance vertex-record blocks |
+
+Earlier offsets in the window (`0x2000..0x2080`) hold the clip input, index
+fetch, primitive-restart and viewport/cull configuration described in
+[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) §5.  None of these are part of
+`PERF_CTL.clear`, because they configure a draw rather than measure it.
+
+### 3.5 ROP v2 window (`ROP_BASE = 0x0400`, G6.4)
 
 The ROP exposes the outcome and cost of its last job. The counters reset on
 `ROP_START` and are sampled when `ROP_STATUS` reports done (bit1) or fault
@@ -474,7 +491,7 @@ or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
 
-### 3.5 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, G6.3)
+### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, G6.3)
 
 The ROP's depth-test-only early-Z pass has its own control/counter window.
 It sits at `0x14e0` because the earlier windows are occupied
