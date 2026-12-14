@@ -964,6 +964,16 @@ if(Python3_Interpreter_FOUND)
       TIMEOUT 3600
       ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   endif()
+  # A1a CP-side unified virtual memory translation system test (page-table walk on the shared
+  # L2 path, VA!=PA ring/descriptor/TIMESTAMP, two-context isolation, precise
+  # faults). Skips (77) when the simulator is not built.
+  add_test(NAME cp_vm_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_cpvm_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(cp_vm_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.
