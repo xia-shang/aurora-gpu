@@ -438,6 +438,11 @@ def main() -> int:
         dict(name="point_attrs", topology="point",
              verts=[(-0.46875, -0.46875, 0.25, 1.0)],
              attrs=[(0.25, 0.5, 0.75, 1.0)], payloads=[0x11]),
+        # Scissor still clips point/line coverage (the scan bbox is the
+        # intersection of the point square/line bbox with the rectangle).
+        dict(name="point_scissor", topology="point", point_size=4.0,
+             scissor=(10, 10, 2, 2),
+             verts=[(-0.25, -0.25, 0.5, 1.0)], payloads=[0x44]),
         # G6.11 width-1 lines: the diamond-exit rule is half-open, so the
         # final endpoint pixel is not produced. The shared line-strip vertex is
         # produced exactly once (by the segment that starts there).
@@ -475,6 +480,18 @@ def main() -> int:
         dict(name="line_clip_near", topology="line_list",
              verts=[(-0.84375, -0.84375, -1.0, 1.0),
                     (0.15625, 0.15625, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        # Guard-band clipping shortens the segment before the viewport/scissor
+        # test; the surviving span and the scissor rectangle still clip
+        # coverage exactly.
+        dict(name="line_guard_clip", topology="line_list",
+             verts=[(3.0, -0.46875, 0.5, 1.0),
+                    (-1.0, -0.46875, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_scissor", topology="line_list",
+             scissor=(2, 4, 3, 3),
+             verts=[(-0.90625, -0.65625, 0.5, 1.0),
+                    (-0.59375, -0.65625, 0.5, 1.0)],
              payloads=[0x11, 0x22]),
         dict(name="line_prov_first", topology="line_list",
              provoking_last=False,
@@ -774,6 +791,21 @@ def main() -> int:
           struct.unpack_from("<I", line_h_rec, 16)[0] == 0x22
           and struct.unpack_from("<I", line_f_rec, 16)[0] == 0x11,
           "LAST_VERTEX uses v1, FIRST_VERTEX uses v0")
+    point_scr = {(x, y) for x, y, _ in expected["point_scissor"][1]}
+    check("scissor clips a PointSize square",
+          point_scr == {(10, 10), (11, 10), (10, 11), (11, 11)},
+          f"{sorted(point_scr)}")
+    line_scr = {(x, y) for x, y, _ in expected["line_scissor"][1]}
+    check("scissor clips line coverage",
+          line_scr == {(2, 5), (3, 5), (4, 5)},
+          f"{sorted(line_scr)}")
+    guard = read_u32(f"{args.out}/line_guard_clip_tris.bin")
+    guard_px = {(x, y) for x, y, _ in expected["line_guard_clip"][1]}
+    check("guard-band line clip keeps the in-viewport span",
+          guard == 1 and len(guard_px) > 0
+          and all(0 <= x < WIDTH and 0 <= y < HEIGHT
+                  for x, y in guard_px),
+          f"{len(guard_px)} fragments after clipping")
     lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
     upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
     diagonal = {(i, i) for i in range(8, 24)}
