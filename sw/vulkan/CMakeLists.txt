@@ -339,6 +339,18 @@ add_custom_command(
 add_custom_target(shader_mrt_frag ALL
   DEPENDS "${DEMO_SPV_DIR}/mrt.frag.spv")
 
+# G6.12 MRT + MSAA: four RGBA8 outputs derived from the interpolated colour.
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/mrt_depth.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mrt_depth.frag"
+          -o "${DEMO_SPV_DIR}/mrt_depth.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/mrt_depth.frag"
+  COMMENT "glslangValidator mrt_depth.frag (fragment)"
+  VERBATIM)
+add_custom_target(shader_mrt_depth_frag ALL
+  DEPENDS "${DEMO_SPV_DIR}/mrt_depth.frag.spv")
+
 # Flat/integer varying breadth shaders.
 foreach(pair "vert:vertex" "frag:fragment")
   string(REPLACE ":" ";" parts "${pair}")
@@ -771,6 +783,14 @@ add_test(NAME mrt_host COMMAND test_graphics)
 set_tests_properties(mrt_host PROPERTIES
   ENVIRONMENT "AURORA_VK_MRT=1")
 
+add_executable(test_mrt_msaa tests/test_mrt_msaa.cpp)
+target_include_directories(test_mrt_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_mrt_msaa PRIVATE vulkan_aurora)
+target_compile_definitions(test_mrt_msaa PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_mrt_msaa shader_depth_tri_vert shader_mrt_depth_frag)
+add_test(NAME mrt_msaa_host COMMAND test_mrt_msaa)
+
 add_executable(test_indirect tests/test_indirect.cpp)
 target_include_directories(test_indirect PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_indirect PRIVATE vulkan_aurora)
@@ -1169,6 +1189,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.12: 2 and 4 RGBA8 targets at 4x/8x MSAA with per-attachment resolves
+  # byte-exact RefBackend vs RTL; skips (77) without AURORA_SIM.
+  add_test(NAME mrt_msaa_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_mrt_msaa_rtl.py"
+            "$<TARGET_FILE:test_mrt_msaa>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # Indirect draw/dispatch: direct-vs-indirect image/output differential on the
   # RefBackend and the RTL SimBackend, plus the validation matrix.  Skips
   # without AURORA_SIM.
@@ -1203,7 +1231,8 @@ if(Python3_Interpreter_FOUND)
                        primitives_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
-                       msaa_pipeline_rtl rop_v2_rtl mrt_rtl indirect_rtl PROPERTIES
+                       msaa_pipeline_rtl rop_v2_rtl mrt_rtl mrt_msaa_rtl
+                       indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

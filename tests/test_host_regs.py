@@ -53,7 +53,8 @@ class TestHostMmioWindows(unittest.TestCase):
             "L1I_V2_END", "CP_CTX_WG_PROGRESS", "CP_CTX_RESUME",
             "ROP_DEPTH_BOUNDS", "ROP_DEPTH_BOUNDS_MAX", "ROP_HIZ",
             "ROP_HIZ_TILES", "ROP_HIZ_CYCLES", "ASM_DEPTH_CLAMP",
-            "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
+            "ROP_COLOR_COUNT", "ROP_COLOR_BASE3", "ROP_CLEAR_COLOR0_3",
+            "ROP_RESOLVE_BASE1", "ROP_RESOLVE_BASE3", "CP_CTX_WG_PROGRESS", "CP_CTX_SAVED_WG",
             "CP_CTX_PREEMPT_STATUS", "CP_CTX_PREEMPT_CYCLES",
             "CP_CTX_RESUME",
         ):
@@ -97,7 +98,7 @@ class TestHostMmioWindows(unittest.TestCase):
         hiz = set(range(self.regs["ROP_HIZ_TILES"],
                         self.regs["ROP_HIZ_CYCLES"] + 4))
         mrt = set(range(self.regs["ROP_COLOR_COUNT"],
-                        self.regs["ROP_CLEAR_COLOR0_3"] + 4))
+                        self.regs["ROP_RESOLVE_BASE3"] + 4))
         for name, block in (("depth bounds", bounds), ("Hi-Z", hiz),
                             ("MRT", mrt), ("L1I", l1i)):
             self.assertFalse(block & pre, f"{name} overlaps preemption")
@@ -197,6 +198,9 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_ROP_HIZ_CYCLES": "ROP_HIZ_CYCLES",
             "REG_ASM_DEPTH_CLAMP": "ASM_DEPTH_CLAMP",
             "REG_ROP_COLOR_COUNT": "ROP_COLOR_COUNT",
+            "REG_ROP_RESOLVE_BASE1": "ROP_RESOLVE_BASE1",
+            "REG_ROP_RESOLVE_BASE2": "ROP_RESOLVE_BASE2",
+            "REG_ROP_RESOLVE_BASE3": "ROP_RESOLVE_BASE3",
             "REG_ROP_COLOR_BASE1": "ROP_COLOR_BASE1",
             "REG_ROP_COLOR_FORMAT3": "ROP_COLOR_FORMAT3",
             "REG_ROP_BLEND_MODE2": "ROP_BLEND_MODE2",

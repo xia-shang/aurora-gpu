@@ -355,6 +355,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropSamples = RegInit(1.U(4.W))
   val ropSampleMask = RegInit(0xFF.U(8.W))
   val ropResolveBase = RegInit(0.U(32.W))
+  val ropResolveBase1 = RegInit(0.U(32.W))
+  val ropResolveBase2 = RegInit(0.U(32.W))
+  val ropResolveBase3 = RegInit(0.U(32.W))
   val ropResolveEnable = RegInit(false.B)
   // G6.3 early-Z pass control (host MMIO path).
   val ropEarlyZ = RegInit(false.B)
@@ -729,6 +732,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_CLEAR_COLOR0_1.U(16.W) -> ropClearColor0_1,
       HostRegs.ROP_CLEAR_COLOR0_2.U(16.W) -> ropClearColor0_2,
       HostRegs.ROP_CLEAR_COLOR0_3.U(16.W) -> ropClearColor0_3,
+      HostRegs.ROP_RESOLVE_BASE1.U(16.W) -> ropResolveBase1,
+      HostRegs.ROP_RESOLVE_BASE2.U(16.W) -> ropResolveBase2,
+      HostRegs.ROP_RESOLVE_BASE3.U(16.W) -> ropResolveBase3,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -983,6 +989,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_SAMPLES.U(16.W)) { ropSamples := io.host.wdata(3, 0) }
       is(HostRegs.ROP_SAMPLE_MASK.U(16.W)) { ropSampleMask := io.host.wdata(7, 0) }
       is(HostRegs.ROP_RESOLVE_BASE.U(16.W)) { ropResolveBase := io.host.wdata }
+      is(HostRegs.ROP_RESOLVE_BASE1.U(16.W)) { ropResolveBase1 := io.host.wdata }
+      is(HostRegs.ROP_RESOLVE_BASE2.U(16.W)) { ropResolveBase2 := io.host.wdata }
+      is(HostRegs.ROP_RESOLVE_BASE3.U(16.W)) { ropResolveBase3 := io.host.wdata }
       is(HostRegs.ROP_RESOLVE_ENABLE.U(16.W)) { ropResolveEnable := io.host.wdata(0) }
       is(HostRegs.ROP_EARLY_Z.U(16.W)) { ropEarlyZ := io.host.wdata(0) }
       is(HostRegs.ROP_EZ_COUNT_OUT.U(16.W)) { ropCountOut := io.host.wdata }
@@ -1435,6 +1444,12 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.sampleMask := Mux(cpEnableSrc, 0xF.U, ropSampleMask)
   rop.io.cfg.resolveBase :=
     Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase))
+  rop.io.cfg.resolveBase1 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase1))
+  rop.io.cfg.resolveBase2 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase2))
+  rop.io.cfg.resolveBase3 :=
+    Mux(cpEnableSrc, 0.U, Cat(0.U((c.addrBits - 32).W), ropResolveBase3))
   rop.io.cfg.resolveEnable := Mux(cpEnableSrc, false.B, ropResolveEnable)
   rop.io.cfg.earlyZ := Mux(cpEnableSrc, cp.io.rop.earlyZ, ropEarlyZ)
   rop.io.cfg.countOut :=

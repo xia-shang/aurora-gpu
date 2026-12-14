@@ -15,7 +15,9 @@
 //        clearMask clearColor0 clearColor1 clearDepth clearStencil
 //        samples sampleMask resolveBase resolveEnable
 //        earlyZ countOut depthBoundsEnable depthBoundsMin depthBoundsMax
-//        depthBias hizEnable]
+//        depthBias hizEnable
+//        resolveBase1 resolveBase2 resolveBase3
+//        clearColor0_1 clearColor0_2 clearColor0_3]
 //   dump <path>             write the current 128 KiB memory image
 //
 // The optional job fields implement the G6.4 additions; missing fields keep
@@ -154,6 +156,9 @@ static void clear_cfg() {
   dut->io_cfg_samples = 1;
   dut->io_cfg_sampleMask = 0xF;
   dut->io_cfg_resolveBase = 0;
+  dut->io_cfg_resolveBase1 = 0;
+  dut->io_cfg_resolveBase2 = 0;
+  dut->io_cfg_resolveBase3 = 0;
   dut->io_cfg_resolveEnable = 0;
   dut->io_cfg_earlyZ = 0;
   dut->io_cfg_countOut = 0;
@@ -224,7 +229,13 @@ struct Job {
   uint32_t samples = 1;
   uint32_t sample_mask = 0xF;
   uint64_t resolve_base = 0;
+  uint64_t resolve_base1 = 0;
+  uint64_t resolve_base2 = 0;
+  uint64_t resolve_base3 = 0;
   uint32_t resolve_enable = 0;
+  uint32_t clear_color0_1 = 0;
+  uint32_t clear_color0_2 = 0;
+  uint32_t clear_color0_3 = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -270,7 +281,13 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_samples = job.samples;
   dut->io_cfg_sampleMask = job.sample_mask;
   dut->io_cfg_resolveBase = job.resolve_base;
+  dut->io_cfg_resolveBase1 = job.resolve_base1;
+  dut->io_cfg_resolveBase2 = job.resolve_base2;
+  dut->io_cfg_resolveBase3 = job.resolve_base3;
   dut->io_cfg_resolveEnable = job.resolve_enable;
+  dut->io_cfg_clearColor0_1 = job.clear_color0_1;
+  dut->io_cfg_clearColor0_2 = job.clear_color0_2;
+  dut->io_cfg_clearColor0_3 = job.clear_color0_3;
   dut->io_cfg_earlyZ = job.early_z;
   dut->io_cfg_countOut = job.count_out;
   dut->io_cfg_depthBoundsEnable = job.depth_bounds_enable;
@@ -373,6 +390,15 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   uint64_t bias = 0;
   if (ss >> bias) job.depth_bias = (int32_t)bias;
   v = job.hiz_enable; opt_u64(ss, v); job.hiz_enable = (uint32_t)v;
+  opt_u64(ss, job.resolve_base1);
+  opt_u64(ss, job.resolve_base2);
+  opt_u64(ss, job.resolve_base3);
+  v = job.clear_color0_1; opt_u64(ss, v);
+  job.clear_color0_1 = (uint32_t)v;
+  v = job.clear_color0_2; opt_u64(ss, v);
+  job.clear_color0_2 = (uint32_t)v;
+  v = job.clear_color0_3; opt_u64(ss, v);
+  job.clear_color0_3 = (uint32_t)v;
   return true;
 }
 
