@@ -251,6 +251,7 @@ enum SpvBuiltIn : uint32_t {
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
     BuiltInVertexIndex = 42,
+    BuiltInInstanceIndex = 43,
     BuiltInNumWorkGroups = 24,
     BuiltInWorkgroupId = 26,
     BuiltInLocalInvocationId = 27,
@@ -1601,6 +1602,13 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInInstanceIndex) {
+                if (exec_model_ != ExecutionModelVertex)
+                    return fail(error,
+                                "InstanceIndex is a vertex-stage builtin");
+                input_builtins_[id] = builtin;
+                return true;
+            }
             if (builtin == BuiltInFragCoord ||
                 builtin == BuiltInFrontFacing) {
                 if (exec_model_ != ExecutionModelFragment)
@@ -1896,6 +1904,7 @@ private:
                  "declare i32 @aurora.num_workgroups_y()",
                  "declare i32 @aurora.num_workgroups_z()",
                  "declare i32 @aurora.vertex_index()",
+                 "declare i32 @aurora.instance_index()",
                  "declare i32 @aurora.push_i32(i32)",
                  "declare float @aurora.push_f32(i32)",
                  "declare ptr @aurora.buffer(i32)",
@@ -2610,6 +2619,11 @@ private:
                 if (component != 0)
                     return fail(error, "VertexIndex is scalar");
                 *fn = "aurora.vertex_index";
+                return true;
+            case BuiltInInstanceIndex:
+                if (component != 0)
+                    return fail(error, "InstanceIndex is scalar");
+                *fn = "aurora.instance_index";
                 return true;
             default:
                 return fail(error, "unsupported builtin " +
