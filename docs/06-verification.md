@@ -128,6 +128,9 @@ python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300
 # Seeded random finite-FP32 and global-memory (LDG/STG) differentials
 python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp
 python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem
+# The FP row found a real RTL bug in seed 14: FSETP.NE compared raw bits and
+# reported +0.0 != -0.0. Fixed to !eq (IEEE unordered-or-unequal) in FPU.scala;
+# the 32-seed row is the deterministic regression for it.
 
 # G5 MMA-enabled RTL system (opt-in, serial, 28 GB cap). The default build
 # stays MMA-free; this rebuilds 1 CU x 2 warps with useMMA=true.
