@@ -244,6 +244,7 @@ pass 2  L <EXIT> 1 1 <const> 0
           [<scissor x> <scissor y> <scissor w> <scissor h>
            [<attribute byte offset> [<second attribute offset>
             <interp mode> [<samples> [<derivative flag>]]]]]
+          [K <prim kind> <point size 16.16>]
           [P <topology> <prim count> <indexed> <index base> <index format>
              <first index> <vertex offset> <vertex base index> [<restart>]]
 pass 3  L <FS code> <grid> <block> <const> <entry>       fragment shader
@@ -346,8 +347,9 @@ requests for flat, third, or 4×/8× MSAA inputs.  No host stage clips,
 culls, divides by W, builds triangle records, filters fragments by scissor,
 interpolates depth, or interpolates the RTL-carried varying blocks.
 The `P` block selects the G6.1b input-assembly mode. `<topology>` is 0
-triangle list, 1 strip, 2 fan. `<prim count>` is the host-derived number of
-primitives (the assembler no longer divides `vcount` itself). With
+triangle list, 1 strip, 2 fan, 3 point list, 4 line list, 5 line strip.
+`<prim count>` is the host-derived number of primitives (the assembler no
+longer divides `vcount` itself). With
 `<indexed> = 1`, `<index base>` is the device address of the bound index
 buffer, `<index format>` is 0 (UINT16) or 1 (UINT32), `<first index>` and the
 signed `<vertex offset>` implement `vkCmdDrawIndexed`, and `<vertex base
@@ -364,6 +366,16 @@ primitive by its 0-based index within the draw; the host glue uses the same
 host-computed post-restart `(index slot, slot, slot)` mapping to expand a
 strip's odd triangles as `(v[i+1], v[i], v[i+2])` and a fan's as `(v[0],
 v[i+1], v[i+2])` when it forwards flat values and any host-side varyings.
+Line strips are expanded as `(v[i], v[i+1])`; a restart reset value ends the
+segment and the next segment restarts at the index after the reset. Points are
+`(v[i])`, line lists `(v[2i], v[2i+1])`.
+
+The optional `K` block (G6.11) sets the rasterizer's primitive kind and point
+size: `<prim kind>` 0 triangle (default), 1 point, 2 line; `<point size>` is
+16.16 in `[1.0, 64.0]` and must be a multiple of 1/16 pixel. Points/lines are
+1× only, ignore culling, and reject derivatives. The raw R command takes the
+same `K` block. The ICD programs kind from the pipeline topology and point size
+1.0 (the compiler subset has no `gl_PointSize`).
 
 The `L <EXIT> …` in passes 2 and 4 primes `STATUS.done` because the
 rasterizer and ROP have no completion status of their own; the harness exits
@@ -378,15 +390,35 @@ RGBA8 source word for pass 4.
 
 ### 5.3 Supported subset (exact)
 
-- topology `TRIANGLE_LIST`, `TRIANGLE_STRIP` and `TRIANGLE_FAN`, with or
-  without a UINT16/UINT32 index buffer (`vkCmdDraw`/`vkCmdDrawIndexed`,
-  `firstIndex`, signed `vertexOffset`), one static viewport and scissor,
-  `FILL`, `lineWidth = 1`, no depth bias/clamp/discard; primitive restart
-  (G6.1c) for indexed strips/fans with the index type's reset value
-  (0xFFFF/0xFFFFFFFF), segment-local winding parity and fan origin, and
-  reset-aware provoking vertices; adjacency topologies and UINT8 indices are
-  rejected;
-- cull `NONE`/`FRONT`/`BACK` and both front-face windings (RTL, G6.1, exact);
+- topology `TRIANGLE_LIST`, `TRIANGLE_STRIP`, `TRIANGLE_FAN`, `POINT_LIST`,
+  `LINE_LIST` and `LINE_STRIP`, with or without a UINT16/UINT32 index buffer
+  (`vkCmdDraw`/`vkCmdDrawIndexed`, `firstIndex`, signed `vertexOffset`), one
+  static viewport and scissor, `FILL`, `lineWidth = 1`, no depth
+  bias/clamp/discard; primitive restart (G6.1c) for indexed strips/fans and
+  G6.11 line strips with the index type's reset value (0xFFFF/0xFFFFFFFF),
+  segment-local winding parity and fan origin, and reset-aware provoking
+  vertices; adjacency topologies and UINT8 indices are rejected. Points are
+  rasterized as a `PointSize` square (RTL/model support 1.0..64.0 at 1/16
+  granularity; the ICD uses the default 1.0), lines at width 1 with a
+  documented half-open diamond-exit rule; culling does not apply and is
+  rejected for points/lines;
+- line rasterization is the Vulkan diamond-exit rule at width 1, implemented
+  as an exact integer parameter-interval test against each pixel diamond with a
+  half-open final endpoint: the pixel containing the segment's final endpoint
+  is not produced when that endpoint is inside the diamond, and a segment that
+  merely touches a diamond corner or lies exactly on a pixel boundary produces
+  no fragment. `strictLines` and `VK_KHR_line_rasterization` are not exposed;
+  the documented tie-break is the non-strict allowance for single-pixel lines,
+  while the coverage test itself is the diamond rule (not Bresenham's
+  approximation). Line 1/w and varyings use the t-projection weights with the
+  weighted 1/w normalised to Q16.16 (exact when 1/w is 1.0, a bounded
+  fixed-point approximation otherwise; the RTL and model are bit-identical);
+- early-Z/Hi-Z stay enabled for point/line jobs: they consume the fragment
+  depth the RTL interpolated at the point/along the line, and the monotone
+  compare proof is independent of the primitive topology (there is no
+  per-sample or order-dependent state to defer);
+- cull `NONE`/`FRONT`/`BACK` and both front-face windings for triangles (RTL,
+  G6.1, exact);
 - 2×2 quad rasterization with a partial-quad mask, top-left ownership and
   scissor exact (RTL, G6.2); perspective-correct 1/w, RTL-interpolated 24-bit
   depth and up to two four-component varying blocks (smooth or noperspective,
@@ -428,6 +460,7 @@ RGBA8 source word for pass 4.
 |---|---|
 | framebuffer larger than 128×128 | `VK_ERROR_FEATURE_NOT_PRESENT`, message names the limit |
 | adjacency topology or `primitiveRestartEnable` on a list topology | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
+| cull NONE/FRONT/BACK on a point/line topology, 4×/8× MSAA points/lines, `lineWidth != 1`, or restart on a line list | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines`; a point/line job that reaches the rasterizer with culling/MSAA/derivatives faults 2 |
 | `vkCmdDrawIndexed` with a non-UINT16/UINT32 index type | logged at bind/record time; the draw is dropped |
 | index buffer missing, too small or with an out-of-range vertex | `VK_ERROR_INITIALIZATION_FAILED`/`VK_ERROR_DEVICE_LOST` from `vkQueueSubmit`, message names the range; a referenced spread above 65,536 vertices is rejected as `VK_ERROR_FEATURE_NOT_PRESENT` |
 | `depthCompareOp` `EQUAL`/`NOT_EQUAL`/`GREATER`/`GREATER_OR_EQUAL` | `VK_ERROR_FEATURE_NOT_PRESENT` at `vkCreateGraphicsPipelines` |
@@ -1011,7 +1044,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, 1× MRT with 1..4 colour attachments, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, the fourth colour output with MSAA, MRT+resolve, MRT+dynamic rendering, MRT with an RGBA16 secondary target, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, line topologies or adjacency; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and exact resolve, 1× MRT with 1..4 colour attachments, and lists/strips/fans with UINT16/UINT32 indexed draws plus strip/fan primitive restart. G6.11 adds point lists, width-1 line lists and line strips (indexed line-strip restart), point squares up to PointSize 64 in the raw RTL/model, and half-open diamond-exit line coverage. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with fixed LOD/bias, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded fixed-LOD 1/2/4-tap anisotropy. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, blend with MSAA, the fourth colour output with MSAA, MRT+resolve, MRT+dynamic rendering, MRT with an RGBA16 secondary target, depth/stencil resolve, derivative LOD, derivative-based anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, adjacency, line width >1, stippling, MSAA points/lines or culling of points/lines; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |
