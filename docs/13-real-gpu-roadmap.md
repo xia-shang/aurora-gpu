@@ -1656,7 +1656,11 @@ per-instance vec4 are rejected at pipeline creation. The advertised
 `maxVertexAttribDivisor` is 32; the backend instance cap is 64 and the staged
 instance-record cap is 1,048,576. Instancing with 4x/8x MSAA and divisors above
 32 are not exercised; per-instance attributes are limited to the 16-byte
-canonical record layout.
+canonical record layout. The vertex stage is still launched once per instance
+on the host (with `gl_InstanceIndex` as a launch constant); only triangle
+generation is inside the RTL assembler. The transformed-original side output
+(`ASM_TV_BASE`) covers instance 0 for an instanced draw, matching its
+single-instance layout; the ICD does not consume it.
 **RTL ROP v2 (G6.4) evidence.** `python3 tests/rop/run_rop.py` elaborates the
 standalone ROP and runs 34 directed jobs plus a seeded randomised
 differential over the whole contract: RGBA8

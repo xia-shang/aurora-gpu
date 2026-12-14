@@ -532,7 +532,10 @@ order, and stamps a global primitive id so the host glue can recover both the
 instance and the topology position.  `instancing_rtl` compares divisor 1 and
 divisor 2, 1/3/4 instances, a non-zero `firstInstance`, indexed and direct
 vs indirect draws byte-exactly against the RefBackend; it also checks the
-zero-instance no-op and the loud divisor/stride rejection matrix.
+zero-instance no-op and the loud divisor/stride rejection matrix. The vertex
+stage itself is launched once per instance (the real `firstInstance + i` is
+`GRAPHICS_INSTANCE_INDEX`), so `TV_BASE` holds instance 0's transformed
+vertices; there is no consumer of that side buffer in the ICD.
 
 `assembler_rtl` (`tests/graphics/run_assembler.py`) is the directed G6.1/G6.2
 differential: thirty-one 32×32 cases cover front/back culling under both
