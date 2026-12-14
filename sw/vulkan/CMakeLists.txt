@@ -923,6 +923,13 @@ if(AURORA_SIM)
 else()
   set(AURORA_SIM_BIN "${AURORA_ROOT}/build/obj_dir/aurora_sim")
 endif()
+set(AURORA_WIDE_SIM "" CACHE FILEPATH
+    "Path to the wide shader-cluster aurora_sim (optional; default build/obj_dir_wide/aurora_sim)")
+if(AURORA_WIDE_SIM)
+  set(AURORA_WIDE_SIM_BIN "${AURORA_WIDE_SIM}")
+else()
+  set(AURORA_WIDE_SIM_BIN "${AURORA_ROOT}/build/obj_dir_wide/aurora_sim")
+endif()
 add_test(NAME demo_vecadd_sim
   COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim.sh"
           "$<TARGET_FILE:aurora_vk_demo>"
@@ -1001,6 +1008,19 @@ if(Python3_Interpreter_FOUND)
       TIMEOUT 3600
       ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   endif()
+  # A3 shader-cluster wide model differential: kernel corpus plus
+  # multi-workgroup throughput on the fast (1 CU x 2 warps) and wide
+  # (2 CUs in one cluster x 4 wave32 streams) models. Skips (77) when either
+  # simulator is absent; build the wide model with
+  # AURORA_WIDE_SIM=1 scripts/build_sim.sh.
+  add_test(NAME cluster_wide_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_cluster_sim.py"
+            --fast-sim "${AURORA_SIM_BIN}"
+            --wide-sim "${AURORA_WIDE_SIM_BIN}"
+            --skip-if-missing)
+  set_tests_properties(cluster_wide_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600)
   # A1a CP-side unified virtual memory translation system test (page-table walk on the shared
   # L2 path, VA!=PA ring/descriptor/TIMESTAMP, two-context isolation, precise
   # faults). Skips (77) when the simulator is not built.
