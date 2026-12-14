@@ -72,6 +72,40 @@ bool clip_near(const ClipVertex* in, uint32_t n, double eps,
     return out->size() >= 3;
 }
 
+// Clip a line segment against the Vulkan depth range 0 <= z <= w (and the
+// positive-w near plane). Unlike the polygon clipper this returns at most two
+// endpoints and never duplicates the wrap edge.
+bool clip_line_depth(const ClipVertex& a, const ClipVertex& b, double eps,
+                     ClipVertex out[2]) {
+    double t0 = 0.0, t1 = 1.0;
+    auto clip_plane = [&](double fa, double fb) -> bool {
+        // fa + t*(fb-fa) >= 0
+        if (fa >= 0.0 && fb >= 0.0) return true;
+        if (fa < 0.0 && fb < 0.0) return false;
+        const double t = fa / (fa - fb);
+        if (fa < 0.0) t0 = std::max(t0, t);
+        else t1 = std::min(t1, t);
+        return true;
+    };
+    if (!clip_plane(a.clip[3] - eps, b.clip[3] - eps)) return false;
+    if (!clip_plane(a.clip[2], b.clip[2])) return false;
+    if (!clip_plane(a.clip[3] - a.clip[2], b.clip[3] - b.clip[2]))
+        return false;
+    if (!(t0 < t1)) return false;
+    auto lerp = [&](const ClipVertex& x, const ClipVertex& y, double t) {
+        ClipVertex v;
+        for (int c = 0; c < 4; ++c)
+            v.clip[c] = x.clip[c] + t * (y.clip[c] - x.clip[c]);
+        v.vary.resize(x.vary.size());
+        for (size_t c = 0; c < x.vary.size(); ++c)
+            v.vary[c] = x.vary[c] + t * (y.vary[c] - x.vary[c]);
+        return v;
+    };
+    out[0] = t0 > 0.0 ? lerp(a, b, t0) : a;
+    out[1] = t1 < 1.0 ? lerp(a, b, t1) : b;
+    return true;
+}
+
 }  // namespace
 
 const float kRasterSamplePositions4[4][2] = {
@@ -118,6 +152,36 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
     if (config.samples != 1 && config.samples != 4 && config.samples != 8) {
         *error = "rasterizer supports sample counts 1, 4 and 8 only (got " +
                  std::to_string(config.samples) + ")";
+        return false;
+    }
+    if (config.prim_kind > 2) {
+        *error = "rasterizer primitive kind must be 0, 1 or 2";
+        return false;
+    }
+    if (config.prim_kind != 0) {
+        if (config.samples != 1) {
+            *error = "point/line rasterization supports 1x only (got " +
+                     std::to_string(config.samples) + "x)";
+            return false;
+        }
+        if (config.cull_front || config.cull_back) {
+            *error = "front/back culling does not apply to points or lines";
+            return false;
+        }
+        if (!config.varying_deriv_offsets.empty()) {
+            for (uint32_t off : config.varying_deriv_offsets) {
+                if (off != 0) {
+                    *error = "dFdx/dFdy/fwidth is not supported for points "
+                             "or lines";
+                    return false;
+                }
+            }
+        }
+    }
+    if (config.prim_kind == 1 &&
+        (!(config.point_size >= 1.0f) || !(config.point_size <= 64.0f) ||
+         !std::isfinite(config.point_size))) {
+        *error = "PointSize must be in 1.0..64.0";
         return false;
     }
     if (fragment_stride < 32 || (fragment_stride % 16) != 0) {
@@ -198,6 +262,202 @@ bool rasterize_triangle_list(const std::vector<RasterVertex>& vertices,
         }
         if (!valid) {
             local.degenerate++;
+            continue;
+        }
+        if (config.prim_kind != 0) {
+            auto viewport_depth = [&config](double ndc_z) {
+                return static_cast<double>(config.viewport.min_depth) +
+                       (static_cast<double>(config.viewport.max_depth) -
+                        static_cast<double>(config.viewport.min_depth)) *
+                           ndc_z;
+            };
+            auto emit = [&](int64_t px, int64_t py, double depth,
+                            double frag_w, const std::vector<double>& vary,
+                            uint32_t varying_count) {
+                if (local.fragments >= config.max_fragments) {
+                    *error = "fragment budget " +
+                             std::to_string(config.max_fragments) +
+                             " exceeded; reduce the draw size";
+                    return false;
+                }
+                const size_t base = fragments->size();
+                fragments->resize(base + fragment_stride, 0);
+                uint8_t* rec = fragments->data() + base;
+                const uint32_t ux = static_cast<uint32_t>(px);
+                const uint32_t uy = static_cast<uint32_t>(py);
+                const float fdepth = static_cast<float>(depth);
+                const float fw = static_cast<float>(frag_w);
+                const uint32_t facing = 1u;
+                std::memcpy(rec + 0, &ux, 4);
+                std::memcpy(rec + 4, &uy, 4);
+                std::memcpy(rec + 8, &fdepth, 4);
+                std::memcpy(rec + 12, &fw, 4);
+                std::memcpy(rec + 16, &facing, 4);
+                for (uint32_t v = 0; v < varying_count; ++v) {
+                    for (uint32_t c = 0; c < 4; ++c) {
+                        const float value = static_cast<float>(
+                            vary[4 * v + c]);
+                        std::memcpy(rec + varying_offsets[v] + 4 * c,
+                                    &value, 4);
+                    }
+                }
+                if (sample_info) {
+                    RasterSampleInfo info;
+                    info.coverage_mask = 1;
+                    info.depth[0] = fdepth;
+                    sample_info->push_back(info);
+                }
+                local.fragments++;
+                return true;
+            };
+
+            if (config.prim_kind == 1) {
+                const ClipVertex& p = poly_in[0];
+                if (!(p.clip[3] > eps) || p.clip[2] < 0.0 ||
+                    p.clip[2] > p.clip[3]) {
+                    local.clipped++;
+                    continue;
+                }
+                const double invw = 1.0 / p.clip[3];
+                ScreenVertex sv;
+                sv.x = static_cast<double>(config.viewport.x) +
+                       ((p.clip[0] * invw) * 0.5 + 0.5) *
+                           static_cast<double>(config.viewport.width);
+                sv.y = static_cast<double>(config.viewport.y) +
+                       ((p.clip[1] * invw) * 0.5 + 0.5) *
+                           static_cast<double>(config.viewport.height);
+                sv.z = p.clip[2] * invw;
+                sv.w = p.clip[3];
+                const double half = static_cast<double>(config.point_size) *
+                                    0.5;
+                int64_t bx0 = static_cast<int64_t>(
+                    std::floor(sv.x - half));
+                int64_t bx1 = static_cast<int64_t>(
+                    std::floor(sv.x + half));
+                int64_t by0 = static_cast<int64_t>(
+                    std::floor(sv.y - half));
+                int64_t by1 = static_cast<int64_t>(
+                    std::floor(sv.y + half));
+                bx0 = std::max(bx0, clip_x0);
+                bx1 = std::min(bx1, clip_x1 - 1);
+                by0 = std::max(by0, clip_y0);
+                by1 = std::min(by1, clip_y1 - 1);
+                const double depth = viewport_depth(sv.z);
+                for (int64_t py = by0; py <= by1; ++py) {
+                    for (int64_t px = bx0; px <= bx1; ++px) {
+                        const double dx = static_cast<double>(px) + 0.5;
+                        const double dy = static_cast<double>(py) + 0.5;
+                        if (std::fabs(dx - sv.x) > half ||
+                            std::fabs(dy - sv.y) > half)
+                            continue;
+                        if (!emit(px, py, depth, invw, p.vary,
+                                  varying_count))
+                            return false;
+                    }
+                }
+                continue;
+            }
+
+            // Line: clip the segment against near/far and rasterize with the
+            // half-open diamond-exit rule at width 1.
+            ClipVertex seg[2];
+            if (!clip_line_depth(poly_in[0], poly_in[1], eps, seg)) {
+                local.clipped++;
+                continue;
+            }
+            ScreenVertex sv[2];
+            for (int i = 0; i < 2; ++i) {
+                const double invw = 1.0 / seg[i].clip[3];
+                sv[i].x = static_cast<double>(config.viewport.x) +
+                          ((seg[i].clip[0] * invw) * 0.5 + 0.5) *
+                              static_cast<double>(config.viewport.width);
+                sv[i].y = static_cast<double>(config.viewport.y) +
+                          ((seg[i].clip[1] * invw) * 0.5 + 0.5) *
+                              static_cast<double>(config.viewport.height);
+                sv[i].z = seg[i].clip[2] * invw;
+                sv[i].w = seg[i].clip[3];
+                sv[i].vary = seg[i].vary;
+            }
+            const double dx = sv[1].x - sv[0].x;
+            const double dy = sv[1].y - sv[0].y;
+            const double len2 = dx * dx + dy * dy;
+            const double invw0 = 1.0 / sv[0].w;
+            const double invw1 = 1.0 / sv[1].w;
+            const uint32_t prov = config.provoking_last ? 1u : 0u;
+            int64_t bx0 = std::min(static_cast<int64_t>(
+                                       std::floor(sv[0].x)),
+                                   static_cast<int64_t>(
+                                       std::floor(sv[1].x))) - 1;
+            int64_t bx1 = std::max(static_cast<int64_t>(
+                                       std::floor(sv[0].x)),
+                                   static_cast<int64_t>(
+                                       std::floor(sv[1].x))) + 1;
+            int64_t by0 = std::min(static_cast<int64_t>(
+                                       std::floor(sv[0].y)),
+                                   static_cast<int64_t>(
+                                       std::floor(sv[1].y))) - 1;
+            int64_t by1 = std::max(static_cast<int64_t>(
+                                       std::floor(sv[0].y)),
+                                   static_cast<int64_t>(
+                                       std::floor(sv[1].y))) + 1;
+            bx0 = std::max(bx0, clip_x0);
+            bx1 = std::min(bx1, clip_x1 - 1);
+            by0 = std::max(by0, clip_y0);
+            by1 = std::min(by1, clip_y1 - 1);
+            if (len2 <= 0.0) continue;
+            for (int64_t py = by0; py <= by1; ++py) {
+                for (int64_t px = bx0; px <= bx1; ++px) {
+                    const double qx = static_cast<double>(px) + 0.5;
+                    const double qy = static_cast<double>(py) + 0.5;
+                    const double rx = sv[0].x - qx;
+                    const double ry = sv[0].y - qy;
+                    const double A[4] = {dx + dy, dx - dy,
+                                         -dx + dy, -dx - dy};
+                    const double B[4] = {0.5 - rx - ry, 0.5 - rx + ry,
+                                         0.5 + rx - ry, 0.5 + rx + ry};
+                    double t0 = 0.0, t1 = 1.0;
+                    bool bad = false;
+                    for (int k = 0; k < 4; ++k) {
+                        if (A[k] == 0.0) {
+                            if (B[k] < 0.0) bad = true;
+                        } else {
+                            const double q = B[k] / A[k];
+                            if (A[k] < 0.0) t0 = std::max(t0, q);
+                            else t1 = std::min(t1, q);
+                        }
+                    }
+                    if (bad || !(t0 < t1) || !(t0 < 1.0) || !(t1 >= 0.0) ||
+                        !(t1 < 1.0))
+                        continue;
+                    const double t = ((qx - sv[0].x) * dx +
+                                      (qy - sv[0].y) * dy) / len2;
+                    const double denom = (1.0 - t) * invw0 + t * invw1;
+                    if (std::fabs(denom) < 1e-12) continue;
+                    const double depth = viewport_depth(
+                        (1.0 - t) * sv[0].z + t * sv[1].z);
+                    std::vector<double> vary(4u * varying_count);
+                    for (uint32_t v = 0; v < varying_count; ++v) {
+                        const uint8_t mode = varying_mode(v);
+                        const ScreenVertex& fv = sv[prov];
+                        for (uint32_t c = 0; c < 4; ++c) {
+                            const double a0 = sv[0].vary[4 * v + c];
+                            const double a1 = sv[1].vary[4 * v + c];
+                            if (mode == 1) {
+                                vary[4 * v + c] = fv.vary[4 * v + c];
+                            } else if (mode == 2) {
+                                vary[4 * v + c] =
+                                    (1.0 - t) * a0 + t * a1;
+                            } else {
+                                vary[4 * v + c] =
+                                    ((1.0 - t) * invw0 * a0 +
+                                     t * invw1 * a1) / denom;
+                            }
+                        }
+                    }
+                    if (!emit(px, py, depth, denom, vary, varying_count))
+                        return false;
+                }
+            }
             continue;
         }
         std::vector<ClipVertex> poly;

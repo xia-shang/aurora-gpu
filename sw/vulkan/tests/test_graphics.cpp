@@ -328,7 +328,11 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
                               VkFormat dynamic_color_format =
                                   VK_FORMAT_R8G8B8A8_UNORM,
                               VkFormat dynamic_depth_format =
-                                  VK_FORMAT_UNDEFINED) {
+                                  VK_FORMAT_UNDEFINED,
+                              VkCullModeFlags cull_mode = VK_CULL_MODE_NONE,
+                              VkSampleCountFlagBits samples =
+                                  VK_SAMPLE_COUNT_1_BIT,
+                              float line_width = 1.0f) {
     *out = VK_NULL_HANDLE;
     VkShaderModule vs =
         make_module(ctx, std::string(AURORA_SPV_DIR) + "/triangle.vert.spv");
@@ -384,13 +388,13 @@ bool create_graphics_pipeline(GfxContext& ctx, VkRenderPass rp,
     VkPipelineRasterizationStateCreateInfo rs{};
     rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
     rs.polygonMode = VK_POLYGON_MODE_FILL;
-    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.cullMode = cull_mode;
     rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    rs.lineWidth = 1.0f;
+    rs.lineWidth = line_width;
 
     VkPipelineMultisampleStateCreateInfo ms{};
     ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
-    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    ms.rasterizationSamples = samples;
 
     VkPipelineColorBlendAttachmentState cba{};
     cba.blendEnable = VK_FALSE;
@@ -1176,6 +1180,164 @@ std::vector<uint8_t> read_image_pixels(GfxContext& ctx, const Image& img) {
                static_cast<const uint8_t*>(mapped) + bytes);
     vkUnmapMemory(ctx.device, img.memory);
     return out;
+}
+
+// G6.11 Vulkan point/line pixel test. The RTL CTest driver runs this mode on
+// the RefBackend and the SimBackend and compares the dumps byte for byte.
+// All vertices in a draw share one colour, so smooth interpolation is
+// trivially constant and the differential isolates coverage/topology.
+bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    create_framebuffer(ctx, rp, img, &fb);
+
+    auto ndc = [](float p, float extent) {
+        return (p - extent * 0.5f) / (extent * 0.5f);
+    };
+    std::vector<Vertex> verts;
+    auto add = [&](float x, float y, float r, float g, float b) {
+        Vertex v{};
+        v.pos[0] = ndc(x, static_cast<float>(kW));
+        v.pos[1] = ndc(y, static_cast<float>(kH));
+        v.color[0] = r;
+        v.color[1] = g;
+        v.color[2] = b;
+        verts.push_back(v);
+    };
+    // Point list: centres (8.5,8.5), (20.5,8.5), a shared pixel corner
+    // (8.0,20.0) that covers four centres, and an interior point.
+    add(8.5f, 8.5f, 1.0f, 0.0f, 0.0f);
+    add(20.5f, 8.5f, 1.0f, 0.0f, 0.0f);
+    add(8.0f, 20.0f, 1.0f, 0.0f, 0.0f);
+    add(40.5f, 40.5f, 1.0f, 0.0f, 0.0f);
+    // Line list: horizontal, vertical, diagonal and steep segments.
+    add(4.5f, 30.5f, 0.0f, 1.0f, 0.0f);
+    add(20.5f, 30.5f, 0.0f, 1.0f, 0.0f);
+    add(30.5f, 4.5f, 0.0f, 1.0f, 0.0f);
+    add(30.5f, 20.5f, 0.0f, 1.0f, 0.0f);
+    add(4.5f, 40.5f, 0.0f, 1.0f, 0.0f);
+    add(12.5f, 48.5f, 0.0f, 1.0f, 0.0f);
+    add(45.5f, 8.5f, 0.0f, 1.0f, 0.0f);
+    add(48.5f, 28.5f, 0.0f, 1.0f, 0.0f);
+    // Line strip: three connected segments sharing vertices.
+    add(20.5f, 50.5f, 0.0f, 0.0f, 1.0f);
+    add(30.5f, 50.5f, 0.0f, 0.0f, 1.0f);
+    add(30.5f, 56.5f, 0.0f, 0.0f, 1.0f);
+    add(40.5f, 56.5f, 0.0f, 0.0f, 1.0f);
+
+    VkDeviceMemory vmem = VK_NULL_HANDLE;
+    VkBuffer vbuf = make_buffer(ctx, verts.size() * sizeof(Vertex),
+                                VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vmem);
+    if (!vbuf) return false;
+    void* mapped = nullptr;
+    if (vkMapMemory(ctx.device, vmem, 0, VK_WHOLE_SIZE, 0, &mapped) !=
+        VK_SUCCESS) {
+        ++g_failures;
+        return false;
+    }
+    std::memcpy(mapped, verts.data(), verts.size() * sizeof(Vertex));
+    vkUnmapMemory(ctx.device, vmem);
+
+    VkPipeline point_pipe = VK_NULL_HANDLE;
+    VkPipeline line_pipe = VK_NULL_HANDLE;
+    VkPipeline strip_pipe = VK_NULL_HANDLE;
+    if (!create_graphics_pipeline(ctx, rp, &point_pipe,
+                                  VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ||
+        !create_graphics_pipeline(ctx, rp, &line_pipe,
+                                  VK_PRIMITIVE_TOPOLOGY_LINE_LIST) ||
+        !create_graphics_pipeline(ctx, rp, &strip_pipe,
+                                  VK_PRIMITIVE_TOPOLOGY_LINE_STRIP))
+        return false;
+
+    // Loud negative matrix: culling does not apply to points/lines, MSAA
+    // points/lines are unsupported, restart is forbidden on line lists, and
+    // wide lines are outside the subset.
+    VkPipeline bad = VK_NULL_HANDLE;
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_POINT_LIST, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_BACK_BIT) &&
+               bad == VK_NULL_HANDLE,
+           "culling a point pipeline fails loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_4_BIT) &&
+               bad == VK_NULL_HANDLE,
+           "4x MSAA lines fail loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, true, true) &&
+               bad == VK_NULL_HANDLE,
+           "primitive restart on a line list fails loudly");
+    EXPECT(!create_graphics_pipeline(
+               ctx, rp, &bad, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, false, true,
+               false, VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_UNDEFINED,
+               VK_CULL_MODE_NONE, VK_SAMPLE_COUNT_1_BIT, 2.0f) &&
+               bad == VK_NULL_HANDLE,
+           "lineWidth 2 fails loudly");
+
+    if (!run_commands(ctx)) return false;
+    VkClearValue clear{};
+    clear.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rbi{};
+    rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+    rbi.renderPass = rp;
+    rbi.framebuffer = fb;
+    rbi.renderArea = {{0, 0}, {kW, kH}};
+    rbi.clearValueCount = 1;
+    rbi.pClearValues = &clear;
+    vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+    VkDeviceSize offset = 0;
+    vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vbuf, &offset);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, point_pipe);
+    vkCmdDraw(ctx.cb, 4, 1, 0, 0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, line_pipe);
+    vkCmdDraw(ctx.cb, 8, 1, 4, 0);
+    vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, strip_pipe);
+    vkCmdDraw(ctx.cb, 4, 1, 12, 0);
+    vkCmdEndRenderPass(ctx.cb);
+    if (!submit(ctx)) return false;
+
+    std::vector<uint8_t> px = read_image_pixels(ctx, img);
+    if (px.size() != static_cast<size_t>(kW) * kH * 4) return false;
+    auto at = [&](uint32_t x, uint32_t y, int c) {
+        return px[(static_cast<size_t>(y) * kW + x) * 4 + c];
+    };
+    EXPECT(at(8, 8, 0) == 255 && at(8, 8, 1) == 0,
+           "point at a pixel centre covers that pixel");
+    EXPECT(at(7, 19, 0) == 255 && at(8, 19, 0) == 255 &&
+               at(7, 20, 0) == 255 && at(8, 20, 0) == 255,
+           "point on a pixel corner covers the four adjacent centres");
+    EXPECT(at(10, 30, 1) == 255 && at(10, 30, 0) == 0,
+           "horizontal line covers its span");
+    EXPECT(at(30, 10, 1) == 255, "vertical line covers its span");
+    EXPECT(at(6, 42, 1) == 255, "diagonal line covers its span");
+    EXPECT(at(25, 50, 2) == 255 && at(35, 56, 2) == 255,
+           "line strip covers both segments");
+    uint32_t drawn = 0;
+    for (uint32_t i = 0; i < kW * kH; ++i)
+        if (px[i * 4] || px[i * 4 + 1] || px[i * 4 + 2]) ++drawn;
+    EXPECT(drawn > 60, "points and lines produced fragments");
+
+    FILE* f = std::fopen(out_path, "wb");
+    if (!f) {
+        ++g_failures;
+        return false;
+    }
+    std::fwrite(px.data(), 1, px.size(), f);
+    std::fclose(f);
+
+    vkDestroyPipeline(ctx.device, point_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, line_pipe, nullptr);
+    vkDestroyPipeline(ctx.device, strip_pipe, nullptr);
+    vkDestroyBuffer(ctx.device, vbuf, nullptr);
+    vkFreeMemory(ctx.device, vmem, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return true;
 }
 
 void dynamic_begin(GfxContext& ctx, const Image& color,
@@ -5009,6 +5171,23 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics rop_v2: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_PRIMITIVES")) {
+        // G6.11 point/line pixel test. The RTL CTest driver runs this on the
+        // RefBackend and the SimBackend and compares the dumps byte for byte.
+        const char* out = std::getenv("AURORA_VK_PRIMITIVES_OUT");
+        if (!out) out = "primitives.bin";
+        ok = ok && test_primitives(ctx, rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics primitives: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_RASTER_RULES")) {
