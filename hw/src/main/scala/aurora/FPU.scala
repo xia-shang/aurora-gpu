@@ -400,7 +400,10 @@ class FPU extends Module {
       ISA.Fp.FSETP_LE.U -> le,
       ISA.Fp.FSETP_GT.U -> gt,
       ISA.Fp.FSETP_EQ.U -> eq,
-      ISA.Fp.FSETP_NE.U -> (aNaN || bNaN || a =/= b),
+      // NE is unordered-or-unequal. `eq` already canonicalises +0/-0 and is
+      // false for NaN, so !eq is exactly the IEEE result (raw-bit a =/= b
+      // wrongly reports +0.0 and -0.0 as unequal).
+      ISA.Fp.FSETP_NE.U -> !eq,
       ISA.Fp.FSETP_GE.U -> ge,
       ISA.Fp.FCHK.U -> !(aNaN || FPUtil.isInf(a))
     )
