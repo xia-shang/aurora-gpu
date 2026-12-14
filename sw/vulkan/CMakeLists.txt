@@ -1168,6 +1168,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.11 wide lines: widths 1/2/3.5/8 on line list/strip/restart/adjacency
+  # in 1/16 steps, limits/negative matrix, RefBackend vs RTL byte-exact.
+  add_test(NAME wide_lines_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_wide_lines_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.11: point/line topology + pixel differential (PointSize 1, diamond-exit
   # lines, line strip, culling/MSAA/restart/wide-line rejection). Host vs RTL.
   add_test(NAME primitives_rtl
@@ -1306,7 +1314,7 @@ if(Python3_Interpreter_FOUND)
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
-                       primitives_rtl adjacency_rtl
+                       primitives_rtl wide_lines_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl rop_v2_rtl mrt_rtl mrt_msaa_rtl
@@ -1318,6 +1326,8 @@ if(Python3_Interpreter_FOUND)
   # stuck script fails in minutes rather than consuming the generic 2 h row.
   set_tests_properties(adjacency_rtl PROPERTIES
     ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=16")
+  set_tests_properties(wide_lines_rtl PROPERTIES
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=32")
   set_tests_properties(earlyz_rtl PROPERTIES TIMEOUT 1800)
   set_tests_properties(hiz_rtl PROPERTIES TIMEOUT 2400)
   # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth

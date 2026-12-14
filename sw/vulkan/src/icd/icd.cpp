@@ -386,6 +386,9 @@ struct GraphicsPipelineState {
     VkRect2D scissor{};
     VkCullModeFlags cull_mode = VK_CULL_MODE_NONE;
     VkFrontFace front_face = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    // G6.11 wide lines: lineWidth is quantised to the advertised 1/16 grid.
+    float line_width = 1.0f;
+    uint32_t line_width_fixed = 65536u;
     // G6.9 per-attachment colour state (attachmentCount 1..4). The scalar
     // fields mirror entry 0 for legacy call sites.
     std::vector<VkColorComponentFlags> color_write_masks{0xF};
@@ -758,12 +761,18 @@ VkPhysicalDevice_T* physical_device() {
         l.maxCullDistances = 0;
         l.maxCombinedClipAndCullDistances = 0;
         l.discreteQueuePriorities = 1;
+        // Point primitives use the Vulkan default 1.0 because the compiler
+        // subset has no gl_PointSize output; the raw RTL/model supports
+        // 1.0..64.0 in 1/16 steps.
         l.pointSizeRange[0] = 1.0f;
         l.pointSizeRange[1] = 1.0f;
+        // Wide lines are supported for LINE_LIST/LINE_STRIP (including
+        // adjacency and indexed strip restart) on the 1x path, in 1/16-pixel
+        // steps from 1.0 to 8.0.  Width 1.0 keeps the diamond-exit rule.
         l.lineWidthRange[0] = 1.0f;
-        l.lineWidthRange[1] = 1.0f;
+        l.lineWidthRange[1] = 8.0f;
         l.pointSizeGranularity = 0.0f;
-        l.lineWidthGranularity = 0;
+        l.lineWidthGranularity = 1.0f / 16.0f;
         l.strictLines = VK_FALSE;
         l.standardSampleLocations = VK_TRUE;
         l.optimalBufferCopyOffsetAlignment = 1;
@@ -4557,6 +4566,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // the Vulkan default 1.0. The rasterizer itself supports 1..64 at 1/16
     // granularity (exercised by the assembler/rasterizer tests).
     rj.point_size = 65536u;
+    rj.line_width = p->graphics.line_width_fixed;
     rj.prim_count = din.prim_count;
     rj.instance_count = instances;
     rj.instance_stride = static_cast<uint32_t>(instance_vout_bytes);
@@ -5692,6 +5702,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             : 0u;
     // No PointSize in the compiler subset: the default 1.0.
     cfg.point_size = 1.0f;
+    cfg.line_width = p->graphics.line_width;
     cfg.provoking_last = true;  // VK_PROVOKING_VERTEX_LAST_VERTEX
     std::vector<uint32_t> varying_offsets;
     varying_offsets.reserve(frag_locs.size());
@@ -10574,15 +10585,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             !bias_valid ||
             (cull & ~(VK_CULL_MODE_FRONT_BIT | VK_CULL_MODE_BACK_BIT)) != 0 ||
             (rs.frontFace != VK_FRONT_FACE_COUNTER_CLOCKWISE &&
-             rs.frontFace != VK_FRONT_FACE_CLOCKWISE) ||
-            rs.lineWidth != 1.0f) {
+             rs.frontFace != VK_FRONT_FACE_CLOCKWISE)) {
             ICD_ERROR("vkCreateGraphicsPipelines: rasterization state outside "
                       "the Aurora subset (FILL, constant depth bias only (slope "
                       "must be 0), optional depth clamp, discard off, cull "
-                      "NONE/FRONT/BACK, lineWidth 1.0)");
+                      "NONE/FRONT/BACK)");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
+        if (!std::isfinite(rs.lineWidth) || !(rs.lineWidth >= 1.0f) ||
+            !(rs.lineWidth <= 8.0f)) {
+            ICD_ERROR("vkCreateGraphicsPipelines: lineWidth must be a finite "
+                      "value in [1.0, 8.0] (got %f)",
+                      static_cast<double>(rs.lineWidth));
+            overall = VK_ERROR_FEATURE_NOT_PRESENT;
+            continue;
+        }
+        // The advertised lineWidthGranularity is 1/16 pixel; round to the
+        // nearest supported width (Vulkan's nearest-supported-width rule).
+        const double lw_scaled =
+            static_cast<double>(rs.lineWidth) * 65536.0;
+        uint32_t line_width_fixed = static_cast<uint32_t>(
+            std::llround(lw_scaled / 4096.0) * 4096.0);
+        if (line_width_fixed < 65536u) line_width_fixed = 65536u;
+        if (line_width_fixed > (8u << 16)) line_width_fixed = 8u << 16;
         const VkPipelineMultisampleStateCreateInfo& ms = *ci.pMultisampleState;
         const VkSampleCountFlagBits pipeline_samples = ms.rasterizationSamples;
         const bool non_triangle_topology =
@@ -10876,6 +10902,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.scissor = sc;
         p->graphics.cull_mode = cull;
         p->graphics.front_face = rs.frontFace;
+        p->graphics.line_width_fixed = line_width_fixed;
+        p->graphics.line_width =
+            static_cast<float>(line_width_fixed) / 65536.0f;
         p->graphics.color_write_mask = cba.colorWriteMask;
         p->graphics.blend_enable = cba.blendEnable != VK_FALSE;
         (void)rtl_blend_mode(cba, &p->graphics.blend_mode);
