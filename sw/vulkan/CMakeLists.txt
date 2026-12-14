@@ -1107,6 +1107,15 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.1 adjacency topologies: image equality against each base topology
+  # (direct + indexed), validation matrix and ref-vs-RTL byte compare. Uses a
+  # 16x16 target to bound the -O0 simulator time across the paired draws.
+  add_test(NAME adjacency_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_adjacency_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.2: perspective-correct varying interpolation, host vs RTL byte-exact.
   add_test(NAME perspective_rtl
     COMMAND Python3::Interpreter
@@ -1228,7 +1237,7 @@ if(Python3_Interpreter_FOUND)
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
-                       primitives_rtl
+                       primitives_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl rop_v2_rtl mrt_rtl mrt_msaa_rtl
@@ -1238,6 +1247,8 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # G6.3 is a directed 32x32 pair with a 600k-cycle per-simulator bound, so a
   # stuck script fails in minutes rather than consuming the generic 2 h row.
+  set_tests_properties(adjacency_rtl PROPERTIES
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_VK_GRAPHICS_SIZE=16")
   set_tests_properties(earlyz_rtl PROPERTIES TIMEOUT 1800)
   set_tests_properties(hiz_rtl PROPERTIES TIMEOUT 2400)
   # The -O0 RTL model is slow; the raw msaa_rtl row owns the per-sample-depth

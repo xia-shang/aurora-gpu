@@ -3709,6 +3709,14 @@ uint32_t topology_primitive_count(VkPrimitiveTopology topology,
             return count / 2u;
         case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
             return count >= 2u ? count - 1u : 0u;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+            return count / 4u;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+            return count >= 4u ? count - 3u : 0u;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+            return count / 6u;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+            return count >= 6u ? (count - 4u) / 2u : 0u;
         default:
             return count >= 3u ? count - 2u : 0u;
     }
@@ -3749,10 +3757,94 @@ void topology_positions(VkPrimitiveTopology topology, uint32_t prim,
             p[1] = prim + 1u;
             p[2] = prim + 1u;
             break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+            // Four vertices [adj, v0, v1, adj]; the main line is slots 1,2.
+            p[0] = 4u * prim + 1u;
+            p[1] = 4u * prim + 2u;
+            p[2] = 4u * prim + 2u;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+            // Segment-local window [j, j+1, j+2, j+3]; main line slots 1,2.
+            p[0] = prim + 1u;
+            p[1] = prim + 2u;
+            p[2] = prim + 2u;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+            // Six vertices [v0, a, v1, a, v2, a]; main triangle slots 0,2,4.
+            p[0] = 6u * prim;
+            p[1] = 6u * prim + 2u;
+            p[2] = 6u * prim + 4u;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: {
+            // Window advances by two; Vulkan's p0,p2,p4 swaps the last two
+            // main vertices on odd primitives so winding stays consistent.
+            const uint32_t base = 2u * prim;
+            p[0] = base;
+            p[1] = (prim & 1u) ? base + 4u : base + 2u;
+            p[2] = (prim & 1u) ? base + 2u : base + 4u;
+            break;
+        }
         default:
             p[0] = 0u;
             p[1] = prim + 1u;
             p[2] = prim + 2u;
+            break;
+    }
+}
+
+// Number of raw index/window positions fetched per primitive. Adjacency
+// lines fetch four vertices and adjacency triangles fetch six so the host
+// stages/validates the full window exactly like the RTL assembler.
+uint32_t topology_fetch_count(VkPrimitiveTopology topology) {
+    switch (topology) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+            return 1u;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+            return 2u;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+            return 4u;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+            return 6u;
+        default:
+            return 3u;
+    }
+}
+
+// Fetched index positions for one non-restarted primitive. For adjacency
+// triangle strips this is the six consecutive slots starting at 2*prim;
+// Vulkan's geometry-shader p_i ordering can also mention the neighbouring
+// strip vertices, but without a geometry stage they are never consumed.
+void topology_fetch_positions(VkPrimitiveTopology topology, uint32_t prim,
+                              uint32_t p[6]) {
+    switch (topology) {
+        case VK_PRIMITIVE_TOPOLOGY_POINT_LIST:
+            p[0] = prim;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST:
+            p[0] = 2u * prim;
+            p[1] = 2u * prim + 1u;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP:
+            p[0] = prim;
+            p[1] = prim + 1u;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY:
+            for (uint32_t k = 0; k < 4; ++k) p[k] = 4u * prim + k;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY:
+            for (uint32_t k = 0; k < 4; ++k) p[k] = prim + k;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY:
+            for (uint32_t k = 0; k < 6; ++k) p[k] = 6u * prim + k;
+            break;
+        case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY:
+            for (uint32_t k = 0; k < 6; ++k) p[k] = 2u * prim + k;
+            break;
+        default:
+            topology_positions(topology, prim, p);
             break;
     }
 }
@@ -3846,6 +3938,11 @@ struct DrawInputs {
     // stream for non-indexed draws. Primitive restart makes this mapping
     // non-arithmetic, so both the RTL host glue and RefBackend consume it.
     std::vector<uint32_t> prim_slots;
+    // Full fetched index window per primitive (stride topology_fetch_count).
+    // For adjacency topologies this includes the non-rasterized vertices so
+    // validation and staged vertex range cover everything the RTL fetches.
+    uint32_t fetch_stride = 3;
+    std::vector<uint32_t> fetch_slots;
     std::vector<uint32_t> indices;
 };
 
@@ -3855,33 +3952,63 @@ struct DrawInputs {
 // fan origin are segment-local.
 void restart_primitive_slots(VkPrimitiveTopology topology,
                              const std::vector<uint32_t>& indices,
-                             uint32_t reset, std::vector<uint32_t>* slots) {
+                             uint32_t reset, std::vector<uint32_t>* slots,
+                             std::vector<uint32_t>* fetch_slots) {
     slots->clear();
+    fetch_slots->clear();
+    const uint32_t fstride = topology_fetch_count(topology);
+    auto emit = [&](uint32_t a, uint32_t b, uint32_t c,
+                    const uint32_t* fetch) {
+        slots->push_back(a);
+        slots->push_back(b);
+        slots->push_back(c);
+        fetch_slots->insert(fetch_slots->end(), fetch, fetch + fstride);
+    };
     size_t begin = 0;
     for (size_t i = 0; i <= indices.size(); ++i) {
         if (i != indices.size() && indices[i] != reset) continue;
         const size_t len = i - begin;
+        const uint32_t b = static_cast<uint32_t>(begin);
         if (topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) {
-            if (len >= 2) {
-                for (uint32_t j = 0; j + 1 < len; ++j) {
-                    slots->push_back(static_cast<uint32_t>(begin) + j);
-                    slots->push_back(static_cast<uint32_t>(begin) + j + 1u);
-                    slots->push_back(static_cast<uint32_t>(begin) + j + 1u);
+            for (uint32_t j = 0; j + 1 < len; ++j) {
+                const uint32_t f[2] = {b + j, b + j + 1u};
+                emit(b + j, b + j + 1u, b + j + 1u, f);
+            }
+        } else if (topology ==
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY) {
+            for (uint32_t j = 0; j + 3 < len; ++j) {
+                const uint32_t f[4] = {b + j, b + j + 1u, b + j + 2u,
+                                       b + j + 3u};
+                emit(b + j + 1u, b + j + 2u, b + j + 2u, f);
+            }
+        } else if (topology ==
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) {
+            const uint32_t n =
+                len >= 4 ? static_cast<uint32_t>((len - 4) / 2) : 0u;
+            for (uint32_t j = 0; j < n; ++j) {
+                const uint32_t base = b + 2u * j;
+                const uint32_t f[6] = {base, base + 1u, base + 2u,
+                                       base + 3u, base + 4u, base + 5u};
+                if (j & 1u) {
+                    emit(base, base + 4u, base + 2u, f);
+                } else {
+                    emit(base, base + 2u, base + 4u, f);
                 }
             }
         } else if (len >= 3) {
             for (uint32_t j = 0; j + 2 < len; ++j) {
+                uint32_t a, c2, d;
                 if (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP) {
-                    slots->push_back(static_cast<uint32_t>(begin) +
-                                     j + (j & 1u));
-                    slots->push_back(static_cast<uint32_t>(begin) +
-                                     j + ((j & 1u) ^ 1u));
-                    slots->push_back(static_cast<uint32_t>(begin) + j + 2u);
+                    a = b + j + (j & 1u);
+                    c2 = b + j + ((j & 1u) ^ 1u);
+                    d = b + j + 2u;
                 } else {
-                    slots->push_back(static_cast<uint32_t>(begin));
-                    slots->push_back(static_cast<uint32_t>(begin) + j + 1u);
-                    slots->push_back(static_cast<uint32_t>(begin) + j + 2u);
+                    a = b;
+                    c2 = b + j + 1u;
+                    d = b + j + 2u;
                 }
+                const uint32_t f[3] = {a, c2, d};
+                emit(a, c2, d, f);
             }
         }
         begin = i + 1;
@@ -3902,7 +4029,10 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
         p->graphics.primitive_restart &&
         (topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
          topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
-         topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP);
+         topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+         topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+         topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY);
+    out->fetch_stride = topology_fetch_count(topology);
     if (!cmd.indexed) {
         out->fetch_first = cmd.first_vertex;
         out->staged_count = cmd.vertex_count;
@@ -3910,10 +4040,16 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
         out->prim_count = topology_primitive_count(topology,
                                                    cmd.vertex_count);
         out->prim_slots.reserve(3ull * out->prim_count);
+        out->fetch_slots.reserve(
+            static_cast<size_t>(out->fetch_stride) * out->prim_count);
         for (uint32_t t = 0; t < out->prim_count; ++t) {
             uint32_t pos[3];
             topology_positions(topology, t, pos);
             out->prim_slots.insert(out->prim_slots.end(), pos, pos + 3);
+            uint32_t fp[6];
+            topology_fetch_positions(topology, t, fp);
+            out->fetch_slots.insert(out->fetch_slots.end(), fp,
+                                    fp + out->fetch_stride);
         }
         return VK_SUCCESS;
     }
@@ -3927,21 +4063,27 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
     }
     if (restart) {
         restart_primitive_slots(topology, out->indices, reset,
-                                &out->prim_slots);
+                                &out->prim_slots, &out->fetch_slots);
         out->prim_count = static_cast<uint32_t>(out->prim_slots.size() / 3);
     } else {
         out->prim_count = topology_primitive_count(topology, cmd.index_count);
         out->prim_slots.reserve(3ull * out->prim_count);
+        out->fetch_slots.reserve(
+            static_cast<size_t>(out->fetch_stride) * out->prim_count);
         for (uint32_t t = 0; t < out->prim_count; ++t) {
             uint32_t pos[3];
             topology_positions(topology, t, pos);
             out->prim_slots.insert(out->prim_slots.end(), pos, pos + 3);
+            uint32_t fp[6];
+            topology_fetch_positions(topology, t, fp);
+            out->fetch_slots.insert(out->fetch_slots.end(), fp,
+                                    fp + out->fetch_stride);
         }
     }
     if (out->prim_count == 0) return VK_SUCCESS;
     int64_t min_eff = std::numeric_limits<int64_t>::max();
     int64_t max_eff = std::numeric_limits<int64_t>::min();
-    for (uint32_t pos : out->prim_slots) {
+    for (uint32_t pos : out->fetch_slots) {
         const uint32_t raw = out->indices[pos];
         const int64_t eff =
             static_cast<int64_t>(cmd.vertex_offset) + raw;
@@ -3955,7 +4097,7 @@ VkResult prepare_draw_inputs(VkDevice_T* device, const Cmd& cmd,
         min_eff = std::min(min_eff, eff);
         max_eff = std::max(max_eff, eff);
     }
-    // A draw with primitives always references at least three index slots. A
+    // A draw with primitives references at least one fetched index slot; a
     // draw made entirely of reset values has prim_count 0 (handled above).
     const uint64_t staged =
         static_cast<uint64_t>(max_eff) - static_cast<uint64_t>(min_eff) + 1u;
@@ -4395,12 +4537,22 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         : rtl_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST     ? 3u
         : rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST      ? 4u
         : rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP     ? 5u
+        : rtl_topology ==
+                  VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ? 6u
+        : rtl_topology ==
+                  VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ? 7u
+        : rtl_topology ==
+                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY ? 8u
+        : rtl_topology ==
+                  VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY ? 9u
                                                                : 0u;
+    const bool rtl_line_topology =
+        rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
+        rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+        rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+        rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
     rj.prim_kind = (rtl_topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST) ? 1u
-                   : (rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-                      rtl_topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
-                         ? 2u
-                         : 0u;
+                   : rtl_line_topology ? 2u : 0u;
     // The AISA compiler subset has no PointSize output; point primitives use
     // the Vulkan default 1.0. The rasterizer itself supports 1..64 at 1/16
     // granularity (exercised by the assembler/rasterizer tests).
@@ -5531,7 +5683,11 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     cfg.prim_kind =
         p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u
         : (p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-           p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP)
+           p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+           p->graphics.topology ==
+               VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+           p->graphics.topology ==
+               VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY)
             ? 2u
             : 0u;
     // No PointSize in the compiler subset: the default 1.0.
@@ -10347,20 +10503,34 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             ias.topology != VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN &&
             ias.topology != VK_PRIMITIVE_TOPOLOGY_POINT_LIST &&
             ias.topology != VK_PRIMITIVE_TOPOLOGY_LINE_LIST &&
-            ias.topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP) {
+            ias.topology != VK_PRIMITIVE_TOPOLOGY_LINE_STRIP &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY &&
+            ias.topology !=
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY) {
             ICD_ERROR("vkCreateGraphicsPipelines: only TRIANGLE_LIST, "
-                      "TRIANGLE_STRIP, TRIANGLE_FAN, POINT_LIST, LINE_LIST "
-                      "and LINE_STRIP are supported (topology %d)",
+                      "TRIANGLE_STRIP, TRIANGLE_FAN, POINT_LIST, LINE_LIST, "
+                      "LINE_STRIP and the four adjacency topologies are "
+                      "supported (topology %d)",
                       static_cast<int>(ias.topology));
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        // Primitive restart is bounded to strip topologies, matching Vulkan's
-        // requirement that list topologies leave it disabled.
+        // Primitive restart is bounded to strip topologies (including
+        // adjacency strips), matching Vulkan's requirement that list
+        // topologies leave it disabled.
         const bool strip_topology =
             ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP ||
             ias.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN ||
-            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY;
         if (ias.primitiveRestartEnable != VK_FALSE && !strip_topology) {
             ICD_ERROR("vkCreateGraphicsPipelines: primitive restart requires "
                       "a strip topology (topology %d)",
@@ -10418,7 +10588,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         const bool non_triangle_topology =
             ias.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ||
             ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
-            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP;
+            ias.topology == VK_PRIMITIVE_TOPOLOGY_LINE_STRIP ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY ||
+            ias.topology ==
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY;
         if (non_triangle_topology && cull != VK_CULL_MODE_NONE) {
             ICD_ERROR("vkCreateGraphicsPipelines: front/back culling does "
                       "not apply to point/line topologies");
