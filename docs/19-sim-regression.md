@@ -71,6 +71,8 @@ python3 tests/run_g3_sim.py
 python3 tests/run_gpu_mcu_sim.py
 tests/cp/run.sh
 tests/cp/run_ctx.sh
+tests/cp/run_pkt.sh
+python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/mmu/run_mmu.py
 python3 tests/rop/run_rop.py
 python3 tests/iommu/run_iommu.py
@@ -99,6 +101,7 @@ it.  "Slow" means the step is only in `--slow`.
 | MMU data path (Sv39 leaves, permissions, TLB/PWC, faults) | `mmu-unit`; SoC page-table run in `soc-mmu` (slow) |
 | CP single ring (DISPATCH/DRAW/TIMESTAMP/FENCE/fault) | `cp-unit`, `mcu` ring stages; `soc-ring` (slow) |
 | CP multi-context rings (isolation, fences, reset) | `cp-context`; MCU context save/restore; `soc-ring-multi` (slow) |
+| CP additive packet-stream rings (header/payload validation, wrap, VM translation, faults) | `cp-packet`; `packet-rtl` (physical + translated vecadd, fault evidence/recovery) |
 | MCU firmware: boot, heartbeat, mailbox, aperture | `mcu` |
 | MCU device IOMMU: PASID tables, remap, read-only, contained fault, clear | `mcu` (`mcu-iommu-*`); standalone `iommu-unit` |
 | MCU-driven DISPATCH, context switch, hardware preemption, interrupt-driven mailbox | `mcu` |

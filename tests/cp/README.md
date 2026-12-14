@@ -73,6 +73,16 @@ page-table line reads) from one backing store and checks:
 - the translation request/hit/miss/walk/walk-line/fault counters on
   `io.vmStats`.
 
+`cp_pkt_tb.cpp` is the A1b packet-stream bench. It checks the legacy ring
+regression byte/cycle is unchanged, a packet ring with
+NOP/DISPATCH/FENCE/DRAW/FENCE/WRITE_REG/TIMESTAMP matching the legacy
+launch/raster/ROP/fence/scratch output, multi-packet and line-crossing
+sequences, ring wrap-around, a translated VA packet ring (`ptEnable=1`),
+simultaneous legacy and packet contexts, and the negative matrix with
+precise fault codes/evidence and clearFault/reset recovery (`0x4c` bad type,
+`0x4d` bad opcode, `0x4e` zero/oversized/mismatched count, `0x4f` truncated,
+`0x50` wrap, `0x51` bad flags, `0x42` non-dword ring alignment).
+
 ## Run
 
 From the repository root, with the toolchain and Chisel cache in place:
@@ -82,6 +92,7 @@ tests/cp/run.sh
 tests/cp/run_ctx.sh
 tests/cp/run_preempt.sh
 tests/cp/run_vm.sh
+tests/cp/run_pkt.sh
 ```
 
 The script elaborates `hw/build/rtl-cp/CommandProcessor.sv` through
@@ -100,5 +111,12 @@ or for the multi-context bench:
 
 ```
 CP context test: 0 failure(s), ... cycles, ... mem writes, ... ctx0 active, ... ctx1 active
+PASS
+```
+
+For the packet bench:
+
+```
+CP packet test: 0 failure(s), ... cycles, ... packets, ... payload dwords, ... faults
 PASS
 ```

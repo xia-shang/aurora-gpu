@@ -176,9 +176,10 @@ When the active context has `ptEnable=1`, each logical CP memory access is
 translated before the physical `mem` request is issued:
 
 - **Translated accesses:** ring header line fetch (`ringBase + ringOffset`),
-  each 32-byte descriptor granule (`descriptorAddress + 32*chunk`) and the
-  `TIMESTAMP` destination (`payload`) are translated through the active
-  context's `satp` (MODE/ASID/root, §9.4). The 40-bit logical address is
+  packet header and payload line fetches in packet mode (§2.1), each 32-byte
+  descriptor granule (`descriptorAddress + 32*chunk`) and the `TIMESTAMP`
+  destination (`payload`) are translated through the active context's `satp`
+  (MODE/ASID/root, §9.4). The 40-bit logical address is
   zero-extended into the 64-bit Sv39 container, so bit 39 set is
   non-canonical and faults with detailed code 1. The translation preserves the
   12-bit page offset; the line fetch uses the translated aligned line.
