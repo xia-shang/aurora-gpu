@@ -116,6 +116,10 @@ constexpr uint32_t GRAPHICS_IN_BASE = GRAPHICS_ABI + 0x00;    // u64
 constexpr uint32_t GRAPHICS_IN_STRIDE = GRAPHICS_ABI + 0x08;  // u32
 constexpr uint32_t GRAPHICS_OUT_BASE = GRAPHICS_ABI + 0x10;   // u64
 constexpr uint32_t GRAPHICS_OUT_STRIDE = GRAPHICS_ABI + 0x18; // u32
+// G6.10: gl_InstanceIndex for the current vertex-shader launch. The ICD runs
+// one vertex-stage launch per draw instance, so the value is a launch
+// constant rather than an invocation-index derivation.
+constexpr uint32_t GRAPHICS_INSTANCE_INDEX = GRAPHICS_ABI + 0x1c; // u32
 
 // Sampled-image descriptor (class-5 TEX/TLD), filled by the ICD from a
 // VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER / SAMPLED_IMAGE binding.  The
@@ -420,6 +424,13 @@ struct RasterJob {
     // the format's reset value as a segment boundary and emits only primitives
     // fully inside one segment; `prim_count` is already the post-restart count.
     bool primitive_restart = false;
+    // G6.10 instancing: the RTL assembler iterates [0, instance_count) itself,
+    // fetching instance i's vertex records at
+    // vertex_base + i * instance_stride (bytes) and emitting each instance's
+    // `prim_count` primitives in instance-major order. `vertex_count` is the
+    // per-instance vertex record count. Zero means a no-op draw.
+    uint32_t instance_count = 1;
+    uint32_t instance_stride = 0;
 };
 
 // One RTL fragment-shader job.  The shader is launched like a compute grid

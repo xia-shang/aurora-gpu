@@ -70,6 +70,12 @@ constexpr uint64_t kHeapSize = 256ull * 1024 * 1024;
 // VkPhysicalDeviceLimits::maxDrawIndirectCount; a command above it is
 // rejected at record time rather than looping for an unbounded time.
 constexpr uint32_t kMaxDrawIndirectCount = 64;
+// G6.10 instancing bounds. These are real backend limits (the vertex output
+// staging is one contiguous block per instance) and are documented in
+// docs/vulkan-rtl-backend.md before any draw is accepted.
+constexpr uint32_t kMaxInstanceCount = 64;
+constexpr uint32_t kMaxVertexAttribDivisor = 32;
+constexpr uint32_t kMaxInstancedVertexRecords = 1u << 20;
 
 // AURORA_VK_BACKEND selects how dispatches execute: unset or "ref" uses the
 // host AISA interpreter, "sim" uses the Verilator RTL model through
@@ -369,6 +375,10 @@ enum class PipelineKind : uint32_t { Compute = 1, Graphics = 2 };
 struct GraphicsPipelineState {
     std::vector<VkVertexInputBindingDescription> bindings;
     std::vector<VkVertexInputAttributeDescription> attributes;
+    // G6.10 per-instance step rate per binding (0 = per-vertex). Populated
+    // from VkPipelineVertexInputDivisorStateCreateInfo{EXT,KHR}; bindings with
+    // no description default to 0, and an INSTANCE-rate binding defaults to 1.
+    std::map<uint32_t, uint32_t> divisors;
     VkPrimitiveTopology topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     bool primitive_restart = false;
     VkViewport viewport{};
@@ -510,6 +520,11 @@ struct Cmd {
     std::map<uint32_t, std::pair<VkBuffer_T*, VkDeviceSize>> vertex_buffers;
     uint32_t vertex_count = 0;
     uint32_t first_vertex = 0;
+    // G6.10 instancing: the draw covers instance indices
+    // [first_instance, first_instance + instance_count). A zero count is a
+    // recorded no-op and is never submitted to the backend.
+    uint32_t instance_count = 1;
+    uint32_t first_instance = 0;
 
     // G6.1b indexed draw state captured at record time.
     bool indexed = false;
@@ -1257,6 +1272,8 @@ const ExtEntry kDeviceExtensions[] = {
     // Bounded: the count is read from a device buffer at submit time and is
     // clamped against maxDrawIndirectCount (reported as 64).
     {"VK_KHR_draw_indirect_count", 1},
+    // G6.10: per-instance step rate (divisor) with non-zero firstInstance.
+    {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_EXT_descriptor_indexing", 2},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
@@ -2514,25 +2531,29 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
                 "vkCmdDrawIndirect", error);
             if (r != VK_SUCCESS) return r;
             if (a.instanceCount == 0) continue;
-            if (a.instanceCount != 1) {
+            if (a.instanceCount > kMaxInstanceCount) {
                 *error = "vkCmdDrawIndirect: instanceCount=" +
-                         std::to_string(a.instanceCount) +
-                         " is not supported; the Aurora backend executes "
-                         "exactly one instance per draw (maximum instanceCount "
-                         "is 1)";
+                         std::to_string(a.instanceCount) + " exceeds the "
+                         "backend limit of " +
+                         std::to_string(kMaxInstanceCount) +
+                         " instances per draw";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            if (a.firstInstance != 0) {
+            if (a.firstInstance >
+                0xFFFFFFFFu - (a.instanceCount - 1u)) {
                 *error = "vkCmdDrawIndirect: firstInstance=" +
                          std::to_string(a.firstInstance) +
-                         " is not supported; the Aurora backend has no "
-                         "instancing, so firstInstance must be 0";
+                         " + instanceCount=" +
+                         std::to_string(a.instanceCount) +
+                         " overflows the 32-bit instance index range";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (a.vertexCount == 0) continue;
             d.indexed = false;
             d.vertex_count = a.vertexCount;
             d.first_vertex = a.firstVertex;
+            d.instance_count = a.instanceCount;
+            d.first_instance = a.firstInstance;
         } else {
             VkDrawIndexedIndirectCommand a{};
             VkResult r = read_indirect_block(
@@ -2540,19 +2561,21 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
                 "vkCmdDrawIndexedIndirect", error);
             if (r != VK_SUCCESS) return r;
             if (a.instanceCount == 0) continue;
-            if (a.instanceCount != 1) {
+            if (a.instanceCount > kMaxInstanceCount) {
                 *error = "vkCmdDrawIndexedIndirect: instanceCount=" +
-                         std::to_string(a.instanceCount) +
-                         " is not supported; the Aurora backend executes "
-                         "exactly one instance per draw (maximum instanceCount "
-                         "is 1)";
+                         std::to_string(a.instanceCount) + " exceeds the "
+                         "backend limit of " +
+                         std::to_string(kMaxInstanceCount) +
+                         " instances per draw";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
-            if (a.firstInstance != 0) {
+            if (a.firstInstance >
+                0xFFFFFFFFu - (a.instanceCount - 1u)) {
                 *error = "vkCmdDrawIndexedIndirect: firstInstance=" +
                          std::to_string(a.firstInstance) +
-                         " is not supported; the Aurora backend has no "
-                         "instancing, so firstInstance must be 0";
+                         " + instanceCount=" +
+                         std::to_string(a.instanceCount) +
+                         " overflows the 32-bit instance index range";
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
             if (a.indexCount == 0) continue;
@@ -2560,6 +2583,8 @@ VkResult expand_indirect_draws(VkDevice_T* device, const Cmd& cmd,
             d.index_count = a.indexCount;
             d.first_index = a.firstIndex;
             d.vertex_offset = a.vertexOffset;
+            d.instance_count = a.instanceCount;
+            d.first_instance = a.firstInstance;
         }
         draws->push_back(std::move(d));
     }
@@ -3108,7 +3133,8 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
                                 uint32_t invocations, uint64_t in_base,
                                 uint32_t in_stride, uint64_t out_base,
                                 uint32_t out_stride, const uint8_t* push,
-                                uint32_t push_bytes, std::string* error) {
+                                uint32_t push_bytes, std::string* error,
+                                uint32_t instance_index = 0) {
     if (invocations == 0) return VK_SUCCESS;
     aurora::Kernel kernel = src;
     const uint32_t block = kernel.launch.block[0] ? kernel.launch.block[0] : 64;
@@ -3129,6 +3155,7 @@ VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
     put_u32(aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
     put_u64(aurora::abi::GRAPHICS_OUT_BASE, out_base);
     put_u32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
+    put_u32(aurora::abi::GRAPHICS_INSTANCE_INDEX, instance_index);
     if (push && push_bytes) {
         if (push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES)
             push_bytes = aurora::abi::PUSH_CONSTANT_MAX_BYTES;
@@ -3482,7 +3509,7 @@ VkResult execute_rtl_clear_depth(VkDevice_T* device, VkImage_T* image,
 VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                                   const Cmd& cmd, uint32_t first_vertex,
                                   uint32_t count, uint32_t vpadded,
-                                  uint32_t in_stride,
+                                  uint32_t in_stride, uint32_t instance_index,
                                   std::vector<uint8_t>* fetched,
                                   std::string* error) {
     fetched->clear();
@@ -3518,12 +3545,27 @@ VkResult fetch_vertex_input_range(VkDevice_T* device, VkPipeline_T* p,
                 *error = "vkCmdDraw: unsupported vertex attribute format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
+            uint32_t divisor = 0;
+            auto dit = p->graphics.divisors.find(ad.binding);
+            if (dit != p->graphics.divisors.end()) divisor = dit->second;
+            // G6.10: divisor 0 fetches one element per vertex; divisor >= 1
+            // advances once every `divisor` instances, as
+            // floor(instanceIndex / divisor) * stride.
+            const uint64_t element_index =
+                divisor == 0
+                    ? vertex_index
+                    : static_cast<uint64_t>(instance_index) / divisor;
             const uint64_t element_offset =
-                vertex_index * bd->stride + ad.offset;
+                element_index * bd->stride + ad.offset;
             if (element_offset + comps * 4ull > buf->size) {
-                *error = "vkCmdDraw: vertex " +
-                         std::to_string(vertex_index) + " attribute " +
-                         std::to_string(ad.location) +
+                *error = std::string("vkCmdDraw: ") +
+                         (divisor == 0
+                              ? "vertex " + std::to_string(vertex_index)
+                              : "instance " +
+                                    std::to_string(instance_index) +
+                                    " (divisor " +
+                                    std::to_string(divisor) + ")") +
+                         " attribute " + std::to_string(ad.location) +
                          " is outside the bound vertex buffer";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
@@ -3993,6 +4035,14 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     }
     if (cmd.indexed ? cmd.index_count == 0 : cmd.vertex_count == 0)
         return VK_SUCCESS;
+    if (cmd.instance_count == 0) return VK_SUCCESS;
+    if (cmd.instance_count > kMaxInstanceCount) {
+        *error = "vkCmdDraw: instanceCount " +
+                 std::to_string(cmd.instance_count) + " exceeds the backend "
+                 "limit of " + std::to_string(kMaxInstanceCount) +
+                 " instances per draw";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
@@ -4013,69 +4063,76 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     if (vr != VK_SUCCESS) return vr;
     const uint32_t vcount = din.staged_count;
     if (din.prim_count == 0) return VK_SUCCESS;
+    const uint32_t instances = cmd.instance_count;
+    const uint32_t total_input_tris = din.prim_count * instances;
+    if ((din.prim_count != 0 &&
+         total_input_tris / din.prim_count != instances) ||
+        total_input_tris > (0xFFFFFFFFu / 8u)) {
+        *error = "vkCmdDraw: instanceCount times the primitive count overflows "
+                 "the triangle-record budget";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
                                 ? p->vertex_kernel.launch.block[0]
                                 : kRtlRasterBlock;
     const uint32_t vpadded = ((vcount + vblock - 1) / vblock) * vblock;
     const uint32_t in_stride = vi.input_stride;
     const uint32_t out_stride = vi.output_stride;
+    if (static_cast<uint64_t>(instances) * vpadded >
+        kMaxInstancedVertexRecords) {
+        *error = "vkCmdDraw: " + std::to_string(instances) + " instances x " +
+                 std::to_string(vpadded) + " staged vertices exceeds the " +
+                 std::to_string(kMaxInstancedVertexRecords) +
+                 "-record instancing staging limit";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
-    // ---- fixed-function input assembler ----
-    std::vector<uint8_t> fetched;
-    vr = fetch_vertex_input_range(device, p, cmd, din.fetch_first, vcount,
-                                  vpadded, in_stride, &fetched, error);
-    if (vr != VK_SUCCESS) return vr;
-
-    // ---- vertex stage on the RTL ----
+    // ---- fixed-function input assembler + vertex stage, one launch per
+    // instance. Each launch stages that instance's per-vertex and
+    // per-instance (divisor) attributes and writes its VS records into a
+    // contiguous per-instance block at vout.base + i * vpadded * out_stride.
     ScratchAllocation vin, vout;
     if (in_stride != 0) {
-        if (!vin.alloc(&device->memory, fetched.size(), &err)) {
+        const size_t vin_bytes =
+            static_cast<size_t>(vpadded) * in_stride;
+        if (!vin.alloc(&device->memory, vin_bytes, &err)) {
             *error = "RTL vertex input staging: " + err;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        if (!device->memory.write(vin.base, fetched.data(), fetched.size(),
-                                  &err)) {
-            *error = "RTL vertex input staging: " + err;
-            return VK_ERROR_DEVICE_LOST;
-        }
     }
-    const size_t vout_bytes = static_cast<size_t>(vpadded) * out_stride;
+    const size_t instance_vout_bytes =
+        static_cast<size_t>(vpadded) * out_stride;
+    const size_t vout_bytes = instance_vout_bytes * instances;
     if (!vout.alloc(&device->memory, vout_bytes, &err)) {
         *error = "RTL vertex output staging: " + err;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    const aurora::DispatchResult vs_result = [&]() {
-        aurora::Kernel kernel = p->vertex_kernel;
-        kernel.launch.block[0] = vblock;
-        kernel.launch.block[1] = 1;
-        kernel.launch.block[2] = 1;
-        kernel.launch.grid[0] = (vpadded + vblock - 1) / vblock;
-        kernel.launch.grid[1] = 1;
-        kernel.launch.grid[2] = 1;
-        kernel.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
-        auto put32 = [&](uint32_t off, uint32_t v) {
-            std::memcpy(kernel.constants.data() + off, &v, 4);
-        };
-        auto put64 = [&](uint32_t off, uint64_t v) {
-            std::memcpy(kernel.constants.data() + off, &v, 8);
-        };
-        put64(aurora::abi::GRAPHICS_IN_BASE, in_stride ? vin.base : 0);
-        put32(aurora::abi::GRAPHICS_IN_STRIDE, in_stride);
-        put64(aurora::abi::GRAPHICS_OUT_BASE, vout.base);
-        put32(aurora::abi::GRAPHICS_OUT_STRIDE, out_stride);
-        const uint32_t push_bytes = p->layout ? p->layout->push_size : 0;
-        if (push_bytes) {
-            std::memcpy(kernel.constants.data() + aurora::abi::PUSH_CONSTANT,
-                        cmd.push,
-                        push_bytes > aurora::abi::PUSH_CONSTANT_MAX_BYTES
-                            ? aurora::abi::PUSH_CONSTANT_MAX_BYTES
-                            : push_bytes);
+    aurora::DispatchResult vs_result;
+    for (uint32_t inst = 0; inst < instances; ++inst) {
+        std::vector<uint8_t> fetched;
+        vr = fetch_vertex_input_range(device, p, cmd, din.fetch_first, vcount,
+                                      vpadded, in_stride,
+                                      cmd.first_instance + inst, &fetched,
+                                      error);
+        if (vr != VK_SUCCESS) return vr;
+        if (in_stride != 0) {
+            if (!device->memory.write(vin.base, fetched.data(),
+                                      fetched.size(), &err)) {
+                *error = "RTL vertex input staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
         }
-        return device->backend->dispatch(kernel, device->memory);
-    }();
-    if (!vs_result.ok) {
-        *error = "RTL vertex shader: " + vs_result.fault.message;
-        return VK_ERROR_DEVICE_LOST;
+        aurora::Kernel vkernel = p->vertex_kernel;
+        vkernel.launch.block[0] = vblock;
+        vkernel.launch.block[1] = 1;
+        vkernel.launch.block[2] = 1;
+        vr = launch_graphics_kernel(
+            device, cmd, p, vkernel, vpadded, in_stride ? vin.base : 0,
+            in_stride, vout.base + static_cast<uint64_t>(inst) *
+                                       instance_vout_bytes,
+            out_stride, cmd.push, p->layout ? p->layout->push_size : 0,
+            error, cmd.first_instance + inst);
+        if (vr != VK_SUCCESS) return vr;
     }
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
@@ -4105,7 +4162,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const uint32_t input_tris = din.prim_count;
     // Sutherland-Hodgman against six planes can produce at most 3+6 vertices,
     // i.e. seven fan triangles, per input primitive.
-    const uint32_t max_out_tris = input_tris * 8u;
+    const uint32_t max_out_tris = total_input_tris * 8u;
     const uint64_t pixels = static_cast<uint64_t>(width) * height;
     uint64_t frag_cap = std::min<uint64_t>(
         1u << 20, static_cast<uint64_t>(max_out_tris ? max_out_tris : 1u) *
@@ -4176,6 +4233,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                              ? 2u
                              : 0u);
     rj.prim_count = din.prim_count;
+    rj.instance_count = instances;
+    rj.instance_stride = static_cast<uint32_t>(instance_vout_bytes);
     rj.indexed = cmd.indexed;
     rj.vertex_base_index = din.base_vertex;
     rj.vertex_offset = cmd.vertex_offset;
@@ -4460,7 +4519,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "early_z=%s tested=%llu rejected=%llu shaded=%llu "
                      "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
                      "hiz_skipped=%llu hiz_cycles=%llu\n",
-                     vcount, assembled_tris, input_tris,
+                     vcount, assembled_tris, total_input_tris,
                      static_cast<unsigned long long>(vs_result.cycles),
                      static_cast<unsigned long long>(raster_result.cycles),
                      early_z_used ? "on" : "off",
@@ -4491,13 +4550,16 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(&y, rec + 4, 4);
         std::memcpy(&prim_index, rec + 28, 4);
         if (x >= width || y >= height) continue;
-        if (prim_index >= input_tris) {
+        if (prim_index >= total_input_tris) {
             *error = "RTL rasterizer emitted fragment with invalid primitive "
                      "index " +
                      std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
-        const uint32_t* prim_pos = din.prim_slots.data() + 3ull * prim_index;
+        const uint32_t frag_inst = prim_index / input_tris;
+        const uint32_t local_prim = prim_index % input_tris;
+        const uint32_t* prim_pos =
+            din.prim_slots.data() + 3ull * local_prim;
         auto prim_slot = [&](int k) -> uint32_t {
             if (!cmd.indexed) return prim_pos[k];
             const int64_t eff =
@@ -4512,7 +4574,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         // beyond the two RTL blocks.
         double sx[3], sy[3], iw[3];
         for (int k = 0; k < 3; ++k) {
-            const size_t vtx = prim_slot(k);
+            const size_t vtx =
+                static_cast<size_t>(frag_inst) * vpadded + prim_slot(k);
             float clip[4] = {0, 0, 0, 1};
             std::memcpy(clip, vdata.data() + vtx * out_stride, 16);
             const double w = clip[3];
@@ -4591,7 +4654,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             }
             float v[3][4];
             for (int k = 0; k < 3; ++k) {
-                const size_t vtx = prim_slot(k);
+                const size_t vtx =
+                    static_cast<size_t>(frag_inst) * vpadded + prim_slot(k);
                 std::memcpy(v[k], vdata.data() + vtx * out_stride + 16 +
                                       16u * loc,
                             16);
@@ -4890,7 +4954,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                  "early_z=%s tested=%llu rejected=%llu shaded=%llu "
                  "ez_cycles=%llu hiz_tiles=%llu hiz_rejected=%llu "
                  "hiz_skipped=%llu hiz_cycles=%llu\n",
-                 vcount, assembled_tris, input_tris, kept_count,
+                 vcount, assembled_tris, total_input_tris, kept_count,
                  static_cast<unsigned long long>(rop_result.passed),
                  static_cast<unsigned long long>(vs_result.cycles),
                  static_cast<unsigned long long>(raster_result.cycles),
@@ -5053,6 +5117,14 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     }
     if (cmd.indexed ? cmd.index_count == 0 : cmd.vertex_count == 0)
         return VK_SUCCESS;
+    if (cmd.instance_count == 0) return VK_SUCCESS;
+    if (cmd.instance_count > kMaxInstanceCount) {
+        *error = "vkCmdDraw: instanceCount " +
+                 std::to_string(cmd.instance_count) + " exceeds the backend "
+                 "limit of " + std::to_string(kMaxInstanceCount) +
+                 " instances per draw";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
     const aurora::GraphicsInfo& vi = p->vertex_info;
     const aurora::GraphicsInfo& fi = p->fragment_info;
     if (vi.stage != aurora::GraphicsInfo::Vertex ||
@@ -5066,43 +5138,62 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     if (prep != VK_SUCCESS) return prep;
     if (din.prim_count == 0) return VK_SUCCESS;
     const uint32_t vcount = din.staged_count;
+    const uint32_t instances = cmd.instance_count;
     const uint32_t vblock = p->vertex_kernel.launch.block[0]
                                 ? p->vertex_kernel.launch.block[0]
                                 : 64;
     const uint32_t vpadded = ((vcount + vblock - 1) / vblock) * vblock;
     const uint32_t in_stride = vi.input_stride;
     const uint32_t out_stride = vi.output_stride;
+    if (static_cast<uint64_t>(instances) * vpadded >
+        kMaxInstancedVertexRecords) {
+        *error = "vkCmdDraw: " + std::to_string(instances) + " instances x " +
+                 std::to_string(vpadded) + " staged vertices exceeds the " +
+                 std::to_string(kMaxInstancedVertexRecords) +
+                 "-record instancing staging limit";
+        return VK_ERROR_FEATURE_NOT_PRESENT;
+    }
 
-    // ---- fixed-function input assembler: attr[] -> canonical vec4 record ----
-    std::vector<uint8_t> fetched;
-    VkResult fetch_result = fetch_vertex_input_range(
-        device, p, cmd, din.fetch_first, vcount, vpadded, in_stride, &fetched,
-        error);
-    if (fetch_result != VK_SUCCESS) return fetch_result;
-
-    // ---- vertex stage on RefBackend ----
+    // ---- fixed-function input assembler + vertex stage: one launch per
+    // instance, with per-instance (divisor) attribute fetch and gl_InstanceIndex.
     ScratchAllocation vin, vout;
     if (in_stride != 0) {
-        if (!vin.alloc(&device->memory, fetched.size(), &err)) {
+        const size_t vin_bytes =
+            static_cast<size_t>(vpadded) * in_stride;
+        if (!vin.alloc(&device->memory, vin_bytes, &err)) {
             *error = "vertex input staging: " + err;
             return VK_ERROR_OUT_OF_DEVICE_MEMORY;
         }
-        if (!device->memory.write(vin.base, fetched.data(), fetched.size(),
-                                  &err)) {
-            *error = "vertex input staging: " + err;
-            return VK_ERROR_DEVICE_LOST;
-        }
     }
-    const size_t vout_bytes = static_cast<size_t>(vpadded) * out_stride;
+    const size_t instance_vout_bytes =
+        static_cast<size_t>(vpadded) * out_stride;
+    const size_t vout_bytes = instance_vout_bytes * instances;
     if (!vout.alloc(&device->memory, vout_bytes, &err)) {
         *error = "vertex output staging: " + err;
         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
-    VkResult vr = launch_graphics_kernel(
-        device, cmd, p, p->vertex_kernel, vpadded, in_stride ? vin.base : 0,
-        in_stride, vout.base, out_stride, cmd.push,
-        p->layout ? p->layout->push_size : 0, error);
-    if (vr != VK_SUCCESS) return vr;
+    VkResult vr = VK_SUCCESS;
+    for (uint32_t inst = 0; inst < instances; ++inst) {
+        std::vector<uint8_t> fetched;
+        VkResult fetch_result = fetch_vertex_input_range(
+            device, p, cmd, din.fetch_first, vcount, vpadded, in_stride,
+            cmd.first_instance + inst, &fetched, error);
+        if (fetch_result != VK_SUCCESS) return fetch_result;
+        if (in_stride != 0) {
+            if (!device->memory.write(vin.base, fetched.data(),
+                                      fetched.size(), &err)) {
+                *error = "vertex input staging: " + err;
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
+        vr = launch_graphics_kernel(
+            device, cmd, p, p->vertex_kernel, vpadded,
+            in_stride ? vin.base : 0, in_stride,
+            vout.base + static_cast<uint64_t>(inst) * instance_vout_bytes,
+            out_stride, cmd.push, p->layout ? p->layout->push_size : 0, error,
+            cmd.first_instance + inst);
+        if (vr != VK_SUCCESS) return vr;
+    }
     std::vector<uint8_t> vdata(vout_bytes);
     if (!device->memory.read(vout.base, vdata.data(), vout_bytes, &err)) {
         *error = "vertex output readback: " + err;
@@ -5119,35 +5210,42 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
             static_cast<int64_t>(cmd.vertex_offset) + din.indices[pos];
         return static_cast<uint32_t>(eff - din.base_vertex);
     };
-    std::vector<aurora::RasterVertex> rverts(3ull * din.prim_count);
-    for (uint32_t t = 0; t < din.prim_count; ++t) {
-        for (uint32_t k = 0; k < 3; ++k) {
-            const uint32_t slot = prim_slot(t, k);
-            if (slot >= vcount) {
-                *error = "vkCmdDrawIndexed: assembled vertex index " +
-                         std::to_string(slot) +
-                         " is outside the staged vertex range";
-                return VK_ERROR_INITIALIZATION_FAILED;
-            }
-            aurora::RasterVertex& rv = rverts[3ull * t + k];
-            const uint8_t* rec =
-                vdata.data() + static_cast<size_t>(slot) * out_stride;
-            std::memcpy(rv.clip, rec, 16);
-            rv.vary.assign(4ull * frag_locs.size(), 0.0f);
-            for (size_t li = 0; li < frag_locs.size(); ++li) {
-                const uint32_t loc = frag_locs[li];
-                const bool produced =
-                    std::find(vi.output_locations.begin(),
-                              vi.output_locations.end(),
-                              loc) != vi.output_locations.end();
-                if (!produced) {
-                    *error = "vkCmdDraw: fragment input location " +
-                             std::to_string(loc) +
-                             " is not written by the vertex stage";
+    std::vector<aurora::RasterVertex> rverts(
+        3ull * din.prim_count * instances);
+    for (uint32_t inst = 0; inst < instances; ++inst) {
+        for (uint32_t t = 0; t < din.prim_count; ++t) {
+            for (uint32_t k = 0; k < 3; ++k) {
+                const uint32_t slot = prim_slot(t, k);
+                if (slot >= vcount) {
+                    *error = "vkCmdDrawIndexed: assembled vertex index " +
+                             std::to_string(slot) +
+                             " is outside the staged vertex range";
                     return VK_ERROR_INITIALIZATION_FAILED;
                 }
-                std::memcpy(rv.vary.data() + 4ull * li,
-                            rec + 16ull + 16ull * loc, 16);
+                aurora::RasterVertex& rv =
+                    rverts[3ull * (static_cast<size_t>(inst) *
+                                       din.prim_count + t) +
+                           k];
+                const uint8_t* rec =
+                    vdata.data() +
+                    (static_cast<size_t>(inst) * vpadded + slot) * out_stride;
+                std::memcpy(rv.clip, rec, 16);
+                rv.vary.assign(4ull * frag_locs.size(), 0.0f);
+                for (size_t li = 0; li < frag_locs.size(); ++li) {
+                    const uint32_t loc = frag_locs[li];
+                    const bool produced =
+                        std::find(vi.output_locations.begin(),
+                                  vi.output_locations.end(),
+                                  loc) != vi.output_locations.end();
+                    if (!produced) {
+                        *error = "vkCmdDraw: fragment input location " +
+                                 std::to_string(loc) +
+                                 " is not written by the vertex stage";
+                        return VK_ERROR_INITIALIZATION_FAILED;
+                    }
+                    std::memcpy(rv.vary.data() + 4ull * li,
+                                rec + 16ull + 16ull * loc, 16);
+                }
             }
         }
     }
@@ -6374,6 +6472,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->cooperativeMatrixRobustBufferAccess = VK_TRUE;
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT;
+                f->vertexAttributeInstanceRateDivisor = VK_TRUE;
+                f->vertexAttributeInstanceRateZeroDivisor = VK_FALSE;
+                break;
+            }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES: {
                 // The implemented slice is storage-buffer descriptor arrays
                 // (fixed or variable count) with update-after-bind and
@@ -6449,6 +6557,25 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceProperties2(
                 p->conformanceVersion = {1, 3, 0, 0};
                 p->maxTimelineSemaphoreValueDifference =
                     std::numeric_limits<uint64_t>::max();
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT;
+                p->maxVertexAttribDivisor = kMaxVertexAttribDivisor;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR: {
+                auto* p = reinterpret_cast<
+                    VkPhysicalDeviceVertexAttributeDivisorPropertiesKHR*>(s);
+                std::memset(p, 0, sizeof *p);
+                p->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_KHR;
+                p->maxVertexAttribDivisor = kMaxVertexAttribDivisor;
+                p->supportsNonZeroFirstInstance = VK_TRUE;
                 break;
             }
             case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES: {
@@ -9704,6 +9831,57 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         }
         const VkPipelineVertexInputStateCreateInfo& vis =
             *ci.pVertexInputState;
+        bool vertex_state_ok = true;
+        std::map<uint32_t, uint32_t> binding_divisors;
+        std::set<uint32_t> explicit_divisors;
+        for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b)
+            if (vis.pVertexBindingDescriptions)
+                binding_divisors[vis.pVertexBindingDescriptions[b].binding] = 0;
+        // G6.10: VkPipelineVertexInputDivisorStateCreateInfo{EXT,KHR} in the
+        // vertex-input pNext chain. Only the KHR/EXT numeric sType exists;
+        // the structs share it, so one case covers both spellings.
+        for (const VkBaseInStructure* s =
+                 reinterpret_cast<const VkBaseInStructure*>(vis.pNext);
+             s; s = s->pNext) {
+            if (s->sType !=
+                VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT)
+                continue;
+            const auto* ds = reinterpret_cast<
+                const VkPipelineVertexInputDivisorStateCreateInfoEXT*>(s);
+            if (ds->vertexBindingDivisorCount &&
+                !ds->pVertexBindingDivisors) {
+                ICD_ERROR("vkCreateGraphicsPipelines: vertex divisor state "
+                          "has a null array");
+                overall = VK_ERROR_INITIALIZATION_FAILED;
+                vertex_state_ok = false;
+                break;
+            }
+            for (uint32_t d = 0; d < ds->vertexBindingDivisorCount; ++d) {
+                const VkVertexInputBindingDivisorDescriptionEXT& bd =
+                    ds->pVertexBindingDivisors[d];
+                if (binding_divisors.find(bd.binding) ==
+                    binding_divisors.end()) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: divisor refers to "
+                              "missing binding %u", bd.binding);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    vertex_state_ok = false;
+                    break;
+                }
+                if (bd.divisor > kMaxVertexAttribDivisor) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u divisor "
+                              "%u exceeds maxVertexAttribDivisor %u",
+                              bd.binding, bd.divisor,
+                              kMaxVertexAttribDivisor);
+                    overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                    vertex_state_ok = false;
+                    break;
+                }
+                binding_divisors[bd.binding] = bd.divisor;
+                explicit_divisors.insert(bd.binding);
+            }
+            if (!vertex_state_ok) break;
+        }
+        if (!vertex_state_ok) continue;
         if (vis.vertexBindingDescriptionCount > 4 ||
             vis.vertexAttributeDescriptionCount > 16 ||
             (vis.vertexBindingDescriptionCount &&
@@ -9715,15 +9893,35 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
         }
-        bool vertex_state_ok = true;
         for (uint32_t b = 0; b < vis.vertexBindingDescriptionCount; ++b) {
             const VkVertexInputBindingDescription& bd =
                 vis.pVertexBindingDescriptions[b];
-            if (bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX ||
+            if ((bd.inputRate != VK_VERTEX_INPUT_RATE_VERTEX &&
+                 bd.inputRate != VK_VERTEX_INPUT_RATE_INSTANCE) ||
                 bd.stride == 0 || bd.stride > 2048) {
-                ICD_ERROR("vkCreateGraphicsPipelines: binding %u must be "
-                          "per-vertex with a stride in 1..2048",
-                          bd.binding);
+                ICD_ERROR("vkCreateGraphicsPipelines: binding %u must have "
+                          "VERTEX or INSTANCE input rate and a stride in "
+                          "1..2048", bd.binding);
+                vertex_state_ok = false;
+                break;
+            }
+            if (bd.inputRate == VK_VERTEX_INPUT_RATE_INSTANCE) {
+                // Vulkan's divisor default is 1 for an instance-rate binding;
+                // an explicit divisor 0 has DIFFERENT semantics that this
+                // backend does not implement, so it is rejected loudly.
+                if (explicit_divisors.count(bd.binding) == 0)
+                    binding_divisors[bd.binding] = 1;
+                else if (binding_divisors[bd.binding] == 0) {
+                    ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
+                              "instance-rate with divisor 0; use divisor >= 1",
+                              bd.binding);
+                    vertex_state_ok = false;
+                    break;
+                }
+            } else if (binding_divisors[bd.binding] != 0) {
+                ICD_ERROR("vkCreateGraphicsPipelines: binding %u is "
+                          "vertex-rate but declares divisor %u",
+                          bd.binding, binding_divisors[bd.binding]);
                 vertex_state_ok = false;
                 break;
             }
@@ -10118,6 +10316,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         p->graphics.attributes.assign(vis.pVertexAttributeDescriptions,
                                       vis.pVertexAttributeDescriptions +
                                           vis.vertexAttributeDescriptionCount);
+        p->graphics.divisors = binding_divisors;
         p->graphics.topology = ias.topology;
         p->graphics.primitive_restart =
             ias.primitiveRestartEnable != VK_FALSE;
@@ -11326,17 +11525,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     if (!check_pipeline_matches_target(commandBuffer,
                                        commandBuffer->pipeline, "vkCmdDraw"))
         return;
-    if (instanceCount > 1) {
-        ICD_ERROR("vkCmdDraw: instancing is not supported (instanceCount=%u; "
-                  "the Aurora backend executes exactly one instance, "
-                  "maximum instanceCount is 1)",
-                  instanceCount);
+    if (instanceCount > kMaxInstanceCount) {
+        ICD_ERROR("vkCmdDraw: instanceCount=%u exceeds the backend limit of "
+                  "%u instances per draw",
+                  instanceCount, kMaxInstanceCount);
         return;
     }
-    if (instanceCount != 0 && firstInstance != 0) {
-        ICD_ERROR("vkCmdDraw: firstInstance=%u is not supported; the Aurora "
-                  "backend has no instancing, so firstInstance must be 0",
-                  firstInstance);
+    if (instanceCount != 0 &&
+        firstInstance > 0xFFFFFFFFu - (instanceCount - 1u)) {
+        ICD_ERROR("vkCmdDraw: firstInstance=%u + instanceCount=%u overflows "
+                  "the 32-bit instance index range",
+                  firstInstance, instanceCount);
         return;
     }
     if (vertexCount == 0 || instanceCount == 0) return;
@@ -11349,6 +11548,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDraw(
     c.vertex_buffers = commandBuffer->vertex_buffers;
     c.vertex_count = vertexCount;
     c.first_vertex = firstVertex;
+    c.instance_count = instanceCount;
+    c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));
@@ -11380,18 +11581,17 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     if (!check_pipeline_matches_target(
             commandBuffer, commandBuffer->pipeline, "vkCmdDrawIndexed"))
         return;
-    if (instanceCount > 1) {
-        ICD_ERROR("vkCmdDrawIndexed: instancing is not supported "
-                  "(instanceCount=%u; the Aurora backend executes exactly one "
-                  "instance, maximum instanceCount is 1)",
-                  instanceCount);
+    if (instanceCount > kMaxInstanceCount) {
+        ICD_ERROR("vkCmdDrawIndexed: instanceCount=%u exceeds the backend "
+                  "limit of %u instances per draw",
+                  instanceCount, kMaxInstanceCount);
         return;
     }
-    if (instanceCount != 0 && firstInstance != 0) {
-        ICD_ERROR("vkCmdDrawIndexed: firstInstance=%u is not supported; the "
-                  "Aurora backend has no instancing, so firstInstance must be "
-                  "0",
-                  firstInstance);
+    if (instanceCount != 0 &&
+        firstInstance > 0xFFFFFFFFu - (instanceCount - 1u)) {
+        ICD_ERROR("vkCmdDrawIndexed: firstInstance=%u + instanceCount=%u "
+                  "overflows the 32-bit instance index range",
+                  firstInstance, instanceCount);
         return;
     }
     if (indexCount == 0 || instanceCount == 0) return;
@@ -11426,6 +11626,8 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdDrawIndexed(
     c.index_count = indexCount;
     c.first_index = firstIndex;
     c.vertex_offset = vertexOffset;
+    c.instance_count = instanceCount;
+    c.first_instance = firstInstance;
     trace_span.arg(aurora::trace::Args().str(
         "kernel", commandBuffer->pipeline->kernel.name.c_str()));
     commandBuffer->cmds.push_back(std::move(c));

@@ -932,6 +932,17 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "indexed primitive assembly supports UINT16/UINT32 "
                        "indices only");
     }
+    if (job.assemble && job.instance_count == 0) {
+        return failure(FaultCode::IllegalInstruction,
+                       "primitive assembly needs at least one instance");
+    }
+    if (job.assemble && job.instance_count > 1 &&
+        job.instance_stride <
+            static_cast<uint64_t>(job.vertex_count) * job.in_stride) {
+        return failure(FaultCode::IllegalInstruction,
+                       "the per-instance vertex stride is smaller than one "
+                       "instance's vertex record block");
+    }
     std::string err;
     Relocated rel;
     if (!build_relocated(memory, &rel, &err))
@@ -946,18 +957,23 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                            "primitive assembly needs a vertex count and a "
                            "16-byte-multiple vertex stride");
         }
-        if (job.prim_count > (0xFFFFFFFFu / 8u)) {
+        if (job.prim_count > (0xFFFFFFFFu / 8u) ||
+            static_cast<uint64_t>(job.prim_count) * job.instance_count >
+                (0xFFFFFFFFu / 8u)) {
             return failure(FaultCode::IllegalInstruction,
                            "primitive count overflows the triangle record "
                            "budget");
         }
         const uint64_t max_tris =
-            static_cast<uint64_t>(job.prim_count) * 8u;
+            static_cast<uint64_t>(job.prim_count) * 8u *
+            job.instance_count;
         const uint64_t tri_stride = job.attr2_offset ? 192u : 128u;
-        if (!map_address(rel, job.vertex_base,
-                         static_cast<uint64_t>(job.vertex_count) *
-                             job.in_stride,
-                         &vb, &err)) {
+        const uint64_t vertex_span =
+            static_cast<uint64_t>(job.vertex_count) * job.in_stride;
+        const uint64_t instance_span =
+            (static_cast<uint64_t>(job.instance_count) - 1u) *
+                job.instance_stride + vertex_span;
+        if (!map_address(rel, job.vertex_base, instance_span, &vb, &err)) {
             return failure(FaultCode::PageFault,
                            "assembler vertex buffer: " + err);
         }
@@ -1047,7 +1063,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.vertex_offset) + " " +
                   std::to_string(job.vertex_base_index) + " " +
                   std::to_string(job.primitive_restart ? 1 : 0) + " " +
-                  std::to_string(job.depth_clamp ? 1 : 0) + "\n";
+                  std::to_string(job.depth_clamp ? 1 : 0) + " " +
+                  std::to_string(job.instance_count) + " " +
+                  std::to_string(job.instance_stride) + "\n";
     } else {
         script += "R " + hex64(vb) + " " + std::to_string(job.triangle_count) +
                   " " + hex64(frag) + " " + hex64(count) + " " +

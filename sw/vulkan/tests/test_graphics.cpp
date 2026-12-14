@@ -4597,6 +4597,351 @@ bool test_rop_v2(GfxContext& ctx, const char* outdir) {
     }
     return ok;
 }
+// G6.10 instancing: per-instance divisor attributes + gl_InstanceIndex.
+// A pipeline is created per divisor so the executable can compare divisor 1
+// and divisor 2 on the same mesh. The vertex shader translates by the
+// per-instance vec4 and encodes gl_InstanceIndex in green, so an ignored
+// firstInstance or a divisor that fetches the wrong record changes pixels.
+bool create_instancing_pipeline(GfxContext& ctx, VkRenderPass rp,
+                                VkPipeline* out, uint32_t divisor,
+                                uint32_t inst_stride = 4 * sizeof(float),
+                                bool expect_reject = false) {
+    *out = VK_NULL_HANDLE;
+    VkShaderModule vs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/instancing.vert.spv");
+    VkShaderModule fs =
+        make_module(ctx, std::string(AURORA_SPV_DIR) + "/instancing.frag.spv");
+    if (!vs || !fs) return false;
+    VkPipelineLayoutCreateInfo pli{};
+    pli.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO;
+    VkPipelineLayout layout = VK_NULL_HANDLE;
+    VK_CHECK(vkCreatePipelineLayout(ctx.device, &pli, nullptr, &layout));
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+    stages[0].module = vs;
+    stages[0].pName = "main";
+    stages[1].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT;
+    stages[1].module = fs;
+    stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding[2]{};
+    binding[0] = {0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    binding[1] = {1, inst_stride, VK_VERTEX_INPUT_RATE_INSTANCE};
+    VkVertexInputAttributeDescription attrs[3]{};
+    attrs[0] = {0, 0, VK_FORMAT_R32G32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, pos))};
+    attrs[1] = {1, 0, VK_FORMAT_R32G32B32_SFLOAT,
+                static_cast<uint32_t>(offsetof(Vertex, color))};
+    attrs[2] = {2, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    VkVertexInputBindingDivisorDescriptionEXT divisor_desc{1, divisor};
+    VkPipelineVertexInputDivisorStateCreateInfoEXT divisor_state{};
+    divisor_state.sType =
+        VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO_EXT;
+    divisor_state.vertexBindingDivisorCount = 1;
+    divisor_state.pVertexBindingDivisors = &divisor_desc;
+    VkPipelineVertexInputStateCreateInfo vis{};
+    vis.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+    vis.pNext = &divisor_state;
+    vis.vertexBindingDescriptionCount = 2;
+    vis.pVertexBindingDescriptions = binding;
+    vis.vertexAttributeDescriptionCount = 3;
+    vis.pVertexAttributeDescriptions = attrs;
+
+    VkPipelineInputAssemblyStateCreateInfo ias{};
+    ias.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO;
+    ias.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    VkViewport vp{0.0f, 0.0f, static_cast<float>(kW),
+                  static_cast<float>(kH), 0.0f, 1.0f};
+    VkRect2D sc{{0, 0}, {kW, kH}};
+    VkPipelineViewportStateCreateInfo vps{};
+    vps.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+    vps.viewportCount = 1;
+    vps.pViewports = &vp;
+    vps.scissorCount = 1;
+    vps.pScissors = &sc;
+    VkPipelineRasterizationStateCreateInfo rs{};
+    rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO;
+    rs.polygonMode = VK_POLYGON_MODE_FILL;
+    rs.cullMode = VK_CULL_MODE_NONE;
+    rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    rs.lineWidth = 1.0f;
+    VkPipelineMultisampleStateCreateInfo ms{};
+    ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO;
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+    VkPipelineColorBlendAttachmentState cba{};
+    cba.colorWriteMask = 0xF;
+    VkPipelineColorBlendStateCreateInfo cbs{};
+    cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO;
+    cbs.attachmentCount = 1;
+    cbs.pAttachments = &cba;
+    VkGraphicsPipelineCreateInfo ci{};
+    ci.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO;
+    ci.stageCount = 2;
+    ci.pStages = stages;
+    ci.pVertexInputState = &vis;
+    ci.pInputAssemblyState = &ias;
+    ci.pViewportState = &vps;
+    ci.pRasterizationState = &rs;
+    ci.pMultisampleState = &ms;
+    ci.pColorBlendState = &cbs;
+    ci.layout = layout;
+    ci.renderPass = rp;
+    VkResult r = vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &ci,
+                                           nullptr, out);
+    vkDestroyShaderModule(ctx.device, vs, nullptr);
+    vkDestroyShaderModule(ctx.device, fs, nullptr);
+    vkDestroyPipelineLayout(ctx.device, layout, nullptr);
+    if (r != VK_SUCCESS) {
+        if (!expect_reject) {
+            std::fprintf(stderr, "vkCreateGraphicsPipelines(instancing) -> %d\n",
+                         static_cast<int>(r));
+            ++g_failures;
+        }
+        return false;
+    }
+    return true;
+}
+
+bool test_instancing(GfxContext& ctx, const char* out_path) {
+    const uint32_t W = kW, H = kH;
+    bool ok = true;
+
+    VkRenderPass rp = VK_NULL_HANDLE;
+    Image img;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_render_pass(ctx, &rp) || !create_image(ctx, &img, W, H) ||
+        !create_framebuffer(ctx, rp, img, &fb)) {
+        return false;
+    }
+    VkPipeline pipe1 = VK_NULL_HANDLE, pipe2 = VK_NULL_HANDLE;
+    ok = create_instancing_pipeline(ctx, rp, &pipe1, 1) && ok;
+    ok = create_instancing_pipeline(ctx, rp, &pipe2, 2) && ok;
+    // Real limits and loud rejection: divisor above the advertised maximum and
+    // a per-instance vec4 that overruns a smaller binding stride.
+    VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT div_props{};
+    div_props.sType =
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT;
+    VkPhysicalDeviceProperties2 props2{};
+    props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+    props2.pNext = &div_props;
+    vkGetPhysicalDeviceProperties2(ctx.phys, &props2);
+    EXPECT(div_props.maxVertexAttribDivisor >= 2,
+           "reported maxVertexAttribDivisor covers divisor 2");
+    VkPipeline bad = VK_NULL_HANDLE;
+    EXPECT(!create_instancing_pipeline(ctx, rp, &bad,
+                                       div_props.maxVertexAttribDivisor + 1,
+                                       16, true),
+           "divisor above maxVertexAttribDivisor is rejected");
+    EXPECT(!create_instancing_pipeline(ctx, rp, &bad, 1, 8, true),
+           "per-instance vec4 larger than the binding stride is rejected");
+
+    // Per-vertex triangle and 12 per-instance vec4 records.
+    const size_t inst_count = 12;
+    std::vector<float> inst(inst_count * 4);
+    for (size_t i = 0; i < inst_count; ++i) {
+        inst[i * 4 + 0] = -0.5f + 0.125f * static_cast<float>(i);
+        inst[i * 4 + 1] = -0.25f + 0.0625f * static_cast<float>(i);
+        inst[i * 4 + 2] = static_cast<float>(i + 1) / 16.0f;
+        inst[i * 4 + 3] = 0.0f;
+    }
+    VkDeviceMemory vb_mem = VK_NULL_HANDLE, ib_mem = VK_NULL_HANDLE,
+                   idx_mem = VK_NULL_HANDLE, ind_mem = VK_NULL_HANDLE;
+    VkBuffer vb = make_buffer(ctx, sizeof(kVertices),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vb_mem);
+    VkBuffer ib = make_buffer(ctx, inst.size() * sizeof(float),
+                              VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &ib_mem);
+    const uint16_t indices[3] = {0, 1, 2};
+    VkBuffer idx_buf = make_buffer(ctx, sizeof(indices),
+                                   VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &idx_mem);
+    VkBuffer ind_buf = make_buffer(ctx, sizeof(VkDrawIndexedIndirectCommand),
+                                   VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+                                   &ind_mem);
+    auto upload = [&](VkDeviceMemory mem, const void* data,
+                      size_t bytes) -> bool {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, mem, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return false;
+        std::memcpy(p, data, bytes);
+        vkUnmapMemory(ctx.device, mem);
+        return true;
+    };
+    if (!upload(vb_mem, kVertices, sizeof(kVertices)) ||
+        !upload(ib_mem, inst.data(), inst.size() * sizeof(float)) ||
+        !upload(idx_mem, indices, sizeof(indices)))
+        return false;
+
+    VkClearValue clear{};
+    clear.color.float32[0] = 0.1f;
+    clear.color.float32[1] = 0.2f;
+    clear.color.float32[2] = 0.3f;
+    clear.color.float32[3] = 1.0f;
+    auto clear_u8 = [](float v) {
+        if (!(v > 0.0f)) return uint8_t(0);
+        if (v >= 1.0f) return uint8_t(255);
+        return static_cast<uint8_t>(std::lround(v * 255.0f));
+    };
+
+    auto render = [&](VkPipeline pipe, bool indexed, bool indirect,
+                      uint32_t instance_count, uint32_t first_instance,
+                      uint32_t index_count, uint32_t first_index,
+                      int32_t vertex_offset) -> bool {
+        if (!run_commands(ctx)) return false;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {W, H}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize offsets[2] = {0, 0};
+        VkBuffer vbufs[2] = {vb, ib};
+        vkCmdBindVertexBuffers(ctx.cb, 0, 2, vbufs, offsets);
+        if (indexed)
+            vkCmdBindIndexBuffer(ctx.cb, idx_buf, 0, VK_INDEX_TYPE_UINT16);
+        if (indirect) {
+            void* p = nullptr;
+            VK_CHECK(vkMapMemory(ctx.device, ind_mem, 0, VK_WHOLE_SIZE, 0, &p));
+            if (indexed) {
+                VkDrawIndexedIndirectCommand a{};
+                a.indexCount = index_count;
+                a.instanceCount = instance_count;
+                a.firstIndex = first_index;
+                a.vertexOffset = vertex_offset;
+                a.firstInstance = first_instance;
+                std::memcpy(p, &a, sizeof a);
+            } else {
+                VkDrawIndirectCommand a{};
+                a.vertexCount = 3;
+                a.instanceCount = instance_count;
+                a.firstVertex = 0;
+                a.firstInstance = first_instance;
+                std::memcpy(p, &a, sizeof a);
+            }
+            vkUnmapMemory(ctx.device, ind_mem);
+            if (indexed)
+                vkCmdDrawIndexedIndirect(ctx.cb, ind_buf, 0, 1, 0);
+            else
+                vkCmdDrawIndirect(ctx.cb, ind_buf, 0, 1, 0);
+        } else if (indexed) {
+            vkCmdDrawIndexed(ctx.cb, index_count, instance_count, first_index,
+                             vertex_offset, first_instance);
+        } else {
+            vkCmdDraw(ctx.cb, 3, instance_count, 0, first_instance);
+        }
+        vkCmdEndRenderPass(ctx.cb);
+        return submit(ctx);
+    };
+    auto read_img = [&]() -> std::vector<uint8_t> {
+        void* p = nullptr;
+        if (vkMapMemory(ctx.device, img.memory, 0, VK_WHOLE_SIZE, 0, &p) !=
+            VK_SUCCESS)
+            return {};
+        std::vector<uint8_t> pixels(
+            static_cast<size_t>(W) * H * 4);
+        std::memcpy(pixels.data(), p, pixels.size());
+        vkUnmapMemory(ctx.device, img.memory);
+        return pixels;
+    };
+
+    struct Case {
+        const char* name;
+        VkPipeline pipe;
+        uint32_t instances;
+        uint32_t first_instance;
+        bool indexed;
+        bool indirect;
+        bool expect_empty;
+    };
+    const Case cases[] = {
+        {"single", pipe1, 1, 0, false, false, false},
+        {"three", pipe1, 3, 0, false, false, false},
+        {"four_first2", pipe1, 4, 2, false, false, false},
+        {"four_divisor2", pipe2, 4, 1, false, false, false},
+        {"indexed_three", pipe1, 3, 0, true, false, false},
+        {"indirect_three", pipe1, 3, 1, false, true, false},
+        {"indirect_indexed", pipe1, 3, 1, true, true, false},
+        {"zero_instances", pipe1, 0, 0, false, false, true},
+        {"over_limit", pipe1, 65, 0, false, false, true},
+    };
+    std::vector<uint8_t> all;
+    for (const Case& c : cases) {
+        if (!render(c.pipe, c.indexed, c.indirect, c.instances,
+                    c.first_instance, 3, 0, 0)) {
+            ok = false;
+            continue;
+        }
+        std::vector<uint8_t> pixels = read_img();
+        if (pixels.empty()) {
+            ok = false;
+            continue;
+        }
+        const uint8_t bg[4] = {clear_u8(0.1f), clear_u8(0.2f),
+                               clear_u8(0.3f), 255};
+        bool any_drawn = false;
+        bool any_clear_mismatch = false;
+        for (size_t i = 0; i < pixels.size(); i += 4) {
+            const bool is_bg = std::memcmp(pixels.data() + i, bg, 4) == 0;
+            any_drawn = any_drawn || !is_bg;
+            any_clear_mismatch = any_clear_mismatch || is_bg;
+        }
+        if (c.expect_empty) {
+            EXPECT(!any_drawn, (std::string("instancing ") + c.name +
+                                " leaves the cleared image unchanged")
+                                   .c_str());
+        } else {
+            EXPECT(any_drawn, (std::string("instancing ") + c.name +
+                               " covers pixels").c_str());
+        }
+        EXPECT(any_clear_mismatch, (std::string("instancing ") + c.name +
+                                    " keeps the clear background").c_str());
+        if (c.indirect) {
+            if (!render(c.pipe, c.indexed, false, c.instances,
+                        c.first_instance, 3, 0, 0)) {
+                ok = false;
+            } else if (read_img() != pixels) {
+                EXPECT(false, (std::string("instancing ") + c.name +
+                               " direct and indirect images differ").c_str());
+                ok = false;
+            } else {
+                std::printf("  instancing %s: direct == indirect\n", c.name);
+            }
+        }
+        all.insert(all.end(), pixels.begin(), pixels.end());
+        std::printf("  instancing %s: %u instance(s), firstInstance %u, %s%s\n",
+                    c.name, c.instances, c.first_instance,
+                    c.indexed ? "indexed" : "list",
+                    c.indirect ? ", indirect" : "");
+    }
+    if (out_path && !out_path[0]) out_path = nullptr;
+    if (out_path) {
+        std::ofstream f(out_path, std::ios::binary);
+        f.write(reinterpret_cast<const char*>(all.data()),
+                static_cast<std::streamsize>(all.size()));
+    }
+    // Final zero-count check: an indirect draw with instanceCount=0 is a
+    // recorded no-op and must leave the clear image unchanged.
+    if (render(pipe1, false, true, 0, 0, 3, 0, 0)) {
+        const std::vector<uint8_t> pixels = read_img();
+        const uint8_t bg[4] = {clear_u8(0.1f), clear_u8(0.2f),
+                               clear_u8(0.3f), 255};
+        bool drawn = false;
+        for (size_t i = 0; i < pixels.size(); i += 4)
+            drawn = drawn || std::memcmp(pixels.data() + i, bg, 4) != 0;
+        EXPECT(!drawn, "indirect zero instanceCount is a no-op");
+    }
+    if (pipe1) vkDestroyPipeline(ctx.device, pipe1, nullptr);
+    if (pipe2) vkDestroyPipeline(ctx.device, pipe2, nullptr);
+    if (fb) vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+    std::printf("test_graphics instancing: %s\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 int main() {
     // Optional square target size for the directed early-Z mode.  The RTL
     // full-GPU model is slow (~400-800 cycles/s on the -O0 build), so the
@@ -4625,6 +4970,17 @@ int main() {
     VkRenderPass depth_rp = VK_NULL_HANDLE;
     const char* breadth_only = std::getenv("AURORA_GRAPHICS_BREADTH_ONLY");
     ok = ok && create_depth_render_pass(ctx, &depth_rp);
+    if (std::getenv("AURORA_VK_INSTANCING")) {
+        const char* out = std::getenv("AURORA_VK_INSTANCING_OUT");
+        ok = ok && test_instancing(
+            ctx, out ? out : "instancing.bin");
+        vkDeviceWaitIdle(ctx.device);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        return ok ? 0 : 1;
+    }
+
     if (std::getenv("AURORA_VK_MRT")) {
         // G6.9: four colour attachments, per-target blend/mask and clear/load.
         ok = ok && test_mrt(ctx, std::getenv("AURORA_VK_MRT_OUT"));

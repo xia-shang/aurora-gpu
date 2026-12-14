@@ -296,7 +296,7 @@ normative per-register map is `docs/04-driver-api.md` §3 and the CP window is
 | `0x140–0x178` | ROP configuration, status, passed/fault counters |
 | `0x180–0x1bc` | command processor: enable, ring base/size/head/tail, fences, IRQ, fault |
 | `0x1c0–0x1d4` | rasterizer/arbiter debug, coalescer memory counter |
-| `0x2000–0x2050` | G6.1 primitive assembler: clip input, viewport/cull config, status |
+| `0x2000–0x2088` | G6.1/G6.10 primitive assembler: clip/index/restart/instance input, viewport/cull config, status |
 | `0x1e0–0x1f8` | MMU enable/SATP/flush/fault window |
 | `0x2c0–0x2ff` | GPU firmware processor: boot, SRAM load, mailbox, IRQ, context/preemption |
 | `0x200–0x12ff` | performance counters, workgroup trace, PC hotspots (`docs/perf.md`) |

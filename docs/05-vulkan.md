@@ -95,6 +95,9 @@ display engine.
 | `maxImageDimension2D` | 4096 | linear images, no tiling |
 | `maxFramebufferWidth/Height` | 4096 | rasterizer target |
 | `maxDrawIndirectCount` | 64 | one bounded loop over the existing direct-draw path |
+| `maxVertexAttribDivisor` (`VK_EXT_vertex_attribute_divisor`) | 32 | per-instance step rate implemented by the input assembler |
+| Backend instance limit | 64 instances/draw | one contiguous vertex-output block per instance; reported in the rejection message |
+| Instanced vertex records | 1,048,576 (`instances × paddedVertices`) | contiguous staging bound |
 | `maxDrawIndexedIndexValue` | `0xFFFFFFFF` | UINT16/UINT32 index buffers |
 | `maxMemoryAllocationCount` | 4096 | driver limit |
 | `maxStorageBufferRange` | 256 MiB | device window |
@@ -472,11 +475,12 @@ argument block after recording and before submission is observed.
 
 | Piece | Implemented | Rejected loudly |
 |---|---|---|
-| Draw indirect | `VkDrawIndirectCommand` (`vertexCount`, `instanceCount`, `firstVertex`, `firstInstance`) and the indexed `VkDrawIndexedIndirectCommand` (`indexCount`, `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`); indexed draws reuse the same index fetch, primitive-restart and vertex-staging path | `instanceCount > 1` or `firstInstance != 0` at execution; instancing is not supported (maximum instanceCount is 1) |
+| Draw indirect | `VkDrawIndirectCommand` (`vertexCount`, `instanceCount`, `firstVertex`, `firstInstance`) and the indexed `VkDrawIndexedIndirectCommand` (`indexCount`, `instanceCount`, `firstIndex`, `vertexOffset`, `firstInstance`); indexed draws reuse the same index fetch, primitive-restart and vertex-staging path, and instancing runs through the same direct-draw path (same images as `vkCmdDraw*`) | `instanceCount > 64`, `firstInstance + instanceCount` overflowing 32 bits, or instance staging above 1,048,576 records |
 | Dispatch indirect | `VkDispatchIndirectCommand` (`x`, `y`, `z`) through the normal compute pipeline; zero dimensions are a legal no-op | a group count above the advertised `maxComputeWorkGroupCount` |
 | Indirect count | `vkCmdDraw*IndirectCount` reads a `uint32` count from the count buffer, clamps it to `maxDrawCount`, and executes at most `maxDrawIndirectCount` structures | count-buffer/usage/range errors and `maxDrawCount > maxDrawIndirectCount` |
 | Buffer rules | `VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT`, 4-byte aligned offset, stride multiple of 4 and at least the argument-structure size when more than one structure is read, full range inside the bound buffer | missing usage, unbound buffer, misaligned offset, short stride, out-of-range block, `drawCount > 64` |
 | Counts | `drawCount = 0`, `vertexCount/indexCount = 0`, `instanceCount = 0` and a zero dispatch dimension draw/dispatch nothing | — |
+| Instancing | `vkCmdDraw`/`vkCmdDrawIndexed` honour `instanceCount`/`firstInstance`; per-instance `VkVertexInputBindingDivisorDescription{EXT,KHR}` (divisor 1..32) fetches `floor((firstInstance + i) / divisor) * stride`; `gl_InstanceIndex` is exposed to the vertex stage; the RTL assembler iterates instances internally and stamps a global primitive id | divisor 0 on an INSTANCE-rate binding, vertex-rate binding with a non-zero divisor, divisor above 32, a divisor state naming a missing binding, or a per-instance attribute overrunning its stride |
 
 `VkPhysicalDeviceLimits::maxDrawIndirectCount` reports **64** (non-zero, so
 core indirect draw with `drawCount = 1` is valid and multi-draw is covered) and

@@ -1276,6 +1276,19 @@ bool Backend::lower_call(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
         return true;
     }
+    if (name == "@aurora.instance_index") {
+        if (!graphics_enabled_)
+            return fail("LLVM backend: instance_index used outside a graphics "
+                        "stage");
+        int rd = alloc_regs(1);
+        if (rd < 0) return false;
+        b_.emit(aisa::make_ldc(rd,
+                               static_cast<int32_t>(
+                                   abi::GRAPHICS_INSTANCE_INDEX),
+                               aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ret_ty, rd, 1, 0, 0, 0};
+        return true;
+    }
     if (name == "@aurora.push_i32" || name == "@aurora.push_f32") {
         int64_t off = 0;
         if (!int_arg(0, &off)) return false;

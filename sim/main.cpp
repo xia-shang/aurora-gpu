@@ -65,6 +65,8 @@ static constexpr uint16_t REG_ASM_VERTEX_OFFSET = 0x2074;
 static constexpr uint16_t REG_ASM_VERTEX_BASE_INDEX = 0x2078;
 static constexpr uint16_t REG_ASM_DEPTH_CLAMP = 0x2080;
 static constexpr uint16_t REG_ASM_RESTART = 0x207c;
+static constexpr uint16_t REG_ASM_INSTANCE_COUNT = 0x2084;
+static constexpr uint16_t REG_ASM_INSTANCE_STRIDE = 0x2088;
 static constexpr uint16_t REG_ROP_FRAG_BASE = 0x0140;
 static constexpr uint16_t REG_ROP_COLOR_BASE = 0x0144;
 static constexpr uint16_t REG_ROP_DEPTH_BASE = 0x0148;
@@ -1427,7 +1429,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
-      //     <first index> <vertex offset> <vertex base index> [<restart>]
+      //     <first index> <vertex offset> <vertex base index> [<restart>
+      //     [<depth clamp> [<instance count> <instance stride>]]]
       // Without it the legacy triangle-list, non-indexed behaviour is used.
       const uint32_t vcount =
           (uint32_t)std::strtoul(vc.c_str(), nullptr, 0);
@@ -1441,6 +1444,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       uint32_t asm_vertex_base = 0;
       uint32_t asm_restart = 0;
       uint32_t asm_depth_clamp = 0;
+      uint32_t asm_instance_count = 1;
+      uint32_t asm_instance_stride = 0;
       std::string ptag;
       if (ss >> ptag) {
         if (ptag != "P") {
@@ -1470,6 +1475,14 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         std::string dclamp;
         if (ss >> dclamp)
           asm_depth_clamp = (uint32_t)std::strtoul(dclamp.c_str(), nullptr, 0) & 1u;
+        std::string icount, istride;
+        if (ss >> icount) {
+          asm_instance_count =
+              (uint32_t)std::strtoul(icount.c_str(), nullptr, 0);
+          if (ss >> istride)
+            asm_instance_stride =
+                (uint32_t)std::strtoul(istride.c_str(), nullptr, 0);
+        }
       }
       host_write(REG_ASM_IN_BASE, (uint32_t)std::strtoul(ib.c_str(), nullptr, 0));
       host_write(REG_ASM_VCOUNT, (uint32_t)std::strtoul(vc.c_str(), nullptr, 0));
@@ -1498,6 +1511,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ASM_VERTEX_BASE_INDEX, asm_vertex_base);
       host_write(REG_ASM_RESTART, asm_restart);
       host_write(REG_ASM_DEPTH_CLAMP, asm_depth_clamp);
+      host_write(REG_ASM_INSTANCE_COUNT, asm_instance_count);
+      host_write(REG_ASM_INSTANCE_STRIDE, asm_instance_stride);
       host_write(REG_ASM_START, 1);
       uint64_t ta = cycle_count;
       if (!wait_status(REG_ASM_STATUS, 0x2, 0x4, ta, max_cycles, "assemble"))
