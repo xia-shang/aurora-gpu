@@ -34,6 +34,7 @@ static constexpr uint16_t REG_RASTER_SAMPLES = 0x0514;
 static constexpr uint16_t REG_RASTER_DERIV = 0x0518;
 static constexpr uint16_t REG_RASTER_PRIMKIND = 0x051c;
 static constexpr uint16_t REG_RASTER_POINTSIZE = 0x0520;
+static constexpr uint16_t REG_RASTER_LINEWIDTH = 0x0524;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -1980,10 +1981,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_DERIV, 0);
       }
       // Optional G6.11 point/line rasterization block:
-      //   K <prim kind> <point size 16.16>
+      //   K <prim kind> <point size 16.16> [<line width 16.16>]
       // prim kind 0 = triangle (default), 1 = point, 2 = line.
       uint32_t asm_prim_kind = 0;
       uint32_t asm_point_size = 65536u;
+      uint32_t asm_line_width = 65536u;
       ss >> std::ws;
       if (ss.peek() == 'K') {
         std::string ktag, kind, psize;
@@ -1994,9 +1996,20 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         asm_prim_kind =
             (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
         asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
+        ss >> std::ws;
+        if (ss.peek() != 'P' && ss.peek() != EOF) {
+          std::string lwidth;
+          if (!(ss >> lwidth)) {
+            fprintf(stderr, "script %d: bad A K line width\n", lineno);
+            return false;
+          }
+          asm_line_width =
+              (uint32_t)std::strtoul(lwidth.c_str(), nullptr, 0);
+        }
       }
       host_write(REG_RASTER_PRIMKIND, asm_prim_kind);
       host_write(REG_RASTER_POINTSIZE, asm_point_size);
+      host_write(REG_RASTER_LINEWIDTH, asm_line_width);
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
       //     <first index> <vertex offset> <vertex base index> [<restart>
@@ -2160,9 +2173,10 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_DERIV, 0);
       }
       // Optional G6.11 point/line rasterizer block:
-      //   K <prim kind> <point size 16.16>
+      //   K <prim kind> <point size 16.16> [<line width 16.16>]
       uint32_t r_prim_kind = 0;
       uint32_t r_point_size = 65536u;
+      uint32_t r_line_width = 65536u;
       ss >> std::ws;
       if (ss.peek() == 'K') {
         std::string ktag, kind, psize;
@@ -2172,9 +2186,19 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         }
         r_prim_kind = (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
         r_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
+        ss >> std::ws;
+        if (ss.peek() != EOF) {
+          std::string lwidth;
+          if (!(ss >> lwidth)) {
+            fprintf(stderr, "script %d: bad R K line width\n", lineno);
+            return false;
+          }
+          r_line_width = (uint32_t)std::strtoul(lwidth.c_str(), nullptr, 0);
+        }
       }
       host_write(REG_RASTER_PRIMKIND, r_prim_kind);
       host_write(REG_RASTER_POINTSIZE, r_point_size);
+      host_write(REG_RASTER_LINEWIDTH, r_line_width);
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));
       host_write(0x88, std::strtoul(fb.c_str(), nullptr, 0));

@@ -257,6 +257,10 @@ object HostRegs {
   // sizes up to 64.
   val RASTER_PRIMKIND = 0x051c      // 0 triangle, 1 point, 2 line
   val RASTER_POINTSIZE = 0x0520     // 16.16, 1.0..64.0, multiple of 1/16
+  // G6.11 wide lines: 16.16 width in 1.0..8.0 (1/16-pixel granularity).
+  // Width 1.0 keeps the diamond-exit path; wider lines use the fixed-point
+  // butt-capped rectangle test. Ignored for points/triangles.
+  val RASTER_LINEWIDTH = 0x0524     // 16.16, 1.0..8.0, multiple of 1/16
   // Command processor (0x0180..0x01bc). Free run above 0x0178 and below the
   // rasterizer debug registers at 0x01c0. Ring addresses are 40-bit in the
   // hardware but this 32-bit CSR file exposes only the low 32 bits, which is

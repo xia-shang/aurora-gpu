@@ -139,6 +139,7 @@ def model_fragments(model: Assembled,
                     derivatives: bool = False,
                     prim_kind: int = 0,
                     point_size: int = 1 << 16,
+                    line_width: int = 1 << 16,
                     ) -> tuple[list[tuple[int, int, int]], list[list[int]]]:
     verts = [
         (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
@@ -152,7 +153,8 @@ def model_fragments(model: Assembled,
     result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor,
                        interpolate=interp, interpolate2=interp2,
                        varying_modes=modes, derivatives=derivatives,
-                       prim_kind=prim_kind, point_size=point_size)
+                       prim_kind=prim_kind, point_size=point_size,
+                       line_width=line_width)
     frags = [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
     records = []
     for f in result.fragments:
@@ -508,6 +510,70 @@ def main() -> int:
                     (-0.53125, -0.53125, 0.5, 2.0)],
              attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0)],
              payloads=[0x11, 0x22]),
+        # G6.11 wide lines: butt-capped fixed-point rectangles for widths
+        # 2.0, 3.5 and 8.0, horizontal/vertical/diagonal/steep, a shared
+        # collinear strip vertex, indexed strip restart, near/guard-band clip,
+        # both varying blocks, FIRST provoking and wide adjacency lines.
+        dict(name="wide_line_h_w2", topology="line_list", line_width=2.0,
+             verts=[(-0.90625, -0.6875, 0.5, 1.0),
+                    (-0.59375, -0.6875, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_v_w3_5", topology="line_list", line_width=3.5,
+             verts=[(-0.65625, -0.84375, 0.5, 1.0),
+                    (-0.65625, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_diag_w3", topology="line_list", line_width=3.0,
+             verts=[(-0.71875, -0.71875, 0.5, 1.0),
+                    (-0.28125, -0.28125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_steep_w8", topology="line_list", line_width=8.0,
+             verts=[(-0.59375, -0.71875, 0.5, 1.0),
+                    (-0.46875, -0.28125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_strip_shared_w2", topology="line_strip",
+             line_width=2.0,
+             verts=[(-0.90625, -0.5, 0.5, 1.0),
+                    (-0.59375, -0.5, 0.5, 1.0),
+                    (-0.28125, -0.5, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33]),
+        dict(name="wide_line_restart_w3_5", topology="line_strip",
+             index_format=0, restart=True, line_width=3.5,
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.71875, 0.5, 1.0),
+                    (0.15625, 0.15625, 0.5, 1.0),
+                    (0.28125, 0.15625, 0.5, 1.0)],
+             indices=[0, 1, 2, 0xFFFF, 3, 4],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55]),
+        dict(name="wide_line_clip_near_w2", topology="line_list",
+             line_width=2.0,
+             verts=[(-0.84375, -0.84375, -1.0, 1.0),
+                    (0.15625, 0.15625, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_guard_clip_w2", topology="line_list",
+             line_width=2.0,
+             verts=[(3.0, -0.6875, 0.5, 1.0),
+                    (-1.0, -0.6875, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_attrs2_w2", topology="line_list",
+             line_width=2.0,
+             verts=[(-0.84375, -0.84375, 0.25, 1.0),
+                    (-0.59375, -0.84375, 0.5, 2.0)],
+             attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0)],
+             attrs2=[(0.1, 0.2, 0.3, 0.4), (0.5, 0.6, 0.7, 0.8)],
+             attr2_offset=48, payloads=[0x11, 0x22]),
+        dict(name="wide_line_prov_first_w2", topology="line_list",
+             line_width=2.0, provoking_last=False,
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.53125, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="wide_line_adjacency_w2",
+             topology="line_list_adjacency", line_width=2.0,
+             verts=[(0.75, 0.75, 0.5, 1.0),
+                    (-0.90625, -0.6875, 0.5, 1.0),
+                    (-0.59375, -0.6875, 0.5, 1.0),
+                    (-0.75, -0.75, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
         # G6.1 adjacency topologies. Adjacency vertices are fetched/validated
         # but never rasterized: the main line/triangle geometry matches the
         # base topology exactly while payloads prove the main primitive's
@@ -648,6 +714,7 @@ def main() -> int:
                      "line_list_adjacency": 2,
                      "line_strip_adjacency": 2}.get(topology, 0)
         point_size = int(round(case.get("point_size", 1.0) * 65536.0))
+        line_width = int(round(case.get("line_width", 1.0) * 65536.0))
         indices = case.get("indices")
         indexed = indices is not None
         index_format = case.get("index_format", 0)
@@ -698,7 +765,8 @@ def main() -> int:
         frags, frag_records = model_fragments(
             model, scissor, interp=attrs is not None,
             interp2=attrs2 is not None, modes=modes, derivatives=deriv,
-            prim_kind=prim_kind, point_size=point_size)
+            prim_kind=prim_kind, point_size=point_size,
+            line_width=line_width)
         expected[case["name"]] = (model, frags, n, frag_records, prim_count)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
@@ -731,7 +799,7 @@ def main() -> int:
             else:
                 tail += [0, 0, 0, 1]
             if prim_kind != 0:
-                tail += ["K", prim_kind, point_size]
+                tail += ["K", prim_kind, point_size, line_width]
             tail += ["P", {"list": 0, "strip": 1, "fan": 2, "point": 3,
                            "line_list": 4, "line_strip": 5,
                            "line_list_adjacency": 6,
@@ -918,6 +986,50 @@ def main() -> int:
           and all(0 <= x < WIDTH and 0 <= y < HEIGHT
                   for x, y in guard_px),
           f"{len(guard_px)} fragments after clipping")
+    # G6.11 wide-line directed evidence: the exact fixed-point butt-capped
+    # rectangle coverage model is checked word/byte-exact above; also assert
+    # the geometric shapes of the horizontal/vertical/strip/restart cases.
+    wide_h = {(x, y) for x, y, _ in expected["wide_line_h_w2"][1]}
+    check("wide line width 2 horizontal is a 5x2 rectangle",
+          wide_h == {(x, y) for x in range(1, 6) for y in range(4, 6)},
+          f"{sorted(wide_h)}")
+    wide_v = {(x, y) for x, y, _ in expected["wide_line_v_w3_5"][1]}
+    check("wide line width 3.5 vertical is a 3x5 rectangle",
+          wide_v == {(x, y) for x in range(4, 7) for y in range(2, 7)},
+          f"{sorted(wide_v)}")
+    wide_diag = {(x, y) for x, y, _ in expected["wide_line_diag_w3"][1]}
+    narrow_diag = {(x, y) for x, y, _ in expected["line_diagonal"][1]}
+    check("wide diagonal line covers more pixels than width 1",
+          len(wide_diag) > len(narrow_diag) and len(wide_diag) > 0,
+          f"{len(narrow_diag)} -> {len(wide_diag)} fragments")
+    wide_steep = {(x, y) for x, y, _ in expected["wide_line_steep_w8"][1]}
+    narrow_steep = {(x, y) for x, y, _ in expected["line_steep"][1]}
+    check("wide steep line width 8 covers more pixels than width 1",
+          len(wide_steep) > len(narrow_steep) and len(wide_steep) > 0,
+          f"{len(narrow_steep)} -> {len(wide_steep)} fragments")
+    strip_w = [(x, y) for x, y, _ in
+               expected["wide_line_strip_shared_w2"][1]]
+    check("wide line strip shares a collinear vertex without duplicates",
+          len(strip_w) == len(set(strip_w)) and len(strip_w) == 20,
+          f"{len(strip_w)} unique fragments")
+    wl_restart = open(f"{args.out}/wide_line_restart_w3_5_records.bin",
+                      "rb").read()
+    wl_payloads = [struct.unpack_from("<I", wl_restart, t * 128 + 16)[0]
+                   for t in range(3)]
+    check("wide line-strip restart begins fresh segments",
+          wl_payloads == [0x22, 0x33, 0x55],
+          f"provoking payloads {[hex(p) for p in wl_payloads]}")
+    wide_adj = {(x, y) for x, y, _ in
+                expected["wide_line_adjacency_w2"][1]}
+    check("wide line adjacency rasterizes the same main line",
+          wide_adj == wide_h and len(wide_adj) > 0,
+          f"{len(wide_adj)} pixels match the base wide line list")
+    check("wide line near/guard clip keeps in-viewport fragments",
+          read_u32(f"{args.out}/wide_line_clip_near_w2_tris.bin") == 1
+          and read_u32(f"{args.out}/wide_line_guard_clip_w2_tris.bin") == 1
+          and len(expected["wide_line_clip_near_w2"][1]) > 0
+          and len(expected["wide_line_guard_clip_w2"][1]) > 0,
+          "clipped wide segments rasterize")
     lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
     upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
     diagonal = {(i, i) for i in range(8, 24)}
@@ -1041,6 +1153,32 @@ def main() -> int:
     check("out-of-range adjacency vertex faults the assembler",
           fproc.returncode != 0 and "assemble FAULT" in fault_log,
           "full 6-vertex adjacency window is validated")
+    # Defensive rasterizer fault: lineWidth 0 is rejected with fault 2 rather
+    # than silently treated as a width-1 line.
+    lw_script = os.path.join(args.out, "assembler_lw_fault.sim")
+    open(lw_script, "w").write(
+        f"L 0x0 0x1 0x1 0x{CONST:x} 0x0\n"
+        f"A 0x18000 2 {IN_STRIDE} 0x{0x1c000:x} 0x1b008 0x1d000 "
+        f"{VP.x} {VP.y} {VP.width} {VP.height} "
+        f"{VP.depth_min} {VP.depth_max} 0 0 1 2 {PAYLOAD_OFFSET} "
+        f"0x{0x1e000:x} 0x1b004 {WIDTH} {HEIGHT} "
+        f"0 0 {WIDTH} {HEIGHT} 0 0 0 1 K 2 65536 0 "
+        f"P 4 1 0 0 0 0 0 0 0\n")
+    lw_image = bytearray(image)
+    for i in range(2):
+        off = 0x18000 + i * IN_STRIDE
+        lw_image[off:off + IN_STRIDE] = image_vertex(
+            (-0.5 + 0.5 * i, -0.5, 0.5, 1.0), 0x10 + i)
+    lw_image_path = os.path.join(args.out, "assembler_lw_fault.img")
+    open(lw_image_path, "wb").write(lw_image)
+    lw_proc = subprocess.run(
+        [args.sim, "--image", lw_image_path, "--script", lw_script,
+         "--max-cycles", "200000", "--quiet"],
+        capture_output=True, text=True)
+    lw_log = lw_proc.stderr + lw_proc.stdout
+    check("lineWidth outside 1..8/granularity faults the rasterizer",
+          lw_proc.returncode != 0 and "raster FAULT" in lw_log,
+          "bad wide-line configuration rejected with fault 2")
     print("assembler_rtl: PASS")
     return 0
 
