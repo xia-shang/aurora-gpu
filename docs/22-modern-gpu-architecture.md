@@ -1,0 +1,188 @@
+# Modern graphics/compute GPU architecture reference
+
+Status: **normative architecture reference for Aurora's next-generation
+decomposition** (2026-12-14). `docs/21-graphics-gpu-plan.md` remains the
+product/graphics plan. This document defines the generic block decomposition
+and phased plan for evolving Aurora toward the structure common to current
+desktop/mobile graphics GPUs, without referencing any vendor's proprietary
+material or using vendor-specific names in the design.
+
+## 0. Ground rules and provenance
+
+* **Own design, clean-room.** This document is Aurora's own architecture
+  description. It uses generic discipline terms (command processor, firmware
+  scheduler, hardware queue descriptor, packet stream, unified virtual
+  memory, shader cluster/SIMD engine, cache slice, render backend). It does
+  not copy any vendor's register names, packet tables, source code,
+  documentation text, figures or firmware.
+* **Licence.** The repository is Apache-2.0 (`LICENSE`). Do not copy
+  GPL-licensed GPU driver code, vendor firmware/microcode, VBIOS tables or
+  vendor headers into this tree. Any adapted permissive-licensed code must
+  keep its copyright/license header and be recorded in
+  `THIRD_PARTY_NOTICES.md`. All firmware is built from this repository's own
+  sources.
+* **No compatibility or trademark claim.** Aurora has its own ISA (AISA) and
+  ABI; naming in this document is descriptive only, and Aurora makes no
+  claim of compatibility with any other GPU's ISA, register layout or driver.
+* **Scope retained from docs/21.** Graphics GPU with general Vulkan compute:
+  no tensor/matrix cores or matrix instructions, no AI/LLM acceleration.
+  Ray-tracing acceleration is deferred to a later phase.
+* **Evidence rule.** A feature counts only when the reference model/emulator
+  and the RTL (or a documented block bench) agree byte/word exactly, with the
+  real ICD/backend path used for user-visible features.
+
+## 1. Target block decomposition
+
+Current-generation unified graphics/compute GPUs converge on the same
+high-level blocks. Aurora adopts this decomposition while keeping its own
+microarchitecture:
+
+```
+                        host driver / user mode  (Vulkan, UMD/KMD)
+                                  │  rings, doorbells, packet queues
+  ┌───────────────────────────────▼───────────────────────────────────┐
+  │ Front-end / scheduler                                             │
+  │  • firmware scheduler (MCU firmware) over hardware queue records  │
+  │  • kernel command interface ring + user-mode queues/doors         │
+  │  • graphics queue engine + compute queue engines (packet streams) │
+  │  • unified virtual memory / system MMU (VMID + PASID) for CP,     │
+  │    DMA, shader cores, raster/ROP and scanout                      │
+  │  • fences/timelines, watchdog, preemption, reset, flush-by-PASID  │
+  └───────┬───────────────────────────────────────────┬───────────────┘
+          │ draw/dispatch descriptors                 │ indirect buffers
+  ┌───────▼─────────────────────────┐       ┌─────────▼───────────────┐
+  │ Shader clusters                 │       │ Cache / memory hierarchy│
+  │  cluster = 2 shader cores (CU)  │       │  L0/L1 V/I/T + LDS      │
+  │  CU = 4× SIMD32 (wave32)        │       │  L2 slices + scalable   │
+  │  scalar unit + scalar/vector RF │       │  fabric                 │
+  │  LDS, texture unit, export bus  │       │  memory controller, UMA │
+  └───────┬─────────────────────────┘       │  + cache-policy hints   │
+          │ primitives/fragments             └─────────────────────────┘
+  ┌───────▼──────────────────────────────────────────────────────────┐
+  │ Fixed-function graphics                                           │
+  │  primitive assembly + clip/cull/instancing/adjacency → optional   │
+  │  geometry/tessellation staging → rasterizer → pixel shader →     │
+  │  render backend/ROP (MRT, MSAA, blend, depth/stencil, resolves,  │
+  │  fast clear)                                                      │
+  └───────┬──────────────────────────────────────────────────────────┘
+          │
+  ┌───────▼──────────────────────────────────────────────────────────┐
+  │ Platform firmware services                                        │
+  │  • scheduling/context/preemption/reset firmware (queue scheduler) │
+  │  • power/clock/thermal management firmware                         │
+  │  • boot/security/update firmware                                   │
+  │  — on Aurora today: one PicoRV32 GpuMcu + firmware (G7.4)         │
+  └──────────────────────────────────────────────────────────────────┘
+```
+
+Design notes:
+
+* **Scheduler split:** the hardware keeps the packet/descriptor execution
+  datapath, fences and context state; scheduling policy (queue selection,
+  priorities, preemption decisions) moves to firmware with hardware queue
+  descriptors and a kernel command interface ring. The host-facing ring ABI
+  remains additive: legacy ring commands stay the reset default while a new
+  packet mode is added.
+* **Unified virtual memory:** every engine that reads rings, descriptors or
+  buffers (command processor, DMA/copy, shaders, rasterizer, ROP) uses the
+  same per-context page tables with VMID/PASID tags, so a context's
+  descriptors and data share one address space and fault isolation is
+  uniform. The current implementation translates shader accesses and the MCU
+  aperture only; command-processor metadata is still physical.
+
+## 2. Block-by-block mapping and gaps
+
+| Target block | Aurora today | Gap / target | Phase |
+|---|---|---|---|
+| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, custom 16-byte commands, fences/IRQ/watchdog, priority + workgroup-boundary preemption | add packet framing (type-3-style opcode/count/payload header) as new ring mode; separate graphics vs compute queue engines; indirect buffers inside packets | A1 |
+| Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls | firmware owns the queue-descriptor table and runnable scheduling policy; doorbell → firmware dispatch; kernel command interface ring; multiple queue types; reset/flush by VMID/PASID | A1/A2 |
+| Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
+| Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
+| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: 1 CU × 2 warps default, 32 lanes, GTO/round-robin scheduler, GPR file, 32-bank LDS, divergence, multi-slot LSU | cluster of 2 CUs, each with 4 SIMD32 wave32 engines (wave32 default, wave64 compute-only option); independent scalar unit/SGPR file; vector RF banking; LDS per CU; export path | A3 |
+| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, UMA | shared L0/L1T texture/instruction cache, more L2 slices with pipelined fabric, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
+| Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
+| Compute execution / memory model | SIMT compute, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
+| Verification / tooling | emulator + RTL differentials, 72 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
+
+## 3. Phased plan
+
+Each phase lands as bounded increments through the normal loop: spec/ABI →
+RTL + reference model → targeted CTest → docs.
+
+### A0 — terminology and invariants
+
+* Use this document as the generic architecture reference; keep docs/21 as
+  the product plan and map its work packages to A-phases.
+* ABI naming note: queue context ≈ hardware queue descriptor; ring = packet
+  buffer; existing opcodes stay legacy while packet mode is additive (no
+  silent break of the 0x10000 ABI).
+* Acceptance: docs cross-links, board tasks, no behaviour change.
+
+### A1 — front-end engines and unified virtual memory
+
+1. **A1a: command-processor virtual memory.** Translate CP ring fetches,
+   command descriptors/payload address reads, TIMESTAMP writes and fault
+   metadata through per-context page tables (VMID/PASID aware) with a small
+   TLB and precise fault codes; flush by ASID on context switch or page-table
+   change. Legacy physical mode stays the reset default.
+2. **A1b: packet stream.** Define a packet header (type-3-style: opcode,
+   count, payload) for an additive ring mode; port DISPATCH/DRAW/TIMESTAMP/
+   FENCE/INDIRECT commands; indirect buffers; capability/version register.
+   Host and firmware producers.
+3. **A1c: queue engines.** Separate graphics queue engine and compute queue
+   engines with independent doorbells/fences, plus a kernel command
+   interface ring; legacy four-context ring remains fallback.
+* Acceptance: ring/descriptor in a remapped VA executes with identical
+  results; invalid VA/PASID faults precisely; packet and legacy streams are
+  byte-identical; graphics and compute queues can be pending simultaneously
+  with independent fences.
+
+### A2 — firmware scheduler and platform services
+
+1. Firmware-owned queue-descriptor table and runnable scheduling policy
+   driven through the kernel command interface ring; hardware execution
+   datapath unchanged by scheduler policy. Measure schedule/preempt latency.
+2. Service split inside the MCU firmware: scheduling vs power/clock vs
+   boot/update with isolated mailboxes; boot image verification and update
+   rollback policy (functional model, honest strength claims).
+* Acceptance: firmware schedules two contexts with different priorities and
+  preemption on a real RTL run; queue state survives reset; boot rejects a
+  tampered image; idle/wake counters remain exact.
+
+### A3 — shader clusters, SIMD32 and cache hierarchy
+
+1. Parameterised cluster of 2 CUs × 4 SIMD32 wave32; keep the current fast
+   1 CU × 2-warp configuration for regression and add a wide-config
+   smoke/throughput test. Preserve cycle contracts on the fast build.
+2. Wavefront-size selection (wave32 default, wave64 compute-only), scalar
+   unit/SGPR split, vector RF banking, export bus.
+3. Shared L0/L1T cache, more L2 slices with a pipelined arbiter, MMU/TLB
+   hierarchy and cache-policy hints.
+* Acceptance: wide config matches the fast config on the kernel corpus;
+  scaled slices show expected bandwidth/latency improvements in standalone
+  benches; no gem5 timing regressions.
+
+### A4 — graphics fixed-function completeness
+
+Continue docs/21 G6: geometry staging (G6.7) first, then decide on hardware
+geometry/tessellation; per-sample shading, line width, resolve/depth-stencil
+completeness, ROP throughput; ray tracing documented as deferred.
+
+### A5 — compute queue/breadth (no tensor)
+
+Packet compute queues, async copy engine, multi-queue overlap, workgroup
+fairness, cache policy hints, memory-model extensions. Matrix/tensor
+instructions remain excluded.
+
+### A6 — verification and conformance
+
+ISA differential for the implemented subset, a real CTS/dEQP subset run,
+performance counters grouped by the blocks/queues above, and formal checks
+for scheduler/VM paths.
+
+## 4. Immediate next slice
+
+A1a (command-processor/unified virtual-memory translation) is first because
+every later A1/A2 feature (queue descriptors, packet streams, firmware
+scheduler) depends on rings and descriptors being translatable per context
+with precise fault isolation.

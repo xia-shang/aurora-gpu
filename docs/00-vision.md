@@ -16,7 +16,7 @@ reproducible: no vendor blobs, no opaque compilers, no hidden firmware.
 **Current state.** The tree is a **bring-up baseline with partial
 verification**: a vertical slice (AISA v1, SIMT RTL, CP ring, raster/ROP,
 functional gem5, Vulkan subset) that proves the path, not a finished GPU. The
-production target is a **real graphics GPU** in the NVIDIA/AMD desktop-class
+production target is a **real graphics GPU** in the desktop-class
 sense: GPU firmware and contexts, a real memory hierarchy over UMA, an LLVM
 shader compiler, a full immediate-mode graphics pipeline, texture units, MSAA,
 Vulkan 1.3 graphics+compute and full-system verification. Accelerator-specific

@@ -19,19 +19,13 @@ Build and verification tools installed under `.tools/` or the host system
 the RISC-V toolchain, Python packages) are not part of Aurora's source and
 retain their respective licences. Do not copy their sources into this tree.
 
-## Architecture references (documentation only)
+## Architecture provenance
 
-`docs/22-amd-open-architecture.md` refers to publicly available AMD GPU
-documentation (RDNA 4 / CDNA 4 ISA reference guides, AMD GPU ISA XML, GPUOpen
-material) and to open-source projects (Mesa RADV/RadeonSI, LLVM AMDGPU,
-Linux `amdgpu`) only as architectural references.
-
-- No AMD source code, firmware/microcode blob, VBIOS table, proprietary
-  register header or manual text/table/figure is copied into this repository.
-- Linux kernel `amdgpu` code (GPL-2.0) must not be copied into this
-  Apache-2.0 tree.
-- If any code is ever adapted from a permissively licensed open-source
-  project (e.g. MIT Mesa or Apache-2.0-with-LLVM-exception LLVM), preserve the
-  original copyright/licence notice and add an entry here before merging.
-- Aurora does not claim AMD ISA/ABI/driver compatibility and does not use AMD
-  trademarks to promote the project.
+`docs/22-modern-gpu-architecture.md` is Aurora's own generic architecture
+description using common GPU discipline terms. No vendor source code,
+firmware/microcode blob, register table or documentation text/table/figure is
+copied into this repository. Any code adapted from a permissively licensed
+open-source project must preserve its notice and be recorded here before
+merging; GPL-only driver code must not be copied into this Apache-2.0 tree.
+Aurora has its own ISA/ABI and claims no compatibility with any other GPU or
+driver.

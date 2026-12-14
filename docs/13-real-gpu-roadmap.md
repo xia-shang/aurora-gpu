@@ -70,7 +70,7 @@ names the shortcut, the production technique, and the tradeoff.
 |---|---|---|---|
 | Encoding | AISA v1: fixed 64-bit word, 5-bit register fields (32 GPRs/lane), 18-bit immediate | Fixed 128-bit instruction word (SASS/Xe-class) or a disciplined 64-bit+extension format; 8-bit register fields, 64–128+ registers/thread, 32-bit immediates, compact literal/constant pools | 64-bit v1 cannot address a real shader register file or encode tensor descriptors without prefixes. A wider word costs I-cache density; keeping v1 costs spills and compiler gymnastics |
 | Execution model | One 32-lane warp per instruction, warp-uniform control flow only; `BRA.P` on divergence is a fault | Warp/SIMT execution with explicit divergence and reconvergence (`BSSY`/`BSYNC`/`PBREAK`, mask stack), plus subgroup/warp ops | Without divergence, any real shader with a data-dependent `if` or `while` is rejected. A mask stack is cheaper than per-thread PCs but constrains unstructured control flow |
-| Uniform datapath | 16 uniform registers, `*_uni` operand bit; mostly a scalar side-channel | Separate uniform/scalar datapath (AMD SALU, NVIDIA uniform registers) with its own issue and register file, so address/loop/descriptor arithmetic does not consume vector RF bandwidth | A uniform side-channel that shares vector issue slots gives back much of the benefit; a real scalar unit is extra area and another scheduler client |
+| Uniform datapath | 16 uniform registers, `*_uni` operand bit; mostly a scalar side-channel | Separate uniform/scalar datapath (dedicated scalar units and uniform register files) with its own issue and register file, so address/loop/descriptor arithmetic does not consume vector RF bandwidth | A uniform side-channel that shares vector issue slots gives back much of the benefit; a real scalar unit is extra area and another scheduler client |
 | Predication | 8 predicates/lane, per-instruction predicate enable/invert | Same idea, but with predicate definition/use tracking and predicate register allocation by the compiler | 8 predicates is adequate for shaders; the missing piece is compiler support and divergence correctness, not more predicate bits |
 | FP formats | FP32 with FMA fused in spec but not in RTL (`FMUL`+`FADD`); FP16 scalar in the LLM host path; FP16 MMA now in RTL and gem5 (FP32 accumulate); BF16/FP8/TF32 absent | IEEE-754 FP32 with fused FMA, FP16/BF16 storage and math, FP8 (E4M3/E5M2), TF32 for tensor inputs, defined rounding modes, denormal handling, NaN payload rules | Each format is a datapath and a numerics test surface. Emulator-only FP16 is not a GPU feature; FP8 without a defined scale/rounding contract is a correctness trap |
 | Integer/tensor | INT8 and FP16 `MMA.M16N8K16` in RTL (INT8 dot tree; FP16 is a 16-step binary32 chain) and in the gem5 model; no packed INT8 destination; no FP8/INT4/TF32, no `ldmatrix`/async copies | Warp-level MMA (`m16n8k16` FP16/BF16, `m16n8k32` INT8/FP8, `m16n8k8` TF32), FP32 accumulate, packed destinations, sparse variants later; `mbarrier` + async copies | One INT8 shape is a demo, not a tensor architecture. More shapes multiply datapath/verification cost and must be driven by compiler/CTS coverage |
@@ -182,7 +182,7 @@ fixed 32-lane warp, per-lane predicates and reconvergence; Vortex-style
 RVV+SIMT is a research compromise, not a simpler path. (b) Keeping 64-bit v1
 and adding prefixes for every new feature: the 5-bit register field is the
 binding constraint; prefixes make decode and scheduling harder than a fixed
-wider word. (c) A NVIDIA/AMD binary-compatible ISA: no legal/open path and no
+wider word. (c) A vendor binary-compatible ISA: no legal/open path and no
 reason to inherit another vendor's constraints.
 
 **Consequences.** Assembler, emulator, gem5 interpreter, RTL decoder and LLVM
@@ -2433,8 +2433,8 @@ technique comparisons:
   [`VK_KHR_cooperative_matrix` reference page](https://docs.vulkan.org/refpages/latest/refpages/source/VK_KHR_cooperative_matrix.html).
 - NVIDIA's public Volta/Ampere/Hopper architecture descriptions
   (independent thread scheduling, convergence barriers, TMA/`mbarrier`,
-  sectored caches); AMD's public GCN/RDNA descriptions (scalar unit,
-  wave32/wave64, GTO scheduling); Intel's public Xe/EU descriptions
+  sectored caches); public wave32/wave64 and scalar-unit architecture
+  descriptions; Intel's public Xe/EU descriptions
   (SIMD8/16/32, sub-partition scheduling); and public descriptions of
   tile-based deferred rendering for the TBDR comparison.
 

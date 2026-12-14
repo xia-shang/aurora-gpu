@@ -2,14 +2,13 @@
 
 Status: **normative plan revision (2026-12-12).** This revision narrows the
 product from a GPGPU/tensor/LLM target to a **full-featured graphics GPU** in
-the NVIDIA/AMD desktop-class sense. Vulkan **graphics and general compute** are
+the desktop-class sense. Vulkan **graphics and general compute** are
 in scope; tensor cores/MMA/cooperative matrix and AI/LLM acceleration are not.
 The older G0–G8 text in [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md)
 remains the technique/verification reference; where it conflicts with this
-document on product scope, this document wins. The AMD-style block
-decomposition, gap table and A0–A6 alignment phases (based on the public
-RDNA 4 / CDNA 4 ISA and open-source driver material) are in
-[`22-amd-open-architecture.md`](22-amd-open-architecture.md).
+document on product scope, this document wins. The generic modern GPU block
+decomposition, gap table and A0–A6 evolution phases are in
+[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md).
 
 **Snapshot (2026-12-14).** P0 (scope freeze, docs de-tensor, release-gate/CTS
 de-tensor) is complete. Merged and verified on master: RTL TMU (RGBA8/sRGB,
