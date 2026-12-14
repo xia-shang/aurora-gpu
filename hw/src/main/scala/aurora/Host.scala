@@ -601,6 +601,21 @@ object HostRegs {
   val CP_VM_FLUSH_ASID = 0x1630         // W: flush CP-VM non-global entries of wdata[8:0]
   val CP_VM_END = 0x1634
 
+  // A1b additive packet-stream ring ABI (0x1640..0x165c), in the free tail
+  // after the CP-VM window and before the assembler window at 0x2000.
+  // Context-scoped rows use CP_CTX_SEL like the rest of the CP bank.
+  val CP_PKT_BASE = 0x1640
+  val CP_PKT_CAP = 0x1640             // RO: [7:0] version, [11:8] header type,
+                                      //     [19:12] max payload dwords
+  val CP_PKT_OPCODES = 0x1644         // RO: supported packet opcode bitmap
+  val CP_CTX_RING_MODE = 0x1648       // RW: selected context bit0 1=packet stream
+  val CP_PKT_PACKETS = 0x164c         // RO: packets decoded (header+payload)
+  val CP_PKT_PAYLOAD_DWORDS = 0x1650  // RO: payload dwords consumed
+  val CP_PKT_FAULTS = 0x1654          // RO: packet validation faults (0x4c..0x51)
+  val CP_CTX_FAULT_PKT_HDR = 0x1658   // RO: selected ctx raw faulting header
+  val CP_CTX_FAULT_PKT_OFF = 0x165c   // RO: selected ctx faulting ring offset
+  val CP_PKT_END = 0x1660
+
   // GPU firmware/front-end MCU window (0x02c0..0x02ff). This is the 16-register
   // host interface to the PicoRV32 control processor: boot/reset, firmware RAM
   // download, mailbox, IRQ, context/preemption, and the GPU-memory aperture

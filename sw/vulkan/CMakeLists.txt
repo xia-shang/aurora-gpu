@@ -1011,6 +1011,15 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A1b additive packet-stream ring system test (physical and translated packet
+  # rings on real vecadd, capability/counters, fault evidence and recovery).
+  add_test(NAME packet_ring_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_packet_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(packet_ring_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.

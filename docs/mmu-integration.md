@@ -26,6 +26,11 @@ walker/TLB/PWC as `CpVMU` and joins its page-table master (`mmuMem`) to the
 same merged L2 path as every other device master; context 0's legacy
 `ptEnable=0` physical path is unchanged. The architecture reference is
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
+**A1b (packet stream)** reuses the same `CpVMU` for additive packet-stream
+rings: each 64-byte line containing a packet header or payload is translated
+through the active context's page table when `ptEnable=1`, and a translation
+fault reports the ring packet fault `0x49` with the same detailed walker
+evidence. Physical packet rings and the legacy ring bypass the unit unchanged.
 **G4.4c** adds integration-level contention evidence: a real `block=64`
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
@@ -388,7 +393,7 @@ wrapped in the `rr` width and could omit a requester, deadlocking the walker).
 | instruction fetch | yes (G4.4b) | when `useMmu` and `MMU_ENABLE=1`; `pc` stays virtual, L1I indexes/tags/fills by translated PA; 32-bit code VA only |
 | `LDS`/`STS` | no | per-CU shared SRAM, 15-bit offset |
 | `LDC` | no | constant bank base comes from the launch descriptor |
-| CP ring fetch, descriptor read, `TIMESTAMP` write | yes (A1a) | per active context when `ptEnable=1`; walks on `cp.io.mmuMem` through the shared L2; `ptEnable=0` stays physical identity |
+| CP ring fetch, packet header/payload line fetch, descriptor read, `TIMESTAMP` write | yes (A1a/A1b) | per active context when `ptEnable=1`; walks on `cp.io.mmuMem` through the shared L2; `ptEnable=0` stays physical identity |
 | rasterizer / ROP memory traffic | no | still physical |
 
 When translation is disabled (`MMU_ENABLE=0`) or `useMmu=false`, instruction
@@ -520,6 +525,11 @@ keeping context 0's legacy ABI byte-for-byte physical:
   at 131 cycles (physical context 0 unchanged); the multi-context bench grew
   from 1344 to 1480 cycles because its phase-11 translated contexts now
   actually walk identity page tables.
+
+**A1b packet rings** use this same translation path for packet header and
+payload line fetches (tested in `tests/cp/run_pkt.sh` and
+`tests/run_packet_sim.py`). No separate packet TLB exists; it shares `CpVMU`
+with legacy CP metadata traffic.
 
 **Remaining A1a-adjacent gaps:** no shared GPU MMU/TLB hierarchy across
 engines; no ATS/PRI or device-TLB shootdown; no two-stage translation; no

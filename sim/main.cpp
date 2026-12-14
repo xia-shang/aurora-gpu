@@ -295,6 +295,15 @@ static constexpr uint16_t REG_CP_VM_LAST_FAULT_ADDR_LO = 0x1624;
 static constexpr uint16_t REG_CP_VM_LAST_FAULT_ADDR_HI = 0x1628;
 static constexpr uint16_t REG_CP_VM_FLUSH = 0x162c;
 static constexpr uint16_t REG_CP_VM_FLUSH_ASID = 0x1630;
+// A1b packet-stream ring ABI window (0x1640..0x165c).
+static constexpr uint16_t REG_CP_PKT_CAP = 0x1640;
+static constexpr uint16_t REG_CP_PKT_OPCODES = 0x1644;
+static constexpr uint16_t REG_CP_CTX_RING_MODE = 0x1648;
+static constexpr uint16_t REG_CP_PKT_PACKETS = 0x164c;
+static constexpr uint16_t REG_CP_PKT_PAYLOAD_DWORDS = 0x1650;
+static constexpr uint16_t REG_CP_PKT_FAULTS = 0x1654;
+static constexpr uint16_t REG_CP_CTX_FAULT_PKT_HDR = 0x1658;
+static constexpr uint16_t REG_CP_CTX_FAULT_PKT_OFF = 0x165c;
 static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
 static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
 static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;

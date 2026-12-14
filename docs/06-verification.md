@@ -1,6 +1,6 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (495 tests, 5 skipped); the Verilator harness runs
+green (499 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
 the Vulkan suite has 76 CTest entries (39 skip without
 `aurora_sim` or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
@@ -30,7 +30,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 495, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 499, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
@@ -81,7 +81,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 483 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 499 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -160,6 +160,11 @@ python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 JOBS=2 tests/cp/run_vm.sh
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim
 
+# A1b additive packet-stream ring: legacy regression, packet/legacy output
+# equivalence, wrap/line crossing, translated packet ring, negative matrix.
+JOBS=2 tests/cp/run_pkt.sh
+python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim
+
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
 # save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
@@ -218,8 +223,27 @@ row. Legacy context 0 stays physical: the CP unit bench remains 131 cycles and
 its physical path adds no CP-VM requests. The CP-VM counters/evidence live in
 the free window `0x1600..0x1630`, checked disjoint by `tests/test_host_regs.py`.
 Remaining gaps: shared GPU MMU/TLB hierarchy, ATS/PRI, two-stage translation,
-DMA/copy-engine translation, packet-stream mode (A1b) and dedicated queue
-engines (A1c).
+DMA/copy-engine translation and dedicated queue engines (A1c).
+
+A1b evidence markers (additive packet-stream ring; concept in
+`docs/22-modern-gpu-architecture.md` A1b, ABI in `docs/cp-abi.md` §2.1/§9.8,
+MMIO in `docs/perf.md` §3.8): `tests/cp/run_pkt.sh` is the directed CP bench
+(legacy ring regression unchanged, packet ring NOP/DISPATCH/FENCE/DRAW/
+WRITE_REG/TIMESTAMP matching legacy launch/raster/ROP/fence/scratch output,
+multi-packet with a line-crossing packet, ring wrap, translated VA packet ring
+with a second-line payload fetch, mixed legacy+packet contexts, and the
+negative fault matrix `0x4c`/`0x4d`/`0x4e`/`0x4f`/`0x50`/`0x51`/`0x42` with
+header/offset/opcode evidence and clearFault/reset recovery).
+`tests/run_packet_sim.py` is the full RTL system test: physical packet ring on
+context 0 and translated packet ring on context 1 both execute vecadd 32/32,
+fence-after works, capability/opcode registers and packet counters are
+checked, and a bad packet header on context 2 latches `0x4c` with evidence and
+recovers through in-place repair + `CP_CTX_CLEAR_FAULT`. It exits 77 without
+`AURORA_SIM` and is the `packet_ring_rtl` CTest row and `packet-rtl` in
+`tests/run_all_sim.sh`. Legacy context 0 remains the reset default and its
+directed cp_tb cycle/request counts are unchanged. Remaining: indirect
+command buffers inside packets, MCU firmware packet producer/mailbox path,
+descriptor-format extensions and dedicated queue engines (A1c).
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values
@@ -570,8 +594,10 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM + 16 MiB UMA/D
 | CP multi-context bench (G7; A1a adds page-table walks in phase 11) | `CP context test: 0 failure(s), 1480 cycles, 2 mem writes, 139 ctx0 active, 665 ctx1 active, 4 walk lines — PASS` (G7.6b adds directed CU-fault evidence phases 10/11; phase-11 translated no-op rings now walk through `mmuMem`) |
 | A1a CP-VM directed bench | `tests/cp/run_vm.sh`: `CP VM test: 0 failure(s), 926 cycles, 10 mem writes, 49 walk lines, 5 flush-asid pulses (legacy phase=22, translated phase=89 cycles) — PASS` (legacy physical, VA!=PA DISPATCH/FENCE/TIMESTAMP, same-VA isolation, auto/explicit ASID flush, precise `0x49`/`0x4a`/`0x4b` faults, recovery). Physical context 0 adds zero translation cycles; a translated CP metadata access adds a translation FSM round trip (3 cycles on a TLB hit in the RTL) plus walk-line latency on a miss |
 | A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` / CTest `cp_vm_rtl`: `PASS cpvm: vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2 fault=0x49(ctx2) tsA=0x28a tsB=0x313`; 962 total simulator cycles including script staging |
-| A1a host CTest + Python suite | `ctest --test-dir build/vulkan -E 'sim|rtl' -j4`: 36/36 pass (`cts_deqp_api` skipped); targeted `ctest -R '^(aisa_encoding|llvm_compiler|icd_lifetime|sim_backend_unit|cp_vm_rtl)$'`: 5/5 pass; `PYTHONPATH=sw python3 -m unittest discover -s tests`: 495 tests, 5 skipped, OK |
+| A1a host CTest + Python suite | `ctest --test-dir build/vulkan -E 'sim|rtl' -j4`: 36/36 pass (`cts_deqp_api` skipped); targeted `ctest -R '^(aisa_encoding|llvm_compiler|icd_lifetime|sim_backend_unit|cp_vm_rtl)$'`: 5/5 pass; `PYTHONPATH=sw python3 -m unittest discover -s tests`: 499 tests, 5 skipped, OK |
 | A1a regression reruns | `cp` benches (unit/context/preempt/VM), `preempt_rtl` (`savedWg=3, drain=92`), `run_gpu_mcu_sim` (84 stages, 65,298 cycles), smoke (vecadd 1,018 / saxpy 6,138 / shared_reduce 3,066), G3 slice, l1/l1i/l2 unit benches, L2 integration, fence slice and 32-seed random memory differential all PASS |
+| A1b packet-stream directed bench | `tests/cp/run_pkt.sh`: `CP packet test: 0 failure(s), 959 cycles, legacy=127 cycles, 76 packets, 110 payload dwords, 8 faults — PASS`; legacy cp_tb ring 131 cycles / 19 mem reqs (109-cycle ring alone); 7-command packet ring is 104 B / 119 cycles vs legacy 112 B / 109 cycles for identical launch/raster/ROP/fence/scratch outputs; covers multi-packet, 64-byte line crossing, ring wrap, translated VA packet ring with second-line payload fetch, mixed legacy+packet contexts, and fault codes `0x4c`/`0x4d`/`0x4e`/`0x4f`/`0x50`/`0x51`/`0x42` with header/offset/opcode evidence and clearFault/reset recovery |
+| A1b packet-stream full RTL | `python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim` / CTest `packet_ring_rtl`: `PASS packet: vecadd 32/32 (physical+translated), cap=0x10301 opcodes=0x1e7, c0 packets=5 payloads=11, c1 vm req=7 walks=3, fault=0x4c recovered head=0x8`; 1,224 simulator cycles total including script staging; `ctest --test-dir build/vulkan -R '^(packet_ring_rtl|cp_vm_rtl|preempt_rtl)$'` 3/3 pass; Python suite 499 tests, 5 skipped, OK; MCU 84 stages / 65,298 cycles, smoke (1,018 / 6,138 / 3,066), G3 slice (`g3_dual_mem` 297 grid cycles, max_pending=2) and Chisel 13/13 benches pass |
 | SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles (historical pre-A1a measurement; the SoC firmware identity maps its ring/descriptor pages, so A1a CP translation keeps the same VA path); isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
 | SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 211,097 cycles |
 | SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 10,697 cycles |
