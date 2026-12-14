@@ -920,13 +920,14 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "which 4x/8x MSAA owns; derivatives with MSAA are not "
                        "supported in this increment");
     }
-    if (job.topology > 5) {
+    if (job.topology > 9) {
         return failure(FaultCode::IllegalInstruction,
                        "primitive assembly supports triangle/point/line "
-                       "lists, strips and fans only");
+                       "lists, strips, fans and adjacency variants only");
     }
     const bool strip_topology = job.topology == 1 || job.topology == 2 ||
-                                job.topology == 5;
+                                job.topology == 5 || job.topology == 7 ||
+                                job.topology == 9;
     if (job.primitive_restart && !strip_topology) {
         return failure(FaultCode::IllegalInstruction,
                        "primitive restart is defined for strip topologies, "

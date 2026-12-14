@@ -1340,6 +1340,413 @@ bool test_primitives(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
     return true;
 }
 
+// G6.1 adjacency pixel test: each adjacency topology draws the same main
+// line/triangle geometry as its base topology, once direct and once indexed
+// with firstIndex/vertexOffset. Adjacency vertices are placed on-screen at
+// distinct positions and would change the image if they were rasterized. The
+// RTL CTest driver runs this on RefBackend and SimBackend and compares the
+// dumped adjacency images byte for byte.
+bool test_adjacency(GfxContext& ctx, VkRenderPass rp, const char* out_path) {
+    Image img;
+    if (!create_image(ctx, &img, kW, kH)) return false;
+    VkFramebuffer fb = VK_NULL_HANDLE;
+    if (!create_framebuffer(ctx, rp, img, &fb)) return false;
+
+    struct PairTopo {
+        const char* name;
+        VkPrimitiveTopology base;
+        VkPrimitiveTopology adj;
+        std::vector<Vertex> base_verts;
+        std::vector<Vertex> adj_verts;
+        float color[3];
+    };
+    auto V = [](float x, float y, float r, float g, float b) {
+        Vertex v{};
+        v.pos[0] = x;
+        v.pos[1] = y;
+        v.color[0] = r;
+        v.color[1] = g;
+        v.color[2] = b;
+        return v;
+    };
+    // Pixel-centre positions (derived from the current target size) keep the
+    // width-1 diamond-exit lines off pixel boundaries.
+    auto P = [&](float fx, float fy, float r, float g, float b) {
+        const float px = std::floor(fx * static_cast<float>(kW)) + 0.5f;
+        const float py = std::floor(fy * static_cast<float>(kH)) + 0.5f;
+        return V(px / kW * 2.0f - 1.0f, py / kH * 2.0f - 1.0f, r, g, b);
+    };
+    std::vector<PairTopo> pairs;
+    {
+        PairTopo p{"line_list_adjacency",
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY,
+                   {}, {}, {1.0f, 0.0f, 0.0f}};
+        const float r = p.color[0], g = p.color[1], b = p.color[2];
+        Vertex m0 = P(0.125f, 0.25f, r, g, b);
+        Vertex m1 = P(0.875f, 0.25f, r, g, b);
+        Vertex m2 = P(0.625f, 0.125f, r, g, b);
+        Vertex m3 = P(0.625f, 0.875f, r, g, b);
+        p.base_verts = {m0, m1, m2, m3};
+        p.adj_verts = {P(0.125f, 0.75f, r, g, b), m0, m1,
+                       P(0.875f, 0.75f, r, g, b),
+                       P(0.125f, 0.625f, r, g, b), m2, m3,
+                       P(0.875f, 0.625f, r, g, b)};
+        pairs.push_back(p);
+    }
+    {
+        PairTopo p{"line_strip_adjacency",
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY,
+                   {}, {}, {0.0f, 1.0f, 0.0f}};
+        const float r = p.color[0], g = p.color[1], b = p.color[2];
+        Vertex m0 = P(0.125f, 0.125f, r, g, b);
+        Vertex m1 = P(0.375f, 0.125f, r, g, b);
+        Vertex m2 = P(0.375f, 0.625f, r, g, b);
+        Vertex m3 = P(0.875f, 0.625f, r, g, b);
+        p.base_verts = {m0, m1, m2, m3};
+        p.adj_verts = {P(0.875f, 0.875f, r, g, b), m0, m1, m2, m3,
+                       P(0.125f, 0.875f, r, g, b)};
+        pairs.push_back(p);
+    }
+    {
+        PairTopo p{"triangle_list_adjacency",
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+                   {}, {}, {0.0f, 0.0f, 1.0f}};
+        const float r = p.color[0], g = p.color[1], b = p.color[2];
+        Vertex t0 = V(-0.75f, -0.6f, r, g, b);
+        Vertex t1 = V(0.75f, -0.6f, r, g, b);
+        Vertex t2 = V(0.0f, 0.7f, r, g, b);
+        p.base_verts = {t0, t1, t2};
+        p.adj_verts = {t0, V(0.8f, 0.7f, r, g, b),
+                       t1, V(-0.8f, 0.7f, r, g, b),
+                       t2, V(0.0f, -0.75f, r, g, b)};
+        pairs.push_back(p);
+    }
+    {
+        PairTopo p{"triangle_strip_adjacency",
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP,
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+                   {}, {}, {1.0f, 1.0f, 0.0f}};
+        const float r = p.color[0], g = p.color[1], b = p.color[2];
+        Vertex b0 = V(-0.75f, -0.6f, r, g, b);
+        Vertex b1 = V(-0.1f, -0.6f, r, g, b);
+        Vertex b2 = V(-0.75f, 0.5f, r, g, b);
+        Vertex b3 = V(-0.1f, 0.5f, r, g, b);
+        p.base_verts = {b0, b1, b2, b3};
+        p.adj_verts = {b0, V(0.8f, 0.8f, r, g, b),
+                       b1, V(0.8f, -0.8f, r, g, b),
+                       b2, V(-0.8f, 0.8f, r, g, b),
+                       b3, V(0.8f, 0.2f, r, g, b)};
+        pairs.push_back(p);
+    }
+
+    std::vector<VkPipeline> pipes;
+    bool ok = true;
+    for (const PairTopo& p : pairs) {
+        for (VkPrimitiveTopology t : {p.base, p.adj}) {
+            VkPipeline pipe = VK_NULL_HANDLE;
+            if (!create_graphics_pipeline(ctx, rp, &pipe, t)) {
+                ok = false;
+                break;
+            }
+            pipes.push_back(pipe);
+        }
+        if (!ok) break;
+    }
+    if (!ok) return false;
+
+    auto render_case = [&](VkPipeline pipe, const std::vector<Vertex>& verts,
+                           const std::vector<uint32_t>* indices,
+                           uint32_t first_index, int32_t vertex_offset,
+                           std::vector<uint8_t>* out) -> bool {
+        VkDeviceMemory vmem = VK_NULL_HANDLE;
+        VkBuffer vbuf = make_buffer(ctx, verts.size() * sizeof(Vertex),
+                                    VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vmem);
+        if (!vbuf) return false;
+        void* map = nullptr;
+        if (vkMapMemory(ctx.device, vmem, 0, VK_WHOLE_SIZE, 0, &map) !=
+            VK_SUCCESS) { ++g_failures; return false; }
+        std::memcpy(map, verts.data(), verts.size() * sizeof(Vertex));
+        vkUnmapMemory(ctx.device, vmem);
+        VkDeviceMemory imem = VK_NULL_HANDLE;
+        VkBuffer ibuf = VK_NULL_HANDLE;
+        if (indices) {
+            ibuf = make_buffer(ctx, indices->size() * 4,
+                               VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &imem);
+            if (!ibuf) return false;
+            void* imap = nullptr;
+            if (vkMapMemory(ctx.device, imem, 0, VK_WHOLE_SIZE, 0, &imap) !=
+                VK_SUCCESS) { ++g_failures; return false; }
+            std::memcpy(imap, indices->data(), indices->size() * 4);
+            vkUnmapMemory(ctx.device, imem);
+        }
+        bool r = true;
+        if (!run_commands(ctx)) r = false;
+        VkClearValue clear{};
+        clear.color.float32[3] = 1.0f;
+        VkRenderPassBeginInfo rbi{};
+        rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+        rbi.renderPass = rp;
+        rbi.framebuffer = fb;
+        rbi.renderArea = {{0, 0}, {kW, kH}};
+        rbi.clearValueCount = 1;
+        rbi.pClearValues = &clear;
+        vkCmdBeginRenderPass(ctx.cb, &rbi, VK_SUBPASS_CONTENTS_INLINE);
+        vkCmdBindPipeline(ctx.cb, VK_PIPELINE_BIND_POINT_GRAPHICS, pipe);
+        VkDeviceSize off = 0;
+        vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vbuf, &off);
+        if (indices) {
+            vkCmdBindIndexBuffer(ctx.cb, ibuf, 0, VK_INDEX_TYPE_UINT32);
+            vkCmdDrawIndexed(ctx.cb,
+                             static_cast<uint32_t>(indices->size() - first_index),
+                             1, first_index, vertex_offset, 0);
+        } else {
+            vkCmdDraw(ctx.cb, static_cast<uint32_t>(verts.size()), 1, 0, 0);
+        }
+        vkCmdEndRenderPass(ctx.cb);
+        if (r && !submit(ctx)) r = false;
+        if (r) *out = read_image_pixels(ctx, img);
+        vkDestroyBuffer(ctx.device, vbuf, nullptr);
+        vkFreeMemory(ctx.device, vmem, nullptr);
+        if (ibuf) {
+            vkDestroyBuffer(ctx.device, ibuf, nullptr);
+            vkFreeMemory(ctx.device, imem, nullptr);
+        }
+        return r && out->size() == static_cast<size_t>(kW) * kH * 4;
+    };
+
+    std::vector<uint8_t> all;
+    size_t dump_count = 0;
+    for (size_t pi = 0; pi < pairs.size(); ++pi) {
+        const PairTopo& p = pairs[pi];
+        VkPipeline base_pipe = pipes[2 * pi];
+        VkPipeline adj_pipe = pipes[2 * pi + 1];
+        for (int mode = 0; mode < 2; ++mode) {
+            bool indexed = mode == 1;
+            std::vector<Vertex> bv = p.base_verts;
+            std::vector<Vertex> av = p.adj_verts;
+            std::vector<uint32_t> bi, ai;
+            uint32_t first_index = 0;
+            int32_t vertex_offset = 0;
+            if (indexed) {
+                // Prepend a dummy vertex and index so firstIndex=1 skips it;
+                // vertexOffset=1 shifts the 0-based indices onto the real
+                // vertices at buffer slots 1..N.
+                Vertex dummy{};
+                dummy.color[0] = 0.0f;
+                dummy.color[1] = 0.0f;
+                dummy.color[2] = 0.0f;
+                bv.insert(bv.begin(), dummy);
+                av.insert(av.begin(), dummy);
+                bi.push_back(0);
+                for (uint32_t i = 0; i < p.base_verts.size(); ++i)
+                    bi.push_back(i);
+                ai.push_back(0);
+                for (uint32_t i = 0; i < p.adj_verts.size(); ++i)
+                    ai.push_back(i);
+                first_index = 1;
+                vertex_offset = 1;
+            }
+            std::vector<uint8_t> base_px, adj_px;
+            bool r = render_case(base_pipe, bv, indexed ? &bi : nullptr,
+                                 first_index, vertex_offset, &base_px);
+            r = r && render_case(adj_pipe, av, indexed ? &ai : nullptr,
+                                 first_index, vertex_offset, &adj_px);
+            if (!r) { ok = false; break; }
+            size_t diff = 0;
+            uint32_t nonblack = 0;
+            for (size_t i = 0; i < base_px.size(); ++i)
+                if (base_px[i] != adj_px[i]) ++diff;
+            for (size_t i = 0; i + 3 < adj_px.size(); i += 4)
+                if (adj_px[i] || adj_px[i + 1] || adj_px[i + 2]) ++nonblack;
+            EXPECT(diff == 0,
+                   (std::string("adjacency image equals base topology: ") +
+                    p.name + (indexed ? " indexed" : " direct")).c_str());
+            EXPECT(nonblack > 8,
+                   (std::string("adjacency draw covers pixels: ") +
+                    p.name + (indexed ? " indexed" : " direct")).c_str());
+            std::printf("adjacency %s %s: %u covered pixels, %zu byte "
+                        "differences vs base topology\n",
+                        p.name, indexed ? "indexed" : "direct", nonblack,
+                        diff);
+            if (diff || nonblack <= 8) ok = false;
+            all.insert(all.end(), adj_px.begin(), adj_px.end());
+            ++dump_count;
+        }
+    }
+
+    // Negative/validation matrix for adjacency topologies.
+    {
+        VkPipeline p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, false,
+                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_UNDEFINED, VK_CULL_MODE_BACK_BIT) &&
+                   p == VK_NULL_HANDLE,
+               "culling a line-list adjacency pipeline fails loudly");
+        p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, false,
+                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_UNDEFINED, VK_CULL_MODE_FRONT_BIT) &&
+                   p == VK_NULL_HANDLE,
+               "culling a line-strip adjacency pipeline fails loudly");
+        p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, false,
+                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                   VK_SAMPLE_COUNT_4_BIT) &&
+                   p == VK_NULL_HANDLE,
+               "4x MSAA line-list adjacency fails loudly");
+        p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, false,
+                   true, false, VK_FORMAT_R8G8B8A8_UNORM,
+                   VK_FORMAT_UNDEFINED, VK_CULL_MODE_NONE,
+                   VK_SAMPLE_COUNT_4_BIT) &&
+                   p == VK_NULL_HANDLE,
+               "4x MSAA line-strip adjacency fails loudly");
+        // Triangle adjacency shares the triangle culling/MSAA policy.
+        p = VK_NULL_HANDLE;
+        if (create_graphics_pipeline(
+                ctx, rp, &p,
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, false,
+                false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_UNDEFINED, VK_CULL_MODE_BACK_BIT))
+            vkDestroyPipeline(ctx.device, p, nullptr);
+        else
+            ok = false;
+        p = VK_NULL_HANDLE;
+        if (create_graphics_pipeline(
+                ctx, rp, &p,
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY, false,
+                false, false, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_UNDEFINED, VK_CULL_MODE_FRONT_BIT))
+            vkDestroyPipeline(ctx.device, p, nullptr);
+        else
+            ok = false;
+        p = VK_NULL_HANDLE;
+        if (create_graphics_pipeline(
+                ctx, VK_NULL_HANDLE, &p,
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, false,
+                false, true, VK_FORMAT_R8G8B8A8_UNORM,
+                VK_FORMAT_UNDEFINED, VK_CULL_MODE_BACK_BIT,
+                VK_SAMPLE_COUNT_4_BIT))
+            vkDestroyPipeline(ctx.device, p, nullptr);
+        else
+            ok = false;
+        p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY, true,
+                   true),
+               "primitive restart on a line-list adjacency pipeline fails");
+        p = VK_NULL_HANDLE;
+        EXPECT(!create_graphics_pipeline(
+                   ctx, rp, &p,
+                   VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY, true,
+                   true),
+               "primitive restart on a triangle-list adjacency pipeline "
+               "fails");
+        p = VK_NULL_HANDLE;
+        if (create_graphics_pipeline(
+                ctx, rp, &p,
+                VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY, true))
+            vkDestroyPipeline(ctx.device, p, nullptr);
+        else
+            ok = false;
+    }
+
+    if (out_path) {
+        FILE* f = std::fopen(out_path, "wb");
+        if (!f) {
+            ++g_failures;
+            ok = false;
+        } else {
+            std::fwrite(all.data(), 1, all.size(), f);
+            std::fclose(f);
+        }
+    }
+    EXPECT(dump_count == pairs.size() * 2,
+           "all direct/indexed adjacency pairs were rendered");
+
+    // Out-of-range trailing adjacency index must fail submit even though the
+    // main triangle indices 0,2,4 are all inside the 5-vertex buffer.
+    {
+        const Vertex five[5] = {
+            {{-0.5f, -0.5f}, {1, 0, 0}}, {{0.5f, -0.5f}, {1, 0, 0}},
+            {{0.0f, 0.5f}, {1, 0, 0}}, {{-0.5f, 0.5f}, {1, 0, 0}},
+            {{0.5f, 0.5f}, {1, 0, 0}},
+        };
+        VkDeviceMemory vmem = VK_NULL_HANDLE, imem = VK_NULL_HANDLE;
+        VkBuffer vb = make_buffer(ctx, sizeof five,
+                                  VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, &vmem);
+        VkBuffer ib = make_buffer(ctx, 6 * 2,
+                                  VK_BUFFER_USAGE_INDEX_BUFFER_BIT, &imem);
+        void* vm = nullptr;
+        vkMapMemory(ctx.device, vmem, 0, VK_WHOLE_SIZE, 0, &vm);
+        std::memcpy(vm, five, sizeof five);
+        vkUnmapMemory(ctx.device, vmem);
+        const uint16_t window[6] = {0, 1, 2, 3, 4, 5};
+        void* im = nullptr;
+        vkMapMemory(ctx.device, imem, 0, VK_WHOLE_SIZE, 0, &im);
+        std::memcpy(im, window, sizeof window);
+        vkUnmapMemory(ctx.device, imem);
+        VkPipeline p = VK_NULL_HANDLE;
+        if (create_graphics_pipeline(
+                ctx, rp, &p,
+                VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY)) {
+            if (run_commands(ctx)) {
+                VkClearValue clear{};
+                clear.color.float32[3] = 1.0f;
+                VkRenderPassBeginInfo rbi{};
+                rbi.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
+                rbi.renderPass = rp;
+                rbi.framebuffer = fb;
+                rbi.renderArea = {{0, 0}, {kW, kH}};
+                rbi.clearValueCount = 1;
+                rbi.pClearValues = &clear;
+                vkCmdBeginRenderPass(ctx.cb, &rbi,
+                                     VK_SUBPASS_CONTENTS_INLINE);
+                vkCmdBindPipeline(ctx.cb,
+                                  VK_PIPELINE_BIND_POINT_GRAPHICS, p);
+                VkDeviceSize off = 0;
+                vkCmdBindVertexBuffers(ctx.cb, 0, 1, &vb, &off);
+                vkCmdBindIndexBuffer(ctx.cb, ib, 0, VK_INDEX_TYPE_UINT16);
+                vkCmdDrawIndexed(ctx.cb, 6, 1, 0, 0, 0);
+                vkCmdEndRenderPass(ctx.cb);
+                VK_CHECK(vkEndCommandBuffer(ctx.cb));
+                VkSubmitInfo si{};
+                si.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+                si.commandBufferCount = 1;
+                si.pCommandBuffers = &ctx.cb;
+                VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
+                EXPECT(r != VK_SUCCESS,
+                       "out-of-range adjacency vertex fails the submit");
+            }
+            vkDestroyPipeline(ctx.device, p, nullptr);
+        }
+        vkDestroyBuffer(ctx.device, vb, nullptr);
+        vkFreeMemory(ctx.device, vmem, nullptr);
+        vkDestroyBuffer(ctx.device, ib, nullptr);
+        vkFreeMemory(ctx.device, imem, nullptr);
+    }
+
+    for (VkPipeline p : pipes) vkDestroyPipeline(ctx.device, p, nullptr);
+    vkDestroyFramebuffer(ctx.device, fb, nullptr);
+    vkDestroyImageView(ctx.device, img.view, nullptr);
+    vkDestroyImage(ctx.device, img.image, nullptr);
+    vkFreeMemory(ctx.device, img.memory, nullptr);
+    return ok;
+}
+
 void dynamic_begin(GfxContext& ctx, const Image& color,
                    const VkClearValue& clear, bool clear_color = true,
                    int32_t area_w = static_cast<int32_t>(kW),
@@ -3392,24 +3799,41 @@ bool test_indexed_negative(GfxContext& ctx, VkRenderPass rp) {
     bool ok = true;
     {
         VkPipeline p = VK_NULL_HANDLE;
-        ok = ok && !create_graphics_pipeline(
+        // Adjacency topologies are supported without a geometry stage; list
+        // restart stays rejected while strip restart (including adjacency
+        // strips) is accepted.
+        ok = ok && create_graphics_pipeline(
                         ctx, rp, &p,
                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
-                        false, true);
-        EXPECT(p == VK_NULL_HANDLE, "triangle strip adjacency rejected");
+                        false);
+        EXPECT(p != VK_NULL_HANDLE, "triangle strip adjacency accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
         p = VK_NULL_HANDLE;
-        // G6.1c: restart is accepted for strips/fans but rejected for lists,
-        // where Vulkan requires primitiveRestartEnable to be VK_FALSE.
         ok = ok && create_graphics_pipeline(
                         ctx, rp, &p,
                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP, true);
         EXPECT(p != VK_NULL_HANDLE, "primitive restart strip accepted");
         if (p) vkDestroyPipeline(ctx.device, p, nullptr);
         p = VK_NULL_HANDLE;
+        ok = ok && create_graphics_pipeline(
+                        ctx, rp, &p,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY,
+                        true);
+        EXPECT(p != VK_NULL_HANDLE,
+               "primitive restart adjacency strip accepted");
+        if (p) vkDestroyPipeline(ctx.device, p, nullptr);
+        p = VK_NULL_HANDLE;
         ok = ok && !create_graphics_pipeline(
                         ctx, rp, &p,
                         VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, true, true);
         EXPECT(p == VK_NULL_HANDLE, "primitive restart list rejected");
+        p = VK_NULL_HANDLE;
+        ok = ok && !create_graphics_pipeline(
+                        ctx, rp, &p,
+                        VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY,
+                        true, true);
+        EXPECT(p == VK_NULL_HANDLE,
+               "primitive restart adjacency list rejected");
     }
     Image color;
     if (!create_image(ctx, &color, kW, kH)) return false;
@@ -5069,6 +5493,24 @@ int main() {
                "all ICD objects released (no leaks)");
         if (!ok || g_failures) return 1;
         std::printf("test_graphics primitives: PASS\n");
+        return 0;
+    }
+    if (std::getenv("AURORA_VK_ADJACENCY")) {
+        // G6.1 adjacency topology pixel/validation test. The RTL CTest driver
+        // runs this on RefBackend and SimBackend and compares dumps byte for
+        // byte.
+        const char* out = std::getenv("AURORA_VK_ADJACENCY_OUT");
+        if (!out) out = "adjacency.bin";
+        ok = ok && test_adjacency(ctx, rp, out);
+        if (depth_rp) vkDestroyRenderPass(ctx.device, depth_rp, nullptr);
+        if (rp) vkDestroyRenderPass(ctx.device, rp, nullptr);
+        vkDestroyCommandPool(ctx.device, ctx.pool, nullptr);
+        vkDestroyDevice(ctx.device, nullptr);
+        vkDestroyInstance(ctx.instance, nullptr);
+        EXPECT(aurora_icd_live_objects() == 0,
+               "all ICD objects released (no leaks)");
+        if (!ok || g_failures) return 1;
+        std::printf("test_graphics adjacency: PASS\n");
         return 0;
     }
     if (std::getenv("AURORA_VK_RASTER_RULES")) {

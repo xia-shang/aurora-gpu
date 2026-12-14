@@ -444,7 +444,11 @@ graphics tests print).  G6.10 adds the instance loop registers:
 
 Earlier offsets in the window (`0x2000..0x2080`) hold the clip input, index
 fetch, primitive-restart and viewport/cull configuration described in
-[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) §5.  None of these are part of
+[`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) §5.  `ASM_TOPOLOGY`
+(`0x205c`) is a 4-bit encoding: 0 triangle list, 1 triangle strip, 2 triangle
+fan, 3 point list, 4 line list, 5 line strip, 6 line list with adjacency,
+7 line strip with adjacency, 8 triangle list with adjacency, 9 triangle strip
+with adjacency; values 0..5 are unchanged.  None of these are part of
 `PERF_CTL.clear`, because they configure a draw rather than measure it.
 
 G6.11 adds two rasterizer job registers next to the interpolation/sample

@@ -8,8 +8,8 @@ host RefBackend and once on the RTL SimBackend. The executable writes the
 concatenated colour images; this driver requires byte-identical output from
 the two backends and that the RTL run really used the SimBackend and the RTL
 assembler/rasterizer. A second process per backend runs the negative matrix
-(adjacency/list-restart rejection, missing/invalid index buffer, out-of-range
-index).
+(list-restart rejection, adjacency accepted without a geometry stage,
+missing/invalid index buffer, out-of-range index).
 
 Usage: run_indexed_rtl.py <test_graphics> <icd.json> <outdir>
 Exit: 0 pass, 1 failure, 77 skip (no simulator).

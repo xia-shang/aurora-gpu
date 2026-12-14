@@ -406,10 +406,15 @@ struct RasterJob {
     // Unsupported counts are rejected by the backend.
     uint32_t samples = 1;
 
-    // G6.1b input assembly. `topology` is 0 triangle list, 1 triangle strip,
-    // 2 triangle fan. `prim_count` is the host-derived primitive count for the
-    // draw (vertex_count/3 or vertex_count-2 for a non-indexed draw, and the
-    // index-count equivalent when indexed). When `indexed` is set the
+    // G6.1b input assembly. `topology` follows the Vulkan primitive order:
+    // 0 triangle list, 1 triangle strip, 2 triangle fan, 3 point list,
+    // 4 line list, 5 line strip, 6 line list with adjacency, 7 line strip
+    // with adjacency, 8 triangle list with adjacency, 9 triangle strip with
+    // adjacency. Adjacency windows fetch 4/6 vertices for validation but
+    // rasterize only the main line/triangle. `prim_count` is the host-derived
+    // primitive count for the draw (vertex_count/3 or vertex_count-2 for a
+    // non-indexed draw, and the index-count equivalent when indexed). When
+    // `indexed` is set the
     // assembler reads UINT16/UINT32 indices from `index_base` starting at
     // `index_first`, adds `vertex_offset`, and subtracts `vertex_base_index`
     // to address the staged vertex records (which the host fetched for the
