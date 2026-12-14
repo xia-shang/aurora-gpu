@@ -1895,7 +1895,24 @@ raster 18,349 / FS 71,657 / ROP 56,269 (2,048 fragments)),
 `msaa_pipeline` (host fixed patterns, edge/interior coverage, per-sample depth,
 exact average, explicit resolve, 1× regression, validation: PASS including the
 8× sample-1,3,4,5 split) and `demo_msaa` (256×256 1×/4× PNG comparison
-unchanged). Remaining G6 MSAA work: per-sample shading, MSAA+stencil and a
+unchanged). **G6.12 MRT+MSAA evidence:** the raw `msaa_rtl` row adds 2- and
+4-target RGBA8 batches at 4× and 8× (224/226 fragments; raster 4,054; FS
+13,299/14,323; ROP 17,313/31,649 at 4× and 18,337/32,673 at 8× cycles) and
+checks every per-sample colour (4,096/8,192 B), depth (4,096 B), and
+per-attachment resolve (1,024/2,048 B) against the independent model, while
+the single-target 4×/8× regressions stay byte-exact (raster 89,046; FS
+168,947/169,971; ROP 385,965/412,589). `mrt_msaa_host` passes the 2/4-target
+4×/8× edge, mask, blend, clear, resolve-average and negative matrix;
+`mrt_msaa_rtl` passes in 429.29 s with 28 dumps and 0 RefBackend-vs-RTL byte
+differences, 64/65 fragments per draw, ROP 6,049 cycles for 2 targets and
+9,121 cycles for 4 targets in one batched job at both sample counts (raster
+1,010, assembler+raster 1,953, FS 12,265/18,409; early-Z/Hi-Z off).
+`msaa_pipeline_rtl` stays green (3,363.27 s), as do targeted `mrt_rtl`
+(301.13 s), `rop_v2_rtl` (221.97 s) and `earlyz_rtl` (265.81 s). Render-pass
+`pResolveAttachments` accepts one 1× resolve per colour attachment in
+canonical index order (all-or-none); partial resolves use
+`vkCmdResolveImage` per attachment. Remaining G6 MSAA work: per-sample
+shading, MSAA+stencil, non-RGBA8 MSAA colour, ROP MSAA fast-clear and a
 depth-resolve extension path.
 
 **Deliverables:** primitive assembly; rasterizer v2; ROP v2; MSAA; TMU;
