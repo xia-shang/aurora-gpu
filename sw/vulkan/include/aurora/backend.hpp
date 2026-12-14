@@ -508,12 +508,19 @@ struct RopJob {
     uint32_t write_mask1 = 0xF;
     uint32_t write_mask2 = 0xF;
     uint32_t write_mask3 = 0xF;
-    // G6.5 fixed-pattern MSAA. `samples` is 1, 4 or 8; at 4x/8x colour and
-    // depth are N interleaved u32 samples per pixel and the ROP writes the
-    // exact average into `resolve_base` when `resolve_enable` is set.
+    uint32_t clear_color0_1 = 0;
+    uint32_t clear_color0_2 = 0;
+    uint32_t clear_color0_3 = 0;
+    // G6.5/G6.12 fixed-pattern MSAA. `samples` is 1, 4 or 8; at 4x/8x each
+    // active colour target (1..4 RGBA8) and depth are N interleaved u32
+    // samples per pixel and the ROP writes each target's exact average into
+    // its own resolve base when `resolve_enable` is set.
     uint32_t samples = 1;
     uint32_t sample_mask = 0xF;
     uint64_t resolve_base = 0;
+    uint64_t resolve_base1 = 0;
+    uint64_t resolve_base2 = 0;
+    uint64_t resolve_base3 = 0;
     bool resolve_enable = false;
     // G6.3: depth-test-only pass. The ROP compacts surviving fragment records
     // in place and writes the survivor count to `count_addr`. The normal ROP

@@ -235,8 +235,9 @@ def skip(message: str) -> None:
 
 
 def rop_script(fields: list[int]) -> str:
+    addr_fields = (0, 1, 2, 3, 29, 39, 43, 47, 51, 52, 53)
     return "O " + " ".join(
-        f"0x{v:x}" if i in (0, 1, 2, 3, 29) else str(v)
+        f"0x{v:x}" if i in addr_fields else str(v)
         for i, v in enumerate(fields))
 
 
@@ -330,6 +331,238 @@ D 0x{RESOLVE_BASE:x} {len(want_resolve)} {args.out}/{tag}_resolve.bin
     return count, len(want_color), len(want_depth), len(want_resolve)
 
 
+# ---------------------------------------------------------------------------
+# G6.12 raw RTL MRT + MSAA (2 and 4 RGBA8 targets at 4x and 8x)
+# ---------------------------------------------------------------------------
+
+MRT_W = 16
+MRT_H = 8
+MRT_EDGE = 8.5
+MRT_FRAG_BASE = 0x10000
+MRT_COLOR_BASE = 0x200000
+MRT_COLOR_STRIDE = 0x10000
+MRT_DEPTH_BASE = 0x240000
+MRT_RESOLVE_BASE = 0x250000
+MRT_RESOLVE_STRIDE = 0x10000
+
+# Per-target blend modes and channel masks exercised in the batched job.
+MRT_TARGET_STATE = [
+    (0, 0xF),  # RGBA8 replace
+    (1, 0x7),  # src-alpha, RGB only (alpha keeps destination)
+    (2, 0xB),  # additive, R/G/A only (B keeps destination)
+    (3, 0x5),  # min, R/B only (G/A keep destination)
+]
+
+
+def mrt_triangles():
+    w, h = float(MRT_W), float(MRT_H)
+    far = [
+        [(0, 0, DEPTH_FAR, RED), (w, 0, DEPTH_FAR, RED),
+         (w, h, DEPTH_FAR, RED)],
+        [(0, 0, DEPTH_FAR, RED), (w, h, DEPTH_FAR, RED),
+         (0, h, DEPTH_FAR, RED)],
+    ]
+    near = [
+        [(0, 0, DEPTH_NEAR, GREEN), (MRT_EDGE, 0, DEPTH_NEAR, GREEN),
+         (MRT_EDGE, h, DEPTH_NEAR, GREEN)],
+        [(0, 0, DEPTH_NEAR, GREEN), (MRT_EDGE, h, DEPTH_NEAR, GREEN),
+         (0, h, DEPTH_NEAR, GREEN)],
+    ]
+    return far, near
+
+
+def mrt_source_words(vertex_color: int, color_count: int) -> list[int]:
+    # Mirrors tests/programs/gfx_msaa_mrt_fs.s.
+    words = [
+        vertex_color & M32,
+        (vertex_color ^ 0x00FF00) & M32,
+        (vertex_color << 1) & M32,
+        (vertex_color ^ 0x010101) & M32,
+    ]
+    return words[:color_count]
+
+
+def mrt_prefill(t: int, pixel: int, s: int) -> int:
+    r = (pixel * 37 + s * 53 + t * 17 + 11) & 0xFF
+    g = (pixel * 11 + s * 29 + t * 23 + 97) & 0xFF
+    b = (pixel * 7 + s * 61 + t * 31 + 151) & 0xFF
+    a = (pixel * 5 + s * 13 + t * 41 + 199) & 0xFF
+    return (a << 24) | (b << 16) | (g << 8) | r
+
+
+def mrt_expected(positions, color_count: int):
+    from test_rop_model import COLOR_RGBA8, blend_color
+    samples = len(positions)
+    far, near = mrt_triangles()
+    tri_list = far + near
+    pixels = MRT_W * MRT_H
+    colors = []
+    for t in range(color_count):
+        buf = bytearray(pixels * 4 * samples)
+        for p in range(pixels):
+            for s in range(samples):
+                struct.pack_into("<I", buf, (p * samples + s) * 4,
+                                 mrt_prefill(t, p, s))
+        colors.append(buf)
+    depth = bytearray(pixels * 4 * samples)
+    for p in range(pixels):
+        for s in range(samples):
+            struct.pack_into("<I", depth, (p * samples + s) * 4, 0xFFFFFF)
+    frag_count = 0
+    for tri in tri_list:
+        tri_depth = tri[0][2]
+        tri_color = tri[0][3]
+        src_words = mrt_source_words(tri_color, color_count)
+        for y in range(MRT_H):
+            for x in range(MRT_W):
+                mask = sample_mask(tri, x, y, positions)
+                if not mask:
+                    continue
+                frag_count += 1
+                pixel = y * MRT_W + x
+                for s in range(samples):
+                    if not (mask >> s) & 1:
+                        continue
+                    off = (pixel * samples + s) * 4
+                    dst_depth = struct.unpack_from("<I", depth, off)[0] & 0xFFFFFF
+                    if tri_depth < dst_depth:
+                        struct.pack_into("<I", depth, off, tri_depth)
+                        for t in range(color_count):
+                            dst = struct.unpack_from("<I", colors[t], off)[0]
+                            mode, wmask = MRT_TARGET_STATE[t]
+                            out = blend_color(mode, src_words[t], dst, wmask,
+                                              COLOR_RGBA8)
+                            struct.pack_into("<I", colors[t], off, out)
+    resolves = []
+    for t in range(color_count):
+        res = bytearray(pixels * 4)
+        for p in range(pixels):
+            for c in range(4):
+                total = 0
+                for s in range(samples):
+                    total += colors[t][(p * samples + s) * 4 + c]
+                res[p * 4 + c] = (total + samples // 2) // samples
+        resolves.append(res)
+    return frag_count, colors, depth, resolves
+
+
+def mrt_rop_fields(samples: int, color_count: int) -> list[int]:
+    mask = 0xFF if samples == 8 else 0xF
+    f = [0] * 57
+    f[0] = MRT_FRAG_BASE
+    f[1] = MRT_COLOR_BASE
+    f[2] = MRT_DEPTH_BASE
+    f[3] = COUNT
+    f[4] = MRT_W
+    f[5] = MRT_H
+    f[6] = 1          # depth enable
+    f[7] = 1          # depth write
+    f[8] = 0          # LESS
+    f[9] = 0          # target 0 blend none
+    f[10] = 0xF       # target 0 mask
+    f[11] = 0         # RGBA8
+    f[12] = 0         # D24 storage
+    f[27] = samples
+    f[28] = mask
+    f[29] = MRT_RESOLVE_BASE
+    f[30] = 1         # resolve enable
+    f[38] = color_count
+    for t in range(1, 4):
+        base_idx = 39 + (t - 1) * 4
+        f[base_idx] = MRT_COLOR_BASE + t * MRT_COLOR_STRIDE
+        f[base_idx + 1] = 0
+        mode, wmask = MRT_TARGET_STATE[t]
+        f[base_idx + 2] = mode
+        f[base_idx + 3] = wmask
+        f[50 + t] = MRT_RESOLVE_BASE + t * MRT_RESOLVE_STRIDE
+    return f
+
+
+def mrt_build_image(fs_code: bytes, samples: int) -> tuple[bytearray, int]:
+    far, near = mrt_triangles()
+    image = bytearray(MRT_RESOLVE_BASE + 4 * MRT_RESOLVE_STRIDE)
+    image[CODE_BASE:CODE_BASE + len(fs_code)] = fs_code
+    off = VBASE
+    for tri in far + near:
+        image[off:off + 128] = triangle_record(tri)
+        off += 128
+    for t in range(4):
+        for p in range(MRT_W * MRT_H):
+            for s in range(samples):
+                struct.pack_into(
+                    "<I", image,
+                    MRT_COLOR_BASE + t * MRT_COLOR_STRIDE +
+                    (p * samples + s) * 4, mrt_prefill(t, p, s))
+                struct.pack_into(
+                    "<I", image, MRT_DEPTH_BASE + (p * samples + s) * 4,
+                    0xFFFFFF)
+    return image, off - VBASE
+
+
+def run_mrt_case(sim: str, args: argparse.Namespace, fs_code: bytes,
+                 samples: int, color_count: int, positions) -> None:
+    frags, want_colors, want_depth, want_resolves = mrt_expected(
+        positions, color_count)
+    image, _ = mrt_build_image(fs_code, samples)
+    fs_grid = (frags + 31) // 32
+    tag = f"mrt_s{samples}_t{color_count}"
+    raster = (f"R 0x{VBASE:x} 4 0x{MRT_FRAG_BASE:x} 0x{COUNT:x} "
+              f"{MRT_W} {MRT_H} 0 0 {MRT_W} {MRT_H} 0 0 0 {samples}\n")
+    script = f"""# G6.12 {samples}x MSAA MRT ({color_count} RGBA8 targets)
+{raster}L 0x{CODE_BASE:x} {fs_grid} 32 0x{CONST_BASE:x} 0x0
+{rop_script(mrt_rop_fields(samples, color_count))}
+D 0x{COUNT:x} 4 {args.out}/{tag}_count.bin
+D 0x{MRT_DEPTH_BASE:x} {len(want_depth)} {args.out}/{tag}_depth.bin
+"""
+    for t in range(color_count):
+        script += (f"D 0x{MRT_COLOR_BASE + t * MRT_COLOR_STRIDE:x} "
+                   f"{len(want_colors[t])} {args.out}/{tag}_color{t}.bin\n")
+        script += (f"D 0x{MRT_RESOLVE_BASE + t * MRT_RESOLVE_STRIDE:x} "
+                   f"{len(want_resolves[t])} {args.out}/{tag}_resolve{t}.bin\n")
+    proc = run_sim(args.sim, image, script, args.out, tag, args.max_cycles)
+    sys.stdout.write(proc.stderr)
+    if proc.returncode != 0:
+        raise SystemExit(f"simulator exited {proc.returncode}")
+
+    count = read_u32(os.path.join(args.out, f"{tag}_count.bin"))
+    check(f"{tag} fragment count", count == frags,
+          f"rtl {count} == model {frags}")
+    got_depth = open(os.path.join(args.out, f"{tag}_depth.bin"), "rb").read()
+    check(f"{tag} depth attachment", got_depth == bytes(want_depth),
+          f"every per-sample 24-bit depth matches the model "
+          f"({len(want_depth)} B)")
+    for t in range(color_count):
+        got_color = open(os.path.join(args.out,
+                                      f"{tag}_color{t}.bin"), "rb").read()
+        check(f"{tag} colour target {t}", got_color == bytes(want_colors[t]),
+              f"per-sample RGBA8 bytes match the model "
+              f"({len(want_colors[t])} B)")
+        got_res = open(os.path.join(args.out,
+                                    f"{tag}_resolve{t}.bin"), "rb").read()
+        check(f"{tag} resolve target {t}", got_res == bytes(want_resolves[t]),
+              f"exact Nx->1x average ({len(want_resolves[t])} B)")
+    # Directed evidence: target 0 has replace blending, so its resolved edge
+    # must split near/far evenly at x=8.5 and its interior/exterior columns
+    # must be pure near/far.
+    res0 = open(os.path.join(args.out, f"{tag}_resolve0.bin"), "rb").read()
+    def res0_at(x: int, y: int):
+        off = (y * MRT_W + x) * 4
+        return tuple(res0[off:off + 4])
+    near_count = sum(1 for ox, oy in positions if (8 + ox) < MRT_EDGE)
+    check(f"{tag} edge split", 0 < near_count < samples,
+          f"near samples {near_count} of {samples}")
+    for y in (0, MRT_H // 2, MRT_H - 1):
+        check(f"{tag} interior x=7 y={y}", res0_at(7, y) == (0, 255, 0, 255),
+              f"{res0_at(7, y)}")
+        check(f"{tag} edge x=8 y={y}", res0_at(8, y) == (128, 128, 0, 255),
+              f"{res0_at(8, y)}")
+        check(f"{tag} exterior x=9 y={y}", res0_at(9, y) == (255, 0, 0, 255),
+              f"{res0_at(9, y)}")
+    print(f"info {tag}: {frags} fragments, {color_count} colour targets, "
+          f"{len(want_colors[0]) * color_count} colour bytes, "
+          f"{len(want_resolves[0]) * color_count} resolve bytes")
+
+
 def expect_fault(sim: str, image: bytes, script: str, args: argparse.Namespace,
                  name: str, block: str) -> None:
     proc = run_sim(args.sim, image, script, args.out, name, args.max_cycles)
@@ -357,6 +590,18 @@ def main() -> int:
     # 4x regression first, then the new 8x case, both byte-exact.
     run_case(args.sim, args, fs_code, 4, SAMPLES4)
     run_case(args.sim, args, fs_code, 8, SAMPLES8)
+
+    # G6.12 raw MRT + MSAA: 2 and 4 RGBA8 targets at 4x and 8x. The shader
+    # writes four distinct target source words so per-target blend/mask makes
+    # every attachment and its per-attachment resolve independently checkable.
+    mrt_src = os.path.join(ROOT, "tests/programs/gfx_msaa_mrt_fs.s")
+    mrt_img = os.path.join(args.out, "msaa_mrt_fs.img")
+    assemble(mrt_src, os.path.join(args.out, "msaa_mrt_fs.hex"), mrt_img)
+    mrt_code = open(mrt_img, "rb").read()
+    for samples, positions in ((4, SAMPLES4), (8, SAMPLES8)):
+        for color_count in (2, 4):
+            run_mrt_case(args.sim, args, mrt_code, samples, color_count,
+                         positions)
 
     image4, _ = build_image(fs_code, 4)
     image8, _ = build_image(fs_code, 8)
@@ -394,6 +639,13 @@ def main() -> int:
     fmt8[11] = 1
     expect_fault(args.sim, image8, rop_script(fmt8) + "\n", args,
                  "msaa8_rgb10a2", "rop")
+    # G6.12: a secondary MSAA target may not be non-RGBA8 either; this must
+    # fault loudly instead of aliasing samples into a 32-bit format.
+    mrt_fmt = mrt_rop_fields(4, 2)
+    mrt_fmt[40] = 1  # target 1 RGB10A2 with 4x MSAA
+    mrt_bad_img, _ = mrt_build_image(mrt_code, 4)
+    expect_fault(args.sim, mrt_bad_img, rop_script(mrt_fmt) + "\n", args,
+                 "mrt_msaa_nonrgba8", "rop")
     ez8 = rop_fields(8)
     ez8 += [1, 0]  # field 31 = earlyZ, field 32 = countOut
     expect_fault(args.sim, image8, rop_script(ez8) + "\n", args,

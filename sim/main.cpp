@@ -113,9 +113,15 @@ static constexpr uint16_t REG_ROP_BLEND_MODE3 = 0x046c;
 static constexpr uint16_t REG_ROP_WRITE_MASK1 = 0x0470;
 static constexpr uint16_t REG_ROP_WRITE_MASK2 = 0x0474;
 static constexpr uint16_t REG_ROP_WRITE_MASK3 = 0x0478;
+static constexpr uint16_t REG_ROP_CLEAR_COLOR0_1 = 0x047c;
+static constexpr uint16_t REG_ROP_CLEAR_COLOR0_2 = 0x0480;
+static constexpr uint16_t REG_ROP_CLEAR_COLOR0_3 = 0x0484;
 static constexpr uint16_t REG_ROP_SAMPLE_MASK = 0x043c;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE = 0x0440;
 static constexpr uint16_t REG_ROP_RESOLVE_ENABLE = 0x0444;
+static constexpr uint16_t REG_ROP_RESOLVE_BASE1 = 0x0488;
+static constexpr uint16_t REG_ROP_RESOLVE_BASE2 = 0x048c;
+static constexpr uint16_t REG_ROP_RESOLVE_BASE3 = 0x0490;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -1724,6 +1730,13 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_COLOR_FORMAT3, (uint32_t)num(48, 0) & 3u);
       host_write(REG_ROP_BLEND_MODE3, (uint32_t)num(49, 0) & 0xFu);
       host_write(REG_ROP_WRITE_MASK3, (uint32_t)num(50, 0xF) & 0xFu);
+      // G6.12 per-target resolve bases and MRT clear words.
+      host_write(REG_ROP_RESOLVE_BASE1, (uint32_t)num(51, 0));
+      host_write(REG_ROP_RESOLVE_BASE2, (uint32_t)num(52, 0));
+      host_write(REG_ROP_RESOLVE_BASE3, (uint32_t)num(53, 0));
+      host_write(REG_ROP_CLEAR_COLOR0_1, (uint32_t)num(54, 0));
+      host_write(REG_ROP_CLEAR_COLOR0_2, (uint32_t)num(55, 0));
+      host_write(REG_ROP_CLEAR_COLOR0_3, (uint32_t)num(56, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {

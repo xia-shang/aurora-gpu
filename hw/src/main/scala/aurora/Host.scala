@@ -156,6 +156,11 @@ object HostRegs {
   val ROP_CLEAR_COLOR0_1 = 0x047c  // RW target 1 clear word
   val ROP_CLEAR_COLOR0_2 = 0x0480  // RW target 2 clear word
   val ROP_CLEAR_COLOR0_3 = 0x0484  // RW target 3 clear word
+  // G6.12 per-target MSAA resolve bases. `ROP_RESOLVE_BASE` is target 0 and
+  // `ROP_RESOLVE_ENABLE` resolves every active target to its own base.
+  val ROP_RESOLVE_BASE1 = 0x0488   // RW target 1 1x resolve base
+  val ROP_RESOLVE_BASE2 = 0x048c   // RW target 2 1x resolve base
+  val ROP_RESOLVE_BASE3 = 0x0490   // RW target 3 1x resolve base
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

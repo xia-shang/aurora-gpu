@@ -1271,31 +1271,29 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     if (job.color_count < 1 || job.color_count > 4)
         return failure(FaultCode::IllegalInstruction,
                        "the RTL ROP accepts 1..4 colour attachments");
-    if (job.color_count > 1 && (job_msaa || job.resolve_enable))
-        return failure(FaultCode::IllegalInstruction,
-                       "the RTL ROP supports MRT only on the 1x path without "
-                       "an MSAA resolve");
-    // G6.8: colour formats other than RGBA8 are 1x render targets. RGBA16
-    // stores two u32 words per pixel. G6.9: every attachment is mapped; the
-    // ROP script receives each base address and format.
+    // G6.8/G6.9/G6.12: colour formats other than RGBA8 are 1x render
+    // targets. RGBA16 stores two u32 words per pixel. At 4x/8x every active
+    // target is N interleaved RGBA8 samples. Every active attachment is
+    // mapped; the ROP script receives each base address and format.
     const uint64_t color_bpp =
         job_msaa ? 4u : (job.color_format == 3u ? 8u : 4u);
     uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
     if ((!clear || (job.clear_mask & 1u)) &&
-        !map_address(rel, job.color_base, pixels * color_bpp,
+        !map_address(rel, job.color_base, pixels * color_bpp * sample_count,
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
     const uint64_t color_bpps[4] = {
-        color_bpp, job.color_format1 == 3u ? 8u : 4u,
-        job.color_format2 == 3u ? 8u : 4u,
-        job.color_format3 == 3u ? 8u : 4u};
+        color_bpp, job_msaa ? 4u : (job.color_format1 == 3u ? 8u : 4u),
+        job_msaa ? 4u : (job.color_format2 == 3u ? 8u : 4u),
+        job_msaa ? 4u : (job.color_format3 == 3u ? 8u : 4u)};
     const uint64_t color_bases[4] = {job.color_base, job.color_base1,
                                      job.color_base2, job.color_base3};
     uint64_t* color_imgs[4] = {&color_img, &color_img1, &color_img2,
                                &color_img3};
-    if (!clear) {
+    if (!clear || (job.clear_mask & 1u)) {
         for (uint32_t t = 1; t < job.color_count; ++t) {
-            if (!map_address(rel, color_bases[t], pixels * color_bpps[t],
+            if (!map_address(rel, color_bases[t],
+                             pixels * color_bpps[t] * sample_count,
                              color_imgs[t], &err))
                 return failure(FaultCode::PageFault,
                                "colour attachment " + std::to_string(t) +
@@ -1319,9 +1317,20 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     if (stencil_mapped &&
         !map_address(rel, job.stencil_base, pixels, &stencil_img, &err))
         return failure(FaultCode::PageFault, "stencil attachment: " + err);
-    if (job.resolve_enable &&
-        !map_address(rel, job.resolve_base, pixels * 4, &resolve_img, &err))
-        return failure(FaultCode::PageFault, "resolve attachment: " + err);
+    uint64_t resolve_img1 = 0, resolve_img2 = 0, resolve_img3 = 0;
+    const uint64_t resolve_bases[4] = {job.resolve_base, job.resolve_base1,
+                                       job.resolve_base2, job.resolve_base3};
+    uint64_t* resolve_imgs[4] = {&resolve_img, &resolve_img1, &resolve_img2,
+                                 &resolve_img3};
+    if (job.resolve_enable) {
+        for (uint32_t t = 0; t < job.color_count; ++t) {
+            if (!map_address(rel, resolve_bases[t], pixels * 4,
+                             resolve_imgs[t], &err))
+                return failure(FaultCode::PageFault,
+                               "resolve attachment " + std::to_string(t) +
+                                   ": " + err);
+        }
+    }
 
     // The ROP has no completion status of its own and the harness exits with
     // the kernel STATUS; prime it with a one-word EXIT kernel.
@@ -1376,7 +1385,16 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         hex64(job.color_count > 3 ? color_img3 : 0) + " " +
         std::to_string(job.color_format3 & 3u) + " " +
         std::to_string(job.blend_mode3 & 0xFu) + " " +
-        std::to_string(job.write_mask3 & 0xFu) + "\n";
+        std::to_string(job.write_mask3 & 0xFu) + " " +
+        hex64(job.resolve_enable && job.color_count > 1 ? resolve_img1 : 0) +
+        " " +
+        hex64(job.resolve_enable && job.color_count > 2 ? resolve_img2 : 0) +
+        " " +
+        hex64(job.resolve_enable && job.color_count > 3 ? resolve_img3 : 0) +
+        " " +
+        std::to_string(job.clear_color0_1) + " " +
+        std::to_string(job.clear_color0_2) + " " +
+        std::to_string(job.clear_color0_3) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))

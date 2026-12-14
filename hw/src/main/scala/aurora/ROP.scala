@@ -60,12 +60,19 @@ class RopConfig(c: AuroraConfig) extends Record {
   val samples = UInt(4.W)
   val sampleMask = UInt(8.W)
   val resolveBase = UInt(c.addrBits.W)
+  // G6.9/G6.12: per-target resolve bases for 1..4 colour attachments. A
+  // single-target resolve uses `resolveBase`; an MSAA MRT job resolves every
+  // active target to its own base when `resolveEnable` is set.
+  val resolveBase1 = UInt(c.addrBits.W)
+  val resolveBase2 = UInt(c.addrBits.W)
+  val resolveBase3 = UInt(c.addrBits.W)
   val resolveEnable = Bool()
-  // G6.9 multiple render targets (1x only). `colorCount` is 1..4. Target 0
-  // uses the legacy `colorBase`/`colorFormat`/`blendMode`/`writeMask` fields;
-  // targets 1..3 use the fields below. The batched job reads the fragment
-  // stream once and writes every target from the same depth-test decision.
-  // Source colours are record words 6 (target 0), 9, 10 and 11 (targets 1..3).
+  // G6.9/G6.12 multiple render targets (1x or 4x/8x MSAA). `colorCount` is
+  // 1..4. Target 0 uses the legacy `colorBase`/`colorFormat`/`blendMode`/
+  // `writeMask` fields; targets 1..3 use the fields below. The batched job
+  // reads the fragment stream once and writes every target from the same
+  // depth-test decision. Source colours are record words 6 (target 0), 9, 10
+  // and 11 (targets 1..3).
   val colorCount = UInt(3.W)
   val colorBase1 = UInt(c.addrBits.W)
   val colorBase2 = UInt(c.addrBits.W)
@@ -138,6 +145,9 @@ class RopConfig(c: AuroraConfig) extends Record {
     "samples"          -> samples,
     "sampleMask"       -> sampleMask,
     "resolveBase"      -> resolveBase,
+    "resolveBase1"     -> resolveBase1,
+    "resolveBase2"     -> resolveBase2,
+    "resolveBase3"     -> resolveBase3,
     "resolveEnable"    -> resolveEnable,
     "earlyZ"           -> earlyZ,
     "countOut"         -> countOut,
@@ -241,10 +251,12 @@ class RopConfig(c: AuroraConfig) extends Record {
   * covered sample in `sampleMask` is depth-tested against its own depth word
   * and, if it passes and `depthWrite` is set, written back with the sample's
   * own depth. The colour write changes exactly the passing samples. After the
-  * last fragment, `resolveEnable` reads the Nx RGBA8 colour and writes
-  * `round((s0+...+sN-1)/N)` per channel to `resolveBase`. MSAA+stencil,
-  * MSAA+fast-clear, RGBA16 colour and D24S8 are rejected as unsupported in
-  * this increment.
+  * last fragment, `resolveEnable` reads each active target's Nx RGBA8
+  * colour and writes `round((s0+...+sN-1)/N)` per channel to that target's
+  * resolve base (`resolveBase`, `resolveBase1..3`). MSAA supports 1..4 RGBA8
+  * colour targets sharing per-sample depth; MSAA+stencil, MSAA+fast-clear,
+  * non-RGBA8 colour targets and D24S8 are rejected as unsupported in this
+  * increment.
   *
   * ## Early-Z (G6.3)
   *
@@ -309,13 +321,14 @@ class RopConfig(c: AuroraConfig) extends Record {
   * result does not depend on replaying the stream and the cost is bounded by
   * `targets * fragments` colour accesses.
   *
-  * Only 32-bit colour formats are allowed in secondary targets (RGBA8,
-  * RGB10A2, sRGB8_ALPHA8). `RGBA16` remains a single-target format because it
-  * needs two source words per target. `samples > 1`, a resolve, and
-  * `colorCount > 4` fault with code 3. A multi-target fast clear fills every
-  * target sequentially with `clearColor0`, `clearColor0_1..3`; the ICD instead
-  * issues one clear job per attachment so its render-pass clear values stay
-  * independent.
+  * Only 32-bit colour formats are allowed in secondary targets at 1x (RGBA8,
+  * RGB10A2, sRGB8_ALPHA8). `RGBA16` remains a target-0 format because it
+  * needs two source words per target. At 4x/8x MSAA all active targets must
+  * be RGBA8 (the per-sample array is N*4 bytes/pixel per target); non-RGBA8
+  * targets, `colorCount > 4`, stencil and fast-clear fault with code 3. A
+  * multi-target fast clear fills every target sequentially with
+  * `clearColor0`, `clearColor0_1..3`; the ICD instead issues one clear job per
+  * attachment so its render-pass clear values stay independent.
   *
   * ## Memory behaviour
   *
@@ -439,7 +452,9 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val samples = RegInit(1.U(4.W))
   val sampleMask = RegInit(0xFF.U(8.W))
   val resolveBase = RegInit(0.U(c.addrBits.W))
+  val resolveBaseV = RegInit(VecInit(Seq.fill(4)(0.U(c.addrBits.W))))
   val resolveEnable = RegInit(false.B)
+  val resolveTarget = RegInit(0.U(2.W))
   // G6.3 early-Z mode and its counters.
   val earlyZ = RegInit(false.B)
   val countOut = RegInit(0.U(c.addrBits.W))
@@ -650,8 +665,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   val pixel = (fragY * width.pad(32) + fragX)(31, 0)
   // Current colour attachment (the batched job advances colorIdx after each
-  // target's read/modify/write). MSAA remains single-target.
+  // target's read/modify/write). MSAA batches the same 1..4 targets.
   val curColorBase = colorBaseV(colorIdx)
+  val curResolveColorBase = colorBaseV(resolveTarget)
+  val curResolveBase = resolveBaseV(resolveTarget)
   val curColorFormat = colorFormatV(colorIdx)
   val curSrcColor = Mux(colorIdx === 0.U, fragColor,
     Mux(colorIdx === 1.U, fragColor1,
@@ -835,11 +852,18 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // pixel then stay inside a single 64-byte line.
   val msaaStrideMask: UInt =
     Mux(io.cfg.samples === 8.U, 31.U(6.W), 15.U(6.W))
-  val colorMsaaAlignBad =
-    (io.cfg.samples === 4.U || io.cfg.samples === 8.U) &&
-      ((io.cfg.colorBase & msaaStrideMask) =/= 0.U)
+  val msaaMode =
+    io.cfg.samples === 4.U || io.cfg.samples === 8.U
+  val colorMsaaAlignBad = msaaMode && (
+    ((io.cfg.colorBase & msaaStrideMask) =/= 0.U) ||
+    (io.cfg.colorCount > 1.U &&
+      ((io.cfg.colorBase1 & msaaStrideMask) =/= 0.U)) ||
+    (io.cfg.colorCount > 2.U &&
+      ((io.cfg.colorBase2 & msaaStrideMask) =/= 0.U)) ||
+    (io.cfg.colorCount > 3.U &&
+      ((io.cfg.colorBase3 & msaaStrideMask) =/= 0.U)))
   val depthMsaaAlignBad =
-    (io.cfg.samples === 4.U || io.cfg.samples === 8.U) && depthUsed &&
+    msaaMode && depthUsed &&
       ((io.cfg.depthBase & msaaStrideMask) =/= 0.U)
   val badConfig =
     (io.cfg.widthIn === 0.U) || (io.cfg.widthIn > MaxDim.U) ||
@@ -866,17 +890,22 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // This increment owns RGBA8 colour and D24/D32 depth at 4x and 8x. Stencil,
   // fast-clear, RGBA16 and a resolve that is not an MSAA colour pass are
   // rejected instead of silently using the 1x layout.
+  val msaaBadColorFormat =
+    cfgMsaa && (
+      io.cfg.colorFormat =/= 0.U ||
+      (io.cfg.colorCount > 1.U && io.cfg.colorFormat1 =/= 0.U) ||
+      (io.cfg.colorCount > 2.U && io.cfg.colorFormat2 =/= 0.U) ||
+      (io.cfg.colorCount > 3.U && io.cfg.colorFormat3 =/= 0.U))
   val unsupported = ((io.cfg.stencilEnable || io.cfg.clearMask(2)) &&
                      io.cfg.depthFormat === 0.U) ||
     (cfgMsaa && io.cfg.stencilEnable) ||
     (cfgMsaa && io.cfg.clearMask.orR) ||
-    (cfgMsaa && io.cfg.colorFormat =/= 0.U) ||
+    msaaBadColorFormat ||
     (cfgMsaa && io.cfg.depthFormat === 1.U) ||
     (io.cfg.resolveEnable && !cfgMsaa) ||
-    // G6.9 MRT is the 1x, 32-bit-per-target path. MSAA+MRT and RGBA16 in a
-    // secondary target are rejected loudly instead of falling back.
-    (mrt && (io.cfg.samples =/= 1.U || io.cfg.resolveEnable ||
-             io.cfg.colorFormat1 === 3.U ||
+    // G6.9 MRT: RGBA16 is target-0 only in the batched path. MSAA batches
+    // 1..4 RGBA8 targets (checked above) with matching per-sample resolve.
+    (mrt && (io.cfg.colorFormat1 === 3.U ||
              (io.cfg.colorCount > 2.U && io.cfg.colorFormat2 === 3.U) ||
              (io.cfg.colorCount > 3.U && io.cfg.colorFormat3 === 3.U))) ||
     // G6.3 early-Z is the bounded 1x, no-stencil, no-clear/no-resolve pass.
@@ -970,7 +999,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         samples := io.cfg.samples
         sampleMask := io.cfg.sampleMask
         resolveBase := io.cfg.resolveBase
+        resolveBaseV := VecInit(Seq(io.cfg.resolveBase, io.cfg.resolveBase1,
+                                    io.cfg.resolveBase2, io.cfg.resolveBase3))
         resolveEnable := io.cfg.resolveEnable
+        resolveTarget := 0.U
         earlyZ := io.cfg.earlyZ
         countOut := io.cfg.countOut
         depthBoundsEnable := io.cfg.depthBoundsEnable
@@ -1575,6 +1607,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           state := sEzCountWr
         }.elsewhen(msaa && resolveEnable) {
           resolvePix := 0.U
+          resolveTarget := 0.U
           state := sResolveReq
         }.otherwise {
           state := sFinish
@@ -1591,7 +1624,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     is(sResolveReq) {
       io.mem.req.valid := true.B
       io.mem.req.bits.addr := alignDown64(
-        colorBase + (resolvePix << Mux(msaa8, 5.U, 4.U)))
+        curResolveColorBase + (resolvePix << Mux(msaa8, 5.U, 4.U)))
       when(io.mem.req.ready) { state := sResolveWait }
     }
 
@@ -1604,7 +1637,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     }
 
     is(sResolveWr) {
-      val base = (colorBase + (resolvePix << Mux(msaa8, 5.U, 4.U)))(5, 2)
+      val base =
+        (curResolveColorBase + (resolvePix << Mux(msaa8, 5.U, 4.U)))(5, 2)
       def avgCh(shift: Int): UInt = {
         val sum = (0 until 8).map { s =>
           Mux(s.U < sampleCount,
@@ -1615,7 +1649,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         ((sum + (denom >> 1)) / denom)(7, 0)
       }
       val out = Cat(avgCh(24), avgCh(16), avgCh(8), avgCh(0))
-      val addr = resolveBase + (resolvePix << 2)
+      val addr = curResolveBase + (resolvePix << 2)
       io.mem.req.valid := true.B
       io.mem.req.bits.write := true.B
       io.mem.req.bits.addr := alignDown64(addr)
@@ -1629,7 +1663,13 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         when(resolvePix + 1.U === (width.pad(32) * height.pad(32))) {
-          state := sFinish
+          when(resolveTarget < colorCount - 1.U) {
+            resolveTarget := resolveTarget + 1.U
+            resolvePix := 0.U
+            state := sResolveReq
+          }.otherwise {
+            state := sFinish
+          }
         }.otherwise {
           resolvePix := resolvePix + 1.U
           state := sResolveReq
