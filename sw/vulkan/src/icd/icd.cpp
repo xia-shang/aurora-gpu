@@ -4465,6 +4465,10 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     const bool ez_eligible =
         produced != 0 && samples == 1 && depth_image != nullptr &&
         p->graphics.depth_test_enable && !stencil_used &&
+        // G6.6f: a derivative-producing fragment record is two 64-byte lines,
+        // but the early-Z ROP walks 64-byte records; keep it on the late-Z
+        // path (the image is unchanged) instead of misreading line 1.
+        !fi.has_derivatives &&
         depth_func != 6u && depth_func != 7u && rtl_graphics_early_z();
     if (ez_eligible) {
         aurora::RopJob ez;
@@ -5311,7 +5315,8 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
     cfg.varying_deriv_offsets.assign(frag_locs.size(), 0u);
     if (fi.has_derivatives) {
         if (cfg.samples >= 4) {
-            *error = "vkCmdDraw: dFdx/dFdy/fwidth with 4x/8x MSAA is not "
+            *error = "vkCmdDraw: fragment derivatives (dFdx/dFdy/fwidth or "
+                     "implicit texture LOD) with 4x/8x MSAA are not "
                      "supported in this increment";
             return VK_ERROR_FEATURE_NOT_PRESENT;
         }
