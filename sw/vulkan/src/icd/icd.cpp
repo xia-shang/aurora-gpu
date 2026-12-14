@@ -890,14 +890,22 @@ uint32_t format_row_count(VkFormat format, uint32_t height) {
     return is_bc_image_format(format) ? (height + 3) / 4 : height;
 }
 
-// Formats the sampled-image path (TEX/TLD) accepts: UNORM and sRGB share the
-// same 4-byte layout, only the decode differs; BC1..BC5 blocks decode to
-// RGBA8 before filtering.  Integer RGBA8 formats are intentionally absent:
-// the SPIR-V path has no integer sampler type, so they fail loudly instead of
-// returning silently wrong floats.
+// Formats the float sampled-image path (TEX/TLD) accepts: UNORM and sRGB share
+// the same 4-byte layout, only the decode differs; BC1..BC5 blocks decode to
+// RGBA8 before filtering.  Integer RGBA8 formats are sampled through the
+// companion usampler2D/isampler2D path below.
 bool is_sampled_color_format(VkFormat format) {
     return is_color_image_format(format) || is_srgb_image_format(format) ||
            is_bc_image_format(format);
+}
+
+// G6.6g: integer sampled formats.  The RTL/emulator TMU implements RGBA8
+// UINT/SINT (nearest-only, mip 0, raw 32-bit lanes); R8/RG8 integer formats
+// are not expressible by the 4-bit RGBA8 TEX format encoding and stay
+// rejected loudly.
+bool is_integer_sampled_format(VkFormat format) {
+    return format == VK_FORMAT_R8G8B8A8_UINT ||
+           format == VK_FORMAT_R8G8B8A8_SINT;
 }
 
 // G6.6e shadow-sampled formats: one depth/R channel compared against a
@@ -990,8 +998,10 @@ bool rtl_depth_format(VkFormat format, uint32_t* out) {
 }
 
 bool is_supported_image_format(VkFormat format) {
-    return is_sampled_color_format(format) || is_numeric_color_format(format) ||
-           is_shadow_sample_format(format) || is_depth_image_format(format);
+    return is_sampled_color_format(format) ||
+           is_integer_sampled_format(format) ||
+           is_numeric_color_format(format) || is_shadow_sample_format(format) ||
+           is_depth_image_format(format);
 }
 
 bool is_supported_color_layout(VkImageLayout layout) {
@@ -1051,6 +1061,15 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
         return usage != 0 && (usage & ~bc_allowed) == 0;
+    }
+    if (is_integer_sampled_format(format)) {
+        // Integer sampled images are upload/sample only: no attachment,
+        // storage or blend path.
+        const VkImageUsageFlags int_allowed =
+            VK_IMAGE_USAGE_SAMPLED_BIT |
+            VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+            VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+        return usage != 0 && (usage & ~int_allowed) == 0;
     }
     if (is_srgb_image_format(format)) {
         // G6.8: the ROP encodes sRGB writes, so an sRGB attachment is now a
@@ -2168,11 +2187,88 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                          "compareEnable";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
-            if (!is_sampled_color_format(image->info.format) && !shadow_image) {
-                *error = "sampled image must be RGBA8 UNORM/SRGB, "
+            const bool integer_image =
+                is_integer_sampled_format(image->info.format);
+            if (!is_sampled_color_format(image->info.format) &&
+                !shadow_image && !integer_image) {
+                *error = "sampled image must be RGBA8 UNORM/SRGB/UINT/SINT, "
                          "BC1/BC2/BC3/BC4/BC5 or a shadow R8/R16/D16/D32 "
                          "format";
                 return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            // The SPIR-V sampled type must match the image format class:
+            // usampler2D requires UINT, isampler2D requires SINT, and plain
+            // sampler2D requires a non-integer format.
+            if (b.sampled == aurora::BindingSlot::SampledType::Uint &&
+                image->info.format != VK_FORMAT_R8G8B8A8_UINT) {
+                *error = "usampler2D binding requires a "
+                         "VK_FORMAT_R8G8B8A8_UINT sampled image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (b.sampled == aurora::BindingSlot::SampledType::Sint &&
+                image->info.format != VK_FORMAT_R8G8B8A8_SINT) {
+                *error = "isampler2D binding requires a "
+                         "VK_FORMAT_R8G8B8A8_SINT sampled image";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (b.sampled == aurora::BindingSlot::SampledType::Float &&
+                integer_image) {
+                *error = "float sampler2D binding cannot sample an integer "
+                         "format image (use usampler2D/isampler2D)";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            if (integer_image) {
+                if (image->info.mipLevels != 1 ||
+                    (img.view->mip_levels && img.view->mip_levels != 1)) {
+                    *error = "integer sampled images support exactly one mip "
+                             "level (no mip/LOD sampling)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!img.sampler) {
+                    *error = "integer sampled image is missing its sampler";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->filter != VK_FILTER_NEAREST) {
+                    *error = "integer sampled images require "
+                             "VK_FILTER_NEAREST (linear filtering is invalid "
+                             "for integer formats)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->mipmap_mode !=
+                    VK_SAMPLER_MIPMAP_MODE_NEAREST) {
+                    *error = "integer sampled images require nearest "
+                             "mipmapMode (no mip LOD sampling)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->compare_enable) {
+                    *error = "integer sampled images do not support "
+                             "compareEnable";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (img.sampler->max_anisotropy > 1) {
+                    *error = "integer sampled images do not support "
+                             "anisotropy";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const VkBorderColor bc = img.sampler->border_color;
+                if (bc != VK_BORDER_COLOR_INT_TRANSPARENT_BLACK &&
+                    bc != VK_BORDER_COLOR_INT_OPAQUE_BLACK &&
+                    bc != VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
+                    *error = "integer sampled images require an integer border "
+                             "colour (VK_BORDER_COLOR_INT_*)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+            } else if (!shadow_image) {
+                const VkBorderColor bc =
+                    img.sampler ? img.sampler->border_color
+                                : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                if (bc == VK_BORDER_COLOR_INT_TRANSPARENT_BLACK ||
+                    bc == VK_BORDER_COLOR_INT_OPAQUE_BLACK ||
+                    bc == VK_BORDER_COLOR_INT_OPAQUE_WHITE) {
+                    *error = "non-integer sampled images require a float "
+                             "border colour (VK_BORDER_COLOR_FLOAT_*)";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
             }
             const uint32_t tex = aurora::abi::texture_descriptor_offset(
                 b.const_bank_offset);
@@ -2226,6 +2322,12 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                 case VK_FORMAT_R8G8B8A8_SRGB:
                     format = aurora::abi::TEXTURE_FORMAT_RGBA8_SRGB;
                     srgb = true;
+                    break;
+                case VK_FORMAT_R8G8B8A8_UINT:
+                    format = aurora::abi::TEXTURE_FORMAT_RGBA8_UINT;
+                    break;
+                case VK_FORMAT_R8G8B8A8_SINT:
+                    format = aurora::abi::TEXTURE_FORMAT_RGBA8_SINT;
                     break;
                 case VK_FORMAT_BC1_RGBA_UNORM_BLOCK:
                     format = aurora::abi::TEXTURE_FORMAT_BC1_UNORM;
@@ -6388,6 +6490,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    } else if (is_integer_sampled_format(format)) {
+        pFormatProperties->linearTilingFeatures =
+            VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
+            VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
+            VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
     } else if (is_numeric_color_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT;
@@ -6431,8 +6538,10 @@ vkGetPhysicalDeviceImageFormatProperties(
     }
     pImageFormatProperties->maxExtent = {4096, 4096, 1};
     pImageFormatProperties->maxMipLevels =
-        (usage & VK_IMAGE_USAGE_STORAGE_BIT) ? 1u
-                                             : max_mip_levels_for(4096, 4096);
+        ((usage & VK_IMAGE_USAGE_STORAGE_BIT) ||
+         is_integer_sampled_format(format))
+            ? 1u
+            : max_mip_levels_for(4096, 4096);
     pImageFormatProperties->maxArrayLayers = 1;
     // 4x/8x images exist only as render-pass attachments: transfer/copy and
     // sampling paths are single-sample.
@@ -8148,9 +8257,10 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     if (!is_supported_image_format(pCreateInfo->format)) {
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
-                  "R16G16B16A16_UNORM, BC1/BC2/BC3 RGBA and BC4/BC5, "
-                  "D32_SFLOAT, D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); "
-                  "integer sampled formats are not exposed by the Vulkan path",
+                  "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, BC1/BC2/BC3 RGBA "
+                  "and BC4/BC5, D32_SFLOAT, D24_UNORM_S8_UINT or "
+                  "D32_SFLOAT_S8_UINT); R8/RG8 integer formats are not "
+                  "exposed by this bounded integer subset",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -8183,9 +8293,11 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     }
     if (pCreateInfo->mipLevels != 1 &&
         (is_numeric_color_format(pCreateInfo->format) ||
-         is_depth_image_format(pCreateInfo->format))) {
+         is_depth_image_format(pCreateInfo->format) ||
+         is_integer_sampled_format(pCreateInfo->format))) {
         ICD_ERROR("vkCreateImage: %d mip levels are not supported for "
-                  "numeric colour / depth images (mipLevels must be 1)",
+                  "numeric colour / depth / integer sampled images "
+                  "(mipLevels must be 1)",
                   pCreateInfo->mipLevels);
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }

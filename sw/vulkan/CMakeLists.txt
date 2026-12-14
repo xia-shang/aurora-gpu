@@ -520,6 +520,31 @@ foreach(shader coopmat_bad_shape coopmat_bad_local coopmat_bad_type
     DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
 endforeach()
 
+# ----- integer sampled-image shaders (G6.6g) --------------------------------
+foreach(shader integer_fetch_u integer_fetch_i integer_sample_u
+               integer_sample_i)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+            -o "${DEMO_SPV_DIR}/${shader}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/${shader}.comp"
+    COMMENT "glslangValidator ${shader}.comp"
+    VERBATIM)
+  add_custom_target(shader_${shader} ALL
+    DEPENDS "${DEMO_SPV_DIR}/${shader}.spv")
+endforeach()
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/integer_implicit.frag.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/integer_implicit.frag"
+          -o "${DEMO_SPV_DIR}/integer_implicit.frag.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/integer_implicit.frag"
+  COMMENT "glslangValidator integer_implicit.frag"
+  VERBATIM)
+add_custom_target(shader_integer_implicit ALL
+  DEPENDS "${DEMO_SPV_DIR}/integer_implicit.frag.spv")
+
 # ----- compute storage-image shaders (G5) ----------------------------------
 foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl)
@@ -672,7 +697,9 @@ add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_flat_varying_frag
   shader_divergent_phi shader_guard_loop shader_guard_loop_restructured
   shader_storage_image shader_storage_image_bad_format
-  shader_storage_image_robust shader_deriv_frag shader_deriv_bad_frag
+  shader_storage_image_robust shader_integer_fetch_u shader_integer_fetch_i
+  shader_integer_sample_u shader_integer_sample_i shader_integer_implicit
+  shader_deriv_frag shader_deriv_bad_frag
   shader_texture_lod_bad_frag
   shader_bda shader_descriptor_indexing)
 add_test(NAME llvm_compiler COMMAND test_llvm_compiler)
@@ -772,7 +799,9 @@ target_link_libraries(test_textures PRIVATE vulkan_aurora)
 target_compile_definitions(test_textures PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_textures shader_texture_vert shader_texture_sample_frag
-  shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag)
+  shader_texture_wrap_frag shader_texture_fetch_frag shader_shadow_frag
+  shader_integer_fetch_u shader_integer_fetch_i shader_integer_sample_u
+  shader_integer_sample_i shader_integer_implicit)
 add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
@@ -1217,6 +1246,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/lod_rtl")
   set_tests_properties(texture_lod_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6g: integer sampled images (RGBA8_UINT/SINT) through the compute path.
+  # Small 8x8 dispatch on RefBackend vs RTL, word-exact against the CPU
+  # reference, plus the negative sampler/format/view matrix.
+  add_test(NAME texture_integer_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_integer_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/integer_rtl")
+  set_tests_properties(texture_integer_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
