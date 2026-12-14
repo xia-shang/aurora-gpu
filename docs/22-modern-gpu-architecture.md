@@ -94,7 +94,7 @@ Design notes:
 
 | Target block | Aurora today | Gap / target | Phase |
 |---|---|---|---|
-| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, custom 16-byte commands, fences/IRQ/watchdog, priority + workgroup-boundary preemption | add packet framing (type-3-style opcode/count/payload header) as new ring mode; separate graphics vs compute queue engines; indirect buffers inside packets | A1 |
+| Graphics/compute command engines | `CommandProcessor.scala`: 4 hardware ring contexts, legacy 16-byte commands plus additive packet-stream mode (type-3-style opcode/count/payload header), fences/IRQ/watchdog, priority + workgroup-boundary preemption | separate graphics vs compute queue engines; indirect buffers inside packets | A1 |
 | Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls | firmware owns the queue-descriptor table and runnable scheduling policy; doorbell → firmware dispatch; kernel command interface ring; multiple queue types; reset/flush by VMID/PASID | A1/A2 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
@@ -188,8 +188,24 @@ for scheduler/VM paths.
   and explicit flush controls, precise faults `0x49/0x4a/0x4b`, and counters
   at `0x1600..0x1630`. Physical contexts keep zero added latency. Evidence:
   `tests/cp/run_vm.sh`, `cp_vm_rtl`, legacy CP/preempt/MCU/smoke/L1/L2/random
-  memory regressions. Remaining: packet stream (A1b), dedicated queue engines
-  (A1c), shared TLB hierarchy/cross-engine shootdown, ATS/two-stage, DMA and
-  raster/ROP translation.
-* **Next:** A1b (packet stream) and A2 (firmware scheduler with queue
+  memory regressions. Remaining: dedicated queue engines (A1c), shared TLB
+  hierarchy/cross-engine shootdown, ATS/two-stage, DMA and raster/ROP
+  translation.
+* **A1b — landed (additive packet-stream ring).** Each context has a framing
+  mode bit (`CP_CTX_RING_MODE`, reset 0 = legacy ring) selecting Aurora's own
+  type-3-style packet header (`type`/`count`/`opcode`) plus payload dwords.
+  NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG reuse the legacy
+  descriptor/execution paths; packet validation faults (`0x4c..0x51`) carry
+  header/offset/opcode evidence and preserve the head; packet header/payload
+  line fetches reuse the A1a CP-VM translation when `ptEnable=1`; capability,
+  mode and counters live at `0x1640..0x165c`. Evidence: `tests/cp/run_pkt.sh`
+  (legacy 131-cycle regression, legacy/packet output equivalence, line
+  crossing, wrap, translated ring, mixed contexts, negative matrix) and
+  `packet_ring_rtl` (`tests/run_packet_sim.py`: physical + translated vecadd
+  packet rings, bad-type fault/evidence/clearFault recovery). Remaining for
+  A1: A1c dedicated graphics/compute queue engines and kernel command
+  interface ring, indirect command buffers inside packets, MCU firmware
+  packet producer/mailbox, and shared TLB hierarchy/cross-engine shootdown.
+  Descriptor formats remain the legacy 64/128-byte DISPATCH/DRAW layouts.
+* **Next:** A1c (queue engines) and A2 (firmware scheduler with queue
   descriptors).

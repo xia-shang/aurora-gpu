@@ -69,7 +69,9 @@ therefore be sampled once at the end (all counters aggregate) while the trace
 still contains every workgroup with its kernel id. The A1a CP-VM evidence
 window `0x1600..0x1630` is a separate free-running debug/evidence block owned
 by the command processor; it resets with the block reset, not with
-`PERF_CTL.clear` (see §3.7 below).
+`PERF_CTL.clear` (see §3.7 below). The A1b packet-stream capability/counter
+window `0x1640..0x165c` is likewise a free-running CP block reset only by the
+block reset (see §3.8 below).
 
 ---
 
@@ -616,6 +618,30 @@ are not cleared by `PERF_CTL.clear`.
 
 The legacy physical context path (`ptEnable=0`) bypasses the CP-VM unit, so
 these counters stay at zero for existing physical ring traffic.
+
+### 3.8 Command-processor packet-stream window (`0x1640..0x165c`, A1b)
+
+The A1b window exposes the additive packet-stream ABI (`docs/cp-abi.md`
+§2.1/§9.8). It sits in the free tail after the CP-VM block and is selected by
+`CP_CTX_SEL` for context-scoped rows. These registers are free-running since
+block reset and are not cleared by `PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1640` | `CP_PKT_CAP` | RO | capability/version: `[7:0]` version 1, `[11:8]` header type 3, `[19:12]` max payload dwords 16 (`0x00010301`) |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x1e7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG) |
+| `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing: bit0 0 = legacy ring (reset default), 1 = packet stream |
+| `0x164c` | `CP_PKT_PACKETS` | RO | decoded packet commands (header+payload accepted into decode) |
+| `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | payload dwords consumed by decoded packets |
+| `0x1654` | `CP_PKT_FAULTS` | RO | packet validation faults (`0x4c..0x51`) |
+| `0x1658` | `CP_CTX_FAULT_PKT_HDR` | RO | selected context: raw 32-bit header of the last packet validation fault |
+| `0x165c` | `CP_CTX_FAULT_PKT_OFF` | RO | selected context: ring byte offset of that faulted packet header |
+
+`CP_PKT_PACKETS` and `CP_PKT_PAYLOAD_DWORDS` increment when a validated packet
+enters command decode (so a preempted/resumed DISPATCH is counted once);
+`CP_PKT_FAULTS` counts validation faults only, not CP-VM faults on packet
+fetches (those are in `CP_VM_FAULTS`). Legacy rings leave all three at zero and
+pay no packet cycles. No per-packet latency or byte counters exist yet.
 
 ## 4. Commands
 

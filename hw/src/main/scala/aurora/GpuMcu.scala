@@ -821,6 +821,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.cp.rings(i).ptEnable := cpPtEnable(i)
     io.cp.rings(i).ptSatp := cpPtSatp(i)
     io.cp.rings(i).ptVmid := cpPtVmid(i)
+    // A1b packet-stream mode is host-programmed in this slice; firmware has
+    // no packet-mode MMIO or mailbox producer yet, so MCU-owned rings keep
+    // the legacy 16-byte framing.
+    io.cp.rings(i).packetMode := false.B
     // G7.6: the MCU-owned CP does not program a hang threshold yet, so the
     // watchdog is disabled while the firmware owns the scheduler. The host
     // bank configures it whenever the host owns the CP.

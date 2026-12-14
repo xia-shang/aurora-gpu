@@ -43,9 +43,23 @@ copy, so existing ring drivers, firmware and tests keep their address ABI
 unchanged. The concept/phase reference is
 [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
 
+**A1b additive packet-stream ring.** Each hardware ring context has a
+framing mode bit (`CP_CTX_RING_MODE`, reset 0 = the legacy 16-byte command
+ring). Setting it selects Aurora's own type-3-style packet stream (§2.1): a
+32-bit header (`type`/payload `count`/`opcode`) followed by payload dwords.
+The legacy ring, its 16-byte alignment, its fault codes and the reset default
+are unchanged. The packet stream currently ports NOP, DISPATCH, DRAW, FENCE,
+WAIT, TIMESTAMP and WRITE_REG onto the same descriptor/execution paths, with
+precise packet validation faults (`0x4c..0x51`), CP-VM translation of packet
+header/payload lines when `ptEnable=1`, a capability/version window
+(`CP_PKT_*`, §9.8) and host-side packet-builder helpers
+(`tests/packet_builder.py`, `tests/cp/cp_pkt_tb.cpp`). Indirect command
+buffers inside packets, dedicated queue engines and an MCU firmware packet
+producer are not implemented yet.
+
 Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
 engines, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, an ATS/PRI path, DMA/copy engines, packet-stream mode and
+shootdown, an ATS/PRI path, DMA/copy engines, packet indirect buffers and
 instruction/warp/triangle preemption or full context save/restore of
 RF/shared/scores. Rasterizer/ROP traffic also remains physical. The policy and
 remaining work are in
@@ -67,6 +81,12 @@ Files:
 - `tests/cp/cp_vm_tb.cpp` — A1a CP-VM Verilator bench: remapped Sv39
   ring/descriptor/TIMESTAMP, two-context isolation, TLB/flush-by-ASID,
   precise faults and translation counters.
+- `tests/cp/cp_pkt_tb.cpp` — A1b packet-stream Verilator bench: legacy
+  byte/cycle regression, packet/legacy output equivalence, multi-packet,
+  line-crossing and ring-wrap sequences, translated VA packet ring,
+  mixed-mode contexts and the packet fault/recovery matrix.
+- `tests/packet_builder.py` — host-side reference builder for packet headers
+  and payloads (used by `tests/run_packet_sim.py`).
 
 The CP's own ring/descriptor/TIMESTAMP requests use **logical addresses**
 that are translated by the CP-side Sv39 unit when the active context has
@@ -99,6 +119,7 @@ instantiated once per context and has no cross-context side effect.
 | `rings[i].reset` | in | 1 | Clear context `i`'s head/fence/IRQ/fault/scratch (and abort its in-flight command) |
 | `rings[i].clearFault` | in | 1 | Clear context `i`'s fault and resume it at the saved head |
 | `rings[i].irqClear` | in | 1 | Clear context `i`'s sticky `irqStatus` (one-cycle pulse or level) |
+| `rings[i].packetMode` | in | 1 | A1b framing mode: 0 = legacy 16-byte command ring (reset default), 1 = packet stream (§2.1) |
 | `ringStatus[i].head` | out | 32 | Consumer byte offset written back for context `i`; free-running |
 | `ringStatus[i].fenceAck` | out | 64 | Monotonic completed-fence sequence for context `i` |
 | `ringStatus[i].irqStatus` | out | 4 | Sticky IRQ status for context `i`, see §7 |
@@ -294,6 +315,87 @@ Ring rules:
   aligned.
 - On a fault only that context's head is not advanced and only that context
   stops; the same command is retried after `clearFault(ctx)`.
+
+### 2.1 Additive packet-stream ring format (A1b)
+
+When `CP_CTX_RING_MODE.bit0 = 1` (or the `rings[i].packetMode` port) for a
+context, that context's ring uses Aurora's own packet framing. This is an
+additive, opt-in mode: context 0 and every context reset to the legacy
+16-byte command ring above, and a legacy context never pays packet-fetch
+cycles. The mode is per context; resetting a context clears its runtime
+head/fence/fault/scratch state but does not change its framing mode.
+
+A packet is a little-endian 32-bit header followed by `count` little-endian
+32-bit payload dwords:
+
+```c
+struct AuroraPacketHeader {  /* 32-bit little-endian */
+    uint32_t opcode   : 16;  /* bits [15:0]  */
+    uint32_t count    : 14;  /* bits [29:16] payload dwords */
+    uint32_t type     : 2;   /* bits [31:30] must be 3 */
+};
+```
+
+- Header `type` must be `3`; any other value faults `0x4c`.
+- `count` is the number of payload dwords, including the trailing flags
+  dword. `count == 0`, `count > 16` (the implementation limit; a maximum
+  packet is 1 + 16 = 17 dwords = 68 bytes and spans at most two 64-byte
+  lines) or a count that does not match the opcode's fixed layout faults
+  `0x4e`.
+- The 16-bit packet opcode uses the same numeric values as the legacy
+  command opcodes. Unsupported opcodes (including legacy COPY/FILL) fault
+  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8 (`0x1e7`).
+- The final payload dword is the flags word: bit 0 is legacy `fence-after`
+  and bit 1 is `irq-on-complete`. Bits `[31:2]` are reserved and must be
+  zero; a non-zero reserved bit faults `0x51`. `DRAW` still fences at
+  completion in addition to these flags.
+- Ring pointers in packet mode are 4-byte (dword) aligned; `ringBase`,
+  `ringSize`, free-running head/tail and the overrun rule `(tail - head) >
+  ringSize` (`0x42`) are otherwise identical to the legacy ring. A packet
+  must not cross the ring wrap boundary: if `ringOffset + packetBytes >
+  ringSize` the CP faults `0x50` (even if the bytes exist in the ring). A
+  packet whose total bytes exceed the producer-committed `tail - head` faults
+  `0x4f` (this includes a truncated header-only/partial-payload packet).
+- The CP fetches the 64-byte line containing the packet header, validates the
+  header, and fetches the next line only when the packet extends past the line
+  boundary. When the context has `ptEnable=1`, both the header line and any
+  payload line are translated through the context's CP-VM unit just like a
+  legacy ring header; a translation fault reports `0x49` and leaves the head
+  unchanged.
+
+Payload layouts (payload dwords are little-endian; `lo`/`hi` are a 64-bit
+value split into low/high dwords):
+
+| Opcode | Name | `count` | Payload dwords | Action |
+|---|---|---|---|---|
+| 0 | `NOP` | 1 | `[flags]` | Retire |
+| 1 | `DISPATCH` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 64-byte `aurora_dispatch_desc` path as legacy |
+| 2 | `DRAW` | 3 | `[desc_addr_lo, desc_addr_hi, flags]` | Same 128-byte `aurora_draw_desc` path as legacy |
+| 5 | `FENCE` | 3 | `[seq_lo, seq_hi, flags]` | `fenceAck = max(ack, seq)` |
+| 6 | `WAIT` | 3 | `[seq_lo, seq_hi, flags]` | Stall until `fenceAck >= seq` |
+| 7 | `TIMESTAMP` | 3 | `[addr_lo, addr_hi, flags]` | Store `clockCount` at `addr` |
+| 8 | `WRITE_REG` | 3 | `[value, offset, flags]` | Write `scratch[offset]` if `offset < 8` |
+| other | — | — | — | Fault `0x4d` |
+
+For DISPATCH/DRAW the descriptor address must still be 32-byte aligned and
+fit in the 40-bit device address space (`0x41` on a bad descriptor); the
+descriptor body and its validation are unchanged from §4/§5. For TIMESTAMP
+the address must be 8-byte aligned and inside one 64-byte line (`0x41`
+otherwise). Packets have no inline descriptors and no indirect-buffer opcode
+yet; `COPY`/`FILL` remain unimplemented. After validation the decoded fields
+feed the same `sDecode`/descriptor/execution/retire path as legacy commands,
+so a packet ring and a legacy ring produce identical launches, raster/ROP
+programming, fences, scratch writes and TIMESTAMP destinations. The head
+advances by `4 * (1 + count)` bytes only after the packet retires.
+
+Validation/fault order is deterministic: type (`0x4c`), zero/oversized count
+(`0x4e`), unsupported opcode (`0x4d`), opcode/count mismatch (`0x4e`), ring
+wrap (`0x50`), truncation (`0x4f`), then unknown flags (`0x51`) after the
+payload is fetched. On any fault the head does not advance; the fault
+evidence records the context, raw 32-bit header, ring byte offset, packet
+opcode and the logical packet address (§7.2/§9.8), and `clearFault` resumes
+at the same packet (after the host repairs the packet) or `reset` clears the
+context and restarts from head 0. Legacy fault codes are unchanged.
 
 ## 3. Commands
 
@@ -520,9 +622,15 @@ Fault codes:
 | `0x46` | launch fault with no CU fault code |
 | `0x47` | ROP reported a fault (bad config or out-of-range fragment) |
 | `0x48` | per-context hang watchdog expired (§9.4) |
-| `0x49` | CP-VM fault on ring header fetch (A1a, §1.2.1) |
+| `0x49` | CP-VM fault on ring header fetch or packet header/payload fetch (A1a/A1b, §1.2.1) |
 | `0x4a` | CP-VM fault on descriptor read (A1a, §1.2.1) |
 | `0x4b` | CP-VM fault on `TIMESTAMP` write (A1a, §1.2.1) |
+| `0x4c` | packet header type is not 3 (A1b, §2.1) |
+| `0x4d` | unsupported/unknown packet opcode (A1b, §2.1) |
+| `0x4e` | packet payload count zero, over the 16-dword limit, or mismatched for the opcode (A1b, §2.1) |
+| `0x4f` | truncated packet: packet bytes exceed producer-committed `tail - head` (A1b, §2.1) |
+| `0x50` | packet straddles the ring wrap boundary (A1b, §2.1) |
+| `0x51` | reserved/non-zero packet flags bits (A1b, §2.1) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -610,6 +718,13 @@ G7 bank. Fields:
   The per-context record is cleared by `clearFault`/`reset`; the global
   `CP_VM_LAST_FAULT_*` registers keep the last CP-VM fault for post-mortem
   inspection.
+- For an A1b packet validation fault (`0x4c..0x51`), `opcode` carries the
+  16-bit packet opcode, `ADDR` carries the logical ring address of the packet
+  header (`ringBase + ringOffset`), and the dedicated
+  `CP_CTX_FAULT_PKT_HDR`/`CP_CTX_FAULT_PKT_OFF` registers hold the raw 32-bit
+  header word and the ring byte offset (§9.8). A CP-VM fault while fetching a
+  packet header/payload line uses the normal A1a fields (`0x49`, faulting VA,
+  detailed walker code) and reports opcode 0 if the header never arrived.
 
 The same CU first-fault record is exported continuously on the CU block port
 `io.faultRecord` and through the host window `CU_FAULT*` (CU0). The CU latches
@@ -693,8 +808,11 @@ live hand-over.
   `TID_Y/Z` are not derived from the descriptor. A future 3D launch port can
   extend the ABI without changing the ring.
 - **Ring constraints.** Power-of-two size, 64-byte base alignment, 16-byte
-  pointer alignment. These are checked and fault rather than silently
-  misbehaving.
+  pointer alignment in the legacy mode and 4-byte (dword) pointer alignment
+  in packet mode. These are checked and fault rather than silently
+  misbehaving. Packet mode additionally rejects zero/oversized/mismatched
+  counts, unknown opcodes/flags, truncated packets and packets that cross the
+  ring wrap boundary (§2.1).
 - **Ring memory publication (SoC).** The CP fetches a 64-byte line for every
   command header. On the RV32I SoC the host CPU writes the backing SRAM
   directly while the CP reads through the GPU L2. Since G4.3 every CPU store
@@ -1021,6 +1139,41 @@ code is unchanged. The MCU aperture already exposes the per-context
 program a translated context when it owns the CP; no new mailbox opcode is
 required for that path.
 
+### 9.8 Packet-stream capability, mode, counters and fault evidence (A1b)
+
+The A1b MMIO window sits in the free tail `0x1640..0x165f` after the A1a
+`CP_VM_*` block and before the primitive-assembler window at `0x2000`.
+Context-scoped rows are selected by `CP_CTX_SEL` like the rest of the CP bank.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1640` | `CP_PKT_CAP` | RO | packet ABI capability/version: `[7:0]` version (`1`), `[11:8]` header type (`3`), `[19:12]` max payload dwords (`16`). Reset value `0x00010301` |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8 = `0x1e7` |
+| `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing mode: bit0 `0` = legacy 16-byte ring (reset default), `1` = packet stream |
+| `0x164c` | `CP_PKT_PACKETS` | RO | free-running count of decoded packet commands (header+payload accepted into command decode) |
+| `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | free-running count of payload dwords consumed by decoded packets |
+| `0x1654` | `CP_PKT_FAULTS` | RO | free-running count of packet validation faults (`0x4c..0x51`) |
+| `0x1658` | `CP_CTX_FAULT_PKT_HDR` | RO | selected context: raw 32-bit header word of the last packet validation fault (0 if none/cleared) |
+| `0x165c` | `CP_CTX_FAULT_PKT_OFF` | RO | selected context: ring byte offset of that faulted packet header |
+
+`CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` count packets at decode time (a
+preempted and resumed DISPATCH is counted once); `CP_PKT_FAULTS` increments on
+the packet validation faults only, not on CP-VM faults during packet fetch.
+All three reset with the block reset and are not cleared by `PERF_CTL.clear`.
+`CP_CTX_CLEAR_FAULT`/`CP_CTX_RESET` clear that context's fault and packet
+evidence registers. `tests/test_host_regs.py` checks this window is disjoint
+from the L2/L1/early-Z/Hi-Z/MCU/CP-VM blocks and that `sim/main.cpp` mirrors
+the offsets.
+
+**Packet producers and firmware scope.** `tests/packet_builder.py` is the
+reference host-side helper (`header()`, `nop()`, `dispatch()`, `draw()`,
+`fence()`, `wait()`, `timestamp()`, `write_reg()`), and the C++ benches carry
+their own equivalent builders. The MCU firmware/mailbox path is **not**
+implemented for packet mode in this slice: when the MCU owns the CP
+configuration its ring mode is the legacy framing, and firmware can configure
+a packet context only after the host takes CP ownership and writes
+`CP_CTX_RING_MODE` (no new mailbox opcode or firmware builder is claimed).
+
 ## 10. Build and verification
 
 ```sh
@@ -1031,8 +1184,10 @@ JOBS=2 tests/cp/run.sh          # legacy single-ring (context 0) bench
 JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 JOBS=2 tests/cp/run_preempt.sh  # G7.7 mid-grid preempt/restore bench
 JOBS=2 tests/cp/run_vm.sh       # A1a CP-side page-table translation bench
+JOBS=2 tests/cp/run_pkt.sh      # A1b packet-stream ring bench
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
+python3 tests/run_packet_sim.py --sim build/obj_dir/aurora_sim  # A1b system test
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh
@@ -1097,6 +1252,31 @@ same-ASID root change, warm distinct-ASID switching without shootdown,
 explicit `flushAsid`/`flush` after a PTE update, precise `0x49`/`0x4a`/`0x4b`
 faults with detailed codes and evidence, and recovery via
 `clearFault`/`reset`.
+
+`tests/cp/run_pkt.sh` builds and runs `tests/cp/cp_pkt_tb.cpp`. It checks the
+legacy ring regression cycle/request/output-identical (109-cycle ring, full
+131-cycle/19-request cp_tb sequence including its bad-DRAW negative), a
+packet ring with NOP/DISPATCH/FENCE/DRAW/FENCE/WRITE_REG/TIMESTAMP that
+matches the legacy launch/raster/ROP/fence/scratch outputs, multiple
+back-to-back packets, a packet spanning a 64-byte line boundary, ring
+wrap-around, a translated VA packet ring (`ptEnable=1`, including a second
+line payload fetch), simultaneous legacy+packet contexts, and the negative
+matrix: bad type `0x4c`, bad opcode `0x4d`, zero/oversized/mismatched count
+`0x4e`, truncated `0x4f`, wrap `0x50`, bad flags `0x51` and non-dword ring
+alignment `0x42`, each with head preservation, header/offset/opcode evidence
+and clearFault/reset recovery. A passing run prints
+`CP packet test: 0 failure(s), ... packets, ... payload dwords, ... faults`
+and `PASS`.
+
+`tests/run_packet_sim.py` is the full RTL packet-stream system test: it runs a
+real physical packet ring on context 0 (NOP/DISPATCH/FENCE/TIMESTAMP with a
+fence-after flag) executing vecadd, a translated packet ring on context 1
+(`ptEnable=1`, VA!=PA across packet/descriptor/TIMESTAMP pages), and a bad
+packet header fault on context 2 with evidence reads, in-place repair and
+`CP_CTX_CLEAR_FAULT` recovery. It checks the capability/opcode registers, the
+packet counters and the 32-word vecadd outputs. It exits 77 without
+`AURORA_SIM` and is the `packet_ring_rtl` CTest row and `packet-rtl` in
+`tests/run_all_sim.sh`.
 
 `tests/run_cpvm_sim.py` is the full RTL system test: it assembles `vecadd.s`,
 builds Sv39 trees and a translated ring/descriptor/TIMESTAMP in device

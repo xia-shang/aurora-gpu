@@ -16,6 +16,34 @@ object CpOpcode {
   val WRITE_REG = 8
 }
 
+/** Additive packet-stream ring ABI (`docs/cp-abi.md` §2.1).
+  *
+  * A packet starts with one little-endian 32-bit header:
+  *   bits [31:30] type = 3
+  *   bits [29:16] payload dword count
+  *   bits [15:0]  opcode (the same numeric values as the legacy commands)
+  * followed by `count` little-endian 32-bit payload dwords. The last payload
+  * dword is a flags word (bit0 fence-after, bit1 irq-on-complete; other bits
+  * must be zero). Opcodes and payload layouts are defined in docs/cp-abi.md.
+  * This is Aurora's own packet ABI, not a compatibility format.
+  */
+object CpPacket {
+  val Version = 1
+  val HeaderType = 3
+  val MaxPayloadDwords = 16
+  val SupportedOpcodes: Seq[Int] = Seq(
+    CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW, CpOpcode.FENCE,
+    CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG)
+  val OpcodeBitmap: Int =
+    SupportedOpcodes.map(o => 1 << o).foldLeft(0)(_ | _)
+  def header(opcode: Int, count: Int): Int =
+    (HeaderType << 30) | ((count & 0x3fff) << 16) | (opcode & 0xffff)
+  def expectedPayloadDwords(opcode: Int): Int = opcode match {
+    case CpOpcode.NOP => 1
+    case _ => 3
+  }
+}
+
 /** CP-originated fault codes.
   *
   * CU/AISA faults (1..7) are passed through unchanged by a launch completion;
@@ -39,6 +67,15 @@ object CpFault {
   val VmRing = 0x49
   val VmDesc = 0x4a
   val VmTimestamp = 0x4b
+  /** A1b packet-stream validation faults. The packet header/offset evidence
+    * is latched in [[CpFaultEvidence.packetHeader]]/`packetOffset`; the head
+    * does not advance past the faulted packet. */
+  val PktBadType = 0x4c
+  val PktBadOpcode = 0x4d
+  val PktBadCount = 0x4e
+  val PktTruncated = 0x4f
+  val PktWrap = 0x50
+  val PktBadFlags = 0x51
 }
 
 /** IRQ_STATUS bits. */
@@ -87,6 +124,12 @@ class CpRingConfig(c: AuroraConfig) extends Bundle {
   val ptEnable = Bool()
   val ptSatp = UInt(64.W)
   val ptVmid = UInt(8.W)
+  /** Additive ring framing mode (A1b). `false` is the reset-default legacy
+    * 16-byte command ring; `true` selects the type-3-style packet stream with
+    * a 32-bit header plus payload dwords. The mode is per context; resetting
+    * a context clears runtime state but leaves this configuration bit alone.
+    */
+  val packetMode = Bool()
 }
 
 /** CP-side translation unit: the shared [[MMU]] under a distinct block-flow
@@ -142,6 +185,11 @@ class CpFaultEvidence(c: AuroraConfig) extends Bundle {
   val opcode = UInt(32.W)
   /** Detailed Sv39 walker fault code for an A1a CP-VM fault (0 otherwise). */
   val mmuCode = UInt(8.W)
+  /** Raw 32-bit packet header at the faulted ring offset (A1b packet
+    * validation faults; 0 when the header was not fetched). */
+  val packetHeader = UInt(32.W)
+  /** Ring byte offset of the faulted packet header (A1b). */
+  val packetOffset = UInt(32.W)
 }
 
 /** Free-running CP unified virtual memory translation evidence (A1a).
@@ -167,6 +215,24 @@ class CpVmStats extends Bundle {
   val lastFaultValid = Bool()
   val lastFaultCode = UInt(8.W)
   val lastFaultAddr = UInt(64.W)
+}
+
+/** Immutable packet-stream ABI capability description (A1b). */
+class CpPacketCap extends Bundle {
+  val version = UInt(8.W)
+  val headerType = UInt(4.W)
+  val maxPayloadDwords = UInt(8.W)
+  val opcodeBitmap = UInt(32.W)
+}
+
+/** Free-running packet-stream counters (A1b). `packets` and `payloadDwords`
+  * count packets that passed header/payload validation and were handed to
+  * command decode; `faults` counts packet validation faults (`0x4c..0x51`).
+  * They reset with the block reset and are not part of `PERF_CTL.clear`. */
+class CpPacketStats extends Bundle {
+  val packets = UInt(32.W)
+  val payloadDwords = UInt(32.W)
+  val faults = UInt(32.W)
 }
 
 /** Host-visible configuration and data ports of the command processor.
@@ -224,6 +290,9 @@ class CommandProcessorIO(c: AuroraConfig) extends Bundle {
 
   /** A1a CP unified virtual memory translation evidence (CP-side TLB/walker). */
   val vmStats = Output(new CpVmStats)
+  /** A1b packet-stream ABI capability and free-running counters. */
+  val pktCap = Output(new CpPacketCap)
+  val pktStats = Output(new CpPacketStats)
   /** Host/MCU shootdown requests for the CP-side translation unit. */
   val vmFlush = Input(Bool())
   val vmFlushAsid = Input(Bool())
@@ -352,7 +421,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(19)
+  val states = Enum(23)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -374,6 +443,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sFetchMem = states(16)
   val sDescMem = states(17)
   val sTimestampMem = states(18)
+  // A1b additive packet-stream fetch/decode states.
+  val sPktFetch = states(19)
+  val sPktMem = states(20)
+  val sPktWait = states(21)
+  val sPktDecode = states(22)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -408,6 +482,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val evAccessReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(2.W))))
   val evOpcodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val evMmuCodeReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(8.W))))
+  val evPktHeaderReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  val evPktOffReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // Per-context packet byte length for retirement; kept per context so a
+  // preempted DISPATCH that resumes after another context's packet still
+  // advances the head by its own packet length (A1b).
+  val pktLenReg = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
 
   // G7.7 per-context mid-grid save area. Only a Dispatch is paused between
   // workgroups; the saved record is the already-validated descriptor plus the
@@ -452,7 +532,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // page-table line reads leave on the separate `mmuMem` master into the same
   // shared L2 path as every other device master.
   val vmMmu = Module(new CpVMU(c))
-  val xPurpose = RegInit(0.U(2.W)) // 0 ring header, 1 descriptor, 2 timestamp
+  val xPurpose = RegInit(0.U(2.W)) // 0 ring header, 1 descriptor, 2 timestamp, 3 packet line
   val xVaddr = RegInit(0.U(c.addrBits.W))
   val xPaddr = RegInit(0.U(c.addrBits.W))
   val vmVaddr64 = Cat(0.U((64 - c.addrBits).W), xVaddr)
@@ -463,6 +543,20 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val vmLastFaultValid = RegInit(false.B)
   val vmLastFaultCode = RegInit(0.U(8.W))
   val vmLastFaultAddr = RegInit(0.U(64.W))
+
+  // A1b packet-stream fetch/decode state. A validated packet spans at most two
+  // 64-byte lines (header + up to 16 payload dwords = 68 bytes), so two line
+  // registers hold the whole packet. The header is validated after line 0;
+  // line 1 is fetched only if the packet extends past the line boundary.
+  val pktLineIdx = RegInit(0.U(1.W))
+  val pktLine0 = RegInit(0.U(c.dataBits.W))
+  val pktLine1 = RegInit(0.U(c.dataBits.W))
+  val pktHeaderReg = RegInit(0.U(32.W))
+  val pktCountReg = RegInit(0.U(16.W))
+  val pktTotalReg = RegInit(0.U(32.W))
+  val pktPacketCnt = RegInit(0.U(32.W))
+  val pktPayloadCnt = RegInit(0.U(32.W))
+  val pktFaultCnt = RegInit(0.U(32.W))
 
   vmMmu.io.req.valid := state === sXlateReq
   vmMmu.io.req.bits.vaddr := vmVaddr64
@@ -501,6 +595,13 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.vmStats.lastFaultValid := vmLastFaultValid
   io.vmStats.lastFaultCode := vmLastFaultCode
   io.vmStats.lastFaultAddr := vmLastFaultAddr
+  io.pktCap.version := CpPacket.Version.U(8.W)
+  io.pktCap.headerType := CpPacket.HeaderType.U(4.W)
+  io.pktCap.maxPayloadDwords := CpPacket.MaxPayloadDwords.U(8.W)
+  io.pktCap.opcodeBitmap := CpPacket.OpcodeBitmap.U(32.W)
+  io.pktStats.packets := pktPacketCnt
+  io.pktStats.payloadDwords := pktPayloadCnt
+  io.pktStats.faults := pktFaultCnt
 
   val curOpcode = RegInit(0.U(32.W))
   val curFlags = RegInit(0.U(16.W))
@@ -523,6 +624,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // A1a CP-VM translation fault evidence (separate from the CU MMU latch).
   val faultFromVm = WireDefault(false.B)
   val faultVmCode = WireDefault(0.U(8.W))
+  // A1b packet validation fault (distinct from a CP-VM fault on packet fetch).
+  val faultFromPkt = WireDefault(false.B)
+  // Combinational validation view of the header being checked this cycle so a
+  // same-cycle fault latches the new header/opcode rather than the old regs.
+  val pktHdrNow = WireDefault(pktHeaderReg)
+  val pktOpcodeNow = WireDefault(curOpcode)
   // G7.7: abort the engine after the CP has latched a mid-grid save record.
   val preemptAbort = WireDefault(false.B)
   // The context a fault belongs to. It is the executing context except in the
@@ -579,6 +686,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val headerVA = (io.rings(curCtx).base + ringOff.pad(c.addrBits))(c.addrBits - 1, 0)
   val headerAddr = Cat(headerVA(c.addrBits - 1, 6), 0.U(6.W))
   val headerShift = Cat(ringOff(5, 0), 0.U(3.W))
+  val headerVA64 = Cat(0.U((64 - c.addrBits).W), headerVA)
+  // Packet line selectors: line 0 is the line containing the header, line 1
+  // is the next 64-byte line. Packets never cross the ring wrap boundary.
+  val pktLineVA = (headerVA + (pktLineIdx << 6).asUInt.pad(c.addrBits))(c.addrBits - 1, 0)
+  val pktLineAddr = (headerAddr + (pktLineIdx << 6).asUInt.pad(c.addrBits))(c.addrBits - 1, 0)
 
   val descChunkAddr = (descAddr + (chunkIdx << 5).asUInt.pad(c.addrBits))(c.addrBits - 1, 0)
   val descLineAddr = Cat(descChunkAddr(c.addrBits - 1, 6), 0.U(6.W))
@@ -624,9 +736,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         val h = heads(schedSel)
         val resuming = svValid(schedSel)
         when(!resuming) {
+          // Legacy rings keep their 16-byte pointer alignment; packet rings
+          // accept 4-byte (dword) packet boundaries. All other geometry rules
+          // and the 0x42 BadConfig fault are unchanged.
+          val ptrBad = Mux(r.packetMode,
+            h(1, 0) =/= 0.U || r.tail(1, 0) =/= 0.U,
+            h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U)
           when(!isPow2(r.size) || r.size < 64.U ||
-               r.base(5, 0) =/= 0.U ||
-               h(3, 0) =/= 0.U || r.tail(3, 0) =/= 0.U ||
+               r.base(5, 0) =/= 0.U || ptrBad ||
                (r.tail - h) > r.size) {
             // A malformed ring faults only its own context; the scheduler can
             // keep serving the other rings.
@@ -634,7 +751,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             curOpcode := 0.U
             fail(CpFault.BadConfig)
           }.otherwise {
-            stateNextRaw := sFetchHdr
+            when(r.packetMode) {
+              pktLineIdx := 0.U
+              stateNextRaw := sPktFetch
+            }.otherwise {
+              stateNextRaw := sFetchHdr
+            }
             // Evidence for a hang before the header arrives: opcode unknown.
             curOpcode := 0.U
           }
@@ -706,13 +828,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         when(vmMmu.io.resp.bits.fault) {
           faultFromVm := true.B
           faultVmCode := vmMmu.io.resp.bits.faultCode
-          fail(Mux(xPurpose === 0.U, CpFault.VmRing.U(8.W),
-            Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
-              CpFault.VmTimestamp.U(8.W))))
+          fail(Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
+            Mux(xPurpose === 2.U, CpFault.VmTimestamp.U(8.W),
+              CpFault.VmRing.U(8.W))))
         }.otherwise {
           xPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
           stateNextRaw := Mux(xPurpose === 0.U, sFetchMem,
-            Mux(xPurpose === 1.U, sDescMem, sTimestampMem))
+            Mux(xPurpose === 1.U, sDescMem,
+              Mux(xPurpose === 2.U, sTimestampMem, sPktMem)))
         }
       }
     }
@@ -730,6 +853,115 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         curFlags := hdr(47, 32)
         curSize := hdr(63, 48)
         curPayload := hdr(127, 64)
+        stateNextRaw := sDecode
+      }
+    }
+
+    // ---------------------------------------------------- packet stream (A1b)
+    is(sPktFetch) {
+      when(io.rings(curCtx).ptEnable) {
+        // Packet header and payload lines use the same per-context CP-VM unit
+        // as legacy ring headers; a translation fault reports VmRing 0x49.
+        xPurpose := 3.U
+        xVaddr := pktLineVA
+        stateNextRaw := sXlateReq
+      }.otherwise {
+        memReqValid := true.B
+        memReqAddr := pktLineAddr
+        when(io.mem.req.ready) { stateNextRaw := sPktWait }
+      }
+    }
+
+    is(sPktMem) {
+      memReqValid := true.B
+      memReqAddr := Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
+      when(io.mem.req.ready) { stateNextRaw := sPktWait }
+    }
+
+    is(sPktWait) {
+      when(io.mem.resp.valid) {
+        when(pktLineIdx === 0.U) {
+          val respLine = io.mem.resp.bits.data
+          val hdrWord = (respLine >> headerShift)(31, 0)
+          val hdrType = hdrWord(31, 30)
+          val hdrCount = hdrWord(29, 16)
+          val hdrOp = hdrWord(15, 0)
+          val hdrTotal = WireDefault(0.U(33.W))
+          hdrTotal := (hdrCount.pad(33) + 1.U) << 2
+          val pktEnd = ringOff.pad(33) + hdrTotal
+          val avail = io.rings(curCtx).tail - heads(curCtx)
+          val needLine1 = (ringOff(5, 0).pad(33) + hdrTotal) > 64.U
+          val opSupported =
+            hdrOp === CpOpcode.NOP.U(16.W) ||
+            hdrOp === CpOpcode.DISPATCH.U(16.W) ||
+            hdrOp === CpOpcode.DRAW.U(16.W) ||
+            hdrOp === CpOpcode.FENCE.U(16.W) ||
+            hdrOp === CpOpcode.WAIT.U(16.W) ||
+            hdrOp === CpOpcode.TIMESTAMP.U(16.W) ||
+            hdrOp === CpOpcode.WRITE_REG.U(16.W)
+          val expectedCnt = Mux(hdrOp === CpOpcode.NOP.U(16.W),
+            1.U, 3.U)
+          val countBad = hdrCount === 0.U ||
+            hdrCount > CpPacket.MaxPayloadDwords.U ||
+            hdrCount =/= expectedCnt
+          pktLine0 := respLine
+          pktHeaderReg := hdrWord
+          pktHdrNow := hdrWord
+          pktOpcodeNow := hdrOp.pad(32)
+          pktCountReg := hdrCount
+          pktTotalReg := hdrTotal(31, 0)
+          curOpcode := hdrOp.pad(32)
+          when(hdrType =/= CpPacket.HeaderType.U) {
+            faultFromPkt := true.B
+            fail(CpFault.PktBadType)
+          }.elsewhen(hdrCount === 0.U ||
+                     hdrCount > CpPacket.MaxPayloadDwords.U) {
+            faultFromPkt := true.B
+            fail(CpFault.PktBadCount)
+          }.elsewhen(!opSupported) {
+            faultFromPkt := true.B
+            fail(CpFault.PktBadOpcode)
+          }.elsewhen(hdrCount =/= expectedCnt) {
+            faultFromPkt := true.B
+            fail(CpFault.PktBadCount)
+          }.elsewhen(pktEnd > io.rings(curCtx).size.pad(33)) {
+            faultFromPkt := true.B
+            fail(CpFault.PktWrap)
+          }.elsewhen(hdrTotal > avail.pad(33)) {
+            faultFromPkt := true.B
+            fail(CpFault.PktTruncated)
+          }.otherwise {
+            pktLenReg(curCtx) := hdrTotal(31, 0)
+            when(needLine1) {
+              pktLineIdx := 1.U
+              stateNextRaw := sPktFetch
+            }.otherwise {
+              stateNextRaw := sPktDecode
+            }
+          }
+        }.otherwise {
+          pktLine1 := io.mem.resp.bits.data
+          stateNextRaw := sPktDecode
+        }
+      }
+    }
+
+    is(sPktDecode) {
+      val pktShift = Cat(ringOff(5, 0), 0.U(3.W))
+      val pktData = Cat(pktLine1, pktLine0) >> pktShift
+      def pkw(i: Int): UInt = (pktData >> (32 * (i + 1)).U)(31, 0)
+      val flagsWord = Mux(pktCountReg === 1.U, pkw(0), pkw(2))
+      when(flagsWord(31, 2) =/= 0.U) {
+        faultFromPkt := true.B
+        fail(CpFault.PktBadFlags)
+      }.otherwise {
+        curFlags := flagsWord(15, 0)
+        curSize := Mux(curOpcode === CpOpcode.DISPATCH.U, 64.U(16.W),
+          Mux(curOpcode === CpOpcode.DRAW.U, 128.U(16.W), 0.U(16.W)))
+        curPayload := Mux(curOpcode === CpOpcode.NOP.U, 0.U(64.W),
+          Cat(pkw(1), pkw(0)))
+        pktPacketCnt := pktPacketCnt + 1.U
+        pktPayloadCnt := pktPayloadCnt + pktCountReg
         stateNextRaw := sDecode
       }
     }
@@ -1055,7 +1287,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sRetire) {
-      heads(curCtx) := heads(curCtx) + 16.U
+      heads(curCtx) := heads(curCtx) +
+        Mux(io.rings(curCtx).packetMode, pktLenReg(curCtx), 16.U)
       // The command has fully retired (including any resumed workgroups), so
       // its mid-grid save record is no longer resumable.
       svValid(curCtx) := false.B
@@ -1159,6 +1392,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evAccessReg(i) := 0.U
       evOpcodeReg(i) := 0.U
       evMmuCodeReg(i) := 0.U
+      evPktHeaderReg(i) := 0.U
+      evPktOffReg(i) := 0.U
     }
   }
   when(faultNow) {
@@ -1173,11 +1408,15 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     evLaneReg(faultCtx) := Mux(faultFromEngine, engine.io.faultLane, 0.U)
     evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
     evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr,
-      Mux(faultFromVm, vmVaddr64, 0.U))
+      Mux(faultFromVm, vmVaddr64,
+        Mux(faultFromPkt, headerVA64, 0.U)))
     evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess,
       Mux(faultFromVm, Mux(xPurpose === 2.U, 2.U, 1.U), 0.U))
-    evOpcodeReg(faultCtx) := curOpcode
+    evOpcodeReg(faultCtx) := Mux(faultFromPkt, pktOpcodeNow, curOpcode)
     evMmuCodeReg(faultCtx) := Mux(faultFromVm, faultVmCode, 0.U)
+    evPktHeaderReg(faultCtx) := Mux(faultFromPkt, pktHdrNow, 0.U)
+    evPktOffReg(faultCtx) := Mux(faultFromPkt, ringOff, 0.U)
+    when(faultFromPkt) { pktFaultCnt := pktFaultCnt + 1.U }
     when(faultFromVm) {
       vmLastFaultValid := true.B
       vmLastFaultCode := faultVmCode
@@ -1234,6 +1473,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evAccessReg(i) := 0.U
       evOpcodeReg(i) := 0.U
       evMmuCodeReg(i) := 0.U
+      evPktHeaderReg(i) := 0.U
+      evPktOffReg(i) := 0.U
+      pktLenReg(i) := 0.U
     }
   }
 
@@ -1273,6 +1515,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.faultEvidence(i).access := evAccessReg(i)
     io.faultEvidence(i).opcode := evOpcodeReg(i)
     io.faultEvidence(i).mmuCode := evMmuCodeReg(i)
+    io.faultEvidence(i).packetHeader := evPktHeaderReg(i)
+    io.faultEvidence(i).packetOffset := evPktOffReg(i)
     // G7.7: live cursor while this context owns the engine, the saved cursor
     // while it is paused, zero otherwise. `preemptStatus` bit0 distinguishes a
     // saved cursor from an idle zero.

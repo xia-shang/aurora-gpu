@@ -63,6 +63,10 @@ class TestHostMmioWindows(unittest.TestCase):
             "CP_VM_FLUSH_ALL_COUNT", "CP_VM_LAST_FAULT_CODE",
             "CP_VM_LAST_FAULT_ADDR_LO", "CP_VM_LAST_FAULT_ADDR_HI",
             "CP_VM_FLUSH", "CP_VM_FLUSH_ASID", "CP_VM_END",
+            "CP_PKT_BASE", "CP_PKT_CAP", "CP_PKT_OPCODES",
+            "CP_CTX_RING_MODE", "CP_PKT_PACKETS",
+            "CP_PKT_PAYLOAD_DWORDS", "CP_PKT_FAULTS",
+            "CP_CTX_FAULT_PKT_HDR", "CP_CTX_FAULT_PKT_OFF", "CP_PKT_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -132,9 +136,22 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"CP-VM window overlaps {name}")
         self.assertFalse(cp_vm & depth_state,
                          "CP-VM window overlaps depth state")
+        # A1b packet-stream capability/mode/counter window follows the CP-VM
+        # window (0x1640..0x165f) and is disjoint from every earlier block.
+        cp_pkt = set(self.window("CP_PKT_BASE", "CP_PKT_END"))
+        self.assertEqual(len(cp_pkt), 32)  # eight 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm)):
+            self.assertFalse(cp_pkt & block,
+                             f"CP packet window overlaps {name}")
+        self.assertFalse(cp_pkt & depth_state,
+                         "CP packet window overlaps depth state")
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1700
-                            for a in slices | earlyz | mcu | l1 | l1i | g77 | cp_vm))
+                            for a in slices | earlyz | mcu | l1 | l1i | g77 |
+                            cp_vm | cp_pkt))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -236,6 +253,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_CP_VM_LAST_FAULT_ADDR_HI": "CP_VM_LAST_FAULT_ADDR_HI",
             "REG_CP_VM_FLUSH": "CP_VM_FLUSH",
             "REG_CP_VM_FLUSH_ASID": "CP_VM_FLUSH_ASID",
+            "REG_CP_PKT_CAP": "CP_PKT_CAP",
+            "REG_CP_PKT_OPCODES": "CP_PKT_OPCODES",
+            "REG_CP_CTX_RING_MODE": "CP_CTX_RING_MODE",
+            "REG_CP_PKT_PACKETS": "CP_PKT_PACKETS",
+            "REG_CP_PKT_PAYLOAD_DWORDS": "CP_PKT_PAYLOAD_DWORDS",
+            "REG_CP_PKT_FAULTS": "CP_PKT_FAULTS",
+            "REG_CP_CTX_FAULT_PKT_HDR": "CP_CTX_FAULT_PKT_HDR",
+            "REG_CP_CTX_FAULT_PKT_OFF": "CP_CTX_FAULT_PKT_OFF",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

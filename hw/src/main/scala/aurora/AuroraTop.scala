@@ -439,6 +439,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val cpPtEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpPtSatp = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
   val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
+  // A1b additive packet-stream framing mode per context (reset default legacy).
+  val cpRingMode = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   for (i <- 0 until nCpCtx) {
     cpIrqClear(i) := false.B
     cpClearFault(i) := false.B
@@ -469,6 +471,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptEnable, cpPtEnable(i))
     cp.io.rings(i).ptSatp := Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptSatp, cpPtSatp(i))
     cp.io.rings(i).ptVmid := Mux(mcuOwnsCp, mcu.io.cp.rings(i).ptVmid, cpPtVmid(i))
+    cp.io.rings(i).packetMode :=
+      Mux(mcuOwnsCp, mcu.io.cp.rings(i).packetMode, cpRingMode(i))
   }
   // The ring path owns launch/raster/ROP when any hardware context is
   // enabled; with all contexts disabled the legacy host path is selected,
@@ -825,6 +829,17 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         cp.io.vmStats.lastFaultAddr(63, 32),
       HostRegs.CP_VM_FLUSH.U(16.W) -> 0.U(32.W),
       HostRegs.CP_VM_FLUSH_ASID.U(16.W) -> 0.U(32.W),
+      // A1b packet-stream capability/mode/counters and fault evidence.
+      HostRegs.CP_PKT_CAP.U(16.W) ->
+        Cat(0.U(12.W), cp.io.pktCap.maxPayloadDwords,
+            cp.io.pktCap.headerType, cp.io.pktCap.version),
+      HostRegs.CP_PKT_OPCODES.U(16.W) -> cp.io.pktCap.opcodeBitmap,
+      HostRegs.CP_CTX_RING_MODE.U(16.W) -> Cat(0.U(31.W), cpRingMode(cpCtxSel)),
+      HostRegs.CP_PKT_PACKETS.U(16.W) -> cp.io.pktStats.packets,
+      HostRegs.CP_PKT_PAYLOAD_DWORDS.U(16.W) -> cp.io.pktStats.payloadDwords,
+      HostRegs.CP_PKT_FAULTS.U(16.W) -> cp.io.pktStats.faults,
+      HostRegs.CP_CTX_FAULT_PKT_HDR.U(16.W) -> cpSelFaultEv.packetHeader,
+      HostRegs.CP_CTX_FAULT_PKT_OFF.U(16.W) -> cpSelFaultEv.packetOffset,
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),
@@ -1164,6 +1179,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.CP_VM_FLUSH_ASID.U(16.W)) {
         cpVmFlushAsidVal := io.host.wdata(MMU.ASID_BITS - 1, 0)
         cpVmFlushAsidPulse := true.B
+      }
+      is(HostRegs.CP_CTX_RING_MODE.U(16.W)) {
+        cpRingMode(cpCtxSel) := io.host.wdata(0)
       }
       is(HostRegs.MMU_ENABLE.U(16.W)) { mmuEnable := io.host.wdata(0) }
       is(HostRegs.MMU_SATP_LO.U(16.W)) { mmuSatpLo := io.host.wdata }
