@@ -162,7 +162,7 @@ functional RTL cycles, not performance claims.
 | l2-on-off (9 kernels) | PASS | `l2_bench` 78842 on / 73722 off; `l2_zero` 2042 on / 1018 off |
 | g3-scoreboard-smem | PASS | 1016 per kernel |
 | g3-unit (6 Chisel benches) | PASS | — |
-| mcu (84 stages) | PASS | 65376 |
+| mcu (120 stages, A2 scheduler) | PASS | 165556 |
 | cp-unit / cp-context | PASS | 131 / 338 |
 | mmu-unit | PASS | 3219 (331 requests, 165 fault cases) |
 | rop-unit | PASS | 10/10 jobs |
