@@ -1039,11 +1039,17 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:aurora_vk_textured_cube>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}" textured_cube)
-  set_tests_properties(demo_triangle_rtl demo_cube_rtl
-                       demo_textured_cube_rtl PROPERTIES
+  set_tests_properties(demo_triangle_rtl demo_cube_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.6f implicit-LOD TEX evaluates a larger TMU datapath per sample, so the
+  # textured cube needs more than the 15-min default per-dispatch bound on a
+  # loaded host (the row still finishes in ~20-25 min unloaded).
+  set_tests_properties(demo_textured_cube_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV};AURORA_SIM_TIMEOUT_MS=2400000")
 
   # G6.1: directed assembler + rasterizer test (clip/cull/divide/provoking)
   # and the Vulkan-level cull/winding check.  Both skip without AURORA_SIM.
