@@ -11,7 +11,9 @@ document on product scope, this document wins.
 **Snapshot (2026-12-14).** P0 (scope freeze, docs de-tensor, release-gate/CTS
 de-tensor) is complete. Merged and verified on master: RTL TMU (RGBA8/sRGB,
 BC1-BC5, AISA integer fetch, mips/trilinear, mirror/border, R8/R16/D16/D32
-shadow compare with 2x2 PCF, bounded fixed-LOD 1/2/4-tap anisotropy), ROP v2
+shadow compare with 2x2 PCF, implicit LOD from fragment UV derivatives with
+sampler bias and minLod/maxLod clamp, bounded axis-aligned 1/2/4-tap
+anisotropy at that LOD), ROP v2
 formats/stencil/blend/fast-clear, 1-4 colour attachments (MRT), RTL primitive
 assembly/clipping/culling/viewport with strip/fan primitive restart, 2x2 quads,
 perspective depth + two varying blocks, bounded fragment derivatives, 1x
@@ -28,7 +30,7 @@ A tracked dEQP-VK CTS harness exists but has no real run. The two-slot LSU has
 flow-through queues (shared_reduce back to 3,066 cycles). In progress:
 instanced draws/per-instance vertex fetch and L1I v2. Next: line/point
 topologies, geometry staging or a hardware geometry stage, multi-level and
-per-sample Hi-Z, MRT with MSAA/dynamic rendering, derivative LOD and
+per-sample Hi-Z, MRT with MSAA/dynamic rendering, MSAA derivatives and
 elliptical anisotropy, true multi-queue overlap, RF/shared-memory save and
 mid-DRAW preemption, adjacency topologies, a real CTS subset, and P1
 SM/memory scale-out. The checked-in default remains 1 CU x 2 warps.

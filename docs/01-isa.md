@@ -365,13 +365,17 @@ A v2 machine implements the warp semantics in `16-aisa-v2.md` §4.5 / §9.8.
 | 3 | `TLD` | texel fetch (integer coords, no filter) |
 | 4 | `TXQ` | query size/levels |
 | 5 | `TEX.1D` | 1D sample |
-| 6 | `TEX.GRAD` | sample with gradients |
+| 6 | `TEX.GRAD` | sample with implicit LOD from gradients (`ra+2..ra+5`) |
 | 7 | `SUQ` | surface query |
 | 8 | `TXG` | gather 4 texels |
 | 9 | `TEX.CUBE` | cube map |
 
 Register convention: `ra`/`ra+1` = `(u,v)` as F32 bits; `rb` = sampler
 descriptor address (32-bit shared offset in v1); `rd..rd+3` = RGBA F32.
+`TEX.GRAD` additionally reads the UV derivatives from `ra+2..ra+5`
+(`ddx_u, ddx_v, ddy_u, ddy_v`, F32); a compare-enabled `TEX.GRAD` reads the
+depth reference from `ra+6`.  `TEX`/`TXL` keep their explicit/no-gradient
+semantics (`TXL` LOD in `ra+2`, `TEX` compare reference in `ra+2`).
 
 ## 10. MMA class (6)
 

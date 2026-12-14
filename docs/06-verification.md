@@ -247,8 +247,19 @@ Implemented in the RTL rasterizer, the Python model and the host reference:
   than returning zero; `derivatives_rtl` compares the derivative bands
   RefBackend vs RTL byte-exactly. Flat, third-location and 4×/8× MSAA
   derivative requests fail loudly.
-- Still deferred: per-sample shading, implicit texture LOD from those
-  derivatives, and more than two RTL-interpolated non-flat varying locations.
+- G6.6f consumes the same staging area for implicit texture LOD: the compiler
+  reserves it for `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod`,
+  propagates gradients through add/sub/mul/negate and vector composition, and
+  lowers the sample to `TEX.GRAD` (`rd..rd+3`, UV derivatives in
+  `ra+2..ra+5`, compare reference in `ra+6`). The TMU computes the LOD from
+  `rho = max(|ddx_u|·w, |ddx_v|·h, |ddy_u|·w, |ddy_v|·h)`, adds the Q4.4
+  bias and applies the integer-quantized `[minLod, maxLod]` clamp before the
+  mip-pair/trilinear selection. A coordinate with no fragment-input gradient
+  and MSAA derivatives are rejected loudly; `TEX`/`TXL`/`TLD` stay
+  explicit/no-LOD. The 1/2/4-tap anisotropy runs at this LOD but remains
+  axis-aligned.
+- Still deferred: per-sample shading, more than two RTL-interpolated non-flat
+  varying locations, elliptical anisotropy and MSAA derivatives.
   RTL depth and 2×2 quads are implemented; the 2×2 scan is the emission order
   and the quad mask is explicit at box/viewport edges.
 
@@ -317,6 +328,12 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | G6.6e TMU depth-compare/anisotropy benches | `tests/tmu/run.sh` | sampling: 6,695 cycles, 361 memory line reads, 1,918 texel fetches, 36 bilinear + 24 trilinear lanes, 17 expected faults, 1,807 cache hits / 361 misses; adds exact nearest/linear compare for all eight `VkCompareOp`s across R8/R16/D16/D32, border-depth interaction, 2x/4x nearest/linear and trilinear anisotropy, and loud rejection of compare-on-colour, depth-without-compare, compare+aniso, reserve/aniso-on-integer, aniso+TLD and compare+TLD/TXL. Cache bench unchanged (91 cycles, 12 checks) |
 | G6.6e host texture compare/anisotropy | `ctest -R '^texture_sampling$'` | PASS in 0.38 s: the previous rows stay green and 18 new host rows pass 4096/4096 pixels exactly: D16 all eight compares, D16/D32 linear 2x2 PCF, R16/R8 compares, compare with transparent/white border, 2x/4x nearest/linear anisotropy, plus `maxSamplerAnisotropy=4`/`maxSamplerLodBias=8` and loud rejection of 8x anisotropy and compare+anisotropy |
 | G6.6e raw depth-compare/anisotropy differential | `ctest -R '^texture_tmu_diff_sim$'` (`tests/run_tex_sim.py`) | PASS in 425.67 s: 63 positive cases and 17 fault cases, 122,400 counted cycles, 0 mismatched words. Adds `tex_dref.s` (TEX with the reference in `ra+2`): all four formats nearest and D16/D32 2x2 linear PCF across the compare ops, NaN reference, and compare-with-border; anisotropy 2x/4x nearest/linear and trilinear; negative depth-without-compare, compare-on-colour, aniso code 3/on-integer/on-TLD, compare+aniso and compare+TLD, plus the pre-existing TLD-OOB, descriptor and non-uniform faults |
+| G6.6f compiler/ICD implicit-LOD lowering | `ctest -R '^llvm_compiler$'` | PASS in 1.27 s: `texture_sample.frag` reserves a 32-byte derivative area (fragment stride 80), passes four UV gradients through `@aurora.texture_sample_grad` and lowers to `TEX.GRAD`; `texture_lod_bad.frag` (a `gl_FragCoord` coordinate) is rejected with "needs the fragment UV derivatives"; `deriv_bad.frag` now differentiates a quotient and is still rejected; the existing `dFdx` metadata (two locations, stride 128) is unchanged |
+| G6.6f host implicit-LOD pixel matrix | `ctest -R '^texture_lod$'` | PASS in 0.17 s: 7 draws on a 16x16 target, 256/256 pixels exact each: span 2/4/8 selects LOD 0/1/2 (nearest and trilinear), -0.5 and +1.5 Q4.4 bias produce exact 0/1 and 1/2 blends, `minLod=2` clamps LOD 1 up, `maxLod=1` clamps LOD 2 down, and a 4x MSAA draw of the same pipeline is rejected with `VK_ERROR_FEATURE_NOT_PRESENT` naming implicit texture LOD |
+| G6.6f TMU implicit-LOD bench | `tests/tmu/run.sh` | PASS: sampling bench 7,300 cycles, 382 line reads, 2,212 texel fetches, 40 bilinear + 59 trilinear lanes, 2,090 hits / 17 expected faults; the C++ fixed-point model and RTL agree on five new TEX.GRAD cases (nearest/trilinear over LOD 0/0.5/1/1.5/2/2.5/3, negative derivatives, +0.5 bias, minLod/maxLod clamp). Cache bench unchanged (91 cycles, 12 checks) |
+| G6.6f raw implicit-LOD differential | `ctest -R '^texture_tmu_diff_sim$'` (`tests/run_tex_sim.py`) | PASS: 64 positive cases and 18 fault cases, 131,604 counted cycles, 0 mismatched words. `tex_grad.s` issues five TEX.GRAD per lane (nearest, trilinear, +/- bias, min/max clamp) in 8,186 cycles; the runner also checks the expected mip/weight directly and faults minLod>maxLod with code 1 |
+| G6.6f Vulkan implicit-LOD RTL | `ctest -R '^texture_lod_rtl$'` | PASS in 1,015.98 s: 7 draws, 256/256 pixels each, 0 RefBackend-vs-RTL byte differences on the 7,168-byte image. Integer-LOD draws: raster 5,029 / FS 18,409 / ROP 8,109 cycles; trilinear two-mip draws 26,601 FS cycles. The RTL log shows seven `aurora-gfx-rtl: draw` and `aurora-rtl: raster` records |
+| G6.6f textured cube with derivatives | `ctest -R '^demo_textured_cube_rtl$'` | PASS in 1,332.32 s: 1,663/1,663 covered pixels match the exact Q16.16 CPU reference (0 mismatches); raster 50,085 / FS 311,273 / ROP 102,317 cycles. Early-Z is now deferred (`early_z=off`) because derivative records are two 64-byte lines; `derivatives_rtl` stays green (192.44 s) |
 | G6.6e integrated RTL texture row | `ctest -R '^texture_sampling_sim$'` | PASS 5,589.40 s (1/1) on the combined 8x MSAA + L1D v2 + preemption + G6.6e master build: all five 64x64 draws (nearest, linear, REPEAT, clamp-wrap, texelFetch) match 4096/4096 through the depth-compare/anisotropy TMU, with the 7200 s bound. |
 | G6.6d raw TEX/TLD/TXL differential | `python3 tests/run_tex_sim.py --sim build/obj_dir/aurora_sim` | 29 positive cases and 9 fault cases, 70,428 counted cycles, 0 mismatched words. Adds mirrored-repeat nearest/bilinear, all three CLAMP_TO_BORDER colours, RGBA8 UINT/SINT samples, BC1/BC2/BC3/BC4/BC5 TEX+TLD (sRGB variants included), a BC1 mip ladder, five directed Python BC decode checks, and six negative descriptors (format 12, integer+linear, unaligned BC pitch, mip count, reserved flags, unaligned stride) plus TLD-OOB and non-uniform `rb` faults with codes 3/1 |
 | G6.6c Vulkan mip/sRGB (host RefBackend) | `ctest -R '^texture_sampling$'` | PASS in 0.4 s: 23/23 host cases, including mips LOD bias 1 and sRGB mip decode; the same two cases pass on `AURORA_VK_BACKEND=sim` with 4096/4096 pixels each (shade 184,297 / raster 33,779 / ROP 109,545 per 64x64 draw) |
