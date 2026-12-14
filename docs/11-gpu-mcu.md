@@ -12,25 +12,31 @@ up and self-tests it at boot, and the host verifies it through new mailbox
 commands. **G7.4** adds bounded software-nested IRQ dispatch (fence IRQs at
 depth 2, mailbox tail-chaining, q0..q3 saved/restored) and a functional
 idle/clock-gating policy with host-visible idle/wake counters and wake
-latency. The gem5
-overlay models the original host window functionally (it does not execute
-RV32I and does not model the new 0x1520 evidence window); the RTL firmware is
-the end-to-end implementation. See
-[§9](#9-build-and-verification-status).
+latency. **A2 (first increment)** adds a firmware-owned eight-slot hardware
+queue descriptor table in MCU SRAM, a firmware queue scheduler loop (doorbell ->
+highest-priority ready queue -> CP context programming -> completion/fault/
+preemption), a kernel-facing scheduler/power/boot service opcode split, and a
+host `MCU_SCHED_*` evidence window at `0x1680..0x16af`; the legacy direct-ring
+and `LAUNCH` paths remain additive and green. The gem5 overlay models the
+original host window functionally (it does not execute RV32I and does not
+model the new 0x1520/0x1680 evidence windows); the RTL firmware is the
+end-to-end implementation. See [§9](#9-build-and-verification-status).
 
-**Scope.** This is the **G7 hardware multi-ring slice**: the CP now exposes
-four hardware ring contexts with independent heads/tails/fences/IRQs/faults,
-and the firmware selects a context through `CP_CTX_SEL` while keeping the
-four-entry software context table and command-boundary preemption. Production
-front-end work still missing: IOMMU coverage of the CP/DMA paths (the MCU
-aperture is translated since G4.5), two-stage/ATS translation, mid-command
-preemption, full CU state save/restore, per-context hang detection,
+**Scope.** This is the **A2 firmware scheduler + G7 hardware multi-ring
+slice**: the CP exposes four hardware ring contexts with independent
+heads/tails/fences/IRQs/faults and the firmware now owns the queue-descriptor
+table and dispatch policy on top of them (legacy direct CP programming remains
+available while the scheduler is disabled). Production front-end work still
+missing: dedicated graphics/compute queue engines (A1c), shared CP/DMA IOMMU
+translation, two-stage/ATS translation, full CU state save/restore for DRAW,
 CU/raster/ROP drain on reset, host-coherent (or uncached) ring publication,
-MCU I-cache/MPU/ECC, and real clock/power-domain gating (G7.4 provides the
-functional idle state and counters). It is
-defined in
-[`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware);
-its full-system evidence is V1/V2 in
+MCU I-cache/MPU/ECC, real clock/power-domain gating (G7.4/A2 provide the
+functional idle state/counters and separated service opcode space only),
+bounded time-slicing, an MCU packet-ring builder, and authenticated
+boot/update verification with rollback. It is defined in
+[`13-real-gpu-roadmap.md` G7](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware)
+and [`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) A2; its
+full-system evidence is V1/V2 in
 [`14-verification-plan.md`](14-verification-plan.md).
 
 Aurora has a GPU-internal RISC-V **firmware / front-end processor** (the
@@ -69,7 +75,7 @@ its ISC license; the Aurora wrapper/sub-system remains Apache-2.0.
  ┌────────────────────────── GpuMcu ────────────────────┴─────────────┐
  │  PicoRV32 (RV32I) ── mem_valid/ready ── address decoder             │
  │      │                                   ├─ 0x0000..0x3fff SRAM      │
- │      │                                   ├─ 0x4000..0x40ff MCU MMIO  │
+ │      │                                   ├─ 0x4000..0x417f MCU MMIO  │
  │      │                                   └─ 0x8000_0000+ aperture    │
  │      │                                                   │           │
  │  context table / scheduler / preemption hook             │           │
@@ -131,12 +137,39 @@ functional model keeps the original window.
 | `0x1554` | `MCU_EXT_IRQ_NESTED_TOTAL` | RO | nested dispatches serviced |
 | `0x1558` | `MCU_EXT_BOOT_INFO` | RO | `[7:0]` firmware version, `[15:8]` update status, `[31:16]` staged image length |
 
+### 3.1b A2 firmware queue-scheduler evidence window (`0x1680..0x16af`)
+
+The A2 scheduler evidence mirrors are firmware-owned and read-only from the
+host; the firmware writes them through the extended MCU MMIO offsets
+`0x4120..0x414c`. They are not part of `PERF_CTL.clear` and reset with the MCU
+reset or block reset.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1680` | `MCU_SCHED_STATE` | RO | `[0]` scheduler enabled, `[7:4]` active queue, `[11:8]` last completed queue, `[15:12]` last dispatched queue, `[19:16]` CP-context owner mask (0xf queue id = none) |
+| `0x1684` | `MCU_SCHED_SUBMITS` | RO | queue doorbells accepted |
+| `0x1688` | `MCU_SCHED_DISPATCHES` | RO | queue dispatches/resumes programmed into a CP context |
+| `0x168c` | `MCU_SCHED_COMPLETIONS` | RO | queues that completed with head=tail and fence reached |
+| `0x1690` | `MCU_SCHED_PREEMPTIONS` | RO | preemption requests honored at a workgroup boundary |
+| `0x1694` | `MCU_SCHED_FAULTS` | RO | queues removed after a CP fault |
+| `0x1698` | `MCU_SCHED_QSTATE` | RO | 4-bit state per queue (8 queues: `[3:0]` queue 0 ... `[31:28]` queue 7) |
+| `0x169c` | `MCU_SCHED_ORDER` | RO | last eight dispatched queue ids, 4 bits each, newest in `[3:0]` |
+| `0x16a0` | `MCU_SCHED_CP_IRQS` | RO | scheduler-owned dispatches that observed a CP fence IRQ |
+| `0x16a4` | `MCU_SCHED_LAST_FAULT` | RO | `[7:0]` last faulted queue id, `[15:8]` CP fault code |
+| `0x16a8` | `MCU_SCHED_PREEMPT_INFO` | RO | `[7:0]` last preempted queue, `[15:8]` saved next-workgroup cursor, `[23:16]` CP preempt status |
+| `0x16ac` | `MCU_SCHED_PREEMPT_CYCLES` | RO | CP cycles from preempt request to workgroup-boundary pause for the last honored preemption |
+
+These are event counters and firmware mirrors, not a calibrated performance
+model: cycle evidence for preemption comes from the CP's
+`CP_CTX_PREEMPT_CYCLES`, and the host benchmark/test measures
+doorbell-to-completion cycles in simulation.
+
 ### 3.2 MCU (PicoRV32) address map
 
 | Range | Size | Use |
 |---|---|---|
 | `0x0000_0000..0x0000_3fff` | 16 KiB | private firmware SRAM, boot vector at 0, stack top `0x3f00` |
-| `0x0000_4000..0x0000_40ff` | 256 B | MCU control/status + CP shadow (table below) |
+| `0x0000_4000..0x0000_417f` | 384 B | MCU control/status, CP shadow, A2 scheduler/CP-extension registers (table below) |
 | `0x8000_0000..0x8fff_ffff` | 256 MiB | GPU/system-memory aperture; IOVA = `MCU_MEM_BASE + (addr & 0x0fff_ffff)`. When the G4.5 IOMMU is enabled the IOVA is translated through the selected PASID; otherwise it bypasses to `PA = IOVA` |
 
 The aperture is **not** a separate memory: the MCU memory master joins the
@@ -176,7 +209,7 @@ the same UMA path as every other GPU master.
 | `0x4080` | `CP_CLEAR_FAULT` | W1P | clear CP fault |
 | `0x4084` | `CP_ROP_PASSED` | RO | last ROP pass count |
 | `0x4088` | `CP_OWNER` | RO | MCU currently owns CP config |
-| `0x408c` | `SCHED_STATE` | RW | firmware scratch |
+| `0x408c` | `SCHED_SCRATCH` | RW | legacy firmware scratch (no hardware state) |
 | `0x4090` | `CP_CTX_SEL` | RW | hardware CP context addressed by the `CP_*` shadow above |
 | `0x4094` | `CP_CTX_PRIORITY` | RW | 2-bit scheduler priority of `CP_CTX_SEL` |
 | `0x4098` | `CP_CTX_PREEMPT` | RW | bit0 boundary-first preempt of `CP_CTX_SEL` |
@@ -191,6 +224,24 @@ the same UMA path as every other GPU master.
 | `0x40f4` | `IRQ_STATS1` | RW | `[15:0]` handler entries, `[31:16]` nested dispatches |
 | `0x40f8` | `IRQ_ORDER` | RW | last four IRQ sources, 2 bits each |
 | `0x40fc` | `BOOT_INFO` | RW | version/update-status/staged-length word |
+| `0x4100` | `CP_CTX_RING_MODE` | RW | bit0: selected context legacy (0) / packet-stream (1) framing |
+| `0x4104` | `CP_CTX_PREEMPT_STATUS` | RO | selected context G7.7 preempt status (bit0 paused, bit1 resumed, bit2 deferred, bit3 unsupported) |
+| `0x4108` | `CP_CTX_PREEMPT_CYCLES` | RO | selected context preempt request-to-pause/drain cycles |
+| `0x410c` | `CP_CTX_RESUME` | W1P | write bit0=1 to clear the selected context's preempt request and resume its saved cursor |
+| `0x4110` | `CP_CTX_WG_PROGRESS` | RO | selected context live/saved next workgroup index |
+| `0x4114` | `CP_CTX_SAVED_WG` | RO | selected context saved next workgroup cursor while paused |
+| `0x4120` | `SCHED_STATE` | RW | packed scheduler state mirror (`MCU_SCHED_STATE`) |
+| `0x4124` | `SCHED_SUBMITS` | RW | queue doorbell count mirror |
+| `0x4128` | `SCHED_DISPATCHES` | RW | queue dispatch count mirror |
+| `0x412c` | `SCHED_COMPLETIONS` | RW | queue completion count mirror |
+| `0x4130` | `SCHED_PREEMPTIONS` | RW | honored preemption count mirror |
+| `0x4134` | `SCHED_FAULTS` | RW | queue fault count mirror |
+| `0x4138` | `SCHED_QSTATE` | RW | per-queue state nibble mirror |
+| `0x413c` | `SCHED_ORDER` | RW | dispatch order log mirror |
+| `0x4140` | `SCHED_CP_IRQS` | RW | scheduler-observed CP fence IRQ count |
+| `0x4144` | `SCHED_LAST_FAULT` | RW | last faulted queue/CP fault code mirror |
+| `0x4148` | `SCHED_PREEMPT_INFO` | RW | last preempted queue/saved WG/status mirror |
+| `0x414c` | `SCHED_PREEMPT_CYCLES` | RW | last preempt drain cycles mirror |
 
 The `CP_CTX_SEL` default is 0, so firmware that never writes it keeps the
 pre-G7 single-ring view: all `CP_RING_*`/`CP_FENCE_*`/`CP_STATUS`/`CP_FAULT`
@@ -201,9 +252,10 @@ preemption wait), while bits1..3 describe the selected context. The
 applies it to the CU MMUs at the next schedule and the legacy global `MMU_*`
 window is only used when no ring context requests translation (see
 [`cp-abi.md` §9.5](cp-abi.md#95-context-scheduler-isolation-and-preemption)).
-The current bring-up firmware does not yet program them, but the aperture
-exposes the full record so a GSP scheduler can manage per-process address
-spaces.
+The legacy bring-up context commands do not program them; the A2 queue
+descriptor (`SCHED_CONFIG` words 10..12) carries the same `satp`/translation
+enable/VMID record and the scheduler programs it into the selected CP context
+before enabling a queue.
 
 ### 3.4 Device IOMMU (G4.5)
 
@@ -271,6 +323,26 @@ back-to-back mailbox commands in `--mcu-test`).
 | `0x1c` | `IRQ_HOLD` | bounded loop count (`& 0xffff`, 0 -> 1) | argument, after servicing nested sources at safe points |
 | `0x1d` | `BOOT_INFO` | 0 | boot/version/update word (`MCU_REG_BOOT_INFO`) |
 | `0x1e` | `UPDATE_CHECK` | GPU address of an 8-word image header | status word `[7:0]` version, `[15:8]` update status, `[31:16]` staged length |
+| `0x40` | `SCHED_CONFIG` | GPU address of a 16-word queue descriptor | 0, or validation error code with status 1 |
+| `0x41` | `SCHED_DOORBELL` | queue id `0..7` | queue id on success; marks a configured queue ready and increments submits |
+| `0x42` | `SCHED_PREEMPT` | queue id of the running queue | queue id; requests CP workgroup-boundary preemption |
+| `0x43` | `SCHED_QUERY` | `field<<8 \| queue_id` | field 0 packed status, 1 last fence ack low, 2 last IRQ/state/fault, 3 preempt status+saved WG+cycles low, 4 preempt cycles |
+| `0x44` | `SCHED_RESET` | queue id | 0; aborts/resets that queue's CP context, clears its fault and frees the context |
+| `0x45` | `SCHED_MODE` | bit0 enable scheduler, bit1 clear counters/order | new enable bit |
+| `0x46` | `SCHED_STATUS` | 0 | packed scheduler state (`MCU_SCHED_STATE` format) |
+| `0x47` | `SCHED_RESUME` | queue id of a paused queue | queue id; clears CP preemption and makes the queue ready to resume its saved cursor |
+| `0x50` | `PWR_CTL` | new `PWR_CTL` value | written value (firmware-visible idle policy control) |
+| `0x51` | `PWR_STATUS` | 0 | `[15:0]` PWR_CTL, `[16]` idle state, `[17]` IRQ mailbox mode |
+| `0x52` | `PWR_IRQ_MODE` | bit0 | new mailbox IRQ/poll mode (alias of `IRQ_MODE`) |
+| `0x60` | `SVC_BOOT_INFO` | 0 | boot/version/update word (alias of `BOOT_INFO`) |
+| `0x61` | `SVC_UPDATE_CHECK` | GPU address of an 8-word image header | update validation verdict (alias of `UPDATE_CHECK`) |
+
+The A2 service split gives scheduling (`0x40..0x47`), power/idle + mailbox
+IRQ (`0x50..0x52`) and boot/update (`0x60..0x61`) disjoint opcode spaces. The
+legacy opcodes `0x10..0x1e` remain valid aliases and are still used by
+existing tests/firmware. These are firmware service boundaries on one MCU,
+not separate processors or hardware protection domains; boot/update remains a
+header/checksum validation handshake, not a cryptographic verifier.
 
 ### 4.1 Context descriptor
 
@@ -437,6 +509,81 @@ running firmware never overwrites its own SRAM, there is no A/B slot, rollback
 counter or authenticated image signature yet. A genuine update protocol needs a
 boot ROM/loader and a persistent slot, both out of scope for G7.4.
 
+### 4.8 A2 hardware queue descriptor table and scheduler
+
+The firmware keeps an eight-slot `struct hw_queue` table in its private SRAM.
+`SCHED_CONFIG` reads a 16-word descriptor from GPU memory through the aperture
+and validates it before touching the slot; a malformed descriptor returns
+status 1 with a nonzero error code and leaves the table unchanged.
+
+| Word | Field |
+|---|---|
+| 0/1 | ring base `[31:0]` / `[39:32]` (64-byte aligned) |
+| 2 | ring size in bytes (power of two, `64..0x1000000`) |
+| 3 | producer tail / doorbell offset (16-byte aligned legacy, 4-byte packet; `<= size`) |
+| 4/5 | fence sequence `[31:0]` / `[63:32]` |
+| 6 | queue id (`0..7`) |
+| 7 | scheduler priority (`0..3`, 3 highest) |
+| 8 | flags: bit0 packet-stream framing, bit1 page-table translation enable |
+| 9 | owner/process tag `[7:0]` (software metadata) |
+| 10/11 | per-context `satp[31:0]` / `satp[63:32]` (root PPN, MODE/ASID) |
+| 12 | per-context VMID tag `[7:0]` |
+
+Queue states are `EMPTY 0`, `CONFIGURED 1`, `READY 2`, `RUNNING 3`,
+`PAUSED 4`, `DONE 5` and `FAULT 6`. `SCHED_CONFIG` stores the descriptor in
+`CONFIGURED`; `SCHED_DOORBELL` arms it to `READY` and increments submits.
+
+When `SCHED_MODE.enable` is set, the scheduler loop:
+
+1. polls the active queue's CP context for fault, workgroup-boundary pause,
+   and completion (`head == tail`, CP idle, and fence ack >= descriptor
+   fence). A fault records the CP fault code and marks only that queue
+   `FAULT`; completion marks `DONE` and records the fence/IRQ evidence;
+2. on a pause, stores the CP saved next-workgroup cursor, preempt status and
+   drain cycles, marks the queue `PAUSED`, keeps its CP context reserved and
+   increments preemptions;
+3. if no queue is `RUNNING`, picks the highest-priority `READY` queue (ties
+   round-robin from the last dispatched queue), allocates a free CP context,
+   resets/programs it from the descriptor (`base/size/tail/fence`, priority,
+   IRQ mask, packet mode, page-table record) and enables it. A resumed queue
+   keeps its CP context and clears the CP preempt request without resetting
+   head/fence/page-table state.
+
+`SCHED_PREEMPT(q)` sets the selected CP context's `CP_CTX_PREEMPT` bit; for a
+compute DISPATCH the CP stops at the next workgroup boundary using the
+existing G7.7 save/restore mechanism (head/fence/descriptor/cursor preserved).
+`SCHED_RESUME(q)` clears the request and marks the queue `READY` with
+`resume_pending`, so the next dispatch re-issues the saved cursor.
+`SCHED_RESET(q)` disables/resets only that queue's CP context, clears its
+fault/IRQ/preemption state and frees the context; other queues and legacy
+contexts are untouched. The current scheduler enforces one firmware-dispatched
+running queue at a time (a paused queue may hold another CP context while
+another queue runs); strict CP priority is also programmed per context but
+firmware selection is the scheduling policy. There is no time-slicing or
+quantum timer in this increment.
+
+Legacy `CTX_CONFIG`/`DOORBELL`/`FENCE_WAIT`/`LAUNCH` and the four software
+contexts continue to work while the scheduler is disabled (the boot default);
+the scheduler owns CP contexts only after `SCHED_MODE` is enabled. The MCU
+now programs the CP's per-context framing mode through `CP_CTX_RING_MODE`, so
+a scheduler queue descriptor with the packet flag executes a packet-stream
+ring built in GPU memory; there is still no firmware packet builder/encoder
+in this increment.
+
+### 4.9 A2 service split (functional model)
+
+The mailbox service split is structural in firmware, not a security
+boundary: all three service spaces run on the same PicoRV32 MCU with the same
+privilege and SRAM. Scheduler commands are `0x40..0x47`, power/idle and
+mailbox IRQ commands are `0x50..0x52`, and boot/update commands are
+`0x60..0x61` (legacy opcodes remain aliases). Power/idle service writes the
+same functional `PWR_CTL` register the host window uses; the RTL still models
+idle/clock gating functionally with counters, not real clock/power-domain
+gating. Boot/update service exposes the same header/magic/length/additive
+checksum validation as before; it rejects a tampered header but provides no
+signature verification, A/B slots, rollback counter or authenticated boot
+chain. No cryptographic strength is claimed.
+
 ## 5. Boot flow
 
 1. Host holds the MCU in reset (`MCU_CTL = 2`).
@@ -487,6 +634,14 @@ Implemented and exercised end-to-end in RTL by `--mcu-test`:
 - Firmware command set that a real driver could use: configure a context,
   ring the doorbell, wait for a fence, inspect the CP, switch/preempt, and
   launch a real kernel via `MCU_CMD_LAUNCH`.
+- A2 firmware queue scheduler: eight SRAM hardware queue descriptors with
+  validation, owner/state/priority/framing/page-table fields; doorbell-driven
+  highest-priority dispatch to the four CP contexts; completion and fence-IRQ
+  accounting; workgroup-boundary preemption/resume using the G7.7 CP hook;
+  per-queue fault isolation and reset; legacy direct-ring coexistence; and a
+  disjoint scheduler/power/boot mailbox opcode split with host evidence
+  mirrors at `0x1680..0x16ac`. Queue submission executes real vecadd and
+  multi-workgroup compute grids through the CP with exact outputs.
 - Firmware-built `DISPATCH` submission: the host supplies a small launch spec;
   the firmware writes the ring header/descriptor through the aperture,
   programs the CP, rings the doorbell and waits for launch+fence. The
@@ -526,6 +681,13 @@ without touching another context.
   the MCU aperture PASID isolation, but the CP still fetches rings and
   descriptors by physical address and has no VMID/PASID field, so contexts
   remain a scheduling foundation, not a security boundary for CP traffic.
+- **A2 scheduler is priority-based and one-running-at-a-time.** The firmware
+  owns eight queue descriptors and allocates four CP contexts, but this
+  increment has no time-slicing/quantum timer, no per-engine graphics/compute
+  queue split (A1c), no indirect packet buffers, and no firmware packet
+  builder. Queue descriptors and the evidence window are functional-model
+  state in MCU SRAM; they are lost on MCU reset unless the host reloads the
+  firmware/descriptors.
 - **Launch spec is deliberately small.** `MCU_CMD_LAUNCH` takes one x-dimension
   grid/block pair (no 2-D/3-D dispatch, no shared-memory size, no priority)
   and submits into the current context ring. Extending the spec to the full
@@ -553,10 +715,13 @@ without touching another context.
 - **Idle/clock gating is a functional model, not a power domain.** G7.4
   declares idle, counts gated cycles and measures wake latency, but the
   PicoRV32 clock is not physically stopped and there is no power/thermal
-  telemetry or per-context power state. Firmware update is a header-validation
-  handshake only (no live SRAM update, A/B slot or signature). There is no
-  reset sequencer in firmware; the per-context hang detection lives in the CP
-  (G7.6), not in a scheduler-level policy.
+  telemetry or per-context power state. The A2 power/idle service opcode
+  space is a firmware-service split only. Firmware update is a
+  header/checksum validation handshake only (no live SRAM update, A/B slot,
+  rollback counter or signature); tampered headers are rejected, but this is
+  not authenticated boot. There is no autonomous reset sequencer in
+  firmware; per-context hang detection lives in the CP (G7.6), not in a
+  scheduler-level policy.
 - **The direct `GPU_LAUNCH` doorbell** is a bring-up path for running a legacy
   kernel from firmware; it is ignored while the CP is enabled. Production
   firmware uses the CP ring.
@@ -575,29 +740,31 @@ without touching another context.
 | `scripts/build_gpu_fw.sh` | RV32I firmware build |
 | `sim/main.cpp` | `--gpu-fw`, `--mcu-test`, `FW` script command |
 | `tests/run_gpu_mcu_sim.py` | Verilator end-to-end MCU runner; asserts every stage |
+| `tests/programs/sched_grid.s` | A2 scheduler preemption two-grid compute kernel |
 | `tests/iommu/` | standalone device-IOMMU Verilator TB + differential runner |
 | `tests/test_iommu_model.py` | independent Python model of the PASID table and translation |
 | `thirdparty/aurora-gem5/` | functional MCU model + `mcu-mailbox` smoke test |
 
 ## 9. Build and verification status
 
-Verified in this worktree (branch `feature/g74`, based on master `152a8e9`)
+Verified in this worktree (branch `feature/sched`, based on master `14a84b5`)
 with the serial, memory-capped build flow:
 
 | Check | Result |
 |---|---|
 | PicoRV32 submodule pinned (`ef203c2...`, ISC) | pass |
-| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 5876 B (16 KiB limit) |
-| Chisel compile + firtool elaboration (`scripts/sbt.sh hw "runMain aurora.Generator build/rtl"`) | pass |
-| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 258.6 s Verilator walltime (1.66 GB allocated); see [08-build.md](08-build.md) for the `-O0` default |
-| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 84 named stages, **65,376 cycles** |
-| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 84 stages |
+| RV32I firmware build (`scripts/build_gpu_fw.sh`) | pass, `gpu_fw.bin` = 11,080 B (16 KiB limit) |
+| Chisel compile + firtool elaboration (`scripts/build_blocks.sh` + `aurora.Generator build/rtl`) | pass, block ABI check OK |
+| Verilator model (`SKIP_RTL=1 scripts/build_sim.sh`, `JOBS=2`, 28 GB `ulimit -v`, `-O0`) | pass, 289.7 s Verilator walltime (8-compile job); see [08-build.md](08-build.md) for the `-O0` default |
+| `aurora_sim --gpu-fw ... --mcu-test` | **PASS**, 120 named stages, **165,556 cycles** |
+| `python3 tests/run_gpu_mcu_sim.py` (asserts every stage) | **PASS**, 120 stages |
+| Targeted CTest rows (`preempt_rtl`, `cp_vm_rtl`, `packet_ring_rtl`, `mcu_fw_rtl`) | pass (full RTL rows; `mcu_fw_rtl` runs the 120-stage test) |
 | `python3 tests/iommu/run_iommu.py` (standalone device IOMMU) | **PASS**, 150/150 requests vs. the Python model |
-| `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass, 25 tests |
-| SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | **PASS**: `--mmu` 198,946 cycles (`MMU FAULT OK`/`MMU CTX OK`/`IFETCH OK`/`IFETCH FAULT OK`), default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
-| gem5 functional MCU model | not rebuilt/run; no host-window or mailbox-ABI change, so no model update was required. The RTL test above is the end-to-end reference. |
+| `PYTHONPATH=sw python3 -m unittest tests.test_gpu_mcu tests.test_iommu_model` | pass |
+| SoC build + regression modes (`scripts/build_soc.sh`, direct `aurora_soc_sim` runs) | historical G7/A1a measurements retained: `--mmu` 198,946 cycles, default 10,697, `--ring` 12,004, `--ring-multi` 231,565, `--triangle32` 108,530 |
+| gem5 functional MCU model | not rebuilt/run; new scheduler evidence window and service opcodes are RTL/firmware only. The RTL test above is the end-to-end reference. |
 
-The 84 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
+The 120 stages include the nine G4.5 `mcu-iommu-*` stages (boot self-test
 bitmap, live status, remapped/read-only IOVA reads, contained fault
 code/address, clear), the G7 two-context group (`ctx1`
 config/doorbell/fence/head/timestamp, `ctx-count`/`ctx-state`, `ctx0`
@@ -615,12 +782,31 @@ group, and the G7.4 groups:
   (`WAKE_LAT_MAX` nonzero and bounded), `-wake-doorbell` and
   `-wake-doorbell-count`, `-disabled`, `-final-counters`;
 - safe boot: `mcu-boot-info`, `mcu-update-bad` (bad magic rejected),
-  `mcu-update-good` (length/checksum accepted) and `mcu-update-status`.
+  `mcu-update-good` (length/checksum accepted) and `mcu-update-status`;
+- A2 queue scheduler: `mcu-sched-init`, `mcu-sched-bad-desc` (validation
+  reject), `mcu-sched-q0/q1-config` + `-doorbell`, `mcu-sched-ready`,
+  `mcu-sched-priority-enable`/`-done`/`-order` (priority-3 queue dispatched
+  before priority-1 despite doorbell order; `SCHED_ORDER` log),
+  `mcu-sched-fence-irq` (both queues record fence ack `0x51`/`0x52` and
+  fence IRQ bit), `mcu-sched-priority-output` (32/32 real vecadd words),
+  `mcu-sched-packet-mode`/`-done` (descriptor selects packet framing; packet
+  NOP/FENCE/TIMESTAMP executes and packet counters advance),
+  `mcu-sched-preempt-running`/`-launched`/`-request`/`-paused` (64-WG compute
+  grid pauses at a workgroup boundary with saved cursor and bounded CP drain
+  cycles), `mcu-sched-preempt-paused-output`/`-b-output`/`-resume`/
+  `-resumed` (16-WG second grid runs while the first is paused; explicit
+  resume completes the first and both outputs are word-exact),
+  `mcu-sched-fault-isolated`/`-reset` (bad-ring queue faults `0x40`, the good
+  queue still completes, reset clears only the faulted queue),
+  `mcu-sched-legacy-doorbell`/`-direct`/`-regression` (legacy direct CP ring
+  still works with scheduler disabled), and `mcu-svc-*` (power/idle and
+  boot/update service opcode spaces).
 
-The launch executes 32 threads of the `vecadd` kernel and the test checks all
-32 output words (`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`). The wall
-time is dominated by the `-O0` Verilator model (~217 s for this 65,376-cycle
-run), not by the firmware.
+The priority/dispatch launch executes 32 threads of the `vecadd` kernel
+(`C[i] = A[i] + B[i] = 100 + 2*i`, `C[0] = 0x64`); the preempt stage uses
+`tests/programs/sched_grid.s` (64-WG grid A at `0x10000`, 16-WG grid B at
+`0x18000`) and checks all 2560 output words. The wall time is dominated by the
+`-O0` Verilator model for the 165,556-cycle run, not by the firmware.
 
 ### 9.1 Defects found by the end-to-end test
 

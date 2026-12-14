@@ -207,5 +207,27 @@ for scheduler/VM paths.
   interface ring, indirect command buffers inside packets, MCU firmware
   packet producer/mailbox, and shared TLB hierarchy/cross-engine shootdown.
   Descriptor formats remain the legacy 64/128-byte DISPATCH/DRAW layouts.
-* **Next:** A1c (queue engines) and A2 (firmware scheduler with queue
-  descriptors).
+* **A2 first increment — landed (firmware queue scheduler + service split).**
+  The MCU firmware now owns an eight-slot hardware queue-descriptor table in
+  SRAM and dispatches the highest-priority ready queue to a free CP hardware
+  context from its scheduler loop. The scheduler service mailbox
+  (`0x40..0x47`) supports descriptor configure/update (ring base/size, legacy
+  or packet framing, priority, VMID/page-table root, fence, owner), queue
+  doorbell, workgroup-boundary preempt/resume through the existing G7.7 CP
+  mechanism, status query and queue reset; fault isolation and
+  doorbell-to-completion/fence-IRQ counters are exposed in the
+  `MCU_SCHED_*` host window `0x1680..0x16af`. Power/idle (`0x50..0x52`) and
+  boot/update (`0x60..0x61`) have isolated service opcode spaces (same MCU,
+  functional-model boundaries; update validation is checksum/header only, no
+  claimed crypto strength). Legacy direct CP programming and `LAUNCH` remain
+  the reset default and stay green. Evidence: extended `--mcu-test` stages
+  (priority-ordered two-queue vecadd, packet-mode queue, mid-grid preempt/resume
+  of real compute grids, fault isolation/reset, legacy direct ring, service
+  aliases) and the RTL build/Python suite. Remaining for A2/A1: A1c dedicated
+  graphics/compute queue engines and kernel command interface ring, bounded
+  time-slicing/quantum, firmware packet-ring producer, shared TLB hierarchy,
+  authenticated update/rollback policy, and queue-state persistence across
+  MCU reset.
+* **Next:** A1c (dedicated queue engines + kernel command interface ring) and
+  the remaining A2 policy items (time-slicing, firmware packet producer,
+  verified boot/update rollback).

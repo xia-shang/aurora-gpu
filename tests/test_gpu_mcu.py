@@ -118,7 +118,13 @@ class TestHostMcpWindow(unittest.TestCase):
                    "MCU_CMD_FENCE_WAIT", "MCU_CMD_PREEMPT",
                    "MCU_CMD_LAUNCH", "MCU_CMD_IRQ_MODE",
                    "MCU_CMD_IRQ_STATS", "MCU_CMD_IRQ_HOLD",
-                   "MCU_CMD_BOOT_INFO", "MCU_CMD_UPDATE_CHECK"):
+                   "MCU_CMD_BOOT_INFO", "MCU_CMD_UPDATE_CHECK",
+                   "MCU_CMD_SCHED_CONFIG", "MCU_CMD_SCHED_DOORBELL",
+                   "MCU_CMD_SCHED_PREEMPT", "MCU_CMD_SCHED_QUERY",
+                   "MCU_CMD_SCHED_RESET", "MCU_CMD_SCHED_MODE",
+                   "MCU_CMD_SCHED_STATUS", "MCU_CMD_SCHED_RESUME",
+                   "MCU_CMD_PWR_CTL", "MCU_CMD_PWR_STATUS",
+                   "MCU_CMD_SVC_BOOT_INFO", "MCU_CMD_SVC_UPDATE_CHECK"):
             self.assertIn("#define " + op, text)
 
     def test_mcu_ext_window(self):
@@ -179,7 +185,11 @@ class TestFirmwareSources(unittest.TestCase):
         main_c = read(os.path.join(ROOT, "sw", "gpu-fw", "main.c"))
         for token in ("program_cp", "context_switch", "do_preempt",
                       "MCU_REG_CP_RING_TAIL", "MCU_REG_CP_FENCE_ACK_LO",
-                      "submit_dispatch", "MCU_APERTURE(LAUNCH_DESC_ADDR"):
+                      "submit_dispatch", "MCU_APERTURE(LAUNCH_DESC_ADDR",
+                      "sched_tick", "sched_dispatch", "struct hw_queue",
+                      "MCU_CMD_SCHED_CONFIG", "MCU_CMD_SCHED_QUERY",
+                      "MCU_REG_CP_CTX_PREEMPT_STATUS",
+                      "MCU_REG_SCHED_QSTATE"):
             self.assertIn(token, main_c)
 
     def test_firmware_nested_irq_and_idle(self):
@@ -269,11 +279,47 @@ class TestFirmwareSources(unittest.TestCase):
         for op in ("MCU_CMD_IOMMU_REG", "MCU_CMD_IOMMU_CLEAR"):
             self.assertIn("#define " + op, hdr)
 
+    def test_scheduler_ext_offsets(self):
+        """A2 extended MCU MMIO and host evidence offsets agree."""
+        rtl = read(GPU_MCU)
+        rtl_values = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (CP_CTX_RING_MODE|CP_CTX_PREEMPT_STATUS|"
+                r"CP_CTX_PREEMPT_CYCLES|CP_CTX_RESUME|CP_CTX_WG_PROGRESS|"
+                r"CP_CTX_SAVED_WG|SCHED_STATE|SCHED_SUBMITS|"
+                r"SCHED_DISPATCHES|SCHED_COMPLETIONS|SCHED_PREEMPTIONS|"
+                r"SCHED_FAULTS|SCHED_QSTATE|SCHED_ORDER|SCHED_CP_IRQS|"
+                r"SCHED_LAST_FAULT|SCHED_PREEMPT_INFO|"
+                r"SCHED_PREEMPT_CYCLES) = (0x[0-9a-fA-F]+)", rtl)
+        }
+        # Only the extended McuMmio object uses these scheduler names; the old
+        # LEGACY_SCRATCH was renamed out of the way.
+        self.assertIn("SCHED_STATE", rtl_values)
+        self.assertEqual(rtl_values["CP_CTX_RING_MODE"], 0x100)
+        self.assertEqual(rtl_values["SCHED_STATE"], 0x120)
+        self.assertEqual(rtl_values["SCHED_PREEMPT_CYCLES"], 0x14c)
+        hdr = read(FW_HEADER)
+        for name in rtl_values:
+            key = "MCU_REG_" + name
+            self.assertIn("#define " + key, hdr, f"{key} missing")
+        hosts = read(HOST_SCALA)
+        ext = {
+            name: int(value, 16)
+            for name, value in re.findall(
+                r"val (MCU_SCHED_\w+) = (0x[0-9a-fA-F]+)", hosts)
+        }
+        for name in ("MCU_SCHED_BASE", "MCU_SCHED_STATE",
+                     "MCU_SCHED_PREEMPT_CYCLES", "MCU_SCHED_END"):
+            self.assertIn(name, ext)
+        self.assertEqual(ext["MCU_SCHED_BASE"], 0x1680)
+
     def test_doc_present(self):
         self.assertTrue(os.path.isfile(DOC))
         text = read(DOC)
         for token in ("PicoRV32", "ISC", "0x02c0", "Context descriptor",
-                      "limitations", "nested", "idle", "0x1520"):
+                      "limitations", "nested", "idle", "0x1520",
+                      "queue scheduler", "0x1680"):
             self.assertIn(token, text)
 
 

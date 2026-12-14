@@ -17,7 +17,7 @@
 #define MCU_RAM_BASE        0x00000000u
 #define MCU_RAM_BYTES       0x00004000u   /* 16 KiB private firmware SRAM */
 #define MCU_MMIO_BASE       0x00004000u
-#define MCU_MMIO_BYTES      0x00000100u
+#define MCU_MMIO_BYTES      0x00000180u
 #define MCU_APERTURE_BASE   0x80000000u   /* 256 MiB GPU/system-memory window */
 
 #define MCU_MMIO(off)       (*(volatile unsigned int *)(MCU_MMIO_BASE + (off)))
@@ -59,7 +59,7 @@
 #define MCU_REG_CP_CLEAR_FAULT  0x80u
 #define MCU_REG_CP_ROP_PASSED   0x84u
 #define MCU_REG_CP_OWNER        0x88u
-#define MCU_REG_SCHED_STATE     0x8cu
+#define MCU_REG_SCHED_SCRATCH   0x8cu  /* legacy firmware scratch */
 /* G7: the CP ring/fence/status/fault registers above address the context
  * selected here. The reset default is context 0, preserving the single-ring
  * firmware ABI. */
@@ -83,6 +83,11 @@
 #define MCU_REG_IOMMU_FAULT_ADDR_HI  0xccu  /* RO faulting IOVA [39:32] */
 #define MCU_REG_IOMMU_FAULT_CLEAR    0xd0u  /* W1P: clear the sticky fault */
 #define MCU_REG_IOMMU_TEST_RESULT    0xd4u  /* RW firmware self-test bitmap */
+/* G7.2 per-context GPU page-table state (selected by CP_CTX_SEL). */
+#define MCU_REG_CP_CTX_PT_ENABLE     0xd8u  /* RW bit0 translation enable */
+#define MCU_REG_CP_CTX_PT_SATP_LO    0xdcu  /* RW satp[31:0] root PPN */
+#define MCU_REG_CP_CTX_PT_SATP_HI    0xe0u  /* RW satp[63:32] mode/asid */
+#define MCU_REG_CP_CTX_PT_VMID       0xe4u  /* RW software VMID tag */
 /* G7.4 power/idle policy and interrupt diagnostics (docs/11-gpu-mcu.md §3.5). */
 #define MCU_REG_PWR_CTL              0xe8u  /* RW bit0 enable, [15:8] threshold */
 #define MCU_REG_PWR_STATE            0xecu  /* W: bit0 1=idle, 0=active */
@@ -90,6 +95,26 @@
 #define MCU_REG_IRQ_STATS1           0xf4u  /* RW handler/nested totals */
 #define MCU_REG_IRQ_ORDER            0xf8u  /* RW last four IRQ sources */
 #define MCU_REG_BOOT_INFO            0xfcu  /* RW version/update status/len */
+/* A2 extended MCU MMIO (0x100..0x14f): per-context packet/preemption control
+ * and firmware-owned scheduler evidence mirrors. */
+#define MCU_REG_CP_CTX_RING_MODE         0x100u /* RW selected CP ctx packet mode */
+#define MCU_REG_CP_CTX_PREEMPT_STATUS    0x104u /* RO selected ctx preempt status */
+#define MCU_REG_CP_CTX_PREEMPT_CYCLES    0x108u /* RO selected ctx preempt cycles */
+#define MCU_REG_CP_CTX_RESUME            0x10cu /* W1P clear selected ctx preempt */
+#define MCU_REG_CP_CTX_WG_PROGRESS       0x110u /* RO selected ctx WG progress */
+#define MCU_REG_CP_CTX_SAVED_WG          0x114u /* RO selected ctx saved WG */
+#define MCU_REG_SCHED_STATE              0x120u /* RW packed scheduler state */
+#define MCU_REG_SCHED_SUBMITS            0x124u
+#define MCU_REG_SCHED_DISPATCHES         0x128u
+#define MCU_REG_SCHED_COMPLETIONS        0x12cu
+#define MCU_REG_SCHED_PREEMPTIONS        0x130u
+#define MCU_REG_SCHED_FAULTS             0x134u
+#define MCU_REG_SCHED_QSTATE             0x138u
+#define MCU_REG_SCHED_ORDER              0x13cu
+#define MCU_REG_SCHED_CP_IRQS            0x140u
+#define MCU_REG_SCHED_LAST_FAULT         0x144u
+#define MCU_REG_SCHED_PREEMPT_INFO       0x148u
+#define MCU_REG_SCHED_PREEMPT_CYCLES     0x14cu
 
 /* Host-visible MCU window (AuroraTop BAR0, host map). */
 #define MCU_HOST_CTL            0x02c0u
@@ -125,6 +150,22 @@
 #define MCU_HOST_EXT_CP_BUSY_MASK   0x1550u
 #define MCU_HOST_EXT_IRQ_NESTED_TOTAL 0x1554u
 #define MCU_HOST_EXT_BOOT_INFO      0x1558u
+
+/* A2 firmware queue scheduler evidence window (0x1680..0x16af). */
+#define MCU_SCHED_BASE              0x1680u
+#define MCU_HOST_SCHED_STATE        0x1680u
+#define MCU_HOST_SCHED_SUBMITS      0x1684u
+#define MCU_HOST_SCHED_DISPATCHES   0x1688u
+#define MCU_HOST_SCHED_COMPLETIONS  0x168cu
+#define MCU_HOST_SCHED_PREEMPTIONS  0x1690u
+#define MCU_HOST_SCHED_FAULTS       0x1694u
+#define MCU_HOST_SCHED_QSTATE       0x1698u
+#define MCU_HOST_SCHED_ORDER        0x169cu
+#define MCU_HOST_SCHED_CP_IRQS      0x16a0u
+#define MCU_HOST_SCHED_LAST_FAULT   0x16a4u
+#define MCU_HOST_SCHED_PREEMPT_INFO 0x16a8u
+#define MCU_HOST_SCHED_PREEMPT_CYCLES 0x16acu
+#define MCU_HOST_SCHED_END          0x16b0u
 
 /* Host MCU_STATUS bits. */
 #define MCU_STATUS_ENABLED      0x00000001u
@@ -166,6 +207,58 @@
 #define MCU_CMD_IRQ_HOLD        0x1cu  /* arg = bounded loop count; test nested IRQ */
 #define MCU_CMD_BOOT_INFO       0x1du  /* return boot/version/update word */
 #define MCU_CMD_UPDATE_CHECK    0x1eu  /* arg = 8-word image header; validate */
+
+/* A2 service split: scheduler, power/idle and boot/update use disjoint
+ * mailbox opcode spaces. The legacy opcodes above remain valid aliases. */
+#define MCU_CMD_SCHED_CONFIG    0x40u  /* arg = 16-word hardware queue descriptor */
+#define MCU_CMD_SCHED_DOORBELL  0x41u  /* arg = queue id */
+#define MCU_CMD_SCHED_PREEMPT   0x42u  /* arg = queue id */
+#define MCU_CMD_SCHED_QUERY     0x43u  /* arg = field<<8 | queue id */
+#define MCU_CMD_SCHED_RESET     0x44u  /* arg = queue id */
+#define MCU_CMD_SCHED_MODE      0x45u  /* arg bit0 enable, bit1 clear stats */
+#define MCU_CMD_SCHED_STATUS    0x46u  /* arg = 0; packed scheduler state */
+#define MCU_CMD_SCHED_RESUME    0x47u  /* arg = queue id */
+
+#define MCU_CMD_PWR_CTL         0x50u  /* arg = PWR_CTL value */
+#define MCU_CMD_PWR_STATUS      0x51u  /* arg = 0; control/idle/irq-mode word */
+#define MCU_CMD_PWR_IRQ_MODE    0x52u  /* arg bit0 IRQ vs polled mailbox */
+
+#define MCU_CMD_SVC_BOOT_INFO    0x60u /* arg = 0; boot/update word */
+#define MCU_CMD_SVC_UPDATE_CHECK 0x61u /* arg = 8-word image header; validate */
+
+/* Firmware-owned hardware queue descriptor table (MCU SRAM). */
+#define MCU_SCHED_QUEUES        8u
+#define MCU_QUEUE_DESC_WORDS    16u
+#define MCU_QUEUE_DESC_RING_BASE_LO 0u
+#define MCU_QUEUE_DESC_RING_BASE_HI 1u
+#define MCU_QUEUE_DESC_RING_SIZE    2u
+#define MCU_QUEUE_DESC_TAIL         3u
+#define MCU_QUEUE_DESC_FENCE_LO     4u
+#define MCU_QUEUE_DESC_FENCE_HI     5u
+#define MCU_QUEUE_DESC_QUEUE_ID     6u
+#define MCU_QUEUE_DESC_PRIORITY     7u
+#define MCU_QUEUE_DESC_FLAGS        8u
+#define MCU_QUEUE_DESC_OWNER        9u
+#define MCU_QUEUE_DESC_PT_SATP_LO   10u
+#define MCU_QUEUE_DESC_PT_SATP_HI   11u
+#define MCU_QUEUE_DESC_PT_VMID      12u
+#define MCU_QUEUE_FLAG_PACKET       0x1u
+#define MCU_QUEUE_FLAG_PT_ENABLE    0x2u
+
+/* Queue states (4 bits in MCU_SCHED_QSTATE and SCHED_QUERY field 0). */
+#define MCU_QUEUE_EMPTY       0u
+#define MCU_QUEUE_CONFIGURED  1u
+#define MCU_QUEUE_READY       2u
+#define MCU_QUEUE_RUNNING     3u
+#define MCU_QUEUE_PAUSED      4u
+#define MCU_QUEUE_DONE        5u
+#define MCU_QUEUE_FAULT       6u
+
+/* MCU_CMD_SCHED_QUERY field selector: arg = (field << 8) | queue_id. */
+#define MCU_QUEUE_QUERY_STATUS    0u
+#define MCU_QUEUE_QUERY_FENCE_LO  1u
+#define MCU_QUEUE_QUERY_IRQ       2u
+#define MCU_QUEUE_QUERY_PREEMPT   3u
 
 /* MCU_CMD_UPDATE_CHECK header (8 words in GPU memory). */
 #define MCU_UPD_MAGIC           0x47505546u  /* "GPUF" */

@@ -71,7 +71,10 @@ window `0x1600..0x1630` is a separate free-running debug/evidence block owned
 by the command processor; it resets with the block reset, not with
 `PERF_CTL.clear` (see §3.7 below). The A1b packet-stream capability/counter
 window `0x1640..0x165c` is likewise a free-running CP block reset only by the
-block reset (see §3.8 below).
+block reset (see §3.8 below). The A2 firmware queue-scheduler evidence window
+`0x1680..0x16ac` mirrors firmware-owned event counters and the CP's
+preemption drain cycles; it resets with the MCU/block reset, not with
+`PERF_CTL.clear` (see §3.9 below).
 
 ---
 
@@ -642,6 +645,38 @@ enters command decode (so a preempted/resumed DISPATCH is counted once);
 `CP_PKT_FAULTS` counts validation faults only, not CP-VM faults on packet
 fetches (those are in `CP_VM_FAULTS`). Legacy rings leave all three at zero and
 pay no packet cycles. No per-packet latency or byte counters exist yet.
+
+### 3.9 GPU MCU firmware queue-scheduler window (`0x1680..0x16ac`, A2)
+
+The A2 scheduler evidence block sits after the A1b packet window. The firmware
+writes the values through its extended MCU MMIO (`0x4120..0x414c`), and the MCU
+mirrors them read-only to the host. They are event counts/state, not a
+calibrated scheduler model; the one cycle measurement is the CP's own
+`preemptCycles` drain for the last honored pause.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1680` | `MCU_SCHED_STATE` | RO | `[0]` enabled, `[7:4]` active queue, `[11:8]` last completed queue, `[15:12]` last dispatched queue, `[19:16]` CP-context owner mask |
+| `0x1684` | `MCU_SCHED_SUBMITS` | RO | queue doorbells accepted |
+| `0x1688` | `MCU_SCHED_DISPATCHES` | RO | queue dispatches/resumes programmed into CP contexts |
+| `0x168c` | `MCU_SCHED_COMPLETIONS` | RO | queues completed (head=tail, fence ack reached) |
+| `0x1690` | `MCU_SCHED_PREEMPTIONS` | RO | preemption requests honored at a workgroup boundary |
+| `0x1694` | `MCU_SCHED_FAULTS` | RO | queues removed after a CP fault |
+| `0x1698` | `MCU_SCHED_QSTATE` | RO | 4-bit per-queue state for eight queues |
+| `0x169c` | `MCU_SCHED_ORDER` | RO | last eight dispatched queue ids, 4 bits each (newest in `[3:0]`) |
+| `0x16a0` | `MCU_SCHED_CP_IRQS` | RO | scheduler-owned queue dispatches that observed a CP fence IRQ |
+| `0x16a4` | `MCU_SCHED_LAST_FAULT` | RO | `[7:0]` last faulted queue, `[15:8]` CP fault code |
+| `0x16a8` | `MCU_SCHED_PREEMPT_INFO` | RO | `[7:0]` last preempted queue, `[15:8]` saved next-WG cursor, `[23:16]` CP preempt status |
+| `0x16ac` | `MCU_SCHED_PREEMPT_CYCLES` | RO | CP preempt request-to-pause drain cycles for that preemption |
+
+The counters are incremented by the firmware scheduler loop, so they require
+the MCU to be executing (`--gpu-fw` + scheduler mailbox commands); they stay
+zero in a host-CP-only run. `MCU_SCHED_CP_IRQS` counts dispatches whose CP
+sticky fence IRQ was observed before the firmware drained it, not raw IRQ
+edges. Doorbell-to-completion wall cycles can be measured by the host/sim
+around the doorbell/query sequence, while `MCU_SCHED_PREEMPT_CYCLES` records
+the CP's request-to-pause drain in CP cycles (bounded by one workgroup for a
+compute DISPATCH; G7.7 evidence).
 
 ## 4. Commands
 

@@ -173,6 +173,21 @@ static constexpr uint16_t REG_MCU_EXT_IRQ_ORDER = 0x154c;
 static constexpr uint16_t REG_MCU_EXT_CP_BUSY_MASK = 0x1550;
 static constexpr uint16_t REG_MCU_EXT_IRQ_NESTED_TOTAL = 0x1554;
 static constexpr uint16_t REG_MCU_EXT_BOOT_INFO = 0x1558;
+// A2 firmware queue scheduler evidence window.
+static constexpr uint16_t REG_MCU_SCHED_STATE = 0x1680;
+static constexpr uint16_t REG_MCU_SCHED_SUBMITS = 0x1684;
+static constexpr uint16_t REG_MCU_SCHED_DISPATCHES = 0x1688;
+static constexpr uint16_t REG_MCU_SCHED_COMPLETIONS = 0x168c;
+static constexpr uint16_t REG_MCU_SCHED_PREEMPTIONS = 0x1690;
+static constexpr uint16_t REG_MCU_SCHED_FAULTS = 0x1694;
+static constexpr uint16_t REG_MCU_SCHED_QSTATE = 0x1698;
+static constexpr uint16_t REG_MCU_SCHED_ORDER = 0x169c;
+static constexpr uint16_t REG_MCU_SCHED_CP_IRQS = 0x16a0;
+static constexpr uint16_t REG_MCU_SCHED_LAST_FAULT = 0x16a4;
+static constexpr uint16_t REG_MCU_SCHED_PREEMPT_INFO = 0x16a8;
+static constexpr uint16_t REG_MCU_SCHED_PREEMPT_CYCLES = 0x16ac;
+static constexpr uint16_t REG_CP_CTX_SEL = 0x1350;
+static constexpr uint16_t REG_CP_CTX_WG_PROGRESS = 0x14f8;
 
 static constexpr uint32_t MCU_RAM_BYTES = 16 * 1024;
 static constexpr uint32_t MCU_STATUS_FW_READY = 0x2;
@@ -200,6 +215,48 @@ static constexpr uint32_t MCU_CMD_IOMMU_CLEAR = 0x1b;
 static constexpr uint32_t MCU_CMD_IRQ_HOLD = 0x1c;
 static constexpr uint32_t MCU_CMD_BOOT_INFO = 0x1d;
 static constexpr uint32_t MCU_CMD_UPDATE_CHECK = 0x1e;
+// A2 service command spaces + hardware queue descriptor table ABI.
+static constexpr uint32_t MCU_CMD_SCHED_CONFIG = 0x40;
+static constexpr uint32_t MCU_CMD_SCHED_DOORBELL = 0x41;
+static constexpr uint32_t MCU_CMD_SCHED_PREEMPT = 0x42;
+static constexpr uint32_t MCU_CMD_SCHED_QUERY = 0x43;
+static constexpr uint32_t MCU_CMD_SCHED_RESET = 0x44;
+static constexpr uint32_t MCU_CMD_SCHED_MODE = 0x45;
+static constexpr uint32_t MCU_CMD_SCHED_STATUS = 0x46;
+static constexpr uint32_t MCU_CMD_SCHED_RESUME = 0x47;
+static constexpr uint32_t MCU_CMD_PWR_CTL = 0x50;
+static constexpr uint32_t MCU_CMD_PWR_STATUS = 0x51;
+static constexpr uint32_t MCU_CMD_PWR_IRQ_MODE = 0x52;
+static constexpr uint32_t MCU_CMD_SVC_BOOT_INFO = 0x60;
+static constexpr uint32_t MCU_CMD_SVC_UPDATE_CHECK = 0x61;
+
+static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_LO = 0;
+static constexpr uint32_t MCU_QUEUE_DESC_RING_BASE_HI = 1;
+static constexpr uint32_t MCU_QUEUE_DESC_RING_SIZE = 2;
+static constexpr uint32_t MCU_QUEUE_DESC_TAIL = 3;
+static constexpr uint32_t MCU_QUEUE_DESC_FENCE_LO = 4;
+static constexpr uint32_t MCU_QUEUE_DESC_FENCE_HI = 5;
+static constexpr uint32_t MCU_QUEUE_DESC_QUEUE_ID = 6;
+static constexpr uint32_t MCU_QUEUE_DESC_PRIORITY = 7;
+static constexpr uint32_t MCU_QUEUE_DESC_FLAGS = 8;
+static constexpr uint32_t MCU_QUEUE_DESC_OWNER = 9;
+static constexpr uint32_t MCU_QUEUE_DESC_PT_SATP_LO = 10;
+static constexpr uint32_t MCU_QUEUE_DESC_PT_SATP_HI = 11;
+static constexpr uint32_t MCU_QUEUE_DESC_PT_VMID = 12;
+static constexpr uint32_t MCU_QUEUE_FLAG_PACKET = 0x1;
+static constexpr uint32_t MCU_QUEUE_FLAG_PT_ENABLE = 0x2;
+static constexpr uint32_t MCU_QUEUE_EMPTY = 0;
+static constexpr uint32_t MCU_QUEUE_CONFIGURED = 1;
+static constexpr uint32_t MCU_QUEUE_READY = 2;
+static constexpr uint32_t MCU_QUEUE_RUNNING = 3;
+static constexpr uint32_t MCU_QUEUE_PAUSED = 4;
+static constexpr uint32_t MCU_QUEUE_DONE = 5;
+static constexpr uint32_t MCU_QUEUE_FAULT = 6;
+static constexpr uint32_t MCU_QUEUE_QUERY_STATUS = 0;
+static constexpr uint32_t MCU_QUEUE_QUERY_FENCE_LO = 1;
+static constexpr uint32_t MCU_QUEUE_QUERY_IRQ = 2;
+static constexpr uint32_t MCU_QUEUE_QUERY_PREEMPT = 3;
+static constexpr uint32_t MCU_QUEUE_QUERY_PREEMPT_CYCLES = 4;
 
 // G4.5 MCU-internal device-IOMMU register offsets (sw/gpu-fw/gpu_mcu.h).
 static constexpr uint32_t MCU_IOMMU_STATUS = 0x00c4;
@@ -473,6 +530,9 @@ static void host_write(uint16_t addr, uint32_t data);
 static uint32_t host_read(uint16_t addr);
 static bool load_gpu_fw(const std::string &path);
 static bool run_mcu_test();
+static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
+                    uint32_t *status = nullptr,
+                    uint64_t max_cycles = 2000000);
 static void tick();
 static void step();
 
@@ -573,7 +633,29 @@ static void coh_put_word(uint64_t addr, uint32_t v) {
   tick();
 }
 
+static bool g_fast_stage = false;
+
+// Bulk test staging for the scheduler stages: the GPU/CP is quiescent while a
+// block is staged, so flush dirty L2 lines once, write the backing store
+// directly, then invalidate L2 once before releasing the device. This keeps
+// the same coherence contract as put_word while avoiding a full host-coherent
+// line round-trip per staged word.
+static void stage_begin() {
+  l2_sync();
+  g_fast_stage = true;
+}
+static void stage_end() {
+  g_fast_stage = false;
+  l2_invalidate();
+  step();
+  step();
+}
+
 static void put_word(uint64_t addr, uint32_t v) {
+  if (g_fast_stage) {
+    mem_put_word(addr, v);
+    return;
+  }
   if (l2_active() && opt.host_coh) {
     coh_put_word(addr, v);
     return;
@@ -608,6 +690,89 @@ static void stage_dispatch_kernel() {
     put_word(0x1100 + 4 * i, 100u + (uint32_t)i);
     put_word(0x1200 + 4 * i, 0);
   }
+}
+
+// Pre-assembled two-grid compute kernel from tests/programs/sched_grid.s.
+// Loaded at 0x8000 so the earlier firmware-built DISPATCH image at address 0
+// stays intact. Entry offsets 0 and 0x200 select grids A and B; outputs are
+// outA[wg*32+lane] = wg*69+lane at 0x10000 and
+// outB[wg*32+lane] = wg*85+lane+7 at 0x18000.
+static void stage_preempt_grid_kernel() {
+  static const struct { uint32_t off; uint64_t word; } code[] = {
+    {0x0000u, 0x4040080000000200ULL}, {0x0008u, 0x4040100000000500ULL},
+    {0x0010u, 0x09c0184000000500ULL}, {0x0018u, 0x0000082180000000ULL},
+    {0x0020u, 0x09c0202000000200ULL}, {0x0028u, 0x4800300001000000ULL},
+    {0x0030u, 0x4800380000000000ULL}, {0x0038u, 0x000030c200000000ULL},
+    {0x0040u, 0x08c0284004002500ULL}, {0x0048u, 0x204000c280000080ULL},
+    {0x0050u, 0x30c0000000000000ULL},
+    {0x0200u, 0x4040080000000200ULL}, {0x0208u, 0x4040100000000500ULL},
+    {0x0210u, 0x09c0184000000500ULL}, {0x0218u, 0x0000082180000000ULL},
+    {0x0220u, 0x09c0202000000200ULL}, {0x0228u, 0x4800300001800000ULL},
+    {0x0230u, 0x4800380000000000ULL}, {0x0238u, 0x000030c200000000ULL},
+    {0x0240u, 0x08c0284004003500ULL}, {0x0248u, 0x080028a000000700ULL},
+    {0x0250u, 0x204000c280000080ULL}, {0x0258u, 0x30c0000000000000ULL},
+  };
+  for (const auto &e : code)
+    put_word64(0x8000u + e.off, e.word);
+}
+
+static void put_dispatch_desc(uint32_t addr, uint32_t code, uint32_t entry,
+                              uint32_t grid, uint32_t block) {
+  put_word(addr + 0x00, code);
+  put_word(addr + 0x0c, entry);
+  put_word(addr + 0x20, grid);
+  put_word(addr + 0x24, 1);
+  put_word(addr + 0x28, 1);
+  put_word(addr + 0x2c, block);
+  put_word(addr + 0x30, 1);
+  put_word(addr + 0x34, 1);
+}
+
+static void put_dispatch_fence_ring(uint32_t ring, uint32_t desc, uint32_t fence) {
+  put_word(ring + 0x00, 1);              // DISPATCH
+  put_word(ring + 0x04, 64u << 16);
+  put_word(ring + 0x08, desc);
+  put_word(ring + 0x0c, 0);
+  put_word(ring + 0x10, 5);              // FENCE
+  put_word(ring + 0x14, 0);
+  put_word(ring + 0x18, fence);
+  put_word(ring + 0x1c, 0);
+}
+
+static void put_timestamp_fence_ring(uint32_t ring, uint32_t dst, uint32_t fence) {
+  put_word(ring + 0x00, 7);              // TIMESTAMP
+  put_word(ring + 0x04, 0);
+  put_word(ring + 0x08, dst);
+  put_word(ring + 0x0c, 0);
+  put_word(ring + 0x10, 5);              // FENCE
+  put_word(ring + 0x14, 0);
+  put_word(ring + 0x18, fence);
+  put_word(ring + 0x1c, 0);
+}
+
+static void put_queue_desc(uint32_t addr, uint32_t qid, uint32_t ring_base,
+                           uint32_t size, uint32_t tail, uint32_t fence,
+                           uint32_t priority, uint32_t flags, uint32_t owner,
+                           uint32_t satp_lo = 0, uint32_t satp_hi = 0,
+                           uint32_t vmid = 0) {
+  put_word(addr + 4 * MCU_QUEUE_DESC_RING_BASE_LO, ring_base);
+  put_word(addr + 4 * MCU_QUEUE_DESC_RING_BASE_HI, 0);
+  put_word(addr + 4 * MCU_QUEUE_DESC_RING_SIZE, size);
+  put_word(addr + 4 * MCU_QUEUE_DESC_TAIL, tail);
+  put_word(addr + 4 * MCU_QUEUE_DESC_FENCE_LO, fence);
+  put_word(addr + 4 * MCU_QUEUE_DESC_FENCE_HI, 0);
+  put_word(addr + 4 * MCU_QUEUE_DESC_QUEUE_ID, qid);
+  put_word(addr + 4 * MCU_QUEUE_DESC_PRIORITY, priority);
+  put_word(addr + 4 * MCU_QUEUE_DESC_FLAGS, flags);
+  put_word(addr + 4 * MCU_QUEUE_DESC_OWNER, owner);
+  put_word(addr + 4 * MCU_QUEUE_DESC_PT_SATP_LO, satp_lo);
+  put_word(addr + 4 * MCU_QUEUE_DESC_PT_SATP_HI, satp_hi);
+  put_word(addr + 4 * MCU_QUEUE_DESC_PT_VMID, vmid);
+}
+
+static bool sched_query_cmd(uint32_t qid, uint32_t field, uint32_t *out,
+                            uint32_t *st) {
+  return mcu_cmd(MCU_CMD_SCHED_QUERY, (field << 8) | qid, out, st);
 }
 
 // ---------------------------------------------------------------- GPU MCU
@@ -668,9 +833,8 @@ static bool mcu_wait(uint16_t addr, uint32_t mask, uint32_t value,
   return false;
 }
 
-static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out = nullptr,
-                    uint32_t *status = nullptr,
-                    uint64_t max_cycles = 2000000) {
+static bool mcu_cmd(uint8_t op, uint32_t arg, uint32_t *out,
+                    uint32_t *status, uint64_t max_cycles) {
   const uint64_t start = cycle_count;
   host_write(REG_MCU_MBOX_IN, arg);
   host_write(REG_MCU_MBOX_IN_CTL, 1u | ((uint32_t)op << 8));
@@ -701,7 +865,7 @@ static bool run_mcu_test() {
   auto report = [](const char *name, bool ok, uint32_t value = 0,
                    uint32_t status = 0) {
     std::cerr << (ok ? "PASS " : "FAIL ") << name;
-    if (opt.verbose)
+    if (opt.verbose || !ok)
       std::cerr << " (value=0x" << std::hex << value << " status=0x" << status
                 << std::dec << ")";
     std::cerr << "\n";
@@ -1121,6 +1285,346 @@ static bool run_mcu_test() {
                     ((v >> 8) & 0xffu) == 0u, v, st);
   all &= mcu_cmd(MCU_CMD_BOOT_INFO, 0u, &v, &st) &&
          report("mcu-update-status",
+                st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
+                    ((v >> 8) & 0xffu) == 0u, v, st);
+
+  // ---------------------------------------------- A2 firmware queue scheduler
+  // The firmware owns an 8-slot hardware queue descriptor table in MCU SRAM.
+  // Descriptors are loaded from GPU memory, armed with a doorbell, and
+  // dispatched to CP contexts under firmware policy. Legacy direct-ring
+  // commands above ran with the scheduler disabled; these stages enable it
+  // explicitly and prove priority, completion, packet mode, preemption with
+  // resume, fault isolation/reset, legacy coexistence and evidence counters.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
+         report("mcu-sched-init", st == 0 && v == 0u, v, st);
+
+  // --- priority + doorbell-to-completion: two vecadd queues, low then high.
+  // Stage both while the scheduler is disabled, then enable: the firmware
+  // must dispatch the priority-3 queue first even though its doorbell came
+  // second. Both rings are legacy framing and execute real DISPATCH kernels.
+  stage_begin();
+  stage_dispatch_kernel();
+  put_dispatch_desc(0x5100u, 0u, 0u, 1u, 32u);
+  put_dispatch_fence_ring(0x5000u, 0x5100u, 0x51u);
+  put_dispatch_desc(0x5300u, 0u, 0u, 1u, 32u);
+  put_dispatch_fence_ring(0x5200u, 0x5300u, 0x52u);
+  put_queue_desc(0x5400u, 0u, 0x5000u, 0x100u, 0x20u, 0x51u,
+                 1u, 0u, 0x10u);
+  put_queue_desc(0x5440u, 1u, 0x5200u, 0x100u, 0x20u, 0x52u,
+                 3u, 0u, 0x11u);
+  // Invalid descriptor (bad ring size) must be rejected without side effects.
+  put_queue_desc(0x5480u, 2u, 0x5900u, 0x30u, 0x20u, 0x71u,
+                 2u, 0u, 0x12u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5480u, &v, &st) &&
+         report("mcu-sched-bad-desc",
+                st == 1u && v == 3u &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 8) & 0xfu) == 0u,
+                v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5400u, &v, &st) &&
+         report("mcu-sched-q0-config", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_DOORBELL, 0u, &v, &st) &&
+         report("mcu-sched-q0-doorbell", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5440u, &v, &st) &&
+         report("mcu-sched-q1-config", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_DOORBELL, 1u, &v, &st) &&
+         report("mcu-sched-q1-doorbell", st == 0 && v == 1u, v, st);
+  uint32_t q0st = 0, q1st = 0;
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_STATUS, &q1st, &st) &&
+         report("mcu-sched-ready",
+                (q0st & 0xfu) == MCU_QUEUE_READY &&
+                    (q1st & 0xfu) == MCU_QUEUE_READY &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 2u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0x22u,
+                host_read(REG_MCU_SCHED_QSTATE), host_read(REG_MCU_SCHED_SUBMITS));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) &&
+         report("mcu-sched-priority-enable", st == 0 && v == 1u, v, st);
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xffu, 0x55u, 1000000u,
+                  "scheduler priority queues done");
+  all &= report("mcu-sched-priority-done",
+                (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0x55u &&
+                    host_read(REG_MCU_SCHED_DISPATCHES) == 2u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 2u &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 2u,
+                host_read(REG_MCU_SCHED_QSTATE),
+                host_read(REG_MCU_SCHED_COMPLETIONS));
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_STATUS, &q1st, &st) &&
+         report("mcu-sched-priority-order",
+                (q0st & 0xfu) == MCU_QUEUE_DONE &&
+                    (q1st & 0xfu) == MCU_QUEUE_DONE &&
+                    ((q0st >> 20) & 0xffu) == 1u &&
+                    ((q1st >> 20) & 0xffu) == 1u &&
+                    ((q0st >> 8) & 3u) == 1u &&
+                    ((q1st >> 8) & 3u) == 3u &&
+                    (host_read(REG_MCU_SCHED_ORDER) & 0xffu) == 0x10u,
+                q0st, q1st);
+  uint32_t f0 = 0, f1 = 0, irq0 = 0, irq1 = 0;
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_FENCE_LO, &f0, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_FENCE_LO, &f1, &st) &&
+         sched_query_cmd(0u, MCU_QUEUE_QUERY_IRQ, &irq0, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_IRQ, &irq1, &st) &&
+         report("mcu-sched-fence-irq",
+                f0 == 0x51u && f1 == 0x52u &&
+                    (irq0 & 0x4u) != 0u && (irq1 & 0x4u) != 0u &&
+                    host_read(REG_MCU_SCHED_CP_IRQS) >= 2u,
+                irq0, irq1);
+  bool sched_out0 = true;
+  for (int i = 0; i < 32; i++) {
+    if (get_word(0x1200u + 4u * (uint32_t)i) !=
+        100u + 2u * (uint32_t)i)
+      sched_out0 = false;
+  }
+  all &= report("mcu-sched-priority-output", sched_out0,
+                get_word(0x1200u), get_word(0x123cu));
+
+  // --- packet-mode queue descriptor: firmware programs the CP ring mode.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
+         report("mcu-sched-pkt-disable", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 1u, &v, &st) && st == 0;
+  // NOP(8B) + FENCE(16B, seq 0x71) + TIMESTAMP(16B, dst 0x1400) = 0x28 bytes.
+  stage_begin();
+  put_word(0x5900u, 0xC0010000u);        // type=3, count=1, NOP
+  put_word(0x5904u, 0u);                 // flags
+  put_word(0x5908u, 0xC0030005u);        // type=3, count=3, FENCE
+  put_word(0x590cu, 0x71u);
+  put_word(0x5910u, 0u);
+  put_word(0x5914u, 0u);
+  put_word(0x5918u, 0xC0030007u);        // type=3, count=3, TIMESTAMP
+  put_word(0x591cu, 0x1400u);
+  put_word(0x5920u, 0u);
+  put_word(0x5924u, 0u);
+  put_word(0x1400u, 0u);
+  const uint32_t pkt_before = host_read(REG_CP_PKT_PACKETS);
+  const uint32_t pay_before = host_read(REG_CP_PKT_PAYLOAD_DWORDS);
+  put_queue_desc(0x5480u, 2u, 0x5900u, 0x100u, 0x28u, 0x71u,
+                 2u, MCU_QUEUE_FLAG_PACKET, 0x22u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5480u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 2u, &v, &st) && st == 0 &&
+         sched_query_cmd(2u, MCU_QUEUE_QUERY_STATUS, &v, &st) &&
+         report("mcu-sched-packet-mode",
+                st == 0 && (v & 0xfu) == MCU_QUEUE_READY &&
+                    ((v >> 10) & 1u) == 1u &&
+                    host_read(REG_MCU_SCHED_SUBMITS) == 1u,
+                v, host_read(REG_MCU_SCHED_SUBMITS));
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf00u, 0x500u, 1000000u,
+                  "scheduler packet queue done");
+  uint32_t pfence = 0;
+  all &= sched_query_cmd(2u, MCU_QUEUE_QUERY_FENCE_LO, &pfence, &st) &&
+         report("mcu-sched-packet-done",
+                st == 0 && pfence == 0x71u &&
+                    get_word(0x1400u) != 0u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 1u &&
+                    host_read(REG_MCU_SCHED_DISPATCHES) == 1u &&
+                    host_read(REG_CP_PKT_PACKETS) >= pkt_before + 3u &&
+                    host_read(REG_CP_PKT_PAYLOAD_DWORDS) >= pay_before + 7u,
+                get_word(0x1400u), pfence);
+
+  // --- preemption at a workgroup boundary through the firmware scheduler.
+  // Queue 0 (priority 3) runs an 8-WG grid A; queue 1 (priority 1) is a
+  // 6-WG grid B waiting ready. Host requests preemption after >=2 workgroups
+  // launched; firmware honors it through the CP G7.7 preempt bit, pauses A,
+  // runs B to completion, then resumes A on explicit request.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
+         report("mcu-sched-preempt-disable", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 1u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 2u, &v, &st) && st == 0;
+  stage_begin();
+  stage_preempt_grid_kernel();
+  put_word(0x11ffcu, 0);                 // last grid-A word: must stay 0 until resume
+  put_dispatch_desc(0x5100u, 0x8000u, 0u, 64u, 32u);
+  put_dispatch_fence_ring(0x5000u, 0x5100u, 0xA1u);
+  put_dispatch_desc(0x5300u, 0x8000u, 0x200u, 16u, 32u);
+  put_dispatch_fence_ring(0x5200u, 0x5300u, 0xB1u);
+  put_queue_desc(0x5400u, 0u, 0x5000u, 0x100u, 0x20u, 0xA1u,
+                 3u, 0u, 0x30u);
+  put_queue_desc(0x5440u, 1u, 0x5200u, 0x100u, 0x20u, 0xB1u,
+                 1u, 0u, 0x31u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5400u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5440u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 1u, &v, &st) && st == 0;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  q0st = 0;
+  for (int i = 0; i < 20 && (q0st & 0xfu) != MCU_QUEUE_RUNNING; i++)
+    all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st);
+  const uint32_t q0_ctx = (q0st >> 4) & 0xfu;
+  const bool pre_running_ok =
+      (q0st & 0xfu) == MCU_QUEUE_RUNNING && q0_ctx < 4u;
+  all &= report("mcu-sched-preempt-running", pre_running_ok, q0st, q0_ctx);
+  uint32_t wgprog = 0;
+  if (pre_running_ok) {
+    host_write(REG_CP_CTX_SEL, q0_ctx);
+    for (int i = 0; i < 2000000; i++) {
+      step();
+      wgprog = host_read(REG_CP_CTX_WG_PROGRESS);
+      if (wgprog >= 2u) break;
+    }
+  }
+  all &= report("mcu-sched-preempt-launched", wgprog >= 2u, wgprog, 0);
+  all &= mcu_cmd(MCU_CMD_SCHED_PREEMPT, 0u, &v, &st) &&
+         report("mcu-sched-preempt-request", st == 0 && v == 0u, v, st);
+  q0st = 0;
+  for (int i = 0; i < 100 && (q0st & 0xfu) != MCU_QUEUE_PAUSED; i++)
+    all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st);
+  uint32_t preinfo = 0, precycles = 0;
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_PREEMPT, &preinfo, &st) &&
+         sched_query_cmd(0u, MCU_QUEUE_QUERY_PREEMPT_CYCLES, &precycles, &st) &&
+         report("mcu-sched-preempt-paused",
+                (q0st & 0xfu) == MCU_QUEUE_PAUSED &&
+                    (preinfo & 1u) != 0u &&
+                    ((preinfo >> 8) & 0xffu) >= 1u &&
+                    ((preinfo >> 8) & 0xffu) < 64u &&
+                    precycles > 0u && precycles < 200000u &&
+                    host_read(REG_MCU_SCHED_PREEMPTIONS) == 1u &&
+                    (host_read(REG_MCU_SCHED_PREEMPT_INFO) & 0xffu) == 0u &&
+                    host_read(REG_MCU_SCHED_PREEMPT_CYCLES) > 0u,
+                preinfo, precycles);
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xf0u, 0x50u, 1000000u,
+                  "preemption background queue done");
+  all &= report("mcu-sched-preempt-paused-output",
+                get_word(0x11ffcu) == 0u,
+                get_word(0x11ffcu), get_word(0x18000u));
+  bool pre_b_ok = true;
+  for (uint32_t wg = 0; wg < 16u; wg++) {
+    for (uint32_t lane = 0; lane < 32u; lane++) {
+      const uint32_t want = wg * 85u + lane + 7u;
+      if (get_word(0x18000u + 4u * (wg * 32u + lane)) != want)
+        pre_b_ok = false;
+    }
+  }
+  all &= report("mcu-sched-preempt-b-output", pre_b_ok,
+                get_word(0x18000u),
+                get_word(0x18000u + 4u * (16u * 32u - 1u)));
+  all &= mcu_cmd(MCU_CMD_SCHED_RESUME, 0u, &v, &st) &&
+         report("mcu-sched-resume", st == 0 && v == 0u, v, st);
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0x0fu, 0x05u, 1000000u,
+                  "preempted queue resumed and done");
+  bool pre_a_ok = true;
+  for (uint32_t wg = 0; wg < 64u; wg++) {
+    for (uint32_t lane = 0; lane < 32u; lane++) {
+      const uint32_t want = wg * 69u + lane;
+      if (get_word(0x10000u + 4u * (wg * 32u + lane)) != want)
+        pre_a_ok = false;
+    }
+  }
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_FENCE_LO, &f0, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_FENCE_LO, &f1, &st);
+  all &= report("mcu-sched-preempt-resumed",
+                pre_a_ok && f0 == 0xA1u && f1 == 0xB1u &&
+                    host_read(REG_MCU_SCHED_DISPATCHES) == 3u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 2u &&
+                    host_read(REG_MCU_SCHED_PREEMPTIONS) == 1u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 0u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0x55u,
+                get_word(0x10000u), host_read(REG_MCU_SCHED_PREEMPT_CYCLES));
+
+  // --- queue fault isolation and reset: a bad ring command faults only its
+  // queue; the firmware records the CP fault code and continues dispatching
+  // the queued good ring, then reset clears the faulted queue alone.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
+         report("mcu-sched-fault-disable", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 1u, &v, &st) && st == 0;
+  // Bad ring: opcode 3 (reserved COPY) faults 0x40 BadCommand.
+  stage_begin();
+  put_word(0x5600u, 3);
+  put_word(0x5604u, 0);
+  put_word(0x5608u, 0);
+  put_word(0x560cu, 0);
+  // Good ring: TIMESTAMP to 0x1300 + FENCE 0x66.
+  put_word(0x1300u, 0);
+  put_timestamp_fence_ring(0x5700u, 0x1300u, 0x66u);
+  put_queue_desc(0x5400u, 0u, 0x5600u, 0x100u, 0x10u, 0x77u,
+                 3u, 0u, 0x40u);
+  put_queue_desc(0x5440u, 1u, 0x5700u, 0x100u, 0x20u, 0x66u,
+                 1u, 0u, 0x41u);
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5400u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_CONFIG, 0x5440u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_DOORBELL, 1u, &v, &st) && st == 0;
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 1u, &v, &st) && st == 0 && v == 1u;
+  all &= mcu_wait(REG_MCU_SCHED_QSTATE, 0xffu, 0x56u, 1000000u,
+                  "scheduler fault + good queue done");
+  all &= sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_STATUS, &q1st, &st) &&
+         sched_query_cmd(1u, MCU_QUEUE_QUERY_FENCE_LO, &f1, &st) &&
+         report("mcu-sched-fault-isolated",
+                (q0st & 0xfu) == MCU_QUEUE_FAULT &&
+                    ((q0st >> 12) & 0xffu) == 0x40u &&
+                    (q1st & 0xfu) == MCU_QUEUE_DONE &&
+                    f1 == 0x66u && get_word(0x1300u) != 0u &&
+                    host_read(REG_MCU_SCHED_FAULTS) == 1u &&
+                    host_read(REG_MCU_SCHED_COMPLETIONS) == 1u &&
+                    (host_read(REG_MCU_SCHED_LAST_FAULT) & 0xffu) == 0u &&
+                    ((host_read(REG_MCU_SCHED_LAST_FAULT) >> 8) & 0xffu) == 0x40u,
+                q0st, host_read(REG_MCU_SCHED_LAST_FAULT));
+  const bool fault_reset_ok = mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) &&
+                               st == 0;
+  all &= fault_reset_ok &&
+         sched_query_cmd(0u, MCU_QUEUE_QUERY_STATUS, &q0st, &st) &&
+         report("mcu-sched-fault-reset",
+                fault_reset_ok && st == 0 &&
+                    (q0st & 0xfu) == MCU_QUEUE_EMPTY &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0x0fu) == 0u &&
+                    ((host_read(REG_MCU_SCHED_QSTATE) >> 4) & 0x0fu) ==
+                        MCU_QUEUE_DONE,
+                q0st, host_read(REG_MCU_SCHED_QSTATE));
+
+  // --- legacy direct-ring regression after the scheduler was active.
+  all &= mcu_cmd(MCU_CMD_SCHED_MODE, 2u, &v, &st) &&
+         report("mcu-sched-disable", st == 0 && v == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SCHED_RESET, 0u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_SCHED_RESET, 1u, &v, &st) && st == 0;
+  stage_begin();
+  put_word(0x1310u, 0);
+  put_timestamp_fence_ring(0x5800u, 0x1310u, 9u);
+  put_word(0x5500u, 0x5800u);            // legacy ctx desc base lo
+  put_word(0x5504u, 0x100u);             // size
+  put_word(0x5508u, 0u);                 // tail
+  put_word(0x550cu, 9u);                 // fence lo
+  put_word(0x5510u, 2u);                 // context id 2
+  put_word(0x5514u, 0u);                 // base hi
+  put_word(0x5518u, 0u);                 // fence hi
+  stage_end();
+  all &= mcu_cmd(MCU_CMD_CTX_CONFIG, 0x5500u, &v, &st) && st == 0 &&
+         mcu_cmd(MCU_CMD_DOORBELL, 0x20u, &v, &st) &&
+         report("mcu-sched-legacy-doorbell", st == 0 && v == 0x20u, v, st);
+  all &= mcu_cmd(MCU_CMD_FENCE_WAIT, 9u, &v, &st) &&
+         report("mcu-sched-legacy-direct",
+                st == 0 && v == 9u && get_word(0x1310u) != 0u,
+                v, get_word(0x1310u));
+  all &= mcu_cmd(MCU_CMD_CP_HEAD, 0u, &v, &st) &&
+         report("mcu-sched-legacy-regression",
+                st == 0 && v == 0x20u &&
+                    (host_read(REG_MCU_SCHED_STATE) & 1u) == 0u &&
+                    (host_read(REG_MCU_SCHED_QSTATE) & 0xffu) == 0u,
+                v, host_read(REG_MCU_SCHED_QSTATE));
+
+  // --- service split: isolated power/idle and boot/update opcode spaces.
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0x0101u, &v, &st) &&
+         report("mcu-svc-pwr-ctl", st == 0 && v == 0x0101u &&
+                    host_read(REG_MCU_EXT_IDLE_CTL) == 0x0101u, v, st);
+  all &= mcu_cmd(MCU_CMD_PWR_STATUS, 0u, &v, &st) &&
+         report("mcu-svc-pwr-status",
+                st == 0 && (v & 0xffffu) == 0x0101u, v, st);
+  all &= mcu_cmd(MCU_CMD_PWR_CTL, 0u, &v, &st) && st == 0 &&
+         report("mcu-svc-pwr-restore",
+                host_read(REG_MCU_EXT_IDLE_CTL) == 0u, v, st);
+  all &= mcu_cmd(MCU_CMD_SVC_BOOT_INFO, 0u, &v, &st) &&
+         report("mcu-svc-boot-info",
+                st == 0 && (v & 0xffu) == 0x74u &&
+                    ((v >> 8) & 0xffu) == 0u &&
+                    ((v >> 16) & 0xffffu) == 0x1000u, v, st);
+  all &= mcu_cmd(MCU_CMD_SVC_UPDATE_CHECK, 0x3600u, &v, &st) &&
+         report("mcu-svc-update-check",
                 st == 0 && ((v >> 16) & 0xffffu) == 0x1000u &&
                     ((v >> 8) & 0xffu) == 0u, v, st);
 

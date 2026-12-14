@@ -489,6 +489,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   for (i <- 0 until nCpCtx) {
     mcu.io.cpStatus.rings(i) := cp.io.ringStatus(i)
     mcu.io.cpStatus.rings(i).fenceAck := cpFenceVisible(i)
+    mcu.io.cpStatus.preemptProgress(i) := cp.io.preemptProgress(i)
+    mcu.io.cpStatus.preemptSavedWg(i) := cp.io.preemptSavedWg(i)
+    mcu.io.cpStatus.preemptStatus(i) := cp.io.preemptStatus(i)
+    mcu.io.cpStatus.preemptCycles(i) := cp.io.preemptCycles(i)
   }
   mcu.io.cpStatus.ropPassed := cp.io.ropPassed
   mcu.io.cpStatus.activeCtx := cp.io.activeCtx
@@ -647,7 +651,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val mcuSel = (io.host.addr >= HostRegs.MCU_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_END.U(16.W)) ||
     (io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
-      io.host.addr < HostRegs.MCU_EXT_END.U(16.W))
+      io.host.addr < HostRegs.MCU_EXT_END.U(16.W)) ||
+    (io.host.addr >= HostRegs.MCU_SCHED_BASE.U(16.W) &&
+      io.host.addr < HostRegs.MCU_SCHED_END.U(16.W))
   mcu.io.host.valid := io.host.valid && mcuSel
   mcu.io.host.write := io.host.write
   mcu.io.host.addr := io.host.addr

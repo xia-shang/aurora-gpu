@@ -47,7 +47,7 @@ object McuMmio {
   val CP_CLEAR_FAULT = 0x80  // W1P: clear CP fault and resume at the same head
   val CP_ROP_PASSED = 0x84   // RO: fragments passed by the last CP ROP job
   val CP_OWNER = 0x88        // RO: bit0 = MCU owns the CP configuration
-  val SCHED_STATE = 0x8c     // RW: firmware scheduler state (software)
+  val LEGACY_SCRATCH = 0x8c   // RW: legacy firmware scratch (no hardware state)
   // G7: per-context CP window. The existing CP_RING_*/FENCE_*/STATUS/FAULT
   // registers above operate on the context selected here. Context 0 is the
   // reset default, so a firmware that never writes the selector keeps the
@@ -98,6 +98,29 @@ object McuMmio {
   val IRQ_ORDER = 0xf8            // RW last four IRQ sources (2 bits each)
   val BOOT_INFO = 0xfc            // RW [7:0] version, [15:8] update status,
                                   //    [31:16] staged image length
+
+  // A2 extended MCU MMIO window (0x100..0x14f): per-context CP control that
+  // the firmware queue scheduler needs (packet framing and workgroup-boundary
+  // preemption evidence) plus the firmware-owned scheduler evidence mirrors
+  // exposed through the host MCU_SCHED_* window.
+  val CP_CTX_RING_MODE = 0x100       // RW bit0: selected CP ctx packet mode
+  val CP_CTX_PREEMPT_STATUS = 0x104  // RO selected ctx preempt status (G7.7)
+  val CP_CTX_PREEMPT_CYCLES = 0x108  // RO selected ctx preempt drain cycles
+  val CP_CTX_RESUME = 0x10c          // W1P bit0: clear selected ctx preempt
+  val CP_CTX_WG_PROGRESS = 0x110     // RO selected ctx WG progress
+  val CP_CTX_SAVED_WG = 0x114        // RO selected ctx saved WG cursor
+  val SCHED_STATE = 0x120            // RW packed scheduler state word
+  val SCHED_SUBMITS = 0x124          // RW queue doorbells accepted
+  val SCHED_DISPATCHES = 0x128       // RW queue dispatches
+  val SCHED_COMPLETIONS = 0x12c      // RW completed queues
+  val SCHED_PREEMPTIONS = 0x130      // RW honored preemptions
+  val SCHED_FAULTS = 0x134           // RW faulted queues
+  val SCHED_QSTATE = 0x138           // RW per-queue state nibbles
+  val SCHED_ORDER = 0x13c            // RW dispatch order log
+  val SCHED_CP_IRQS = 0x140          // RW CP IRQ events observed
+  val SCHED_LAST_FAULT = 0x144       // RW last fault queue/code
+  val SCHED_PREEMPT_INFO = 0x148     // RW last preempt queue/saved WG/status
+  val SCHED_PREEMPT_CYCLES = 0x14c   // RW last preempt drain cycles
 }
 
 /** GPU firmware/front-end processor subsystem.
@@ -184,6 +207,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val cpIrqMask = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(4.W))))
   val cpPriority = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(2.W))))
   val cpPreempt = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
+  val cpRingMode = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpPtEnable = RegInit(VecInit(Seq.fill(nCpCtx)(false.B)))
   val cpPtSatp = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(64.W))))
   val cpPtVmid = RegInit(VecInit(Seq.fill(nCpCtx)(0.U(8.W))))
@@ -208,6 +232,19 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val irqStats1 = RegInit(0.U(32.W))
   val irqOrder = RegInit(0.U(32.W))
   val bootInfo = RegInit(0.U(32.W))
+  // A2 firmware scheduler evidence mirrors (firmware-owned, host read-only).
+  val schedState = RegInit(0.U(32.W))
+  val schedSubmits = RegInit(0.U(32.W))
+  val schedDispatches = RegInit(0.U(32.W))
+  val schedCompletions = RegInit(0.U(32.W))
+  val schedPreemptions = RegInit(0.U(32.W))
+  val schedFaults = RegInit(0.U(32.W))
+  val schedQstate = RegInit(0.U(32.W))
+  val schedOrder = RegInit(0.U(32.W))
+  val schedCpIrqs = RegInit(0.U(32.W))
+  val schedLastFault = RegInit(0.U(32.W))
+  val schedPreemptInfo = RegInit(0.U(32.W))
+  val schedPreemptCycles = RegInit(0.U(32.W))
 
   // The host drives RAM_WE while the core is held in reset; the MCU owns the
   // RAM while running.  This wire is asserted by the host write decode below.
@@ -282,6 +319,8 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.host.addr < HostRegs.MCU_END.U(16.W)
   val hostExtSel = io.host.addr >= HostRegs.MCU_EXT_BASE.U(16.W) &&
     io.host.addr < HostRegs.MCU_EXT_END.U(16.W)
+  val hostSchedSel = io.host.addr >= HostRegs.MCU_SCHED_BASE.U(16.W) &&
+    io.host.addr < HostRegs.MCU_SCHED_END.U(16.W)
 
   val idleState = Mux(!fwIdle, 0.U(4.W),
     Mux(wakePending, 2.U(4.W), 1.U(4.W)))
@@ -341,6 +380,22 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
       HostRegs.MCU_EXT_BOOT_INFO.U(16.W) -> bootInfo
     ))
   }
+  when(hostSchedSel) {
+    hostRdata := MuxLookup(io.host.addr, 0.U(32.W))(Seq(
+      HostRegs.MCU_SCHED_STATE.U(16.W) -> schedState,
+      HostRegs.MCU_SCHED_SUBMITS.U(16.W) -> schedSubmits,
+      HostRegs.MCU_SCHED_DISPATCHES.U(16.W) -> schedDispatches,
+      HostRegs.MCU_SCHED_COMPLETIONS.U(16.W) -> schedCompletions,
+      HostRegs.MCU_SCHED_PREEMPTIONS.U(16.W) -> schedPreemptions,
+      HostRegs.MCU_SCHED_FAULTS.U(16.W) -> schedFaults,
+      HostRegs.MCU_SCHED_QSTATE.U(16.W) -> schedQstate,
+      HostRegs.MCU_SCHED_ORDER.U(16.W) -> schedOrder,
+      HostRegs.MCU_SCHED_CP_IRQS.U(16.W) -> schedCpIrqs,
+      HostRegs.MCU_SCHED_LAST_FAULT.U(16.W) -> schedLastFault,
+      HostRegs.MCU_SCHED_PREEMPT_INFO.U(16.W) -> schedPreemptInfo,
+      HostRegs.MCU_SCHED_PREEMPT_CYCLES.U(16.W) -> schedPreemptCycles
+    ))
+  }
   io.host.rdata := hostRdata
   io.host.ready := true.B
 
@@ -380,6 +435,18 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           irqStats1 := 0.U
           irqOrder := 0.U
           bootInfo := 0.U
+          schedState := 0.U
+          schedSubmits := 0.U
+          schedDispatches := 0.U
+          schedCompletions := 0.U
+          schedPreemptions := 0.U
+          schedFaults := 0.U
+          schedQstate := 0.U
+          schedOrder := 0.U
+          schedCpIrqs := 0.U
+          schedLastFault := 0.U
+          schedPreemptInfo := 0.U
+          schedPreemptCycles := 0.U
         }
         when(io.host.wdata(2)) { trapSeen := false.B }
         cpOwner := io.host.wdata(3)
@@ -437,7 +504,7 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
   val memAddr = core.io.mem_addr
   val memValid = core.io.mem_valid
   val isLocal = memAddr < ramBytesU
-  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4100.U(32.W)
+  val isMmio = memAddr >= 0x4000.U(32.W) && memAddr < 0x4180.U(32.W)
   val isExt = memAddr >= "h80000000".U(32.W)
   val isUnknown = !isLocal && !isMmio && !isExt
 
@@ -446,93 +513,115 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
                      ram1.read(ramIdx), ram0.read(ramIdx))
 
   // ------------------------------------------------------------ MCU MMIO
-  val mmioOff = memAddr(7, 0)
+  val mmioOff = memAddr(8, 0)
   val cpSelStatus = io.cpStatus.rings(cpCtxSel)
   val anyCpBusy = io.cpStatus.rings.map(_.busy).reduce(_ || _)
   val iommuStatus = Cat(0.U(13.W), iommu.io.fault.pasid, iommu.io.fault.code,
     iommuTableSize, iommu.io.fault.write, iommu.io.fault.valid,
     iommu.io.tableLoaded, iommuEnable)
   val mmioRdata = MuxLookup(mmioOff, 0.U(32.W))(Seq(
-    McuMmio.STATUS.U(8.W) ->
+    McuMmio.STATUS.U(9.W) ->
       Cat(0.U(26.W), cpOwner, preemptReq, trapSeen, mboxOutValid,
           mboxInValid, fwReady),
-    McuMmio.HEARTBEAT.U(8.W) -> heartbeat,
-    McuMmio.MBOX_IN.U(8.W) -> mboxInData,
-    McuMmio.MBOX_IN_CTL.U(8.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
-    McuMmio.MBOX_OUT.U(8.W) -> mboxOutData,
-    McuMmio.IRQ_STATUS.U(8.W) ->
+    McuMmio.HEARTBEAT.U(9.W) -> heartbeat,
+    McuMmio.MBOX_IN.U(9.W) -> mboxInData,
+    McuMmio.MBOX_IN_CTL.U(9.W) -> Cat(0.U(16.W), mboxInOpcode, 0.U(7.W), mboxInValid),
+    McuMmio.MBOX_OUT.U(9.W) -> mboxOutData,
+    McuMmio.IRQ_STATUS.U(9.W) ->
       Cat(0.U(27.W), cpIrqPending, preemptReq, trapSeen, irqToHost,
           mboxInValid),
-    McuMmio.MEM_BASE_LO.U(8.W) -> memBase(31, 0),
-    McuMmio.MEM_BASE_HI.U(8.W) ->
+    McuMmio.MEM_BASE_LO.U(9.W) -> memBase(31, 0),
+    McuMmio.MEM_BASE_HI.U(9.W) ->
       Cat(0.U((32 - hiBaseBits).W), memBase(c.addrBits - 1, 32)),
-    McuMmio.GPU_STATUS.U(8.W) -> io.gpuStatus,
-    McuMmio.CONTEXT_ID.U(8.W) -> Cat(0.U(16.W), contextId),
-    McuMmio.CONTEXT_SWITCHES.U(8.W) -> Cat(0.U(16.W), contextSwitches),
-    McuMmio.PREEMPT.U(8.W) -> Cat(0.U(31.W), preemptReq),
-    McuMmio.CP_ENABLE.U(8.W) -> Cat(0.U(31.W), cpEnable(cpCtxSel)),
-    McuMmio.CP_RING_BASE.U(8.W) -> cpRingBase(cpCtxSel)(31, 0),
-    McuMmio.CP_RING_BASE_HI.U(8.W) ->
+    McuMmio.GPU_STATUS.U(9.W) -> io.gpuStatus,
+    McuMmio.CONTEXT_ID.U(9.W) -> Cat(0.U(16.W), contextId),
+    McuMmio.CONTEXT_SWITCHES.U(9.W) -> Cat(0.U(16.W), contextSwitches),
+    McuMmio.PREEMPT.U(9.W) -> Cat(0.U(31.W), preemptReq),
+    McuMmio.CP_ENABLE.U(9.W) -> Cat(0.U(31.W), cpEnable(cpCtxSel)),
+    McuMmio.CP_RING_BASE.U(9.W) -> cpRingBase(cpCtxSel)(31, 0),
+    McuMmio.CP_RING_BASE_HI.U(9.W) ->
       Cat(0.U((32 - hiBaseBits).W), cpRingBase(cpCtxSel)(c.addrBits - 1, 32)),
-    McuMmio.CP_RING_SIZE.U(8.W) -> cpRingSize(cpCtxSel),
-    McuMmio.CP_RING_TAIL.U(8.W) -> cpRingTail(cpCtxSel),
-    McuMmio.CP_RING_HEAD.U(8.W) -> cpSelStatus.head,
-    McuMmio.CP_FENCE_SEQ_LO.U(8.W) -> cpFenceSeq(cpCtxSel)(31, 0),
-    McuMmio.CP_FENCE_SEQ_HI.U(8.W) -> cpFenceSeq(cpCtxSel)(63, 32),
-    McuMmio.CP_FENCE_ACK_LO.U(8.W) -> cpSelStatus.fenceAck(31, 0),
-    McuMmio.CP_FENCE_ACK_HI.U(8.W) -> cpSelStatus.fenceAck(63, 32),
-    McuMmio.CP_IRQ_STATUS.U(8.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
-    McuMmio.CP_IRQ_MASK.U(8.W) -> Cat(0.U(28.W), cpIrqMask(cpCtxSel)),
-    McuMmio.CP_STATUS.U(8.W) ->
+    McuMmio.CP_RING_SIZE.U(9.W) -> cpRingSize(cpCtxSel),
+    McuMmio.CP_RING_TAIL.U(9.W) -> cpRingTail(cpCtxSel),
+    McuMmio.CP_RING_HEAD.U(9.W) -> cpSelStatus.head,
+    McuMmio.CP_FENCE_SEQ_LO.U(9.W) -> cpFenceSeq(cpCtxSel)(31, 0),
+    McuMmio.CP_FENCE_SEQ_HI.U(9.W) -> cpFenceSeq(cpCtxSel)(63, 32),
+    McuMmio.CP_FENCE_ACK_LO.U(9.W) -> cpSelStatus.fenceAck(31, 0),
+    McuMmio.CP_FENCE_ACK_HI.U(9.W) -> cpSelStatus.fenceAck(63, 32),
+    McuMmio.CP_IRQ_STATUS.U(9.W) -> Cat(0.U(28.W), cpSelStatus.irqStatus),
+    McuMmio.CP_IRQ_MASK.U(9.W) -> Cat(0.U(28.W), cpIrqMask(cpCtxSel)),
+    McuMmio.CP_STATUS.U(9.W) ->
       Cat(0.U(28.W), cpSelStatus.pending, cpSelStatus.enable,
           cpSelStatus.fault, anyCpBusy),
-    McuMmio.CP_FAULT.U(8.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
-    McuMmio.CP_ROP_PASSED.U(8.W) -> io.cpStatus.ropPassed,
-    McuMmio.CP_OWNER.U(8.W) -> Cat(0.U(31.W), cpOwner),
-    McuMmio.SCHED_STATE.U(8.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_SEL.U(8.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
-    McuMmio.CP_CTX_PRIORITY.U(8.W) ->
+    McuMmio.CP_FAULT.U(9.W) -> Cat(0.U(24.W), cpSelStatus.faultCode),
+    McuMmio.CP_ROP_PASSED.U(9.W) -> io.cpStatus.ropPassed,
+    McuMmio.CP_OWNER.U(9.W) -> Cat(0.U(31.W), cpOwner),
+    McuMmio.LEGACY_SCRATCH.U(9.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_SEL.U(9.W) -> Cat(0.U((32 - cpCtxBits).W), cpCtxSel),
+    McuMmio.CP_CTX_PRIORITY.U(9.W) ->
       Cat(0.U(30.W), cpPriority(cpCtxSel)),
-    McuMmio.CP_CTX_PREEMPT.U(8.W) ->
+    McuMmio.CP_CTX_PREEMPT.U(9.W) ->
       Cat(0.U(31.W), cpPreempt(cpCtxSel)),
-    McuMmio.CP_CTX_RESET.U(8.W) -> 0.U(32.W),
-    McuMmio.CP_CTX_COUNT.U(8.W) -> nCpCtx.U(32.W),
-    McuMmio.CP_CTX_PT_ENABLE.U(8.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
-    McuMmio.CP_CTX_PT_SATP_LO.U(8.W) -> cpPtSatp(cpCtxSel)(31, 0),
-    McuMmio.CP_CTX_PT_SATP_HI.U(8.W) -> cpPtSatp(cpCtxSel)(63, 32),
-    McuMmio.CP_CTX_PT_VMID.U(8.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
-    McuMmio.IOMMU_CTL.U(8.W) -> Cat(0.U(31.W), iommuEnable),
-    McuMmio.IOMMU_PASID.U(8.W) -> Cat(0.U(29.W), iommuPasid),
-    McuMmio.IOMMU_TABLE_BASE_LO.U(8.W) -> iommuTableBase(31, 0),
-    McuMmio.IOMMU_TABLE_BASE_HI.U(8.W) ->
+    McuMmio.CP_CTX_RESET.U(9.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_COUNT.U(9.W) -> nCpCtx.U(32.W),
+    McuMmio.CP_CTX_PT_ENABLE.U(9.W) -> Cat(0.U(31.W), cpPtEnable(cpCtxSel)),
+    McuMmio.CP_CTX_PT_SATP_LO.U(9.W) -> cpPtSatp(cpCtxSel)(31, 0),
+    McuMmio.CP_CTX_PT_SATP_HI.U(9.W) -> cpPtSatp(cpCtxSel)(63, 32),
+    McuMmio.CP_CTX_PT_VMID.U(9.W) -> Cat(0.U(24.W), cpPtVmid(cpCtxSel)),
+    McuMmio.IOMMU_CTL.U(9.W) -> Cat(0.U(31.W), iommuEnable),
+    McuMmio.IOMMU_PASID.U(9.W) -> Cat(0.U(29.W), iommuPasid),
+    McuMmio.IOMMU_TABLE_BASE_LO.U(9.W) -> iommuTableBase(31, 0),
+    McuMmio.IOMMU_TABLE_BASE_HI.U(9.W) ->
       Cat(0.U((32 - hiBaseBits).W), iommuTableBase(c.addrBits - 1, 32)),
-    McuMmio.IOMMU_TABLE_SIZE.U(8.W) -> Cat(0.U(28.W), iommuTableSize),
-    McuMmio.IOMMU_TABLE_LOAD.U(8.W) -> 0.U(32.W),
-    McuMmio.IOMMU_FLUSH.U(8.W) -> 0.U(32.W),
-    McuMmio.IOMMU_FLUSH_PASID.U(8.W) -> 0.U(32.W),
-    McuMmio.IOMMU_STATUS.U(8.W) -> iommuStatus,
-    McuMmio.IOMMU_FAULT_ADDR_LO.U(8.W) -> iommu.io.fault.addr(31, 0),
-    McuMmio.IOMMU_FAULT_ADDR_HI.U(8.W) ->
+    McuMmio.IOMMU_TABLE_SIZE.U(9.W) -> Cat(0.U(28.W), iommuTableSize),
+    McuMmio.IOMMU_TABLE_LOAD.U(9.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH.U(9.W) -> 0.U(32.W),
+    McuMmio.IOMMU_FLUSH_PASID.U(9.W) -> 0.U(32.W),
+    McuMmio.IOMMU_STATUS.U(9.W) -> iommuStatus,
+    McuMmio.IOMMU_FAULT_ADDR_LO.U(9.W) -> iommu.io.fault.addr(31, 0),
+    McuMmio.IOMMU_FAULT_ADDR_HI.U(9.W) ->
       Cat(0.U((32 - hiBaseBits).W), iommu.io.fault.addr(c.addrBits - 1, 32)),
-    McuMmio.IOMMU_FAULT_CLEAR.U(8.W) -> 0.U(32.W),
-    McuMmio.IOMMU_TEST_RESULT.U(8.W) -> iommuTestResult,
-    McuMmio.PWR_CTL.U(8.W) -> pwrCtl,
-    McuMmio.PWR_STATE.U(8.W) -> Cat(0.U(31.W), fwIdle),
-    McuMmio.IRQ_STATS0.U(8.W) -> irqStats0,
-    McuMmio.IRQ_STATS1.U(8.W) -> irqStats1,
-    McuMmio.IRQ_ORDER.U(8.W) -> irqOrder,
-    McuMmio.BOOT_INFO.U(8.W) -> bootInfo
+    McuMmio.IOMMU_FAULT_CLEAR.U(9.W) -> 0.U(32.W),
+    McuMmio.IOMMU_TEST_RESULT.U(9.W) -> iommuTestResult,
+    McuMmio.PWR_CTL.U(9.W) -> pwrCtl,
+    McuMmio.PWR_STATE.U(9.W) -> Cat(0.U(31.W), fwIdle),
+    McuMmio.IRQ_STATS0.U(9.W) -> irqStats0,
+    McuMmio.IRQ_STATS1.U(9.W) -> irqStats1,
+    McuMmio.IRQ_ORDER.U(9.W) -> irqOrder,
+    McuMmio.BOOT_INFO.U(9.W) -> bootInfo,
+    McuMmio.CP_CTX_RING_MODE.U(9.W) -> Cat(0.U(31.W), cpRingMode(cpCtxSel)),
+    McuMmio.CP_CTX_PREEMPT_STATUS.U(9.W) ->
+      Cat(0.U(24.W), io.cpStatus.preemptStatus(cpCtxSel)),
+    McuMmio.CP_CTX_PREEMPT_CYCLES.U(9.W) ->
+      io.cpStatus.preemptCycles(cpCtxSel),
+    McuMmio.CP_CTX_RESUME.U(9.W) -> 0.U(32.W),
+    McuMmio.CP_CTX_WG_PROGRESS.U(9.W) ->
+      io.cpStatus.preemptProgress(cpCtxSel),
+    McuMmio.CP_CTX_SAVED_WG.U(9.W) ->
+      io.cpStatus.preemptSavedWg(cpCtxSel),
+    McuMmio.SCHED_STATE.U(9.W) -> schedState,
+    McuMmio.SCHED_SUBMITS.U(9.W) -> schedSubmits,
+    McuMmio.SCHED_DISPATCHES.U(9.W) -> schedDispatches,
+    McuMmio.SCHED_COMPLETIONS.U(9.W) -> schedCompletions,
+    McuMmio.SCHED_PREEMPTIONS.U(9.W) -> schedPreemptions,
+    McuMmio.SCHED_FAULTS.U(9.W) -> schedFaults,
+    McuMmio.SCHED_QSTATE.U(9.W) -> schedQstate,
+    McuMmio.SCHED_ORDER.U(9.W) -> schedOrder,
+    McuMmio.SCHED_CP_IRQS.U(9.W) -> schedCpIrqs,
+    McuMmio.SCHED_LAST_FAULT.U(9.W) -> schedLastFault,
+    McuMmio.SCHED_PREEMPT_INFO.U(9.W) -> schedPreemptInfo,
+    McuMmio.SCHED_PREEMPT_CYCLES.U(9.W) -> schedPreemptCycles
   ))
 
   when(memValid && isMmio && (core.io.mem_wstrb =/= 0.U) && !core.io.mem_instr) {
     switch(mmioOff) {
-      is(McuMmio.STATUS.U(8.W)) { when(core.io.mem_wdata(0)) { fwReady := true.B } }
-      is(McuMmio.HEARTBEAT.U(8.W)) { heartbeat := core.io.mem_wdata }
-      is(McuMmio.MBOX_IN_ACK.U(8.W)) {
+      is(McuMmio.STATUS.U(9.W)) { when(core.io.mem_wdata(0)) { fwReady := true.B } }
+      is(McuMmio.HEARTBEAT.U(9.W)) { heartbeat := core.io.mem_wdata }
+      is(McuMmio.MBOX_IN_ACK.U(9.W)) {
         when(core.io.mem_wdata(0)) { mboxInValid := false.B }
       }
-      is(McuMmio.MBOX_OUT.U(8.W)) { mboxOutData := core.io.mem_wdata }
-      is(McuMmio.MBOX_OUT_SET.U(8.W)) {
+      is(McuMmio.MBOX_OUT.U(9.W)) { mboxOutData := core.io.mem_wdata }
+      is(McuMmio.MBOX_OUT_SET.U(9.W)) {
         when(core.io.mem_wdata(0)) {
           mboxOutValid := true.B
           mboxOutError := core.io.mem_wdata(1)
@@ -542,112 +631,112 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           mboxOutValid := false.B
         }
       }
-      is(McuMmio.IRQ_CLEAR.U(8.W)) {
+      is(McuMmio.IRQ_CLEAR.U(9.W)) {
         when(core.io.mem_wdata(0)) { mboxInValid := false.B }
         when(core.io.mem_wdata(1)) { irqToHost := false.B }
       }
-      is(McuMmio.MEM_BASE_LO.U(8.W)) {
+      is(McuMmio.MEM_BASE_LO.U(9.W)) {
         memBase := Cat(memBase(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.MEM_BASE_HI.U(8.W)) {
+      is(McuMmio.MEM_BASE_HI.U(9.W)) {
         memBase := Cat(core.io.mem_wdata(hiBaseBits - 1, 0), memBase(31, 0))
       }
-      is(McuMmio.GPU_LAUNCH.U(8.W)) {
+      is(McuMmio.GPU_LAUNCH.U(9.W)) {
         when(core.io.mem_wdata(0)) { gpuLaunchPulse := true.B }
       }
-      is(McuMmio.CONTEXT_ID.U(8.W)) { contextId := core.io.mem_wdata(15, 0) }
-      is(McuMmio.CONTEXT_SWITCHES.U(8.W)) {
+      is(McuMmio.CONTEXT_ID.U(9.W)) { contextId := core.io.mem_wdata(15, 0) }
+      is(McuMmio.CONTEXT_SWITCHES.U(9.W)) {
         contextSwitches := core.io.mem_wdata(15, 0)
       }
-      is(McuMmio.PREEMPT_ACK.U(8.W)) {
+      is(McuMmio.PREEMPT_ACK.U(9.W)) {
         when(core.io.mem_wdata(0)) {
           preemptReq := false.B
           preemptAck := true.B
         }
       }
-      is(McuMmio.CP_ENABLE.U(8.W)) { cpEnable(cpCtxSel) := core.io.mem_wdata(0) }
-      is(McuMmio.CP_RING_BASE.U(8.W)) {
+      is(McuMmio.CP_ENABLE.U(9.W)) { cpEnable(cpCtxSel) := core.io.mem_wdata(0) }
+      is(McuMmio.CP_RING_BASE.U(9.W)) {
         cpRingBase(cpCtxSel) :=
           Cat(cpRingBase(cpCtxSel)(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_RING_BASE_HI.U(8.W)) {
+      is(McuMmio.CP_RING_BASE_HI.U(9.W)) {
         cpRingBase(cpCtxSel) :=
           Cat(core.io.mem_wdata(hiBaseBits - 1, 0), cpRingBase(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_RING_SIZE.U(8.W)) { cpRingSize(cpCtxSel) := core.io.mem_wdata }
-      is(McuMmio.CP_RING_TAIL.U(8.W)) { cpRingTail(cpCtxSel) := core.io.mem_wdata }
-      is(McuMmio.CP_FENCE_SEQ_LO.U(8.W)) {
+      is(McuMmio.CP_RING_SIZE.U(9.W)) { cpRingSize(cpCtxSel) := core.io.mem_wdata }
+      is(McuMmio.CP_RING_TAIL.U(9.W)) { cpRingTail(cpCtxSel) := core.io.mem_wdata }
+      is(McuMmio.CP_FENCE_SEQ_LO.U(9.W)) {
         cpFenceSeq(cpCtxSel) :=
           Cat(cpFenceSeq(cpCtxSel)(63, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_FENCE_SEQ_HI.U(8.W)) {
+      is(McuMmio.CP_FENCE_SEQ_HI.U(9.W)) {
         cpFenceSeq(cpCtxSel) :=
           Cat(core.io.mem_wdata, cpFenceSeq(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_IRQ_MASK.U(8.W)) { cpIrqMask(cpCtxSel) := core.io.mem_wdata(3, 0) }
-      is(McuMmio.CP_IRQ_CLEAR.U(8.W)) {
+      is(McuMmio.CP_IRQ_MASK.U(9.W)) { cpIrqMask(cpCtxSel) := core.io.mem_wdata(3, 0) }
+      is(McuMmio.CP_IRQ_CLEAR.U(9.W)) {
         when(core.io.mem_wdata(0)) { cpIrqClearPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.CP_CLEAR_FAULT.U(8.W)) {
+      is(McuMmio.CP_CLEAR_FAULT.U(9.W)) {
         when(core.io.mem_wdata(0)) { cpClearFaultPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.SCHED_STATE.U(8.W)) { /* software scratch; no hardware state */ }
-      is(McuMmio.CP_CTX_SEL.U(8.W)) {
+      is(McuMmio.LEGACY_SCRATCH.U(9.W)) { /* legacy software scratch; no hardware state */ }
+      is(McuMmio.CP_CTX_SEL.U(9.W)) {
         when(core.io.mem_wdata(cpCtxBits - 1, 0) <= (nCpCtx - 1).U) {
           cpCtxSel := core.io.mem_wdata(cpCtxBits - 1, 0)
         }
       }
-      is(McuMmio.CP_CTX_PRIORITY.U(8.W)) {
+      is(McuMmio.CP_CTX_PRIORITY.U(9.W)) {
         cpPriority(cpCtxSel) := core.io.mem_wdata(1, 0)
       }
-      is(McuMmio.CP_CTX_PREEMPT.U(8.W)) {
+      is(McuMmio.CP_CTX_PREEMPT.U(9.W)) {
         cpPreempt(cpCtxSel) := core.io.mem_wdata(0)
       }
-      is(McuMmio.CP_CTX_RESET.U(8.W)) {
+      is(McuMmio.CP_CTX_RESET.U(9.W)) {
         when(core.io.mem_wdata(0)) { cpResetPulse(cpCtxSel) := true.B }
       }
-      is(McuMmio.CP_CTX_PT_ENABLE.U(8.W)) {
+      is(McuMmio.CP_CTX_PT_ENABLE.U(9.W)) {
         cpPtEnable(cpCtxSel) := core.io.mem_wdata(0)
       }
-      is(McuMmio.CP_CTX_PT_SATP_LO.U(8.W)) {
+      is(McuMmio.CP_CTX_PT_SATP_LO.U(9.W)) {
         cpPtSatp(cpCtxSel) := Cat(cpPtSatp(cpCtxSel)(63, 32), core.io.mem_wdata)
       }
-      is(McuMmio.CP_CTX_PT_SATP_HI.U(8.W)) {
+      is(McuMmio.CP_CTX_PT_SATP_HI.U(9.W)) {
         cpPtSatp(cpCtxSel) := Cat(core.io.mem_wdata, cpPtSatp(cpCtxSel)(31, 0))
       }
-      is(McuMmio.CP_CTX_PT_VMID.U(8.W)) {
+      is(McuMmio.CP_CTX_PT_VMID.U(9.W)) {
         cpPtVmid(cpCtxSel) := core.io.mem_wdata(7, 0)
       }
-      is(McuMmio.IOMMU_CTL.U(8.W)) { iommuEnable := core.io.mem_wdata(0) }
-      is(McuMmio.IOMMU_PASID.U(8.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
-      is(McuMmio.IOMMU_TABLE_BASE_LO.U(8.W)) {
+      is(McuMmio.IOMMU_CTL.U(9.W)) { iommuEnable := core.io.mem_wdata(0) }
+      is(McuMmio.IOMMU_PASID.U(9.W)) { iommuPasid := core.io.mem_wdata(2, 0) }
+      is(McuMmio.IOMMU_TABLE_BASE_LO.U(9.W)) {
         iommuTableBase :=
           Cat(iommuTableBase(c.addrBits - 1, 32), core.io.mem_wdata)
       }
-      is(McuMmio.IOMMU_TABLE_BASE_HI.U(8.W)) {
+      is(McuMmio.IOMMU_TABLE_BASE_HI.U(9.W)) {
         iommuTableBase :=
           Cat(core.io.mem_wdata(hiBaseBits - 1, 0), iommuTableBase(31, 0))
       }
-      is(McuMmio.IOMMU_TABLE_SIZE.U(8.W)) {
+      is(McuMmio.IOMMU_TABLE_SIZE.U(9.W)) {
         iommuTableSize := core.io.mem_wdata(3, 0)
       }
-      is(McuMmio.IOMMU_TABLE_LOAD.U(8.W)) {
+      is(McuMmio.IOMMU_TABLE_LOAD.U(9.W)) {
         when(core.io.mem_wdata(0)) { iommuLoadPulse := true.B }
       }
-      is(McuMmio.IOMMU_FLUSH.U(8.W)) {
+      is(McuMmio.IOMMU_FLUSH.U(9.W)) {
         when(core.io.mem_wdata(0)) { iommuFlushPulse := true.B }
       }
-      is(McuMmio.IOMMU_FLUSH_PASID.U(8.W)) {
+      is(McuMmio.IOMMU_FLUSH_PASID.U(9.W)) {
         when(core.io.mem_wdata(0)) { iommuFlushPasidPulse := true.B }
       }
-      is(McuMmio.IOMMU_FAULT_CLEAR.U(8.W)) {
+      is(McuMmio.IOMMU_FAULT_CLEAR.U(9.W)) {
         when(core.io.mem_wdata(0)) { iommuFaultClearPulse := true.B }
       }
-      is(McuMmio.IOMMU_TEST_RESULT.U(8.W)) {
+      is(McuMmio.IOMMU_TEST_RESULT.U(9.W)) {
         iommuTestResult := core.io.mem_wdata
       }
-      is(McuMmio.PWR_CTL.U(8.W)) { pwrCtl := core.io.mem_wdata }
-      is(McuMmio.PWR_STATE.U(8.W)) {
+      is(McuMmio.PWR_CTL.U(9.W)) { pwrCtl := core.io.mem_wdata }
+      is(McuMmio.PWR_STATE.U(9.W)) {
         when(core.io.mem_wdata(0)) {
           when(!fwIdle) {
             fwIdle := true.B
@@ -669,10 +758,28 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
           }
         }
       }
-      is(McuMmio.IRQ_STATS0.U(8.W)) { irqStats0 := core.io.mem_wdata }
-      is(McuMmio.IRQ_STATS1.U(8.W)) { irqStats1 := core.io.mem_wdata }
-      is(McuMmio.IRQ_ORDER.U(8.W)) { irqOrder := core.io.mem_wdata }
-      is(McuMmio.BOOT_INFO.U(8.W)) { bootInfo := core.io.mem_wdata }
+      is(McuMmio.IRQ_STATS0.U(9.W)) { irqStats0 := core.io.mem_wdata }
+      is(McuMmio.IRQ_STATS1.U(9.W)) { irqStats1 := core.io.mem_wdata }
+      is(McuMmio.IRQ_ORDER.U(9.W)) { irqOrder := core.io.mem_wdata }
+      is(McuMmio.BOOT_INFO.U(9.W)) { bootInfo := core.io.mem_wdata }
+      is(McuMmio.CP_CTX_RING_MODE.U(9.W)) {
+        cpRingMode(cpCtxSel) := core.io.mem_wdata(0)
+      }
+      is(McuMmio.CP_CTX_RESUME.U(9.W)) {
+        when(core.io.mem_wdata(0)) { cpPreempt(cpCtxSel) := false.B }
+      }
+      is(McuMmio.SCHED_STATE.U(9.W)) { schedState := core.io.mem_wdata }
+      is(McuMmio.SCHED_SUBMITS.U(9.W)) { schedSubmits := core.io.mem_wdata }
+      is(McuMmio.SCHED_DISPATCHES.U(9.W)) { schedDispatches := core.io.mem_wdata }
+      is(McuMmio.SCHED_COMPLETIONS.U(9.W)) { schedCompletions := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPTIONS.U(9.W)) { schedPreemptions := core.io.mem_wdata }
+      is(McuMmio.SCHED_FAULTS.U(9.W)) { schedFaults := core.io.mem_wdata }
+      is(McuMmio.SCHED_QSTATE.U(9.W)) { schedQstate := core.io.mem_wdata }
+      is(McuMmio.SCHED_ORDER.U(9.W)) { schedOrder := core.io.mem_wdata }
+      is(McuMmio.SCHED_CP_IRQS.U(9.W)) { schedCpIrqs := core.io.mem_wdata }
+      is(McuMmio.SCHED_LAST_FAULT.U(9.W)) { schedLastFault := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPT_INFO.U(9.W)) { schedPreemptInfo := core.io.mem_wdata }
+      is(McuMmio.SCHED_PREEMPT_CYCLES.U(9.W)) { schedPreemptCycles := core.io.mem_wdata }
     }
   }
 
@@ -821,10 +928,10 @@ class GpuMcu(c: AuroraConfig, ramBytes: Int = 16 * 1024)
     io.cp.rings(i).ptEnable := cpPtEnable(i)
     io.cp.rings(i).ptSatp := cpPtSatp(i)
     io.cp.rings(i).ptVmid := cpPtVmid(i)
-    // A1b packet-stream mode is host-programmed in this slice; firmware has
-    // no packet-mode MMIO or mailbox producer yet, so MCU-owned rings keep
-    // the legacy 16-byte framing.
-    io.cp.rings(i).packetMode := false.B
+    // A2: the firmware programs the per-context framing mode through
+    // CP_CTX_RING_MODE so scheduler-owned queue descriptors can select
+    // legacy or packet-stream rings.
+    io.cp.rings(i).packetMode := cpRingMode(i)
     // G7.6: the MCU-owned CP does not program a hang threshold yet, so the
     // watchdog is disabled while the firmware owns the scheduler. The host
     // bank configures it whenever the host owns the CP.

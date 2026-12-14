@@ -1020,6 +1020,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # A2 firmware queue scheduler + MCU control-plane system test (boot,
+  # mailbox, legacy rings, firmware queue descriptors/priority/packet mode,
+  # workgroup-boundary preempt/resume, fault isolation/reset, service split).
+  # Skips (77) when the simulator/firmware image is not built.
+  add_test(NAME mcu_fw_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_gpu_mcu_sim.py"
+            --sim "${AURORA_SIM_BIN}")
+  set_tests_properties(mcu_fw_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   # Feed the compiler's AISA words to the reference assembler's static
   # divergence checker (BSSY target/nesting/PBREAK/depth), and pin the loud
   # rejection of a conditional-guard loop preheader.
