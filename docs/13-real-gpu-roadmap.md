@@ -1487,9 +1487,12 @@ depth-tested cube and a 32×32 SoC triangle. **G6.1** adds
 `PrimitiveAssembler.scala`: triangle-list/strip/fan near/far + 2w guard-band
 clipping, optional UINT16/UINT32 index fetch (`firstIndex`/`vertexOffset`),
 primitive restart for indexed strips/fans (G6.1c: format reset value,
-segment-local winding/origin/provoking rules), Vulkan front/back culling,
-Q32.32 perspective divide, fixed-point viewport and last/first provoking
-vertex; the ICD no longer performs clip/cull/divide/pack on the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
+segment-local winding/origin/provoking rules), the four adjacency topologies
+without a geometry stage (full adjacency window fetched/validated, only the
+Vulkan main line/triangle rasterized with segment-local restart/provoking),
+Vulkan front/back culling, Q32.32 perspective divide, fixed-point viewport and
+last/first provoking vertex; the ICD no longer performs clip/cull/divide/pack on
+the host. **G6.2 (first increment)** adds the Vulkan top-left fill rule to
 the RTL rasterizer (sample-at-pixel-centre, both windings canonicalised to the
 same positive-area traversal, so a shared edge is owned exactly once) and a
 signed-offset/non-negative-extent scissor rectangle applied in the RTL raster
@@ -1521,7 +1524,7 @@ in the RTL rasterizer. The G6.5 increment now covers fixed-pattern 4×/8×
 MSAA on both the host reference and the RTL path. The G6.3 increment adds a
 bounded 1× early-Z depth-test-only pass before fragment shading. Still open:
 per-sample shading, multi-level Hi-Z, depth
-bounds/bias/clamp, geometry, primitive restart/adjacency, and CTS. The
+bounds/bias/clamp, geometry/tessellation, and CTS. The
 **G6.6b/c/d/e increments** now run class-5 `TEX`/`TXL`/`TLD` on the RTL
 path: a per-CU texture unit with a 4 KiB 2-way
 read-only texture cache (64 B lines, 32 sets, 2 MSHRs) implements RGBA8
@@ -1562,7 +1565,7 @@ and a depth-resolve attachment remain out of scope.
 
 | # | Work package (ordered) | Deliverable | Done when |
 |---|---|---|---|
-| G6.1 | Primitive assembly: lists/strips/fans, index fetch, primitive restart, instancing, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (lists/strips/fans + indexed + indexed restart + instancing):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, last/first provoking-vertex selection, triangle-list/strip/fan topology (odd strip triangles swap the first two vertices), optional UINT16/UINT32 index fetch with `firstIndex`/`vertexOffset`, and G6.1c primitive restart for indexed strips/fans (format reset value, segment-local winding parity/fan origin/provoking vertex, reset values never fetched as vertices); the ICD's RTL path no longer performs any of them on the host. `vkCmdBindIndexBuffer`/`vkCmdDrawIndexed` and strips/fans are supported with loud rejection of adjacency/list-topology restart/UINT8/invalid index types/out-of-range indices. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model for lists, strips, fans, indexed draws and restart segments; `indexed_rtl` compares indexed list/strip/fan/restart images RefBackend vs RTL byte-exactly; `cull_rtl` runs Vulkan cull/winding cases through the loader. G6.10 adds `instanceCount`/`firstInstance`, `VkVertexInputBindingDivisorDescription` 1..32 with `gl_InstanceIndex`, and an internal RTL assembler instance loop (`instancing_rtl`). `VK_EXT_provoking_vertex` remains. **G6.11:** point/line topology assembly (`POINT_LIST`, `LINE_LIST`, `LINE_STRIP`, plus indexed line-strip restart) emits one/two-vertex records in the same ABI: points clip by near/far only, lines use a segment clipper against the same six planes, and the provoking payload is the sole point vertex or the second line vertex (LAST_VERTEX). `run_assembler` covers points at centres/edges, PointSize 1/4, near/far point clipping, horizontal/vertical/diagonal/steep lines, strip sharing, restart, line clipping and flat/smooth interpolation; `primitives_rtl` compares the Vulkan image RefBackend vs RTL byte-exactly. |
+| G6.1 | Primitive assembly: lists/strips/fans, index fetch, primitive restart, instancing, back-face culling, guard-band plus near/far clip, provoking-vertex rules, perspective divide and viewport transform. | RTL + setup TB + Vulkan-specified cases. | **Partial (lists/strips/fans + points/lines + adjacency + indexed + indexed restart + instancing):** `PrimitiveAssembler.scala` does near/far + 2w guard-band clip, Vulkan front/back culling, Q32.32 perspective divide + fixed-point viewport, last/first provoking-vertex selection, triangle-list/strip/fan topology (odd strip triangles swap the first two vertices), optional UINT16/UINT32 index fetch with `firstIndex`/`vertexOffset`, and G6.1c primitive restart for indexed strips/fans (format reset value, segment-local winding parity/fan origin/provoking vertex, reset values never fetched as vertices); the ICD's RTL path no longer performs any of them on the host. **Adjacency (G6.1):** `LINE_LIST_WITH_ADJACENCY` (4-vertex window, main line slots 1,2), `LINE_STRIP_WITH_ADJACENCY` (segment-local 4-window, `max(0,N-3)` lines), `TRIANGLE_LIST_WITH_ADJACENCY` (6-vertex window, main triangle slots 0,2,4) and `TRIANGLE_STRIP_WITH_ADJACENCY` (six-consecutive segment-local window advancing by two, main `p0,p2,p4` with odd-last-two winding order, `max(0,floor((N-4)/2))` triangles) are accepted through Vulkan/ICD/RTL without a geometry shader stage: the full adjacency window is fetched/validated by host staging and RTL, while only the main line/triangle is clipped/rasterized with Vulkan segment-local restart/provoking rules. List-topology (including adjacency-list) restart, UINT8/invalid index types and out-of-range indices (including adjacency-only vertices) are rejected loudly; line adjacency shares points/lines culling/MSAA policy, triangle adjacency shares triangle policy. `vkCmdBindIndexBuffer`/`vkCmdDrawIndexed` and strips/fans are supported. `tests/graphics/run_assembler.py` compares packed records, transformed vertices and fragments pixel-exactly against the integer model for lists, strips, fans, points, lines, adjacency, indexed draws and restart segments; `indexed_rtl` compares indexed list/strip/fan/restart images RefBackend vs RTL byte-exactly; `adjacency_rtl` requires each adjacency image to equal its base topology image byte-for-byte direct and indexed; `cull_rtl` runs Vulkan cull/winding cases through the loader. G6.10 adds `instanceCount`/`firstInstance`, `VkVertexInputBindingDivisorDescription` 1..32 with `gl_InstanceIndex`, and an internal RTL assembler instance loop (`instancing_rtl`). `VK_EXT_provoking_vertex` remains. **G6.11:** point/line topology assembly (`POINT_LIST`, `LINE_LIST`, `LINE_STRIP`, plus indexed line-strip restart) emits one/two-vertex records in the same ABI: points clip by near/far only, lines use a segment clipper against the same six planes, and the provoking payload is the sole point vertex or the second line vertex (LAST_VERTEX). `run_assembler` covers points at centres/edges, PointSize 1/4, near/far point clipping, horizontal/vertical/diagonal/steep lines, strip sharing, restart, line clipping and flat/smooth interpolation; `primitives_rtl` compares the Vulkan image RefBackend vs RTL byte-exactly. Geometry/tessellation remain absent, so adjacency with tessellation is unsupported. |
 | G6.2 | Rasterizer v2: fixed-point edge setup, top-left fill rule, 2×2 quads, perspective-correct barycentrics, scissor, sample coverage. | RTL + coverage TB + reference differential. | **Partial (five bounded increments):** (1) top-left fill/shared-edge ownership + scissor; (2) 2×2 quads with partial masks and perspective-correct 1/w + one Q8.24 varying; (3) RTL-interpolated 24-bit depth and two smooth/noperspective varying blocks; (4) bounded dFdx/dFdy/fwidth computed from the quad interpolation planes, lowered to staging loads, with flat/third-location/4× derivatives rejected loudly; (5) G6.6f consumes the same derivative line for implicit texture LOD (`TEX.GRAD`) and reserves it for `texture()` even without explicit `dFdx`. `raster_rules_rtl`, `perspective_rtl`, `perspective2_rtl`, `derivatives_rtl` and the assembler corpus are byte/pixel exact. Still next: per-sample shading, flat forwarding beyond 32 bits, MSAA derivatives, and a third RTL-interpolated location. **G6.11:** the rasterizer also covers points as a `PointSize` square (1.0..64.0 at 1/16 granularity; ICD default 1.0) and width-1 lines with a documented half-open diamond-exit interval test; 1/w, depth and both Q8.24 varying blocks interpolate along the line, flat uses the provoking vertex, and culling/MSAA/derivatives on points/lines fault loudly. |
 | G6.3 | Depth: early-Z, Hi-Z, depth bounds, stencil. | RTL + TB. | **Partial (1× early-Z + bounded Hi-Z + depth bounds/clamp/bias):** `ROP.scala` has an `earlyZ` mode that reads each fragment's depth, applies the configured monotone compare, compacts survivors in place and reports tested/rejected/shaded/cycles (`0x14e0..0x14f4`); it never writes, so the late-Z ROP job stays bit-identical. `DrawEngine` runs it before FS and shades only `ceil(shaded/32)` workgroups; the ICD enables it for the 1× depth path. G6.3b adds a job-local 8×8 tile min/max Hi-Z table (conservative LESS/LEQUAL/GREATER/GEQUAL rejection, 0x15a0..0x15ac counters), inclusive Vulkan depth bounds, a constant depth bias applied once, and depth clamp in the primitive assembler (near/far clip planes skipped). `earlyz_rtl` and the new `hiz_rtl` row compare colour and depth byte-for-byte against the RefBackend. 4×/8× MSAA defers early-Z loudly; EQUAL/NOTEQUAL/NEVER, stencil, clear/resolve and depth-writing Hi-Z combinations fault 3. Still open: multi-level Hi-Z, per-sample Hi-Z, block compression, and stencil+early-Z. |
 | G6.4 | ROP v2: 4–8 pixels/cycle, 32-bit depth + 8-bit stencil, 64-bit color, sRGB, blend modes, write masks, fast clear, resolve, compression. | RTL + TB + pixel differential. | **Partial (RTL functional subset):** four colour formats (RGBA8, RGB10A2, sRGB8_ALPHA8, RGBA16), nine blend modes, per-channel write masks, D24/D24S8/D32 depth with 8-bit stencil compare/ops, and fast clear; matches the Python reference in the standalone ROP bench (34 directed + 500 randomised) and the system host-register differential. G6.8 reaches the same surface from `vkCmdDraw`. G6.9 adds bounded multiple render targets: up to four 1x colour attachments with per-target base/format/blend/mask, read from fragment output locations 0..3 and written in one batched ROP pass. G6.12 extends the same batched ROP job to 4×/8× MSAA for 1..4 RGBA8 targets sharing per-sample D32 depth, with per-target per-sample blend/mask and per-attachment exact-average resolves (`ROP_RESOLVE_BASE1..3`); non-RGBA8 MSAA targets, MSAA stencil, ROP MSAA fast-clear and MRT dynamic rendering stay loud. Still deferred: 4–8 px/cycle throughput, RGBA16 in a secondary target, resolve of depth/stencil, compression. |
@@ -1651,9 +1654,10 @@ and fragments stay word-exact. `indexed_rtl` runs four shared-vertex draws
 `vertexOffset` fan) on both backends: 912/912/912/1364 covered pixels and 0
 RefBackend-vs-RTL byte differences. The list/strip draws take vs 3,049 /
 raster 9,135 / FS 32,745 / ROP 25,549 cycles; the fan takes raster 12,207 /
-FS 48,105 / ROP 37,837. The negative matrix rejects adjacency and primitive
-restart at pipeline creation, drops a draw with a missing/invalid index
-buffer, and fails the submit for an out-of-range index. In the same run
+FS 48,105 / ROP 37,837. The negative matrix rejects primitive restart at
+pipeline creation (adjacency is now accepted; see the G6.1 adjacency evidence
+below), drops a draw with a missing/invalid index buffer, and fails the submit
+for an out-of-range index. In the same run
 `raster_rules_rtl` (1,204.5 s), `demo_triangle_rtl` (244.0 s) and
 `demo_cube_rtl` (579.5 s) all PASS with unchanged list-path pixels.
 
@@ -1670,12 +1674,41 @@ UINT16 restart strip and a UINT32 restart fan to the four existing draws and
 requires byte-identical RefBackend-vs-RTL images (6 draws,
 912/912/912/1364/912/1364 pixels, 0 differences); the restart strip takes
 raster 16,299 / FS 64,489 / ROP 49,101 cycles and the restart fan raster
-23,467 / FS 96,233 / ROP 73,677. Its negative matrix now rejects restart on a
-triangle list and adjacency while accepting strip restart. UINT8 indices stay
-loudly rejected (no `VK_EXT_index_type_uint8`), as do adjacency topologies;
-the reset value is never fetched as a vertex. The list/strip/fan and
+23,467 / FS 96,233 / ROP 73,677. Its negative matrix rejects restart on a triangle list (and adjacency lists)
+while accepting strip restart (including adjacency strips). UINT8 indices stay
+loudly rejected (no `VK_EXT_index_type_uint8`); the reset value is never
+fetched as a vertex. The list/strip/fan and
 UINT16/UINT32 non-restart paths are unchanged.
 
+
+**G6.1 adjacency topologies (evidence).** `PrimitiveAssembler.scala` takes a
+4-bit topology value and fetches the full adjacency window (4 vertices for
+adjacency lines, 6 for adjacency triangles; `mainWinIdx` selects the Vulkan
+main line slots 1,2 or triangle slots 0,2,4, with the odd triangle-strip
+`p0,p2,p4` last-two swap), so the host staging range and RTL indexed fetch
+validate adjacency-only vertices too. Directed `assembler_rtl` is now 69 cases
+(64,999 assemble + 122,938 raster cycles, 8,415 fragments): the 9 new
+adjacency cases cover all four topologies, shared indices, reordered
+`firstIndex`/`vertexOffset`/`vertexBaseIndex`, last/first provoking payloads,
+strip culling, segment-local restart and an out-of-range trailing adjacency
+index that aborts with `assemble FAULT status=0x6` (main slots 0,2,4 valid,
+slot 5 invalid). `adjacency_rtl` PASS in 711.41 s at 16×16: direct and indexed
+draws of each adjacency topology produce images byte-identical to their base
+topology on RefBackend and SimBackend (line list 23/23, line strip 20/20,
+triangle list 66/66, triangle strip 45/45 covered pixels), and the two backends
+have 0 byte differences across the 8,192-byte adjacency dump; all 16 RTL draws
+take raster 1,953 cycles (FS 2,025/3,049/4,073, ROP 929/1,953 by topology).
+The validation matrix rejects line-adjacency culling/MSAA, adjacency-list
+restart and the out-of-range adjacency vertex, accepts triangle-adjacency
+culling/MSAA and adjacency-strip restart, and rejects geometry/tessellation
+stages (the pipeline contract is exactly vertex+fragment). The adjacency
+`indexed_rtl` rerun (1,916.17 s), `primitives_rtl` (116.71 s) and
+`demo_triangle_rtl` (381.69 s) remain green; the host CTest suite passes
+33/33 relevant rows. Remaining gaps: no geometry shader and no tessellation
+stage, hence adjacency with tessellation is unsupported; without a geometry
+shader only the six-consecutive segment-local strip-adjacency window is
+fetched (non-final geometry-shader `p_i` neighbor references `v[2i-2]`/
+`v[2i+6]` are never consumed); `VK_EXT_provoking_vertex` remains.
 
 **G6.10 instancing (evidence).** `vkCmdDraw` and `vkCmdDrawIndexed` now honour
 `instanceCount` 1..64 and any non-overflowing `firstInstance`; the two indirect

@@ -220,7 +220,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 
 | # | Area | Current | Acceptance evidence |
 |---|---|---|---|
-| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan primitive restart; adjacency still open | `assembler_rtl` list/strip/fan/indexed/restart differential + `indexed_rtl` byte-exact pixel test + negative index/type/range/restart-state matrix |
+| M1 | Indexed primitive assembly, lists/strips/fans, culling, guard-band + near/far clip, provoking vertex, perspective/viewport in RTL | RTL lists/strips/fans/points/lines + four adjacency topologies + UINT16/UINT32 `vkCmdDrawIndexed`, indexed strip/fan/adjacency-strip primitive restart; adjacency without a geometry/tessellation stage | `assembler_rtl` list/strip/fan/point/line/adjacency/indexed/restart differential + `indexed_rtl`/`primitives_rtl`/`adjacency_rtl` byte-exact pixel tests + negative index/type/range/restart/cull/MSAA matrix |
 | M2 | Top-left fill, 2×2 quads, perspective-correct barycentrics, scissor in RTL | Edge functions at pixel centres only | Shared-edge owned-once test, random corpus vs reference, quad/derivative tests |
 | M3 | Early-Z/Hi-Z, depth bounds/bias/clamp | 1× early-Z + one-level 8×8 Hi-Z + inclusive bounds/constant bias/clamp landed; multi-level/per-sample Hi-Z and EQUAL/NOTEQUAL Hi-Z open | `earlyz_rtl`/`hiz_rtl` byte-exact colour+depth; conservative tile differential; loud rejection matrix |
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
