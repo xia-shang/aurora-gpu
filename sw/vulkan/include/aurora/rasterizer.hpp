@@ -60,6 +60,16 @@ struct RasterConfig {
     uint32_t max_fragments = 1u << 22;
     // Supported sample counts: 1 (pixel centre) and 4 (fixed sample pattern).
     uint32_t samples = 1;
+    // G6.11 primitive kind: 0 triangle (default), 1 point, 2 line. The caller
+    // packs one/two/three vertices per primitive into a three-vertex record, so
+    // points use vertex 0 and lines use vertices 0/1. Point/line jobs are 1x
+    // only and reject culling and derivatives loudly.
+    uint32_t prim_kind = 0;
+    // Point square side in pixels (1.0..64.0, quantised by the ICD to 1/16).
+    float point_size = 1.0f;
+    // Vulkan provoking vertex: the second line vertex when true (LAST_VERTEX,
+    // the default), the first when false. Unused by points.
+    bool provoking_last = true;
     // Per-varying interpolation mode, parallel to `varying_offsets`:
     // 0 = smooth (perspective-correct), 1 = flat (provoking vertex),
     // 2 = noperspective (linear in screen space).  Empty means all smooth.

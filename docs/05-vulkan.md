@@ -3,7 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (49 CTest entries, of which the RTL rows and the tracked CTS row
+Vulkan loader (66 CTest entries, of which the RTL rows and the tracked CTS row
 skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
 triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
@@ -11,7 +11,8 @@ available).
 The graphics subset is
 one to four linear colour attachments on the 1x path (RGBA8, RGB10A2 and
 sRGB8_ALPHA8 per target; RGBA16 stays single-target) plus an optional linear
-D32_SFLOAT depth attachment, triangle list, per-target replace/blend and
+D32_SFLOAT depth attachment, triangle list/strip/fan and (G6.11) point list
+with width-1 line list/strip, per-target replace/blend and
 channel masks, depth test/write, (G6 software
 increment) one sampled RGBA8 2D image through a combined image sampler with
 nearest/linear filtering and clamp/repeat addressing, and (G6.5) fixed-pattern
@@ -415,7 +416,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4× (4× attachment-only), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, 8× MSAA, multisampled sampling/copy |
 | Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32 depth at index N + optional 1× colour resolve (1 colour only), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted; MRT is 1x only and dynamic-rendering MRT is rejected | >4 colour attachments, MRT with MSAA/dynamic rendering, multiple subpasses, depth resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`, cull none/front/back, depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | instancing, dynamic state, geometry/tessellation, blending, depth bounds/bias/clamp, stencil, wide lines |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` (G6.11, 1× for points/lines), cull none/front/back (triangles only), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), replace blend + colour mask | adjacency topologies, wide lines (`lineWidth != 1`), stippling, MSAA points/lines, dynamic state, geometry/tessellation, blending, stencil |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), mapped image memory | image↔image copies, blits, multisampled copies |
 
@@ -442,16 +443,25 @@ shader, the G6.1 primitive assembler, the A20 rasterizer, the fragment shader
 and the ROP on the RTL model. The host performs only the work the RTL does not:
 vertex attribute fetch, scissor, perspective-correct varying/depth
 interpolation (G6.2), float colour packing and D32↔24-bit depth staging.
-Triangle-list assembly, near/far + guard-band clipping, culling, the
-perspective divide and the viewport transform execute in
-`PrimitiveAssembler.scala`. The `demo_triangle_rtl` and `demo_cube_rtl` CTests
-run each demo through the loader at 64×64 with both backends and compare the
-images pixel for pixel; the cube demo additionally checks its CPU reference
-coverage, face colours, hidden-face rejection and depth buffer.  The exact
-subset, the four simulator passes per draw, the loud-failure table, measured
-cycles and the limitations (no MSAA, textures, geometry, early-Z or top-left
-rule; triangle lists only; 128×128 maximum framebuffer; 24-bit RTL depth) are
-in
+Triangle-list/strip/fan and point/line assembly, near/far + guard-band
+clipping, culling, the perspective divide and the viewport transform execute in
+`PrimitiveAssembler.scala`. **G6.11** adds `VK_PRIMITIVE_TOPOLOGY_POINT_LIST`,
+`LINE_LIST` and `LINE_STRIP` (plus indexed line-strip restart): the assembler
+emits one/two-vertex records in the triangle ABI, clips points by depth only and
+lines against the six planes, and bakes the provoking-vertex payload (second
+line vertex under Vulkan's default LAST_VERTEX convention). The rasterizer
+covers a `PointSize` square (1.0..64.0 at 1/16 granularity in the RTL; the ICD
+programs 1.0 because the compiler subset has no `gl_PointSize`) and width-1
+lines with a documented half-open diamond-exit rule, interpolating 1/w and both
+Q8.24 varying blocks along the segment. Culling, MSAA points/lines, wide lines
+and adjacency are rejected loudly. The `demo_triangle_rtl` and `demo_cube_rtl`
+CTests run each demo through the loader at 64×64 with both backends and compare
+the images pixel for pixel; `primitives_rtl` does the same for points and lines.
+The cube demo additionally checks its CPU reference coverage, face colours,
+hidden-face rejection and depth buffer.  The exact subset, the four simulator
+passes per draw, the loud-failure table, measured cycles and the limitations
+(no MSAA points/lines, wide lines, stippling, adjacency, geometry; 128×128
+maximum framebuffer; 24-bit RTL depth) are in
 [`vulkan-rtl-backend.md §5`](vulkan-rtl-backend.md#5-graphics-on-the-rtl-g6).
 
 The raw A20 pipeline (no ICD) remains available for stage-level checks:

@@ -42,6 +42,13 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // other value faults with code 2 rather than silently rasterizing 1x.
   // Four bits: 8 does not fit in the legacy three-bit field.
   val samples    = Input(UInt(4.W))
+  // G6.11 point/line rasterization. `primKind` selects the coverage rule and
+  // interpolation model for every record in the job: 0 triangle, 1 point,
+  // 2 line. Point records carry one vertex, line records two, triangle
+  // records three in the same packed layout. `pointSize` is 16.16 (1..64) for
+  // primKind 1 and ignored otherwise.
+  val primKind   = Input(UInt(2.W))
+  val pointSize  = Input(UInt(32.W))
   // G6.2d: emit a second 64-byte line with ddx/ddy for the two interpolated
   // varying blocks. Fixed-pattern MSAA (4x/8x) already owns the second line,
   // so the combination is rejected (fault 2) rather than silently dropping
@@ -77,6 +84,8 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "noPersp1"   -> noPersp1,
     "samples"    -> samples,
     "derivatives" -> derivatives,
+    "primKind"   -> primKind,
+    "pointSize"  -> pointSize,
     "busy"       -> busy,
     "done"       -> done,
     "fragCount"  -> fragCount,
@@ -205,6 +214,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val width = RegInit(0.U(16.W))
   val height = RegInit(0.U(16.W))
   val samples = RegInit(1.U(4.W))
+  val primKind = RegInit(0.U(2.W))
+  val pointSize = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
@@ -306,10 +317,22 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val hiX: SInt = width.pad(64).asSInt - 1.S(64.W)
   val hiY: SInt = height.pad(64).asSInt - 1.S(64.W)
 
-  val rawMinX = minS(minS(v0x >> 16, v1x >> 16), v2x >> 16)
-  val rawMaxX = maxS(maxS(v0x >> 16, v1x >> 16), v2x >> 16)
-  val rawMinY = minS(minS(v0y >> 16, v1y >> 16), v2y >> 16)
-  val rawMaxY = maxS(maxS(v0y >> 16, v1y >> 16), v2y >> 16)
+  // Triangle record: three vertices. Point: one vertex rasterized as a
+  // pointSize square. Line: two vertices; the diamond extends at most half a
+  // pixel beyond each endpoint, so the bbox grows by one pixel on each side.
+  val psHalf = (pointSize >> 1).asSInt.pad(64)
+  val triMinX = minS(minS(v0x >> 16, v1x >> 16), v2x >> 16)
+  val triMaxX = maxS(maxS(v0x >> 16, v1x >> 16), v2x >> 16)
+  val triMinY = minS(minS(v0y >> 16, v1y >> 16), v2y >> 16)
+  val triMaxY = maxS(maxS(v0y >> 16, v1y >> 16), v2y >> 16)
+  val rawMinX = Mux(primKind === 1.U, (v0x - psHalf) >> 16,
+    Mux(primKind === 2.U, minS(v0x >> 16, v1x >> 16) - 1.S(64.W), triMinX))
+  val rawMaxX = Mux(primKind === 1.U, (v0x + psHalf) >> 16,
+    Mux(primKind === 2.U, maxS(v0x >> 16, v1x >> 16) + 1.S(64.W), triMaxX))
+  val rawMinY = Mux(primKind === 1.U, (v0y - psHalf) >> 16,
+    Mux(primKind === 2.U, minS(v0y >> 16, v1y >> 16) - 1.S(64.W), triMinY))
+  val rawMaxY = Mux(primKind === 1.U, (v0y + psHalf) >> 16,
+    Mux(primKind === 2.U, maxS(v0y >> 16, v1y >> 16) + 1.S(64.W), triMaxY))
 
   val viewMinX = clampS(rawMinX, hiX)
   val viewMaxX = clampS(rawMaxX, hiX)
@@ -374,10 +397,95 @@ class Rasterizer(c: AuroraConfig) extends Module {
     edgeInside(0.S(64.W) - e1, v2x, v2y, v1x, v1y) &&
     edgeInside(0.S(64.W) - e2, v0x, v0y, v2x, v2y)
 
-  def coveredAt(x: UInt, y: UInt): Bool = {
+  def triCoveredAt(x: UInt, y: UInt): Bool = {
     val (e0, e1, e2) = edgeValues(x, y)
     posCovered(e0, e1, e2) || negCovered(e0, e1, e2)
   }
+
+  // ---- point coverage ---------------------------------------------------
+  // A point is a pointSize-square centred on the vertex. Sample points on the
+  // square boundary are covered (the spec tests whether the sample intersects
+  // the region), which also makes a size-1.0 point at an integer pixel
+  // coordinate cover the two/four adjacent pixel centres. Point centres in
+  // the tests land on pixel centres or edges.
+  def abs64(a: SInt): SInt = Mux(a < 0.S, (0.S(64.W) - a)(63, 0).asSInt, a)
+  def pointCoveredAt(x: UInt, y: UInt): Bool = {
+    (abs64(v0x - pixelCenterX(x)) <= psHalf) &&
+    (abs64(v0y - pixelCenterY(y)) <= psHalf)
+  }
+
+  // ---- line coverage: Vulkan diamond-exit rule, width 1 -----------------
+  //
+  // The diamond of pixel (x,y) is |px-cx| + |py-cy| <= 0.5 around its centre.
+  // The segment is clipped in parameter space t in [0,1] against its four
+  // half-planes; the intersection is [t0,t1]. A pixel is covered when the
+  // intersection has positive length and does not reach the segment end:
+  //   - a segment whose final endpoint is inside the diamond is excluded
+  //     (Vulkan's "except if pb is contained in Rf"), and
+  //   - a mere corner touch (t0 == t1) produces nothing.
+  // The documented non-strict choice for a segment that lies exactly on a
+  // pixel boundary is that it produces no fragment (every diamond is only
+  // touched at vertices). All arithmetic is the same 128-bit truncating
+  // division used by the interpolation datapath, so the host model and the
+  // RTL classify every boundary case identically.
+  val Two32 = 4294967296L.S(130.W)
+  val Two33 = 8589934592L.S(130.W)
+  def clampT(v: SInt): SInt =
+    Mux(v > Two33, Two33,
+      Mux(v < (0.S(130.W) - Two33), 0.S(130.W) - Two33, v.pad(130)))
+
+  /** Intersection interval of the segment with a pixel diamond, in Q32.32.
+    * Returns (covered, projection parameter of the pixel centre).
+    */
+  def lineDiamond(x: UInt, y: UInt): (Bool, SInt) = {
+    val px = pixelCenterX(x)
+    val py = pixelCenterY(y)
+    val dx = (v1x - v0x)(63, 0).asSInt
+    val dy = (v1y - v0y)(63, 0).asSInt
+    val qx = (v0x - px)(63, 0).asSInt
+    val qy = (v0y - py)(63, 0).asSInt
+    val dxw = dx.pad(128)
+    val dyw = dy.pad(128)
+    val qxw = qx.pad(128)
+    val qyw = qy.pad(128)
+    val h = 32768.S(128.W)  // 0.5 pixel in 16.16
+    val A = VecInit(Seq(
+      (dxw + dyw)(127, 0).asSInt,
+      (dxw - dyw)(127, 0).asSInt,
+      (0.S(128.W) - dxw + dyw)(127, 0).asSInt,
+      (0.S(128.W) - dxw - dyw)(127, 0).asSInt))
+    val B = VecInit(Seq(
+      (h - qxw - qyw)(127, 0).asSInt,
+      (h - qxw + qyw)(127, 0).asSInt,
+      (h + qxw - qyw)(127, 0).asSInt,
+      (h + qxw + qyw)(127, 0).asSInt))
+    var t0: SInt = 0.S(130.W)
+    var t1: SInt = Two32
+    var bad = false.B
+    for (k <- 0 until 4) {
+      val a = A(k)
+      val b = B(k)
+      // Q32.32 bound: the 16.16 inequality A*t <= B needs (B << 32) / A.
+      val bq = ((b.pad(128) << 32)(127, 0)).asSInt
+      val q = clampT(signedDiv(bq, a))
+      bad = bad || ((a === 0.S(128.W)) && (b < 0.S(128.W)))
+      t0 = Mux(a < 0.S(128.W), Mux(t0 > q, t0, q), t0)
+      t1 = Mux(a > 0.S(128.W), Mux(t1 < q, t1, q), t1)
+    }
+    val v = (mul128(dx, dx) + mul128(dy, dy))(127, 0).asSInt
+    val u = (mul128(px - v0x, dx) + mul128(py - v0y, dy))(127, 0).asSInt
+    val uq = ((u << 32)(127, 0)).asSInt
+    val tq = clampT(signedDiv(uq, v))
+    val covered = (v > 0.S(128.W)) && !bad &&
+      (t0 < t1) && (t0 < Two32) && (t1 >= 0.S(130.W)) && (t1 < Two32)
+    (covered, tq)
+  }
+
+  def lineCoveredAt(x: UInt, y: UInt): Bool = lineDiamond(x, y)._1
+
+  def coveredAt(x: UInt, y: UInt): Bool =
+    Mux(primKind === 1.U, pointCoveredAt(x, y),
+      Mux(primKind === 2.U, lineCoveredAt(x, y), triCoveredAt(x, y)))
 
   // ---- fixed-pattern sample positions -----------------------------------
   // 4x is the D3D/Vulkan reference pattern. 8x is the standard Vulkan/D3D
@@ -528,6 +636,61 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val interpAttrs = interpSlot(io.noPersp0, av0, av1, av2)
   val interpAttrs2 = interpSlot(io.noPersp1, bv0, bv1, bv2)
 
+  // ------------------------------------------- point/line interpolation
+  // Points take every attribute from their single vertex. Lines use the
+  // Vulkan strict-line projection t of the fragment centre onto the segment:
+  //   t = dot(pr-pa, pb-pa) / |pb-pa|^2
+  // 1/w and the perspective-correct varyings use the same weights as the
+  // triangle path ((1-t)/wa + t/wb), depth is linear in t, and a noperspective
+  // block is linear in t. flat attributes are the provoking-vertex trailer.
+  // The weights are normalised to Q16.16 after the parameter multiply, which
+  // is exact when 1/w is 1.0 (the common unbounded-projection case) and keeps
+  // the datapath within the existing 128-bit divider.
+  val lineTq130 = lineDiamond(fragX, fragY)._2
+  val lineTq = lineTq130(34, 0).asSInt
+  val lineOne = 4294967296L.S(35.W)
+  val lineW0 = (lineOne - lineTq).pad(128)
+  val lineW1 = lineTq.pad(128)
+  val lineW0q = (mul128(lineW0, iw0) >> 32).asSInt
+  val lineW1q = (mul128(lineW1, iw1) >> 32).asSInt
+  val lineS = lineW0q + lineW1q
+  val lineInvw = satU32(lineS)
+  def lineSlot(noPersp: Bool): Vec[UInt] = {
+    VecInit(Seq.tabulate(4) { k =>
+      val perspN = (mul128(lineW0q, av0(k)) +
+                    mul128(lineW1q, av1(k)))(127, 0).asSInt
+      val perspQ = signedDiv(perspN, lineS)
+      val linearN = (mul128(lineW0, av0(k)) +
+                     mul128(lineW1, av1(k)))(127, 0).asSInt
+      val linearQ = signedDiv(linearN, 4294967296L.S(128.W))
+      Mux(noPersp, satS32(linearQ), satS32(perspQ))
+    })
+  }
+  def lineSlot2(noPersp: Bool): Vec[UInt] = {
+    VecInit(Seq.tabulate(4) { k =>
+      val perspN = (mul128(lineW0q, bv0(k)) +
+                    mul128(lineW1q, bv1(k)))(127, 0).asSInt
+      val perspQ = signedDiv(perspN, lineS)
+      val linearN = (mul128(lineW0, bv0(k)) +
+                     mul128(lineW1, bv1(k)))(127, 0).asSInt
+      val linearQ = signedDiv(linearN, 4294967296L.S(128.W))
+      Mux(noPersp, satS32(linearQ), satS32(perspQ))
+    })
+  }
+  val lineAttrs = lineSlot(io.noPersp0)
+  val lineAttrs2 = lineSlot2(io.noPersp1)
+  val lineDepthN = (mul128(lineW0, d0) + mul128(lineW1, d1))(127, 0).asSInt
+  val lineDepth = satU24(signedDiv(lineDepthN, 4294967296L.S(128.W)))
+
+  val selPoint = primKind === 1.U
+  val selLine = primKind === 2.U
+  val outInvwInterp = Mux(selPoint, satU32(iw0),
+    Mux(selLine, lineInvw, interpInvw))
+  val attrsSel0 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(av0(k)))),
+    Mux(selLine, lineAttrs, interpAttrs))
+  val attrsSel2 = Mux(selPoint, VecInit(Seq.tabulate(4)(k => satS32(bv0(k)))),
+    Mux(selLine, lineAttrs2, interpAttrs2))
+
   // ---------------------------------------------- G6.2d fragment derivatives
   // Vulkan fine derivatives from the 2x2 quad neighbours: ddx is the forward
   // difference to (x+1, y) and ddy to (x, y+1).  A neighbour that is not
@@ -593,7 +756,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
   // 24-bit depths interpolate with the same area-scaled barycentrics.  This
   // removes the host NDC-z mapping from the supported RTL path.
   val depthN = (mul128(E1, d0) + mul128(E2, d1) + mul128(E0, d2))(127, 0).asSInt
-  val interpDepth = satU24(signedDiv(depthN, area))
+  val triInterpDepth = satU24(signedDiv(depthN, area))
+  val interpDepth = Mux(selPoint, satU24(d0),
+    Mux(selLine, lineDepth, triInterpDepth))
 
   // Per-sample viewport depth. The area-scaled barycentrics are evaluated at
   // the sample position; the triangle area (and its orientation) is shared
@@ -616,7 +781,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
     Mux(io.interp, wordOf(line1, 8), wordOf(line0, 4)))
   val primWord = Mux(io.interp2, wordOf(line2, 5),
     Mux(io.interp, wordOf(line1, 9), wordOf(line0, 5)))
-  val outInvw = Mux(io.interp, interpInvw, wordOf(line0, 3))
+  val outInvw = Mux(primKind === 0.U,
+    Mux(io.interp, outInvwInterp, wordOf(line0, 3)),
+    outInvwInterp)
   val fragWords = VecInit(Seq(
     fragX.pad(32),
     fragY.pad(32),
@@ -626,14 +793,14 @@ class Rasterizer(c: AuroraConfig) extends Module {
     outInvw,               // 1/w: v0 in legacy, interpolated in G6.2 mode
     0.U(32.W),
     primWord,              // primitive id (G6.1 assembly)
-    Mux(io.interp, interpAttrs(0), 0.U(32.W)),
-    Mux(io.interp, interpAttrs(1), 0.U(32.W)),
-    Mux(io.interp, interpAttrs(2), 0.U(32.W)),
-    Mux(io.interp, interpAttrs(3), 0.U(32.W)),
-    Mux(io.interp2, interpAttrs2(0), 0.U(32.W)),
-    Mux(io.interp2, interpAttrs2(1), 0.U(32.W)),
-    Mux(io.interp2, interpAttrs2(2), 0.U(32.W)),
-    Mux(io.interp2, interpAttrs2(3), 0.U(32.W))
+    Mux(io.interp, attrsSel0(0), 0.U(32.W)),
+    Mux(io.interp, attrsSel0(1), 0.U(32.W)),
+    Mux(io.interp, attrsSel0(2), 0.U(32.W)),
+    Mux(io.interp, attrsSel0(3), 0.U(32.W)),
+    Mux(io.interp2, attrsSel2(0), 0.U(32.W)),
+    Mux(io.interp2, attrsSel2(1), 0.U(32.W)),
+    Mux(io.interp2, attrsSel2(2), 0.U(32.W)),
+    Mux(io.interp2, attrsSel2(3), 0.U(32.W))
   ))
   val fragData = fragWords.asUInt
 
@@ -653,7 +820,19 @@ class Rasterizer(c: AuroraConfig) extends Module {
                   (io.samples =/= 1.U && io.samples =/= 4.U &&
                    io.samples =/= 8.U) ||
                   (io.derivatives && (io.samples === 4.U ||
-                                      io.samples === 8.U))
+                                      io.samples === 8.U)) ||
+                  // G6.11: point/line rasterization is 1x only. MSAA lines
+                  // and points and derivatives on them are rejected loudly
+                  // (fault 2) instead of silently using the triangle path.
+                  (io.primKind > 2.U) ||
+                  (io.primKind =/= 0.U && io.samples =/= 1.U) ||
+                  (io.primKind =/= 0.U && io.derivatives) ||
+                  // PointSize is 16.16 and has a 1/16-pixel granularity in
+                  // this implementation: 1.0..64.0, low 12 bits zero.
+                  (io.primKind === 1.U &&
+                   ((io.pointSize < 65536.U) ||
+                    (io.pointSize > (64.U << 16)) ||
+                    (io.pointSize(11, 0) =/= 0.U)))
 
   def nextTriangle(): Unit = {
     tri := tri + 1.U
@@ -697,6 +876,8 @@ class Rasterizer(c: AuroraConfig) extends Module {
         width := io.widthIn
         height := io.heightIn
         samples := io.samples
+        primKind := io.primKind
+        pointSize := io.pointSize
         derivEn := io.derivatives
         scissorX := io.scissorX
         scissorY := io.scissorY
@@ -782,21 +963,17 @@ class Rasterizer(c: AuroraConfig) extends Module {
         when(rowBits === 0.U) { advanceQuad() }
       }.otherwise {
         val selectRight = !curMask(0)
-        val selCovered = Mux(curMask(0),
-          pixelCovered(curX, rowY) && validL,
-          pixelCovered(curX + 1.U, rowY) && validR)
-        when(selCovered) {
-          when(fragCount >= MaxFrags.U) {
-            fault := 1.U
-            state := sAbort
-          }.otherwise {
-            fragX := Mux(selectRight, curX + 1.U, curX)
-            fragY := rowY
-            state := sFrag
-          }
+        // Every set bit in rowBits was already produced by pixelCovered, so a
+        // set bit is covered by construction; no second coverage evaluation is
+        // needed (and for line coverage that would duplicate the interval
+        // datapath).
+        when(fragCount >= MaxFrags.U) {
+          fault := 1.U
+          state := sAbort
         }.otherwise {
-          // Cannot happen with the mask above; drop the bit defensively.
-          curMask := 0.U
+          fragX := Mux(selectRight, curX + 1.U, curX)
+          fragY := rowY
+          state := sFrag
         }
       }
     }

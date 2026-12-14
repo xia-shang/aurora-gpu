@@ -137,6 +137,8 @@ def model_fragments(model: Assembled,
                     interp2: bool = False,
                     modes: tuple[int, int] = (0, 0),
                     derivatives: bool = False,
+                    prim_kind: int = 0,
+                    point_size: int = 1 << 16,
                     ) -> tuple[list[tuple[int, int, int]], list[list[int]]]:
     verts = [
         (Vertex(sx=a.sx, sy=a.sy, depth=a.depth, invw=a.invw,
@@ -149,7 +151,8 @@ def model_fragments(model: Assembled,
     ]
     result = rasterize(verts, WIDTH, HEIGHT, scissor=scissor,
                        interpolate=interp, interpolate2=interp2,
-                       varying_modes=modes, derivatives=derivatives)
+                       varying_modes=modes, derivatives=derivatives,
+                       prim_kind=prim_kind, point_size=point_size)
     frags = [(f.x, f.y, model.primitive_ids[f.tri]) for f in result.fragments]
     records = []
     for f in result.fragments:
@@ -410,6 +413,101 @@ def main() -> int:
                     (0.0, -0.7, 0.5, 1.0), (0.7, 0.0, 0.5, 1.0)],
              indices=[0, 1, 2, 3, 0xFFFFFFFF],
              payloads=[0x11, 0x22, 0x33, 0x44]),
+        # G6.11 points: a point at a pixel centre covers exactly that pixel for
+        # PointSize 1; a point on an integer pixel coordinate is centred on the
+        # shared corner and covers the four adjacent pixel centres (the square
+        # boundary is inclusive). A size-4 point is a 4x4 square on pixel
+        # boundaries. Near/far clip drops the point, the exact plane is kept.
+        dict(name="point_center", topology="point",
+             verts=[(-0.46875, -0.46875, 0.5, 1.0)], payloads=[0x11]),
+        dict(name="point_edge", topology="point",
+             verts=[(-0.5, -0.5, 0.5, 1.0)], payloads=[0x22]),
+        dict(name="point_multiple", topology="point",
+             verts=[(-0.46875, -0.46875, 0.5, 1.0),
+                    (-0.21875, 0.28125, 0.5, 1.0),
+                    (0.28125, -0.21875, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33]),
+        dict(name="point_size4", topology="point", point_size=4.0,
+             verts=[(-0.25, -0.25, 0.5, 1.0)], payloads=[0x44]),
+        dict(name="point_near", topology="point",
+             verts=[(-0.46875, -0.46875, -0.5, 1.0),
+                    (-0.21875, -0.46875, 0.0, 1.0)], payloads=[0x11, 0x22]),
+        dict(name="point_far", topology="point",
+             verts=[(-0.46875, -0.46875, 1.5, 1.0),
+                    (-0.21875, -0.46875, 0.5, 1.0)], payloads=[0x11, 0x22]),
+        dict(name="point_attrs", topology="point",
+             verts=[(-0.46875, -0.46875, 0.25, 1.0)],
+             attrs=[(0.25, 0.5, 0.75, 1.0)], payloads=[0x11]),
+        # Scissor still clips point/line coverage (the scan bbox is the
+        # intersection of the point square/line bbox with the rectangle).
+        dict(name="point_scissor", topology="point", point_size=4.0,
+             scissor=(10, 10, 2, 2),
+             verts=[(-0.25, -0.25, 0.5, 1.0)], payloads=[0x44]),
+        # G6.11 width-1 lines: the diamond-exit rule is half-open, so the
+        # final endpoint pixel is not produced. The shared line-strip vertex is
+        # produced exactly once (by the segment that starts there).
+        dict(name="line_horizontal", topology="line_list",
+             verts=[(-0.90625, -0.65625, 0.5, 1.0),
+                    (-0.59375, -0.65625, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_vertical", topology="line_list",
+             verts=[(-0.34375, -0.84375, 0.5, 1.0),
+                    (-0.34375, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_diagonal", topology="line_list",
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.53125, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_steep", topology="line_list",
+             verts=[(-0.78125, -0.90625, 0.5, 1.0),
+                    (-0.71875, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_strip_shared", topology="line_strip",
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.71875, 0.5, 1.0),
+                    (-0.59375, -0.71875, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="line_restart", topology="line_strip", index_format=0,
+             restart=True,
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.71875, 0.5, 1.0),
+                    (0.15625, 0.15625, 0.5, 1.0),
+                    (0.28125, 0.15625, 0.5, 1.0)],
+             indices=[0, 1, 2, 0xFFFF, 3, 4],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55]),
+        dict(name="line_clip_near", topology="line_list",
+             verts=[(-0.84375, -0.84375, -1.0, 1.0),
+                    (0.15625, 0.15625, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        # Guard-band clipping shortens the segment before the viewport/scissor
+        # test; the surviving span and the scissor rectangle still clip
+        # coverage exactly.
+        dict(name="line_guard_clip", topology="line_list",
+             verts=[(3.0, -0.46875, 0.5, 1.0),
+                    (-1.0, -0.46875, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_scissor", topology="line_list",
+             scissor=(2, 4, 3, 3),
+             verts=[(-0.90625, -0.65625, 0.5, 1.0),
+                    (-0.59375, -0.65625, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_prov_first", topology="line_list",
+             provoking_last=False,
+             verts=[(-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.53125, -0.53125, 0.5, 1.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_attrs", topology="line_list",
+             verts=[(-0.84375, -0.84375, 0.25, 1.0),
+                    (-0.53125, -0.53125, 0.5, 2.0)],
+             attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0)],
+             payloads=[0x11, 0x22]),
+        dict(name="line_attrs_nopersp", topology="line_list", mode=1,
+             verts=[(-0.84375, -0.84375, 0.25, 1.0),
+                    (-0.53125, -0.53125, 0.5, 2.0)],
+             attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0)],
+             payloads=[0x11, 0x22]),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -439,6 +537,9 @@ def main() -> int:
                 None if attrs2 is None else attrs2[i], attr2_offset
             )
         topology = case.get("topology", "list")
+        prim_kind = {"point": 1, "line_list": 2, "line_strip": 2}.get(
+            topology, 0)
+        point_size = int(round(case.get("point_size", 1.0) * 65536.0))
         indices = case.get("indices")
         indexed = indices is not None
         index_format = case.get("index_format", 0)
@@ -488,7 +589,8 @@ def main() -> int:
         scissor = case.get("scissor")
         frags, frag_records = model_fragments(
             model, scissor, interp=attrs is not None,
-            interp2=attrs2 is not None, modes=modes, derivatives=deriv)
+            interp2=attrs2 is not None, modes=modes, derivatives=deriv,
+            prim_kind=prim_kind, point_size=point_size)
         expected[case["name"]] = (model, frags, n, frag_records, prim_count)
         cull = (1 if case.get("cull_front") else 0) | (
             2 if case.get("cull_back") else 0
@@ -520,7 +622,10 @@ def main() -> int:
                     tail += [1]
             else:
                 tail += [0, 0, 0, 1]
-            tail += ["P", {"list": 0, "strip": 1, "fan": 2}[topology],
+            if prim_kind != 0:
+                tail += ["K", prim_kind, point_size]
+            tail += ["P", {"list": 0, "strip": 1, "fan": 2, "point": 3,
+                           "line_list": 4, "line_strip": 5}[topology],
                      prim_count, 1 if indexed else 0,
                      f"0x{index_base:x}" if indexed else 0,
                      1 if index_format else 0, first_index, vertex_offset,
@@ -645,6 +750,62 @@ def main() -> int:
           struct.unpack_from("<I", restart_fan, 16)[0] == 0x33
           and struct.unpack_from("<I", restart_fan, 2 * 128 + 16)[0] == 0x66,
           "the segment's first index is the new fan origin")
+    # G6.11 point/line directed evidence beyond the record/pixel equality.
+    point_edge_px = {(x, y) for x, y, _ in expected["point_edge"][1]}
+    check("point on a pixel corner covers four adjacent centres",
+          point_edge_px == {(7, 7), (8, 7), (7, 8), (8, 8)},
+          f"{len(point_edge_px)} pixels around (8,8)")
+    point4 = {(x, y) for x, y, _ in expected["point_size4"][1]}
+    check("PointSize 4.0 covers a 4x4 square",
+          point4 == {(x, y) for x in range(10, 14)
+                     for y in range(10, 14)},
+          f"{len(point4)} pixels")
+    check("points clip at near/far only",
+          read_u32(f"{args.out}/point_near_tris.bin") == 1
+          and read_u32(f"{args.out}/point_far_tris.bin") == 1,
+          "one surviving point in each clip case")
+    line_h = {(x, y) for x, y, _ in expected["line_horizontal"][1]}
+    check("horizontal line uses the diamond-exit rule",
+          line_h == {(x, 5) for x in range(1, 6)},
+          f"{sorted(line_h)}")
+    line_diag = {(x, y) for x, y, _ in expected["line_diagonal"][1]}
+    check("diagonal line is half-open at the final endpoint",
+          line_diag == {(x, x) for x in range(2, 7)},
+          f"{sorted(line_diag)}")
+    strip_px = [(x, y) for x, y, _ in expected["line_strip_shared"][1]]
+    check("line strip shares vertices without duplicate fragments",
+          len(strip_px) == len(set(strip_px)) and len(strip_px) > 0,
+          f"{len(strip_px)} unique fragments")
+    restart_recs = open(f"{args.out}/line_restart_records.bin",
+                        "rb").read()
+    restart_payloads = [struct.unpack_from("<I", restart_recs,
+                                           t * 128 + 16)[0]
+                        for t in range(3)]
+    check("line-strip restart begins a fresh segment",
+          restart_payloads == [0x22, 0x33, 0x55],
+          f"provoking payloads {[hex(p) for p in restart_payloads]}")
+    line_h_rec = open(f"{args.out}/line_horizontal_records.bin", "rb").read()
+    line_f_rec = open(f"{args.out}/line_prov_first_records.bin",
+                      "rb").read()
+    check("line provoking vertex is the second vertex by default",
+          struct.unpack_from("<I", line_h_rec, 16)[0] == 0x22
+          and struct.unpack_from("<I", line_f_rec, 16)[0] == 0x11,
+          "LAST_VERTEX uses v1, FIRST_VERTEX uses v0")
+    point_scr = {(x, y) for x, y, _ in expected["point_scissor"][1]}
+    check("scissor clips a PointSize square",
+          point_scr == {(10, 10), (11, 10), (10, 11), (11, 11)},
+          f"{sorted(point_scr)}")
+    line_scr = {(x, y) for x, y, _ in expected["line_scissor"][1]}
+    check("scissor clips line coverage",
+          line_scr == {(2, 5), (3, 5), (4, 5)},
+          f"{sorted(line_scr)}")
+    guard = read_u32(f"{args.out}/line_guard_clip_tris.bin")
+    guard_px = {(x, y) for x, y, _ in expected["line_guard_clip"][1]}
+    check("guard-band line clip keeps the in-viewport span",
+          guard == 1 and len(guard_px) > 0
+          and all(0 <= x < WIDTH and 0 <= y < HEIGHT
+                  for x, y in guard_px),
+          f"{len(guard_px)} fragments after clipping")
     lower = {(x, y) for x, y, _ in expected["shared_edge_lower"][1]}
     upper = {(x, y) for x, y, _ in expected["shared_edge_upper"][1]}
     diagonal = {(i, i) for i in range(8, 24)}

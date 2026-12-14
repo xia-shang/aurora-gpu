@@ -917,15 +917,38 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                        "record line, which 4x/8x MSAA owns; derivatives with "
                        "MSAA are not supported in this increment");
     }
-    if (job.topology > 2) {
+    if (job.topology > 5) {
         return failure(FaultCode::IllegalInstruction,
-                       "primitive assembly supports triangle lists, strips "
-                       "and fans only");
+                       "primitive assembly supports triangle/point/line "
+                       "lists, strips and fans only");
     }
-    if (job.primitive_restart && job.topology == 0) {
+    const bool strip_topology = job.topology == 1 || job.topology == 2 ||
+                                job.topology == 5;
+    if (job.primitive_restart && !strip_topology) {
         return failure(FaultCode::IllegalInstruction,
-                       "primitive restart is defined for strip/fan "
-                       "topologies, not triangle lists");
+                       "primitive restart is defined for strip topologies, "
+                       "not lists");
+    }
+    if (job.prim_kind > 2) {
+        return failure(FaultCode::IllegalInstruction,
+                       "raster primitive kind must be 0, 1 or 2");
+    }
+    if (job.prim_kind != 0) {
+        if (job.samples != 1) {
+            return failure(FaultCode::IllegalInstruction,
+                           "point/line rasterization supports 1x only");
+        }
+        if (job.derivatives) {
+            return failure(FaultCode::IllegalInstruction,
+                           "fragment derivatives are not supported for "
+                           "points or lines");
+        }
+    }
+    if (job.prim_kind == 1 &&
+        (job.point_size < 65536u || job.point_size > (64u << 16) ||
+         (job.point_size & 0xFFFu) != 0u)) {
+        return failure(FaultCode::IllegalInstruction,
+                       "PointSize must be 1.0..64.0 in 1/16-pixel steps");
     }
     if (job.indexed && job.index_format > 1) {
         return failure(FaultCode::IllegalInstruction,
@@ -1054,7 +1077,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.attr2_offset) + " " +
                   std::to_string(job.interp_mode) + " " +
                   std::to_string(job.samples) + " " +
-                  std::to_string(job.derivatives ? 1 : 0) + " P " +
+                  std::to_string(job.derivatives ? 1 : 0) + " K " +
+                  std::to_string(job.prim_kind) + " " +
+                  std::to_string(job.point_size) + " P " +
                   std::to_string(job.topology) + " " +
                   std::to_string(job.prim_count) + " " +
                   std::to_string(job.indexed ? 1 : 0) + " " + hex64(ib) + " " +
@@ -1079,7 +1104,9 @@ DispatchResult SimBackendImpl::rasterize(const RasterJob& job, Memory& memory) {
                   std::to_string(job.attr2_offset) + " " +
                   std::to_string(job.interp_mode) + " " +
                   std::to_string(job.samples) + " " +
-                  std::to_string(job.derivatives ? 1 : 0) + "\n";
+                  std::to_string(job.derivatives ? 1 : 0) + " K " +
+                  std::to_string(job.prim_kind) + " " +
+                  std::to_string(job.point_size) + "\n";
     }
     FaultCode run_code = FaultCode::Trap;
     std::string log;

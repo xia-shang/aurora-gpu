@@ -447,6 +447,17 @@ fetch, primitive-restart and viewport/cull configuration described in
 [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) §5.  None of these are part of
 `PERF_CTL.clear`, because they configure a draw rather than measure it.
 
+G6.11 adds two rasterizer job registers next to the interpolation/sample
+controls:
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x051c` | `RASTER_PRIMKIND` | RW | 0 triangle, 1 point, 2 line record coverage/interpolation |
+| `0x0520` | `RASTER_POINTSIZE` | RW | 16.16 point square side, 1.0..64.0 in 1/16 steps |
+
+Both are draw configuration, not counters, and are reset by the next job's
+`RASTER_START` programming; they do not appear in `PERF_CTL.clear`.
+
 ### 3.5 ROP v2 window (`ROP_BASE = 0x0400`, G6.4)
 
 The ROP exposes the outcome and cost of its last job. The counters reset on

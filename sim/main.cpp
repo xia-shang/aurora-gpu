@@ -32,6 +32,8 @@ static constexpr uint16_t REG_RASTER_INTERP = 0x0510;
 static constexpr uint16_t REG_RASTER_SAMPLES = 0x0514;
 // G6.2d derivative line request (bit0); shares line 1 with 4x MSAA.
 static constexpr uint16_t REG_RASTER_DERIV = 0x0518;
+static constexpr uint16_t REG_RASTER_PRIMKIND = 0x051c;
+static constexpr uint16_t REG_RASTER_POINTSIZE = 0x0520;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -1418,10 +1420,11 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               // G6.2d optional derivative flag follows the sample count.
               // Only consume a numeric token: cases without the flag go
-              // straight to the optional `P` topology block.
+              // straight to the optional `K` point/line or `P` topology
+              // block.
               std::string deriv_tok;
               ss >> std::ws;
-              if (ss.peek() != 'P' && ss.peek() != EOF &&
+              if (ss.peek() != 'P' && ss.peek() != 'K' && ss.peek() != EOF &&
                   (ss >> deriv_tok))
                 deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
                         & 1u;
@@ -1443,6 +1446,24 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
       }
+      // Optional G6.11 point/line rasterization block:
+      //   K <prim kind> <point size 16.16>
+      // prim kind 0 = triangle (default), 1 = point, 2 = line.
+      uint32_t asm_prim_kind = 0;
+      uint32_t asm_point_size = 65536u;
+      ss >> std::ws;
+      if (ss.peek() == 'K') {
+        std::string ktag, kind, psize;
+        if (!(ss >> ktag >> kind >> psize)) {
+          fprintf(stderr, "script %d: bad A K\n", lineno);
+          return false;
+        }
+        asm_prim_kind =
+            (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
+        asm_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
+      }
+      host_write(REG_RASTER_PRIMKIND, asm_prim_kind);
+      host_write(REG_RASTER_POINTSIZE, asm_point_size);
       // Optional G6.1b input-assembly block:
       //   P <topology> <prim count> <indexed> <index base> <index format>
       //     <first index> <vertex offset> <vertex base index> [<restart>
@@ -1475,7 +1496,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
           fprintf(stderr, "script %d: bad A P\n", lineno);
           return false;
         }
-        asm_topology = (uint32_t)std::strtoul(topo.c_str(), nullptr, 0) & 3u;
+        asm_topology = (uint32_t)std::strtoul(topo.c_str(), nullptr, 0) & 7u;
         asm_prim_total = (uint32_t)std::strtoul(pc.c_str(), nullptr, 0);
         asm_indexed = (uint32_t)std::strtoul(ind.c_str(), nullptr, 0) & 1u;
         asm_index_base = (uint32_t)std::strtoul(idxb.c_str(), nullptr, 0);
@@ -1590,7 +1611,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
               std::string deriv_tok;
-              if (ss >> deriv_tok)
+              ss >> std::ws;
+              if (ss.peek() != 'K' && ss.peek() != EOF && (ss >> deriv_tok))
                 deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
                         & 1u;
             }
@@ -1604,6 +1626,22 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
       }
+      // Optional G6.11 point/line rasterizer block:
+      //   K <prim kind> <point size 16.16>
+      uint32_t r_prim_kind = 0;
+      uint32_t r_point_size = 65536u;
+      ss >> std::ws;
+      if (ss.peek() == 'K') {
+        std::string ktag, kind, psize;
+        if (!(ss >> ktag >> kind >> psize)) {
+          fprintf(stderr, "script %d: bad R K\n", lineno);
+          return false;
+        }
+        r_prim_kind = (uint32_t)std::strtoul(kind.c_str(), nullptr, 0) & 3u;
+        r_point_size = (uint32_t)std::strtoul(psize.c_str(), nullptr, 0);
+      }
+      host_write(REG_RASTER_PRIMKIND, r_prim_kind);
+      host_write(REG_RASTER_POINTSIZE, r_point_size);
       host_write(0x80, std::strtoul(vb.c_str(), nullptr, 0));
       host_write(0x84, std::strtoul(tc.c_str(), nullptr, 0));
       host_write(0x88, std::strtoul(fb.c_str(), nullptr, 0));

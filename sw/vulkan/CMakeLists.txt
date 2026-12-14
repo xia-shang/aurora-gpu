@@ -1040,6 +1040,14 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.11: point/line topology + pixel differential (PointSize 1, diamond-exit
+  # lines, line strip, culling/MSAA/restart/wide-line rejection). Host vs RTL.
+  add_test(NAME primitives_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_primitives_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.2: perspective-correct varying interpolation, host vs RTL byte-exact.
   add_test(NAME perspective_rtl
     COMMAND Python3::Interpreter
@@ -1153,6 +1161,7 @@ if(Python3_Interpreter_FOUND)
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
+                       primitives_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
                        indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl rop_v2_rtl mrt_rtl indirect_rtl PROPERTIES
