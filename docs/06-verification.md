@@ -2,7 +2,7 @@
 Status: **partial verification of the bring-up baseline.** The Python suite is
 green (495 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 72 CTest entries (36 skip without
+the Vulkan suite has 73 CTest entries (37 skip without
 `aurora_sim` or `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -32,11 +32,11 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 |---|---|---|
 | Python unit/ISA tests | 495, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
-| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/`), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
-| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
+| Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
+| System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 72 CTest entries (36 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 73 CTest entries (37 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp query pools on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -155,6 +155,11 @@ python3 tools/perf/aurora-prof timeline build/perf/triangle_perf.json \
 JOBS=2 tests/cp/run_preempt.sh
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
 
+# A1a command-processor unified virtual memory: per-context Sv39 translation
+# of ring/descriptor/TIMESTAMP traffic, TLB/ASID shootdown, precise faults.
+JOBS=2 tests/cp/run_vm.sh
+python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim
+
 # GPU firmware processor: RV32I boot + heartbeat/mailbox + aperture + MCU-driven
 # CP ring (doorbell, TIMESTAMP, FENCE, head writeback) + preemption/context
 # save/restore + a firmware-built DISPATCH of a real vecadd kernel + the
@@ -196,6 +201,25 @@ evidence window is `0x14f8..0x1508`; `tests/test_host_regs.py` checks it does
 not overlap early-Z, L1D v2 or the MCU extension. This is workgroup-boundary
 DISPATCH preemption only: no RF/shared-memory, mid-instruction, mid-warp or
 mid-DRAW state is saved.
+
+A1a evidence markers (command-processor unified virtual memory; concept in
+`docs/22-modern-gpu-architecture.md` A1a, ABI in `docs/cp-abi.md` §1.2.1/§9.7,
+integration in `docs/mmu-integration.md` §3.7): `tests/cp/run_vm.sh` is the
+directed CP-VM bench (remapped Sv39 ring/descriptor/TIMESTAMP, same-VA private
+roots, automatic and explicit flush-by-ASID/flush-all, unmapped/non-canonical/
+permission fault codes `0x49`/`0x4a`/`0x4b` with detailed walker code and
+evidence, clearFault/reset recovery, legacy physical regression). The full RTL
+system test `tests/run_cpvm_sim.py` drives a real DISPATCH/FENCE/TIMESTAMP ring
+through translated pages, verifies vecadd output 32/32, runs a second context
+with the same VA/ASID and a private root, injects an unmapped-ring fault on a
+third context and repairs it with an identity leaf + `CP_VM_FLUSH` +
+`clearFault`; it exits 77 without `AURORA_SIM` and is the `cp_vm_rtl` CTest
+row. Legacy context 0 stays physical: the CP unit bench remains 131 cycles and
+its physical path adds no CP-VM requests. The CP-VM counters/evidence live in
+the free window `0x1600..0x1630`, checked disjoint by `tests/test_host_regs.py`.
+Remaining gaps: shared GPU MMU/TLB hierarchy, ATS/PRI, two-stage translation,
+DMA/copy-engine translation, packet-stream mode (A1b) and dedicated queue
+engines (A1c).
 
 `scripts/build_sim.sh` re-elaborates unless `SKIP_RTL=1`. `--dump-fb` writes a
 P6 PPM. Current RTL snapshot: the Verilator `vecadd` writes all 32 values
@@ -539,9 +563,11 @@ Measured results (Verilator, 1 CU / 2 warps / MMA off, 4 MiB SRAM + 16 MiB UMA/D
 
 | Test | Result |
 |---|---|
-| CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` |
-| CP multi-context bench (G7) | `CP context test: 0 failure(s), 1344 cycles, 2 mem writes, 83 ctx0 active, 609 ctx1 active — PASS` (G7.6b adds directed CU-fault evidence phases 10/11) |
-| SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles; isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
+| CP unit bench | `CP unit test: 0 failure(s), 131 cycles, 19 mem reqs, 8 launches, 1 raster starts, 1 ROP starts — PASS` (unchanged legacy physical context path) |
+| CP multi-context bench (G7; A1a adds page-table walks in phase 11) | `CP context test: 0 failure(s), 1480 cycles, 2 mem writes, 139 ctx0 active, 665 ctx1 active, 4 walk lines — PASS` (G7.6b adds directed CU-fault evidence phases 10/11; phase-11 translated no-op rings now walk through `mmuMem`) |
+| A1a CP-VM directed bench | `tests/cp/run_vm.sh`: `CP VM test: 0 failure(s), 926 cycles, 10 mem writes, 49 walk lines, 5 flush-asid pulses (legacy phase=22, translated phase=89 cycles) — PASS` (legacy physical, VA!=PA DISPATCH/FENCE/TIMESTAMP, same-VA isolation, auto/explicit ASID flush, precise `0x49`/`0x4a`/`0x4b` faults, recovery). Physical context 0 adds zero translation cycles; a translated CP metadata access adds a translation FSM round trip (3 cycles on a TLB hit in the RTL) plus walk-line latency on a miss |
+| A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` / CTest `cp_vm_rtl`: `PASS cpvm: vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2 fault=0x49(ctx2) tsA=0x28a tsB=0x313`; 962 total simulator cycles including script staging |
+| SoC two-context ring, fault isolation + L2-invalidate repair + reset (`--ring-multi`) | PASS, `CP RING MULTI OK`, 238,237 cycles (historical pre-A1a measurement; the SoC firmware identity maps its ring/descriptor pages, so A1a CP translation keeps the same VA path); isolation ctx0 h=0x60/f=0x33/fault=0, ctx1 h=0x40/f=0x22/fault=0x40; final ctx0 h=0x80/f=0x55, ctx1 h=0x20/f=0x44; hang 0x48 at head 0/opcode 6; G7.6b CU fault `code=6 pc=0x40008 info=0x1 opcode=1`, CU window `0x00060001`/PC `0x40008`, ctx1 h=0x20/f=0xaa/fault=0 |
 | SoC MMU fetch-fault evidence (`--mmu`) | PASS, `IFETCH FAULT OK`; four negative fetch cases each report `CU_FAULT` code 3/access 3/lane 0/warp 0 with `CU_FAULT_PC = CU_FAULT_ADDR_LO = 0x40003000`; 211,097 cycles |
 | SoC vecadd, MMIO path (regression) | PASS, `errors=0`, 10,697 cycles |
 | SoC vecadd, ring DISPATCH + TIMESTAMP + FENCE | PASS, 12,004 cycles, `CP_IRQ_STATUS=0x5`, head==tail |

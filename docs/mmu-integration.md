@@ -19,6 +19,13 @@ The **G7.2 first increment** moves `satp`/`enable` into the hardware CP
 contexts (§3.6), so two contexts can run the same kernel over the same VAs
 with private page tables; it does not add the missing shared-MMU/PASID or
 two-stage features.
+**A1a (command-processor virtual memory)** extends per-context Sv39
+translation to the CP's own memory traffic (§3.7): ring header fetches,
+descriptor reads and `TIMESTAMP` writes. The CP instantiates the shared
+walker/TLB/PWC as `CpVMU` and joins its page-table master (`mmuMem`) to the
+same merged L2 path as every other device master; context 0's legacy
+`ptEnable=0` physical path is unchanged. The architecture reference is
+[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
 **G4.4c** adds integration-level contention evidence: a real `block=64`
 launch (two 32-lane warps) that translates fetch and data on both warps and
 writes 64 verified results, plus a sustained 128-round both-valid
@@ -47,18 +54,22 @@ Verification status (this branch):
 | Device-IOMMU RTL elaboration | `scripts/sbt.sh hw "runMain aurora.DeviceIommuGen build/rtl-iommu"` | `hw/build/rtl-iommu/DeviceIommu.sv` |
 | Standalone device-IOMMU differential | `python3 tests/iommu/run_iommu.py` | 150/150 requests pass (2 table loads, 88 faults, 120 random) |
 | Device-IOMMU Python model | `PYTHONPATH=sw:tests python3 -m unittest tests.test_iommu_model` | 12 tests pass |
-| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 84 stages, 65,376 cycles; boot self-test bitmap `0xff` |
-| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK |
+| MCU translated-aperture path | `python3 tests/run_gpu_mcu_sim.py` | PASS, 84 stages, 65,298 cycles on the A1a tree; boot self-test bitmap `0xff` |
+| A1a CP-VM directed bench | `tests/cp/run_vm.sh` | PASS, 0 failures, 926 cycles, 10 mem writes, 49 walk lines, 5 flush-asid pulses: legacy physical, VA!=PA ring/descriptor/TIMESTAMP, same-VA isolation, TLB/ASID shootdown, precise faults and recovery |
+| A1a CP-VM full RTL | `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` | PASS, vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5 flushAsid=2, ctx2 fault `0x49`/MMU code 2 + clearFault recovery; `CP_VM_*` window `0x1600..0x1630` |
+| Python tests | `PYTHONPATH=sw python3 -m unittest discover -s tests` | 391 tests, 5 skipped, OK (host-register layout test updated for the `CP_VM_*` window) |
 | SoC RTL + Verilator | `scripts/build_soc.sh` | `build/soc_obj/aurora_soc_sim` (Verilator walltime 250.6 s, 1.35 GB allocated) |
 | SoC MMU mode | `tests/soc/run_soc.sh --mmu` | PASS, 211,244 cycles, `VECADD OK (mmu)` / `MMU FAULT OK` / `MMU CTX OK` / `IFETCH OK` / `IFETCH FAULT OK` / `MMU 2WARP OK` (see §4) |
 | SoC legacy modes | `tests/soc/run_soc.sh` / `--ring` / `--ring-multi` / `--uma` / `--triangle32` / `--ring --triangle32` | PASS: default 10,700 cycles (`VECADD OK`), `--ring` 11,998 (`VECADD OK (ring)`), `--ring-multi` 489,466 (`CP RING MULTI OK`, two contexts + private page tables), `--uma` 18,795 (`UMA OK`), `--triangle32` 111,014 (`TRIANGLE OK`), `--ring --triangle32` 108,258 (`TRIANGLE OK (ring)`) |
 
 The **G4.5 first increment** adds a per-PASID **device IOMMU** on the GPU MCU
-aperture (see §7). The MCU aperture is the first device DMA path to leave the
-physical-address world; the CP and the other engines are still physical. The
-standalone device-IOMMU differential passes 150/150 requests, and the
-`--mcu-test` firmware boot self-test plus the host-side translated-aperture
-stages pass (see §7.6).
+aperture (see §7). The MCU aperture was the first device DMA path to leave
+the physical-address world; **A1a** (§3.7) subsequently gives the command
+processor its own per-context Sv39 translation unit for ring/descriptor/
+`TIMESTAMP` traffic. The rasterizer/ROP and rasterizer/ROP/DMA-style engines
+remain physical. The standalone device-IOMMU differential passes 150/150
+requests, and the `--mcu-test` firmware boot self-test plus the host-side
+translated-aperture stages pass (see §7.6).
 
 ## 1. Module and interface
 
@@ -354,16 +365,17 @@ val mmuMem = if (c.useMmu) Some(new AuroraMemPort(c)) else None  // walk lines
 
 ```scala
 val cuMasters = if (c.useMmu) 2 * c.numCU else c.numCU
-val arb = Module(new MemArbiter(c, cuMasters + 4))  // + CP, MCU, raster, ROP
-arb.io.in(i)            <> cus(i).io.mem
-arb.io.in(numCU + i)    <> cus(i).io.mmuMem.get   // when useMmu
-arb.io.in(cuMasters)    <> cp.io.mem
-// ... mcu, rasterizer and ROP on the next inputs; arb.io.out feeds the L2
+val arb = Module(new MemArbiter(c, cuMasters + 8))
+// CU data/instruction, optional CU walkers, then CP data (`cp.io.mem`),
+// MCU data, rasterizer, ROP, MCU IOMMU walkers, assembler and the A1a
+// CP-VM walker (`cp.io.mmuMem`); arb.io.out feeds the L2
 ```
 
 so the walker traffic shares the existing `io.mem` interface: **no new
 top-level port**, and since G4 it also shares the L2 with the CUs, CP, MCU and
-graphics blocks. `MemArbiter` enforces one outstanding request per master,
+graphics blocks. The A1a CP-VM walker adds one more input to the same
+arbiter, so its PTE line reads also allocate in the shared L2. `MemArbiter`
+enforces one outstanding request per master,
 which is exactly the walker's contract, and its round-robin width bug for
 `n=3` was fixed as part of the earlier integration (the old `(rr + i.U) % n`
 wrapped in the `rr` width and could omit a requester, deadlocking the walker).
@@ -376,6 +388,8 @@ wrapped in the `rr` width and could omit a requester, deadlocking the walker).
 | instruction fetch | yes (G4.4b) | when `useMmu` and `MMU_ENABLE=1`; `pc` stays virtual, L1I indexes/tags/fills by translated PA; 32-bit code VA only |
 | `LDS`/`STS` | no | per-CU shared SRAM, 15-bit offset |
 | `LDC` | no | constant bank base comes from the launch descriptor |
+| CP ring fetch, descriptor read, `TIMESTAMP` write | yes (A1a) | per active context when `ptEnable=1`; walks on `cp.io.mmuMem` through the shared L2; `ptEnable=0` stays physical identity |
+| rasterizer / ROP memory traffic | no | still physical |
 
 When translation is disabled (`MMU_ENABLE=0`) or `useMmu=false`, instruction
 fetch keeps the original physical/identity path (`PA = zeroExtend(pc)`), so
@@ -447,15 +461,72 @@ context faults with ISA code 3 at its head, while the other context drains and
 its output is correct. Evidence is published in the ring evidence block
 (offsets `54..71`).
 
-**Still open (not in this increment):** the MMU remains per-CU, so a large
-GPU would need a shared GPU MMU/PASID with device TLB shootdown; there is no
-two-stage (first-level + second-level) translation, no remote/IOMMU shootdown,
-no per-context U/S mode (the global `MMU_PRIV` still applies), and no full
-context save/restore of RF/shared/scoreboards. The CP only switches at command
-boundaries and issues flush-by-ASID (not a full flush); a driver that needs a
-flush-all must quiesce/disable the rings and use `MMU_FLUSH`. `ptVmid` is
-stored and visible but not consumed by the walker. CP metadata traffic stays
-physical.
+**Still open (not in this increment):** the MMU remains per-engine, so a large
+GPU would need a shared GPU MMU/TLB hierarchy with device TLB shootdown; there
+is no two-stage (first-level + second-level) translation, no remote/IOMMU
+shootdown, no per-context U/S mode (the global `MMU_PRIV` still applies), and
+no full context save/restore of RF/shared/scoreboards. The CP only switches at
+command boundaries and issues flush-by-ASID (not a full flush) on root/ASID
+changes; a driver that needs a flush-all can use `MMU_FLUSH` or the A1a
+`CP_VM_FLUSH` control. `ptVmid` is stored and visible but not consumed by the
+walker.
+
+### 3.7 CP-side unified virtual memory (A1a)
+
+The A1a increment closes the command processor's physical-address gap while
+keeping context 0's legacy ABI byte-for-byte physical:
+
+- **Block:** `CommandProcessor` instantiates the shared Sv39 `MMU` as the
+  `CpVMU` module with `satp`/`enable` from the active context's
+  `CP_CTX_PT_*` record. Logical CP accesses (ring header line, 32-byte
+  descriptor granule, `TIMESTAMP` destination) issue an `MmuReq` and only the
+  translated physical address reaches `cp.io.mem`. The walker's PTE reads use
+  `cp.io.mmuMem`, wired into `AuroraTop`'s `MemArbiter`/L2 stream (no new
+  top-level port, no host shortcut). `ptEnable=0` bypasses the unit on the
+  original physical FSM path, so legacy cycles are unchanged.
+- **Request policy:** supervisor data accesses (`user=0`, `exec=0`) with
+  `SUM=1`, `MXR=0`. Reads require `R`; writes require `W`; `A` is required and
+  `D` on writes. `A`/`D` remain fault-and-software-manage. The 40-bit CP VA is
+  zero-extended into the 64-bit Sv39 container, so bit 39 set is
+  non-canonical (code 1).
+- **TLB policy:** the CP-VM unit has its own 32-entry TLB and 8-entry PWC,
+  ASID-tagged with `G` support. The CP's 16-entry ASID→satp shadow checks the
+  incoming context; a same-ASID root change/first use raises `flushAsid` for
+  both CP-VM and the CU MMUs before the first command, while stable/different
+  ASIDs reuse tagged entries without a shootdown. Explicit `CP_VM_FLUSH` /
+  `CP_VM_FLUSH_ASID` (and legacy `MMU_FLUSH` / `MMU_FLUSH_ASID`) provide
+  host-requested shootdown after PTE updates under an unchanged root/ASID.
+  Details are in [`cp-abi.md` §1.2.1/§9.7](cp-abi.md#121-cp-side-page-table-translation-a1a).
+- **Faults:** distinct CP fault codes `0x49` (ring fetch), `0x4a` (descriptor
+  read), `0x4b` (`TIMESTAMP` write), with the detailed walker code in
+  `CP_CTX_FAULT_INFO[24:17]`, faulting VA in `CP_CTX_FAULT_ADDR_*`, access
+  load/store in `CP_CTX_FAULT_INFO.access`, and the command opcode evidence.
+  A fault does not advance the head, issues no physical data access, affects
+  only that context and is cleared by `clearFault`/`reset`. CU MMU faults
+  remain separate in `MMU_FAULT`/`CU_FAULT`.
+- **Evidence:** the free MMIO window `0x1600..0x1633`
+  (`CP_VM_REQUESTS`, `CP_VM_TLB_HITS`, `CP_VM_TLB_MISSES`, `CP_VM_WALKS`,
+  `CP_VM_WALK_LINES`, `CP_VM_FAULTS`, `CP_VM_FLUSH_ASID_COUNT`,
+  `CP_VM_FLUSH_ALL_COUNT`, `CP_VM_LAST_FAULT_*`, `CP_VM_FLUSH`,
+  `CP_VM_FLUSH_ASID`) is checked by `tests/test_host_regs.py`.
+- **Firmware/MCU:** context 0 remains physical so existing firmware ring code
+  works unchanged; the MCU aperture already exposes `CP_CTX_PT_*`/`CP_CTX_SEL`
+  if firmware wants to program a translated context.
+- **Evidence runs:** `tests/cp/run_vm.sh` (directed, PASS: 0 failures, 926
+  cycles, 49 walk lines, 5 flush-asid pulses) and
+  `python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim` (full RTL,
+  PASS: vecadd 32/32, ctx0 req=6 hit=3 miss=3 walks=3 lines=5, ctx1 same-VA
+  private root, ctx2 fault `0x49`/code 2 + recovery). The CP unit bench stays
+  at 131 cycles (physical context 0 unchanged); the multi-context bench grew
+  from 1344 to 1480 cycles because its phase-11 translated contexts now
+  actually walk identity page tables.
+
+**Remaining A1a-adjacent gaps:** no shared GPU MMU/TLB hierarchy across
+engines; no ATS/PRI or device-TLB shootdown; no two-stage translation; no
+DMA/copy-engine translation (rasterizer/ROP remain physical); no packet-stream
+ring mode (A1b) or dedicated queue engines (A1c); VMID is a software tag not
+yet consumed by the walker; and CU/CP TLB shootdown still requires software
+coordination after a PTE update under an unchanged root/ASID.
 
 ## 4. SoC firmware test (`SOC_MMU`)
 
@@ -550,10 +621,15 @@ leaf and the two G4.4c two-warp leaves.
   is quiescent, not a per-dispatch field. A kernel runs entirely in one mode.
 - The page-walk cache is per-MMU (per CU), not shared across CUs.
 - `satp`/`enable` are no longer only global CSRs: the hardware CP applies the
-  active context's record at a command boundary (G7.2). They are still not
-  per-dispatch descriptor fields, the CP only switches at command boundaries,
-  and the host must quiesce a context to reprogram its record. Full save and
-  restore of CU/RF/shared/scoreboard state is not implemented.
+  active context's record at a command boundary to both the CU MMUs (G7.2)
+  and the CP-VM unit (A1a). They are still not per-dispatch descriptor fields,
+  the CP only switches at command boundaries, and the host must quiesce a
+  context to reprogram its record. Full save and restore of CU/RF/shared/
+  scoreboard state is not implemented.
+- CP ring/descriptor/`TIMESTAMP` translation is implemented with a per-CP
+  TLB/PWC; it is not yet a shared GPU MMU/TLB hierarchy. There is no ATS/PRI,
+  remote/device shootdown, two-stage translation, DMA/copy-engine translation
+  or packet-stream mode yet, and rasterizer/ROP traffic remains physical.
 - 64-bit global loads/stores (`LDG.64`, `STG.64`) are not implemented in the
   LSU, so they are not translated.
 - Global `ATOM`/`RED` now issue the MMU request with `write=1` (an RMW needs
@@ -810,15 +886,17 @@ Implemented and verified:
 
 Not claimed (remaining G4.5 / G4):
 
-- **CP and other engines are not translated.** The CP still reads rings and
-  descriptors with physical addresses; there is no VMID/PASID field on the CP
-  context ABI and no second IOMMU port. A future CP attachment should carry a
-  per-context PASID and share this block (or a small number of instances).
+- **The device IOMMU remains MCU-only.** A1a translates CP ring/descriptor/
+  `TIMESTAMP` traffic through the CP-side `CpVMU` unit and the per-context
+  `satp`/VMID record (§3.7), not through this PASID-table block. The
+  rasterizer/ROP and any future DMA/copy engines remain physical; a future
+  shared system MMU would unify these paths.
 - **No two-stage translation**, no stage-2 IPA→PA, no nested page tables, no
   ATS/PRI, no device-TLB invalidation protocol and no PASID capability
   discovery; no 48-bit IOVA/PA.
-- **No shared SMMU** across engines; the MCU's IOTLB is private and a CP
-  attachment would need its own TLB or a shared, coherent one.
+- **No shared system MMU/TLB hierarchy** across engines; the MCU's IOTLB, the
+  per-CU TLBs and the A1a CP-VM TLB are private and would need a shared,
+  coherent hierarchy for cross-engine shootdown.
 - The PASID table is a single 64-byte line loaded on demand, not a
   RISC-V-IOMMU device-directory/PASID-table walk per request and not
   extensible past eight contexts.

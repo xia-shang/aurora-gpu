@@ -60,14 +60,16 @@ AuroraTop
   sector, compression and per-slice counters are real (no longer stubs).
   `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
 
-All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
-`0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`, `0x14e0..0x14f4`,
-`0x1520..0x1558` and `0x1560..0x1598` (L1D v2) and `0x15b0..0x15e8` (L1I
-v2) MMIO windows,
-are cleared by
-`PERF_CTL.clear`, and are free-running between clears. A script that runs
-several kernels can therefore be sampled once at the end (all counters
-aggregate) while the trace still contains every workgroup with its kernel id.
+All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
+`0x13b0..0x13e8`, `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`,
+`0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2) and
+`0x15b0..0x15e8` (L1I v2) MMIO windows, are cleared by `PERF_CTL.clear`, and
+are free-running between clears. A script that runs several kernels can
+therefore be sampled once at the end (all counters aggregate) while the trace
+still contains every workgroup with its kernel id. The A1a CP-VM evidence
+window `0x1600..0x1630` is a separate free-running debug/evidence block owned
+by the command processor; it resets with the block reset, not with
+`PERF_CTL.clear` (see §3.7 below).
 
 ---
 
@@ -154,6 +156,7 @@ but are counted as executed.
 | `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
 | `smsp__membar_gpu_ops` | Completed GPU/SYS-scope `MEMBAR`/`FENCE` handshakes (each one drained and wrote back the L2 and invalidated the L1Ds). CTA-only fences do not increment it. |
 | `smsp__membar_gpu_wait_cycles` | Cycles a GPU/SYS fence request was pending for the L2 flush + L1D invalidate. |
+| CP-VM counters (`CP_VM_*`, `0x1600..0x1630`) | CP-side page-table translation evidence: requests, TLB hits/misses, walks, walk lines, faults, shootdowns and last-fault code/address. Not part of the `PERF_CTL` clear set; see §3.7. |
 | `l1tex__data_bank_conflicts_pipe_lsu` | Extra shared-memory bank cycles from the warp-level bank probe (G3.6): `sum(bank_cycles - 1)` over shared instructions. |
 | `lts__t_requests` | Requests accepted by the shared L2 from the device masters. With `--l2 0` this degenerates to the external port count (pre-G4 semantics). |
 | `lts__t_hit_count` / `_miss_count` | L2 read hits / read misses. A miss is a line fill; a dirty-victim writeback may add an external write. |
@@ -583,6 +586,32 @@ constant bias is added exactly once; the ICD maps one Vulkan `r` unit to one
 stored-depth unit and rejects a non-zero slope factor loudly.
 
 ---
+
+### 3.7 Command-processor VM window (`0x1600..0x1630`, A1a)
+
+These registers expose the CP-side Sv39 translation unit used when the active
+ring context has `CP_CTX_PT_ENABLE=1` (see `docs/cp-abi.md` §1.2.1/§9.7 and
+`docs/mmu-integration.md` §3.7). They are free-running since block reset and
+are not cleared by `PERF_CTL.clear`.
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1600` | `CP_VM_REQUESTS` | RO | CP metadata accesses submitted to the CP-VM unit |
+| `0x1604` | `CP_VM_TLB_HITS` | RO | CP-VM TLB hits |
+| `0x1608` | `CP_VM_TLB_MISSES` | RO | CP-VM TLB misses entering the walker |
+| `0x160c` | `CP_VM_WALKS` | RO | page-table walk sequences started |
+| `0x1610` | `CP_VM_WALK_LINES` | RO | PTE line reads issued on the shared-L2 walker master |
+| `0x1614` | `CP_VM_FAULTS` | RO | CP-VM translation faults delivered |
+| `0x1618` | `CP_VM_FLUSH_ASID_COUNT` | RO | flush-by-ASID pulses applied to CP-VM |
+| `0x161c` | `CP_VM_FLUSH_ALL_COUNT` | RO | flush-all pulses applied to CP-VM |
+| `0x1620` | `CP_VM_LAST_FAULT_CODE` | RO | bit8 valid, `[7:0]` last detailed walker fault code |
+| `0x1624` | `CP_VM_LAST_FAULT_ADDR_LO` | RO | last CP-VM faulting VA `[31:0]` |
+| `0x1628` | `CP_VM_LAST_FAULT_ADDR_HI` | RO | last CP-VM faulting VA `[63:32]` |
+| `0x162c` | `CP_VM_FLUSH` | W1P | bit0: flush-all CP-VM TLB/PWC |
+| `0x1630` | `CP_VM_FLUSH_ASID` | W | pulse CP-VM flush-by-ASID for `wdata[8:0]` |
+
+The legacy physical context path (`ptEnable=0`) bypasses the CP-VM unit, so
+these counters stay at zero for existing physical ring traffic.
 
 ## 4. Commands
 

@@ -54,16 +54,25 @@ implements its CTA/GPU/SYS ordering; the class-7 scoped `LDG`/`STG`/`ATOM`/
 > The **G4.5 first increment** adds a per-PASID device IOMMU
 > (`DeviceIommu.scala`) on the GPU MCU aperture. It reuses the MMU walker/TLB
 > with a synthetic Sv39 `satp` per PASID, an 8-entry PASID table, an IOTLB
-> flush-by-PASID, and a sticky fault record. The CP and the other device
-> engines are still physical; they are the remaining G4.5 integration work
-> (`docs/mmu-integration.md` §7).
+> flush-by-PASID, and a sticky fault record.
+>
+> **A1a CP-side unified virtual memory** (`docs/22-modern-gpu-architecture.md`)
+> adds per-context Sv39 translation to the command processor itself:
+> `CommandProcessor` instantiates the shared walker/TLB/PWC as `CpVMU` and
+> translates ring header fetches, descriptor reads and `TIMESTAMP` writes
+> when the active context has `ptEnable=1`; its PTE line reads use a dedicated
+> `mmuMem` master that joins the same merged arbiter and shared L2. Context 0
+> keeps the legacy `ptEnable=0` physical path. The rasterizer/ROP, scanout and
+> future DMA/copy engines remain physical; there is still no shared GPU MMU/TLB
+> hierarchy, ATS/PRI or two-stage translation (`docs/mmu-integration.md` §3.7,
+> `docs/cp-abi.md` §1.2.1/§9.7).
 
 ## 1. Status
 | Area | Current RTL (this revision) | Target |
 |---|---|---|
-| Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
-| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch) | Shared GPU MMU + per-process PASID, two-stage translation, fetch uTLB, hardware A/D, remote shootdown |
-| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; the CP/other engines remain physical. G4.5 first increment | Shared RISC-V IOMMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
+| Translation | Sv39 on global LSU accesses and instruction fetch when `useMmu=true` and `MMU_ENABLE=1`; **A1a** per-context Sv39 on CP ring/descriptor/TIMESTAMP when `CP_CTX_PT_ENABLE=1` with `ptEnable=0` physical bypass; shared/constant physical; code VA is 32-bit | 48-bit VA container, 40-bit PA |
+| MMU / TLB | Per-CU 32-entry fully associative TLB + 8-entry page-walk cache + walker on a separate CU master, one MMU port shared by LSU/fetch through a round-robin arbiter; 9-bit ASID and global (`G`) tags, flush-by-ASID shootdown, U/S + SUM/MXR enforcement (G4.4 first increment + G4.4b fetch). **A1a** adds a private CP-VM 32-entry TLB + 8-entry PWC/walker with PTE reads on the shared L2 (`CP_VM_*` window `0x1600..0x1633`) | Shared GPU MMU + per-process PASID, two-stage translation, fetch uTLB, hardware A/D, remote shootdown |
+| Device IOMMU | `DeviceIommu` on the MCU 256 MiB aperture: 8 PASIDs, 64-byte memory PASID table, Sv39 through the same walker/TLB, exact-IOVA faults (code 9 for a missing context), flush-all and flush-by-PASID. The MCU aperture is translated once firmware enables it; **A1a** gives the CP its own per-context translation unit (§3.7 of `docs/mmu-integration.md`), while rasterizer/ROP and future DMA/copy engines remain physical. G4.5 first increment | Shared system MMU for every GPU engine, two-stage translation, ATS/PRI, device-TLB shootdown |
 | MMU bypass | `MMU_ENABLE=0` gives `PA = VA[39:0]`; `useMmu=false` builds no MMU | `MMU_ENABLE=0` plus per-dispatch bypass |
 | L1D | **G3.5 v2 first increment:** 32 KiB **2-way set-associative**, 64 B lines with two 32 B sector-valid bits, exact LRU, four MSHR fill entries (same-line merge + hit-under-miss), 512-bit port, write-through/no-write-allocate, request queue that accepts work during a fill (`AuroraConfig.l1Ways/l1MshrEntries`). The line stays 64 B because the L1/L2 transfer ABI is one 512-bit transaction | 32–64 KiB, 128 B lines/32 B sectors, write-back option, sector-fill MSHRs, tag/data banking |
 | L1I | **G3.5 v2 first increment:** per-CU 32 KiB **2-way set-associative**, 64 B lines (256 sets), exact LRU, four MSHR fill entries with same-line merge and hit-under-miss, a request queue that accepts a fetch during a fill, and PA indexing/tagging (`AuroraConfig.l1iBytes/l1iWays/l1iMshrEntries`). Replies return in request order (`ICacheResp` has no id); the external fill stream stays single-outstanding. A flush drops resident lines and poisons in-flight fills: pre-flush fetches still complete but their lines are not installed. The 64 B line keeps the one-512-bit-transaction L1/L2 ABI | 64+ KiB, 128 B lines, L1I prefetch, a shared L1T for instructions and textures |
@@ -97,7 +106,7 @@ is 48 bits; v1 translates 39.
 | `satp`-equivalent | Sv39 `satp`: MODE, 9-bit ASID (`satp[59:44]`) and root PPN (`MMU_SATP_LO/HI`) |
 | TLB | Per-CU 32 entries, **fully associative**, 4 KiB/2 MiB/1 GiB, tagged by ASID and global; caches `U`, `R/W/X`, `A/D` |
 | Page-walk cache | Target: shared 64 entries keyed by `(root, VPN[2:1])`; current RTL: per-CU 8-entry fully associative cache keyed by `(ASID, PTE PA)`, global PTEs match every ASID |
-| Shootdown | `MMU_FLUSH` clears every entry; `MMU_FLUSH_ASID` clears the non-global entries of one ASID (global entries stay). Flush epoch stops an in-flight walk refilling; no remote/device shootdown |
+| Shootdown | `MMU_FLUSH` clears every entry; `MMU_FLUSH_ASID` clears the non-global entries of one ASID (global entries stay). A1a adds `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` for the CP-VM unit and routes the legacy `MMU_FLUSH*` pulses to it too; the CP scheduler's ASID→satp shadow automatically pulses flush-by-ASID on a same-ASID root change. Flush epoch stops an in-flight walk refilling; no remote/device shootdown |
 
 The walker checks `V`, `R/W/X`, privilege (`U`), `SUM`/`MXR`, and `A/D`;
 `W=1,R=0` is reserved. U-mode may only use U pages; S-mode may only execute S
@@ -141,8 +150,9 @@ and two 32-byte sector-valid bits per way (§3.5). It keeps the 512-bit
 (64-byte) transfer ABI, is write-through/no-write-allocate, and has four MSHR
 fill entries with same-line merging and hit-under-miss. A store hit invalidates
 and sends the strobed write to the memory port; a store miss goes straight to
-the port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP, MCU,
-rasterizer and ROP) are merged into one round-robin arbiter and then the
+the port. All device masters (CU L1 data/instruction, MMU page-walk ports, CP data,
+CP-VM page-walk `mmuMem`, MCU, rasterizer and ROP) are merged into one
+round-robin arbiter and then the
 shared `L2`; `io.mem2` is retained for interface compatibility but is tied off.
 The L2 is one shared **256 KiB, 4-way set-associative** array of 64-byte lines
 (1024 sets; `l2Ways=1/2/4` is a build-time choice). `AuroraConfig.l2Slices`
@@ -473,8 +483,10 @@ fabric-level protocol for peer devices or an I/O-coherent CPU. The CPU has no da
 so "host coherent" means "host store invalidates the GPU L2", not a CPU/GPU
 coherent fabric (ACE-Lite/CHI-class or the SoC's native coherent interconnect
 is still G4.3 proper). The GPU L1D/L1I stay non-coherent and write-through;
-the G4.5 device IOMMU translates the MCU aperture only (no CU/CP/ATS path,
-no two-stage translation), there is no UMA/system-memory boot, and no
+the G4.5 device IOMMU translates the MCU aperture, and A1a adds a per-context
+CP-VM translation unit for CP ring/descriptor/TIMESTAMP traffic; rasterizer/
+ROP and future DMA/copy engines remain physical, there is no shared TLB
+hierarchy, ATS or two-stage translation, there is no UMA/system-memory boot, and no
 acquire/release or litmus-observable weak model. Host reads are not
 announced; host-visible boundaries still flush dirty L2 lines, so a host read
 after a kernel/raster/ROP/CP fence is correct, while a host read of a dirty

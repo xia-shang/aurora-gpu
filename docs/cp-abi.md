@@ -33,12 +33,22 @@ descriptor are saved, another context runs, and the grid resumes with the same
 workgroup sequence. It is deliberately not register-file- or
 mid-instruction preemption, and graphics DRAW remains command-boundary.
 
-Still G7 target, not in this slice: a shared GPU MMU/PASID beyond the per-CU
-MMU, two-stage (first-level/second-level) translation, remote/device TLB
-shootdown, instruction/warp/triangle preemption and full context save/restore
-of RF/shared/scores. CP ring/descriptor reads and the CP memory
-master remain physical; the per-context page tables translate CU kernel
-accesses only. The policy and remaining work are in
+**A1a command-processor virtual memory.** The per-context page-table record
+now also drives a CP-side Sv39 translation unit (`CpVMU`, §1.2.1 and §9.7).
+When a context has `ptEnable=1`, ring header fetches, descriptor reads and
+`TIMESTAMP` writes use virtual addresses from that context's page table; the
+page-table walker has its own memory master joined to the shared L2 path in
+`AuroraTop`. Context 0 still resets to `ptEnable=0` and the legacy physical
+copy, so existing ring drivers, firmware and tests keep their address ABI
+unchanged. The concept/phase reference is
+[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a).
+
+Still target, not in this slice: a shared GPU MMU/TLB hierarchy across
+engines, two-stage (first-level/second-level) translation, remote/device TLB
+shootdown, an ATS/PRI path, DMA/copy engines, packet-stream mode and
+instruction/warp/triangle preemption or full context save/restore of
+RF/shared/scores. Rasterizer/ROP traffic also remains physical. The policy and
+remaining work are in
 [`13-real-gpu-roadmap.md`](13-real-gpu-roadmap.md#g7--front-end-contexts-preemption-and-firmware).
 
 Files:
@@ -54,14 +64,17 @@ Files:
   (64 KiB memory model, fake launch/CU, rasterizer and ROP).
 - `tests/cp/cp_ctx_tb.cpp` — G7 multi-context Verilator bench: independent
   heads/fences, priority/preemption, per-context fault isolation/reset.
+- `tests/cp/cp_vm_tb.cpp` — A1a CP-VM Verilator bench: remapped Sv39
+  ring/descriptor/TIMESTAMP, two-context isolation, TLB/flush-by-ASID,
+  precise faults and translation counters.
 
-The CP's own ring/descriptor/TIMESTAMP memory master assumes **physical
-device addresses**; there is no MMU/TLB inside this block. G7.2 adds
-per-context page-table *state* that the CP applies to the CU MMUs, so a
-launched kernel's instruction and data accesses are translated. CP metadata
-and descriptor pointers remain physical. A future IOMMU/page-table front end
-must translate the CP master separately (or the ABI must move to virtual
-descriptors).
+The CP's own ring/descriptor/TIMESTAMP requests use **logical addresses**
+that are translated by the CP-side Sv39 unit when the active context has
+`ptEnable=1` (A1a, §1.2.1); when `ptEnable=0` the unit is bypassed and the
+legacy physical-address ABI is used with no added latency. The same
+per-context page-table record is also applied to the CU MMUs (G7.2), so a
+context's CP metadata and its launched kernel share one virtual address
+space.
 
 ## 1. Top-level interfaces
 
@@ -128,6 +141,42 @@ Exactly one request is outstanding at a time. Header and descriptor reads use
 high half of the line depending on address bit 5). `TIMESTAMP` writes 8 bytes
 with a byte strobe, and requires an 8-byte aligned address whose 8 bytes stay
 inside one 64-byte line.
+
+The CP also exposes a second single-outstanding master `mmuMem` of the same
+`AuroraMemPort` type (`req.valid/write/addr/data/strb/id`,
+`resp.valid/data/id/ready`) for CP-VM page-table line reads. `AuroraTop`
+connects it to the same merged arbiter/L2 stream as every other device master,
+so walks are ordinary shared memory traffic; the CP never reads page tables
+through a host-only shortcut.
+
+### 1.2.1 CP-side page-table translation (A1a)
+
+When the active context has `ptEnable=1`, each logical CP memory access is
+translated before the physical `mem` request is issued:
+
+- **Translated accesses:** ring header line fetch (`ringBase + ringOffset`),
+  each 32-byte descriptor granule (`descriptorAddress + 32*chunk`) and the
+  `TIMESTAMP` destination (`payload`) are translated through the active
+  context's `satp` (MODE/ASID/root, §9.4). The 40-bit logical address is
+  zero-extended into the 64-bit Sv39 container, so bit 39 set is
+  non-canonical and faults with detailed code 1. The translation preserves the
+  12-bit page offset; the line fetch uses the translated aligned line.
+- **Walker path:** the CP instantiates the shared Sv39 `MMU` walker/TLB/PWC
+  as `CpVMU`, emits PTE line reads on `mmuMem`, and feeds its response back to
+  the CP FSM. A walk fault is a normal translated response, not a hang.
+- **Privilege and permissions:** CP accesses are supervisor (`user=0`)
+  data accesses with `SUM=1`, `MXR=0`, `exec=0`. Reads require `R`; writes
+  require `W`; `A` is required for both and `D` for writes; `G` leaves are
+  global. `A`/`D` use the same fault-and-software-manage policy as the CU and
+  device IOMMUs (the walker never writes a PTE).
+- **Legacy default:** context 0 resets to `ptEnable=0`; the CP bypasses the
+  translation unit and drives `PA = VA[39:0]` exactly as before, with no
+  extra FSM latency. Firmware that writes physical rings/descriptors on
+  context 0 keeps working; the MCU aperture already exposes the
+  `CP_CTX_PT_*` registers for firmware that wants to program a translated
+  context.
+- **Counters and shootdown:** see §9.7 for the `CP_VM_*` MMIO window and
+  `CP_VM_FLUSH`/`CP_VM_FLUSH_ASID` controls.
 
 ### 1.3 Kernel-launch master
 
@@ -471,6 +520,14 @@ Fault codes:
 | `0x46` | launch fault with no CU fault code |
 | `0x47` | ROP reported a fault (bad config or out-of-range fragment) |
 | `0x48` | per-context hang watchdog expired (§9.4) |
+| `0x49` | CP-VM fault on ring header fetch (A1a, §1.2.1) |
+| `0x4a` | CP-VM fault on descriptor read (A1a, §1.2.1) |
+| `0x4b` | CP-VM fault on `TIMESTAMP` write (A1a, §1.2.1) |
+
+The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
+`MMU_FAULT` window. Their detailed walker code is latched in the per-context
+fault evidence (`CP_CTX_FAULT_INFO` bits `[24:17]`, §7.2) and in the global
+`CP_VM_LAST_FAULT_*` registers (§9.7).
 
 On a fault:
 
@@ -541,9 +598,18 @@ G7 bank. Fields:
 - `opcode` is the 32-bit command opcode at the faulting head (`CP_CTX_HEAD`).
   It is set for every fault, including CP-originated faults (bad command,
   descriptor, config, timeout, hang), so a CP fault still has context-local
-  evidence. For a CU launch fault it is the `DISPATCH`/`DRAW` opcode.
+  evidence. For a CU launch fault it is the `DISPATCH`/`DRAW` opcode; for a
+  CP-VM ring-header fault the header was not decoded, so it reads 0.
 - `PC/lane/warp/address` come from the CU completion (`WgDone`) for a launch
-  fault. A CP-originated fault has no CU record; those fields read 0.
+  fault. A CP-originated fault has no CU record; those fields read 0, except
+  that an A1a CP-VM fault records the faulting virtual address in `ADDR` and
+  `access` = 1 (load, ring/descriptor read) or 2 (store, `TIMESTAMP`).
+- `CP_CTX_FAULT_INFO` bits `[24:17]` carry the detailed CP-VM walker fault
+  code (0 for non-CP-VM faults): 1 non-canonical, 2 invalid PTE, 3 permission,
+  4 reserved, 5 misaligned superpage, 6 bad `satp`, 7 A/D, 8 privilege.
+  The per-context record is cleared by `clearFault`/`reset`; the global
+  `CP_VM_LAST_FAULT_*` registers keep the last CP-VM fault for post-mortem
+  inspection.
 
 The same CU first-fault record is exported continuously on the CU block port
 `io.faultRecord` and through the host window `CU_FAULT*` (CU0). The CU latches
@@ -658,16 +724,21 @@ live hand-over.
   a clean restart is required. `reset(i)` clears the same CP runtime state
   and aborts its in-flight CP command, but still does not cancel launches that
   the CUs/rasterizer/ROP may be executing.
-- **MMU scope.** When at least one ring context has `CP_CTX_PT_ENABLE=1`, the
-  CP applies the active context's `CP_CTX_PT_*` record to the per-CU MMUs
-  (G7.2). Kernel instruction fetch and global data accesses are translated;
-  the CP's own ring, descriptor, TIMESTAMP and scratch traffic stays physical,
-  and there is no shared GPU MMU/PASID, two-stage translation or remote
-  shootdown yet. The host must reprogram the record only while the context is
-  idle, and must flush by ASID if it repoints an ASID outside the CP (the CP
-  only detects the root change it sees on a schedule). Otherwise the legacy
-  global `MMU_*` window still drives the CU MMUs unchanged, so a single-ring
-  driver that used `MMU_ENABLE` with the CP keeps its old behaviour.
+- **Unified virtual memory scope (A1a).** When at least one ring context has
+  `CP_CTX_PT_ENABLE=1`, the CP applies the active context's `CP_CTX_PT_*`
+  record to the per-CU MMUs (G7.2) **and** to its own Sv39 translation unit
+  (§1.2.1, §9.7). Kernel instruction fetch/data and CP ring, descriptor and
+  `TIMESTAMP` accesses are translated; rasterizer/ROP and scratch/register
+  traffic are not. There is no shared GPU MMU/TLB hierarchy, two-stage
+  translation, ATS/PRI, remote shootdown or DMA/copy-engine translation yet.
+  The host must reprogram the record only while the context is idle. A
+  schedule-time root/ASID change is detected by the ASID→satp shadow and
+  pulse flush-by-ASID to both the CU MMUs and the CP-VM unit; a PTE update
+  under the same root/ASID needs an explicit `CP_VM_FLUSH_ASID`/`CP_VM_FLUSH`
+  (or the legacy `MMU_FLUSH_ASID`/`MMU_FLUSH`, which also reaches the CP-VM
+  unit). Otherwise the legacy global `MMU_*` window still drives the CU MMUs
+  unchanged, so a single-ring driver that used `MMU_ENABLE` with the CP keeps
+  its old behaviour.
 - **No memory error response.** `AuroraMemPort` has no error channel; a
   non-responding or malformed memory target is detected only by the watchdog.
 - **Fence sampling.** `fenceSeq` is sampled when the fence is retired (DRAW
@@ -752,10 +823,10 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x13a4` | `CP_CTX_ACTIVE` | RO | context executing a command (stale when idle) |
 | `0x13a8` | `CP_CTX_COUNT` | RO | number of hardware contexts (4) |
 | `0x13ac` | `CP_CTX_PUBLISHED` | RO | doorbells rung for the selected context (G4.3 publication evidence) |
-| `0x13b0` | `CP_CTX_PT_ENABLE` | R/W | bit0: 1 = this context runs with CU translation (G7.2) |
+| `0x13b0` | `CP_CTX_PT_ENABLE` | R/W | bit0: 1 = this context runs with CP and CU translation (G7.2/A1a) |
 | `0x13b4` | `CP_CTX_PT_SATP_LO` | R/W | `satp[31:0]`: root PPN for the selected context |
 | `0x13b8` | `CP_CTX_PT_SATP_HI` | R/W | `satp[63:32]`: MODE `[31:28]`, ASID `[27:12]` |
-| `0x13bc` | `CP_CTX_PT_VMID` | R/W | software VMID tag `[7:0]`; not consumed by the per-CU MMU |
+| `0x13bc` | `CP_CTX_PT_VMID` | R/W | software VMID tag `[7:0]`; not consumed by the per-CU/CP MMUs yet |
 | `0x13ec` | `CP_CTX_WATCHDOG` | R/W | hang threshold in CP clock cycles; 0 disables (G7.6) |
 | `0x13f0` | `CP_CTX_HANG_HEAD` | RO | head of the command that tripped the watchdog |
 | `0x13f4` | `CP_CTX_HANG_OPCODE` | RO | opcode at that head; 0 = header never arrived |
@@ -763,7 +834,7 @@ selector writes are ignored (the field is `log2(cpContexts)` bits).
 | `0x1414` | `CP_CTX_FAULT_ADDR_LO` | RO | faulting virtual address `[31:0]` |
 | `0x1418` | `CP_CTX_FAULT_ADDR_HI` | RO | faulting virtual address `[63:32]` |
 | `0x141c` | `CP_CTX_FAULT_OPCODE` | RO | opcode at the faulting command head |
-| `0x1420` | `CP_CTX_FAULT_INFO` | RO | valid/context/lane/warp/access (§7.2) |
+| `0x1420` | `CP_CTX_FAULT_INFO` | RO | valid/context/lane/warp/access (§7.2); bits `[24:17]` detailed CP-VM code |
 | `0x14f8` | `CP_CTX_WG_PROGRESS` | RO | next workgroup index while a DISPATCH runs, saved cursor while paused (G7.7) |
 | `0x14fc` | `CP_CTX_SAVED_WG` | RO | saved next-workgroup cursor; valid when `CP_CTX_PREEMPT_STATUS.bit0` |
 | `0x1500` | `CP_CTX_PREEMPT_STATUS` | RO | bit0 paused at a WG boundary, bit1 resumed, bit2 deferred, bit3 unsupported mid-command (G7.7) |
@@ -871,6 +942,85 @@ fault records, the selected page-table record, the dispatch descriptor
 next-workgroup index. CU state is not saved because the CP waits for `WgDone`,
 which is emitted only after the workgroup's CU state has drained.
 
+### 9.7 CP-side page-table translation, TLB policy and evidence (A1a)
+
+The CP-side unified virtual-memory translation follows the concept in
+[`22-modern-gpu-architecture.md`](22-modern-gpu-architecture.md) (A1a) and the
+semantics in §1.2.1. Translation is per active context: `ptEnable=0` bypasses
+the CP-VM unit (context 0's reset default), while `ptEnable=1` translates
+`ring.base + ringOffset`, descriptor granules and `TIMESTAMP` payloads through
+that context's `satp`. The same record still drives the CU MMUs, so a context
+has one address space for CP metadata and shader accesses.
+
+**TLB/PWC policy.** The CP-VM unit is the shared Sv39 `MMU` block under the
+`CpVMU` module name: 32-entry fully associative TLB and 8-entry fully
+associative page-walk cache, both ASID-tagged (`G` leaves match every ASID).
+The walker emits PTE line reads on `mmuMem`, which joins the shared
+arbiter/L2 stream in `AuroraTop`. On a context switch the existing 16-entry
+direct-mapped ASID→satp shadow decides whether the incoming ASID is known to
+belong to the incoming `satp`:
+
+- Shadow hit (same ASID still bound to the same `satp`, including a stable
+  root): no shootdown; cached entries remain valid.
+- Shadow miss (first use after reset, same ASID repointed at a different
+  root, or a collision): the CP pulses flush-by-ASID for the incoming ASID
+  before the first ring fetch; this reaches both the CP-VM unit and the CU
+  MMUs. A collision can only add a safe extra flush, never alias.
+- Distinct ASIDs are isolated by the TLB/PWC tags even without a flush.
+- The CP does not automatically flush when a PTE changes under an unchanged
+  root/ASID. The host must update the PTE, make it visible, then pulse
+  `CP_VM_FLUSH_ASID` (or `CP_VM_FLUSH`, or the legacy `MMU_FLUSH_ASID`/
+  `MMU_FLUSH`, which also reaches the CP-VM unit) before resuming affected
+  work. Program `CP_CTX_PT_*` only while the context is disabled/idle.
+- `CP_VM_FLUSH` is a one-shot flush-all (including global entries);
+  `CP_VM_FLUSH_ASID` takes `wdata[8:0]` as the ASID and drops only its
+  non-global entries. Both use the walker's flush-epoch rule so an in-flight
+  walk cannot refill a stale entry after the shootdown.
+
+**Counters and shootdown window `0x1600..0x1633`** (free tail after the L1I v2
+counters; not a per-CU performance window):
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x1600` | `CP_VM_REQUESTS` | RO | CP memory operations sent through the CP-VM unit (ptEnable=1 only) |
+| `0x1604` | `CP_VM_TLB_HITS` | RO | CP-VM TLB hits |
+| `0x1608` | `CP_VM_TLB_MISSES` | RO | CP-VM TLB misses that entered the walker |
+| `0x160c` | `CP_VM_WALKS` | RO | page walk sequences started |
+| `0x1610` | `CP_VM_WALK_LINES` | RO | PTE line reads issued on `mmuMem` |
+| `0x1614` | `CP_VM_FAULTS` | RO | CP-VM translation faults delivered |
+| `0x1618` | `CP_VM_FLUSH_ASID_COUNT` | RO | flush-by-ASID pulses applied to CP-VM (automatic + host) |
+| `0x161c` | `CP_VM_FLUSH_ALL_COUNT` | RO | flush-all pulses applied to CP-VM |
+| `0x1620` | `CP_VM_LAST_FAULT_CODE` | RO | bit8 valid, bits `[7:0]` last detailed CP-VM walker code |
+| `0x1624` | `CP_VM_LAST_FAULT_ADDR_LO` | RO | last CP-VM faulting virtual address `[31:0]` |
+| `0x1628` | `CP_VM_LAST_FAULT_ADDR_HI` | RO | last CP-VM faulting virtual address `[63:32]` |
+| `0x162c` | `CP_VM_FLUSH` | W1P | write bit0=1 for a CP-VM flush-all |
+| `0x1630` | `CP_VM_FLUSH_ASID` | W | writing `wdata[8:0]` pulses CP-VM flush-by-ASID for that ASID |
+
+The counters are free-running since reset (the per-context fault evidence is
+cleared by `clearFault`/`reset`; the `CP_VM_LAST_FAULT_*` registers are
+post-mortem state). `tests/test_host_regs.py` checks this window is disjoint
+from the L1D/L1I/early-Z/Hi-Z/MCU/preemption blocks.
+
+**Precise CP-VM faults.** A CP-VM fault latches the faulting context's
+`CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor) or `0x4b`
+(`TIMESTAMP`), does **not** advance that context's head, does not issue a
+physical data request or consume garbage, and sets the context's fault IRQ;
+other contexts keep draining. `CP_CTX_FAULT_ADDR_*` carries the faulting
+virtual address, `CP_CTX_FAULT_INFO.access` is 1 for a ring/descriptor read
+and 2 for a `TIMESTAMP` write, `CP_CTX_FAULT_OPCODE` is the current command
+opcode (0 if the header never arrived), and `CP_CTX_FAULT_INFO` bits
+`[24:17]` carry the detailed walker code. `clearFault` resumes at the saved
+head once the page table/configuration is repaired; `reset` clears the
+context's VM runtime state and evidence. CU MMU faults still use the separate
+`MMU_FAULT`/`CU_FAULT` windows and CU/AISA codes 1–7; CP-VM faults never
+overwrite them.
+
+Firmware/MCU: the default context 0 remains physical so existing firmware ring
+code is unchanged. The MCU aperture already exposes the per-context
+`CP_CTX_PT_*` registers (`0xd8..0xe4`) and `CP_CTX_SEL`, so firmware can
+program a translated context when it owns the CP; no new mailbox opcode is
+required for that path.
+
 ## 10. Build and verification
 
 ```sh
@@ -880,7 +1030,9 @@ scripts/sbt.sh hw "runMain aurora.CommandProcessorGen build/rtl-cp"
 JOBS=2 tests/cp/run.sh          # legacy single-ring (context 0) bench
 JOBS=2 tests/cp/run_ctx.sh      # multi-context G7 bench
 JOBS=2 tests/cp/run_preempt.sh  # G7.7 mid-grid preempt/restore bench
+JOBS=2 tests/cp/run_vm.sh       # A1a CP-side page-table translation bench
 python3 tests/run_preempt_sim.py --sim build/obj_dir/aurora_sim
+python3 tests/run_cpvm_sim.py --sim build/obj_dir/aurora_sim  # A1a system test
 
 # Full GPU + CP integration in the RV32I SoC (DISPATCH and DRAW through the ring)
 scripts/build_soc.sh
@@ -935,6 +1087,27 @@ checks two negative paths: a held workgroup (barrier-outstanding analogue)
 is never paused mid-workgroup and instead reports watchdog `0x48`, and a DRAW
 request is reported deferred/unsupported and stops only at its command
 boundary. A passing run prints `CP preempt test: 0 failure(s)` and `PASS`.
+
+`tests/cp/run_vm.sh` builds and runs `tests/cp/cp_vm_tb.cpp` against
+`hw/build/rtl-cp/CommandProcessor.sv`. It proves legacy physical context 0
+still drains with zero CP-VM requests, remapped Sv39 ring/descriptor/TIMESTAMP
+execution (`VA != PA`, physical alias untouched), two-context same-VA
+disjoint rings/descriptors/TIMESTAMP writes, automatic flush-by-ASID on a
+same-ASID root change, warm distinct-ASID switching without shootdown,
+explicit `flushAsid`/`flush` after a PTE update, precise `0x49`/`0x4a`/`0x4b`
+faults with detailed codes and evidence, and recovery via
+`clearFault`/`reset`.
+
+`tests/run_cpvm_sim.py` is the full RTL system test: it assembles `vecadd.s`,
+builds Sv39 trees and a translated ring/descriptor/TIMESTAMP in device
+memory, runs a real DISPATCH/FENCE/TIMESTAMP ring on context 0, verifies the
+32-word output and translated TIMESTAMP page, runs a second context with the
+same VA and ASID under a private root, injects an unmapped-ring fault on a
+third context (fault `0x49`, detailed code 2, address/INFO evidence), repairs
+with an identity leaf + `CP_VM_FLUSH` + `clearFault`, and checks the
+`CP_VM_*` counters. It exits 77 when `AURORA_SIM`/the simulator is absent and
+is registered as the `cp_vm_rtl` CTest row and `cpvm-rtl` in
+`tests/run_all_sim.sh`.
 
 `tests/run_preempt_sim.py` is the full RTL version: it assembles two real
 compute grids (`tests/programs/preempt_grid.s`), runs the Verilator top with
