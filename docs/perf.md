@@ -62,7 +62,8 @@ AuroraTop
 
 All counters live in the `0x0200..0x12ff`, `0x1300..0x1348`, `0x13b0..0x13e8`,
 `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`, `0x14e0..0x14f4`,
-`0x1520..0x1558` and `0x1560..0x1598` MMIO windows,
+`0x1520..0x1558` and `0x1560..0x1598` (L1D v2) and `0x15b0..0x15e8` (L1I
+v2) MMIO windows,
 are cleared by
 `PERF_CTL.clear`, and are free-running between clears. A script that runs
 several kernels can therefore be sampled once at the end (all counters
@@ -144,7 +145,11 @@ but are counted as executed.
 | `l1tex__data_sets_pipe_lsu` / `_ways` / `_mshr_entries` | L1D geometry (256 / 2 / 4). |
 | `l1tex__data_sector_bytes_pipe_lsu` / `_line_bytes` | L1D sector and line size (32 / 64 B). |
 | `smsp__inst_fetch_requests` / `_hits` / `_hit_rate` | L1I fetch requests, hits and hit rate. |
-| `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and bytes. |
+| `smsp__inst_fetch_mem_requests` / `_bytes` | L1I line fills and fill bytes. |
+| `smsp__inst_fetch_misses` / `_line_fills` / `_evictions` | L1I processed misses, completed external line reads (including a fill discarded by a flush), and valid-line evictions. |
+| `smsp__inst_fetch_mshr_allocs` / `_merges` / `_full_cycles` | L1I MSHR allocations, same-line merges, and cycles a miss waited for a free MSHR/way/fill slot. |
+| `smsp__inst_fetch_hit_under_miss` | L1I hits processed while a fill was outstanding. |
+| `smsp__inst_fetch_sets` / `_ways` / `_mshr_entries` / `_line_bytes` | L1I geometry (256 / 2 / 4 / 64 B). |
 | `smsp__scoreboard_pending_cycles` | Sum over cycles of the number of warps with an outstanding memory instruction (per-warp scoreboard occupancy; G3.4 allows up to two warps concurrently). |
 | `smsp__scheduler_eligible_warp_cycles` | Sum over cycles of ready-mask popcount; eligible warp-cycles offered to the scheduler. |
 | `smsp__membar_gpu_ops` | Completed GPU/SYS-scope `MEMBAR`/`FENCE` handshakes (each one drained and wrote back the L2 and invalidated the L1Ds). CTA-only fences do not increment it. |
@@ -255,6 +260,21 @@ Nsight PC-sampling replacement.
 | `0x1590` | `L1_MSHR_ENTRIES` | RO | L1D MSHR fill entries (4) |
 | `0x1594` | `L1_SECTOR_BYTES` | RO | L1D sector size (32) |
 | `0x1598` | `L1_LINE_BYTES` | RO | L1D line size (64) |
+| `0x15b0` | `L1I_REQS` | RO | L1I fetch requests (all CUs) |
+| `0x15b4` | `L1I_HITS` | RO | L1I hits |
+| `0x15b8` | `L1I_MISSES` | RO | L1I misses |
+| `0x15bc` | `L1I_MEM_REQS` | RO | L1I external line fills |
+| `0x15c0` | `L1I_MEM_BYTES` | RO | L1I fill bytes |
+| `0x15c4` | `L1I_MSHR_ALLOCS` | RO | L1I MSHR fill allocations |
+| `0x15c8` | `L1I_MSHR_MERGES` | RO | L1I fetches merged into an in-flight fill |
+| `0x15cc` | `L1I_MSHR_FULL` | RO | cycles a fetch waited for an MSHR/way/fill slot |
+| `0x15d0` | `L1I_HIT_UNDER_MISS` | RO | L1I hits with a fill outstanding |
+| `0x15d4` | `L1I_LINE_FILLS` | RO | completed L1I line reads (including a poisoned fill) |
+| `0x15d8` | `L1I_EVICTIONS` | RO | valid L1I lines evicted |
+| `0x15dc` | `L1I_SETS` | RO | L1I sets (256) |
+| `0x15e0` | `L1I_WAYS` | RO | L1I ways/set (2) |
+| `0x15e4` | `L1I_MSHR_ENTRIES` | RO | L1I MSHR fill entries (4) |
+| `0x15e8` | `L1I_LINE_BYTES` | RO | L1I line size (64) |
 | `0x02a0` | `PERF_TRACE_CAP` | RO | trace entries per CU (512) |
 | `0x02a4` | `PERF_TRACE_OVERFLOW` | RO | any CU trace overflowed |
 | `0x02a8` | `PERF_TEX_INSTS` | RO | TEX-class instructions |
@@ -893,6 +913,43 @@ invalidation; and flush. Integrated smoke/coalescer cycles are unchanged
 integration remains byte-identical and `l2_bench` moves to the 48 KiB working
 set in §6.1 because the larger L1 now absorbs a 32 KiB set.
 
+### 6.6 G3.5 L1I v2 counters and directed bench (measured)
+
+`tests/l1i/run.sh` elaborates the same 32 KiB / 2-way / 4-MSHR L1I the CU uses
+and drives a directed fetch stream. It passes 52/52 checks in 306 cycles:
+
+```text
+l1i: sets=256 ways=2 mshr=4 line_bytes=64
+l1i-tb summary: cycles=306 req=28 hit=11 miss=33 mem_req=16 mem_bytes=1024
+line_fills=16 evict=2 mshr_alloc=16 mshr_merge=1 mshr_full=16 hum=1
+ext_reads=16 ext_writes=0
+```
+
+The directed cases isolate: one cold fill then a warm pair hit, with the same
+physical line hit from two different virtual PCs (PA tagging); exact-LRU
+eviction of the unreferenced way while the refreshed line survives; two
+same-line misses merging into one external fill; a hit accepted while a
+40-cycle fill is outstanding (`hum=1`); a fifth distinct-line miss waiting for
+a free MSHR (`mshr_full=16` cycles); flush poisoning an in-flight fill (the
+original fetch completes, the line is not installed, the next fetch refills);
+and all eight instruction pairs of a 64 B line hitting after one fill.
+
+The new counters are exposed in the aggregate `0x15b0` window and in the
+`--perf-trace` JSON; the existing per-CU `I_REQS/I_HITS/I_MEM_REQS/I_MEM_BYTES`
+words are unchanged. On the integrated model the smoke/G3/L2/coalescer data
+and random-ISA data match the master run, and no measured kernel cycle count
+regresses: vecadd 1,018, saxpy 6,138 and shared_reduce 3,066 are unchanged,
+`g3_warp_dual`/`g3_smem_bank`/`g3_divergence` stay at 1,016 cycles and
+`g3_dual_mem` improves from 299 to 297 grid cycles (the miss path can issue
+its fill in the request-processing cycle through the flow-through queue).
+The random ISA differentials show the same one-cycle-per-cold-line-fill
+saving: 16x150 int images drop from 10,641 to 10,602 cycles, the fp seeds
+0-13 drop the same 39 cycles with identical register/predicate data, and
+every 16x150 mem seed is exactly 40 cycles faster (313 instructions = 40
+lines; max 30,021 -> 29,981) with identical register and memory words. The
+fp seed-14 `P3` mismatch is pre-existing on master `e5cc8b3` and is unchanged
+by the L1I increment.
+
 ## 7. Real demo report: triangle (measured, pre-G4 baseline)
 
 > Captured before the L2 integration; `--l2 0` reproduces the same memory
@@ -1079,7 +1136,7 @@ stall categories partition the 1,255 active cycles exactly.
 | Path | Purpose |
 |---|---|
 | `hw/src/main/scala/aurora/SIMTCore.scala` | core counters, instruction mix, PC hotspot table |
-| `hw/src/main/scala/aurora/Memory.scala` | L1D v2 sector/MSHR + L1I request/hit/byte counters |
+| `hw/src/main/scala/aurora/Memory.scala` | L1D v2 sector/MSHR + L1I v2 LRU/MSHR/fill counters |
 | `hw/src/main/scala/aurora/L2.scala` | shared write-back L2, flush/invalidate, L2 counters |
 | `hw/src/main/scala/aurora/ComputeUnit.scala` | per-CU workgroup trace ring, counter bundle |
 | `hw/src/main/scala/aurora/AuroraTop.scala` | MMIO window, CU sums, grid/kernel lifetime, master arbitration, L2 boundary flush |

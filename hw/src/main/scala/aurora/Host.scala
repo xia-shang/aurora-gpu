@@ -184,7 +184,7 @@ object HostRegs {
   val L1_LINE_BYTES = 0x1598
   val L1_V2_END = 0x15a0
 
-  // G3.5 v2 aggregate L1I geometry/counter window (0x15b0..0x15dc). It follows
+  // G3.5 v2 aggregate L1I geometry/counter window (0x15b0..0x15e8). It follows
   // the L1D v2 block and the Hi-Z counters at 0x15a0..0x15ac; the per-CU perf
   // aperture (0x0300..0x1300) has no free words left. See docs/perf.md.
   val L1I_V2_BASE = 0x15b0
