@@ -1502,7 +1502,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
           fprintf(stderr, "script %d: bad A P\n", lineno);
           return false;
         }
-        asm_topology = (uint32_t)std::strtoul(topo.c_str(), nullptr, 0) & 7u;
+        asm_topology = (uint32_t)std::strtoul(topo.c_str(), nullptr, 0) & 0xFu;
         asm_prim_total = (uint32_t)std::strtoul(pc.c_str(), nullptr, 0);
         asm_indexed = (uint32_t)std::strtoul(ind.c_str(), nullptr, 0) & 1u;
         asm_index_base = (uint32_t)std::strtoul(idxb.c_str(), nullptr, 0);

@@ -18,11 +18,18 @@ class PrimitiveAssemblerIO(c: AuroraConfig) extends Bundle {
   // Number of primitives to assemble. The host derives it from the vertex or
   // index count and the topology, so the block only has to iterate.
   val primCount = Input(UInt(32.W))
-  // Input-assembly topology: 0 triangle list, 1 triangle strip, 2 triangle fan,
-  // 3 point list, 4 line list, 5 line strip. Point/line records carry one or
+  // Input-assembly topology (4-bit encoding, G6.1/G6.11/adjacency):
+  //   0 triangle list, 1 triangle strip, 2 triangle fan,
+  //   3 point list, 4 line list, 5 line strip,
+  //   6 line list with adjacency, 7 line strip with adjacency,
+  //   8 triangle list with adjacency, 9 triangle strip with adjacency.
+  // Adjacency topologies fetch the full primitive window (4 or 6 vertices)
+  // for validation but build the rasterized record from the Vulkan main
+  // primitive only: line vertices (1,2) for adjacency lines, and triangle
+  // vertices (0,2,4) for adjacency triangles. Point/line records carry one or
   // two screen vertices in the same packed record ABI as a triangle; the
   // rasterizer's primitive-kind input selects the coverage rule.
-  val topology = Input(UInt(3.W))
+  val topology = Input(UInt(4.W))
   // Optional index buffer (G6.1b). When `indexed` is set each input vertex
   // index is fetched from `indexBase + (indexFirst + position) * size`, the
   // vertex offset is added, and `vertexBaseIndex` is subtracted to address the
@@ -221,7 +228,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val inBase = RegInit(0.U(c.addrBits.W))
   val vertexCount = RegInit(0.U(32.W))
   val primCount = RegInit(0.U(32.W))
-  val topology = RegInit(0.U(3.W))
+  val topology = RegInit(0.U(4.W))
   val indexed = RegInit(false.B)
   val indexBase = RegInit(0.U(c.addrBits.W))
   val indexFormat = RegInit(false.B)
@@ -257,7 +264,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   val inTris = RegInit(0.U(32.W))
   val maxOutTris = RegInit(0.U(32.W))
   val tri = RegInit(0.U(32.W))
-  val vfetch = RegInit(0.U(2.W))
+  val vfetch = RegInit(0.U(3.W))
   // Vertex index of the record currently being fetched for this primitive.
   // Non-indexed draws use the topology position directly; indexed draws map
   // the fetched index through vertexOffset/vertexBaseIndex.
@@ -269,7 +276,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   // new segment. Without restart slotBase stays 0 and segPrim tracks `tri`.
   val slotBase = RegInit(0.U(32.W))
   val segPrim = RegInit(0.U(32.W))
-  val inV = Reg(Vec(3, new ClipVertex))
+  // Full fetched primitive window. Non-adjacency topologies use slots 0..2;
+  // adjacency lines fetch 4 slots and adjacency triangles fetch 6 slots so
+  // every fetched index is validated and staged, even though only the main
+  // primitive's vertices are clipped/rasterized.
+  val inV = Reg(Vec(6, new ClipVertex))
   val provPayload = RegInit(0.U(32.W))
 
   // Two polygon buffers for Sutherland-Hodgman ping-pong.
@@ -324,21 +335,29 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
   // vertices followed by the same flat/attribute trailer. The rasterizer is
   // told the kind separately, so the record itself needs no kind field.
   val isPoint = topology === 3.U
-  val isLine = topology === 4.U || topology === 5.U
+  val isLine = topology === 4.U || topology === 5.U ||
+    topology === 6.U || topology === 7.U
   val isTri = !isPoint && !isLine
   val nVerts: UInt = Mux(isPoint, 1.U, Mux(isLine, 2.U, 3.U))
-  // Primitive restart is defined for strip topologies: triangle strip/fan and
-  // line strip. Lists (triangle/point/line) must leave it disabled.
-  val restartable = topology === 1.U || topology === 2.U || topology === 5.U
+  // Number of raw index/window slots fetched per input primitive. Adjacency
+  // lists/strips carry 4 (line) or 6 (triangle) vertices per primitive.
+  val nFetch: UInt = Mux(isPoint, 1.U,
+    Mux(isLine, Mux(topology === 6.U || topology === 7.U, 4.U, 2.U),
+      Mux(topology === 8.U || topology === 9.U, 6.U, 3.U)))
+  // Primitive restart is defined for strip topologies: triangle strip/fan,
+  // line strip and both adjacency strips. Lists (including adjacency lists)
+  // must leave it disabled.
+  val restartable = topology === 1.U || topology === 2.U ||
+    topology === 5.U || topology === 7.U || topology === 9.U
 
   val badConfig = (io.inStride === 0.U) || (io.inStride(3, 0) =/= 0.U) ||
     // More than one instance needs a non-zero per-instance record stride.
     (io.instanceCount > 1.U && io.instanceStride === 0.U) ||
-    (io.topology > 5.U) ||
+    (io.topology > 9.U) ||
     // Primitive restart is defined only for strip topologies (triangle
-    // strip/fan, line strip).
+    // strip/fan, line strip, adjacency strips).
     (io.restartEnable && !(io.topology === 1.U || io.topology === 2.U ||
-      io.topology === 5.U)) ||
+      io.topology === 5.U || io.topology === 7.U || io.topology === 9.U)) ||
     (io.indexed && (io.indexBase(0) =/= 0.U ||
       (io.indexFormat && io.indexBase(1, 0) =/= 0.U))) ||
     (io.guard === 0.U) || (io.guard > 4.U) ||
@@ -522,7 +541,37 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // Line strip: the segment starts at the segment cursor and shares its
     // second vertex with the next segment. Restart resets the cursor.
     is(5.U) { primPos := slotBase + segPrim + vfetch }
+    // Adjacency line lists: four vertices [adj, v0, v1, adj] per primitive.
+    is(6.U) { primPos := (tri << 2) + vfetch }
+    // Adjacency line strips: window [j, j+1, j+2, j+3] at segment cursor j;
+    // only slots 1,2 are rasterized.
+    is(7.U) { primPos := slotBase + segPrim + vfetch }
+    // Adjacency triangle lists: six vertices [v0, a, v1, a, v2, a]; the main
+    // triangle is slots 0,2,4.
+    is(8.U) { primPos := (tri * 6.U) + vfetch }
+    // Adjacency triangle strips: window of six indices starting at 2*segPrim
+    // in the current segment; main triangle is (0,2,4) on even primitives and
+    // (0,4,2) on odd primitives (Vulkan's winding-preserving p0,p2,p4 order).
+    is(9.U) { primPos := slotBase + (segPrim << 1) + vfetch }
   }
+
+  // Map the rasterized main primitive slots 0..2 to fetched window slots.
+  // Adjacency edges/vertices outside the main primitive are fetched only for
+  // validation (there is no geometry shader stage on this GPU).
+  def mainWinIdx(k: Int): UInt = {
+    val default = k.U(3.W)
+    val lineAdj = if (k == 0) 1.U(3.W) else 2.U(3.W)
+    val triAdj = (2 * k).U(3.W)
+    val stripEven = Seq(0.U(3.W), 2.U(3.W), 4.U(3.W))(k)
+    val stripOdd = Seq(0.U(3.W), 4.U(3.W), 2.U(3.W))(k)
+    MuxLookup(topology, default)(Seq(
+      6.U -> lineAdj,
+      7.U -> lineAdj,
+      8.U -> triAdj,
+      9.U -> Mux(segPrim(0), stripOdd, stripEven)
+    ))
+  }
+  def pickV(k: Int): ClipVertex = inV(mainWinIdx(k))
 
   val idxSlot = indexFirst + primPos
   val idxShift = Mux(indexFormat, 2.U, 1.U)
@@ -659,10 +708,11 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
         val line = io.mem.resp.bits.data
         val raw = Mux(indexFormat, extractWord(line, idxOff),
           (line >> (idxOff << 3))(15, 0).pad(32))
-        // Primitive restart is defined only for strip/fan topologies. The
-        // reset value depends on the index type and is never a vertex index:
-        // it ends the current segment and the assembler retries the same
-        // output primitive from the index after the reset.
+        // Primitive restart is defined only for strip/fan topologies
+        // (including adjacency strips). The reset value depends on the index
+        // type and is never a vertex index: it ends the current segment and
+        // the assembler retries the same output primitive from the index
+        // after the reset (so adjacency windows never cross a reset).
         val resetValue = Mux(indexFormat, "hffffffff".U(32.W), "hffff".U(32.W))
         val isRestart = restartEnable && restartable && raw === resetValue
         val effective = vertexOffset.pad(64) + raw.zext.asSInt.pad(64)
@@ -766,7 +816,7 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     }
 
     is(sNextVert) {
-      when(vfetch + 1.U === nVerts) {
+      when(vfetch + 1.U === nFetch) {
         state := sClipStart
       }.otherwise {
         vfetch := vfetch + 1.U
@@ -777,14 +827,15 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
     // ---- Sutherland-Hodgman: one edge per cycle, six planes ---------------
     is(sClipStart) {
       for (k <- 0 until 3) {
-        when(k.U < nVerts) { poly(0)(k) := inV(k) }
+        when(k.U < nVerts) { poly(0)(k) := pickV(k) }
       }
       // Vulkan's flat provoking vertex: the last vertex by default. Points
       // have a single vertex; lines use the second vertex (LAST_VERTEX) or
-      // the first (FIRST_VERTEX); triangles keep the existing rule.
-      provPayload := Mux(isPoint, inV(0).payload,
-        Mux(isLine, Mux(provokingLast, inV(1).payload, inV(0).payload),
-          Mux(provokingLast, inV(2).payload, inV(0).payload)))
+      // the first (FIRST_VERTEX); triangles keep the existing rule. The main
+      // primitive's last vertex is p2/p4 for adjacency lines/triangles.
+      provPayload := Mux(isPoint, pickV(0).payload,
+        Mux(isLine, Mux(provokingLast, pickV(1).payload, pickV(0).payload),
+          Mux(provokingLast, pickV(2).payload, pickV(0).payload)))
       srcSel := 0.U
       nPoly := nVerts
       iEdge := 0.U
@@ -793,15 +844,15 @@ class PrimitiveAssembler(c: AuroraConfig) extends Module {
       // is unaffected.
       plane := Mux(depthClamp, 2.U, 0.U)
       outPoly := 0.U
-      val vfin = inV(0).finite &&
-        Mux(isPoint, true.B, inV(1).finite) &&
-        Mux(isTri, inV(2).finite, true.B)
+      val vfin = pickV(0).finite &&
+        Mux(isPoint, true.B, pickV(1).finite) &&
+        Mux(isTri, pickV(2).finite, true.B)
       // Points are clipped only by the near/far depth range: a point has no
       // area, so there is no guard-band or polygon intersection. A point
       // exactly on a depth plane is kept. w must be positive for the divide.
-      val pointOk = (inV(0).w > 0.S) &&
+      val pointOk = (pickV(0).w > 0.S) &&
         Mux(depthClamp, true.B,
-          (inV(0).z >= 0.S) && ((inV(0).w - inV(0).z) >= 0.S))
+          (pickV(0).z >= 0.S) && ((pickV(0).w - pickV(0).z) >= 0.S))
       when(!vfin) {
         state := sNextTri
       }.elsewhen(isPoint) {

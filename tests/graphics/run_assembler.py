@@ -508,6 +508,113 @@ def main() -> int:
                     (-0.53125, -0.53125, 0.5, 2.0)],
              attrs=[(0.0, 0.25, 0.5, 1.0), (1.0, 0.75, 0.5, 0.0)],
              payloads=[0x11, 0x22]),
+        # G6.1 adjacency topologies. Adjacency vertices are fetched/validated
+        # but never rasterized: the main line/triangle geometry matches the
+        # base topology exactly while payloads prove the main primitive's
+        # provoking vertex.
+        dict(name="line_list_adjacency", topology="line_list_adjacency",
+             verts=[(0.75, 0.75, 0.5, 1.0),
+                    (-0.90625, -0.65625, 0.5, 1.0),
+                    (-0.59375, -0.65625, 0.5, 1.0),
+                    (-0.75, -0.75, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44]),
+        dict(name="line_strip_adjacency", topology="line_strip_adjacency",
+             verts=[(0.8, 0.8, 0.5, 1.0),
+                    (-0.84375, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.84375, 0.5, 1.0),
+                    (-0.71875, -0.71875, 0.5, 1.0),
+                    (-0.59375, -0.71875, 0.5, 1.0),
+                    (-0.8, 0.8, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+        dict(name="triangle_list_adjacency",
+             topology="triangle_list_adjacency",
+             verts=[(-0.5, -0.5, 0.5, 1.0),
+                    (0.75, 0.75, 0.5, 1.0),
+                    (0.5, -0.5, 0.5, 1.0),
+                    (-0.75, 0.75, 0.5, 1.0),
+                    (0.0, 0.5, 0.5, 1.0),
+                    (0.75, -0.75, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+        dict(name="triangle_list_adjacency_prov_first",
+             topology="triangle_list_adjacency", provoking_last=False,
+             verts=[(-0.5, -0.5, 0.5, 1.0),
+                    (0.75, 0.75, 0.5, 1.0),
+                    (0.5, -0.5, 0.5, 1.0),
+                    (-0.75, 0.75, 0.5, 1.0),
+                    (0.0, 0.5, 0.5, 1.0),
+                    (0.75, -0.75, 0.5, 1.0)],
+             payloads=[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]),
+        dict(name="triangle_strip_adjacency",
+             topology="triangle_strip_adjacency",
+             verts=[(-0.7, -0.6, 0.5, 1.0),
+                    (0.9, 0.9, 0.5, 1.0),
+                    (0.0, -0.6, 0.5, 1.0),
+                    (-0.9, 0.9, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0),
+                    (0.9, -0.9, 0.5, 1.0),
+                    (0.0, 0.6, 0.5, 1.0),
+                    (-0.9, -0.9, 0.5, 1.0)],
+             payloads=[0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3, 0x44, 0xA4]),
+        dict(name="triangle_strip_adjacency_cull",
+             topology="triangle_strip_adjacency", cull_back=True,
+             front_ccw=False,
+             verts=[(-0.7, -0.6, 0.5, 1.0),
+                    (0.9, 0.9, 0.5, 1.0),
+                    (0.0, -0.6, 0.5, 1.0),
+                    (-0.9, 0.9, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0),
+                    (0.9, -0.9, 0.5, 1.0),
+                    (0.0, 0.6, 0.5, 1.0),
+                    (-0.9, -0.9, 0.5, 1.0)],
+             payloads=[0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3, 0x44, 0xA4]),
+        # Indexed adjacency with vertexOffset/vertexBaseIndex/firstIndex and a
+        # shared adjacency index. Main slots (0,2,4) resolve to raw records
+        # 1,3,5; raw[0] is unused, raw[2/4/6] are adjacency only.
+        dict(name="indexed_tri_adj_voffset",
+             topology="triangle_list_adjacency", index_format=1,
+             first_index=1, vertex_offset=2, vertex_base_index=1,
+             verts=[(0.75, 0.75, 0.5, 1.0),
+                    (-0.5, -0.5, 0.5, 1.0),
+                    (0.8, 0.8, 0.5, 1.0),
+                    (0.5, -0.5, 0.5, 1.0),
+                    (-0.8, 0.8, 0.5, 1.0),
+                    (0.0, 0.5, 0.5, 1.0),
+                    (0.8, -0.8, 0.5, 1.0)],
+             indices=[0xDEADBEEF, 0, 1, 2, 3, 4, 1],
+             payloads=[0x99, 0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3]),
+        # Line-strip-with-adjacency restart: two segments (4 and 5 indices)
+        # with segment-local windows and reset values never fetched.
+        dict(name="restart_line_adjacency",
+             topology="line_strip_adjacency", index_format=0,
+             restart=True,
+             verts=[(0.8, 0.8, 0.5, 1.0),
+                    (-0.90625, -0.65625, 0.5, 1.0),
+                    (-0.59375, -0.65625, 0.5, 1.0),
+                    (-0.75, -0.75, 0.5, 1.0),
+                    (0.75, -0.75, 0.5, 1.0),
+                    (0.75, 0.75, 0.5, 1.0),
+                    (-0.34375, 0.34375, 0.5, 1.0),
+                    (-0.34375, 0.59375, 0.5, 1.0),
+                    (-0.09375, 0.59375, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 0xFFFF, 4, 5, 6, 7, 8],
+             payloads=[0x01, 0x11, 0x22, 0x02, 0x03,
+                       0x33, 0x44, 0x55, 0x66]),
+        # Triangle-strip-with-adjacency restart: each segment has 8 indices
+        # (two primitives); the second segment restarts at even parity.
+        dict(name="restart_triangle_strip_adjacency",
+             topology="triangle_strip_adjacency", index_format=0,
+             restart=True, cull_back=True, front_ccw=False,
+             verts=[(-0.7, -0.6, 0.5, 1.0),
+                    (0.9, 0.9, 0.5, 1.0),
+                    (0.0, -0.6, 0.5, 1.0),
+                    (-0.9, 0.9, 0.5, 1.0),
+                    (-0.7, 0.6, 0.5, 1.0),
+                    (0.9, -0.9, 0.5, 1.0),
+                    (0.0, 0.6, 0.5, 1.0),
+                    (-0.9, -0.9, 0.5, 1.0)],
+             indices=[0, 1, 2, 3, 4, 5, 6, 7, 0xFFFF,
+                      0, 1, 2, 3, 4, 5, 6, 7],
+             payloads=[0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3, 0x44, 0xA4]),
     ]
 
     image = bytearray(IMAGE_BYTES)
@@ -537,8 +644,9 @@ def main() -> int:
                 None if attrs2 is None else attrs2[i], attr2_offset
             )
         topology = case.get("topology", "list")
-        prim_kind = {"point": 1, "line_list": 2, "line_strip": 2}.get(
-            topology, 0)
+        prim_kind = {"point": 1, "line_list": 2, "line_strip": 2,
+                     "line_list_adjacency": 2,
+                     "line_strip_adjacency": 2}.get(topology, 0)
         point_size = int(round(case.get("point_size", 1.0) * 65536.0))
         indices = case.get("indices")
         indexed = indices is not None
@@ -625,7 +733,11 @@ def main() -> int:
             if prim_kind != 0:
                 tail += ["K", prim_kind, point_size]
             tail += ["P", {"list": 0, "strip": 1, "fan": 2, "point": 3,
-                           "line_list": 4, "line_strip": 5}[topology],
+                           "line_list": 4, "line_strip": 5,
+                           "line_list_adjacency": 6,
+                           "line_strip_adjacency": 7,
+                           "triangle_list_adjacency": 8,
+                           "triangle_strip_adjacency": 9}[topology],
                      prim_count, 1 if indexed else 0,
                      f"0x{index_base:x}" if indexed else 0,
                      1 if index_format else 0, first_index, vertex_offset,
@@ -828,6 +940,107 @@ def main() -> int:
           expected["scissor_empty"][1] == []
           and read_u32(f"{args.out}/scissor_empty_count.bin") == 0,
           "zero-width scissor produced an empty fragment stream")
+    # G6.1 adjacency evidence: main geometry matches the corresponding base
+    # topology and provoking payloads come only from main vertices.
+    adj_line = {(x, y) for x, y, _ in expected["line_list_adjacency"][1]}
+    base_line = {(x, y) for x, y, _ in expected["line_horizontal"][1]}
+    check("line-list adjacency rasterizes only the main line",
+          adj_line == base_line and len(adj_line) > 0,
+          f"{len(adj_line)} pixels match the base line list")
+    adj_lstrip = {(x, y) for x, y, _ in
+                  expected["line_strip_adjacency"][1]}
+    base_lstrip = {(x, y) for x, y, _ in expected["line_strip_shared"][1]}
+    check("line-strip adjacency rasterizes only main segments",
+          adj_lstrip == base_lstrip and len(adj_lstrip) > 0,
+          f"{len(adj_lstrip)} pixels match the base line strip")
+    adj_tri = {(x, y) for x, y, _ in
+               expected["triangle_list_adjacency"][1]}
+    base_tri = {(x, y) for x, y, _ in expected["prov_last"][1]}
+    check("triangle-list adjacency main triangle matches base topology",
+          adj_tri == base_tri and len(adj_tri) > 0,
+          f"{len(adj_tri)} pixels match the base triangle list")
+    adj_strip = {(x, y) for x, y, _ in
+                 expected["triangle_strip_adjacency"][1]}
+    base_strip = {(x, y) for x, y, _ in expected["strip_quad"][1]}
+    check("triangle-strip adjacency main triangles match base strip",
+          adj_strip == base_strip and len(adj_strip) > 0,
+          f"{len(adj_strip)} pixels match the base triangle strip")
+    adj_strip_cull = {(x, y) for x, y, _ in
+                      expected["triangle_strip_adjacency_cull"][1]}
+    base_strip_cull = {(x, y) for x, y, _ in
+                       expected["strip_quad_cull"][1]}
+    check("triangle-strip adjacency winding/culling matches base strip",
+          adj_strip_cull == base_strip_cull,
+          f"{len(adj_strip_cull)} pixels after culling")
+    adj_list_records = open(
+        f"{args.out}/triangle_list_adjacency_records.bin", "rb").read()
+    adj_list_first_records = open(
+        f"{args.out}/triangle_list_adjacency_prov_first_records.bin",
+        "rb").read()
+    check("triangle-list adjacency provoking comes from main p4/p0",
+          struct.unpack_from("<I", adj_list_records, 16)[0] == 0x55
+          and struct.unpack_from("<I", adj_list_first_records, 16)[0] == 0x11,
+          "LAST=p4 (fifth window vertex), FIRST=p0 (first)")
+    lstrip_records = open(
+        f"{args.out}/line_strip_adjacency_records.bin", "rb").read()
+    lstrip_payloads = [struct.unpack_from("<I", lstrip_records,
+                                          t * 128 + 16)[0]
+                       for t in range(3)]
+    check("line-strip adjacency provoking uses main slots 1,2",
+          lstrip_payloads == [0x33, 0x44, 0x55],
+          f"provoking payloads {[hex(p) for p in lstrip_payloads]}")
+    idx_adj = {(x, y) for x, y, _ in
+               expected["indexed_tri_adj_voffset"][1]}
+    check("indexed adjacency firstIndex/vertexOffset/base is exact",
+          idx_adj == base_tri and len(idx_adj) > 0,
+          f"{len(idx_adj)} pixels match the base triangle list")
+    rl_records = open(
+        f"{args.out}/restart_line_adjacency_records.bin", "rb").read()
+    rl_payloads = [struct.unpack_from("<I", rl_records,
+                                      t * 128 + 16)[0]
+                   for t in range(3)]
+    check("line-strip adjacency restart resets segment windows",
+          rl_payloads == [0x22, 0x44, 0x55],
+          f"provoking payloads {[hex(p) for p in rl_payloads]}")
+    rt_count = read_u32(
+        f"{args.out}/restart_triangle_strip_adjacency_tris.bin")
+    rt_ids = expected["restart_triangle_strip_adjacency"][0].primitive_ids
+    check("triangle-strip adjacency restart resets winding parity",
+          rt_count == 4 and rt_ids == [0, 1, 2, 3],
+          f"{rt_count} triangles, primitive ids {rt_ids}")
+
+    # Directed out-of-range adjacency vertex fault: the main slots point at
+    # valid staged records 0,2,4 but the trailing adjacency index 9 is past
+    # vertex_count=5. Fetching only the main triangle would not fault.
+    fault_script = os.path.join(args.out, "assembler_fault.sim")
+    open(fault_script, "w").write(
+        f"L 0x0 0x1 0x1 0x{CONST:x} 0x0\n"
+        f"A 0x18000 5 {IN_STRIDE} 0x{0x1c000:x} 0x1b000 0x1d000 "
+        f"{VP.x} {VP.y} {VP.width} {VP.height} "
+        f"{VP.depth_min} {VP.depth_max} 0 0 1 2 {PAYLOAD_OFFSET} "
+        f"0x{0x1e000:x} 0x1b004 {WIDTH} {HEIGHT} "
+        f"0 0 {WIDTH} {HEIGHT} 0 0 0 1 K 0 65536 "
+        f"P 8 1 1 0x1a000 0 0 0 0 0\n")
+    fault_image = bytearray(image)
+    for i in range(5):
+        off = 0x18000 + i * IN_STRIDE
+        if off + IN_STRIDE <= len(fault_image):
+            fault_image[off:off + IN_STRIDE] = image_vertex(
+                (-0.5 + 0.25 * i, -0.5, 0.5, 1.0), 0x10 + i)
+    # out-of-range trailing adjacency index at slot 5 of the 6-index window
+    fault_indices = [0, 1, 2, 3, 4, 9]
+    for i, value in enumerate(fault_indices):
+        struct.pack_into("<H", fault_image, 0x1a000 + i * 2, value)
+    fault_image_path = os.path.join(args.out, "assembler_fault.img")
+    open(fault_image_path, "wb").write(fault_image)
+    fproc = subprocess.run(
+        [args.sim, "--image", fault_image_path, "--script", fault_script,
+         "--max-cycles", "200000", "--quiet"],
+        capture_output=True, text=True)
+    fault_log = fproc.stderr + fproc.stdout
+    check("out-of-range adjacency vertex faults the assembler",
+          fproc.returncode != 0 and "assemble FAULT" in fault_log,
+          "full 6-vertex adjacency window is validated")
     print("assembler_rtl: PASS")
     return 0
 

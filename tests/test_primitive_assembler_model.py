@@ -273,7 +273,68 @@ def topology_positions(topology: str, prim: int) -> tuple[int, int, int]:
         return (2 * prim, 2 * prim + 1, 2 * prim + 1)
     if topology == "line_strip":
         return (prim, prim + 1, prim + 1)
+    if topology == "line_list_adjacency":
+        # Four vertices per primitive [adj, v0, v1, adj]; only v0,v1 rasterize.
+        base = 4 * prim
+        return (base + 1, base + 2, base + 2)
+    if topology == "line_strip_adjacency":
+        # Segment-local window [j, j+1, j+2, j+3]; main line is slots 1,2.
+        return (prim + 1, prim + 2, prim + 2)
+    if topology == "triangle_list_adjacency":
+        # Six vertices [v0, a, v1, a, v2, a]; main triangle is 0,2,4.
+        base = 6 * prim
+        return (base, base + 2, base + 4)
+    if topology == "triangle_strip_adjacency":
+        # Six-vertex window advancing by two; Vulkan p0,p2,p4 order swaps the
+        # last two main vertices on odd primitives.
+        base = 2 * prim
+        if prim & 1:
+            return (base, base + 4, base + 2)
+        return (base, base + 2, base + 4)
     raise ValueError(f"unknown topology {topology!r}")
+
+
+def topology_fetch_count(topology: str) -> int:
+    """Number of index/window slots fetched per primitive (adjacency window)."""
+    if topology == "point":
+        return 1
+    if topology in ("line_list", "line_strip"):
+        return 2
+    if topology in ("line_list_adjacency", "line_strip_adjacency"):
+        return 4
+    if topology in ("triangle_list_adjacency",
+                    "triangle_strip_adjacency"):
+        return 6
+    if topology in ("list", "strip", "fan"):
+        return 3
+    raise ValueError(f"unknown topology {topology!r}")
+
+
+def topology_fetch_positions(topology: str, prim: int) -> tuple[int, ...]:
+    """Index positions of every vertex fetched for ``prim``.
+
+    Adjacency topologies fetch their full 4- or 6-vertex window even though
+    only the main line/triangle is rasterized. Triangle strips with adjacency
+    fetch the six consecutive segment-local slots starting at 2*prim.
+    """
+    if topology == "point":
+        return (prim,)
+    if topology == "line_list":
+        return (2 * prim, 2 * prim + 1)
+    if topology == "line_strip":
+        return (prim, prim + 1)
+    if topology == "line_list_adjacency":
+        base = 4 * prim
+        return (base, base + 1, base + 2, base + 3)
+    if topology == "line_strip_adjacency":
+        return (prim, prim + 1, prim + 2, prim + 3)
+    if topology == "triangle_list_adjacency":
+        base = 6 * prim
+        return (base, base + 1, base + 2, base + 3, base + 4, base + 5)
+    if topology == "triangle_strip_adjacency":
+        base = 2 * prim
+        return (base, base + 1, base + 2, base + 3, base + 4, base + 5)
+    return topology_positions(topology, prim)
 
 
 def index_reset_value(index_format: int) -> int:
@@ -307,7 +368,8 @@ def primitive_slots(
                 topology,
                 (len(indices) - first_index) if indices is not None else 0)
         return [topology_positions(topology, t) for t in range(count)]
-    if topology == "list":
+    if topology in ("list", "point", "line_list",
+                    "line_list_adjacency", "triangle_list_adjacency"):
         raise ValueError("primitive restart is defined for strips/fans")
     if indices is None:
         raise ValueError("primitive restart needs an index list")
@@ -323,6 +385,19 @@ def primitive_slots(
             # is duplicated into the unused third slot.
             for j in range(max(0, length - 1)):
                 slots.append((begin + j, begin + j + 1, begin + j + 1))
+        elif topology == "line_strip_adjacency":
+            # Each segment of N vertices produces max(0, N-3) adjacency lines;
+            # the segment-local window advances by one vertex.
+            for j in range(max(0, length - 3)):
+                slots.append((begin + j + 1, begin + j + 2, begin + j + 2))
+        elif topology == "triangle_strip_adjacency":
+            # max(0, floor((N-4)/2)) triangles with segment-local parity.
+            for i2 in range(max(0, (length - 4) // 2)):
+                base = begin + 2 * i2
+                if i2 & 1:
+                    slots.append((base, base + 4, base + 2))
+                else:
+                    slots.append((base, base + 2, base + 4))
         else:
             for j in range(max(0, length - 2)):
                 if topology == "strip":
@@ -350,6 +425,14 @@ def primitive_count(topology: str, count: int, *,
         return count // 2
     if topology == "line_strip":
         return max(0, count - 1)
+    if topology == "line_list_adjacency":
+        return count // 4
+    if topology == "line_strip_adjacency":
+        return max(0, count - 3)
+    if topology == "triangle_list_adjacency":
+        return count // 6
+    if topology == "triangle_strip_adjacency":
+        return max(0, (count - 4) // 2)
     return max(0, count - 2)
 
 
@@ -418,7 +501,8 @@ def assemble(
     prim_ids: list[int] = []
     provoking: list[int] = []
     point = topology == "point"
-    line = topology in ("line_list", "line_strip")
+    line = topology in ("line_list", "line_strip",
+                        "line_list_adjacency", "line_strip_adjacency")
     for t in range(prim_count):
         count = 1 if point else (2 if line else 3)
         verts = [raw[slot(t, k)] for k in range(count)]
@@ -610,6 +694,21 @@ class TestTopology(unittest.TestCase):
         self.assertEqual(topology_positions("point", 2), (2, 2, 2))
         self.assertEqual(topology_positions("line_list", 2), (4, 5, 5))
         self.assertEqual(topology_positions("line_strip", 2), (2, 3, 3))
+        self.assertEqual(topology_positions("line_list_adjacency", 1),
+                         (5, 6, 6))
+        self.assertEqual(topology_positions("line_strip_adjacency", 2),
+                         (3, 4, 4))
+        self.assertEqual(topology_positions("triangle_list_adjacency", 1),
+                         (6, 8, 10))
+        self.assertEqual(topology_positions("triangle_strip_adjacency", 0),
+                         (0, 2, 4))
+        self.assertEqual(topology_positions("triangle_strip_adjacency", 1),
+                         (2, 6, 4))
+        self.assertEqual(primitive_count("line_list_adjacency", 9), 2)
+        self.assertEqual(primitive_count("line_strip_adjacency", 6), 3)
+        self.assertEqual(primitive_count("triangle_list_adjacency", 13), 2)
+        self.assertEqual(primitive_count("triangle_strip_adjacency", 7), 1)
+        self.assertEqual(primitive_count("triangle_strip_adjacency", 8), 2)
         self.assertEqual(primitive_count("list", 8), 2)
         self.assertEqual(primitive_count("strip", 5), 3)
         self.assertEqual(primitive_count("fan", 2), 0)
@@ -726,3 +825,33 @@ class TestTopology(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+    def test_adjacency_assembly_and_restart(self) -> None:
+        # Triangle list adjacency: main vertices are window slots 0,2,4.
+        verts = [(-0.5, -0.5, 0.5, 1.0), (0.8, 0.8, 0.5, 1.0),
+                 (0.5, -0.5, 0.5, 1.0), (-0.8, 0.8, 0.5, 1.0),
+                 (0.0, 0.5, 0.5, 1.0), (0.8, -0.8, 0.5, 1.0)]
+        model = assemble(verts, topology="triangle_list_adjacency",
+                         payloads=[0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3])
+        self.assertEqual(len(model.triangles), 1)
+        self.assertEqual(model.triangles[0][0].payload, 0x33)
+        first = assemble(verts, topology="triangle_list_adjacency",
+                         provoking_last=False,
+                         payloads=[0x11, 0xA1, 0x22, 0xA2, 0x33, 0xA3])
+        self.assertEqual(first.triangles[0][0].payload, 0x11)
+        # Line list adjacency: [adj, v0, v1, adj].
+        line = assemble(verts[:4], topology="line_list_adjacency",
+                        payloads=[0x11, 0x22, 0x33, 0x44])
+        self.assertEqual(len(line.triangles), 1)
+        self.assertEqual(line.triangles[0][0].payload, 0x33)
+        # Restart splits adjacency strips into segment-local windows.
+        indices = [0, 1, 2, 3, 0xFFFF, 0, 1, 2, 3]
+        slots = primitive_slots("line_strip_adjacency", indices=indices,
+                                restart=True)
+        self.assertEqual(slots, [(1, 2, 2), (6, 7, 7)])
+        indices = [0, 1, 2, 3, 4, 5, 6, 7, 0xFFFF,
+                   0, 1, 2, 3, 4, 5, 6, 7]
+        slots = primitive_slots("triangle_strip_adjacency", indices=indices,
+                                restart=True)
+        self.assertEqual(slots, [(0, 2, 4), (2, 6, 4),
+                                 (9, 11, 13), (11, 15, 13)])
+

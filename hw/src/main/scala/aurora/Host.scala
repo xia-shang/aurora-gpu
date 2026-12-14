@@ -325,7 +325,8 @@ object HostRegs {
   val ASM_DBG = 0x2050            // RO assembler FSM state
   val ASM_ATTR_OFF = 0x2054       // G6.2 varying block byte offset (0 = off)
   val ASM_ATTR2_OFF = 0x2058      // G6.2 second varying block (0 = 128-byte ABI)
-  // G6.1b input assembly: topology 0 list / 1 strip / 2 fan, the number of
+  // G6.1b input assembly: 4-bit topology (0 list / 1 strip / 2 fan / 3 point /
+  // 4 line list / 5 line strip / 6..9 adjacency), the number of
   // primitives derived from the vertex (or index) count, and the optional
   // index buffer (UINT16/UINT32, firstIndex, vertexOffset, staged base index).
   val ASM_TOPOLOGY = 0x205c
