@@ -1015,6 +1015,16 @@ int main(int argc, char **argv) {
     runModelCase(ifmt == 2 ? "RGBA8_UINT nearest sample"
                            : "RGBA8_SINT nearest sample", di, false, false,
                  0x1, u, v);
+    // Integer TLD out-of-range still faults with code 3.
+    {
+      int oobx = 4, ooby = 0;
+      std::memcpy(&u[0], &oobx, 4);
+      std::memcpy(&v[0], &ooby, 4);
+      Sample ob = runTmu(true, 0x900, 0x1, u, v);
+      check(ob.fault && ob.code == 3,
+            ifmt == 2 ? "RGBA8_UINT TLD out-of-range faults code 3"
+                      : "RGBA8_SINT TLD out-of-range faults code 3");
+    }
     // Integer CLAMP_TO_BORDER returns integer 0/1 channels (never F32 bits).
     for (uint32_t border = 0; border < 3; border++) {
       Desc db = di;
