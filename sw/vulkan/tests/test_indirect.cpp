@@ -10,7 +10,7 @@
 //     buffer, clamped to maxDrawCount/maxDrawIndirectCount);
 //   * vkCmdDispatchIndirect against vkCmdDispatch, word-for-word output;
 //   * record-time validation failures (offset, range, usage, stride, limit)
-//     and the submit-time instance-count rejection.
+//     and the submit-time instance-count-limit rejection.
 //
 // Modes (argv[1]):
 //   graphics         positive image differential, writes AURORA_VK_INDIRECT_OUT
@@ -881,8 +881,9 @@ bool test_negative_graphics(Ctx& ctx) {
     EXPECT(covered == 0, "invalid indirect draws draw nothing");
 
     // Submit-time instance rejection: read at execution time, so this is the
-    // only way to observe it.  It fails the submit and marks the device lost.
-    VkDrawIndirectCommand inst{3, 2, 0, 0};
+    // only way to observe it.  instanceCount 1..64 is supported; 65 exceeds
+    // the backend limit and fails the submit.
+    VkDrawIndirectCommand inst{3, 65, 0, 0};
     std::memcpy(indirect.mapped, &inst, sizeof inst);
     if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo bi{};
@@ -909,9 +910,10 @@ bool test_negative_graphics(Ctx& ctx) {
     si.commandBufferCount = 1;
     si.pCommandBuffers = &ctx.cb;
     VkResult r = vkQueueSubmit(ctx.queue, 1, &si, VK_NULL_HANDLE);
-    std::printf("test_indirect: instanceCount=2 submit -> %d\n",
+    std::printf("test_indirect: instanceCount=65 submit -> %d\n",
                 static_cast<int>(r));
-    EXPECT(r != VK_SUCCESS, "instanceCount=2 is rejected at execution");
+    EXPECT(r != VK_SUCCESS,
+           "instanceCount above the backend limit is rejected at execution");
     ok = ok && r != VK_SUCCESS && covered == 0;
 
     destroy_buffer(ctx, readback);

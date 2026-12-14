@@ -309,6 +309,24 @@ foreach(pair "vert:vertex" "frag:fragment")
     DEPENDS "${DEMO_SPV_DIR}/triangle.${ext}.spv")
 endforeach()
 
+# G6.10 instancing: per-vertex triangle + divisor-driven per-instance attribute
+# and gl_InstanceIndex.
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/instancing.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/instancing.${ext}"
+            -o "${DEMO_SPV_DIR}/instancing.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/instancing.${ext}"
+    COMMENT "glslangValidator instancing.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_instancing_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/instancing.${ext}.spv")
+endforeach()
+
 # G6.9 multiple render targets: one fragment shader writing locations 0..3.
 add_custom_command(
   OUTPUT "${DEMO_SPV_DIR}/mrt.frag.spv"
@@ -694,6 +712,7 @@ target_link_libraries(test_graphics PRIVATE vulkan_aurora)
 target_compile_definitions(test_graphics PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_graphics shader_triangle_vert shader_triangle_frag
+                 shader_instancing_vert shader_instancing_frag
   shader_depth_tri_vert shader_depth_tri_frag shader_discard_frag
   shader_frontfacing_frag shader_flat_varying_vert shader_flat_varying_frag
   shader_persp_vert shader_persp_frag shader_persp2_vert shader_persp2_frag
@@ -1047,6 +1066,15 @@ if(Python3_Interpreter_FOUND)
             "$<TARGET_FILE:test_graphics>"
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}")
+  # G6.10: instancing (instanceCount/firstInstance, divisor 1 and 2,
+  # gl_InstanceIndex, direct vs indirect, zero-count no-op) RefBackend vs RTL
+  # byte-exact. Skips without AURORA_SIM.
+  add_test(NAME instancing_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_instancing_rtl.py"
+            "$<TARGET_FILE:test_graphics>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
   # G6.3: early-Z depth-test-only pass on the RTL 1x depth path. A near then
   # far draw must produce a byte-identical image and a real FS-invocation drop.
   add_test(NAME earlyz_rtl
@@ -1121,7 +1149,7 @@ if(Python3_Interpreter_FOUND)
     ENVIRONMENT "AURORA_VK_QUERIES=1")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
-                       indexed_rtl earlyz_rtl hiz_rtl msaa_rtl
+                       indexed_rtl earlyz_rtl hiz_rtl msaa_rtl instancing_rtl
                        msaa_pipeline_rtl rop_v2_rtl mrt_rtl indirect_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
