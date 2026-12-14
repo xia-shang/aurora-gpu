@@ -469,6 +469,23 @@ struct RopJob {
     uint32_t clear_color1 = 0;
     uint32_t clear_depth = 0;
     uint32_t clear_stencil = 0;
+    // G6.9 multiple render targets. `color_count` is 1..4 on the 1x path;
+    // target 0 uses the legacy color_base/color_format/blend_mode/write_mask
+    // fields and targets 1..3 use the fields below. The ROP reads the fragment
+    // stream once and writes every target from the same depth decision.
+    uint32_t color_count = 1;
+    uint64_t color_base1 = 0;
+    uint64_t color_base2 = 0;
+    uint64_t color_base3 = 0;
+    uint32_t color_format1 = 0;
+    uint32_t color_format2 = 0;
+    uint32_t color_format3 = 0;
+    uint32_t blend_mode1 = 0;
+    uint32_t blend_mode2 = 0;
+    uint32_t blend_mode3 = 0;
+    uint32_t write_mask1 = 0xF;
+    uint32_t write_mask2 = 0xF;
+    uint32_t write_mask3 = 0xF;
     // G6.5 fixed-pattern MSAA. `samples` is 1, 4 or 8; at 4x/8x colour and
     // depth are N interleaved u32 samples per pixel and the ROP writes the
     // exact average into `resolve_base` when `resolve_enable` is set.

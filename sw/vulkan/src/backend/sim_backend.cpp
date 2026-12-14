@@ -1220,14 +1220,40 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
             return failure(FaultCode::PageFault, "fragment count word: " + err);
     }
     const uint64_t sample_count = job_msaa ? static_cast<uint64_t>(job.samples) : 1u;
+    if (job.color_count < 1 || job.color_count > 4)
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL ROP accepts 1..4 colour attachments");
+    if (job.color_count > 1 && (job_msaa || job.resolve_enable))
+        return failure(FaultCode::IllegalInstruction,
+                       "the RTL ROP supports MRT only on the 1x path without "
+                       "an MSAA resolve");
     // G6.8: colour formats other than RGBA8 are 1x render targets. RGBA16
-    // stores two u32 words per pixel.
+    // stores two u32 words per pixel. G6.9: every attachment is mapped; the
+    // ROP script receives each base address and format.
     const uint64_t color_bpp =
         job_msaa ? 4u : (job.color_format == 3u ? 8u : 4u);
+    uint64_t color_img1 = 0, color_img2 = 0, color_img3 = 0;
     if ((!clear || (job.clear_mask & 1u)) &&
         !map_address(rel, job.color_base, pixels * color_bpp,
                      &color_img, &err))
         return failure(FaultCode::PageFault, "colour attachment: " + err);
+    const uint64_t color_bpps[4] = {
+        color_bpp, job.color_format1 == 3u ? 8u : 4u,
+        job.color_format2 == 3u ? 8u : 4u,
+        job.color_format3 == 3u ? 8u : 4u};
+    const uint64_t color_bases[4] = {job.color_base, job.color_base1,
+                                     job.color_base2, job.color_base3};
+    uint64_t* color_imgs[4] = {&color_img, &color_img1, &color_img2,
+                               &color_img3};
+    if (!clear) {
+        for (uint32_t t = 1; t < job.color_count; ++t) {
+            if (!map_address(rel, color_bases[t], pixels * color_bpps[t],
+                             color_imgs[t], &err))
+                return failure(FaultCode::PageFault,
+                               "colour attachment " + std::to_string(t) +
+                                   ": " + err);
+        }
+    }
     // D24S8 keeps the stencil byte beside the depth word, so a stencil-only
     // draw/clear still needs the depth line mapped. D32 + separate stencil
     // maps its own u8 buffer below.
@@ -1289,7 +1315,20 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         std::to_string(job.depth_bounds_min) + " " +
         std::to_string(job.depth_bounds_max) + " " +
         std::to_string(job.depth_bias) + " " +
-        (job.hiz_enable ? "1" : "0") + "\n";
+        (job.hiz_enable ? "1" : "0") + " " +
+        std::to_string(job.color_count) + " " +
+        hex64(job.color_count > 1 ? color_img1 : 0) + " " +
+        std::to_string(job.color_format1 & 3u) + " " +
+        std::to_string(job.blend_mode1 & 0xFu) + " " +
+        std::to_string(job.write_mask1 & 0xFu) + " " +
+        hex64(job.color_count > 2 ? color_img2 : 0) + " " +
+        std::to_string(job.color_format2 & 3u) + " " +
+        std::to_string(job.blend_mode2 & 0xFu) + " " +
+        std::to_string(job.write_mask2 & 0xFu) + " " +
+        hex64(job.color_count > 3 ? color_img3 : 0) + " " +
+        std::to_string(job.color_format3 & 3u) + " " +
+        std::to_string(job.blend_mode3 & 0xFu) + " " +
+        std::to_string(job.write_mask3 & 0xFu) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
