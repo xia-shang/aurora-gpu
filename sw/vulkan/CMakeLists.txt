@@ -557,6 +557,33 @@ add_custom_command(
 add_custom_target(shader_integer_implicit ALL
   DEPENDS "${DEMO_SPV_DIR}/integer_implicit.frag.spv")
 
+# ----- G6.7 compute-based geometry staging shaders --------------------------
+add_custom_command(
+  OUTPUT "${DEMO_SPV_DIR}/geometry_stage.spv"
+  COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+          "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/geometry_stage.comp"
+          -o "${DEMO_SPV_DIR}/geometry_stage.spv"
+  DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/geometry_stage.comp"
+  COMMENT "glslangValidator geometry_stage.comp"
+  VERBATIM)
+add_custom_target(shader_geometry_stage ALL
+  DEPENDS "${DEMO_SPV_DIR}/geometry_stage.spv")
+foreach(pair "vert:vertex" "frag:fragment")
+  string(REPLACE ":" ";" parts "${pair}")
+  list(GET parts 0 ext)
+  list(GET parts 1 stage)
+  add_custom_command(
+    OUTPUT "${DEMO_SPV_DIR}/geometry_stage.${ext}.spv"
+    COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/geometry_stage.${ext}"
+            -o "${DEMO_SPV_DIR}/geometry_stage.${ext}.spv"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/geometry_stage.${ext}"
+    COMMENT "glslangValidator geometry_stage.${ext} (${stage})"
+    VERBATIM)
+  add_custom_target(shader_geometry_stage_${ext} ALL
+    DEPENDS "${DEMO_SPV_DIR}/geometry_stage.${ext}.spv")
+endforeach()
+
 # ----- compute storage-image shaders (G5) ----------------------------------
 foreach(shader storage_image storage_image_bad_format storage_image_robust
         storage_image_rtl)
@@ -834,6 +861,16 @@ target_compile_definitions(test_storage_images PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_storage_images shader_storage_image_rtl)
 add_test(NAME storage_images COMMAND test_storage_images)
+
+add_executable(test_geometry_staging tests/test_geometry_staging.cpp)
+target_include_directories(test_geometry_staging PRIVATE
+  "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_geometry_staging PRIVATE vulkan_aurora)
+target_compile_definitions(test_geometry_staging PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_geometry_staging shader_geometry_stage
+  shader_geometry_stage_vert shader_geometry_stage_frag)
+add_test(NAME geometry_staging_host COMMAND test_geometry_staging)
 
 add_executable(test_coopmat tests/test_coopmat.cpp)
 target_link_libraries(test_coopmat PRIVATE aurora_compiler_llvm aurora_backend)
@@ -1295,6 +1332,22 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/integer_rtl")
   set_tests_properties(texture_integer_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.7 compute-based geometry staging: a compute dispatch writes staged
+  # vertex/index device buffers, a buffer barrier orders them, and a real
+  # indexed draw consumes them.  RefBackend vs RTL dump (image + vertices +
+  # indices) byte-exact; records dispatch/barrier/draw cycles and bytes.
+  add_test(NAME geometry_staging_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_geometry_staging_rtl.py"
+            "$<TARGET_FILE:test_geometry_staging>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/geometry_staging_rtl"
+            "${AURORA_ROOT}")
+  set_tests_properties(geometry_staging_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

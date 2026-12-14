@@ -1,0 +1,96 @@
+#version 450
+// G6.7 compute-based geometry staging.
+//
+// Expands a 4-point control quad into a 4x4 grid of bilinear cells.  One
+// invocation owns one cell and writes that cell's 4 vertices (32-byte records:
+// xy position, rgb colour, pad) and 6 UINT32 indices into device buffers that
+// are then bound as the vertex/index buffers of a normal indexed draw.  The
+// kernel is deterministic and uses no atomics or shared memory.
+//
+// Bindings:
+//   0 control float[8]  = p00.xy, p10.xy, p01.xy, p11.xy (std430, 32 bytes)
+//   1 vertex  float[512] = 64 records x 8 floats (2048 bytes)
+//   2 index   uint[96]   = 16 cells x 6 indices (384 bytes)
+layout(local_size_x = 16) in;
+
+layout(std430, binding = 0) readonly buffer Control { float ctrl[]; };
+layout(std430, binding = 1) writeonly buffer OutVerts { float verts[]; };
+layout(std430, binding = 2) writeonly buffer OutIdx { uint idx[]; };
+
+vec2 eval_quad(float u, float v) {
+    float omu = 1.0 - u;
+    float omv = 1.0 - v;
+    float w00 = omu * omv;
+    float w10 = u * omv;
+    float w01 = omu * v;
+    float w11 = u * v;
+    float x = w00 * ctrl[0] + w10 * ctrl[2] + w01 * ctrl[4] + w11 * ctrl[6];
+    float y = w00 * ctrl[1] + w10 * ctrl[3] + w01 * ctrl[5] + w11 * ctrl[7];
+    return vec2(x, y);
+}
+
+void main() {
+    uint cell = gl_GlobalInvocationID.x;
+    uint cx = cell & 3u;
+    uint cy = cell >> 2;
+    float u0 = float(cx) * 0.25;
+    float v0 = float(cy) * 0.25;
+    float u1 = u0 + 0.25;
+    float v1 = v0 + 0.25;
+
+    // Per-cell colour: exact 0.25/0.75 combinations of the cell index bits.
+    float r = float(cell & 1u) * 0.5 + 0.25;
+    float g = float((cell >> 1) & 1u) * 0.5 + 0.25;
+    float b = float((cell >> 2) & 1u) * 0.5 + 0.25;
+
+    uint vb = cell * 32u;
+
+    vec2 p0 = eval_quad(u0, v0);
+    verts[vb + 0u] = p0.x;
+    verts[vb + 1u] = p0.y;
+    verts[vb + 2u] = r;
+    verts[vb + 3u] = g;
+    verts[vb + 4u] = b;
+    verts[vb + 5u] = 1.0;
+    verts[vb + 6u] = 0.0;
+    verts[vb + 7u] = 0.0;
+
+    vec2 p1 = eval_quad(u1, v0);
+    verts[vb + 8u] = p1.x;
+    verts[vb + 9u] = p1.y;
+    verts[vb + 10u] = r;
+    verts[vb + 11u] = g;
+    verts[vb + 12u] = b;
+    verts[vb + 13u] = 1.0;
+    verts[vb + 14u] = 0.0;
+    verts[vb + 15u] = 0.0;
+
+    vec2 p2 = eval_quad(u0, v1);
+    verts[vb + 16u] = p2.x;
+    verts[vb + 17u] = p2.y;
+    verts[vb + 18u] = r;
+    verts[vb + 19u] = g;
+    verts[vb + 20u] = b;
+    verts[vb + 21u] = 1.0;
+    verts[vb + 22u] = 0.0;
+    verts[vb + 23u] = 0.0;
+
+    vec2 p3 = eval_quad(u1, v1);
+    verts[vb + 24u] = p3.x;
+    verts[vb + 25u] = p3.y;
+    verts[vb + 26u] = r;
+    verts[vb + 27u] = g;
+    verts[vb + 28u] = b;
+    verts[vb + 29u] = 1.0;
+    verts[vb + 30u] = 0.0;
+    verts[vb + 31u] = 0.0;
+
+    uint ib = cell * 6u;
+    uint base = cell * 4u;
+    idx[ib + 0u] = base + 0u;
+    idx[ib + 1u] = base + 1u;
+    idx[ib + 2u] = base + 2u;
+    idx[ib + 3u] = base + 2u;
+    idx[ib + 4u] = base + 1u;
+    idx[ib + 5u] = base + 3u;
+}
