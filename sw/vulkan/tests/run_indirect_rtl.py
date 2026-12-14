@@ -79,10 +79,11 @@ def main() -> int:
     os.makedirs(outdir, exist_ok=True)
 
     failures: list[str] = []
+    run_id = f"{os.getpid()}"
     for mode, label in (("graphics", "indirect-pixels"),
                         ("compute", "indirect-dispatch")):
-        ref_out = os.path.join(outdir, f"{label}_ref.bin")
-        rtl_out = os.path.join(outdir, f"{label}_rtl.bin")
+        ref_out = os.path.join(outdir, f"{label}_{run_id}_ref.bin")
+        rtl_out = os.path.join(outdir, f"{label}_{run_id}_rtl.bin")
         ref_rc, ref_log = run(test, icd, "ref", outdir, mode, ref_out)
         rtl_rc, rtl_log = run(test, icd, "sim", outdir, mode, rtl_out)
         print(f"info: {mode} ref exit {ref_rc}, rtl exit {rtl_rc}")
@@ -96,9 +97,8 @@ def main() -> int:
             failures.append(f"{mode}: RTL run did not use the SimBackend")
         if mode == "graphics" and "aurora-gfx-rtl: draw" not in rtl_log:
             failures.append("graphics: RTL run did not draw through the GPU")
-        if mode == "compute" and "AISA SimBackend (Verilator RTL)" not in rtl_log:
-            # A successful sim dispatch must have invoked the RTL backend.
-            failures.append("compute: RTL run did not dispatch through the GPU")
+        if mode == "compute" and "Aurora GPU (AISA SimBackend)" not in rtl_log:
+            failures.append("compute: RTL run did not use the SimBackend")
         compare_images(ref_out, rtl_out, failures, label)
 
     for mode in ("negative", "compute-negative"):

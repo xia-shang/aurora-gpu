@@ -794,7 +794,8 @@ bool test_compute(Ctx& ctx) {
 bool record_rejected_graphics(Ctx& ctx, VkRenderPass rp, VkFramebuffer fb,
                               VkPipeline pipeline, VkBuffer vb, VkBuffer ib,
                               Buffer& indirect, Buffer& no_usage,
-                              Buffer& short_buf, VkBuffer count_buffer) {
+                              Buffer& short_buf, VkBuffer count_buffer,
+                              const Image& img, VkBuffer readback_buffer) {
     if (vkResetCommandBuffer(ctx.cb, 0) != VK_SUCCESS) return false;
     VkCommandBufferBeginInfo bi{};
     bi.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
@@ -828,6 +829,12 @@ bool record_rejected_graphics(Ctx& ctx, VkRenderPass rp, VkFramebuffer fb,
     vkCmdDrawIndirectCount(ctx.cb, indirect.buffer, 0, no_usage.buffer, 0, 1, 0);
     vkCmdDrawIndirectCount(ctx.cb, indirect.buffer, 0, count_buffer, 0, 65, 0);
     vkCmdEndRenderPass(ctx.cb);
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {kW, kH, 1};
+    vkCmdCopyImageToBuffer(ctx.cb, img.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+                           readback_buffer, 1, &region);
     VK_CHECK(vkEndCommandBuffer(ctx.cb));
     return submit(ctx);
 }
@@ -863,7 +870,7 @@ bool test_negative_graphics(Ctx& ctx) {
 
     bool ok = record_rejected_graphics(ctx, rp, fb, pipeline, vb.buffer,
                                        ib.buffer, indirect, no_usage, short_buf,
-                                       count.buffer);
+                                       count.buffer, img, readback.buffer);
     std::vector<uint8_t> px(static_cast<uint8_t*>(readback.mapped),
                             static_cast<uint8_t*>(readback.mapped) +
                                 kImageBytes);
@@ -1020,6 +1027,11 @@ int main(int argc, char** argv) {
     VkPhysicalDeviceProperties props{};
     vkGetPhysicalDeviceProperties(ctx.phys, &props);
     std::printf("physical device: %s\n", props.deviceName);
+    if (std::strcmp(mode, "graphics") == 0 ||
+        std::strcmp(mode, "compute") == 0) {
+        const char* path = std::getenv("AURORA_VK_INDIRECT_OUT");
+        if (path && path[0]) std::ofstream(path, std::ios::binary | std::ios::trunc);
+    }
     bool ok = true;
     if (std::strcmp(mode, "graphics") == 0) {
         ok = test_graphics(ctx);
