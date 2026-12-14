@@ -3,7 +3,7 @@ Status: **a bring-up Vulkan 1.3 compute + headless graphics subset exists** in
 `sw/vulkan/`: `libvulkan_aurora.so`, an ICD manifest, the LLVM-based SPIR-V→AISA compiler,
 a bit-accurate AISA reference backend, a software rasterizer and a depth-testing
 ROP for the fixed-function graphics stages. It is tested through the system
-Vulkan loader (72 CTest entries, of which the RTL rows and the tracked CTS row
+Vulkan loader (74 CTest entries, of which the RTL rows and the tracked CTS row
 skip when `aurora_sim`/`DEQP_VK_BIN` is absent; vecadd + saxpy + triangle +
 depth-tested cube + textured cube demos, plus compute **and a 64×64
 triangle/cube graphics slice** on the Verilator RTL model when `aurora_sim` is
@@ -67,6 +67,18 @@ to the host rasterizer.  The memory mapping, RTL instruction limits, the exact
 graphics subset and measured cycle counts are in
 [`vulkan-rtl-backend.md`](vulkan-rtl-backend.md) (§5).
 
+**Geometry staging (G6.7).**  There is no hardware geometry or tessellation
+stage and none is advertised: `geometryShader` and `tessellationShader` remain
+`VK_FALSE`, and pipelines with these stages, `pTessellationState` or adjacency
+topologies fail with `VK_ERROR_FEATURE_NOT_PRESENT`.  Geometry amplification
+runs on the GPU through the documented compute-staging contract: a compute
+dispatch writes device vertex/index buffers, a barrier orders the writes, and
+a normal indexed draw consumes them (including on `AURORA_VK_BACKEND=sim`).
+Memory/layout rules, barrier semantics, limits, measured cycles/bytes and the
+bounded proposal for a future hardware unit are in
+[`geometry-staging.md`](geometry-staging.md).  The host/RefBackend and RTL
+byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
+
 ## 1. Status
 | Area | Current | Target |
 |---|---|---|
@@ -85,8 +97,9 @@ graphics subset and measured cycle counts are in
 Vulkan 1.3 core, one physical device, one queue family
 (`GRAPHICS | COMPUTE | TRANSFER`), one queue. No surface/swapchain initially:
 rendering targets an application image, read back through a host-visible BO. No
-sparse resources, multiview, tessellation, geometry, ray tracing, video, or
-display engine.
+sparse resources, multiview, tessellation/geometry shader stages (use the
+compute-based staging path in [`geometry-staging.md`](geometry-staging.md)),
+ray tracing, video, or display engine.
 
 | Limit | v1 target | Basis |
 |---|---|---|
@@ -423,7 +436,7 @@ Supported graphics matrix (verified by `graphics_pipeline` + `demo_triangle` +
 |---|---|---|
 | Images | 2D, linear, RGBA8 UNORM colour (attachment/transfer) and D32_SFLOAT depth (depth attachment only), 1 mip/layer; colour/depth attachments at 1× or fixed-pattern 4×/8× (4×/8× attachment-only; MSAA colour is RGBA8, depth D32), device-local + host-visible | optimal tiling, sRGB/BGRA/float colour formats, D24S8/D16, mips, arrays, cubemaps, multisampled sampling/copy |
 | Render pass | 1–4 colour attachments (indices 0..N-1) + optional D32 depth at index N + optional per-attachment 1× colour resolves at indices N(+depth)+0..N-1 (all-or-none; single target keeps legacy index), per-attachment `CLEAR`/`LOAD`/`DONT_CARE` and `STORE`/`DONT_CARE`, 1 subpass, external/self dependencies accepted; 4×/8× MRT supports 1..4 RGBA8 targets + shared D32 depth, while MRT+MSAA with non-RGBA8/dynamic rendering stays rejected | >4 colour attachments, MRT with dynamic rendering, partial render-pass resolves, multiple subpasses, depth resolve, multiview |
-| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` (G6.11, 1× for points/lines), cull none/front/back (triangles only), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA) | adjacency topologies, wide lines (`lineWidth != 1`), stippling, MSAA points/lines or MSAA stencil, dynamic state, geometry/tessellation, stencil |
+| Pipeline | vertex + fragment SPIR-V → AISA, float vertex attributes (1–4 comps, locations 0–15, per-vertex bindings), static viewport/scissor, `TRIANGLE_LIST`/`TRIANGLE_STRIP`/`TRIANGLE_FAN`/`POINT_LIST`/`LINE_LIST`/`LINE_STRIP` (G6.11, 1× for points/lines), cull none/front/back (triangles only), depth test/write (all 8 compare ops on the host backend; `LESS`/`LESS_OR_EQUAL`/`ALWAYS`/`NEVER` on the RTL backend), push constants (offset 0), per-target blend/mask (nine ROP modes, also per sample at 4×/8× MSAA) | adjacency topologies, wide lines (`lineWidth != 1`), stippling, MSAA points/lines or MSAA stencil, dynamic state, geometry/tessellation stages (compute-based staging only, [`geometry-staging.md`](geometry-staging.md)), stencil |
 | Shading | straight-line/uniformly-branched vertex & fragment subset, `gl_Position`, `VertexIndex`, location varyings, perspective-correct interpolation | `FragCoord`, flat/integer varyings, clip/cull distance, sampling |
 | Readback | `vkCmdCopyImageToBuffer`, `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×/8×→1× colour, per attachment), mapped image memory | image↔image copies, blits, multisampled copies |
 

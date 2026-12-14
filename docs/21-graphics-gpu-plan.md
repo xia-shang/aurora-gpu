@@ -193,7 +193,11 @@ Safe parallel bundles:
   geometry, stencil, sRGB or mipmaps yet.
 - Vulkan ICD: compute + headless graphics subset, dynamic rendering/sync2,
   timeline semaphores (host + CP-fence RTL signal path), descriptor indexing
-  and BDA partly shipped; no CTS result.
+  and BDA partly shipped; no CTS result.  **G6.7 geometry staging** is the
+  documented compute-based path ([`geometry-staging.md`](geometry-staging.md)):
+  a compute shader expands control data into device vertex/index buffers and a
+  normal draw consumes them; there is no hardware GS/TS and
+  `geometryShader`/`tessellationShader` remain false/unadvertised.
 - 1 CU × 2 warps in the checked-in model; target 4 CUs × 4 schedulers × 16
   warps; RF/L1/L2/MSHR/slices/ECC/UMA/contexts remain.
 - Tensor/MMA/cooperative-matrix/LLM paths exist as legacy; out of scope.
@@ -201,7 +205,10 @@ Safe parallel bundles:
 ## 7. Immediate board slices
 
 - G6.1 primitive assembly/clipping; G6.2 rasterizer v2; G6.4 ROP v2; G6.5 RTL
-  MSAA; G6.6c TMU mips/formats; G6.6d 4 TMUs; G6.8 Vulkan graphics subset.
+  MSAA; G6.6c TMU mips/formats; G6.6d 4 TMUs; G6.7 compute-based geometry
+  staging (`geometry_staging_host`/`geometry_staging_rtl`, contract in
+  [`geometry-staging.md`](geometry-staging.md); no hardware GS/TS, features
+  stay false); G6.8 Vulkan graphics subset.
 - G3.2 4-scheduler/RF/collector; G3.4/G3.5 LSU/L1 v2.
 - G4.2b L2 ECC/sectors/controller; G4.3 coherence; G4.4c shared MMU/PASID;
   G4.6 UMA.
