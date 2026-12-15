@@ -474,6 +474,8 @@ struct Cmd {
         Draw,
         WriteTimestamp,
         ResetQueryPool,
+        BeginQuery,
+        EndQuery,
     } kind = Kind::Dispatch;
 
     // Dispatch snapshot (push constants are captured at record time, matching
@@ -555,6 +557,7 @@ struct Cmd {
     VkQueryPool_T* query_pool = nullptr;
     uint32_t query_index = 0;
     uint32_t query_count = 0;
+    VkQueryControlFlags query_flags = 0;
     VkPipelineStageFlags timestamp_stage = 0;
 };
 
@@ -581,6 +584,13 @@ struct VkCommandBuffer_T {
     VkFormat active_depth_format = VK_FORMAT_UNDEFINED;
     VkClearValue active_clear{};
     VkClearValue active_depth_clear{};
+    // G6.9b: one active occlusion query per recording command buffer and the
+    // render-pass/dynamic-rendering scope it was begun in (0 outside, 1 render
+    // pass, 2 dynamic rendering).
+    VkQueryPool_T* active_query_pool = nullptr;
+    uint32_t active_query_index = 0;
+    VkQueryControlFlags active_query_flags = 0;
+    int active_query_scope = 0;
     std::vector<Cmd> cmds;
 };
 
@@ -606,11 +616,15 @@ struct VkEvent_T {
     bool signaled = false;
 };
 
-// A query pool is a device-memory array of 64-bit results.  Only timestamp
-// queries are implemented; the RTL CP TIMESTAMP command is the execution path
-// on the simulator, the host steady clock on the reference backend.  Query
-// availability is tracked per index because submission is synchronous: a
-// query becomes available when the command buffer that writes it completes.
+// A query pool is a device-memory array of 64-bit results. Timestamp pools
+// use the RTL CP TIMESTAMP command on the simulator and the host steady clock
+// on the reference backend. Occlusion pools accumulate passed fragments (1x)
+// or passed samples (4x/8x) into the same u64 storage slot: the RTL ROP does a
+// real 64-bit device-memory increment, and SimBackend maps begin/end to CP
+// QUERY_BEGIN/QUERY_END commands. Pipeline-statistics pools remain rejected.
+// Query availability is tracked per index because submission is synchronous:
+// a query becomes available when its EndQuery executes and remains so until a
+// reset makes it unavailable again.
 struct VkQueryPool_T {
     ObjHeader h;
     VkDevice_T* device = nullptr;
@@ -618,6 +632,18 @@ struct VkQueryPool_T {
     uint32_t count = 0;
     uint64_t base = 0;  // device address of the result array
     std::vector<uint8_t> available;
+};
+
+// Execution-time query state shared across the commands of one command buffer
+// submission. Vulkan requires only one occlusion query active at a time; the
+// result address is captured at BeginQuery so draws between begin/end update
+// the same device-memory slot.
+struct QueryExecuteState {
+    bool active = false;
+    VkQueryPool_T* pool = nullptr;
+    uint32_t index = 0;
+    uint64_t result_addr = 0;
+    VkQueryControlFlags flags = 0;
 };
 
 struct VkDevice_T {
@@ -785,6 +811,9 @@ VkPhysicalDevice_T* physical_device() {
         // descriptor-indexing extension adds the non-uniform/partial/variable
         // binding flags below.
         f.shaderStorageBufferArrayDynamicIndexing = VK_TRUE;
+        // G6.9b: the occlusion counter is exact (64-bit accumulation), so the
+        // precise occlusion-query control flag is supported and advertised.
+        f.occlusionQueryPrecise = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -3108,7 +3137,7 @@ void host_blend_words16(uint32_t s0, uint32_t s1, uint32_t d0, uint32_t d1,
 // the format selects the storage (D32 float, packed D24S8, or D32 float +
 // separate stencil byte). Color0/color1 are the packed source words per
 // attachment (RGBA16 uses the pair, all other formats use color0).
-void host_rop_1x(const std::vector<VkImage_T*>& colors,
+bool host_rop_1x(const std::vector<VkImage_T*>& colors,
                  const std::vector<uint8_t*>& color_pixels,
                  const std::vector<uint32_t>& color_formats,
                  const std::vector<uint32_t>& blend_modes,
@@ -3216,7 +3245,7 @@ void host_rop_1x(const std::vector<VkImage_T*>& colors,
         }
     }
 
-    if (!pass) return;
+    if (!pass) return false;
     for (size_t t = 0; t < colors.size(); ++t) {
         VkImage_T* color = colors[t];
         const uint32_t color_format = color_formats[t];
@@ -3249,6 +3278,7 @@ void host_rop_1x(const std::vector<VkImage_T*>& colors,
             if (write_mask) std::memcpy(cp, &out, 4);
         }
     }
+    return true;
 }
 
 VkResult launch_graphics_kernel(VkDevice_T* device, const Cmd& cmd,
@@ -4226,7 +4256,7 @@ bool resolve_render_target(const Cmd& cmd, RenderTarget* t,
 // top-left coverage, scissor and every other pixel decision the hardware owns
 // stay in the hardware.
 VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
-                          std::string* error) {
+                          QueryExecuteState* qstate, std::string* error) {
     VkPipeline_T* p = cmd.pipeline;
     if (!p || p->kind != PipelineKind::Graphics) {
         *error = "vkCmdDraw without a bound graphics pipeline";
@@ -5231,6 +5261,12 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj2.depth_bounds_min = depth_bounds_min_raw;
     rj2.depth_bounds_max = depth_bounds_max_raw;
     rj2.depth_bias = depth_bias_units;
+    // G6.9b: only the final (late) ROP job accumulates the active occlusion
+    // query result counter; the early-Z pass above never receives it.
+    rj2.query_addr = (qstate && qstate->active && qstate->pool &&
+                      qstate->pool->type == VK_QUERY_TYPE_OCCLUSION)
+                         ? qstate->result_addr
+                         : 0;
     if (depth_image != nullptr) {
         if (depth_format == 1) {
             // Packed D24S8 is the ROP's native layout: operate in place.
@@ -5423,11 +5459,16 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     return VK_SUCCESS;
 }
 
-VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
+VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
+                      QueryExecuteState* qstate, std::string* error) {
     // The RTL backend drives the same vkCmdDraw through the A20 rasterizer and
     // ROP; there is no silent fallback to the host rasterizer.
     if (device->backend->rtl_graphics())
-        return execute_rtl_draw(device, cmd, error);
+        return execute_rtl_draw(device, cmd, qstate, error);
+    const bool query_active =
+        qstate && qstate->active && qstate->pool &&
+        qstate->pool->type == VK_QUERY_TYPE_OCCLUSION;
+    uint64_t query_count = 0;
     VkPipeline_T* p = cmd.pipeline;
     if (!p || p->kind != PipelineKind::Graphics) {
         *error = "vkCmdDraw without a bound graphics pipeline";
@@ -5897,7 +5938,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                         masks[t] = p->graphics.color_write_masks[t];
                 }
                 const VkStencilOpState& st = p->graphics.stencil;
-                host_rop_1x(
+                const bool passed = host_rop_1x(
                     target.colors, color_ptrs, color_formats, bmodes, masks,
                     word0s, word1s, depth_image, depth_format,
                     p->graphics.depth_test_enable,
@@ -5911,6 +5952,7 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                     static_cast<uint32_t>(st.depthFailOp),
                     static_cast<uint32_t>(st.passOp), x, y, depth,
                     reinterpret_cast<uint8_t*>(depth_pixels));
+                if (passed) ++query_count;
             } else {
                 if (i >= sample_info.size()) {
                     *error = "ROP: missing per-sample coverage for fragment " +
@@ -5983,6 +6025,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                         }
                     }
                     if (!pass) continue;
+                    // Occlusion query counts each covered sample that passes
+                    // the depth/stencil test (MSAA 4x/8x).
+                    ++query_count;
                     for (uint32_t t = 0; t < color_count; ++t) {
                         VkImage_T* ci = target.colors[t];
                         const uint64_t bpp =
@@ -6000,6 +6045,21 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd, std::string* error) {
                     }
                 }
             }
+        }
+    }
+    if (query_active && query_count != 0) {
+        uint64_t value = 0;
+        std::string qerr;
+        bool ok = device->memory.read(qstate->result_addr, &value,
+                                      sizeof value, &qerr);
+        if (ok) {
+            value += query_count;
+            ok = device->memory.write(qstate->result_addr, &value,
+                                      sizeof value, &qerr);
+        }
+        if (!ok) {
+            *error = "occlusion query counter update: " + qerr;
+            return VK_ERROR_DEVICE_LOST;
         }
     }
     return VK_SUCCESS;
@@ -6020,6 +6080,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              aurora::trace::kGpuPid, aurora::trace::kGpuTid,
                              args);
     };
+    QueryExecuteState qstate;
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
@@ -6470,8 +6531,86 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                               .num("stage", static_cast<int>(c.timestamp_stage)));
                 break;
             }
+            case Cmd::Kind::BeginQuery: {
+                const uint64_t start = gpu_start();
+                VkQueryPool_T* q = c.query_pool;
+                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+                    q->device != device) {
+                    *error = "vkCmdBeginQuery: the query pool was destroyed "
+                             "before submission";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (q->type != VK_QUERY_TYPE_OCCLUSION ||
+                    c.query_index >= q->count) {
+                    *error = "vkCmdBeginQuery: invalid occlusion query";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (qstate.active) {
+                    *error = "vkCmdBeginQuery: another occlusion query is "
+                             "already active";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const uint64_t addr =
+                    q->base + static_cast<uint64_t>(c.query_index) * 8;
+                std::string qerr;
+                if (!device->backend->query_begin(device->memory, addr,
+                                                  &qerr)) {
+                    *error = "vkCmdBeginQuery: " + qerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                q->available[c.query_index] = 0;
+                qstate.active = true;
+                qstate.pool = q;
+                qstate.index = c.query_index;
+                qstate.result_addr = addr;
+                qstate.flags = c.query_flags;
+                gpu_event("BeginQuery", start,
+                          aurora::trace::Args().num("query", c.query_index));
+                break;
+            }
+            case Cmd::Kind::EndQuery: {
+                const uint64_t start = gpu_start();
+                VkQueryPool_T* q = c.query_pool;
+                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+                    q->device != device) {
+                    *error = "vkCmdEndQuery: the query pool was destroyed "
+                             "before submission";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (q->type != VK_QUERY_TYPE_OCCLUSION ||
+                    c.query_index >= q->count) {
+                    *error = "vkCmdEndQuery: invalid occlusion query";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!qstate.active || qstate.pool != q ||
+                    qstate.index != c.query_index) {
+                    *error = "vkCmdEndQuery: no matching active occlusion "
+                             "query";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                std::string qerr;
+                if (!device->backend->query_end(device->memory,
+                                                qstate.result_addr, &qerr)) {
+                    *error = "vkCmdEndQuery: " + qerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                q->available[c.query_index] = 1;
+                qstate.active = false;
+                qstate.pool = nullptr;
+                qstate.index = 0;
+                qstate.result_addr = 0;
+                gpu_event("EndQuery", start,
+                          aurora::trace::Args().num("query", c.query_index));
+                break;
+            }
             case Cmd::Kind::ResetQueryPool: {
                 VkQueryPool_T* q = c.query_pool;
+                if (q && is_obj(&q->h, ObjType::QueryPool) &&
+                    qstate.active && qstate.pool == q) {
+                    *error = "vkCmdResetQueryPool: cannot reset a pool while "
+                             "a query from it is active";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
                 if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
                     q->device != device) {
                     *error = "vkCmdResetQueryPool: the query pool was destroyed "
@@ -6507,7 +6646,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     if (r != VK_SUCCESS) return r;
                     for (const Cmd& d : draws) {
                         const uint64_t start = gpu_start();
-                        VkResult dr = execute_draw(device, d, error);
+                        VkResult dr = execute_draw(device, d, &qstate, error);
                         aurora::trace::Args args;
                         args.num("vertexCount",
                                  d.indexed ? d.index_count : d.vertex_count);
@@ -6525,7 +6664,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                     break;
                 }
                 const uint64_t start = gpu_start();
-                VkResult r = execute_draw(device, c, error);                aurora::trace::Args args;
+                VkResult r = execute_draw(device, c, &qstate, error);
+                aurora::trace::Args args;
                 args.num("vertexCount", c.vertex_count);
                 args.str("kernel", c.pipeline && !c.pipeline->kernel.name.empty()
                                        ? c.pipeline->kernel.name.c_str()
@@ -6557,6 +6697,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
         }
+    }
+    if (qstate.active) {
+        *error = "occlusion query was not ended before the command buffer "
+                 "completed";
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
 }
@@ -7448,15 +7593,17 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     }
     if (pCreateInfo->pEnabledFeatures) {
         VkPhysicalDeviceFeatures f = *pCreateInfo->pEnabledFeatures;
-        // The one optional core feature that is executed: dynamic indexing of
-        // storage-buffer descriptor arrays.
+        // The optional core features that are executed: dynamic indexing of
+        // storage-buffer descriptor arrays and precise occlusion queries.
         f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
+        f.occlusionQueryPrecise = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
                 ICD_ERROR("vkCreateDevice: an optional VkPhysicalDeviceFeature "
-                          "outside shaderStorageBufferArrayDynamicIndexing is "
-                          "not supported by the Aurora Vulkan ICD");
+                          "outside shaderStorageBufferArrayDynamicIndexing/"
+                          "occlusionQueryPrecise is not supported by the "
+                          "Aurora Vulkan ICD");
                 return VK_ERROR_FEATURE_NOT_PRESENT;
             }
         }
@@ -7478,6 +7625,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 VkPhysicalDeviceFeatures allowed_features = f2->features;
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
                     VK_FALSE;
+                allowed_features.occlusionQueryPrecise = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -11175,6 +11323,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_query_pool = nullptr;
+    cb->active_query_index = 0;
+    cb->active_query_flags = 0;
+    cb->active_query_scope = 0;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -11195,6 +11347,10 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     }
     if (cb->active_render_pass) {
         ICD_ERROR("vkEndCommandBuffer: a render pass is still active");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cb->active_query_pool) {
+        ICD_ERROR("vkEndCommandBuffer: an occlusion query is still active");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     cb->recording = false;
@@ -11220,6 +11376,10 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->index_type = VK_INDEX_TYPE_UINT16;
     cb->active_render_pass = nullptr;
     cb->active_framebuffer = nullptr;
+    cb->active_query_pool = nullptr;
+    cb->active_query_index = 0;
+    cb->active_query_flags = 0;
+    cb->active_query_scope = 0;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -11716,6 +11876,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   "already active");
         return;
     }
+    if (commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdBeginRenderPass: an occlusion query is active; queries "
+                  "must not span render-pass boundaries");
+        return;
+    }
     if (contents != VK_SUBPASS_CONTENTS_INLINE) {
         ICD_ERROR("vkCmdBeginRenderPass: only SUBPASS_CONTENTS_INLINE is "
                   "supported");
@@ -11763,6 +11928,11 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
         ICD_ERROR("vkCmdEndRenderPass: no render pass is active");
         return;
     }
+    if (commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdEndRenderPass: an occlusion query is still active; "
+                  "end it before ending the render pass");
+        return;
+    }
     Cmd c;
     c.kind = Cmd::Kind::EndRenderPass;
     c.render_pass = commandBuffer->active_render_pass;
@@ -11795,6 +11965,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
         commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdBeginRendering: a render pass or dynamic rendering is "
                   "already active");
+        return;
+    }
+    if (commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdBeginRendering: an occlusion query is active; queries "
+                  "must not span dynamic-rendering boundaries");
         return;
     }
     if (pRenderingInfo->flags != 0) {
@@ -12001,6 +12176,11 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     if (!check_recording(commandBuffer, "vkCmdEndRendering")) return;
     if (!commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdEndRendering: no dynamic rendering is active");
+        return;
+    }
+    if (commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdEndRendering: an occlusion query is still active; end "
+                  "it before ending dynamic rendering");
         return;
     }
     Cmd c;
@@ -13269,10 +13449,12 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(
         ICD_ERROR("vkCreateQueryPool: bad sType");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
-    if (pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP) {
+    if (pCreateInfo->queryType != VK_QUERY_TYPE_TIMESTAMP &&
+        pCreateInfo->queryType != VK_QUERY_TYPE_OCCLUSION) {
         ICD_ERROR("vkCreateQueryPool: query type %d is not implemented; only "
-                  "VK_QUERY_TYPE_TIMESTAMP is bounded by an implemented "
-                  "counter (occlusion/pipeline-statistics pools are rejected)",
+                  "VK_QUERY_TYPE_TIMESTAMP and VK_QUERY_TYPE_OCCLUSION are "
+                  "bounded by implemented counters (pipeline-statistics "
+                  "pools are rejected)",
                   static_cast<int>(pCreateInfo->queryType));
         return VK_ERROR_FEATURE_NOT_PRESENT;
     }
@@ -13455,9 +13637,15 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdResetQueryPool(
         ICD_ERROR("vkCmdResetQueryPool: invalid query pool");
         return;
     }
-    if (commandBuffer->active_render_pass) {
+    if (commandBuffer->active_render_pass ||
+        commandBuffer->active_dynamic_rendering) {
         ICD_ERROR("vkCmdResetQueryPool: a query pool cannot be reset inside a "
                   "render pass");
+        return;
+    }
+    if (commandBuffer->active_query_pool == q) {
+        ICD_ERROR("vkCmdResetQueryPool: a query pool cannot be reset while one "
+                  "of its queries is active");
         return;
     }
     if (firstQuery > q->count || queryCount > q->count - firstQuery) {
@@ -13520,37 +13708,100 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdWriteTimestamp(
     commandBuffer->cmds.push_back(std::move(c));
 }
 
-// Occlusion and pipeline-statistics queries have no bounded hardware counter in
-// this increment, so creation fails above; these entry points exist only to
-// reject misuse loudly instead of silently counting nothing.
+// G6.9b occlusion queries. Only occlusion pools can be begun/ended; timestamp
+// pools use vkCmdWriteTimestamp and pipeline-statistics pools remain rejected
+// at creation. Begin/end may be recorded inside a render pass/dynamic
+// rendering or outside, but a query cannot span that boundary, be nested, or
+// overlap another active query.
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query,
     VkQueryControlFlags flags) {
     if (!check_recording(commandBuffer, "vkCmdBeginQuery")) return;
-    (void)query;
-    (void)flags;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdBeginQuery: invalid query pool");
         return;
     }
-    ICD_ERROR("vkCmdBeginQuery: query type %d is not implemented (no bounded "
-              "occlusion/pipeline-statistics counter)",
-              static_cast<int>(q->type));
+    if (q->type != VK_QUERY_TYPE_OCCLUSION) {
+        ICD_ERROR("vkCmdBeginQuery: query type %d is not an occlusion pool "
+                  "(timestamp queries use vkCmdWriteTimestamp; pipeline "
+                  "statistics are rejected)",
+                  static_cast<int>(q->type));
+        return;
+    }
+    if (query >= q->count) {
+        ICD_ERROR("vkCmdBeginQuery: query %u is outside the %u-query pool",
+                  query, q->count);
+        return;
+    }
+    if (flags & ~VK_QUERY_CONTROL_PRECISE_BIT) {
+        ICD_ERROR("vkCmdBeginQuery: unsupported control flags 0x%x",
+                  static_cast<unsigned>(flags));
+        return;
+    }
+    if (commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdBeginQuery: nested or overlapping query begin "
+                  "(query %u is still active)",
+                  commandBuffer->active_query_index);
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::BeginQuery;
+    c.query_pool = q;
+    c.query_index = query;
+    c.query_flags = flags;
+    commandBuffer->cmds.push_back(std::move(c));
+    commandBuffer->active_query_pool = q;
+    commandBuffer->active_query_index = query;
+    commandBuffer->active_query_flags = flags;
+    commandBuffer->active_query_scope =
+        commandBuffer->active_render_pass
+            ? 1
+            : (commandBuffer->active_dynamic_rendering ? 2 : 0);
 }
 
 extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     VkCommandBuffer commandBuffer, VkQueryPool queryPool, uint32_t query) {
     if (!check_recording(commandBuffer, "vkCmdEndQuery")) return;
-    (void)query;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkCmdEndQuery: invalid query pool");
         return;
     }
-    ICD_ERROR("vkCmdEndQuery: query type %d is not implemented (no bounded "
-              "occlusion/pipeline-statistics counter)",
-              static_cast<int>(q->type));
+    if (q->type != VK_QUERY_TYPE_OCCLUSION) {
+        ICD_ERROR("vkCmdEndQuery: query type %d is not an occlusion pool",
+                  static_cast<int>(q->type));
+        return;
+    }
+    if (query >= q->count) {
+        ICD_ERROR("vkCmdEndQuery: query %u is outside the %u-query pool",
+                  query, q->count);
+        return;
+    }
+    if (!commandBuffer->active_query_pool) {
+        ICD_ERROR("vkCmdEndQuery: no query is active (query %u has no matching "
+                  "vkCmdBeginQuery)",
+                  query);
+        return;
+    }
+    if (commandBuffer->active_query_pool != q ||
+        commandBuffer->active_query_index != query) {
+        ICD_ERROR("vkCmdEndQuery: query %u does not match the active query %u "
+                  "from %s",
+                  query, commandBuffer->active_query_index,
+                  commandBuffer->active_query_pool == q ? "the same pool"
+                                                        : "another pool");
+        return;
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::EndQuery;
+    c.query_pool = q;
+    c.query_index = query;
+    commandBuffer->cmds.push_back(std::move(c));
+    commandBuffer->active_query_pool = nullptr;
+    commandBuffer->active_query_index = 0;
+    commandBuffer->active_query_flags = 0;
+    commandBuffer->active_query_scope = 0;
 }
 
 // ---------------------------------------------------------------------------

@@ -1009,18 +1009,57 @@ bool test_queries(GfxContext& ctx) {
     VkQueryPool pool = VK_NULL_HANDLE;
     VK_CHECK(vkCreateQueryPool(ctx.device, &qci, nullptr, &pool));
 
-    // Occlusion and pipeline-statistics queries have no bounded counter in
-    // this increment: creation must fail loudly, not count nothing.
+    // G6.9b: occlusion pools are supported (exact 64-bit counter, precise bit
+    // advertised); pipeline-statistics pools still have no bounded counter and
+    // must fail loudly.
     VkQueryPool bad_pool = VK_NULL_HANDLE;
-    qci.queryType = VK_QUERY_TYPE_OCCLUSION;
-    EXPECT(vkCreateQueryPool(ctx.device, &qci, nullptr, &bad_pool) ==
-               VK_ERROR_FEATURE_NOT_PRESENT,
-           "occlusion query pools are rejected loudly");
     qci.queryType = VK_QUERY_TYPE_PIPELINE_STATISTICS;
     qci.pipelineStatistics = VK_QUERY_PIPELINE_STATISTIC_FRAGMENT_SHADER_INVOCATIONS_BIT;
     EXPECT(vkCreateQueryPool(ctx.device, &qci, nullptr, &bad_pool) ==
                VK_ERROR_FEATURE_NOT_PRESENT,
            "pipeline-statistics query pools are rejected loudly");
+    qci.pipelineStatistics = 0;
+    qci.queryType = VK_QUERY_TYPE_OCCLUSION;
+    qci.queryCount = 2;
+    VkQueryPool occ_pool = VK_NULL_HANDLE;
+    VK_CHECK(vkCreateQueryPool(ctx.device, &qci, nullptr, &occ_pool));
+    VkPhysicalDeviceFeatures feat{};
+    vkGetPhysicalDeviceFeatures(ctx.phys, &feat);
+    EXPECT(feat.occlusionQueryPrecise == VK_TRUE,
+           "occlusionQueryPrecise is advertised for the exact 64-bit counter");
+    QueryResult64 occ_before = read_query64(ctx, occ_pool, 0);
+    EXPECT(occ_before.available == 0 && occ_before.value == 0,
+           "a fresh occlusion query is unavailable/zero");
+    uint64_t occ_wait = 0;
+    EXPECT(vkGetQueryPoolResults(ctx.device, occ_pool, 0, 1, sizeof occ_wait,
+                                 &occ_wait, sizeof occ_wait,
+                                 VK_QUERY_RESULT_64_BIT |
+                                     VK_QUERY_RESULT_WAIT_BIT) ==
+               VK_NOT_READY,
+           "WAIT_BIT on an unwritten query returns VK_NOT_READY");
+    if (!run_commands(ctx)) return false;
+    vkCmdResetQueryPool(ctx.cb, occ_pool, 0, 2);
+    vkCmdBeginQuery(ctx.cb, occ_pool, 0, VK_QUERY_CONTROL_PRECISE_BIT);
+    vkCmdEndQuery(ctx.cb, occ_pool, 0);
+    if (!submit(ctx)) return false;
+    QueryResult64 occ_q0 = read_query64(ctx, occ_pool, 0);
+    EXPECT(occ_q0.available == 1 && occ_q0.value == 0,
+           "an empty occlusion query range is available with count 0");
+    QueryResult64 occ_pair[2]{};
+    EXPECT(vkGetQueryPoolResults(ctx.device, occ_pool, 0, 2,
+                                 sizeof occ_pair, occ_pair, sizeof occ_pair[0],
+                                 VK_QUERY_RESULT_64_BIT |
+                                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                                     VK_QUERY_RESULT_PARTIAL_BIT) == VK_SUCCESS,
+           "PARTIAL_BIT read of mixed availability succeeds");
+    EXPECT(occ_pair[0].available == 1 && occ_pair[0].value == 0 &&
+               occ_pair[1].available == 0,
+           "mixed availability reports query 0 ready and query 1 unavailable");
+    vkResetQueryPool(ctx.device, occ_pool, 0, 2);
+    QueryResult64 occ_reset = read_query64(ctx, occ_pool, 0);
+    EXPECT(occ_reset.available == 0 && occ_reset.value == 0,
+           "vkResetQueryPool resets an occlusion query");
+    vkDestroyQueryPool(ctx.device, occ_pool, nullptr);
 
     // Before submission the query is unavailable.  The availability bit
     // reports 0 and the call still succeeds.

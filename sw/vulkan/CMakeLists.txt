@@ -458,7 +458,7 @@ add_custom_command(
 add_custom_target(shader_texture_vert ALL
   DEPENDS "${DEMO_SPV_DIR}/texture.vert.spv")
 foreach(shader texture_sample texture_wrap texture_fetch shadow discard frontfacing
-               rop_style texture_lod_bad)
+               rop_style texture_lod_bad occ_discard)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.frag.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -809,6 +809,18 @@ set_tests_properties(rop_v2_host PROPERTIES
 add_test(NAME mrt_host COMMAND test_graphics)
 set_tests_properties(mrt_host PROPERTIES
   ENVIRONMENT "AURORA_VK_MRT=1")
+
+# G6.9b occlusion queries: exact fragment/sample counts, early-Z/Hi-Z,
+# MSAA 4x/8x, multi-draw accumulation, discard, reset/availability and the
+# loud validation matrix on the host reference backend.
+add_executable(test_occlusion tests/test_occlusion.cpp)
+target_include_directories(test_occlusion PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_occlusion PRIVATE vulkan_aurora)
+target_compile_definitions(test_occlusion PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_occlusion shader_depth_tri_vert shader_depth_tri_frag
+  shader_occ_discard_frag)
+add_test(NAME occlusion_host COMMAND test_occlusion)
 
 add_executable(test_mrt_msaa tests/test_mrt_msaa.cpp)
 target_include_directories(test_mrt_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1313,6 +1325,17 @@ if(Python3_Interpreter_FOUND)
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
     ENVIRONMENT "AURORA_VK_QUERIES=1")
+  # G6.9b occlusion query end-to-end on the RTL SimBackend: CP QUERY_BEGIN/
+  # QUERY_END plus ROP 64-bit increments.
+  add_test(NAME occlusion_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_sim_exe.py"
+            "${AURORA_SIM_BIN}"
+            "$<TARGET_FILE:test_occlusion>")
+  set_tests_properties(occlusion_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        primitives_rtl wide_lines_rtl adjacency_rtl
                        perspective_rtl perspective2_rtl derivatives_rtl
