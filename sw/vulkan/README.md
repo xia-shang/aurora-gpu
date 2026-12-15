@@ -515,7 +515,7 @@ claim.
 | `VK_KHR_synchronization2` | yes (`synchronization2`) | `vkQueueSubmit2`, `vkCmdPipelineBarrier2` (memory/buffer/image barriers, image layout tracking) | stage/access masks are accepted but ignored because execution is synchronous; `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2` and queue-family ownership transfers are not implemented |
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
 | `VK_EXT_descriptor_indexing` | yes, storage-buffer slice (`descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`) | fixed 1..32 storage/uniform-buffer descriptor arrays in consecutive constant-bank slots; dynamic index lowered to bounded `LDC` + `SETP` + predicated `MOV`; variable count is allocated 1..layoutCount and unwritten slots stay zero | runtime descriptor arrays, image/texel-buffer arrays, non-buffer partial binding, update-unused-while-pending; all rejected at layout creation. Executes on RefBackend and RTL |
-| `VK_KHR_buffer_device_address` | yes on the host RefBackend (`bufferDeviceAddress`) | `vkGetBufferDeviceAddress` (16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer` pointers via `OpConvertUToPtr`/`OpConvertPtrToU` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`IMAD.WIDE` address arithmetic | capture replay and multi-device false. The RTL SimBackend has no 64-bit ALU: the extension is hidden and device/pipeline creation plus the compiler reject BDA loudly |
+| `VK_KHR_buffer_device_address` | yes on the host RefBackend (`bufferDeviceAddress`) | `vkGetBufferDeviceAddress` (16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer` pointers via `OpConvertUToPtr`/`OpConvertPtrToU` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`IMAD.WIDE` address arithmetic | capture replay and multi-device false. The RTL SimBackend now implements the bounded 64-bit integer ALU slice, but the PhysicalStorageBuffer/narrow-address compiler path is still rejected; the extension is hidden on the RTL path and device/pipeline creation plus the compiler reject BDA loudly |
 
 Deliberately **not advertised**, with feature queries reporting false and
 extension enablement failing:
@@ -797,10 +797,11 @@ device memory ──relocate──▶ 256 MiB image.bin ──aurora_sim──�
   placed at 1 MiB and the 64 KiB constant bank at 1.5 MiB.  Descriptor-table
   entries and the graphics staging bases are rewritten to image addresses,
   push constants and the staging strides are copied verbatim.
-- The RTL AISA subset has no 64-bit ALU ops, so kernels compiled for this
-  backend set `CompileOptions::narrow_addresses`: dynamically indexed storage
-  accesses and the vertex/fragment staging pointers use 32-bit arithmetic
-  instead of `IMAD.WIDE`.  All simulator addresses fit in 32 bits, so this is
+- The RTL backend still compiles storage-buffer kernels in its 32-bit
+  narrow-address mode, so kernels compiled for this backend set
+  `CompileOptions::narrow_addresses`: dynamically indexed storage accesses and
+  the vertex/fragment staging pointers use 32-bit arithmetic instead of
+  `IMAD.WIDE`.  All simulator addresses fit in 32 bits, so this is
   exact for the image.
 - Graphics (G6): `vkCmdDraw` for the triangle/cube subset runs the vertex
   shader, A20 rasterizer, fragment shader and ROP on the RTL (four simulator

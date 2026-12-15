@@ -31,7 +31,8 @@ fallback compiler.  A missing `opt` binary is a loud compile/configure error.
 | Differential evidence | **Recorded before legacy removal** | the pre-removal `llvm_compiler` test compiled every category with both compilers and checked local size/binding parity; vecadd/SAXPY executed bit-identically |
 | SPIRV-LLVM-Translator | **Not used** | see “Front-end choice” below |
 | Matrix types, helper functions, specialization constants | **Working (G2.5 breadth)** | `mat2/3/4` column-major values from storage buffers, push constants and Function locals; `OpMatrixTimesVector`/`VectorTimesMatrix`/`MatrixTimesMatrix`/`MatrixTimesScalar`/`Transpose` scalarised to FP32; GLSL helper functions (`OpFunctionCall`) emitted as internal LLVM functions and expanded by AlwaysInliner; `OpSpecConstant`/`True`/`False`/`Composite` at their default values; `OpDot`/`OpVectorShuffle`; RefBackend + RTL `matrix_ops`, `helper_functions`, `spec_const` |
-| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, 64-bit ALU, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
+| 64-bit integer ALU (bounded) | **Working** | straight-line i64 add/sub/bitwise/shifts/compares/select/`sext`/`zext`/`trunc` on aligned register pairs, lowered to `IADD64`/`ISUB64`/`SETP.EQ64` and class-7 `AND64..MOV64`/`SETP.*64`; `int64_alu` runs on RefBackend and the RTL `SimBackend`; multiply/divide/64-bit phis rejected |
+| Mipmapped/explicit-LOD sampling, other storage-image formats and image atomics, lane-varying `OpSwitch` | **Not implemented** | rejected with a diagnostic |
 
 CTest: **39 entries** (`ctest --test-dir build/vulkan --output-on-failure`:
 13 RTL-simulator entries skip without `aurora_sim`; the legacy matrix entries
@@ -163,7 +164,11 @@ A parser consumes the optimized IR and emits AISA v1 through
 - `load`/`store` → `LDG`/`STG`, `LDS`/`STS` for shared memory; `i8` loads use
   `LDG.S8`, sub-word stores use `STG.U8/U16`.
 - arithmetic/conversions/compares → `IADD`/`ISUB`/`IMUL`, `FADD`/`FMUL`, `S2R`
-  helpers, `SETP`/`FSETP`, `F2I`/`I2F`, `F2F_F32`/`F2F_F16`.
+  helpers, `SETP`/`FSETP`, `F2I`/`I2F`, `F2F_F32`/`F2F_F16`.  i64 values use
+  aligned even register pairs and lower add/sub to `IADD64`/`ISUB64`,
+  bitwise/shifts/ordered compares/select to class-7 `AND64..SEL64`, widen/
+  narrow to `SEXT64`/`ZEXT64` and `MOV`/`trunc`; 64-bit constants are built
+  with positive 18-bit `MOV`/`SHL`/`IADD` sequences.
 - `br`/`phi` → `BRA`/`BRA.P`; phi copies are emitted on predecessor edges.
   A uniformity pass over the optimized IR classifies branch conditions.
   Uniform conditions keep the plain branch fast path.  Structured non-uniform
@@ -323,7 +328,8 @@ Executed and tested (all through the LLVM path):
   `OpImageQuerySizeLod`/`Levels`/`Samples` and other texel formats are
   rejected with a diagnostic;
 - `InstanceIndex`, clip/cull distance, mipmapped sampling/explicit LOD ≠ 0,
-  64-bit ALU and lane-varying `OpSwitch` remain **rejected** with a
+  the deferred 64-bit operations (multiply/divide, `OpSNegate`/`OpNot`, and
+  64-bit `phi`/loops) and lane-varying `OpSwitch` remain **rejected** with a
   diagnostic.
 
 ### Matrices, helper functions and the scalar GPR budget
@@ -351,16 +357,19 @@ the pipeline runs `always-inline,globaldce` ahead of `sroa,mem2reg`.  If a
 future pass leaves a call or an alloca behind, the AISA backend fails loudly
 instead of miscompiling.
 
-**64-bit integer ALU is deferred.**  AISA v1 defines `IADD64`, `ISUB64` and
-`SETP.EQ64`, and the reference emulator/RefBackend implement them, but the
-RTL `SimBackend` rejects all three, there is no 64-bit multiply, shift or
-ordered compare, and the backend's i64 values are currently address pairs
-(single-register phis/sexts are pointer-oriented).  Shader-level 64-bit
-integer arithmetic is therefore rejected with a diagnostic naming the gap;
-32-bit integer arithmetic remains fully supported.  Implementing a
-RefBackend-only i64 slice would add back-end pair plumbing (phis, edges,
-selects, constants) without an RTL target, so it is scheduled with the wider
-integer-width work rather than this graphics breadth increment.
+**64-bit integer ALU (bounded slice).**  AISA v2 defines the 64-bit integer
+ALU slice in `docs/16-aisa-v2.md` §9.9 and the RTL `SIMTCore` implements the
+same v1 class-0 words (`IMAD.WIDE`, `IADD64`, `ISUB64`, `SETP.EQ64`) and
+class-7 opcodes (`LEA.64`, `AND64..MOV64`).  The LLVM backend now lowers
+straight-line 64-bit `add`/`sub`/bitwise/`shl`/`lshr`/`ashr`, signed/unsigned
+`icmp`, `select`, `sext`/`zext`/`trunc` and 64-bit constants on aligned
+register pairs (`int64_alu` vector); the emitted sequence stays inside the
+RTL narrow-address subset (32-bit memory accesses only).  Still rejected with
+a diagnostic: 64-bit multiply/divide/remainder (only 32×32 `IMAD.WIDE` is
+available), 64-bit `phi`/loops, `OpSNegate`/`OpNot` on i64, and the RTL
+`SimBackend` narrow-address path's 64-bit memory accesses.  The Vulkan ICD
+does not advertise `shaderInt64`; this is a bounded compiler/ISA path tested
+through the unit vectors rather than an advertised feature.
 
 
 Explicitly rejected with a diagnostic (no partial lowering):
@@ -371,7 +380,8 @@ Explicitly rejected with a diagnostic (no partial lowering):
   floating-point atomics (the AISA RTL has 32-bit `ATOM`/`ATOMS` only);
 - specialization-constant `OpSpecConstantOp`/`OpExecutionModeId`, mipmapped
   sampling, storage-image atomics and non-RGBA8 storage formats,
-  lane-varying `OpSwitch`, and 64-bit integer arithmetic (see above);
+  lane-varying `OpSwitch`, and the deferred 64-bit operations listed above
+  (multiply/divide, 64-bit phis, `OpSNegate`/`OpNot`);
 - GLSL.std.450 instructions outside the common subset above (transcendentals,
   rounding modes, mix/step, pack/unpack, frexp/ldexp);
 - a fragment derivative whose operand is not a direct fragment input (for
@@ -395,7 +405,7 @@ scalar Aurora ABI anyway.  The in-tree front-end emits that scalar ABI
 directly, keeps the pipeline to a single external `opt` binary, and is covered
 by the category tests above.  Revisit this when the shader set grows beyond the
 current, bounded opcode list (storage images/mipmapped sampling/matrices/
-64-bit ALU).
+the bounded 64-bit integer slice).
 
 ## Tests and evidence
 
@@ -520,7 +530,8 @@ These are instruction counts and functional checks, not performance claims.
 ## Remaining gaps
 
 1. **Front-end breadth:** storage-image formats beyond RGBA8, image atomics,
-   mipmaps/LOD selection, 64-bit ALU, `OpSpecConstantOp`, the remaining
+   mipmaps/LOD selection, 64-bit multiply/divide and 64-bit phis/negate/not,
+   `OpSpecConstantOp`, the remaining
    GLSL.std.450 ops (transcendentals,
    rounding modes, mix/step, pack/unpack), and lane-varying `OpSwitch`.  These
    are rejected rather than miscompiled.  Matrices, helper functions,
@@ -535,8 +546,9 @@ These are instruction counts and functional checks, not performance claims.
    vertex stage can apply a push-constant `mat3` to its position.
 3. **RTL model gap:** the current `FPU` marks `FSQRT`/`FDIV`/`FRCP`/`FRSQ` as
    unsupported; the compiler emits them for RefBackend and the RTL math test
-   omits sqrt until the FPU model gains them.  The RTL also implements no
-   64-bit ALU, which is why shader-level 64-bit arithmetic stays deferred.
+   omits sqrt until the FPU model gains them.  The RTL implements the
+   bounded 64-bit integer ALU slice (§9.9), but not 64-bit multiply/divide or
+   the v2-L 64-bit classes.
 4. **Backend:** no instruction scheduler/occupancy model, no spill; the
    scalarised vector handling is intentionally simple. Register caps are
    documented (R1–R23; the legacy matrix path has a narrower window).  Matrix

@@ -595,13 +595,19 @@ subgroup/warp + capability slice** adds `BALLOT.SYNC`, `MATCH.ANY`, the six
 `REDUX` selectors, the defined `SHFL` broadcast/butterfly forms,
 `S2R %isa_version`/`%isa_features`/`%warps_per_cta`, and a
 `.note.aurora.isa`/`aurora-isa` capability descriptor emitted by the
-assembler.  They pass the emulator corpus (391 tests, 5 skipped), the host
+assembler.  The bounded **64-bit integer ALU slice** (§9.9 of `docs/16`)
+specifies and implements `AND/OR/XOR/SHL/SHR/SAR64`, `SETP.*64`, `SEL64`,
+`SEXT64/ZEXT64`, `MOV64` and `LEA.64` alongside the v1 `IMAD.WIDE`/`IADD64`/
+`ISUB64`/`SETP.EQ64`; it is implemented in the emulator/toolchain and now also
+in the RTL and bounded LLVM lowering (see G2/G3 below), while 64-bit
+multiply/divide and the remaining class-7 forms stay deferred.  They pass the emulator corpus (391 tests, 5 skipped), the host
 interpreter differential (27/27 vectors) and the native gem5 L0 gate
 (`run_arch_gate.sh --strict`, 27/27 vectors).
 **Remaining G1 work is not done** — the weak/TSO memory system, the v2-L
 FP/CTRL/MMA/UNIFORM classes, FP8/TF32/INT4 MMA formats, a real ELF/loader
-integration for the capability note and per-thread PCs are spec-only; no RTL
-change was made or is claimed.
+integration for the capability note, gem5 coverage of the bounded 64-bit ALU
+class-7 ops and per-thread PCs remain open/deferred; the G1 reference slices
+other than the bounded 64-bit integer ALU slice make no RTL claim.
 **Verification:** V0 emulator + gem5 L0. **Depends on:** G0. **Unblocks:** G2
 (ABI), G3 (decode/execution), G4 (memory model). No RTL implementation in this
 phase.
@@ -625,6 +631,7 @@ phase.
 | G1.4 | Partial: scoped `LDG`/`STG`, scoped 32/64-bit `ATOM`/`RED`/`ATOMS`, `MEMBAR`/`FENCE` order+scope forms and fault checks implemented in the assembler, Python emulator and gem5 interpreter; MP/SB/LB/IRIW/WRC/RWC corpus (54 variants) + runner assert permitted/forbidden outcomes. The reference models are still SC, so weak/TSO outcomes are not modeled; real weak semantics and RTL fences are G4 | `tests/test_aisa_v2.py`, `tests/test_litmus.py`, `tests/litmus/`, `isa_v2_scoped_mem` + `litmus_*` vectors, gem5 gate |
 | G1.5 | Partial: reference assembler/disassembler round-trip for every implemented instruction, including the G1.4 scoped ops, the G1.1 v2-L 128-bit forms (16-byte records, `.qword` fallback, `--isa v1|v2`) and the subgroup/capability ops; the `.note.aurora.isa` note and `aurora-isa` JSON are emitted and parsed; debug conventions and a real ELF/loader path remain spec-only | `run_isa_test.sh` PASS, 27 vectors |
 | G1.6 | Partial: gem5 interpreter implements all six slices (64-bit, numeric, divergence, scoped memory, v2-L 128-bit, subgroup/capability) with the 64-GPR file, the vector alias and the capability registers; no RTL port | `run_arch_gate.sh --strict` PASS, 27 vectors |
+| G1.7 | Partial: bounded 64-bit integer ALU slice (v1 class-0 64-bit words + class-7 `LEA.64`/`AND64..MOV64`/`SETP.*64`/`SEL64`/`SEXT64`/`ZEXT64`); emulator, assembler/disassembler, C++ RefBackend/SimBackend, RTL `ALU64`/`SIMTCore` and bounded LLVM lowering; multiply/divide, v1 immediate forms, `R32..R63` and v2-L 64-bit classes remain deferred; gem5 port not updated in this increment | `tests/test_aisa_v2.py`, `tests/run_alu64_sim.py`, `tests/random_isa/run_random_isa.py --kind i64`, `tests/test_llvm_compiler.cpp` `int64_alu`, `tests/test_sim_backend.cpp` |
 
 **Deliverables:** frozen AISA v2 spec; updated memory-model spec; assembler,
 emulator and gem5 interpreter; extended golden-vector corpus. **Exit
@@ -674,11 +681,14 @@ immediate post-dominator, and divergent loop exits use `PBREAK` inside the
 loop's region.  `test_llvm_compiler` compiles a nested if/else and a per-lane
 break loop, runs them on RefBackend, and compares every lane against a
 hand-written AISA kernel and the CPU formula; `test_sim_backend` repeats the
-same words on the RTL `aurora_sim` model.  Evidence/commands:
-`ctest --test-dir build/vulkan` now has 39 entries; the host slice is 24/24
-and the targeted RTL rows (`demo_*_sim`, `sim_backend_unit`,
-`demo_triangle_rtl`, `demo_cube_rtl`, `demo_textured_cube_rtl`,
-`graphics_breadth_sim`) pass.
+same words on the RTL `aurora_sim` model.  The bounded 64-bit integer ALU slice also lowers straight-line i64
+add/sub/bitwise/shifts/compares/select, `sext`/`zext`/`trunc` and constants on
+aligned register pairs (`int64_alu` compiled kernel, RefBackend + RTL
+`SimBackend`); 64-bit multiply/divide and 64-bit phis are rejected loudly.
+Evidence/commands:
+`ctest --test-dir build/vulkan` now has 84 CTest entries; the host slice is
+37 pass + 1 skip, and the targeted RTL rows (`demo_*_sim`,
+`sim_backend_unit`, `alu64_rtl`, `random_isa_i64_rtl`, ...) pass.
 `PYTHONPATH=sw python3 -m unittest discover -s tests` is
 457 tests OK (5 skipped); `tests/run_g3_sim.py` passes the RTL mask-stack
 slice.  The legacy
@@ -687,9 +697,9 @@ truly unstructured divergent CFG still fails loudly.  The
 pre-removal differential test proved metadata parity for every category and
 bit-identical vecadd/SAXPY output.  Remaining gaps (mipmapped sampling/other
 storage-image formats and image atomics, the rest of GLSL.std.450,
-lane-varying `OpSwitch`, 64-bit ALU, atomics, RTL FPU
-div/sqrt, SPIRV-LLVM-Translator, object/ELF emission, scheduling/spill,
-per-thread PCs, irreducible CFG) are documented in
+lane-varying `OpSwitch`, 64-bit multiply/divide and 64-bit phis, atomics,
+RTL FPU div/sqrt, SPIRV-LLVM-Translator, object/ELF emission,
+scheduling/spill, per-thread PCs, irreducible CFG) are documented in
 [LLVM compiler](12-llvm-compiler.md).  **Verification:** V0 compiler tests
 (`llvm_compiler`, `spirv_compiler`, `coopmat_lowering`, `graphics_pipeline`) +
 V5 CTest/loader (39 entries; the RTL tests run when `aurora_sim` is
@@ -714,8 +724,8 @@ lowering (done); (c) divergence policy and cooperative-matrix shaders are
 handled (done for the shipped set, including structured per-lane divergence);
 (d) the build is pinned and reproducible (LLVM 18.1.8); (e) performance is
 reported only with a workload and counters. **Risks:** LLVM toolchain size,
-wider SPIR-V coverage. **Explicitly deferred:** images/samplers, 64-bit ALU,
-atomics, object/ELF emission, per-thread PCs,
+wider SPIR-V coverage. **Explicitly deferred:** images/samplers, unimplemented
+64-bit multiply/divide/phi/negate/not operations, atomics, object/ELF emission, per-thread PCs,
 irreducible CFG and an LLVM toolchain for GPU firmware.
 
 ### G3 — Microarchitecture v2
@@ -917,6 +927,23 @@ overlap G2.
   MMU/TLB hierarchy, cache-policy hints, and wave64 compute-only execution
   (wave32 only today).
 
+* **G3 64-bit integer ALU slice.** `ALU64` and `SIMTCore` implement the
+  bounded class-7 64-bit integer ALU slice and the v1 64-bit ALU words in
+  RTL: aligned even register pairs (low word first), uniform pair/scalar
+  sources, pair alignment/range and reserved-field fault codes, predicate
+  results and divergence-aware per-lane writes.  Pair writeback uses the
+  existing single register write port over two cycles (`sExec` writes the low
+  word, `sAluHi` writes the high word and advances PC), keeping the default
+  32-bit/FP/memory kernel cycle contracts unchanged: vecadd 1,018, saxpy
+  6,138, shared_reduce 3,066, g3_dual_mem 297 grid cycles.  Evidence:
+  `tests/run_alu64_sim.py` (directed arithmetic/bitwise/shift/compare/select/
+  widen/R0/uniform program and a divergent predicated program, word-exact
+  against the emulator, plus illegal encodings faulting code 1 in both
+  models), `tests/random_isa/run_random_isa.py --kind i64` (seeded random
+  i64 corpus comparing every GPR/predicate word), and the `int64_alu`
+  compiler kernel on RefBackend and the RTL `SimBackend`.  Deferred: 64-bit
+  multiply/divide, 64-bit immediate forms, R32..R63 in v1/v2-C, v2-L 64-bit
+  classes and compiler 64-bit phi/loops.
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the
   unchanged scalar `SmemReq`/`SmemResp` contract. `SmemBankProbe` observes each

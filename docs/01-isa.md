@@ -19,7 +19,10 @@ reference slices are the 64-bit class-7 compatibility slice (FP8/FP16/BF16
 conversions, the G1.3 TF32/BF16-widening/INT8/INT4 conversion and packing
 ops, and `LEA.64`) and the class-3 divergence reference slice
 (`BSSY`/`BSYNC`/`PBREAK`), in the assembler, reference emulator and gem5
-interpreter; no RTL implements them. The G1.1 v2-L 128-bit word layout is
+interpreter.  The bounded 64-bit integer ALU slice (the v1 class-0 64-bit
+words below plus class-7 `LEA.64`/`AND64..MOV64`) is implemented in the
+assembler, emulator, gem5 interpreter and RTL; the remaining class-7 numeric
+and scoped-memory forms are not implemented in RTL. The G1.1 v2-L 128-bit word layout is
 frozen and its reference slice (64 GPRs `R0..R63`, the `V0..V15` alias of
 `R4n..R4n+3`, `IADD/ISUB/IMUL/MOV.S32`, `VLD/VST.128` and the 128-bit
 vector ALU/bitwise ops) is implemented in the assembler, emulator and gem5
@@ -130,7 +133,7 @@ not predicated.
 | 4 | MISC | moves, special regs, warp ops, permutes |
 | 5 | TEX | texture sampling |
 | 6 | MMA | matrix instructions (AI) |
-| 7 | SYS | reserved in v1; the v2-C reference slice (conversions and pack ops) is in [`16-aisa-v2.md`](16-aisa-v2.md) §9.1 |
+| 7 | SYS | reserved in v1; the v2-C reference slice (conversions and pack ops in [`16-aisa-v2.md`](16-aisa-v2.md) §9.1, scoped memory §9.6, and the bounded 64-bit integer ALU slice op 4/21..30 in §9.9) |
 
 ### 3.2 Types (`typ`)
 
@@ -184,6 +187,45 @@ Immediate form: `op |= 0x20`, `rb` is replaced by sign-extended `imm18`.
 `SETP.*` writes a predicate (`rd` is interpreted as P0–P7), not a GPR.
 
 `SHF` uses `ra`, `rb`, `rc`; `LOP3` uses all three sources.
+
+### 4.1 64-bit integer ALU slice
+
+64-bit integers occupy aligned even/odd GPR pairs `(R2n, R2n+1)` with the low
+word first; `R0` remains hardwired zero, so pair base `R0` reads `R0=0` and
+writes only `R1`.  Per-lane pair bases are `0..30` even; uniform pairs are
+`UR0:UR1..UR14:UR15`.  The v1 class-0 words `IMAD.WIDE` (op 25),
+`IADD64` (op 26), `ISUB64` (op 27) and `SETP.EQ64` (op 28) are implemented in
+the RTL as well as the reference models.  They have no immediate form, require
+a GPR pair destination, and reject odd/out-of-range pairs with
+`ILLEGAL_INSTRUCTION` (fault code 1).
+
+The AISA v2 class-7 words (opcodes 21..30) complete the bounded integer set;
+their full semantics and field rules are in
+[`16-aisa-v2.md`](16-aisa-v2.md) §9.9:
+
+| Op | Mnemonic | Semantics |
+|---|---|---|
+| 21 | `AND64` | `Rd_pair = Ra_pair & Rb_pair` |
+| 22 | `OR64` | `Rd_pair = Ra_pair | Rb_pair` |
+| 23 | `XOR64` | `Rd_pair = Ra_pair ^ Rb_pair` |
+| 24 | `SHL64` | `Rd_pair = Ra_pair << (Rb & 63)` |
+| 25 | `SHR64` | logical `Ra_pair >> (Rb & 63)` |
+| 26 | `SAR64` | arithmetic `Ra_pair >> (Rb & 63)` |
+| 27 | `SETP.NE/LT/LE/GT/GE64` | 64-bit compare; `imm18[2:0]` selects the relation, `typ[0]` selects unsigned; writes `Pn` |
+| 28 | `SEL64` | per-lane `h = Pred(Ps) ? Ra_pair : Rb_pair`; `pred` is the selector |
+| 29 | `SEXT64` / `ZEXT64` | sign-/zero-extend the low 32 bits of `Ra` to `Rd_pair` |
+| 30 | `MOV64` | `Rd_pair = Ra_pair` |
+
+All 64-bit arithmetic wraps modulo 2^64; shifts mask the count with 63
+(no saturation).  `LEA.64` (class 7 op 4) adds a zero-extended 32-bit index to
+a 64-bit base pair.  Pair alignment/range, reserved fields, negative-form `rb`
+and illegal selectors raise fault code 1.  `SETP.*64` and `SEL64` cannot take
+an `@P` guard; the other class-7 64-bit ops follow the v1 predicate rule and
+leave inactive lanes unchanged.  Divergent regions update only active lanes and
+reconverge through the mask stack.  Explicitly deferred: 64-bit multiply
+except 32×32 `IMAD.WIDE`, divide/remainder, min/max/saturating forms, 64-bit
+immediate forms, access to `R32..R63` (v2-L only), and compiler `phi`/loop
+lowering for i64.
 
 ## 5. FP class (1)
 

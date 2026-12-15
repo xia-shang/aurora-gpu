@@ -1,8 +1,8 @@
 # Aurora GPU — Verification
 Status: **partial verification of the bring-up baseline.** The Python suite is
-green (509 tests, 5 skipped); the Verilator harness runs
+green (520 tests, 5 skipped); the Verilator harness runs
 compute kernels, the full triangle pipeline, the cube, the CP ring and the SoC;
-the Vulkan suite has 82 CTest entries (44 skip without `aurora_sim` or
+the Vulkan suite has 84 CTest entries (46 skip without `aurora_sim`/LLVM or
 `DEQP_VK_BIN`), including `vecadd`/`saxpy` compute dispatches on
 the Verilator RTL model (`AURORA_VK_BACKEND=sim`); the tracked dEQP-VK harness
 (`tests/cts/run_cts.py`, 43 exact cases) runs only when the operator supplies a
@@ -30,13 +30,13 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ## 1. Status
 | Layer | Current | Target |
 |---|---|---|
-| Python unit/ISA tests | 500, all passing (5 skipped) | Grow with every instruction |
+| Python unit/ISA tests | 520, all passing (5 skipped) | Grow with every instruction |
 | ISA differential | Emulator vs independent Python model | Emulator vs RTL |
 | Module testbenches | `SharedMem` atomics (`tests/atomics/`), MMU (`tests/mmu/`), ROP v2 (`tests/rop/`, G6.4 formats/blends/stencil/clear), CP (`tests/cp/` including the A1a CP-side virtual-memory bench), TMU + texture cache (`tests/tmu/`, G6.6b/c), primitive assembler/rasterizer model (`tests/test_primitive_assembler_model.py`), G3 scheduler/scoreboard/bank-probe Chisel benches (`scripts/sbt.sh hw test`), G3.5 L1D v2 (`tests/l1/`) and L1I v2 (`tests/l1i/`) | ALU/FPU/LSU benches; formal checks |
 | System tests | vecadd, saxpy, shared reduction, atomics, lane coalescer, triangle/cube (VS→PA→raster→FS→ROP), G6.1 primitive assembly (`tests/graphics/run_assembler.py`), ROP v2 host-register differential, CP ring, A1a CP-VM ring/descriptor/TIMESTAMP translation, SoC MMU/CPU+GPU, SoC UMA/DRAM shared buffer (G4.6), perf counters, G3 two-warp scoreboard, shared-bank and RTL divergence/reconvergence kernels, G3.3b subgroup/warp + exit-code kernels | Wider ISA differential |
 | gem5 timing | L0 architecture gate green; `g8timing-v3` analytical queued hierarchy (L1/L2 latency, MSHRs, queue, DRAM latency/bandwidth/concurrency) fit worst 7.9% and held-out 4 PASS/1 WARN/0 FAIL (MAPE 7.6%, worst −13.2%) on recorded current-RTL tables; not a full gem5 cache event hierarchy | Cycle-level cached/queued model with direction checks |
 | Driver tests | libaurora mock 415 checks + Verilator vecadd | ioctl + SoC/UMA backend |
-| Vulkan tests | 82 CTest entries (44 skip without `aurora_sim`/`DEQP_VK_BIN`); dynamic rendering and timestamp/occlusion query pools on host + RTL; G6.7 compute geometry staging on host + RTL; G6.11 wide lines on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
+| Vulkan tests | 84 CTest entries (46 skip without `aurora_sim`/LLVM or `DEQP_VK_BIN`); dynamic rendering and timestamp/occlusion query pools on host + RTL; G6.7 compute geometry staging on host + RTL; G6.11 wide lines on host + RTL; tracked CTS harness SKIPs without a dEQP binary | CTS subset |
 | Coverage / CI | None (`VM_COVERAGE=0`) | Line/branch/toggle; CI on every change |
 
 ## 2. Test pyramid
@@ -81,7 +81,7 @@ known gaps) is [`19-sim-regression.md`](19-sim-regression.md).
 ```sh
 source scripts/env.sh
 mkdir -p build
-PYTHONPATH=sw python3 -m unittest discover -s tests        # 500 tests (5 skipped)
+PYTHONPATH=sw python3 -m unittest discover -s tests        # 520 tests (5 skipped)
 
 PYTHONPATH=sw python3 -m aurora_asm.assembler tests/programs/vecadd.s \
     -o build/vecadd.hex --bin build/vecadd.bin --image build/vecadd.img
@@ -136,6 +136,11 @@ python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300
 # Seeded random finite-FP32 and global-memory (LDG/STG) differentials
 python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp
 python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem
+
+# Bounded 64-bit integer ALU slice: directed RTL differential + random i64
+python3 tests/run_alu64_sim.py --sim build/obj_dir/aurora_sim
+python3 tests/random_isa/run_random_isa.py --sim build/obj_dir/aurora_sim \
+    --seeds 16 --instructions 150 --kind i64
 # The FP row found a real RTL bug in seed 14: FSETP.NE compared raw bits and
 # reported +0.0 != -0.0. Fixed to !eq (IEEE unordered-or-unequal) in FPU.scala;
 # the 32-seed row is the deterministic regression for it.
@@ -401,6 +406,7 @@ See [`docs/07-roadmap.md`](07-roadmap.md) and
 | Random int ISA differential (ALU/SETP/MISC) | `python3 tests/random_isa/run_random_isa.py --seeds 64 --instructions 300` | PASS: seeds 0..63 × 300 random body instructions, every GPR/predicate dump word matches the emulator; RTL execution count equals the assembled instruction count; max 12,551 RTL cycles |
 | Random FP32 differential (finite normals) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind fp` | PASS: seeds 0..31 × 200 FADD/FSUB/FMUL/FMIN/FMAX/FSETP instructions, every GPR/predicate word matches the emulator; max 12,031 RTL cycles. The first FP run found and fixed real FPU bugs (FMIN/FMAX signed zero, FADD zero sign, FP32Mul subnormal normalization and overflow) |
 | Random memory differential (G8.2c, 32-bit LDG/STG) | `python3 tests/random_isa/run_random_isa.py --seeds 32 --instructions 200 --kind mem` | PASS: seeds 0..31 × 200 seeded `LDG`/`STG` `.U32`/`.S32` instructions (aligned word offsets, optional predication, load→ALU/store reuse) over an initialized 8 KiB window; every GPR/predicate word and all 2,048 data words match the emulator; RTL execution count equals the assembled count; max 37,775 RTL cycles on the G3.5 v2 L1D. Deferred: 64/128-bit, unaligned/byte/half-word, atomics, shared/constant/local, cache operators, MMU, coalescing/miss stress, control flow and faults |
+| Bounded 64-bit integer ALU slice (G1.7 RTL + compiler) | `python3 tests/run_alu64_sim.py --sim build/obj_dir/aurora_sim`; `python3 tests/random_isa/run_random_isa.py --kind i64 --seeds 16 --instructions 150`; `ctest -R '^(llvm_compiler|sim_backend_unit|alu64_rtl|random_isa_i64_rtl)$'`; `scripts/sbt.sh hw test` | PASS: directed arithmetic/bitwise/shift/compare/select/widen/uniform/R0 program 261 instructions / 1,024 dumped words word-exact in 6,136 RTL cycles (45 SYS instructions); predication/divergence program (60 instructions, 1,024 words) word-exact in 5,112 cycles (9 SYS); 35/35 raw illegal encodings fault code 1 in both emulator and RTL (odd/misaligned pairs, reserved fields/selectors, uniform pair range, immediate form, invalid predicate destination). Random i64: 16 seeds × 150 body instructions (64-bit add/sub/IMAD.WIDE/bitwise/shifts/compares/select/extend/LEA64 with random predication), every one of 2,048 GPR/predicate words matches the emulator, execution count equals assembled words, max 10,802 RTL cycles. Compiler: `int64_alu.spv` (signed/unsigned widen + all supported i64 ops + truncate) compiles to 189 AISA words / 23 class-7 SYS words incl. `SEXT64`/`ZEXT64`/`IADD64`/`ISUB64`/`AND64`/`OR64`/`XOR64`/`SHL64`/`SHR64`/`SAR64`/`SETP.LT64`/`SETP.LT64.U64`/`SEL64`; exact result on RefBackend and the RTL `SimBackend` (`sim_backend_unit` PASS); direct IR checks all signed/unsigned/eq/ne 64-bit compare + `SEL64`; i64 multiply/divide and phi/negate/not rejected loudly. Default fast contracts unchanged: vecadd 1,018, saxpy 6,138, shared_reduce 3,066, g3_dual_mem 297 grid cycles; coalescer 7 kernels unchanged; Chisel 13/13. Deferred: 64-bit multiply/divide, v1 immediate forms, `R32..R63` in v1/v2-C, v2-L 64-bit classes and the gem5 interpreter port |
 | FPU/MmuPortArbiter unit benches | `scripts/sbt.sh hw "testOnly aurora.FPUSpec aurora.MmuArbiterSpec"` | 5/5 pass: FMIN/FMAX signed-zero rules, FADD/FSUB zero sign, FMUL subnormal/normal/overflow, and the single-outstanding arbiter's owner routing, backpressure and round-robin |
 | G6.6b TMU/texture-cache unit benches | `tests/tmu/run.sh` | sampling: 441 cycles, 26 memory line reads, 61 texel fetches, 57 cache hits / 26 misses, 17 checks pass (nearest/bilinear, clamp/repeat, TLD, invalid descriptor, hit/invalidate); cache: 91 cycles, 12 requests, 1 same-line merge, 4 MSHR-full cycles, 2 evictions, 12 checks pass |
 | G6.6b raw TEX/TLD differential | `python3 tests/run_tex_sim.py --sim build/obj_dir/aurora_sim` | five positive cases (nearest clamp/repeat, bilinear clamp/repeat, TLD) match the fixed-point emulator word-for-word; TLD OOB, invalid descriptor and non-uniform `rb` fault with codes 3/1/1; 13,264 counted cycles, 0 mismatched words |

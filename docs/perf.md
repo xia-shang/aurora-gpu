@@ -136,8 +136,9 @@ Derived values computed by `aurora-prof` (never stored in the RTL):
 Counted once per executed warp instruction from the decoded class:
 `smsp__inst_executed_op_alu`, `_fp32`, `_lsu`, `_branch` (control),
 `_misc`, `_mma`, `_tex`, `_sys`. Their sum equals `smsp__inst_executed`
-(checked by the end-to-end test). TEX/SYS immediately fault in the current RTL
-but are counted as executed.
+(checked by the end-to-end test). The bounded class-7 64-bit integer ALU slice
+executes as SYS instructions and counts in `_sys`; unimplemented TEX/SYS
+encodings still fault but are counted as executed.
 
 ### 2.4 Memory and instruction fetch
 
