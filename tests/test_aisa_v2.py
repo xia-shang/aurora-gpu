@@ -415,6 +415,38 @@ class TestAlu64Semantics(unittest.TestCase):
         self.assertEqual(_u64(memory, 0x100),
                          (((-(1 << 31)) * (-(1 << 31))) - 1) & ((1 << 64) - 1))
 
+    def test_uniform_operands_and_r0_pair(self) -> None:
+        source = "            MOV R20, 0x100\n            MOV R21, 0\n"
+        source += _mov32("R6", 0x89ABCDEF) + _mov32("R7", 0x01234567)
+        source += """
+            MOV.U UR4, 0x1111
+            MOV.U UR5, 0x2222
+            AND64 R8, UR4, R6
+            SHL64 R10, R6, UR4
+            SEXT64 R12, UR4
+            LEA.64 R14, R6, UR4
+            MOV R1, 0
+            MOV64 R0, R6
+            STG.U64 [R20], R8
+            STG.U64 [R20+8], R10
+            STG.U64 [R20+16], R12
+            STG.U64 [R20+24], R14
+            STG [R20+32], R1
+            EXIT
+        """
+        memory = bytearray(0x400)
+        result = _run_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        self.assertEqual(_u64(memory, 0x100),
+                         0x0000222200001111 & 0x0123456789ABCDEF)
+        self.assertEqual(_u64(memory, 0x108),
+                         (0x0123456789ABCDEF << 17) & ((1 << 64) - 1))
+        self.assertEqual(_u64(memory, 0x110), 0x1111)
+        self.assertEqual(_u64(memory, 0x118),
+                         (0x0123456789ABCDEF + 0x1111) & ((1 << 64) - 1))
+        # Pair destination R0:R1: R0 stays zero and R1 gets the high word.
+        self.assertEqual(_u32(memory, 0x120), 0x01234567)
+
     def test_illegal_encodings_fault_code_1(self) -> None:
         def run_raw(inst: isa.Instruction) -> emu.Result:
             return emu.run([isa.encode(inst)], block=(1, 1, 1),
@@ -455,6 +487,9 @@ class TestAlu64Semantics(unittest.TestCase):
                             imm18=1),
             # Uniform pair out of range (UR14:UR15 is the last legal pair).
             isa.Instruction(cls=isa.CLS_SYS, op=30, rd=4, ra=16, ra_uni=True),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=1, rb_uni=True),
+            isa.Instruction(cls=isa.CLS_SYS, op=27, rd=8, ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_ALU, op=28, rd=8, ra=4, rb=6),
             # LEA.64 odd pair.
             isa.Instruction(cls=isa.CLS_SYS, op=4, rd=4, ra=5, rb=1),
         ]
