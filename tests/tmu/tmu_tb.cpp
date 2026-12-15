@@ -10,6 +10,8 @@
 
 #include "../../sw/vulkan/src/backend/srgb_lut.h"
 #include "../../sw/vulkan/src/backend/bc_decode.h"
+#include "../../sw/vulkan/src/backend/astc_decode.h"
+#include "../../tests/astc_test_blocks.h"
 
 #include <algorithm>
 #include <array>
@@ -118,6 +120,8 @@ struct Level {
   uint32_t w = 1, h = 1, pitch = 4, rows = 1;
 };
 static bool is_bc(uint32_t fmt) { return fmt >= 4 && fmt <= 11; }
+static bool is_astc(uint32_t fmt) { return fmt >= 16 && fmt <= 21; }
+static bool is_comp(uint32_t fmt) { return is_bc(fmt) || is_astc(fmt); }
 static bool is_depth(uint32_t fmt) { return fmt >= 12 && fmt <= 15; }
 static uint32_t fmt_bpp(uint32_t fmt) {
   return fmt == 12 ? 1 : (fmt == 13 || fmt == 14) ? 2 : 4;
@@ -128,20 +132,27 @@ static bool compare_enabled(const Desc &d) {
 }
 static uint32_t compare_op(const Desc &d) { return (d.flags >> 16) & 7u; }
 static uint32_t block_bytes(uint32_t fmt) {
+  if (is_astc(fmt)) return 16;
   return (fmt == 6 || fmt == 7 || fmt == 8 || fmt == 9 || fmt == 11) ? 16 : 8;
+}
+static void block_dims(uint32_t fmt, uint32_t *bw, uint32_t *bh) {
+  if (is_astc(fmt)) aurora::tex::astc_block_dims(fmt, bw, bh);
+  else { *bw = 4; *bh = 4; }
 }
 static Level levelOf(const Desc &d, uint32_t i) {
   Level l;
   l.w = std::max(1u, d.width >> i);
   l.h = std::max(1u, d.height >> i);
-  const bool bc = is_bc(d.format);
+  const bool comp = is_comp(d.format);
+  uint32_t bw = 4, bh = 4;
+  block_dims(d.format, &bw, &bh);
   if (i == 0) {
     l.pitch = d.pitch;
   } else {
-    l.pitch = bc ? ((l.w + 3) / 4) * block_bytes(d.format)
-                 : l.w * fmt_bpp(d.format);
+    l.pitch = comp ? ((l.w + bw - 1) / bw) * block_bytes(d.format)
+                   : l.w * fmt_bpp(d.format);
   }
-  l.rows = bc ? (l.h + 3) / 4 : l.h;
+  l.rows = comp ? (l.h + bh - 1) / bh : l.h;
   if (d.mipStride) {
     l.base = d.base + static_cast<uint64_t>(i) * d.mipStride;
   } else {
@@ -150,9 +161,9 @@ static Level levelOf(const Desc &d, uint32_t i) {
       const uint32_t w = std::max(1u, d.width >> j);
       const uint32_t h = std::max(1u, d.height >> j);
       const uint32_t p = j == 0 ? d.pitch
-                                : (bc ? ((w + 3) / 4) * block_bytes(d.format)
-                                      : w * fmt_bpp(d.format));
-      const uint32_t rows = bc ? (h + 3) / 4 : h;
+                                : (comp ? ((w + bw - 1) / bw) * block_bytes(d.format)
+                                        : w * fmt_bpp(d.format));
+      const uint32_t rows = comp ? (h + bh - 1) / bh : h;
       off += static_cast<uint64_t>(p) * rows;
     }
     l.base = d.base + off;
@@ -247,13 +258,18 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
                                            uint32_t dyvBits = 0) {
   const uint32_t mips = d.mipCount <= 1 ? 1 : d.mipCount;
   const bool bc = is_bc(d.format);
+  const bool astc = is_astc(d.format);
+  const bool comp = bc || astc;
   const bool integer_fmt = d.format == 2 || d.format == 3;
   const bool depth = is_depth(d.format);
   const bool cmp = compare_enabled(d);
   const uint32_t bpp = fmt_bpp(d.format);
   const bool srgb = d.format == 1 || d.format == 5 || d.format == 7 ||
-                    d.format == 9 || (d.flags & 1u) != 0;
-  const uint32_t bb = bc ? block_bytes(d.format) : 0;
+                    d.format == 9 || d.format == 17 || d.format == 19 ||
+                    d.format == 21 || (d.flags & 1u) != 0;
+  const uint32_t bb = comp ? block_bytes(d.format) : 0;
+  uint32_t bw = 4, bh = 4;
+  block_dims(d.format, &bw, &bh);
   auto encode = [&](uint8_t c) -> uint32_t {
     if (cmp) return f2b(c / 255.0f);
     if (integer_fmt) {
@@ -267,13 +283,20 @@ static std::array<uint32_t, 4> modelSample(const Desc &d, int op, bool bilinear,
   };
   auto fetch = [&](uint32_t mip, uint32_t x, uint32_t y) {
     Level l = levelOf(d, mip);
-    if (bc) {
-      uint64_t p = l.base + static_cast<uint64_t>(y >> 2) * l.pitch +
-                   static_cast<uint64_t>(x >> 2) * bb;
+    if (comp) {
+      uint64_t p = l.base + static_cast<uint64_t>(y / bh) * l.pitch +
+                   static_cast<uint64_t>(x / bw) * bb;
       uint8_t block[16] = {0};
       for (uint32_t i = 0; i < bb; i++) block[i] = mem[p + i];
-      aurora::tex::Rgba8 c =
-          aurora::tex::decode_bc(d.format, block, (y & 3) * 4 + (x & 3));
+      aurora::tex::Rgba8 c{};
+      if (astc) {
+        if (!aurora::tex::decode_astc(d.format, block, x % bw, y % bh, &c)) {
+          std::fprintf(stderr, "FAIL model ASTC decode\n");
+          failures++;
+        }
+      } else {
+        c = aurora::tex::decode_bc(d.format, block, (y & 3) * 4 + (x & 3));
+      }
       return std::array<uint8_t, 4>{c.r, c.g, c.b, c.a};
     }
     uint64_t p = l.base + static_cast<uint64_t>(y) * l.pitch + bpp * x;
@@ -1187,6 +1210,127 @@ int main(int argc, char **argv) {
     writeDesc(0x900, dbc5);
     pulseInvalidate();
     runModelCase("BC5 nearest decode", dbc5, false, false, 0xff, u, v);
+  }
+  // G6.6h: ASTC LDR 4x4/6x6/8x8 decode (void-extent, single/two partition,
+  // dual-plane, all weight ranges, CEM LDR modes, sRGB, negative faults).
+  {
+    auto hexblk = [](const char *hex, uint8_t out[16]) {
+      auto nib = [](char c) {
+        return static_cast<uint8_t>(
+            c >= '0' && c <= '9' ? c - '0'
+            : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                                   : c - 'A' + 10);
+      };
+      for (int i = 0; i < 16; i++)
+        out[i] = static_cast<uint8_t>((nib(hex[2 * i]) << 4) |
+                                      nib(hex[2 * i + 1]));
+    };
+    uint64_t astcBase = 0x30000;
+    for (const AstcTestBlock &tb : kAstcTestBlocks) {
+      uint8_t blk[16];
+      hexblk(tb.hex, blk);
+      Desc da;
+      da.base = astcBase;
+      da.width = tb.bw; da.height = tb.bh;
+      da.pitch = 16; da.format = tb.fmt;
+      putBlock(da.base, da.pitch, 0, 0, 16, blk);
+      writeDesc(0x900, da);
+      pulseInvalidate();
+      astcBase += 0x100;
+      if (tb.negative) {
+        for (int l = 0; l < 4; l++) {
+          std::memcpy(&u[l], &l, 4);
+          std::memcpy(&v[l], &l, 4);
+        }
+        Sample bad = runTmu(true, 0x900, 0x1, u, v);
+        char name[128];
+        std::snprintf(name, sizeof name, "ASTC negative %s faults", tb.name);
+        check(bad.fault && bad.code == 1, name);
+        continue;
+      }
+      // Every positive block: TLD fetch a spread of footprint texels.
+      uint32_t mask = 0;
+      int count = static_cast<int>(tb.bw * tb.bh);
+      for (int l = 0; l < 32; l++) {
+        int idx = (count <= 32) ? l : ((l * 2 + (l >> 2)) % count);
+        if (l >= count && count <= 32) break;
+        int x = idx % tb.bw, y = idx / tb.bw;
+        std::memcpy(&u[l], &x, 4);
+        std::memcpy(&v[l], &y, 4);
+        mask |= 1u << l;
+      }
+      char name[128];
+      std::snprintf(name, sizeof name, "ASTC TLD %s", tb.name);
+      runModelCase(name, da, true, false, mask, u, v);
+      // Nearest/bilinear sampling at a few normalized coordinates.
+      float fu[8] = {0.0f, 0.13f, 0.31f, 0.5f, 0.69f, 0.87f, 0.999f, 1.0f};
+      float fv[8] = {0.0f, 0.77f, 0.22f, 0.5f, 0.33f, 0.91f, 0.001f, 1.0f};
+      for (int l = 0; l < 8; l++) {
+        std::memcpy(&u[l], &fu[l], 4);
+        std::memcpy(&v[l], &fv[l], 4);
+      }
+      std::snprintf(name, sizeof name, "ASTC nearest %s", tb.name);
+      runModelCase(name, da, false, false, 0xff, u, v);
+      Desc dab = da;
+      dab.filter = 1;
+      writeDesc(0x900, dab);
+      pulseInvalidate();
+      std::snprintf(name, sizeof name, "ASTC bilinear %s", tb.name);
+      runModelCase(name, dab, false, true, 0xff, u, v);
+    }
+    // ASTC mip ladder: 8x8 format16 (4 blocks, pitch 32) then a 4x4 block at
+    // base + 64; mip 1 selection via explicit LOD.
+    Desc dam;
+    dam.base = astcBase; dam.width = 8; dam.height = 8; dam.pitch = 32;
+    dam.format = 16; dam.mipCount = 2;
+    uint8_t blk0[16];
+    for (const AstcTestBlock &tb : kAstcTestBlocks)
+      if (std::strcmp(tb.name, "cem8_mixed_4x4") == 0) hexblk(tb.hex, blk0);
+    for (uint32_t by = 0; by < 2; by++)
+      for (uint32_t bx = 0; bx < 2; bx++)
+        putBlock(dam.base, dam.pitch, bx, by, 16, blk0);
+    for (const AstcTestBlock &tb : kAstcTestBlocks)
+      if (std::strcmp(tb.name, "cem8_zero_4x4") == 0) hexblk(tb.hex, blk0);
+    putBlock(dam.base + 64, 16, 0, 0, 16, blk0);
+    writeDesc(0x900, dam);
+    pulseInvalidate();
+    for (int l = 0; l < 8; l++) {
+      float fu = 0.1f + 0.1f * l, fv = 0.9f - 0.1f * l;
+      std::memcpy(&u[l], &fu, 4);
+      std::memcpy(&v[l], &fv, 4);
+    }
+    uint32_t lod1[32]{};
+    float one = 1.0f;
+    for (int l = 0; l < 32; l++) std::memcpy(&lod1[l], &one, 4);
+    runModelCase("ASTC mip 1 selection", dam, false, false, 0xff, u, v,
+                 true, lod1);
+    // ASTC descriptor legality: 16-byte block alignment and format range.
+    {
+      uint8_t vb[16];
+      hexblk("fcfdffffffffffff34127856bc9af0de", vb);
+      Desc dbad;
+      dbad.base = astcBase; dbad.width = 4; dbad.height = 4;
+      dbad.pitch = 20; dbad.format = 16;
+      putBlock(dbad.base, 32, 0, 0, 16, vb);
+      writeDesc(0x900, dbad);
+      pulseInvalidate();
+      for (int l = 0; l < 4; l++) {
+        std::memcpy(&u[l], &l, 4);
+        std::memcpy(&v[l], &l, 4);
+      }
+      Sample badalign = runTmu(true, 0x900, 0x1, u, v);
+      check(badalign.fault && badalign.code == 1,
+            "ASTC unaligned descriptor pitch faults code 1");
+      Desc dfmt;
+      dfmt.base = astcBase; dfmt.width = 4; dfmt.height = 4;
+      dfmt.pitch = 16; dfmt.format = 22;
+      putBlock(dfmt.base, dfmt.pitch, 0, 0, 16, vb);
+      writeDesc(0x900, dfmt);
+      pulseInvalidate();
+      Sample badfmt = runTmu(true, 0x900, 0x1, u, v);
+      check(badfmt.fault && badfmt.code == 1,
+            "ASTC unsupported format encoding faults code 1");
+    }
   }
   writeDesc(0x900, d);
   pulseInvalidate();

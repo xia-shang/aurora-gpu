@@ -20,15 +20,20 @@ tests/tmu/run.sh              # elaborate, build, run both
 SKIP_RTL=1 tests/tmu/run.sh   # reuse hw/build/rtl-tmu/*.sv
 ```
 
+G6.6h adds the bounded ASTC LDR 4x4/6x6/8x8 differential: directed blocks
+from `tests/astc_test_blocks.h` cover void-extent, single/two-partition,
+dual-plane, all weight ranges, LDR CEM modes, sRGB, an ASTC mip ladder and the
+HDR/partition/reserved/void/grid/weight-stream negative faults.
+
 Last run (one-CU/two-warp SimConfig, 32 lanes, 40-bit addresses):
 
 ```text
-tmu-tb summary: cycles=1092 mem=68 insts=27 tlds=3 txl=7 texels=189
-                bilinear=5 trilinear=8 faults=6 hits=175 misses=68 memReqs=68
+tmu-tb summary: cycles=12853 mem=586 insts=228 tlds=48 txl=13 texels=3727
+                bilinear=64 trilinear=59 faults=36 hits=3597 misses=586
+                memReqs=586
 cache-tb summary: cycles=91 mem=9 reqs=12 hits=2 misses=9 merge=1 full=4
                   fill=9 evict=2 inv=1
 ```
 
-The pre-G6.6c LOD-0 subset still runs in 441 cycles with byte-identical
-results; the extra cycles are the mip/trilinear/sRGB cases and their 68 line
-fills.
+The pre-G6.6c LOD-0 subset still runs with byte-identical results; the extra
+cycles are the mip/trilinear/sRGB/BC/ASTC cases and their line fills.
