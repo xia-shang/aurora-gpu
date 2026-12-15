@@ -1336,6 +1336,37 @@ int main(int argc, char **argv) {
         "VmCond fault latched VA/opcode/load/walker evidence");
   cfg[0].enable = false;
   pulseReset(0);
+  // Translated predicate success: map VA_RING+0x3000 and place a nonzero
+  // 32-bit predicate at +4; the ring's COND_BEGIN must translate the read and
+  // execute the following DISPATCH.
+  const uint32_t PA_PRED = 0x44000;
+  putPte(L0_A, 1, leafPte(PA_DESC, PTE_RWAD));
+  putPte(L0_A, 3, leafPte(PA_PRED, PTE_RWAD));
+  put32(PA_PRED + 4, 7);
+  poff = 0;
+  poff = putPktU64(PA_RING, poff, PKT_COND_BEGIN, VA_RING + 0x3004ull, 0);
+  poff = putPktU64(PA_RING, poff, PKT_DISPATCH, VA_DESC);
+  poff = putPktU64(PA_RING, poff, PKT_COND_END, 0);
+  poff = putPktU64(PA_RING, poff, PKT_FENCE, 0xBB);
+  clearBackend();
+  clearCounters();
+  configureCtx(0);
+  cfg[0].base = VA_RING;
+  cfg[0].size = 0x100;
+  cfg[0].tail = poff;
+  cfg[0].ptEnable = 1;
+  cfg[0].ptSatp = makeSatp(ROOT_A, 4);
+  cfg[0].packetMode = 1;
+  cfg[0].enable = true;
+  check(runUntilDone(0, poff), "translated COND_BEGIN ring drained");
+  check(!fault(0), "translated COND_BEGIN ring did not fault");
+  check(fenceAck(0) == 0xBB, "translated COND_BEGIN fence advanced");
+  check(launches.size() == 1 && launches[0].codeAddr == 0x4000,
+        "translated COND_BEGIN predicate ran the following DISPATCH");
+  check(containsAddr(PA_PRED) && !anyAddrInVA(VA_RING + 0x3000ull),
+        "COND_BEGIN predicate read was CP-VM translated to its physical page");
+  cfg[0].enable = false;
+  pulseReset(0);
 
   std::printf("CP packet test: %d failure(s), %llu cycles, legacy=%llu cycles, "
               "%d packets, %d payload dwords, %d faults\n",
