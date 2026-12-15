@@ -184,6 +184,33 @@ object ISA {
     val WMMA_STORE = 5
   }
 
+  /** AISA v2 class-7 (SYS) reference-slice opcodes (docs/16-aisa-v2.md).
+    * The RTL implements LEA.64 and the 21..30 64-bit integer ALU slice; the
+    * remaining class-7 opcodes stay illegal instructions in the RTL.
+    */
+  object Sys {
+    val LEA64 = 4
+    val AND64 = 21
+    val OR64 = 22
+    val XOR64 = 23
+    val SHL64 = 24
+    val SHR64 = 25
+    val SAR64 = 26
+    val SETP64 = 27
+    val SEL64 = 28
+    val EXT64 = 29
+    val MOV64 = 30
+    // SETP64 imm18[2:0] selector.
+    val CMP_NE = 0
+    val CMP_LT = 1
+    val CMP_LE = 2
+    val CMP_GT = 3
+    val CMP_GE = 4
+    // EXT64 imm18[2:0] selector.
+    val EXT_SEXT = 0
+    val EXT_ZEXT = 1
+  }
+
   object SR {
     val LANEID = 0
     val WARPGID = 1
