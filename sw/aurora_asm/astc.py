@@ -161,14 +161,14 @@ def bise_value(stream: int, index: int, trits: int, quints: int,
         m[0] = _bits(stream, base, nbits)
         m[1] = _bits(stream, base + nbits + 2, nbits)
         m[2] = _bits(stream, base + 2 * nbits + 4, nbits)
-        m[3] = _bits(stream, base + 3 * nbits + 7, nbits)
-        m[4] = _bits(stream, base + 4 * nbits + 8, nbits)
+        m[3] = _bits(stream, base + 3 * nbits + 5, nbits)
+        m[4] = _bits(stream, base + 4 * nbits + 7, nbits)
         T = 0
         T |= _bits(stream, base + nbits, 2)
         T |= _bits(stream, base + 2 * nbits + 2, 2) << 2
         T |= _bits(stream, base + 3 * nbits + 4, 1) << 4
-        T |= _bits(stream, base + 3 * nbits + 5, 2) << 5
-        T |= _bits(stream, base + 4 * nbits + 7, 1) << 7
+        T |= _bits(stream, base + 4 * nbits + 5, 2) << 5
+        T |= _bits(stream, base + 5 * nbits + 7, 1) << 7
         tt = _decode_trits(T)
         return (tt[sub] << nbits) | m[sub]
     # quint

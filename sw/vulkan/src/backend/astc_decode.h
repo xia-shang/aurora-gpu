@@ -142,14 +142,14 @@ inline uint32_t astc_bise(const AstcBits& bits, uint32_t index,
         m[0] = bits.get(base, nbits);
         m[1] = bits.get(base + nbits + 2, nbits);
         m[2] = bits.get(base + 2u * nbits + 4, nbits);
-        m[3] = bits.get(base + 3u * nbits + 7, nbits);
-        m[4] = bits.get(base + 4u * nbits + 8, nbits);
+        m[3] = bits.get(base + 3u * nbits + 5, nbits);
+        m[4] = bits.get(base + 4u * nbits + 7, nbits);
         uint32_t T = 0;
         T |= bits.get(base + nbits, 2);
         T |= bits.get(base + 2u * nbits + 2, 2) << 2;
         T |= bits.get(base + 3u * nbits + 4, 1) << 4;
-        T |= bits.get(base + 3u * nbits + 5, 2) << 5;
-        T |= bits.get(base + 4u * nbits + 7, 1) << 7;
+        T |= bits.get(base + 4u * nbits + 5, 2) << 5;
+        T |= bits.get(base + 5u * nbits + 7, 1) << 7;
         uint32_t t[5];
         astc_decode_trits(T, t);
         return (t[sub] << nbits) | m[sub];

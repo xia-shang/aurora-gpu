@@ -107,13 +107,13 @@ object AstcDecode {
     val tm0 = field(stream, tBase, nb)
     val tm1 = field(stream, tBase + nb + 2.U, nb)
     val tm2 = field(stream, tBase + 2.U * nb + 4.U, nb)
-    val tm3 = field(stream, tBase + 3.U * nb + 7.U, nb)
-    val tm4 = field(stream, tBase + 4.U * nb + 8.U, nb)
+    val tm3 = field(stream, tBase + 3.U * nb + 5.U, nb)
+    val tm4 = field(stream, tBase + 4.U * nb + 7.U, nb)
     val T = fieldC(stream, tBase + nb, 2).pad(8) |
       (fieldC(stream, tBase + 2.U * nb + 2.U, 2).pad(8) << 2) |
       (fieldC(stream, tBase + 3.U * nb + 4.U, 1).pad(8) << 4) |
-      (fieldC(stream, tBase + 3.U * nb + 5.U, 2).pad(8) << 5) |
-      (fieldC(stream, tBase + 4.U * nb + 7.U, 1).pad(8) << 7)
+      (fieldC(stream, tBase + 4.U * nb + 5.U, 2).pad(8) << 5) |
+      (fieldC(stream, tBase + 5.U * nb + 7.U, 1).pad(8) << 7)
     val (tt0, tt1, tt2, tt3, tt4) = decodeTrits(T)
     val tSel = MuxLookup(tSub(2, 0), tt0)(Seq(
       1.U -> tt1, 2.U -> tt2, 3.U -> tt3, 4.U -> tt4))
