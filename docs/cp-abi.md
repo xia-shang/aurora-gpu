@@ -193,8 +193,9 @@ translated before the physical `mem` request is issued:
 
 - **Translated accesses:** ring header line fetch (`ringBase + ringOffset`),
   packet header and payload line fetches in packet mode (§2.1), each 32-byte
-  descriptor granule (`descriptorAddress + 32*chunk`) and the `TIMESTAMP`
-  destination (`payload`) are translated through the active context's `satp`
+  descriptor granule (`descriptorAddress + 32*chunk`), the `TIMESTAMP`
+  destination and the `QUERY_BEGIN` result address (`payload`) are translated
+  through the active context's `satp`
   (MODE/ASID/root, §9.4). The 40-bit logical address is
   zero-extended into the 64-bit Sv39 container, so bit 39 set is
   non-canonical and faults with detailed code 1. The translation preserves the
@@ -287,6 +288,7 @@ the status outputs, excluding the ROP's memory port:
 | `rop.done` | in | 1 | One-cycle completion pulse |
 | `rop.fault` | in | 8 | 0 none, 1 bad config, 2 out-of-range fragment, 3 unsupported config |
 | `rop.passed` | in | 32 | Fragments that passed the depth test |
+| `rop.queryAddr` | out | 40 | G6.9b active occlusion-query u64 result address (0 = none); driven on the final ROP job only, never on the early-Z pass |
 
 The CP DRAW descriptor drives the legacy 1x path (`samples = 1`, full sample
 mask, no resolve). G6.5 fixed-pattern 4x/8x MSAA is selected through the host
@@ -361,7 +363,8 @@ struct AuroraPacketHeader {  /* 32-bit little-endian */
   `0x4e`.
 - The 16-bit packet opcode uses the same numeric values as the legacy
   command opcodes. Unsupported opcodes (including legacy COPY/FILL) fault
-  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8 (`0x1e7`).
+  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10 (`0x7e7`;
+  G6.9b adds `QUERY_BEGIN`/`QUERY_END`).
 - The final payload dword is the flags word: bit 0 is legacy `fence-after`
   and bit 1 is `irq-on-complete`. Bits `[31:2]` are reserved and must be
   zero; a non-zero reserved bit faults `0x51`. `DRAW` still fences at
@@ -392,13 +395,16 @@ value split into low/high dwords):
 | 6 | `WAIT` | 3 | `[seq_lo, seq_hi, flags]` | Stall until `fenceAck >= seq` |
 | 7 | `TIMESTAMP` | 3 | `[addr_lo, addr_hi, flags]` | Store `clockCount` at `addr` |
 | 8 | `WRITE_REG` | 3 | `[value, offset, flags]` | Write `scratch[offset]` if `offset < 8` |
+| 9 | `QUERY_BEGIN` | 3 | `[addr_lo, addr_hi, flags]` | Zero the u64 result at `addr` and arm it as the active occlusion range for following `DRAW`s |
+| 10 | `QUERY_END` | 3 | `[addr_lo, addr_hi, flags]` | Clear the active range (idempotent; result was already accumulated by the ROP) |
 | other | — | — | — | Fault `0x4d` |
 
 For DISPATCH/DRAW the descriptor address must still be 32-byte aligned and
 fit in the 40-bit device address space (`0x41` on a bad descriptor); the
 descriptor body and its validation are unchanged from §4/§5. For TIMESTAMP
-the address must be 8-byte aligned and inside one 64-byte line (`0x41`
-otherwise). Packets have no inline descriptors and no indirect-buffer opcode
+and QUERY_BEGIN/QUERY_END the address must be 8-byte aligned and inside one
+64-byte line (`0x41` otherwise). Packets have no inline descriptors and no
+indirect-buffer opcode
 yet; `COPY`/`FILL` remain unimplemented. After validation the decoded fields
 feed the same `sDecode`/descriptor/execution/retire path as legacy commands,
 so a packet ring and a legacy ring produce identical launches, raster/ROP
@@ -427,6 +433,8 @@ context and restarts from head 0. Legacy fault codes are unchanged.
 | 6 | `WAIT` | 0 | Inline 64-bit sequence; stall until `fenceAck >= seq` |
 | 7 | `TIMESTAMP` | 0 | 64-bit device address; store `clockCount` there |
 | 8 | `WRITE_REG` | 0 | `(offset << 32) \| value`; write `scratch[offset]` if `offset < 8` |
+| 9 | `QUERY_BEGIN` | 0 | 8-byte-aligned u64 result address; zero it and arm the context's occlusion query range |
+| 10 | `QUERY_END` | 0 | 8-byte-aligned u64 result address; clear the context's active occlusion query range |
 | other | — | — | Fault `0x40` |
 
 `flags` bit 0 (`fence-after`) makes any command retire by setting
@@ -596,12 +604,34 @@ tail only after observing the other fence). Because one context owns the only
 producer of its `fenceAck`, a WAIT for a future sequence would deadlock; the
 watchdog faults it with `0x44` after `timeoutCycles`.
 
-### 6.4 TIMESTAMP and WRITE_REG
+### 6.4 TIMESTAMP, QUERY_BEGIN/END and WRITE_REG
 
 `TIMESTAMP addr` writes the 64-bit `clockCount` input to `addr` as two
 little-endian words. `addr` must be 8-byte aligned and the write must stay
 within one 64-byte line. The CP waits for the memory write response before
 retiring.
+
+`QUERY_BEGIN addr` is the G6.9b hardware occlusion-query range start. `addr`
+must be 8-byte aligned and fit the device address space (`0x41` otherwise).
+The CP issues a real 64-byte-line memory write with an 8-byte strobe that
+zeroes the little-endian u64 at `addr`, waits for the write response, records
+`addr` as the context's active query result address, and retires. A second
+`QUERY_BEGIN` on a context that already has an active range faults `0x40`.
+Following `DRAW`s pass that active address to the final ROP job (never the
+early-Z pass); the ROP adds its passed-fragment count (1x) or passed-sample
+count (4x/8x) to the u64 in device memory with carry across the low/high
+words. `QUERY_END addr` clears the context's active range and retires; the
+result is already in device memory, so there is no end-of-query writeback.
+`QUERY_END` is idempotent (including after a context reset) because the
+simulator executes each Vulkan query boundary as an independent CP invocation
+while the accumulated count lives in device memory. `QUERY_END` still checks
+the 8-byte-aligned in-range address (`0x41`). When `ptEnable=1`, the result
+address of `QUERY_BEGIN` is translated through the context's CP-VM unit like
+`TIMESTAMP` (a translation fault reports `0x52`) and the translated physical
+address is what the ROP increments; `QUERY_END` does not issue a memory
+access. One active occlusion range exists per hardware context; this bounded
+mechanism covers single/multiple draws until `QUERY_END`, not nested or
+asynchronous overlapping queries.
 
 `WRITE_REG (offset << 32) | value` writes `value` to `scratch[offset]` when
 `offset < 8`, then retires. Other offsets are ignored. This is a debug command,
@@ -648,6 +678,7 @@ Fault codes:
 | `0x4f` | truncated packet: packet bytes exceed producer-committed `tail - head` (A1b, §2.1) |
 | `0x50` | packet straddles the ring wrap boundary (A1b, §2.1) |
 | `0x51` | reserved/non-zero packet flags bits (A1b, §2.1) |
+| `0x52` | CP-VM fault on `QUERY_BEGIN` result-address translation (G6.9b, §1.2.1/§6.4) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -1137,9 +1168,10 @@ post-mortem state). `tests/test_host_regs.py` checks this window is disjoint
 from the L1D/L1I/early-Z/Hi-Z/MCU/preemption blocks.
 
 **Precise CP-VM faults.** A CP-VM fault latches the faulting context's
-`CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor) or `0x4b`
-(`TIMESTAMP`), does **not** advance that context's head, does not issue a
-physical data request or consume garbage, and sets the context's fault IRQ;
+`CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor), `0x4b`
+(`TIMESTAMP`) or `0x52` (`QUERY_BEGIN` result address), does **not** advance
+that context's head, does not issue a physical data request or consume
+garbage, and sets the context's fault IRQ;
 other contexts keep draining. `CP_CTX_FAULT_ADDR_*` carries the faulting
 virtual address, `CP_CTX_FAULT_INFO.access` is 1 for a ring/descriptor read
 and 2 for a `TIMESTAMP` write, `CP_CTX_FAULT_OPCODE` is the current command
@@ -1166,7 +1198,7 @@ Context-scoped rows are selected by `CP_CTX_SEL` like the rest of the CP bank.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | packet ABI capability/version: `[7:0]` version (`1`), `[11:8]` header type (`3`), `[19:12]` max payload dwords (`16`). Reset value `0x00010301` |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8 = `0x1e7` |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10 = `0x7e7` |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing mode: bit0 `0` = legacy 16-byte ring (reset default), `1` = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | free-running count of decoded packet commands (header+payload accepted into command decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | free-running count of payload dwords consumed by decoded packets |
@@ -1185,8 +1217,8 @@ the offsets.
 
 **Packet producers and firmware scope.** `tests/packet_builder.py` is the
 reference host-side helper (`header()`, `nop()`, `dispatch()`, `draw()`,
-`fence()`, `wait()`, `timestamp()`, `write_reg()`), and the C++ benches carry
-their own equivalent builders. A2 adds firmware-side packet framing control:
+`fence()`, `wait()`, `timestamp()`, `write_reg()`, `query_begin()`,
+`query_end()`), and the C++ benches carry their own equivalent builders. A2 adds firmware-side packet framing control:
 the MCU `CP_CTX_RING_MODE` register (`0x100`, selected by `CP_CTX_SEL`) is
 programmed from a queue descriptor's framing flag, so a scheduler-owned queue
 can run a host/GPU-memory-built packet stream (covered by `--mcu-test`). There

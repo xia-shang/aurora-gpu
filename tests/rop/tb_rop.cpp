@@ -183,6 +183,7 @@ static void clear_cfg() {
   dut->io_cfg_clearColor0_1 = 0;
   dut->io_cfg_clearColor0_2 = 0;
   dut->io_cfg_clearColor0_3 = 0;
+  dut->io_cfg_queryAddr = 0;
 }
 
 static void reset_dut() {
@@ -236,6 +237,7 @@ struct Job {
   uint32_t clear_color0_1 = 0;
   uint32_t clear_color0_2 = 0;
   uint32_t clear_color0_3 = 0;
+  uint64_t query_addr = 0;
   uint32_t early_z = 0;
   uint64_t count_out = 0;
   uint32_t depth_bounds_enable = 0;
@@ -288,6 +290,7 @@ static bool run_job(const Job &job, uint32_t &passed, uint32_t &fault,
   dut->io_cfg_clearColor0_1 = job.clear_color0_1;
   dut->io_cfg_clearColor0_2 = job.clear_color0_2;
   dut->io_cfg_clearColor0_3 = job.clear_color0_3;
+  dut->io_cfg_queryAddr = job.query_addr;
   dut->io_cfg_earlyZ = job.early_z;
   dut->io_cfg_countOut = job.count_out;
   dut->io_cfg_depthBoundsEnable = job.depth_bounds_enable;
@@ -399,6 +402,7 @@ static bool parse_job(std::istringstream &ss, Job &job) {
   job.clear_color0_2 = (uint32_t)v;
   v = job.clear_color0_3; opt_u64(ss, v);
   job.clear_color0_3 = (uint32_t)v;
+  opt_u64(ss, job.query_addr);
   return true;
 }
 

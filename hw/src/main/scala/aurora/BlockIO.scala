@@ -220,6 +220,9 @@ class ROPIO(c: AuroraConfig) extends Bundle {
   val zHzTilesRejected = Output(UInt(32.W))
   val zHzFragsSkipped = Output(UInt(32.W))
   val zHzCycles = Output(UInt(32.W))
+  /** G6.9b occlusion query: count added by the last normal ROP job (0 when no
+    * query address was armed or on an early-Z/clear job). */
+  val queryLast = Output(UInt(32.W))
   val mem = new AuroraMemPort(c)
 }
 

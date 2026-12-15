@@ -848,14 +848,21 @@ texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), validated
 no-op image layout transitions, Vulkan 1.3 dynamic rendering
 (`vkCmdBeginRendering`/`vkCmdEndRendering` with a full-extent render area,
-one colour + optional D32 depth attachment, no dynamic resolve/stencil) and
-timestamp query pools (`vkCreateQueryPool`/`vkDestroyQueryPool`,
+one colour + optional D32 depth attachment, no dynamic resolve/stencil), and
+query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
 `vkResetQueryPool`/`vkCmdResetQueryPool`, `vkCmdWriteTimestamp`,
-`vkGetQueryPoolResults` with 32/64-bit values and availability). On the
-simulator a timestamp is a CP `TIMESTAMP` write; on RefBackend it is the host
-steady clock. Queue family 0 reports `timestampValidBits=64` and
+`vkGetQueryPoolResults` with 32/64-bit values and availability) and bounded
+occlusion queries (`VK_QUERY_TYPE_OCCLUSION`, `vkCmdBeginQuery`/
+`vkCmdEndQuery` inside/outside render passes without crossing them,
+`VK_QUERY_CONTROL_PRECISE_BIT`, multi-draw accumulation, exact passed
+fragment/sample counts including MSAA 4x/8x and early-Z/Hi-Z exclusion). On
+the simulator a timestamp is a CP `TIMESTAMP` write, while occlusion
+begin/end are CP `QUERY_BEGIN`/`QUERY_END` commands and the final ROP adds
+the count to the 64-bit device result with carry; RefBackend uses its exact
+host counter. Queue family 0 reports `timestampValidBits=64` and
 `timestampComputeAndGraphics=TRUE`; `timestampPeriod` is 1.0 (one
-nanosecond per tick, the nominal 1 GHz model clock).
+nanosecond per tick, the nominal 1 GHz model clock), and
+`occlusionQueryPrecise` is advertised.
 
 Deliberately unsupported (returns an error + log): derivative/explicit-LOD
 shader sampling (raw `TXL` exists but the compiler does not emit it),
@@ -869,8 +876,10 @@ geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, sparse binding, specialization
 constants, runtime/image descriptor arrays, dynamic descriptor offsets,
 uniform/storage texel buffers,
-occlusion/pipeline-statistics query pools (creation is rejected loudly because
-no bounded counter exists), `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
+pipeline-statistics query pools (creation is rejected loudly because no
+bounded statistics counter exists; occlusion pools are implemented),
+occlusion queries with conditional rendering, `vkCmdWriteTimestamp2`/
+`vkCmdWaitEvents2`, dynamic
 rendering with secondary command buffers/suspend-resume/MRT/stencil or a
 non-full render area, and queue-family ownership transfers.  Descriptor arrays
 are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or

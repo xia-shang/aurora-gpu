@@ -22,10 +22,12 @@ targets sharing D32 depth with per-target blend/mask and per-attachment
 resolves or `vkCmdResolveImage` per attachment.  Vulkan 1.3 **dynamic rendering**
 (`vkCmdBeginRendering`/`vkCmdEndRendering` with
 `VkPipelineRenderingCreateInfo`) feeds the same attachment path and is
-validated against the same RTL/RefBackend subset; timestamp **query pools**
-(`vkCreateQueryPool`/`vkCmdWriteTimestamp`/reset/results) write 64-bit ticks
-from the host steady clock on RefBackend and from the RTL CP `TIMESTAMP`
-command on the simulator. General-compute **storage images** (G5 increment) are
+validated against the same RTL/RefBackend subset; **query pools** support
+timestamps (`vkCreateQueryPool`/`vkCmdWriteTimestamp`/reset/results write
+64-bit ticks from the host steady clock on RefBackend and from the RTL CP
+`TIMESTAMP` command on the simulator) and bounded **occlusion queries**
+(G6.9b: exact fragment/sample counts, CP `QUERY_BEGIN`/`QUERY_END` +
+ROP/RefBackend 64-bit counters). General-compute **storage images** (G5 increment) are
 implemented for a single-layer RGBA8 2D image via `OpImageRead`/`OpImageWrite`/
 `OpImageQuerySize` lowered to the ordinary AISA memory path, on both the host
 RefBackend and the RTL SimBackend. Blending beyond replace, 8× MSAA, mipmapped
@@ -90,7 +92,7 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 | Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; fixed-pattern 4×/8× MSAA (1..4 RGBA8 targets + shared D32, per-attachment resolves); dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT with dynamic rendering, subpasses, depth resolve, non-RGBA8 MSAA, quads/lines |
 | Textures / samplers | **G6 software + RTL TMU increments 1–5 + G6.6g integer images:** sampled 2D images (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, explicit Lod 0 to `TEX`, and `OpImageFetch` to `TLD` (`TXL` for raw kernels). Integer `usampler2D`/`isampler2D` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode, and the TMU selects the mip | R8/RG8 integer formats, elliptical (ratio-based) anisotropy, cube/array/3D, ASTC, 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| Query pools | Timestamp pools only: create/destroy, host and command-buffer reset, 32/64-bit results with availability; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion and pipeline-statistics pools are rejected loudly because no bounded counter exists | Occlusion/pipeline statistics with hardware counters |
+| Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. See §5.5 | Pipeline statistics, occlusion with geometry/conditional rendering |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
@@ -120,14 +122,15 @@ ray tracing, video, or display engine.
 | `lineWidthRange`, `lineWidthGranularity` | `[1, 8]`, `1/16` | fixed-point wide-line path for line topologies at 1× |
 | `pointSizeRange`, `pointSizeGranularity` | `[1, 1]`, `0` | ICD cannot forward shader `gl_PointSize`; raw RTL/model support 1..64 at 1/16 |
 
-Core `VkPhysicalDeviceFeatures` are all false except
-`shaderStorageBufferArrayDynamicIndexing`, which is required for the
-implemented storage-buffer descriptor-array indexing.  Every other optional
-core feature (`geometryShader`, `tessellationShader`, `sparseBinding`,
-`shaderFloat64`, `shaderInt64`, `shaderInt16`, `imageCubeArray`,
-`sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
-`samplerAnisotropy`, `occlusionQueryPrecise`, robust buffer access and
-vertex/fragment stage atomics/stores) reports false.  The implemented
+Core `VkPhysicalDeviceFeatures` are false except
+`shaderStorageBufferArrayDynamicIndexing` (required for the implemented
+storage-buffer descriptor-array indexing) and `occlusionQueryPrecise` (G6.9b:
+the occlusion counter is exact and accumulated in a 64-bit device counter).
+Every other optional core feature (`geometryShader`, `tessellationShader`,
+`sparseBinding`, `shaderFloat64`, `shaderInt64`, `shaderInt16`,
+`imageCubeArray`, `sampleRateShading`, `dualSrcBlend`, `logicOp`, `depthClamp`,
+`samplerAnisotropy`, robust buffer access and vertex/fragment stage
+atomics/stores) reports false.  The implemented
 optional features are advertised through extension structures too -- see the
 extension matrix in [`../sw/vulkan/README.md`](../sw/vulkan/README.md#extension-and-feature-matrix).
 
@@ -414,6 +417,60 @@ pending` and non-buffer partial binding are rejected at layout creation.
 | SPIR-V | `OpConvertUToPtr`, `OpConvertPtrToU`, `OpBitcast` pointer forms, `OpLoad`/`OpStore` through `PhysicalStorageBuffer`, `buffer_reference` access chains | non-Physical pointer conversion, 32-bit address mode |
 | Descriptor arrays | fixed 1..32 storage/uniform buffers, dynamic uniform/non-uniform index, variable count, partially bound, update-after-bind storage buffers | runtime arrays, image arrays, variable count on a non-last binding, >32 elements |
 
+### 5.5 Occlusion queries (G6.9b)
+
+`VK_QUERY_TYPE_OCCLUSION` pools (any `queryCount` > 0) are implemented through
+the same ICD/backend path as timestamps. `VK_QUERY_TYPE_PIPELINE_STATISTICS`
+pools remain rejected with `VK_ERROR_FEATURE_NOT_PRESENT`; timestamps remain
+64-bit (`VK_QUERY_RESULT_64_BIT` or the low 32 bits), and results/availability
+use `VK_QUERY_RESULT_WITH_AVAILABILITY_BIT`, `WAIT_BIT` and `PARTIAL_BIT`.
+Submission is synchronous, so `WAIT_BIT` on an unwritten query returns
+`VK_NOT_READY` (with a warning) rather than hanging, and partial availability
+reads return per-query availability flags. `vkResetQueryPool` and
+`vkCmdResetQueryPool` zero the selected range and make it unavailable;
+`vkCmdResetQueryPool` is rejected inside render passes/dynamic rendering and
+while a query from that pool is active.
+
+Exact counting rule (host and RTL agree byte-for-byte):
+
+- 1× render targets: one count per fragment that survives discard and passes
+  the enabled stencil and depth/bounds tests; with no depth test every
+  surviving fragment counts.
+- 4×/8× MSAA: one count per covered sample that passes the per-sample
+  depth test (the ROP increments by the popcount of the per-sample pass mask;
+  the host increments per passing covered sample). `sampleMask` is honoured.
+- Discarded fragments (OpKill) never contribute because the fragment stage
+  filters them before the final ROP; the RTL early-Z/Hi-Z pass is
+  depth-test-only and never receives the query address, while the final ROP
+  re-tests only survivors, so occluded/tile-skipped fragments add zero and a
+  fully occluded draw adds zero.
+- Multi-draw accumulation between `vkCmdBeginQuery`/`vkCmdEndQuery` is exact
+  in the little-endian 64-bit result slot (32-bit carry handled in RTL ROP).
+
+Bounded subset and loud restrictions: `vkCmdBeginQuery` accepts only
+`VK_QUERY_CONTROL_PRECISE_BIT` (advertised `occlusionQueryPrecise=TRUE`), one
+active query per recording command buffer, matching pool/index at
+`vkCmdEndQuery`; nested/overlapping begins, end-without-begin, mismatched
+ended queries, unsupported control flags, active queries at
+`vkEndCommandBuffer`, and queries crossing render-pass or dynamic-rendering
+boundaries are rejected with diagnostics and record nothing. Secondary command
+buffers remain unsupported at allocation time; subpass suspend/resume doesn't
+exist in this subset. Begin/end outside a render pass is supported and an
+empty outside range returns 0.
+
+GPU path: SimBackend maps `BeginQuery` to a real CP `QUERY_BEGIN` command
+(CP writes zero through its memory master and arms the per-context range; a
+CP-VM translation fault reports `0x52`) and `EndQuery` to CP `QUERY_END`
+(clears the range; idempotent across simulator invocations). Each
+`vkCmdDraw`'s final ROP job carries the mapped query result address
+(`ROP_QUERY_ADDR` / ROP `queryAddr`) and atomically adds its passed count to
+the 64-bit device counter with carry. RefBackend uses its own exact host ROP
+counter and updates the same result slot. CP `QUERY_BEGIN`/`QUERY_END` are
+also available in the packet stream (`CP_PKT_OPCODES` bitmap `0x7e7`).
+Occlusion queries combined with compute-based geometry staging are counted
+normally because they observe the ordinary draw; conditional rendering and
+pipeline-statistics queries are not implemented.
+
 ## 6. Render-pass mapping
 Implemented by `sw/vulkan` for one to four colour attachments plus an
 optional shared `D32_SFLOAT` depth attachment and one subpass (the `Aurora` column names the
@@ -549,6 +606,7 @@ the RefBackend-vs-RTL `indirect_rtl` row; see
 | `vkWaitSemaphores` | host wait on the 64-bit value, ALL/ANY, nanosecond timeout; a queue-side wait blocks the submitting thread with a 10 s device-lost cap |
 | `vkCmdPipelineBarrier` | `MEMBAR.GPU` (+ `CCTL` for aliasing) |
 | `VkQueryPool` timestamp | CP `TIMESTAMP` writes the 64-bit model clock; RefBackend uses host steady-clock nanoseconds. Queue family reports `timestampValidBits=64`, `timestampComputeAndGraphics=TRUE` |
+| `VkQueryPool` occlusion | CP `QUERY_BEGIN` zeroes the result u64 and arms the active range, the final ROP job increments it with passed fragments/samples (64-bit, carry), and `QUERY_END` clears the range; RefBackend adds the identical exact host-ROP count. `occlusionQueryPrecise=TRUE`; exact supported subset in §5.5 |
 | `vkDeviceWaitIdle` | wait for all outstanding sequences |
 
 ### 7.1 Timeline semaphores
@@ -661,8 +719,9 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 4. Synchronization, timeline semaphores, queries, negative paths. Timeline
    semaphores (host signal/wait, submit wait/signal values, monotonicity,
    timeout, CP-fence mapping on RTL) and synchronization2 are implemented;
-   timestamp query pools and dynamic rendering are implemented on host and
-   RTL. Occlusion/pipeline-statistics queries, `vkCmdWriteTimestamp2` and
+   timestamp and bounded occlusion query pools plus dynamic rendering are
+   implemented on host and RTL. Pipeline-statistics queries, occlusion
+   queries with conditional rendering, `vkCmdWriteTimestamp2` and
    `vkCmdWaitEvents2` remain open.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1

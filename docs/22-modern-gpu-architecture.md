@@ -223,6 +223,13 @@ for scheduler/VM paths.
   interface ring, indirect command buffers inside packets, MCU firmware
   packet producer/mailbox, and shared TLB hierarchy/cross-engine shootdown.
   Descriptor formats remain the legacy 64/128-byte DISPATCH/DRAW layouts.
+  **Bounded graphics query primitive (G6.9b):** the CP adds per-context
+  occlusion-query range commands (`QUERY_BEGIN` zeroes a little-endian u64
+  result and arms the context for following DRAWs, `QUERY_END` clears it) and
+  the ROP final job performs a 64-bit device-memory increment with carry for
+  passed fragments/samples; the depth-test-only early-Z/Hi-Z pass never
+  touches the counter. This is an immediate-mode query counter, not
+  conditional rendering or a general statistics engine.
 * **A2 first increment — landed (firmware queue scheduler + service split).**
   The MCU firmware now owns an eight-slot hardware queue-descriptor table in
   SRAM and dispatches the highest-priority ready queue to a free CP hardware

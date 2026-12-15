@@ -542,6 +542,10 @@ struct RopJob {
     uint32_t depth_bounds_max = 0xFFFFFFFFu;
     int32_t depth_bias = 0;
     bool hiz_enable = false;
+    // G6.9b occlusion query: device address of a little-endian u64 result
+    // counter (0 = disabled). The final ROP job adds its passed-fragment (1x)
+    // or passed-sample (4x/8x) count to the counter via a 64-bit RMW.
+    uint64_t query_addr = 0;
 };
 
 struct AuroraBackend {
@@ -572,6 +576,14 @@ struct AuroraBackend {
     // *error set) instead of falling back to a different clock.
     virtual bool write_timestamp(Memory& memory, uint64_t dest,
                                  std::string* error);
+    // G6.9b occlusion-query begin/end. The default implementation zeroes the
+    // result counter on begin and has no device-side work on end (the
+    // RefBackend host ROP adds its exact CPU count). SimBackend overrides both
+    // to drive real CP QUERY_BEGIN/QUERY_END commands through aurora_sim.
+    virtual bool query_begin(Memory& memory, uint64_t result_addr,
+                             std::string* error);
+    virtual bool query_end(Memory& memory, uint64_t result_addr,
+                           std::string* error);
     // Publishes a queue-submission timeline-semaphore value on the device
     // timeline.  Submission is synchronous on RefBackend, so the default
     // implementation succeeds immediately; SimBackend drives a real CP FENCE

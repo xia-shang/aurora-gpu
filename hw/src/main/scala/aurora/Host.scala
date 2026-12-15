@@ -161,6 +161,11 @@ object HostRegs {
   val ROP_RESOLVE_BASE1 = 0x0488   // RW target 1 1x resolve base
   val ROP_RESOLVE_BASE2 = 0x048c   // RW target 2 1x resolve base
   val ROP_RESOLVE_BASE3 = 0x0490   // RW target 3 1x resolve base
+  // G6.9b occlusion queries: the ROP adds each normal job's passed-fragment
+  // (1x) or passed-sample (4x/8x) count to the little-endian u64 at this
+  // device address. ROP_QUERY_LAST is the count added by the last ROP job.
+  val ROP_QUERY_ADDR = 0x0494      // RW result counter address (0 = off)
+  val ROP_QUERY_LAST = 0x0498      // RO count added by the last ROP job
   // G6.3 early-Z depth-test-only pass. The job reads the fragment records and
   // the depth attachment, compacts survivors in place, and writes the pass
   // count to ROP_EZ_COUNT_OUT (when non-zero). Counters are RO.

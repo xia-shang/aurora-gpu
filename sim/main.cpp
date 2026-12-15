@@ -123,6 +123,8 @@ static constexpr uint16_t REG_ROP_RESOLVE_ENABLE = 0x0444;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE1 = 0x0488;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE2 = 0x048c;
 static constexpr uint16_t REG_ROP_RESOLVE_BASE3 = 0x0490;
+static constexpr uint16_t REG_ROP_QUERY_ADDR = 0x0494;
+static constexpr uint16_t REG_ROP_QUERY_LAST = 0x0498;
 static constexpr uint16_t REG_ROP_EARLY_Z = 0x14e0;
 static constexpr uint16_t REG_ROP_EZ_COUNT_OUT = 0x14e4;
 static constexpr uint16_t REG_ROP_EZ_TESTED = 0x14e8;
@@ -2290,6 +2292,8 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       host_write(REG_ROP_CLEAR_COLOR0_1, (uint32_t)num(54, 0));
       host_write(REG_ROP_CLEAR_COLOR0_2, (uint32_t)num(55, 0));
       host_write(REG_ROP_CLEAR_COLOR0_3, (uint32_t)num(56, 0));
+      // G6.9b optional token 57: occlusion-query result counter address.
+      host_write(REG_ROP_QUERY_ADDR, (uint32_t)num(57, 0));
       host_write(REG_ROP_START, 1);
       uint64_t t0 = cycle_count;
       if (!wait_status(REG_ROP_STATUS, 0x2, 0x4, t0, max_cycles, "rop")) {
@@ -2299,7 +2303,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
       }
       fprintf(stderr, "script: rop done in %llu cycles, passed=%u/%u, "
               "cleared=%u lines=%u, ez=%u/%u/%u ezcycles=%u "
-              "hz=%u/%u/%u/%u\n",
+              "hz=%u/%u/%u/%u q=%u\n",
               (unsigned long long)(cycle_count - t0), host_read(REG_ROP_PASSED), count,
               host_read(REG_ROP_CLEARED), host_read(REG_ROP_CLEAR_LINES),
               host_read(REG_ROP_EZ_TESTED), host_read(REG_ROP_EZ_REJECTED),
@@ -2307,7 +2311,76 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               host_read(REG_ROP_HIZ_TILES),
               host_read(REG_ROP_HIZ_TILES_REJECTED),
               host_read(REG_ROP_HIZ_FRAGS_SKIPPED),
-              host_read(REG_ROP_HIZ_CYCLES));
+              host_read(REG_ROP_HIZ_CYCLES),
+              host_read(REG_ROP_QUERY_LAST));
+    } else if (cmd == "Q") {
+      // G6.9b commit a CP QUERY_BEGIN/QUERY_END command:
+      //   Q <B|E> <resultImageAddr> <ringImageAddr>
+      // The ring is QUERY_BEGIN/QUERY_END followed by FENCE 1. QUERY_BEGIN
+      // zeroes the result u64 through the CP memory master and arms the range.
+      std::string op, ds, rs;
+      if (!(ss >> op >> ds >> rs)) {
+        fprintf(stderr, "script %d: bad Q\n", lineno);
+        return false;
+      }
+      const uint32_t opcode = (op == "B") ? 9u : (op == "E") ? 10u : 0u;
+      if (opcode == 0u) {
+        fprintf(stderr, "script %d: bad Q op '%s' (want B or E)\n", lineno,
+                op.c_str());
+        return false;
+      }
+      const uint64_t dest = std::strtoull(ds.c_str(), nullptr, 0);
+      const uint64_t ring = std::strtoull(rs.c_str(), nullptr, 0);
+      constexpr uint16_t REG_CP_ENABLE = 0x0180;
+      constexpr uint16_t REG_CP_RING_BASE = 0x0184;
+      constexpr uint16_t REG_CP_RING_SIZE = 0x0188;
+      constexpr uint16_t REG_CP_RING_TAIL = 0x018c;
+      constexpr uint16_t REG_CP_RING_HEAD = 0x0190;
+      constexpr uint16_t REG_CP_FENCE_SEQ_LO = 0x0194;
+      constexpr uint16_t REG_CP_FENCE_SEQ_HI = 0x0198;
+      constexpr uint16_t REG_CP_FENCE_ACK_LO = 0x019c;
+      constexpr uint16_t REG_CP_IRQ_CLEAR = 0x01ac;
+      constexpr uint16_t REG_CP_CLEAR_FAULT = 0x01b8;
+      host_write(REG_CP_ENABLE, 0);
+      host_write(REG_CP_CLEAR_FAULT, 1);
+      host_write(REG_CP_IRQ_CLEAR, 0x7);
+      put_word(ring + 0, opcode);
+      put_word(ring + 4, 0);
+      put_word64(ring + 8, dest);
+      put_word(ring + 16, 5); // FENCE
+      put_word(ring + 20, 0);
+      put_word64(ring + 24, 1);
+      host_write(REG_CP_RING_BASE, (uint32_t)ring);
+      host_write(REG_CP_RING_SIZE, 64);
+      host_write(REG_CP_FENCE_SEQ_LO, 1);
+      host_write(REG_CP_FENCE_SEQ_HI, 0);
+      host_write(REG_CP_ENABLE, 1);
+      host_write(REG_CP_RING_TAIL, 32);
+      uint64_t t0 = cycle_count;
+      bool done = false;
+      while (cycle_count - t0 < max_cycles) {
+        step();
+        if ((cycle_count & 0x3f) == 0 &&
+            host_read(REG_CP_RING_HEAD) >= 32u) {
+          done = true;
+          break;
+        }
+      }
+      if (!done) {
+        fprintf(stderr,
+                "script: query %s TIMEOUT after %llu cycles "
+                "(head=0x%x status=0x%x)\n",
+                op.c_str(), (unsigned long long)(cycle_count - t0),
+                host_read(REG_CP_RING_HEAD), host_read(0x01b0));
+        return false;
+      }
+      host_write(REG_CP_ENABLE, 0);
+      l2_sync();
+      fprintf(stderr,
+              "script: query %s done in %llu cycles (head=0x%x ack=%u)\n",
+              op.c_str(), (unsigned long long)(cycle_count - t0),
+              host_read(REG_CP_RING_HEAD),
+              host_read(REG_CP_FENCE_ACK_LO));
     } else if (cmd == "T") {
       // Commit a CP TIMESTAMP into device memory:
       //   T <destImageAddr> <ringImageAddr>
