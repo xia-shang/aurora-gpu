@@ -917,16 +917,61 @@ uint32_t bc_block_bytes(VkFormat format) {
     }
 }
 
+// G6.6h: bounded ASTC LDR 2D footprints (4x4, 6x6, 8x8, UNORM and sRGB).
+bool is_astc_image_format(VkFormat format) {
+    switch (format) {
+        case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+        case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+        case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+            return true;
+        default:
+            return false;
+    }
+}
+
+bool is_compressed_image_format(VkFormat format) {
+    return is_bc_image_format(format) || is_astc_image_format(format);
+}
+
+void compressed_block_dims(VkFormat format, uint32_t* bw, uint32_t* bh) {
+    if (format == VK_FORMAT_ASTC_6x6_UNORM_BLOCK ||
+        format == VK_FORMAT_ASTC_6x6_SRGB_BLOCK) {
+        *bw = 6;
+        *bh = 6;
+    } else if (format == VK_FORMAT_ASTC_8x8_UNORM_BLOCK ||
+               format == VK_FORMAT_ASTC_8x8_SRGB_BLOCK) {
+        *bw = 8;
+        *bh = 8;
+    } else {
+        *bw = 4;
+        *bh = 4;
+    }
+}
+
+uint32_t compressed_block_bytes(VkFormat format) {
+    return is_astc_image_format(format) ? 16 : bc_block_bytes(format);
+}
+
 // Bytes on one storage row: pixels are packed 4-byte RGBA8, compressed rows
-// hold ceil(width/4) blocks.
+// hold ceil(width/block_w) blocks.
 uint64_t format_row_bytes(VkFormat format, uint32_t width) {
-    if (is_bc_image_format(format))
-        return static_cast<uint64_t>((width + 3) / 4) * bc_block_bytes(format);
+    if (is_compressed_image_format(format)) {
+        uint32_t bw = 4, bh = 4;
+        compressed_block_dims(format, &bw, &bh);
+        return static_cast<uint64_t>((width + bw - 1) / bw) *
+               compressed_block_bytes(format);
+    }
     return static_cast<uint64_t>(width) * format_bytes_per_pixel(format);
 }
 
 uint32_t format_row_count(VkFormat format, uint32_t height) {
-    return is_bc_image_format(format) ? (height + 3) / 4 : height;
+    if (!is_compressed_image_format(format)) return height;
+    uint32_t bw = 4, bh = 4;
+    compressed_block_dims(format, &bw, &bh);
+    return (height + bh - 1) / bh;
 }
 
 // Formats the float sampled-image path (TEX/TLD) accepts: UNORM and sRGB share
@@ -935,7 +980,7 @@ uint32_t format_row_count(VkFormat format, uint32_t height) {
 // companion usampler2D/isampler2D path below.
 bool is_sampled_color_format(VkFormat format) {
     return is_color_image_format(format) || is_srgb_image_format(format) ||
-           is_bc_image_format(format);
+           is_bc_image_format(format) || is_astc_image_format(format);
 }
 
 // G6.6g: integer sampled formats.  The RTL/emulator TMU implements RGBA8
@@ -1093,9 +1138,10 @@ bool is_supported_image_usage(VkFormat format, VkImageUsageFlags usage) {
             VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
         return (usage & ~allowed) == 0;
     }
-    if (is_bc_image_format(format)) {
-        // Compressed images are sample/transfer sources: the decoder is in
-        // the TEX unit, and there is no attachment or storage path.
+    if (is_compressed_image_format(format)) {
+        // Compressed images (BC1..BC5 and the bounded ASTC subset) are
+        // sample/transfer sources: the decoder is in the TEX unit, and there
+        // is no attachment or storage path.
         const VkImageUsageFlags bc_allowed =
             VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
             VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
@@ -2231,8 +2277,8 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
             if (!is_sampled_color_format(image->info.format) &&
                 !shadow_image && !integer_image) {
                 *error = "sampled image must be RGBA8 UNORM/SRGB/UINT/SINT, "
-                         "BC1/BC2/BC3/BC4/BC5 or a shadow R8/R16/D16/D32 "
-                         "format";
+                         "BC1/BC2/BC3/BC4/BC5, ASTC 4x4/6x6/8x8 or a shadow "
+                         "R8/R16/D16/D32 format";
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             // The SPIR-V sampled type must match the image format class:
@@ -2394,6 +2440,27 @@ VkResult fill_pipeline_descriptors(VkDevice_T* device, const Cmd& cmd,
                     break;
                 case VK_FORMAT_BC5_UNORM_BLOCK:
                     format = aurora::abi::TEXTURE_FORMAT_BC5_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_4x4_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_4X4_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_4x4_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_4X4_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_6x6_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_6X6_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_6x6_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_6X6_SRGB;
+                    srgb = true;
+                    break;
+                case VK_FORMAT_ASTC_8x8_UNORM_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X8_UNORM;
+                    break;
+                case VK_FORMAT_ASTC_8x8_SRGB_BLOCK:
+                    format = aurora::abi::TEXTURE_FORMAT_ASTC_8X8_SRGB;
+                    srgb = true;
                     break;
                 case VK_FORMAT_R8_UNORM:
                     format = aurora::abi::TEXTURE_FORMAT_R8_UNORM;
@@ -5418,8 +5485,12 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
     const uint32_t mip = r.imageSubresource.mipLevel;
     const uint64_t mip_pitch = image_mip_pitch(image, mip);
     const uint64_t mip_base = image_mip_offset(image, mip);
-    const bool compressed = is_bc_image_format(image->info.format);
+    const bool compressed = is_compressed_image_format(image->info.format);
     const uint32_t bpp = format_bytes_per_pixel(image->info.format);
+    uint32_t block_w = 4, block_h = 4;
+    if (compressed)
+        compressed_block_dims(image->info.format, &block_w, &block_h);
+    (void)block_h;
     const uint64_t row_bytes =
         compressed ? format_row_bytes(image->info.format, width)
                    : static_cast<uint64_t>(width) * bpp;
@@ -5436,8 +5507,8 @@ VkResult execute_copy_image_region(VkDevice_T* device, VkImage_T* image,
             mip_base +
             (compressed
                  ? y * mip_pitch +
-                       static_cast<uint64_t>(r.imageOffset.x / 4) *
-                           bc_block_bytes(image->info.format)
+                       static_cast<uint64_t>(r.imageOffset.x / block_w) *
+                           compressed_block_bytes(image->info.format)
                  : static_cast<uint64_t>(r.imageOffset.y + y) * mip_pitch +
                        static_cast<uint64_t>(r.imageOffset.x) * bpp);
         const uint64_t buf_off =
@@ -6915,7 +6986,7 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFormatProperties(
     } else if (is_depth_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
-    } else if (is_bc_image_format(format)) {
+    } else if (is_compressed_image_format(format)) {
         pFormatProperties->linearTilingFeatures =
             VK_FORMAT_FEATURE_TRANSFER_SRC_BIT |
             VK_FORMAT_FEATURE_TRANSFER_DST_BIT |
@@ -8692,9 +8763,9 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
         ICD_ERROR("vkCreateImage: format %d is not supported (RGBA8_UNORM, "
                   "A2B10G10R10_UNORM_PACK32, R8G8B8A8_SRGB, "
                   "R16G16B16A16_UNORM, R8G8B8A8_UINT/SINT, BC1/BC2/BC3 RGBA "
-                  "and BC4/BC5, D32_SFLOAT, D24_UNORM_S8_UINT or "
-                  "D32_SFLOAT_S8_UINT); R8/RG8 integer formats are not "
-                  "exposed by this bounded integer subset",
+                  "and BC4/BC5, ASTC 4x4/6x6/8x8 UNORM/SRGB, D32_SFLOAT, "
+                  "D24_UNORM_S8_UINT or D32_SFLOAT_S8_UINT); other ASTC "
+                  "footprints and R8/RG8 integer formats are rejected",
                   static_cast<int>(pCreateInfo->format));
         return VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
@@ -8824,7 +8895,8 @@ vkCreateImage(VkDevice device, const VkImageCreateInfo* pCreateInfo,
     const uint32_t samples = multisampled
         ? static_cast<uint32_t>(pCreateInfo->samples)
         : 1u;
-    const bool compressed_format = is_bc_image_format(pCreateInfo->format);
+    const bool compressed_format =
+        is_compressed_image_format(pCreateInfo->format);
     img->row_pitch = compressed_format
         ? static_cast<VkDeviceSize>(format_row_bytes(
               pCreateInfo->format, pCreateInfo->extent.width))
@@ -12695,16 +12767,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyImageToBuffer(
             return;
         }
         const uint64_t row_bytes =
-            is_bc_image_format(img->info.format)
+            is_compressed_image_format(img->info.format)
                 ? format_row_bytes(img->info.format, r.imageExtent.width)
                 : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
                                                           : r.imageExtent.width) *
                       format_bytes_per_pixel(img->info.format);
         const uint64_t rows =
-            is_bc_image_format(img->info.format)
+            is_compressed_image_format(img->info.format)
                 ? format_row_count(img->info.format, r.imageExtent.height)
                 : r.imageExtent.height;
-        if (is_bc_image_format(img->info.format) &&
+        if (is_compressed_image_format(img->info.format) &&
             (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
              r.imageExtent.width != image_mip_width(img, mip) ||
              r.imageExtent.height != image_mip_height(img, mip) ||
@@ -12793,16 +12865,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyBufferToImage(
             return;
         }
         const uint64_t row_bytes =
-            is_bc_image_format(img->info.format)
+            is_compressed_image_format(img->info.format)
                 ? format_row_bytes(img->info.format, r.imageExtent.width)
                 : static_cast<uint64_t>(r.bufferRowLength ? r.bufferRowLength
                                                           : r.imageExtent.width) *
                       format_bytes_per_pixel(img->info.format);
         const uint64_t rows =
-            is_bc_image_format(img->info.format)
+            is_compressed_image_format(img->info.format)
                 ? format_row_count(img->info.format, r.imageExtent.height)
                 : r.imageExtent.height;
-        if (is_bc_image_format(img->info.format) &&
+        if (is_compressed_image_format(img->info.format) &&
             (r.imageOffset.x != 0 || r.imageOffset.y != 0 ||
              r.imageExtent.width != image_mip_width(img, mip) ||
              r.imageExtent.height != image_mip_height(img, mip) ||

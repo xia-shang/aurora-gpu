@@ -20,6 +20,7 @@
 
 #include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
+#include "astc_decode.h"
 #include "bc_decode.h"
 #include "srgb_lut.h"
 
@@ -1332,7 +1333,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t flags = bank_u32(desc_off + abi::TEXTURE_FLAGS);
     const bool integer_fmt = format == abi::TEXTURE_FORMAT_RGBA8_UINT ||
                              format == abi::TEXTURE_FORMAT_RGBA8_SINT;
-    const bool compressed = tex::is_bc_format(format);
+    const bool astc_fmt = tex::is_astc_format(format);
+    const bool compressed = tex::is_bc_format(format) || astc_fmt;
     const bool depth_fmt =
         format >= abi::TEXTURE_FORMAT_R8_UNORM &&
         format <= abi::TEXTURE_FORMAT_D32_SFLOAT;
@@ -1351,10 +1353,12 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     const uint32_t aniso =
         aniso_code == 1 ? 2u : aniso_code == 2 ? 4u : 1u;
     const uint32_t block_bytes =
-        compressed ? tex::bc_block_bytes(format) : 0;
+        compressed ? (astc_fmt ? 16u : tex::bc_block_bytes(format)) : 0u;
+    uint32_t block_w = 4, block_h = 4;
+    if (astc_fmt) tex::astc_block_dims(format, &block_w, &block_h);
     const uint32_t row_bytes =
         compressed
-            ? ((width + 3) / 4) * block_bytes
+            ? ((width + block_w - 1) / block_w) * block_bytes
             : width * bpp;
     if (width == 0 || height == 0 || width > 4096 || height > 4096 ||
         row_pitch < row_bytes || filter > 1 || wrap_u > 3 || wrap_v > 3) {
@@ -1398,8 +1402,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         ((row_pitch % block_bytes) != 0 || (base % block_bytes) != 0 ||
          (mip_stride != 0 && (mip_stride % block_bytes) != 0))) {
         return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
-                     "TEX BC base/rowPitch/mipStride must be aligned to " +
-                         std::to_string(block_bytes) + " bytes");
+                     "TEX compressed base/rowPitch/mipStride must be "
+                     "aligned to " + std::to_string(block_bytes) + " bytes");
     }
     const uint32_t mips = mip_count_raw <= 1 ? 1 : mip_count_raw;
     if (integer_fmt &&
@@ -1445,6 +1449,9 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                       format == abi::TEXTURE_FORMAT_BC1_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC2_SRGB ||
                       format == abi::TEXTURE_FORMAT_BC3_SRGB ||
+                      format == abi::TEXTURE_FORMAT_ASTC_4X4_SRGB ||
+                      format == abi::TEXTURE_FORMAT_ASTC_6X6_SRGB ||
+                      format == abi::TEXTURE_FORMAT_ASTC_8X8_SRGB ||
                       (flags & abi::TEXTURE_FLAG_SRGB) != 0;
     const bool trilinear = (flags & abi::TEXTURE_FLAG_TRILINEAR) != 0 &&
                            filter == 1 && mips > 1;
@@ -1460,14 +1467,16 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
     auto level_pitch = [&](uint32_t l) {
         if (l == 0) return row_pitch;
         const uint32_t lw = level_width(l);
-        return compressed ? ((lw + 3) / 4) * block_bytes : lw * bpp;
+        return compressed ? ((lw + block_w - 1) / block_w) * block_bytes
+                          : lw * bpp;
     };
     auto level_base = [&](uint32_t l) -> uint64_t {
         if (mip_stride != 0)
             return base + static_cast<uint64_t>(l) * mip_stride;
         if (compressed)
-            return base + abi::texture_mip_offset_bc(width, height, row_pitch,
-                                                     block_bytes, l);
+            return base + abi::texture_mip_offset_compressed(
+                              width, height, row_pitch, block_w, block_h,
+                              block_bytes, l);
         return base + abi::texture_mip_offset(width, height, row_pitch, l);
     };
 
@@ -1494,8 +1503,8 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
         const uint64_t addr =
             level_base(level) +
             (compressed
-                 ? static_cast<uint64_t>(y >> 2) * level_pitch(level) +
-                       static_cast<uint64_t>(x >> 2) * block_bytes
+                 ? static_cast<uint64_t>(y / block_h) * level_pitch(level) +
+                       static_cast<uint64_t>(x / block_w) * block_bytes
                  : static_cast<uint64_t>(y) * level_pitch(level) +
                        static_cast<uint64_t>(x) * bpp);
         std::string err;
@@ -1506,8 +1515,21 @@ bool RefBackendImpl::step_tex(Ctx& ctx, Warp& w, const aisa::Instr& i,
                       "TEX block read: " + err);
                 return false;
             }
-            const tex::Rgba8 c =
-                tex::decode_bc(format, block, (y & 3) * 4 + (x & 3));
+            tex::Rgba8 c{};
+            if (astc_fmt) {
+                if (!tex::decode_astc(format, block, x % block_w,
+                                      y % block_h, &c)) {
+                    fault(ctx, w, pc, FaultCode::IllegalInstruction, lane,
+                          "TEX ASTC block at mip " +
+                              std::to_string(level) + " (" +
+                              std::to_string(x / block_w) + "," +
+                              std::to_string(y / block_h) +
+                              ") uses an unsupported or illegal mode");
+                    return false;
+                }
+            } else {
+                c = tex::decode_bc(format, block, (y & 3) * 4 + (x & 3));
+            }
             out[0] = c.r;
             out[1] = c.g;
             out[2] = c.b;
