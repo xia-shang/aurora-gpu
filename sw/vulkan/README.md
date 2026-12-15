@@ -516,6 +516,7 @@ claim.
 | `VK_EXT_vertex_attribute_divisor` | yes (`vertexAttributeInstanceRateDivisor`; `maxVertexAttribDivisor = 32`) | `VkPipelineVertexInputDivisorStateCreateInfoEXT`/KHR per binding, divisor 1..32, `floor((firstInstance + i) / divisor) * stride` fetch, `gl_InstanceIndex` in the vertex stage, instanceCount/firstInstance on direct and indirect draws | divisor 0 on an INSTANCE-rate binding, vertex-rate bindings with a divisor, divisor > 32, 64 instances per draw, and 1,048,576 staged instance-vertex records; `vertexAttributeInstanceRateZeroDivisor` is false. Executes on RefBackend and RTL |
 | `VK_EXT_descriptor_indexing` | yes, storage-buffer slice (`descriptorBindingPartiallyBound`, `descriptorBindingVariableDescriptorCount`, `descriptorBindingStorageBufferUpdateAfterBind`, `shaderStorageBufferArrayNonUniformIndexing`) | fixed 1..32 storage/uniform-buffer descriptor arrays in consecutive constant-bank slots; dynamic index lowered to bounded `LDC` + `SETP` + predicated `MOV`; variable count is allocated 1..layoutCount and unwritten slots stay zero | runtime descriptor arrays, image/texel-buffer arrays, non-buffer partial binding, update-unused-while-pending; all rejected at layout creation. Executes on RefBackend and RTL |
 | `VK_KHR_buffer_device_address` | yes on the host RefBackend (`bufferDeviceAddress`) | `vkGetBufferDeviceAddress` (16-byte aligned), `VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT`, SPIR-V `PhysicalStorageBuffer` pointers via `OpConvertUToPtr`/`OpConvertPtrToU` (`inttoptr`/`ptrtoint`), 64-bit `LDG`/`STG`/`IMAD.WIDE` address arithmetic | capture replay and multi-device false. The RTL SimBackend has no 64-bit ALU: the extension is hidden and device/pipeline creation plus the compiler reject BDA loudly |
+| `VK_EXT_conditional_rendering` | yes (`conditionalRendering`; `inheritedConditionalRendering` false) | 32-bit device-memory predicate from a buffer/offset, nonzero runs / zero skips, `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT` flips, skips draws/dispatches/copies/clears/fills/updates while queries/barriers/fences still execute; nested/end-without-begin/cross-render-pass/dynamic-rendering/secondary cases rejected; CP `COND_BEGIN`/`COND_END` on RTL and RefBackend memory-image evaluation | only the 32-bit EXT predicate (no 64-bit/compare-op or secondary inheritance); predicates are sampled at `vkCmdBeginConditionalRenderingEXT` execution; `vkCmdCopyQueryPoolResults` supports bounded 32/64-bit result copies |
 
 Deliberately **not advertised**, with feature queries reporting false and
 extension enablement failing:
@@ -859,7 +860,12 @@ fragment/sample counts including MSAA 4x/8x and early-Z/Hi-Z exclusion). On
 the simulator a timestamp is a CP `TIMESTAMP` write, while occlusion
 begin/end are CP `QUERY_BEGIN`/`QUERY_END` commands and the final ROP adds
 the count to the 64-bit device result with carry; RefBackend uses its exact
-host counter. Queue family 0 reports `timestampValidBits=64` and
+host counter. `VK_EXT_conditional_rendering` adds 32-bit predicate conditional
+rendering (`vkCmdBegin/EndConditionalRenderingEXT`, inverted bit), with CP
+`COND_BEGIN`/`COND_END` skipping draws/dispatches on the RTL path and device
+memory predicate evaluation on both backends; `vkCmdCopyQueryPoolResults`
+copies query results into a device buffer so a previous occlusion query can
+gate a later draw. Queue family 0 reports `timestampValidBits=64` and
 `timestampComputeAndGraphics=TRUE`; `timestampPeriod` is 1.0 (one
 nanosecond per tick, the nominal 1 GHz model clock), and
 `occlusionQueryPrecise` is advertised.
@@ -878,8 +884,8 @@ constants, runtime/image descriptor arrays, dynamic descriptor offsets,
 uniform/storage texel buffers,
 pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
-occlusion queries with conditional rendering, `vkCmdWriteTimestamp2`/
-`vkCmdWaitEvents2`, dynamic
+64-bit/compare-op conditional predicates and secondary conditional
+inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
 rendering with secondary command buffers/suspend-resume/MRT/stencil or a
 non-full render area, and queue-family ownership transfers.  Descriptor arrays
 are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or

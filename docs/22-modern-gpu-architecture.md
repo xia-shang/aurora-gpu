@@ -102,7 +102,7 @@ Design notes:
 | Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, UMA | shared L0/L1T texture/instruction cache, more L2 slices with pipelined fabric, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
-| Verification / tooling | emulator + RTL differentials, 72 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
+| Verification / tooling | emulator + RTL differentials, 83 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
 
 ## 3. Phased plan
 
@@ -228,8 +228,18 @@ for scheduler/VM paths.
   result and arms the context for following DRAWs, `QUERY_END` clears it) and
   the ROP final job performs a 64-bit device-memory increment with carry for
   passed fragments/samples; the depth-test-only early-Z/Hi-Z pass never
-  touches the counter. This is an immediate-mode query counter, not
-  conditional rendering or a general statistics engine.
+  touches the counter. **Conditional skip (G6.9c):** `COND_BEGIN` reads a
+  32-bit device-memory predicate through the CP memory master (CP-VM
+  translated when enabled) with optional invert, and skips following
+  `DISPATCH`/`DRAW` units without descriptor fetch or engine launch until
+  `COND_END` while fences, head retirement and query commands still execute;
+  `CP_CTX_COND` exposes active/skip/invert/predicate state and predicate
+  address faults report `0x53` (CP-VM) / `0x54` (misaligned/out-of-range).
+  SimBackend maps Vulkan `VK_EXT_conditional_rendering` begin/end onto these
+  CP commands and RefBackend evaluates the same device-memory word; skipped
+  draws never launch the RTL rasterizer/FS/ROP or increment an occlusion query.
+  This remains an immediate-mode query/conditional primitive, not a general
+  statistics engine.
 * **A2 first increment — landed (firmware queue scheduler + service split).**
   The MCU firmware now owns an eight-slot hardware queue-descriptor table in
   SRAM and dispatches the highest-priority ready queue to a free CP hardware

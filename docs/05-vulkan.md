@@ -92,7 +92,7 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 | Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; fixed-pattern 4×/8× MSAA (1..4 RGBA8 targets + shared D32, per-attachment resolves); dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT with dynamic rendering, subpasses, depth resolve, non-RGBA8 MSAA, quads/lines |
 | Textures / samplers | **G6 software + RTL TMU increments 1–5 + G6.6g integer images:** sampled 2D images (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, explicit Lod 0 to `TEX`, and `OpImageFetch` to `TLD` (`TXL` for raw kernels). Integer `usampler2D`/`isampler2D` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode, and the TMU selects the mip | R8/RG8 integer formats, elliptical (ratio-based) anisotropy, cube/array/3D, ASTC, 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
-| Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. See §5.5 | Pipeline statistics, occlusion with geometry/conditional rendering |
+| Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits, `vkCmdCopyQueryPoolResults` into a device buffer; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, CP `COND_BEGIN`/`COND_END`, conditional draws and dispatches, occlusion-query-result gating) is implemented on host and RTL. See §5.5 and §5.6 | Pipeline statistics, 64-bit/compare-op conditional predicates, inherited/secondary conditional rendering |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
 | CTS | Not started | No conformance claim |
 
@@ -466,10 +466,63 @@ CP-VM translation fault reports `0x52`) and `EndQuery` to CP `QUERY_END`
 (`ROP_QUERY_ADDR` / ROP `queryAddr`) and atomically adds its passed count to
 the 64-bit device counter with carry. RefBackend uses its own exact host ROP
 counter and updates the same result slot. CP `QUERY_BEGIN`/`QUERY_END` are
-also available in the packet stream (`CP_PKT_OPCODES` bitmap `0x7e7`).
+also available in the packet stream (`CP_PKT_OPCODES` bitmap `0x1fe7`).
 Occlusion queries combined with compute-based geometry staging are counted
-normally because they observe the ordinary draw; conditional rendering and
-pipeline-statistics queries are not implemented.
+normally because they observe the ordinary draw. Conditional rendering is
+implemented as §5.6; pipeline-statistics queries remain unimplemented.
+
+### 5.6 Conditional rendering (G6.9c)
+
+`VK_EXT_conditional_rendering` (extension spec version 2) is advertised with
+`conditionalRendering=TRUE` and `inheritedConditionalRendering=FALSE`; both
+the extension and the feature are required at device creation (a feature
+request without the extension is refused, and `inheritedConditionalRendering`
+requests fail loudly). `vkCmdBeginConditionalRenderingEXT` takes a bound
+device buffer, a 4-byte-aligned offset with a full 32-bit word in range, and
+flags limited to `VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT`. The predicate is
+always a 32-bit word: nonzero runs, zero skips, and the inverted bit flips the
+decision; there is no 64-bit predicate, compare operator or predicate-word
+change mid-region (the condition is sampled when the begin command executes).
+`vkCmdEndConditionalRenderingEXT` ends the region. Both commands are supported
+inside or outside render passes and dynamic rendering, but a condition cannot
+span either boundary (begin/end render pass/dynamic rendering are rejected
+while it is active), cannot be nested, and cannot be left open at
+`vkEndCommandBuffer` or ended without a begin; secondary command buffers and
+inheritance remain unsupported, so `inheritedConditionalRendering` is false.
+
+While the predicate disables execution, the ICD skips all work commands:
+draws (direct/indirect/indexed), compute dispatches (direct/indirect), buffer
+copies/fills/updates, image copies/resolves and image clears. Barriers, query
+commands (`vkCmdBeginQuery`/`vkCmdEndQuery`/`vkCmdResetQueryPool`/
+`vkCmdWriteTimestamp`/`vkCmdCopyQueryPoolResults`) and queue fences still
+execute. A skipped draw therefore never launches the vertex shader,
+primitive assembler, rasterizer, fragment shader or ROP on either backend, so
+it cannot write colour/depth or increment an active occlusion query; the
+submission fence and command-buffer completion still advance. `RefBackend`
+reads the predicate word from its device-memory image; `SimBackend` maps
+begin/end to the real CP `COND_BEGIN`/`COND_END` commands (§`docs/cp-abi.md`
+§6.5). The CP fetches the word through its memory master (CP-VM translated
+when enabled), evaluates run/skip including the inverted flag, skips
+subsequent `DISPATCH`/`DRAW` units without descriptor fetch or engine launch
+until `COND_END`, and still retires fences and query commands. Invalid
+predicate addresses report CP faults `0x54` (misaligned/out-of-range) or
+`0x53` (CP-VM translation fault) precisely, and SimBackend also rejects a
+predicate outside live device allocations before invoking the model.
+
+`vkCmdCopyQueryPoolResults` (32/64-bit results, availability bit, WAIT/PARTIAL
+accepted) copies query results from the pool's device memory into a device
+buffer at execution time. This is what lets a previous occlusion-query result
+gate a later conditional draw without a host round trip: the ROP writes the
+count to the query pool, the copy writes its low dword to the predicate buffer,
+and the CP/Conditional path reads that buffer. The end-to-end tests cover
+predicate 0/1, inverted flag, skipped/executed occlusion queries, query-result
+gating with both nonzero and zero counts, conditional compute dispatch and
+the record validation matrix (`conditional_host`, `conditional_rtl`).
+
+Remaining conditional gaps: only the 32-bit EXT predicate form (no future
+64-bit/compare-op extensions), no secondary command-buffer inheritance, no
+conditional render-pass begin/end commands (boundaries are forbidden), and
+pending replay/render-pass recording validation beyond the bounded checks.
 
 ## 6. Render-pass mapping
 Implemented by `sw/vulkan` for one to four colour attachments plus an
@@ -719,9 +772,11 @@ vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 4. Synchronization, timeline semaphores, queries, negative paths. Timeline
    semaphores (host signal/wait, submit wait/signal values, monotonicity,
    timeout, CP-fence mapping on RTL) and synchronization2 are implemented;
-   timestamp and bounded occlusion query pools plus dynamic rendering are
-   implemented on host and RTL. Pipeline-statistics queries, occlusion
-   queries with conditional rendering, `vkCmdWriteTimestamp2` and
+   timestamp and bounded occlusion query pools plus dynamic rendering and
+   `VK_EXT_conditional_rendering` (32-bit predicate, inverted bit, conditional
+   draw/dispatch, occlusion-query-result gating) are implemented on host and
+   RTL. Pipeline-statistics queries, 64-bit/compare-op conditional forms,
+   secondary conditional inheritance, `vkCmdWriteTimestamp2` and
    `vkCmdWaitEvents2` remain open.
 5. Targeted CTS subsets (`dEQP-VK.api.*`, `dEQP-VK.compute.*`, limited
    `dEQP-VK.draw.*`). **No CTS pass is claimed or scheduled as a v1
