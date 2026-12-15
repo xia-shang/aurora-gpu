@@ -876,7 +876,7 @@ geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, sparse binding, specialization
 constants, runtime/image descriptor arrays, dynamic descriptor offsets,
 uniform/storage texel buffers,
-occlusion/pipeline-statistics query pools (creation is rejected loudly because no
+pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 occlusion queries with conditional rendering, `vkCmdWriteTimestamp2`/
 `vkCmdWaitEvents2`, dynamic

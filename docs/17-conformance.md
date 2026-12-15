@@ -118,9 +118,10 @@ work as the advertised path. Candidate families:
   lowering; buffer device address is not part of this tier);
 - `dEQP-VK.synchronization.*` — timeline-semaphore/synchronization2 cases on
   the same queue submit path;
-- `dEQP-VK.query_pool.*` — timestamp create/reset/results and availability
-  cases (timestamp pools only; occlusion/pipeline-statistics creation is
-  rejected loudly and those cases stay out of the subset);
+- `dEQP-VK.query_pool.*` — timestamp and bounded occlusion create/reset/
+  results/availability/begin/end cases (pipeline-statistics creation is
+  rejected loudly and those cases stay out of the subset; conditional
+  rendering stays out);
 - the dynamic-rendering cases that exercise `vkCmdBeginRendering`/
   `vkCmdEndRendering` with one colour + optional D32 depth attachment.
 

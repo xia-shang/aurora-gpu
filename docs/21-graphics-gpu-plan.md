@@ -241,7 +241,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M10 | Buffer device address | Not advertised | CTS BDA subset |
 | M11 | Multiple queues/contexts, async compute/transfer, queue ownership | One queue, synchronous submit | Multi-queue + context-isolation tests |
 | M12 | Robust access, null descriptors, image robustness | Core feature false; backend bounds-checks | CTS robustness subset + feature query |
-| M13 | Query/timestamp/occlusion/pipeline-statistics pools | None; `timestampValidBits=0` | Query pool tests, timestamp monotonicity |
+| M13 | Query/timestamp/occlusion/pipeline-statistics pools | 64-bit timestamps (CP `TIMESTAMP`/host clock) and bounded occlusion queries (CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit counter, exact fragment/sample counts); pipeline-statistics rejected | Query pool tests, timestamp monotonicity, occlusion counts and validation |
 | M14 | Real synchronization/memory model/barriers | Host-synchronous; RTL `MEMBAR` no-op | Litmus on RTL, barrier/event tests |
 | M15 | Shader breadth: `FragCoord`, `FrontFacing`, flat/integer varyings, matrices, GLSL.std.450, `OpSwitch`, functions, storage images, atomics, 64-bit ALU, specialization constants, `discard` | Rejected by compiler | Per-feature compile+execute + CTS shader subset |
 | M16 | Instancing, multiple vertex bindings, integer formats, dynamic state | No instancing; float only; static | Instanced draw + dynamic-state tests |
