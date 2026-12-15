@@ -42,6 +42,13 @@ class TestPacketBuilder(unittest.TestCase):
         self.assertEqual(qe[0], pb.header(pb.PKT_QUERY_END, 3))
         self.assertEqual(qe[1:], [0x2000, 0, 1])
 
+        cb = pb.cond_begin(0x4000, pb.FLAG_COND_INVERTED)
+        self.assertEqual(cb[0], pb.header(pb.PKT_COND_BEGIN, 3))
+        self.assertEqual(cb[1:], [0x4000, 0, 4])
+        ce = pb.cond_end()
+        self.assertEqual(ce[0], pb.header(pb.PKT_COND_END, 3))
+        self.assertEqual(ce[1:], [0, 0, 0])
+
         for fn, op in ((pb.dispatch, pb.PKT_DISPATCH),
                        (pb.draw, pb.PKT_DRAW)):
             words = fn(0x40001000)
@@ -51,7 +58,7 @@ class TestPacketBuilder(unittest.TestCase):
 
     def test_capability_constants(self):
         self.assertEqual(pb.PKT_CAP, 0x00010301)
-        self.assertEqual(pb.PKT_OPCODE_BITMAP, 0x7E7)
+        self.assertEqual(pb.PKT_OPCODE_BITMAP, 0x1FE7)
         self.assertEqual(pb.PKT_VERSION, 1)
         self.assertEqual(pb.PKT_HEADER_TYPE, 3)
         self.assertEqual(pb.PKT_MAX_PAYLOAD_DWORDS, 16)

@@ -19,6 +19,13 @@ object CpOpcode {
     * ROP adds passed fragments/samples to it); END clears the active range. */
   val QUERY_BEGIN = 9
   val QUERY_END = 10
+  /** G6.9c conditional rendering: payload is the u64 device address of a
+    * 32-bit predicate word. The CP reads the word through its memory master
+    * (CP-VM translated when `ptEnable=1`), decides run/skip and skips DRAW/
+    * DISPATCH commands until COND_END when the predicate disables them.
+    * Flags bit 2 (`COND_INVERTED`) inverts the predicate test. */
+  val COND_BEGIN = 11
+  val COND_END = 12
 }
 
 /** Additive packet-stream ring ABI (`docs/cp-abi.md` §2.1).
@@ -39,7 +46,8 @@ object CpPacket {
   val SupportedOpcodes: Seq[Int] = Seq(
     CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW, CpOpcode.FENCE,
     CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG,
-    CpOpcode.QUERY_BEGIN, CpOpcode.QUERY_END)
+    CpOpcode.QUERY_BEGIN, CpOpcode.QUERY_END,
+    CpOpcode.COND_BEGIN, CpOpcode.COND_END)
   val OpcodeBitmap: Int =
     SupportedOpcodes.map(o => 1 << o).foldLeft(0)(_ | _)
   def header(opcode: Int, count: Int): Int =
@@ -84,6 +92,10 @@ object CpFault {
   val PktBadFlags = 0x51
   /** G6.9b CP-VM translation fault on a QUERY_BEGIN result address. */
   val VmQuery = 0x52
+  /** G6.9c CP-VM translation fault on a COND_BEGIN predicate read. */
+  val VmCond = 0x53
+  /** G6.9c bad COND_BEGIN predicate address (out of range/misaligned). */
+  val CondAddr = 0x54
 }
 
 /** IRQ_STATUS bits. */
@@ -169,6 +181,14 @@ class CpRingStatus extends Bundle {
   val hangHead = UInt(32.W)
   /** Opcode at the hung head; 0 if the command header never arrived. */
   val hangOpcode = UInt(32.W)
+  /** G6.9c conditional rendering state of this context. `condActive` is set
+    * between COND_BEGIN and COND_END; `condSkip` means the predicate disabled
+    * DRAW/DISPATCH until COND_END; `condInverted` latches the invert flag and
+    * `condPredicate` is the last predicate word's nonzero bit. */
+  val condActive = Bool()
+  val condSkip = Bool()
+  val condInverted = Bool()
+  val condPredicate = Bool()
 }
 
 /** Per-context first-fault evidence (G7.6b).
@@ -430,7 +450,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(25)
+  val states = Enum(28)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -460,6 +480,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // G6.9b occlusion-query range: zero physical / translated result address.
   val sQueryZero = states(23)
   val sQueryMem = states(24)
+  // G6.9c conditional rendering predicate read states.
+  val sCondRead = states(25)
+  val sCondMem = states(26)
+  val sCondWait = states(27)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -516,6 +540,11 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // G6.9b per-context occlusion-query active range (result u64 address).
   val queryActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val queryAddr = RegInit(VecInit(Seq.fill(nCtx)(0.U(c.addrBits.W))))
+  // G6.9c per-context conditional rendering state.
+  val condActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val condSkip = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val condInverted = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val condPredicate = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   // Status / latency evidence (sticky except where noted).
   val prePaused = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val preResumed = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
@@ -640,6 +669,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // A1a CP-VM translation fault evidence (separate from the CU MMU latch).
   val faultFromVm = WireDefault(false.B)
   val faultVmCode = WireDefault(0.U(8.W))
+  // G6.9c malformed predicate address evidence (addresses the command payload).
+  val faultFromCondAddr = WireDefault(false.B)
   // A1b packet validation fault (distinct from a CP-VM fault on packet fetch).
   val faultFromPkt = WireDefault(false.B)
   // Combinational validation view of the header being checked this cycle so a
@@ -847,13 +878,15 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           fail(Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
             Mux(xPurpose === 2.U, CpFault.VmTimestamp.U(8.W),
               Mux(xPurpose === 4.U, CpFault.VmQuery.U(8.W),
-                CpFault.VmRing.U(8.W)))))
+                Mux(xPurpose === 5.U, CpFault.VmCond.U(8.W),
+                  CpFault.VmRing.U(8.W))))))
         }.otherwise {
           xPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
           stateNextRaw := Mux(xPurpose === 0.U, sFetchMem,
             Mux(xPurpose === 1.U, sDescMem,
               Mux(xPurpose === 2.U, sTimestampMem,
-                Mux(xPurpose === 3.U, sPktMem, sQueryMem))))
+                Mux(xPurpose === 3.U, sPktMem,
+                  Mux(xPurpose === 4.U, sQueryMem, sCondMem)))))
         }
       }
     }
@@ -918,7 +951,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             hdrOp === CpOpcode.TIMESTAMP.U(16.W) ||
             hdrOp === CpOpcode.WRITE_REG.U(16.W) ||
             hdrOp === CpOpcode.QUERY_BEGIN.U(16.W) ||
-            hdrOp === CpOpcode.QUERY_END.U(16.W)
+            hdrOp === CpOpcode.QUERY_END.U(16.W) ||
+            hdrOp === CpOpcode.COND_BEGIN.U(16.W) ||
+            hdrOp === CpOpcode.COND_END.U(16.W)
           val expectedCnt = Mux(hdrOp === CpOpcode.NOP.U(16.W),
             1.U, 3.U)
           val countBad = hdrCount === 0.U ||
@@ -971,7 +1006,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       val pktData = Cat(pktLine1, pktLine0) >> pktShift
       def pkw(i: Int): UInt = (pktData >> (32 * (i + 1)).U)(31, 0)
       val flagsWord = Mux(pktCountReg === 1.U, pkw(0), pkw(2))
-      when(flagsWord(31, 2) =/= 0.U) {
+      // Bit 2 is the COND_BEGIN inverted-predicate flag; it is only legal on
+      // COND_BEGIN. Bits [31:3] stay reserved for every packet opcode.
+      when(flagsWord(31, 3) =/= 0.U ||
+           (flagsWord(2) && curOpcode =/= CpOpcode.COND_BEGIN.U)) {
         faultFromPkt := true.B
         fail(CpFault.PktBadFlags)
       }.otherwise {
@@ -987,12 +1025,44 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     }
 
     is(sDecode) {
-      when(curOpcode === CpOpcode.NOP.U) {
+      val skipping = condActive(curCtx) && condSkip(curCtx)
+      when(curOpcode === CpOpcode.COND_BEGIN.U) {
+        when(curSize =/= 0.U || curFlags(15, 3) =/= 0.U) {
+          fail(CpFault.BadCommand)
+        }.elsewhen(condActive(curCtx)) {
+          fail(CpFault.BadCommand)
+        }.elsewhen(!fitsAddr(curPayload) || curPayload(1, 0) =/= 0.U) {
+          faultFromCondAddr := true.B
+          fail(CpFault.CondAddr)
+        }.elsewhen(io.rings(curCtx).ptEnable) {
+          condInverted(curCtx) := curFlags(2)
+          xPurpose := 5.U
+          xVaddr := curPayload(c.addrBits - 1, 0)
+          stateNextRaw := sXlateReq
+        }.otherwise {
+          condInverted(curCtx) := curFlags(2)
+          stateNextRaw := sCondRead
+        }
+      }.elsewhen(curOpcode === CpOpcode.COND_END.U) {
+        when(curSize =/= 0.U || curFlags(15, 2) =/= 0.U) {
+          fail(CpFault.BadCommand)
+        }.otherwise {
+          // Idempotent like QUERY_END: the simulator maps each Vulkan
+          // conditional boundary to a separate CP invocation.
+          condActive(curCtx) := false.B
+          condSkip(curCtx) := false.B
+          stateNextRaw := sRetire
+        }
+      }.elsewhen(curOpcode === CpOpcode.NOP.U) {
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
         .otherwise { stateNextRaw := sRetire }
       }.elsewhen(curOpcode === CpOpcode.DISPATCH.U) {
         when(curSize =/= 64.U || curPayload(4, 0) =/= 0.U || !fitsAddr(curPayload)) {
           fail(CpFault.BadDescriptor)
+        }.elsewhen(skipping) {
+          // Conditional skip: no descriptor fetch, launch or completion work;
+          // the head and any fence-after/IRQ flags still retire normally.
+          stateNextRaw := sRetire
         }.otherwise {
           descAddr := curPayload(c.addrBits - 1, 0)
           descChunks := 2.U
@@ -1002,6 +1072,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       }.elsewhen(curOpcode === CpOpcode.DRAW.U) {
         when(curSize =/= 128.U || curPayload(4, 0) =/= 0.U || !fitsAddr(curPayload)) {
           fail(CpFault.BadDescriptor)
+        }.elsewhen(skipping) {
+          // Skipped DRAW still retires through the normal DRAW fence path.
+          stateNextRaw := sFence
         }.otherwise {
           descAddr := curPayload(c.addrBits - 1, 0)
           descChunks := 4.U
@@ -1368,6 +1441,39 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       }
     }
 
+    // G6.9c COND_BEGIN predicate fetch. The predicate is one 32-bit word in a
+    // 64-byte line read through the CP memory master (or CP-VM translated
+    // physical line); the word lane keeps the logical address offset.
+    is(sCondRead) {
+      val addr = curPayload(c.addrBits - 1, 0)
+      val lineAddr = Cat(addr(c.addrBits - 1, 6), 0.U(6.W))
+      memReqValid := true.B
+      memReqAddr := lineAddr
+      when(io.mem.req.ready) { stateNextRaw := sCondWait }
+    }
+
+    is(sCondMem) {
+      val addr = curPayload(c.addrBits - 1, 0)
+      val lineAddr = Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
+      memReqValid := true.B
+      memReqAddr := lineAddr
+      when(io.mem.req.ready) { stateNextRaw := sCondWait }
+    }
+
+    is(sCondWait) {
+      when(io.mem.resp.valid) {
+        val addr = curPayload(c.addrBits - 1, 0)
+        val wordShift = Cat(addr(5, 2), 0.U(5.W))
+        val predicate = (io.mem.resp.bits.data >> wordShift)(31, 0)
+        val nonzero = predicate =/= 0.U
+        val run = nonzero ^ condInverted(curCtx)
+        condActive(curCtx) := true.B
+        condSkip(curCtx) := !run
+        condPredicate(curCtx) := nonzero
+        stateNextRaw := sRetire
+      }
+    }
+
     is(sRetire) {
       heads(curCtx) := heads(curCtx) +
         Mux(io.rings(curCtx).packetMode, pktLenReg(curCtx), 16.U)
@@ -1491,10 +1597,12 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     evWarpReg(faultCtx) := Mux(faultFromEngine, engine.io.faultWarp, 0.U)
     evAddrReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAddr,
       Mux(faultFromVm, vmVaddr64,
-        Mux(faultFromPkt, headerVA64, 0.U)))
+        Mux(faultFromCondAddr, curPayload,
+          Mux(faultFromPkt, headerVA64, 0.U))))
     evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess,
       Mux(faultFromVm,
-        Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U), 0.U))
+        Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U),
+        Mux(faultFromCondAddr, 1.U, 0.U)))
     evOpcodeReg(faultCtx) := Mux(faultFromPkt, pktOpcodeNow, curOpcode)
     evMmuCodeReg(faultCtx) := Mux(faultFromVm, faultVmCode, 0.U)
     evPktHeaderReg(faultCtx) := Mux(faultFromPkt, pktHdrNow, 0.U)
@@ -1561,6 +1669,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       pktLenReg(i) := 0.U
       queryActive(i) := false.B
       queryAddr(i) := 0.U
+      condActive(i) := false.B
+      condSkip(i) := false.B
+      condInverted(i) := false.B
+      condPredicate(i) := false.B
     }
   }
 
@@ -1587,6 +1699,10 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
     io.ringStatus(i).hangHead := hangHeadReg(i)
     io.ringStatus(i).hangOpcode := hangOpcodeReg(i)
     io.ringStatus(i).enable := io.rings(i).enable
+    io.ringStatus(i).condActive := condActive(i)
+    io.ringStatus(i).condSkip := condSkip(i)
+    io.ringStatus(i).condInverted := condInverted(i)
+    io.ringStatus(i).condPredicate := condPredicate(i)
     io.ringStatus(i).pending := heads(i) =/= io.rings(i).tail
     io.ringStatus(i).active := state =/= sIdle && curCtx === i.U
     io.irq(i) := (irqStatusReg(i) & io.rings(i).irqMask).orR

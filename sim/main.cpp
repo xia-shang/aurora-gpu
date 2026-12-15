@@ -364,6 +364,7 @@ static constexpr uint16_t REG_CP_PKT_PAYLOAD_DWORDS = 0x1650;
 static constexpr uint16_t REG_CP_PKT_FAULTS = 0x1654;
 static constexpr uint16_t REG_CP_CTX_FAULT_PKT_HDR = 0x1658;
 static constexpr uint16_t REG_CP_CTX_FAULT_PKT_OFF = 0x165c;
+static constexpr uint16_t REG_CP_CTX_COND = 0x1660;
 static constexpr uint16_t REG_PERF_I_REQS = 0x0290;
 static constexpr uint16_t REG_PERF_I_HITS = 0x0294;
 static constexpr uint16_t REG_PERF_I_MEM_REQS = 0x0298;
@@ -2381,6 +2382,88 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
               op.c_str(), (unsigned long long)(cycle_count - t0),
               host_read(REG_CP_RING_HEAD),
               host_read(REG_CP_FENCE_ACK_LO));
+    } else if (cmd == "K") {
+      // G6.9c commit a CP COND_BEGIN/COND_END command through the real CP:
+      //   K <B|E> <predImageAddr> <flags> <ringImageAddr>
+      // The ring is COND_BEGIN/END followed by FENCE 1; the CP evaluates the
+      // 32-bit predicate read (or clears the condition) and still retires the
+      // fence while skipping. The decision is reported from CP_CTX_COND.
+      std::string op, ps, fs, rs;
+      if (!(ss >> op >> ps >> fs >> rs)) {
+        fprintf(stderr, "script %d: bad K\n", lineno);
+        return false;
+      }
+      const uint32_t opcode = (op == "B") ? 11u : (op == "E") ? 12u : 0u;
+      if (opcode == 0u) {
+        fprintf(stderr, "script %d: bad K op '%s' (want B or E)\n", lineno,
+                op.c_str());
+        return false;
+      }
+      const uint64_t pred = std::strtoull(ps.c_str(), nullptr, 0);
+      const uint32_t flags =
+          (uint32_t)std::strtoul(fs.c_str(), nullptr, 0) & 0xFFFFu;
+      const uint64_t ring = std::strtoull(rs.c_str(), nullptr, 0);
+      constexpr uint16_t REG_CP_ENABLE = 0x0180;
+      constexpr uint16_t REG_CP_RING_BASE = 0x0184;
+      constexpr uint16_t REG_CP_RING_SIZE = 0x0188;
+      constexpr uint16_t REG_CP_RING_TAIL = 0x018c;
+      constexpr uint16_t REG_CP_RING_HEAD = 0x0190;
+      constexpr uint16_t REG_CP_FENCE_SEQ_LO = 0x0194;
+      constexpr uint16_t REG_CP_FENCE_SEQ_HI = 0x0198;
+      constexpr uint16_t REG_CP_FENCE_ACK_LO = 0x019c;
+      constexpr uint16_t REG_CP_IRQ_CLEAR = 0x01ac;
+      constexpr uint16_t REG_CP_CLEAR_FAULT = 0x01b8;
+      host_write(0x1350, 0);  // CP_CTX_SEL = context 0
+      host_write(REG_CP_ENABLE, 0);
+      host_write(REG_CP_CLEAR_FAULT, 1);
+      host_write(REG_CP_IRQ_CLEAR, 0x7);
+      put_word(ring + 0, opcode);
+      put_word(ring + 4, op == "B" ? flags : 0u);
+      put_word64(ring + 8, op == "B" ? pred : 0ull);
+      put_word(ring + 16, 5);  // FENCE
+      put_word(ring + 20, 0);
+      put_word64(ring + 24, 1);
+      host_write(REG_CP_RING_BASE, (uint32_t)ring);
+      host_write(REG_CP_RING_SIZE, 64);
+      host_write(REG_CP_FENCE_SEQ_LO, 1);
+      host_write(REG_CP_FENCE_SEQ_HI, 0);
+      host_write(REG_CP_ENABLE, 1);
+      host_write(REG_CP_RING_TAIL, 32);
+      uint64_t t0 = cycle_count;
+      bool done = false;
+      uint32_t fault_code = 0;
+      while (cycle_count - t0 < max_cycles) {
+        step();
+        if ((cycle_count & 0x3f) == 0) {
+          if (host_read(0x1384) != 0u) {
+            fault_code = host_read(0x1384);
+            break;
+          }
+          if (host_read(REG_CP_RING_HEAD) >= 32u) {
+            done = true;
+            break;
+          }
+        }
+      }
+      host_write(REG_CP_ENABLE, 0);
+      l2_sync();
+      if (!done) {
+        fprintf(stderr,
+                "script: cond %s FAILED after %llu cycles (head=0x%x "
+                "fault=0x%x status=0x%x)\n",
+                op.c_str(), (unsigned long long)(cycle_count - t0),
+                host_read(REG_CP_RING_HEAD), fault_code,
+                host_read(0x01b0));
+        return false;
+      }
+      const uint32_t cond = host_read(REG_CP_CTX_COND);
+      fprintf(stderr,
+              "script: cond %s done in %llu cycles (head=0x%x ack=%u "
+              "active=%u skip=%u inv=%u pred=%u run=%u)\n",
+              op.c_str(), (unsigned long long)(cycle_count - t0),
+              host_read(REG_CP_RING_HEAD), host_read(REG_CP_FENCE_ACK_LO),
+              cond & 1u, (cond >> 1) & 1u, (cond >> 2) & 1u,
+              (cond >> 3) & 1u, ((cond & 1u) && !((cond >> 1) & 1u)) ? 1u : 0u);
     } else if (cmd == "T") {
       // Commit a CP TIMESTAMP into device memory:
       //   T <destImageAddr> <ringImageAddr>

@@ -629,6 +629,13 @@ object HostRegs {
   val CP_CTX_FAULT_PKT_OFF = 0x165c   // RO: selected ctx faulting ring offset
   val CP_PKT_END = 0x1660
 
+  // G6.9c conditional-rendering status window (0x1660..0x1663), following the
+  // packet-stream block. Context-scoped: select with CP_CTX_SEL.
+  val CP_COND_BASE = 0x1660
+  val CP_CTX_COND = 0x1660            // RO: [0] active, [1] skipping,
+                                      //     [2] inverted, [3] predicate != 0
+  val CP_COND_END = 0x1664
+
   // A2 firmware queue scheduler evidence window (0x1680..0x16af), in the
   // free tail after the packet-stream block. Firmware-owned counters/mirrors
   // written by the MCU scheduler and read by the host.

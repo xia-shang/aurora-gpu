@@ -49,6 +49,10 @@ static constexpr uint32_t PKT_FENCE = 5;
 static constexpr uint32_t PKT_WAIT = 6;
 static constexpr uint32_t PKT_TIMESTAMP = 7;
 static constexpr uint32_t PKT_WRITE_REG = 8;
+static constexpr uint32_t PKT_QUERY_BEGIN = 9;
+static constexpr uint32_t PKT_QUERY_END = 10;
+static constexpr uint32_t PKT_COND_BEGIN = 11;
+static constexpr uint32_t PKT_COND_END = 12;
 
 static constexpr uint8_t FAULT_BAD_CONFIG = 0x42;
 static constexpr uint8_t FAULT_PKT_BAD_TYPE = 0x4c;
@@ -57,6 +61,9 @@ static constexpr uint8_t FAULT_PKT_BAD_COUNT = 0x4e;
 static constexpr uint8_t FAULT_PKT_TRUNCATED = 0x4f;
 static constexpr uint8_t FAULT_PKT_WRAP = 0x50;
 static constexpr uint8_t FAULT_PKT_BAD_FLAGS = 0x51;
+static constexpr uint8_t FAULT_VM_QUERY = 0x52;
+static constexpr uint8_t FAULT_VM_COND = 0x53;
+static constexpr uint8_t FAULT_COND_ADDR = 0x54;
 
 // Sv39 PTE bits and remapped VA pages (same layout as cp_vm_tb.cpp).
 static constexpr uint64_t PTE_V = 0x001;
@@ -693,6 +700,22 @@ static uint64_t evAddr(int c) {
   default: return dut->io_faultEvidence_3_addr;
   }
 }
+static uint32_t evAccess(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_access;
+  case 1: return dut->io_faultEvidence_1_access;
+  case 2: return dut->io_faultEvidence_2_access;
+  default: return dut->io_faultEvidence_3_access;
+  }
+}
+static uint32_t evMmu(int c) {
+  switch (c) {
+  case 0: return dut->io_faultEvidence_0_mmuCode;
+  case 1: return dut->io_faultEvidence_1_mmuCode;
+  case 2: return dut->io_faultEvidence_2_mmuCode;
+  default: return dut->io_faultEvidence_3_mmuCode;
+  }
+}
 static bool evValid(int c) {
   switch (c) {
   case 0: return dut->io_faultEvidence_0_valid;
@@ -839,7 +862,7 @@ int main(int argc, char **argv) {
   // Check the A1b capability outputs before packet traffic.
   check(dut->io_pktCap_version == 1 && dut->io_pktCap_headerType == 3 &&
             dut->io_pktCap_maxPayloadDwords == 16 &&
-            dut->io_pktCap_opcodeBitmap == 0x7e7u,
+            dut->io_pktCap_opcodeBitmap == 0x1fe7u,
         "packet capability/version/opcode bitmap");
   check(dut->io_pktStats_packets == 0 && dut->io_pktStats_payloadDwords == 0 &&
             dut->io_pktStats_faults == 0,
@@ -1190,6 +1213,129 @@ int main(int argc, char **argv) {
   cfg[C].enable = true;
   check(runUntilDone(C, 0x08), "post-reset packet ring drained");
   check(!fault(C), "post-reset packet context healthy");
+
+  // ==================================== phase 7: conditional rendering skip
+  // Packet ring on context 2. COND_BEGIN reads a 32-bit predicate from device
+  // memory; a false predicate skips DRAW/DISPATCH until COND_END while FENCE,
+  // QUERY_BEGIN/END and head retirement still execute. Inverted flag flips it.
+  const uint32_t CRING = 0x5800;
+  const uint32_t CPRED = 0x6000;
+  const uint32_t CQR = 0x6100;
+  const int K = 2;
+  auto clearCond = [&]() {
+    cfg[K].enable = false;
+    pulseReset(K);
+    clearBackend();
+    clearCounters();
+  };
+  auto buildCondRing = [&](uint32_t pred, uint32_t beginFlags) -> uint32_t {
+    uint32_t o = 0;
+    o = putPktU64(CRING, o, PKT_COND_BEGIN, pred, beginFlags);
+    o = putPktU64(CRING, o, PKT_DISPATCH, 0x2000);
+    o = putPktU64(CRING, o, PKT_QUERY_BEGIN, CQR);
+    o = putPktU64(CRING, o, PKT_DRAW, 0x2100);
+    o = putPktU64(CRING, o, PKT_QUERY_END, CQR);
+    o = putPktU64(CRING, o, PKT_FENCE, 0x99);
+    o = putPktU64(CRING, o, PKT_COND_END, 0);
+    o = putPktU64(CRING, o, PKT_FENCE, 0xAA);
+    return o;
+  };
+  auto runCond = [&](uint32_t pred, uint32_t beginFlags,
+                     uint32_t* outHead) -> bool {
+    clearCond();
+    put32(CPRED, pred);
+    put64(CQR, 0xDEADBEEFull);
+    const uint32_t len = buildCondRing(CPRED, beginFlags);
+    cfg[K].base = CRING;
+    cfg[K].size = 0x100;
+    cfg[K].tail = len;
+    cfg[K].packetMode = 1;
+    cfg[K].enable = true;
+    *outHead = len;
+    return runUntilDone(K, len);
+  };
+  uint32_t ch = 0;
+  // Predicate 0: both DISPATCH and DRAW are skipped with no launch/raster/ROP.
+  check(runCond(0, 0, &ch), "cond skip ring drained");
+  check(!fault(K), "cond skip ring did not fault");
+  check(head(K) == ch, "cond skip head reached tail");
+  check(fenceAck(K) == 0xAA, "cond skip fences advanced");
+  check(launches.empty() && rasterStarts.empty() && ropStarts.empty(),
+        "cond skip launched no work");
+  check(get64(CQR) == 0, "cond skip QUERY_BEGIN/END still executed");
+  check(!dut->io_ringStatus_2_condActive &&
+            !dut->io_ringStatus_2_condSkip &&
+            !dut->io_ringStatus_2_condPredicate,
+        "cond skip cleared at COND_END");
+  // Predicate nonzero: both commands run.
+  check(runCond(1, 0, &ch), "cond run ring drained");
+  check(!fault(K), "cond run ring did not fault");
+  check(launches.size() == 8 && rasterStarts.size() == 1 &&
+            ropStarts.size() == 1 && fenceAck(K) == 0xAA,
+        "cond run executed DISPATCH and DRAW");
+  // Inverted: predicate 1 skips, predicate 0 runs.
+  check(runCond(1, 4, &ch), "cond inverted skip ring drained");
+  check(launches.empty() && rasterStarts.empty() && ropStarts.empty(),
+        "cond inverted skip launched no work");
+  check(runCond(0, 4, &ch), "cond inverted run ring drained");
+  check(launches.size() == 8 && rasterStarts.size() == 1 &&
+            ropStarts.size() == 1,
+        "cond inverted run executed DISPATCH and DRAW");
+  // Nested begin faults BadCommand; head stays at the nested command.
+  clearCond();
+  put32(CPRED, 1);
+  uint32_t n = 0;
+  n = putPktU64(CRING, n, PKT_COND_BEGIN, CPRED, 0);
+  n = putPktU64(CRING, n, PKT_COND_BEGIN, CPRED, 0);
+  n = putPktU64(CRING, n, PKT_COND_END, 0);
+  cfg[K].base = CRING;
+  cfg[K].size = 0x100;
+  cfg[K].tail = n;
+  cfg[K].packetMode = 1;
+  cfg[K].enable = true;
+  check(runUntilFault(K), "nested COND_BEGIN faulted");
+  check(faultCode(K) == 0x40 && head(K) == 0x10,
+        "nested COND_BEGIN is BadCommand at the nested head");
+  // Misaligned predicate address faults CondAddr with precise evidence.
+  clearCond();
+  n = putPktU64(CRING, 0, PKT_COND_BEGIN, CPRED + 1, 0);
+  cfg[K].base = CRING;
+  cfg[K].size = 0x100;
+  cfg[K].tail = n;
+  cfg[K].packetMode = 1;
+  cfg[K].enable = true;
+  check(runUntilFault(K), "misaligned COND_BEGIN predicate faulted");
+  check(faultCode(K) == FAULT_COND_ADDR && head(K) == 0,
+        "misaligned COND_BEGIN is CondAddr 0x54 at head 0");
+  check(evValid(K) && evOpcode(K) == PKT_COND_BEGIN &&
+            evAddr(K) == CPRED + 1 && evAccess(K) == 1,
+        "CondAddr fault latched predicate address/opcode/load evidence");
+  cfg[K].enable = false;
+  pulseReset(K);
+  clearBackend();
+  clearCounters();
+  // CP-VM translation fault on the predicate read -> 0x53 with VA evidence.
+  buildTree(ROOT_A, L1_A, L0_A);
+  putPte(L0_A, 0, leafPte(PA_RING, PTE_RWAD));
+  putPktU64(PA_RING, 0, PKT_COND_BEGIN, 0x40003000ull, 0);
+  putPktU64(PA_RING, 0x10, PKT_FENCE, 1);
+  configureCtx(0);
+  cfg[0].base = VA_RING;
+  cfg[0].size = 0x100;
+  cfg[0].tail = 0x20;
+  cfg[0].ptEnable = 1;
+  cfg[0].ptSatp = makeSatp(ROOT_A, 3);
+  cfg[0].packetMode = 1;
+  cfg[0].enable = true;
+  check(runUntilFault(0), "unmapped COND_BEGIN predicate faulted");
+  check(faultCode(0) == FAULT_VM_COND && head(0) == 0,
+        "unmapped COND_BEGIN predicate is VmCond 0x53");
+  check(evValid(0) && evOpcode(0) == PKT_COND_BEGIN &&
+            evAddr(0) == 0x40003000ull && evAccess(0) == 1 &&
+            evMmu(0) != 0,
+        "VmCond fault latched VA/opcode/load/walker evidence");
+  cfg[0].enable = false;
+  pulseReset(0);
 
   std::printf("CP packet test: %d failure(s), %llu cycles, legacy=%llu cycles, "
               "%d packets, %d payload dwords, %d faults\n",
