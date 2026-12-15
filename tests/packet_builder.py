@@ -24,10 +24,12 @@ PKT_FENCE = 5
 PKT_WAIT = 6
 PKT_TIMESTAMP = 7
 PKT_WRITE_REG = 8
+PKT_QUERY_BEGIN = 9
+PKT_QUERY_END = 10
 
 PKT_SUPPORTED_OPCODES = (
     PKT_NOP, PKT_DISPATCH, PKT_DRAW, PKT_FENCE,
-    PKT_WAIT, PKT_TIMESTAMP, PKT_WRITE_REG,
+    PKT_WAIT, PKT_TIMESTAMP, PKT_WRITE_REG, PKT_QUERY_BEGIN, PKT_QUERY_END,
 )
 PKT_OPCODE_BITMAP = sum(1 << op for op in PKT_SUPPORTED_OPCODES)
 
@@ -96,6 +98,14 @@ def draw(descriptor_address: int, flags: int = 0) -> list[int]:
 def write_reg(offset: int, value: int, flags: int = 0) -> list[int]:
     return packet(PKT_WRITE_REG,
                   [value & 0xFFFFFFFF, offset & 0xFFFFFFFF, flags])
+
+
+def query_begin(address: int, flags: int = 0) -> list[int]:
+    return packet(PKT_QUERY_BEGIN, _u64_words(address) + [flags])
+
+
+def query_end(address: int, flags: int = 0) -> list[int]:
+    return packet(PKT_QUERY_END, _u64_words(address) + [flags])
 
 
 def bytes_le(words: list[int]) -> bytes:

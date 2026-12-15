@@ -14,6 +14,11 @@ object CpOpcode {
   val WAIT = 6
   val TIMESTAMP = 7
   val WRITE_REG = 8
+  /** G6.9b occlusion query range: payload is the u64 result address. BEGIN
+    * zeros the result and makes it the active range for following DRAWs (the
+    * ROP adds passed fragments/samples to it); END clears the active range. */
+  val QUERY_BEGIN = 9
+  val QUERY_END = 10
 }
 
 /** Additive packet-stream ring ABI (`docs/cp-abi.md` §2.1).
@@ -33,7 +38,8 @@ object CpPacket {
   val MaxPayloadDwords = 16
   val SupportedOpcodes: Seq[Int] = Seq(
     CpOpcode.NOP, CpOpcode.DISPATCH, CpOpcode.DRAW, CpOpcode.FENCE,
-    CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG)
+    CpOpcode.WAIT, CpOpcode.TIMESTAMP, CpOpcode.WRITE_REG,
+    CpOpcode.QUERY_BEGIN, CpOpcode.QUERY_END)
   val OpcodeBitmap: Int =
     SupportedOpcodes.map(o => 1 << o).foldLeft(0)(_ | _)
   def header(opcode: Int, count: Int): Int =
@@ -76,6 +82,8 @@ object CpFault {
   val PktTruncated = 0x4f
   val PktWrap = 0x50
   val PktBadFlags = 0x51
+  /** G6.9b CP-VM translation fault on a QUERY_BEGIN result address. */
+  val VmQuery = 0x52
 }
 
 /** IRQ_STATUS bits. */
@@ -414,6 +422,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.rop.writeMask := engine.io.rop.writeMask
   io.rop.earlyZ := engine.io.rop.earlyZ
   io.rop.countOut := engine.io.rop.countOut
+  io.rop.queryAddr := engine.io.rop.queryAddr
   engine.io.rop.busy := io.rop.busy
   engine.io.rop.done := io.rop.done
   engine.io.rop.fault := io.rop.fault
@@ -421,7 +430,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   io.ropPassed := io.rop.passed
 
   // ------------------------------------------------------------- architecture
-  val states = Enum(23)
+  val states = Enum(25)
   val sIdle = states(0)
   val sFetchHdr = states(1)
   val sWaitHdr = states(2)
@@ -448,6 +457,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val sPktMem = states(20)
   val sPktWait = states(21)
   val sPktDecode = states(22)
+  // G6.9b occlusion-query range: zero physical / translated result address.
+  val sQueryZero = states(23)
+  val sQueryMem = states(24)
 
   val state = RegInit(sIdle)
   val stateNextRaw = WireDefault(state)
@@ -501,6 +513,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   val svLaunchCount = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val svFrag = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
   val svOpcode = RegInit(VecInit(Seq.fill(nCtx)(0.U(32.W))))
+  // G6.9b per-context occlusion-query active range (result u64 address).
+  val queryActive = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
+  val queryAddr = RegInit(VecInit(Seq.fill(nCtx)(0.U(c.addrBits.W))))
   // Status / latency evidence (sticky except where noted).
   val prePaused = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
   val preResumed = RegInit(VecInit(Seq.fill(nCtx)(false.B)))
@@ -532,7 +547,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
   // page-table line reads leave on the separate `mmuMem` master into the same
   // shared L2 path as every other device master.
   val vmMmu = Module(new CpVMU(c))
-  val xPurpose = RegInit(0.U(2.W)) // 0 ring header, 1 descriptor, 2 timestamp, 3 packet line
+  // 0 ring header, 1 descriptor, 2 timestamp, 3 packet line, 4 query begin.
+  val xPurpose = RegInit(0.U(3.W))
   val xVaddr = RegInit(0.U(c.addrBits.W))
   val xPaddr = RegInit(0.U(c.addrBits.W))
   val vmVaddr64 = Cat(0.U((64 - c.addrBits).W), xVaddr)
@@ -560,7 +576,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
 
   vmMmu.io.req.valid := state === sXlateReq
   vmMmu.io.req.bits.vaddr := vmVaddr64
-  vmMmu.io.req.bits.write := xPurpose === 2.U
+  vmMmu.io.req.bits.write := xPurpose === 2.U || xPurpose === 4.U
   vmMmu.io.req.bits.exec := false.B
   vmMmu.io.req.bits.user := false.B
   vmMmu.io.resp.ready := state === sXlateWait
@@ -830,12 +846,14 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           faultVmCode := vmMmu.io.resp.bits.faultCode
           fail(Mux(xPurpose === 1.U, CpFault.VmDesc.U(8.W),
             Mux(xPurpose === 2.U, CpFault.VmTimestamp.U(8.W),
-              CpFault.VmRing.U(8.W))))
+              Mux(xPurpose === 4.U, CpFault.VmQuery.U(8.W),
+                CpFault.VmRing.U(8.W)))))
         }.otherwise {
           xPaddr := vmMmu.io.resp.bits.paddr(c.addrBits - 1, 0)
           stateNextRaw := Mux(xPurpose === 0.U, sFetchMem,
             Mux(xPurpose === 1.U, sDescMem,
-              Mux(xPurpose === 2.U, sTimestampMem, sPktMem)))
+              Mux(xPurpose === 2.U, sTimestampMem,
+                Mux(xPurpose === 3.U, sPktMem, sQueryMem))))
         }
       }
     }
@@ -898,7 +916,9 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
             hdrOp === CpOpcode.FENCE.U(16.W) ||
             hdrOp === CpOpcode.WAIT.U(16.W) ||
             hdrOp === CpOpcode.TIMESTAMP.U(16.W) ||
-            hdrOp === CpOpcode.WRITE_REG.U(16.W)
+            hdrOp === CpOpcode.WRITE_REG.U(16.W) ||
+            hdrOp === CpOpcode.QUERY_BEGIN.U(16.W) ||
+            hdrOp === CpOpcode.QUERY_END.U(16.W)
           val expectedCnt = Mux(hdrOp === CpOpcode.NOP.U(16.W),
             1.U, 3.U)
           val countBad = hdrCount === 0.U ||
@@ -1000,6 +1020,30 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
         .elsewhen(!fitsAddr(curPayload) || curPayload(2, 0) =/= 0.U) {
           fail(CpFault.BadDescriptor)
         }.otherwise { stateNextRaw := sTimestamp }
+      }.elsewhen(curOpcode === CpOpcode.QUERY_BEGIN.U) {
+        when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
+        .elsewhen(!fitsAddr(curPayload) || curPayload(2, 0) =/= 0.U) {
+          fail(CpFault.BadDescriptor)
+        }.elsewhen(queryActive(curCtx)) {
+          fail(CpFault.BadCommand)
+        }.elsewhen(io.rings(curCtx).ptEnable) {
+          xPurpose := 4.U
+          xVaddr := curPayload(c.addrBits - 1, 0)
+          stateNextRaw := sXlateReq
+        }.otherwise { stateNextRaw := sQueryZero }
+      }.elsewhen(curOpcode === CpOpcode.QUERY_END.U) {
+        when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
+        .elsewhen(!fitsAddr(curPayload) || curPayload(2, 0) =/= 0.U) {
+          fail(CpFault.BadDescriptor)
+        }.otherwise {
+          // Idempotent end: the simulator executes each Vulkan query boundary
+          // as its own CP invocation (registers reset between invocations), so
+          // the meaningful active-range lifetime on the host-dispatch path is
+          // carried by device memory plus the per-job query address.
+          queryActive(curCtx) := false.B
+          queryAddr(curCtx) := 0.U
+          stateNextRaw := sRetire
+        }
       }.elsewhen(curOpcode === CpOpcode.WRITE_REG.U) {
         when(curSize =/= 0.U) { fail(CpFault.BadCommand) }
         .otherwise {
@@ -1085,6 +1129,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.fsConstAddr := 0.U
           reqReg.fsEntryPc := 0.U
           reqReg.flags := 0.U
+          reqReg.queryAddr := 0.U
           reqReg.colorBase := 0.U
           reqReg.depthBase := 0.U
           reqReg.ropDepthEnable := false.B
@@ -1153,6 +1198,7 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
           reqReg.fsConstAddr := fsConst64(c.addrBits - 1, 0)
           reqReg.fsEntryPc := fsEntry
           reqReg.flags := drawFlags
+          reqReg.queryAddr := Mux(queryActive(curCtx), queryAddr(curCtx), 0.U)
           reqReg.colorBase := fbBase64(c.addrBits - 1, 0)
           reqReg.depthBase := depthBase64(c.addrBits - 1, 0)
           reqReg.ropDepthEnable := depthEnable
@@ -1286,6 +1332,42 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       when(io.mem.resp.valid) { stateNextRaw := sRetire }
     }
 
+    // G6.9b QUERY_BEGIN: zero the little-endian u64 result (8-byte strobe in
+    // its 64-byte line) and arm the active query range for following DRAWs.
+    is(sQueryZero) {
+      val addr = curPayload(c.addrBits - 1, 0)
+      val lineAddr = Cat(addr(c.addrBits - 1, 6), 0.U(6.W))
+      val byteOff = Cat(addr(5, 3), 0.U(3.W))
+      memReqValid := true.B
+      memReqWrite := true.B
+      memReqAddr := lineAddr
+      memReqData := 0.U(c.dataBits.W)
+      memReqStrb :=
+        (0xFF.U((c.dataBits / 8).W) << byteOff)((c.dataBits / 8) - 1, 0)
+      when(io.mem.req.ready) {
+        queryActive(curCtx) := true.B
+        queryAddr(curCtx) := addr
+        stateNextRaw := sTimestampWait
+      }
+    }
+
+    is(sQueryMem) {
+      val addr = curPayload(c.addrBits - 1, 0)
+      val lineAddr = Cat(xPaddr(c.addrBits - 1, 6), 0.U(6.W))
+      val byteOff = Cat(addr(5, 3), 0.U(3.W))
+      memReqValid := true.B
+      memReqWrite := true.B
+      memReqAddr := lineAddr
+      memReqData := 0.U(c.dataBits.W)
+      memReqStrb :=
+        (0xFF.U((c.dataBits / 8).W) << byteOff)((c.dataBits / 8) - 1, 0)
+      when(io.mem.req.ready) {
+        queryActive(curCtx) := true.B
+        queryAddr(curCtx) := xPaddr
+        stateNextRaw := sTimestampWait
+      }
+    }
+
     is(sRetire) {
       heads(curCtx) := heads(curCtx) +
         Mux(io.rings(curCtx).packetMode, pktLenReg(curCtx), 16.U)
@@ -1411,7 +1493,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       Mux(faultFromVm, vmVaddr64,
         Mux(faultFromPkt, headerVA64, 0.U)))
     evAccessReg(faultCtx) := Mux(faultFromEngine, engine.io.faultAccess,
-      Mux(faultFromVm, Mux(xPurpose === 2.U, 2.U, 1.U), 0.U))
+      Mux(faultFromVm,
+        Mux(xPurpose === 2.U || xPurpose === 4.U, 2.U, 1.U), 0.U))
     evOpcodeReg(faultCtx) := Mux(faultFromPkt, pktOpcodeNow, curOpcode)
     evMmuCodeReg(faultCtx) := Mux(faultFromVm, faultVmCode, 0.U)
     evPktHeaderReg(faultCtx) := Mux(faultFromPkt, pktHdrNow, 0.U)
@@ -1476,6 +1559,8 @@ class CommandProcessor(c: AuroraConfig = AuroraConfig.default,
       evPktHeaderReg(i) := 0.U
       evPktOffReg(i) := 0.U
       pktLenReg(i) := 0.U
+      queryActive(i) := false.B
+      queryAddr(i) := 0.U
     }
   }
 

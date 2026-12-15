@@ -423,6 +423,10 @@ public:
     DispatchResult rop(const RopJob& job, Memory& memory) override;
     bool write_timestamp(Memory& memory, uint64_t dest,
                          std::string* error) override;
+    bool query_begin(Memory& memory, uint64_t result_addr,
+                     std::string* error) override;
+    bool query_end(Memory& memory, uint64_t result_addr,
+                   std::string* error) override;
     bool signal_timeline(uint64_t value, std::string* error) override;
 
 private:
@@ -1326,6 +1330,10 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
     if (stencil_mapped &&
         !map_address(rel, job.stencil_base, pixels, &stencil_img, &err))
         return failure(FaultCode::PageFault, "stencil attachment: " + err);
+    uint64_t query_img = 0;
+    if (job.query_addr != 0 &&
+        !map_address(rel, job.query_addr, 8, &query_img, &err))
+        return failure(FaultCode::PageFault, "query counter: " + err);
     uint64_t resolve_img1 = 0, resolve_img2 = 0, resolve_img3 = 0;
     const uint64_t resolve_bases[4] = {job.resolve_base, job.resolve_base1,
                                        job.resolve_base2, job.resolve_base3};
@@ -1403,7 +1411,8 @@ DispatchResult SimBackendImpl::rop(const RopJob& job, Memory& memory) {
         " " +
         std::to_string(job.clear_color0_1) + " " +
         std::to_string(job.clear_color0_2) + " " +
-        std::to_string(job.clear_color0_3) + "\n";
+        std::to_string(job.clear_color0_3) + " " +
+        hex64(job.query_addr != 0 ? query_img : 0) + "\n";
     FaultCode run_code = FaultCode::Trap;
     std::string log;
     if (!run_script(memory, &rel, script, &run_code, &log, &err))
@@ -1519,6 +1528,83 @@ bool SimBackendImpl::write_timestamp(Memory& memory, uint64_t dest,
                  static_cast<unsigned long long>(dest_img),
                  static_cast<unsigned long long>(raw),
                  static_cast<unsigned long long>(value),
+                 static_cast<unsigned long long>(cycles));
+    return true;
+}
+
+bool SimBackendImpl::query_begin(Memory& memory, uint64_t result_addr,
+                                 std::string* error) {
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err)) {
+        if (error) *error = err;
+        return false;
+    }
+    uint64_t dest_img = 0;
+    if (!map_address(rel, result_addr, 8, &dest_img, &err)) {
+        if (error) *error = "query begin result: " + err;
+        return false;
+    }
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script = "L " + hex64(kCodeBase) + " 1 1 " +
+                               hex64(kConstBase) + " 0\nQ B " +
+                               hex64(dest_img) + " " + hex64(kTimestampRing) +
+                               "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP QUERY_BEGIN: " + err;
+        return false;
+    }
+    uint64_t cycles = 0;
+    if (!find_u64_after(log, "script: query B done in ", &cycles)) {
+        if (error)
+            *error = "the RTL CP QUERY_BEGIN command did not report "
+                     "completion";
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: query begin at image 0x%llx, %llu CP cycles\n",
+                 static_cast<unsigned long long>(dest_img),
+                 static_cast<unsigned long long>(cycles));
+    return true;
+}
+
+bool SimBackendImpl::query_end(Memory& memory, uint64_t result_addr,
+                               std::string* error) {
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err)) {
+        if (error) *error = err;
+        return false;
+    }
+    uint64_t dest_img = 0;
+    if (!map_address(rel, result_addr, 8, &dest_img, &err)) {
+        if (error) *error = "query end result: " + err;
+        return false;
+    }
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script = "L " + hex64(kCodeBase) + " 1 1 " +
+                               hex64(kConstBase) + " 0\nQ E " +
+                               hex64(dest_img) + " " + hex64(kTimestampRing) +
+                               "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP QUERY_END: " + err;
+        return false;
+    }
+    uint64_t cycles = 0;
+    if (!find_u64_after(log, "script: query E done in ", &cycles)) {
+        if (error)
+            *error = "the RTL CP QUERY_END command did not report completion";
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: query end at image 0x%llx, %llu CP cycles\n",
+                 static_cast<unsigned long long>(dest_img),
                  static_cast<unsigned long long>(cycles));
     return true;
 }

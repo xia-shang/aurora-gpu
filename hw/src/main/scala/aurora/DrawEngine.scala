@@ -41,6 +41,8 @@ class DrawRequest(c: AuroraConfig) extends Bundle {
   val fsConstAddr = UInt(c.addrBits.W)
   val fsEntryPc = UInt(32.W)
   val flags = UInt(32.W) // raw DRAW descriptor flags (for diagnostics)
+  // G6.9b: active occlusion-query result address (0 = no active query).
+  val queryAddr = UInt(c.addrBits.W)
 
   // ROP / depth configuration, decoded from DRAW descriptor `flags` word 27.
   val colorBase = UInt(c.addrBits.W)
@@ -116,6 +118,8 @@ class RopCtl(c: AuroraConfig) extends Bundle {
   // G6.3 early-Z pass control (depth-test only, compact survivors in place).
   val earlyZ = Output(Bool())
   val countOut = Output(UInt(c.addrBits.W))
+  // G6.9b occlusion query result address for the final ROP job (0 = off).
+  val queryAddr = Output(UInt(c.addrBits.W))
 
   val busy = Input(Bool())
   val done = Input(Bool())
@@ -255,6 +259,9 @@ class DrawEngine(c: AuroraConfig) extends Module {
   io.rop.writeMask := reqReg.ropWriteMask
   io.rop.earlyZ := state === sEarlyZStart
   io.rop.countOut := Mux(state === sEarlyZStart, reqReg.countAddr, 0.U)
+  // Only the final (late) ROP owns the occlusion counter; the early-Z
+  // depth-test-only pass must never advance it.
+  io.rop.queryAddr := Mux(state === sEarlyZStart, 0.U, reqReg.queryAddr)
 
   // The bounded early-Z pass is the depth-test-only 1x path. The DRAW
   // descriptor carries a 3-bit Vulkan compare (0 LESS, 1 LEQUAL, 2 ALWAYS,

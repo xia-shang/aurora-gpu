@@ -396,6 +396,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val ropClearColor0_1 = RegInit(0.U(32.W))
   val ropClearColor0_2 = RegInit(0.U(32.W))
   val ropClearColor0_3 = RegInit(0.U(32.W))
+  // G6.9b occlusion-query counter address and last added count.
+  val ropQueryAddr = RegInit(0.U(32.W))
+  val ropQueryLast = RegInit(0.U(32.W))
   val ropStart = RegInit(false.B)
   ropStart := false.B
   val ropDone = RegInit(false.B)
@@ -767,6 +770,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.ROP_RESOLVE_BASE1.U(16.W) -> ropResolveBase1,
       HostRegs.ROP_RESOLVE_BASE2.U(16.W) -> ropResolveBase2,
       HostRegs.ROP_RESOLVE_BASE3.U(16.W) -> ropResolveBase3,
+      HostRegs.ROP_QUERY_ADDR.U(16.W) -> ropQueryAddr,
+      HostRegs.ROP_QUERY_LAST.U(16.W) -> ropQueryLast,
       HostRegs.CP_ENABLE.U(16.W) -> Cat(0.U(31.W), cp.io.rings(0).enable),
       HostRegs.CP_RING_BASE.U(16.W) -> cp.io.rings(0).base(31, 0),
       HostRegs.CP_RING_SIZE.U(16.W) -> cp.io.rings(0).size,
@@ -1079,6 +1084,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.ROP_CLEAR_COLOR0_1.U(16.W)) { ropClearColor0_1 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_COLOR0_2.U(16.W)) { ropClearColor0_2 := io.host.wdata }
       is(HostRegs.ROP_CLEAR_COLOR0_3.U(16.W)) { ropClearColor0_3 := io.host.wdata }
+      is(HostRegs.ROP_QUERY_ADDR.U(16.W)) { ropQueryAddr := io.host.wdata }
       is(HostRegs.ROP_START.U(16.W)) {
         when(io.host.wdata(0)) {
           ropStart := true.B
@@ -1536,6 +1542,11 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   rop.io.cfg.depthBoundsMax := Mux(cpEnableSrc, "hFFFFFFFF".U(32.W), ropDepthBoundsMax)
   rop.io.cfg.depthBias := Mux(cpEnableSrc, 0.S, ropDepthBias)
   rop.io.cfg.hizEnable := Mux(cpEnableSrc, false.B, ropHizEnable)
+  // G6.9b occlusion query: CP DRAW uses the per-context active query address;
+  // host-dispatched ROP jobs use the ROP_QUERY_ADDR window.
+  rop.io.cfg.queryAddr :=
+    Mux(cpEnableSrc, cp.io.rop.queryAddr,
+        Cat(0.U((c.addrBits - 32).W), ropQueryAddr))
   // G6.9 MRT is host-MMIO only (the CP DRAW descriptor is single-target).
   rop.io.cfg.colorCount := Mux(cpEnableSrc, 1.U, ropColorCount)
   rop.io.cfg.colorBase1 :=
@@ -1571,6 +1582,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     ropHizTilesRejected := rop.io.zHzTilesRejected
     ropHizFragsSkipped := rop.io.zHzFragsSkipped
     ropHizCycles := rop.io.zHzCycles
+    ropQueryLast := rop.io.queryLast
     when(l2Active) { l2PendRop := true.B }.otherwise { ropDone := true.B }
   }
 
