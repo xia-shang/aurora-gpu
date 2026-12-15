@@ -476,6 +476,9 @@ struct Cmd {
         ResetQueryPool,
         BeginQuery,
         EndQuery,
+        CopyQueryPoolResults,
+        BeginConditionalRendering,
+        EndConditionalRendering,
     } kind = Kind::Dispatch;
 
     // Dispatch snapshot (push constants are captured at record time, matching
@@ -559,6 +562,15 @@ struct Cmd {
     uint32_t query_count = 0;
     VkQueryControlFlags query_flags = 0;
     VkPipelineStageFlags timestamp_stage = 0;
+    // G6.9c: vkCmdCopyQueryPoolResults destination.
+    VkBuffer_T* query_dst = nullptr;
+    uint64_t query_dst_offset = 0;
+    uint64_t query_stride = 0;
+    VkQueryResultFlags query_result_flags = 0;
+    // G6.9c conditional rendering predicate snapshot.
+    VkBuffer_T* cond_buffer = nullptr;
+    uint64_t cond_offset = 0;
+    bool cond_inverted = false;
 };
 
 struct VkCommandBuffer_T {
@@ -591,6 +603,9 @@ struct VkCommandBuffer_T {
     uint32_t active_query_index = 0;
     VkQueryControlFlags active_query_flags = 0;
     int active_query_scope = 0;
+    // G6.9c: conditional rendering must be ended before render-pass or
+    // command-buffer boundaries and cannot be nested.
+    bool active_conditional = false;
     std::vector<Cmd> cmds;
 };
 
@@ -660,6 +675,9 @@ struct VkDevice_T {
     // timeline semaphore may only be created when the application enabled the
     // feature.  Binary semaphores are always available.
     bool timeline_semaphore = false;
+    // VK_EXT_conditional_rendering: enabled extension + feature. Commands are
+    // rejected loudly unless both are present.
+    bool conditional_rendering = false;
 };
 
 namespace {
@@ -1333,6 +1351,7 @@ const ExtEntry kDeviceExtensions[] = {
     // G6.10: per-instance step rate (divisor) with non-zero firstInstance.
     {"VK_EXT_vertex_attribute_divisor", 3},
     {"VK_EXT_descriptor_indexing", 2},
+    {"VK_EXT_conditional_rendering", 2},
     {"VK_KHR_buffer_device_address", 1},
     {"VK_KHR_cooperative_matrix", 2},
 };
@@ -1643,6 +1662,12 @@ VKAPI_ATTR void VKAPI_CALL vkCmdBeginQuery(VkCommandBuffer, VkQueryPool,
                                            uint32_t, VkQueryControlFlags);
 VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(VkCommandBuffer, VkQueryPool,
                                          uint32_t);
+VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
+    VkCommandBuffer, VkQueryPool, uint32_t, uint32_t, VkBuffer, VkDeviceSize,
+    VkDeviceSize, VkQueryResultFlags);
+VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
+    VkCommandBuffer, const VkConditionalRenderingBeginInfoEXT*);
+VKAPI_ATTR void VKAPI_CALL vkCmdEndConditionalRenderingEXT(VkCommandBuffer);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance,
                                                                const char*);
 VKAPI_ATTR VkResult VKAPI_CALL vkGetPhysicalDeviceToolProperties(
@@ -1872,6 +1897,9 @@ const FnEntry kDeviceFns[] = {
     AURORA_FN(vkCmdWriteTimestamp),
     AURORA_FN(vkCmdBeginQuery),
     AURORA_FN(vkCmdEndQuery),
+    AURORA_FN(vkCmdCopyQueryPoolResults),
+    AURORA_FN(vkCmdBeginConditionalRenderingEXT),
+    AURORA_FN(vkCmdEndConditionalRenderingEXT),
     AURORA_FN(vkGetDeviceGroupPeerMemoryFeatures),
 };
 
@@ -6081,6 +6109,8 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                              args);
     };
     QueryExecuteState qstate;
+    bool cond_active = false;
+    bool cond_skip = false;
     for (const Cmd& c : cb->cmds) {
         switch (c.kind) {
             case Cmd::Kind::Barrier:
@@ -6093,6 +6123,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 }
                 break;
             case Cmd::Kind::Dispatch: {
+                if (cond_skip) break;
                 const uint64_t start = gpu_start();
                 Cmd effective;
                 const Cmd* run = &c;
@@ -6130,6 +6161,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::CopyBuffer: {
+                if (cond_skip) break;
                 const uint64_t start = gpu_start();
                 if (!c.src || !c.dst || !is_obj(&c.src->h, ObjType::Buffer) ||
                     !is_obj(&c.dst->h, ObjType::Buffer)) {
@@ -6154,6 +6186,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::FillBuffer: {
+                if (cond_skip) break;
                 const uint64_t start = gpu_start();
                 if (!c.dst || !c.dst->bound) {
                     *error = "vkCmdFillBuffer destination is not bound";
@@ -6173,6 +6206,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::UpdateBuffer: {
+                if (cond_skip) break;
                 const uint64_t start = gpu_start();
                 if (!c.dst || !c.dst->bound) {
                     *error = "vkCmdUpdateBuffer destination is not bound";
@@ -6191,6 +6225,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::ClearColorImage: {
+                if (cond_skip) break;
                 if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
                     !c.image->bound) {
                     *error = "vkCmdClearColorImage: image is not bound";
@@ -6214,6 +6249,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::ClearDepthStencilImage: {
+                if (cond_skip) break;
                 if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
                     !c.image->bound) {
                     *error = "vkCmdClearDepthStencilImage: image is not bound";
@@ -6485,6 +6521,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::ResolveImage: {
+                if (cond_skip) break;
                 VkImage_T* src = c.resolve_src;
                 VkImage_T* dst = c.resolve_dst;
                 if (!src || !dst || !is_obj(&src->h, ObjType::Image) ||
@@ -6529,6 +6566,110 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                           aurora::trace::Args()
                               .num("query", c.query_index)
                               .num("stage", static_cast<int>(c.timestamp_stage)));
+                break;
+            }
+            case Cmd::Kind::BeginConditionalRendering: {
+                const uint64_t start = gpu_start();
+                VkBuffer_T* b = c.cond_buffer;
+                if (!b || !is_obj(&b->h, ObjType::Buffer) || !b->bound) {
+                    *error = "vkCmdBeginConditionalRenderingEXT: predicate "
+                             "buffer is not bound to device memory";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                bool run = false;
+                std::string cerr;
+                if (!device->backend->conditional_begin(
+                        device->memory, b->device_address + c.cond_offset,
+                        c.cond_inverted, &run, &cerr)) {
+                    *error = "vkCmdBeginConditionalRenderingEXT: " + cerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                cond_active = true;
+                cond_skip = !run;
+                gpu_event("BeginConditionalRendering", start,
+                          aurora::trace::Args()
+                              .num("run", run ? 1 : 0)
+                              .num("inverted", c.cond_inverted ? 1 : 0));
+                break;
+            }
+            case Cmd::Kind::EndConditionalRendering: {
+                const uint64_t start = gpu_start();
+                std::string cerr;
+                if (!device->backend->conditional_end(device->memory, &cerr)) {
+                    *error = "vkCmdEndConditionalRenderingEXT: " + cerr;
+                    return VK_ERROR_DEVICE_LOST;
+                }
+                cond_active = false;
+                cond_skip = false;
+                gpu_event("EndConditionalRendering", start,
+                          aurora::trace::Args());
+                break;
+            }
+            case Cmd::Kind::CopyQueryPoolResults: {
+                VkQueryPool_T* q = c.query_pool;
+                VkBuffer_T* dst = c.query_dst;
+                if (!q || !is_obj(&q->h, ObjType::QueryPool) ||
+                    q->device != device) {
+                    *error = "vkCmdCopyQueryPoolResults: the query pool was "
+                             "destroyed before submission";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (!dst || !is_obj(&dst->h, ObjType::Buffer) ||
+                    !dst->bound) {
+                    *error = "vkCmdCopyQueryPoolResults: destination buffer is "
+                             "not bound to device memory";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                if (c.query_index > q->count ||
+                    c.query_count > q->count - c.query_index) {
+                    *error = "vkCmdCopyQueryPoolResults: range is outside the "
+                             "query pool";
+                    return VK_ERROR_INITIALIZATION_FAILED;
+                }
+                const bool with_avail =
+                    (c.query_result_flags &
+                     VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+                const bool wide =
+                    (c.query_result_flags & VK_QUERY_RESULT_64_BIT) != 0;
+                const uint64_t value_bytes = wide ? 8u : 4u;
+                const uint64_t elem_bytes =
+                    value_bytes + (with_avail ? 4u : 0u);
+                for (uint32_t i = 0; i < c.query_count; ++i) {
+                    const uint32_t index = c.query_index + i;
+                    const bool avail = q->available[index] != 0;
+                    uint64_t value = 0;
+                    if (avail) {
+                        std::string qerr;
+                        if (!device->memory.read(
+                                q->base + static_cast<uint64_t>(index) * 8,
+                                &value, sizeof value, &qerr)) {
+                            *error = "vkCmdCopyQueryPoolResults: " + qerr;
+                            return VK_ERROR_DEVICE_LOST;
+                        }
+                    }
+                    std::vector<uint8_t> elem(
+                        static_cast<size_t>(elem_bytes), 0);
+                    if (wide) {
+                        std::memcpy(elem.data(), &value, 8);
+                    } else {
+                        const uint32_t lo = static_cast<uint32_t>(value);
+                        std::memcpy(elem.data(), &lo, 4);
+                    }
+                    if (with_avail) {
+                        const uint32_t a = avail ? 1u : 0u;
+                        std::memcpy(elem.data() + value_bytes, &a, 4);
+                    }
+                    const uint64_t at = dst->device_address +
+                                        c.query_dst_offset +
+                                        static_cast<uint64_t>(i) *
+                                            c.query_stride;
+                    std::string derr;
+                    if (!device->memory.write(at, elem.data(), elem.size(),
+                                              &derr)) {
+                        *error = "vkCmdCopyQueryPoolResults: " + derr;
+                        return VK_ERROR_DEVICE_LOST;
+                    }
+                }
                 break;
             }
             case Cmd::Kind::BeginQuery: {
@@ -6639,6 +6780,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
                 break;
             }
             case Cmd::Kind::Draw: {
+                if (cond_skip) break;
                 if (c.indirect) {
                     std::vector<Cmd> draws;
                     VkResult r = expand_indirect_draws(device, c, &draws,
@@ -6679,6 +6821,7 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
             }
             case Cmd::Kind::CopyImageToBuffer:
             case Cmd::Kind::CopyBufferToImage: {
+                if (cond_skip) break;
                 if (!c.image || !is_obj(&c.image->h, ObjType::Image) ||
                     !c.image->bound || !c.image_buffer ||
                     !is_obj(&c.image_buffer->h, ObjType::Buffer) ||
@@ -6701,6 +6844,11 @@ VkResult execute_command_buffer(VkDevice_T* device, VkCommandBuffer_T* cb,
     if (qstate.active) {
         *error = "occlusion query was not ended before the command buffer "
                  "completed";
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cond_active) {
+        *error = "conditional rendering was not ended before the command "
+                 "buffer completed";
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     return VK_SUCCESS;
@@ -7150,6 +7298,16 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkGetPhysicalDeviceFeatures2(
                 f->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
                 f->bufferDeviceAddress =
                     sim_backend_requested() ? VK_FALSE : VK_TRUE;
+                break;
+            }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
+                auto* f = reinterpret_cast<
+                    VkPhysicalDeviceConditionalRenderingFeaturesEXT*>(s);
+                std::memset(f, 0, sizeof *f);
+                f->sType =
+                    VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT;
+                f->conditionalRendering = VK_TRUE;
+                f->inheritedConditionalRendering = VK_FALSE;
                 break;
             }
             default:
@@ -7615,6 +7773,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         return false;
     };
     bool timeline_enabled = false;
+    bool conditional_enabled = false;
     for (const VkBaseInStructure* s =
              reinterpret_cast<const VkBaseInStructure*>(pCreateInfo->pNext);
          s; s = s->pNext) {
@@ -7821,6 +7980,33 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 }
                 break;
             }
+            case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CONDITIONAL_RENDERING_FEATURES_EXT: {
+                const auto* f = reinterpret_cast<
+                    const VkPhysicalDeviceConditionalRenderingFeaturesEXT*>(s);
+                if (f->inheritedConditionalRendering) {
+                    ICD_ERROR("vkCreateDevice: "
+                              "inheritedConditionalRendering is not supported "
+                              "(secondary command buffers are outside the "
+                              "subset)");
+                    return VK_ERROR_FEATURE_NOT_PRESENT;
+                }
+                if (f->conditionalRendering) {
+                    bool enabled = false;
+                    for (uint32_t i = 0;
+                         i < pCreateInfo->enabledExtensionCount; ++i)
+                        if (std::strcmp(pCreateInfo->ppEnabledExtensionNames[i],
+                                        "VK_EXT_conditional_rendering") == 0)
+                            enabled = true;
+                    if (!enabled) {
+                        ICD_ERROR("vkCreateDevice: conditionalRendering "
+                                  "requires the VK_EXT_conditional_rendering "
+                                  "extension to be enabled");
+                        return VK_ERROR_FEATURE_NOT_PRESENT;
+                    }
+                    conditional_enabled = true;
+                }
+                break;
+            }
             default:
                 break;
         }
@@ -7832,6 +8018,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
     dev->phys = physical_device();
     dev->props = g_physical.props;
     dev->timeline_semaphore = timeline_enabled;
+    dev->conditional_rendering = conditional_enabled;
     const char* backend = backend_env();
     if (!backend || backend[0] == '\0' || std::strcmp(backend, "ref") == 0) {
         dev->backend = aurora::make_ref_backend();
@@ -11255,6 +11442,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandPool(
         cb->index_type = VK_INDEX_TYPE_UINT16;
         cb->active_render_pass = nullptr;
         cb->active_framebuffer = nullptr;
+        cb->active_conditional = false;
         std::memset(cb->push, 0, sizeof cb->push);
         cb->cmds.clear();
     }
@@ -11327,6 +11515,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkBeginCommandBuffer(
     cb->active_query_index = 0;
     cb->active_query_flags = 0;
     cb->active_query_scope = 0;
+    cb->active_conditional = false;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -11351,6 +11540,10 @@ vkEndCommandBuffer(VkCommandBuffer commandBuffer) {
     }
     if (cb->active_query_pool) {
         ICD_ERROR("vkEndCommandBuffer: an occlusion query is still active");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
+    if (cb->active_conditional) {
+        ICD_ERROR("vkEndCommandBuffer: conditional rendering is still active");
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     cb->recording = false;
@@ -11380,6 +11573,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkResetCommandBuffer(
     cb->active_query_index = 0;
     cb->active_query_flags = 0;
     cb->active_query_scope = 0;
+    cb->active_conditional = false;
     std::memset(cb->push, 0, sizeof cb->push);
     cb->cmds.clear();
     return VK_SUCCESS;
@@ -11881,6 +12075,11 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginRenderPass(
                   "must not span render-pass boundaries");
         return;
     }
+    if (commandBuffer->active_conditional) {
+        ICD_ERROR("vkCmdBeginRenderPass: conditional rendering is active; it "
+                  "must not span render-pass boundaries");
+        return;
+    }
     if (contents != VK_SUBPASS_CONTENTS_INLINE) {
         ICD_ERROR("vkCmdBeginRenderPass: only SUBPASS_CONTENTS_INLINE is "
                   "supported");
@@ -11933,6 +12132,11 @@ vkCmdEndRenderPass(VkCommandBuffer commandBuffer) {
                   "end it before ending the render pass");
         return;
     }
+    if (commandBuffer->active_conditional) {
+        ICD_ERROR("vkCmdEndRenderPass: conditional rendering is still active; "
+                  "end it before ending the render pass");
+        return;
+    }
     Cmd c;
     c.kind = Cmd::Kind::EndRenderPass;
     c.render_pass = commandBuffer->active_render_pass;
@@ -11969,6 +12173,11 @@ vkCmdBeginRendering(VkCommandBuffer commandBuffer,
     }
     if (commandBuffer->active_query_pool) {
         ICD_ERROR("vkCmdBeginRendering: an occlusion query is active; queries "
+                  "must not span dynamic-rendering boundaries");
+        return;
+    }
+    if (commandBuffer->active_conditional) {
+        ICD_ERROR("vkCmdBeginRendering: conditional rendering is active; it "
                   "must not span dynamic-rendering boundaries");
         return;
     }
@@ -12181,6 +12390,11 @@ vkCmdEndRendering(VkCommandBuffer commandBuffer) {
     if (commandBuffer->active_query_pool) {
         ICD_ERROR("vkCmdEndRendering: an occlusion query is still active; end "
                   "it before ending dynamic rendering");
+        return;
+    }
+    if (commandBuffer->active_conditional) {
+        ICD_ERROR("vkCmdEndRendering: conditional rendering is still active; "
+                  "end it before ending dynamic rendering");
         return;
     }
     Cmd c;
@@ -13803,6 +14017,194 @@ extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdEndQuery(
     commandBuffer->active_query_index = 0;
     commandBuffer->active_query_flags = 0;
     commandBuffer->active_query_scope = 0;
+}
+
+// G6.9c conditional rendering. VK_EXT_conditional_rendering reads a 32-bit
+// predicate from the bound buffer at offset; nonzero runs (zero skips) and the
+// inverted bit flips the decision. The condition must not be nested, must be
+// paired with vkCmdEndConditionalRenderingEXT, and may not span a render-pass
+// or dynamic-rendering boundary. Secondary command buffers stay unsupported
+// (inheritedConditionalRendering is false).
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdBeginConditionalRenderingEXT(
+    VkCommandBuffer commandBuffer,
+    const VkConditionalRenderingBeginInfoEXT* pConditionalRenderingBegin) {
+    if (!check_recording(commandBuffer, "vkCmdBeginConditionalRenderingEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    VkDevice_T* dev = cb->device;
+    if (!dev || !dev->conditional_rendering) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: requires the "
+                  "VK_EXT_conditional_rendering extension and "
+                  "conditionalRendering feature to be enabled at device "
+                  "creation");
+        return;
+    }
+    if (!pConditionalRenderingBegin ||
+        pConditionalRenderingBegin->sType !=
+            VK_STRUCTURE_TYPE_CONDITIONAL_RENDERING_BEGIN_INFO_EXT) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: bad or null "
+                  "pConditionalRenderingBegin");
+        return;
+    }
+    if (cb->active_conditional) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: nested conditional "
+                  "rendering is not allowed");
+        return;
+    }
+    VkBuffer_T* b =
+        reinterpret_cast<VkBuffer_T*>(pConditionalRenderingBegin->buffer);
+    if (!is_obj(&b->h, ObjType::Buffer) || b->device != dev) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: invalid predicate "
+                  "buffer");
+        return;
+    }
+    if (!b->bound || !b->device_address) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: predicate buffer is not "
+                  "bound to device memory");
+        return;
+    }
+    const VkDeviceSize off = pConditionalRenderingBegin->offset;
+    if (off % 4 != 0) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: predicate offset %llu "
+                  "must be 4-byte aligned",
+                  static_cast<unsigned long long>(off));
+        return;
+    }
+    if (off > b->size || sizeof(uint32_t) > b->size - off) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: predicate range "
+                  "[%llu, +4) is outside the %llu-byte buffer",
+                  static_cast<unsigned long long>(off),
+                  static_cast<unsigned long long>(b->size));
+        return;
+    }
+    const VkConditionalRenderingFlagsEXT flags =
+        pConditionalRenderingBegin->flags;
+    if (flags & ~VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) {
+        ICD_ERROR("vkCmdBeginConditionalRenderingEXT: unsupported flags 0x%x "
+                  "(only the inverted bit is implemented)",
+                  static_cast<unsigned>(flags));
+        return;
+    }
+    aurora::trace::Span trace_span(
+        "vkCmdBeginConditionalRenderingEXT",
+        aurora::trace::Args()
+            .u64("buffer", reinterpret_cast<uintptr_t>(b))
+            .u64("offset", off)
+            .num("inverted",
+                 (flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) ? 1 : 0));
+    Cmd c;
+    c.kind = Cmd::Kind::BeginConditionalRendering;
+    c.cond_buffer = b;
+    c.cond_offset = off;
+    c.cond_inverted =
+        (flags & VK_CONDITIONAL_RENDERING_INVERTED_BIT_EXT) != 0;
+    cb->cmds.push_back(std::move(c));
+    cb->active_conditional = true;
+}
+
+extern "C" VKAPI_ATTR void VKAPI_CALL
+vkCmdEndConditionalRenderingEXT(VkCommandBuffer commandBuffer) {
+    if (!check_recording(commandBuffer, "vkCmdEndConditionalRenderingEXT"))
+        return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    if (!cb->device || !cb->device->conditional_rendering) {
+        ICD_ERROR("vkCmdEndConditionalRenderingEXT: requires the "
+                  "VK_EXT_conditional_rendering extension and "
+                  "conditionalRendering feature to be enabled at device "
+                  "creation");
+        return;
+    }
+    if (!cb->active_conditional) {
+        ICD_ERROR("vkCmdEndConditionalRenderingEXT: no conditional rendering "
+                  "is active");
+        return;
+    }
+    aurora::trace::Span trace_span(
+        "vkCmdEndConditionalRenderingEXT", aurora::trace::Args());
+    Cmd c;
+    c.kind = Cmd::Kind::EndConditionalRendering;
+    cb->cmds.push_back(std::move(c));
+    cb->active_conditional = false;
+}
+
+// Copy query pool results into a device buffer. The conditional-rendering
+// end-to-end test uses this to feed a previous occlusion-query result to
+// vkCmdBeginConditionalRenderingEXT without a host round trip.
+extern "C" VKAPI_ATTR void VKAPI_CALL vkCmdCopyQueryPoolResults(
+    VkCommandBuffer commandBuffer, VkQueryPool queryPool,
+    uint32_t firstQuery, uint32_t queryCount, VkBuffer dstBuffer,
+    VkDeviceSize dstOffset, VkDeviceSize stride, VkQueryResultFlags flags) {
+    if (!check_recording(commandBuffer, "vkCmdCopyQueryPoolResults")) return;
+    VkCommandBuffer_T* cb = commandBuffer;
+    VkDevice_T* dev = cb->device;
+    VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
+    if (!is_obj(&q->h, ObjType::QueryPool) || q->device != dev) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: invalid query pool");
+        return;
+    }
+    if (firstQuery > q->count || queryCount > q->count - firstQuery) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: range [%u, %u) is outside the "
+                  "%u-query pool",
+                  firstQuery, firstQuery + queryCount, q->count);
+        return;
+    }
+    VkBuffer_T* dst = reinterpret_cast<VkBuffer_T*>(dstBuffer);
+    if (!is_obj(&dst->h, ObjType::Buffer) || dst->device != dev) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: invalid destination buffer");
+        return;
+    }
+    if (!dst->bound) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: destination buffer is not bound "
+                  "to device memory");
+        return;
+    }
+    if (flags & ~(VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT |
+                  VK_QUERY_RESULT_WITH_AVAILABILITY_BIT |
+                  VK_QUERY_RESULT_PARTIAL_BIT)) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: unsupported flags 0x%x",
+                  static_cast<unsigned>(flags));
+        return;
+    }
+    const bool wide = (flags & VK_QUERY_RESULT_64_BIT) != 0;
+    const bool with_avail =
+        (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
+    const uint64_t value_bytes = wide ? 8u : 4u;
+    const uint64_t elem_bytes = value_bytes + (with_avail ? 4u : 0u);
+    if (queryCount > 0 && stride < elem_bytes) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: stride %llu is smaller than the "
+                  "%llu-byte result element",
+                  static_cast<unsigned long long>(stride),
+                  static_cast<unsigned long long>(elem_bytes));
+        return;
+    }
+    if (dstOffset % 4 != 0) {
+        ICD_ERROR("vkCmdCopyQueryPoolResults: destination offset %llu must be "
+                  "4-byte aligned",
+                  static_cast<unsigned long long>(dstOffset));
+        return;
+    }
+    if (queryCount > 0) {
+        const uint64_t bytes =
+            stride * static_cast<uint64_t>(queryCount - 1) + elem_bytes;
+        if (dstOffset > dst->size || bytes > dst->size - dstOffset) {
+            ICD_ERROR("vkCmdCopyQueryPoolResults: destination range "
+                      "[%llu, +%llu) is outside the %llu-byte buffer",
+                      static_cast<unsigned long long>(dstOffset),
+                      static_cast<unsigned long long>(bytes),
+                      static_cast<unsigned long long>(dst->size));
+            return;
+        }
+    }
+    Cmd c;
+    c.kind = Cmd::Kind::CopyQueryPoolResults;
+    c.query_pool = q;
+    c.query_index = firstQuery;
+    c.query_count = queryCount;
+    c.query_dst = dst;
+    c.query_dst_offset = dstOffset;
+    c.query_stride = stride;
+    c.query_result_flags = flags;
+    cb->cmds.push_back(std::move(c));
 }
 
 // ---------------------------------------------------------------------------

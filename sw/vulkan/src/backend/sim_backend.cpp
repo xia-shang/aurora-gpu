@@ -427,6 +427,10 @@ public:
                      std::string* error) override;
     bool query_end(Memory& memory, uint64_t result_addr,
                    std::string* error) override;
+    bool conditional_begin(Memory& memory, uint64_t predicate_addr,
+                           bool invert, bool* run,
+                           std::string* error) override;
+    bool conditional_end(Memory& memory, std::string* error) override;
     bool signal_timeline(uint64_t value, std::string* error) override;
 
 private:
@@ -1605,6 +1609,86 @@ bool SimBackendImpl::query_end(Memory& memory, uint64_t result_addr,
     std::fprintf(stderr,
                  "aurora-rtl: query end at image 0x%llx, %llu CP cycles\n",
                  static_cast<unsigned long long>(dest_img),
+                 static_cast<unsigned long long>(cycles));
+    return true;
+}
+
+bool SimBackendImpl::conditional_begin(Memory& memory, uint64_t predicate_addr,
+                                       bool invert, bool* run,
+                                       std::string* error) {
+    Relocated rel;
+    std::string err;
+    if (!build_relocated(memory, &rel, &err)) {
+        if (error) *error = err;
+        return false;
+    }
+    uint64_t pred_img = 0;
+    if (!map_address(rel, predicate_addr, 4, &pred_img, &err)) {
+        if (error)
+            *error = "RTL CP COND_BEGIN predicate at " + hex64(predicate_addr) +
+                     ": " + err;
+        return false;
+    }
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script =
+        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
+        "K B " + hex64(pred_img) + " " + (invert ? "4" : "0") + " " +
+        hex64(kTimestampRing) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log;
+    if (!run_script(memory, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP COND_BEGIN: " + err;
+        return false;
+    }
+    uint64_t cycles = 0;
+    if (!find_u64_after(log, "script: cond B done in ", &cycles)) {
+        if (error)
+            *error = "the RTL CP COND_BEGIN command did not report completion";
+        return false;
+    }
+    uint64_t run_value = 2;
+    if (!find_u64_after(log, "run=", &run_value) || run_value > 1) {
+        if (error)
+            *error = "the RTL CP COND_BEGIN command did not report its "
+                     "conditional decision";
+        return false;
+    }
+    *run = run_value != 0;
+    std::fprintf(stderr,
+                 "aurora-rtl: conditional begin predicate at image 0x%llx "
+                 "(%s), cp=%llu cycles, run=%u\n",
+                 static_cast<unsigned long long>(pred_img),
+                 invert ? "inverted" : "normal",
+                 static_cast<unsigned long long>(cycles), *run ? 1u : 0u);
+    return true;
+}
+
+bool SimBackendImpl::conditional_end(Memory&, std::string* error) {
+    // COND_END touches no device allocation; use a zeroed image like the
+    // pure CP FENCE path and drive the real CP COND_END command.
+    Relocated rel;
+    rel.image.assign(static_cast<size_t>(kImageBytes), 0);
+    Memory empty;
+    const uint64_t exit_word = aisa::make_exit().encode();
+    std::memcpy(rel.image.data() + kCodeBase, &exit_word, sizeof exit_word);
+    const std::string script =
+        "L " + hex64(kCodeBase) + " 1 1 " + hex64(kConstBase) + " 0\n" +
+        "K E 0 0 " + hex64(kTimestampRing) + "\n";
+    FaultCode run_code = FaultCode::Trap;
+    std::string log, err;
+    if (!run_script(empty, &rel, script, &run_code, &log, &err)) {
+        if (error) *error = "RTL CP COND_END: " + err;
+        return false;
+    }
+    uint64_t cycles = 0;
+    if (!find_u64_after(log, "script: cond E done in ", &cycles)) {
+        if (error)
+            *error = "the RTL CP COND_END command did not report completion";
+        return false;
+    }
+    std::fprintf(stderr,
+                 "aurora-rtl: conditional end, %llu CP cycles\n",
                  static_cast<unsigned long long>(cycles));
     return true;
 }

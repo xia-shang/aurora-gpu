@@ -584,6 +584,16 @@ struct AuroraBackend {
                              std::string* error);
     virtual bool query_end(Memory& memory, uint64_t result_addr,
                            std::string* error);
+    // G6.9c conditional rendering: evaluate the little-endian 32-bit predicate
+    // word at `predicate_addr` from device memory. `*run` receives the enable
+    // decision (predicate != 0 XOR invert). The default implementation reads
+    // the RefBackend Memory array on the host; SimBackend drives a real CP
+    // COND_BEGIN command so the predicate is fetched by the device processor.
+    // Returns false with *error set on a device/address fault.
+    virtual bool conditional_begin(Memory& memory, uint64_t predicate_addr,
+                                   bool invert, bool* run, std::string* error);
+    // Ends the active conditional region (SimBackend drives CP COND_END).
+    virtual bool conditional_end(Memory& memory, std::string* error);
     // Publishes a queue-submission timeline-semaphore value on the device
     // timeline.  Submission is synchronous on RefBackend, so the default
     // implementation succeeds immediately; SimBackend drives a real CP FENCE

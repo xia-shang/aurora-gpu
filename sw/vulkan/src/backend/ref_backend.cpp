@@ -2247,6 +2247,17 @@ bool AuroraBackend::query_end(Memory&, uint64_t, std::string*) {
     return true;
 }
 
+bool AuroraBackend::conditional_begin(Memory& memory, uint64_t predicate_addr,
+                                      bool invert, bool* run,
+                                      std::string* error) {
+    uint32_t word = 0;
+    if (!memory.read(predicate_addr, &word, sizeof word, error)) return false;
+    *run = ((word != 0) != invert);
+    return true;
+}
+
+bool AuroraBackend::conditional_end(Memory&, std::string*) { return true; }
+
 bool AuroraBackend::signal_timeline(uint64_t value, std::string* error) {
     // The reference backend retires submissions synchronously on the host and
     // has no device-side fence engine to acknowledge.  The ICD publishes the
