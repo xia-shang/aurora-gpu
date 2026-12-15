@@ -126,6 +126,7 @@ class Job:
     depth_bounds_max: int = 0xFFFFFFFF
     depth_bias: int = 0
     hiz_enable: bool = False
+    query_addr: int = 0
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -164,6 +165,7 @@ class Job:
             depth_bounds_max=self.depth_bounds_max,
             depth_bias=self.depth_bias,
             hiz_enable=self.hiz_enable,
+            query_addr=self.query_addr,
         )
 
 
@@ -764,6 +766,28 @@ def build_jobs(mem: bytearray) -> list[Job]:
         width=8, height=8, depth_enable=True, depth_write=True,
         depth_func=DEPTH_ALWAYS, depth_bias=-10,
     ))
+    base += 0x100
+
+    # G6.9b occlusion-query accumulation: the ROP adds passed-fragment counts
+    # to a u64 counter in device memory, including across the 32-bit carry.
+    query_addr = 0x1F000
+    struct.pack_into("<Q", mem, query_addr, 0x00000001FFFFFFFE)
+    jobs.append(Job(
+        label="occlusion query all-pass carry",
+        frag_base=base,
+        fragments=[Fragment(x, 0, color=rgba(x, 0, 0, 0xFF))
+                   for x in range(4)],
+        width=8, height=8, query_addr=query_addr,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="occlusion query depth-fail adds zero",
+        frag_base=base,
+        fragments=[Fragment(0, 0, depth=50, color=rgba(1, 0, 0, 0xFF))],
+        width=8, height=8, depth_enable=True, depth_func=DEPTH_ALWAYS,
+        depth_bounds_enable=True, depth_bounds_min=100,
+        depth_bounds_max=100, query_addr=query_addr,
+    ))
 
     return jobs
 
@@ -806,6 +830,9 @@ def scenario_line(cfg: RopConfig) -> str:
         int(cfg.early_z), cfg.count_out,
         int(cfg.depth_bounds_enable), cfg.depth_bounds_min,
         cfg.depth_bounds_max, cfg.depth_bias, int(cfg.hiz_enable),
+        # Remaining tb_rop fields: resolveBase1..3, clearColor0_1..3, then
+        # queryAddr (keep in sync with tb_rop.cpp parse_job).
+        0, 0, 0, 0, 0, 0, int(cfg.query_addr),
     ]
     return "job " + " ".join(str(int(v)) for v in fields)
 

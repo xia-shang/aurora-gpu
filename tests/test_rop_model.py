@@ -344,6 +344,8 @@ class RopConfig:
     depth_bounds_max: int = 0xFFFFFFFF
     depth_bias: int = 0
     hiz_enable: bool = False
+    # G6.9b occlusion query: device address of a u64 counter (0 = disabled).
+    query_addr: int = 0
 
 
 @dataclass
@@ -377,12 +379,16 @@ def valid_config(cfg: RopConfig) -> bool:
             return False
     elif cfg.depth_enable and (cfg.depth_base & 0x3):
         return False
+    if getattr(cfg, "query_addr", 0) & 0x7:
+        return False
     return True
 
 
 def unsupported_config(cfg: RopConfig) -> bool:
     """Stencil storage requires D24S8 or D32; D24 has no stencil byte."""
     if cfg.early_z and (cfg.stencil_enable or cfg.clear_mask):
+        return True
+    if cfg.early_z and getattr(cfg, "query_addr", 0):
         return True
     if cfg.hiz_enable:
         tiles_x = (cfg.width + 7) // 8
@@ -841,6 +847,12 @@ def run_rop(mem: bytearray, cfg: RopConfig) -> RopResult:
             else:
                 _put_u32(mem, color_addr, out_color)
 
+    # G6.9b occlusion query: normal (non-early-Z) jobs add the passed-fragment
+    # count to the little-endian u64 at query_addr.
+    query_addr = getattr(cfg, "query_addr", 0)
+    if query_addr:
+        total = (_get_u64(mem, query_addr) + passed) & 0xFFFFFFFFFFFFFFFF
+        _put_u64(mem, query_addr, total)
     return RopResult(passed, FAULT_NONE)
 
 
@@ -1794,6 +1806,40 @@ class TestConfigAndCompletion(unittest.TestCase):
         mem, cfg, _ = _run([Fragment(0, 0, vertex_color=rgba(9, 9, 9, 9),
                                      color=rgba(1, 2, 3, 4))])
         self.assertEqual(get_pixel_color(mem, cfg, 0, 0), rgba(1, 2, 3, 4))
+
+    def test_occlusion_query_accumulates_passed_fragments(self) -> None:
+        mem = _mem(0x4000)
+        qaddr = 0x3800
+        # Start near the 32-bit carry boundary to prove the 64-bit add carries.
+        _put_u64(mem, qaddr, 0x00000001FFFFFFFE)
+        cfg = _cfg(frag_count=4, width=16, height=8, depth_enable=False,
+                   query_addr=qaddr)
+        write_fragments(mem, 0, [Fragment(x, 0, color=rgba(x, 0, 0, 0xFF))
+                                 for x in range(4)])
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 4)
+        self.assertEqual(_get_u64(mem, qaddr), 0x0000000200000002)
+
+    def test_occlusion_query_counts_only_depth_passes(self) -> None:
+        mem = _mem(0x4000)
+        qaddr = 0x3800
+        _put_u64(mem, qaddr, 7)
+        write_fragments(mem, 0, [
+            Fragment(0, 0, depth=10, color=rgba(1, 0, 0, 255)),
+            Fragment(1, 0, depth=90, color=rgba(2, 0, 0, 255)),
+        ])
+        cfg = _cfg(frag_count=2, width=16, height=8, depth_enable=True,
+                   depth_write=False, depth_func=DEPTH_LESS, query_addr=qaddr)
+        _put_u32(mem, cfg.depth_base, 50)
+        _put_u32(mem, cfg.depth_base + 4, 50)
+        res = run_rop(mem, cfg)
+        self.assertEqual(res.passed, 1)
+        self.assertEqual(_get_u64(mem, qaddr), 8)
+
+    def test_occlusion_query_bad_alignment_faults(self) -> None:
+        mem = bytearray(b"\xAA" * 0x4000)
+        cfg = _cfg(frag_count=1, query_addr=0x3804)
+        self.assertEqual(run_rop(mem, cfg), RopResult(0, FAULT_BAD_CONFIG))
 
 
 if __name__ == "__main__":

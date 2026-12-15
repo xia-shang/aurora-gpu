@@ -113,6 +113,12 @@ class RopConfig(c: AuroraConfig) extends Record {
   // current depth attachment and rejects whole tiles whose bound proves every
   // fragment fails the monotone compare. Unsupported configurations fault (3).
   val hizEnable = Bool()
+  // G6.9b: occlusion-query result counter (device address of a little-endian
+  // u64). Zero disables accumulation. A non-zero, 8-byte-aligned address makes
+  // the last ROP job of a draw atomically (single-outstanding memory port)
+  // read-modify-write the 64-bit counter with the number of passed fragments
+  // (1x) or passed samples (4x/8x). The early-Z pass never accumulates.
+  val queryAddr = UInt(c.addrBits.W)
 
   val elements: SeqMap[String, Data] = SeqMap(
     "fragBase"         -> fragBase,
@@ -156,6 +162,7 @@ class RopConfig(c: AuroraConfig) extends Record {
     "depthBoundsMax"   -> depthBoundsMax,
     "depthBias"        -> depthBias,
     "hizEnable"        -> hizEnable,
+    "queryAddr"        -> queryAddr,
     "colorCount"       -> colorCount,
     "colorBase1"       -> colorBase1,
     "colorBase2"       -> colorBase2,
@@ -364,7 +371,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
   // More than 22 states no longer fit Scala's pattern arity, so index the
   // Enum explicitly (the same style PrimitiveAssembler uses).
-  private val stEnc = Enum(40)
+  private val stEnc = Enum(44)
   val sIdle = stEnc(0)
   val sFragReq = stEnc(1)
   val sFragWait = stEnc(2)
@@ -402,6 +409,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   val sHzLookup = stEnc(34)
   val sHzCheck = stEnc(35)
   val sColorAdvance = stEnc(36)
+  val sQueryRead = stEnc(37)
+  val sQueryWait = stEnc(38)
+  val sQueryWrite = stEnc(39)
+  val sQueryWriteWait = stEnc(40)
 
   // --------------------------------------------------------------- registers
   val state = RegInit(sIdle)
@@ -472,6 +483,11 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   // early-Z job and never reused across jobs, so a depth-attachment change or
   // a previous draw's depth write cannot leave a stale bound behind.
   val hizEnable = RegInit(false.B)
+  // G6.9b occlusion query counter target and per-job sample/fragment count.
+  val queryAddr = RegInit(0.U(c.addrBits.W))
+  val querySamples = RegInit(0.U(32.W))
+  val queryLast = RegInit(0.U(32.W))
+  val queryLine = RegInit(0.U(c.dataBits.W))
   val zHzTiles = RegInit(0.U(32.W))
   val zHzTilesRejected = RegInit(0.U(32.W))
   val zHzFragsSkipped = RegInit(0.U(32.W))
@@ -554,6 +570,7 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
   io.zHzTilesRejected := zHzTilesRejected
   io.zHzFragsSkipped := zHzFragsSkipped
   io.zHzCycles := zHzCycles
+  io.queryLast := queryLast
 
   // ------------------------------------------------------------- memory port
   io.mem.req.valid := false.B
@@ -873,7 +890,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
     (io.cfg.colorCount === 0.U) || (io.cfg.colorCount > 4.U) ||
     colorAlignBad || mrtColorAlignBad || colorMsaaAlignBad || depthMsaaAlignBad ||
     (depthUsed && (io.cfg.depthBase(1, 0) =/= 0.U)) ||
-    (!isClear && io.cfg.fragBase(5, 0) =/= 0.U)
+    (!isClear && io.cfg.fragBase(5, 0) =/= 0.U) ||
+    (io.cfg.queryAddr =/= 0.U && io.cfg.queryAddr(2, 0) =/= 0.U)
   val cfgMsaa = io.cfg.samples === 4.U || io.cfg.samples === 8.U
   // One-level 8x8 Hi-Z table capacity. 256 entries covers up to a 128x128
   // attachment (16x16 tiles); a larger eligible early-Z job faults 3 rather
@@ -914,7 +932,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
        io.cfg.clearMask.orR || io.cfg.resolveEnable)) ||
     // G6.3b Hi-Z is only defined for the depth-test-only monotone path; every
     // other combination is a loud fault, never a silent fallback.
-    (io.cfg.hizEnable && !hzCfgOk)
+    (io.cfg.hizEnable && !hzCfgOk) ||
+    // G6.9b: the early-Z pass is depth-test-only and never updates the query
+    // counter; arming a query address on it is a loud configuration error.
+    (io.cfg.earlyZ && io.cfg.queryAddr =/= 0.U)
 
   // ------------------------------------------------------ fast-clear pattern
   val clrColor4Data = VecInit(Seq.tabulate(16)(i =>
@@ -1010,6 +1031,10 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         depthBoundsMax := io.cfg.depthBoundsMax
         depthBias := io.cfg.depthBias
         hizEnable := io.cfg.hizEnable
+        queryAddr := io.cfg.queryAddr
+        querySamples := 0.U
+        queryLast := 0.U
+        queryLine := 0.U
         colorCount := io.cfg.colorCount
         colorBaseV := VecInit(Seq(io.cfg.colorBase, io.cfg.colorBase1,
                                   io.cfg.colorBase2, io.cfg.colorBase3))
@@ -1522,8 +1547,14 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
 
     is(sColorCheck) {
       // The depth/coverage test runs once per fragment; `passed` must not be
-      // counted once per render target.
-      when(fragPass && colorIdx === 0.U) { passed := passed + 1.U }
+      // counted once per render target. `querySamples` is the Vulkan
+      // occlusion-query count: one per passed fragment at 1x and the popcount
+      // of the per-sample pass mask at 4x/8x.
+      when(fragPass && colorIdx === 0.U) {
+        passed := passed + 1.U
+        querySamples := querySamples +
+          Mux(msaa, PopCount(samplePass).pad(32), 1.U)
+      }
       when(writeMaskV(colorIdx).orR) { state := sColorWr }
         .otherwise { state := sColorAdvance }
     }
@@ -1609,6 +1640,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
           resolvePix := 0.U
           resolveTarget := 0.U
           state := sResolveReq
+        }.elsewhen(queryAddr =/= 0.U) {
+          state := sQueryRead
         }.otherwise {
           state := sFinish
         }
@@ -1667,6 +1700,8 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
             resolveTarget := resolveTarget + 1.U
             resolvePix := 0.U
             state := sResolveReq
+          }.elsewhen(queryAddr =/= 0.U) {
+            state := sQueryRead
           }.otherwise {
             state := sFinish
           }
@@ -1720,6 +1755,49 @@ class ROP(c: AuroraConfig) extends Module with ROPPorts {
         clrAddr := clrAddr + 64.U
         state := sClearWr
       }
+    }
+
+    // ------------------------------------------------- G6.9b query accumulate
+    // Read the aligned 64-byte line holding the u64 result, add the 32-bit
+    // passed-sample/fragment count with carry into the high word, and write
+    // the 8 result bytes back (single-outstanding memory port).
+    is(sQueryRead) {
+      io.mem.req.valid := true.B
+      io.mem.req.bits.addr := alignDown64(queryAddr)
+      when(io.mem.req.ready) { state := sQueryWait }
+    }
+
+    is(sQueryWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) {
+        queryLine := io.mem.resp.bits.data
+        state := sQueryWrite
+      }
+    }
+
+    is(sQueryWrite) {
+      val qWordIdx = queryAddr(5, 2)
+      val oldLo = readWord(queryLine, qWordIdx)
+      val oldHi = readWord(queryLine, (qWordIdx + 1.U)(3, 0))
+      val sum = oldLo.pad(33) + querySamples.pad(33)
+      val newLo = sum(31, 0)
+      val newHi = oldHi + sum(32)
+      io.mem.req.valid := true.B
+      io.mem.req.bits.write := true.B
+      io.mem.req.bits.addr := alignDown64(queryAddr)
+      io.mem.req.bits.data :=
+        replaceWordPair(queryLine, qWordIdx, newLo, newHi)
+      io.mem.req.bits.strb :=
+        (0xFF.U(64.W) << (qWordIdx << 2))(63, 0)
+      when(io.mem.req.ready) {
+        queryLast := querySamples
+        state := sQueryWriteWait
+      }
+    }
+
+    is(sQueryWriteWait) {
+      io.mem.resp.ready := true.B
+      when(io.mem.resp.valid) { state := sFinish }
     }
 
     is(sFinish) {
