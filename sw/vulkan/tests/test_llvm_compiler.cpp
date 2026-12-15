@@ -2042,10 +2042,10 @@ void test_atomic_isub() {
     }
 }
 
-// Minimal module with a 64-bit integer add.  Shader-level 64-bit ALU is
-// deferred (no RTL support, no 64-bit multiply/shift/ordered compare), so the
-// front-end must reject it with a diagnostic rather than emit invalid IR.
-std::vector<uint8_t> i64_add_spirv() {
+// Minimal SPIR-V modules with one 64-bit integer binary op.  Used to pin the
+// bounded compiler slice: add/sub/bitwise/shift/compare lower, multiply is
+// still rejected with an explicit diagnostic.
+std::vector<uint8_t> i64_bin_spirv(uint16_t opcode) {
     std::vector<uint32_t> w;
     auto ins = [&](uint16_t op, std::initializer_list<uint32_t> args) {
         w.push_back((static_cast<uint32_t>(args.size()) + 1u) << 16 | op);
@@ -2063,7 +2063,7 @@ std::vector<uint8_t> i64_add_spirv() {
     ins(43, {3, 6, 2, 0});              // OpConstant %u64 2
     ins(54, {1, 12, 0, 2});             // OpFunction %main
     ins(248, {13});                     // OpLabel
-    ins(128, {3, 14, 5, 6});            // OpIAdd %u64 %14 %5 %6
+    ins(opcode, {3, 14, 5, 6});         // binary op %u64 %14 %5 %6
     ins(253, {});                       // OpReturn
     ins(56, {});                        // OpFunctionEnd
     std::vector<uint8_t> bytes(w.size() * 4);
@@ -2071,15 +2071,202 @@ std::vector<uint8_t> i64_add_spirv() {
     return bytes;
 }
 
-void test_i64_deferred() {
-    const std::vector<uint8_t> blob = i64_add_spirv();
+void test_i64_alu() {
+    // Supported SPIR-V arithmetic is accepted by the front-end; multiply stays
+    // deferred with a diagnostic naming the width and operation.
+    const std::vector<uint8_t> add_blob = i64_bin_spirv(128);
+    aurora::LlvmCompileResult lr_add =
+        aurora::compile_spirv_llvm(add_blob.data(), add_blob.size(), {});
+    CHECK(lr_add.result.ok, ("i64 add SPIR-V: " + lr_add.result.error).c_str());
+    const std::vector<uint8_t> mul_blob = i64_bin_spirv(132);
+    aurora::LlvmCompileResult lr_mul =
+        aurora::compile_spirv_llvm(mul_blob.data(), mul_blob.size(), {});
+    CHECK(!lr_mul.result.ok, "64-bit integer multiply rejected");
+    CHECK(lr_mul.result.error.find("64-bit") != std::string::npos,
+          "64-bit multiply diagnostic names the width");
+    CHECK(lr_mul.result.error.find("multiply") != std::string::npos,
+          "64-bit multiply diagnostic names the operation");
+
+    // Compiled 64-bit kernel: widen two signed and two unsigned 32-bit inputs,
+    // run add/sub/bitwise/shifts/signed+unsigned compares/select, and store
+    // low/high 32-bit result words.  This stays inside the narrow-address RTL
+    // subset (no 64-bit memory access and no IMAD.WIDE).
+    const std::vector<uint8_t> blob = read_file(shader("int64_alu.spv"));
+    CHECK(!blob.empty(), "int64_alu.spv present");
+    if (blob.empty()) return;
     aurora::LlvmCompileResult lr =
         aurora::compile_spirv_llvm(blob.data(), blob.size(), {});
-    CHECK(!lr.result.ok, "64-bit integer add rejected");
-    CHECK(lr.result.error.find("64-bit") != std::string::npos,
-          "64-bit diagnostic names the width");
-    CHECK(lr.result.error.find("not supported") != std::string::npos,
-          "64-bit diagnostic is explicit");
+    maybe_dump("int64_alu.before.ll", lr.spirv_ir);
+    maybe_dump("int64_alu.after.ll", lr.optimized_ir);
+    CHECK(lr.result.ok, lr.result.error.c_str());
+    if (!lr.result.ok) return;
+    CHECK(lr.result.bindings.size() == 1, "int64_alu binding count");
+
+    uint32_t ops = 0;
+    bool saw_iadd64 = false, saw_sys = false, saw_sel = false;
+    bool saw_ext = false, saw_setp = false;
+    for (uint64_t word : lr.result.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(word);
+        if (in.cls == aurora::aisa::CLS_ALU &&
+            in.op_base() == aurora::aisa::alu::IADD64)
+            saw_iadd64 = true;
+        if (in.cls == aurora::aisa::CLS_SYS) {
+            saw_sys = true;
+            const uint8_t op = in.op_base();
+            if (op == aurora::aisa::sys::SEL64) saw_sel = true;
+            if (op == aurora::aisa::sys::EXT64) saw_ext = true;
+            if (op == aurora::aisa::sys::SETP64) saw_setp = true;
+            ++ops;
+        }
+    }
+    CHECK(saw_iadd64, "int64_alu emits IADD64");
+    CHECK(saw_sys && ops >= 6, "int64_alu emits class-7 64-bit ALU ops");
+    CHECK(saw_sel, "int64_alu emits SEL64");
+    CHECK(saw_ext, "int64_alu emits SEXT64/ZEXT64");
+    CHECK(saw_setp, "int64_alu emits SETP.*64");
+
+    aurora::Memory mem;
+    std::string err;
+    const uint64_t buf = mem.allocate(128, 16, &err);
+    CHECK(buf != 0, "int64_alu buffer allocation");
+    if (!buf) return;
+    const uint32_t input[20] = {0xFFFFFFFEu, 5u, 0x80000000u, 7u};
+    std::vector<uint8_t> init(128, 0);
+    std::memcpy(init.data(), input, sizeof input);
+    CHECK(mem.write(buf, init.data(), init.size(), &err), err.c_str());
+    aurora::Kernel k;
+    k.code = lr.result.code;
+    k.entry_pc = lr.result.entry_pc[0];
+    k.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+    k.smem_bytes = 0;
+    k.num_gprs = lr.result.num_gprs;
+    k.launch.grid[0] = 1;
+    k.launch.grid[1] = 1;
+    k.launch.grid[2] = 1;
+    k.launch.block[0] = 1;
+    k.launch.block[1] = 1;
+    k.launch.block[2] = 1;
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset, buf);
+    put_u64(k.constants, lr.result.bindings[0].const_bank_offset + 8, 128);
+    auto backend = aurora::make_ref_backend();
+    const aurora::DispatchResult r = backend->dispatch(k, mem);
+    CHECK(r.ok, r.fault.message.c_str());
+    if (!r.ok) return;
+    std::vector<uint8_t> out(128, 0);
+    CHECK(mem.read(buf, out.data(), out.size(), &err), err.c_str());
+    auto u32 = [&](size_t i) {
+        uint32_t v = 0;
+        std::memcpy(&v, out.data() + 4 * i, 4);
+        return v;
+    };
+    const int64_t a = static_cast<int32_t>(0xFFFFFFFEu);
+    const int64_t b = 5;
+    const uint64_t ua = 0x80000000u;
+    const uint64_t ub = 7u;
+    const int64_t add = a + b;
+    const int64_t sub = a - b;
+    const uint64_t bits_u = (static_cast<uint64_t>(add) &
+                             static_cast<uint64_t>(sub)) |
+                            (static_cast<uint64_t>(add) ^
+                             0x5555555555555555ull);
+    const int64_t bits = static_cast<int64_t>(bits_u);
+    const int64_t shl = static_cast<int64_t>(static_cast<uint64_t>(bits) << 5);
+    const int64_t sar = bits >> 3;
+    const uint64_t shr = static_cast<uint64_t>(bits) >> 7;
+    const uint64_t uxor = ua ^ ub;
+    const int64_t sel_s = (add < sub) ? bits : sub;
+    const uint64_t sel_u = (uxor < ub) ? uxor : static_cast<uint64_t>(bits);
+    const struct { int64_t v; size_t lo; } signed_cases[] = {
+        {add, 4}, {sub, 6}, {bits, 8}, {shl, 10},
+        {sar, 12}, {sel_s, 16},
+    };
+    uint32_t bad = 0;
+    for (const auto& c : signed_cases) {
+        const uint64_t u = static_cast<uint64_t>(c.v);
+        if (u32(c.lo) != static_cast<uint32_t>(u)) ++bad;
+        if (u32(c.lo + 1) != static_cast<uint32_t>(u >> 32)) ++bad;
+    }
+    if (u32(14) != static_cast<uint32_t>(shr)) ++bad;
+    if (u32(15) != static_cast<uint32_t>(shr >> 32)) ++bad;
+    if (u32(18) != static_cast<uint32_t>(sel_u)) ++bad;
+    if (u32(19) != static_cast<uint32_t>(sel_u >> 32)) ++bad;
+    const uint64_t usum = ua + ub;
+    if (u32(20) != static_cast<uint32_t>(usum)) ++bad;
+    if (u32(21) != static_cast<uint32_t>(usum >> 32)) ++bad;
+    CHECK(bad == 0, ("int64_alu mismatches: " + std::to_string(bad)).c_str());
+
+    // Direct LLVM IR compare/select: signed and unsigned 64-bit predicates
+    // plus equality must use the class-7 SETP.*64 and SEL64 words.
+    const std::string cmp_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %p = call ptr @aurora.buffer(i32 256)\n"
+        "  %v = or i64 -9223372036854775808, 2\n"
+        "  %c = icmp ult i64 %v, 7\n"
+        "  %s = select i1 %c, i64 %v, i64 9\n"
+        "  %c2 = icmp sge i64 %s, 0\n"
+        "  %s2 = select i1 %c2, i64 %s, i64 1\n"
+        "  %c3 = icmp ne i64 %s2, 0\n"
+        "  %s3 = select i1 %c3, i64 %s2, i64 2\n"
+        "  %c4 = icmp eq i64 %s3, 9\n"
+        "  %s4 = select i1 %c4, i64 %s3, i64 0\n"
+        "  store i64 %s4, ptr %p, align 8\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult cbr =
+        aurora::llvm_backend::llvm_ir_to_aisa(cmp_ir, {}, {}, 0);
+    CHECK(cbr.ok, ("i64 compare/select IR: " + cbr.error).c_str());
+    if (cbr.ok) {
+        CHECK(cbr.listing.find("SETP.LT64.U64") != std::string::npos,
+              "i64 unsigned ordered compare emitted");
+        CHECK(cbr.listing.find("SETP.GE64") != std::string::npos,
+              "i64 signed GE compare emitted");
+        CHECK(cbr.listing.find("SETP.NE64") != std::string::npos,
+              "i64 NE compare emitted");
+        CHECK(cbr.listing.find("SETP.EQ64") != std::string::npos,
+              "i64 EQ compare emitted");
+        CHECK(cbr.listing.find("SEL64") != std::string::npos,
+              "i64 select emitted");
+        std::vector<uint32_t> out_words;
+        CHECK(run_single_buffer(cbr.code, {256}, 1, &out_words),
+              "i64 compare/select RefBackend run");
+        // v = 0x8000000000000002: ult 7 is false -> 9; sge 0/ne 0/eq 9
+        // keep 9.  The stored i64 pair is low=9, high=0.
+        const uint64_t got = out_words.size() < 2
+                                 ? 0
+                                 : (static_cast<uint64_t>(out_words[0]) |
+                                    (static_cast<uint64_t>(out_words[1]) << 32));
+        CHECK(got == 9ull, "i64 compare/select result");
+    }
+
+    // Direct LLVM IR: multiply and 64-bit phis remain deferred loudly.
+    const std::string mul_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  %a = add i64 1, 2\n"
+        "  %m = mul i64 %a, 3\n"
+        "  ret void\n"
+        "}\n";
+    aurora::llvm_backend::BackendResult br =
+        aurora::llvm_backend::llvm_ir_to_aisa(mul_ir, {}, {}, 0);
+    CHECK(!br.ok, "64-bit LLVM IR multiply rejected");
+    CHECK(br.error.find("64-bit") != std::string::npos &&
+              br.error.find("multiply") != std::string::npos,
+          "64-bit LLVM IR multiply diagnostic");
+    const std::string phi_ir =
+        "define void @main() {\n"
+        "entry:\n"
+        "  br label %join\n"
+        "join:\n"
+        "  %x = phi i64 [ 1, %entry ]\n"
+        "  ret void\n"
+        "}\n";
+    br = aurora::llvm_backend::llvm_ir_to_aisa(phi_ir, {}, {}, 0);
+    CHECK(!br.ok, "64-bit LLVM IR phi rejected");
+    CHECK(br.error.find("64-bit") != std::string::npos,
+          "64-bit phi diagnostic names the width");
+    std::printf("  i64 ALU: %zu AISA words, %u SYS words, bounded slice ok\n",
+                lr.result.code.size(), ops);
 }
 
 void test_sparse_layout() {
@@ -2292,7 +2479,7 @@ int main() {
     test_diagnostics();
     test_atomics();
     test_atomic_isub();
-    test_i64_deferred();
+    test_i64_alu();
     test_sparse_layout();
     test_storage_images();
     if (g_failures) {

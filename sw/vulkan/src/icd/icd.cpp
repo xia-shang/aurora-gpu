@@ -10257,8 +10257,9 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateComputePipelines(
         }
         aurora::CompileOptions opts;
         opts.binding_offsets = layout->slot_offsets;
-        // The RTL AISA subset has no 64-bit ALU ops; compile storage-buffer
-        // addressing with 32-bit adds when that backend is active.
+        // Keep the simulator's narrow-address compile mode; compile
+        // storage-buffer addressing with 32-bit adds when that backend is
+        // active.
         opts.narrow_addresses = d->backend->requires_narrow_addresses();
         aurora::CompileResult cr = compile_shader(
             reinterpret_cast<const uint8_t*>(module->code.data()),

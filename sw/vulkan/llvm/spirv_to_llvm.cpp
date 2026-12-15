@@ -3561,12 +3561,40 @@ private:
         }
         const char* iop = nullptr;
         const bool is_float = t->kind == Type::Float;
-        if (!is_float && t->kind == Type::Int && t->width == 64)
-            return fail(error,
-                        "64-bit integer arithmetic is not supported: AISA v1 "
-                        "provides only IADD64/ISUB64/SETP.EQ64 in the "
-                        "reference emulator, the RTL implements no 64-bit ALU, "
-                        "and there is no 64-bit multiply/shift/ordered compare");
+        const bool is_i64 = !is_float && t->kind == Type::Int &&
+                            t->width == 64;
+        if (is_i64) {
+            switch (op) {
+                case OpIAdd:
+                case OpISub:
+                case OpShiftLeftLogical:
+                case OpShiftRightLogical:
+                case OpShiftRightArithmetic:
+                case OpBitwiseAnd:
+                case OpBitwiseOr:
+                case OpBitwiseXor:
+                    break;
+                case OpIMul:
+                    return fail(error,
+                                "64-bit integer multiply is not supported "
+                                "(deferred: the AISA v2 64-bit integer ALU "
+                                "slice implements add/sub, bitwise, shifts, "
+                                "compares, selects and extend only)");
+                case OpUDiv:
+                case OpSDiv:
+                case OpUMod:
+                case OpSRem:
+                case OpSMod:
+                    return fail(error,
+                                "64-bit integer division/remainder is not "
+                                "supported (no AISA 64-bit divide)");
+                default:
+                    return fail(error,
+                                "unsupported 64-bit integer arithmetic "
+                                "opcode " + std::to_string(op) +
+                                " (add/sub, bitwise and shifts only)");
+            }
+        }
         switch (op) {
             case OpIAdd: iop = "add"; break;
             case OpISub: iop = "sub"; break;
@@ -3591,9 +3619,30 @@ private:
         }
         if (is_float && t->width != 32)
             return fail(error, "only 32-bit float arithmetic is supported");
-        const std::string ty = is_float ? "float" : "i32";
+        const std::string ty = is_float ? "float" : (is_i64 ? "i64" : "i32");
+        std::string atext = a.text;
+        std::string btext = b.text;
+        if (is_i64) {
+            const bool shift = op == OpShiftLeftLogical ||
+                               op == OpShiftRightLogical ||
+                               op == OpShiftRightArithmetic;
+            if (a.ty != "i64")
+                return fail(error,
+                            "64-bit integer opcode " + std::to_string(op) +
+                            " has a non-64-bit base operand");
+            if (b.ty == "i32") {
+                if (!shift)
+                    return fail(error,
+                                "64-bit integer operands must both be 64-bit");
+                btext = tmp_expr("zext i32 " + b.text + " to i64");
+            } else if (b.ty != "i64") {
+                return fail(error,
+                            "64-bit integer opcode " + std::to_string(op) +
+                            " has a non-integer shift/right operand");
+            }
+        }
         const std::string text = tmp_expr(
-            std::string(iop) + " " + ty + " " + a.text + ", " + b.text);
+            std::string(iop) + " " + ty + " " + atext + ", " + btext);
         Emitted e;
         e.ty = ty;
         e.text = text;
@@ -3675,11 +3724,12 @@ private:
         }
         if (a.is_vector() || b.is_vector())
             return fail(error, "vector comparisons are not supported");
-        if (a.ty == "i64" || b.ty == "i64")
-            return fail(error,
-                        "64-bit integer comparisons are not supported (AISA "
-                        "v1 has SETP.EQ64 only in the reference emulator and "
-                        "no ordered 64-bit compare; the RTL implements none)");
+        if (a.ty == "i64" || b.ty == "i64") {
+            if (a.ty != "i64" || b.ty != "i64" || is_float)
+                return fail(error,
+                            "64-bit integer comparisons require both operands "
+                            "to be 64-bit integers");
+        }
         std::string at = a.text, bt = b.text;
         std::string aty = a.ty;
         if (is_float && aty == "i16") {
@@ -3803,8 +3853,8 @@ private:
             case OpSNegate:
                 if (a.ty == "i64")
                     return fail(error,
-                                "64-bit OpSNegate is not supported (deferred "
-                                "with shader-level 64-bit integer ALU)");
+                                "64-bit OpSNegate is not supported (deferred; "
+                                "lower add/sub/bitwise/shift/compare instead)");
                 out->ty = "i32";
                 out->text = tmp_expr("sub i32 0, " + a.text);
                 return true;
@@ -3866,13 +3916,31 @@ private:
                                        "integer");
                 if (t->width <= 32) {
                     out->ty = "i32";
-                    out->text = tmp_expr("add i32 " + a.text + ", 0");
+                    if (a.ty == "i64") {
+                        out->text = tmp_expr("trunc i64 " + a.text +
+                                             " to i32");
+                    } else if (a.ty == "i32") {
+                        out->text = tmp_expr("add i32 " + a.text + ", 0");
+                    } else if (a.ty == "i16" || a.ty == "i8") {
+                        out->text = tmp_expr("zext " + a.ty + " " + a.text +
+                                             " to i32");
+                    } else {
+                        return fail(error, "SConvert/UConvert unsupported "
+                                           "source type " + a.ty);
+                    }
                     return true;
                 }
                 out->ty = "i64";
-                out->text = tmp_expr(
-                    std::string(op == OpSConvert ? "sext" : "zext") + " i32 " +
-                    a.text + " to i64");
+                if (a.ty == "i64") {
+                    out->text = tmp_expr("add i64 " + a.text + ", 0");
+                } else if (a.ty == "i32" || a.ty == "i16" || a.ty == "i8") {
+                    out->text = tmp_expr(
+                        std::string(op == OpSConvert ? "sext" : "zext") +
+                        " " + a.ty + " " + a.text + " to i64");
+                } else {
+                    return fail(error, "SConvert/UConvert unsupported source "
+                                       "type " + a.ty);
+                }
                 return true;
             default:
                 return fail(error, "unsupported conversion opcode " +
@@ -5491,8 +5559,8 @@ private:
                 if (!operand(ins.args[2], &a, error)) return false;
                 if (a.ty == "i64")
                     return fail(error,
-                                "64-bit OpNot is not supported (deferred with "
-                                "shader-level 64-bit integer ALU)");
+                                "64-bit OpNot is not supported (deferred; "
+                                "lower OpBitwiseXor instead)");
                 Emitted e;
                 e.ty = "i32";
                 e.text = tmp_expr("xor i32 " + a.text + ", 4294967295");

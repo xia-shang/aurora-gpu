@@ -217,6 +217,37 @@ enum : uint8_t {
 };
 }  // namespace mma
 
+// Class-7 (SYS) AISA v2-C 64-bit integer ALU slice (docs/16 §9.9).
+// Opcodes match sw/aurora_asm/isa.py and hw/src/main/scala/aurora/ISA.scala.
+namespace sys {
+enum : uint8_t {
+    LEA64 = 4,
+    AND64 = 21,
+    OR64 = 22,
+    XOR64 = 23,
+    SHL64 = 24,
+    SHR64 = 25,
+    SAR64 = 26,
+    SETP64 = 27,
+    SEL64 = 28,
+    EXT64 = 29,
+    MOV64 = 30,
+};
+// SETP64 imm18[2:0] relation selector.
+enum : uint8_t {
+    CMP_NE = 0,
+    CMP_LT = 1,
+    CMP_LE = 2,
+    CMP_GT = 3,
+    CMP_GE = 4,
+};
+// EXT64 imm18[2:0] conversion selector.
+enum : uint8_t {
+    EXT_SEXT = 0,
+    EXT_ZEXT = 1,
+};
+}  // namespace sys
+
 // Class-5 texture ops (`docs/01-isa.md` §9).  Only TEX (filtered 2D sample)
 // and TLD (unfiltered 2D texel fetch) are executable by the RefBackend; the
 // remaining encodings decode and disassemble but fault.  Register convention:
@@ -335,6 +366,18 @@ Instr make_atoms(int rd, int ra, int rb, int rc, uint8_t typ, uint8_t selector);
 Instr make_imad_wide(int rd, int ra, int rb, int rc);
 Instr make_mma(uint8_t op, int rd, int ra, int rb, int rc);
 Instr make_fsetp(uint8_t op, int pred, int ra, int rb);
+// Class-7 AISA v2-C 64-bit integer ALU words.  Pair operands are aligned even
+// GPR pairs (low word first); `make_sys_setp64` writes a predicate (`pred`
+// names P0..P7, `typ` is 0 signed / 1 unsigned) and `make_sys_ext64` selects
+// sign-extension when `sext` is true (imm18 selector 0/1).
+Instr make_sys(uint8_t op, int rd, int ra, int rb, uint8_t typ = 0,
+               uint32_t imm18 = 0);
+Instr make_sys_setp64(uint8_t cmp_sel, int pred, int ra, int rb,
+                      uint8_t typ = 0);
+Instr make_sys_sel64(int rd, int ra, int rb, int pred);
+Instr make_sys_ext64(bool sext, int rd, int ra);
+Instr make_sys_mov64(int rd, int ra);
+Instr make_sys_lea64(int rd, int ra, int rb);
 // Class-5 texture instruction (TEX/TLD subset).  `make_tex` is the general
 // builder; `make_tld` is the unfiltered texel-fetch convenience form.
 Instr make_tex(uint8_t op, int rd, int ra, int rb, uint8_t typ = TYP_F32);

@@ -1,0 +1,56 @@
+// Bounded 64-bit integer ALU compiler vector (docs/16-aisa-v2.md §9.9).
+// Loads four 32-bit words, widens them to signed/unsigned 64-bit values,
+// exercises add/sub/bitwise/shifts/signed+unsigned compares/select/truncate,
+// and writes low/high 32-bit result words back to the same storage buffer.
+#version 450
+#extension GL_ARB_gpu_shader_int64 : require
+layout(std430, binding = 0) buffer B { uint v[]; };
+layout(local_size_x = 1) in;
+
+void main() {
+    uint iv0 = v[0];
+    uint iv1 = v[1];
+    uint iv2 = v[2];
+    uint iv3 = v[3];
+
+    int64_t a = int64_t(int(iv0));   // OpSConvert: sign-widen (SEXT64)
+    int64_t b = int64_t(int(iv1));
+    uint64_t ua = uint64_t(iv2);     // OpUConvert: zero-widen (ZEXT64)
+    uint64_t ub = uint64_t(iv3);
+
+    int64_t add = a + b;
+    v[4] = uint(add);
+    v[5] = uint(uint64_t(add) >> 32);
+    int64_t sub = a - b;
+    v[6] = uint(sub);
+    v[7] = uint(uint64_t(sub) >> 32);
+
+    uint64_t mask64 = (uint64_t(0x55555555u) << 32) | uint64_t(0x55555555u);
+    int64_t bits = (add & sub) | (add ^ int64_t(mask64));
+    v[8] = uint(bits);
+    v[9] = uint(uint64_t(bits) >> 32);
+    uint64_t uxor = ua ^ ub;
+    uint64_t usum = ua + ub;
+    v[20] = uint(usum);
+    v[21] = uint(usum >> 32);
+
+    int64_t shl = bits << 5;
+    v[10] = uint(shl);
+    v[11] = uint(uint64_t(shl) >> 32);
+    int64_t sar = bits >> 3;
+    v[12] = uint(sar);
+    v[13] = uint(uint64_t(sar) >> 32);
+    uint64_t shr = uint64_t(bits) >> 7;
+    v[14] = uint(shr);
+    v[15] = uint(shr >> 32);
+
+    // Select non-min/max operands so LLVM keeps compare + OpSelect rather than
+    // folding to llvm.smin/umin; comparison operands are derived i64 values so
+    // the backend emits 64-bit SETP.*64 rather than narrowing to i32.
+    int64_t sel_s = (add < sub) ? bits : sub;
+    v[16] = uint(sel_s);
+    v[17] = uint(uint64_t(sel_s) >> 32);
+    uint64_t sel_u = (uxor < ub) ? uxor : uint64_t(bits);
+    v[18] = uint(sel_u);
+    v[19] = uint(sel_u >> 32);
+}
