@@ -618,13 +618,25 @@ bool SimBackendImpl::relocate_constant_addresses(
             abi::TEXTURE_DESCRIPTOR_TABLE + slot * abi::TEXTURE_DESCRIPTOR_BYTES;
         if (off + abi::TEXTURE_DESCRIPTOR_BYTES > constants->size()) break;
         uint64_t base = 0;
-        uint32_t width = 0, height = 0, pitch = 0;
+        uint32_t width = 0, height = 0, pitch = 0, format = 0;
         std::memcpy(&base, constants->data() + off + abi::TEXTURE_TEXEL_BASE, 8);
         std::memcpy(&width, constants->data() + off + abi::TEXTURE_WIDTH, 4);
         std::memcpy(&height, constants->data() + off + abi::TEXTURE_HEIGHT, 4);
         std::memcpy(&pitch, constants->data() + off + abi::TEXTURE_ROW_PITCH, 4);
+        std::memcpy(&format, constants->data() + off + abi::TEXTURE_FORMAT, 4);
         if (base == 0) continue;
-        const uint64_t range = static_cast<uint64_t>(pitch) * height;
+        (void)width;
+        uint32_t rows = height;
+        if (format >= 4 && format <= 11) {
+            // BC rows are 4 texel rows; BC2/BC3/BC5 carry 16-byte blocks.
+            rows = (height + 3) / 4;
+        } else if (format >= 16 && format <= 21) {
+            // Bounded ASTC 4x4/6x6/8x8 block rows.
+            const uint32_t bh = (format == 18 || format == 19) ? 6u
+                              : (format == 20 || format == 21) ? 8u : 4u;
+            rows = (height + bh - 1) / bh;
+        }
+        const uint64_t range = static_cast<uint64_t>(pitch) * rows;
         uint64_t mapped = 0;
         if (!map_address(rel, base, range, &mapped, error)) {
             if (error)
