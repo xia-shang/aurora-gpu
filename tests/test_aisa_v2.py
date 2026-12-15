@@ -170,6 +170,301 @@ class TestEncoding(unittest.TestCase):
             assembler.assemble("UNPACK.S4 R5, R1")
 
 
+class TestAlu64Encoding(unittest.TestCase):
+    """AISA v2 class-7 64-bit integer ALU extension (docs/16 §9.9)."""
+
+    CASES = {
+        "AND64 R4, R6, R8": (isa.CLS_SYS, 21),
+        "OR64 R4, R6, R8": (isa.CLS_SYS, 22),
+        "XOR64 R4, R6, R8": (isa.CLS_SYS, 23),
+        "SHL64 R4, R6, R8": (isa.CLS_SYS, 24),
+        "SHR64 R4, R6, R8": (isa.CLS_SYS, 25),
+        "SAR64 R4, R6, R8": (isa.CLS_SYS, 26),
+        "SETP.NE64 P0, R4, R6": (isa.CLS_SYS, 27),
+        "SETP.LT64 P0, R4, R6": (isa.CLS_SYS, 27),
+        "SETP.LE64.U64 P0, R4, R6": (isa.CLS_SYS, 27),
+        "SETP.GT64 P0, R4, R6": (isa.CLS_SYS, 27),
+        "SETP.GE64.U64 P0, R4, R6": (isa.CLS_SYS, 27),
+        "SEL64 R4, R6, R8, P2": (isa.CLS_SYS, 28),
+        "SEXT64 R4, R6": (isa.CLS_SYS, 29),
+        "ZEXT64 R4, R6": (isa.CLS_SYS, 29),
+        "MOV64 R4, R6": (isa.CLS_SYS, 30),
+    }
+
+    def test_round_trip(self) -> None:
+        for text, (cls, op) in self.CASES.items():
+            with self.subTest(text=text):
+                word = assembler.assemble(text, isa="v2").text_words[0]
+                inst = isa.decode(word)
+                self.assertEqual(inst.cls, cls, text)
+                self.assertEqual(inst.op_base, op, text)
+                self.assertFalse(inst.imm_form, text)
+                self.assertEqual(
+                    assembler.assemble(isa.disasm(word, 0), isa="v2")
+                    .text_words[0], word, text)
+
+    def test_compare_selectors_and_signedness(self) -> None:
+        expected = {
+            "SETP.NE64": (0, 0),
+            "SETP.LT64": (1, 0),
+            "SETP.LE64": (2, 0),
+            "SETP.GT64": (3, 0),
+            "SETP.GE64": (4, 0),
+        }
+        for name, (sel, typ) in expected.items():
+            signed = isa.decode(assembler.assemble(
+                f"{name} P1, R2, R4").text_words[0])
+            unsigned = isa.decode(assembler.assemble(
+                f"{name}.U64 P1, R2, R4").text_words[0])
+            self.assertEqual(signed.imm18, sel, name)
+            self.assertEqual(signed.typ, typ, name)
+            self.assertEqual(unsigned.typ, 1, name)
+            self.assertEqual(unsigned.imm18, sel, name)
+
+    def test_pairs_and_predication_rules(self) -> None:
+        for text in (
+            "AND64 R5, R4, R6", "AND64 R4, R5, R6",
+            "SHL64 R4, R5, R6", "SHR64 R4, R7, R6",
+            "SETP.LT64 P0, R5, R6", "SEL64 R4, R6, R9, P0",
+            "SEXT64 R5, R6", "ZEXT64 R5, R7", "MOV64 R4, R7",
+        ):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+        # Comparisons and SEL64 cannot take an @P guard; the other 64-bit
+        # ALU ops can be predicated.
+        for text in ("@P0 SETP.LT64 P1, R2, R4", "@P0 SEL64 R4, R6, R8, P1"):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+        assembler.assemble("@P0 AND64 R4, R6, R8", isa="v2")
+        assembler.assemble("@!P3 MOV64 R4, R6", isa="v2")
+
+    def test_v1_rejects_new_64bit_alu(self) -> None:
+        for text in self.CASES:
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v1")
+
+    def test_suffixes_rejected(self) -> None:
+        for text in ("AND64.U64 R4, R6, R8", "SHL64.SAT R4, R6, R8",
+                     "SETP.LT64.SAT P0, R4, R6", "MOV64.T1 R4, R6"):
+            with self.subTest(text=text):
+                with self.assertRaises(assembler.AssemblyError):
+                    assembler.assemble(text, isa="v2")
+
+
+class TestAlu64Semantics(unittest.TestCase):
+    """Emulator golden semantics for the 64-bit integer ALU slice."""
+
+    @staticmethod
+    def _store_pair(addr: int, base: str) -> str:
+        return (f"            STG [R{addr}], {base}\n"
+                f"            STG [R{addr}+4], R{int(base[1:]) + 1}\n")
+
+    def _run_pair(self, source: str, memory: bytearray) -> emu.Result:
+        result = _run_source(source, memory=memory)
+        self.assertTrue(result.ok, result.fault)
+        return result
+
+    def test_add_sub_wrap_carry_borrow(self) -> None:
+        source = "            MOV R20, 0x100\n            MOV R21, 0\n"
+        source += _mov32("R4", 0xFFFFFFFF) + "            MOV R5, 0\n"
+        source += "            MOV R6, 1\n            MOV R7, 0\n"
+        source += "            IADD64 R8, R4, R6\n"
+        source += "            STG.U64 [R20], R8\n"
+        source += "            ISUB64 R10, R8, R6\n"
+        source += "            STG.U64 [R20+8], R10\n"
+        source += "            ISUB64 R12, R6, R8\n"
+        source += "            STG.U64 [R20+16], R12\n"
+        # 64-bit wraparound at 2^64: (-1) + 1 = 0.
+        source += _mov32("R14", 0xFFFFFFFF) + _mov32("R15", 0xFFFFFFFF)
+        source += "            IADD64 R16, R14, R6\n"
+        source += "            STG.U64 [R20+24], R16\n"
+        source += "            ISUB64 R18, R0, R6\n"
+        source += "            STG.U64 [R20+32], R18\n"
+        source += "            EXIT\n"
+        memory = bytearray(0x400)
+        self._run_pair(source, memory)
+        self.assertEqual(_u64(memory, 0x100), 0x0000000100000000)
+        self.assertEqual(_u64(memory, 0x108), 0x00000000FFFFFFFF)
+        self.assertEqual(_u64(memory, 0x110), 0xFFFFFFFF00000001)
+        self.assertEqual(_u64(memory, 0x118), 0)
+        self.assertEqual(_u64(memory, 0x120), 0xFFFFFFFFFFFFFFFF)
+
+    def test_bitwise_shifts_and_extend(self) -> None:
+        source = "            MOV R20, 0x100\n            MOV R21, 0\n"
+        source += _mov32("R4", 0x80000001) + _mov32("R6", 0xF0F0FF00)
+        source += _mov32("R5", 0x12345678) + "            MOV R7, 0\n"
+        source += _mov32("R8", 0x80000001) + _mov32("R9", 0x00112233)
+        source += "            AND64 R10, R4, R6\n"
+        source += "            OR64 R12, R4, R6\n"
+        source += "            XOR64 R14, R4, R6\n"
+        source += "            STG.U64 [R20], R10\n"
+        source += "            STG.U64 [R20+8], R12\n"
+        source += "            STG.U64 [R20+16], R14\n"
+        # Shifts 0, 31, 32, 63 and modulo-64 >=64 semantics.
+        for i, (op, count) in enumerate((
+                ("SHL64", 0), ("SHL64", 31), ("SHL64", 32),
+                ("SHL64", 63), ("SHL64", 64), ("SHL64", 65),
+                ("SHR64", 1), ("SHR64", 32), ("SHR64", 63),
+                ("SAR64", 1), ("SAR64", 32), ("SAR64", 63),
+                ("SAR64", 64), ("SAR64", 127))):
+            source += f"            MOV R24, {count}\n"
+            source += f"            {op} R26, R8, R24\n"
+            source += f"            STG.U64 [R20+{24 + 8 * i}], R26\n"
+        base = 0x100 + 24 + 8 * 14
+        # Include the negative high bit for SAR64.
+        source += _mov32("R10", 0x80000000) + _mov32("R11", 0xFEDCBA98)
+        source += "            MOV R24, 4\n"
+        source += "            SAR64 R26, R10, R24\n"
+        source += f"            STG.U64 [R20+{base - 0x100}], R26\n"
+        source += "            SEXT64 R26, R8\n"
+        source += f"            STG.U64 [R20+{base - 0x100 + 8}], R26\n"
+        source += "            ZEXT64 R26, R10\n"
+        source += f"            STG.U64 [R20+{base - 0x100 + 16}], R26\n"
+        source += "            MOV64 R26, R10\n"
+        source += f"            STG.U64 [R20+{base - 0x100 + 24}], R26\n"
+        source += "            EXIT\n"
+        memory = bytearray(0x1000)
+        self._run_pair(source, memory)
+        a = (0x12345678 << 32) | 0x80000001
+        b = 0x00000000F0F0FF00
+        self.assertEqual(_u64(memory, 0x100), a & b)
+        self.assertEqual(_u64(memory, 0x108), a | b)
+        self.assertEqual(_u64(memory, 0x110), a ^ b)
+        v = (0x00112233 << 32) | 0x80000001
+        shifts = (0, 31, 32, 63, 64, 65)
+        for i, cnt in enumerate(shifts):
+            self.assertEqual(_u64(memory, 0x118 + 8 * i),
+                             (v << (cnt & 63)) & ((1 << 64) - 1))
+        for i, cnt in enumerate((1, 32, 63)):
+            self.assertEqual(_u64(memory, 0x118 + 8 * (6 + i)),
+                             v >> (cnt & 63))
+        sv = (v - (1 << 64)) if v >> 63 else v
+        for i, cnt in enumerate((1, 32, 63, 64, 127)):
+            self.assertEqual(_u64(memory, 0x118 + 8 * (9 + i)),
+                             (sv >> (cnt & 63)) & ((1 << 64) - 1))
+        neg = (0xFEDCBA98 << 32) | 0x80000000
+        self.assertEqual(_u64(memory, base),
+                         (0xFEDCBA9880000000 >> 4) if False else
+                         (((neg - (1 << 64)) >> 4) & ((1 << 64) - 1)))
+        self.assertEqual(_u64(memory, base + 8), 0xFFFFFFFF80000001)
+        self.assertEqual(_u64(memory, base + 16), 0x0000000080000000)
+        self.assertEqual(_u64(memory, base + 24), neg)
+
+    def test_compare_select_and_imad_wide(self) -> None:
+        source = "            MOV R20, 0x100\n            MOV R21, 0\n"
+        # a = 0x8000000000000000, b = 0x7FFFFFFFFFFFFFFF
+        source += "            MOV R4, 0\n" + _mov32("R5", 0x80000000)
+        source += _mov32("R6", 0xFFFFFFFF) + _mov32("R7", 0x7FFFFFFF)
+        checks = (
+            ("SETP.LT64.S64", True), ("SETP.LT64.U64", False),
+            ("SETP.GT64.S64", False), ("SETP.GT64.U64", True),
+            ("SETP.LE64.S64", True), ("SETP.GE64.U64", True),
+            ("SETP.NE64", True),
+        )
+        for i, (op, want) in enumerate(checks):
+            source += f"            {op} P0, R4, R6\n"
+            source += "            MOV R8, 0\n            @P0 MOV R8, 1\n"
+            source += f"            STG [R20+{4 * i}], R8\n"
+        source += "            SETP.EQ64 P1, R4, R6\n"
+        source += "            MOV R8, 0\n            @!P1 MOV R8, 1\n"
+        source += "            STG [R20+28], R8\n"
+        source += "            SETP.LT64.S64 P2, R4, R6\n"
+        source += "            SEL64 R10, R4, R6, P2\n"
+        source += "            STG.U64 [R20+32], R10\n"
+        source += "            SEL64 R12, R4, R6, P1\n"
+        source += "            STG.U64 [R20+40], R12\n"
+        # IMAD.WIDE signed 32x32 + 64-bit accumulator with wraparound.
+        source += _mov32("R14", 0xFFFFFFFE) + "            MOV R15, 0\n"
+        source += _mov32("R16", 0xFFFFFFFD) + "            MOV R17, 0\n"
+        source += "            MOV R18, 0\n            MOV R19, 1\n"
+        source += "            IMAD.WIDE R22, R14, R16, R18\n"
+        source += "            STG.U64 [R20+48], R22\n"
+        # Predicated 64-bit op leaves inactive lane untouched.
+        source += "            MOV R4, 1\n            MOV R5, 0\n"
+        source += "            SETP.EQ P3, R0, R0\n"
+        source += "            @!P3 MOV64 R4, R6\n"
+        source += "            STG.U64 [R20+56], R4\n"
+        source += "            @P3 MOV64 R4, R6\n"
+        source += "            STG.U64 [R20+64], R4\n"
+        source += "            EXIT\n"
+        memory = bytearray(0x400)
+        self._run_pair(source, memory)
+        for i, (_, want) in enumerate(checks):
+            self.assertEqual(_u32(memory, 0x100 + 4 * i), int(want), i)
+        self.assertEqual(_u32(memory, 0x11C), 1)
+        self.assertEqual(_u64(memory, 0x120), 0x8000000000000000)
+        self.assertEqual(_u64(memory, 0x128), 0x7FFFFFFFFFFFFFFF)
+        self.assertEqual(_u64(memory, 0x130),
+                         ((-2 * -3) + 0x0000000100000000) & ((1 << 64) - 1))
+        self.assertEqual(_u64(memory, 0x138), 1)
+        self.assertEqual(_u64(memory, 0x140), 0x7FFFFFFFFFFFFFFF)
+
+    def test_imad_wide_carry_wrap(self) -> None:
+        source = "            MOV R20, 0x100\n            MOV R21, 0\n"
+        # (-2^31) * (-2^31) = 2^62; add 0xFFFFFFFFFFFFFFFF wraps to 0x3fff...ffff
+        source += _mov32("R4", 0x80000000) + _mov32("R6", 0x80000000)
+        source += _mov32("R8", 0xFFFFFFFF) + _mov32("R9", 0xFFFFFFFF)
+        source += "            IMAD.WIDE R10, R4, R6, R8\n"
+        source += "            STG.U64 [R20], R10\n"
+        source += "            EXIT\n"
+        memory = bytearray(0x400)
+        self._run_pair(source, memory)
+        self.assertEqual(_u64(memory, 0x100),
+                         (((-(1 << 31)) * (-(1 << 31))) - 1) & ((1 << 64) - 1))
+
+    def test_illegal_encodings_fault_code_1(self) -> None:
+        def run_raw(inst: isa.Instruction) -> emu.Result:
+            return emu.run([isa.encode(inst)], block=(1, 1, 1),
+                           memory=bytearray(0x1000), max_steps=4)
+
+        bad = [
+            # Existing v1 64-bit ALU encodings.
+            isa.Instruction(cls=isa.CLS_ALU, op=26, rd=5, ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_ALU, op=27, rd=4, ra=5, rb=6),
+            isa.Instruction(cls=isa.CLS_ALU, op=28, ra=4, rb=7),
+            isa.Instruction(cls=isa.CLS_ALU, op=25, rd=4, ra=1, rb=2, rc=5),
+            isa.Instruction(cls=isa.CLS_ALU, op=26, rd_uni=True, rd=4,
+                            ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_ALU, op=26 | isa.OP_IMM_FORM,
+                            rd=4, ra=4, rb=6),
+            # New v2-C 64-bit ALU encodings.
+            isa.Instruction(cls=isa.CLS_SYS, op=21, rd=5, ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_SYS, op=22, rd=4, ra=4, rb=7),
+            isa.Instruction(cls=isa.CLS_SYS, op=24, rd=4, ra=5, rb=6),
+            isa.Instruction(cls=isa.CLS_SYS, op=27, rd=0, ra=4, rb=5),
+            isa.Instruction(cls=isa.CLS_SYS, op=27, rd=0, ra=4, rb=6,
+                            typ=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=27, rd=0, ra=4, rb=6,
+                            imm18=5),
+            isa.Instruction(cls=isa.CLS_SYS, op=28, rd=4, ra=4, rb=6,
+                            pe=True, pred=0),
+            isa.Instruction(cls=isa.CLS_SYS, op=28, rd=5, ra=4, rb=6),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=1, rb=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=29, rd=4, ra=1, imm18=2),
+            isa.Instruction(cls=isa.CLS_SYS, op=30, rd=4, ra=5),
+            isa.Instruction(cls=isa.CLS_SYS, op=21, rd=4, ra=4, rb=6,
+                            sat=True),
+            isa.Instruction(cls=isa.CLS_SYS, op=21, rd=4, ra=4, rb=6,
+                            rd_uni=True),
+            isa.Instruction(cls=isa.CLS_SYS, op=21, rd=4, ra=4, rb=6,
+                            rc=1),
+            isa.Instruction(cls=isa.CLS_SYS, op=21, rd=4, ra=4, rb=6,
+                            imm18=1),
+            # Uniform pair out of range (UR14:UR15 is the last legal pair).
+            isa.Instruction(cls=isa.CLS_SYS, op=30, rd=4, ra=16, ra_uni=True),
+            # LEA.64 odd pair.
+            isa.Instruction(cls=isa.CLS_SYS, op=4, rd=4, ra=5, rb=1),
+        ]
+        for inst in bad:
+            with self.subTest(inst=inst):
+                result = run_raw(inst)
+                self.assertFalse(result.ok, inst)
+                self.assertEqual(result.fault.code, 1, inst)
+
+
 class TestFP8(unittest.TestCase):
     """E4M3/E5M2 contracts from docs/16-aisa-v2.md §5.2."""
 

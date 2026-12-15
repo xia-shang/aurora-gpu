@@ -220,9 +220,10 @@ class TestEncoding(unittest.TestCase):
         # 22 v1/v2-C misc ops + the 6 REDUX selector forms added by v2
         # (BALLOT.SYNC/MATCH.ANY reuse the existing reserved entries).
         self.assertEqual(by_class[isa.CLS_MISC], 28)
-        # 16 numeric v2-C ops + the 300 scoped-memory forms (12 scoped
-        # LDG/STG + 3 * 8 selectors * 4 orders * 3 scopes for ATOM/RED/ATOMS).
-        self.assertEqual(by_class[isa.CLS_SYS], 316)
+        # 16 numeric v2-C ops + 300 scoped-memory forms + 15 64-bit ALU
+        # forms (AND/OR/XOR/SHL/SHR/SAR64, 5 SETP64 selectors, SEL64,
+        # SEXT64/ZEXT64, MOV64).
+        self.assertEqual(by_class[isa.CLS_SYS], 331)
 
     def test_immediate_forms(self) -> None:
         cases: list[tuple[isa.OpInfo, str]] = []
