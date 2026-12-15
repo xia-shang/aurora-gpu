@@ -733,16 +733,17 @@ have a 3600 s timeout.
   D32 depth attachment, per-target blend/mask and per-attachment resolves are
   supported; no per-sample shading, MSAA+stencil, ROP MSAA fast-clear,
   non-RGBA8 MSAA colour or a depth-resolve attachment. No MSAA derivatives,
-  elliptical (ratio-based) anisotropy, cube/array/3D or ASTC textures,
-  geometry/tessellation, multi-level or per-sample Hi-Z, slope-scaled depth
-  bias. The 1x depth path has early-Z, conservative one-level 8x8 Hi-Z,
+  elliptical (ratio-based) anisotropy, cube/array/3D or ASTC HDR/3-4-partition
+  textures, geometry/tessellation, multi-level or per-sample Hi-Z,
+  slope-scaled depth bias. The 1x depth path has early-Z, conservative one-level 8x8 Hi-Z,
   inclusive depth bounds, constant bias and depth clamp (early-Z is deferred
   when a derivative line makes the fragment record two 64-byte lines). The RTL
-  TMU implements the G6.6b/c/d/e/f/g subset (RGBA8 UNORM/sRGB/UINT/SINT,
-  BC1..BC5, R8/R16/D16/D32 shadow, `TEX`/`TXL`/`TLD`/`TEX.GRAD`,
-  packed/strided mips with derivative-based implicit LOD, bias and integer
-  min/max clamp, nearest/bilinear/trilinear, clamp/repeat/mirror/border,
-  2x2-linear compare PCF, axis-aligned 1/2/4-tap anisotropy and Vulkan
+  TMU implements the G6.6b/c/d/e/f/g/h subset (RGBA8 UNORM/sRGB/UINT/SINT,
+  BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB, R8/R16/D16/D32 shadow,
+  `TEX`/`TXL`/`TLD`/`TEX.GRAD`, packed/strided mips with derivative-based
+  implicit LOD, bias and integer min/max clamp, nearest/bilinear/trilinear,
+  clamp/repeat/mirror/border, 2x2-linear compare PCF, axis-aligned 1/2/4-tap
+  anisotropy and Vulkan
   `usampler2D`/`isampler2D` nearest-only integer sampling); a class-5 op
   outside it and a sampler feature the ICD cannot represent fail loudly.
 - G6.8 exposes the ROP v2 surface through `vkCmdDraw`: RGBA8/RGB10A2/sRGB/
@@ -827,8 +828,8 @@ beside the LSU (`texActive`, per-warp `texBlocked`, scoreboard dispatch/complete
 and a done latch that waits for it).
 
 **Supported.**  One sampled 2D image (RGBA8 UNORM/sRGB/UINT/SINT, BC1/BC2/BC3
-UNORM/sRGB, BC4/BC5 UNORM, and R8/R16/D16/D32 shadow formats), up to 13
-packed or strided mip levels, a 48-byte
+UNORM/sRGB, BC4/BC5 UNORM, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB, and
+R8/R16/D16/D32 shadow formats), up to 13 packed or strided mip levels, a 48-byte
 descriptor at constant-bank offset `rb` (`0x900 + slot*48` from the ICD),
 warp-uniform `rb`, `TEX` sample with nearest/bilinear filtering (LOD 0 for
 explicit/no-mip sampling, descriptor bias), `TXL` with an explicit per-lane
@@ -850,11 +851,13 @@ base/pitch/stride block alignment, integer formats require nearest filtering,
 no sRGB/trilinear flags, exactly one mip level and TEX/TLD only (TXL and
 implicit-LOD `TEX.GRAD` fault), depth formats only with compare, compare only
 on depth formats and only for TEX/TEX.GRAD, compare+anisotropy rejected,
-anisotropy only on colour formats and not TLD, mip count <= 13, mip stride 0
-or a multiple of 4, `minLod <= maxLod`, reserved flag bits zero, border colour
-0..2); a bad descriptor faults with code 1, TLD outside the image with code 3,
-non-uniform `rb` with code 1. Integer CLAMP_TO_BORDER yields integer words
-(0/0/0/0, 0/0/0/1 or 1/1/1/1), matching the emulator and RefBackend.
+anisotropy only on colour formats and not TLD, format 0..21, compressed
+base/pitch/stride alignment to the 8/16-byte block size, mip count <= 13, mip
+stride 0 or a multiple of 4, `minLod <= maxLod`, reserved flag bits zero,
+border colour 0..2); a bad descriptor or unsupported/illegal ASTC block faults
+with code 1, TLD outside the image with code 3, non-uniform `rb` with code 1.
+Integer CLAMP_TO_BORDER yields integer words (0/0/0/0, 0/0/0/1 or 1/1/1/1),
+matching the emulator and RefBackend.
 `useMmu=true` faults loudly because the TMU samples physical image addresses.
 
 **Descriptor flags (G6.6f).**  In addition to the existing bit 0 sRGB, bit 1
@@ -904,6 +907,31 @@ Compressed mip geometry uses `ceil(w/4)*blockBytes` per block line and
 `ceil(h/4)` lines; level 0 uses the descriptor pitch.  Filtering and sRGB
 decode consume the decoded RGBA8 values exactly like the RGBA8 path.
 
+**Bounded ASTC LDR (G6.6h).**  ASTC formats 16..21 are 4x4/6x6/8x8 UNORM/sRGB
+with 16-byte blocks.  A tap computes the block address from
+`(x/bw, y/bh)` and the descriptor pitch (bytes per block row) and slices the
+16-byte block from the resident 64-byte cache line (`(addr[5:4])*128` bits),
+so blocks never straddle a line because the descriptor enforces 16-byte
+alignment.  The combinational `AstcDecode` object implements the same exact
+integer contract as `sw/aurora_asm/astc.py` and
+`sw/vulkan/src/backend/astc_decode.h`: 2D LDR void-extent blocks (UNORM16
+colour and extent validation); all valid 2D block modes whose weight grid fits
+the footprint with 24..96-bit weight streams and at most 64 weights; all 12
+weight ranges with exact BISE decode/unquantization; 1 or 2 partitions with
+`hash52` partition selection and shared or class/M CEM fields; dual-plane
+weights with CCS; LDR endpoint modes 0,1,4,5,6,8,9,10,12,13; fixed-point
+weight infill (`Ds = (1024+floor(bw/2))/(bw-1)`, 4:4 grid coordinates and
+`w11=(fs*ft+8)>>4`, `i=(p00*w00+...+p11*w11+8)>>4`); and endpoint
+interpolation `C=floor((C0*(64-i)+C1*i+32)/64)` with 16-bit expansion
+`(c<<8)|c` in linear mode / `(c<<8)|0x80` for sRGB RGB endpoints.  The top 8
+bits feed the same filter and sRGB LUT as BC.  HDR endpoint modes (2,3,7,11,
+14,15), HDR void-extent, 3/4 partitions, reserved/illegal block modes, grid
+overflow and insufficient endpoint bits assert the decode fault flag and the
+TMU returns fault code 1; they never produce garbage.  Compressed mip geometry
+uses `ceil(w/bw)*16` bytes per block row and `ceil(h/bh)` rows, with level 0
+using the descriptor pitch.  The same block geometry/alignment rules apply to
+4x4/6x6/8x8 ASTC in the ICD and RefBackend.
+
 **Mips and LOD (increment 2).**  Level geometry is the descriptor contract:
 level 0 uses `width/height/rowPitch`, level *i* is
 `max(1,width>>i) x max(1,height>>i)` with `width_i*4` bytes/row (or
@@ -941,11 +969,13 @@ minor axis; only the mip selection consumes the derivative ellipse size.  The
 host RefBackend/ICD and the Python emulator execute the same integer contract.
 
 **Deferred in the TMU.**  Elliptical (ratio-based) anisotropy, cube/array/3D
-sampling, ASTC, four TMUs/SM, a shared L1T, MMU-translated texture addresses,
-MSAA fragment derivatives, and sRGB render-target encode.  Vulkan exposes
-RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or LOD
-sampling); R8/RG8 integer formats and integer render targets/storage images
-are rejected loudly, and BC1..BC5 are implemented.
+sampling, ASTC HDR endpoint modes, 3/4 partitions, ASTC 3D and footprints
+other than 4x4/6x6/8x8, four TMUs/SM, a shared L1T, MMU-translated texture
+addresses, MSAA fragment derivatives, and sRGB render-target encode.  Vulkan
+exposes RGBA8 UINT/SINT only (nearest-only, one mip, TEX/TLD; no filtering or
+LOD sampling); R8/RG8 integer formats and integer render targets/storage
+images are rejected loudly, and BC1..BC5 plus the bounded ASTC subset above
+are implemented.
 
 **Texture cache.**  4 KiB per CU, 64-byte lines, 2-way, 32 sets
 (`addr[10:6]` index, `addr[39:11]` tag), 4x16-byte sector-valid bits, LRU,
@@ -1073,6 +1103,28 @@ shaders to 45/45/67/67 AISA words with `uvec4`/`ivec4` i32 lanes and rejects
 implicit-LOD integer sampling (and the ICD rejects the matching graphics
 pipeline).  `texture_lod_rtl` remains green (960.23 s, 0/7,168 byte
 differences, nearest FS 18,409 / trilinear FS 26,601 cycles).
+
+**Increment 7 (G6.6h, bounded ASTC LDR) evidence.**  `tests/tmu/run.sh`
+passes with the sampling bench at 12,853 cycles / 586 line reads / 228
+instructions / 48 TLD / 13 TXL / 3,727 texel fetches / 64 bilinear + 59
+trilinear lanes / 36 faults / 3,597 hits / 586 misses (cache bench unchanged
+91 cycles).  The 35 directed blocks in `tests/astc_test_blocks.h` cover
+void-extent, 4x4/6x6/8x8, one/two partitions, dual-plane, all weight ranges
+including trit/quint, LDR CEM modes 0/1/4/5/6/8/9/10/12/13, sRGB, an ASTC mip
+ladder, and negative HDR/partition/reserved/void-extent/grid/weight-stream
+faults; `tests/run_tex_sim.py` completes 89 positive and 34 fault cases in
+198,942 cycles with zero mismatched words and directed Python checks for the
+void-extent, all-zero/all-up weight and sRGB endpoint-expansion contracts.
+On the Vulkan surface `texture_astc_host` passes in 0.05 s and
+`texture_astc_rtl` passes in 440.09 s: three 16x16 RTL draws (ASTC 4x4 UNORM
+nearest/bilinear and mip-level 1) match 256/256 pixels each, the
+RefBackend/RTL 3,072-byte image has zero byte differences, and the RTL reports
+raster 5,023 / FS 18,409 (nearest), 21,481 (bilinear), 18,409 (mip) / ROP
+8,096 cycles.  Full-level 4x4/6x6/8x8 transfer readback matches the uploaded
+blocks; partial-block/non-aligned copies are dropped; unsupported ASTC
+footprints (`5x4`/`8x6`/`10x10`/`12x12`), attachment/storage usage and an HDR
+CEM2 block fail loudly.  The existing `texture_lod_rtl` and
+`texture_integer_rtl` rows remain green with the ASTC decoder in the TMU.
 
 ### 5.9 ROP v2 through the host window (G6.4)
 
@@ -1237,7 +1289,7 @@ Useful environment knobs:
 
 | Area | Limit |
 |---|---|
-| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and per-attachment exact resolves, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 RGBA8 targets + shared D32 depth, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5 and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded axis-aligned 1/2/4-tap anisotropy at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results. No MSAA derivatives or elliptical anisotropy; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, ROP MSAA fast-clear, MRT+dynamic rendering, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), depth/stencil resolve, MSAA derivatives, elliptical anisotropy, cube/array/3D, ASTC, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
+| Graphics | The triangle/cube subset in §5 runs on the RTL: linear colour attachments in RGBA8, RGB10A2, sRGB8_ALPHA8 and RGBA16; D32/D24S8/D32S8 depth with all eight compares; nine ROP blend modes and per-channel masks; single front=back stencil with all eight compares/ops; static viewport/scissor, RTL 2×2 top-left coverage/scissor, culling, near/far + 2w clip, RTL 1/w/depth/smooth/noperspective interpolation, bounded derivatives, RTL 1× early-Z with conservative 8×8 Hi-Z and inclusive depth bounds/constant bias/clamp, fixed-pattern 4×/8× MSAA with per-sample depth/colour and per-attachment exact resolves, 1× MRT with 1..4 colour attachments and 4×/8× MRT for 1..4 RGBA8 targets + shared D32 depth, and lists/strips/fans plus the four adjacency topologies with UINT16/UINT32 indexed draws plus strip/fan/adjacency-strip primitive restart. G6.11 adds point lists, line lists and line strips (indexed line-strip restart and wide adjacency lines), point squares up to PointSize 64 in the raw RTL/model, half-open diamond-exit line coverage at width 1.0, and fixed-point butt-capped rectangular coverage for widths 1..8 in 1/16 steps with `lineWidthRange=[1,8]`/`lineWidthGranularity=1/16`. Framebuffers up to 128×128. TMU: RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC LDR 4x4/6x6/8x8 UNORM/sRGB and R8/R16/D16/D32 shadow, packed/strided mips with implicit `TEX.GRAD` LOD (UV derivatives, bias, integer minLod/maxLod) or explicit TXL, nearest/bilinear/trilinear, clamp/repeat/mirror/border, 2×2-linear compare PCF and bounded axis-aligned 1/2/4-tap anisotropy at that LOD; integer RGBA8 is nearest-only/one-mip/unfiltered with raw `uvec4`/`ivec4` results. No MSAA derivatives or elliptical anisotropy; derivative-producing fragments defer early-Z to late-Z. Render-pass/explicit clears use the ROP fast-clear. No per-sample shading, MSAA+stencil, MSAA with non-RGBA8, ROP MSAA fast-clear, MRT+dynamic rendering, MRT with an RGBA16 secondary target, partial per-attachment render-pass resolves (use vkCmdResolveImage per attachment), depth/stencil resolve, MSAA derivatives, elliptical anisotropy, cube/array/3D, ASTC HDR/3-4-partition/other footprints, geometry, multi-level/per-sample Hi-Z, slope-scaled depth bias, UINT8 indices, stippling, line joins beyond butt caps, MSAA wide lines or MSAA points/lines/line-adjacency, or culling of points/lines/line-adjacency; geometry/tessellation stages and adjacency with tessellation; at most two non-flat locations interpolate in RTL. Unsupported combinations fail loudly. |
 | Indirect commands | `vkCmdDrawIndirect`, `vkCmdDrawIndexedIndirect`, `vkCmdDispatchIndirect` and the bounded `vkCmdDraw*IndirectCount` forms read the argument block from the UMA image on the host at submit time (the RTL CP has no indirect fetch); the existing direct draw/dispatch path then runs in the model. `maxDrawIndirectCount = 64`; instancing supports `instanceCount` 1..64 and any 32-bit `firstInstance` whose range does not overflow. |
 | Dispatch shape | 1-D only: `grid = gx × 1 × 1`, `block = n × 1 × 1` (the RTL has a single GRID and BLOCK register).  Multi-dimensional dispatches are rejected. |
 | Workgroup size | ≤128 threads (4 warps × 32 lanes).  Larger blocks are rejected because the RTL would silently drop the extra threads. |

@@ -90,7 +90,7 @@ byte-exact rows are `geometry_staging_host` and `geometry_staging_rtl`.
 | Memory, buffers, images | One host-visible 256 MiB heap, buffers/map (**buffer device address** on RefBackend), 2D linear RGBA8 images (colour / transfer / **sampled** / **storage**) | BO-backed, tiling, more formats |
 | Command buffers, pipelines, descriptors | Compute subset (storage/uniform buffers, **bounded descriptor arrays**, push constants, **storage images**) + graphics subset (vertex/fragment pipelines, static state, combined image samplers); **indirect draw/indexed draw/dispatch and bounded indirect-count** | Full subset below |
 | Render pass / graphics | 1–4 colour attachments + optional shared depth, per-attachment load/store/clear, depth test/write, one subpass; fixed-pattern 4×/8× MSAA (1..4 RGBA8 targets + shared D32, per-attachment resolves); dynamic rendering (`VkRenderingInfo`, one colour + optional D32 depth, full-extent render area) through the same path; host reference rasterizer/RefBackend shaders, and (G6) the same `vkCmdDraw` on the RTL rasterizer + AISA stages + ROP for the triangle/cube subset | MRT with dynamic rendering, subpasses, depth resolve, non-RGBA8 MSAA, quads/lines |
-| Textures / samplers | **G6 software + RTL TMU increments 1–5 + G6.6g integer images:** sampled 2D images (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5 or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, explicit Lod 0 to `TEX`, and `OpImageFetch` to `TLD` (`TXL` for raw kernels). Integer `usampler2D`/`isampler2D` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC decode, and the TMU selects the mip | R8/RG8 integer formats, elliptical (ratio-based) anisotropy, cube/array/3D, ASTC, 4 TMUs/SM, MSAA derivatives, sRGB render targets |
+| Textures / samplers | **G6 software + RTL TMU increments 1–5 + G6.6g integer images + G6.6h ASTC LDR:** sampled 2D images (RGBA8 UNORM/sRGB/UINT/SINT, BC1..BC5, bounded ASTC 4x4/6x6/8x8 UNORM/sRGB or R8/R16/D16/D32 shadow) in a combined image sampler, nearest/linear filter, CLAMP_TO_EDGE/REPEAT/MIRRORED_REPEAT/CLAMP_TO_BORDER (three border colours), packed mip levels with derivative-based implicit LOD (bias + integer-quantized `minLod`/`maxLod` clamp) and trilinear blending; `OpImageSampleImplicitLod`/`OpImageSampleDrefImplicitLod` lower to class-5 `TEX.GRAD`, explicit Lod 0 to `TEX`, and `OpImageFetch` to `TLD` (`TXL` for raw kernels). Integer `usampler2D`/`isampler2D` sampling returns raw `uvec4`/`ivec4` words (nearest-only, one mip, no implicit LOD) with zero/sign extension of 8-bit channels. The RefBackend and the RTL path (per-CU TMU + 4 KiB 2-way texture cache) both execute them with perspective-correct UV; the RTL sampler uses the exact Q16.16 contract and exact BC/ASTC decode, and the TMU selects the mip | R8/RG8 integer formats, elliptical (ratio-based) anisotropy, cube/array/3D, other ASTC footprints/HDR/3-4 partitions, 4 TMUs/SM, MSAA derivatives, sRGB render targets |
 | Fences, semaphores | Synchronous submit, fence/event objects | Ring fence sequences + IRQ |
 | Query pools | Timestamp and occlusion pools: create/destroy, host and command-buffer reset, 32/64-bit results with availability, WAIT/PARTIAL bits; `timestampValidBits=64`, `timestampPeriod=1.0` (host ns / RTL cycles at the nominal 1 GHz model clock). Occlusion counts passed fragments (1x) or passed samples (4x/8x) exactly per draw/multi-draw range, with `occlusionQueryPrecise` advertised; GPU path is CP `QUERY_BEGIN`/`QUERY_END` + ROP 64-bit device-memory increment; pipeline-statistics pools remain rejected loudly. See §5.5 | Pipeline statistics, occlusion with geometry/conditional rendering |
 | SPIR-V | LLVM pipeline: compute with OpPhi/loops/barriers, fp16/int8/dot, `image2D` storage images (`OpImageRead`/`OpImageWrite`/`OpImageQuerySize`), **`PhysicalStorageBuffer` + `OpConvertUToPtr`/`OpConvertPtrToU`** (64-bit `LDG`/`STG`/`IMAD.WIDE`), **dynamic storage-buffer descriptor-array indexing**; vertex/fragment staging subset; `sampler2D` image sampling/fetch | wider SPIR-V 1.3 (matrices, helper functions, mipmapped image ops) |
@@ -221,7 +221,7 @@ binding additionally gets a 48-byte TEX descriptor at
 
 ### 5.1 Textures and samplers (G6 software increment)
 
-This increment makes sampled 2D images (RGBA8 UNORM/sRGB or BC1..BC5, with an
+This increment makes sampled 2D images (RGBA8 UNORM/sRGB, BC1..BC5 or the bounded ASTC LDR subset, with an
 optional packed mip ladder) usable from a fragment or compute shader. The host
 `RefBackend` is the reference; on `AURORA_VK_BACKEND=sim` the same descriptor
 and `TEX`/`TXL`/`TLD` ops execute in the RTL TMU (G6.6b/c/d), with the exact
@@ -229,7 +229,7 @@ Q16.16 fixed-point contract.
 
 | Piece | Implemented subset |
 |---|---|
-| Image | 2D, linear, mip levels 1..13 (a packed ladder), array layer 0. `VK_FORMAT_R8G8B8A8_UNORM`/`R8G8B8A8_SRGB`; block-compressed `BC1_RGBA_UNORM/SRGB`, `BC2_UNORM/SRGB`, `BC3_UNORM/SRGB`, `BC4_UNORM` and `BC5_UNORM` (sampled/transfer only; a compressed copy must cover the full mip level); **G6.6g** `R8G8B8A8_UINT`/`R8G8B8A8_SINT` (sampled/transfer only, exactly one mip level). `R8_UINT`/`R8G8_UINT` and the SINT variants are rejected loudly (the RTL format encoding is RGBA8-only). Uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout |
+| Image | 2D, linear, mip levels 1..13 (a packed ladder), array layer 0. `VK_FORMAT_R8G8B8A8_UNORM`/`R8G8B8A8_SRGB`; block-compressed `BC1_RGBA_UNORM/SRGB`, `BC2_UNORM/SRGB`, `BC3_UNORM/SRGB`, `BC4_UNORM` and `BC5_UNORM`; **G6.6h** bounded ASTC LDR `ASTC_4x4/6x6/8x8_UNORM/SRGB_BLOCK` (16-byte blocks, `ceil(w/bw)*ceil(h/bh)` block grid, sampled/transfer only; a compressed copy must cover the full mip level with zero offsets and `bufferRowLength=0`; other ASTC footprints are rejected loudly); **G6.6g** `R8G8B8A8_UINT`/`R8G8B8A8_SINT` (sampled/transfer only, exactly one mip level). `R8_UINT`/`R8G8_UINT` and the SINT variants are rejected loudly (the RTL format encoding is RGBA8-only). Uploaded per level with `vkCmdCopyBufferToImage`; barriers track the layout |
 | View | `VK_IMAGE_VIEW_TYPE_2D`, base mip 0, up to all image mips, layer 0, no swizzle |
 | Sampler | `VK_FILTER_NEAREST`/`VK_FILTER_LINEAR` (mag == min), `CLAMP_TO_EDGE`, `REPEAT`, `MIRRORED_REPEAT` and `CLAMP_TO_BORDER` on U/V/W (`mipmapMode` nearest/linear, `mipLodBias` in `[-8, 8]` as Q4.4; `maxSamplerLodBias` reports 8). **G6.6f:** implicit sampling computes the LOD from the fragment UV derivatives on the TMU, adds `mipLodBias`, then clamps to `[minLod, maxLod]`; the two clamps are stored as integer mip levels (`round(clamp(x, 0, 15))`, 15 = `VK_LOD_CLAMP_NONE`), a documented bounded quantization. CLAMP_TO_BORDER accepts transparent black, opaque black and opaque white. **G6.6e:** `compareEnable` with every `VkCompareOp` (0 NEVER..7 ALWAYS) and `anisotropyEnable` with `maxAnisotropy` 1/2/4 (`maxSamplerAnisotropy` reports 4). Anisotropy is the bounded U-axis filter (1/2/4 filtered taps inside one texel) evaluated at the sampled LOD, not elliptical filtering; compare+anisotropy is rejected, as are unnormalized coordinates and maxAnisotropy above 4. **G6.6g:** integer sampled images require `VK_FILTER_NEAREST`, nearest `mipmapMode`, one mip level, an integer border colour (`VK_BORDER_COLOR_INT_*`), and no compare/anisotropy; linear filtering, linear mipmapMode, float border colours, compare and anisotropy are rejected loudly at submit |
 | Descriptor | `VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER` (shader `sampler2D`/`sampler2DShadow`/`usampler2D`/`isampler2D`) and `SAMPLED_IMAGE`; `SAMPLER` is accepted but separate `texture2D`+`sampler` `OpSampledImage` lowering is rejected. The compiler records the SPIR-V sampled type and the ICD requires `usampler2D`↔`R8G8B8A8_UINT`, `isampler2D`↔`R8G8B8A8_SINT`, and float `sampler2D`↔non-integer formats |
@@ -244,20 +244,20 @@ dispatch time):
 | `0x00` | `u64` device address of texel (0,0) / first block |
 | `0x08` | `u32` width (1..4096) |
 | `0x0c` | `u32` height (1..4096) |
-| `0x10` | `u32` row pitch in bytes (for BC: bytes per 4-row block line) |
+| `0x10` | `u32` row pitch in bytes (for BC: bytes per 4-row block line; for ASTC: bytes per block row) |
 | `0x14` | `u32` filter (0 nearest, 1 linear) |
 | `0x18` | `u32` address mode U (0 clamp-to-edge, 1 repeat, 2 mirrored repeat, 3 clamp-to-border) |
 | `0x1c` | `u32` address mode V |
-| `0x20` | `u32` format (0 RGBA8_UNORM, 1 RGBA8_SRGB, 2 RGBA8_UINT, 3 RGBA8_SINT, 4/5 BC1 UNORM/SRGB, 6/7 BC2, 8/9 BC3, 10 BC4, 11 BC5, 12 R8_UNORM, 13 R16_UNORM, 14 D16_UNORM, 15 D32_SFLOAT) |
+| `0x20` | `u32` format (0 RGBA8_UNORM, 1 RGBA8_SRGB, 2 RGBA8_UINT, 3 RGBA8_SINT, 4/5 BC1 UNORM/SRGB, 6/7 BC2, 8/9 BC3, 10 BC4, 11 BC5, 12 R8_UNORM, 13 R16_UNORM, 14 D16_UNORM, 15 D32_SFLOAT, 16/17 ASTC 4x4 UNORM/SRGB, 18/19 ASTC 6x6 UNORM/SRGB, 20/21 ASTC 8x8 UNORM/SRGB) |
 | `0x24` | `u32` mip count (0/1 = one level, up to 13) |
-| `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride; BC strides must be block-aligned) |
+| `0x28` | `u32` bytes between mip levels (0 = packed ladder, else level i = base + i*stride; BC/ASTC strides must be block-aligned: 8/16 bytes) |
 | `0x2c` | `u32` flags: bit0 sRGB decode, bit1 trilinear mip blend, bits 2..3 border colour (0 transparent black, 1 opaque black, 2 opaque white), bits 4..5 anisotropy exponent (0 = 1x, 1 = 2x, 2 = 4x, 3 reserved), bit6 depth compare enable, bits 8..15 signed Q4.4 LOD bias, bits 16..18 `VkCompareOp` (0..7), bits 19..22 implicit `minLod` and bits 23..26 `maxLod` quantized to integer mip levels (15 = `VK_LOD_CLAMP_NONE`/mips-1) |
 
 Level 0 uses `width/height/row pitch`; level *i* has `max(1, width>>i)` ×
 `max(1, height>>i)` and a tightly packed row pitch of `width_i*bpp` (4 for
-RGBA8, 1/2/4 for R8/R16,D16/D32, or `ceil(width_i/4)*blockBytes` for BC) in
-the packed layout. The ICD writes exactly this ladder. Out-of-range formats,
-unaligned BC bases/pitches/strides, integer formats with linear filtering,
+RGBA8, 1/2/4 for R8/R16,D16/D32, or `ceil(width_i/bw)*blockBytes` for BC
+4x4 or ASTC 4x4/6x6/8x8) in the packed layout. The ICD writes exactly this ladder. Out-of-range formats,
+unaligned BC/ASTC bases/pitches/strides (8/16-byte block alignment), integer formats with linear filtering,
 sRGB/trilinear flags, mip levels, TXL or implicit LOD (`TEX.GRAD`),
 depth formats without compare, compare on a colour format, TLD/TXL with
 compare, compare+anisotropy, anisotropy code 3, anisotropy on
@@ -288,6 +288,36 @@ four nibbles expanded as `a*17`; BC4 returns R only and BC5 R/G. Filtering
 operates on the decoded RGBA8 values, and sRGB BC formats decode the filtered
 8-bit result exactly like the RGBA8 sRGB path.
 
+**Bounded ASTC LDR decode (G6.6h).** The exact integer contract is shared by
+the RTL TMU (`AstcDecode.scala`), the Python emulator (`sw/aurora_asm/astc.py`)
+and the RefBackend (`sw/vulkan/src/backend/astc_decode.h`). Supported formats
+are ASTC 4x4, 6x6 and 8x8, UNORM and sRGB (16-byte blocks; block address row
+`y/bh`, column `x/bw`, texel inside block `(x%bw, y%bh)`; the 16-byte block is
+extracted from the resident 64-byte cache line without a second fetch). The
+supported block subset is: 2D LDR void-extent blocks (UNORM16 colour, reserved
+bits 10..11 must be 1, dynamic-range bit 9 must be 0, extent coordinates
+validated or all-ones); every valid 2D block mode whose weight grid fits the
+footprint and whose weight stream is 24..96 bits with at most 64 weights; all
+12 weight ranges (bits/trit/quint combinations), exact integer-sequence
+decoding/unquantization, 1 or 2 partitions (hash52 pattern selection, shared
+CEM or class/M per-partition 6-bit CEM selector with M1 below the weights),
+dual-plane weights with the 2-bit CCS selector, and LDR endpoint modes
+0, 1, 4, 5, 6, 8, 9, 10, 12 and 13 (luminance/RGB/RGBA direct, base+offset,
+base+scale, blue contraction and clamping). Weight infill uses the ASTC
+fixed-point bilinear formula (`Ds = (1024 + floor(bw/2))/(bw-1)`, grid-space
+4:4 corners, `w00..w11` with rounding +8) and endpoint interpolation uses
+`C = floor((C0*(64-i) + C1*i + 32)/64)` with 16-bit `C0/C1` expanded by bit
+replication (`(c<<8)|c`) in linear mode and `(c<<8)|0x80` for sRGB RGB
+endpoints; the top 8 bits feed the same filtering/sRGB-LUT path as BC.
+Filtering happens on the decoded RGBA8 values in encoded space, exactly like
+BC. HDR endpoint modes (2, 3, 7, 11, 14, 15), HDR void-extent blocks, 3/4
+partitions, reserved/illegal block encodings, weight grids exceeding the
+footprint and insufficient endpoint bits are rejected deterministically with
+descriptor/block fault code 1 (RefBackend `IllegalInstruction`, emulator
+`AstcError`/`ILLEGAL_INSTRUCTION`) rather than returning garbage. Only the
+advertised ASTC formats are exposed by the ICD; unsupported footprints (5x4,
+8x5, 10x10, 12x12, ...) and attachment/storage usage are rejected loudly.
+
 Limits are deliberate and documented rather than silent: the shader can now
 compute `dFdx`/`dFdy`, but the TMU does not consume them, so
 `OpImageSampleExplicitLod`, gradient and offset sampling are still rejected at
@@ -297,8 +327,10 @@ stand-in until derivative LOD is wired to the TMU). G6.6e adds depth compare
 fixed-LOD 1/2/4-tap U-axis anisotropy filter (there is still no
 derivative-based elliptical anisotropy). There are no cube/3D/array/multisample
 images, no separate samplers, and no integer formats beyond RGBA8 UINT/SINT
-(nearest-only, one mip; R8/RG8 integer formats are rejected loudly). ASTC is
-deferred; BC1..BC5 are implemented.
+(nearest-only, one mip; R8/RG8 integer formats are rejected loudly). BC1..BC5
+and the bounded ASTC LDR 2D subset above are implemented; ASTC HDR endpoint
+modes, 3/4 partitions, 3D/array/cube ASTC, other footprints and the full
+ASTC profile remain out of scope and fail loudly.
 sRGB decode is applied to the filtered 8-bit result (including alpha), so
 bilinear sRGB edges are a documented approximation; linear-space filtering
 and ROP sRGB encode are deferred.
