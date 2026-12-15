@@ -26,10 +26,13 @@ PKT_TIMESTAMP = 7
 PKT_WRITE_REG = 8
 PKT_QUERY_BEGIN = 9
 PKT_QUERY_END = 10
+PKT_COND_BEGIN = 11
+PKT_COND_END = 12
 
 PKT_SUPPORTED_OPCODES = (
     PKT_NOP, PKT_DISPATCH, PKT_DRAW, PKT_FENCE,
     PKT_WAIT, PKT_TIMESTAMP, PKT_WRITE_REG, PKT_QUERY_BEGIN, PKT_QUERY_END,
+    PKT_COND_BEGIN, PKT_COND_END,
 )
 PKT_OPCODE_BITMAP = sum(1 << op for op in PKT_SUPPORTED_OPCODES)
 
@@ -43,6 +46,8 @@ PKT_CAP = (
 
 FLAG_FENCE_AFTER = 1 << 0
 FLAG_IRQ_ON_COMPLETE = 1 << 1
+# COND_BEGIN only: invert the 32-bit predicate test.
+FLAG_COND_INVERTED = 1 << 2
 
 FAULT_BAD_CONFIG = 0x42
 FAULT_PKT_BAD_TYPE = 0x4C
@@ -106,6 +111,14 @@ def query_begin(address: int, flags: int = 0) -> list[int]:
 
 def query_end(address: int, flags: int = 0) -> list[int]:
     return packet(PKT_QUERY_END, _u64_words(address) + [flags])
+
+
+def cond_begin(address: int, flags: int = 0) -> list[int]:
+    return packet(PKT_COND_BEGIN, _u64_words(address) + [flags])
+
+
+def cond_end(flags: int = 0) -> list[int]:
+    return packet(PKT_COND_END, [0, 0, flags])
 
 
 def bytes_le(words: list[int]) -> bytes:

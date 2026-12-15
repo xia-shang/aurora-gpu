@@ -865,6 +865,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.CP_PKT_FAULTS.U(16.W) -> cp.io.pktStats.faults,
       HostRegs.CP_CTX_FAULT_PKT_HDR.U(16.W) -> cpSelFaultEv.packetHeader,
       HostRegs.CP_CTX_FAULT_PKT_OFF.U(16.W) -> cpSelFaultEv.packetOffset,
+      HostRegs.CP_CTX_COND.U(16.W) ->
+        Cat(0.U(28.W), cpSelStatus.condPredicate, cpSelStatus.condInverted,
+            cpSelStatus.condSkip, cpSelStatus.condActive),
       // G7.6b precise fault evidence (CP per context, CU0 sticky).
       HostRegs.CP_CTX_FAULT_PC.U(16.W) -> cpSelFaultEv.pc,
       HostRegs.CP_CTX_FAULT_ADDR_LO.U(16.W) -> cpSelFaultEv.addr(31, 0),

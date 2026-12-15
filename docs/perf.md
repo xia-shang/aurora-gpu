@@ -558,6 +558,19 @@ or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
 
+G6.9c conditional rendering is a CP predicate read plus skip state, not a new
+pipeline stage: `COND_BEGIN` issues one 64-byte-line read of the 32-bit
+predicate word (translated when CP-VM is enabled), and while skipping no
+descriptor fetch, launch, rasterizer, fragment shader or ROP job runs for
+skipped `DISPATCH`/`DRAW` commands. Fences, head retirement and query commands
+still progress; `CP_CTX_COND` reports active/skip/inverted/predicate bits.
+The Vulkan SimBackend issues one `COND_BEGIN` (and one `COND_END`) CP script
+per begin/end command and skips the corresponding backend work when the CP
+decides skip; RefBackend reads the same 32-bit device-memory word. In the
+`conditional_rtl` differential each `COND_BEGIN`/`COND_END` command measured
+79 CP cycles, and an enabled 8×8 conditional draw still ran raster 1,951 / FS
+2,025 / ROP 1,952 cycles while skipped draws emitted no raster/FS/ROP work.
+
 G6.9b occlusion queries use `ROP_QUERY_ADDR` to arm a 64-bit device-memory
 result counter on the final ROP job of a draw. The ROP adds its exact
 passed-fragment count (1x) or passed-sample count (4x/8x) to the little-endian
@@ -648,23 +661,26 @@ are not cleared by `PERF_CTL.clear`.
 The legacy physical context path (`ptEnable=0`) bypasses the CP-VM unit, so
 these counters stay at zero for existing physical ring traffic.
 
-### 3.8 Command-processor packet-stream window (`0x1640..0x165c`, A1b)
+### 3.8 Command-processor packet-stream and conditional-status window (`0x1640..0x1663`, A1b/G6.9c)
 
 The A1b window exposes the additive packet-stream ABI (`docs/cp-abi.md`
-§2.1/§9.8). It sits in the free tail after the CP-VM block and is selected by
-`CP_CTX_SEL` for context-scoped rows. These registers are free-running since
-block reset and are not cleared by `PERF_CTL.clear`.
+§2.1/§9.8); the G6.9c conditional-status word follows it at `0x1660`. The
+block sits in the free tail after the CP-VM block and is selected by
+`CP_CTX_SEL` for context-scoped rows. Packet counters are free-running since
+block reset and are not cleared by `PERF_CTL.clear`; `CP_CTX_COND` mirrors the
+selected context's live conditional state.
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | capability/version: `[7:0]` version 1, `[11:8]` header type 3, `[19:12]` max payload dwords 16 (`0x00010301`) |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x7e7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END) |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x1fe7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END/COND_BEGIN/COND_END) |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing: bit0 0 = legacy ring (reset default), 1 = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | decoded packet commands (header+payload accepted into decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | payload dwords consumed by decoded packets |
 | `0x1654` | `CP_PKT_FAULTS` | RO | packet validation faults (`0x4c..0x51`) |
 | `0x1658` | `CP_CTX_FAULT_PKT_HDR` | RO | selected context: raw 32-bit header of the last packet validation fault |
 | `0x165c` | `CP_CTX_FAULT_PKT_OFF` | RO | selected context: ring byte offset of that faulted packet header |
+| `0x1660` | `CP_CTX_COND` | RO | selected context conditional state: bit0 active, bit1 skipping, bit2 latched inverted flag, bit3 last predicate nonzero |
 
 `CP_PKT_PACKETS` and `CP_PKT_PAYLOAD_DWORDS` increment when a validated packet
 enters command decode (so a preempted/resumed DISPATCH is counted once);

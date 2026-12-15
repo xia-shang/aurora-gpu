@@ -822,6 +822,18 @@ add_dependencies(test_occlusion shader_depth_tri_vert shader_depth_tri_frag
   shader_occ_discard_frag)
 add_test(NAME occlusion_host COMMAND test_occlusion)
 
+# G6.9c conditional rendering: VK_EXT_conditional_rendering with a 32-bit
+# device-memory predicate, inverted flag, occlusion-query gating and compute
+# dispatch on the host reference backend.
+add_executable(test_conditional tests/test_conditional.cpp)
+target_include_directories(test_conditional PRIVATE "${VULKAN_INCLUDE_DIR}")
+target_link_libraries(test_conditional PRIVATE vulkan_aurora)
+target_compile_definitions(test_conditional PRIVATE
+  AURORA_SPV_DIR="${DEMO_SPV_DIR}")
+add_dependencies(test_conditional shader_triangle_vert shader_triangle_frag
+  shader_vecadd)
+add_test(NAME conditional_host COMMAND test_conditional)
+
 add_executable(test_mrt_msaa tests/test_mrt_msaa.cpp)
 target_include_directories(test_mrt_msaa PRIVATE "${VULKAN_INCLUDE_DIR}")
 target_link_libraries(test_mrt_msaa PRIVATE vulkan_aurora)
@@ -1355,6 +1367,18 @@ if(Python3_Interpreter_FOUND)
   set_tests_properties(occlusion_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 7200
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+  # G6.9c conditional rendering host/RTL differential plus raw CP predicate
+  # fault 0x54. Skips (77) without AURORA_SIM.
+  add_test(NAME conditional_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_conditional_rtl.py"
+            "$<TARGET_FILE:test_conditional>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}")
+  set_tests_properties(conditional_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1800
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
   set_tests_properties(assembler_rtl cull_rtl raster_rules_rtl
                        primitives_rtl wide_lines_rtl adjacency_rtl

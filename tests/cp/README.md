@@ -81,7 +81,11 @@ sequences, ring wrap-around, a translated VA packet ring (`ptEnable=1`),
 simultaneous legacy and packet contexts, and the negative matrix with
 precise fault codes/evidence and clearFault/reset recovery (`0x4c` bad type,
 `0x4d` bad opcode, `0x4e` zero/oversized/mismatched count, `0x4f` truncated,
-`0x50` wrap, `0x51` bad flags, `0x42` non-dword ring alignment).
+`0x50` wrap, `0x51` bad flags, `0x42` non-dword ring alignment). The G6.9c
+conditional phase covers `COND_BEGIN`/`COND_END` skip/run/invert, query and
+fence progression during skip, nested `0x40`, misaligned predicate `0x54`,
+CP-VM-unmapped predicate `0x53` and a translated predicate read that runs the
+following DISPATCH.
 
 ## Run
 

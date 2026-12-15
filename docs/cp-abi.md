@@ -49,7 +49,8 @@ ring). Setting it selects Aurora's own type-3-style packet stream (§2.1): a
 32-bit header (`type`/payload `count`/`opcode`) followed by payload dwords.
 The legacy ring, its 16-byte alignment, its fault codes and the reset default
 are unchanged. The packet stream currently ports NOP, DISPATCH, DRAW, FENCE,
-WAIT, TIMESTAMP and WRITE_REG onto the same descriptor/execution paths, with
+WAIT, TIMESTAMP, WRITE_REG, QUERY_BEGIN/END and COND_BEGIN/END onto the same
+descriptor/execution paths, with
 precise packet validation faults (`0x4c..0x51`), CP-VM translation of packet
 header/payload lines when `ptEnable=1`, a capability/version window
 (`CP_PKT_*`, §9.8) and host-side packet-builder helpers
@@ -194,8 +195,9 @@ translated before the physical `mem` request is issued:
 - **Translated accesses:** ring header line fetch (`ringBase + ringOffset`),
   packet header and payload line fetches in packet mode (§2.1), each 32-byte
   descriptor granule (`descriptorAddress + 32*chunk`), the `TIMESTAMP`
-  destination and the `QUERY_BEGIN` result address (`payload`) are translated
-  through the active context's `satp`
+  destination, the `QUERY_BEGIN` result address and the `COND_BEGIN`
+  predicate address (`payload`) are translated through the active context's
+  `satp`
   (MODE/ASID/root, §9.4). The 40-bit logical address is
   zero-extended into the 64-bit Sv39 container, so bit 39 set is
   non-canonical and faults with detailed code 1. The translation preserves the
@@ -363,12 +365,15 @@ struct AuroraPacketHeader {  /* 32-bit little-endian */
   `0x4e`.
 - The 16-bit packet opcode uses the same numeric values as the legacy
   command opcodes. Unsupported opcodes (including legacy COPY/FILL) fault
-  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10 (`0x7e7`;
-  G6.9b adds `QUERY_BEGIN`/`QUERY_END`).
+  `0x4d`. Supported opcode bitmap: bits 0, 1, 2, 5, 6, 7, 8, 9, 10, 11, 12
+  (`0x1fe7`; G6.9b adds `QUERY_BEGIN`/`QUERY_END`, G6.9c adds
+  `COND_BEGIN`/`COND_END`).
 - The final payload dword is the flags word: bit 0 is legacy `fence-after`
-  and bit 1 is `irq-on-complete`. Bits `[31:2]` are reserved and must be
-  zero; a non-zero reserved bit faults `0x51`. `DRAW` still fences at
-  completion in addition to these flags.
+  and bit 1 is `irq-on-complete`; bit 2 is legal only on `COND_BEGIN` and
+  selects the inverted-predicate test. Bits `[31:3]` are reserved and must be
+  zero, and bit 2 on any other opcode also faults `0x51`. `DRAW` still fences
+  at completion in addition to these flags; a skipped `DRAW` retires through
+  that same fence path.
 - Ring pointers in packet mode are 4-byte (dword) aligned; `ringBase`,
   `ringSize`, free-running head/tail and the overrun rule `(tail - head) >
   ringSize` (`0x42`) are otherwise identical to the legacy ring. A packet
@@ -397,13 +402,17 @@ value split into low/high dwords):
 | 8 | `WRITE_REG` | 3 | `[value, offset, flags]` | Write `scratch[offset]` if `offset < 8` |
 | 9 | `QUERY_BEGIN` | 3 | `[addr_lo, addr_hi, flags]` | Zero the u64 result at `addr` and arm it as the active occlusion range for following `DRAW`s |
 | 10 | `QUERY_END` | 3 | `[addr_lo, addr_hi, flags]` | Clear the active range (idempotent; result was already accumulated by the ROP) |
+| 11 | `COND_BEGIN` | 3 | `[pred_lo, pred_hi, flags]` | Read the 32-bit predicate at `pred`, evaluate run/skip and arm conditional skip until `COND_END` (flag bit 2 inverts) |
+| 12 | `COND_END` | 3 | `[0, 0, flags]` | Clear the context's conditional state (idempotent) |
 | other | — | — | — | Fault `0x4d` |
 
 For DISPATCH/DRAW the descriptor address must still be 32-byte aligned and
 fit in the 40-bit device address space (`0x41` on a bad descriptor); the
 descriptor body and its validation are unchanged from §4/§5. For TIMESTAMP
 and QUERY_BEGIN/QUERY_END the address must be 8-byte aligned and inside one
-64-byte line (`0x41` otherwise). Packets have no inline descriptors and no
+64-byte line (`0x41` otherwise). For COND_BEGIN the predicate address must be
+4-byte aligned and fit the device address space (`0x54` otherwise). Packets
+have no inline descriptors and no
 indirect-buffer opcode
 yet; `COPY`/`FILL` remain unimplemented. After validation the decoded fields
 feed the same `sDecode`/descriptor/execution/retire path as legacy commands,
@@ -435,12 +444,17 @@ context and restarts from head 0. Legacy fault codes are unchanged.
 | 8 | `WRITE_REG` | 0 | `(offset << 32) \| value`; write `scratch[offset]` if `offset < 8` |
 | 9 | `QUERY_BEGIN` | 0 | 8-byte-aligned u64 result address; zero it and arm the context's occlusion query range |
 | 10 | `QUERY_END` | 0 | 8-byte-aligned u64 result address; clear the context's active occlusion query range |
+| 11 | `COND_BEGIN` | 0 | 4-byte-aligned 32-bit predicate address; read/evaluate run/skip and arm conditional skip until `COND_END` |
+| 12 | `COND_END` | 0 | Clear the context's conditional state (idempotent) |
 | other | — | — | Fault `0x40` |
 
 `flags` bit 0 (`fence-after`) makes any command retire by setting
 `fenceAck = max(fenceAck, fenceSeq)` and raising the fence IRQ. Bit 1
-(`irq-on-complete`) sets the done IRQ on retirement. `DRAW` always fences at
-the end in addition to these flags.
+(`irq-on-complete`) sets the done IRQ on retirement. On `COND_BEGIN` bit 2
+(`COND_INVERTED`) inverts the predicate test and `COND_END` requires bits
+`[15:2]` zero; other legacy commands ignore reserved flag bits above bit 1
+(matching the pre-G6.9c ABI). `DRAW` always fences at the end in addition to
+these flags (also when the command is skipped by conditional rendering).
 
 Strict size checking is deliberate: a mismatch faults instead of guessing.
 
@@ -637,6 +651,32 @@ asynchronous overlapping queries.
 `offset < 8`, then retires. Other offsets are ignored. This is a debug command,
 not a general CSR write path; it cannot corrupt the CP configuration.
 
+### 6.5 COND_BEGIN/COND_END conditional skip (G6.9c)
+
+`COND_BEGIN addr` is the hardware conditional-rendering predicate check. `addr`
+must be 4-byte aligned and fit the device address space; a bad/misaligned
+predicate address faults `0x54` with the command payload latched in the
+context's fault evidence (`opcode = 11`, `access = 1`). The CP issues a real
+64-byte-line memory read through its memory master (when `ptEnable=1` the
+predicate address is first translated by the CP-VM unit; a translation fault
+reports `0x53` and leaves the head unchanged), selects the addressed 32-bit
+word, and computes `run = (word != 0) ^ inverted` where `inverted` is flags
+bit 2. It then retires with the context's conditional state active.
+
+While conditional skip is active, following `DISPATCH` and `DRAW` commands
+are skipped: the CP validates only the header size/payload and advances the
+head without fetching the descriptor or starting the launch/raster/FS/ROP
+engines. `DRAW` still retires through the normal `sFence` path so its fence
+sequence/IRQ behavior is preserved. `NOP`, `FENCE`, `WAIT`, `TIMESTAMP`,
+`WRITE_REG` and `QUERY_BEGIN`/`QUERY_END` still execute normally (so a skipped
+draw cannot increment an active occlusion query, while the query command
+itself zeroes/arms/ends its result slot). `COND_END` clears the active/skip
+state and retires; it is idempotent like `QUERY_END` (the simulator issues
+each Vulkan conditional boundary as its own CP invocation). A nested
+`COND_BEGIN` while the context is already conditional faults `0x40`. The
+per-context status is readable from `CP_CTX_COND` (§9.8): bit0 active,
+bit1 skipping, bit2 latched inverted flag, bit3 last predicate nonzero.
+
 ## 7. Fences, interrupts and faults
 
 `fenceAck[i]` is monotonic per context; it never decreases. Contexts have
@@ -679,6 +719,8 @@ Fault codes:
 | `0x50` | packet straddles the ring wrap boundary (A1b, §2.1) |
 | `0x51` | reserved/non-zero packet flags bits (A1b, §2.1) |
 | `0x52` | CP-VM fault on `QUERY_BEGIN` result-address translation (G6.9b, §1.2.1/§6.4) |
+| `0x53` | CP-VM fault on `COND_BEGIN` predicate-address translation (G6.9c, §1.2.1/§6.5) |
+| `0x54` | bad `COND_BEGIN` predicate address (out of range or not 4-byte aligned; G6.9c, §6.5) |
 
 The CP-VM fault codes are separate from CU/AISA faults and from the CU MMU
 `MMU_FAULT` window. Their detailed walker code is latched in the per-context
@@ -759,7 +801,9 @@ G7 bank. Fields:
 - `PC/lane/warp/address` come from the CU completion (`WgDone`) for a launch
   fault. A CP-originated fault has no CU record; those fields read 0, except
   that an A1a CP-VM fault records the faulting virtual address in `ADDR` and
-  `access` = 1 (load, ring/descriptor read) or 2 (store, `TIMESTAMP`).
+  `access` = 1 (load, ring/descriptor/query-cond predicate read) or 2 (store,
+  `TIMESTAMP`). A `0x54` bad `COND_BEGIN` address also records that predicate
+  address in `ADDR` with `access = 1`.
 - `CP_CTX_FAULT_INFO` bits `[24:17]` carry the detailed CP-VM walker fault
   code (0 for non-CP-VM faults): 1 non-canonical, 2 invalid PTE, 3 permission,
   4 reserved, 5 misaligned superpage, 6 bad `satp`, 7 A/D, 8 privilege.
@@ -1169,7 +1213,8 @@ from the L1D/L1I/early-Z/Hi-Z/MCU/preemption blocks.
 
 **Precise CP-VM faults.** A CP-VM fault latches the faulting context's
 `CP_CTX_FAULT` as `0x49` (ring header), `0x4a` (descriptor), `0x4b`
-(`TIMESTAMP`) or `0x52` (`QUERY_BEGIN` result address), does **not** advance
+(`TIMESTAMP`), `0x52` (`QUERY_BEGIN` result address) or `0x53` (`COND_BEGIN`
+predicate address), does **not** advance
 that context's head, does not issue a physical data request or consume
 garbage, and sets the context's fault IRQ;
 other contexts keep draining. `CP_CTX_FAULT_ADDR_*` carries the faulting
@@ -1191,20 +1236,24 @@ selected CP context before enabling a queue.
 
 ### 9.8 Packet-stream capability, mode, counters and fault evidence (A1b)
 
-The A1b MMIO window sits in the free tail `0x1640..0x165f` after the A1a
+The A1b MMIO window sits in the free tail `0x1640..0x1663` after the A1a
 `CP_VM_*` block and before the primitive-assembler window at `0x2000`.
 Context-scoped rows are selected by `CP_CTX_SEL` like the rest of the CP bank.
+`CP_CTX_COND` at `0x1660` is the G6.9c conditional-rendering status word added
+at the end of this block (packet window ends at `0x1660`, condition window
+`0x1660..0x1663`).
 
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | packet ABI capability/version: `[7:0]` version (`1`), `[11:8]` header type (`3`), `[19:12]` max payload dwords (`16`). Reset value `0x00010301` |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10 = `0x7e7` |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet-opcode bitmap: bits 0,1,2,5,6,7,8,9,10,11,12 = `0x1fe7` |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing mode: bit0 `0` = legacy 16-byte ring (reset default), `1` = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | free-running count of decoded packet commands (header+payload accepted into command decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | free-running count of payload dwords consumed by decoded packets |
 | `0x1654` | `CP_PKT_FAULTS` | RO | free-running count of packet validation faults (`0x4c..0x51`) |
 | `0x1658` | `CP_CTX_FAULT_PKT_HDR` | RO | selected context: raw 32-bit header word of the last packet validation fault (0 if none/cleared) |
 | `0x165c` | `CP_CTX_FAULT_PKT_OFF` | RO | selected context: ring byte offset of that faulted packet header |
+| `0x1660` | `CP_CTX_COND` | RO | selected context conditional state: bit0 active, bit1 skipping, bit2 latched inverted flag, bit3 last predicate nonzero |
 
 `CP_PKT_PACKETS`/`CP_PKT_PAYLOAD_DWORDS` count packets at decode time (a
 preempted and resumed DISPATCH is counted once); `CP_PKT_FAULTS` increments on
@@ -1218,7 +1267,8 @@ the offsets.
 **Packet producers and firmware scope.** `tests/packet_builder.py` is the
 reference host-side helper (`header()`, `nop()`, `dispatch()`, `draw()`,
 `fence()`, `wait()`, `timestamp()`, `write_reg()`, `query_begin()`,
-`query_end()`), and the C++ benches carry their own equivalent builders. A2 adds firmware-side packet framing control:
+`query_end()`, `cond_begin()`, `cond_end()`), and the C++ benches carry their
+own equivalent builders. A2 adds firmware-side packet framing control:
 the MCU `CP_CTX_RING_MODE` register (`0x100`, selected by `CP_CTX_SEL`) is
 programmed from a queue descriptor's framing flag, so a scheduler-owned queue
 can run a host/GPU-memory-built packet stream (covered by `--mcu-test`). There
@@ -1316,7 +1366,11 @@ line payload fetch), simultaneous legacy+packet contexts, and the negative
 matrix: bad type `0x4c`, bad opcode `0x4d`, zero/oversized/mismatched count
 `0x4e`, truncated `0x4f`, wrap `0x50`, bad flags `0x51` and non-dword ring
 alignment `0x42`, each with head preservation, header/offset/opcode evidence
-and clearFault/reset recovery. A passing run prints
+and clearFault/reset recovery. The G6.9c phase adds packet-ring conditional
+skip/run/invert with QUERY_BEGIN/END still executing and fence/head progress,
+nested `COND_BEGIN` (`0x40`), misaligned predicate `0x54` address evidence,
+CP-VM unmapped predicate `0x53` evidence, and a CP-VM translated nonzero
+predicate read that executes the following `DISPATCH`. A passing run prints
 `CP packet test: 0 failure(s), ... packets, ... payload dwords, ... faults`
 and `PASS`.
 
