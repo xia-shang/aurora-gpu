@@ -143,6 +143,30 @@ A CU is an independent SIMT processor with:
 - 32 KiB 2-way L1 data cache (64-byte lines, two 32-byte sectors, four MSHRs), 8 KiB L1 instruction cache; both use 64-byte lines.
 - TLB (32 entries) and a page-table walker request port to the MMU.
 
+**Shader clusters (A3, first increment).** `AuroraConfig.clusterCUs` groups
+`clusterCUs` contiguous CUs into one *shader cluster* (`numCU` must be a
+multiple of `clusterCUs`; the architectural default is one cluster of 2 CUs,
+the fast simulation model uses 1 CU per cluster). Each CU in a cluster is still
+a complete shader core with its own L1I/L1D, 32 KiB LDS, MMU and wave32
+streams; the cluster is a configuration/telemetry grouping, not a shared
+per-cluster memory or export block yet. The wide model
+(`AURORA_WIDE_SIM=1`) is 2 CUs in one cluster with `warpsPerCU=4` and
+`lsuSlots=4`; the fast model stays 1 CU x 2 warps with 2 LSU slots.
+
+A resident warp is one architectural **wave32 stream** (32 lanes). The CU
+currently has **one 32-lane SIMD datapath and one issue slot per cycle**, so
+its resident wave32 streams are time-multiplexed on that datapath by the
+ready-mask scheduler; four resident warps do not mean four physical SIMD32
+pipelines. The wide model can have all four warps issue-ready and up to four
+memory instructions outstanding (four LSU slots), but still issues at most one
+warp instruction per CU per cycle. True per-SIMD32 datapaths, the scalar
+unit/SGPR split, vector-RF banking, the export bus and the wave64 compute-only
+option remain future A3 work. Evidence is in docs/06 §9: the wide model
+matches the fast model and emulator on the kernel corpus (including block-128
+4-warp workgroups on both CUs), all 27 checked aggregate counters sum the two
+per-CU windows, and the `cluster_grid` multi-workgroup kernel runs 10,055
+grid cycles on the fast model vs 5,052 on the wide model (1.99x).
+
 ### 2.1 Scheduling
 
 Warps are scheduled among *ready* warps by a ready-mask scheduler: round-robin
@@ -156,8 +180,11 @@ by default, with an optional GTO (greedy-then-oldest) policy selected by
 - it has been parked behind a busy single-outstanding LSU, or all lanes have
   exited.
 
-The scheduler holds one instruction in flight per warp and issues one warp
-instruction per cycle. With `AuroraConfig.backgroundMemory` (default) the LSU
+The ready mask covers every resident warp (`warpsPerCU=4` in the wide model;
+the GTO/round-robin unit benches exercise all four warps). The scheduler holds
+one instruction in flight per warp and issues one warp instruction per cycle,
+so the four wave32 streams are time-multiplexed on the CU's single SIMD
+datapath. With `AuroraConfig.backgroundMemory` (default) the LSU
 keeps the in-flight access in a separate state machine, so other ready warps can
 still issue ALU/FP/control instructions while one warp waits; the scoreboard
 records exactly which warp owns the access and the PMU counts long-scoreboard
@@ -335,7 +362,9 @@ gating) are G7 work.
 | Parameter | Default | Notes |
 |---|---|---|
 | `numCU` | 2 | 1–16 |
-| `warpsPerCU` | 4 | power of two |
+| `clusterCUs` | 2 | shader-cluster grouping: `numCU` must be a multiple; each cluster groups complete CUs |
+| `warpsPerCU` | 4 | power of two; resident wave32 streams per CU (time-multiplexed on one SIMD datapath) |
+| `lsuSlots` | 2 | independent LSU instruction slots (1/2/4); wide model uses 4 |
 | `smemBanks` | 32 | 4-byte banks; must divide `smemBytes/4` |
 | `gto` | false | round-robin default; GTO age-based hook |
 | `backgroundMemory` | true | decouple the single-outstanding LSU from issue |
@@ -346,10 +375,23 @@ gating) are G7 work.
 | `addrBits` | 40 | physical address |
 | `fbWidth × fbHeight` | 256 × 256 | not wired into `AuroraTop`; raster MMIO sets the demo size |
 
-The Verilator `Generator` and the SoC generator override the defaults:
-`numCU=1`, `warpsPerCU=2`, `useMMA=false` to keep the C++ model bounded;
-the SoC build additionally sets `useMmu=true`. The synthesizable default keeps
-2 CUs × 4 warps with MMA enabled, `useMmu=false` and the coalescer enabled.
+The Verilator `Generator` and the SoC generator override the defaults to keep
+the fast C++ model bounded: the default fast system model is `numCU=1`,
+`clusterCUs=1`, `warpsPerCU=2`, `lsuSlots=2`, `useMMA=false`; the SoC build
+additionally sets `useMmu=true`. The synthesizable default keeps 2 CUs in one
+`clusterCUs=2` cluster × 4 warps with MMA enabled, `useMmu=false` and the
+coalescer enabled.
+
+| Build profile | Selection | numCU | clusterCUs | warpsPerCU | lsuSlots | Output |
+|---|---|---|---|---|---|---|
+| fast (**default**) | none | 1 | 1 | 2 | 2 | `build/rtl`, `build/rtl-blocks`, `build/obj_dir/aurora_sim` |
+| wide shader cluster | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` | 2 | 2 | 4 | 4 | `build/rtl-wide`, `build/rtl-blocks-wide`, `build/obj_dir_wide/aurora_sim` |
+| MMA opt-in (legacy) | `AURORA_MMA_SIM=1` | 1 | 1 | 2 | 2 | `build/rtl-mma`, `build/rtl-blocks`, `build/obj_dir_mma/aurora_sim_mma` |
+
+`AURORA_NUM_CU`, `AURORA_CLUSTER_CUS`, `AURORA_WARPS` and `AURORA_LSU_SLOTS`
+override individual `SimConfig` knobs for directed builds. `CLUSTER_INFO`
+(`0x143c`) reads back `[7:0]=clusterCUs`, `[15:8]=numClusters`, and the perf
+trace `config` object carries `cluster_cus`/`num_clusters`.
 
 ## 8. Verification strategy
 

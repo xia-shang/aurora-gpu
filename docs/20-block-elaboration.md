@@ -171,11 +171,12 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 76 | 1 | 9 | match |
-| `GpuMcu` | 147 | 1 | 38 | match |
-| `CP` (`CommandProcessor`) | 179 | 1 | 46 | match |
-| `ROP` | 35 | 1 | 8 | match |
-| `CU` (`ComputeUnit`) | 121 | 1 | 3 | match |
+| `L2` | 111 | 1 | — | match |
+| `GpuMcu` | 195 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 321 | 1 | — | match |
+| `ROP` | 92 | 1 | — | match |
+| `CU` (`ComputeUnit`, fast) | 167 | 1 | — | match |
+| `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
 
 The standalone blocks keep ports that firtool drops from the monolithic
 instance (unused or optimised away in context); the top connects all of them,
@@ -207,6 +208,11 @@ SKIP_RTL=1 scripts/build_sim.sh          # or without SKIP_RTL to do 1+2 first
 BLOCK_JOBS=4 scripts/build_sim.sh        # same, with parallel block generation
 scripts/build_sim.sh --parallel 4
 
+# Wide A3 shader-cluster model (2 CUs x 4 warps in one cluster) in its own
+# rtl-wide / rtl-blocks-wide / obj_dir_wide directories:
+AURORA_WIDE_SIM=1 scripts/build_sim.sh
+python3 tests/run_cluster_sim.py
+
 # 4. Fallback / A/B: the original fully-elaborated top.
 scripts/sbt.sh hw "runMain aurora.Generator build/rtl-monolithic --monolithic"
 AURORA_MONOLITHIC=1 scripts/build_sim.sh
@@ -227,6 +233,9 @@ Files:
 | `hw/build/rtl/AuroraTop.sv` | `Generator` (blackbox references only) |
 | `hw/build/rtl-monolithic/AuroraTop.sv` | `Generator --monolithic` (A/B fallback) |
 | `build/obj_dir/aurora_sim` | `build_sim.sh` |
+| `hw/build/rtl-blocks-wide/*.sv` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` (via `GenBlocks`) |
+| `hw/build/rtl-wide/AuroraTop.sv` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` (via `Generator`) |
+| `build/obj_dir_wide/aurora_sim` | `AURORA_WIDE_SIM=1 scripts/build_sim.sh` |
 
 `build_sim.sh` adds all five block files and the top to Verilator's file list,
 plus `sim/main.cpp` and `thirdparty/picorv32/picorv32.v` (the PicoRV32 submodule
@@ -551,6 +560,7 @@ bench below. Evidence on the block-flow build:
 | G3 slice | `python3 tests/run_g3_sim.py` | **PASS**: two-warp scheduler and shared-bank probe counters |
 | MCU firmware (CP ring via MCU, IOMMU, preemption, A2 queue scheduler) | `python3 tests/run_gpu_mcu_sim.py` | **PASS**: 120 stages, 165 556 cycles |
 | CP unit bench (`CP.sv`'s module class) | `tests/cp/run.sh` | **PASS**: 0 failures, 131 cycles, 8 launches, 1 raster start, 1 ROP start |
+| A3 wide shader-cluster model (`AURORA_WIDE_SIM=1`) | `AURORA_WIDE_SIM=1 scripts/build_sim.sh`; `python3 tests/run_cluster_sim.py` | **PASS**: wide `CU.sv` 544.4 s / 222 MB; ABI check `CU: 169 ports, 2 top instance(s)`, `[abi] OK`; fast ABI `CU: 167 ports, 1 top instance(s)`; corpus 1,536 words per smoke/G3 kernel + 256 `cluster_grid` + 256 `cluster_warps` (wide-only block 128) + 384 mixed match the emulator on both models; `cluster_grid` grid 8 x block 32 fast 10,055 / wide 5,052 grid cycles (1.99x); `cluster_warps` grid 2 x block 128 wide 440 grid cycles, both CUs `warp_issued=[16,16,16,16]` and `max_pending=4`; 27 aggregate counters equal the sum of both CU windows |
 | ROP unit bench (`ROP.sv`'s module class) | `python3 tests/rop/run_rop.py` | **PASS**: 10/10 jobs match the reference model (depth/blend/viewport/fault cases) |
 
 The ABI check is the regression guard for the split: it fails if a block port
@@ -588,10 +598,20 @@ scope (see the MMU limitation below).
   error, not a silently smaller design. This file list is encoded in
   `scripts/build_sim.sh`; any other Verilator/ASIC flow must copy it.
 * **Config coupling.** A block `.sv` embeds its parameterisation (widths, L2
-  geometry, CP context count, warp count, MMA/MMU presence). Changing
-  `AuroraConfig` or the environment requires regenerating every block;
-  `SimConfig` is shared by both generators and `build_blocks.sh` lists
-  `Config.scala` as a dependency.
+  geometry, CP context count, CU count/cluster grouping, warp count, LSU slot
+  count, MMA/MMU presence). Changing `AuroraConfig` or the environment requires
+  regenerating every block; `SimConfig` is shared by both generators and
+  `build_blocks.sh` lists `Config.scala` and `SimConfig.scala` as dependencies.
+  The staleness check does not hash the environment, so use a separate output
+  directory per profile (as `AURORA_WIDE_SIM=1 scripts/build_sim.sh` does) or
+  pass `--force` when switching switches in place.
+* **Shader cluster is a grouping, not a shared block.** `clusterCUs` groups
+  complete CUs in `AuroraConfig`/`AuroraTop` for dispatch/telemetry; the CUs in
+  a cluster do not share an LDS, register file, export path or SIMD datapath.
+  The wide model has 2 CU instances of the same `CU` module and the ABI check
+  requires every instance's port set to match. True per-SIMD32 datapaths,
+  scalar/SGPR split, vector-RF banking, export bus and wave64 remain future A3
+  work.
 * **Shared submodule collision (MMU).** `GpuMcu.sv` contains a
   `DeviceIommu`/`MMU` instance. With `useMmu = true` (the SoC build) each
   `CU.sv` would contain another `MMU` and Verilator rejects the duplicate
@@ -654,6 +674,9 @@ python3 scripts/check_block_abi.py --top hw/build/rtl/AuroraTop.sv \
   --block hw/build/rtl-blocks/CU.sv \
   --monolithic hw/build/rtl-monolithic/AuroraTop.sv
 SKIP_RTL=1 JOBS=2 scripts/build_sim.sh
+# Wide shader-cluster A/B (separate outputs; 2 CU instances in the top):
+AURORA_WIDE_SIM=1 JOBS=2 scripts/build_sim.sh
+python3 tests/run_cluster_sim.py
 python3 tests/run_l2_sim.py
 python3 tests/run_atomics_sim.py
 python3 tests/run_gpu_mcu_sim.py
