@@ -551,9 +551,9 @@ struct RopJob {
 struct AuroraBackend {
     virtual ~AuroraBackend() = default;
     virtual const char* name() const = 0;
-    // True when the backend executes on the Verilator/RTL model, whose AISA
-    // subset has no 64-bit ALU ops: the compiler must then emit 32-bit
-    // address arithmetic (all simulator image addresses fit in 32 bits).
+    // True when the backend executes on the Verilator/RTL model and asks the
+    // compiler for 32-bit address arithmetic (all simulator image addresses
+    // fit in 32 bits).
     virtual bool requires_narrow_addresses() const { return false; }
     // True when vkCmdDraw lowers to the RTL rasterizer/ROP through the
     // simulator instead of the host software rasterizer.

@@ -238,7 +238,7 @@ add_custom_target(shader_llm_features ALL
   DEPENDS "${DEMO_SPV_DIR}/llm_features.spv")
 
 # GLSL.std.450 breadth kernels (float and integer).
-foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64)
+foreach(shader glsl_math glsl_math_rtl glsl_int switch atomic atomic64 int64_alu)
   add_custom_command(
     OUTPUT "${DEMO_SPV_DIR}/${shader}.spv"
     COMMAND "${AURORA_GLSLANG}" -V --target-env vulkan1.1
@@ -726,7 +726,8 @@ target_compile_definitions(test_llvm_compiler PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_llvm_compiler shader_vecadd shader_saxpy
   shader_shared_rotate shader_llm_features shader_glsl_math shader_glsl_int
-  shader_switch shader_atomic shader_atomic64 shader_triangle_vert
+  shader_switch shader_atomic shader_atomic64 shader_int64_alu
+  shader_triangle_vert
   shader_triangle_frag shader_cube_vert shader_cube_frag shader_depth_tri_vert
   shader_depth_tri_frag shader_gemv_int8 shader_gemv_fp16
   shader_coopmat_gemm_int8 shader_coopmat_gemm_fp16 shader_texture_vert
@@ -987,8 +988,9 @@ target_compile_definitions(test_sim_backend PRIVATE
   AURORA_SPV_DIR="${DEMO_SPV_DIR}")
 add_dependencies(test_sim_backend shader_vecadd shader_divergent_nested
   shader_divergent_loop shader_divergent_phi shader_glsl_math shader_glsl_int
-  shader_glsl_math_rtl shader_switch shader_atomic shader_storage_image
-  shader_storage_image_rtl shader_descriptor_indexing shader_bda)
+  shader_glsl_math_rtl shader_switch shader_atomic shader_int64_alu
+  shader_storage_image shader_storage_image_rtl shader_descriptor_indexing
+  shader_bda)
 add_test(NAME sim_backend_unit COMMAND test_sim_backend)
 set_tests_properties(sim_backend_unit PROPERTIES
   SKIP_RETURN_CODE 77
@@ -1021,6 +1023,22 @@ set_tests_properties(timeline_semaphores_sim PROPERTIES
 # the Chrome Trace JSON plus the perf summariser (tools/perf/aurora_api_trace.py).
 find_package(Python3 COMPONENTS Interpreter)
 if(Python3_Interpreter_FOUND)
+  # Directed 64-bit integer ALU RTL differential and the seeded random i64
+  # corpus. Both skip (77) when the simulator is not built.
+  add_test(NAME alu64_rtl
+    COMMAND Python3::Interpreter "${AURORA_ROOT}/tests/run_alu64_sim.py"
+            --sim "${AURORA_SIM_BIN}" --skip-if-missing)
+  set_tests_properties(alu64_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
+  add_test(NAME random_isa_i64_rtl
+    COMMAND Python3::Interpreter
+            "${AURORA_ROOT}/tests/random_isa/run_random_isa.py"
+            --sim "${AURORA_SIM_BIN}" --kind i64 --seeds 8
+            --instructions 100 --skip-if-missing)
+  set_tests_properties(random_isa_i64_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 1200)
   # G7.7 mid-grid preemption/context-restore system test. It uses the same
   # Verilator top as the RTL backend and is skipped when no simulator exists.
   if(AURORA_SIM)

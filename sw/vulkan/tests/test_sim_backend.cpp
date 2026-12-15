@@ -15,6 +15,7 @@
 #include <string>
 #include <vector>
 
+#include "aurora/aisa.hpp"
 #include "aurora/backend.hpp"
 #include "aurora/compiler.hpp"
 #include "aurora/compiler_llvm.hpp"
@@ -195,19 +196,36 @@ int main() {
     CHECK(!bad.ok);
     CHECK(bad.fault.message.find("1-D") != std::string::npos);
 
-    // The default (64-bit addressing) compilation contains IMAD.WIDE, which the
-    // RTL does not implement: reject it up front with a useful diagnostic
-    // instead of letting the device fault.
+    // The default (64-bit addressing) compilation contains IMAD.WIDE.  The
+    // RTL now implements the v1 64-bit ALU words, so this kernel must execute
+    // and produce the same result as the narrow-address build above.
     aurora::CompileOptions wide_opts;
     aurora::CompileResult wide = aurora::compile_spirv(spv.data(), spv.size(),
                                                        wide_opts);
     CHECK(wide.ok);
+    bool saw_wide_mul = false;
+    for (uint64_t w : wide.code) {
+        const aurora::aisa::Instr in = aurora::aisa::Instr::decode(w);
+        if (in.cls == aurora::aisa::CLS_ALU &&
+            in.op_base() == aurora::aisa::alu::IMAD_WIDE)
+            saw_wide_mul = true;
+    }
+    CHECK(saw_wide_mul);
     aurora::Kernel wide_kernel = kernel;
     wide_kernel.code = wide.code;
     wide_kernel.entry_pc = wide.entry_pc[0];
-    bad = backend->dispatch(wide_kernel, memory);
-    CHECK(!bad.ok);
-    CHECK(bad.fault.message.find("IMAD.WIDE") != std::string::npos);
+    std::vector<float> zero_out(kN, 0.0f);
+    CHECK(memory.write(c, zero_out.data(), kBytes, &err));
+    aurora::DispatchResult wr = backend->dispatch(wide_kernel, memory);
+    CHECK(wr.ok);
+    if (wr.ok) {
+        CHECK(wr.workgroups == 16 && wr.cycles > 0);
+        CHECK(memory.read(c, out.data(), kBytes, &err));
+        wrong = 0;
+        for (uint32_t i = 0; i < kN; ++i)
+            if (out[i] != 5.0f) ++wrong;
+        CHECK(wrong == 0);
+    }
 
     // Descriptor arrays on the RTL: dynamic indexing lowers to bounded
     // LDC + SETP + predicated MOV selection, which stays inside the RTL
@@ -491,6 +509,103 @@ int main() {
             if (bad)
                 std::fprintf(stderr, "test_sim_backend: %s: %u mismatches\n",
                              c.name, bad);
+        }
+    }
+
+    // 64-bit integer ALU breadth: a compiled int64 kernel (widen, add/sub,
+    // bitwise, shifts, signed/unsigned compares and select) on the RTL model.
+    {
+        std::vector<uint8_t> i64spv;
+        const std::string ipath =
+            std::string(AURORA_SPV_DIR) + "/int64_alu.spv";
+        CHECK(read_file(ipath.c_str(), &i64spv));
+        if (!i64spv.empty()) {
+            aurora::CompileResult icr =
+                aurora::compile_spirv(i64spv.data(), i64spv.size(), opts);
+            CHECK(icr.ok);
+            if (icr.ok) {
+                CHECK(icr.bindings.size() == 1);
+                aurora::Memory imem;
+                const uint64_t ibuf = imem.allocate(128, 16, &err);
+                CHECK(ibuf != 0);
+                uint32_t input[20] = {0xFFFFFFFEu, 5u, 0x80000000u, 7u};
+                std::vector<uint8_t> init(128, 0);
+                std::memcpy(init.data(), input, sizeof input);
+                CHECK(imem.write(ibuf, init.data(), init.size(), &err));
+                aurora::Kernel ik;
+                ik.name = "int64_alu";
+                ik.code = icr.code;
+                ik.entry_pc = icr.entry_pc[0];
+                ik.smem_bytes = icr.smem_bytes;
+                ik.num_gprs = icr.num_gprs;
+                ik.launch.grid[0] = 1;
+                ik.launch.grid[1] = 1;
+                ik.launch.grid[2] = 1;
+                ik.launch.block[0] = icr.local_size[0];
+                ik.launch.block[1] = 1;
+                ik.launch.block[2] = 1;
+                ik.constants.assign(aurora::abi::CONST_BANK_BYTES, 0);
+                put(&ik.constants, icr.bindings[0].const_bank_offset, ibuf);
+                const uint64_t range = 128;
+                put(&ik.constants,
+                    icr.bindings[0].const_bank_offset + 8, range);
+                aurora::DispatchResult ir = backend->dispatch(ik, imem);
+                CHECK(ir.ok);
+                if (ir.ok) {
+                    std::vector<uint8_t> out(128, 0);
+                    CHECK(imem.read(ibuf, out.data(), out.size(), &err));
+                    auto u32 = [&](size_t i) {
+                        uint32_t v = 0;
+                        std::memcpy(&v, out.data() + 4 * i, 4);
+                        return v;
+                    };
+                    const int64_t a = static_cast<int32_t>(0xFFFFFFFEu);
+                    const int64_t b = 5;
+                    const uint64_t ua = 0x80000000u;
+                    const uint64_t ub = 7u;
+                    const int64_t add = a + b;
+                    const int64_t sub = a - b;
+                    const uint64_t bits_u = (static_cast<uint64_t>(add) &
+                             static_cast<uint64_t>(sub)) |
+                            (static_cast<uint64_t>(add) ^
+                             0x5555555555555555ull);
+    const int64_t bits = static_cast<int64_t>(bits_u);
+                    const int64_t shl = static_cast<int64_t>(static_cast<uint64_t>(bits) << 5);
+                    const int64_t sar = bits >> 3;
+                    const uint64_t shr = static_cast<uint64_t>(bits) >> 7;
+                    const uint64_t uxor = ua ^ ub;
+                    const int64_t sel_s = (add < sub) ? bits : sub;
+                    const uint64_t sel_u =
+                        (uxor < ub) ? uxor : static_cast<uint64_t>(bits);
+                    const struct { int64_t v; size_t lo; } sc[] = {
+                        {add, 4}, {sub, 6}, {bits, 8}, {shl, 10},
+                        {sar, 12}, {sel_s, 16},
+                    };
+                    uint32_t bad = 0;
+                    for (const auto& c : sc) {
+                        const uint64_t u = static_cast<uint64_t>(c.v);
+                        if (u32(c.lo) != static_cast<uint32_t>(u)) ++bad;
+                        if (u32(c.lo + 1) !=
+                            static_cast<uint32_t>(u >> 32)) ++bad;
+                    }
+                    if (u32(14) != static_cast<uint32_t>(shr)) ++bad;
+                    if (u32(15) != static_cast<uint32_t>(shr >> 32)) ++bad;
+                    if (u32(18) != static_cast<uint32_t>(sel_u)) ++bad;
+                    if (u32(19) != static_cast<uint32_t>(sel_u >> 32)) ++bad;
+                    const uint64_t usum = ua + ub;
+                    if (u32(20) != static_cast<uint32_t>(usum)) ++bad;
+                    if (u32(21) != static_cast<uint32_t>(usum >> 32)) ++bad;
+                    CHECK(bad == 0);
+                    if (bad)
+                        std::fprintf(stderr,
+                                     "test_sim_backend: int64_alu: %u "
+                                     "mismatches\n", bad);
+                    CHECK(ir.cycles > 0);
+                    std::printf("  int64_alu: %llu cycles, %u mismatches\n",
+                                static_cast<unsigned long long>(ir.cycles),
+                                bad);
+                }
+            }
         }
     }
 

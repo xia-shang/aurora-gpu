@@ -17,7 +17,8 @@
 //      into host memory.
 //
 // Only the compute path is supported: the RTL build has no rasterizer/ROP.
-// The RTL AISA subset also lacks the 64-bit ALU ops, so the backend reports
+// The RTL implements the bounded 64-bit integer ALU slice; unsupported
+// encodings and 64/128-bit memory operations are still rejected.  The backend reports
 // requires_narrow_addresses() and the compiler emits 32-bit address
 // arithmetic for kernels targeting it.
 #include <algorithm>
@@ -480,16 +481,10 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
         const aisa::Instr in = aisa::Instr::decode(kernel.code[i]);
         switch (in.cls) {
             case aisa::CLS_ALU:
-                if (in.op_base() == aisa::alu::IMAD_WIDE)
-                    return reject(i,
-                                  "IMAD.WIDE is not implemented by the RTL "
-                                  "(the compiler's narrow-address mode avoids "
-                                  "it)");
-                if (in.op_base() == aisa::alu::IADD64 ||
-                    in.op_base() == aisa::alu::ISUB64 ||
-                    in.op_base() == aisa::alu::SETP_EQ64)
-                    return reject(i, "a 64-bit ALU op is not implemented by "
-                                     "the RTL");
+                // v1 64-bit ALU words (IMAD.WIDE, IADD64, ISUB64,
+                // SETP.EQ64) and the class-7 64-bit slice below are
+                // implemented by SIMTCore.  Unsupported encodings still
+                // fault in hardware with ILLEGAL_INSTRUCTION.
                 break;
             case aisa::CLS_MEM:
                 if (in.typ == aisa::TYP_U64 || in.typ == aisa::TYP_128)
@@ -512,8 +507,13 @@ bool SimBackendImpl::validate_program(const Kernel& kernel,
                 return reject(i, "an MMA instruction is not implemented by the "
                                  "RTL build");
             case aisa::CLS_SYS:
-                return reject(i, "a SYS instruction is not implemented by the "
-                                 "RTL");
+                if (in.op_base() == aisa::sys::LEA64 ||
+                    (in.op_base() >= aisa::sys::AND64 &&
+                     in.op_base() <= aisa::sys::MOV64))
+                    break;
+                return reject(i, "this SYS instruction is not implemented by "
+                                 "the RTL (LEA.64 and the 64-bit integer ALU "
+                                 "slice 21..30 only)");
             default:
                 break;
         }

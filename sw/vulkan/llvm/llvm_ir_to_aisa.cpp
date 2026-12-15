@@ -169,7 +169,10 @@ private:
                      std::string* value) const;
     bool resolve(const std::string& value, const std::string& ty, Val* out);
     bool reg_of(const Val& v, int scratch, int* reg);
+    bool reg_pair_of(const Val& v, int scratch_pair, int* reg);
     void materialize_int(int rd, int64_t v);
+    void materialize_u32(int rd, uint32_t v);
+    void materialize_i64(int base, uint64_t v);
     void materialize_float(int rd, double f);
     int alloc_regs(int n);
     void free_regs(int r, int n);
@@ -466,6 +469,52 @@ bool Backend::reg_of(const Val& v, int scratch, int* reg) {
     }
 }
 
+// Materialise a 32-bit integer using only positive immediate fields that all
+// three implementations (emulator, RTL, RefBackend) agree on.  The v1 MOV
+// immediate is a raw 18-bit pattern, while IADD/ISUB sign-extend imm18; both
+// are non-negative here (<= 65535).
+void Backend::materialize_u32(int rd, uint32_t v) {
+    if (v <= 0x1FFFFu) {
+        b_.emit(aisa::make_mov_imm(rd, static_cast<int32_t>(v)));
+        return;
+    }
+    b_.emit(aisa::make_mov_imm(rd, static_cast<int32_t>((v >> 16) & 0xFFFFu)));
+    b_.emit(aisa::make_alu_imm(aisa::alu::SHL, rd, rd, 16));
+    if ((v & 0xFFFFu) != 0)
+        b_.emit(aisa::make_alu_imm(aisa::alu::IADD, rd, rd,
+                                   static_cast<int32_t>(v & 0xFFFFu)));
+}
+
+void Backend::materialize_i64(int base, uint64_t v) {
+    materialize_u32(base, static_cast<uint32_t>(v & 0xFFFFFFFFu));
+    materialize_u32(base + 1, static_cast<uint32_t>(v >> 32));
+}
+
+bool Backend::reg_pair_of(const Val& v, int scratch_pair, int* reg) {
+    switch (v.kind) {
+        case Val::Reg:
+        case Val::Ptr:
+            if (v.reg < 0 || v.nregs < 2 || (v.reg & 1) != 0)
+                return fail("LLVM backend: 64-bit value is not in an aligned "
+                            "register pair");
+            *reg = v.reg;
+            return true;
+        case Val::ImmInt:
+            if (scratch_pair < 0 || (scratch_pair & 1) != 0)
+                return fail("LLVM backend: no scratch pair for a 64-bit "
+                            "constant");
+            materialize_i64(scratch_pair, static_cast<uint64_t>(v.imm));
+            *reg = scratch_pair;
+            return true;
+        case Val::Pred:
+            return fail("LLVM backend: predicate used as a 64-bit operand");
+        case Val::ImmFloat:
+            return fail("LLVM backend: float used as a 64-bit integer operand");
+        default:
+            return fail("LLVM backend: 64-bit operand has no value");
+    }
+}
+
 void Backend::release_operands(const std::vector<std::string>& names) {
     for (const std::string& n : names) maybe_release(n);
 }
@@ -594,11 +643,42 @@ bool Backend::lower_binary(const std::string& lhs, const std::string& op,
     if (!resolve(av, ty, &a) || !resolve(bval, ty, &b)) return false;
     if (ty == "i1")
         return fail("LLVM backend: i1 arithmetic is not supported");
-    if (ty != "i32" && ty != "float" && ty != "i8" && ty != "i16")
+    if (ty != "i32" && ty != "float" && ty != "i8" && ty != "i16" &&
+        ty != "i64")
         return fail("LLVM backend: arithmetic on " + ty +
                     " is not supported");
     if (!lhs.empty() && lhs[0] != '%')
         return fail("LLVM backend: bad result name");
+    if (ty == "i64") {
+        bool is_sys = false;
+        uint8_t aop = 0;
+        if (op == "add") aop = aisa::alu::IADD64;
+        else if (op == "sub") aop = aisa::alu::ISUB64;
+        else if (op == "and") { is_sys = true; aop = aisa::sys::AND64; }
+        else if (op == "or") { is_sys = true; aop = aisa::sys::OR64; }
+        else if (op == "xor") { is_sys = true; aop = aisa::sys::XOR64; }
+        else if (op == "shl") { is_sys = true; aop = aisa::sys::SHL64; }
+        else if (op == "lshr") { is_sys = true; aop = aisa::sys::SHR64; }
+        else if (op == "ashr") { is_sys = true; aop = aisa::sys::SAR64; }
+        else if (op == "mul")
+            return fail("LLVM backend: 64-bit integer multiply is not "
+                        "supported (deferred; no AISA 64-bit multiply)");
+        else
+            return fail("LLVM backend: unsupported 64-bit integer op '" + op +
+                        "' (add/sub/and/or/xor/shift only)");
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(a, kImplScratch0, &ra) ||
+            !reg_pair_of(b, kScratchE, &rb))
+            return false;
+        if (is_sys)
+            b_.emit(aisa::make_sys(aop, rd, ra, rb));
+        else
+            b_.emit(aisa::make_alu(aop, rd, ra, rb, aisa::TYP_U32));
+        vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
+        return true;
+    }
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     if (op == "fadd" || op == "fsub" || op == "fmul" || op == "fdiv") {
@@ -659,9 +739,34 @@ bool Backend::lower_icmp(const std::string& lhs, const std::string& rest) {
     if (!parse_typed(parts[1], &bty, &bv)) return false;
     Val a, b;
     if (!resolve(av, ty, &a) || !resolve(bv, ty, &b)) return false;
-    if (ty == "i64")
-        return fail("LLVM backend: 64-bit integer comparisons are not "
-                    "supported");
+    if (ty == "i64") {
+        bool uns = pred[0] == 'u';
+        uint8_t sel = 0;
+        bool use_eq64 = false;
+        if (pred == "eq") use_eq64 = true;
+        else if (pred == "ne") sel = aisa::sys::CMP_NE;
+        else if (pred == "ult" || pred == "slt") sel = aisa::sys::CMP_LT;
+        else if (pred == "ule" || pred == "sle") sel = aisa::sys::CMP_LE;
+        else if (pred == "ugt" || pred == "sgt") sel = aisa::sys::CMP_GT;
+        else if (pred == "uge" || pred == "sge") sel = aisa::sys::CMP_GE;
+        else return fail("LLVM backend: unsupported 64-bit icmp predicate " +
+                         pred);
+        int pred_no = alloc_pred();
+        if (pred_no < 0) return false;
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(a, kImplScratch0, &ra) ||
+            !reg_pair_of(b, kScratchE, &rb))
+            return false;
+        if (use_eq64) {
+            b_.emit(aisa::make_alu(aisa::alu::SETP_EQ64, pred_no, ra, rb,
+                                   aisa::TYP_U32));
+        } else {
+            const uint8_t typ = (pred == "ne") ? 0 : (uns ? 1 : 0);
+            b_.emit(aisa::make_sys_setp64(sel, pred_no, ra, rb, typ));
+        }
+        vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
+        return true;
+    }
     bool uns = pred[0] == 'u';
     if (pred == "eq" || pred == "ne") uns = true;
     uint8_t aop = aisa::alu::SETP_EQ;
@@ -777,21 +882,29 @@ bool Backend::lower_convert(const std::string& lhs, const std::string& op,
     }
     if (op == "sext" || op == "zext") {
         if (from_ty == to_ty) {
-            int rd = alloc_regs(1);
+            const bool wide = to_ty == "i64";
+            int rd = alloc_regs(wide ? 2 : 1);
             if (rd < 0) return false;
             int ra = -1;
-            if (!reg_of(v, kScratchA, &ra)) return false;
-            b_.emit(aisa::make_mov(rd, ra));
-            vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
+            if (wide) {
+                if (!reg_pair_of(v, kImplScratch0, &ra)) return false;
+                b_.emit(aisa::make_mov(rd, ra));
+                b_.emit(aisa::make_mov(rd + 1, ra + 1));
+                vals_[lhs] = Val{Val::Reg, to_ty, rd, 2, 0, 0, 0};
+            } else {
+                if (!reg_of(v, kScratchA, &ra)) return false;
+                b_.emit(aisa::make_mov(rd, ra));
+                vals_[lhs] = Val{Val::Reg, to_ty, rd, 1, 0, 0, 0};
+            }
             return true;
         }
         if (from_ty == "i32" && to_ty == "i64") {
             int ra = -1;
             if (!reg_of(v, kScratchA, &ra)) return false;
-            int rd = alloc_regs(1);
+            int rd = alloc_regs(2);
             if (rd < 0) return false;
-            b_.emit(aisa::make_mov(rd, ra));
-            vals_[lhs] = Val{Val::Reg, "i64", rd, 1, 0, 0, 0};
+            b_.emit(aisa::make_sys_ext64(op == "sext", rd, ra));
+            vals_[lhs] = Val{Val::Reg, "i64", rd, 2, 0, 0, 0};
             return true;
         }
         if ((from_ty == "i8" || from_ty == "i16") && to_ty == "i32") {
@@ -2028,9 +2141,9 @@ bool Backend::lower_gep(const std::string& lhs, const std::string& rest) {
         }
         if (idx.kind != Val::Reg)
             return fail("LLVM backend: unsupported getelementptr index");
-        if (ty == "i64" && idx.nregs != 1)
-            return fail("LLVM backend: i64 GEP index must be the low word of "
-                        "a sext/zext i32 value");
+        if (ty == "i64" && idx.nregs != 1 && idx.nregs != 2)
+            return fail("LLVM backend: i64 GEP index must be a 32-bit value "
+                        "widened to i64 (or its low word)");
         if (space == Val::Space::Shared) {
             if (stride_unit == 1) {
                 b_.emit(aisa::make_alu(aisa::alu::IADD, reg, idx.reg, reg));
@@ -2151,6 +2264,9 @@ bool Backend::prepare_phi(const std::string& lhs, const std::string& rest,
     Phi phi;
     phi.name = lhs;
     phi.ty = ty;
+    if (ty == "i64")
+        return fail("LLVM backend: 64-bit phi is not supported (deferred; "
+                    "keep 64-bit values in straight-line code)");
     phi.reg = alloc_regs(1);
     if (phi.reg < 0) return false;
     size_t pos = first_bracket;
@@ -3203,8 +3319,19 @@ bool Backend::lower_select(const std::string& lhs, const std::string& rest) {
         vals_[lhs] = Val{Val::Pred, "i1", pred_no, 1, 0, 0, 0};
         return true;
     }
+    if (ty == "i64") {
+        int rd = alloc_regs(2);
+        if (rd < 0) return false;
+        int ra = -1, rb = -1;
+        if (!reg_pair_of(a, kImplScratch0, &ra) ||
+            !reg_pair_of(b, kScratchE, &rb))
+            return false;
+        b_.emit(aisa::make_sys_sel64(rd, ra, rb, c.reg));
+        vals_[lhs] = Val{Val::Reg, ty, rd, 2, 0, 0, 0};
+        return true;
+    }
     if (ty != "float" && ty != "i32")
-        return fail("LLVM backend: select supports float/i32/i1 only");
+        return fail("LLVM backend: select supports float/i32/i64/i1 only");
     int rd = alloc_regs(1);
     if (rd < 0) return false;
     int ra = -1, rb = -1;

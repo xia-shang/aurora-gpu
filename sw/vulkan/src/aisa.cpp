@@ -147,6 +147,26 @@ const char* atom_name(uint8_t selector) {
     return selector < 8 ? n[selector] : "?";
 }
 
+const char* sys_cmp_name(uint8_t sel) {
+    static const char* n[] = {"SETP.NE64", "SETP.LT64", "SETP.LE64",
+                              "SETP.GT64", "SETP.GE64"};
+    return sel < 5 ? n[sel] : "SETP.?64";
+}
+
+const char* sys_bin_name(uint8_t op) {
+    switch (op) {
+        case sys::LEA64: return "LEA.64";
+        case sys::AND64: return "AND64";
+        case sys::OR64: return "OR64";
+        case sys::XOR64: return "XOR64";
+        case sys::SHL64: return "SHL64";
+        case sys::SHR64: return "SHR64";
+        case sys::SAR64: return "SAR64";
+        case sys::MOV64: return "MOV64";
+        default: return "SYS.?";
+    }
+}
+
 }  // namespace
 
 std::string Instr::disasm(uint64_t pc) const {
@@ -336,6 +356,37 @@ std::string Instr::disasm(uint64_t pc) const {
             std::snprintf(buf, sizeof buf, "%s R%u..R%u, [R%u], R%u",
                           tex_name(base), rd, (rd + 3) & 31, ra, rb);
             out = buf;
+            break;
+        }
+        case CLS_SYS: {
+            if (base == sys::SETP64) {
+                const uint8_t sel = static_cast<uint8_t>(imm18 & 7);
+                std::snprintf(buf, sizeof buf, "%s%s P%u, R%u, R%u",
+                              sys_cmp_name(sel), (typ & 1) ? ".U64" : "",
+                              rd, ra, rb);
+                out = buf;
+            } else if (base == sys::SEL64) {
+                std::snprintf(buf, sizeof buf,
+                              "SEL64 R%u, R%u, R%u, P%u", rd, ra, rb, pred);
+                out = buf;
+            } else if (base == sys::EXT64) {
+                std::snprintf(buf, sizeof buf, "%s R%u, R%u",
+                              (imm18 & 7) == sys::EXT_ZEXT ? "ZEXT64"
+                                                           : "SEXT64",
+                              rd, ra);
+                out = buf;
+            } else if (base == sys::LEA64) {
+                std::snprintf(buf, sizeof buf, "LEA.64 R%u, R%u, R%u", rd,
+                              ra, rb);
+                out = buf;
+            } else if (base >= sys::AND64 && base <= sys::MOV64) {
+                std::snprintf(buf, sizeof buf, "%s R%u, R%u, R%u",
+                              sys_bin_name(base), rd, ra, rb);
+                out = buf;
+            } else {
+                std::snprintf(buf, sizeof buf, "SYS.%u", base);
+                out = buf;
+            }
             break;
         }
         default:
@@ -640,6 +691,43 @@ Instr make_fsetp(uint8_t op, int pred, int ra, int rb) {
     Instr i = make_fp(op, 0, ra, rb);
     i.rd = static_cast<uint8_t>(pred);
     return i;
+}
+
+Instr make_sys(uint8_t op, int rd, int ra, int rb, uint8_t typ,
+               uint32_t imm18) {
+    Instr i;
+    i.cls = CLS_SYS;
+    i.op = op;
+    i.rd = static_cast<uint8_t>(rd);
+    i.ra = static_cast<uint8_t>(ra);
+    i.rb = static_cast<uint8_t>(rb);
+    i.typ = typ;
+    i.imm18 = imm18;
+    return i;
+}
+
+Instr make_sys_setp64(uint8_t cmp_sel, int pred, int ra, int rb,
+                      uint8_t typ) {
+    return make_sys(sys::SETP64, pred, ra, rb, typ, cmp_sel & 7);
+}
+
+Instr make_sys_sel64(int rd, int ra, int rb, int pred) {
+    Instr i = make_sys(sys::SEL64, rd, ra, rb);
+    i.pred = static_cast<uint8_t>(pred);
+    return i;
+}
+
+Instr make_sys_ext64(bool sext, int rd, int ra) {
+    return make_sys(sys::EXT64, rd, ra, 0, 0,
+                    sext ? sys::EXT_SEXT : sys::EXT_ZEXT);
+}
+
+Instr make_sys_mov64(int rd, int ra) {
+    return make_sys(sys::MOV64, rd, ra, 0);
+}
+
+Instr make_sys_lea64(int rd, int ra, int rb) {
+    return make_sys(sys::LEA64, rd, ra, rb);
 }
 
 // ---------------------------------------------------------------------------

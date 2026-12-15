@@ -721,8 +721,9 @@ rc 30:26, imm18 25:8, typ 7:5, sat 4, abs/neg 3:0.
 
 Same field layout as v1 with `class = 7`. The defined opcodes are listed in
 §9.1, §9.6 and Appendix A. `op = 0x3f` is reserved as the v2-L marker;
-`op = 16..20` are the scoped-memory reference slice and `op = 21..62` are
-reserved and fault. For every v2-C instruction except the scoped-memory
+`op = 16..20` are the scoped-memory reference slice, `op = 21..30` are the
+bounded 64-bit integer ALU slice (§9.9), and `op = 31..62` remain reserved and
+fault. For every v2-C instruction except the scoped-memory and 64-bit ALU
 opcodes:
 
 - `typ`, `sat` and the four `abs/neg` bits are **reserved and must be zero**;
@@ -969,7 +970,9 @@ corpus; §9.6), and the **v2-L 128-bit slice** (the frozen word layout,
 loads/stores; §9.7).  The **subgroup/warp and capability slice** (§9.8) adds
 `BALLOT.SYNC`, `MATCH.ANY`, the six `REDUX` selectors, `S2R
 %isa_version`/`%isa_features`/`%warps_per_cta` and the `.note.aurora.isa` /
-`aurora-isa` descriptor.  No RTL was changed.
+`aurora-isa` descriptor.  The G1 reference slices did not change RTL; the
+bounded class-7 64-bit integer ALU slice (§9.9) is the first RTL execution of
+class-7 64-bit ops and also enables the v1 64-bit ALU words.
 
 ### 9.1 Instructions
 
@@ -992,11 +995,12 @@ loads/stores; §9.7).  The **subgroup/warp and capability slice** (§9.8) adds
 | 7 | 14 | `UNPACK.S4` | `Rd_pair, Ra` | 8 INT4 nibbles → 8 sign-extended int8 byte lanes |
 | 7 | 15 | `UNPACK.U4` | `Rd_pair, Ra` | 8 UINT4 nibbles → 8 zero-extended int8 byte lanes |
 
-Reserved: class 7 `op = 21..62`; `op = 0x3f` is the v2-L marker. Opcodes
+Reserved: class 7 `op = 31..62`; `op = 0x3f` is the v2-L marker. Opcodes
 16..20 are the scoped-memory reference slice (§7.3, §9.6), so the reserved
-fields become scope/order there. For the 16 numeric instructions in this
-table `typ`, `sat`, `abs/neg` and `rd_uni` are reserved and must be zero; an
-unsupported form faults. `LEA.64`, `PACK.S4/U4` and
+fields become scope/order there; opcodes 21..30 are the bounded 64-bit integer
+ALU slice (§9.9), which uses the selector/signedness fields described there.
+For the 16 numeric instructions in this table `typ`, `sat`, `abs/neg` and
+`rd_uni` are reserved and must be zero; an unsupported form faults. `LEA.64`, `PACK.S4/U4` and
 `UNPACK.S4/U4` require aligned even register pairs; scalar sources
 (`LEA.64`'s index and `UNPACK`'s packed word) may be uniform, and a source
 pair may be a uniform pair. The integer ops saturate and write only the
@@ -1347,6 +1351,80 @@ and the RTL keeps the same per-lane registers internally.  An undefined
 `REDUX` selector and a `BALLOT.SYNC` on a split warp both fault with
 `ILLEGAL_INSTRUCTION` (code 1).
 
+### 9.9 Bounded 64-bit integer ALU slice (RTL + emulator + toolchain)
+
+The class-0 v1 64-bit words (`IMAD.WIDE`, `IADD64`, `ISUB64`, `SETP.EQ64`)
+and class-7 opcodes 21..30 are implemented in the reference emulator, the
+assembler/disassembler, the C++ ISA/RefBackend, the RTL `SIMTCore`/`ALU64`
+datapath and a bounded LLVM compiler lowering.  The encodings keep the v1/v2-C
+field layout (5-bit register fields, `R0..R31`; pairs are aligned even/odd
+GPR bases, low word first).  `R0` remains hardwired zero: pair base `R0`
+reads `R0=0` and writes only `R1`.
+
+| Op | Mnemonic | Operands | Semantics |
+|---|---|---|---|
+| 0/25 | `IMAD.WIDE` | `Rd_pair, Ra, Rb, Rc_pair` | `(Rd:Rd+1) = signed(Ra) * signed(Rb) + (Rc:Rc+1)` mod 2^64 |
+| 0/26 | `IADD64` | `Rd_pair, Ra_pair, Rb_pair` | `Rd pair = Ra pair + Rb pair` mod 2^64 |
+| 0/27 | `ISUB64` | `Rd_pair, Ra_pair, Rb_pair` | `Rd pair = Ra pair - Rb pair` mod 2^64 |
+| 0/28 | `SETP.EQ64` | `Pn, Ra_pair, Rb_pair` | predicate bit = 64-bit equality |
+| 7/4 | `LEA.64` | `Rd_pair, Ra_pair, Rb` | base pair + zero-extended 32-bit index mod 2^64 |
+| 7/21 | `AND64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise AND |
+| 7/22 | `OR64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise OR |
+| 7/23 | `XOR64` | `Rd_pair, Ra_pair, Rb_pair` | 64-bit bitwise XOR |
+| 7/24 | `SHL64` | `Rd_pair, Ra_pair, Rb` | `Ra << (Rb & 63)` |
+| 7/25 | `SHR64` | `Rd_pair, Ra_pair, Rb` | logical `Ra >> (Rb & 63)` |
+| 7/26 | `SAR64` | `Rd_pair, Ra_pair, Rb` | arithmetic `Ra >> (Rb & 63)` |
+| 7/27 | `SETP.NE/LT/LE/GT/GE64` | `Pn, Ra_pair, Rb_pair` | compare; `imm18[2:0]` = selector 0..4 (`NE` ignores signedness), `typ[0]` = 1 unsigned / 0 signed; `.S64`/`.U64` suffixes; `typ[2:1]`, `imm18[17:3]` reserved |
+| 7/28 | `SEL64` | `Rd_pair, Ra_pair, Rb_pair, Ps` | per-lane `Pred(Ps) ? Ra : Rb`; the `pred` field is the selector and `PE/PI` must be zero (no `@P` guard) |
+| 7/29 | `SEXT64` / `ZEXT64` | `Rd_pair, Ra` | widen low 32 bits of `Ra` sign-/zero-extended; `imm18[2:0]` = 0/1, `rb` must be zero |
+| 7/30 | `MOV64` | `Rd_pair, Ra_pair` | 64-bit pair copy; `rb` must be zero |
+
+Every 64-bit pair operand uses an aligned even base.  Per-lane pair bases are
+`0,2,...,30`; uniform pairs are `UR0:UR1..UR14:UR15` (base ≤ 14) and uniform
+scalar operands (shift counts, `LEA.64` index, `SEXT64`/`ZEXT64` source) are
+`UR0..UR15`.  An odd pair base, a pair out of range, a
+reserved field, an invalid selector or a non-zero `rc` on a class-7 64-bit ALU
+word is `ILLEGAL_INSTRUCTION` (fault code 1).  `SEL64`/`SETP.*64` cannot carry
+an `@P` guard; the other 64-bit ALU ops honour the v1 predicate rule and leave
+inactive lanes untouched.  Under divergence every operation applies only to
+the instruction's active/guarded lanes and reconverges via the mask stack.
+
+Implementation notes:
+
+- **Emulator (golden):** `sw/aurora_asm/emu.py` implements the semantics and
+  fault checks; `tests/test_aisa_v2.py` covers wraparound, bitwise, shifts
+  0/31/32/63/64/65/127, signed/unsigned compares, selects, widen/extend,
+  uniform operands, `R0` pair behaviour, predication and raw illegal words.
+- **Assembler/ISA:** `sw/aurora_asm/isa.py` has the class-7 opcode metadata
+  and suffix rules; `--isa v1` rejects the class-7 forms and v2-only range.
+- **RTL:** `hw/src/main/scala/aurora/ALU.scala` (`ALU64`) and `SIMTCore.scala`
+  decode/check the words, read pairs (including uniform sources), write the
+  low word in `sExec` and the high word in the second `sAluHi` cycle through
+  the single register write port, and update predicates per lane.  The extra
+  `sAluHi` cycle is only used by 64-bit pair destinations, so the default
+  32-bit/FP/memory kernel cycle contracts are unchanged.  `sAluHi` keeps the
+  warp in execution until both halves commit; faults never commit a partial
+  pair.  The default RTL model keeps the `ALU64` combinational datapath per
+  lane with explicit fixed-shift stages so elaboration stays bounded.
+- **C++/compiler:** `sw/vulkan` decodes/encodes the class-7 ops in `aisa.hpp`/
+  `aisa.cpp`, executes them in `RefBackend`, accepts them in the RTL
+  `SimBackend` validator, and the LLVM backend lowers straight-line 64-bit
+  `add/sub/and/or/xor/shift/compare/select`, `sext/zext` and `trunc` via
+  aligned register pairs and the pair scratch registers.  Constants are
+  materialized with positive 18-bit `MOV`/`SHL`/`IADD` sequences so all three
+  models agree.  The Vulkan ICD does not advertise `shaderInt64`; the bounded
+  compiler path is exercised by the `int64_alu` unit test.
+
+**Deferred (not part of this slice):** 64-bit multiply (the only multiply is
+the 32×32 signed `IMAD.WIDE`), 64-bit divide/remainder, min/max/saturating
+ops, 64-bit immediate-form words, v1/v2-C access to `R32..R63` (v2-L only),
+and compiler lowering of 64-bit `phi`/loops, `OpSNegate`/`OpNot` and 64-bit
+memory/atomics in the RTL narrow-address path.  The v2-L 64-bit classes and
+`FP64` remain spec-only, and the gem5 interpreter is not updated for this
+class-7 64-bit ALU slice in this increment.  Verification evidence for the RTL differential and
+the compiler vectors is recorded in `docs/06-verification.md` and
+`docs/13-real-gpu-roadmap.md` (G1/G2/G3).
+
 ## 10. Non-goals and explicitly deferred items
 
 | Item | Why deferred |
@@ -1400,7 +1478,17 @@ op    mnemonic      operands           notes
 18    ATOM.<sel>.<order>.<scope>       Rd, [Ra], Rb[,Rc]  scoped global RMW
 19    RED.<sel>.<order>.<scope>        [Ra], Rb[,Rc]      scoped global reduction
 20    ATOMS.<sel>.<order>.<scope>      Rd, [Ra], Rb[,Rc]  scoped shared RMW
-21..62 reserved     —                  illegal instruction
+21    AND64        Rd_pair, Ra_pair, Rb_pair      64-bit bitwise and
+22    OR64         Rd_pair, Ra_pair, Rb_pair      64-bit bitwise or
+23    XOR64        Rd_pair, Ra_pair, Rb_pair      64-bit bitwise xor
+24    SHL64        Rd_pair, Ra_pair, Rb           64-bit shift left (count = Rb & 63)
+25    SHR64        Rd_pair, Ra_pair, Rb           logical shift right
+26    SAR64        Rd_pair, Ra_pair, Rb           arithmetic shift right
+27    SETP.*64     Pn, Ra_pair, Rb_pair           64-bit compare; imm18[2:0]=NE/LT/LE/GT/GE, typ[0]=unsigned
+28    SEL64        Rd_pair, Ra_pair, Rb_pair, Ps  per-lane 64-bit select on predicate Ps
+29    SEXT64/ZEXT64 Rd_pair, Ra                   32->64 sign/zero extend; imm18[2:0]=0/1
+30    MOV64        Rd_pair, Ra_pair               64-bit pair copy
+31..62 reserved    —                  illegal instruction
 63    (v2-L prefix) —                  length 16, marker in word0
 ```
 

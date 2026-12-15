@@ -60,9 +60,10 @@ struct CompileOptions {
     // 1-D blocks of this many invocations.
     uint32_t graphics_block = 64;
     // Emit 32-bit (IADD) instead of 64-bit (IMAD.WIDE) storage-buffer address
-    // arithmetic.  Required by the Verilator/RTL simulator backend, whose AISA
-    // subset has no 64-bit ALU ops; the simulator relocates all device memory
-    // below 2^32 so the narrow add cannot carry.
+    // arithmetic.  This remains the default for the Verilator/RTL simulator
+    // backend (the simulator relocates all device memory below 2^32 so the
+    // narrow add cannot carry); the RTL also implements IMAD.WIDE and the
+    // bounded 64-bit integer ALU slice, so wide-address kernels execute too.
     bool narrow_addresses = false;
 };
 

@@ -1383,7 +1383,57 @@ _SYS_INFOS: list[OpInfo] = [
     OpInfo(
         "UNPACK.U4", CLS_SYS, 15, (RD_PAIR, RA),
         notes="v2: eight UINT4 nibbles -> eight zero-extended int8 byte lanes"),
+    # AISA v2.0 64-bit integer ALU extension (docs/16-aisa-v2.md §9.9).
+    # Opcodes 21..30 were reserved in the G1 slices; they keep the v1/v2-C
+    # field layout and the 5-bit register fields (R0..R31), with aligned even
+    # register pairs for 64-bit values, low word first.
+    OpInfo("AND64", CLS_SYS, 21, (RD_PAIR, RA_PAIR, RB_PAIR),
+           typ_mode=TM_FIXED,
+           notes="v2: rd:rd+1 = ra:ra+1 & rb:rb+1"),
+    OpInfo("OR64", CLS_SYS, 22, (RD_PAIR, RA_PAIR, RB_PAIR),
+           typ_mode=TM_FIXED,
+           notes="v2: rd:rd+1 = ra:ra+1 | rb:rb+1"),
+    OpInfo("XOR64", CLS_SYS, 23, (RD_PAIR, RA_PAIR, RB_PAIR),
+           typ_mode=TM_FIXED,
+           notes="v2: rd:rd+1 = ra:ra+1 ^ rb:rb+1"),
+    OpInfo("SHL64", CLS_SYS, 24, (RD_PAIR, RA_PAIR, RB),
+           typ_mode=TM_FIXED,
+           notes="v2: 64-bit shift left; count = rb & 63"),
+    OpInfo("SHR64", CLS_SYS, 25, (RD_PAIR, RA_PAIR, RB),
+           typ_mode=TM_FIXED,
+           notes="v2: logical 64-bit shift right; count = rb & 63"),
+    OpInfo("SAR64", CLS_SYS, 26, (RD_PAIR, RA_PAIR, RB),
+           typ_mode=TM_FIXED,
+           notes="v2: arithmetic 64-bit shift right; count = rb & 63"),
 ]
+
+# 64-bit comparisons share class-7 opcode 27; imm18[2:0] selects the
+# relation and typ[0] selects unsigned (1) vs signed (0).  Existing v1 ALU
+# opcode 28 remains SETP.EQ64.
+for _sys_cmp_sel, _sys_cmp_name in enumerate(
+        ("SETP.NE64", "SETP.LT64", "SETP.LE64", "SETP.GT64", "SETP.GE64")):
+    _SYS_INFOS.append(OpInfo(
+        _sys_cmp_name, CLS_SYS, 27, (P_RD, RA_PAIR, RB_PAIR),
+        typ_mode=TM_UNSIGNED, fixed_imm18=_sys_cmp_sel,
+        notes="v2: 64-bit compare; selector 0..4 = NE/LT/LE/GT/GE, "
+              "typ[0]=1 unsigned (default signed)"))
+
+_SYS_INFOS.extend([
+    OpInfo("SEL64", CLS_SYS, 28, (RD_PAIR, RA_PAIR, RB_PAIR, P_SEL),
+           typ_mode=TM_FIXED,
+           notes="v2: per-lane rd pair = pred ? ra pair : rb pair; the pred "
+                 "field is the predicate selector (cannot take an @P guard)"),
+    # Widen low 32 bits of a scalar GPR into a 64-bit pair; imm18[2:0] selects
+    # 0 = sign-extend (SEXT64), 1 = zero-extend (ZEXT64).
+    OpInfo("SEXT64", CLS_SYS, 29, (RD_PAIR, RA), typ_mode=TM_FIXED,
+           fixed_imm18=0,
+           notes="v2: sign-extend low 32 bits of ra to a 64-bit pair"),
+    OpInfo("ZEXT64", CLS_SYS, 29, (RD_PAIR, RA), typ_mode=TM_FIXED,
+           fixed_imm18=1,
+           notes="v2: zero-extend low 32 bits of ra to a 64-bit pair"),
+    OpInfo("MOV64", CLS_SYS, 30, (RD_PAIR, RA_PAIR), typ_mode=TM_FIXED,
+           notes="v2: copy an aligned 64-bit register pair"),
+])
 
 # ---------------------------------------------------------------------------
 # G1.4 scoped-memory class-7 reference slice (docs/16-aisa-v2.md §5.4, §7.3)

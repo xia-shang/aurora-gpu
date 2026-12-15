@@ -862,6 +862,34 @@ class _Sim:
         self._write_reg(warp, lane, index, value & MASK32, uniform)
         self._write_reg(warp, lane, index + 1, value >> 32, uniform)
 
+    def _check_alu64_pair(self, warp: _Warp, index: int, uniform: bool,
+                          what: str, lane: int | None) -> None:
+        """Validate an aligned 64-bit register-pair operand encoding.
+
+        Pair bases are even.  A per-lane pair uses R0..R31 (5-bit word
+        fields); a uniform pair uses UR0..UR15, so its base must be <= 14.
+        """
+        if index & 1:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"{what} register pair base R{index} is not even",
+                         lane)
+        if uniform:
+            if index + 1 >= 16:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"{what} uniform pair UR{index}:UR{index + 1} "
+                             f"is out of range", lane)
+        elif index + 1 >= isa.MAX_GPR:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"{what} register pair R{index}:R{index + 1} is "
+                         f"out of range", lane)
+
+    def _check_alu64_scalar(self, index: int, uniform: bool, what: str,
+                            lane: int | None) -> None:
+        if uniform and index > 15:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         f"{what} uniform register UR{index} does not exist",
+                         lane)
+
     def _get_pred(self, warp: _Warp, lane: int, pred: int) -> bool:
         return bool(warp.pred[lane] & (1 << pred))
 
@@ -875,16 +903,48 @@ class _Sim:
     def _exec_alu(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         op = inst.op_base
         imm = inst.imm_form
+        first = next(_lanes(mask), None)
         if op == 31:  # NOP.ALU
             return
+        if op in (25, 26, 27, 28):
+            # The v1 64-bit ALU words have no immediate form, no uniform
+            # destination, and aligned even source/destination pairs.
+            if imm:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "64-bit ALU op does not have an immediate form",
+                             first)
+            if inst.rd_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "64-bit ALU destination must be a GPR pair", first)
+            if op == 25:
+                self._check_alu64_pair(warp, inst.rd, False, "IMAD.WIDE rd",
+                                       first)
+                self._check_alu64_pair(warp, inst.rc, False, "IMAD.WIDE rc",
+                                       first)
+                self._check_alu64_scalar(inst.ra, inst.ra_uni, "IMAD.WIDE ra",
+                                         first)
+                self._check_alu64_scalar(inst.rb, inst.rb_uni, "IMAD.WIDE rb",
+                                         first)
+            else:
+                if op != 28:
+                    self._check_alu64_pair(warp, inst.rd, False,
+                                           f"ALU64 rd", first)
+                self._check_alu64_pair(warp, inst.ra, inst.ra_uni,
+                                       "ALU64 ra", first)
+                self._check_alu64_pair(warp, inst.rb, inst.rb_uni,
+                                       "ALU64 rb", first)
         if op in (10, 11, 12, 13, 14, 15, 28):
             for lane in _lanes(mask):
-                a = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
                 if op == 28:
                     a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
                     b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
                     result = a == b
+                    if inst.rd >= 8:
+                        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                                     "predicate destination P0..P7 only",
+                                     lane)
                 else:
+                    a = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
                     b = (inst.simm18 & MASK32 if imm
                          else self._read_reg(warp, lane, inst.rb, inst.rb_uni))
                     result = _alu_compare(op, a, b, inst.typ)
@@ -2463,6 +2523,161 @@ class _Sim:
         return (base + isa.sign_extend(inst.imm32, 32)) & MASK64
 
     # -- v2 64-bit compatibility class ------------------------------------
+    def _exec_sys_alu64(self, warp: _Warp, inst: isa.Instruction,
+                        mask: int) -> None:
+        """Class-7 64-bit integer ALU extension (docs/16 §9.9)."""
+        op = inst.op_base
+        first = next(_lanes(mask), None)
+        if (inst.rd_uni or inst.sat or inst.abs_a or inst.neg_a or
+                inst.abs_b or inst.neg_b):
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved SYS 64-bit ALU field is non-zero", first)
+        if inst.rc != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved SYS 64-bit ALU rc field is non-zero", first)
+        sel = inst.imm18 & 0x7
+        if op in (27, 29):
+            if inst.imm18 >> 3:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved SYS 64-bit ALU selector field is "
+                             "non-zero", first)
+        elif inst.imm18 != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved SYS 64-bit ALU imm18 field is non-zero",
+                         first)
+
+        if op == 27:  # SETP.NE/LT/LE/GT/GE64
+            if inst.typ > 1:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "SETP64 typ[2:1] is reserved", first)
+            if sel >= 5:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"SETP64 selector {sel} is reserved", first)
+            if inst.rd >= 8:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "predicate destination P0..P7 only", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni,
+                                   "SETP64 ra", first)
+            self._check_alu64_pair(warp, inst.rb, inst.rb_uni,
+                                   "SETP64 rb", first)
+            unsigned = bool(inst.typ & 1)
+            for lane in _lanes(mask):
+                a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                if unsigned:
+                    sa, sb = a, b
+                else:
+                    sa = isa.sign_extend(a, 64)
+                    sb = isa.sign_extend(b, 64)
+                if sel == 0:
+                    result = a != b
+                elif sel == 1:
+                    result = sa < sb
+                elif sel == 2:
+                    result = sa <= sb
+                elif sel == 3:
+                    result = sa > sb
+                else:
+                    result = sa >= sb
+                self._set_pred(warp, lane, inst.rd, bool(result))
+            return
+
+        if inst.typ != 0:
+            raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                         "reserved SYS 64-bit ALU typ field is non-zero",
+                         first)
+
+        if op == 29:  # SEXT64 / ZEXT64
+            if sel > 1:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             f"EXT64 selector {sel} is reserved", first)
+            if inst.rb != 0 or inst.rb_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved SYS 64-bit ALU rb field is non-zero",
+                             first)
+            self._check_alu64_pair(warp, inst.rd, False, "EXT64 rd", first)
+            self._check_alu64_scalar(inst.ra, inst.ra_uni, "EXT64 ra",
+                                     first)
+            for lane in _lanes(mask):
+                source = self._read_reg(warp, lane, inst.ra, inst.ra_uni)
+                if sel == 0:
+                    value = isa.sign_extend(source, 32) & MASK64
+                else:
+                    value = source & MASK32
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
+        if op == 30:  # MOV64
+            if inst.rb != 0 or inst.rb_uni:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "reserved SYS 64-bit ALU rb field is non-zero",
+                             first)
+            self._check_alu64_pair(warp, inst.rd, False, "MOV64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "MOV64 ra",
+                                   first)
+            for lane in _lanes(mask):
+                value = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
+        if op == 28:  # SEL64
+            if inst.pe or inst.pi:
+                raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                             "SEL64 uses pred as its selector and cannot be "
+                             "predicated with PE/PI", first)
+            self._check_alu64_pair(warp, inst.rd, False, "SEL64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "SEL64 ra",
+                                   first)
+            self._check_alu64_pair(warp, inst.rb, inst.rb_uni, "SEL64 rb",
+                                   first)
+            for lane in _lanes(mask):
+                take_a = self._get_pred(warp, lane, inst.pred)
+                value = self._read_pair(warp, lane, inst.ra if take_a
+                                        else inst.rb,
+                                        inst.ra_uni if take_a
+                                        else inst.rb_uni)
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
+        if op in (21, 22, 23):  # AND64 / OR64 / XOR64
+            self._check_alu64_pair(warp, inst.rd, False, "ALU64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "ALU64 ra",
+                                   first)
+            self._check_alu64_pair(warp, inst.rb, inst.rb_uni, "ALU64 rb",
+                                   first)
+            for lane in _lanes(mask):
+                a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                b = self._read_pair(warp, lane, inst.rb, inst.rb_uni)
+                if op == 21:
+                    value = a & b
+                elif op == 22:
+                    value = a | b
+                else:
+                    value = a ^ b
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
+        if op in (24, 25, 26):  # SHL64 / SHR64 / SAR64
+            self._check_alu64_pair(warp, inst.rd, False, "ALU64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "ALU64 ra",
+                                   first)
+            self._check_alu64_scalar(inst.rb, inst.rb_uni, "ALU64 rb", first)
+            for lane in _lanes(mask):
+                a = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
+                count = self._read_reg(warp, lane, inst.rb,
+                                       inst.rb_uni) & 63
+                if op == 24:
+                    value = (a << count) & MASK64
+                elif op == 25:
+                    value = a >> count
+                else:
+                    value = (isa.sign_extend(a, 64) >> count) & MASK64
+                self._write_pair(warp, lane, inst.rd, value)
+            return
+
+        raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
+                     f"SYS 64-bit ALU opcode {op} is reserved", first)
+
     def _exec_sys(self, warp: _Warp, inst: isa.Instruction, mask: int) -> None:
         """AISA v2 class-7 (SYS) instructions -- the 64-bit reference slice.
 
@@ -2476,6 +2691,9 @@ class _Sim:
                          next(_lanes(mask), None))
         if 16 <= op <= 20:
             self._exec_scoped_mem(warp, inst, mask)
+            return
+        if 21 <= op <= 30:
+            self._exec_sys_alu64(warp, inst, mask)
             return
         if (inst.rd_uni or inst.sat or inst.typ or inst.abs_a or inst.neg_a
                 or inst.abs_b or inst.neg_b):
@@ -2497,6 +2715,12 @@ class _Sim:
                                 _narrow_to_f32_bits(value & 0xFF, fmt))
             return
         if op == 4:  # LEA.64
+            first = next(_lanes(mask), None)
+            self._check_alu64_pair(warp, inst.rd, False, "LEA.64 rd", first)
+            self._check_alu64_pair(warp, inst.ra, inst.ra_uni, "LEA.64 ra",
+                                   first)
+            self._check_alu64_scalar(inst.rb, inst.rb_uni, "LEA.64 rb",
+                                     first)
             for lane in _lanes(mask):
                 base = self._read_pair(warp, lane, inst.ra, inst.ra_uni)
                 index = self._read_reg(warp, lane, inst.rb, inst.rb_uni)

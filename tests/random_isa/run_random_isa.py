@@ -144,7 +144,7 @@ def fp_setp_instruction(rng: random.Random) -> str:
 def setp_instruction(rng: random.Random) -> str:
     op = rng.choice(SETP)
     return (f"    {op} P{rng.randrange(8)}, R{reg(rng)}, "
-            f"R{reg(rng)}")
+            f"R{alu64_reg(rng)}")
 
 
 # -- global-memory corpus (--kind mem) ---------------------------------------
@@ -285,9 +285,159 @@ def build_mem_source(seed: int,
     return "\n".join(lines) + "\n", schedule
 
 
+I64_CORNERS = (
+    0x00000000, 0x00000001, 0x00000002, 0x0000001F, 0x00000020,
+    0x0000003F, 0x00000040, 0x00000041, 0x0000007F, 0x000000FF,
+    0x0000FFFF, 0x00010000, 0x7FFFFFFF, 0x80000000, 0xFFFFFFFE,
+    0xFFFFFFFF,
+)
+I64_PAIRS = tuple(range(DEST_LO, DEST_HI, 2))  # R2:R3 .. R26:R27
+
+
+def seed_register_i64(rng: random.Random, rd: int) -> list[str]:
+    if rng.random() < 0.35:
+        value = rng.choice(I64_CORNERS)
+    else:
+        value = rng.getrandbits(32)
+    hi, lo = (value >> 16) & 0xFFFF, value & 0xFFFF
+    return [
+        f"    MOV R{rd}, 0x{hi:x}",
+        f"    SHL R{rd}, R{rd}, 16",
+        f"    MOV R{TEMP}, 0x{lo:x}",
+        f"    OR R{rd}, R{rd}, R{TEMP}",
+    ]
+
+
+def alu64_pred_prefix(rng: random.Random) -> tuple[str, str]:
+    if rng.random() < 0.35:
+        pred = f"P{rng.randrange(8)}"
+        name = f"@!{pred}" if rng.random() < 0.5 else f"@{pred}"
+        return name, " "
+    return "", ""
+
+
+def alu64_pair(rng: random.Random) -> str:
+    return f"R{rng.choice(I64_PAIRS)}"
+
+
+def alu64_reg(rng: random.Random) -> int:
+    return rng.randint(1, DEST_HI)
+
+
+def alu64_instruction(rng: random.Random) -> str:
+    roll = rng.random()
+    dest = rng.choice(I64_PAIRS)
+    if roll < 0.15:
+        op = rng.choice(("IADD64", "ISUB64"))
+        pre, sep = alu64_pred_prefix(rng)
+        return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.27:
+        # IMAD.WIDE: scalar 32-bit sources, aligned 64-bit destination and
+        # accumulator pairs.
+        pre, sep = alu64_pred_prefix(rng)
+        return (f"    {pre}{sep}IMAD.WIDE R{dest}, R{alu64_reg(rng)}, R{alu64_reg(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.42:
+        op = rng.choice(("AND64", "OR64", "XOR64"))
+        pre, sep = alu64_pred_prefix(rng)
+        return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.56:
+        op = rng.choice(("SHL64", "SHR64", "SAR64"))
+        pre, sep = alu64_pred_prefix(rng)
+        return (f"    {pre}{sep}{op} R{dest}, {alu64_pair(rng)}, "
+                f"R{alu64_reg(rng)}")
+    if roll < 0.66:
+        op = rng.choice(("SEXT64", "ZEXT64"))
+        pre, sep = alu64_pred_prefix(rng)
+        return f"    {pre}{sep}{op} R{dest}, R{alu64_reg(rng)}"
+    if roll < 0.74:
+        pre, sep = alu64_pred_prefix(rng)
+        return f"    {pre}{sep}MOV64 R{dest}, {alu64_pair(rng)}"
+    if roll < 0.82:
+        pre, sep = alu64_pred_prefix(rng)
+        return f"    {pre}{sep}LEA.64 R{dest}, {alu64_pair(rng)}, R{alu64_reg(rng)}"
+    if roll < 0.92:
+        base = rng.choice(("SETP.NE64", "SETP.LT64", "SETP.LE64",
+                           "SETP.GT64", "SETP.GE64"))
+        if base != "SETP.NE64" and rng.random() < 0.5:
+            base += ".U64"
+        return (f"    {base} P{rng.randrange(8)}, {alu64_pair(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.95:
+        return (f"    SETP.EQ64 P{rng.randrange(8)}, {alu64_pair(rng)}, "
+                f"{alu64_pair(rng)}")
+    if roll < 0.985:
+        return (f"    SEL64 R{dest}, {alu64_pair(rng)}, {alu64_pair(rng)}, "
+                f"P{rng.randrange(8)}")
+    pre, sep = alu64_pred_prefix(rng)
+    return f"    {pre}{sep}MOV64 R{dest}, {alu64_pair(rng)}"
+
+
+def build_alu64_source(seed: int,
+                       count: int) -> tuple[str, list[str]]:
+    """Seeded straight-line 64-bit integer ALU corpus (docs/16 §9.9).
+
+    R1 is the lane id, R28 the seeding/dump scratch, R29 the lane offset and
+    R30:R31 the per-lane dump base pair.  Random instructions write only
+    aligned pairs R2:R3..R26:R27 and leave the harness registers intact.
+    """
+    rng = random.Random(seed)
+    lines = [
+        "    .isa v2",
+        "    .text",
+        f"    .kernel random_isa_i64_{seed}",
+        "    S2R R1, %laneid",
+        f"    SHL R{OFFSET}, R1, 8",
+        f"    MOV R{BASE}, 0x2000",
+        f"    IADD R{BASE}, R{BASE}, R{OFFSET}",
+        f"    MOV R{BASE_HI}, 0",
+    ]
+    for r in range(DEST_LO, DEST_HI + 1):
+        lines.extend(seed_register_i64(rng, r))
+    # Predicate patterns include lane-bit tests and threshold compares.
+    lines += [
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 1",
+        "    SETP.EQ P0, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 2",
+        "    SETP.EQ P1, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 4",
+        "    SETP.NE P2, R28, 0",
+        "    S2R R28, %laneid",
+        "    AND R28, R28, 8",
+        "    SETP.NE P3, R28, 0",
+        "    S2R R28, %laneid",
+        "    SETP.LT.U32 P4, R28, 16",
+        "    S2R R28, %laneid",
+        "    SETP.GE.U32 P5, R28, 8",
+        "    S2R R28, %laneid",
+        "    SETP.LT.U32 P6, R28, 24",
+        "    S2R R28, %laneid",
+        "    SETP.GT.U32 P7, R28, 3",
+    ]
+    schedule: list[str] = []
+    for _ in range(count):
+        inst = alu64_instruction(rng)
+        schedule.append(inst.strip())
+        lines.append(inst)
+    for r in range(1, DEST_HI + 1):
+        lines.append(f"    STG [R{BASE}+0x{4 * (r - 1):x}], R{r}")
+    for p in range(8):
+        lines.append(f"    P2R R{TEMP}, P{p}")
+        lines.append(f"    STG [R{BASE}+0x{0x80 + 4 * p:x}], R{TEMP}")
+    lines.append("    EXIT")
+    return "\n".join(lines) + "\n", schedule
+
+
 def build_source(seed: int, count: int, kind: str = "int") -> tuple[str, list[str]]:
     if kind == "mem":
         return build_mem_source(seed, count)
+    if kind == "i64":
+        return build_alu64_source(seed, count)
     rng = random.Random(seed)
     lines = [
         "    .text",
@@ -434,17 +584,26 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
     ap.add_argument("--seeds", type=int, default=16)
-    ap.add_argument("--kind", choices=("int", "fp", "mem"), default="int")
+    ap.add_argument("--kind", choices=("int", "fp", "mem", "i64"),
+                    default="int")
     ap.add_argument("--instructions", type=int, default=120)
     ap.add_argument("--max-cycles", type=int, default=20000)
+    ap.add_argument("--skip-if-missing", action="store_true",
+                    help="return 77 when the simulator is absent (CTest)")
     args = ap.parse_args()
     if not os.path.exists(args.sim):
+        if args.skip_if_missing:
+            print(f"SKIP random {args.kind} ISA differential: simulator not "
+                  f"found at {args.sim}")
+            return 77
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
                          "(run scripts/build_sim.sh)")
     if args.kind == "mem" and args.max_cycles == 20000:
         # Every lane has its own line, so 32-lane LDG/STG bodies are slow in the
         # lane-serialised path; the watchdog is generous only for this corpus.
         args.max_cycles = 2_000_000
+    if args.kind == "i64" and args.max_cycles == 20000:
+        args.max_cycles = 200_000
     build = os.path.join(ROOT, "build")
     os.makedirs(build, exist_ok=True)
     cycles = [check_seed(args.sim, build, seed, args.instructions,

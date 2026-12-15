@@ -193,6 +193,8 @@ private:
                    uint32_t pc);
     bool step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
                    uint32_t pc);
+    bool step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i, uint32_t mask,
+                  uint32_t pc);
     bool add_waiters(Ctx& ctx, Warp& w, uint32_t lanes, uint32_t pc);
     bool path_done(Ctx& ctx, Warp& w);
     uint32_t special_reg(const Ctx& ctx, const Warp& w, uint32_t sr,
@@ -623,6 +625,8 @@ bool RefBackendImpl::execute(Ctx& ctx, Warp& w) {
             return step_ctrl(ctx, w, instr, mask, pc);
         case aisa::CLS_MISC:
             return step_misc(ctx, w, instr, mask, pc);
+        case aisa::CLS_SYS:
+            return step_sys(ctx, w, instr, mask, pc);
         default:
             return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0,
                          "unsupported instruction class " +
@@ -2163,6 +2167,192 @@ bool RefBackendImpl::step_misc(Ctx& ctx, Warp& w, const aisa::Instr& i,
                          "unsupported MISC opcode " + std::to_string(op) +
                              ": " + i.disasm(pc));
     }
+}
+
+// ---------------------------------------------------------------------------
+// Class-7 (SYS) AISA v2-C 64-bit integer ALU slice (docs/16 §9.9)
+// ---------------------------------------------------------------------------
+
+bool RefBackendImpl::step_sys(Ctx& ctx, Warp& w, const aisa::Instr& i,
+                              uint32_t mask, uint32_t pc) {
+    const uint8_t op = i.op_base();
+    auto illegal = [&](const char* what) {
+        return fault(ctx, w, pc, FaultCode::IllegalInstruction, 0, what);
+    };
+    auto read_reg = [&](uint32_t lane, int idx, bool uni) -> uint32_t {
+        if (uni) return (idx >= 0 && idx < aisa::NUM_UNIFORM_REGS)
+                            ? w.ur[idx]
+                            : 0u;
+        if (idx < 0 || idx >= aisa::NUM_GPRS) return 0u;
+        return idx == 0 ? 0u : w.r[idx][lane];
+    };
+    auto write_reg = [&](uint32_t lane, int idx, bool uni, uint32_t v) {
+        if (uni) {
+            if (idx > 0 && idx < aisa::NUM_UNIFORM_REGS) w.ur[idx] = v;
+            return;
+        }
+        if (idx > 0 && idx < aisa::NUM_GPRS) w.r[idx][lane] = v;
+    };
+    auto read_pair = [&](uint32_t lane, int idx, bool uni) -> uint64_t {
+        const uint32_t lo = read_reg(lane, idx, uni);
+        const uint32_t hi = read_reg(lane, idx + 1, uni);
+        return (static_cast<uint64_t>(hi) << 32) | lo;
+    };
+    auto write_pair = [&](uint32_t lane, int idx, uint64_t v) {
+        write_reg(lane, idx, false, static_cast<uint32_t>(v));
+        write_reg(lane, idx + 1, false, static_cast<uint32_t>(v >> 32));
+    };
+    auto pair_ok = [&](int idx, bool uni) {
+        if ((idx & 1) != 0) return false;
+        if (uni) return idx <= 14;
+        return idx <= 30;
+    };
+    auto scalar_ok = [&](int idx, bool uni) { return !uni || idx <= 15; };
+
+    if (i.imm_form()) return illegal("class-7 immediate-form bit is reserved");
+    if (op != aisa::sys::LEA64 && !(op >= aisa::sys::AND64 &&
+                                    op <= aisa::sys::MOV64))
+        return illegal("unsupported SYS opcode in RefBackend");
+
+    if (op == aisa::sys::LEA64) {
+        if (i.rd_uni || i.sat || i.typ != 0 || i.abs_a || i.neg_a ||
+            i.abs_b || i.neg_b || !pair_ok(i.rd, false) ||
+            !pair_ok(i.ra, i.ra_uni) || !scalar_ok(i.rb, i.rb_uni))
+            return illegal("reserved LEA.64 field or register pair");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t base = read_pair(lane, i.ra, i.ra_uni);
+            const uint32_t index = read_reg(lane, i.rb, i.rb_uni);
+            write_pair(lane, i.rd, base + index);
+        }
+        return true;
+    }
+
+    if (i.rd_uni || i.sat || i.abs_a || i.neg_a || i.abs_b || i.neg_b ||
+        i.rc != 0)
+        return illegal("reserved SYS 64-bit ALU field is non-zero");
+    const uint8_t sel = static_cast<uint8_t>(i.imm18 & 7);
+    if (op == aisa::sys::SETP64 || op == aisa::sys::EXT64) {
+        if (i.imm18 >> 3)
+            return illegal("reserved SYS 64-bit ALU selector field");
+    } else if (i.imm18 != 0) {
+        return illegal("reserved SYS 64-bit ALU imm18 field is non-zero");
+    }
+
+    if (op == aisa::sys::SETP64) {
+        if (i.typ > 1) return illegal("SETP64 typ[2:1] is reserved");
+        if (sel >= 5) return illegal("SETP64 selector is reserved");
+        if (i.rd >= 8) return illegal("predicate destination P0..P7 only");
+        if (!pair_ok(i.ra, i.ra_uni) || !pair_ok(i.rb, i.rb_uni))
+            return illegal("SETP64 requires aligned even register pairs");
+        const bool uns = (i.typ & 1) != 0;
+        uint32_t result = 0;
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
+            const uint64_t b = read_pair(lane, i.rb, i.rb_uni);
+            bool c = false;
+            if (sel == aisa::sys::CMP_NE) c = a != b;
+            else if (uns) {
+                c = sel == aisa::sys::CMP_LT ? a < b
+                  : sel == aisa::sys::CMP_LE ? a <= b
+                  : sel == aisa::sys::CMP_GT ? a > b : a >= b;
+            } else {
+                const int64_t sa = static_cast<int64_t>(a);
+                const int64_t sb = static_cast<int64_t>(b);
+                c = sel == aisa::sys::CMP_LT ? sa < sb
+                  : sel == aisa::sys::CMP_LE ? sa <= sb
+                  : sel == aisa::sys::CMP_GT ? sa > sb : sa >= sb;
+            }
+            if (c) result |= (1u << lane);
+        }
+        w.p[i.rd] = (w.p[i.rd] & ~mask) | (result & mask);
+        return true;
+    }
+
+    if (i.typ != 0) return illegal("reserved SYS 64-bit ALU typ field");
+
+    if (op == aisa::sys::EXT64) {
+        if (sel > 1) return illegal("EXT64 selector is reserved");
+        if (i.rb != 0 || i.rb_uni)
+            return illegal("reserved SYS 64-bit ALU rb field is non-zero");
+        if (!pair_ok(i.rd, false) || !scalar_ok(i.ra, i.ra_uni))
+            return illegal("EXT64 register operand is invalid");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint32_t source = read_reg(lane, i.ra, i.ra_uni);
+            const uint64_t value = sel == aisa::sys::EXT_SEXT
+                                       ? static_cast<uint64_t>(static_cast<
+                                             int64_t>(static_cast<int32_t>(
+                                             source)))
+                                       : static_cast<uint64_t>(source);
+            write_pair(lane, i.rd, value);
+        }
+        return true;
+    }
+
+    if (op == aisa::sys::MOV64) {
+        if (i.rb != 0 || i.rb_uni)
+            return illegal("reserved SYS 64-bit ALU rb field is non-zero");
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni))
+            return illegal("MOV64 register pair is invalid");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            write_pair(lane, i.rd, read_pair(lane, i.ra, i.ra_uni));
+        }
+        return true;
+    }
+
+    if (op == aisa::sys::SEL64) {
+        if (i.pe || i.pi)
+            return illegal("SEL64 cannot be predicated with PE/PI");
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
+            !pair_ok(i.rb, i.rb_uni))
+            return illegal("SEL64 register pair is invalid");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const bool take_a = ((w.p[i.pred] >> lane) & 1) != 0;
+            write_pair(lane, i.rd,
+                       read_pair(lane, take_a ? i.ra : i.rb,
+                                 take_a ? i.ra_uni : i.rb_uni));
+        }
+        return true;
+    }
+
+    if (op == aisa::sys::AND64 || op == aisa::sys::OR64 ||
+        op == aisa::sys::XOR64) {
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
+            !pair_ok(i.rb, i.rb_uni))
+            return illegal("ALU64 register pair is invalid");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
+            const uint64_t b = read_pair(lane, i.rb, i.rb_uni);
+            const uint64_t v = op == aisa::sys::AND64 ? (a & b)
+                              : op == aisa::sys::OR64 ? (a | b) : (a ^ b);
+            write_pair(lane, i.rd, v);
+        }
+        return true;
+    }
+
+    if (op == aisa::sys::SHL64 || op == aisa::sys::SHR64 ||
+        op == aisa::sys::SAR64) {
+        if (!pair_ok(i.rd, false) || !pair_ok(i.ra, i.ra_uni) ||
+            !scalar_ok(i.rb, i.rb_uni))
+            return illegal("ALU64 shift register operand is invalid");
+        for (uint32_t lane = 0; lane < 32; ++lane) {
+            if (!(mask & (1u << lane))) continue;
+            const uint64_t a = read_pair(lane, i.ra, i.ra_uni);
+            const uint32_t sh = read_reg(lane, i.rb, i.rb_uni) & 63u;
+            uint64_t v = 0;
+            if (op == aisa::sys::SHL64) v = a << sh;
+            else if (op == aisa::sys::SHR64) v = a >> sh;
+            else v = static_cast<uint64_t>(static_cast<int64_t>(a) >> sh);
+            write_pair(lane, i.rd, v);
+        }
+        return true;
+    }
+    return illegal("unsupported SYS 64-bit ALU opcode");
 }
 
 // ---------------------------------------------------------------------------
