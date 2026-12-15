@@ -95,6 +95,14 @@ completed at cycle `end` occupies `end - start + 1` cycles. The GPU window is
 | `sm__cycles_grid` | Top-level `PERF_CYCLES`: sum of grid-lifetime cycles over kernels (legacy MMIO launch path). |
 | `sm__cycles_exec` | Cycles in the execute/MMA state (raw per-CU counter). |
 
+Every aggregate global-window counter is the exact 32-bit sum of the matching
+per-CU counters over all instantiated CUs (including `numCU=2`); the
+`run_cluster_sim.py` wide test checks the sum for cycles, issue, stalls,
+instruction mix, L1/L1I, scoreboard, scheduler and shared-memory fields, and
+checks that per-CU trace rings and workgroup counts partition the grid's
+workgroups across both CUs. `PERF_WARPS_PER_CU` and `CLUSTER_INFO` expose the
+configured profile; `smsp__warps_launched` is `warps_per_cu * wgs`.
+
 ### 2.2 Scheduler and warp state
 
 | Metric | Definition |
@@ -291,6 +299,7 @@ Nsight PC-sampling replacement.
 | `0x02b4` | `PERF_SB_PENDING_CYCLES` | RO | scoreboard pending warp-cycles (all CUs) |
 | `0x1434` | `GPU_FENCE_OPS` | RO | completed GPU/SYS-scope fences |
 | `0x1438` | `GPU_FENCE_WAIT_CYCLES` | RO | cycles GPU/SYS fences waited for the L2 |
+| `0x143c` | `CLUSTER_INFO` | RO | A3 shader-cluster config: `[7:0]=clusterCUs`, `[15:8]=numClusters`, `[31:16]=0` |
 | `0x02b8` | `PERF_SCHED_ELIGIBLE` | RO | eligible warp-cycles (all CUs) |
 | `0x02bc` | `PERF_SMEM_BANK_CONFLICTS` | RO | shared-memory conflict cycles (all CUs) |
 
@@ -772,7 +781,8 @@ SKIP when the simulator is not built.
            "fence_cycles": 202, "kernel_id": 1, "sim_cycles": 1032,
            "gpu_span_start": 22, "gpu_span_end": 223,
            "trace_capacity": 512, "trace_overflow": false},
-  "config": {"num_cus": 1, "warps_per_cu": 2, "lanes": 32, "trace_capacity": 512},
+  "config": {"num_cus": 1, "cluster_cus": 1, "num_clusters": 1,
+             "warps_per_cu": 2, "lanes": 32, "trace_capacity": 512},
   "metrics": {"sm__cycles_active": 199, "smsp__inst_executed": 16, "...": 0},
   "cus": [{"cu": 0, "metrics": {"...": 0}, "warp_issued": [16],
            "pc_hist": [[0, 1]], "l1": {"...": 0}, "icache": {"...": 0},

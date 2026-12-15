@@ -504,6 +504,10 @@ object HostRegs {
   // aperture and cannot carry top-level perf registers.
   val GPU_FENCE_OPS = 0x1434         // RO completed GPU/SYS-scope fences
   val GPU_FENCE_WAIT_CYCLES = 0x1438 // RO cycles GPU/SYS fences waited for the L2
+  // A3 shader-cluster configuration readback (0x143c), in the free slot
+  // between the GPU-fence and L2-compression windows: [7:0] clusterCUs,
+  // [15:8] numClusters, [31:16] reserved. See docs/20 and docs/22.
+  val CLUSTER_INFO = 0x143c
 
   // G4.2b zero/constant sector compression counters (0x1440..0x1450). This
   // window follows the GPU-fence counters. A sector is compressed when its

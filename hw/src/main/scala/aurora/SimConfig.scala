@@ -16,17 +16,25 @@ package aurora
 object SimConfig {
   /** Default system model: 1 CU x 2 warps, MMA-free. `AURORA_MMA_SIM=1`
     * selects the opt-in MMA-enabled model (1 CU x 2 warps; the G3 scheduler
-    * needs >= 2). The MMA datapath expands the flattened C++ a lot, so the
-    * opt-in path defaults to one compile job, a much smaller Verilator output
-    * split and -O0. Keep the default build byte-for-byte what every other test
+    * needs >= 2). `AURORA_WIDE_SIM=1` selects the A3 wide shader-cluster
+    * model: 2 CUs in one cluster x 4 wave32 streams (warpsPerCU=4) with four
+    * LSU slots. Both are opt-in and build into their own output directories;
+    * the default stays byte-for-byte the 1 CU x 2 warps model every test
     * expects (build/obj_dir/aurora_sim). */
   def apply(): AuroraConfig = {
-    // `AURORA_WARPS` and `AURORA_GTO` exist only for directed G3 experiments
-    // (e.g. a 4-warp elaboration or an age-based scheduler build); the default
-    // stays the checked-in one-CU/two-warp configuration used by every test.
+    // `AURORA_WARPS`, `AURORA_NUM_CU`, `AURORA_CLUSTER_CUS`, `AURORA_LSU_SLOTS`
+    // and `AURORA_GTO` exist for directed experiments; the default stays the
+    // checked-in one-CU/two-warp configuration used by every test.
     val simMma = sys.env.get("AURORA_MMA_SIM")
       .exists(v => v == "1" || v == "true" || v == "TRUE")
-    val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt).getOrElse(2)
+    val simWide = sys.env.get("AURORA_WIDE_SIM")
+      .exists(v => v == "1" || v == "true" || v == "TRUE")
+    val simWarps = sys.env.get("AURORA_WARPS").map(_.toInt)
+      .getOrElse(if (simWide) 4 else 2)
+    val simCus = sys.env.get("AURORA_NUM_CU").map(_.toInt)
+      .getOrElse(if (simWide) 2 else 1)
+    val simClusterCus = sys.env.get("AURORA_CLUSTER_CUS").map(_.toInt)
+      .getOrElse(if (simWide) 2 else 1)
     val simGto = sys.env.get("AURORA_GTO").exists(v => v == "1" || v == "true")
     // G4: build with the shared L2 instantiated (default) or with the pre-G4
     // bypass path, for area/behaviour comparison. The Verilator model also has
@@ -41,11 +49,15 @@ object SimConfig {
     val simL2Slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
     // G3.4 A/B: `AURORA_LSU_SLOTS=1` builds the single-outstanding LSU for a
     // direct cycle/stall comparison; the checked-in default is two slots.
-    val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt).getOrElse(2)
-    // The synthesis default is 2 CUs x 4 warps; the simulation model is
-    // pinned to one CU so the Verilator C++ stays inside the host budget.
+    val simLsuSlots = sys.env.get("AURORA_LSU_SLOTS").map(_.toInt)
+      .getOrElse(if (simWide) 4 else 2)
+    // The synthesis default is 2 CUs x 4 warps in one 2-CU shader cluster;
+    // the fast simulation model is pinned to one CU so the Verilator C++
+    // stays inside the host budget. The wide simulation profile changes all
+    // four knobs together (2 CUs, clusterCUs=2, 4 warps/CU, 4 LSU slots).
     AuroraConfig.default.copy(
-      numCU = 1, warpsPerCU = simWarps, useMMA = simMma, gto = simGto,
+      numCU = simCus, clusterCUs = simClusterCus, warpsPerCU = simWarps,
+      useMMA = simMma, gto = simGto,
       useL2 = simL2, l2Ways = simL2Ways, l2Slices = simL2Slices,
       lsuSlots = simLsuSlots)
   }

@@ -98,7 +98,7 @@ Design notes:
 | Firmware scheduler, hardware queue descriptors, kernel command interface ring, user-mode queues/doors | `GpuMcu.scala` + `sw/gpu-fw`: boot/mailbox, CP context setup, nested IRQ, idle/wake, safe-boot, MCU aperture IOMMU self-test; host ABI has context/queue/fence ioctls | firmware owns the queue-descriptor table and runnable scheduling policy; doorbell → firmware dispatch; kernel command interface ring; multiple queue types; reset/flush by VMID/PASID | A1/A2 |
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
-| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: 1 CU × 2 warps default, 32 lanes, GTO/round-robin scheduler, GPR file, 32-bank LDS, divergence, multi-slot LSU | cluster of 2 CUs, each with 4 SIMD32 wave32 engines (wave32 default, wave64 compute-only option); independent scalar unit/SGPR file; vector RF banking; LDS per CU; export path | A3 |
+| Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
 | Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, UMA | shared L0/L1T texture/instruction cache, more L2 slices with pipelined fabric, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
@@ -154,6 +154,22 @@ RTL + reference model → targeted CTest → docs.
 1. Parameterised cluster of 2 CUs × 4 SIMD32 wave32; keep the current fast
    1 CU × 2-warp configuration for regression and add a wide-config
    smoke/throughput test. Preserve cycle contracts on the fast build.
+   **First increment landed:** `AuroraConfig.clusterCUs` groups complete CUs
+   into shader clusters; `AURORA_WIDE_SIM=1 scripts/build_sim.sh` builds
+   2 CUs × 4 warps (`lsuSlots=4`) into separate `rtl-wide`/`rtl-blocks-wide`/
+   `obj_dir_wide` outputs while the default stays 1 CU × 2 warps. The four
+   resident wave32 streams per CU are time-multiplexed on one 32-lane SIMD
+   datapath (one issue per cycle), not four physical SIMD32 pipelines; all
+   four can be issue-ready and have up to four LSU slots outstanding. Evidence:
+   `tests/run_cluster_sim.py` (corpus and grid byte-exact vs emulator, wide
+   config/perf sums/CU distribution checked, measured cycles in
+   [docs/06](06-verification.md) §9: `cluster_grid` grid 8 x block 32 fast
+   10,055 vs wide 5,052 grid cycles = 1.99x; `cluster_warps` grid 2 x block 128
+   wide 440 grid cycles, both CUs 4 warp streams active, `max_pending=4`;
+   all 27 checked aggregate counters equal the sum of both CU windows). **Remaining A3.1:** true per-SIMD32
+   datapaths, scalar/SGPR split, vector-RF banking, export bus, shared
+   cluster-level LDS/cache/export resources; **A3.2:** wave64 compute-only
+   option remains unimplemented (wave32 only).
 2. Wavefront-size selection (wave32 default, wave64 compute-only), scalar
    unit/SGPR split, vector RF banking, export bus.
 3. Shared L0/L1T cache, more L2 slices with a pipelined arbiter, MMU/TLB
@@ -228,6 +244,28 @@ for scheduler/VM paths.
   time-slicing/quantum, firmware packet-ring producer, shared TLB hierarchy,
   authenticated update/rollback policy, and queue-state persistence across
   MCU reset.
+* **A3 first increment — landed (parameterised shader cluster / wide build).**
+  `AuroraConfig.clusterCUs` groups contiguous complete CUs into a shader
+  cluster (`numCU` must be a multiple); the architectural default is 2 CUs per
+  cluster and the fast simulation model is 1 CU per cluster. The wide model
+  (`AURORA_WIDE_SIM=1`) configures 2 CUs in one cluster with `warpsPerCU=4`
+  and `lsuSlots=4` in separate `build/rtl-wide`, `build/rtl-blocks-wide` and
+  `build/obj_dir_wide/aurora_sim` outputs; the default fast build and cycle
+  contracts are unchanged. Each CU has one 32-lane SIMD datapath, so its four
+  resident wave32 streams are time-multiplexed (one issue/cycle) and can all
+  be issue-ready; they are not four independent SIMD32 pipelines. Per-CU
+  counters/telemetry sum across both CUs (checked by `tests/run_cluster_sim.py`)
+  and `CLUSTER_INFO` (`0x143c`) plus perf-trace `cluster_cus`/`num_clusters`
+  report the grouping. Remaining A3 gaps: true per-SIMD32 datapaths,
+  vector-GPR/scalar-SGPR split, vector RF banking, export bus, per-CU LDS
+  remains private (no cluster-shared LDS), shared L0/L1T cache, more L2 slices
+  with a pipelined arbiter, MMU/TLB hierarchy, cache-policy hints, and the
+  wave64 compute-only mode. See docs/06 §9 for measured corpus/cycle evidence
+  (cluster_grid 10,055 fast vs 5,052 wide grid cycles = 1.99x; mixed two-grid
+  script 836 vs 452 grid cycles = 1.85x; block-128 `cluster_warps` 440 cycles
+  with `warp_issued=[16,16,16,16]` and `max_pending=4` on each CU). The shared
+  top-level MemArbiter/L2 remains single-outstanding, so memory-saturated grids
+  cannot scale linearly beyond the one in-flight line at a time yet.
 * **Next:** A1c (dedicated queue engines + kernel command interface ring) and
   the remaining A2 policy items (time-slicing, firmware packet producer,
   verified boot/update rollback).

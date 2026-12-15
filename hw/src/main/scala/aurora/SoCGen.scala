@@ -18,6 +18,6 @@ object SoCGen extends App {
   // translation end to end; translation stays off (MMU_ENABLE=0) for the
   // legacy vecadd/triangle/ring modes, which therefore see PA = VA[39:0].
   val socConfig = AuroraConfig.default.copy(
-    numCU = 1, warpsPerCU = 2, useMMA = false, useMmu = true)
+    numCU = 1, clusterCUs = 1, warpsPerCU = 2, useMMA = false, useMmu = true)
   ChiselStage.emitSystemVerilogFile(new AuroraSoC(socConfig), Array("--target-dir", out))
 }

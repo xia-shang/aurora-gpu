@@ -892,6 +892,30 @@ overlap G2.
   and the seed-14 `P3` mismatch is unchanged from master. **Still open:**
   128 B lines, L1I prefetch, a shared L1T for instructions and textures, and
   tag/data banking. The G3 gate therefore remains partial.
+* **A3 shader-cluster first increment (parameterised cluster / wide model).**
+  `AuroraConfig.clusterCUs` groups complete CUs into a shader cluster
+  (architectural default 2 CUs; fast simulation 1 CU). The fast model stays
+  1 CU × 2 warps with `lsuSlots=2`; the wide model
+  (`AURORA_WIDE_SIM=1 scripts/build_sim.sh`) is 2 CUs in one 2-CU cluster ×
+  4 wave32 streams with `lsuSlots=4` in separate `rtl-wide`/`rtl-blocks-wide`/
+  `obj_dir_wide` outputs. The wide build's block ABI check elaborates two `CU`
+  instances, and `tests/run_cluster_sim.py` compares the corpus (vecadd, saxpy,
+  shared_reduce, G3 block 64/128 kernels, multi-workgroup grid, mixed two-grid
+  script) word-for-word with the emulator on both models, checks aggregate =
+  sum of both CU counter windows, workgroup distribution across both CUs and
+  all four per-warp issue counters. Measured: `cluster_grid` grid 8 x block 32
+  is 10,055 fast vs 5,052 wide grid cycles (1.99x); the mixed two-grid script
+  is 836 vs 452 grid cycles (1.85x); wide `cluster_warps` grid 2 x block 128 is
+  440 grid cycles with `warp_issued=[16,16,16,16]` and `max_pending=4` on both
+  CUs; all 27 checked aggregate counters equal the sum of the two CU windows.
+  Full evidence is in [docs/06](06-verification.md) §9. **Important limit:** each CU has one
+  32-lane SIMD datapath and one issue slot per cycle; the four resident wave32
+  streams are time-multiplexed, not four physical SIMD32 engines, and the
+  cluster grouping does not add a shared LDS, export bus or cache. Still open
+  for A3: true per-SIMD32 datapaths, scalar/SGPR split, vector RF banking,
+  export bus, shared L0/L1T cache, more L2 slices with a pipelined arbiter,
+  MMU/TLB hierarchy, cache-policy hints, and wave64 compute-only execution
+  (wave32 only today).
 
 * **G3.6 partial.** `SharedMem` is physically 32 interleaved 4-byte banks
   (`AuroraConfig.smemBanks`, address bits `[6:2]` select the bank) behind the

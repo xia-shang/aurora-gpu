@@ -15,7 +15,7 @@ object L2Gen extends App {
   // both geometries. The default 1 preserves the checked-in bench.
   val slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
   val c = AuroraConfig.default.copy(
-    numCU = 1,
+    numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l2Bytes = 16 * 1024,
     l2Ways = 4,

@@ -5,6 +5,12 @@ import chisel3._
 /** Central configuration for the Aurora GPU. */
 case class AuroraConfig(
     numCU: Int = 2,
+    /** A3 shader-cluster grouping: `clusterCUs` contiguous CUs form one
+      * shader cluster (`numCU` must be a multiple of `clusterCUs`). The A3
+      * target is a cluster of 2 shader cores with 4 resident wave32 streams
+      * each; the fast simulation build keeps 1 CU per cluster. Each CU in a
+      * cluster remains a complete shader core with its own L1s and LDS. */
+    clusterCUs: Int = 2,
     warpsPerCU: Int = 4,
     lanes: Int = 32,
     sublanes: Int = 8,
@@ -102,6 +108,9 @@ case class AuroraConfig(
       * pre-G7 single-ring register meaning. */
     cpContexts: Int = 4
 ) {
+  require(numCU >= 1 && numCU <= 16, "numCU must be between 1 and 16")
+  require(clusterCUs >= 1 && clusterCUs <= numCU, "clusterCUs must be between 1 and numCU")
+  require(numCU % clusterCUs == 0, "numCU must be a multiple of clusterCUs")
   require(warpsPerCU > 0 && (warpsPerCU & (warpsPerCU - 1)) == 0, "warpsPerCU must be a power of two")
   require(lanes % sublanes == 0)
   require(smemBanks > 1 && (smemBanks & (smemBanks - 1)) == 0, "smemBanks must be a power of two >= 2")
@@ -129,6 +138,10 @@ case class AuroraConfig(
   require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")
   require((l2Bytes / l2Slices) % (64 * l2Ways) == 0,
     "l2Bytes / l2Slices must divide into 64 B x l2Ways sets")
+  /** Number of shader clusters (`numCU / clusterCUs`). */
+  def numClusters: Int = numCU / clusterCUs
+  /** Shader-cluster id of a CU index. */
+  def clusterOf(cu: Int): Int = cu / clusterCUs
   def lanesPerCycle: Int = sublanes
 }
 
