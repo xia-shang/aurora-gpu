@@ -13536,7 +13536,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
     VkDevice device, VkQueryPool queryPool, uint32_t firstQuery,
     uint32_t queryCount, size_t dataSize, void* pData, VkDeviceSize stride,
     VkQueryResultFlags flags) {
-    if (!valid_device(device) || !pData) return VK_ERROR_INITIALIZATION_FAILED;
+    if (!valid_device(device)) return VK_ERROR_INITIALIZATION_FAILED;
     VkQueryPool_T* q = reinterpret_cast<VkQueryPool_T*>(queryPool);
     if (!is_obj(&q->h, ObjType::QueryPool)) {
         ICD_ERROR("vkGetQueryPoolResults: invalid query pool");
@@ -13549,6 +13549,7 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkGetQueryPoolResults(
         return VK_ERROR_INITIALIZATION_FAILED;
     }
     if (queryCount == 0) return VK_SUCCESS;
+    if (!pData) return VK_ERROR_INITIALIZATION_FAILED;
     const bool with_availability =
         (flags & VK_QUERY_RESULT_WITH_AVAILABILITY_BIT) != 0;
     const bool wide = (flags & VK_QUERY_RESULT_64_BIT) != 0;

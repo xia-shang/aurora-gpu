@@ -770,7 +770,9 @@ def build_jobs(mem: bytearray) -> list[Job]:
 
     # G6.9b occlusion-query accumulation: the ROP adds passed-fragment counts
     # to a u64 counter in device memory, including across the 32-bit carry.
-    query_addr = 0x1F000
+    # Offset +8 within the line exercises the 8-byte strobe at a non-zero byte
+    # lane while still crossing the 32-bit carry boundary.
+    query_addr = 0x1F008
     struct.pack_into("<Q", mem, query_addr, 0x00000001FFFFFFFE)
     jobs.append(Job(
         label="occlusion query all-pass carry",

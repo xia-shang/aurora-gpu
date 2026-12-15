@@ -506,6 +506,8 @@ The ROP exposes the outcome and cost of its last job. The counters reset on
 | `0x0470`/`0x0474`/`0x0478` | `ROP_WRITE_MASK1..3` | RW | per-target channel mask |
 | `0x047c`/`0x0480`/`0x0484` | `ROP_CLEAR_COLOR0_1..3` | RW | per-target clear word used by a batched MRT clear |
 | `0x0488`/`0x048c`/`0x0490` | `ROP_RESOLVE_BASE1..3` | RW | 1× RGBA8 resolve bases for targets 1..3 |
+| `0x0494` | `ROP_QUERY_ADDR` | RW | G6.9b occlusion-query result u64 device address (8-byte aligned, 0 = off) |
+| `0x0498` | `ROP_QUERY_LAST` | RO | passed-fragment/sample count added by the last normal ROP job (0 for early-Z/clear/off) |
 
 `ROP_CLEARED`/`ROP_CLEAR_LINES` measure the clear's batching: a `P`-pixel
 clear of `B` bytes/pixel issues `ceil((base mod 64 + P*B)/64)` line writes
@@ -546,6 +548,18 @@ instead of a host memset. A pipeline that asks for a format, blend factor/op
 or stencil combination outside this table fails at creation; the host
 reference ROP applies the identical integer rules so ref-vs-RTL output is
 byte-exact.
+
+G6.9b occlusion queries use `ROP_QUERY_ADDR` to arm a 64-bit device-memory
+result counter on the final ROP job of a draw. The ROP adds its exact
+passed-fragment count (1x) or passed-sample count (4x/8x) to the little-endian
+u64 with carry, using one line read and one 8-byte-strobed line write on its
+single-outstanding memory port; `ROP_QUERY_LAST` reports the added count.
+Early-Z/Hi-Z passes never receive the address, so occluded fragments and
+tile-skipped fragments cannot increment the counter, and fully occluded draws
+(no final ROP job) add zero. A clear or zero-fragment job adds zero and
+performs no query memory access. The CP DRAW path supplies the active
+per-context query address through `rop.queryAddr`; host-dispatched SimBackend
+draws pass the mapped image address as the final `O` script token (index 57).
 
 ### 3.6 Early-Z and Hi-Z pass (`0x14e0..0x14f4`, `0x150c..0x151c`, `0x15a0..0x15ac`, G6.3)
 
@@ -635,7 +649,7 @@ block reset and are not cleared by `PERF_CTL.clear`.
 | Offset | Name | Access | Meaning |
 |---|---|---|---|
 | `0x1640` | `CP_PKT_CAP` | RO | capability/version: `[7:0]` version 1, `[11:8]` header type 3, `[19:12]` max payload dwords 16 (`0x00010301`) |
-| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x1e7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG) |
+| `0x1644` | `CP_PKT_OPCODES` | RO | supported packet opcode bitmap `0x7e7` (NOP/DISPATCH/DRAW/FENCE/WAIT/TIMESTAMP/WRITE_REG/QUERY_BEGIN/QUERY_END) |
 | `0x1648` | `CP_CTX_RING_MODE` | RW | selected context framing: bit0 0 = legacy ring (reset default), 1 = packet stream |
 | `0x164c` | `CP_PKT_PACKETS` | RO | decoded packet commands (header+payload accepted into decode) |
 | `0x1650` | `CP_PKT_PAYLOAD_DWORDS` | RO | payload dwords consumed by decoded packets |

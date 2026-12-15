@@ -337,6 +337,18 @@ class RopConfig(c: AuroraConfig) extends Record {
   * `clearColor0`, `clearColor0_1..3`; the ICD instead issues one clear job per
   * attachment so its render-pass clear values stay independent.
   *
+  * ## Occlusion queries (G6.9b)
+  *
+  * `queryAddr` (0 = disabled) points at a little-endian 64-bit result counter
+  * in device memory and must be 8-byte aligned. At the end of a normal
+  * fragment job (never a fast clear or the early-Z/Hi-Z pass, which fault if
+  * armed), the ROP adds the number of passed fragments (1x) or passed samples
+  * (the popcount of the per-sample pass mask at 4x/8x) to that u64 via one
+  * aligned line read and one 8-byte-strobed line write; the low-word carry
+  * updates the high word. `queryLast` reports the added count. A job with no
+  * fragments or an early-Z pass that rejects every fragment adds zero, so
+  * occluded fragments and Hi-Z tile skips never increment the counter.
+  *
   * ## Memory behaviour
   *
   * The ROP keeps at most one memory request outstanding. Reads and writes are

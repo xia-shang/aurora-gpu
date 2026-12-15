@@ -709,13 +709,17 @@ bool test_occlusion_1x(GfxContext& ctx) {
     expect_query(ctx, pool, 6, (kW > 8 ? kW - 8 : 0) * kH,
                  "discarded fragments are not counted");
 
-    // E: empty query range outside a render pass.
+    // E: empty query range outside a render pass; re-beginning q0 (which holds
+    // 512 from scenario A) must zero the previous result.
     vkResetQueryPool(ctx.device, pool, 7, 1);
     if (!begin_cb(ctx)) return false;
     vkCmdBeginQuery(ctx.cb, pool, 7, 0);
     vkCmdEndQuery(ctx.cb, pool, 7);
+    vkCmdBeginQuery(ctx.cb, pool, 0, 0);
+    vkCmdEndQuery(ctx.cb, pool, 0);
     if (!submit_cb(ctx)) return false;
     expect_query(ctx, pool, 7, 0, "empty query outside render pass");
+    expect_query(ctx, pool, 0, 0, "re-begin zeroes previous query result");
 
     vkDestroyBuffer(ctx.device, vb, nullptr);
     vkFreeMemory(ctx.device, vb_mem, nullptr);
