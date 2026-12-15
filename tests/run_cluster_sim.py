@@ -245,7 +245,8 @@ def check_distribution(name: str, model: str, perf: dict, grid: int,
           sum(int(cu["workgroups"]) for cu in perf["cus"]) == len(wgs),
           f"{[int(cu['workgroups']) for cu in perf['cus']]} sum to {len(wgs)}")
     if require_both_cus:
-        check(f"{name}/{model} uses both CUs", all(n > 0 for n in by_cu),
+        check(f"{name}/{model} uses both CUs",
+              len(by_cu) > 1 and all(n > 0 for n in by_cu),
               f"workgroups per CU: {by_cu}")
     elif len(by_cu) > 1:
         print(f"info {name}/{model}: workgroups per CU: {by_cu}")
@@ -261,7 +262,7 @@ def check_warp_streams(name: str, model: str, perf: dict) -> None:
               all(x > 0 for x in issued), f"warp_issued={issued}")
         pending = int(cu["scoreboard"]["max_pending"])
         check(f"{name}/{model} CU{cu['cu']} multi-warp scoreboard",
-              pending >= 2, f"max_pending={pending}")
+              pending >= warps, f"max_pending={pending} (warps={warps})")
 
 
 def main() -> int:
@@ -305,7 +306,8 @@ def main() -> int:
             check_config(name, model, res["perf"])
             check_aggregates(name, model, res["perf"])
             if name in ("cluster_grid", "cluster_warps"):
-                check_distribution(name, model, res["perf"], grid)
+                check_distribution(name, model, res["perf"], grid,
+                                   require_both_cus=len(res["perf"]["cus"]) > 1)
             if name == "cluster_warps":
                 check_warp_streams(name, model, res["perf"])
             results[(name, model)] = res
@@ -342,7 +344,8 @@ def main() -> int:
         check_words("mixed", model, res["dump"], bytes(expected), 0x0, 0x600)
         check_config("mixed", model, res["perf"])
         check_aggregates("mixed", model, res["perf"])
-        check_distribution("mixed", model, res["perf"], grid=4, kernels=2)
+        check_distribution("mixed", model, res["perf"], grid=4, kernels=2,
+                           require_both_cus=len(res["perf"]["cus"]) > 1)
         check(f"mixed/{model} kernel count",
               int(res["perf"]["meta"]["kernels"]) == 2,
               f"{res['perf']['meta']['kernels']} kernels")
