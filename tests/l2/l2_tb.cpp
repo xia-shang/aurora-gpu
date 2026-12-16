@@ -17,6 +17,7 @@
 #include "VL2.h"
 #include "verilated.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -118,19 +119,40 @@ static uint32_t sendAtomic(uint64_t addr, uint32_t op, uint32_t operand) {
 }
 
 // ------------------------------------------------------------- memory pipeline
+// A3b keeps a small queue of outstanding external transactions. Each request
+// latches its response data/id at acceptance; timers count down independently
+// so pipelined fills can overlap. `memOoo` gives higher request ids a shorter
+// latency, forcing out-of-order responses to exercise id routing (it is only
+// enabled inside the directed A3b phase). With one transaction in flight the
+// timing is identical to the single-register model used before A3b.
+struct MemPending {
+  uint64_t addr = 0;
+  uint32_t id = 0;
+  std::array<uint32_t, 16> data{};
+  int timer = 0;
+};
 static constexpr int MEM_LATENCY = 4;
+static constexpr size_t MEM_MAX_OUTSTANDING = 32;
 static int memLatency = MEM_LATENCY;
-static bool memOutstanding = false;
-static bool memRespValid = false;
-static int memTimer = 0;
-static std::array<uint32_t, 16> memRespWords{};
+static bool memOoo = false;
+static std::deque<MemPending> memPend;
+static int memRespIdx = -1;
+
+static int latencyFor(uint32_t id) {
+  if (!memOoo) return memLatency;
+  const int cut = 3 * (int)(id & 3u);
+  return std::max(1, memLatency - cut);
+}
 
 static void onMemRequest() {
   const uint64_t addr = dut->io_mem_req_bits_addr;
   const bool write = dut->io_mem_req_bits_write;
   const bool atomic = dut->io_mem_req_bits_atomic;
   const uint64_t strb = dut->io_mem_req_bits_strb;
-  memRespWords = std::array<uint32_t, 16>{};
+  MemPending p;
+  p.addr = addr;
+  p.id = dut->io_mem_req_bits_id;
+  p.data = std::array<uint32_t, 16>{};
   if (atomic) {
     const uint32_t oldv = wordOf(addr);
     const uint32_t operand = dut->io_mem_req_bits_atomicData;
@@ -144,7 +166,7 @@ static void onMemRequest() {
       default: break;
     }
     putWord(addr, newv);
-    memRespWords[0] = oldv;
+    p.data[0] = oldv;
   } else if (write) {
     if (std::getenv("L2_TB_DEBUG")) {
       std::printf("[mem-write] addr=0x%llx strb=0x%llx d0=0x%08x d1=0x%08x\n",
@@ -165,16 +187,16 @@ static void onMemRequest() {
     if (std::getenv("L2_TB_DEBUG")) {
       std::printf("[mem-read] addr=0x%llx\n", (unsigned long long)addr);
     }
-    memRespWords = lineOf(addr);
+    p.data = lineOf(addr);
   }
-  memOutstanding = true;
-  memTimer = memLatency;
-  memRespValid = false;
+  p.timer = latencyFor(p.id);
+  memPend.push_back(p);
 }
 
 // --------------------------------------------------------------------- driving
 static bool flushPulse = false;
 static bool invPulse = false;
+static bool perfClearPulse = false;
 // G4.3 coherent host-write aperture.
 static bool cohValid = false;
 static uint64_t cohAddr = 0;
@@ -186,7 +208,7 @@ static uint32_t eccInjectBit = 0;
 static bool eccClearPulse = false;
 
 static void driveInputs() {
-  dut->io_perfClear = 0;
+  dut->io_perfClear = perfClearPulse ? 1 : 0;
   dut->io_flushStart = flushPulse ? 1 : 0;
   dut->io_invalidate = invPulse ? 1 : 0;
   dut->io_coh_valid = cohValid ? 1 : 0;
@@ -214,11 +236,29 @@ static void driveInputs() {
   }
   dut->io_in_resp_ready = 1;
 
-  dut->io_mem_req_ready = memOutstanding ? 0 : 1;
-  dut->io_mem_resp_valid = memRespValid ? 1 : 0;
-  for (int i = 0; i < 16; i++)
-    dut->io_mem_resp_bits_data[i] = memRespWords[i];
-  dut->io_mem_resp_bits_id = 0;
+  dut->io_mem_req_ready = memPend.size() < MEM_MAX_OUTSTANDING ? 1 : 0;
+  int idx = -1;
+  if (memOoo) {
+    // Return the newest ready response first to exercise id routing.
+    for (size_t i = 0; i < memPend.size(); i++)
+      if (memPend[i].timer <= 0) idx = (int)i;
+  } else {
+    for (size_t i = 0; i < memPend.size(); i++)
+      if (memPend[i].timer <= 0) {
+        idx = (int)i;
+        break;
+      }
+  }
+  memRespIdx = idx;
+  dut->io_mem_resp_valid = idx >= 0 ? 1 : 0;
+  if (idx >= 0) {
+    for (int i = 0; i < 16; i++)
+      dut->io_mem_resp_bits_data[i] = memPend[idx].data[i];
+    dut->io_mem_resp_bits_id = memPend[idx].id;
+  } else {
+    for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = 0;
+    dut->io_mem_resp_bits_id = 0;
+  }
 }
 
 static void step() {
@@ -246,24 +286,27 @@ static void step() {
   }
   if (memFire) onMemRequest();
   if (memRespFire) {
-    memOutstanding = false;
-    memRespValid = false;
+    if (memRespIdx >= 0 && (size_t)memRespIdx < memPend.size())
+      memPend.erase(memPend.begin() + memRespIdx);
+    memRespIdx = -1;
   }
 
   dut->clock = 1;
   dut->eval();
   cycles++;
 
-  if (memOutstanding && !memRespValid) {
-    if (memTimer > 0) memTimer--;
-    if (memTimer == 0) memRespValid = true;
+  for (auto &p : memPend) {
+    if (p.timer > 0) p.timer--;
   }
   flushPulse = false;
   invPulse = false;
   eccClearPulse = false;
+  perfClearPulse = false;
 }
 
 static void resetDut() {
+  memPend.clear();
+  memRespIdx = -1;
   for (int i = 0; i < 6; i++) {
     dut->clock = 0;
     dut->eval();
@@ -312,6 +355,12 @@ static void idle(int n = 6) {
   for (int i = 0; i < n; i++) step();
 }
 
+static void clearPerf() {
+  perfClearPulse = true;
+  step();
+  step();
+}
+
 // Announce a host write of a full line through the coherent aperture. The
 // backing-store update is applied only after `done`, while the aperture is
 // still open, exactly like the SoC CPU host path.
@@ -341,6 +390,9 @@ static bool cohWriteLine(uint64_t addr,
 
 // ----------------------------------------------------------------------- main
 int main(int argc, char **argv) {
+  bool forceA3b = false;
+  for (int i = 1; i < argc; i++)
+    if (std::strcmp(argv[i], "--a3b") == 0) forceA3b = true;
   Verilated::commandArgs(argc, argv);
   dut = new VL2;
   resetDut();
@@ -359,6 +411,10 @@ int main(int argc, char **argv) {
   const uint32_t nSlices = dut->io_stats_slices;
   check(nSlices == 1 || nSlices == 2 || nSlices == 4,
         "slices: configured slice count is 1, 2 or 4");
+  const bool pipe = dut->io_stats_pipeEnabled != 0;
+  const uint32_t pipeDepth = dut->io_stats_pipeDepth;
+  check(pipe ? (pipeDepth == 2 || pipeDepth == 4) : pipeDepth == 1,
+        "A3b: pipe depth is 1 when serial and 2/4 when pipelined");
   const uint32_t sliceReqStart =
       dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
       dut->io_stats_sliceRequests_2 + dut->io_stats_sliceRequests_3;
@@ -827,6 +883,129 @@ int main(int argc, char **argv) {
           "slices: slice-0 alias is still coherent");
   }
 
+  // ---- A3b: mixed same-line ordering, atomics and flush ------------------
+  // The A3b phases run on the opt-in pipelined build so the serial default
+  // bench keeps its checked-in cycle/counter evidence byte-for-byte. Pass
+  // `--a3b` on a serial build to run the same burst for an A/B measurement.
+  const bool runA3b = pipe || forceA3b;
+  if (runA3b) {
+  newPhase();
+  const uint64_t ORD = 0x40000ull;
+  initLine(ORD, 0x9100);
+  std::array<uint32_t, 16> ordLine{};
+  for (int i = 0; i < 16; i++) ordLine[i] = 0xabc00000u + (uint32_t)i;
+  const uint32_t ordR0 = sendRead(ORD + 4);        // cold fill
+  const uint32_t ordW0 = sendWrite(ORD, ordLine, ~0ull); // same-line write
+  const uint32_t ordR1 = sendRead(ORD + 60);       // must see ordLine[15]
+  const uint32_t ordA0 = sendAtomic(ORD + 4, 0 /*ADD*/, 0x100);
+  const uint32_t ordR2 = sendRead(ORD + 4);        // must see updated word
+  check(waitFor({ordR0, ordW0, ordR1, ordA0, ordR2}, 40000),
+        "A3b same-line mixed ops complete");
+  check(resp[ordR0].data[1] == 0x9101u,
+        "A3b read before write sees the old line");
+  check(resp[ordW0].data == ordLine,
+        "A3b same-line write merges into the cached line");
+  check(resp[ordR1].data[15] == ordLine[15],
+        "A3b read after write sees new data");
+  check(resp[ordA0].got && resp[ordA0].data[0] == ordLine[1],
+        "A3b atomic after write returns the old word");
+  check(resp[ordR2].data[1] == ordLine[1] + 0x100u,
+        "A3b read after atomic sees the updated word");
+  check(orderIndex(ordR0) < orderIndex(ordW0) &&
+        orderIndex(ordW0) < orderIndex(ordR1) &&
+        orderIndex(ordR1) < orderIndex(ordA0) &&
+        orderIndex(ordA0) < orderIndex(ordR2),
+        "A3b same-line/atomic responses preserve request order");
+  doFlush();
+  check(lineOf(ORD)[1] == ordLine[1] + 0x100u &&
+        lineOf(ORD)[15] == ordLine[15],
+        "A3b flush writes back the ordered line");
+
+  // ---- A3b: pipelined burst across hashed slices ------------------------
+  clearPerf();
+  newPhase();
+  memLatency = 24;
+  // Foreground request ids are 4 bits; keep the burst inside 1..15 so every
+  // response id is distinct in the testbench map (no wrap at 16).
+  const int burstN = 15;
+  uint64_t burstAddr[burstN];
+  uint32_t burstId[burstN];
+  for (int i = 0; i < burstN; i++) {
+    burstAddr[i] = 0x50000ull + (uint64_t)i * 64;
+    initLine(burstAddr[i], 0x5000u + (uint32_t)i * 0x100u);
+    burstId[i] = sendRead(burstAddr[i] + 4);
+  }
+  const uint64_t burstStart = cycles;
+  check(waitFor(std::vector<uint32_t>(burstId, burstId + burstN), 20000),
+        "A3b cold burst completes");
+  const uint64_t burstCycles = cycles - burstStart;
+  bool burstDataOk = true;
+  for (int i = 0; i < burstN; i++) {
+    const uint32_t want = 0x5000u + (uint32_t)i * 0x100u + 1u;
+    if (!resp[burstId[i]].got || resp[burstId[i]].data[1] != want)
+      burstDataOk = false;
+  }
+  check(burstDataOk, "A3b cold burst returns every line correctly");
+  const uint32_t pMax = dut->io_stats_maxOutstanding;
+  const uint32_t pBusy = dut->io_stats_busyCycles;
+  const uint32_t pResp = dut->io_stats_respCycles;
+  const uint32_t pCount = dut->io_stats_respCount;
+  check(pCount >= (uint32_t)burstN,
+        "A3b external responses counted for the burst");
+  std::printf(
+      "A3b burst: slices=%u pipe=%u depth=%u reqs=%d cycles=%llu "
+      "max_out=%u busy=%u resp_cyc=%u resp_n=%u conflict=%u depth_stall=%u\n",
+      nSlices, pipe ? 1u : 0u, pipeDepth, burstN,
+      (unsigned long long)burstCycles, pMax, pBusy, pResp, pCount,
+      dut->io_stats_conflictStalls, dut->io_stats_depthStalls);
+  if (pipe) {
+    const uint32_t expectMax =
+        std::min<uint32_t>(pipeDepth * nSlices, (uint32_t)burstN);
+    check(pMax >= expectMax,
+          "A3b pipelined burst reaches the expected external depth");
+    check(pBusy > 0 && pResp >= pCount * 10u,
+          "A3b busy-cycle and response-latency counters advance");
+    check(burstCycles < (uint64_t)burstN * (uint64_t)memLatency / 2u,
+          "A3b pipelined burst overlaps external latency");
+  } else {
+    check(pMax <= 1,
+          "A3b serial burst keeps peak external outstanding at one");
+  }
+  memLatency = MEM_LATENCY;
+
+  // ---- A3b: out-of-order external responses (id routing) ----------------
+  if (pipe) {
+    clearPerf();
+    newPhase();
+    memOoo = true;
+    memLatency = 16;
+    const int oooN = 4;
+    uint64_t oooAddr[oooN];
+    uint32_t oooId[oooN];
+    for (int i = 0; i < oooN; i++) {
+      oooAddr[i] = 0x60000ull + (uint64_t)i * 64;
+      initLine(oooAddr[i], 0x7000u + (uint32_t)i * 0x100u);
+      oooId[i] = sendRead(oooAddr[i] + 4);
+    }
+    check(waitFor(std::vector<uint32_t>(oooId, oooId + oooN), 40000),
+          "A3b out-of-order external responses complete");
+    bool oooDataOk = true;
+    for (int i = 0; i < oooN; i++) {
+      const uint32_t want = 0x7000u + (uint32_t)i * 0x100u + 1u;
+      if (!resp[oooId[i]].got || resp[oooId[i]].data[1] != want)
+        oooDataOk = false;
+    }
+    check(oooDataOk, "A3b out-of-order responses route to the right requests");
+    check(dut->io_stats_respCount >= (uint32_t)oooN,
+          "A3b out-of-order response count advances");
+    memOoo = false;
+    memLatency = MEM_LATENCY;
+  }
+  } else {
+    check(dut->io_stats_maxOutstanding <= 1,
+          "A3b serial external port keeps peak outstanding <= 1");
+  }
+
   // Per-slice counters must add up to the cache-wide counters.
   const uint32_t sliceReq =
       dut->io_stats_sliceRequests_0 + dut->io_stats_sliceRequests_1 +
@@ -853,6 +1032,20 @@ int main(int argc, char **argv) {
         "slices: fill counters sum to MSHR allocations");
   check(sliceEvict == dut->io_stats_evictions,
         "slices: eviction counters sum to the global count");
+  const uint32_t sliceRespSum =
+      dut->io_stats_sliceRespCycles_0 + dut->io_stats_sliceRespCycles_1 +
+      dut->io_stats_sliceRespCycles_2 + dut->io_stats_sliceRespCycles_3;
+  check(sliceRespSum == dut->io_stats_respCycles,
+        "A3b: per-slice response cycles sum to the global count");
+  const uint32_t pipeCap = pipe ? pipeDepth : 1;
+  check(dut->io_stats_sliceMaxOutstanding_0 <= pipeCap &&
+        dut->io_stats_sliceMaxOutstanding_1 <= pipeCap &&
+        dut->io_stats_sliceMaxOutstanding_2 <= pipeCap &&
+        dut->io_stats_sliceMaxOutstanding_3 <= pipeCap &&
+        (nSlices > 1 || dut->io_stats_sliceMaxOutstanding_1 == 0) &&
+        (nSlices > 2 || dut->io_stats_sliceMaxOutstanding_2 == 0) &&
+        (nSlices > 3 || dut->io_stats_sliceMaxOutstanding_3 == 0),
+        "A3b: per-slice peak outstanding never exceeds the configured depth");
 
   std::printf(
       "l2-tb summary: cycles=%llu reads=%u hits=%u misses=%u wb=%u "
@@ -860,7 +1053,9 @@ int main(int argc, char **argv) {
       "coh_w=%u coh_hit=%u coh_wb=%u coh_inv=%u "
       "sector_wb=%u sector_partial=%u ecc_corr=%u ecc_unc=%u ecc_fault=%u "
       "comp_sect=%u comp_line=%u decomp=%u comp_avoid_w=%u comp_avoid_r=%u "
-      "slices=%u slice_req=%u/%u/%u/%u\n",
+      "slices=%u slice_req=%u/%u/%u/%u "
+      "pipe=%u depth=%u max_out=%u busy=%u resp_cyc=%u resp_n=%u "
+      "conflict=%u depth_stall=%u\n",
       (unsigned long long)cycles, dut->io_stats_reads,
       dut->io_stats_readHits, dut->io_stats_readMisses,
       dut->io_stats_writebacks, dut->io_stats_mshrAllocs,
@@ -875,7 +1070,11 @@ int main(int argc, char **argv) {
       dut->io_stats_compDecompressions, dut->io_stats_compAvoidedWrites,
       dut->io_stats_compAvoidedReads, dut->io_stats_slices,
       dut->io_stats_sliceRequests_0, dut->io_stats_sliceRequests_1,
-      dut->io_stats_sliceRequests_2, dut->io_stats_sliceRequests_3);
+      dut->io_stats_sliceRequests_2, dut->io_stats_sliceRequests_3,
+      dut->io_stats_pipeEnabled, dut->io_stats_pipeDepth,
+      dut->io_stats_maxOutstanding, dut->io_stats_busyCycles,
+      dut->io_stats_respCycles, dut->io_stats_respCount,
+      dut->io_stats_conflictStalls, dut->io_stats_depthStalls);
 
   if (failures) {
     std::printf("FAIL l2 unit testbench: %d check(s) failed\n", failures);
