@@ -54,16 +54,19 @@ AuroraTop
   exact event counts. The L2 is 4-way set-associative with four
   MSHRs (G4.2), 32-byte sectors, SECDED ECC per 32-bit word and zero/constant
   sector compression (G4.2b); G4.2c optionally elaborates 1, 2 or 4 hashed
-  slices with per-slice request/hit/miss/fill/eviction counters, but all slices
-  still share one single-outstanding external stream and there are no banked
-  SRAM/queue counters (`L2_BANKS` stays 0). The ECC,
-  sector, compression and per-slice counters are real (no longer stubs).
-  `lts__*` are the L2 boundary; `dram__*` are the external harness memory port.
+  slices with per-slice request/hit/miss/fill/eviction counters; A3b adds an
+  opt-in pipelined external port/response queue (`AURORA_L2_PIPE=1`) with
+  per-slice and cache-wide outstanding/busy/response/stall counters, while the
+  serial default keeps one single-outstanding external stream and there are no
+  banked SRAM counters (`L2_BANKS` stays 0). The ECC, sector, compression,
+  per-slice and A3b counters are real (no longer stubs). `lts__*` are the L2
+  boundary; `dram__*` are the external harness memory port.
 
 All performance counters live in the `0x0200..0x12ff`, `0x1300..0x1348`,
 `0x13b0..0x13e8`, `0x13f8..0x140c`, `0x1440..0x1450`, `0x1458..0x14df`,
-`0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2) and
-`0x15b0..0x15e8` (L1I v2) MMIO windows, are cleared by `PERF_CTL.clear`, and
+`0x14e0..0x14f4`, `0x1520..0x1558`, `0x1560..0x1598` (L1D v2),
+`0x15b0..0x15e8` (L1I v2) and `0x16c0..0x16dc` (A3b L2 pipe) MMIO windows,
+are cleared by `PERF_CTL.clear`, and
 are free-running between clears. A script that runs several kernels can
 therefore be sampled once at the end (all counters aggregate) while the trace
 still contains every workgroup with its kernel id. The A1a CP-VM evidence
@@ -428,20 +431,48 @@ G4.3 host-coherence counters continue that window at `0x13d8`.
 | `0x1468+i*0x20` | `L2_SLICE*_MISSES` | RO | per-slice read+write misses |
 | `0x146c+i*0x20` | `L2_SLICE*_FILLS` | RO | per-slice line-fill MSHR allocations |
 | `0x1470+i*0x20` | `L2_SLICE*_EVICTIONS` | RO | per-slice valid-line evictions |
+| `0x1474+i*0x20` | `L2_SLICE*_BUSY_CYCLES` | RO | A3b cycles with a slice request/fill active |
+| `0x1478+i*0x20` | `L2_SLICE*_MAX_OUT` | RO | A3b peak external transactions in flight for this slice |
+| `0x147c+i*0x20` | `L2_SLICE*_RESP_CYCLES` | RO | A3b summed issue-to-response cycles for this slice |
 
 `i` is the slice index (0..3; slots above `L2_SLICES` read zero). The scalar
 `L2_*` counters above are cache-wide sums, so the per-slice counters sum to
-them. A sliced build sets `L2_SETS` to the global set count; each slice holds
-`L2_SETS / L2_SLICES` sets. Two slices do not change external work: the
-wrapper still presents one request at a time to memory, and the measured
-`cycles=` field in `tests/run_l2_sim.py` only moves when the host's 1024-cycle
-STATUS poll boundary shifts (the RTL `L2_FLUSH_CYCLES` is unchanged).
+them (except the peak `MAX_OUT`, which is a maximum). A sliced build sets
+`L2_SETS` to the global set count; each slice holds `L2_SETS / L2_SLICES` sets.
+In the serial default two slices do not change external work: the wrapper
+still presents one request at a time to memory, and the measured `cycles=`
+field in `tests/run_l2_sim.py` only moves when the host's 1024-cycle STATUS
+poll boundary shifts (the RTL `L2_FLUSH_CYCLES` is unchanged). With
+`AURORA_L2_PIPE=1` the slices issue/finish external transactions concurrently
+and the counters measure the depth and latency overlap.
 
-With the integrated single-outstanding device stream `L2_MSHR_MERGES` and
-`L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present a
-second request while a response is outstanding. `tests/l2/` drives the same
+With the default integrated single-outstanding device stream `L2_MSHR_MERGES`
+and `L2_HIT_UNDER_MISS` stay zero by construction: the arbiter cannot present
+a second request while a response is outstanding. `tests/l2/` drives the same
 L2 standalone with a pipelined stream and checks non-zero merge/hit-under-miss
-counters.
+counters; the A3b pipelined build also allows overlap in the integrated model.
+
+**A3b pipelined L2/fabric window (`L2_PIPE_BASE = 0x16c0`, `0x16c0..0x16dc`).**
+First word is the configuration readback, the rest are cache-wide counters
+(the same counters are cleared by `PERF_CTL.clear`):
+
+| Offset | Name | Access | Meaning |
+|---|---|---|---|
+| `0x16c0` | `L2_PIPE_CFG` | RO | bit0 pipe enabled, `[7:4]` configured depth (1 serial / 2 or 4 pipe), `[11:8]` configured slices |
+| `0x16c4` | `L2_PIPE_MAX_OUT` | RO | peak external transactions in flight |
+| `0x16c8` | `L2_PIPE_BUSY_CYCLES` | RO | cycles with >=1 external transaction in flight |
+| `0x16cc` | `L2_PIPE_RESP_CYCLES` | RO | summed issue-to-response latency over completed external transactions |
+| `0x16d0` | `L2_PIPE_RESP_COUNT` | RO | completed external responses |
+| `0x16d4` | `L2_PIPE_INFLIGHT_CYCLES` | RO | sum of in-flight count per cycle |
+| `0x16d8` | `L2_PIPE_CONFLICT_STALLS` | RO | cycles the external head waited on same-line/atomic ordering |
+| `0x16dc` | `L2_PIPE_DEPTH_STALLS` | RO | cycles the external head waited on a full pending table |
+
+`L2_PIPE_CFG` is 0x110 on the default serial build (`slices=1`, depth 1,
+enabled=0) and `0x141`/`0x241`/`0x441` for pipelined 1/2/4-slice builds at
+depth 4. The per-slice slots at `0x1460` also expose busy/max-out/resp-cycle
+words 5..7. The Verilator harness `--mem-latency N` option (default 1, the
+historical immediate-response timing) lets A3b runs apply a slower external
+memory so the pipelined port/response queue is measurably exercised.
 
 `--l2 0` (or `AURORA_L2=0` in the environment) bypasses the cache at run time;
 the same binary then runs the pre-G4 path. `AURORA_L2=0` at **build** time

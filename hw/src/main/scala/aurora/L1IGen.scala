@@ -10,12 +10,15 @@ import circt.stage.ChiselStage
   */
 object L1IGen extends App {
   val out = args.headOption.getOrElse("build/rtl-l1i")
+  val pipe = sys.env.get("AURORA_L2_PIPE")
+    .exists(v => v == "1" || v == "true" || v == "TRUE")
   val c = AuroraConfig.default.copy(
     numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l1iBytes = 32 * 1024,
     l1iWays = 2,
-    l1iMshrEntries = 4)
+    l1iMshrEntries = 4,
+    l2Pipe = pipe)
   println(s"[aurora] elaborating L1I -> $out (${c.l1iBytes} B, " +
     s"${c.l1iWays}-way, ${c.l1iMshrEntries} MSHRs)")
   ChiselStage.emitSystemVerilogFile(

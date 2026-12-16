@@ -18,7 +18,16 @@ class CuMemArbiter(c: AuroraConfig) extends MemArbiter(c, 3) {
   override def desiredName = "CuMemArbiter"
 }
 
-/** Round-robin arbiter for N single-outstanding memory masters. */
+/** Round-robin arbiter for N memory masters.
+  *
+  * With `AuroraConfig.l2Pipe = false` this is the original single-outstanding
+  * arbiter: one request in flight, one response register, and every existing
+  * cycle contract is unchanged. With `l2Pipe = true` (A3b) an 8-entry pending
+  * table lets multiple masters keep requests in flight to the pipelined
+  * L2/fabric. The downstream 4-bit id is the table slot; the original master
+  * id is saved and restored on the response, so each master's own request
+  * tags survive an arbitrary interleaving.
+  */
 class MemArbiter(c: AuroraConfig, n: Int) extends Module {
   val io = IO(new Bundle {
     val in = Vec(n, Flipped(new AuroraMemPort(c)))
@@ -28,49 +37,101 @@ class MemArbiter(c: AuroraConfig, n: Int) extends Module {
     val dbgRespValid = Output(UInt(n.W))
   })
 
-  val busy = RegInit(false.B)
-  val respValid = RegInit(false.B)
-  val owner = RegInit(0.U(log2Ceil(n).W))
-  val rr = RegInit(0.U(log2Ceil(n).W))
-  val respReg = Reg(new AuroraMemResp(c))
-
   val reqs = VecInit(io.in.map(_.req.valid))
+  val rr = RegInit(0.U(log2Ceil(n).W))
+  // Widen the add before the modulo: with a 2-bit `rr` and n=3 the
+  // fixed-width `rr + i` wraps before `% n`, which drops one requester from
+  // the rotation (and deadlocks when `rr` lands on that slot). The last
+  // requester in the rotated order wins, matching the pre-A3b selection
+  // exactly; compute it without a self-referential priority wire.
+  val rrReqs = VecInit(Seq.tabulate(n) { i =>
+    val idx = ((rr +& i.U) % n.U)(log2Ceil(n) - 1, 0)
+    reqs(idx)
+  })
   val sel = Wire(UInt(log2Ceil(n).W))
   sel := rr
   for (i <- 0 until n) {
-    // Widen the add before the modulo: with a 2-bit `rr` and n=3 the
-    // fixed-width `rr + i` wraps before `% n`, which drops one requester from
-    // the rotation (and deadlocks when `rr` lands on that slot).
     val idx = ((rr +& i.U) % n.U)(log2Ceil(n) - 1, 0)
-    when(reqs(idx)) { sel := idx }
+    val later = if (i == n - 1) false.B
+      else rrReqs.asUInt(n - 1, i + 1).orR
+    when(rrReqs(i) && !later) { sel := idx }
   }
 
-  io.out.req.valid := !busy && !respValid && reqs(sel)
-  io.out.req.bits := io.in(sel).req.bits
-  for (i <- 0 until n) {
-    io.in(i).req.ready := (!busy && !respValid && (sel === i.U)) && io.out.req.ready
-    io.in(i).resp.valid := respValid && (owner === i.U)
-    io.in(i).resp.bits := respReg
-  }
-  io.out.resp.ready := busy
+  if (c.l2Pipe) {
+    val depth = 8
+    val slotBits = log2Ceil(depth)
+    val tblValid = RegInit(VecInit(Seq.fill(depth)(false.B)))
+    val tblOwner = RegInit(VecInit(
+      Seq.fill(depth)(0.U(log2Ceil(n).W))))
+    val tblOrigId = RegInit(VecInit(Seq.fill(depth)(0.U(4.W))))
+    val freeVec = VecInit(tblValid.map(!_))
+    val freeAny = freeVec.asUInt.orR
+    val freeIdx = PriorityEncoder(freeVec).pad(slotBits)
 
-  when(io.out.req.fire) {
-    busy := true.B
-    owner := sel
-    rr := Mux(sel === (n - 1).U, 0.U, sel + 1.U)
-  }
-  when(io.out.resp.fire) {
-    busy := false.B
-    respValid := true.B
-    respReg := io.out.resp.bits
-  }
-  when(respValid && io.in(owner).resp.ready) {
-    respValid := false.B
-  }
+    io.out.req.valid := freeAny && reqs(sel)
+    io.out.req.bits := io.in(sel).req.bits
+    io.out.req.bits.id := freeIdx.pad(4)
+    for (i <- 0 until n) {
+      io.in(i).req.ready := freeAny && (sel === i.U) && io.out.req.ready
+    }
 
-  io.dbgBusy := busy
-  io.dbgOwner := owner
-  io.dbgRespValid := Cat(respValid, 0.U((n - 1).W))
+    val respSlot = io.out.resp.bits.id(slotBits - 1, 0)
+    val respKnown = io.out.resp.valid && tblValid(respSlot)
+    val respOwner = tblOwner(respSlot)
+    for (i <- 0 until n) {
+      io.in(i).resp.valid := respKnown && (respOwner === i.U)
+      io.in(i).resp.bits := io.out.resp.bits
+      io.in(i).resp.bits.id := tblOrigId(respSlot)
+    }
+    io.out.resp.ready := respKnown &&
+      VecInit(io.in.map(_.resp.ready))(respOwner)
+
+    when(io.out.req.fire) {
+      tblValid(freeIdx) := true.B
+      tblOwner(freeIdx) := sel
+      tblOrigId(freeIdx) := io.in(sel).req.bits.id
+      rr := Mux(sel === (n - 1).U, 0.U, sel + 1.U)
+    }
+    when(io.out.resp.fire) {
+      tblValid(respSlot) := false.B
+    }
+    io.dbgBusy := tblValid.asUInt.orR
+    io.dbgOwner := respOwner
+    io.dbgRespValid := Cat(io.out.resp.valid, 0.U((n - 1).W))
+  } else {
+    val busy = RegInit(false.B)
+    val respValid = RegInit(false.B)
+    val owner = RegInit(0.U(log2Ceil(n).W))
+    val respReg = Reg(new AuroraMemResp(c))
+
+    io.out.req.valid := !busy && !respValid && reqs(sel)
+    io.out.req.bits := io.in(sel).req.bits
+    for (i <- 0 until n) {
+      io.in(i).req.ready :=
+        (!busy && !respValid && (sel === i.U)) && io.out.req.ready
+      io.in(i).resp.valid := respValid && (owner === i.U)
+      io.in(i).resp.bits := respReg
+    }
+    io.out.resp.ready := busy
+
+    when(io.out.req.fire) {
+      busy := true.B
+      owner := sel
+      rr := Mux(sel === (n - 1).U, 0.U, sel + 1.U)
+    }
+    when(io.out.resp.fire) {
+      busy := false.B
+      respValid := true.B
+      respReg := io.out.resp.bits
+    }
+    when(respValid && io.in(owner).resp.ready) {
+      respValid := false.B
+    }
+
+    io.dbgBusy := busy
+    io.dbgOwner := owner
+    io.dbgRespValid := Cat(respValid, 0.U((n - 1).W))
+  }
 }
 
 /** Per-CU L1 data cache, G3.5 v2: 32 KiB, 2-way set-associative, 64-byte
@@ -335,8 +396,12 @@ class L1D(c: AuroraConfig) extends Module {
   // ------------------------------------------------------------- hit path
   // A response from the external port completes an operation on this edge;
   // stall the request worker for that cycle so it cannot merge into an MSHR
-  // that is being retired, or observe a line before its fill installs.
-  val memRespBusy = io.mem.resp.valid
+  // that is being retired, or observe a line before its fill installs. In the
+  // pipelined A3b build only a response addressed to a live pending entry can
+  // complete an operation.
+  val memRespFire = WireDefault(false.B)
+  val memRespOp = WireDefault(0.U.asTypeOf(new MemOp))
+  val memRespBusy = if (c.l2Pipe) memRespFire else io.mem.resp.valid
   val hitPending = RegInit(false.B)
   val hitReply = RegInit(0.U.asTypeOf(new ReplyEntry))
   val reqPresent = reqQ.io.deq.valid && !hitPending && !memRespBusy
@@ -464,40 +529,68 @@ class L1D(c: AuroraConfig) extends Module {
   }
 
   // --------------------------------------------------------- memory engine
-  val memBusy = RegInit(false.B)
-  val memOp = RegInit(0.U.asTypeOf(new MemOp))
   val opDeq = opQ.io.deq
-  val memFire = WireDefault(false.B)
+  val memFire = io.mem.req.fire
 
-  io.mem.req.valid := !memBusy && opDeq.valid
   io.mem.req.bits.write := opDeq.bits.kind === 1.U
   io.mem.req.bits.addr := opDeq.bits.addr
   io.mem.req.bits.data := opDeq.bits.data
   io.mem.req.bits.strb := opDeq.bits.strb
-  io.mem.req.bits.id := 0.U
   io.mem.req.bits.atomic := opDeq.bits.kind === 2.U
   io.mem.req.bits.atomicOp := opDeq.bits.atomicOp
   io.mem.req.bits.atomicSize := 2.U
   io.mem.req.bits.atomicData := opDeq.bits.atomicData
   io.mem.req.bits.atomicCmp := opDeq.bits.atomicCmp
   io.mem.req.bits.atomicSigned := opDeq.bits.atomicSigned
-  io.mem.resp.ready := memBusy
-  opQ.io.deq.ready := false.B
+  opQ.io.deq.ready := memFire
 
-  when(io.mem.req.fire) {
-    memFire := true.B
-    memBusy := true.B
-    memOp := opDeq.bits
-    opQ.io.deq.ready := true.B
+  if (c.l2Pipe) {
+    // A3b: up to four operations may be outstanding on the L1D memory port.
+    // The pending slot index is carried in the request id and returned with
+    // the response; the arbiter/L2 preserve it end to end.
+    val pendDepth = 4
+    val pendBits = log2Ceil(pendDepth)
+    val pendValid = RegInit(VecInit(Seq.fill(pendDepth)(false.B)))
+    val pendOp = RegInit(VecInit(
+      Seq.fill(pendDepth)(0.U.asTypeOf(new MemOp))))
+    val freeVec = VecInit(pendValid.map(!_))
+    val freeAny = freeVec.asUInt.orR
+    val freeIdx = PriorityEncoder(freeVec).pad(pendBits)
+    val respSlot = io.mem.resp.bits.id(pendBits - 1, 0)
+    val respMatch = pendValid(respSlot) && io.mem.resp.valid
+    io.mem.req.valid := freeAny && opDeq.valid
+    io.mem.req.bits.id := freeIdx.pad(4)
+    io.mem.resp.ready := pendValid(respSlot)
+    memRespFire := respMatch
+    memRespOp := pendOp(respSlot)
+    when(memFire) {
+      pendValid(freeIdx) := true.B
+      pendOp(freeIdx) := opDeq.bits
+    }
+    when(respMatch) {
+      pendValid(respSlot) := false.B
+    }
+  } else {
+    val memBusy = RegInit(false.B)
+    val memOp = RegInit(0.U.asTypeOf(new MemOp))
+    io.mem.req.valid := !memBusy && opDeq.valid
+    io.mem.req.bits.id := 0.U
+    io.mem.resp.ready := memBusy
+    when(memFire) {
+      memBusy := true.B
+      memOp := opDeq.bits
+    }
+    memRespFire := memBusy && io.mem.resp.valid
+    memRespOp := memOp
+    when(memRespFire) { memBusy := false.B }
   }
 
   val fillWords = VecInit(Seq.tabulate(words)(i =>
     io.mem.resp.bits.data(32 * i + 31, 32 * i)))
-  when(memBusy && io.mem.resp.valid) {
-    memBusy := false.B
-    when(memOp.kind === 0.U) {
+  when(memRespFire) {
+    when(memRespOp.kind === 0.U) {
       // Fill: install both sectors unless a later invalidate poisoned it.
-      val idx = memOp.mshrIdx
+      val idx = memRespOp.mshrIdx
       val set = mshrs(idx).set
       val way = mshrs(idx).way
       when(!mshrs(idx).poisoned) {
@@ -517,9 +610,9 @@ class L1D(c: AuroraConfig) extends Module {
     }.otherwise {
       for (i <- 0 until replyDepth) {
         when(replyValid(i) && !replyReady(i) && replyWaitOp(i) &&
-             (replyOpTag(i) === memOp.tag)) {
+             (replyOpTag(i) === memRespOp.tag)) {
           replyReady(i) := true.B
-          when(memOp.kind === 2.U) {
+          when(memRespOp.kind === 2.U) {
             replyWordData(i) := io.mem.resp.bits.data(31, 0)
           }
         }
@@ -862,7 +955,9 @@ class L1I(c: AuroraConfig) extends Module {
   // A response from the external port completes a fill on this edge; stall
   // the request worker for that cycle so it cannot merge into an MSHR that is
   // being retired, or observe a line before its fill installs.
-  val memRespBusy = io.mem.resp.valid
+  val memRespFire = WireDefault(false.B)
+  val memRespOp = WireDefault(0.U.asTypeOf(new FillOp))
+  val memRespBusy = if (c.l2Pipe) memRespFire else io.mem.resp.valid
   val hitPending = RegInit(false.B)
   val hitReply = RegInit(0.U.asTypeOf(new ReplyEntry))
   val reqPresent = reqQ.io.deq.valid && !hitPending && !memRespBusy
@@ -939,39 +1034,65 @@ class L1I(c: AuroraConfig) extends Module {
   }
 
   // --------------------------------------------------------- memory engine
-  val memBusy = RegInit(false.B)
-  val memOp = RegInit(0.U.asTypeOf(new FillOp))
   val opDeq = opQ.io.deq
-  val memFire = WireDefault(false.B)
+  val memFire = io.mem.req.fire
 
-  io.mem.req.valid := !memBusy && opDeq.valid
   io.mem.req.bits.write := false.B
   io.mem.req.bits.addr := opDeq.bits.addr
   io.mem.req.bits.data := 0.U
   io.mem.req.bits.strb := 0.U
-  io.mem.req.bits.id := 0.U
   io.mem.req.bits.atomic := false.B
   io.mem.req.bits.atomicOp := 0.U
   io.mem.req.bits.atomicSize := 0.U
   io.mem.req.bits.atomicData := 0.U
   io.mem.req.bits.atomicCmp := 0.U
   io.mem.req.bits.atomicSigned := false.B
-  io.mem.resp.ready := memBusy
-  opQ.io.deq.ready := false.B
+  opQ.io.deq.ready := memFire
 
-  when(io.mem.req.fire) {
-    memFire := true.B
-    memBusy := true.B
-    memOp := opDeq.bits
-    opQ.io.deq.ready := true.B
+  if (c.l2Pipe) {
+    // A3b: up to four line fills may be outstanding on the L1I memory port.
+    val pendDepth = 4
+    val pendBits = log2Ceil(pendDepth)
+    val pendValid = RegInit(VecInit(Seq.fill(pendDepth)(false.B)))
+    val pendOp = RegInit(VecInit(
+      Seq.fill(pendDepth)(0.U.asTypeOf(new FillOp))))
+    val freeVec = VecInit(pendValid.map(!_))
+    val freeAny = freeVec.asUInt.orR
+    val freeIdx = PriorityEncoder(freeVec).pad(pendBits)
+    val respSlot = io.mem.resp.bits.id(pendBits - 1, 0)
+    val respMatch = pendValid(respSlot) && io.mem.resp.valid
+    io.mem.req.valid := freeAny && opDeq.valid
+    io.mem.req.bits.id := freeIdx.pad(4)
+    io.mem.resp.ready := pendValid(respSlot)
+    memRespFire := respMatch
+    memRespOp := pendOp(respSlot)
+    when(memFire) {
+      pendValid(freeIdx) := true.B
+      pendOp(freeIdx) := opDeq.bits
+    }
+    when(respMatch) {
+      pendValid(respSlot) := false.B
+    }
+  } else {
+    val memBusy = RegInit(false.B)
+    val memOp = RegInit(0.U.asTypeOf(new FillOp))
+    io.mem.req.valid := !memBusy && opDeq.valid
+    io.mem.req.bits.id := 0.U
+    io.mem.resp.ready := memBusy
+    when(memFire) {
+      memBusy := true.B
+      memOp := opDeq.bits
+    }
+    memRespFire := memBusy && io.mem.resp.valid
+    memRespOp := memOp
+    when(memRespFire) { memBusy := false.B }
   }
 
   val fillWords = VecInit(Seq.tabulate(words)(i =>
     io.mem.resp.bits.data(32 * i + 31, 32 * i)))
-  val fillDone = memBusy && io.mem.resp.valid
+  val fillDone = memRespFire
   when(fillDone) {
-    memBusy := false.B
-    val idx = memOp.mshrIdx
+    val idx = memRespOp.mshrIdx
     val set = mshrs(idx).set
     val way = mshrs(idx).way
     when(!mshrs(idx).poisoned) {

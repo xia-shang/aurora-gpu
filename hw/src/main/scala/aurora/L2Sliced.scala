@@ -121,31 +121,95 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   }
 
   // ------------------------------------------- external memory arbitration
-  // The external port is single-outstanding. A slice may present a fill,
-  // writeback, write-through or atomic request; the wrapper forwards one at a
-  // time and routes the response back to the same slice. No register is added
-  // in the response path, so a sliced build has the same external-memory
-  // latency as a monolithic one.
+  // With l2Pipe off the external port is single-outstanding: the wrapper
+  // forwards one slice transaction at a time and routes the response back to
+  // the same slice. With l2Pipe on the wrapper accepts pipelined requests from
+  // different slices (round-robin) and tags each external request with
+  // {slice[1:0], core_tag[1:0]} in the 4-bit memory id; responses are routed
+  // back by the id so slices overlap their external latency.
   val memBusy = RegInit(false.B)
   val memOwner = RegInit(0.U(sliceBits.W))
   val memReqVec = VecInit(cores.map(_.io.mem.req.valid))
+  val memAny = memReqVec.asUInt.orR
   val memSel = PriorityEncoder(memReqVec).pad(sliceBits)
-  io.mem.req.valid := !memBusy && memReqVec.asUInt.orR
-  io.mem.req.bits := VecInit(cores.map(_.io.mem.req.bits))(memSel)
+  val rr = RegInit(0.U(sliceBits.W))
+  val pipeSel = Wire(UInt(sliceBits.W))
+  pipeSel := rr
+  // Rotate the request vector so slot 0 is `rr`; pick the first requester in
+  // that priority order. The conditions read only memReqVec/rr so there is no
+  // combinational path from pipeSel back into its own select.
+  val pipeReqOrder = VecInit(Seq.tabulate(slices) { i =>
+    val idx = ((rr +& i.U) % slices.U)(sliceBits - 1, 0)
+    memReqVec(idx)
+  })
+  for (i <- 0 until slices) {
+    val idx = ((rr +& i.U) % slices.U)(sliceBits - 1, 0)
+    val first = if (i == 0) true.B
+      else !pipeReqOrder.asUInt(i - 1, 0).orR
+    when(pipeReqOrder(i) && first) { pipeSel := idx }
+  }
+  val arbSel = if (c.l2Pipe) pipeSel else memSel
+  io.mem.req.valid := (if (c.l2Pipe) memAny else (!memBusy && memAny))
+  val selBits = VecInit(cores.map(_.io.mem.req.bits))(arbSel)
+  val pipeBits = WireDefault(0.U.asTypeOf(new AuroraMemReq(c)))
+  pipeBits := selBits
+  pipeBits.id := Cat(arbSel.pad(2), selBits.id(1, 0))
+  io.mem.req.bits := (if (c.l2Pipe) pipeBits else selBits)
+
+  val respOwnerBits = io.mem.resp.bits.id(3, 2)
+  val respCoreBits = Cat(0.U(2.W), io.mem.resp.bits.id(1, 0))
   for (i <- 0 until slices) {
     val core = cores(i)
-    core.io.mem.req.ready := !memBusy && (memSel === i.U) && io.mem.req.ready
-    core.io.mem.resp.valid := io.mem.resp.valid && (memOwner === i.U)
+    core.io.mem.req.ready := (if (c.l2Pipe)
+      (arbSel === i.U) && io.mem.req.ready
+    else !memBusy && (arbSel === i.U) && io.mem.req.ready)
+    core.io.mem.resp.valid := (if (c.l2Pipe)
+      io.mem.resp.valid && (respOwnerBits === i.U)
+    else io.mem.resp.valid && (memOwner === i.U))
     core.io.mem.resp.bits := io.mem.resp.bits
+    if (c.l2Pipe) { core.io.mem.resp.bits.id := respCoreBits }
   }
-  io.mem.resp.ready :=
-    VecInit(cores.map(_.io.mem.resp.ready))(memOwner)
+  val respReadyVec = VecInit(Seq.tabulate(4) { i =>
+    if (i < slices) cores(i).io.mem.resp.ready else false.B
+  })
+  io.mem.resp.ready := (if (c.l2Pipe) respReadyVec(respOwnerBits)
+    else VecInit(cores.map(_.io.mem.resp.ready))(memOwner))
   when(io.mem.req.valid && io.mem.req.ready) {
-    memBusy := true.B
-    memOwner := memSel
+    if (c.l2Pipe) {
+      rr := Mux(arbSel === (slices - 1).U, 0.U, arbSel + 1.U)
+    } else {
+      memBusy := true.B
+      memOwner := memSel
+    }
   }
   when(io.mem.resp.valid && io.mem.resp.ready) {
-    memBusy := false.B
+    if (!c.l2Pipe) { memBusy := false.B }
+  }
+
+  // Wrapper-level external pipeline counters (peak/busy/inflight).
+  val extOutstanding = RegInit(0.U(5.W))
+  val extMaxOutstanding = RegInit(0.U(32.W))
+  val extBusyCycles = RegInit(0.U(32.W))
+  val extInflightCycles = RegInit(0.U(32.W))
+  val extReqFire = io.mem.req.valid && io.mem.req.ready
+  val extRespFire = io.mem.resp.valid && io.mem.resp.ready
+  val extNext = extOutstanding + Mux(extReqFire, 1.U, 0.U) -
+    Mux(extRespFire, 1.U, 0.U)
+  val extPeak = Mux(extNext > extOutstanding, extNext, extOutstanding)
+  when(io.perfClear) {
+    extOutstanding := 0.U
+    extMaxOutstanding := 0.U
+    extBusyCycles := 0.U
+    extInflightCycles := 0.U
+  }.otherwise {
+    extOutstanding := extNext
+    when(extPeak.pad(32) > extMaxOutstanding) {
+      extMaxOutstanding := extPeak.pad(32)
+    }
+    when(extOutstanding =/= 0.U || extReqFire) {
+      extBusyCycles := extBusyCycles + 1.U
+    }
+    extInflightCycles := extInflightCycles + extNext.pad(32)
   }
 
   // Coherence is delivered to one slice; its debug state is the only active
@@ -212,6 +276,17 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
   io.stats.cohWritebacks := sumField(_.cohWritebacks)
   io.stats.cohInvalidations := sumField(_.cohInvalidations)
   io.stats.cohWaitCycles := sumField(_.cohWaitCycles)
+  // A3b pipelined external-port counters: global occupancy from the wrapper
+  // (all slices share the external port), latency/stall sums across cores.
+  io.stats.pipeEnabled := (if (c.l2Pipe) 1 else 0).U(32.W)
+  io.stats.pipeDepth := (if (c.l2Pipe) c.l2PipeDepth else 1).U(32.W)
+  io.stats.maxOutstanding := extMaxOutstanding
+  io.stats.busyCycles := extBusyCycles
+  io.stats.respCycles := sumField(_.respCycles)
+  io.stats.respCount := sumField(_.respCount)
+  io.stats.inflightCycles := extInflightCycles
+  io.stats.conflictStalls := sumField(_.conflictStalls)
+  io.stats.depthStalls := sumField(_.depthStalls)
 
   io.stats.slices := slices.U(32.W)
   for (i <- 0 until 4) {
@@ -222,12 +297,18 @@ class L2Sliced(c: AuroraConfig) extends Module with L2Ports {
       io.stats.sliceMisses(i) := (s.readMisses +& s.writeMisses)(31, 0)
       io.stats.sliceFills(i) := s.mshrAllocs
       io.stats.sliceEvictions(i) := s.evictions
+      io.stats.sliceBusyCycles(i) := s.sliceBusyCycles(i)
+      io.stats.sliceMaxOutstanding(i) := s.sliceMaxOutstanding(i)
+      io.stats.sliceRespCycles(i) := s.sliceRespCycles(i)
     } else {
       io.stats.sliceRequests(i) := 0.U(32.W)
       io.stats.sliceHits(i) := 0.U(32.W)
       io.stats.sliceMisses(i) := 0.U(32.W)
       io.stats.sliceFills(i) := 0.U(32.W)
       io.stats.sliceEvictions(i) := 0.U(32.W)
+      io.stats.sliceBusyCycles(i) := 0.U(32.W)
+      io.stats.sliceMaxOutstanding(i) := 0.U(32.W)
+      io.stats.sliceRespCycles(i) := 0.U(32.W)
     }
   }
 }

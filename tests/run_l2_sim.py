@@ -88,7 +88,13 @@ L2_RE = re.compile(
     r"slice_hit=(\d+)/(\d+)/(\d+)/(\d+) "
     r"slice_miss=(\d+)/(\d+)/(\d+)/(\d+) "
     r"slice_fill=(\d+)/(\d+)/(\d+)/(\d+) "
-    r"slice_evict=(\d+)/(\d+)/(\d+)/(\d+)")
+    r"slice_evict=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"pipe_cfg=(0x[0-9a-fA-F]+) pipe_max_out=(\d+) pipe_busy=(\d+) "
+    r"pipe_resp_cyc=(\d+) pipe_resp_n=(\d+) pipe_inflight=(\d+) "
+    r"pipe_conflict=(\d+) pipe_depth_stall=(\d+) "
+    r"slice_busy=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_max_out=(\d+)/(\d+)/(\d+)/(\d+) "
+    r"slice_resp_cyc=(\d+)/(\d+)/(\d+)/(\d+)")
 
 SCALAR_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
                "wmiss", "atom", "wb", "mem_req", "mem_read", "mem_write",
@@ -100,14 +106,29 @@ SCALAR_KEYS = ("enable", "req", "read", "rhit", "rmiss", "write", "whit",
                "comp_avoid_r", "slices")
 SLICE_KEYS = ("slice_req", "slice_hit", "slice_miss", "slice_fill",
               "slice_evict")
+PIPE_KEYS = ("pipe_max_out", "pipe_busy", "pipe_resp_cyc", "pipe_resp_n",
+             "pipe_inflight", "pipe_conflict", "pipe_depth_stall")
+PIPE_SLICE_KEYS = ("slice_busy", "slice_max_out", "slice_resp_cyc")
 
 
 def parse_l2(match: re.Match) -> dict:
     groups = match.groups()
     stats = {k: int(v) for k, v in zip(SCALAR_KEYS, groups[:len(SCALAR_KEYS)])}
-    rest = [int(v) for v in groups[len(SCALAR_KEYS):]]
-    for i, key in enumerate(SLICE_KEYS):
-        stats[key] = rest[4 * i:4 * i + 4]
+    idx = len(SCALAR_KEYS)
+    for key in SLICE_KEYS:
+        stats[key] = [int(v) for v in groups[idx:idx + 4]]
+        idx += 4
+    stats["pipe_cfg"] = int(groups[idx], 0)
+    idx += 1
+    for key in PIPE_KEYS:
+        stats[key] = int(groups[idx])
+        idx += 1
+    for key in PIPE_SLICE_KEYS:
+        stats[key] = [int(v) for v in groups[idx:idx + 4]]
+        idx += 4
+    stats["pipe_enabled"] = stats["pipe_cfg"] & 1
+    stats["pipe_depth"] = (stats["pipe_cfg"] >> 4) & 0xf
+    stats["pipe_slices"] = (stats["pipe_cfg"] >> 8) & 0xf
     return stats
 
 
@@ -167,8 +188,11 @@ def main() -> int:
     ap.add_argument("--max-cycles", default="400000")
     ap.add_argument("--slices", default="1", choices=("1", "2", "4"),
                     help="expected AuroraConfig.l2Slices of this simulator")
+    ap.add_argument("--pipe", default="auto", choices=("auto", "0", "1"),
+                    help="expected AURORA_L2_PIPE build (default: infer)")
     args = ap.parse_args()
     expected_slices = int(args.slices)
+    expected_pipe = None if args.pipe == "auto" else int(args.pipe)
 
     if not os.path.exists(args.sim):
         raise SystemExit(f"FAIL simulator not found: {args.sim} "
@@ -241,6 +265,23 @@ def main() -> int:
         # and an unused slot must stay zero.
         check(f"{case.name} slice count", s["slices"] == expected_slices,
               f"{s['slices']} hashed slice(s), expected {expected_slices}")
+        check(f"{case.name} pipe cfg readback",
+              s["pipe_slices"] == expected_slices and
+              (expected_pipe is None or s["pipe_enabled"] == expected_pipe) and
+              ((s["pipe_enabled"] == 1 and s["pipe_depth"] in (2, 4)) or
+               (s["pipe_enabled"] == 0 and s["pipe_depth"] == 1)),
+              f"enabled={s['pipe_enabled']} depth={s['pipe_depth']} "
+              f"slices={s['pipe_slices']}")
+        if s["pipe_enabled"]:
+            check(f"{case.name} pipe counters",
+                  s["pipe_resp_n"] > 0 and s["pipe_busy"] > 0 and
+                  s["pipe_max_out"] >= 1 and
+                  sum(s["slice_resp_cyc"][:expected_slices]) ==
+                  s["pipe_resp_cyc"] and
+                  all(v <= s["pipe_depth"]
+                      for v in s["slice_max_out"][:expected_slices]),
+                  f"max_out={s['pipe_max_out']} busy={s['pipe_busy']} "
+                  f"resp={s['pipe_resp_n']} depth={s['pipe_depth']}")
         used = s["slices"]
         slice_totals = {
             "slice_req": s["req"],
@@ -273,13 +314,14 @@ def main() -> int:
               f"fault={s['ecc_fault']}")
         check(f"{case.name} MSHR coverage", s["mshr_alloc"] == s["rmiss"],
               f"{s['mshr_alloc']} MSHR fills for {s['rmiss']} read misses")
-        # The integrated device stream is single-outstanding, so no request
-        # can overlap a fill here; the L2 unit TB (tests/l2) covers merges
-        # and hit-under-miss directly.
-        check(f"{case.name} single-outstanding stream",
-              s["mshr_merge"] == 0 and s["hit_under_miss"] == 0,
-              f"merge={s['mshr_merge']} hum={s['hit_under_miss']} "
-              f"(expected 0 with one request in flight)")
+        # The serial integrated device stream is single-outstanding, so no
+        # request can overlap a fill; a pipelined A3b build deliberately
+        # allows overlap (the dedicated pipe test checks that positively).
+        if s["pipe_enabled"] == 0:
+            check(f"{case.name} single-outstanding stream",
+                  s["mshr_merge"] == 0 and s["hit_under_miss"] == 0,
+                  f"merge={s['mshr_merge']} hum={s['hit_under_miss']} "
+                  f"(expected 0 with one request in flight)")
 
         if case.name == "atomic_sum":
             check("atomic_sum L2 atomics", s["atom"] >= 64,

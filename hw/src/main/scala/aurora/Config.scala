@@ -72,6 +72,16 @@ case class AuroraConfig(
       * parallelism for the standalone bench and a foundation for a future
       * pipelined arbiter, but does not by itself reduce top-level latency. */
     l2Slices: Int = 1,
+    /** A3b: bounded pipelined multi-outstanding L2/fabric path. `false` (the
+      * default) keeps the single-outstanding request/response contract and
+      * every pre-A3b cycle contract byte-identical. `true` enables a tagged
+      * request queue at the top-level arbiter, multiple outstanding external
+      * memory transactions per slice and across hashed slices, and pipelined
+      * external responses (AURORA_L2_PIPE=1). */
+    l2Pipe: Boolean = false,
+    /** A3b pipelined external transaction depth per L2 slice (2 or 4). Only
+      * consumed when l2Pipe is enabled; the default serial path uses depth 1. */
+    l2PipeDepth: Int = 4,
     useMMA: Boolean = true,
     /** Instantiate the Sv39 MMU/TLB in every CU and translate global LSU
       * accesses. When false the RTL keeps the original physical-address path
@@ -138,6 +148,8 @@ case class AuroraConfig(
   require(l2Bytes % l2Slices == 0, "l2Bytes must divide evenly across l2Slices")
   require((l2Bytes / l2Slices) % (64 * l2Ways) == 0,
     "l2Bytes / l2Slices must divide into 64 B x l2Ways sets")
+  require(l2PipeDepth == 2 || l2PipeDepth == 4,
+    "l2PipeDepth must be 2 or 4")
   /** Number of shader clusters (`numCU / clusterCUs`). */
   def numClusters: Int = numCU / clusterCUs
   /** Shader-cluster id of a CU index. */

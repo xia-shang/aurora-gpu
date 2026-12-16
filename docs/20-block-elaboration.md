@@ -171,10 +171,10 @@ Result on the measured revision:
 
 | Block | Ports | Top instances | Extra ports kept by the standalone block | Monolithic table |
 |---|---|---|---|---|
-| `L2` | 111 | 1 | — | match |
+| `L2` | 132 | 1 | — | match |
 | `GpuMcu` | 195 | 1 | — | match |
-| `CP` (`CommandProcessor`) | 321 | 1 | — | match |
-| `ROP` | 92 | 1 | — | match |
+| `CP` (`CommandProcessor`) | 322 | 1 | — | match |
+| `ROP` | 94 | 1 | — | match |
 | `CU` (`ComputeUnit`, fast) | 167 | 1 | — | match |
 | `CU` (`AURORA_WIDE_SIM=1`, `numCU=2`) | 169 | 2 | — | pass |
 

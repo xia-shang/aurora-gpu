@@ -428,6 +428,15 @@ static constexpr uint16_t REG_L2_COMP_AVOIDED_READS = 0x1450;
 static constexpr uint16_t REG_L2_SLICES = 0x1458;
 static constexpr uint16_t REG_L2_SLICE_BASE = 0x1460;
 static constexpr uint16_t REG_L2_SLICE_STRIDE = 0x20;
+// A3b pipelined L2/fabric evidence window (0x16c0..0x16df).
+static constexpr uint16_t REG_L2_PIPE_CFG = 0x16c0;
+static constexpr uint16_t REG_L2_PIPE_MAX_OUT = 0x16c4;
+static constexpr uint16_t REG_L2_PIPE_BUSY_CYCLES = 0x16c8;
+static constexpr uint16_t REG_L2_PIPE_RESP_CYCLES = 0x16cc;
+static constexpr uint16_t REG_L2_PIPE_RESP_COUNT = 0x16d0;
+static constexpr uint16_t REG_L2_PIPE_INFLIGHT_CYCLES = 0x16d4;
+static constexpr uint16_t REG_L2_PIPE_CONFLICT_STALLS = 0x16d8;
+static constexpr uint16_t REG_L2_PIPE_DEPTH_STALLS = 0x16dc;
 static constexpr uint16_t REG_PERF_CU_BASE = 0x0300;
 static constexpr uint16_t PERF_CU_STRIDE = 0x0100;
 
@@ -503,6 +512,9 @@ struct Options {
   uint32_t fb_w = 256, fb_h = 256;
   uint32_t coalesce = 1;
   uint32_t l2 = 1;
+  // A3b external memory latency in cycles (default 1 keeps the historical
+  // immediate-response harness timing and every fast-build cycle contract).
+  uint32_t mem_latency = 1;
   // G4.3: host memory writes use the RTL coherent host-write aperture. Set to
   // 0 to use the legacy explicit flush+invalidate fallback (diagnostic A/B).
   uint32_t host_coh = 1;
@@ -1650,15 +1662,33 @@ struct Slave {
   uint32_t data[16] = {0};
 };
 
-static Slave s1, s2;
+// A3b: the external memory port is a small pipelined response queue. A request
+// accepted at an edge produces its response entry immediately after that edge
+// (the same one-cycle request-to-response timing as the old single register),
+// and multiple accepted requests can be outstanding concurrently. Responses
+// are returned in request order with the request's 4-bit id preserved, so the
+// cache's pending table can route them to the right in-flight transaction.
+struct MemRespEntry {
+  uint32_t data[16] = {0};
+  uint32_t id = 0;
+  int timer = 0;
+};
+static constexpr size_t MEM_RESP_DEPTH = 32;
+static std::deque<MemRespEntry> memRespQ;
+static Slave s2;
 
 static void step() {
-  dut->io_mem_req_ready = s1.valid ? 0 : 1;
+  const bool frontReady =
+      !memRespQ.empty() && memRespQ.front().timer == 0;
+  dut->io_mem_req_ready = memRespQ.size() < MEM_RESP_DEPTH ? 1 : 0;
   dut->io_mem2_req_ready = s2.valid ? 0 : 1;
-  dut->io_mem_resp_valid = s1.valid ? 1 : 0;
+  dut->io_mem_resp_valid = frontReady ? 1 : 0;
   dut->io_mem2_resp_valid = s2.valid ? 1 : 0;
-  if (s1.valid) {
-    for (int i = 0; i < 16; i++) dut->io_mem_resp_bits_data[i] = s1.data[i];
+  if (!memRespQ.empty()) {
+    for (int i = 0; i < 16; i++)
+      dut->io_mem_resp_bits_data[i] = memRespQ.front().data[i];
+    dut->io_mem_resp_bits_id = memRespQ.front().id;
+  } else {
     dut->io_mem_resp_bits_id = 0;
   }
   if (s2.valid) {
@@ -1669,7 +1699,7 @@ static void step() {
 
   const bool rf1 = dut->io_mem_req_valid && dut->io_mem_req_ready;
   const bool rf2 = dut->io_mem2_req_valid && dut->io_mem2_req_ready;
-  const bool pf1 = s1.valid && dut->io_mem_resp_ready;
+  const bool pf1 = frontReady && dut->io_mem_resp_ready;
   const bool pf2 = s2.valid && dut->io_mem2_resp_ready;
   const uint64_t a1 = dut->io_mem_req_bits_addr & (MEM_BYTES - 1);
   const uint64_t a2 = dut->io_mem2_req_bits_addr & (MEM_BYTES - 1);
@@ -1687,6 +1717,8 @@ static void step() {
   const uint32_t acmp2 = dut->io_mem2_req_bits_atomicCmp;
   const bool asgn1 = dut->io_mem_req_bits_atomicSigned;
   const bool asgn2 = dut->io_mem2_req_bits_atomicSigned;
+  const uint32_t id1 = dut->io_mem_req_bits_id;
+  const uint32_t id2 = dut->io_mem2_req_bits_id;
   uint32_t d1[16], d2[16];
   for (int i = 0; i < 16; i++) { d1[i] = dut->io_mem_req_bits_data[i]; d2[i] = dut->io_mem2_req_bits_data[i]; }
 
@@ -1722,41 +1754,63 @@ static void step() {
     }
   };
   auto do_req = [&](bool fire, bool write, uint64_t addr, uint64_t strb,
-                    uint32_t *data, Slave &sl, bool atomic, uint32_t atop,
+                    uint32_t *data, uint32_t *out, bool atomic, uint32_t atop,
                     uint32_t asz, uint32_t aoperand, uint32_t acmp,
                     bool asgn) {
     if (!fire) return;
-    memset(sl.data, 0, sizeof(sl.data));
+    memset(out, 0, 16 * sizeof(uint32_t));
     if (atomic) {
       // 32-bit RMW in the backing store; only size 4B is produced by the RTL.
       // The old word is returned in the low lane of the 512-bit response.
       if (asz != 2) {
         fprintf(stderr, "[mem] unsupported atomic size %u @0x%llx (old value 0 returned)\n",
                 asz, (unsigned long long)addr);
-        sl.valid = true;
         return;
       }
       uint32_t oldv = get_word(addr);
       uint32_t newv = atomic_rmw(atop, oldv, aoperand, acmp, asgn);
       mem_put_word(addr, newv);
-      sl.data[0] = oldv;
-      sl.valid = true;
+      out[0] = oldv;
     } else if (write) {
       for (int i = 0; i < 64; i++)
         if (strb & (1ull << i))
           mem[(addr + i) % MEM_BYTES] = (data[i / 4] >> (8 * (i % 4))) & 0xff;
     } else {
-      for (int i = 0; i < 16; i++) sl.data[i] = get_word(addr + 4 * i);
+      for (int i = 0; i < 16; i++) out[i] = get_word(addr + 4 * i);
     }
-    sl.valid = true;
   };
-  do_req(rf1, w1, a1, st1, d1, s1, at1, atop1, asz1, aop1, acmp1, asgn1);
-  do_req(rf2, w2, a2, st2, d2, s2, at2, atop2, asz2, aop2, acmp2, asgn2);
-  if (pf1) s1.valid = false;
+  if (rf1) {
+    MemRespEntry e;
+    e.id = id1;
+    e.timer = (int)std::max(1u, opt.mem_latency);
+    do_req(true, w1, a1, st1, d1, e.data, at1, atop1, asz1, aop1, acmp1,
+           asgn1);
+    memRespQ.push_back(e);
+  }
+  if (rf2) {
+    memset(s2.data, 0, sizeof(s2.data));
+    do_req(true, w2, a2, st2, d2, s2.data, at2, atop2, asz2, aop2, acmp2,
+           asgn2);
+    (void)id2;
+    s2.valid = true;
+  }
+  if (pf1) memRespQ.pop_front();
   if (pf2) s2.valid = false;
+  for (auto &e : memRespQ) {
+    if (e.timer > 0) e.timer--;
+  }
 
-  dut->io_mem_resp_valid = s1.valid ? 1 : 0;
+  const bool frontReadyNow =
+      !memRespQ.empty() && memRespQ.front().timer == 0;
+  dut->io_mem_resp_valid = frontReadyNow ? 1 : 0;
   dut->io_mem2_resp_valid = s2.valid ? 1 : 0;
+  if (!memRespQ.empty()) {
+    for (int i = 0; i < 16; i++)
+      dut->io_mem_resp_bits_data[i] = memRespQ.front().data[i];
+    dut->io_mem_resp_bits_id = memRespQ.front().id;
+  } else {
+    dut->io_mem_resp_bits_id = 0;
+  }
   dut->eval();
 }
 
@@ -3216,6 +3270,9 @@ int main(int argc, char **argv) {
     else if (a == "--fb-height") opt.fb_h = std::strtoul(next().c_str(), nullptr, 0);
     else if (a == "--coalesce") opt.coalesce = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--l2") opt.l2 = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
+    else if (a == "--mem-latency") {
+      opt.mem_latency = std::max(1u, (uint32_t)std::strtoul(next().c_str(), nullptr, 0));
+    }
     else if (a == "--host-coh") opt.host_coh = std::strtoul(next().c_str(), nullptr, 0) ? 1 : 0;
     else if (a == "--perf-trace") opt.perf_trace = next();
     else if (a == "--gpu-fw") opt.gpu_fw = next();
@@ -3377,6 +3434,7 @@ int main(int argc, char **argv) {
     const uint32_t car = host_read(REG_L2_COMP_AVOIDED_READS);
     const uint32_t lnslices = host_read(REG_L2_SLICES);
     uint32_t sreq[4], shit[4], smiss[4], sfill[4], sevict[4];
+    uint32_t sbusy[4], smax[4], sresp[4];
     for (int i = 0; i < 4; i++) {
       const uint16_t base = static_cast<uint16_t>(
           REG_L2_SLICE_BASE + i * REG_L2_SLICE_STRIDE);
@@ -3385,7 +3443,18 @@ int main(int argc, char **argv) {
       smiss[i] = host_read(base + 0x8);
       sfill[i] = host_read(base + 0xc);
       sevict[i] = host_read(base + 0x10);
+      sbusy[i] = host_read(base + 0x14);
+      smax[i] = host_read(base + 0x18);
+      sresp[i] = host_read(base + 0x1c);
     }
+    const uint32_t pcfg = host_read(REG_L2_PIPE_CFG);
+    const uint32_t pmax = host_read(REG_L2_PIPE_MAX_OUT);
+    const uint32_t pbusy = host_read(REG_L2_PIPE_BUSY_CYCLES);
+    const uint32_t presp = host_read(REG_L2_PIPE_RESP_CYCLES);
+    const uint32_t presp_n = host_read(REG_L2_PIPE_RESP_COUNT);
+    const uint32_t pinflight = host_read(REG_L2_PIPE_INFLIGHT_CYCLES);
+    const uint32_t pconflict = host_read(REG_L2_PIPE_CONFLICT_STALLS);
+    const uint32_t pdepth = host_read(REG_L2_PIPE_DEPTH_STALLS);
     fprintf(stderr, "l2: enable=%u req=%u read=%u rhit=%u rmiss=%u "
                     "write=%u whit=%u wmiss=%u atom=%u wb=%u "
                     "mem_req=%u mem_read=%u mem_write=%u bytes_read=%u "
@@ -3398,7 +3467,12 @@ int main(int argc, char **argv) {
                     "comp_avoid_w=%u comp_avoid_r=%u slices=%u "
                     "slice_req=%u/%u/%u/%u slice_hit=%u/%u/%u/%u "
                     "slice_miss=%u/%u/%u/%u slice_fill=%u/%u/%u/%u "
-                    "slice_evict=%u/%u/%u/%u\n",
+                    "slice_evict=%u/%u/%u/%u "
+                    "pipe_cfg=0x%x pipe_max_out=%u pipe_busy=%u "
+                    "pipe_resp_cyc=%u pipe_resp_n=%u pipe_inflight=%u "
+                    "pipe_conflict=%u pipe_depth_stall=%u "
+                    "slice_busy=%u/%u/%u/%u slice_max_out=%u/%u/%u/%u "
+                    "slice_resp_cyc=%u/%u/%u/%u\n",
             en, reqs, reads, rhits, rmiss, writes, whits, wmiss, atoms, wb,
             mreq, mread, mwrite, br, bw, fcy,
             setc, wayc, mshr, mall, mmer, mful, hum, evic,
@@ -3408,7 +3482,11 @@ int main(int argc, char **argv) {
             shit[0], shit[1], shit[2], shit[3],
             smiss[0], smiss[1], smiss[2], smiss[3],
             sfill[0], sfill[1], sfill[2], sfill[3],
-            sevict[0], sevict[1], sevict[2], sevict[3]);
+            sevict[0], sevict[1], sevict[2], sevict[3],
+            pcfg, pmax, pbusy, presp, presp_n, pinflight, pconflict, pdepth,
+            sbusy[0], sbusy[1], sbusy[2], sbusy[3],
+            smax[0], smax[1], smax[2], smax[3],
+            sresp[0], sresp[1], sresp[2], sresp[3]);
   }
   if (opt.perf || !opt.perf_trace.empty()) {
     if (!capture_perf(opt.perf_trace, opt.perf)) return 4;

@@ -14,15 +14,21 @@ object L2Gen extends App {
   // monolithic core, so tests/l2/run.sh can exercise the same bench against
   // both geometries. The default 1 preserves the checked-in bench.
   val slices = sys.env.get("AURORA_L2_SLICES").map(_.toInt).getOrElse(1)
+  val pipe = sys.env.get("AURORA_L2_PIPE")
+    .exists(v => v == "1" || v == "true" || v == "TRUE")
+  val pipeDepth = sys.env.get("AURORA_L2_PIPE_DEPTH").map(_.toInt).getOrElse(4)
   val c = AuroraConfig.default.copy(
     numCU = 1, clusterCUs = 1,
     warpsPerCU = 2,
     l2Bytes = 16 * 1024,
     l2Ways = 4,
     l2MshrEntries = 4,
-    l2Slices = slices)
+    l2Slices = slices,
+    l2Pipe = pipe,
+    l2PipeDepth = pipeDepth)
   println(s"[aurora] elaborating L2 -> $out (${c.l2Bytes} B, " +
-    s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs, ${c.l2Slices} slice(s))")
+    s"${c.l2Ways}-way, ${c.l2MshrEntries} MSHRs, ${c.l2Slices} slice(s), " +
+    s"pipe=${c.l2Pipe} depth=${if (c.l2Pipe) c.l2PipeDepth else 1})")
   ChiselStage.emitSystemVerilogFile(
     if (slices == 1) new L2(c) else new L2Sliced(c),
     Array("--target-dir", out))

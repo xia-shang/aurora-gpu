@@ -11,16 +11,23 @@ cd "$ROOT"
 
 ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true
 SLICES="${AURORA_L2_SLICES:-1}"
+PIPE="${AURORA_L2_PIPE:-0}"
+PIPE_DEPTH="${AURORA_L2_PIPE_DEPTH:-4}"
+case "$PIPE" in
+  1|true|TRUE|yes|YES) PIPE=1; PIPE_TAG="-p${PIPE_DEPTH}" ;;
+  *) PIPE=0; PIPE_TAG="" ;;
+esac
 if [[ "$SLICES" == "1" ]]; then
-  RTL_REL="build/rtl-l2"
-  OBJ_DIR="$ROOT/build/l2_obj_dir"
+  RTL_REL="build/rtl-l2${PIPE_TAG}"
+  OBJ_DIR="$ROOT/build/l2_obj_dir${PIPE_TAG:+_p${PIPE_DEPTH}}"
 else
-  RTL_REL="build/rtl-l2-s$SLICES"
-  OBJ_DIR="$ROOT/build/l2_obj_dir_s$SLICES"
+  RTL_REL="build/rtl-l2-s$SLICES${PIPE_TAG}"
+  OBJ_DIR="$ROOT/build/l2_obj_dir_s$SLICES${PIPE_TAG:+_p${PIPE_DEPTH}}"
 fi
 RTL="$ROOT/hw/$RTL_REL/L2.sv"
 if [[ "${SKIP_RTL:-0}" != "1" || ! -f "$RTL" ]]; then
-  AURORA_L2_SLICES="$SLICES" \
+  AURORA_L2_SLICES="$SLICES" AURORA_L2_PIPE="$PIPE" \
+    AURORA_L2_PIPE_DEPTH="$PIPE_DEPTH" \
     "$ROOT/scripts/sbt.sh" hw "runMain aurora.L2Gen $RTL_REL"
 fi
 

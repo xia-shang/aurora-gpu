@@ -839,23 +839,49 @@ class SIMTCore(c: AuroraConfig) extends Module {
   val gEnq = gReqQ.io.enq.fire
   val sEnq = sReqQ.io.enq.fire
 
-  val gInflightOwner = Reg(new LsuReqMeta(NS, W, L))
   val sOwner = Reg(new LsuReqMeta(NS, W, L))
   val dRespSlot = WireInit(VecInit(Seq.fill(NS)(false.B)))
   val sRespSlot = WireInit(VecInit(Seq.fill(NS)(false.B)))
 
-  io.dreq.valid := gReqQ.io.deq.valid && !gInflight && !faultReg
-  io.dreq.bits := gReqQ.io.deq.bits
-  gReqQ.io.deq.ready := !gInflight && !faultReg && io.dreq.ready
-  gMetaQ.io.deq.ready := gReqQ.io.deq.ready
-  io.dresp.ready := gInflight
-  when(io.dreq.fire) {
-    gInflight := true.B
-    gInflightOwner := gMetaQ.io.deq.bits
-  }
-  when(gInflight && io.dresp.valid) {
-    dRespSlot(gInflightOwner.slot) := true.B
-    gInflight := false.B
+  if (c.l2Pipe) {
+    // A3b: multiple L1D requests may be in flight concurrently. The L1D
+    // returns line/word replies strictly in request order, so a small FIFO
+    // of response owners replaces the single gInflight owner register and
+    // wakes the matching slot on each in-order response.
+    val gOwnerQ = Module(new Queue(new LsuReqMeta(NS, W, L), reqQDepth,
+      flow = true, hasFlush = false))
+    val gOutCnt = RegInit(0.U(log2Ceil(reqQDepth + 1).W))
+    io.dreq.valid := gReqQ.io.deq.valid && !faultReg &&
+      gOwnerQ.io.enq.ready
+    io.dreq.bits := gReqQ.io.deq.bits
+    gReqQ.io.deq.ready := !faultReg && gOwnerQ.io.enq.ready && io.dreq.ready
+    gMetaQ.io.deq.ready := gReqQ.io.deq.ready
+    val gDreqFire = io.dreq.valid && io.dreq.ready
+    gOwnerQ.io.enq.valid := gDreqFire
+    gOwnerQ.io.enq.bits := gMetaQ.io.deq.bits
+    io.dresp.ready := gOwnerQ.io.deq.valid
+    val gDrespFire = io.dresp.valid && io.dresp.ready
+    gOwnerQ.io.deq.ready := gDrespFire
+    when(gDrespFire) { dRespSlot(gOwnerQ.io.deq.bits.slot) := true.B }
+    val gOutNext = gOutCnt + Mux(gDreqFire, 1.U, 0.U) -
+      Mux(gDrespFire, 1.U, 0.U)
+    gOutCnt := gOutNext
+    gInflight := gOutNext =/= 0.U
+  } else {
+    val gInflightOwner = Reg(new LsuReqMeta(NS, W, L))
+    io.dreq.valid := gReqQ.io.deq.valid && !gInflight && !faultReg
+    io.dreq.bits := gReqQ.io.deq.bits
+    gReqQ.io.deq.ready := !gInflight && !faultReg && io.dreq.ready
+    gMetaQ.io.deq.ready := gReqQ.io.deq.ready
+    io.dresp.ready := gInflight
+    when(io.dreq.fire) {
+      gInflight := true.B
+      gInflightOwner := gMetaQ.io.deq.bits
+    }
+    when(gInflight && io.dresp.valid) {
+      dRespSlot(gInflightOwner.slot) := true.B
+      gInflight := false.B
+    }
   }
 
   io.sreq.valid := sReqQ.io.deq.valid && !sInflight && !faultReg

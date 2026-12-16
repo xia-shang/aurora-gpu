@@ -485,35 +485,94 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   memQ.io.enq.bits := enqBits
   memQ.io.deq.ready := false.B
 
-  val memWait = RegInit(false.B)   // request fired, waiting for the response
-  val memPend = Reg(txnT)
-  io.mem.req.valid := memQ.io.deq.valid && !memWait
-  io.mem.req.bits.write := memQ.io.deq.bits.kind === kWriteback ||
-    memQ.io.deq.bits.kind === kWriteThrough
-  io.mem.req.bits.addr := Mux(memQ.io.deq.bits.kind === kFill,
-    lineBase(memQ.io.deq.bits.addr), memQ.io.deq.bits.addr)
-  io.mem.req.bits.data := memQ.io.deq.bits.data
-  io.mem.req.bits.strb := Mux(memQ.io.deq.bits.kind === kFill,
-    Fill(c.dataBits / 8, 1.U(1.W)), memQ.io.deq.bits.strb)
-  io.mem.req.bits.id := memQ.io.deq.bits.id
-  io.mem.req.bits.atomic := memQ.io.deq.bits.kind === kAtomic
-  io.mem.req.bits.atomicOp := Mux(memQ.io.deq.bits.kind === kAtomic,
-    memQ.io.deq.bits.atomicOp, 0.U)
-  io.mem.req.bits.atomicSize := Mux(memQ.io.deq.bits.kind === kAtomic,
-    memQ.io.deq.bits.atomicSize, 0.U)
-  io.mem.req.bits.atomicData := Mux(memQ.io.deq.bits.kind === kAtomic,
-    memQ.io.deq.bits.atomicData, 0.U)
-  io.mem.req.bits.atomicCmp := Mux(memQ.io.deq.bits.kind === kAtomic,
-    memQ.io.deq.bits.atomicCmp, 0.U)
-  io.mem.req.bits.atomicSigned := memQ.io.deq.bits.kind === kAtomic &&
-    memQ.io.deq.bits.atomicSigned
-  io.mem.resp.ready := memWait
+  // A3b external transaction table. With l2Pipe=false the table has one entry
+  // and the valid/issue/response timing is identical to the old single
+  // `memWait` register. With l2Pipe=true up to `pipeDepth` (2 or 4)
+  // transactions may be in flight; requests carry their table slot index as
+  // the 4-bit external memory id and responses are routed by that id.
+  val pipeDepth = if (c.l2Pipe) c.l2PipeDepth else 1
+  val pendIdxBits = math.max(log2Ceil(pipeDepth), 1)
+  val tagIdBits = math.max(log2Ceil(pipeDepth), 1)
+  class L2Pend extends Bundle {
+    val txn = new L2MemTxn
+    val issueCycle = UInt(32.W)
+  }
+  val pendT = new L2Pend
+  val memPendValid = RegInit(VecInit(Seq.fill(pipeDepth)(false.B)))
+  val memPend = RegInit(VecInit(Seq.fill(pipeDepth)(0.U.asTypeOf(pendT))))
+  val cycleCount = RegInit(0.U(32.W))
+  cycleCount := cycleCount + 1.U
 
-  when(memQ.io.deq.valid && !memWait && io.mem.req.ready) {
-    memWait := true.B
-    memPend := memQ.io.deq.bits
+  val deq = memQ.io.deq
+  val deqValid = deq.valid
+  val freePendVec = VecInit((0 until pipeDepth).map(i => !memPendValid(i)))
+  val freePendAny = freePendVec.asUInt.orR
+  val allocPendIdx = PriorityEncoder(freePendVec).pad(pendIdxBits)
+  val pendAny = memPendValid.asUInt.orR
+  val deqLine = lineBase(deq.bits.addr)
+  val sameLineConflict = VecInit((0 until pipeDepth).map(i =>
+    memPendValid(i) && lineBase(memPend(i).txn.addr) === deqLine))
+    .asUInt.orR
+  val pendAtomic = VecInit((0 until pipeDepth).map(i =>
+    memPendValid(i) && memPend(i).txn.kind === kAtomic)).asUInt.orR
+  val atomicConflict = (deq.bits.kind === kAtomic && pendAny) ||
+    (pendAtomic && deq.bits.kind =/= kAtomic)
+  val conflictBlock = sameLineConflict || atomicConflict
+  val issueAllowed = freePendAny && !conflictBlock
+
+  io.mem.req.valid := deqValid && issueAllowed
+  io.mem.req.bits.write := deq.bits.kind === kWriteback ||
+    deq.bits.kind === kWriteThrough
+  io.mem.req.bits.addr := Mux(deq.bits.kind === kFill,
+    lineBase(deq.bits.addr), deq.bits.addr)
+  io.mem.req.bits.data := deq.bits.data
+  io.mem.req.bits.strb := Mux(deq.bits.kind === kFill,
+    Fill(c.dataBits / 8, 1.U(1.W)), deq.bits.strb)
+  // In the default serial mode preserve the historical pass-through id
+  // (always zero from the integrated masters). In pipelined mode the id is
+  // the pending-table slot tag used to route out-of-order responses.
+  val reqId = if (c.l2Pipe)
+    Cat(0.U((4 - tagIdBits).W), allocPendIdx)
+  else deq.bits.id
+  io.mem.req.bits.id := reqId
+  io.mem.req.bits.atomic := deq.bits.kind === kAtomic
+  io.mem.req.bits.atomicOp := Mux(deq.bits.kind === kAtomic,
+    deq.bits.atomicOp, 0.U)
+  io.mem.req.bits.atomicSize := Mux(deq.bits.kind === kAtomic,
+    deq.bits.atomicSize, 0.U)
+  io.mem.req.bits.atomicData := Mux(deq.bits.kind === kAtomic,
+    deq.bits.atomicData, 0.U)
+  io.mem.req.bits.atomicCmp := Mux(deq.bits.kind === kAtomic,
+    deq.bits.atomicCmp, 0.U)
+  io.mem.req.bits.atomicSigned := deq.bits.kind === kAtomic &&
+    deq.bits.atomicSigned
+
+  val respMatchVec = VecInit((0 until pipeDepth).map(i =>
+    memPendValid(i) && (if (pipeDepth == 1) true.B
+      else io.mem.resp.bits.id(tagIdBits - 1, 0) === i.U)))
+  val respMatchAny = respMatchVec.asUInt.orR
+  val respSel = PriorityEncoder(respMatchVec).pad(pendIdxBits)
+  io.mem.resp.ready := (if (pipeDepth == 1) memPendValid(0) else respMatchAny)
+  val respFire = io.mem.resp.valid && io.mem.resp.ready
+  val respTxn = memPend(respSel).txn
+  val issueFire = io.mem.req.valid && io.mem.req.ready
+  when(issueFire) {
     memQ.io.deq.ready := true.B
   }
+  for (i <- 0 until pipeDepth) {
+    when(issueFire && allocPendIdx === i.U) {
+      memPendValid(i) := true.B
+      memPend(i).txn := deq.bits
+      memPend(i).issueCycle := cycleCount
+    }
+    when(respFire && respSel === i.U) {
+      memPendValid(i) := false.B
+    }
+  }
+  val pendCount = memPendValid.map(_.asUInt).foldLeft(0.U(4.W))(_ + _)
+  val pendNext = pendCount +& Mux(issueFire, 1.U, 0.U) -
+    Mux(respFire, 1.U, 0.U)
+  val pendPeak = Mux(pendNext > pendCount, pendNext, pendCount)
 
   // ------------------------------------------------------- tag lookup wires
   val inSet = setOf(io.in.req.bits.addr)
@@ -620,10 +679,24 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   io.dbgCohState := cohState
 
   // ------------------------------------------------------------ accept path
+  // Same-line and atomic ordering: a new request is accepted only when it
+  // cannot reorder against an older in-flight request in a slot. Two reads to
+  // one line may coexist (they merge in the MSHR); every other same-line pair
+  // waits for the older slot to retire. Atomics are serialised with respect
+  // to the whole request stream, matching the uncached RMW contract.
+  val inLine = lineBase(io.in.req.bits.addr)
+  val inAtomic = io.in.req.bits.atomic
+  val inRead = !io.in.req.bits.write && !inAtomic
+  val inConflict = VecInit(Seq.tabulate(slots)(i => {
+    val s = sl(i)
+    val sameLine = lineBase(s.addr) === inLine
+    val bothReads = !s.write && !s.atomic && inRead
+    s.valid && (s.atomic || inAtomic || (sameLine && !bothReads))
+  })).asUInt.orR
   val freeSlotVec = VecInit(sl.map(s => !s.valid))
   val freeSlotIdx = PriorityEncoder(freeSlotVec).pad(slotBits)
   val canAccept = fsm === fsIdle && !flushReq && !invReq && !atomicAny &&
-    !cohActive && freeSlotVec.asUInt.orR
+    !cohActive && freeSlotVec.asUInt.orR && !inConflict
   io.in.req.ready := canAccept
   val acceptFire = canAccept && io.in.req.valid
   when(acceptFire) {
@@ -667,7 +740,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val selAny = selVec.asUInt.orR
   val sel = PriorityEncoder(selVec).pad(slotBits)
   // Fill completion writes the array/tags, so do not run a slot action then.
-  val fillResp = memWait && io.mem.resp.valid && memPend.kind === kFill
+  val fillResp = respFire && respTxn.kind === kFill
   val selValid = selAny && !fillResp && fsm === fsIdle
 
   // The single state-word read port is shared by the engine that owns the
@@ -678,7 +751,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   state.io.r1_addr := setOf(sl(sel).addr)
   when(cohBusy) { state.io.r1_addr := cohSet }
   when(fsm =/= fsIdle) { state.io.r1_addr := flushSet }
-  when(fillResp) { state.io.r1_addr := mshrSet(memPend.mshr) }
+  when(fillResp) { state.io.r1_addr := mshrSet(respTxn.mshr) }
   val setWordR1 = state.io.r1_data
 
   val mshrAllocInc = WireDefault(false.B)
@@ -977,10 +1050,9 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   }
 
   // ------------------------------------------------- memory responses
-  when(memWait && io.mem.resp.valid) {
-    memWait := false.B
-    when(memPend.kind === kFill) {
-      val mi = memPend.mshr
+  when(respFire) {
+    when(respTxn.kind === kFill) {
+      val mi = respTxn.mshr
       val fset = mshrSet(mi)
       val fway = mshrWay(mi)
       val fillData = io.mem.resp.bits.data
@@ -1016,18 +1088,18 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
           sl(i).state := qLookup
         }
       }
-    }.elsewhen(memPend.kind === kWriteThrough) {
-      sl(memPend.slot).respData := 0.U
-      sl(memPend.slot).state := qResp
-    }.elsewhen(memPend.kind === kAtomic) {
+    }.elsewhen(respTxn.kind === kWriteThrough) {
+      sl(respTxn.slot).respData := 0.U
+      sl(respTxn.slot).state := qResp
+    }.elsewhen(respTxn.kind === kAtomic) {
       // The backing store returns the old 32-bit word in the low lane.
-      sl(memPend.slot).respData := io.mem.resp.bits.data
-      sl(memPend.slot).state := qResp
+      sl(respTxn.slot).respData := io.mem.resp.bits.data
+      sl(respTxn.slot).state := qResp
     }
   }
 
   // ------------------------------------------------------- flush/invalidate
-  val idleNoWork = !rdPend && !memQ.io.deq.valid && !memWait &&
+  val idleNoWork = !rdPend && !memQ.io.deq.valid && !pendAny &&
     !mshrValid.asUInt.orR && !sl.map(_.valid).reduce(_ || _)
   // Latch the edge-triggered host pulses before the FSM so the FSM's
   // "serviced" clear (later assignment) wins in the same cycle.
@@ -1098,7 +1170,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       }
     }
     is(fsDrain) {
-      when(!memQ.io.deq.valid && !memWait) {
+      when(!memQ.io.deq.valid && !pendAny) {
         flushPend := false.B
         flushDonePulse := true.B
         fsm := fsIdle
@@ -1176,7 +1248,7 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     is(cWaitClean) {
       // Nothing else is in the L2 at this point, so an empty queue with no
       // outstanding memory request means the clean writeback has completed.
-      when(!memQ.io.deq.valid && !memWait) { cohState := cInv }
+      when(!memQ.io.deq.valid && !pendAny) { cohState := cInv }
     }
     is(cInv) {
       when(cohHitReg) {
@@ -1231,6 +1303,17 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   val stCompDecompressions = RegInit(0.U(32.W))
   val stCompAvoidedWrites = RegInit(0.U(32.W))
   val stCompAvoidedReads = RegInit(0.U(32.W))
+  // A3b pipelined external-port instrumentation.
+  val stMemMaxOutstanding = RegInit(0.U(32.W))
+  val stMemBusyCycles = RegInit(0.U(32.W))
+  val stMemRespCycles = RegInit(0.U(32.W))
+  val stMemRespCount = RegInit(0.U(32.W))
+  val stMemInflightCycles = RegInit(0.U(32.W))
+  val stConflictStalls = RegInit(0.U(32.W))
+  val stDepthStalls = RegInit(0.U(32.W))
+  val stSliceBusyCycles = RegInit(0.U(32.W))
+  val sliceBusyNow = rdPend || memQ.io.deq.valid || pendAny ||
+    mshrValid.asUInt.orR || sl.map(_.valid).reduce(_ || _)
 
   val incEvictions = evictInc.asUInt
   val incMshrAllocs = mshrAllocInc.asUInt
@@ -1283,6 +1366,14 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
     stCompDecompressions := 0.U
     stCompAvoidedWrites := 0.U
     stCompAvoidedReads := 0.U
+    stMemMaxOutstanding := 0.U
+    stMemBusyCycles := 0.U
+    stMemRespCycles := 0.U
+    stMemRespCount := 0.U
+    stMemInflightCycles := 0.U
+    stConflictStalls := 0.U
+    stDepthStalls := 0.U
+    stSliceBusyCycles := 0.U
     eccFaultReg := false.B
   }.otherwise {
     stEccCorrected := stEccCorrected + eccCorrInc
@@ -1339,6 +1430,27 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
         Mux(cohHitReg, 1.U, 0.U)
     }
     when(io.coh.valid && !cohDone) { stCohWaitCycles := stCohWaitCycles + 1.U }
+    // A3b pipelined external port counters.
+    when(pendPeak.pad(32) > stMemMaxOutstanding) {
+      stMemMaxOutstanding := pendPeak.pad(32)
+    }
+    when(pendCount =/= 0.U || issueFire) {
+      stMemBusyCycles := stMemBusyCycles + 1.U
+    }
+    when(respFire) {
+      stMemRespCycles := stMemRespCycles +
+        (cycleCount - memPend(respSel).issueCycle)
+      stMemRespCount := stMemRespCount + 1.U
+    }
+    stMemInflightCycles := stMemInflightCycles + pendNext.pad(32)
+    when(deqValid && conflictBlock) {
+      stConflictStalls := stConflictStalls + 1.U
+    }.elsewhen(deqValid && !freePendAny) {
+      stDepthStalls := stDepthStalls + 1.U
+    }
+    when(sliceBusyNow) {
+      stSliceBusyCycles := stSliceBusyCycles + 1.U
+    }
   }
 
   io.stats.requests := stRequests
@@ -1376,6 +1488,15 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
   io.stats.compDecompressions := stCompDecompressions
   io.stats.compAvoidedWrites := stCompAvoidedWrites
   io.stats.compAvoidedReads := stCompAvoidedReads
+  io.stats.pipeEnabled := (if (c.l2Pipe) 1 else 0).U(32.W)
+  io.stats.pipeDepth := pipeDepth.U(32.W)
+  io.stats.maxOutstanding := stMemMaxOutstanding
+  io.stats.busyCycles := stMemBusyCycles
+  io.stats.respCycles := stMemRespCycles
+  io.stats.respCount := stMemRespCount
+  io.stats.inflightCycles := stMemInflightCycles
+  io.stats.conflictStalls := stConflictStalls
+  io.stats.depthStalls := stDepthStalls
   io.stats.cohWrites := stCohWrites
   io.stats.cohHits := stCohHits
   io.stats.cohWritebacks := stCohWritebacks
@@ -1393,5 +1514,9 @@ class L2(c: AuroraConfig, sliceIdx: Int = 0) extends Module with L2Ports {
       (stReadMisses +& stWriteMisses)(31, 0), 0.U(32.W))
     io.stats.sliceFills(i) := Mux(mine.B, stMshrAllocs, 0.U(32.W))
     io.stats.sliceEvictions(i) := Mux(mine.B, stEvictions, 0.U(32.W))
+    io.stats.sliceBusyCycles(i) := Mux(mine.B, stSliceBusyCycles, 0.U(32.W))
+    io.stats.sliceMaxOutstanding(i) :=
+      Mux(mine.B, stMemMaxOutstanding, 0.U(32.W))
+    io.stats.sliceRespCycles(i) := Mux(mine.B, stMemRespCycles, 0.U(32.W))
   }
 }

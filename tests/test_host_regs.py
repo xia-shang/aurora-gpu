@@ -76,6 +76,11 @@ class TestHostMmioWindows(unittest.TestCase):
             "MCU_SCHED_ORDER", "MCU_SCHED_CP_IRQS", "MCU_SCHED_LAST_FAULT",
             "MCU_SCHED_PREEMPT_INFO", "MCU_SCHED_PREEMPT_CYCLES",
             "MCU_SCHED_END",
+            "L2_PIPE_BASE", "L2_PIPE_CFG", "L2_PIPE_MAX_OUT",
+            "L2_PIPE_BUSY_CYCLES", "L2_PIPE_RESP_CYCLES",
+            "L2_PIPE_RESP_COUNT", "L2_PIPE_INFLIGHT_CYCLES",
+            "L2_PIPE_CONFLICT_STALLS", "L2_PIPE_DEPTH_STALLS",
+            "L2_PIPE_END",
         ):
             self.assertIn(name, self.regs, name)
 
@@ -170,10 +175,25 @@ class TestHostMmioWindows(unittest.TestCase):
                              f"MCU scheduler window overlaps {name}")
         self.assertFalse(mcu_sched & depth_state,
                          "MCU scheduler window overlaps depth state")
+        # A3b pipelined L2/fabric window sits between the packet-stream and
+        # firmware scheduler windows (0x16c0..0x16df) and is disjoint from all
+        # earlier blocks.
+        l2_pipe = set(self.window("L2_PIPE_BASE", "L2_PIPE_END"))
+        self.assertEqual(len(l2_pipe), 32)  # eight 32-bit registers
+        for name, block in (("L2 slices", slices), ("early-Z", earlyz),
+                            ("MCU", mcu), ("L1D", l1), ("L1I", l1i),
+                            ("preemption", pre), ("Hi-Z", hiz),
+                            ("MRT", mrt), ("CP-VM", cp_vm),
+                            ("CP packet", cp_pkt),
+                            ("MCU scheduler", mcu_sched)):
+            self.assertFalse(l2_pipe & block,
+                             f"L2 pipe window overlaps {name}")
+        self.assertFalse(l2_pipe & depth_state,
+                         "L2 pipe window overlaps depth state")
         # The blocks sit inside the documented tail of the aperture.
         self.assertTrue(all(0x1400 <= a < 0x1700
                             for a in slices | earlyz | mcu | l1 | l1i | g77 |
-                            cp_vm | cp_pkt | mcu_sched))
+                            cp_vm | cp_pkt | mcu_sched | l2_pipe))
 
     def test_every_window_word_is_4_byte_aligned(self):
         for name, value in self.regs.items():
@@ -300,6 +320,14 @@ class TestHostMmioWindows(unittest.TestCase):
             "REG_MCU_SCHED_LAST_FAULT": "MCU_SCHED_LAST_FAULT",
             "REG_MCU_SCHED_PREEMPT_INFO": "MCU_SCHED_PREEMPT_INFO",
             "REG_MCU_SCHED_PREEMPT_CYCLES": "MCU_SCHED_PREEMPT_CYCLES",
+            "REG_L2_PIPE_CFG": "L2_PIPE_CFG",
+            "REG_L2_PIPE_MAX_OUT": "L2_PIPE_MAX_OUT",
+            "REG_L2_PIPE_BUSY_CYCLES": "L2_PIPE_BUSY_CYCLES",
+            "REG_L2_PIPE_RESP_CYCLES": "L2_PIPE_RESP_CYCLES",
+            "REG_L2_PIPE_RESP_COUNT": "L2_PIPE_RESP_COUNT",
+            "REG_L2_PIPE_INFLIGHT_CYCLES": "L2_PIPE_INFLIGHT_CYCLES",
+            "REG_L2_PIPE_CONFLICT_STALLS": "L2_PIPE_CONFLICT_STALLS",
+            "REG_L2_PIPE_DEPTH_STALLS": "L2_PIPE_DEPTH_STALLS",
         }
         for sim_name, host_name in mapping.items():
             match = re.search(

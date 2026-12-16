@@ -32,12 +32,22 @@ The bench checks:
   set but different slices are independent, a writeback/flush in one slice
   leaves the other intact, requests reach both slices, and the per-slice
   request/hit/miss/fill/eviction counters sum to the cache-wide counters.
+* A3b pipelined fabric (only when `AURORA_L2_PIPE=1`, or with `--a3b` on a
+  serial build): mixed same-line read/write/atomic ordering plus flush, a
+  15-request cold burst with the configurable latency model (peak external
+  outstanding 4/8/15 for 1/2/4 slices at depth 4), out-of-order response-id
+  routing, and per-slice busy/peak/response-cycle counters. The serial default
+  run skips these phases so its cycle/counter evidence stays byte-for-byte
+  identical.
 
 ```sh
-tests/l2/run.sh                          # elaborate (1 slice), build and run
+tests/l2/run.sh                          # elaborate (1 slice serial), build and run
 AURORA_L2_SLICES=2 tests/l2/run.sh       # 2-slice wrapper, separate RTL/obj dirs
 AURORA_L2_SLICES=4 tests/l2/run.sh       # opt-in 4-slice wrapper
-SKIP_RTL=1 tests/l2/run.sh               # reuse the elaborated L2.sv
+AURORA_L2_PIPE=1 tests/l2/run.sh         # 1-slice pipelined external port/queue
+AURORA_L2_PIPE=1 AURORA_L2_SLICES=2 tests/l2/run.sh
+AURORA_L2_PIPE=1 AURORA_L2_SLICES=4 tests/l2/run.sh
+SKIP_RTL=1 tests/l2/run.sh --a3b         # run A3b phases on an existing build
 ```
 
 `run.sh` also compiles the L2 set-state macro model

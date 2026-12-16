@@ -99,7 +99,7 @@ Design notes:
 | Unified virtual memory / system MMU (VMID, PASID, TLBI) | per-context Sv39 page tables on shader-core MMUs, MCU aperture IOMMU, device IOMMU tests; CP ring/descriptors physical | CP/packet/descriptor/TIMESTAMP/DMA translation; shared GPU MMU/TLB hierarchy; flush-by-PASID across engines; per-context fault reporting | A1 |
 | Platform firmware services | single GpuMcu firmware: power/clock functional counters, idle/wake, safe-boot/update handshake, debug | isolated service mailboxes: queue scheduling vs power/clock vs boot/update; real clock/power-domain gating model; firmware image verification/update rollback; autonomous reset/recovery | A2/A5 |
 | Shader cluster / CU / SIMD32 | `SIMTCore.scala`/`ComputeUnit.scala`: fast sim 1 CU × 2 warps, wide sim 2 CU cluster × 4 wave32 streams (`warpsPerCU=4`, `clusterCUs=2`, `lsuSlots=4`), 32 lanes, GTO/round-robin ready mask, GPR file, 32-bank LDS, divergence; one time-multiplexed SIMD32 datapath per CU | per-SIMD32 datapaths, independent scalar unit/SGPR file, vector RF banking, export path, wave64 compute-only option; shared cluster resource beyond CU grouping | A3 |
-| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, UMA | shared L0/L1T texture/instruction cache, more L2 slices with pipelined fabric, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
+| Cache hierarchy | L1D 32 KiB 2-way sectored + MSHRs, L1I 32 KiB 2-way + MSHRs, L2 slices 1/2/4 with sectors/ECC/compression, opt-in A3b pipelined multi-outstanding L1D/arbiter/L2 fabric, UMA | shared L0/L1T texture/instruction cache, 16+ L2 slices/banked ports, GPU/TLB hierarchy, cache-policy hints, coherent host/device policy | A3 |
 | Fixed-function graphics | primitive assembly (list/strip/fan/point/line, restart, instancing, adjacency in progress), clipping/culling/viewport, raster rules, derivatives, 1× early-Z + Hi-Z, 4×/8× MSAA, MRT+MSAA, ROP v2, TMU (BC/mips/LOD/compare/integer) | geometry staging first, then decision on hardware geometry/tessellation; per-sample shading; line width; depth/stencil resolve; ROP throughput; ray tracing deferred | A4 |
 | Compute execution / memory model | SIMT compute, LDS, atomics, storage images, fences/litmus, timeline semaphores, indirect dispatch, divergence/subgroups | packet compute queues, async copy engine, multi-queue overlap, workgroup fairness, cache-policy hints, memory-model extensions; no matrix/tensor | A5 |
 | Verification / tooling | emulator + RTL differentials, 83 CTest rows, random ISA int/FP/mem 32 seeds, gem5 timing, tracked CTS subset (no real dEQP run) | ISA-level differential against public generic ISA test vectors for the implemented subset, real CTS run, perf counters aligned to the blocks/queues above | A6 |
@@ -280,9 +280,22 @@ for scheduler/VM paths.
   wave64 compute-only mode. See docs/06 §9 for measured corpus/cycle evidence
   (cluster_grid 10,055 fast vs 5,052 wide grid cycles = 1.99x; mixed two-grid
   script 836 vs 452 grid cycles = 1.85x; block-128 `cluster_warps` 440 cycles
-  with `warp_issued=[16,16,16,16]` and `max_pending=4` on each CU). The shared
-  top-level MemArbiter/L2 remains single-outstanding, so memory-saturated grids
-  cannot scale linearly beyond the one in-flight line at a time yet.
+  with `warp_issued=[16,16,16,16]` and `max_pending=4` on each CU).
+* **A3b first increment — landed (opt-in pipelined multi-slice L2 fabric).**
+  `AuroraConfig.l2Pipe` (`AURORA_L2_PIPE=1`, depth 2/4, default off) enables
+  bounded multiple outstanding requests through the SIMT LSU global queue,
+  per-CU L1D/L1I and `CuMemArbiter`, top `MemArbiter`, and per-slice L2
+  external transaction tables/response queues; the sliced wrapper tags and
+  routes pipelined requests/responses across 1/2/4 hashed slices while the
+  default serial fast build keeps all checked-in cycle contracts. Same-line
+  read/write/atomic order, MSHR merge/hit-under-miss semantics, ECC/sector/
+  compression state, and fence/flush/coherence drains are preserved; evidence
+  and measured scaling are in docs/06 §9 and `tests/l2/`, `tests/run_l2_sim.py`,
+  `tests/run_l2_pipe_sim.py`. Remaining gaps: the serial default still has one
+  in-flight line, A3b is a bounded 8-entry arbiter / 2-or-4-deep per-slice
+  table (not a general fabric/memory controller), a lone fast CU is capped by
+  its two resident warps, and shared L0/L1T, 16+ slices, banked L2 ports,
+  MMU/TLB hierarchy, cache-policy hints and wave64 remain open.
 * **Next:** A1c (dedicated queue engines + kernel command interface ring) and
   the remaining A2 policy items (time-slicing, firmware packet producer,
   verified boot/update rollback).
