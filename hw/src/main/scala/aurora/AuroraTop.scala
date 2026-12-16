@@ -2008,16 +2008,16 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
     }
     when(l2PipeInGlobal) {
       switch(io.host.addr(7, 0)) {
-        // bit0 enabled, bits [7:4] depth, bits [11:8] configured slices.
-        is(0x60.U) { l2Rdata := Cat(0.U(20.W), s.slices(3, 0),
+        // 0x16c0..0x16dc: bit0 enabled, [7:4] depth, [11:8] configured slices.
+        is(0xc0.U) { l2Rdata := Cat(0.U(20.W), s.slices(3, 0),
           s.pipeDepth(3, 0), 0.U(3.W), s.pipeEnabled(0)) }
-        is(0x64.U) { l2Rdata := s.maxOutstanding }
-        is(0x68.U) { l2Rdata := s.busyCycles }
-        is(0x6c.U) { l2Rdata := s.respCycles }
-        is(0x70.U) { l2Rdata := s.respCount }
-        is(0x74.U) { l2Rdata := s.inflightCycles }
-        is(0x78.U) { l2Rdata := s.conflictStalls }
-        is(0x7c.U) { l2Rdata := s.depthStalls }
+        is(0xc4.U) { l2Rdata := s.maxOutstanding }
+        is(0xc8.U) { l2Rdata := s.busyCycles }
+        is(0xcc.U) { l2Rdata := s.respCycles }
+        is(0xd0.U) { l2Rdata := s.respCount }
+        is(0xd4.U) { l2Rdata := s.inflightCycles }
+        is(0xd8.U) { l2Rdata := s.conflictStalls }
+        is(0xdc.U) { l2Rdata := s.depthStalls }
       }
     }
   }
