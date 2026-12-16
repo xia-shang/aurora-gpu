@@ -169,7 +169,16 @@ constexpr uint32_t TEXTURE_FORMAT_R8_UNORM = 12;
 constexpr uint32_t TEXTURE_FORMAT_R16_UNORM = 13;
 constexpr uint32_t TEXTURE_FORMAT_D16_UNORM = 14;
 constexpr uint32_t TEXTURE_FORMAT_D32_SFLOAT = 15;
-constexpr uint32_t TEXTURE_FORMAT_MAX = 15;
+// G6.6h: bounded ASTC LDR 2D formats (16-byte blocks).  Supported footprints
+// are 4x4, 6x6 and 8x8 in UNORM and sRGB variants; other ASTC footprints and
+// all HDR/joint-partition modes outside the documented subset are rejected.
+constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_UNORM = 16;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_4X4_SRGB = 17;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_UNORM = 18;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_6X6_SRGB = 19;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X8_UNORM = 20;
+constexpr uint32_t TEXTURE_FORMAT_ASTC_8X8_SRGB = 21;
+constexpr uint32_t TEXTURE_FORMAT_MAX = 21;
 
 constexpr uint32_t TEXTURE_FLAG_SRGB = 1u << 0;       // decode to linear F32
 constexpr uint32_t TEXTURE_FLAG_TRILINEAR = 1u << 1;  // blend two mips
@@ -224,22 +233,33 @@ inline uint64_t texture_mip_offset(uint32_t width, uint32_t height,
 }
 
 // Block-compressed mip offset: level 0 uses the descriptor row pitch (bytes
-// per 4-row block line); every level packs ceil(w/4) blocks per line and
-// ceil(h/4) block lines.  `block_bytes` is 8 or 16.
-inline uint64_t texture_mip_offset_bc(uint32_t width, uint32_t height,
-                                      uint32_t row_pitch,
-                                      uint32_t block_bytes, uint32_t level) {
+// per block row); every level packs ceil(w/block_w) blocks per line and
+// ceil(h/block_h) block rows.  `block_bytes` is 8 (BC1/BC4) or 16
+// (BC2/BC3/BC5/ASTC); ASTC block_w/block_h are 4/6/8.
+inline uint64_t texture_mip_offset_compressed(uint32_t width, uint32_t height,
+                                               uint32_t row_pitch,
+                                               uint32_t block_w,
+                                               uint32_t block_h,
+                                               uint32_t block_bytes,
+                                               uint32_t level) {
     uint64_t off = 0;
     for (uint32_t i = 0; i < level; ++i) {
         const uint32_t w = width >> i ? width >> i : 1;
         const uint32_t h = height >> i ? height >> i : 1;
-        const uint32_t blocks_x = (w + 3) / 4;
+        const uint32_t blocks_x = (w + block_w - 1) / block_w;
         const uint32_t pitch =
-            i == 0 ? row_pitch
-                   : blocks_x * block_bytes;
-        off += static_cast<uint64_t>(pitch) * ((h + 3) / 4);
+            i == 0 ? row_pitch : blocks_x * block_bytes;
+        off += static_cast<uint64_t>(pitch) *
+               ((h + block_h - 1) / block_h);
     }
     return off;
+}
+
+inline uint64_t texture_mip_offset_bc(uint32_t width, uint32_t height,
+                                      uint32_t row_pitch,
+                                      uint32_t block_bytes, uint32_t level) {
+    return texture_mip_offset_compressed(width, height, row_pitch, 4, 4,
+                                         block_bytes, level);
 }
 
 // Descriptor offset for the sampled-image binding at descriptor-table slot

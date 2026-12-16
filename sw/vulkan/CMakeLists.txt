@@ -878,6 +878,9 @@ add_test(NAME texture_sampling COMMAND test_textures)
 add_test(NAME texture_lod COMMAND test_textures)
 set_tests_properties(texture_lod PROPERTIES
   ENVIRONMENT "AURORA_VK_LOD_OUT=${CMAKE_CURRENT_BINARY_DIR}/texture_lod.bin")
+add_test(NAME texture_astc_host COMMAND test_textures)
+set_tests_properties(texture_astc_host PROPERTIES
+  ENVIRONMENT "AURORA_VK_ASTC_ONLY=1")
 
 add_executable(test_storage_images tests/test_storage_images.cpp)
 target_include_directories(test_storage_images PRIVATE "${VULKAN_INCLUDE_DIR}")
@@ -1456,6 +1459,20 @@ if(Python3_Interpreter_FOUND)
             "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
             "${CMAKE_CURRENT_BINARY_DIR}/lod_rtl")
   set_tests_properties(texture_lod_rtl PROPERTIES
+    SKIP_RETURN_CODE 77
+    TIMEOUT 3600
+    ENVIRONMENT "${AURORA_SIM_TEST_ENV}")
+
+  # G6.6h: bounded ASTC LDR 4x4 sampled images (nearest/linear + explicit
+  # mip), 4x4/6x6/8x8 full-level transfer/readback, negative matrix and
+  # RefBackend-vs-RTL byte-exact 16x16 case images.
+  add_test(NAME texture_astc_rtl
+    COMMAND Python3::Interpreter
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_astc_rtl.py"
+            "$<TARGET_FILE:test_textures>"
+            "${CMAKE_CURRENT_BINARY_DIR}/aurora_icd.x86_64.json"
+            "${CMAKE_CURRENT_BINARY_DIR}/astc_rtl")
+  set_tests_properties(texture_astc_rtl PROPERTIES
     SKIP_RETURN_CODE 77
     TIMEOUT 3600
     ENVIRONMENT "${AURORA_SIM_TEST_ENV}")

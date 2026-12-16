@@ -235,7 +235,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M4 | Stencil + D24S8/D32S8 and stencil ops | No stencil; D32 only | Per-op TB + stencil CTS subset |
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |
-| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, 4 TMUs/SM | RGBA8 LOD0 nearest/bilinear clamp/repeat, 1 TMU/CU | TMU format/filter/LOD matrix, mip-chain and BC decode differentials |
+| M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 1 TMU/CU | TMU format/filter/LOD matrix, mip-chain, BC and ASTC decode differentials, ASTC copy/transfer/negative matrix; 4 TMUs/SM open |
 | M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | Single colour + optional depth, one subpass | `vkCmdBeginRendering`/MRT/subpass tests |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | `descriptorCount==1` | CTS descriptor-indexing subset |
 | M10 | Buffer device address | Not advertised | CTS BDA subset |

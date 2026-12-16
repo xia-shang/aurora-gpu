@@ -34,7 +34,7 @@ from enum import IntEnum
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from . import bc, isa, mma, srgb
+from . import astc, bc, isa, mma, srgb
 
 __all__ = [
     "Fault", "FaultCode", "Result", "run", "load_program_words", "main",
@@ -1776,8 +1776,13 @@ class _Sim:
         mip_stride = int.from_bytes(bank[desc_off + 40:desc_off + 44], "little")
         flags = int.from_bytes(bank[desc_off + 44:desc_off + 48], "little")
         integer = bc.is_integer(fmt)
-        compressed = bc.is_compressed(fmt)
-        block_bytes = bc.block_bytes(fmt) if compressed else 0
+        astc_fmt = astc.is_astc(fmt)
+        compressed = bc.is_compressed(fmt) or astc_fmt
+        block_bytes = (16 if astc_fmt else bc.block_bytes(fmt)) if compressed else 0
+        if astc_fmt:
+            bw, bh = astc.block_dims(fmt)
+        else:
+            bw = bh = 4
         depth_fmt = 12 <= fmt <= 15
         bpp = 1 if fmt == 12 else (2 if fmt in (13, 14) else 4)
         compare = bool(flags & (1 << 6)) and depth_fmt
@@ -1789,12 +1794,13 @@ class _Sim:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          "TEX descriptor is invalid (1..4096, filter 0/1, "
                          "wrap 0..3)")
-        if fmt > 15:
+        if fmt > 21:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX format {fmt} is not supported (RGBA8_UNORM=0, "
                          "RGBA8_SRGB=1, RGBA8_UINT=2, RGBA8_SINT=3, "
-                         "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15)")
-        row_bytes = (((width + 3) // 4) * block_bytes
+                         "BC1..BC5=4..11, R8=12, R16=13, D16=14, D32=15, "
+                         "ASTC 4x4/6x6/8x8=16..21)")
+        row_bytes = ((((width + bw - 1) // bw) * block_bytes)
                      if compressed else width * bpp)
         if pitch < row_bytes:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
@@ -1861,7 +1867,7 @@ class _Sim:
         if min_lod > max_lod:
             raise _Fault(FaultCode.ILLEGAL_INSTRUCTION,
                          f"TEX minLod {min_lod} exceeds maxLod {max_lod}")
-        srgb_decode = fmt in (1, 5, 7, 9) or bool(flags & 0x1)
+        srgb_decode = fmt in (1, 5, 7, 9, 17, 19, 21) or bool(flags & 0x1)
         trilinear = bool(flags & 0x2) and filt == 1 and mips > 1
         lod_bias = isa.sign_extend((flags >> 8) & 0xFF, 8) / 16.0
         border_mode = (flags >> 2) & 0x3
@@ -1909,11 +1915,12 @@ class _Sim:
             if i == 0:
                 return pitch
             w = level_dims(i)[0]
-            return (((w + 3) // 4) * block_bytes) if compressed else w * bpp
+            return ((((w + bw - 1) // bw) * block_bytes)
+                    if compressed else w * bpp)
 
         def level_rows(i: int) -> int:
             h = level_dims(i)[1]
-            return ((h + 3) // 4) if compressed else h
+            return ((h + bh - 1) // bh) if compressed else h
 
         level_off = [0] * mips
         for i in range(1, mips):
@@ -1927,8 +1934,8 @@ class _Sim:
 
         def texel_addr(i: int, x: int, y: int) -> int:
             if compressed:
-                return (level_base(i) + (y >> 2) * level_pitch(i) +
-                        (x >> 2) * block_bytes)
+                return (level_base(i) + (y // bh) * level_pitch(i) +
+                        (x // bw) * block_bytes)
             return level_base(i) + y * level_pitch(i) + bpp * x
 
         def texel_raw(i: int, x: int, y: int, lane: int) -> int:
@@ -1948,10 +1955,18 @@ class _Sim:
                 if addr < 0 or addr + bs > len(self.memory):
                     raise _Fault(
                         FaultCode.PAGE_FAULT,
-                        f"TEX mip {i} block ({x >> 2},{y >> 2}) is outside "
+                        f"TEX mip {i} block ({x // bw},{y // bh}) is outside "
                         "memory", lane)
-                return bc.decode(fmt, bytes(self.memory[addr:addr + bs]),
-                                 (y & 3) * 4 + (x & 3))
+                rawblk = bytes(self.memory[addr:addr + bs])
+                if astc_fmt:
+                    try:
+                        return astc.decode(fmt, rawblk, x % bw, y % bh)
+                    except astc.AstcError as exc:
+                        raise _Fault(
+                            FaultCode.ILLEGAL_INSTRUCTION,
+                            f"ASTC block at mip {i} ({x // bw},{y // bh}): "
+                            f"{exc}", lane)
+                return bc.decode(fmt, rawblk, (y & 3) * 4 + (x & 3))
             addr = texel_addr(i, x, y)
             if addr < 0 or addr + 4 > len(self.memory):
                 raise _Fault(FaultCode.PAGE_FAULT,

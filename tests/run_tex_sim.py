@@ -28,7 +28,7 @@ import sys
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "sw"))
 
-from aurora_asm import assembler, bc, emu, srgb  # noqa: E402
+from aurora_asm import assembler, astc, bc, emu, srgb  # noqa: E402
 
 SRC = os.path.join(ROOT, "tests/programs/tex_sample.s")
 MIP_SRC = os.path.join(ROOT, "tests/programs/tex_mip.s")
@@ -467,6 +467,73 @@ def check_bc_decode() -> None:
           "BC4 writes R, BC5 writes R/G from two alpha blocks")
 
 
+ASTC_HDR = os.path.join(ROOT, "tests/astc_test_blocks.h")
+
+
+def load_astc_blocks():
+    """Parse the directed spec-derived ASTC blocks shared with the C++ TBs."""
+    import re
+    text = open(ASTC_HDR, encoding="utf-8").read()
+    pat = re.compile(
+        r'\{"([^"]+)",\s*(\d+),\s*(\d+),\s*(\d+),\s*"([0-9a-f]+)",'
+        r'\s*(true|false)\}')
+    out = []
+    for m in pat.finditer(text):
+        name, fmt, bw, bh, hx, neg = m.groups()
+        out.append((name, int(fmt), int(bw), int(bh), bytes.fromhex(hx),
+                    neg == "true"))
+    return out
+
+
+def fill_astc_block(image: bytearray, block: bytes) -> None:
+    image[TEX_ADDR:TEX_ADDR + 16] = block
+
+
+def check_astc_decode() -> None:
+    """Directed checks pin the bounded ASTC LDR integer decode contract."""
+    # Void-extent: 4x4 LDR constant colour with all-ones ignored extent.
+    vb = (0x1FC | (1 << 10) | (1 << 11) | (0x1FFF << 12) | (0x1FFF << 25) |
+          (0x1FFF << 38) | (0x1FFF << 51) | (0x1234 << 64) |
+          (0x5678 << 80) | (0x9ABC << 96) | (0xDEF0 << 112))
+    got = astc.decode(16, vb.to_bytes(16, "little"), 2, 3)
+    check("ASTC void-extent decode", got == (0x12, 0x56, 0x9A, 0xDE),
+          "UNORM16 colour top bytes decode to RGBA8")
+
+    # Single-partition CEM8 direct: all-zero and all-max weights.
+    z = bytes.fromhex("530015903db865e00100000000000000")
+    check("ASTC CEM8 all-zero weights",
+          astc.decode(16, z, 0, 0) == (10, 30, 50, 255),
+          "raw weight 0 selects endpoint e0 exactly")
+    mx = bytes.fromhex("530015903db865e00100ffffffffffff")
+    check("ASTC CEM8 all-up weights",
+          astc.decode(16, mx, 3, 3) == (200, 220, 240, 255),
+          "max weight 64 selects endpoint e1 exactly")
+
+    # sRGB endpoint expansion differs from linear bit replication when 0<w<64.
+    mixed = None
+    for name, _fmt, _bw, _bh, blk, neg in load_astc_blocks():
+        if name == "cem8_mixed_4x4":
+            mixed = blk
+    if mixed is not None:
+        lin = astc.decode(16, mixed, 2, 0)
+        srgb = astc.decode(17, mixed, 2, 0)
+        check("ASTC sRGB endpoint expansion",
+              lin == (49, 221, 181, 255) and
+              srgb == (50, 220, 180, 255),
+              "sRGB RGB endpoints use (c<<8)|0x80 instead of bit replication")
+
+    # Every negative directed block is rejected deterministically.
+    negs = [b for b in load_astc_blocks() if b[5]]
+    for name, fmt, bw, bh, blk, _neg in negs:
+        try:
+            astc.decode(fmt, blk, 0, 0)
+            ok = False
+        except astc.AstcError:
+            ok = True
+        check(f"ASTC negative {name}", ok,
+              "out-of-subset/illegal block raises AstcError")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sim", default=os.path.join(ROOT, "build/obj_dir/aurora_sim"))
@@ -574,9 +641,90 @@ def main() -> int:
               f"0x{len(got):x} bytes match the fixed model")
         positive += 1
 
+    # G6.6h: ASTC LDR differential on the raw TEX/TLD kernel.  Directed
+    # blocks cover void-extent, 4x4/6x6/8x8, single/two partitions, dual
+    # plane, sRGB, endpoint modes and key weight ranges; every negative block
+    # must fault deterministically (code 1).
+    astc_blocks = load_astc_blocks()
+    astc_positive = [
+        "void_4x4", "void_ext_6x6", "cem8_zero_4x4", "cem8_mixed_4x4",
+        "cem8_mixed_4x4_srgb", "cem12_dualplane_4x4", "cem5_4x4",
+        "cem9_4x4", "cem13_4x4", "two_part_sel0_4x4",
+        "two_part_sel1_4x4", "two_part_dualplane_4x4", "cem8_6x6",
+        "cem8_6x6_srgb", "cem12_6x6_grid5", "cem8_8x8_grid4",
+        "cem8_8x8_grid4_srgb", "cem12_8x8_dual", "luma8_8x8_grid4_p1",
+    ]
+    by_name = {b[0]: b for b in astc_blocks}
+    astc_cases = []
+    for nm in astc_positive:
+        if nm in by_name:
+            name, fmt, bw, bh, blk, _neg = by_name[nm]
+            astc_cases.append((name, name, fmt, bw, bh, blk, dict(filt=0)))
+            if nm in ("cem8_mixed_4x4", "cem12_dualplane_4x4",
+                      "cem8_8x8_grid4"):
+                astc_cases.append((name + " bilinear", name, fmt, bw, bh,
+                                   blk, dict(filt=1)))
+    for cname, bname, fmt, bw, bh, blk, desc in astc_cases:
+        image = bytearray(base_image)
+        bank = bytearray(base_bank)
+        fill_astc_block(image, blk)
+        for i in range(32):
+            x = i % bw
+            y = (i // bw) % bh
+            struct.pack_into("<ii", image, XY_ADDR + i * 8, x, y)
+        put_desc(image, bank, wu=0, wv=0, width=bw, height=bh,
+                 pitch=16, fmt=fmt, **desc)
+        ref = run_emulator(prog, bytes(image), bank, expect_fault=False,
+                           tld_oob=False)
+        dump = os.path.join(build, "tex_astc.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(cname + " RTL completes",
+              status & 0x2 != 0 and status & 0x4 == 0,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        with open(dump, "rb") as fh:
+            got = fh.read()
+        want = bytes(ref.memory[OUT_TEX:OUT_TEX + DUMP_SIZE])
+        if got != want:
+            for off in range(0, DUMP_SIZE, 4):
+                g = int.from_bytes(got[off:off + 4], "little")
+                w = int.from_bytes(want[off:off + 4], "little")
+                if g != w:
+                    raise SystemExit(
+                        f"FAIL {cname}: RTL/emulator mismatch at "
+                        f"0x{OUT_TEX + off:04x}: {g:08x} != {w:08x}")
+        check(cname + " exact", True,
+              f"0x{len(got):x} bytes match the fixed model")
+        positive += 1
+
+    for name, fmt, bw, bh, blk, neg in astc_blocks:
+        if not neg:
+            continue
+        image = bytearray(base_image)
+        bank = bytearray(base_bank)
+        fill_astc_block(image, blk)
+        for i in range(32):
+            struct.pack_into("<ii", image, XY_ADDR + i * 8, 0, 0)
+            struct.pack_into("<II", image, UV_ADDR + i * 8,
+                             f32_bits(0.0), f32_bits(0.0))
+        put_desc(image, bank, wu=0, wv=0, width=bw, height=bh,
+                 pitch=16, fmt=fmt, filt=0)
+        run_emulator(prog, bytes(image), bank, expect_fault=True,
+                     tld_oob=False)
+        dump = os.path.join(build, "tex_astc_bad.dump")
+        cycles, status, code, out = run_rtl(args.sim, bytes(image), dump,
+                                            build)
+        total_cycles += cycles
+        check(f"ASTC negative {name} faults",
+              status & 0x4 != 0 and code == 1,
+              f"cycles={cycles} status=0x{status:x} fault={code}")
+        faults += 1
+
     # G6.6c: mip/LOD/trilinear/sRGB differential on the raw TXL/TEX kernel.
     check_srgb_tables()
     check_bc_decode()
+    check_astc_decode()
     mprog, mbase_image, mbase_bank = build_mip_data()
     mip_cases = [
         ("mip nearest selection", dict(filt=0, mip_count=4)),
@@ -834,6 +982,8 @@ def main() -> int:
         ("integer format with mip levels", dict(filt=0, fmt=2, mip_count=2)),
         ("integer format with trilinear flag", dict(filt=0, fmt=3, flags=2)),
         ("BC unaligned row pitch", dict(filt=0, fmt=4, pitch=20)),
+        ("ASTC unaligned row pitch", dict(filt=0, fmt=16, pitch=20)),
+        ("ASTC unsupported format", dict(filt=0, fmt=22)),
         ("mip count above 13", dict(filt=0, mip_count=14)),
         ("reserved descriptor flags", dict(filt=0, flags=0x80)),
         ("unaligned mip stride", dict(filt=0, mip_stride=2)),
