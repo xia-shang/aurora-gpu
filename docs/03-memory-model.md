@@ -137,13 +137,17 @@ coherent protocol (CPU caches, peer devices, ACE-Lite/CHI-class) is still
 G4.3 work. Ordering
 rules: a lane observes its own accesses in program order;
 `MEMBAR.CTA` orders within a workgroup by draining the issuing warp's prior
-memory operations through the single-outstanding LSU/TEX path and the shared
-memory port; `MEMBAR.GPU` is release/acquire at device scope and additionally
+memory operations through the default single-outstanding LSU/TEX path and the
+shared memory port, or, in the opt-in A3b fabric build
+(`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`), a bounded multi-outstanding path
+through the per-CU LSU/L1D, the memory arbiter and the pipelined L2 external
+port (§3.2a); `MEMBAR.GPU` is release/acquire at device scope and additionally
 drains/writes back the L2 to the GPU point of coherence and invalidates the
-non-coherent L1Ds; `ATOM`/`ATOMS` are sequentially consistent at device scope
-and `RED` matches them; a CP `FENCE` is an implicit `MEMBAR.GPU` before
-`FENCE_ACK`; a command boundary and doorbell are CP ordering boundaries.
-The exact fence guarantee and its remaining weak-model gap are in §3.4.
+non-coherent L1Ds (the flush waits for every in-flight pipelined transaction);
+`ATOM`/`ATOMS` are sequentially consistent at device scope and `RED` matches
+them; a CP `FENCE` is an implicit `MEMBAR.GPU` before `FENCE_ACK`; a command
+boundary and doorbell are CP ordering boundaries. The exact fence guarantee and
+its remaining weak-model gap are in §3.4.
 
 Current RTL: L1D is a 32 KiB, 2-way set-associative cache with 64-byte lines
 and two 32-byte sector-valid bits per way (§3.5). It keeps the 512-bit
@@ -187,11 +191,51 @@ request that misses a line already covered by an entry attaches to it instead
 of issuing a second fill (merging), and a request that hits while a fill is
 outstanding is serviced without waiting for that fill (hit-under-miss). Up to
 `l2MshrEntries + 2` requests are accepted before their responses are returned;
-responses echo the 4-bit request `id` and may be out of order. Every integrated
-device master still holds at most one request in flight and the top-level
-arbiter presents one at a time, so the integrated stream observes
-single-outstanding behaviour; the wider window is exercised by the L2 unit
-testbench (`tests/l2/`) and is there for a future pipelined arbiter.
+responses echo the 4-bit request `id` and may be out of order. In the default
+serial build every integrated device master holds at most one request in flight
+and the top-level arbiter presents one at a time, so the integrated stream
+observes single-outstanding behaviour; the wider window is exercised by the L2
+unit testbench (`tests/l2/`). In the opt-in A3b build (§3.2a) the L1D/L1I
+engines, the per-CU `CuMemArbiter`, the top `MemArbiter` and the L2 external
+port accept multiple in-flight transactions, so MSHR merging and
+hit-under-miss are also observable in the integrated model.
+
+**Pipelined multi-slice fabric (A3b).** `AuroraConfig.l2Pipe` (default
+`false`; `AURORA_L2_PIPE=1`, `AURORA_L2_PIPE_DEPTH=2|4`, default 4) keeps the
+serial path's cycle contracts untouched and turns on bounded concurrency end
+to end:
+
+* **Request path.** Each CU's L1D and L1I memory engines accept up to four
+  in-flight operations (pending slot index in the low request-id bits); the
+  SIMT LSU keeps up to `lsuSlots` global line requests outstanding with in-order
+  response-owner FIFO routing; `CuMemArbiter` and the top `MemArbiter` each
+  have an 8-entry pending table that assigns the downstream 4-bit id while
+  preserving and restoring the upstream id. Every arbiter is still
+  round-robin and backpressures only when its table is full.
+* **L2 external port and response queue.** Each `L2` slice keeps a
+  `l2PipeDepth`-entry transaction table (kind, address, data/strobe, mshr/slot,
+  issue cycle). A request is issued when a table slot is free and it does not
+  conflict with an in-flight transaction to the same line; an atomic is
+  serialised against every other in-flight transaction. Responses arrive with
+  the table slot id and can return out of order; the table routes each to its
+  original fill/write-through/atomic and frees the slot. The `L2Sliced` wrapper
+  round-robins slice requests onto the external port and tags each with
+  `{slice[1:0], core_tag[1:0]}`, routing responses back by id so 2/4 slices
+  overlap their external latency.
+* **Ordering.** A request is accepted into an L2 slot only when it cannot
+  reorder against an older slot: the same-line acceptance rule permits
+  concurrent non-atomic reads (which merge into one MSHR fill), blocks any
+  other same-line pair until the older slot retires, and serialises atomics
+  against the whole request stream. This plus the external-port same-line
+  check preserves read/write/atomic order and dirty-line writeback-before-
+  atomic semantics. Flush, invalidate, host-coherence and fence drains wait for
+  the pending table and memory queue to empty, so a fence observes every
+  accepted request and every removed line.
+* **Counters.** Cache-wide `pipe_cfg`/`pipe_max_out`/`pipe_busy`/
+  `pipe_resp_cyc`/`pipe_resp_n`/`pipe_inflight`/`pipe_conflict`/`pipe_depth_stall`
+  live at `0x1660..0x167c`; per-slice busy cycles, peak outstanding and
+  response-cycle sums occupy words 5..7 of each `0x1460+i*0x20` slot. All are
+  cleared by `PERF_CTL.clear` (see docs/perf.md §3.3).
 
 **Sectors and SECDED ECC (G4.2b).** Each 64-byte line has two 32-byte sectors.
 The external state macro holds a valid and a dirty bit per sector, so a
@@ -210,18 +254,22 @@ request closed with zero data. A later access refills the line. Host registers
 line bit index) and `L2_ECC_ADDR` (`0x13fc`) inject a bit flip into the next
 read of a chosen line, which is how the unit bench exercises both paths.
 
-**Hashed slices (G4.2c).** `AURORA_L2_SLICES=2|4` (or
+**Hashed slices (G4.2c) and pipelined A3b fabric.** `AURORA_L2_SLICES=2|4` (or
 `AuroraConfig.l2Slices`) elaborates the `L2Sliced` wrapper around independent
 `L2Slice` cores. A request is dispatched by the low line-index bits, the slices
 reconstruct full addresses from their fixed slice id, and the wrapper
-arbitrates their memory transactions onto the same single external port. The
+arbitrates their memory transactions onto the same external port. With
+`l2Pipe` off it is the original single-outstanding port; with `l2Pipe` on it
+accepts pipelined slice requests, tags the external id with the slice + core
+tag, and routes out-of-order responses back to the issuing slice. The
 integrator still sees one `L2IO`: responses are muxed back, flush/invalidate
 are broadcast (the flush acknowledges after all slices drain), and host-write
 coherence plus ECC injection go only to the owning slice. `L2_BANKS` remains 0
 (no banked SRAM ports); per-slice counters are exposed separately
-(`L2_SLICES`/`L2_SLICE_*` in §3.3 of docs/perf.md). Not built yet: 16+ slices,
-sector-fill MSHRs, ECC scrub-on-read, a memory controller with FR-FCFS/QoS, a
-compressed backing store and MESI.
+(`L2_SLICES`/`L2_SLICE_*`, including the A3b busy/peak/resp words, in
+docs/perf.md §3.3). Not built yet: 16+ slices, sector-fill MSHRs, ECC
+scrub-on-read, a memory controller with FR-FCFS/QoS, a compressed backing
+store and MESI.
 
 **Zero/constant sector compression (G4.2b).** Each 32-byte sector carries a
 2-bit compression tag inside the set-state macro: `0` raw (the data array

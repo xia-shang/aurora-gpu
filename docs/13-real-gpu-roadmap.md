@@ -89,7 +89,7 @@ names the shortcut, the production technique, and the tradeoff.
 | LSU/coalescing | Conservative 4-byte-aligned line coalescer; one outstanding request; per-lane fallback; 64-bit loads/stores fault | Full coalescer with sector masks, same-word store merge, 1/2/4/8/16-byte lanes, per-warp multiple outstanding requests, MSHRs per sector | One outstanding request and 4-byte-only lanes leave most of the memory level parallelism unused. MSHRs and sector masks are where the area and correctness work is |
 | L1 | **G3.5 v2 first increment:** L1D 32 KiB 2-way, 64 B lines with two 32 B sectors, exact LRU, four MSHRs (merge + hit-under-miss), write-through/no-write-allocate, 512-bit transfer; L1I 32 KiB 2-way (256 sets, 64 B lines) with exact LRU, four MSHRs, request queue and hit-under-miss, PA-tagged, single-outstanding fills. The 64 B line is forced by the existing L1/L2 ABI; the LSU still holds one request until its response | 32–64 KiB per SM, 128 B lines with 32 B sectors, write-back option, sector-fill MSHRs, L1I prefetch/shared L1T, tag/data banking, true LSU-side outstanding requests | 64 B-line/single-outstanding L1 turns strided/atomics traffic into a serial queue. Sector fills and LSU-side MSHRs are where the remaining concurrency work is |
 | Shared memory | 32 KiB single-ported 32-bit array, simple barrier; 64/128-bit LDS/STS are split into 32-bit word transactions (no bank parallelism or swizzle) | 32-bank (4 B) SRAM with conflict-free swizzle, 64/128-bit per-lane accesses, broadcast/multicast, named barriers, async-copy landing, bank-conflict counters | A single-ported array serialises every access and makes GEMM/attention kernels impossible to tune. Banking/swizzle constrains the compiler and the load/store layout |
-| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the device stream is single-outstanding); opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters; `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | One monolithic single-outstanding L2 serialises all device traffic, so missed-line latency is not hidden. Slicing/coherence/ECC are a large verification surface; the current slices share one single-outstanding external stream and are not banked SRAM ports |
+| L2 | One shared 256 KiB **4-way set-associative** write-back L2 in `AuroraTop` (64 B lines, exact LRU, four MSHR fill entries with merge/hit-under-miss, flush/invalidate, `L2_*`+MSHR/eviction counters; the default device stream is single-outstanding); opt-in **1/2/4 hashed slices** (`AuroraConfig.l2Slices`, default 1) with per-slice tag/data/MSHR/compression/ECC state and per-slice counters; opt-in **A3b pipelined multi-outstanding fabric** (`AuroraConfig.l2Pipe`, `AURORA_L2_PIPE=1`) with per-slice pending tables, pipelined external port/response queue, slice-tagged routing and ordering interlocks; `AuroraConfig.useL2=false` / `--l2 0` bypasses it and `AURORA_L2_WAYS=1` builds direct-mapped | Sliced, hashed L2 (16+ slices), 64 B lines, set-associative, MSHRs, write-back, ECC, sectored, with a memory controller and QoS | The serial default still serialises device traffic, and even the A3b option is a bounded per-slice table (2/4 deep, 8-entry arbiters), not a full memory controller or unbounded reorder network. Slicing/coherence/ECC are a large verification surface; slices remain non-banked SRAM ports |
 | Clocks/area | Single clock, no synthesis target, abstract memory latency | Synthesis/FPGA trial, clock-domain plan, power domains, area/timing budget per block, latency/throughput targets from the model | Without an implementation target, "real GPU" is unverifiable. Synthesis is a schedule risk but cannot be skipped forever |
 
 ### 2.3 Memory, UMA and IOMMU
@@ -1112,6 +1112,25 @@ the host's 1024-cycle STATUS poll boundary moves (`l2_zero`, `saxpy`); the RTL
 work. Still deferred: 16+ slices, per-slice memory ports/banking, a controller
 with FR-FCFS/QoS, ECC scrub-on-read, and any fabric-level coherence.
 `L2_BANKS` still reports 0.
+
+**A3b status (pipelined multi-slice L2/fabric, opt-in).** `AuroraConfig.l2Pipe`
+(default false; `AURORA_L2_PIPE=1`, `AURORA_L2_PIPE_DEPTH=2|4`) adds bounded
+multiple-outstanding requests end to end without changing the serial default:
+the SIMT LSU keeps multiple global line requests in flight, L1D/L1I and both
+memory arbiters have pending tables with id preservation, each L2 slice has a
+depth-2/4 external transaction table with same-line/atomic interlocks and an
+id-routed out-of-order response path, and `L2Sliced` round-robins/taggle-routes
+pipelined requests across hashed slices. Same-line ordering (except concurrent
+reads that merge in the MSHR), atomics, flush/invalidate, host coherence and
+fences drain/observe all in-flight transactions. The existing free MMIO tail
+gains `L2_PIPE_*` (`0x1660..0x167c`) plus per-slice busy/peak/resp words at
+`0x1460+i*0x20 + 0x14/0x18/0x1c`; `tests/l2/` (serial default and
+`AURORA_L2_PIPE=1` builds) and `tests/run_l2_pipe_sim.py` validate ordering,
+out-of-order response ids, byte-exact data and the measurements recorded in
+docs/06 §9. Still open: larger slice counts/banked SRAM ports, a real memory
+controller with FR-FCFS/QoS, ECC scrub-on-read, fabric-level coherence and
+unbounded/arbitrary transaction issue (the A3b port is a bounded per-slice
+table, and a lone fast CU is limited by its two resident warps).
 
 **G4.3 status (first increment: coherent host-write aperture).** The GPU now
 has an explicit host-coherent store path (`HostCohPort` on `AuroraTop`,
