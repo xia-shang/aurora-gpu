@@ -35,6 +35,11 @@ set -euo pipefail
 # Guard the host against a runaway firtool: a global OOM at >29 GB froze the
 # machine during the 64-bit/I-fetch experiment. One heavy build at a time.
 ulimit -v "${AURORA_VMEM_KB:-28000000}" 2>/dev/null || true
+# Serialize heavy elaboration/Verilator builds across worktrees. A wide-model
+# cc1plus translation unit can peak around 12 GB RSS; concurrent builds
+# exhaust a 30 GB host and trigger the OOM killer. Wait for the shared lock.
+exec 9>"/tmp/opencode/aurora-build.lock"
+flock 9
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 source "$ROOT/scripts/env.sh"
 cd "$ROOT"
@@ -98,7 +103,9 @@ if [[ "$WIDE_SIM" == 1 ]]; then
   RTL_DIR="${AURORA_RTL_DIR:-build/rtl-wide}"
   OBJ_DIR="${AURORA_OBJ_DIR:-build/obj_dir_wide}"
   SIM_NAME="${AURORA_SIM_NAME:-aurora_sim}"
-  JOBS="${JOBS:-2}"
+  # The 2-CU wide model's generated cc1plus units peak near 12 GB RSS, so
+  # default to one compile job (two can OOM a 30 GB host with swap).
+  JOBS="${JOBS:-1}"
   OUTPUT_SPLIT="${AURORA_SIM_OUTPUT_SPLIT:-20000}"
   CFLAGS_OPT="${AURORA_CFLAGS_OPT:--O0}"
   BLOCK_RTL_DIR="${AURORA_BLOCK_RTL_DIR:-build/rtl-blocks-wide}"
