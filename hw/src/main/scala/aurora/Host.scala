@@ -529,8 +529,10 @@ object HostRegs {
 
   // G4.2c hashed-slice window (0x1458..0x14df). `L2_SLICES` reports the
   // configured slice count; per-slice request/hit/miss/fill/eviction counters
-  // live at `L2_SLICE_BASE + slice * L2_SLICE_STRIDE` (five words, the rest of
-  // the 32-byte slot reads zero). Scalar `L2_*` counters remain cache-wide sums.
+  // live at `L2_SLICE_BASE + slice * L2_SLICE_STRIDE` (eight words per slot:
+  // requests/hits/misses/fills/evictions plus A3b busy cycles, peak external
+  // outstanding and summed response cycles). Scalar `L2_*` counters remain
+  // cache-wide sums.
   val L2_SLICES = 0x1458             // RO configured hashed slices (1/2/4)
   val L2_SLICE_BASE = 0x1460         // RO per-slice counter block, stride 0x20
   val L2_SLICE_STRIDE = 0x20
@@ -628,6 +630,22 @@ object HostRegs {
   val CP_CTX_FAULT_PKT_HDR = 0x1658   // RO: selected ctx raw faulting header
   val CP_CTX_FAULT_PKT_OFF = 0x165c   // RO: selected ctx faulting ring offset
   val CP_PKT_END = 0x1660
+
+  // A3b pipelined L2/fabric evidence window (0x1660..0x167f), in the free gap
+  // between the packet-stream window and the firmware scheduler window. The
+  // per-slice slots at 0x1460 also expose words 5..7 (busy cycles, peak
+  // outstanding and response cycles) for each slice.
+  val L2_PIPE_BASE = 0x1660
+  val L2_PIPE_CFG = 0x1660          // RO bit0 pipe enabled, [7:4] depth,
+                                    //    [11:8] configured slices
+  val L2_PIPE_MAX_OUT = 0x1664      // RO peak external transactions in flight
+  val L2_PIPE_BUSY_CYCLES = 0x1668  // RO cycles with >=1 external txn in flight
+  val L2_PIPE_RESP_CYCLES = 0x166c  // RO summed issue-to-response latency
+  val L2_PIPE_RESP_COUNT = 0x1670   // RO completed external responses
+  val L2_PIPE_INFLIGHT_CYCLES = 0x1674 // RO sum of in-flight count per cycle
+  val L2_PIPE_CONFLICT_STALLS = 0x1678 // RO cycles head blocked by same-line/atomic ordering
+  val L2_PIPE_DEPTH_STALLS = 0x167c // RO cycles head blocked on full/pipe depth
+  val L2_PIPE_END = 0x1680
 
   // A2 firmware queue scheduler evidence window (0x1680..0x16af), in the
   // free tail after the packet-stream block. Firmware-owned counters/mirrors

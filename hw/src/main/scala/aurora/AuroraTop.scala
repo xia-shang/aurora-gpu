@@ -1847,6 +1847,10 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val l2SlicesInGlobal = c.useL2.B &&
     io.host.addr >= HostRegs.L2_SLICES.U &&
     io.host.addr < HostRegs.L2_SLICE_END.U
+  // A3b pipelined L2/fabric counters (`0x1660..0x167f`).
+  val l2PipeInGlobal = c.useL2.B &&
+    io.host.addr >= HostRegs.L2_PIPE_BASE.U &&
+    io.host.addr < HostRegs.L2_PIPE_END.U
   // G4.3 GPU-scope fence counters. The 0x02c0..0x02ff range is the MCU
   // aperture, so these live after the precise-fault evidence window.
   val gpuFenceInGlobal = io.host.addr >= HostRegs.GPU_FENCE_OPS.U &&
@@ -1993,9 +1997,24 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         val perSlice = VecInit(Seq.tabulate(4) { i =>
           VecInit(Seq(s.sliceRequests(i), s.sliceHits(i),
             s.sliceMisses(i), s.sliceFills(i), s.sliceEvictions(i),
-            0.U(32.W), 0.U(32.W), 0.U(32.W)))
+            s.sliceBusyCycles(i), s.sliceMaxOutstanding(i),
+            s.sliceRespCycles(i)))
         })
         when(sliceIdx < 4.U) { l2Rdata := perSlice(sliceIdx(1, 0))(field) }
+      }
+    }
+    when(l2PipeInGlobal) {
+      switch(io.host.addr(7, 0)) {
+        // bit0 enabled, bits [7:4] depth, bits [11:8] configured slices.
+        is(0x60.U) { l2Rdata := Cat(0.U(20.W), s.slices(3, 0),
+          s.pipeDepth(3, 0), 0.U(3.W), s.pipeEnabled(0)) }
+        is(0x64.U) { l2Rdata := s.maxOutstanding }
+        is(0x68.U) { l2Rdata := s.busyCycles }
+        is(0x6c.U) { l2Rdata := s.respCycles }
+        is(0x70.U) { l2Rdata := s.respCount }
+        is(0x74.U) { l2Rdata := s.inflightCycles }
+        is(0x78.U) { l2Rdata := s.conflictStalls }
+        is(0x7c.U) { l2Rdata := s.depthStalls }
       }
     }
   }
@@ -2005,7 +2024,8 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
         Mux(l1InGlobal, l1Rdata,
           Mux(l1iInGlobal, l1iRdata,
             Mux(l2InGlobal || l2ExtInGlobal || l2EccInGlobal ||
-              l2CompInGlobal || l2SlicesInGlobal, l2Rdata, hostRdata))))))
+              l2CompInGlobal || l2SlicesInGlobal || l2PipeInGlobal,
+              l2Rdata, hostRdata))))))
 
   // MCU-visible GPU status: the legacy STATUS word (running/done/fault). The
   // MCU firmware uses this for the optional direct-launch path and for

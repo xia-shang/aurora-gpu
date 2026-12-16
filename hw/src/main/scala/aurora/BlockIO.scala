@@ -111,6 +111,20 @@ class L2Stats extends Bundle {
   val sliceMisses = Vec(4, UInt(32.W))
   val sliceFills = Vec(4, UInt(32.W))
   val sliceEvictions = Vec(4, UInt(32.W))
+  // A3b pipelined fabric counters. `maxOutstanding`/`busyCycles`/etc. are
+  // cache-wide in a sliced wrapper; the last three vectors are per slice.
+  val pipeEnabled = UInt(32.W)
+  val pipeDepth = UInt(32.W)
+  val maxOutstanding = UInt(32.W)
+  val busyCycles = UInt(32.W)
+  val respCycles = UInt(32.W)
+  val respCount = UInt(32.W)
+  val inflightCycles = UInt(32.W)
+  val conflictStalls = UInt(32.W)
+  val depthStalls = UInt(32.W)
+  val sliceBusyCycles = Vec(4, UInt(32.W))
+  val sliceMaxOutstanding = Vec(4, UInt(32.W))
+  val sliceRespCycles = Vec(4, UInt(32.W))
 }
 
 /** Named IO of the [[GpuMcu]] firmware/front-end processor. */
