@@ -250,6 +250,9 @@ enum SpvBuiltIn : uint32_t {
     BuiltInPosition = 0,
     BuiltInFragCoord = 15,
     BuiltInFrontFacing = 17,
+    BuiltInSampleId = 18,
+    BuiltInSamplePosition = 19,
+    BuiltInSampleMask = 20,
     BuiltInVertexIndex = 42,
     BuiltInInstanceIndex = 43,
     BuiltInNumWorkGroups = 24,
@@ -565,6 +568,13 @@ public:
             r.graphics.has_derivatives = has_derivatives_;
             r.graphics.derivative_input_locations.assign(
                 derivative_locations_.begin(), derivative_locations_.end());
+            r.graphics.has_sample_builtins = has_sample_builtins_;
+            r.graphics.sample_builtins_offset = sample_builtins_offset_;
+            r.graphics.uses_sample_id = uses_sample_id_;
+            r.graphics.uses_sample_position = uses_sample_position_;
+            r.graphics.uses_sample_mask_in = uses_sample_mask_in_;
+            r.graphics.has_sample_mask = has_sample_mask_;
+            r.graphics.sample_mask_offset = sample_mask_offset_;
             r.graphics.has_position = has_position_;
             r.graphics.push_constant_bytes = push_bytes_;
             r.graphics.has_discard = has_discard_;
@@ -1659,6 +1669,22 @@ private:
         return false;
     }
 
+    bool is_32bit_int(const Type* pt) const {
+        return pt && pt->kind == Type::Int && pt->width == 32;
+    }
+
+    // gl_SampleMask/gl_SampleMaskIn are declared as a one-element array of
+    // 32-bit int in GLSL; accept a scalar as a bounded convenience.
+    bool is_sample_mask_type(const Type* pt) const {
+        if (!pt) return false;
+        if (pt->kind == Type::Array) {
+            uint32_t n = 0;
+            if (!constant_u32(pt->length_id, &n) || n != 1) return false;
+            return is_32bit_int(type_of(pt->elem));
+        }
+        return is_32bit_int(pt);
+    }
+
     bool prepare_input(uint32_t id, const Type* pt, const Decoration* dec,
                        const std::string& label, std::string* error) {
         if (dec && dec->has_builtin) {
@@ -1697,6 +1723,50 @@ private:
                 input_builtins_[id] = builtin;
                 return true;
             }
+            if (builtin == BuiltInSampleId) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "SampleId is a fragment-stage builtin");
+                if (!is_32bit_int(pt))
+                    return fail(error, "SampleId must be a 32-bit integer");
+                input_builtins_[id] = builtin;
+                uses_sample_id_ = true;
+                has_sample_builtins_ = true;
+                return true;
+            }
+            if (builtin == BuiltInSamplePosition) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "SamplePosition is a fragment-stage builtin");
+                const Type* et = nullptr;
+                if (pt->kind == Type::Vector && pt->count == 2)
+                    et = type_of(pt->elem);
+                else
+                    return fail(error,
+                                "SamplePosition must be a two-component "
+                                "float vector");
+                if (!et || et->kind != Type::Float || et->width != 32)
+                    return fail(error,
+                                "SamplePosition must be a vec2 of 32-bit "
+                                "float");
+                input_builtins_[id] = builtin;
+                uses_sample_position_ = true;
+                has_sample_builtins_ = true;
+                return true;
+            }
+            if (builtin == BuiltInSampleMask) {
+                if (exec_model_ != ExecutionModelFragment)
+                    return fail(error,
+                                "SampleMaskIn is a fragment-stage builtin");
+                if (!is_sample_mask_type(pt))
+                    return fail(error,
+                                "SampleMaskIn must be a one-element int array "
+                                "or 32-bit int");
+                input_builtins_[id] = builtin;
+                uses_sample_mask_in_ = true;
+                has_sample_builtins_ = true;
+                return true;
+            }
             return fail(error, "unsupported input builtin " +
                                    std::to_string(builtin) + " on '" + label +
                                    "'");
@@ -1733,6 +1803,21 @@ private:
                         const std::string& label, std::string* error) {
         (void)id;
         (void)v;
+        if (dec && dec->has_builtin) {
+            if (dec->builtin != BuiltInSampleMask)
+                return fail(error, "unsupported output builtin " +
+                                       std::to_string(dec->builtin) +
+                                       " on '" + label + "'");
+            if (exec_model_ != ExecutionModelFragment)
+                return fail(error,
+                            "SampleMask is a fragment-stage builtin");
+            if (!is_sample_mask_type(pt))
+                return fail(error,
+                            "SampleMask must be a one-element int array or "
+                            "32-bit int");
+            has_sample_mask_ = true;
+            return true;
+        }
         if (pt->kind == Type::Struct) {
             if (exec_model_ != ExecutionModelVertex)
                 return fail(error, "fragment outputs must be "
@@ -1781,19 +1866,29 @@ private:
             const uint32_t locs =
                 input_locations_.empty() ? 0 : max_in_location_ + 1;
             deriv_base_ = 32 + 16 * locs;
-            graphics_in_stride_ =
+            const uint32_t after_inputs =
                 deriv_base_ + (has_derivatives_ ? 32 * locs : 0);
+            if (has_sample_builtins_) {
+                sample_builtins_offset_ = after_inputs;
+                graphics_in_stride_ = after_inputs + 16;
+            } else {
+                sample_builtins_offset_ = 0;
+                graphics_in_stride_ = after_inputs;
+            }
             // Colour outputs occupy 16*location; a shader with outputs at
             // locations 0..N-1 uses 16*N bytes.  The discard status word is
             // placed after the last colour slot so it can never alias a
             // secondary render target (legacy single-output shaders keep their
-            // byte-16 status word).
+            // byte-16 status word).  A shader-written sample mask gets its own
+            // 16-byte slot after that.
             const uint32_t out_count = output_locations_.empty()
                                            ? 1u
                                            : max_out_location_ + 1u;
             graphics_out_stride_ = 16u * out_count;
             discard_offset_ = graphics_out_stride_;
             if (has_discard_) graphics_out_stride_ += 16u;
+            sample_mask_offset_ = graphics_out_stride_;
+            if (has_sample_mask_) graphics_out_stride_ += 16u;
         }
         local_size_[0] = opts_.graphics_block;
         local_size_[1] = 1;
@@ -1899,7 +1994,7 @@ private:
         for (const Block& b : f.blocks) {
             os_ << "bb" << b.id << ":\n";
             if (first) {
-                if (!emit_function_prologue(f, error)) return false;
+                if (!emit_function_prologue(f, entry, error)) return false;
                 first = false;
             }
             for (const Insn& ins : b.insns) {
@@ -2054,7 +2149,8 @@ private:
     // Function-storage prologue.  Scalars use a single alloca; vectors and
     // matrices become one alloca per scalar element so mem2reg can promote
     // them (LLVM's mem2reg does not promote aggregate allocas).
-    bool emit_function_prologue(const Function& f, std::string* error) {
+    bool emit_function_prologue(const Function& f, bool entry,
+                                std::string* error) {
         for (const auto& kv : f.vars) {
             const Variable& v = kv.second;
             const Type* vt = type_of(v.type);
@@ -2216,7 +2312,13 @@ private:
                 case StorageOutput: {
                     p.space = Ptr::Space::StageOut;
                     uint32_t base = 0;
-                    if (pt->kind != Type::Struct) {
+                    auto odit = decorations_.find(kv.first);
+                    if (odit != decorations_.end() &&
+                        odit->second.has_builtin &&
+                        odit->second.builtin == BuiltInSampleMask) {
+                        p.builtin = BuiltInSampleMask;
+                        base = sample_mask_offset_;
+                    } else if (pt->kind != Type::Struct) {
                         const Decoration& d = decorations_.at(kv.first);
                         base = exec_model_ == ExecutionModelVertex
                                    ? 16 + 16 * d.location
@@ -2230,6 +2332,12 @@ private:
                     continue;
             }
             ptrs_[kv.first] = p;
+        }
+        if (entry && graphics_ && has_sample_mask_) {
+            const std::string sp = tmp_expr(
+                "call ptr @aurora.stage_out(i32 " +
+                std::to_string(sample_mask_offset_) + ")");
+            emit_line("store i32 -1, ptr " + sp + ", align 4");
         }
         for (const auto& kv : f.vars) {
             const Variable& v = kv.second;
@@ -2620,6 +2728,17 @@ private:
                 continue;
             }
             if (cur->kind == Type::Array || cur->kind == Type::RuntimeArray) {
+                if ((p.space == Ptr::Space::InputBuiltin ||
+                     p.space == Ptr::Space::StageOut) &&
+                    p.builtin == BuiltInSampleMask) {
+                    uint32_t idx = 0;
+                    if (!constant_u32(idx_id, &idx) || idx != 0)
+                        return fail(error,
+                                    "gl_SampleMask/gl_SampleMaskIn supports "
+                                    "only element 0");
+                    p.cur_type = cur->elem;
+                    continue;
+                }
                 const uint32_t stride = array_stride(p.cur_type);
                 if (stride == 0)
                     return fail(error, "array element has unknown stride");
@@ -3019,6 +3138,69 @@ private:
             return true;
         }
         if (p.space == Ptr::Space::InputBuiltin) {
+            if (p.builtin == BuiltInSampleId) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error, "SampleId must load as i32");
+                const std::string sp = tmp_expr(
+                    "call ptr @aurora.stage_in(i32 " +
+                    std::to_string(sample_builtins_offset_) + ")");
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = tmp_expr("load i32, ptr " + sp + ", align 4");
+                values_[result_id] = e;
+                return true;
+            }
+            if (p.builtin == BuiltInSamplePosition) {
+                auto pos_component = [&](uint32_t c, Emitted* out) -> bool {
+                    if (c > 1)
+                        return fail(error,
+                                    "SamplePosition component out of range");
+                    const std::string sp = tmp_expr(
+                        "call ptr @aurora.stage_in(i32 " +
+                        std::to_string(sample_builtins_offset_ + 4 + 4 * c) +
+                        ")");
+                    out->ty = "float";
+                    out->uniform = false;
+                    out->text = tmp_expr("load float, ptr " + sp +
+                                         ", align 4");
+                    return true;
+                };
+                if (rt->kind == Type::Vector) {
+                    if (rt->count != 2)
+                        return fail(error,
+                                    "SamplePosition must be a two-component "
+                                    "vector");
+                    Emitted v;
+                    v.ty = "float";
+                    v.uniform = false;
+                    for (uint32_t c = 0; c < rt->count; ++c) {
+                        Emitted ce;
+                        if (!pos_component(c, &ce)) return false;
+                        v.comps.push_back(ce);
+                    }
+                    values_[result_id] = v;
+                    return true;
+                }
+                Emitted e;
+                if (!pos_component(p.component, &e)) return false;
+                values_[result_id] = e;
+                return true;
+            }
+            if (p.builtin == BuiltInSampleMask) {
+                if (rt->kind != Type::Int || rt->width != 32)
+                    return fail(error,
+                                "SampleMaskIn must load as a 32-bit int");
+                const std::string sp = tmp_expr(
+                    "call ptr @aurora.stage_in(i32 " +
+                    std::to_string(sample_builtins_offset_ + 12) + ")");
+                Emitted e;
+                e.ty = "i32";
+                e.uniform = false;
+                e.text = tmp_expr("load i32, ptr " + sp + ", align 4");
+                values_[result_id] = e;
+                return true;
+            }
             if (p.builtin == BuiltInFrontFacing) {
                 if (rt->kind != Type::Bool)
                     return fail(error,
@@ -5859,6 +6041,13 @@ private:
     bool has_position_ = false;
     bool has_discard_ = false;
     bool has_derivatives_ = false;
+    bool has_sample_builtins_ = false;
+    bool uses_sample_id_ = false;
+    bool uses_sample_position_ = false;
+    bool uses_sample_mask_in_ = false;
+    bool has_sample_mask_ = false;
+    uint32_t sample_builtins_offset_ = 0;
+    uint32_t sample_mask_offset_ = 0;
     uint32_t deriv_base_ = 0;
     uint32_t graphics_in_stride_ = 0;
     uint32_t graphics_out_stride_ = 0;

@@ -58,6 +58,11 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   // so the combination is rejected (fault 2) rather than silently dropping
   // derivatives.
   val derivatives = Input(Bool())
+  // G6.5 sample-rate shading: with 4x/8x MSAA, emit one fragment record per
+  // covered sample (sample id in side-record word 25, full pixel coverage in
+  // word 26) with depth and varyings evaluated at that sample position.
+  // Rejected when samples is not 4 or 8.
+  val sampleShading = Input(Bool())
   val busy       = Output(Bool())
   val done       = Output(Bool())      // one-cycle pulse
   val fragCount  = Output(UInt(32.W))
@@ -88,6 +93,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
     "noPersp1"   -> noPersp1,
     "samples"    -> samples,
     "derivatives" -> derivatives,
+    "sampleShading" -> sampleShading,
     "primKind"   -> primKind,
     "pointSize"  -> pointSize,
     "lineWidth"  -> lineWidth,
@@ -149,11 +155,15 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * longer maps NDC z on the host for the supported RTL path.
   *
   * G6.5 MSAA: when `samples` is 4 or 8 the quad scan evaluates the fixed
-  * D3D/Vulkan sample positions, emits one fragment for a pixel with any
+  * standard sample positions, emits one fragment for a pixel with any
   * covered sample, and writes a second 64-byte record line containing the
   * coverage mask plus the per-sample 24-bit depths. The mask is 4 bits at 4x
-  * and 8 bits at 8x; 4x keeps four depth words, 8x keeps eight. Shading stays
-  * at the pixel centre; per-sample shading is deliberately deferred.
+  * and 8 bits at 8x; 4x keeps four depth words, 8x keeps eight. With
+  * `sampleShading` set the rasterizer instead emits one record per covered
+  * sample: depth and smooth/noperspective varyings are evaluated at that
+  * sample position, the side-record coverage is the single sample bit, and
+  * side-record words 25/26 carry the sample id and the full pixel coverage
+  * (used by the fragment staging for gl_SampleID/gl_SampleMaskIn).
   *
   * G6.2d derivatives: when `derivatives` is set (and MSAA is off) the
   * rasterizer appends a second 64-byte line with ddx/ddy for both Q8.24
@@ -178,7 +188,7 @@ class RasterizerIO(c: AuroraConfig) extends Record {
   * Deliberate simplifications kept for this increment:
   *  - no depth test: depth is only forwarded to the ROP,
   *  - no back-face culling (the PrimitiveAssembler culls before this block),
-  *  - no per-sample shading (one fragment per covered pixel).
+  *  - derivatives with MSAA (including per-sample shading) fault loudly.
   *
   * Flow control: one request is outstanding at a time. Vertex reads are
   * 64-byte aligned, fragment writes are full 64-byte lines (strb all ones),
@@ -223,6 +233,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val pointSize = RegInit(65536.U(32.W))
   val lineWidth = RegInit(65536.U(32.W))
   val derivEn = RegInit(false.B)
+  val sampleShading = RegInit(false.B)
   val scissorX = RegInit(0.S(32.W))
   val scissorY = RegInit(0.S(32.W))
   val scissorW = RegInit(0xFFFF.U(32.W))  // full-screen until programmed
@@ -247,6 +258,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val curMask = RegInit(0.U(2.W))
   val fragX = RegInit(0.U(16.W))
   val fragY = RegInit(0.U(16.W))
+  // Per-sample shading cursors: sampIdx is the sample of the current record;
+  // sampRem holds the remaining covered samples of the current pixel.
+  val sampIdx = RegInit(0.U(3.W))
+  val sampRem = RegInit(0.U(8.W))
 
   io.busy := busy
   io.done := done
@@ -292,6 +307,7 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val msaa4 = samples === 4.U
   val msaa8 = samples === 8.U
   val msaa = msaa4 || msaa8
+  val perSample = sampleShading && msaa
   // G6.2d derivatives use the same second 64-byte line (line 1) as MSAA, so a
   // job is either MSAA or derivative-producing. The host rejects the
   // combination; badConfig below also faults it defensively.
@@ -574,6 +590,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
      edgeValue(v2x, v2y, v0x, v0y, px, py))
   }
 
+  /** Dynamic sample-index variant for per-sample shading (sampIdx is a
+    * register, so the 4x/8x offsets are selected by a mux over the fixed
+    * patterns).
+    */
+  def sampleEdgeValuesDyn(x: UInt, y: UInt, s: UInt): (SInt, SInt, SInt) = {
+    val ox = VecInit((0 until 8).map(i => sampleOffX(i)))(s)
+    val oy = VecInit((0 until 8).map(i => sampleOffY(i)))(s)
+    val px = ((x << 16) + ox).asSInt.pad(64)
+    val py = ((y << 16) + oy).asSInt.pad(64)
+    (edgeValue(v0x, v0y, v1x, v1y, px, py),
+     edgeValue(v1x, v1y, v2x, v2y, px, py),
+     edgeValue(v2x, v2y, v0x, v0y, px, py))
+  }
+
   def sampleCovered(x: UInt, y: UInt, s: Int): Bool = {
     val (e0, e1, e2) = sampleEdgeValues(x, y, s)
     posCovered(e0, e1, e2) || negCovered(e0, e1, e2)
@@ -608,9 +638,16 @@ class Rasterizer(c: AuroraConfig) extends Module {
   val rawArea = (se0.pad(128) + se1.pad(128) + se2.pad(128))(127, 0).asSInt
   val selPositive = rawArea > 0.S
   def neg64(a: SInt): SInt = (0.S(64.W) - a)(63, 0).asSInt
-  val E0 = Mux(selPositive, se0, neg64(se0))
-  val E1 = Mux(selPositive, se1, neg64(se1))
-  val E2 = Mux(selPositive, se2, neg64(se2))
+  // Under per-sample shading the same area-scaled barycentrics are evaluated
+  // at the selected sample position.  The non-sample-shaded path selects the
+  // pixel-centre edges unchanged.
+  val (fs0, fs1, fs2) = sampleEdgeValuesDyn(fragX, fragY, sampIdx)
+  val use0 = Mux(perSample, fs0, se0)
+  val use1 = Mux(perSample, fs1, se1)
+  val use2 = Mux(perSample, fs2, se2)
+  val E0 = Mux(selPositive, use0, neg64(use0))
+  val E1 = Mux(selPositive, use1, neg64(use1))
+  val E2 = Mux(selPositive, use2, neg64(use2))
   val area = (E0.pad(128) + E1.pad(128) + E2.pad(128))(127, 0).asSInt
 
   def u32S(v: UInt): SInt = v.pad(128).asSInt
@@ -830,7 +867,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
     satU24(signedDiv(n, area))
   }
 
-  val fragCoverage = sampleMaskAt(fragX, fragY)
+  val fragMaskFull = sampleMaskAt(fragX, fragY)
+  val fragCoverage = Mux(perSample,
+    (1.U(8.W) << sampIdx), fragMaskFull)
   val fragSampleDepths = VecInit((0 until 8).map(s => sampleDepthAt(fragX, fragY, s)))
 
   // ------------------------------------------------------- fragment record
@@ -870,7 +909,10 @@ class Rasterizer(c: AuroraConfig) extends Module {
   ) ++ (0 until 8).map { s =>
     if (s < 4) fragSampleDepths(s).pad(32)
     else Mux(msaa8, fragSampleDepths(s), 0.U(32.W)).pad(32)
-  } ++ Seq.fill(7)(0.U(32.W)))
+  } ++ Seq(
+    Mux(perSample, sampIdx.pad(32), 0.U(32.W)),
+    Mux(perSample, fragMaskFull.pad(32), 0.U(32.W))
+  ) ++ Seq.fill(5)(0.U(32.W)))
   val fragData2 = fragWords2.asUInt
 
   val badConfig = (io.widthIn === 0.U) || (io.widthIn > MaxDim.U) ||
@@ -879,6 +921,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
                    io.samples =/= 8.U) ||
                   (io.derivatives && (io.samples === 4.U ||
                                       io.samples === 8.U)) ||
+                  // G6.5 sample-rate shading is defined for 4x/8x MSAA only.
+                  (io.sampleShading && io.samples =/= 4.U &&
+                   io.samples =/= 8.U) ||
                   // G6.11: point/line rasterization is 1x only. MSAA lines
                   // and points and derivatives on them are rejected loudly
                   // (fault 2) instead of silently using the triangle path.
@@ -944,6 +989,9 @@ class Rasterizer(c: AuroraConfig) extends Module {
         pointSize := io.pointSize
         lineWidth := io.lineWidth
         derivEn := io.derivatives
+        sampleShading := io.sampleShading
+        sampIdx := 0.U
+        sampRem := 0.U
         scissorX := io.scissorX
         scissorY := io.scissorY
         scissorW := io.scissorW
@@ -1036,8 +1084,15 @@ class Rasterizer(c: AuroraConfig) extends Module {
           fault := 1.U
           state := sAbort
         }.otherwise {
-          fragX := Mux(selectRight, curX + 1.U, curX)
+          val nextX = Mux(selectRight, curX + 1.U, curX)
+          fragX := nextX
           fragY := rowY
+          when(perSample) {
+            val cov = sampleMaskAt(nextX, rowY)
+            val first = PriorityEncoder(cov)
+            sampIdx := first
+            sampRem := cov & ~(1.U(8.W) << first)
+          }
           state := sFrag
         }
       }
@@ -1059,13 +1114,20 @@ class Rasterizer(c: AuroraConfig) extends Module {
           state := sFrag2
         }.otherwise {
           fragCount := fragCount + 1.U
-          state := sScan
-          // Clear the emitted pixel's bit; advance only when both row bits
-          // are consumed. fragX is either curX or curX+1.
-          val right = fragX =/= curX
-          val rest = Mux(right, Cat(0.U(1.W), curMask(0)),
-                              Cat(curMask(1), 0.U(1.W)))
-          when(rest === 0.U) { advanceQuad() }.otherwise { curMask := rest }
+          when(perSample && sampRem =/= 0.U) {
+            val next = PriorityEncoder(sampRem)
+            sampIdx := next
+            sampRem := sampRem & ~(1.U(8.W) << next)
+            state := sFrag
+          }.otherwise {
+            state := sScan
+            // Clear the emitted pixel's bit; advance only when both row bits
+            // are consumed. fragX is either curX or curX+1.
+            val right = fragX =/= curX
+            val rest = Mux(right, Cat(0.U(1.W), curMask(0)),
+                                Cat(curMask(1), 0.U(1.W)))
+            when(rest === 0.U) { advanceQuad() }.otherwise { curMask := rest }
+          }
         }
       }
     }
@@ -1085,11 +1147,18 @@ class Rasterizer(c: AuroraConfig) extends Module {
       io.mem.resp.ready := true.B
       when(io.mem.resp.valid) {
         fragCount := fragCount + 1.U
-        state := sScan
-        val right = fragX =/= curX
-        val rest = Mux(right, Cat(0.U(1.W), curMask(0)),
-                            Cat(curMask(1), 0.U(1.W)))
-        when(rest === 0.U) { advanceQuad() }.otherwise { curMask := rest }
+        when(perSample && sampRem =/= 0.U) {
+          val next = PriorityEncoder(sampRem)
+          sampIdx := next
+          sampRem := sampRem & ~(1.U(8.W) << next)
+          state := sFrag
+        }.otherwise {
+          state := sScan
+          val right = fragX =/= curX
+          val rest = Mux(right, Cat(0.U(1.W), curMask(0)),
+                              Cat(curMask(1), 0.U(1.W)))
+          when(rest === 0.U) { advanceQuad() }.otherwise { curMask := rest }
+        }
       }
     }
 

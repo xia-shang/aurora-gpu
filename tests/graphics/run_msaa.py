@@ -332,6 +332,156 @@ D 0x{RESOLVE_BASE:x} {len(want_resolve)} {args.out}/{tag}_resolve.bin
 
 
 # ---------------------------------------------------------------------------
+# G6.5 raw RTL sample-rate shading (per-sample records at 4x and 8x)
+# ---------------------------------------------------------------------------
+
+SAMP_W = 16
+SAMP_H = 16
+SAMP_EDGE = 8.5
+SAMP_FRAG_BASE = 0x10000
+SAMP_COLOR_BASE = 0x200000
+SAMP_DEPTH_BASE = 0x220000
+SAMP_RESOLVE_BASE = 0x240000
+
+
+def samp_triangles():
+    w, h = float(SAMP_W), float(SAMP_H)
+    far = [
+        [(0, 0, DEPTH_FAR, RED), (w, 0, DEPTH_FAR, RED),
+         (w, h, DEPTH_FAR, RED)],
+        [(0, 0, DEPTH_FAR, RED), (w, h, DEPTH_FAR, RED),
+         (0, h, DEPTH_FAR, RED)],
+    ]
+    near = [
+        [(0, 0, DEPTH_NEAR, GREEN), (SAMP_EDGE, 0, DEPTH_NEAR, GREEN),
+         (SAMP_EDGE, h, DEPTH_NEAR, GREEN)],
+        [(0, 0, DEPTH_NEAR, GREEN), (SAMP_EDGE, h, DEPTH_NEAR, GREEN),
+         (0, h, DEPTH_NEAR, GREEN)],
+    ]
+    return far, near
+
+
+def samp_expected(positions):
+    samples = len(positions)
+    far, near = samp_triangles()
+    pixels = SAMP_W * SAMP_H
+    color = bytearray(pixels * 4 * samples)
+    depth = bytearray(pixels * 4 * samples)
+    for p in range(pixels):
+        for s in range(samples):
+            struct.pack_into("<I", color, (p * samples + s) * 4,
+                             BLACK_OPAQUE)
+            struct.pack_into("<I", depth, (p * samples + s) * 4, 0xFFFFFF)
+    frag_count = 0
+    for tri in far + near:
+        tri_depth = tri[0][2]
+        base_color = tri[0][3]
+        for y in range(SAMP_H):
+            for x in range(SAMP_W):
+                mask = sample_mask(tri, x, y, positions)
+                if not mask:
+                    continue
+                pixel = y * SAMP_W + x
+                for s in range(samples):
+                    if not (mask >> s) & 1:
+                        continue
+                    frag_count += 1
+                    src = (base_color ^ ((s * 0x010101) & M32)) & M32
+                    off = (pixel * samples + s) * 4
+                    dst_depth = struct.unpack_from("<I", depth, off)[0] & 0xFFFFFF
+                    if tri_depth < dst_depth:
+                        struct.pack_into("<I", depth, off, tri_depth)
+                        struct.pack_into("<I", color, off, src)
+    resolve = bytearray(pixels * 4)
+    for p in range(pixels):
+        for c in range(4):
+            total = 0
+            for s in range(samples):
+                total += color[(p * samples + s) * 4 + c]
+            resolve[p * 4 + c] = (total + samples // 2) // samples
+    return frag_count, color, depth, resolve
+
+
+def samp_build_image(fs_code: bytes, samples: int) -> bytearray:
+    far, near = samp_triangles()
+    image = bytearray(SAMP_RESOLVE_BASE + SAMP_W * SAMP_H * 4)
+    image[CODE_BASE:CODE_BASE + len(fs_code)] = fs_code
+    off = VBASE
+    for tri in far + near:
+        image[off:off + 128] = triangle_record(tri)
+        off += 128
+    for p in range(SAMP_W * SAMP_H):
+        for s in range(samples):
+            struct.pack_into("<I", image,
+                             SAMP_COLOR_BASE + (p * samples + s) * 4,
+                             BLACK_OPAQUE)
+            struct.pack_into("<I", image,
+                             SAMP_DEPTH_BASE + (p * samples + s) * 4, 0xFFFFFF)
+    return image
+
+
+def samp_rop_fields(samples: int) -> list[int]:
+    mask = 0xFF if samples == 8 else 0xF
+    return [SAMP_FRAG_BASE, SAMP_COLOR_BASE, SAMP_DEPTH_BASE, COUNT,
+            SAMP_W, SAMP_H, 1, 1, 0, 0, 0xF,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            samples, mask, SAMP_RESOLVE_BASE, 1]
+
+
+def run_sample_case(sim: str, args: argparse.Namespace, fs_code: bytes,
+                    samples: int, positions) -> tuple[int, int, int, int]:
+    frag_count, want_color, want_depth, want_resolve = samp_expected(positions)
+    image = samp_build_image(fs_code, samples)
+    fs_grid = (frag_count + 31) // 32
+    tag = f"samp{samples}x"
+    # attr=0 interp2=0 mode=0 samples=N deriv=0 sampleShading=1
+    raster = (f"R 0x{VBASE:x} 4 0x{SAMP_FRAG_BASE:x} 0x{COUNT:x} "
+              f"{SAMP_W} {SAMP_H} 0 0 {SAMP_W} {SAMP_H} "
+              f"0 0 0 {samples} 0 1\n")
+    script = f"""# G6.5 {samples}x per-sample shading raw RTL case
+{raster}L 0x{CODE_BASE:x} {fs_grid} 32 0x{CONST_BASE:x} 0x0
+{rop_script(samp_rop_fields(samples))}
+D 0x{COUNT:x} 4 {args.out}/{tag}_count.bin
+D 0x{SAMP_COLOR_BASE:x} {len(want_color)} {args.out}/{tag}_color.bin
+D 0x{SAMP_DEPTH_BASE:x} {len(want_depth)} {args.out}/{tag}_depth.bin
+D 0x{SAMP_RESOLVE_BASE:x} {len(want_resolve)} {args.out}/{tag}_resolve.bin
+"""
+    proc = run_sim(args.sim, image, script, args.out, tag, args.max_cycles)
+    sys.stdout.write(proc.stderr)
+    if proc.returncode != 0:
+        raise SystemExit(f"simulator exited {proc.returncode}")
+    count = read_u32(os.path.join(args.out, f"{tag}_count.bin"))
+    check(f"{samples}x sample-shaded record count", count == frag_count,
+          f"rtl {count} == model {frag_count} (one record per covered sample)")
+    got_color = open(os.path.join(args.out, f"{tag}_color.bin"), "rb").read()
+    got_depth = open(os.path.join(args.out, f"{tag}_depth.bin"), "rb").read()
+    got_resolve = open(os.path.join(args.out, f"{tag}_resolve.bin"), "rb").read()
+    check(f"{samples}x sample-shaded colour", got_color == bytes(want_color),
+          f"per-sample sample-id colours match ({len(want_color)} B)")
+    check(f"{samples}x sample-shaded depth", got_depth == bytes(want_depth),
+          f"per-sample depths match ({len(want_depth)} B)")
+    check(f"{samples}x sample-shaded resolve",
+          got_resolve == bytes(want_resolve),
+          f"exact average resolve matches ({len(want_resolve)} B)")
+    near_mask = [1 if (int(SAMP_EDGE) + ox) < SAMP_EDGE else 0
+                 for ox, _ in positions]
+    check(f"{samples}x sample-shaded edge split",
+          0 < sum(near_mask) < samples,
+          f"near samples {[s for s, v in enumerate(near_mask) if v]}")
+    for s in range(samples):
+        off = ((SAMP_H // 2) * SAMP_W + int(SAMP_EDGE)) * samples * 4 + s * 4
+        base = GREEN if near_mask[s] else RED
+        want = (base ^ (s * 0x010101)) & M32
+        got = struct.unpack_from("<I", got_color, off)[0]
+        check(f"{samples}x sample {s} id-dependent colour", got == want,
+              f"0x{got:08x} == 0x{want:08x}")
+    print(f"info {samples}x sample shading: {count} sample records, "
+          f"{len(want_color)} colour bytes, {len(want_depth)} depth bytes, "
+          f"{len(want_resolve)} resolve bytes")
+    return count, len(want_color), len(want_depth), len(want_resolve)
+
+
+# ---------------------------------------------------------------------------
 # G6.12 raw RTL MRT + MSAA (2 and 4 RGBA8 targets at 4x and 8x)
 # ---------------------------------------------------------------------------
 
@@ -591,6 +741,16 @@ def main() -> int:
     run_case(args.sim, args, fs_code, 4, SAMPLES4)
     run_case(args.sim, args, fs_code, 8, SAMPLES8)
 
+    # G6.5 sample-rate shading: one 128-byte record per covered sample with
+    # sample-position depth and sample id in side-record word 25.
+    sample_src = os.path.join(ROOT, "tests/programs/gfx_msaa_sample_fs.s")
+    sample_img = os.path.join(args.out, "msaa_sample_fs.img")
+    assemble(sample_src, os.path.join(args.out, "msaa_sample_fs.hex"),
+             sample_img)
+    sample_code = open(sample_img, "rb").read()
+    run_sample_case(args.sim, args, sample_code, 4, SAMPLES4)
+    run_sample_case(args.sim, args, sample_code, 8, SAMPLES8)
+
     # G6.12 raw MRT + MSAA: 2 and 4 RGBA8 targets at 4x and 8x. The shader
     # writes four distinct target source words so per-target blend/mask makes
     # every attachment and its per-attachment resolve independently checkable.
@@ -615,6 +775,11 @@ def main() -> int:
               f"0 0 {WIDTH} {HEIGHT} 0 0 0 8 1\n")
     expect_fault(args.sim, image8, bad_r8, args, "msaa_bad_raster_deriv",
                  "raster")
+    # Per-sample shading is defined for 4x/8x only; 1x must fault loudly.
+    bad_rs = (f"R 0x{VBASE:x} 1 0x{SAMP_FRAG_BASE:x} 0x{COUNT:x} "
+              f"{SAMP_W} {SAMP_H} 0 0 {SAMP_W} {SAMP_H} 0 0 0 1 0 1\n")
+    expect_fault(args.sim, samp_build_image(sample_code, 4), bad_rs, args,
+                 "sample_shading_1x", "raster")
 
     fields2 = rop_fields(4)
     fields2[27] = 2

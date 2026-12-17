@@ -35,6 +35,8 @@ static constexpr uint16_t REG_RASTER_DERIV = 0x0518;
 static constexpr uint16_t REG_RASTER_PRIMKIND = 0x051c;
 static constexpr uint16_t REG_RASTER_POINTSIZE = 0x0520;
 static constexpr uint16_t REG_RASTER_LINEWIDTH = 0x0524;
+// G6.5 sample-rate shading selector (bit0).
+static constexpr uint16_t REG_RASTER_SAMPLE_SHADING = 0x0528;
 // G6.1 primitive assembler window (Host.scala ASM_BASE).
 static constexpr uint16_t REG_ASM_IN_BASE = 0x2000;
 static constexpr uint16_t REG_ASM_VCOUNT = 0x2004;
@@ -2000,7 +2002,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         // G6.5 sample count.
         std::string attr2, mode;
         uint32_t attr2_off = 0, interp_mode = 0, sample_count = 1;
-        uint32_t deriv = 0;
+        uint32_t deriv = 0, sample_shading = 0;
         if (ss >> attr2) {
           attr2_off =
               (uint32_t)std::strtoul(attr2.c_str(), nullptr, 0) & 0xFFFFu;
@@ -2011,16 +2013,24 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
-              // G6.2d optional derivative flag follows the sample count.
-              // Only consume a numeric token: cases without the flag go
-              // straight to the optional `K` point/line or `P` topology
-              // block.
-              std::string deriv_tok;
+              // G6.2d optional derivative flag, then an optional G6.5
+              // sample-shading flag. Only numeric tokens are consumed; the
+              // optional `K` point/line or `P` topology block follows them.
+              std::string tok;
+              bool have_deriv = false;
               ss >> std::ws;
-              if (ss.peek() != 'P' && ss.peek() != 'K' && ss.peek() != EOF &&
-                  (ss >> deriv_tok))
-                deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
-                        & 1u;
+              while (ss.peek() != 'P' && ss.peek() != 'K' &&
+                     ss.peek() != EOF && (ss >> tok)) {
+                const uint32_t v =
+                    (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
+                if (!have_deriv) {
+                  deriv = v & 1u;
+                  have_deriv = true;
+                } else {
+                  sample_shading = v & 1u;
+                  break;
+                }
+              }
             }
           }
         }
@@ -2032,12 +2042,14 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
                        ((interp_mode & 2u) ? 8u : 0u));
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
+        host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
       } else {
         host_write(REG_ASM_ATTR_OFF, 0);
         host_write(REG_ASM_ATTR2_OFF, 0);
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
+        host_write(REG_RASTER_SAMPLE_SHADING, 0);
       }
       // Optional G6.11 point/line rasterization block:
       //   K <prim kind> <point size 16.16> [<line width 16.16>]
@@ -2203,7 +2215,7 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
         uint32_t bits = (std::strtoul(attr.c_str(), nullptr, 0) != 0) ? 1u : 0u;
         std::string interp2, mode;
         uint32_t sample_count = 1;
-        uint32_t deriv = 0;
+        uint32_t deriv = 0, sample_shading = 0;
         if (ss >> interp2) {
           if (std::strtoul(interp2.c_str(), nullptr, 0) != 0) bits |= 2u;
           if (ss >> mode) {
@@ -2215,21 +2227,32 @@ static bool run_script(const std::string &path, uint64_t max_cycles) {
             if (ss >> samples) {
               sample_count =
                   (uint32_t)std::strtoul(samples.c_str(), nullptr, 0) & 0xFu;
-              std::string deriv_tok;
+              std::string tok;
+              bool have_deriv = false;
               ss >> std::ws;
-              if (ss.peek() != 'K' && ss.peek() != EOF && (ss >> deriv_tok))
-                deriv = (uint32_t)std::strtoul(deriv_tok.c_str(), nullptr, 0)
-                        & 1u;
+              while (ss.peek() != 'K' && ss.peek() != EOF && (ss >> tok)) {
+                const uint32_t v =
+                    (uint32_t)std::strtoul(tok.c_str(), nullptr, 0);
+                if (!have_deriv) {
+                  deriv = v & 1u;
+                  have_deriv = true;
+                } else {
+                  sample_shading = v & 1u;
+                  break;
+                }
+              }
             }
           }
         }
         host_write(REG_RASTER_INTERP, bits);
         host_write(REG_RASTER_SAMPLES, sample_count);
         host_write(REG_RASTER_DERIV, deriv);
+        host_write(REG_RASTER_SAMPLE_SHADING, sample_shading);
       } else {
         host_write(REG_RASTER_INTERP, 0);
         host_write(REG_RASTER_SAMPLES, 1);
         host_write(REG_RASTER_DERIV, 0);
+        host_write(REG_RASTER_SAMPLE_SHADING, 0);
       }
       // Optional G6.11 point/line rasterizer block:
       //   K <prim kind> <point size 16.16> [<line width 16.16>]

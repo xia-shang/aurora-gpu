@@ -296,6 +296,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   val rPrimKind = RegInit(0.U(2.W))
   val rPointSize = RegInit(65536.U(32.W))
   val rLineWidth = RegInit(65536.U(32.W))
+  val rSampleShading = RegInit(false.B)
   val rasterStart = RegInit(false.B)
   rasterStart := false.B
   val rasterDone = RegInit(false.B)
@@ -721,6 +722,7 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       HostRegs.RASTER_PRIMKIND.U(16.W) -> Cat(0.U(30.W), rPrimKind),
       HostRegs.RASTER_POINTSIZE.U(16.W) -> rPointSize,
       HostRegs.RASTER_LINEWIDTH.U(16.W) -> rLineWidth,
+      HostRegs.RASTER_SAMPLE_SHADING.U(16.W) -> Cat(0.U(31.W), rSampleShading),
       HostRegs.ASM_STATUS.U(16.W) -> Cat(0.U(29.W), asmFault =/= 0.U, asmDone, asm.io.busy),
       HostRegs.ASM_TRI_COUNT.U(16.W) -> asm.io.triCount,
       HostRegs.ASM_DBG.U(16.W) -> Cat(0.U(26.W), asm.io.dbgState),
@@ -993,6 +995,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
       is(HostRegs.RASTER_PRIMKIND.U(16.W)) { rPrimKind := io.host.wdata(1, 0) }
       is(HostRegs.RASTER_POINTSIZE.U(16.W)) { rPointSize := io.host.wdata }
       is(HostRegs.RASTER_LINEWIDTH.U(16.W)) { rLineWidth := io.host.wdata }
+      is(HostRegs.RASTER_SAMPLE_SHADING.U(16.W)) {
+        rSampleShading := io.host.wdata(0)
+      }
       is(HostRegs.RASTER_START.U(16.W)) {
         when(io.host.wdata(0)) {
           rasterStart := true.B
@@ -1452,6 +1457,9 @@ class AuroraTop(c: AuroraConfig = AuroraConfig.default,
   raster.io.primKind := Mux(cpEnableSrc, 0.U, rPrimKind)
   raster.io.pointSize := Mux(cpEnableSrc, 65536.U, rPointSize)
   raster.io.lineWidth := Mux(cpEnableSrc, 65536.U, rLineWidth)
+  // The CP DRAW descriptor remains the legacy 1x path; host MMIO selects
+  // per-sample shading for raw 4x/8x raster jobs.
+  raster.io.sampleShading := Mux(cpEnableSrc, false.B, rSampleShading)
   cp.io.raster.busy := raster.io.busy
   cp.io.raster.done := raster.io.done
   cp.io.raster.fragCount := raster.io.fragCount

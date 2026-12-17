@@ -413,6 +413,10 @@ struct GraphicsPipelineState {
     VkStencilOpState stencil{};
     // Fixed sample coverage mask (bit s = sample s enabled); 0xF for 4x.
     uint32_t sample_mask = 0xF;
+    // G6.5 sample-rate shading: when enabled at 4x/8x the fragment shader
+    // runs once per covered sample. Only minSampleShading == 1.0 is accepted.
+    bool sample_shading = false;
+    float min_sample_shading = 1.0f;
 };
 
 struct VkPipeline_T {
@@ -832,6 +836,9 @@ VkPhysicalDevice_T* physical_device() {
         // G6.9b: the occlusion counter is exact (64-bit accumulation), so the
         // precise occlusion-query control flag is supported and advertised.
         f.occlusionQueryPrecise = VK_TRUE;
+        // G6.5: sample-rate shading is supported for 4x/8x MSAA with
+        // minSampleShading = 1.0 (one fragment invocation per covered sample).
+        f.sampleRateShading = VK_TRUE;
 
         VkPhysicalDeviceMemoryProperties& mp = g_physical.memory;
         std::memset(&mp, 0, sizeof mp);
@@ -3483,6 +3490,31 @@ float depth_from_32(uint32_t depth) {
     return static_cast<float>(static_cast<double>(depth) / 4294967295.0);
 }
 
+// Fixed-pattern sample positions in pixel space (top-left origin), matching
+// the rasterizer, RTL and RefBackend.  The two patterns are the same standard
+// 4x and 8x grids documented in docs/05-vulkan.md.
+constexpr float kSamplePosX4[4] = {0.375f, 0.875f, 0.125f, 0.625f};
+constexpr float kSamplePosY4[4] = {0.125f, 0.375f, 0.625f, 0.875f};
+constexpr float kSamplePosX8[8] = {0.5625f, 0.4375f, 0.8125f, 0.3125f,
+                                   0.1875f, 0.0625f, 0.6875f, 0.9375f};
+constexpr float kSamplePosY8[8] = {0.3125f, 0.6875f, 0.5625f, 0.1875f,
+                                   0.8125f, 0.4375f, 0.9375f, 0.0625f};
+
+bool sample_position(uint32_t samples, uint32_t sample_id, float* x,
+                     float* y) {
+    if (samples == 4 && sample_id < 4) {
+        *x = kSamplePosX4[sample_id];
+        *y = kSamplePosY4[sample_id];
+        return true;
+    }
+    if (samples == 8 && sample_id < 8) {
+        *x = kSamplePosX8[sample_id];
+        *y = kSamplePosY8[sample_id];
+        return true;
+    }
+    return false;
+}
+
 // Maps a Vulkan compare op to the RTL 2-bit depth function.
 bool rtl_depth_function(VkCompareOp op, uint32_t* out) {
     // ROP v2 order: 0 LESS, 1 LEQUAL, 2 ALWAYS, 3 NEVER, 4 GREATER,
@@ -4613,6 +4645,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     // blocks. The two features share line 1, so the ICD rejects their
     // combination before the job (see the derivative validation below).
     const bool msaa = samples >= 4;
+    const bool sample_shading = msaa && p->graphics.sample_shading;
     const uint32_t frag_stride =
         (msaa || fi.has_derivatives) ? 128u : 64u;
     // The derivative line is consumed by the host glue below; the RTL ROP
@@ -4763,6 +4796,7 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
     rj.interp_mode = (uint32_t)(rtl_interp && is_noperspective(rtl_locs[0]))
                    | ((uint32_t)(rtl_interp2 && is_noperspective(rtl_locs[1])) << 1);
     rj.samples = samples;
+    rj.sample_shading = sample_shading;
     // G6.2d: derivatives are available for exactly the locations the
     // rasterizer interpolates (the first two non-flat inputs). Everything
     // else -- a flat input, or a third smooth input that stays on the host --
@@ -4798,6 +4832,11 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      "fragment input record";
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+    }
+    if (fi.has_sample_mask && fi.sample_mask_offset + 4u > fout_stride) {
+        *error = "vkCmdDraw: sample mask output staging does not fit the "
+                 "fragment output record";
+        return VK_ERROR_INITIALIZATION_FAILED;
     }
     const aurora::DispatchResult raster_result =
         device->backend->rasterize(rj, device->memory);
@@ -5021,6 +5060,33 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                      std::to_string(prim_index);
             return VK_ERROR_DEVICE_LOST;
         }
+        uint32_t rec_sample_id = 0;
+        uint32_t rec_full_cov = 1;
+        float rec_sx = 0.5f, rec_sy = 0.5f;
+        if (msaa) {
+            uint32_t covw = 0;
+            std::memcpy(&covw, rec + 64, 4);
+            rec_full_cov = covw & (samples == 8 ? 0xFFu : 0xFu);
+        }
+        if (sample_shading) {
+            uint32_t sid = 0, full = 0;
+            std::memcpy(&sid, rec + 64 + 100, 4);
+            std::memcpy(&full, rec + 64 + 104, 4);
+            rec_sample_id = sid & 7u;
+            rec_full_cov = full & (samples == 8 ? 0xFFu : 0xFu);
+            if (rec_sample_id >= samples ||
+                (rec_full_cov & (1u << rec_sample_id)) == 0) {
+                *error = "RTL rasterizer emitted an invalid sample-shaded "
+                         "fragment (sample id " +
+                         std::to_string(rec_sample_id) + ", coverage " +
+                         std::to_string(rec_full_cov) + ")";
+                return VK_ERROR_DEVICE_LOST;
+            }
+            if (!sample_position(samples, rec_sample_id, &rec_sx, &rec_sy)) {
+                *error = "internal error: invalid sample position index";
+                return VK_ERROR_DEVICE_LOST;
+            }
+        }
         const uint32_t frag_inst = prim_index / input_tris;
         const uint32_t local_prim = prim_index % input_tris;
         const uint32_t* prim_pos =
@@ -5052,8 +5118,8 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
                     (static_cast<double>(clip[1]) * iw[k] * 0.5 + 0.5) *
                         static_cast<double>(vp.height);
         }
-        const double px = static_cast<double>(x) + 0.5;
-        const double py = static_cast<double>(y) + 0.5;
+        const double px = static_cast<double>(x) + rec_sx;
+        const double py = static_cast<double>(y) + rec_sy;
         auto edge = [](double ax, double ay, double bx, double by, double qx,
                        double qy) {
             return (bx - ax) * (qy - ay) - (by - ay) * (qx - ax);
@@ -5113,6 +5179,26 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
         std::memcpy(fin_rec + 12, &frag_w, 4);
         const uint32_t facing = front ? 1u : 0u;
         std::memcpy(fin_rec + 16, &facing, 4);
+        if (fi.sample_builtins_offset != 0) {
+            if (fi.sample_builtins_offset + 16u > fs_stride) {
+                *error = "vkCmdDraw: sample builtins staging does not fit "
+                         "the fragment input record";
+                return VK_ERROR_INITIALIZATION_FAILED;
+            }
+            const uint32_t off = fi.sample_builtins_offset;
+            const uint32_t sid = sample_shading ? rec_sample_id : 0u;
+            const float bsx = sample_shading ? rec_sx : 0.5f;
+            const float bsy = sample_shading ? rec_sy : 0.5f;
+            const uint32_t pmask =
+                p->graphics.sample_mask &
+                (samples == 8 ? 0xFFu : (samples == 4 ? 0xFu : 1u));
+            const uint32_t mask_in =
+                (msaa ? rec_full_cov : 1u) & pmask;
+            std::memcpy(fin_rec + off + 0, &sid, 4);
+            std::memcpy(fin_rec + off + 4, &bsx, 4);
+            std::memcpy(fin_rec + off + 8, &bsy, 4);
+            std::memcpy(fin_rec + off + 12, &mask_in, 4);
+        }
         for (size_t li = 0; li < frag_locs.size(); ++li) {
             const uint32_t loc = frag_locs[li];
             if (rtl_interp && loc == rtl_locs[0]) {
@@ -5269,12 +5355,29 @@ VkResult execute_rtl_draw(VkDevice_T* device, const Cmd& cmd,
             std::memcpy(&discarded, crec + fi.discard_offset, 4);
             if (discarded != 0) continue;
         }
+        uint32_t shader_sample_mask = 0xFFFFFFFFu;
+        if (fi.has_sample_mask) {
+            std::memcpy(&shader_sample_mask, crec + fi.sample_mask_offset, 4);
+        }
         const uint8_t* rec =
             kept.data() + static_cast<size_t>(i) * rop_stride;
+        uint32_t masked_coverage = 0;
+        if (fi.has_sample_mask) {
+            if (msaa) {
+                std::memcpy(&masked_coverage, rec + 64, 4);
+                masked_coverage &= shader_sample_mask;
+                if (masked_coverage == 0) continue;
+            } else if ((shader_sample_mask & 1u) == 0) {
+                continue;
+            }
+        }
         visible.resize(static_cast<size_t>(visible_count + 1) * rop_stride);
         uint8_t* dst_rec = visible.data() +
                            static_cast<size_t>(visible_count) * rop_stride;
         std::memcpy(dst_rec, rec, rop_stride);
+        if (fi.has_sample_mask && msaa) {
+            std::memcpy(dst_rec + 64, &masked_coverage, 4);
+        }
         // G6.9 MRT source words: target 0 -> word 6 (byte 24), targets 1..3
         // -> words 9..11 (bytes 36/40/44). RGBA16 stays target-0 only and
         // keeps words 7/8 (bytes 28/32).
@@ -5830,6 +5933,9 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
     cfg.cull_back = (p->graphics.cull_mode & VK_CULL_MODE_BACK_BIT) != 0;
     cfg.max_fragments = 1u << 20;
     cfg.samples = image_sample_count(image);
+    cfg.sample_shading = cfg.samples >= 4 && p->graphics.sample_shading;
+    cfg.sample_mask = p->graphics.sample_mask;
+    cfg.sample_builtins_offset = fi.sample_builtins_offset;
     cfg.prim_kind =
         p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_POINT_LIST ? 1u
         : (p->graphics.topology == VK_PRIMITIVE_TOPOLOGY_LINE_LIST ||
@@ -6003,7 +6109,14 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                 std::memcpy(&discarded, out_rec + fi.discard_offset, 4);
                 if (discarded != 0) continue;
             }
+            uint32_t shader_sample_mask = 0xFFFFFFFFu;
+            if (fi.has_sample_mask) {
+                std::memcpy(&shader_sample_mask,
+                            out_rec + fi.sample_mask_offset, 4);
+            }
             if (samples == 1) {
+                if (fi.has_sample_mask && (shader_sample_mask & 1u) == 0)
+                    continue;
                 float depth = 0.0f;
                 std::memcpy(&depth, rec + 8, 4);
                 if (p->graphics.depth_clamp_enable) {
@@ -6059,8 +6172,11 @@ VkResult execute_draw(VkDevice_T* device, const Cmd& cmd,
                     return VK_ERROR_DEVICE_LOST;
                 }
                 const aurora::RasterSampleInfo& info = sample_info[i];
-                const uint32_t coverage =
+                uint32_t coverage =
                     info.coverage_mask & p->graphics.sample_mask;
+                if (fi.has_sample_mask)
+                    coverage &= shader_sample_mask;
+                if (coverage == 0) continue;
                 // Precompute every target's source word, blend and mask once
                 // per fragment; the same depth decision applies to all
                 // targets and each sample is blended independently.
@@ -7826,6 +7942,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
         // storage-buffer descriptor arrays and precise occlusion queries.
         f.shaderStorageBufferArrayDynamicIndexing = VK_FALSE;
         f.occlusionQueryPrecise = VK_FALSE;
+        f.sampleRateShading = VK_FALSE;
         const unsigned char* p = reinterpret_cast<const unsigned char*>(&f);
         for (size_t i = 0; i < sizeof f; ++i) {
             if (p[i] != 0) {
@@ -7856,6 +7973,7 @@ vkCreateDevice(VkPhysicalDevice physicalDevice,
                 allowed_features.shaderStorageBufferArrayDynamicIndexing =
                     VK_FALSE;
                 allowed_features.occlusionQueryPrecise = VK_FALSE;
+                allowed_features.sampleRateShading = VK_FALSE;
                 if (nonzero(&allowed_features,
                             sizeof allowed_features)) {
                     ICD_ERROR("vkCreateDevice: requested optional core "
@@ -11063,13 +11181,30 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
         // format combination is checked when the draw runs (the pipeline
         // object does not retain the render-pass attachment formats).
 
-        if (ms.sampleShadingEnable != VK_FALSE ||
-            ms.alphaToCoverageEnable != VK_FALSE ||
+        if (ms.alphaToCoverageEnable != VK_FALSE ||
             ms.alphaToOneEnable != VK_FALSE) {
-            ICD_ERROR("vkCreateGraphicsPipelines: sample shading, "
-                      "alpha-to-coverage and alpha-to-one are not supported");
+            ICD_ERROR("vkCreateGraphicsPipelines: alpha-to-coverage and "
+                      "alpha-to-one are not supported");
             overall = VK_ERROR_FEATURE_NOT_PRESENT;
             continue;
+        }
+        if (ms.sampleShadingEnable != VK_FALSE) {
+            // The bounded sample-rate shading contract runs one invocation
+            // per covered sample: minSampleShading must be exactly 1.0.
+            // Fractional rates (or non-finite values) are rejected loudly
+            // instead of silently rounding to pixel shading.
+            if (!(ms.minSampleShading == ms.minSampleShading) ||
+                ms.minSampleShading != 1.0f) {
+                ICD_ERROR("vkCreateGraphicsPipelines: sample shading supports "
+                          "only minSampleShading = 1.0 (got %f)",
+                          static_cast<double>(ms.minSampleShading));
+                overall = VK_ERROR_FEATURE_NOT_PRESENT;
+                continue;
+            }
+            if (pipeline_samples == VK_SAMPLE_COUNT_1_BIT) {
+                // One sample per pixel is identical to ordinary 1x shading;
+                // keep the feature path but no per-sample launch is needed.
+            }
         }
         if (ci.pDepthStencilState) {
             const VkPipelineDepthStencilStateCreateInfo& ds =
@@ -11341,6 +11476,11 @@ extern "C" VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(
                     ? 0xFFu
                     : (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ? 0xFu : 1u);
         }
+        p->graphics.sample_shading =
+            ms.sampleShadingEnable != VK_FALSE &&
+            (pipeline_samples == VK_SAMPLE_COUNT_4_BIT ||
+             pipeline_samples == VK_SAMPLE_COUNT_8_BIT);
+        p->graphics.min_sample_shading = ms.minSampleShading;
         p->graphics.depth_clamp_enable = rs.depthClampEnable != VK_FALSE;
         p->graphics.depth_bias_constant =
             rs.depthBiasEnable != VK_FALSE ? rs.depthBiasConstantFactor : 0.0f;

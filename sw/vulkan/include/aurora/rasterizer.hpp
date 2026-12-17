@@ -20,10 +20,16 @@
 // rasterizer uses fixed sub-pixel sample positions (the standard Vulkan
 // patterns, `kRasterSamplePositions4`/`8`), emits one fragment per *pixel*
 // that has at least one covered sample, and reports the covered-sample mask
-// plus the per-sample depth through `RasterSampleInfo`.  Shading stays at one
-// invocation per pixel (no sample shading): the fragment record's varyings
-// and its center depth are evaluated at the pixel centre, while the ROP
-// performs the depth test and colour write for every covered sample.
+// plus the per-sample depth through `RasterSampleInfo`.  With
+// `sample_shading` false the fragment record's varyings and depth are
+// evaluated at the pixel centre and the ROP writes the same colour to every
+// covered sample.  With `sample_shading` true the rasterizer emits one
+// fragment record per covered sample, with depth and smooth/noperspective
+// varyings evaluated at the sample position and a one-bit coverage mask, so
+// the fragment shader runs once per sample and the ROP updates that sample.
+// When `sample_builtins_offset` is non-zero the fragment record ends with a
+// 16-byte block (sample id, sample position x/y, sample mask in) matching the
+// compiler's fragment input ABI.
 #pragma once
 
 #include <cstdint>
@@ -58,8 +64,15 @@ struct RasterConfig {
     bool cull_back = false;
     float w_epsilon = 1e-6f;
     uint32_t max_fragments = 1u << 22;
-    // Supported sample counts: 1 (pixel centre) and 4 (fixed sample pattern).
+    // Supported sample counts: 1 (pixel centre), 4 and 8 (fixed patterns).
     uint32_t samples = 1;
+    // Per-sample shading (4x/8x only): one fragment record per covered sample.
+    bool sample_shading = false;
+    // Pipeline sample mask used for gl_SampleMaskIn; 0xFFFFFFFF means all.
+    uint32_t sample_mask = 0xFFFFFFFFu;
+    // Byte offset of the optional sample-builtins block in the fragment
+    // record (0 = absent); must satisfy offset+16 <= fragment_stride.
+    uint32_t sample_builtins_offset = 0;
     // G6.11 primitive kind: 0 triangle (default), 1 point, 2 line. The caller
     // packs one/two/three vertices per primitive into a three-vertex record, so
     // points use vertex 0 and lines use vertices 0/1. Point/line jobs are 1x

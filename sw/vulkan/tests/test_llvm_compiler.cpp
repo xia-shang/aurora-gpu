@@ -1321,7 +1321,41 @@ void test_graphics() {
     CHECK(badlod.result.error.find("needs the fragment UV derivatives") !=
               std::string::npos,
           "the implicit-LOD rejection names the missing derivatives");
-    std::printf("  graphics/LLVM: 6 vertex/fragment stages, staging ABI\n");
+    // G6.5 sample-rate shading builtins: the optional 16-byte sample block
+    // follows the varying/derivative area; shaders that do not use it keep
+    // their existing input stride.
+    aurora::LlvmCompileResult sshade =
+        llvm_compile(shader("sample_shade.frag.spv"));
+    CHECK(sshade.result.ok,
+          ("sample_shade.frag: " + sshade.result.error).c_str());
+    if (sshade.result.ok) {
+        CHECK(sshade.result.graphics.has_sample_builtins,
+              "SampleID/SamplePosition set the sample builtins metadata");
+        CHECK(sshade.result.graphics.uses_sample_id &&
+                  sshade.result.graphics.uses_sample_position,
+              "sample id/position flags recorded");
+        CHECK(sshade.result.graphics.sample_builtins_offset == 48 &&
+                  sshade.result.graphics.input_stride == 64,
+              "sample builtins append a 16-byte block after the varying");
+        CHECK(sshade.result.graphics.output_stride == 16,
+              "sample_shade has no extra output slot");
+    }
+    aurora::LlvmCompileResult smask =
+        llvm_compile(shader("sample_mask.frag.spv"));
+    CHECK(smask.result.ok,
+          ("sample_mask.frag: " + smask.result.error).c_str());
+    if (smask.result.ok) {
+        CHECK(smask.result.graphics.uses_sample_mask_in,
+              "gl_SampleMaskIn metadata recorded");
+        CHECK(smask.result.graphics.has_sample_mask &&
+                  smask.result.graphics.sample_mask_offset == 16 &&
+                  smask.result.graphics.output_stride == 32,
+              "gl_SampleMask gets a 16-byte output slot after colour");
+        CHECK(smask.result.listing.find("STG") != std::string::npos,
+              "gl_SampleMask store lowers to STG");
+    }
+    std::printf("  graphics/LLVM: 8 vertex/fragment stages, staging ABI, "
+                "sample builtins\n");
 }
 
 void test_textures() {
