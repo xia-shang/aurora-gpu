@@ -32,7 +32,7 @@ A tracked dEQP-VK CTS harness exists but has no real run. The two-slot LSU has
 flow-through queues (shared_reduce back to 3,066 cycles). In progress:
 instanced draws/per-instance vertex fetch and L1I v2. Next: line/point
 topologies, geometry staging or a hardware geometry stage, multi-level and
-per-sample Hi-Z, MRT with MSAA/dynamic rendering, MSAA derivatives and
+per-sample Hi-Z, dynamic-render resolve/stencil attachments, MSAA derivatives and
 full rotated elliptical anisotropy, true multi-queue overlap, RF/shared-memory save and
 mid-DRAW preemption, adjacency topologies, a real CTS subset, and P1
 SM/memory scale-out. The checked-in default remains 1 CU x 2 warps.
@@ -236,7 +236,7 @@ name a workload and counters. Tensor/LLM results are not product evidence.
 | M5 | ROP v2: 64-bit colour, sRGB, full blend factors, logic op, MRT, write masks, fast clear | 24-bit depth, RGBA8 replace, 3 blends | Format × blend matrix exact vs reference |
 | M6 | 4× MSAA on RTL + resolve; 8× important | Host 4× only; RTL rejects 4× | RTL 4× sample/coverage/depth/resolve pixel tests |
 | M7 | Mips/LOD/trilinear, sRGB, wrap mirror/border, format matrix, cube/array/3D, BC1–BC7, ASTC, 4 TMUs/SM | RGBA8/BC1–BC5 + bounded ASTC LDR 4x4/6x6/8x8, mips/LOD/trilinear, sRGB, shadow/compare/integer, 1 TMU/CU | TMU format/filter/LOD matrix, mip-chain, BC and ASTC decode differentials, ASTC copy/transfer/negative matrix; 4 TMUs/SM open |
-| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | Single colour + optional depth, one subpass | `vkCmdBeginRendering`/MRT/subpass tests |
+| M8 | Render pass + dynamic rendering, MRT/subpasses, input attachments, maintenance4, copyCommands2 | 1–4 colour + optional depth on render pass and dynamic rendering (MRT + 4×/8× RGBA8 MSAA MRT); one subpass; dynamic resolve/stencil/combined depth-stencil open | `vkCmdBeginRendering`/MRT/subpass tests |
 | M9 | Descriptor indexing: arrays, update-after-bind, dynamic offsets, partially bound | `descriptorCount==1` | CTS descriptor-indexing subset |
 | M10 | Buffer device address | Not advertised | CTS BDA subset |
 | M11 | Multiple queues/contexts, async compute/transfer, queue ownership | One queue, synchronous submit | Multi-queue + context-isolation tests |
