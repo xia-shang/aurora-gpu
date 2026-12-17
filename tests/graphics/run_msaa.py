@@ -790,16 +790,18 @@ def main() -> int:
     expect_fault(args.sim, image8, rop_script(fields16) + "\n", args,
                  "msaa_bad_rop3x", "rop")
 
-    # 8x + stencil, 8x + fast clear, 8x + non-RGBA8, 8x + early-Z: all are
-    # outside this increment and must report the unsupported-config fault.
+    # 8x + stencil with the stencil-less D24 format, 8x + non-RGBA8,
+    # 8x + early-Z and a non-RGBA8 MSAA fast clear are outside this
+    # increment and must report the unsupported-config fault.
     stencil8 = rop_fields(8)
     stencil8[13] = 1
     expect_fault(args.sim, image8, rop_script(stencil8) + "\n", args,
                  "msaa8_stencil", "rop")
     clear8 = rop_fields(8)
+    clear8[11] = 1
     clear8[22] = 1
     expect_fault(args.sim, image8, rop_script(clear8) + "\n", args,
-                 "msaa8_clear", "rop")
+                 "msaa8_clear_rgb10a2", "rop")
     fmt8 = rop_fields(8)
     fmt8[11] = 1
     expect_fault(args.sim, image8, rop_script(fmt8) + "\n", args,

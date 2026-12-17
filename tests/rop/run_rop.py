@@ -57,9 +57,11 @@ from test_rop_model import (  # noqa: E402
     STENCIL_DECR_WRAP,
     STENCIL_EQUAL,
     STENCIL_INCR_SAT,
+    STENCIL_INCR_WRAP,
     STENCIL_INVERT,
     STENCIL_KEEP,
     STENCIL_REPLACE,
+    STENCIL_ZERO,
     Fragment,
     RopConfig,
     rgba,
@@ -127,6 +129,10 @@ class Job:
     depth_bias: int = 0
     hiz_enable: bool = False
     query_addr: int = 0
+    samples: int = 1
+    sample_mask: int = 0xFF
+    resolve_base: int = 0
+    resolve_enable: bool = False
 
     def config(self) -> RopConfig:
         count = len(self.fragments) if self.frag_count < 0 else self.frag_count
@@ -166,6 +172,10 @@ class Job:
             depth_bias=self.depth_bias,
             hiz_enable=self.hiz_enable,
             query_addr=self.query_addr,
+            samples=self.samples,
+            sample_mask=self.sample_mask,
+            resolve_base=self.resolve_base,
+            resolve_enable=self.resolve_enable,
         )
 
 
@@ -790,6 +800,83 @@ def build_jobs(mem: bytearray) -> list[Job]:
         depth_bounds_enable=True, depth_bounds_min=100,
         depth_bounds_max=100, query_addr=query_addr,
     ))
+    base += 0x100
+
+    # G6.5b MSAA stencil + fast clear jobs. All are single-target (the model
+    # mirrors the ROP's bounded per-sample contract) and fit their 0x100
+    # fragment slots (one 128-byte record).
+    jobs.append(Job(
+        label="4x D24S8 stencil clear (colour+depth+stencil)",
+        frag_base=base, fragments=[], width=5, height=3, samples=4,
+        sample_mask=0xF, depth_format=DEPTH_D24S8, clear_mask=0x7,
+        clear_color0=0x44332211, clear_depth=0x123456,
+        clear_stencil=0x5A,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x D24S8 seed depth+stencil",
+        frag_base=base, fragments=[], width=4, height=2, samples=4,
+        sample_mask=0xF, depth_format=DEPTH_D24S8, clear_mask=0x6,
+        clear_depth=0xFFFFFF, clear_stencil=0x01,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x D24S8 per-sample stencil ops and depth interaction",
+        frag_base=base,
+        fragments=[Fragment(1, 0, color=rgba(0x11, 0x22, 0x33, 0xFF),
+                            coverage=0xF,
+                            sample_depths=(0x100000, 0x200000, 0x300000,
+                                           0xFFFFFF))],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        depth_format=DEPTH_D24S8, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_LESS, stencil_enable=True,
+        stencil_func=STENCIL_EQUAL, stencil_ref=1,
+        stencil_read_mask=0x0F, stencil_write_mask=0x0F,
+        stencil_zpass=STENCIL_INCR_SAT, stencil_sfail=STENCIL_ZERO,
+        stencil_zfail=STENCIL_INCR_WRAP, write_mask=0xF,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="8x D24S8 fast clear colour+depth+stencil",
+        frag_base=base, fragments=[], width=5, height=3, samples=8,
+        sample_mask=0xFF, depth_format=DEPTH_D24S8, clear_mask=0x7,
+        clear_color0=0x01020304, clear_depth=0x0000ABCD,
+        clear_stencil=0xC3,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="8x D32S8 separate stencil fast clear",
+        frag_base=base, fragments=[], width=5, height=3, samples=8,
+        sample_mask=0xFF, depth_format=DEPTH_D32, clear_mask=0x7,
+        clear_color0=0x11223344, clear_depth=0xDEADBEEF,
+        clear_stencil=0x77,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x D32S8 separate per-sample stencil",
+        frag_base=base,
+        fragments=[Fragment(2, 1, color=rgba(1, 2, 3, 4), coverage=0xF,
+                            sample_depths=(0x100, 0x200, 0x300, 0x400))],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        depth_format=DEPTH_D32, depth_enable=False, depth_write=False,
+        depth_func=DEPTH_ALWAYS, stencil_enable=True,
+        stencil_func=STENCIL_ALWAYS, stencil_ref=0xA5,
+        stencil_zpass=STENCIL_REPLACE, stencil_write_mask=0xF0,
+        write_mask=0x7,
+    ))
+    base += 0x100
+    jobs.append(Job(
+        label="4x RGBA8 partial coverage colour + resolve",
+        frag_base=base,
+        fragments=[Fragment(1, 0, color=rgba(0x80, 0x40, 0x20, 0xC0),
+                            coverage=0x5,
+                            sample_depths=(0x10, 0x20, 0x30, 0x40))],
+        width=4, height=2, samples=4, sample_mask=0xF,
+        depth_format=DEPTH_D24, depth_enable=False, depth_write=False,
+        depth_func=DEPTH_ALWAYS, blend_mode=BLEND_SRC_ALPHA,
+        write_mask=0xF, resolve_base=0x13000, resolve_enable=True,
+    ))
+    base += 0x100
 
     return jobs
 
@@ -805,8 +892,9 @@ def elaborate() -> None:
 
 def build_sim() -> None:
     print("[rop] building Verilator model")
+    jobs = os.environ.get("JOBS", "2")
     cmd = (
-        "source scripts/env.sh && exec verilator --cc --exe --build -O1 -j 8 "
+        f"source scripts/env.sh && exec verilator --cc --exe --build -O1 -j {jobs} "
         "--top-module ROP -Mdir hw/build/rop/obj_dir -o rop_sim "
         "-Wno-fatal -Wno-WIDTH -Wno-UNOPTFLAT -Wno-CASEINCOMPLETE "
         "-Wno-UNUSEDSIGNAL -Wno-LATCH -Wno-MULTIDRIVEN "
@@ -826,9 +914,10 @@ def scenario_line(cfg: RopConfig) -> str:
         cfg.stencil_zpass, cfg.stencil_base, cfg.clear_mask,
         cfg.clear_color0, cfg.clear_color1, cfg.clear_depth,
         cfg.clear_stencil,
-        # Early-Z jobs are 1x with no resolve; keep the token positions in
-        # sync with tb_rop.cpp and sim/main.cpp.
-        1, 0xF, 0, 0,
+        # MSAA contract: samples, sample mask, resolve base and enable.
+        # Keep the token positions in sync with tb_rop.cpp and sim/main.cpp.
+        cfg.samples, cfg.sample_mask, cfg.resolve_base,
+        int(cfg.resolve_enable),
         int(cfg.early_z), cfg.count_out,
         int(cfg.depth_bounds_enable), cfg.depth_bounds_min,
         cfg.depth_bounds_max, cfg.depth_bias, int(cfg.hiz_enable),
@@ -848,7 +937,12 @@ def run() -> int:
     mem = initial_memory()
     jobs = build_jobs(mem)
     for job in jobs:
-        write_fragments(mem, job.frag_base, job.fragments)
+        if job.samples >= 4:
+            for i, frag in enumerate(job.fragments):
+                base = job.frag_base + i * 128
+                mem[base:base + 128] = frag.msaa_record(job.samples)
+        else:
+            write_fragments(mem, job.frag_base, job.fragments)
     open(IMAGE, "wb").write(mem)
 
     lines = [f"image {IMAGE}"]

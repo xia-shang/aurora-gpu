@@ -41,6 +41,7 @@ from test_rop_model import (  # noqa: E402
     DEPTH_D24S8,
     DEPTH_D32,
     DEPTH_GREATER,
+    DEPTH_LESS,
     STENCIL_ALWAYS,
     STENCIL_EQUAL,
     STENCIL_INCR_SAT,
@@ -93,6 +94,10 @@ class Case:
     clear_color1: int = 0
     clear_depth: int = 0
     clear_stencil: int = 0
+    samples: int = 1
+    sample_mask: int = 0xFF
+    resolve_base: int = 0
+    resolve_enable: bool = False
 
     def config(self) -> RopConfig:
         return RopConfig(
@@ -110,6 +115,9 @@ class Case:
             clear_mask=self.clear_mask, clear_color0=self.clear_color0,
             clear_color1=self.clear_color1, clear_depth=self.clear_depth,
             clear_stencil=self.clear_stencil,
+            samples=self.samples, sample_mask=self.sample_mask,
+            resolve_base=self.resolve_base,
+            resolve_enable=self.resolve_enable,
         )
 
 
@@ -198,39 +206,89 @@ def build_cases() -> list[Case]:
         clear_stencil=0x5A,
     ))
 
+    # 8. G6.5b 4x MSAA D24S8 per-sample stencil + depth + colour resolve.
+    cases.append(Case(
+        label="4x MSAA D24S8 stencil replace + resolve",
+        width=4, height=2, samples=4, sample_mask=0xF,
+        fragments=[
+            Fragment(1, 0, depth=0x100,
+                     color=rgba(0x10, 0x20, 0x30, 0xFF), coverage=0xF,
+                     sample_depths=(0x100, 0x200, 0x300, 0x400)),
+        ],
+        depth_format=DEPTH_D24S8, depth_enable=True, depth_write=True,
+        depth_func=DEPTH_LESS, stencil_enable=True,
+        stencil_func=STENCIL_ALWAYS, stencil_ref=0x5A,
+        stencil_zpass=STENCIL_REPLACE, write_mask=0xF,
+        resolve_base=0x3E0000, resolve_enable=True,
+    ))
+
+    # 9. G6.5b 8x MSAA D32S8 fast clear (colour + depth + separate stencil).
+    cases.append(Case(
+        label="8x MSAA fast clear colour+depth+D32S8 stencil",
+        width=4, height=2, fragments=[], samples=8,
+        sample_mask=0xFF, depth_format=DEPTH_D32, clear_mask=0x7,
+        clear_color0=0x33221100, clear_depth=0xDEADBEEF,
+        clear_stencil=0x6B,
+    ))
+
+    # 10. G6.5b 4x MSAA D32S8 separate per-sample stencil, depth disabled.
+    cases.append(Case(
+        label="4x MSAA D32S8 separate stencil + mask",
+        width=4, height=2, samples=4, sample_mask=0xF,
+        fragments=[
+            Fragment(2, 1, depth=0x100, color=rgba(1, 2, 3, 4),
+                     coverage=0xF,
+                     sample_depths=(0x100, 0x200, 0x300, 0x400)),
+        ],
+        depth_format=DEPTH_D32, depth_enable=False, depth_write=False,
+        depth_func=DEPTH_ALWAYS, stencil_enable=True,
+        stencil_func=STENCIL_ALWAYS, stencil_ref=0xA5,
+        stencil_zpass=STENCIL_REPLACE, stencil_write_mask=0xF0,
+        write_mask=0x7,
+    ))
+
     return cases
 
 
 def prefill(mem: bytearray, case: Case) -> None:
     cfg = case.config()
     stride = color_stride(case.color_format)
+    samples = case.samples if case.samples >= 4 else 1
     for i in range(case.width * case.height):
         x, y = i % case.width, i // case.width
-        if case.color_format == COLOR_RGBA16:
-            value = rgba16((x * 1111) & 0xFFFF, (y * 2222) & 0xFFFF,
-                           (i * 37) & 0xFFFF, (0x4000 + i) & 0xFFFF)
-            struct.pack_into("<Q", mem, COLOR_BASE + i * 8, value)
-        elif case.color_format == COLOR_RGB10A2:
-            struct.pack_into("<I", mem, COLOR_BASE + i * 4,
-                             rgb10a2((i * 37) & 0x3FF, (i * 91) & 0x3FF,
-                                     (i * 13) & 0x3FF, (i + 1) & 0x3))
-        elif case.color_format == COLOR_SRGB8A8:
-            struct.pack_into("<I", mem, COLOR_BASE + i * 4,
-                             rgba((i * 3) & 0xFF, (255 - i) & 0xFF,
-                                  (i * 5) & 0xFF, (i * 7) & 0xFF))
-        else:
-            struct.pack_into("<I", mem, COLOR_BASE + i * 4,
-                             rgba((i * 3) & 0xFF, (255 - i) & 0xFF,
-                                  (i * 5) & 0xFF, (i * 7) & 0xFF))
-        if case.depth_format == DEPTH_D24S8:
-            struct.pack_into("<I", mem, DEPTH_BASE + i * 4,
-                             (0x20 + (i & 0x3F)) << 24 | ((i * 7919) & 0xFFFFFF))
-        else:
-            struct.pack_into("<I", mem, DEPTH_BASE + i * 4,
-                             (i * 2654435761) & 0xFFFFFFFF)
-        if case.depth_format == DEPTH_D32:
-            mem[STENCIL_BASE + i] = (0x40 + i) & 0xFF
-    write_fragments(mem, FRAG_BASE, case.fragments)
+        for s in range(samples):
+            j = i * samples + s
+            if case.color_format == COLOR_RGBA16:
+                value = rgba16((x * 1111) & 0xFFFF, (y * 2222) & 0xFFFF,
+                               (j * 37) & 0xFFFF, (0x4000 + j) & 0xFFFF)
+                struct.pack_into("<Q", mem, COLOR_BASE + j * 8, value)
+            elif case.color_format == COLOR_RGB10A2:
+                struct.pack_into("<I", mem, COLOR_BASE + j * 4,
+                                 rgb10a2((j * 37) & 0x3FF, (j * 91) & 0x3FF,
+                                         (j * 13) & 0x3FF, (j + 1) & 0x3))
+            elif case.color_format == COLOR_SRGB8A8:
+                struct.pack_into("<I", mem, COLOR_BASE + j * 4,
+                                 rgba((j * 3) & 0xFF, (255 - j) & 0xFF,
+                                      (j * 5) & 0xFF, (j * 7) & 0xFF))
+            else:
+                struct.pack_into("<I", mem, COLOR_BASE + j * 4,
+                                 rgba((j * 3) & 0xFF, (255 - j) & 0xFF,
+                                      (j * 5) & 0xFF, (j * 7) & 0xFF))
+            if case.depth_format == DEPTH_D24S8:
+                struct.pack_into("<I", mem, DEPTH_BASE + j * 4,
+                                 (0x20 + (j & 0x3F)) << 24 |
+                                 ((j * 7919) & 0xFFFFFF))
+            else:
+                struct.pack_into("<I", mem, DEPTH_BASE + j * 4,
+                                 (j * 2654435761) & 0xFFFFFFFF)
+            if case.depth_format == DEPTH_D32:
+                mem[STENCIL_BASE + j] = (0x40 + j) & 0xFF
+    if case.samples >= 4:
+        for i, frag in enumerate(case.fragments):
+            base = FRAG_BASE + i * 128
+            mem[base:base + 128] = frag.msaa_record(case.samples)
+    else:
+        write_fragments(mem, FRAG_BASE, case.fragments)
 
 
 def emit_words(mem: bytearray, addr: int, size: int) -> list[str]:
@@ -249,15 +307,18 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
     mem = bytearray(MEM_BYTES)
     prefill(mem, case)
 
-    color_bytes = pixels * stride
-    depth_bytes = pixels * 4
-    stencil_bytes = pixels if case.depth_format == DEPTH_D32 else 0
-    count_addr = FRAG_BASE + (len(case.fragments) + 1) * 64
+    samples = case.samples if case.samples >= 4 else 1
+    color_bytes = pixels * stride * samples
+    depth_bytes = pixels * 4 * samples
+    stencil_bytes = (pixels * samples
+                     if case.depth_format == DEPTH_D32 else 0)
+    frag_stride = 128 if samples >= 4 else 64
+    count_addr = FRAG_BASE + (len(case.fragments) + 1) * frag_stride
     color_path = os.path.join(out_dir, "color.bin")
     depth_path = os.path.join(out_dir, "depth.bin")
     stencil_path = os.path.join(out_dir, "stencil.bin")
 
-    lines = emit_words(mem, FRAG_BASE, len(case.fragments) * 64)
+    lines = emit_words(mem, FRAG_BASE, len(case.fragments) * frag_stride)
     lines += emit_words(mem, COLOR_BASE, color_bytes)
     lines += emit_words(mem, DEPTH_BASE, depth_bytes)
     if stencil_bytes:
@@ -266,7 +327,7 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
     lines.append(
         "O {frag:#x} {color:#x} {depth:#x} {count:#x} {w} {h} {de} {dw} {df} "
         "{bm} {wm} {cf} {zf} {se} {sf} {sr} {srm} {swm} {sfa} {szf} {szp} "
-        "{sb} {cm} {c0} {c1} {cd} {cs}".format(
+        "{sb} {cm} {c0} {c1} {cd} {cs} {samples} {mask} {rb} {re}".format(
             frag=FRAG_BASE, color=COLOR_BASE, depth=DEPTH_BASE,
             count=count_addr, w=case.width, h=case.height,
             de=int(case.depth_enable), dw=int(case.depth_write),
@@ -277,11 +338,17 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
             swm=case.stencil_write_mask, sfa=case.stencil_sfail,
             szf=case.stencil_zfail, szp=case.stencil_zpass,
             sb=STENCIL_BASE, cm=case.clear_mask, c0=case.clear_color0,
-            c1=case.clear_color1, cd=case.clear_depth, cs=case.clear_stencil))
+            c1=case.clear_color1, cd=case.clear_depth, cs=case.clear_stencil,
+            samples=case.samples, mask=case.sample_mask,
+            rb=case.resolve_base, re=int(case.resolve_enable)))
     lines.append(f"D {COLOR_BASE:#x} {color_bytes} {color_path}")
     lines.append(f"D {DEPTH_BASE:#x} {depth_bytes} {depth_path}")
     if stencil_bytes:
         lines.append(f"D {STENCIL_BASE:#x} {stencil_bytes} {stencil_path}")
+    resolve_bytes = pixels * 4 if case.resolve_enable else 0
+    resolve_path = os.path.join(out_dir, "resolve.bin")
+    if resolve_bytes:
+        lines.append(f"D {case.resolve_base:#x} {resolve_bytes} {resolve_path}")
     # The harness exits non-zero unless STATUS.done is set, so finish with a
     # one-instruction EXIT kernel (the ROP has no completion status of its own).
     exit_word = 0x30C0000000000000  # AISA EXIT (see test_aisa.cpp)
@@ -327,6 +394,12 @@ def run_case(sim: str, case: Case, out_dir: str) -> bool:
         if actual != bytes(expected[STENCIL_BASE:STENCIL_BASE + stencil_bytes]):
             ok = False
             print(f"[ropv2] {case.label}: stencil diff")
+    if resolve_bytes:
+        actual = open(resolve_path, "rb").read()
+        if actual != bytes(expected[case.resolve_base:
+                                    case.resolve_base + resolve_bytes]):
+            ok = False
+            print(f"[ropv2] {case.label}: resolve diff")
     status = "PASS" if ok else "FAIL"
     print(f"[ropv2] {case.label}: {status} "
           f"(passed={result.passed} fault={result.fault} "
