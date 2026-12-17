@@ -856,8 +856,9 @@ texture unit (`TEX`/`TLD`), `vkCmdClearColorImage`,
 `vkCmdCopyBufferToImage`, `vkCmdResolveImage` (4×→1× colour), validated
 no-op image layout transitions, Vulkan 1.3 dynamic rendering
 (`vkCmdBeginRendering`/`vkCmdEndRendering` with a full-extent render area,
-one colour + optional D32 depth attachment, no dynamic resolve/stencil), and
-query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
+1–4 colour attachments + optional shared D32 depth, per-attachment
+clear/load/store and 4x/8x RGBA8 MSAA MRT; no dynamic resolve/stencil or
+combined depth-stencil), and query pools: timestamps (`vkCreateQueryPool`/`vkDestroyQueryPool`,
 `vkResetQueryPool`/`vkCmdResetQueryPool`, `vkCmdWriteTimestamp`,
 `vkGetQueryPoolResults` with 32/64-bit values and availability) and bounded
 occlusion queries (`VK_QUERY_TYPE_OCCLUSION`, `vkCmdBeginQuery`/
@@ -882,8 +883,8 @@ shader sampling (raw `TXL` exists but the compiler does not emit it),
 cube/array/3D images, 2×/16× MSAA, multisampled sampling/copies, separate
 image+sampler objects, multiple
 samplers per shader, buffer views, optimal/mutable images, image formats other than
-R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than one colour attachment or more than
-one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
+R8G8B8A8_UNORM/SRGB and D32_SFLOAT, more than four colour attachments or more
+than one depth attachment, multiple subpasses, stencil (and D24S8/D32FS8), depth
 bounds/bias/clamp, blending, dynamic state, instancing,
 geometry/tessellation stages, non-RGBA8/mipmapped/arrayed storage images,
 image atomics, sparse binding, specialization
@@ -893,8 +894,9 @@ pipeline-statistics query pools (creation is rejected loudly because no
 bounded statistics counter exists; occlusion pools are implemented),
 64-bit/compare-op conditional predicates and secondary conditional
 inheritance, `vkCmdWriteTimestamp2`/`vkCmdWaitEvents2`, dynamic
-rendering with secondary command buffers/suspend-resume/MRT/stencil or a
-non-full render area, and queue-family ownership transfers.  Descriptor arrays
+rendering with secondary command buffers/suspend-resume/stencil/combined
+depth-stencil/dynamic resolve or a non-full render area, and queue-family
+ownership transfers.  Descriptor arrays
 are limited to fixed-size storage/uniform-buffer arrays (no runtime arrays or
 image arrays).  Buffer device address is a host-RefBackend feature: on the RTL
 SimBackend the extension is not enumerated, the feature query is false, and a
